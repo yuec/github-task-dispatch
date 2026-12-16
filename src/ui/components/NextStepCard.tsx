@@ -9,9 +9,11 @@ interface NextStepCardProps {
   subscriptions: SubscriptionConfig[];
   dispatchEnabled: boolean;
   bindingWait: BindingWaitState | null;
+  thisWindowHasRole: boolean;
   busy?: boolean;
   onBindRole: (sub: SubscriptionConfig) => void;
   onBindMember: (sub: SubscriptionConfig, member: PoolMemberConfig) => void;
+  onOpenRole: (sub: SubscriptionConfig) => void;
   onEnableDispatch: () => void;
 }
 
@@ -19,9 +21,11 @@ export function NextStepCard({
   subscriptions,
   dispatchEnabled,
   bindingWait,
+  thisWindowHasRole,
   busy = false,
   onBindRole,
   onBindMember,
+  onOpenRole,
   onEnableDispatch,
 }: NextStepCardProps) {
   const progress = computeSetupProgress(subscriptions, dispatchEnabled, bindingWait);
@@ -49,7 +53,9 @@ export function NextStepCard({
                 还差 {action.remainingCount} 步即可开始自动派发
               </div>
               <div className="truncate text-[11px] text-muted-foreground">
-                为「{action.label}」绑定接收窗口
+                {thisWindowHasRole
+                  ? `为「${action.label}」绑定接收窗口（请在另一个对话中完成，或设为自动新开）`
+                  : `为「${action.label}」绑定接收窗口`}
               </div>
             </>
           )}
@@ -64,6 +70,16 @@ export function NextStepCard({
         <Button size="sm" disabled className="shrink-0">
           <Spinner className="h-3.5 w-3.5" />
           <span>等待绑定完成...</span>
+        </Button>
+      ) : thisWindowHasRole ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => onOpenRole(action.sub)}
+          className="shrink-0"
+        >
+          去设置
         </Button>
       ) : (
         <Button

@@ -347,6 +347,8 @@ export function bindConversation(
     throw new Error('Invalid conversationId');
   }
 
+  const displaced = [];
+
   if (memberId || sub.routeMode === 'pool') {
     const targetMemberId = String(memberId || '').trim();
     const member = targetMemberId
@@ -364,6 +366,31 @@ export function bindConversation(
           : `No pool member available in subscription ${sub.id}`
       );
     }
+    if (targetMode !== 'ephemeral' && cleanConvId) {
+      for (const s of next.subscriptions) {
+        if (s.routeMode === 'pool') {
+          for (const m of s.poolMembers || []) {
+            if (s.id === sub.id && m.memberId === member.memberId) continue;
+            if (m.conversationId === cleanConvId) {
+              m.conversationId = '';
+              m.windowMode = 'bound';
+              displaced.push({
+                subscriptionId: s.id,
+                memberId: m.memberId,
+                label: `${s.name} / ${m.unit}`,
+              });
+            }
+          }
+        } else if (s.conversationId === cleanConvId) {
+          s.conversationId = '';
+          displaced.push({
+            subscriptionId: s.id,
+            memberId: '',
+            label: s.name,
+          });
+        }
+      }
+    }
     if (targetMode === 'ephemeral') {
       member.windowMode = 'ephemeral';
       member.conversationId = '';
@@ -375,7 +402,32 @@ export function bindConversation(
     if (Array.isArray(fallbackModels)) {
       member.fallbackModels = normalizeStringArray(fallbackModels);
     }
-    return { config: next, subscription: sub, member };
+    return { config: next, subscription: sub, member, displaced };
+  }
+
+  if (targetMode !== 'ephemeral' && cleanConvId) {
+    for (const s of next.subscriptions) {
+      if (s.routeMode === 'pool') {
+        for (const m of s.poolMembers || []) {
+          if (m.conversationId === cleanConvId) {
+            m.conversationId = '';
+            m.windowMode = 'bound';
+            displaced.push({
+              subscriptionId: s.id,
+              memberId: m.memberId,
+              label: `${s.name} / ${m.unit}`,
+            });
+          }
+        }
+      } else if (s.id !== sub.id && s.conversationId === cleanConvId) {
+        s.conversationId = '';
+        displaced.push({
+          subscriptionId: s.id,
+          memberId: '',
+          label: s.name,
+        });
+      }
+    }
   }
 
   if (targetMode === 'ephemeral') {
@@ -391,7 +443,7 @@ export function bindConversation(
   if (Array.isArray(fallbackModels)) {
     sub.fallbackModels = normalizeStringArray(fallbackModels);
   }
-  return { config: next, subscription: sub, member: null };
+  return { config: next, subscription: sub, member: null, displaced };
 }
 
 export function upsertChannelAccount(cfg, accountInput) {

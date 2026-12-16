@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, AlertCircle, Kanban, Users, X } from 'lucide-react';
+import { Activity, AlertCircle, Kanban, X } from 'lucide-react';
 import {
   App as McpExtApp,
   applyDocumentTheme,
@@ -19,7 +19,8 @@ import type {
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
-  computeSetupProgress,
+  findWindowAssignments,
+  type ThisWindowInfo,
 } from '@/lib/status';
 import { parseToolResponse } from '@/lib/utils';
 import { ActivityView } from '@/components/ActivityView';
@@ -27,14 +28,14 @@ import { AppHeader } from '@/components/AppHeader';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
 import { ControlChannelDialog } from '@/components/ControlChannelDialog';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
+import { IdentityBar } from '@/components/IdentityBar';
 import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
 import { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
 import { RoleDetailSheet } from '@/components/RoleDetailSheet';
 import { TaskSheet } from '@/components/TaskSheet';
 import { TasksView } from '@/components/TasksView';
-import { TeamView } from '@/components/TeamView';
-import type { ThisWindowInfo } from '@/components/ThisWindowCard';
+import { TeamSheet } from '@/components/TeamSheet';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -53,11 +54,10 @@ declare const __GTD_VERSION__: string;
 
 const ACTIVE_REPO_STORAGE_KEY = 'gtd.activeRepo';
 
-type MainTab = 'tasks' | 'team' | 'activity';
+type MainTab = 'tasks' | 'activity';
 
 function mapFocusViewToTab(view?: string): MainTab | null {
-  if (view === 'board' || view === 'tasks') return 'tasks';
-  if (view === 'roles' || view === 'team') return 'team';
+  if (view === 'board' || view === 'tasks' || view === 'roles' || view === 'team') return 'tasks';
   if (view === 'logs' || view === 'activity') return 'activity';
   return null;
 }
@@ -65,7 +65,7 @@ function mapFocusViewToTab(view?: string): MainTab | null {
 export function App() {
   const { toast } = useToast();
   const [state, setState] = React.useState<AppState | null>(null);
-  const [tab, setTab] = React.useState<MainTab>('team');
+  const [tab, setTab] = React.useState<MainTab>('tasks');
   const [activeRepo, setActiveRepo] = React.useState<string>('');
   const [errorMsg, setErrorMsg] = React.useState<string>('');
   const [busyMsg, setBusyMsg] = React.useState<string>('');
@@ -77,7 +77,8 @@ export function App() {
   const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
   const [connectingRepo, setConnectingRepo] = React.useState<string>('');
 
-  // Role detail sheet
+  // Role detail sheet & Team sheet
+  const [teamSheetOpen, setTeamSheetOpen] = React.useState<boolean>(false);
   const [detailSubId, setDetailSubId] = React.useState<string>('');
   const [newRoleDraft, setNewRoleDraft] = React.useState<SubscriptionConfig | null>(null);
   const [detailTab, setDetailTab] = React.useState<'overview' | 'settings'>('overview');
@@ -169,9 +170,7 @@ export function App() {
         autoTabRepoRef.current = resolvedRepo;
       }
     } else if (resolvedRepo && autoTabRepoRef.current !== resolvedRepo) {
-      const repoSubs = (next.config.subscriptions || []).filter((s) => s.repo === resolvedRepo);
-      const progress = computeSetupProgress(repoSubs, next.config.dispatchEnabled, null);
-      setTab(progress.isComplete ? 'tasks' : 'team');
+      setTab('tasks');
       autoTabRepoRef.current = resolvedRepo;
     }
 
@@ -426,9 +425,7 @@ export function App() {
         // Ignore
       }
       if (state) {
-        const repoSubs = (state.config.subscriptions || []).filter((s) => s.repo === repo);
-        const progress = computeSetupProgress(repoSubs, state.config.dispatchEnabled, null);
-        setTab(progress.isComplete ? 'tasks' : 'team');
+        setTab('tasks');
         autoTabRepoRef.current = repo;
       }
     },
@@ -511,7 +508,7 @@ export function App() {
     try {
       const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
       if (res?.state) applyNextState(res.state as AppState);
-      setTab('team');
+      setTab('tasks');
       toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
     } catch (err: any) {
       const msg = err?.message || '应用极简模式失败';
@@ -545,6 +542,11 @@ export function App() {
     return { convId: '', source: '', identifiedAt: 0 };
   }, [state?.currentConversationId, state?.identifiedWindow, hostContext]);
 
+  const thisWindowHasRole = React.useMemo(
+    () => findWindowAssignments(activeSubs, thisWindow.convId).length > 0,
+    [activeSubs, thisWindow.convId]
+  );
+
   const handleSwitchWindowMode = React.useCallback(
     async (
       target: BindWindowTarget,
@@ -566,11 +568,19 @@ export function App() {
           convTitle ||
           res?.state?.conversationTitles?.[conversationId] ||
           conversationId.slice(0, 8);
-        toast(
+        const displacedLabels =
+          Array.isArray(res?.displaced) && res.displaced.length > 0
+            ? res.displaced.map((d: { label: string }) => d.label).join('、')
+            : '';
+        const titleText =
           windowMode === 'ephemeral'
             ? `「${target.label}」已设为自动新开窗口`
-            : `「${target.label}」已绑定到窗口「${resolvedTitle}」`
-        );
+            : `「${target.label}」已绑定到窗口「${resolvedTitle}」`;
+        if (displacedLabels) {
+          toast({ title: titleText, description: `${displacedLabels} 已变为待绑定` });
+        } else {
+          toast(titleText);
+        }
       } catch (err: any) {
         const msg = err?.message || '设置窗口失败';
         setErrorMsg(msg);
@@ -612,14 +622,11 @@ export function App() {
   );
 
   const handleSwitchThisWindowRole = React.useCallback(
-    async (from: BindWindowTarget | null, to: BindWindowTarget) => {
+    async (_from: BindWindowTarget | null, to: BindWindowTarget) => {
       if (!thisWindow.convId) return;
-      if (from) {
-        await handleUnbind(from);
-      }
       await handleSwitchWindowMode(to, 'bound', thisWindow.convId);
     },
-    [thisWindow.convId, handleUnbind, handleSwitchWindowMode]
+    [thisWindow.convId, handleSwitchWindowMode]
   );
 
   const startIdentifyWindow = React.useCallback(async () => {
@@ -1005,6 +1012,25 @@ export function App() {
         onSyncNow={handleSyncNow}
       />
 
+      {hasRepos && activeSubs.length > 0 && (
+        <IdentityBar
+          thisWindow={thisWindow}
+          subscriptions={activeSubs}
+          conversationTitles={state.conversationTitles || {}}
+          bindingWait={bindingWait}
+          identifying={Boolean(identifyWait)}
+          onIdentify={() => void startIdentifyWindow()}
+          onSwitchRole={handleSwitchThisWindowRole}
+          onUnbind={handleUnbind}
+          onOpenRoleDetail={(sub) => {
+            setNewRoleDraft(null);
+            setDetailSubId(sub.id);
+            setDetailTab('overview');
+          }}
+          onOpenTeam={() => setTeamSheetOpen(true)}
+        />
+      )}
+
       <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 p-3">
         {errorMsg && (
           <Alert variant="destructive" className="items-center justify-between">
@@ -1043,95 +1069,76 @@ export function App() {
             onOpenCreateCustom={openCreateCustomRole}
           />
         ) : (
-          <Tabs
-            value={tab}
-            onValueChange={(v) => setTab(v as MainTab)}
-            className="flex flex-1 flex-col gap-3"
-          >
-            <TabsList>
-              <TabsTrigger value="tasks">
-                <Kanban className="h-3.5 w-3.5" />
-                <span>任务</span>
-                {activeTasks.length > 0 && (
-                  <Badge variant="secondary" className="ml-0.5 px-1.5 py-0 text-[10px]">
-                    {activeTasks.length}
-                  </Badge>
-                )}
-              </TabsTrigger>
-              <TabsTrigger value="team">
-                <Users className="h-3.5 w-3.5" />
-                <span>团队与配置</span>
-              </TabsTrigger>
-              <TabsTrigger value="activity">
-                <Activity className="h-3.5 w-3.5" />
-                <span>活动与运行</span>
-                {activityCount > 0 && (
-                  <Badge
-                    variant={failedInboxCount > 0 ? 'destructive' : 'warning'}
-                    className="ml-0.5 px-1.5 py-0 text-[10px]"
-                  >
-                    {activityCount}
-                  </Badge>
-                )}
-              </TabsTrigger>
-            </TabsList>
-
+          <>
             <NextStepCard
               subscriptions={activeSubs}
               dispatchEnabled={state.config.dispatchEnabled}
               bindingWait={bindingWait}
+              thisWindowHasRole={thisWindowHasRole}
               busy={Boolean(busyMsg)}
               onBindRole={(sub) => void startBindCurrentHandshake(buildRoleBindTarget(sub))}
               onBindMember={(sub, member) =>
                 void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
               }
+              onOpenRole={(sub) => {
+                setNewRoleDraft(null);
+                setDetailSubId(sub.id);
+                setDetailTab('overview');
+              }}
               onEnableDispatch={() => void handleToggleDispatch(true)}
             />
 
-            <TabsContent value="tasks">
-              <TasksView
-                repo={activeRepo}
-                tasks={activeTasks}
-                subscriptions={activeSubs}
-                onInspectTask={(t) => void loadTaskDetails(t, false)}
-                onSyncNow={() => void handleSyncNow()}
-              />
-            </TabsContent>
+            <Tabs
+              value={tab}
+              onValueChange={(v) => setTab(v as MainTab)}
+              className="flex flex-1 flex-col gap-3"
+            >
+              <TabsList>
+                <TabsTrigger value="tasks">
+                  <Kanban className="h-3.5 w-3.5" />
+                  <span>任务</span>
+                  {activeTasks.length > 0 && (
+                    <Badge variant="secondary" className="ml-0.5 px-1.5 py-0 text-[10px]">
+                      {activeTasks.length}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+                <TabsTrigger value="activity">
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>活动与运行</span>
+                  {activityCount > 0 && (
+                    <Badge
+                      variant={failedInboxCount > 0 ? 'destructive' : 'warning'}
+                      className="ml-0.5 px-1.5 py-0 text-[10px]"
+                    >
+                      {activityCount}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+              </TabsList>
 
-            <TabsContent value="team">
-              <TeamView
-                subscriptions={activeSubs}
-                bindingWait={bindingWait}
-                thisWindow={thisWindow}
-                conversationTitles={state.conversationTitles || {}}
-                identifying={Boolean(identifyWait)}
-                onIdentify={() => void startIdentifyWindow()}
-                onUnbind={handleUnbind}
-                onSwitchRole={handleSwitchThisWindowRole}
-                onBindThisWindow={(to) => handleSwitchThisWindowRole(null, to)}
-                onOpenRoleDetail={(sub) => {
-                  setNewRoleDraft(null);
-                  setDetailSubId(sub.id);
-                  setDetailTab('overview');
-                }}
-                onBindCurrentWindow={(sub) =>
-                  void startBindCurrentHandshake(buildRoleBindTarget(sub))
-                }
-                onOpenCreateCustom={openCreateCustomRole}
-              />
-            </TabsContent>
+              <TabsContent value="tasks">
+                <TasksView
+                  repo={activeRepo}
+                  tasks={activeTasks}
+                  subscriptions={activeSubs}
+                  onInspectTask={(t) => void loadTaskDetails(t, false)}
+                  onSyncNow={() => void handleSyncNow()}
+                />
+              </TabsContent>
 
-            <TabsContent value="activity">
-              <ActivityView
-                channelInboxItems={activeInboxItems}
-                occupancies={activeOccupancies}
-                dispatchLogs={state.dispatchLogs || []}
-                onReleaseSlot={(args) => void handleReleaseSlot(args)}
-                onRetryChannelInbox={(args) => void handleRetryChannelInbox(args)}
-                onDismissChannelInbox={(id) => void handleDismissChannelInbox(id)}
-              />
-            </TabsContent>
-          </Tabs>
+              <TabsContent value="activity">
+                <ActivityView
+                  channelInboxItems={activeInboxItems}
+                  occupancies={activeOccupancies}
+                  dispatchLogs={state.dispatchLogs || []}
+                  onReleaseSlot={(args) => void handleReleaseSlot(args)}
+                  onRetryChannelInbox={(args) => void handleRetryChannelInbox(args)}
+                  onDismissChannelInbox={(id) => void handleDismissChannelInbox(id)}
+                />
+              </TabsContent>
+            </Tabs>
+          </>
         )}
       </main>
 
@@ -1208,9 +1215,31 @@ export function App() {
         onSuccess={(nextState, summary) => {
           if (nextState) applyNextState(nextState);
           setFactoryInitRepo('');
-          setTab('team');
+          setTab('tasks');
           toast({ title: 'Factory v3 初始化完成', description: summary });
         }}
+      />
+
+      {/* Team Management Sheet */}
+      <TeamSheet
+        open={teamSheetOpen}
+        onOpenChange={setTeamSheetOpen}
+        subscriptions={activeSubs}
+        bindingWait={bindingWait}
+        thisWindow={thisWindow}
+        thisWindowHasRole={thisWindowHasRole}
+        conversationTitles={state.conversationTitles || {}}
+        onBindThisWindow={(to) =>
+          thisWindow.convId
+            ? handleSwitchWindowMode(to, 'bound', thisWindow.convId)
+            : startBindCurrentHandshake(to)
+        }
+        onOpenRoleDetail={(sub) => {
+          setNewRoleDraft(null);
+          setDetailSubId(sub.id);
+          setDetailTab('overview');
+        }}
+        onOpenCreateCustom={openCreateCustomRole}
       />
 
       {/* Role Detail & Settings Sheet */}

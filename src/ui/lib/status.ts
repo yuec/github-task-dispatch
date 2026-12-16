@@ -203,6 +203,12 @@ export function buildMemberBindTarget(
   };
 }
 
+export interface ThisWindowInfo {
+  convId: string;
+  source: 'host' | 'identified' | '';
+  identifiedAt: number;
+}
+
 export interface WindowAssignment {
   sub: SubscriptionConfig;
   member?: PoolMemberConfig;

@@ -850,6 +850,7 @@ server.registerTool(
         unit: res.member?.unit || res.subscription.unit,
         windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
         conversationId: convId,
+        displaced: res.displaced || [],
       },
       windowMode === 'ephemeral'
         ? `Switched ${res.member?.unit || res.subscription.unit} to automatic new window mode (ephemeral)`
@@ -1498,6 +1499,7 @@ server.registerTool(
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
       boundConversationId: convId,
+      displaced: res.displaced || [],
       state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext, conversationTitles }),
     });
   }
