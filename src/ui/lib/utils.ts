@@ -7,14 +7,14 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export const STAGE_META: Array<{ key: string; label: string; tone: string }> = [
-  { key: 'stage:spec', label: 'Spec 澄清', tone: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' },
-  { key: 'stage:plan', label: 'Plan 规划', tone: 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300' },
-  { key: 'stage:sensor', label: 'Sensor 造测', tone: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' },
-  { key: 'stage:work', label: 'Work 实施', tone: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' },
-  { key: 'stage:judge', label: 'Judge 验收', tone: 'border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300' },
-  { key: 'stage:human-gate', label: 'Human Gate', tone: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300' },
-  { key: 'stage:merge-queue', label: 'Merge Queue', tone: 'border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300' },
-  { key: 'stage:blocked', label: 'Blocked 阻塞', tone: 'border-red-500/50 bg-red-500/15 text-red-700 dark:text-red-300' },
+  { key: 'stage:spec', label: '澄清', tone: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300' },
+  { key: 'stage:plan', label: '规划', tone: 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300' },
+  { key: 'stage:sensor', label: '造测', tone: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' },
+  { key: 'stage:work', label: '实施', tone: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' },
+  { key: 'stage:judge', label: '验收', tone: 'border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300' },
+  { key: 'stage:human-gate', label: '人工门禁', tone: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300' },
+  { key: 'stage:merge-queue', label: '待合并', tone: 'border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300' },
+  { key: 'stage:blocked', label: '阻塞', tone: 'border-red-500/50 bg-red-500/15 text-red-700 dark:text-red-300' },
 ];
 
 export const PRIORITY_BADGE: Record<string, string> = {
@@ -48,6 +48,30 @@ export function formatTimeAgo(ms: number): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m 前`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h 前`;
   return `${Math.floor(diffSec / 86400)}d 前`;
+}
+
+export function formatCompactTimeAgo(ms: number): string {
+  if (!ms) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
+export function getShortUnitCode(unit: string): string {
+  const compact = String(unit || '').replace(/\s+/g, '');
+  if (!compact) return '';
+  if (compact.includes('-')) {
+    const joined = compact
+      .split('-')
+      .filter(Boolean)
+      .map((part) => part[0])
+      .join('')
+      .slice(0, 2);
+    return (joined || compact.slice(0, 2)).toUpperCase();
+  }
+  return compact.slice(0, 2).toUpperCase();
 }
 
 export function formatLeaseRemaining(expiresAt?: string): string {

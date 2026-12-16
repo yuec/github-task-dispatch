@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Activity, AlertCircle, Kanban, X } from 'lucide-react';
+import { AlertCircle, X } from 'lucide-react';
 import {
   App as McpExtApp,
   applyDocumentTheme,
@@ -19,11 +19,12 @@ import type {
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
+  computeSetupProgress,
   findWindowAssignments,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { parseToolResponse } from '@/lib/utils';
-import { ActivityView } from '@/components/ActivityView';
+import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
 import { ControlChannelDialog } from '@/components/ControlChannelDialog';
@@ -38,7 +39,6 @@ import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
 import {
   Dialog,
   DialogContent,
@@ -47,25 +47,15 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
 
 declare const __GTD_VERSION__: string;
 
 const ACTIVE_REPO_STORAGE_KEY = 'gtd.activeRepo';
 
-type MainTab = 'tasks' | 'activity';
-
-function mapFocusViewToTab(view?: string): MainTab | null {
-  if (view === 'board' || view === 'tasks' || view === 'roles' || view === 'team') return 'tasks';
-  if (view === 'logs' || view === 'activity') return 'activity';
-  return null;
-}
-
 export function App() {
   const { toast } = useToast();
   const [state, setState] = React.useState<AppState | null>(null);
-  const [tab, setTab] = React.useState<MainTab>('tasks');
   const [activeRepo, setActiveRepo] = React.useState<string>('');
   const [errorMsg, setErrorMsg] = React.useState<string>('');
   const [busyMsg, setBusyMsg] = React.useState<string>('');
@@ -77,8 +67,9 @@ export function App() {
   const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
   const [connectingRepo, setConnectingRepo] = React.useState<string>('');
 
-  // Role detail sheet & Team sheet
+  // Role detail sheet, Team sheet & Activity sheet
   const [teamSheetOpen, setTeamSheetOpen] = React.useState<boolean>(false);
+  const [activitySheetOpen, setActivitySheetOpen] = React.useState<boolean>(false);
   const [detailSubId, setDetailSubId] = React.useState<string>('');
   const [newRoleDraft, setNewRoleDraft] = React.useState<SubscriptionConfig | null>(null);
   const [detailTab, setDetailTab] = React.useState<'overview' | 'settings'>('overview');
@@ -104,7 +95,6 @@ export function App() {
   const [dryRunResult, setDryRunResult] = React.useState<any>(null);
 
   const appRef = React.useRef<McpExtApp | null>(null);
-  const autoTabRepoRef = React.useRef<string>('');
   const activeRepoRef = React.useRef<string>('');
   activeRepoRef.current = activeRepo;
   const applyNextStateRef = React.useRef<(next: AppState) => void>(() => {});
@@ -163,15 +153,8 @@ export function App() {
       }
     }
 
-    const explicitTab = mapFocusViewToTab(next.initialFocus?.view);
-    if (explicitTab) {
-      setTab(explicitTab);
-      if (resolvedRepo) {
-        autoTabRepoRef.current = resolvedRepo;
-      }
-    } else if (resolvedRepo && autoTabRepoRef.current !== resolvedRepo) {
-      setTab('tasks');
-      autoTabRepoRef.current = resolvedRepo;
+    if (next.initialFocus?.view === 'logs' || next.initialFocus?.view === 'activity') {
+      setActivitySheetOpen(true);
     }
 
     if (next.initialFocus?.subscriptionId) {
@@ -416,21 +399,14 @@ export function App() {
     );
   }, [inspectedTaskKey, state, fallbackTask]);
 
-  const handleSelectRepo = React.useCallback(
-    (repo: string) => {
-      setActiveRepo(repo);
-      try {
-        window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
-      } catch {
-        // Ignore
-      }
-      if (state) {
-        setTab('tasks');
-        autoTabRepoRef.current = repo;
-      }
-    },
-    [state]
-  );
+  const handleSelectRepo = React.useCallback((repo: string) => {
+    setActiveRepo(repo);
+    try {
+      window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
+    } catch {
+      // Ignore
+    }
+  }, []);
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
@@ -482,7 +458,6 @@ export function App() {
           await refreshState();
         }
         setActiveRepo(repo);
-        autoTabRepoRef.current = repo;
         try {
           window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
         } catch {
@@ -508,7 +483,6 @@ export function App() {
     try {
       const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
       if (res?.state) applyNextState(res.state as AppState);
-      setTab('tasks');
       toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
     } catch (err: any) {
       const msg = err?.message || '应用极简模式失败';
@@ -971,16 +945,28 @@ export function App() {
     return '';
   };
 
-  // Activity attention badge count
-  const failedInboxCount = activeInboxItems.filter((item) => item.status === 'failed').length;
-  const activityCount = failedInboxCount + activeOccupancies.length;
+  // Activity alert badge count (only actionable channel inbox issues, not normal occupancies)
+  const alertCount = activeInboxItems.filter(
+    (item) => item.status === 'failed' || item.status === 'waiting_target'
+  ).length;
+  const setupProgress = computeSetupProgress(
+    activeSubs,
+    Boolean(state?.config.dispatchEnabled),
+    bindingWait
+  );
+  const healthIssue =
+    state && (!state.sidecar.running || !state.auth.ok)
+      ? !state.sidecar.running
+        ? 'Sidecar 未运行，自动派发暂不可用'
+        : state.auth.error || 'GitHub CLI 未登录，请先执行 gh auth login'
+      : '';
 
   // Initial loading / error screen
   if (!state) {
     return (
-      <div className="flex min-h-screen flex-col bg-background text-foreground">
-        <div className="flex items-center justify-between border-b border-border bg-muted/30 px-3 py-2.5">
-          <div className="text-xs font-semibold">GitHub Task Dispatch</div>
+      <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
+        <div className="flex h-11 shrink-0 items-center justify-between border-b border-border px-3">
+          <div className="text-[13px] font-semibold">GitHub Task Dispatch</div>
         </div>
         <div className="space-y-3 p-4">
           {errorMsg && (
@@ -998,19 +984,102 @@ export function App() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground">
+    <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <AppHeader
         state={state}
         hasRepos={hasRepos}
         activeRepo={activeRepo}
         activeSubs={activeSubs}
         busyMsg={busyMsg}
+        highlightDispatch={
+          hasRepos && activeSubs.length > 0 && setupProgress.nextAction?.kind === 'enable_dispatch'
+        }
+        alertCount={alertCount}
         onSelectRepo={handleSelectRepo}
         onOpenConnect={() => setConnectDialogOpen(true)}
         onOpenRepoSettings={() => setRepoSettingsOpen(true)}
         onToggleDispatch={handleToggleDispatch}
         onSyncNow={handleSyncNow}
+        onOpenActivity={() => setActivitySheetOpen(true)}
       />
+
+      {healthIssue && (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{healthIssue}</span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{errorMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMsg('')}
+            aria-label="关闭错误提示"
+            className="shrink-0 cursor-pointer rounded p-0.5 text-destructive/80 hover:bg-destructive/15"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {hasRepos && activeSubs.length > 0 && (
+        <NextStepCard
+          subscriptions={activeSubs}
+          dispatchEnabled={state.config.dispatchEnabled}
+          bindingWait={bindingWait}
+          thisWindowHasRole={thisWindowHasRole}
+          busy={Boolean(busyMsg)}
+          onBindRole={(sub) => void startBindCurrentHandshake(buildRoleBindTarget(sub))}
+          onBindMember={(sub, member) =>
+            void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
+          }
+          onOpenRole={(sub) => {
+            setNewRoleDraft(null);
+            setDetailSubId(sub.id);
+            setDetailTab('overview');
+          }}
+        />
+      )}
+
+      <main className="min-h-0 flex-1 overflow-y-auto">
+        {!hasRepos ? (
+          <div className="mx-auto w-full max-w-lg p-3">
+            <ConnectRepoView
+              repos={repos}
+              workspaceContext={state.workspaceContext}
+              ghRepos={ghRepos}
+              ghReposLoading={ghReposLoading}
+              connectingRepo={connectingRepo}
+              onRefreshGithubRepos={refreshGithubRepos}
+              onConnectRepo={handleConnectRepo}
+              isFirstRun
+            />
+          </div>
+        ) : activeSubs.length === 0 ? (
+          <div className="mx-auto w-full max-w-lg p-3">
+            <ModeSetupView
+              repo={activeRepo}
+              busy={Boolean(busyMsg)}
+              onApplySimple={() => void handleApplySimplePreset()}
+              onOpenFactoryInit={() => setFactoryInitRepo(activeRepo)}
+              onOpenCreateCustom={openCreateCustomRole}
+            />
+          </div>
+        ) : (
+          <TasksView
+            repo={activeRepo}
+            tasks={activeTasks}
+            subscriptions={activeSubs}
+            onInspectTask={(t) => void loadTaskDetails(t, false)}
+            onSyncNow={() => void handleSyncNow()}
+          />
+        )}
+      </main>
 
       {hasRepos && activeSubs.length > 0 && (
         <IdentityBar
@@ -1030,117 +1099,6 @@ export function App() {
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
-
-      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-3 p-3">
-        {errorMsg && (
-          <Alert variant="destructive" className="items-center justify-between">
-            <div className="flex min-w-0 flex-1 items-start gap-2">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <AlertDescription className="min-w-0 break-words">{errorMsg}</AlertDescription>
-            </div>
-            <button
-              type="button"
-              onClick={() => setErrorMsg('')}
-              aria-label="关闭错误提示"
-              className="shrink-0 cursor-pointer rounded p-0.5 text-destructive/80 hover:bg-destructive/15"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </Alert>
-        )}
-
-        {!hasRepos ? (
-          <ConnectRepoView
-            repos={repos}
-            workspaceContext={state.workspaceContext}
-            ghRepos={ghRepos}
-            ghReposLoading={ghReposLoading}
-            connectingRepo={connectingRepo}
-            onRefreshGithubRepos={refreshGithubRepos}
-            onConnectRepo={handleConnectRepo}
-            isFirstRun
-          />
-        ) : activeSubs.length === 0 ? (
-          <ModeSetupView
-            repo={activeRepo}
-            busy={Boolean(busyMsg)}
-            onApplySimple={() => void handleApplySimplePreset()}
-            onOpenFactoryInit={() => setFactoryInitRepo(activeRepo)}
-            onOpenCreateCustom={openCreateCustomRole}
-          />
-        ) : (
-          <>
-            <NextStepCard
-              subscriptions={activeSubs}
-              dispatchEnabled={state.config.dispatchEnabled}
-              bindingWait={bindingWait}
-              thisWindowHasRole={thisWindowHasRole}
-              busy={Boolean(busyMsg)}
-              onBindRole={(sub) => void startBindCurrentHandshake(buildRoleBindTarget(sub))}
-              onBindMember={(sub, member) =>
-                void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
-              }
-              onOpenRole={(sub) => {
-                setNewRoleDraft(null);
-                setDetailSubId(sub.id);
-                setDetailTab('overview');
-              }}
-              onEnableDispatch={() => void handleToggleDispatch(true)}
-            />
-
-            <Tabs
-              value={tab}
-              onValueChange={(v) => setTab(v as MainTab)}
-              className="flex flex-1 flex-col gap-3"
-            >
-              <TabsList>
-                <TabsTrigger value="tasks">
-                  <Kanban className="h-3.5 w-3.5" />
-                  <span>任务</span>
-                  {activeTasks.length > 0 && (
-                    <Badge variant="secondary" className="ml-0.5 px-1.5 py-0 text-[10px]">
-                      {activeTasks.length}
-                    </Badge>
-                  )}
-                </TabsTrigger>
-                <TabsTrigger value="activity">
-                  <Activity className="h-3.5 w-3.5" />
-                  <span>活动与运行</span>
-                  {activityCount > 0 && (
-                    <Badge
-                      variant={failedInboxCount > 0 ? 'destructive' : 'warning'}
-                      className="ml-0.5 px-1.5 py-0 text-[10px]"
-                    >
-                      {activityCount}
-                    </Badge>
-                  )}
-                </TabsTrigger>
-              </TabsList>
-
-              <TabsContent value="tasks">
-                <TasksView
-                  repo={activeRepo}
-                  tasks={activeTasks}
-                  subscriptions={activeSubs}
-                  onInspectTask={(t) => void loadTaskDetails(t, false)}
-                  onSyncNow={() => void handleSyncNow()}
-                />
-              </TabsContent>
-
-              <TabsContent value="activity">
-                <ActivityView
-                  channelInboxItems={activeInboxItems}
-                  occupancies={activeOccupancies}
-                  dispatchLogs={state.dispatchLogs || []}
-                  onReleaseSlot={(args) => void handleReleaseSlot(args)}
-                  onRetryChannelInbox={(args) => void handleRetryChannelInbox(args)}
-                  onDismissChannelInbox={(id) => void handleDismissChannelInbox(id)}
-                />
-              </TabsContent>
-            </Tabs>
-          </>
-        )}
-      </main>
 
       {/* Connect New Repo Dialog */}
       <Dialog open={connectDialogOpen} onOpenChange={setConnectDialogOpen}>
@@ -1215,9 +1173,20 @@ export function App() {
         onSuccess={(nextState, summary) => {
           if (nextState) applyNextState(nextState);
           setFactoryInitRepo('');
-          setTab('tasks');
           toast({ title: 'Factory v3 初始化完成', description: summary });
         }}
+      />
+
+      {/* Activity & Runtime Sheet */}
+      <ActivitySheet
+        open={activitySheetOpen}
+        onOpenChange={setActivitySheetOpen}
+        channelInboxItems={activeInboxItems}
+        occupancies={activeOccupancies}
+        dispatchLogs={state.dispatchLogs || []}
+        onReleaseSlot={(args) => void handleReleaseSlot(args)}
+        onRetryChannelInbox={(args) => void handleRetryChannelInbox(args)}
+        onDismissChannelInbox={(id) => void handleDismissChannelInbox(id)}
       />
 
       {/* Team Management Sheet */}

@@ -1,8 +1,6 @@
-import { Sparkles } from 'lucide-react';
+import { AlertCircle, Sparkles } from 'lucide-react';
 import type { BindingWaitState, PoolMemberConfig, SubscriptionConfig } from '@/types';
 import { computeSetupProgress } from '@/lib/status';
-import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import { Spinner } from '@/components/ui/spinner';
 
 interface NextStepCardProps {
@@ -14,7 +12,6 @@ interface NextStepCardProps {
   onBindRole: (sub: SubscriptionConfig) => void;
   onBindMember: (sub: SubscriptionConfig, member: PoolMemberConfig) => void;
   onOpenRole: (sub: SubscriptionConfig) => void;
-  onEnableDispatch: () => void;
 }
 
 export function NextStepCard({
@@ -26,7 +23,6 @@ export function NextStepCard({
   onBindRole,
   onBindMember,
   onOpenRole,
-  onEnableDispatch,
 }: NextStepCardProps) {
   const progress = computeSetupProgress(subscriptions, dispatchEnabled, bindingWait);
   if (progress.isComplete || !progress.nextAction) {
@@ -35,55 +31,43 @@ export function NextStepCard({
 
   const action = progress.nextAction;
 
+  if (action.kind === 'enable_dispatch') {
+    return (
+      <div className="flex shrink-0 items-center gap-2 border-b border-border bg-emerald-500/[0.06] px-3 py-1.5 text-[11px] text-emerald-800 dark:bg-emerald-500/[0.09] dark:text-emerald-200">
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <span className="min-w-0 truncate">
+          全部窗口已就绪，打开右上角「自动派发」开关即可开始
+        </span>
+      </div>
+    );
+  }
+
   return (
-    <Card className="flex flex-wrap items-center justify-between gap-3 bg-muted/30 p-3">
-      <div className="flex min-w-0 flex-1 items-start gap-2.5">
-        <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-        <div className="min-w-0 space-y-0.5">
-          {action.kind === 'enable_dispatch' ? (
-            <>
-              <div className="text-xs font-semibold">一切就绪</div>
-              <div className="text-[11px] text-muted-foreground">
-                全部接收窗口已配置完成，点击右侧即可启动自动派发。
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="text-xs font-semibold">
-                还差 {action.remainingCount} 步即可开始自动派发
-              </div>
-              <div className="truncate text-[11px] text-muted-foreground">
-                {thisWindowHasRole
-                  ? `为「${action.label}」绑定接收窗口（请在另一个对话中完成，或设为自动新开）`
-                  : `为「${action.label}」绑定接收窗口`}
-              </div>
-            </>
-          )}
-        </div>
+    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-amber-500/[0.07] px-3 py-1.5 text-[11px] text-amber-900 dark:bg-amber-500/[0.1] dark:text-amber-200">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span className="min-w-0 truncate">
+          还差 {action.remainingCount} 步：为 {action.label} 绑定窗口
+        </span>
       </div>
 
-      {action.kind === 'enable_dispatch' ? (
-        <Button size="sm" disabled={busy} onClick={onEnableDispatch} className="shrink-0">
-          开启自动派发
-        </Button>
-      ) : action.isBinding ? (
-        <Button size="sm" disabled className="shrink-0">
-          <Spinner className="h-3.5 w-3.5" />
-          <span>等待绑定完成...</span>
-        </Button>
+      {action.isBinding ? (
+        <span className="inline-flex shrink-0 items-center gap-1 font-medium text-primary">
+          <Spinner className="h-3 w-3" />
+          <span>绑定中</span>
+        </span>
       ) : thisWindowHasRole ? (
-        <Button
-          size="sm"
-          variant="outline"
+        <button
+          type="button"
           disabled={busy}
           onClick={() => onOpenRole(action.sub)}
-          className="shrink-0"
+          className="shrink-0 cursor-pointer font-medium text-primary hover:underline disabled:opacity-50"
         >
-          去设置
-        </Button>
+          去设置 &gt;
+        </button>
       ) : (
-        <Button
-          size="sm"
+        <button
+          type="button"
           disabled={busy}
           onClick={() => {
             if (action.kind === 'bind_role') {
@@ -92,11 +76,11 @@ export function NextStepCard({
               onBindMember(action.sub, action.member);
             }
           }}
-          className="shrink-0"
+          className="shrink-0 cursor-pointer font-medium text-primary hover:underline disabled:opacity-50"
         >
-          绑定当前窗口
-        </Button>
+          绑定本窗口 &gt;
+        </button>
       )}
-    </Card>
+    </div>
   );
 }

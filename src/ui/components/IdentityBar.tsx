@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { ChevronDown, Users } from 'lucide-react';
+import { ChevronDown, Settings } from 'lucide-react';
 import type {
   BindingWaitState,
   BindWindowTarget,
@@ -13,7 +13,7 @@ import {
   getRoleReadiness,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { formatTimeAgo, ROLE_DESC_FALLBACK } from '@/lib/utils';
+import { cn, formatTimeAgo, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
 import {
   AlertDialog,
@@ -57,10 +57,8 @@ interface TeamMemberSummary {
   label: string;
   sub: SubscriptionConfig;
   member?: PoolMemberConfig;
-  ready: boolean;
   convId: string;
   isEphemeral: boolean;
-  isBinding: boolean;
 }
 
 function toAvatarStatus(state: string): AvatarStatus {
@@ -128,18 +126,14 @@ export function IdentityBar({
           if (convId && m.conversationId === convId) continue;
           const isEphem = m.windowMode === 'ephemeral' && !m.conversationId;
           const isReady = Boolean(m.conversationId) || isEphem;
-          const isBinding =
-            bindingWait?.subscriptionId === sub.id && bindingWait.memberId === m.memberId;
           if (isReady) {
             ready.push({
               key: `${sub.id}:${m.memberId}`,
               label: m.unit,
               sub,
               member: m,
-              ready: true,
               convId: m.conversationId,
               isEphemeral: isEphem,
-              isBinding,
             });
           } else {
             pending += 1;
@@ -150,16 +144,13 @@ export function IdentityBar({
         const isEphem = sub.routeMode === 'ephemeral';
         const isOtherReady = sub.routeMode === 'active-pane' || sub.routeMode === 'notify-only';
         const isReady = Boolean(sub.conversationId) || isEphem || isOtherReady;
-        const isBinding = bindingWait?.subscriptionId === sub.id && !bindingWait.memberId;
         if (isReady) {
           ready.push({
             key: sub.id,
             label: sub.name,
             sub,
-            ready: true,
             convId: sub.conversationId,
             isEphemeral: isEphem,
-            isBinding,
           });
         } else {
           pending += 1;
@@ -168,7 +159,7 @@ export function IdentityBar({
     }
 
     return { readyMembers: ready, pendingCount: pending };
-  }, [subscriptions, convId, bindingWait]);
+  }, [subscriptions, convId]);
 
   const buildMenuGroups = () => {
     const groups: Array<{
@@ -214,259 +205,305 @@ export function IdentityBar({
     }
   };
 
+  const manageTeamButton = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative h-7 w-7 shrink-0"
+          onClick={onOpenTeam}
+          aria-label={
+            pendingCount > 0 ? `管理团队（${pendingCount} 个待绑定）` : '管理团队'
+          }
+        >
+          <Settings className="h-3.5 w-3.5" />
+          {pendingCount > 0 && (
+            <span className="absolute -top-0.5 -right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white ring-2 ring-background">
+              {pendingCount}
+            </span>
+          )}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>
+        {pendingCount > 0 ? `管理团队（${pendingCount} 个待绑定）` : '管理团队'}
+      </TooltipContent>
+    </Tooltip>
+  );
+
   return (
     <>
-      <div className="flex items-center gap-3 border-b border-border px-3 py-2.5">
+      <footer
+        className={cn(
+          'flex shrink-0 items-center gap-2 border-t px-3 py-2',
+          !convId
+            ? 'border-primary/25 bg-primary/[0.06]'
+            : 'border-border bg-muted/25'
+        )}
+      >
         {/* Left: Current Window Identity */}
         {!convId ? (
-          <button
-            type="button"
-            disabled={identifying}
-            onClick={onIdentify}
-            className="-m-1 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-muted/50 disabled:cursor-default disabled:opacity-70"
-          >
-            <RoleAvatar label="?" role="custom" size="lg" dashed />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                {identifying && <Spinner className="h-3 w-3 shrink-0 text-primary" />}
-                <span className="truncate">
-                  {identifying ? '识别本窗口中...' : '尚未识别本窗口'}
-                </span>
+          <>
+            <button
+              type="button"
+              disabled={identifying}
+              onClick={onIdentify}
+              className="-m-1 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-primary/[0.08] disabled:cursor-default disabled:opacity-75"
+            >
+              <RoleAvatar role="custom" size="lg" dashed dashedIcon="radar" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                  尚未识别本窗口
+                </div>
+                <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
+                  点击自报身份
+                </div>
               </div>
-              <div className="truncate text-[11px] text-muted-foreground">
-                点击后由当前对话自报身份
-              </div>
-            </div>
-          </button>
-        ) : (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                disabled={working}
-                className="-m-1 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {primary ? (
-                  <>
-                    <RoleAvatar
-                      label={primary.member?.unit || primary.sub.name}
-                      role={primary.sub.role}
-                      size="lg"
-                      status={primaryAvatarStatus}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[10px] leading-none text-muted-foreground">本窗口</div>
-                      <div className="mt-0.5 flex items-center gap-1">
-                        <span className="truncate text-sm font-semibold leading-tight text-foreground">
-                          {primary.label}
-                        </span>
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </div>
-                      <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
-                        {windowTitle}
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <RoleAvatar label="+" role="custom" size="lg" dashed />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1">
-                        <span className="truncate text-xs font-medium text-foreground">
-                          本窗口未承担角色
-                        </span>
-                        <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                      </div>
-                      <div className="truncate text-[11px] text-muted-foreground">
-                        点击选择角色
-                      </div>
-                    </div>
-                  </>
-                )}
-              </button>
-            </DropdownMenuTrigger>
-
-            <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
-              <DropdownMenuLabel>切换本窗口角色</DropdownMenuLabel>
-              {menuGroups.length === 0 ? (
-                <DropdownMenuItem disabled>暂无其他可切换角色</DropdownMenuItem>
-              ) : (
-                menuGroups.map((group, idx) =>
-                  group.members ? (
-                    <React.Fragment key={group.sub.id}>
-                      {idx > 0 && <DropdownMenuSeparator />}
-                      <DropdownMenuLabel>{group.sub.name}</DropdownMenuLabel>
-                      {group.members.map((m) => (
-                        <DropdownMenuItem
-                          key={m.target.memberId}
-                          className="justify-between pl-4"
-                          onSelect={() => handleSelectTarget(m.target)}
-                        >
-                          <span className="truncate font-medium">{m.unit}</span>
-                          <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                            {m.statusHint}
-                          </span>
-                        </DropdownMenuItem>
-                      ))}
-                    </React.Fragment>
-                  ) : group.roleTarget ? (
-                    <DropdownMenuItem
-                      key={group.sub.id}
-                      className="justify-between"
-                      onSelect={() => handleSelectTarget(group.roleTarget!)}
-                    >
-                      <span className="truncate font-medium">{group.sub.name}</span>
-                      <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                        {group.sub.conversationId
-                          ? conversationTitles?.[group.sub.conversationId] || '已绑其他窗口'
-                          : group.sub.routeMode === 'ephemeral'
-                            ? '自动新开'
-                            : '待绑定'}
-                      </span>
-                    </DropdownMenuItem>
-                  ) : null
-                )
-              )}
-
-              <DropdownMenuSeparator />
-
-              {primary && currentTarget && (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenRoleDetail(primary.sub)}>
-                    查看角色详情
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    className="text-destructive focus:text-destructive"
-                    onSelect={() => setPendingUnbind(currentTarget)}
-                  >
-                    解除绑定
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              )}
-
-              <DropdownMenuItem
-                disabled={identifying}
-                className="justify-between"
-                onSelect={() => onIdentify()}
-              >
-                <span>{identifying ? '重新识别中...' : '重新识别本窗口'}</span>
-                {thisWindow.source === 'identified' && (
-                  <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                    识别于 {formatTimeAgo(thisWindow.identifiedAt)}
-                  </span>
-                )}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
-
-        {/* Right: Team Ready Avatars + Pending Count + Team Manager */}
-        <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {visibleAvatars.length > 0 && (
-            <div className="flex items-center -space-x-1.5">
-              {visibleAvatars.map((item) => {
-                const desc =
-                  item.sub.description || ROLE_DESC_FALLBACK[item.sub.role] || '协作角色';
-                const bindInfo = item.isEphemeral
-                  ? '自动新开窗口'
-                  : item.convId
-                    ? `窗口: ${conversationTitles?.[item.convId] || item.convId.slice(0, 8)}`
-                    : item.sub.routeMode === 'active-pane'
-                      ? '当前侧栏认领'
-                      : '仅桌面通知';
-
-                return (
-                  <Popover
-                    key={item.key}
-                    open={openPopoverKey === item.key}
-                    onOpenChange={(open) => setOpenPopoverKey(open ? item.key : '')}
-                  >
-                    <PopoverTrigger asChild>
-                      <button
-                        type="button"
-                        aria-label={item.label}
-                        className="cursor-pointer rounded-full ring-2 ring-background transition-transform hover:z-10 hover:scale-105 focus-visible:outline-none focus-visible:ring-ring"
-                      >
-                        <RoleAvatar
-                          label={item.label}
-                          role={item.sub.role}
-                          size="md"
-                          status={item.isBinding ? 'binding' : 'ready'}
-                        />
-                      </button>
-                    </PopoverTrigger>
-                    <PopoverContent align="end" className="w-64 space-y-2.5 p-3 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <RoleAvatar label={item.label} role={item.sub.role} size="sm" />
-                          <span className="truncate font-semibold">{item.label}</span>
-                        </div>
-                        <Badge variant="success" className="shrink-0">
-                          已就位
-                        </Badge>
-                      </div>
-                      <p className="line-clamp-3 text-[11px] leading-relaxed text-muted-foreground">
-                        {desc}
-                      </p>
-                      <div className="truncate rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
-                        {bindInfo}
-                      </div>
-                      <div className="flex justify-end">
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={() => {
-                            setOpenPopoverKey('');
-                            onOpenRoleDetail(item.sub);
-                          }}
-                        >
-                          详情与设置
-                        </Button>
-                      </div>
-                    </PopoverContent>
-                  </Popover>
-                );
-              })}
-              {overflowCount > 0 && (
-                <button
-                  type="button"
-                  onClick={onOpenTeam}
-                  title={`还有 ${overflowCount} 个已就位成员`}
-                  className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-muted text-[10px] font-semibold text-muted-foreground ring-2 ring-background hover:bg-muted/80"
-                >
-                  +{overflowCount}
-                </button>
-              )}
-            </div>
-          )}
-
-          {pendingCount > 0 && (
-            <button type="button" onClick={onOpenTeam} className="shrink-0 cursor-pointer">
-              <Badge variant="warning" className="whitespace-nowrap">
-                {pendingCount} 待绑定
-              </Badge>
             </button>
-          )}
 
-          <Tooltip>
-            <TooltipTrigger asChild>
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <Button
                 type="button"
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 shrink-0"
-                onClick={onOpenTeam}
-                aria-label="管理团队"
+                size="xs"
+                disabled={identifying}
+                onClick={onIdentify}
+                className="shrink-0"
               >
-                <Users className="h-3.5 w-3.5" />
+                {identifying ? (
+                  <>
+                    <Spinner className="h-3 w-3" />
+                    <span>识别中...</span>
+                  </>
+                ) : (
+                  '识别本窗口'
+                )}
               </Button>
-            </TooltipTrigger>
-            <TooltipContent>管理团队</TooltipContent>
-          </Tooltip>
-        </div>
-      </div>
+              {manageTeamButton}
+            </div>
+          </>
+        ) : (
+          <>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  disabled={working}
+                  className="-m-1 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {primary ? (
+                    <>
+                      <RoleAvatar
+                        role={primary.sub.role}
+                        size="lg"
+                        status={primaryAvatarStatus}
+                        label={primary.label}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                            {primary.label}
+                          </span>
+                          <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
+                          {windowTitle}
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <RoleAvatar role="custom" size="lg" dashed dashedIcon="plus" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1">
+                          <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                            本窗口未承担角色
+                          </span>
+                          <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
+                          点击选择角色
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </button>
+              </DropdownMenuTrigger>
+
+              <DropdownMenuContent
+                side="top"
+                align="start"
+                sideOffset={8}
+                className="max-h-80 w-64 overflow-y-auto"
+              >
+                <DropdownMenuLabel>切换本窗口角色</DropdownMenuLabel>
+                {menuGroups.length === 0 ? (
+                  <DropdownMenuItem disabled>暂无其他可切换角色</DropdownMenuItem>
+                ) : (
+                  menuGroups.map((group, idx) =>
+                    group.members ? (
+                      <React.Fragment key={group.sub.id}>
+                        {idx > 0 && <DropdownMenuSeparator />}
+                        <DropdownMenuLabel>{group.sub.name}</DropdownMenuLabel>
+                        {group.members.map((m) => (
+                          <DropdownMenuItem
+                            key={m.target.memberId}
+                            className="justify-between pl-4"
+                            onSelect={() => handleSelectTarget(m.target)}
+                          >
+                            <span className="truncate font-medium">{m.unit}</span>
+                            <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                              {m.statusHint}
+                            </span>
+                          </DropdownMenuItem>
+                        ))}
+                      </React.Fragment>
+                    ) : group.roleTarget ? (
+                      <DropdownMenuItem
+                        key={group.sub.id}
+                        className="justify-between"
+                        onSelect={() => handleSelectTarget(group.roleTarget!)}
+                      >
+                        <span className="truncate font-medium">{group.sub.name}</span>
+                        <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                          {group.sub.conversationId
+                            ? conversationTitles?.[group.sub.conversationId] || '已绑其他窗口'
+                            : group.sub.routeMode === 'ephemeral'
+                              ? '自动新开'
+                              : '待绑定'}
+                        </span>
+                      </DropdownMenuItem>
+                    ) : null
+                  )
+                )}
+
+                <DropdownMenuSeparator />
+
+                {primary && currentTarget && (
+                  <>
+                    <DropdownMenuItem onSelect={() => onOpenRoleDetail(primary.sub)}>
+                      查看角色详情
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      className="text-destructive focus:text-destructive"
+                      onSelect={() => setPendingUnbind(currentTarget)}
+                    >
+                      解除绑定
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                  </>
+                )}
+
+                <DropdownMenuItem
+                  disabled={identifying}
+                  className="justify-between"
+                  onSelect={() => onIdentify()}
+                >
+                  <span>{identifying ? '重新识别中...' : '重新识别本窗口'}</span>
+                  {thisWindow.source === 'identified' && (
+                    <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                      识别于 {formatTimeAgo(thisWindow.identifiedAt)}
+                    </span>
+                  )}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            {/* Right: Team Ready Role Icons + Gear Manager */}
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+              {visibleAvatars.length > 0 && (
+                <div className="flex items-center -space-x-1.5">
+                  {visibleAvatars.map((item) => {
+                    const desc =
+                      item.sub.description || ROLE_DESC_FALLBACK[item.sub.role] || '协作角色';
+                    const bindInfo = item.isEphemeral
+                      ? '自动新开窗口'
+                      : item.convId
+                        ? `窗口: ${conversationTitles?.[item.convId] || item.convId.slice(0, 8)}`
+                        : item.sub.routeMode === 'active-pane'
+                          ? '当前侧栏认领'
+                          : '仅桌面通知';
+
+                    return (
+                      <Popover
+                        key={item.key}
+                        open={openPopoverKey === item.key}
+                        onOpenChange={(open) => setOpenPopoverKey(open ? item.key : '')}
+                      >
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={item.label}
+                            className="cursor-pointer rounded-full ring-2 ring-background transition-transform hover:z-10 hover:scale-105 focus-visible:outline-none focus-visible:ring-ring"
+                          >
+                            <RoleAvatar
+                              role={item.sub.role}
+                              size="md"
+                              status="none"
+                              label={item.label}
+                            />
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent
+                          side="top"
+                          align="end"
+                          sideOffset={8}
+                          className="w-64 space-y-2.5 p-3 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <RoleAvatar
+                                role={item.sub.role}
+                                size="sm"
+                                label={item.label}
+                              />
+                              <span className="truncate font-semibold">{item.label}</span>
+                            </div>
+                            <Badge variant="success" className="shrink-0">
+                              已就位
+                            </Badge>
+                          </div>
+                          <p className="line-clamp-3 text-[11px] leading-relaxed text-muted-foreground">
+                            {desc}
+                          </p>
+                          <div className="truncate rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
+                            {bindInfo}
+                          </div>
+                          <div className="flex justify-end">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() => {
+                                setOpenPopoverKey('');
+                                onOpenRoleDetail(item.sub);
+                              }}
+                            >
+                              详情与设置
+                            </Button>
+                          </div>
+                        </PopoverContent>
+                      </Popover>
+                    );
+                  })}
+                  {overflowCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={onOpenTeam}
+                      title={`还有 ${overflowCount} 个已就位成员`}
+                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-muted text-[11px] font-semibold text-muted-foreground ring-2 ring-background hover:bg-muted/80"
+                    >
+                      +{overflowCount}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {manageTeamButton}
+            </div>
+          </>
+        )}
+      </footer>
 
       {/* Switch Role Confirm Dialog */}
       <AlertDialog

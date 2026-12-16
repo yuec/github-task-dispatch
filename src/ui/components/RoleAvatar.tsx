@@ -1,30 +1,32 @@
+import { Bot, Code2, Compass, ListTree, Plus, Radar, Scale } from 'lucide-react';
 import type { RoleKind } from '@/types';
 import { cn } from '@/lib/utils';
 
 export type AvatarStatus = 'ready' | 'needs_bind' | 'binding' | 'none';
 
 interface RoleAvatarProps {
-  label: string;
   role: RoleKind;
   size?: 'sm' | 'md' | 'lg';
   status?: AvatarStatus;
   dashed?: boolean;
+  dashedIcon?: 'radar' | 'plus';
+  label?: string;
   className?: string;
 }
 
-const SIZE_CLASSES: Record<'sm' | 'md' | 'lg', string> = {
-  sm: 'h-6 w-6 text-[10px]',
-  md: 'h-7 w-7 text-[11px]',
-  lg: 'h-10 w-10 text-sm',
+const SIZE_CLASSES: Record<'sm' | 'md' | 'lg', { box: string; icon: string }> = {
+  sm: { box: 'h-6 w-6', icon: 'h-3 w-3' },
+  md: { box: 'h-7 w-7', icon: 'h-3.5 w-3.5' },
+  lg: { box: 'h-9 w-9', icon: 'h-4 w-4' },
 };
 
 const ROLE_COLOR_CLASSES: Record<RoleKind, string> = {
-  control: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
-  planner: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
-  sensor: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
-  worker: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-  judge: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
-  custom: 'bg-slate-500/15 text-slate-700 dark:text-slate-300',
+  control: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  planner: 'bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  sensor: 'bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  worker: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  judge: 'bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  custom: 'bg-slate-500/12 text-slate-700 dark:text-slate-300',
 };
 
 const DOT_CLASSES: Record<Exclude<AvatarStatus, 'none'>, string> = {
@@ -33,42 +35,55 @@ const DOT_CLASSES: Record<Exclude<AvatarStatus, 'none'>, string> = {
   binding: 'bg-sky-500 animate-pulse',
 };
 
-function getAvatarInitials(label: string): string {
-  const compact = String(label || '').replace(/\s+/g, '');
-  if (!compact) return '?';
-  if (compact.includes('-')) {
-    const joined = compact
-      .split('-')
-      .filter(Boolean)
-      .map((part) => part[0])
-      .join('')
-      .slice(0, 2);
-    return (joined || compact[0]).toUpperCase();
+function renderRoleIcon(role: RoleKind, iconClass: string, dashed: boolean, dashedIcon: 'radar' | 'plus') {
+  if (dashed) {
+    return dashedIcon === 'radar' ? (
+      <Radar className={iconClass} />
+    ) : (
+      <Plus className={iconClass} />
+    );
   }
-  return compact.slice(0, 1).toUpperCase();
+  switch (role) {
+    case 'control':
+      return <Compass className={iconClass} />;
+    case 'planner':
+      return <ListTree className={iconClass} />;
+    case 'sensor':
+      return <Radar className={iconClass} />;
+    case 'worker':
+      return <Code2 className={iconClass} />;
+    case 'judge':
+      return <Scale className={iconClass} />;
+    default:
+      return <Bot className={iconClass} />;
+  }
 }
 
 export function RoleAvatar({
-  label,
   role,
   size = 'md',
   status = 'none',
   dashed = false,
+  dashedIcon = 'plus',
+  label,
   className,
 }: RoleAvatarProps) {
-  const initials = getAvatarInitials(label);
+  const dims = SIZE_CLASSES[size];
   return (
-    <span className={cn('relative inline-flex shrink-0 select-none', className)}>
+    <span
+      className={cn('relative inline-flex shrink-0 select-none', className)}
+      aria-label={label || undefined}
+    >
       <span
         className={cn(
-          'inline-flex items-center justify-center rounded-full font-semibold leading-none',
-          SIZE_CLASSES[size],
+          'inline-flex items-center justify-center rounded-full leading-none',
+          dims.box,
           dashed
             ? 'border border-dashed border-muted-foreground/50 bg-transparent text-muted-foreground'
             : ROLE_COLOR_CLASSES[role] || ROLE_COLOR_CLASSES.custom
         )}
       >
-        {initials}
+        {renderRoleIcon(role, dims.icon, dashed, dashedIcon)}
       </span>
       {status !== 'none' && (
         <span
