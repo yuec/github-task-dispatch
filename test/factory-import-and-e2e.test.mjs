@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { runWorkspaceHook } from '../scripts/workspace-hook.mjs';
 import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
-import { listAccessibleRepos, fetchRemoteFactoryConfig } from '../src/shared/github-sync.mjs';
+import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
+import { fetchRemoteFactoryConfig, listAccessibleRepos, syncRepo } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
-import { detectWorkspaceRepo, importFactoryConfig } from '../src/shared/workspace.mjs';
+import { connectRepoSmart, detectWorkspaceRepo, importFactoryConfig } from '../src/shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -361,4 +362,111 @@ test('fetchRemoteFactoryConfig maps 404 to friendly message and detectWorkspaceR
   const info = await detectWorkspaceRepo(PROJECT_ROOT);
   assert.equal(info.repo, 'yuec/github-task-dispatch');
   assert.equal(info.hasFactoryConfig, false);
+});
+
+test('connectRepoSmart connects plain repos gracefully on 404 without throwing and syncs items', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-smart-connect-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  const cfgPath = path.join(dir, 'config.json');
+  try {
+    const res = await connectRepoSmart(db, createDefaultConfig(), {
+      repo: 'acme/plain-repo',
+      configPath: cfgPath,
+      sync: true,
+      execFn: async (_bin, args) => {
+        const endpoint = String(args.find((a) => String(a).includes('/repos/')) || '');
+        if (endpoint.includes('/contents/factory/config.json')) {
+          const err = new Error('gh: Not Found (HTTP 404)');
+          err.stderr = 'gh: Not Found (HTTP 404)';
+          throw err;
+        }
+        if (endpoint.includes('/issues?state=open')) {
+          return {
+            stdout: `HTTP/2 200 OK\r\nETag: "p1"\r\n\r\n${JSON.stringify([
+              {
+                number: 1,
+                title: 'Plain repo first issue',
+                body: 'details',
+                state: 'open',
+                user: { login: 'alice' },
+                labels: [],
+                updated_at: '2026-12-16T10:00:00Z',
+                html_url: 'https://github.com/acme/plain-repo/issues/1',
+              },
+            ])}`,
+            stderr: '',
+          };
+        }
+        if (endpoint.includes('/comments')) {
+          return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+        }
+        return { stdout: '{}', stderr: '' };
+      },
+    });
+
+    assert.equal(res.mode, 'plain');
+    assert.equal(res.importedSubscriptions.length, 0);
+    assert.equal(res.repo.repo, 'acme/plain-repo');
+    assert.equal(db.listRepoItems({ repo: 'acme/plain-repo' }).length, 1);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('multi-account factory config disables allowSelfWakeMarkers and syncRepo paginates past 100 open items', async () => {
+  const parsed = parseFactoryConfigToSubscriptions(
+    {
+      repo: 'acme/multi-acct',
+      units: {
+        control: { id: 'Control', github: 'bot-control' },
+        workers: [{ id: 'Worker-A', github: 'bot-worker-a' }],
+        judges: [{ id: 'Judge', github: 'bot-judge' }],
+      },
+    },
+    { repo: 'acme/multi-acct' }
+  );
+  assert.equal(parsed.identityMode, 'multi-account');
+  assert.equal(parsed.repo.allowSelfWakeMarkers, false);
+  for (const sub of parsed.subscriptions) {
+    assert.equal(sub.rules.allowSelfWakeMarkers, false);
+  }
+
+  // Test pagination beyond 100 open items doesn't close items from page 2
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-paginate-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  try {
+    const mkItem = (n) => ({
+      number: n,
+      title: `Issue ${n}`,
+      state: 'open',
+      user: { login: 'alice' },
+      labels: [],
+      updated_at: '2026-12-16T08:00:00Z',
+      html_url: `https://github.com/acme/big/issues/${n}`,
+    });
+    const page1 = Array.from({ length: 100 }, (_, i) => mkItem(i + 1));
+    const page2 = [mkItem(101), mkItem(102)];
+    const res = await syncRepo(
+      db,
+      { repo: 'acme/big', enabled: true },
+      {
+        execFn: async (_bin, args) => {
+          const url = String(args[2] || '');
+          if (url.includes('&page=2')) {
+            return { stdout: `HTTP/2 200 OK\r\n\r\n${JSON.stringify(page2)}`, stderr: '' };
+          }
+          if (url.includes('/issues?state=open')) {
+            return { stdout: `HTTP/2 200 OK\r\nETag: "big1"\r\n\r\n${JSON.stringify(page1)}`, stderr: '' };
+          }
+          return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+        },
+      }
+    );
+    assert.equal(res.syncedCount, 102);
+    assert.equal(db.listRepoItems({ repo: 'acme/big', state: 'open', limit: 200 }).length, 102);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

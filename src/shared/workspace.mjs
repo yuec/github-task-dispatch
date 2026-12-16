@@ -10,7 +10,7 @@ import {
   upsertSubscription,
 } from './config.mjs';
 import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
-import { fetchRemoteFactoryConfig } from './github-sync.mjs';
+import { fetchRemoteFactoryConfig, syncRepo } from './github-sync.mjs';
 import { resolveGitBin } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -151,7 +151,9 @@ export async function importFactoryConfig(
   }
 
   if (!factoryJson) {
-    throw new Error('Could not locate factory/config.json locally or on GitHub');
+    const err = new Error('Could not locate factory/config.json locally or on GitHub');
+    err.code = 'FACTORY_CONFIG_NOT_FOUND';
+    throw err;
   }
 
   if (!resolvedRepo && factoryJson.repo) {
@@ -183,6 +185,77 @@ export async function importFactoryConfig(
     dryRun: false,
     applied: true,
     ...parsed,
+    config: savedCfg,
+  };
+}
+
+/**
+ * Smart one-click onboarding: tries to auto-import `factory/config.json` (local/git/remote);
+ * if absent (404 / not found), quietly connects as a plain repository without throwing, and optionally syncs once.
+ */
+export async function connectRepoSmart(
+  db,
+  cfg,
+  { repo = '', localPath = '', configPath, execFn, sync = true } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug && !localPath) {
+    throw new Error('Repository owner/name is required');
+  }
+
+  let mode = 'plain';
+  let resultPayload = null;
+  let savedCfg = cfg;
+  let savedRepo = null;
+
+  try {
+    const imported = await importFactoryConfig(cfg, {
+      repo: slug,
+      localPath,
+      dryRun: false,
+      configPath,
+      execFn,
+    });
+    mode = 'factory';
+    resultPayload = imported;
+    savedCfg = imported.config;
+    savedRepo = imported.repo;
+  } catch (err) {
+    if (err?.code !== 'FACTORY_CONFIG_NOT_FOUND' && !/\b404\b|Not Found/i.test(String(err?.message || ''))) {
+      throw err;
+    }
+    const targetSlug = slug || (await detectWorkspaceRepo(localPath, { execFn }))?.repo;
+    if (!targetSlug) {
+      throw new Error('Invalid repository slug (expected owner/name)');
+    }
+    const upserted = upsertRepo(cfg, {
+      repo: targetSlug,
+      localPath,
+      enabled: true,
+    });
+    savedCfg = saveConfig(upserted.config, configPath);
+    savedRepo = upserted.repo;
+    mode = 'plain';
+  }
+
+  let syncResult = null;
+  let syncError = '';
+  if (sync && db && savedRepo) {
+    try {
+      syncResult = await syncRepo(db, savedRepo, { forceFull: false, execFn });
+      if (syncResult?.error) syncError = syncResult.error;
+    } catch (err) {
+      syncError = String(err?.message || err || '');
+    }
+  }
+
+  return {
+    mode,
+    repo: savedRepo,
+    identityMode: resultPayload?.identityMode || 'custom',
+    importedSubscriptions: resultPayload?.subscriptions || [],
+    syncResult,
+    syncError,
     config: savedCfg,
   };
 }

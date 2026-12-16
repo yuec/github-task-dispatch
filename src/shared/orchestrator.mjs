@@ -110,8 +110,7 @@ export async function evaluateAndDispatchRepo(
       // Check explicit <!-- wake:... --> and @mention events
       const evTriggers = evaluateEventTriggers(subForEval, item, events, { selfLogin: authLogin });
       for (const trig of evTriggers) {
-        const existingLog = db.getDispatchByEventKey(trig.eventKey);
-        if (existingLog && existingLog.status !== 'queued_busy') {
+        if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
           continue;
         }
         candidates.push({

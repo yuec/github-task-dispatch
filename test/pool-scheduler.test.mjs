@@ -243,3 +243,107 @@ test('capability label cap:worker-b routes exclusively to capable pool member', 
     cleanup();
   }
 });
+
+test('cross-repo worker-a occupancy is isolated by subscription_id and Best-of-2 remembers local modelFamily across ticks', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const now = Date.now();
+    // Same memberId 'worker-a' busy in repo1 subscription
+    db.acquireOccupancy({
+      memberId: 'worker-a',
+      subscriptionId: 'sub:repo1:worker-pool',
+      repo: 'acme/repo1',
+      number: 1,
+      slot: 'default',
+      conversationId: 'conv-r1-wa',
+      unit: 'Worker-A',
+      nowMs: now,
+    });
+
+    // Repo2 subscription has same memberId 'worker-a' -> MUST NOT be blocked by repo1!
+    const subRepo2 = makeWorkerPoolSub();
+    const itemRepo2 = {
+      repo: 'acme/app',
+      number: 66,
+      kind: 'issue',
+      state: 'open',
+      labels: ['stage:work', 'cap:worker-a'],
+    };
+    const r2 = selectDispatchTargets(db, subRepo2, itemRepo2, extractItemSignals(itemRepo2, [], now), {
+      nowMs: now,
+    });
+    assert.equal(r2.targets[0].status, 'ready');
+    assert.equal(r2.targets[0].memberId, 'worker-a');
+
+    // Now test cross-tick heterogeneous preference on Best-of-2:
+    // Suppose candidate-a is locally occupied by a gemini member 'worker-a2' in this same subscription,
+    // and remaining choices are another gemini member vs claude-or-codex member -> MUST pick claude-or-codex!
+    const heteroSub = {
+      ...makeWorkerPoolSub(),
+      id: 'sub:hetero',
+      poolMembers: [
+        {
+          memberId: 'worker-a2',
+          unit: 'Worker-A2',
+          conversationId: 'conv-wa2',
+          model: 'pro',
+          modelFamily: 'gemini',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-a3',
+          unit: 'Worker-A3',
+          conversationId: 'conv-wa3',
+          model: 'pro',
+          modelFamily: 'gemini',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-b2',
+          unit: 'Worker-B2',
+          conversationId: 'conv-wb2',
+          model: 'claude-sonnet',
+          modelFamily: 'claude-or-codex',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    };
+
+    db.acquireOccupancy({
+      memberId: 'worker-a2',
+      subscriptionId: 'sub:hetero',
+      repo: 'acme/app',
+      number: 77,
+      slot: 'candidate-a',
+      conversationId: 'conv-wa2',
+      unit: 'Worker-A2',
+      nowMs: now,
+    });
+
+    const itemBo2 = {
+      repo: 'acme/app',
+      number: 77,
+      kind: 'issue',
+      state: 'open',
+      labels: ['stage:work', 'mode:best-of-2'],
+    };
+    const bo2Res = selectDispatchTargets(
+      db,
+      heteroSub,
+      itemBo2,
+      extractItemSignals(itemBo2, [], now),
+      { nowMs: now }
+    );
+    assert.equal(bo2Res.targets[0].status, 'skipped_occupied');
+    assert.equal(bo2Res.targets[1].status, 'ready');
+    assert.equal(bo2Res.targets[1].memberId, 'worker-b2');
+  } finally {
+    cleanup();
+  }
+});

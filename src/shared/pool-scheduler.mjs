@@ -198,6 +198,9 @@ export function selectDispatchTargets(
     if (lease?.model) takenFamiliesOnItem.add(String(lease.model).toLowerCase());
   }
 
+  const allMembers = Array.isArray(subscription.poolMembers) ? subscription.poolMembers : [];
+  const memberById = new Map(allMembers.map((m) => [m.memberId, m]));
+
   const allLocalForItem = db.listActiveOccupancy({
     subscriptionId: subscription.id,
     repo: item.repo,
@@ -206,9 +209,9 @@ export function selectDispatchTargets(
   });
   for (const occ of allLocalForItem) {
     if (occ.unit) takenUnitsOnItem.add(String(occ.unit).toLowerCase());
+    const mem = memberById.get(occ.member_id);
+    if (mem?.modelFamily) takenFamiliesOnItem.add(String(mem.modelFamily).toLowerCase());
   }
-
-  const allMembers = Array.isArray(subscription.poolMembers) ? subscription.poolMembers : [];
   const selectedIdsInCall = new Set();
   const lastDispatchedCache = new Map();
   for (const m of allMembers) {
@@ -276,7 +279,9 @@ export function selectDispatchTargets(
           return false;
         }
         if (!force) {
-          const busy = db.countActiveOccupancyForMember(m.memberId, nowMs);
+          const busy = db.countActiveOccupancyForMember(m.memberId, nowMs, {
+            subscriptionId: subscription.id,
+          });
           if (busy >= Math.max(1, Number(m.maxConcurrent) || 1)) {
             return false;
           }
@@ -284,7 +289,9 @@ export function selectDispatchTargets(
         return true;
       })
       .map((m) => {
-        const busy = db.countActiveOccupancyForMember(m.memberId, nowMs);
+        const busy = db.countActiveOccupancyForMember(m.memberId, nowMs, {
+          subscriptionId: subscription.id,
+        });
         const fam = String(m.modelFamily || '').toLowerCase();
         const sameFamilyPenalty =
           slots.length > 1 && fam && takenFamiliesOnItem.has(fam) ? 1 : 0;

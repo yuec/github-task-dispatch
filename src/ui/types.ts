@@ -183,5 +183,6 @@ export interface AppState {
   tasks: TaskItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
+  pendingPaneCount?: number;
   initialFocus?: { repo?: string; subscriptionId?: string; view?: string };
 }

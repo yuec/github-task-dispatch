@@ -29,7 +29,7 @@ import {
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { selectDispatchTargets } from '../shared/pool-scheduler.mjs';
-import { detectWorkspaceRepo, importFactoryConfig } from '../shared/workspace.mjs';
+import { detectWorkspaceRepo, importFactoryConfig, connectRepoSmart } from '../shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -164,6 +164,8 @@ function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = 
     syncStates[r.repo] = db.getRepoSyncState(r.repo);
   }
 
+  const pendingPaneCount = db.countPendingPaneDispatches();
+
   return {
     version: getPluginVersion(),
     config: cfg,
@@ -176,6 +178,7 @@ function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = 
     tasks,
     occupancies,
     dispatchLogs,
+    pendingPaneCount,
   };
 }
 
@@ -202,22 +205,27 @@ async function performManualTrigger(db, cfg, { repo, number, subscriptionId = ''
     force,
   });
 
-  const target = targets[0];
-  if (!target) {
+  if (targets.length === 0) {
     throw new Error(`Scheduler returned no targets for ${sub.id}`);
   }
 
-  return executeDispatchTarget(db, cfg, {
-    subscription: sub,
-    target,
-    item,
-    signals,
-    triggerReason: 'manual_trigger',
-    ignoreCooldown: true,
-    force,
-    dryRun,
-    nowMs,
-  });
+  const results = [];
+  for (const target of targets) {
+    const res = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target,
+      item,
+      signals,
+      triggerReason: 'manual_trigger',
+      ignoreCooldown: true,
+      force,
+      dryRun,
+      nowMs,
+    });
+    results.push(res);
+  }
+
+  return results.length === 1 ? results[0] : { ...results[0], results };
 }
 
 const server = new McpServer({
@@ -422,6 +430,35 @@ server.registerTool(
     return jsonToolResponse(
       result,
       `${result.dryRun ? '[DRY RUN] ' : ''}Parsed ${result.subscriptions.length} roles for ${result.repo.repo} (${result.identityMode})`
+    );
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_connect_repo',
+  {
+    title: 'Connect Repository (Smart Auto-Detect)',
+    description:
+      'Connect a GitHub repository in one step: auto-imports factory/config.json roles if present, otherwise adds it as a plain repository without error, and syncs open issues/PRs.',
+    inputSchema: {
+      repo: z.string(),
+      localPath: z.string().optional(),
+      sync: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await connectRepoSmart(db, cfg, {
+      repo: args.repo,
+      localPath: args?.localPath || '',
+      sync: args?.sync !== false,
+    });
+    return jsonToolResponse(
+      res,
+      res.mode === 'factory'
+        ? `Connected ${res.repo.repo} (Factory v3: ${res.importedSubscriptions.length} roles imported)`
+        : `Connected ${res.repo.repo} as plain repository`
     );
   }
 );
@@ -794,6 +831,7 @@ server.registerTool(
     if (args.refresh) {
       await syncSingleTask(db, slug, num);
     }
+    db.clearUnreadForItem(slug, num);
     const item = db.getRepoItem(slug, num);
     const events = db.listRepoEvents(slug, num);
     const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 30 });
@@ -825,6 +863,34 @@ server.registerTool(
     return jsonToolResponse({
       syncResult: res,
       state: buildUiState(db, cfg, { workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_connect_repo',
+  {
+    title: 'UI Connect Repo Smart',
+    description: 'App-only smart repo onboarding.',
+    inputSchema: {
+      repo: z.string(),
+      localPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const convId = extractCallConversationId(extra);
+    const res = await connectRepoSmart(db, cfg, {
+      repo: args.repo,
+      localPath: args?.localPath || '',
+      sync: true,
+    });
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      connectResult: res,
+      state: buildUiState(db, res.config, { currentConversationId: convId, workspaceContext }),
     });
   }
 );

@@ -116,11 +116,10 @@ export function App() {
   const [replyText, setReplyText] = React.useState<string>('');
   const [confirmReply, setConfirmReply] = React.useState<boolean>(false);
 
-  // Repo add & GitHub picker state
-  const [newRepoSlug, setNewRepoSlug] = React.useState<string>('');
-  const [showAddRepo, setShowAddRepo] = React.useState<boolean>(false);
+  // GitHub repo picker & smart onboarding state
   const [showRepoPicker, setShowRepoPicker] = React.useState<boolean>(false);
-  const repoPickerAutoInitRef = React.useRef<boolean>(false);
+  const [connectingRepo, setConnectingRepo] = React.useState<string>('');
+  const autoOnboardedRef = React.useRef<boolean>(false);
   const ghRepoFilterRef = React.useRef<HTMLInputElement | null>(null);
   const [ghRepos, setGhRepos] = React.useState<Array<{ nameWithOwner: string; description: string; isPrivate: boolean; updatedAt: string }>>([]);
   const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
@@ -171,6 +170,10 @@ export function App() {
           setState(next);
           if (next.initialFocus?.view === 'roles' || next.initialFocus?.view === 'logs') {
             setTab(next.initialFocus.view);
+          } else if (next.config.repos.length === 0 && !autoOnboardedRef.current) {
+            autoOnboardedRef.current = true;
+            setTab('roles');
+            setShowRepoPicker(true);
           }
           if (next.initialFocus?.repo) {
             setSelectedRepo(next.initialFocus.repo);
@@ -193,6 +196,11 @@ export function App() {
         const parsed = parseToolResponse<AppState>(snapshot);
         if (parsed?.config) {
           setState(parsed);
+          if (parsed.config.repos.length === 0 && !autoOnboardedRef.current) {
+            autoOnboardedRef.current = true;
+            setTab('roles');
+            setShowRepoPicker(true);
+          }
         }
       })
       .catch((err) => {
@@ -227,19 +235,30 @@ export function App() {
     }
   };
 
-  const handleImportFactory = async (localPath?: string, repo?: string) => {
-    setBusyMsg('Importing factory/config.json...');
+  const handleConnectRepo = async (repo: string, localPath = '') => {
+    const cleanRepo = repo.trim();
+    if (!cleanRepo) return;
+    setConnectingRepo(cleanRepo);
+    setBusyMsg(`正在接入 ${cleanRepo}...`);
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_import_factory', { localPath, repo });
+      const res = await callUiTool('ui_connect_repo', { repo: cleanRepo, localPath });
       if (res?.state) setState(res.state);
-      const count = res?.importResult?.subscriptions?.length || 0;
-      const mode = res?.importResult?.identityMode || '';
-      showToast(`已导入 ${count} 个角色订阅 (${mode})`);
+      const cr = res?.connectResult;
+      if (cr?.mode === 'factory') {
+        showToast(
+          `已接入 ${cr.repo.repo}，并自动导入 ${cr.importedSubscriptions?.length || 0} 个 Factory v3 角色`
+        );
+      } else {
+        showToast(`已将 ${cr?.repo?.repo || cleanRepo} 接入为普通仓库`);
+      }
+      setShowRepoPicker(false);
+      setGhRepoQuery('');
       setTab('roles');
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Import factory/config.json failed');
+      setErrorMsg(err?.message || `接入 ${cleanRepo} 失败`);
     } finally {
+      setConnectingRepo('');
       setBusyMsg('');
     }
   };
@@ -366,21 +385,6 @@ export function App() {
     }
   };
 
-  const handleAddRepo = async (slugOverride?: string) => {
-    const slug = (slugOverride ?? newRepoSlug).trim();
-    if (!slug) return;
-    setErrorMsg('');
-    try {
-      const res = await callUiTool('ui_save_repo', { repo: slug, enabled: true });
-      if (res?.state) setState(res.state);
-      if (!slugOverride) setNewRepoSlug('');
-      setShowAddRepo(false);
-      showToast(`已添加仓库 ${slug}`);
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Failed to save repo');
-    }
-  };
-
   const loadGithubRepos = React.useCallback(async () => {
     setGhReposLoading(true);
     setErrorMsg('');
@@ -396,14 +400,8 @@ export function App() {
   }, [callUiTool]);
 
   React.useEffect(() => {
-    if (tab === 'roles' && state) {
-      if (state.config.repos.length === 0 && !repoPickerAutoInitRef.current) {
-        repoPickerAutoInitRef.current = true;
-        setShowRepoPicker(true);
-      }
-      if (!ghReposFetched && !ghReposLoading && (showRepoPicker || state.config.repos.length === 0)) {
-        void loadGithubRepos();
-      }
+    if (tab === 'roles' && state && showRepoPicker && !ghReposFetched && !ghReposLoading) {
+      void loadGithubRepos();
     }
   }, [tab, state, showRepoPicker, ghReposFetched, ghReposLoading, loadGithubRepos]);
 
@@ -454,10 +452,25 @@ export function App() {
   }
 
   const ws = state.workspaceContext;
-  const repoNeedsImport = Boolean(
-    ws?.hasFactoryConfig &&
-      !(state.config.subscriptions || []).some((s) => s.repo === ws.repo)
-  );
+  const step1Done = state.config.repos.length > 0;
+  const unboundSlotsCount = state.config.subscriptions.reduce((acc, s) => {
+    if (!s.enabled) return acc;
+    if (s.routeMode === 'per-role') return acc + (s.conversationId ? 0 : 1);
+    if (s.routeMode === 'pool') return acc + s.poolMembers.filter((m) => m.enabled && !m.conversationId).length;
+    return acc;
+  }, 0);
+  const step2Done =
+    step1Done &&
+    state.config.subscriptions.some(
+      (s) =>
+        Boolean(s.conversationId) ||
+        s.routeMode === 'ephemeral' ||
+        s.routeMode === 'notify-only' ||
+        s.routeMode === 'active-pane' ||
+        s.poolMembers.some((m) => Boolean(m.conversationId))
+    );
+  const step3Done = step1Done && step2Done && state.config.dispatchEnabled;
+  const setupIncomplete = !step1Done || !step2Done || !step3Done;
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -559,20 +572,58 @@ export function App() {
         </div>
       )}
 
-      {tab !== 'roles' && repoNeedsImport && (
-        <div className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs">
-          <div className="flex items-center gap-2">
-            <FolderGit2 className="h-4 w-4 text-sky-500" />
-            <span>
-              检测到当前工作区 <strong>{ws!.repo}</strong> 含 <code>factory/config.json</code>
+      {setupIncomplete && (
+        <div className="mx-3 mt-2 rounded-lg border px-3 py-2 text-xs" style={{ borderColor: 'var(--gtd-border)', background: 'var(--gtd-bg-subtle)' }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => {
+                  setTab('roles');
+                  setShowRepoPicker(true);
+                }}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                  step1Done ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-blue-600 text-white'
+                }`}
+              >
+                <span>{step1Done ? '✓' : '1.'} 接入仓库</span>
+              </button>
+              <span className="opacity-40">{'→'}</span>
+              <button
+                onClick={() => setTab('roles')}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                  step2Done
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : step1Done
+                      ? 'bg-blue-600 text-white'
+                      : 'opacity-50'
+                }`}
+              >
+                <span>{step2Done ? '✓' : '2.'} 绑定窗口</span>
+              </button>
+              <span className="opacity-40">{'→'}</span>
+              <button
+                onClick={() => {
+                  if (step1Done && step2Done) void handleToggleDispatch();
+                }}
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium ${
+                  step3Done
+                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : step2Done
+                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                      : 'opacity-50'
+                }`}
+              >
+                <span>{step3Done ? '✓' : '3.'} 开启派发</span>
+              </button>
+            </div>
+            <span className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+              {!step1Done
+                ? '先选一个仓库接入'
+                : !step2Done
+                  ? '点卡片中的「绑定当前窗口」'
+                  : '确认绑定后点右上角开启自动派发'}
             </span>
           </div>
-          <button
-            onClick={() => handleImportFactory(ws!.localPath, ws!.repo)}
-            className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700"
-          >
-            一键导入全部角色订阅
-          </button>
         </div>
       )}
 
@@ -649,12 +700,11 @@ export function App() {
                     onClick={() => {
                       setTab('roles');
                       setShowRepoPicker(true);
-                      if (!ghReposFetched) void loadGithubRepos();
                     }}
                     className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                   >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>选择 GitHub 仓库接入</span>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>去第 1 步接入仓库</span>
                   </button>
                 )}
               </div>
@@ -749,116 +799,75 @@ export function App() {
         {/* TAB 2: ROLES & POOLS */}
         {tab === 'roles' && (
           <div className="flex flex-col gap-3">
-            {/* Quick Actions Bar */}
-            <div className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-lg p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {repoNeedsImport && ws && (
+            {/* Minimal Toolbar (shown once at least 1 repo exists, or collapsed state) */}
+            {(state.config.repos.length > 0 || !showRepoPicker) && (
+              <div className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-lg p-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
-                    onClick={() => handleImportFactory(ws.localPath, ws.repo)}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                    onClick={() => {
+                      const next = !showRepoPicker;
+                      setShowRepoPicker(next);
+                      if (next) {
+                        if (!ghReposFetched) void loadGithubRepos();
+                        setTimeout(() => ghRepoFilterRef.current?.focus(), 30);
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                      showRepoPicker
+                        ? 'gtd-card border-blue-500/60 text-blue-600 dark:text-sky-400'
+                        : 'bg-blue-600 text-white hover:bg-blue-700'
+                    }`}
                   >
-                    <FolderGit2 className="h-3.5 w-3.5" />
-                    <span>一键导入 {ws.repo} factory/config.json</span>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{showRepoPicker ? '收起仓库列表' : '接入仓库'}</span>
                   </button>
-                )}
 
-                <button
-                  onClick={() => {
-                    const next = !showRepoPicker;
-                    setShowRepoPicker(next);
-                    if (next) {
-                      if (!ghReposFetched) void loadGithubRepos();
-                      setTimeout(() => ghRepoFilterRef.current?.focus(), 30);
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
-                    showRepoPicker
-                      ? 'gtd-card border-blue-500/60 text-blue-600 dark:text-sky-400'
-                      : 'bg-blue-600 text-white hover:bg-blue-700'
-                  }`}
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>{showRepoPicker ? '收起 GitHub 仓库列表' : '从 GitHub 选择仓库'}</span>
-                </button>
-
-                <button
-                  onClick={() => setShowAddRepo((v) => !v)}
-                  className="gtd-card inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>手动输入</span>
-                </button>
-
-                <button
-                  onClick={() =>
-                    setEditingSub({
-                      id: '',
-                      repo: state.config.repos[0]?.repo || '',
-                      name: 'New Role',
-                      unit: 'Worker',
-                      role: 'worker',
-                      enabled: true,
-                      routeMode: 'per-role',
-                      conversationId: state.currentConversationId || '',
-                      maxConcurrent: 1,
-                      model: 'inherit',
-                      fallbackModels: ['flash'],
-                      playbookPath: '',
-                      promptTemplate: '',
-                      cooldownSec: 20,
-                      rules: {
-                        itemKinds: ['issue'],
-                        allLabels: ['stage:work'],
-                        anyLabels: [],
-                        excludeLabels: ['stage:blocked'],
-                        wakeAgentIds: ['worker'],
-                        watchMentions: [],
-                        allowSelfWakeMarkers: true,
-                        respectLeases: true,
-                        bestOf2Enabled: false,
-                        bestOf2Slots: ['candidate-a', 'candidate-b'],
-                      },
-                      poolMembers: [],
-                    })
-                  }
-                  disabled={state.config.repos.length === 0}
-                  className="gtd-card inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-40"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>新增角色订阅</span>
-                </button>
-              </div>
-
-              {state.currentConversationId && (
-                <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                  当前会话 ID: <code className="rounded px-1 py-0.5" style={{ background: 'var(--gtd-bg)' }}>{state.currentConversationId}</code>
+                  {state.config.repos.length > 0 && (
+                    <button
+                      onClick={() =>
+                        setEditingSub({
+                          id: '',
+                          repo: state.config.repos[0]?.repo || '',
+                          name: 'New Role',
+                          unit: 'Worker',
+                          role: 'worker',
+                          enabled: true,
+                          routeMode: 'per-role',
+                          conversationId: state.currentConversationId || '',
+                          maxConcurrent: 1,
+                          model: 'inherit',
+                          fallbackModels: ['flash'],
+                          playbookPath: '',
+                          promptTemplate: '',
+                          cooldownSec: 20,
+                          rules: {
+                            itemKinds: ['issue'],
+                            allLabels: ['stage:work'],
+                            anyLabels: [],
+                            excludeLabels: ['stage:blocked'],
+                            wakeAgentIds: ['worker'],
+                            watchMentions: [],
+                            allowSelfWakeMarkers: true,
+                            respectLeases: true,
+                            bestOf2Enabled: false,
+                            bestOf2Slots: ['candidate-a', 'candidate-b'],
+                          },
+                          poolMembers: [],
+                        })
+                      }
+                      className="gtd-card inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>自定义角色</span>
+                    </button>
+                  )}
                 </div>
-              )}
-            </div>
 
-            {showAddRepo && (
-              <div className="gtd-card flex flex-wrap items-center gap-2 rounded-lg p-2.5">
-                <input
-                  type="text"
-                  value={newRepoSlug}
-                  onChange={(e) => setNewRepoSlug(e.target.value)}
-                  placeholder="输入 GitHub 仓库 owner/name（如 owner/repo）"
-                  className="gtd-input min-w-[220px] flex-1 rounded-md px-2.5 py-1 text-xs"
-                />
-                <button
-                  onClick={() => handleImportFactory(undefined, newRepoSlug.trim())}
-                  disabled={!newRepoSlug.trim() || Boolean(busyMsg)}
-                  className="rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white disabled:opacity-40"
-                >
-                  导入 Factory v3
-                </button>
-                <button
-                  onClick={() => handleAddRepo()}
-                  disabled={!newRepoSlug.trim()}
-                  className="gtd-panel rounded-md px-3 py-1 text-xs font-medium disabled:opacity-40"
-                >
-                  仅添加仓库
-                </button>
+                {state.currentConversationId && (
+                  <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    当前窗口: <code className="rounded px-1 py-0.5" style={{ background: 'var(--gtd-bg)' }}>{state.currentConversationId.slice(0, 12)}...</code>
+                  </div>
+                )}
               </div>
             )}
 
@@ -866,11 +875,9 @@ export function App() {
               <div className="gtd-panel space-y-2.5 rounded-lg p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <div className="text-xs font-semibold">
-                      {state.config.repos.length === 0 ? '快速开始：接入 GitHub 仓库与 Factory v3 角色' : '从 GitHub 仓库列表接入'}
-                    </div>
+                    <div className="text-xs font-semibold">第 1 步：选择或输入要接入的 GitHub 仓库</div>
                     <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                      含个人、协作者及组织仓库（例如含 factory/config.json 的项目仓可点「导入 Factory v3」直接生成 5 角色 + Worker 池）
+                      点「接入」后会自动检测仓库内是否有 factory/config.json 并导入角色与任务
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -880,60 +887,85 @@ export function App() {
                       className="gtd-card inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
                     >
                       <RefreshCw className={`h-3 w-3 ${ghReposLoading ? 'animate-spin' : ''}`} />
-                      <span>刷新列表</span>
+                      <span>刷新</span>
                     </button>
-                    <button
-                      onClick={() => setShowRepoPicker(false)}
-                      className="gtd-card rounded p-1 opacity-70 hover:opacity-100"
-                      title="收起列表"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                    {state.config.repos.length > 0 && (
+                      <button
+                        onClick={() => setShowRepoPicker(false)}
+                        className="gtd-card rounded p-1 opacity-70 hover:opacity-100"
+                        title="收起列表"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="relative flex items-center">
-                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 opacity-50" />
-                  <input
-                    ref={ghRepoFilterRef}
-                    type="text"
-                    value={ghRepoQuery}
-                    onChange={(e) => setGhRepoQuery(e.target.value)}
-                    placeholder="过滤仓库名称或描述..."
-                    className="gtd-input w-full rounded-md py-1 pl-8 pr-2.5 text-xs"
-                  />
+                <div className="flex items-center gap-2">
+                  <div className="relative flex flex-1 items-center">
+                    <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 opacity-50" />
+                    <input
+                      ref={ghRepoFilterRef}
+                      type="text"
+                      value={ghRepoQuery}
+                      onChange={(e) => setGhRepoQuery(e.target.value)}
+                      placeholder="搜索仓库名，或直接输入 owner/name..."
+                      className="gtd-input w-full rounded-md py-1.5 pl-8 pr-2.5 text-xs"
+                    />
+                  </div>
+                  {/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(ghRepoQuery.trim()) && (
+                    <button
+                      onClick={() => handleConnectRepo(ghRepoQuery.trim())}
+                      disabled={Boolean(connectingRepo)}
+                      className="shrink-0 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                    >
+                      {connectingRepo === ghRepoQuery.trim() ? '接入中...' : `接入 ${ghRepoQuery.trim()}`}
+                    </button>
+                  )}
                 </div>
 
                 {ghReposLoading ? (
                   <div className="py-4 text-center text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
-                    正在通过 gh CLI 读取你有权限的仓库列表...
+                    正在读取你的 GitHub 仓库列表（含个人/协作/组织）...
                   </div>
                 ) : ghRepos.length === 0 ? (
                   <div className="gtd-card rounded p-3 text-center text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
-                    暂未读取到仓库列表，请点右上角「手动输入」填写 owner/name 或检查 gh auth 状态。
+                    暂未读取到仓库列表，请在上方输入框直接填写 owner/name 后点「接入」。
                   </div>
                 ) : (
-                  <div className="max-h-60 space-y-1.5 overflow-auto">
+                  <div className="max-h-64 space-y-1.5 overflow-auto">
                     {ghRepos
                       .filter((r) => {
                         const q = ghRepoQuery.trim().toLowerCase();
                         if (!q) return true;
                         return `${r.nameWithOwner} ${r.description}`.toLowerCase().includes(q);
                       })
+                      .sort((a, b) => {
+                        const aWork = ws?.hasFactoryConfig && a.nameWithOwner === ws.repo ? 1 : 0;
+                        const bWork = ws?.hasFactoryConfig && b.nameWithOwner === ws.repo ? 1 : 0;
+                        return bWork - aWork;
+                      })
                       .map((r) => {
                         const already = state.config.repos.some((cr) => cr.repo === r.nameWithOwner);
+                        const isWorkspaceFactory = Boolean(ws?.hasFactoryConfig && r.nameWithOwner === ws.repo);
+                        const isBusyThis = connectingRepo === r.nameWithOwner;
                         return (
                           <div
                             key={r.nameWithOwner}
-                            className="gtd-card flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs"
+                            className="gtd-card flex items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs"
                           >
                             <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 font-medium">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium">
                                 <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-500" />
                                 <span className="truncate font-mono">{r.nameWithOwner}</span>
                                 <span className="rounded px-1.5 py-0.2 text-[10px]" style={{ background: 'var(--gtd-bg-elevated)' }}>
                                   {r.isPrivate ? 'Private' : 'Public'}
                                 </span>
+                                {isWorkspaceFactory && (
+                                  <span className="rounded bg-indigo-500/20 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
+                                    当前工作区 / Factory v3
+                                  </span>
+                                )}
                                 {already && (
                                   <span className="rounded bg-emerald-500/20 px-1.5 py-0.2 text-[10px] text-emerald-600 dark:text-emerald-300">
                                     已接入
@@ -946,24 +978,22 @@ export function App() {
                                 </div>
                               )}
                             </div>
-                            <div className="flex shrink-0 items-center gap-1.5">
-                              {!(ws && r.nameWithOwner === ws.repo && !ws.hasFactoryConfig) && (
-                                <button
-                                  onClick={() => handleImportFactory(undefined, r.nameWithOwner)}
-                                  disabled={Boolean(busyMsg)}
-                                  className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40"
-                                >
-                                  导入 Factory v3
-                                </button>
-                              )}
-                              <button
-                                onClick={() => handleAddRepo(r.nameWithOwner)}
-                                disabled={already || Boolean(busyMsg)}
-                                className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80 disabled:opacity-40"
-                              >
-                                {already ? '已添加' : '添加'}
-                              </button>
-                            </div>
+                            <button
+                              onClick={() =>
+                                handleConnectRepo(
+                                  r.nameWithOwner,
+                                  ws && ws.repo === r.nameWithOwner ? ws.localPath : ''
+                                )
+                              }
+                              disabled={already || Boolean(connectingRepo)}
+                              className={`shrink-0 rounded px-2.5 py-1 text-[11px] font-medium transition ${
+                                already
+                                  ? 'gtd-panel opacity-50'
+                                  : 'bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40'
+                              }`}
+                            >
+                              {isBusyThis ? '接入中...' : already ? '已接入' : '接入'}
+                            </button>
                           </div>
                         );
                       })}
@@ -974,23 +1004,18 @@ export function App() {
 
             {/* Repositories List */}
             {state.config.repos.length > 0 && (
-              <div className="flex flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {state.config.repos.map((r) => (
                   <div key={r.id} className="gtd-card flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs">
                     <FolderGit2 className="h-3.5 w-3.5 text-sky-500" />
                     <span className="font-medium">{r.repo}</span>
-                    {r.localPath && (
-                      <span className="text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                        (local)
-                      </span>
-                    )}
                     <button
                       onClick={async () => {
                         const res = await callUiTool('ui_delete_repo', { repo: r.repo });
                         if (res?.state) setState(res.state);
                       }}
                       className="ml-1 opacity-50 hover:text-red-500 hover:opacity-100"
-                      title="删除仓库及其订阅"
+                      title="移除仓库及其订阅"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -999,138 +1024,124 @@ export function App() {
               </div>
             )}
 
+            {state.config.repos.length > 0 && state.config.subscriptions.length === 0 && (
+              <div className="gtd-panel rounded-lg p-3 text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
+                已接入普通仓库，目前暂无自动派发角色。如需按标签向指定窗口派发任务，请点击上方「自定义角色」。
+              </div>
+            )}
+
+            {state.config.subscriptions.length > 0 && unboundSlotsCount > 0 && (
+              <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs">
+                第 2 步：还有 <strong>{unboundSlotsCount}</strong> 个角色/Worker 未绑定窗口。切到对应 Antigravity 对话窗口，点击下方卡片的「绑定当前窗口」即可。
+              </div>
+            )}
+
             {/* Subscriptions Cards */}
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              {state.config.subscriptions.map((sub) => (
-                <div key={sub.id} className="gtd-card flex flex-col gap-2.5 rounded-lg p-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <Bot className="h-4 w-4 text-blue-500" />
-                        <span className="font-semibold">{sub.name}</span>
-                        <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: 'var(--gtd-bg-elevated)' }}>
-                          {sub.routeMode}
-                        </span>
-                        {!sub.enabled && (
-                          <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px]">已禁用</span>
-                        )}
+              {state.config.subscriptions.map((sub) => {
+                const ruleHighlights = [
+                  ...sub.rules.allLabels,
+                  ...sub.rules.anyLabels,
+                  ...sub.rules.wakeAgentIds.map((w) => `wake:${w}`),
+                ];
+                return (
+                  <div key={sub.id} className="gtd-card flex flex-col gap-2.5 rounded-lg p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <Bot className="h-4 w-4 text-blue-500" />
+                          <span className="font-semibold">{sub.name}</span>
+                          <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: 'var(--gtd-bg-elevated)' }}>
+                            {sub.routeMode}
+                          </span>
+                          {!sub.enabled && (
+                            <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px]">已禁用</span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                          {sub.repo} | {ruleHighlights.length > 0 ? ruleHighlights.join(', ') : '未设触发规则'}
+                        </div>
                       </div>
-                      <div className="mt-0.5 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                        {sub.repo} | Unit: {sub.unit} | Model: {sub.model}
-                        {sub.fallbackModels.length > 0 ? ` -> [${sub.fallbackModels.join(', ')}]` : ''}
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => setEditingSub(structuredClone(sub))}
+                          className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80"
+                        >
+                          配置
+                        </button>
+                        <button
+                          onClick={async () => {
+                            const res = await callUiTool('ui_delete_subscription', { subscriptionId: sub.id });
+                            if (res?.state) setState(res.state);
+                          }}
+                          className="p-1 opacity-50 hover:text-red-500 hover:opacity-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1">
-                      <button
-                        onClick={() => setEditingSub(structuredClone(sub))}
-                        className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80"
-                      >
-                        配置
-                      </button>
-                      <button
-                        onClick={async () => {
-                          const res = await callUiTool('ui_delete_subscription', { subscriptionId: sub.id });
-                          if (res?.state) setState(res.state);
-                        }}
-                        className="p-1 opacity-50 hover:text-red-500 hover:opacity-100"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                    {/* Window bindings */}
+                    {sub.routeMode === 'per-role' && (
+                      <div className="gtd-panel flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs">
+                        <div className="truncate font-mono text-[11px]">
+                          {sub.conversationId ? `已绑: ${sub.conversationId.slice(0, 18)}` : '未绑定窗口'}
+                        </div>
+                        <button
+                          onClick={() => handleBindCurrentWindow(sub.id)}
+                          className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
+                        >
+                          绑定当前窗口
+                        </button>
+                      </div>
+                    )}
 
-                  {/* Compound rules display */}
-                  <div className="flex flex-wrap gap-1 text-[10px]">
-                    {sub.rules.allLabels.map((l) => (
-                      <span key={`all-${l}`} className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
-                        ALL: {l}
-                      </span>
-                    ))}
-                    {sub.rules.anyLabels.map((l) => (
-                      <span key={`any-${l}`} className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-700 dark:text-sky-300">
-                        ANY: {l}
-                      </span>
-                    ))}
-                    {sub.rules.excludeLabels.map((l) => (
-                      <span key={`not-${l}`} className="rounded bg-rose-500/15 px-1.5 py-0.5 text-rose-700 dark:text-rose-300">
-                        NOT: {l}
-                      </span>
-                    ))}
-                    {sub.rules.wakeAgentIds.map((w) => (
-                      <span key={`wake-${w}`} className="rounded bg-purple-500/15 px-1.5 py-0.5 text-purple-700 dark:text-purple-300">
-                        wake:{w}
-                      </span>
-                    ))}
-                    {sub.playbookPath && (
-                      <span className="rounded px-1.5 py-0.5 font-mono" style={{ background: 'var(--gtd-bg-elevated)' }}>
-                        {sub.playbookPath}
-                      </span>
+                    {sub.routeMode === 'pool' && (
+                      <div className="flex flex-col gap-1.5">
+                        {sub.poolMembers.map((m) => {
+                          const busyOcc = state.occupancies.filter(
+                            (o) => o.subscription_id === sub.id && o.member_id === m.memberId
+                          );
+                          return (
+                            <div
+                              key={m.memberId}
+                              className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5 font-medium">
+                                  <Cpu className="h-3.5 w-3.5 text-indigo-500" />
+                                  <span>{m.unit}</span>
+                                  <span
+                                    className={`rounded px-1.5 py-0.2 text-[10px] ${
+                                      busyOcc.length >= m.maxConcurrent
+                                        ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
+                                        : 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
+                                    }`}
+                                  >
+                                    {busyOcc.length >= m.maxConcurrent
+                                      ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
+                                      : `空闲 (${busyOcc.length}/${m.maxConcurrent})`}
+                                  </span>
+                                </div>
+                                <div className="truncate font-mono text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                                  {m.conversationId ? `已绑: ${m.conversationId.slice(0, 18)}` : '未绑定会话 ID'}
+                                </div>
+                              </div>
+                              <button
+                                onClick={() => handleBindCurrentWindow(sub.id, m.memberId)}
+                                className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
+                              >
+                                绑定当前窗口
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
-
-                  {/* Window bindings */}
-                  {sub.routeMode === 'per-role' && (
-                    <div className="gtd-panel flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs">
-                      <div className="truncate font-mono text-[11px]">
-                        会话: {sub.conversationId || '未绑定窗口'}
-                      </div>
-                      <button
-                        onClick={() => handleBindCurrentWindow(sub.id)}
-                        className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
-                      >
-                        绑定当前窗口
-                      </button>
-                    </div>
-                  )}
-
-                  {sub.routeMode === 'pool' && (
-                    <div className="flex flex-col gap-1.5">
-                      {sub.poolMembers.map((m) => {
-                        const busyOcc = state.occupancies.filter((o) => o.member_id === m.memberId);
-                        return (
-                          <div
-                            key={m.memberId}
-                            className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-1.5 font-medium">
-                                <Cpu className="h-3.5 w-3.5 text-indigo-500" />
-                                <span>{m.unit}</span>
-                                <span
-                                  className={`rounded px-1.5 py-0.2 text-[10px] ${
-                                    busyOcc.length >= m.maxConcurrent
-                                      ? 'bg-amber-500/20 text-amber-600 dark:text-amber-300'
-                                      : 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
-                                  }`}
-                                >
-                                  {busyOcc.length >= m.maxConcurrent
-                                    ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
-                                    : `空闲 (${busyOcc.length}/${m.maxConcurrent})`}
-                                </span>
-                                {m.modelFamily && (
-                                  <span className="text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                                    {m.modelFamily}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="truncate font-mono text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                                {m.conversationId || '未绑定会话 ID'} | caps: {m.capabilities.join(', ') || 'any'}
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => handleBindCurrentWindow(sub.id, m.memberId)}
-                              className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
-                            >
-                              绑定当前窗口
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -1138,6 +1149,12 @@ export function App() {
         {/* TAB 3: LOGS & HEALTH */}
         {tab === 'logs' && (
           <div className="flex flex-col gap-3">
+            {Number(state.pendingPaneCount || 0) > 0 && (
+              <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+                当前有 <strong>{state.pendingPaneCount}</strong> 条 active-pane 待认领派发。
+              </div>
+            )}
+
             {/* Health Grid */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <div className="gtd-card rounded-lg p-3">
@@ -1397,6 +1414,30 @@ export function App() {
                   </div>
                 ))}
               </div>
+
+              {/* Per-task Dispatch Logs */}
+              {taskLogs.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold">本任务调度历史 ({taskLogs.length})</div>
+                  {taskLogs.map((log) => (
+                    <div key={log.id} className="gtd-panel rounded-md p-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium">
+                          {log.unit || log.subscription_id} ({log.slot}) {'→'} {log.status}
+                        </span>
+                        <span className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                          {log.model_used || log.model_requested} | {formatTimeAgo(log.updated_at)}
+                        </span>
+                      </div>
+                      {log.detail && (
+                        <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                          {log.detail}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
 
               {/* Reply to GitHub */}
               <div className="gtd-panel space-y-2 rounded-lg p-3">

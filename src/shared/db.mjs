@@ -627,7 +627,15 @@ export class DispatchDb {
       .all(...params);
   }
 
-  countActiveOccupancyForMember(memberId, nowMs = Date.now()) {
+  countActiveOccupancyForMember(memberId, nowMs = Date.now(), { subscriptionId = '' } = {}) {
+    if (subscriptionId) {
+      const row = this.conn
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE subscription_id = ? AND member_id = ? AND status = 'busy' AND expires_at > ?`
+        )
+        .get(subscriptionId, memberId, nowMs);
+      return Number(row?.cnt || 0);
+    }
     const row = this.conn
       .prepare(`SELECT COUNT(*) AS cnt FROM worker_occupancy WHERE member_id = ? AND status = 'busy' AND expires_at > ?`)
       .get(memberId, nowMs);
@@ -872,6 +880,32 @@ export class DispatchDb {
         ...r,
         fallback_attempts: parseJsonSafe(r.fallback_attempts_json, []),
       }));
+  }
+
+  clearUnreadForItem(repo, number, nowMs = Date.now()) {
+    this.conn
+      .prepare(
+        `UPDATE subscription_items SET unread_count = 0, pending_dispatch = 0, last_read_at = ?, updated_at = ?
+         WHERE repo = ? AND number = ?`
+      )
+      .run(nowMs, nowMs, repo, Number(number));
+  }
+
+  hasProcessedDispatchForPrefix(baseEventKey) {
+    const row = this.conn
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM dispatch_log
+         WHERE (event_key = ? OR event_key LIKE ?) AND status != 'queued_busy'`
+      )
+      .get(baseEventKey, `${baseEventKey}:%`);
+    return Number(row?.cnt || 0) > 0;
+  }
+
+  countPendingPaneDispatches() {
+    const row = this.conn
+      .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'pending_pane'`)
+      .get();
+    return Number(row?.cnt || 0);
   }
 
   listDispatchLogs({ subscriptionId = '', repo = '', number = null, limit = 80 } = {}) {

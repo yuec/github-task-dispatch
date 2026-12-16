@@ -220,7 +220,7 @@ export function parseFactoryConfigToSubscriptions(
   }
   const units = factoryConfig?.units || {};
   const identityInfo = detectIdentityMode(units);
-  const allowSelfWakeMarkers = identityInfo.mode === 'single-account' || true;
+  const allowSelfWakeMarkers = identityInfo.mode === 'single-account';
   const repoSlugKey = resolvedRepo.replace('/', '__');
   const existingForRepo = existingSubscriptions.filter((s) => s.repo === resolvedRepo);
 

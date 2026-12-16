@@ -242,7 +242,21 @@ export async function syncRepo(
       return { repo, notModified: true, syncedCount: 0, detailFetched: 0 };
     }
 
-    const remoteItems = Array.isArray(res.data) ? res.data : [];
+    let remoteItems = Array.isArray(res.data) ? [...res.data] : [];
+    let reachedEnd = remoteItems.length < 100;
+    for (let page = 2; page <= 5 && !reachedEnd; page++) {
+      const nextPage = await ghApiWithEtag(
+        `/repos/${repo}/issues?state=open&per_page=100&sort=updated&direction=desc&page=${page}`,
+        '',
+        { execFn }
+      );
+      const batch = Array.isArray(nextPage.data) ? nextPage.data : [];
+      remoteItems = remoteItems.concat(batch);
+      if (batch.length < 100) {
+        reachedEnd = true;
+      }
+    }
+
     const seenOpenNumbers = new Set();
     let detailFetched = 0;
 
@@ -283,11 +297,13 @@ export async function syncRepo(
       }
     }
 
-    // Reconcile items that were open locally but closed remotely
-    const localOpen = db.listRepoItems({ repo, state: 'open', limit: 300 });
-    for (const item of localOpen) {
-      if (!seenOpenNumbers.has(Number(item.number))) {
-        db.upsertRepoItem({ ...item, state: 'closed' }, nowMs);
+    // Reconcile items that were open locally only when complete open set was retrieved
+    if (reachedEnd) {
+      const localOpen = db.listRepoItems({ repo, state: 'open', limit: 600 });
+      for (const item of localOpen) {
+        if (!seenOpenNumbers.has(Number(item.number))) {
+          db.upsertRepoItem({ ...item, state: 'closed' }, nowMs);
+        }
       }
     }
 
@@ -362,9 +378,11 @@ export async function fetchRemoteFactoryConfig(
   } catch (err) {
     const msg = String(err?.stderr || err?.message || err || '');
     if (/\b404\b|Not Found/i.test(msg)) {
-      throw new Error(
-        `仓库 ${repo} 未找到 ${factoryConfigPath}（HTTP 404）。该仓库未初始化 Factory v3 编排配置，如需监控请点「添加」作为普通仓库接入。`
+      const notFoundErr = new Error(
+        `仓库 ${repo} 未找到 ${factoryConfigPath}（HTTP 404）。该仓库未初始化 Factory v3 编排配置，如需监控请作为普通仓库接入。`
       );
+      notFoundErr.code = 'FACTORY_CONFIG_NOT_FOUND';
+      throw notFoundErr;
     }
     throw err;
   }
