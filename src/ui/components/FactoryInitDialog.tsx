@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { CheckCircle2, FolderOpen, RefreshCw } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FolderOpen, Info, RefreshCw } from 'lucide-react';
 import type { AppState } from '@/types';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -12,7 +13,11 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Stepper } from '@/components/ui/stepper';
 import { Switch } from '@/components/ui/switch';
+
+const FACTORY_INIT_STEPS = [{ label: '选项' }, { label: '确认' }];
 
 interface FactoryInitDialogProps {
   repo: string;
@@ -163,6 +168,11 @@ export function FactoryInitDialog({
       ? '仅套用五角色规则'
       : '确认初始化';
 
+  const [step, setStep] = React.useState<0 | 1>(0);
+  React.useEffect(() => {
+    setStep(0);
+  }, [repo]);
+
   return (
     <Dialog open={Boolean(repo)} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-w-lg">
@@ -171,174 +181,218 @@ export function FactoryInitDialog({
           <DialogDescription className="font-mono">{repo}</DialogDescription>
         </DialogHeader>
 
+        <div className="border-b border-border px-4 py-2.5">
+          <Stepper steps={FACTORY_INIT_STEPS} current={step} />
+        </div>
+
         <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
           {modalError && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive">
-              {modalError}
+            <Alert variant="destructive">
+              <AlertCircle />
+              <AlertDescription>{modalError}</AlertDescription>
+            </Alert>
+          )}
+
+          {step === 0 && (
+            <div className="space-y-2.5">
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
+                <div className="space-y-0.5">
+                  <div className="font-medium">
+                    同步 {preview?.labelsPlan?.length || 23} 个标准 GitHub 标签
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    幂等补齐 stage:* / P0-P3 / track:* / mode:best-of-2 / rc:* / 叫停，不删已有标签
+                  </div>
+                </div>
+                <Switch checked={syncLabels} onCheckedChange={setSyncLabels} />
+              </div>
+
+              <div className="space-y-2.5 rounded-lg border border-border p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="font-medium">生成本地 factory/ 脚手架（8 份文件）</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      含 config.json、5 份角色手册、advisories.md 与独立锁脚本 lease.mjs
+                    </div>
+                  </div>
+                  <Switch checked={writeScaffold} onCheckedChange={setWriteScaffold} />
+                </div>
+
+                {writeScaffold && (
+                  <div className="space-y-2 rounded-md bg-muted/40 p-2.5">
+                    <Label htmlFor="factory-local-path">本地仓库路径</Label>
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        id="factory-local-path"
+                        value={localPath}
+                        onChange={(e) => {
+                          userEditedPathRef.current = true;
+                          lastLoadedPathRef.current = null;
+                          setAutoDetectedPath(false);
+                          setLocalPath(e.target.value);
+                        }}
+                        placeholder="填写该仓库本地目录（如 /Users/.../repo）"
+                        className="min-w-0 flex-1 font-mono"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={pickingDir || loadingPreview}
+                        onClick={handlePickDirectory}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>{pickingDir ? '选择中...' : '选择...'}</span>
+                      </Button>
+                    </div>
+
+                    {preview?.localPathValid && autoDetectedPath && (
+                      <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>已自动识别本机仓库目录</span>
+                      </div>
+                    )}
+
+                    {preview && !preview.localPathValid && (
+                      <div className="text-[11px] text-amber-600 dark:text-amber-300">
+                        {preview.localPathHint || '请输入有效的本地仓库目录'}
+                      </div>
+                    )}
+
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <input
+                        type="checkbox"
+                        checked={overwrite}
+                        onChange={(e) => setOverwrite(e.target.checked)}
+                      />
+                      <span>覆盖已有同名文件（默认跳过不覆盖）</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {hasExistingSubs && (
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
+                  <div className="space-y-0.5">
+                    <div className="font-medium">替换该仓库已有角色订阅</div>
+                    <div className="text-[11px] text-muted-foreground">
+                      移除极简模式等旧订阅，切换为 Factory v3 五角色流水线
+                    </div>
+                  </div>
+                  <Switch checked={replaceExisting} onCheckedChange={setReplaceExisting} />
+                </div>
+              )}
             </div>
           )}
 
-          <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300">
-            安全边界：仅写入本地工作区与幂等补齐 GitHub 标签，绝不自动执行 git commit 或 git push。
-          </div>
+          {step === 1 && (
+            <div className="space-y-3">
+              <Alert variant="info">
+                <Info />
+                <AlertDescription>
+                  安全边界：仅写入本地工作区与幂等补齐 GitHub 标签，绝不自动执行 git commit 或 git push。
+                </AlertDescription>
+              </Alert>
 
-          {/* Toggle Options */}
-          <div className="space-y-2.5">
-            <div className="flex items-start justify-between gap-3 rounded-md border border-border p-2.5">
-              <div className="space-y-0.5">
-                <div className="font-medium">
-                  同步 {preview?.labelsPlan?.length || 23} 个标准 GitHub 标签
-                </div>
-                <div className="text-[11px] text-muted-foreground">
-                  幂等补齐 stage:* / P0-P3 / track:* / mode:best-of-2 / rc:* / 叫停，不删已有标签
-                </div>
-              </div>
-              <Switch checked={syncLabels} onCheckedChange={setSyncLabels} />
-            </div>
-
-            <div className="space-y-2 rounded-md border border-border p-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="space-y-0.5">
-                  <div className="font-medium">生成本地 factory/ 脚手架（8 份文件）</div>
-                  <div className="text-[11px] text-muted-foreground">
-                    含 config.json、5 份角色手册、advisories.md 与独立锁脚本 lease.mjs
-                  </div>
-                </div>
-                <Switch checked={writeScaffold} onCheckedChange={setWriteScaffold} />
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">
+                  {loadingPreview ? '正在更新执行计划...' : '执行计划预览'}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={loadingPreview}
+                  onClick={() => void loadPreview()}
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingPreview ? 'animate-spin' : ''}`} />
+                  <span>刷新预览</span>
+                </Button>
               </div>
 
-              {writeScaffold && (
-                <div className="space-y-2 rounded-md bg-muted/50 p-2.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Input
-                      value={localPath}
-                      onChange={(e) => {
-                        userEditedPathRef.current = true;
-                        lastLoadedPathRef.current = null;
-                        setAutoDetectedPath(false);
-                        setLocalPath(e.target.value);
-                      }}
-                      placeholder="填写该仓库本地目录（如 /Users/.../repo）"
-                      className="min-w-[180px] flex-1 font-mono"
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={pickingDir || loadingPreview}
-                      onClick={handlePickDirectory}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>{pickingDir ? '选择中...' : '选择文件夹'}</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="icon"
-                      disabled={loadingPreview}
-                      onClick={() => void loadPreview()}
-                      title="刷新预览"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${loadingPreview ? 'animate-spin' : ''}`} />
-                    </Button>
-                  </div>
-
-                  {preview?.localPathValid && autoDetectedPath && (
-                    <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-300">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      <span>已自动识别本机仓库目录</span>
-                    </div>
-                  )}
-
-                  {preview && !preview.localPathValid && (
-                    <div className="text-[11px] text-amber-600 dark:text-amber-300">
-                      {preview.localPathHint || '请输入有效的本地仓库目录'}
-                    </div>
-                  )}
-
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={overwrite}
-                      onChange={(e) => setOverwrite(e.target.checked)}
-                    />
-                    <span>覆盖已有同名文件（默认跳过不覆盖）</span>
-                  </label>
-                </div>
-              )}
-            </div>
-
-            {hasExistingSubs && (
-              <div className="flex items-start justify-between gap-3 rounded-md border border-border p-2.5">
-                <div className="space-y-0.5">
-                  <div className="font-medium">替换该仓库已有角色订阅</div>
-                  <div className="text-[11px] text-muted-foreground">
-                    移除极简模式等旧订阅，切换为 Factory v3 五角色流水线
-                  </div>
-                </div>
-                <Switch checked={replaceExisting} onCheckedChange={setReplaceExisting} />
-              </div>
-            )}
-          </div>
-
-          {/* Preview Box */}
-          {preview && (syncLabels || writeScaffold) && (
-            <div className="space-y-2 rounded-md border border-border bg-muted/40 p-2.5">
-              <div className="font-semibold">
-                {loadingPreview ? '正在更新执行计划...' : '执行计划预览'}
-              </div>
-
-              {syncLabels && Array.isArray(preview.labelsPlan) && (
-                <div>
-                  <div className="mb-1 text-[11px] text-muted-foreground">
-                    GitHub 标签 ({preview.labelsPlan.length})
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {preview.labelsPlan.map((lbl: any) => (
-                      <Badge key={lbl.name} variant="secondary" className="font-mono">
-                        {lbl.name}
-                      </Badge>
-                    ))}
-                  </div>
+              {!syncLabels && !writeScaffold && (
+                <div className="rounded-lg border border-border bg-muted/30 p-3 text-muted-foreground">
+                  未启用同步标签与生成本地脚手架，本次仅套用五角色流水线订阅规则。
                 </div>
               )}
 
-              {writeScaffold && Array.isArray(preview.filesPlan) && (
-                <div>
-                  <div className="mb-1 text-[11px] text-muted-foreground">
-                    本地脚手架文件 ({preview.filesPlan.length})
-                  </div>
-                  <div className="space-y-1">
-                    {preview.filesPlan.map((f: any) => (
-                      <div key={f.relPath} className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="truncate">{f.relPath}</span>
-                        <Badge
-                          variant={
-                            f.action === 'skip_exists'
-                              ? 'warning'
-                              : f.action === 'overwrite'
-                                ? 'destructive'
-                                : 'success'
-                          }
-                        >
-                          {f.action === 'skip_exists' ? '已存在跳过' : f.action === 'overwrite' ? '覆盖' : '新建'}
-                        </Badge>
+              {preview && (syncLabels || writeScaffold) && (
+                <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+                  {syncLabels && Array.isArray(preview.labelsPlan) && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-muted-foreground">
+                        GitHub 标签 ({preview.labelsPlan.length})
                       </div>
-                    ))}
-                  </div>
+                      <div className="flex flex-wrap gap-1">
+                        {preview.labelsPlan.map((lbl: any) => (
+                          <Badge key={lbl.name} variant="secondary" className="font-mono">
+                            {lbl.name}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {writeScaffold && Array.isArray(preview.filesPlan) && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] text-muted-foreground">
+                        本地脚手架文件 ({preview.filesPlan.length})
+                      </div>
+                      <div className="max-h-64 space-y-1 overflow-y-auto pr-1">
+                        {preview.filesPlan.map((f: any) => (
+                          <div key={f.relPath} className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="truncate">{f.relPath}</span>
+                            <Badge
+                              variant={
+                                f.action === 'skip_exists'
+                                  ? 'warning'
+                                  : f.action === 'overwrite'
+                                    ? 'destructive'
+                                    : 'success'
+                              }
+                            >
+                              {f.action === 'skip_exists' ? '已存在跳过' : f.action === 'overwrite' ? '覆盖' : '新建'}
+                            </Badge>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
         </div>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            取消
-          </Button>
-          <Button disabled={!canSubmit} onClick={handleConfirm}>
-            {submitLabel}
-          </Button>
+        <DialogFooter className="justify-between">
+          <div>
+            {step === 1 && (
+              <Button type="button" variant="outline" onClick={() => setStep(0)}>
+                上一步
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" onClick={onClose}>
+              取消
+            </Button>
+            {step === 0 ? (
+              <Button
+                type="button"
+                disabled={writeScaffold && !localPath.trim()}
+                onClick={() => {
+                  void loadPreview();
+                  setStep(1);
+                }}
+              >
+                下一步
+              </Button>
+            ) : (
+              <Button disabled={!canSubmit} onClick={handleConfirm}>
+                {submitLabel}
+              </Button>
+            )}
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

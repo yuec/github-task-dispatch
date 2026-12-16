@@ -1,17 +1,19 @@
 import * as React from 'react';
-import { CheckCircle2, MessageSquare, PlusSquare, RefreshCw } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import type { BindWindowTarget } from '@/types';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Separator } from '@/components/ui/separator';
+import { RadioCard, RadioGroup } from '@/components/ui/radio-group';
 
 interface LocalConvItem {
   id: string;
@@ -36,9 +38,11 @@ export function WindowBindDialog({
   onBindFixedId,
   onSwitchEphemeral,
 }: WindowBindDialogProps) {
+  const [choice, setChoice] = React.useState<'current' | 'existing' | 'ephemeral'>('current');
   const [loading, setLoading] = React.useState(false);
   const [available, setAvailable] = React.useState(false);
   const [convs, setConvs] = React.useState<LocalConvItem[]>([]);
+  const [selectedConvId, setSelectedConvId] = React.useState('');
   const [showManual, setShowManual] = React.useState(false);
   const [manualId, setManualId] = React.useState('');
   const [busyAction, setBusyAction] = React.useState(false);
@@ -46,6 +50,9 @@ export function WindowBindDialog({
   React.useEffect(() => {
     if (!target) return;
     let cancelled = false;
+    const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
+    setChoice(isEphemDefault ? 'ephemeral' : 'current');
+    setSelectedConvId(target.currentConvId || '');
     setShowManual(false);
     setManualId('');
     setLoading(true);
@@ -68,7 +75,30 @@ export function WindowBindDialog({
     };
   }, [target, callUiTool]);
 
-  const isEphemeralActive = target?.currentMode === 'ephemeral' && !target?.currentConvId;
+  const effectiveExistingId = showManual && manualId.trim() ? manualId.trim() : selectedConvId;
+  const canConfirm =
+    !busyAction && (choice !== 'existing' || Boolean(effectiveExistingId.trim()));
+
+  const handleConfirm = async () => {
+    if (!target || !canConfirm) return;
+    if (choice === 'current') {
+      onClose();
+      onBindCurrent(target);
+      return;
+    }
+    setBusyAction(true);
+    try {
+      if (choice === 'ephemeral') {
+        await onSwitchEphemeral(target);
+      } else {
+        const picked = convs.find((c) => c.id === effectiveExistingId);
+        await onBindFixedId(target, effectiveExistingId, picked?.title);
+      }
+      onClose();
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   return (
     <Dialog open={Boolean(target)} onOpenChange={(open) => !open && onClose()}>
@@ -81,168 +111,133 @@ export function WindowBindDialog({
         </DialogHeader>
 
         {target && (
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
-            {/* Option 1: Bind current active conversation */}
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3">
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold">
-                  <MessageSquare className="h-3.5 w-3.5 text-primary shrink-0" />
-                  <span>绑定当前左侧对话</span>
-                </div>
-                <p className="text-[11px] text-muted-foreground">
-                  向当前正在打开的对话发送自动握手指令并绑定
-                </p>
-              </div>
-              <Button
-                size="sm"
-                disabled={busyAction}
-                onClick={() => {
-                  onClose();
-                  onBindCurrent(target);
-                }}
-                className="shrink-0"
-              >
-                绑定当前窗口
-              </Button>
-            </div>
-
-            {/* Option 2: Pick existing conversation */}
-            <div className="space-y-2">
-              <div className="text-xs font-semibold">选择本机已有对话</div>
-              {loading ? (
-                <div className="flex items-center justify-center gap-2 rounded-md border border-dashed py-5 text-xs text-muted-foreground">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  <span>正在读取对话列表...</span>
-                </div>
-              ) : available && convs.length > 0 ? (
-                <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
-                  {convs.map((c) => {
-                    const isCurrent = Boolean(target.currentConvId && target.currentConvId === c.id);
-                    return (
-                      <button
-                        key={c.id}
-                        disabled={busyAction}
-                        onClick={async () => {
-                          setBusyAction(true);
-                          try {
-                            await onBindFixedId(target, c.id, c.title);
-                            onClose();
-                          } finally {
-                            setBusyAction(false);
-                          }
-                        }}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition-colors ${
-                          isCurrent
-                            ? 'border-emerald-500/40 bg-emerald-500/10'
-                            : 'border-border bg-muted/30 hover:border-primary/50 hover:bg-muted/60'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium">{c.title}</div>
-                          <div className="truncate font-mono text-[10px] text-muted-foreground">
-                            {c.id.slice(0, 12)}
-                          </div>
-                        </div>
-                        {isCurrent ? (
-                          <Badge variant="success" className="shrink-0">
-                            <CheckCircle2 className="h-3 w-3" />
-                            <span>当前已绑</span>
-                          </Badge>
-                        ) : (
-                          <span className="shrink-0 text-[11px] font-medium text-primary">选择</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div className="rounded-md border border-dashed px-3 py-3 text-[11px] text-muted-foreground">
-                  暂未检测到本机运行中的对话列表，可使用上方「绑定当前窗口」或下方手动输入 ID。
-                </div>
-              )}
-            </div>
-
-            <Separator />
-
-            {/* Option 3: Ephemeral auto-new-window */}
-            <div
-              className={`flex items-center justify-between gap-3 rounded-lg border p-3 ${
-                isEphemeralActive
-                  ? 'border-emerald-500/40 bg-emerald-500/10'
-                  : 'border-border bg-muted/30'
-              }`}
+          <div className="flex-1 overflow-y-auto p-4">
+            <RadioGroup
+              value={choice}
+              onValueChange={(v) => setChoice(v as 'current' | 'existing' | 'ephemeral')}
+              className="gap-2.5"
             >
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold">
-                  <PlusSquare className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
-                  <span>来活自动新开独立窗口（免绑定）</span>
+              {/* Option 1: Current conversation */}
+              <RadioCard value="current">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold">
+                    <span>当前对话</span>
+                    <Badge variant="success">推荐</Badge>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    向当前正在打开的左侧对话发送自动握手指令并绑定
+                  </p>
                 </div>
-                <p className="text-[11px] text-muted-foreground">
-                  每个任务自动创建干净独立对话，上下文互不串台
-                </p>
-              </div>
-              {isEphemeralActive ? (
-                <Badge variant="success" className="shrink-0">当前使用</Badge>
-              ) : (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busyAction}
-                  onClick={async () => {
-                    setBusyAction(true);
-                    try {
-                      await onSwitchEphemeral(target);
-                      onClose();
-                    } finally {
-                      setBusyAction(false);
-                    }
-                  }}
-                  className="shrink-0"
-                >
-                  切换此模式
-                </Button>
-              )}
-            </div>
+              </RadioCard>
 
-            {/* Collapsible manual UUID fallback */}
-            <div>
-              <Button
-                type="button"
-                variant="link"
-                size="xs"
-                className="h-auto p-0 text-[11px] text-muted-foreground"
-                onClick={() => setShowManual((v) => !v)}
-              >
-                {showManual ? '收起手动输入 UUID' : '或手动输入对话 UUID'}
-              </Button>
-              {showManual && (
-                <div className="mt-2 flex items-center gap-2">
-                  <Input
-                    value={manualId}
-                    onChange={(e) => setManualId(e.target.value)}
-                    placeholder="粘贴会话 UUID..."
-                    className="font-mono"
-                  />
-                  <Button
-                    size="sm"
-                    disabled={!manualId.trim() || busyAction}
-                    onClick={async () => {
-                      setBusyAction(true);
-                      try {
-                        await onBindFixedId(target, manualId.trim());
-                        onClose();
-                      } finally {
-                        setBusyAction(false);
-                      }
-                    }}
-                  >
-                    绑定
-                  </Button>
+              {/* Option 2: Pick existing conversation */}
+              <RadioCard value="existing">
+                <div className="space-y-2">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-semibold">选择已有对话</div>
+                    <p className="text-[11px] text-muted-foreground">
+                      将任务投递到本机运行中的指定对话窗口
+                    </p>
+                  </div>
+
+                  {choice === 'existing' && (
+                    <div
+                      className="space-y-2 pt-1"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {loading ? (
+                        <div className="flex items-center justify-center gap-2 rounded-md border border-dashed py-4 text-xs text-muted-foreground">
+                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          <span>正在读取对话列表...</span>
+                        </div>
+                      ) : available && convs.length > 0 ? (
+                        <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                          {convs.map((c) => {
+                            const selected = effectiveExistingId === c.id && !(showManual && manualId.trim());
+                            return (
+                              <button
+                                key={c.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedConvId(c.id);
+                                  setManualId('');
+                                }}
+                                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left transition-colors ${
+                                  selected
+                                    ? 'border-primary bg-primary/10'
+                                    : 'border-border bg-background hover:bg-muted/50'
+                                }`}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate text-xs font-medium">{c.title}</div>
+                                  <div className="truncate font-mono text-[10px] text-muted-foreground">
+                                    {c.id.slice(0, 12)}
+                                  </div>
+                                </div>
+                                {selected && (
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-primary" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="rounded-md border border-dashed px-2.5 py-2.5 text-[11px] text-muted-foreground">
+                          暂未检测到运行中的对话列表，请展开下方手动输入对话 ID。
+                        </div>
+                      )}
+
+                      <Collapsible open={showManual} onOpenChange={setShowManual}>
+                        <CollapsibleTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="link"
+                            size="xs"
+                            className="h-auto p-0 text-[11px] text-muted-foreground"
+                          >
+                            {showManual ? (
+                              <ChevronDown className="h-3 w-3" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3" />
+                            )}
+                            <span>手动输入对话 ID</span>
+                          </Button>
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className="pt-1.5">
+                          <Input
+                            value={manualId}
+                            onChange={(e) => setManualId(e.target.value)}
+                            placeholder="粘贴会话 UUID..."
+                            className="font-mono"
+                          />
+                        </CollapsibleContent>
+                      </Collapsible>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </RadioCard>
+
+              {/* Option 3: Ephemeral auto-new-window */}
+              <RadioCard value="ephemeral">
+                <div className="space-y-0.5">
+                  <div className="text-xs font-semibold">每个任务自动新开窗口</div>
+                  <p className="text-[11px] text-muted-foreground">
+                    每次来活自动创建干净独立对话，上下文互不串台（免绑定）
+                  </p>
+                </div>
+              </RadioCard>
+            </RadioGroup>
           </div>
         )}
+
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose}>
+            取消
+          </Button>
+          <Button size="sm" disabled={!canConfirm} onClick={() => void handleConfirm()}>
+            {busyAction ? '保存中...' : '确认'}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

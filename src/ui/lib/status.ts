@@ -1,0 +1,210 @@
+import type {
+  BindingWaitState,
+  ChannelAccountConfig,
+  ChannelRuntimeStatus,
+  PoolMemberConfig,
+  SubscriptionConfig,
+} from '@/types';
+
+export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'warning' | 'info' | 'destructive';
+
+export const DISPATCH_STATUS_META: Record<string, { label: string; variant: BadgeVariant }> = {
+  sent: { label: '已送达', variant: 'success' },
+  failed: { label: '失败', variant: 'destructive' },
+  queued_busy: { label: '排队中', variant: 'warning' },
+  pending_pane: { label: '待侧栏认领', variant: 'info' },
+  claimed: { label: '处理中', variant: 'info' },
+  notified: { label: '已通知', variant: 'secondary' },
+  cooldown: { label: '冷却中', variant: 'secondary' },
+  skipped: { label: '已跳过', variant: 'secondary' },
+};
+
+export function getDispatchStatusMeta(status: string): { label: string; variant: BadgeVariant } {
+  return DISPATCH_STATUS_META[status] || { label: status || '未知', variant: 'secondary' };
+}
+
+export interface RoleReadiness {
+  state: 'ready' | 'needs_bind' | 'binding' | 'disabled' | 'other';
+  label: string;
+  variant: BadgeVariant;
+  ready: number;
+  total: number;
+}
+
+export function getRoleReadiness(
+  sub: SubscriptionConfig,
+  bindingWait: BindingWaitState | null
+): RoleReadiness {
+  if (!sub.enabled) {
+    return { state: 'disabled', label: '已停用', variant: 'secondary', ready: 0, total: 0 };
+  }
+
+  if (sub.routeMode === 'per-role') {
+    const isBinding = bindingWait?.subscriptionId === sub.id && !bindingWait.memberId;
+    if (isBinding) {
+      return { state: 'binding', label: '绑定中...', variant: 'info', ready: 0, total: 1 };
+    }
+    if (sub.conversationId) {
+      return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
+    }
+    return { state: 'needs_bind', label: '待绑定', variant: 'warning', ready: 0, total: 1 };
+  }
+
+  if (sub.routeMode === 'ephemeral') {
+    return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
+  }
+
+  if (sub.routeMode === 'pool') {
+    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
+    const total = enabledMembers.length;
+    const ready = enabledMembers.filter(
+      (m) => Boolean(m.conversationId) || m.windowMode === 'ephemeral'
+    ).length;
+    const isBinding = enabledMembers.some(
+      (m) => bindingWait?.subscriptionId === sub.id && bindingWait.memberId === m.memberId
+    );
+    if (isBinding) {
+      return { state: 'binding', label: `绑定中 ${ready}/${total}`, variant: 'info', ready, total };
+    }
+    if (ready < total) {
+      return { state: 'needs_bind', label: `待绑定 ${ready}/${total}`, variant: 'warning', ready, total };
+    }
+    return {
+      state: 'ready',
+      label: total > 0 ? `已就绪 ${ready}/${total}` : '已就绪',
+      variant: 'success',
+      ready,
+      total,
+    };
+  }
+
+  if (sub.routeMode === 'active-pane') {
+    return { state: 'other', label: '侧栏认领', variant: 'secondary', ready: 1, total: 1 };
+  }
+  if (sub.routeMode === 'notify-only') {
+    return { state: 'other', label: '仅通知', variant: 'secondary', ready: 1, total: 1 };
+  }
+  return { state: 'other', label: sub.routeMode, variant: 'secondary', ready: 1, total: 1 };
+}
+
+export type SetupNextAction =
+  | {
+      kind: 'bind_role';
+      sub: SubscriptionConfig;
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    }
+  | {
+      kind: 'bind_member';
+      sub: SubscriptionConfig;
+      member: PoolMemberConfig;
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    }
+  | {
+      kind: 'enable_dispatch';
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    };
+
+export interface SetupProgress {
+  isComplete: boolean;
+  remainingCount: number;
+  nextAction: SetupNextAction | null;
+}
+
+export function computeSetupProgress(
+  subs: SubscriptionConfig[],
+  dispatchEnabled: boolean,
+  bindingWait: BindingWaitState | null
+): SetupProgress {
+  const pendingTargets: Array<
+    | { kind: 'bind_role'; sub: SubscriptionConfig; label: string }
+    | { kind: 'bind_member'; sub: SubscriptionConfig; member: PoolMemberConfig; label: string }
+  > = [];
+
+  for (const s of subs) {
+    if (!s.enabled) continue;
+    if (s.routeMode === 'per-role' && !s.conversationId) {
+      pendingTargets.push({ kind: 'bind_role', sub: s, label: s.name });
+    } else if (s.routeMode === 'pool') {
+      for (const m of s.poolMembers || []) {
+        if (m.enabled !== false && m.windowMode !== 'ephemeral' && !m.conversationId) {
+          pendingTargets.push({ kind: 'bind_member', sub: s, member: m, label: m.unit });
+        }
+      }
+    }
+  }
+
+  if (pendingTargets.length > 0) {
+    const first = pendingTargets[0];
+    const remainingCount = pendingTargets.length + (dispatchEnabled ? 0 : 1);
+    const isBinding = Boolean(
+      bindingWait &&
+        bindingWait.subscriptionId === first.sub.id &&
+        (bindingWait.memberId || '') === (first.kind === 'bind_member' ? first.member.memberId : '')
+    );
+    return {
+      isComplete: false,
+      remainingCount,
+      nextAction: {
+        ...first,
+        remainingCount,
+        isBinding,
+      },
+    };
+  }
+
+  if (!dispatchEnabled) {
+    return {
+      isComplete: false,
+      remainingCount: 1,
+      nextAction: {
+        kind: 'enable_dispatch',
+        label: '开启自动派发',
+        remainingCount: 1,
+        isBinding: false,
+      },
+    };
+  }
+
+  return {
+    isComplete: true,
+    remainingCount: 0,
+    nextAction: null,
+  };
+}
+
+export function getChannelRuntimeBadge(
+  account?: ChannelAccountConfig,
+  runtime?: ChannelRuntimeStatus,
+  lastError = ''
+): { label: string; variant: BadgeVariant; transportMode: 'polling' | 'socket' } {
+  const transportMode =
+    runtime?.transportMode || (account?.transportMode === 'socket' ? 'socket' : 'polling');
+
+  if (transportMode === 'socket') {
+    if (runtime?.status === 'connected') {
+      return { label: 'Socket 实时已连接', variant: 'success', transportMode };
+    }
+    if (runtime?.status === 'reconnecting' || runtime?.status === 'fallback_polling') {
+      return { label: 'Socket 重连中 (已降级轮询)', variant: 'warning', transportMode };
+    }
+    if (runtime?.status === 'error') {
+      return { label: 'Socket 异常 (已降级轮询)', variant: 'destructive', transportMode };
+    }
+    if (runtime?.status === 'polling') {
+      return { label: '轮询中', variant: 'secondary', transportMode };
+    }
+    return { label: 'Socket 连接中', variant: 'info', transportMode };
+  }
+
+  return {
+    label: lastError ? '轮询异常' : '轮询中',
+    variant: lastError ? 'warning' : 'success',
+    transportMode,
+  };
+}

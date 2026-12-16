@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  AlertCircle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -19,8 +20,21 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import { splitCsv } from '@/lib/utils';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import {
   Dialog,
   DialogContent,
@@ -31,14 +45,31 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemTitle,
+} from '@/components/ui/item';
+import { Label } from '@/components/ui/label';
+import { RadioCard, RadioGroup } from '@/components/ui/radio-group';
+import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { Separator } from '@/components/ui/separator';
+import { Stepper } from '@/components/ui/stepper';
 import { Switch } from '@/components/ui/switch';
+
+const CHANNEL_STEPS = [
+  { label: '沟通方式' },
+  { label: '连接账号' },
+  { label: '频道与规则' },
+  { label: '完成' },
+];
 
 interface TargetChannelItem {
   id: string;
@@ -104,6 +135,7 @@ export function ControlChannelDialog({
   const [testing, setTesting] = React.useState<boolean>(false);
   const [dialogError, setDialogError] = React.useState<string>('');
   const [dialogInfo, setDialogInfo] = React.useState<string>('');
+  const [step, setStep] = React.useState<0 | 1 | 2 | 3>(0);
 
   const latestAccountsRef = React.useRef(accounts);
   latestAccountsRef.current = accounts;
@@ -140,6 +172,8 @@ export function ControlChannelDialog({
     setShowManualChannel(false);
     setDialogError('');
     setDialogInfo('');
+    const configured = Boolean(ch?.enabled && ch?.provider && ch?.accountId && ch?.channelId);
+    setStep(configured ? 3 : 0);
   }, [subscription]);
 
   const providerMeta = React.useMemo(
@@ -425,102 +459,106 @@ export function ControlChannelDialog({
       : onboarding.steps
     : [];
 
+  const resolvedPollSec = clampChannelPollInterval(pollIntervalSecInput, channelPollIntervalSec);
+  const triggerRuleLabel =
+    triggerMode === 'keyword'
+      ? '关键词或 @提及'
+      : triggerMode === 'all'
+        ? '全部非机器人消息'
+        : '仅 @提及或私聊';
+  const selectedTargetDisplay = showManualChannel
+    ? manualChannelInput.trim() || '未填写'
+    : channelName
+      ? `#${channelName}`
+      : channelId || manualChannelInput.trim() || '未选择';
+
   return (
     <Dialog open={Boolean(subscription)} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
-          <DialogTitle>Control 人类沟通渠道</DialogTitle>
+          <DialogTitle>Control 沟通渠道</DialogTitle>
           <DialogDescription>
-            按需为「{subscription?.name}」配置外部协同工具，后续可扩展更多平台适配器。
+            按需为「{subscription?.name}」配置外部协同工具，或保持仅本地对话。
           </DialogDescription>
         </DialogHeader>
 
+        <div className="border-b border-border px-4 py-2.5">
+          <Stepper steps={CHANNEL_STEPS} current={step} />
+        </div>
+
         <div className="flex-1 space-y-3.5 overflow-y-auto p-4 text-xs">
           {dialogError && (
-            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive">
-              {dialogError}
-            </div>
+            <Alert variant="destructive">
+              <AlertCircle />
+              <AlertDescription>{dialogError}</AlertDescription>
+            </Alert>
           )}
 
           {dialogInfo && (
-            <div className="flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-emerald-700 dark:text-emerald-300">
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-              <span>{dialogInfo}</span>
+            <Alert variant="success">
+              <CheckCircle2 />
+              <AlertDescription>{dialogInfo}</AlertDescription>
+            </Alert>
+          )}
+
+          {step === 0 && (
+            <div className="space-y-2.5">
+              <div className="font-medium text-foreground">选择与 Control 沟通方式</div>
+              <RadioGroup value={selectedProvider} onValueChange={setSelectedProvider}>
+                <RadioCard value="none">
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">仅本地对话</span>
+                      <Badge variant="secondary">默认</Badge>
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      仅在 Antigravity 左侧对话内协作，不连接外部 IM。
+                    </p>
+                  </div>
+                </RadioCard>
+
+                {providers.map((p) => (
+                  <RadioCard key={p.id} value={p.id}>
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-xs font-semibold">
+                          <MessageCircle className="h-3.5 w-3.5 text-indigo-500" />
+                          <span>{p.name}</span>
+                        </span>
+                        <Badge variant="info">可用</Badge>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {p.description}
+                      </p>
+                    </div>
+                  </RadioCard>
+                ))}
+              </RadioGroup>
+              <p className="text-[11px] text-muted-foreground">
+                采用统一 ChannelProvider 适配器架构，后续可平滑扩展更多协同平台。
+              </p>
             </div>
           )}
 
-          {/* Step 1: Select communication mode/provider */}
-          <div className="space-y-2">
-            <div className="font-semibold">1. 选择与 Control 沟通方式</div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => setSelectedProvider('none')}
-                className={`cursor-pointer rounded-md border p-2.5 text-left transition-colors ${
-                  selectedProvider === 'none'
-                    ? 'border-primary bg-primary/5 ring-1 ring-primary'
-                    : 'border-border hover:bg-muted/40'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1.5 font-medium">
-                  <span>仅本地对话</span>
-                  <Badge variant="secondary">默认</Badge>
-                </div>
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  仅在 Antigravity 左侧对话内协作，不连接外部 IM。
-                </p>
-              </button>
+          {step === 1 && selectedProvider !== 'none' && providerMeta && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">连接 {providerMeta.name} 账号</span>
+                {providerAccounts.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleToggleNewAccount}
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>{showNewAccount ? '使用已有连接' : '新增连接'}</span>
+                  </Button>
+                )}
+              </div>
 
-              {providers.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  onClick={() => setSelectedProvider(p.id)}
-                  className={`cursor-pointer rounded-md border p-2.5 text-left transition-colors ${
-                    selectedProvider === p.id
-                      ? 'border-primary bg-primary/5 ring-1 ring-primary'
-                      : 'border-border hover:bg-muted/40'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1.5 font-medium">
-                    <span className="flex items-center gap-1">
-                      <MessageCircle className="h-3.5 w-3.5 text-indigo-500" />
-                      <span>{p.name}</span>
-                    </span>
-                    <Badge variant="info">可用</Badge>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-[11px] text-muted-foreground">
-                    {p.description}
-                  </p>
-                </button>
-              ))}
-            </div>
-            <p className="text-[11px] text-muted-foreground">
-              采用统一 ChannelProvider 适配器架构，后续可平滑扩展飞书 / 企业微信 / Discord / Telegram。
-            </p>
-          </div>
-
-          {/* Step 2: Provider settings */}
-          {selectedProvider !== 'none' && providerMeta && (
-            <>
-              <Separator />
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold">2. 连接 {providerMeta.name}</span>
-                  {providerAccounts.length > 0 && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      onClick={handleToggleNewAccount}
-                    >
-                      <Plus className="h-3 w-3" />
-                      <span>{showNewAccount ? '使用已有连接' : '新增连接'}</span>
-                    </Button>
-                  )}
-                </div>
-
-                {!showNewAccount && providerAccounts.length > 0 ? (
+              {!showNewAccount && providerAccounts.length > 0 ? (
+                <div className="space-y-2">
                   <div className="flex items-center gap-2">
                     <Select value={accountId || undefined} onValueChange={handleSelectExistingAccount}>
                       <SelectTrigger className="flex-1">
@@ -535,63 +573,90 @@ export function ControlChannelDialog({
                       </SelectContent>
                     </Select>
                     {accountId && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="text-destructive"
-                        title="移除该凭证"
-                        onClick={() => void handleDeleteAccount(accountId)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="text-destructive"
+                            title="移除该凭证"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>确认移除该渠道凭证？</AlertDialogTitle>
+                            <AlertDialogDescription>
+                              移除后当前账号绑定将失效，如需恢复需重新填写令牌完成验证。
+                            </AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel>取消</AlertDialogCancel>
+                            <AlertDialogAction
+                              variant="destructive"
+                              onClick={() => void handleDeleteAccount(accountId)}
+                            >
+                              确认移除
+                            </AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
                     )}
                   </div>
-                ) : (
-                  <div className="space-y-2.5 rounded-md border border-border bg-muted/40 p-3">
-                    {onboarding && onboardingUrl && (
-                      <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-foreground">
-                            快速创建 {providerMeta.name} 应用
-                          </span>
-                          <Badge variant={transportMode === 'socket' ? 'info' : 'secondary'}>
-                            {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'}
-                          </Badge>
-                        </div>
-                        <a
-                          href={onboardingUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground shadow-xs transition-colors hover:bg-primary/90"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
-                          <span>{onboarding.createAppLabel || '一键创建 Slack App（预填权限）'}</span>
-                        </a>
-                        {onboardingSteps.length > 0 && (
-                          <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-muted-foreground">
-                            {onboardingSteps.map((step, idx) => (
-                              <li key={idx}>{step}</li>
-                            ))}
-                          </ol>
-                        )}
+                  <p className="text-[11px] text-muted-foreground">
+                    若需要接入新的机器人，可点击右上角「新增连接」。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+                  {onboarding && onboardingUrl && (
+                    <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          快速创建 {providerMeta.name} 应用
+                        </span>
+                        <Badge variant={transportMode === 'socket' ? 'info' : 'secondary'}>
+                          {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'}
+                        </Badge>
                       </div>
-                    )}
-
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium">连接备注名称 (可选)</label>
-                      <Input
-                        value={accountLabel}
-                        onChange={(e) => setAccountLabel(e.target.value)}
-                        placeholder={`如: 工作区 ${providerMeta.name} 机器人`}
-                      />
+                      <a
+                        href={onboardingUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground shadow-xs transition-colors hover:bg-primary/90"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                        <span>{onboarding.createAppLabel || '一键创建 Slack App（预填权限）'}</span>
+                      </a>
+                      {onboardingSteps.length > 0 && (
+                        <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                          {onboardingSteps.map((guideStep, idx) => (
+                            <li key={idx}>{guideStep}</li>
+                          ))}
+                        </ol>
+                      )}
                     </div>
-                    {(providerMeta.credentialFields || [])
-                      .filter((field) => field.key !== 'appToken')
-                      .map((field) => (
+                  )}
+
+                  <div className="space-y-1">
+                    <Label htmlFor="channel-account-label">连接备注名称 (可选)</Label>
+                    <Input
+                      id="channel-account-label"
+                      value={accountLabel}
+                      onChange={(e) => setAccountLabel(e.target.value)}
+                      placeholder={`如: 工作区 ${providerMeta.name} 机器人`}
+                    />
+                  </div>
+
+                  {(providerMeta.credentialFields || [])
+                    .filter((field) => field.key !== 'appToken')
+                    .map((field) => (
                       <div key={field.key} className="space-y-1">
-                        <label className="text-[11px] font-medium">{field.label}</label>
+                        <Label htmlFor={`cred-${field.key}`}>{field.label}</Label>
                         <Input
+                          id={`cred-${field.key}`}
                           type={field.type === 'password' ? 'password' : 'text'}
                           value={credValues[field.key] || ''}
                           onChange={(e) =>
@@ -605,46 +670,151 @@ export function ControlChannelDialog({
                         )}
                       </div>
                     ))}
-                    <div className="flex justify-end">
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={verifying}
-                        onClick={() => void handleSaveAccount()}
-                      >
-                        {verifying ? '验证中...' : '验证并保存连接'}
-                      </Button>
-                    </div>
+
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={verifying}
+                      onClick={() => void handleSaveAccount()}
+                    >
+                      {verifying ? '验证中...' : '验证并保存连接'}
+                    </Button>
                   </div>
-                )}
+                </div>
+              )}
+            </div>
+          )}
 
-                {/* Progressive Disclosure: Advanced Transport & Polling Settings */}
-                <div className="rounded-md border border-border bg-muted/20">
-                  <button
-                    type="button"
-                    aria-expanded={advancedOpen}
-                    onClick={() => setAdvancedOpen((v) => !v)}
-                    className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium transition-colors hover:bg-muted/40"
+          {step === 2 && selectedProvider !== 'none' && (
+            <div className="space-y-3.5">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label>目标频道 / 会话</Label>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="xs"
+                      className="h-auto p-0 text-[11px]"
+                      onClick={() => setShowManualChannel((v) => !v)}
+                    >
+                      {showManualChannel ? '改从列表选择' : '手动填写 ID'}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-6 w-6"
+                      disabled={loadingTargets || !accountId}
+                      onClick={() => void loadTargets(accountId)}
+                      title="刷新频道列表"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${loadingTargets ? 'animate-spin' : ''}`}
+                      />
+                    </Button>
+                  </div>
+                </div>
+
+                {!showManualChannel ? (
+                  <Select
+                    value={channelId || undefined}
+                    onValueChange={(val) => {
+                      setChannelId(val);
+                      const found = targets.find((t) => t.id === val);
+                      if (found) setChannelName(found.name);
+                    }}
+                    disabled={loadingTargets}
                   >
-                    <span className="flex items-center gap-1.5">
-                      {advancedOpen ? (
-                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-                      )}
-                      <Settings2 className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>高级选项: 传输模式与轮询频率</span>
-                    </span>
-                    <span className="text-[10px] text-muted-foreground">
-                      {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'} |{' '}
-                      {clampChannelPollInterval(pollIntervalSecInput, channelPollIntervalSec)}s
-                    </span>
-                  </button>
+                    <SelectTrigger>
+                      <SelectValue
+                        placeholder={loadingTargets ? '正在拉取频道列表...' : '选择一个频道'}
+                      />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {targets.map((t) => (
+                        <SelectItem key={t.id} value={t.id}>
+                          #{t.name} {t.isMember ? '(已进群)' : '(未邀进群)'}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Input
+                    value={manualChannelInput}
+                    onChange={(e) => setManualChannelInput(e.target.value)}
+                    placeholder="填写频道 ID (如 C01234567)"
+                    className="font-mono"
+                  />
+                )}
+              </div>
 
-                  {advancedOpen && (
+              <div className="space-y-1.5">
+                <Label>消息唤醒 Control 规则</Label>
+                <Select
+                  value={triggerMode}
+                  onValueChange={(v) => setTriggerMode(v as 'mention' | 'keyword' | 'all')}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="mention">仅 @提及或私聊时唤醒（推荐）</SelectItem>
+                    <SelectItem value="keyword">包含关键词或 @提及时唤醒</SelectItem>
+                    <SelectItem value="all">频道内所有非机器人自身消息</SelectItem>
+                  </SelectContent>
+                </Select>
+
+                {triggerMode === 'keyword' && (
+                  <Input
+                    value={keywordsCsv}
+                    onChange={(e) => setKeywordsCsv(e.target.value)}
+                    placeholder="关键词 (逗号分隔，如: 阻塞, 审批, 发布)"
+                  />
+                )}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
+                <div className="space-y-0.5">
+                  <div className="font-medium">阻塞 / 审批提醒联动</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    遇到 stage:blocked 或合并审批时提示 Control 同步向该渠道汇报
+                  </div>
+                </div>
+                <Switch
+                  checked={notifyOnEscalation}
+                  onCheckedChange={setNotifyOnEscalation}
+                />
+              </div>
+
+              <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                <div className="overflow-hidden rounded-lg border border-border bg-muted/20">
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium transition-colors hover:bg-muted/40"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        {advancedOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                        )}
+                        <Settings2 className="h-3.5 w-3.5 text-muted-foreground" />
+                        <span>高级选项: 传输模式与轮询频率</span>
+                      </span>
+                      <span className="text-[10px] text-muted-foreground">
+                        {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'} |{' '}
+                        {resolvedPollSec}s
+                      </span>
+                    </button>
+                  </CollapsibleTrigger>
+
+                  <CollapsibleContent>
                     <div className="space-y-2.5 border-t border-border p-3">
                       <div className="space-y-1">
-                        <label className="text-[11px] font-medium">传输模式</label>
+                        <Label>传输模式</Label>
                         <Select
                           value={transportMode}
                           onValueChange={(v) => setTransportMode(v as 'polling' | 'socket')}
@@ -661,10 +831,9 @@ export function ControlChannelDialog({
 
                       {transportMode === 'socket' && (
                         <div className="space-y-1">
-                          <label className="text-[11px] font-medium">
-                            App-Level Token (xapp-...)
-                          </label>
+                          <Label htmlFor="channel-app-token">App-Level Token (xapp-...)</Label>
                           <Input
+                            id="channel-app-token"
                             type="password"
                             value={appToken}
                             onChange={(e) => setAppToken(e.target.value)}
@@ -682,10 +851,9 @@ export function ControlChannelDialog({
                       )}
 
                       <div className="space-y-1">
-                        <label className="text-[11px] font-medium">
-                          Control 渠道轮询频率 (秒)
-                        </label>
+                        <Label htmlFor="channel-poll-sec">Control 渠道轮询频率 (秒)</Label>
                         <Input
+                          id="channel-poll-sec"
                           type="number"
                           min={3}
                           max={300}
@@ -699,141 +867,188 @@ export function ControlChannelDialog({
                         </p>
                       </div>
                     </div>
-                  )}
+                  </CollapsibleContent>
                 </div>
+              </Collapsible>
+            </div>
+          )}
 
-                {accountId && !showNewAccount && (
+          {step === 3 && (
+            <div className="space-y-3">
+              <div className="font-medium text-foreground">当前配置摘要</div>
+              <ItemGroup>
+                <Item>
+                  <ItemContent>
+                    <ItemTitle>沟通平台</ItemTitle>
+                    <ItemDescription>
+                      {selectedProvider === 'none'
+                        ? '仅本地对话（不连接外部 IM）'
+                        : providerMeta?.name || selectedProvider}
+                    </ItemDescription>
+                  </ItemContent>
+                  <ItemActions>
+                    <Button type="button" variant="ghost" size="xs" onClick={() => setStep(0)}>
+                      修改
+                    </Button>
+                  </ItemActions>
+                </Item>
+
+                {selectedProvider !== 'none' && (
                   <>
-                    {/* Step 3: Target channel */}
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="font-medium">目标频道 / 会话</label>
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            type="button"
-                            variant="link"
-                            size="xs"
-                            className="h-auto p-0 text-[11px]"
-                            onClick={() => setShowManualChannel((v) => !v)}
-                          >
-                            {showManualChannel ? '改从列表选择' : '手动填写 ID'}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            className="h-6 w-6"
-                            disabled={loadingTargets}
-                            onClick={() => void loadTargets(accountId)}
-                            title="刷新频道列表"
-                          >
-                            <RefreshCw
-                              className={`h-3 w-3 ${loadingTargets ? 'animate-spin' : ''}`}
-                            />
-                          </Button>
-                        </div>
-                      </div>
+                    <Item>
+                      <ItemContent>
+                        <ItemTitle>连接账号</ItemTitle>
+                        <ItemDescription>
+                          {selectedAccount
+                            ? `${selectedAccount.label} (${selectedAccount.tokenMask || selectedAccount.accountName})`
+                            : accountId || '未选择'}
+                        </ItemDescription>
+                      </ItemContent>
+                      <ItemActions>
+                        <Button type="button" variant="ghost" size="xs" onClick={() => setStep(1)}>
+                          修改
+                        </Button>
+                      </ItemActions>
+                    </Item>
 
-                      {!showManualChannel ? (
-                        <Select
-                          value={channelId || undefined}
-                          onValueChange={(val) => {
-                            setChannelId(val);
-                            const found = targets.find((t) => t.id === val);
-                            if (found) setChannelName(found.name);
-                          }}
-                          disabled={loadingTargets}
-                        >
-                          <SelectTrigger>
-                            <SelectValue
-                              placeholder={
-                                loadingTargets ? '正在拉取频道列表...' : '选择一个频道'
-                              }
-                            />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {targets.map((t) => (
-                              <SelectItem key={t.id} value={t.id}>
-                                #{t.name} {t.isMember ? '(已进群)' : '(未邀进群)'}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      ) : (
-                        <Input
-                          value={manualChannelInput}
-                          onChange={(e) => setManualChannelInput(e.target.value)}
-                          placeholder="填写频道 ID (如 C01234567)"
-                          className="font-mono"
-                        />
-                      )}
-                    </div>
+                    <Item>
+                      <ItemContent>
+                        <ItemTitle>目标频道与唤醒规则</ItemTitle>
+                        <ItemDescription className="truncate">
+                          {selectedTargetDisplay} | {triggerRuleLabel}
+                        </ItemDescription>
+                      </ItemContent>
+                      <ItemActions>
+                        <Button type="button" variant="ghost" size="xs" onClick={() => setStep(2)}>
+                          修改
+                        </Button>
+                      </ItemActions>
+                    </Item>
 
-                    {/* Step 4: Trigger mode & escalation notify */}
-                    <div className="space-y-1.5">
-                      <label className="font-medium">消息唤醒 Control 规则</label>
-                      <Select
-                        value={triggerMode}
-                        onValueChange={(v) => setTriggerMode(v as 'mention' | 'keyword' | 'all')}
-                      >
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="mention">仅 @提及或私聊时唤醒（推荐）</SelectItem>
-                          <SelectItem value="keyword">包含关键词或 @提及时唤醒</SelectItem>
-                          <SelectItem value="all">频道内所有非机器人自身消息</SelectItem>
-                        </SelectContent>
-                      </Select>
-
-                      {triggerMode === 'keyword' && (
-                        <Input
-                          value={keywordsCsv}
-                          onChange={(e) => setKeywordsCsv(e.target.value)}
-                          placeholder="关键词 (逗号分隔，如: 阻塞, 审批, 发布)"
-                        />
-                      )}
-                    </div>
-
-                    <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-                      <div className="space-y-0.5">
-                        <div className="font-medium">阻塞 / 审批提醒联动</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          遇到 stage:blocked 或合并审批时提示 Control 同步向该渠道汇报
-                        </div>
-                      </div>
-                      <Switch
-                        checked={notifyOnEscalation}
-                        onCheckedChange={setNotifyOnEscalation}
-                      />
-                    </div>
-
-                    <div className="flex justify-end">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={!effectiveChannelId || testing}
-                        onClick={() => void handleTestSend()}
-                      >
-                        <Send className="h-3 w-3" />
-                        <span>{testing ? '发送中...' : '发送测试消息'}</span>
-                      </Button>
-                    </div>
+                    <Item>
+                      <ItemContent>
+                        <ItemTitle>传输与提醒设置</ItemTitle>
+                        <ItemDescription>
+                          {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'} | 轮询{' '}
+                          {resolvedPollSec}s | 阻塞提醒{notifyOnEscalation ? '已开启' : '已关闭'}
+                        </ItemDescription>
+                      </ItemContent>
+                      <ItemActions>
+                        <Button type="button" variant="ghost" size="xs" onClick={() => setStep(2)}>
+                          修改
+                        </Button>
+                      </ItemActions>
+                    </Item>
                   </>
                 )}
-              </div>
-            </>
+              </ItemGroup>
+
+              {selectedProvider !== 'none' && (
+                <Alert variant="info">
+                  <MessageCircle />
+                  <AlertDescription>
+                    建议先发送一条测试消息确认机器人已进群且权限正常，再点击「保存」。
+                  </AlertDescription>
+                </Alert>
+              )}
+            </div>
           )}
         </div>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
-            取消
-          </Button>
-          <Button disabled={!canSave} onClick={() => void handleSave()}>
-            {saving ? '保存中...' : '保存设置'}
-          </Button>
+        <DialogFooter className="justify-between">
+          <div>
+            {step > 0 && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setDialogError('');
+                  setStep((s) => (s > 0 ? ((s - 1) as 0 | 1 | 2 | 3) : 0));
+                }}
+              >
+                上一步
+              </Button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {step === 0 && (
+              <>
+                <Button type="button" variant="outline" onClick={onClose}>
+                  取消
+                </Button>
+                {selectedProvider === 'none' ? (
+                  <Button disabled={saving} onClick={() => void handleSave()}>
+                    {saving ? '保存中...' : '保存'}
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      setDialogError('');
+                      setStep(1);
+                    }}
+                  >
+                    下一步
+                  </Button>
+                )}
+              </>
+            )}
+
+            {step === 1 && (
+              <>
+                <Button type="button" variant="outline" onClick={onClose}>
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  disabled={!accountId || showNewAccount}
+                  onClick={() => {
+                    setDialogError('');
+                    setStep(2);
+                  }}
+                >
+                  下一步
+                </Button>
+              </>
+            )}
+
+            {step === 2 && (
+              <>
+                <Button type="button" variant="outline" onClick={onClose}>
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  disabled={!effectiveChannelId}
+                  onClick={() => {
+                    setDialogError('');
+                    setStep(3);
+                  }}
+                >
+                  下一步
+                </Button>
+              </>
+            )}
+
+            {step === 3 && (
+              <>
+                {selectedProvider !== 'none' && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!effectiveChannelId || testing || saving}
+                    onClick={() => void handleTestSend()}
+                  >
+                    <Send className="h-3 w-3" />
+                    <span>{testing ? '发送中...' : '发送测试消息'}</span>
+                  </Button>
+                )}
+                <Button disabled={!canSave} onClick={() => void handleSave()}>
+                  {saving ? '保存中...' : '保存'}
+                </Button>
+              </>
+            )}
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

@@ -1,0 +1,342 @@
+import * as React from 'react';
+import { ExternalLink, Lock, RefreshCw, Send, ShieldAlert } from 'lucide-react';
+import type { DispatchLogItem, SubscriptionConfig, TaskEvent, TaskItem } from '@/types';
+import { getDispatchStatusMeta } from '@/lib/status';
+import { formatTimeAgo } from '@/lib/utils';
+import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty';
+import { Textarea } from '@/components/ui/input';
+import { Item, ItemContent, ItemGroup } from '@/components/ui/item';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
+
+interface TaskSheetProps {
+  task: TaskItem | null;
+  events: TaskEvent[];
+  taskLogs: DispatchLogItem[];
+  subscriptions: SubscriptionConfig[];
+  triggerSubId: string;
+  triggerSlot: string;
+  dryRunResult: any;
+  busy: boolean;
+  onChangeTriggerSubId: (id: string) => void;
+  onChangeTriggerSlot: (slot: string) => void;
+  onClose: () => void;
+  onRefreshTask: (task: TaskItem) => void;
+  onTriggerDispatch: (dryRun: boolean) => Promise<void>;
+  onPostComment: (body: string) => Promise<boolean>;
+}
+
+export function TaskSheet({
+  task,
+  events,
+  taskLogs,
+  subscriptions,
+  triggerSubId,
+  triggerSlot,
+  dryRunResult,
+  busy,
+  onChangeTriggerSubId,
+  onChangeTriggerSlot,
+  onClose,
+  onRefreshTask,
+  onTriggerDispatch,
+  onPostComment,
+}: TaskSheetProps) {
+  const [innerTab, setInnerTab] = React.useState<'details' | 'timeline'>('details');
+  const [replyText, setReplyText] = React.useState('');
+  const [dispatchOpen, setDispatchOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    setInnerTab('details');
+    setReplyText('');
+    setDispatchOpen(false);
+  }, [task?.repo, task?.number]);
+
+  const leaseEntries = Object.entries(task?.active_leases || {});
+
+  const handleConfirmSend = async () => {
+    const clean = replyText.trim();
+    if (!clean) return;
+    const ok = await onPostComment(clean);
+    if (ok) {
+      setReplyText('');
+    }
+  };
+
+  return (
+    <>
+      <Sheet open={Boolean(task)} onOpenChange={(open) => !open && onClose()}>
+        <SheetContent className="max-w-xl">
+          <SheetHeader>
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 space-y-1">
+                <SheetTitle className="flex items-center gap-1.5 leading-snug">
+                  <span className="font-mono text-muted-foreground">#{task?.number}</span>
+                  <span className="truncate">{task?.title}</span>
+                </SheetTitle>
+                <SheetDescription>
+                  {task?.repo} | {task?.stage || '无阶段标签'} | {task?.priority || '未分级'}
+                </SheetDescription>
+              </div>
+
+              {task && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={busy}
+                        onClick={() => onRefreshTask(task)}
+                        aria-label="刷新任务详情"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>刷新任务详情</TooltipContent>
+                  </Tooltip>
+
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon" asChild>
+                        <a
+                          href={task.html_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label="在 GitHub 打开"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>在 GitHub 打开</TooltipContent>
+                  </Tooltip>
+                </div>
+              )}
+            </div>
+          </SheetHeader>
+
+          {task && (
+            <>
+              <Tabs
+                value={innerTab}
+                onValueChange={(v) => setInnerTab(v as 'details' | 'timeline')}
+                className="flex min-h-0 flex-1 flex-col"
+              >
+                <TabsList>
+                  <TabsTrigger value="details">详情</TabsTrigger>
+                  <TabsTrigger value="timeline">动态 ({events.length})</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="details" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <SheetBody className="space-y-3 text-xs">
+                    {task.has_human_override && (
+                      <Alert variant="destructive">
+                        <ShieldAlert />
+                        <div>
+                          <AlertTitle>检测到 factory:human-override</AlertTitle>
+                          <AlertDescription>
+                            已标记人工介入覆盖，自动调度将遵循人工指令优先。
+                          </AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
+                    {leaseEntries.length > 0 && (
+                      <Alert variant="warning">
+                        <Lock />
+                        <div>
+                          <AlertTitle>活跃租约锁 ({leaseEntries.length})</AlertTitle>
+                          <AlertDescription className="space-y-0.5 font-mono text-[11px]">
+                            {leaseEntries.map(([slot, l]) => (
+                              <div key={slot}>
+                                slot={slot} | unit={l.unit || '-'} | nonce={l.nonce || '-'} | expires={l.expiresAt || '-'}
+                              </div>
+                            ))}
+                          </AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-muted-foreground">正文描述</div>
+                      <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed text-foreground">
+                        {task.body || '(无正文描述)'}
+                      </pre>
+                    </div>
+
+                    {task.labels.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">标签</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {task.labels.map((lbl) => (
+                            <Badge key={lbl} variant="secondary" className="font-mono">
+                              {lbl}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </SheetBody>
+                </TabsContent>
+
+                <TabsContent value="timeline" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  <SheetBody className="space-y-4 text-xs">
+                    {/* Comments */}
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-muted-foreground">
+                        时间线评论 ({events.length})
+                      </div>
+                      {events.length === 0 ? (
+                        <EmptyState title="暂无评论记录" className="py-5" />
+                      ) : (
+                        <ItemGroup>
+                          {events.map((ev) => (
+                            <Item key={ev.event_uid} className="items-start">
+                              <ItemContent className="space-y-1">
+                                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                                  <span className="font-medium text-foreground">
+                                    @{ev.author_login} ({ev.event_type}
+                                    {ev.review_state ? `/${ev.review_state}` : ''})
+                                  </span>
+                                  <span>{ev.created_at_iso}</span>
+                                </div>
+                                <pre className="whitespace-pre-wrap text-xs leading-relaxed">
+                                  {ev.body}
+                                </pre>
+                              </ItemContent>
+                            </Item>
+                          ))}
+                        </ItemGroup>
+                      )}
+                    </div>
+
+                    {/* Per-task Dispatch Logs */}
+                    {taskLogs.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">
+                          本任务调度历史 ({taskLogs.length})
+                        </div>
+                        <ItemGroup>
+                          {taskLogs.map((log) => {
+                            const st = getDispatchStatusMeta(log.status);
+                            return (
+                              <Item key={log.id} className="items-start">
+                                <ItemContent className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5">
+                                      <Badge variant={st.variant}>{st.label}</Badge>
+                                      <span className="font-medium">
+                                        {log.unit || log.subscription_id} ({log.slot})
+                                      </span>
+                                    </div>
+                                    <span className="text-[11px] text-muted-foreground">
+                                      {log.model_used || log.model_requested} |{' '}
+                                      {formatTimeAgo(log.updated_at)}
+                                    </span>
+                                  </div>
+                                  {log.detail && (
+                                    <div className="truncate text-[11px] text-muted-foreground">
+                                      {log.detail}
+                                    </div>
+                                  )}
+                                </ItemContent>
+                              </Item>
+                            );
+                          })}
+                        </ItemGroup>
+                      </div>
+                    )}
+
+                    {/* Reply Composer */}
+                    <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+                      <div className="text-xs font-medium text-muted-foreground">回复到 GitHub</div>
+                      <Textarea
+                        rows={3}
+                        value={replyText}
+                        onChange={(e) => setReplyText(e.target.value)}
+                        placeholder="输入要发送到该 Issue 或 PR 的评论..."
+                      />
+                      <div className="flex justify-end">
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={!replyText.trim() || busy}
+                            >
+                              <Send className="h-3 w-3" />
+                              <span>发送评论</span>
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>确认发送到 GitHub？</AlertDialogTitle>
+                              <AlertDialogDescription>
+                                将在 {task.repo} #{task.number} 下公开发布该评论。
+                              </AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>取消</AlertDialogCancel>
+                              <AlertDialogAction onClick={() => void handleConfirmSend()}>
+                                确认发送
+                              </AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      </div>
+                    </div>
+                  </SheetBody>
+                </TabsContent>
+              </Tabs>
+
+              <SheetFooter>
+                <Button size="sm" onClick={() => setDispatchOpen(true)}>
+                  派发...
+                </Button>
+              </SheetFooter>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
+
+      <DispatchTaskDialog
+        open={dispatchOpen}
+        task={task}
+        subscriptions={subscriptions}
+        triggerSubId={triggerSubId}
+        triggerSlot={triggerSlot}
+        dryRunResult={dryRunResult}
+        busy={busy}
+        onChangeTriggerSubId={onChangeTriggerSubId}
+        onChangeTriggerSlot={onChangeTriggerSlot}
+        onClose={() => setDispatchOpen(false)}
+        onTriggerDispatch={onTriggerDispatch}
+      />
+    </>
+  );
+}

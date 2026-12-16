@@ -1,0 +1,324 @@
+import { Cpu, MessageCircle, Monitor } from 'lucide-react';
+import type {
+  BindingWaitState,
+  BindWindowTarget,
+  OccupancyItem,
+  SubscriptionConfig,
+} from '@/types';
+import { getRoleReadiness } from '@/lib/status';
+import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
+import { RoleSettingsForm } from '@/components/RoleSettingsForm';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from '@/components/ui/item';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { Spinner } from '@/components/ui/spinner';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+
+interface RoleDetailSheetProps {
+  sub: SubscriptionConfig | null;
+  repos: string[];
+  occupancies: OccupancyItem[];
+  conversationTitles: Record<string, string>;
+  bindingWait: BindingWaitState | null;
+  activeTab: 'overview' | 'settings';
+  onTabChange: (tab: 'overview' | 'settings') => void;
+  onClose: () => void;
+  onOpenBindDialog: (target: BindWindowTarget) => void;
+  onOpenHumanChannel: (sub: SubscriptionConfig) => void;
+  onSaveSub: (sub: SubscriptionConfig) => Promise<void>;
+  onDeleteSub: (subscriptionId: string) => Promise<void>;
+}
+
+export function RoleDetailSheet({
+  sub,
+  repos,
+  occupancies,
+  conversationTitles,
+  bindingWait,
+  activeTab,
+  onTabChange,
+  onClose,
+  onOpenBindDialog,
+  onOpenHumanChannel,
+  onSaveSub,
+  onDeleteSub,
+}: RoleDetailSheetProps) {
+  const isNewRole = Boolean(sub && !sub.id);
+  const readiness = sub ? getRoleReadiness(sub, bindingWait) : null;
+  const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
+
+  const getWindowTitle = (convId?: string) => {
+    if (!convId) return '';
+    return conversationTitles?.[convId] || convId.slice(0, 8);
+  };
+
+  return (
+    <Sheet open={Boolean(sub)} onOpenChange={(open) => !open && onClose()}>
+      <SheetContent>
+        <SheetHeader>
+          <div className="flex items-center gap-2">
+            <SheetTitle>{isNewRole ? '新增自定义角色' : sub?.name}</SheetTitle>
+            {!isNewRole && readiness && (
+              <Badge variant={readiness.variant}>{readiness.label}</Badge>
+            )}
+          </div>
+          <SheetDescription>
+            {isNewRole
+              ? '配置新角色的仓库、路由模式与标签匹配规则。'
+              : roleDesc || '查看窗口绑定、触发条件与角色设置。'}
+          </SheetDescription>
+        </SheetHeader>
+
+        {sub && isNewRole && (
+          <RoleSettingsForm
+            sub={sub}
+            repos={repos}
+            onSave={onSaveSub}
+            onDelete={onDeleteSub}
+          />
+        )}
+
+        {sub && !isNewRole && (
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => onTabChange(v as 'overview' | 'settings')}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <TabsList>
+              <TabsTrigger value="overview">概览</TabsTrigger>
+              <TabsTrigger value="settings">设置</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="overview" className="flex flex-1 flex-col overflow-hidden">
+              <SheetBody className="space-y-4 text-xs">
+                {/* Section 1: Receive Window */}
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">接收窗口</div>
+
+                  {sub.routeMode === 'pool' ? (
+                    <ItemGroup>
+                      {sub.poolMembers.map((m) => {
+                        const busyOcc = occupancies.filter(
+                          (o) => o.subscription_id === sub.id && o.member_id === m.memberId
+                        );
+                        const isBindingMember =
+                          bindingWait?.subscriptionId === sub.id &&
+                          bindingWait.memberId === m.memberId;
+                        const isEphemMember = m.windowMode === 'ephemeral' && !m.conversationId;
+                        const isBoundMember = Boolean(m.conversationId);
+                        const needsBind =
+                          m.enabled !== false && !isEphemMember && !isBoundMember;
+
+                        return (
+                          <Item key={m.memberId}>
+                            <ItemMedia>
+                              <Cpu className="h-3.5 w-3.5" />
+                            </ItemMedia>
+                            <ItemContent>
+                              <ItemTitle>
+                                <span>{m.unit}</span>
+                                <Badge
+                                  variant={
+                                    busyOcc.length >= m.maxConcurrent ? 'warning' : 'success'
+                                  }
+                                >
+                                  {busyOcc.length >= m.maxConcurrent
+                                    ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
+                                    : `空闲 ${busyOcc.length}/${m.maxConcurrent}`}
+                                </Badge>
+                              </ItemTitle>
+                              <ItemDescription>
+                                {isBindingMember ? (
+                                  <span className="inline-flex items-center gap-1">
+                                    <Spinner className="h-3 w-3" />
+                                    <span>等待绑定完成...</span>
+                                  </span>
+                                ) : isBoundMember ? (
+                                  `固定窗口: ${getWindowTitle(m.conversationId)}`
+                                ) : isEphemMember ? (
+                                  '自动新开窗口（免绑定）'
+                                ) : (
+                                  '待绑定窗口'
+                                )}
+                              </ItemDescription>
+                            </ItemContent>
+                            <ItemActions>
+                              <Button
+                                size="xs"
+                                variant={needsBind ? 'default' : 'outline'}
+                                onClick={() =>
+                                  onOpenBindDialog({
+                                    subscriptionId: sub.id,
+                                    memberId: m.memberId,
+                                    label: m.unit,
+                                    currentMode: isEphemMember ? 'ephemeral' : 'bound',
+                                    currentConvId: m.conversationId,
+                                  })
+                                }
+                              >
+                                {needsBind ? '绑定' : '更换'}
+                              </Button>
+                            </ItemActions>
+                          </Item>
+                        );
+                      })}
+                    </ItemGroup>
+                  ) : (
+                    <ItemGroup>
+                      <Item>
+                        <ItemMedia>
+                          <Monitor className="h-3.5 w-3.5" />
+                        </ItemMedia>
+                        <ItemContent>
+                          <ItemTitle>
+                            <span>
+                              {sub.routeMode === 'ephemeral'
+                                ? '自动新开窗口（免绑定）'
+                                : sub.routeMode === 'active-pane'
+                                  ? '当前侧栏认领 (active-pane)'
+                                  : sub.routeMode === 'notify-only'
+                                    ? '仅桌面通知 (notify-only)'
+                                    : sub.conversationId
+                                      ? '固定对话窗口'
+                                      : '待绑定接收窗口'}
+                            </span>
+                          </ItemTitle>
+                          <ItemDescription>
+                            {bindingWait?.subscriptionId === sub.id && !bindingWait.memberId ? (
+                              <span className="inline-flex items-center gap-1">
+                                <Spinner className="h-3 w-3" />
+                                <span>等待当前对话完成绑定...</span>
+                              </span>
+                            ) : sub.routeMode === 'per-role' && sub.conversationId ? (
+                              getWindowTitle(sub.conversationId)
+                            ) : sub.routeMode === 'ephemeral' ? (
+                              '每次来活自动创建独立对话'
+                            ) : (
+                              '点击右侧设置或更换目标窗口'
+                            )}
+                          </ItemDescription>
+                        </ItemContent>
+                        {(sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral') && (
+                          <ItemActions>
+                            <Button
+                              size="xs"
+                              variant={
+                                sub.routeMode === 'per-role' && !sub.conversationId
+                                  ? 'default'
+                                  : 'outline'
+                              }
+                              onClick={() =>
+                                onOpenBindDialog({
+                                  subscriptionId: sub.id,
+                                  memberId: '',
+                                  label: sub.name,
+                                  currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
+                                  currentConvId: sub.conversationId,
+                                })
+                              }
+                            >
+                              更换
+                            </Button>
+                          </ItemActions>
+                        )}
+                      </Item>
+                    </ItemGroup>
+                  )}
+                </div>
+
+                {/* Section 2: Trigger Summary */}
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">触发条件</div>
+                  <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                    {formatTriggerSummary(sub)}
+                  </div>
+                </div>
+
+                {/* Section 3: Control-only External Human Channel */}
+                {sub.role === 'control' && (() => {
+                  const ch = sub.humanChannel;
+                  const chEnabled = Boolean(ch?.enabled && ch?.provider && ch?.channelId);
+                  const triggerLabel =
+                    ch?.triggerMode === 'all'
+                      ? '全部消息'
+                      : ch?.triggerMode === 'keyword'
+                        ? '关键词'
+                        : '@提及';
+
+                  return (
+                    <div className="space-y-1.5">
+                      <div className="text-xs font-medium text-muted-foreground">人类沟通渠道</div>
+                      <ItemGroup>
+                        <Item>
+                          <ItemMedia>
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </ItemMedia>
+                          <ItemContent>
+                            {chEnabled && ch ? (
+                              <>
+                                <ItemTitle>
+                                  <Badge variant="info" className="uppercase">
+                                    {ch.provider}
+                                  </Badge>
+                                  <span className="truncate font-mono">
+                                    {ch.channelName ? `#${ch.channelName}` : ch.channelId}
+                                  </span>
+                                </ItemTitle>
+                                <ItemDescription>唤醒方式: {triggerLabel}</ItemDescription>
+                              </>
+                            ) : (
+                              <>
+                                <ItemTitle>仅本地对话</ItemTitle>
+                                <ItemDescription>
+                                  尚未连接 Slack 等外部人类沟通渠道
+                                </ItemDescription>
+                              </>
+                            )}
+                          </ItemContent>
+                          <ItemActions>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              onClick={() => onOpenHumanChannel(sub)}
+                            >
+                              配置
+                            </Button>
+                          </ItemActions>
+                        </Item>
+                      </ItemGroup>
+                    </div>
+                  );
+                })()}
+              </SheetBody>
+            </TabsContent>
+
+            <TabsContent value="settings" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <RoleSettingsForm
+                sub={sub}
+                repos={repos}
+                onSave={onSaveSub}
+                onDelete={onDeleteSub}
+              />
+            </TabsContent>
+          </Tabs>
+        )}
+      </SheetContent>
+    </Sheet>
+  );
+}
