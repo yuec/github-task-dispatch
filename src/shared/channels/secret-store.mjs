@@ -62,10 +62,23 @@ export function setChannelSecret(accountId, credsObj, secretsPath = '') {
   const key = String(accountId || '').trim();
   if (!key) throw new Error('accountId is required to save channel secret');
   const all = loadChannelSecrets(secretsPath);
+  const cleaned = {};
+  if (credsObj && typeof credsObj === 'object') {
+    for (const [k, v] of Object.entries(credsObj)) {
+      if (k === 'updatedAt') continue;
+      if (typeof v === 'string') {
+        const trimmed = v.trim();
+        if (k === 'appToken' && !trimmed) continue;
+        cleaned[k] = trimmed;
+      } else if (v !== undefined) {
+        cleaned[k] = v;
+      }
+    }
+  }
   const next = {
     ...all,
     [key]: {
-      ...(credsObj && typeof credsObj === 'object' ? credsObj : {}),
+      ...cleaned,
       updatedAt: Date.now(),
     },
   };

@@ -243,7 +243,14 @@ export async function processDueRetries(
 export async function runTickOnce(
   db,
   cfg,
-  { nowMs = Date.now(), execFn = null, notifyFn = null, skipSync = false, fetchFn } = {}
+  {
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+    skipSync = false,
+    includeChannels = true,
+    fetchFn,
+  } = {}
 ) {
   const auth = await resolveAuthCached(db, { nowMs, execFn });
   const enabledRepos = (cfg.repos || []).filter((r) => r.enabled !== false);
@@ -278,12 +285,15 @@ export async function runTickOnce(
   }
 
   const retryResults = await processDueRetries(db, cfg, { nowMs, execFn, notifyFn });
-  const channelResults = await pollControlChannels(db, cfg, {
-    nowMs,
-    fetchFn,
-    execFn,
-    notifyFn,
-  });
+  const channelResults =
+    includeChannels === false
+      ? []
+      : await pollControlChannels(db, cfg, {
+          nowMs,
+          fetchFn,
+          execFn,
+          notifyFn,
+        });
   const activeOccupancies = db.listActiveOccupancy({ nowMs }).length;
 
   db.setKv(

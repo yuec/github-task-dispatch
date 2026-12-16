@@ -1,86 +1,524 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ChannelSocketManager, pollControlChannels } from '../shared/channels/index.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
+import { getConfigPath } from '../shared/paths.mjs';
 
-let stopping = false;
-let timer = null;
+export function hasActiveControlChannel(cfg) {
+  return (cfg?.subscriptions || []).some(
+    (s) =>
+      s?.enabled !== false &&
+      s?.role === 'control' &&
+      s?.humanChannel?.enabled === true &&
+      Boolean(String(s.humanChannel.provider || '').trim()) &&
+      Boolean(String(s.humanChannel.accountId || '').trim()) &&
+      Boolean(String(s.humanChannel.channelId || '').trim())
+  );
+}
 
-async function loop() {
-  const db = getSharedDb();
-  let nextDelayMs = 30_000;
+function getGithubDelayMs(cfg) {
+  const raw = Number(cfg?.pollIntervalSec ?? 30);
+  const sec = Number.isFinite(raw) ? Math.max(10, Math.min(3600, raw)) : 30;
+  return sec * 1000;
+}
 
+function getChannelDelayMs(cfg) {
+  const raw = Number(cfg?.channelPollIntervalSec ?? 5);
+  const sec = Number.isFinite(raw) ? Math.max(3, Math.min(300, Math.round(raw))) : 5;
+  return sec * 1000;
+}
+
+function readMtimeMs(filePath) {
+  if (!filePath) return null;
   try {
-    const cfg = loadConfig();
-    nextDelayMs = Math.max(10, Number(cfg.pollIntervalSec || 30)) * 1000;
-    await runTickOnce(db, cfg);
-  } catch (err) {
-    try {
-      const nowMs = Date.now();
-      db.setKv(
-        'sidecar_heartbeat',
-        {
-          pid: process.pid,
-          running: true,
-          status: 'error',
-          lastTickAt: nowMs,
-          lastError: String(err?.message || err || 'Unknown daemon error'),
-          updatedAt: nowMs,
-        },
-        nowMs
-      );
-    } catch {
-      // ignore logging error
+    return fs.statSync(filePath).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+function updatePollingRuntimeStatus(db, cfg, results = [], nowMs = Date.now()) {
+  if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
+
+  const activeSubs = (cfg?.subscriptions || []).filter(
+    (s) =>
+      s?.enabled !== false &&
+      s?.role === 'control' &&
+      s?.humanChannel?.enabled === true &&
+      s.humanChannel.provider &&
+      s.humanChannel.accountId &&
+      s.humanChannel.channelId
+  );
+
+  const accountMap = new Map((cfg?.channelAccounts || []).map((a) => [a.id, a]));
+  const resultBySub = new Map((Array.isArray(results) ? results : []).map((r) => [r.subscriptionId, r]));
+
+  const activePollingAccounts = new Map();
+  for (const sub of activeSubs) {
+    const ch = sub.humanChannel;
+    const acct = accountMap.get(ch.accountId);
+    if (acct?.transportMode === 'socket') continue;
+    let entry = activePollingAccounts.get(ch.accountId);
+    if (!entry) {
+      entry = {
+        accountId: ch.accountId,
+        provider: ch.provider,
+        subscriptionIds: [],
+        lastError: '',
+      };
+      activePollingAccounts.set(ch.accountId, entry);
+    }
+    entry.subscriptionIds.push(sub.id);
+    const subRes = resultBySub.get(sub.id);
+    if (subRes?.error && !entry.lastError) {
+      entry.lastError = String(subRes.error);
     }
   }
 
-  if (!stopping) {
-    timer = setTimeout(loop, nextDelayMs);
+  const cur = db.getKv('channel_runtime_status', {}) || {};
+  const next = { ...cur };
+  let changed = false;
+
+  for (const [k, v] of Object.entries(cur)) {
+    if (v?.transportMode === 'polling' && !activePollingAccounts.has(k)) {
+      delete next[k];
+      changed = true;
+    }
+  }
+
+  for (const [accountId, info] of activePollingAccounts.entries()) {
+    const prev = cur[accountId] || {};
+    next[accountId] = {
+      accountId,
+      provider: info.provider,
+      transportMode: 'polling',
+      status: info.lastError ? 'error' : 'polling',
+      lastError: info.lastError,
+      connectedAt: 0,
+      lastEventAt: Number(prev.lastEventAt || 0),
+      lastPollAt: nowMs,
+      nextRetryAt: 0,
+      retryCount: 0,
+      subscriptionIds: info.subscriptionIds,
+      updatedAt: nowMs,
+    };
+    changed = true;
+  }
+
+  if (changed) {
+    db.setKv('channel_runtime_status', next, nowMs);
   }
 }
 
-function shutdown(signal) {
-  stopping = true;
-  if (timer) {
-    clearTimeout(timer);
-    timer = null;
+export function createSidecarRunner({
+  loadConfigFn = loadConfig,
+  getDbFn = getSharedDb,
+  closeDbFn = closeSharedDb,
+  runTickFn = runTickOnce,
+  pollChannelsFn = pollControlChannels,
+  configPath = getConfigPath(),
+  secretsPath = '',
+  configWatchIntervalMs = 3000,
+  socketManager = null,
+  socketManagerFactory = null,
+  SocketManagerClass = ChannelSocketManager,
+  WebSocketCtor = globalThis.WebSocket,
+  fetchFn = globalThis.fetch,
+  execFn = null,
+  notifyFn = null,
+  unrefTimers = false,
+} = {}) {
+  let running = false;
+  let stopping = false;
+  let githubTimer = null;
+  let channelTimer = null;
+  let configWatchTimer = null;
+  let githubTickInFlight = null;
+  let channelTickInFlight = null;
+  let channelTickQueued = false;
+  let lastConfigMtimeMs = null;
+  let currentChannelIntervalMs = 5000;
+  let activeSocketManager = socketManager;
+  let catchUpSignalSeq = 0;
+
+  function ensureSocketManager() {
+    if (activeSocketManager) return activeSocketManager;
+    const db = getDbFn();
+    if (typeof socketManagerFactory === 'function') {
+      activeSocketManager = socketManagerFactory({
+        db,
+        loadConfigFn,
+        secretsPath,
+        WebSocketCtor,
+        fetchFn,
+        execFn,
+        notifyFn,
+        onNeedCatchUp: () => triggerChannelPollNow(),
+      });
+    } else if (SocketManagerClass) {
+      activeSocketManager = new SocketManagerClass({
+        db,
+        loadConfigFn,
+        secretsPath,
+        WebSocketCtor,
+        fetchFn,
+        execFn,
+        notifyFn,
+        onNeedCatchUp: () => triggerChannelPollNow(),
+      });
+    }
+    return activeSocketManager;
   }
-  try {
-    const db = getSharedDb();
-    const nowMs = Date.now();
-    const prev = db.getKv('sidecar_heartbeat', {});
-    db.setKv(
-      'sidecar_heartbeat',
-      {
-        ...prev,
-        running: false,
-        status: 'stopped',
-        stoppedReason: signal,
-        updatedAt: nowMs,
-      },
-      nowMs
-    );
-    closeSharedDb();
-  } catch {
-    // ignore shutdown cleanup errors
+
+  function isSocketActiveForSub(mgr, sub, cursorRow) {
+    if (!mgr || !cursorRow?.cursor) return false;
+    if (mgr.needsCatchUp?.(sub.id)) return false;
+    if (typeof mgr.isSubscriptionSocketActive === 'function') {
+      return Boolean(mgr.isSubscriptionSocketActive(sub.id));
+    }
+    if (typeof mgr.isSubscriptionSocketConnected === 'function') {
+      return Boolean(mgr.isSubscriptionSocketConnected(sub.id));
+    }
+    return false;
   }
-  process.exit(0);
+
+  function scheduleChannelTick(delayMs) {
+    if (stopping || !running) return;
+    if (channelTimer) {
+      clearTimeout(channelTimer);
+      channelTimer = null;
+    }
+    channelTimer = setTimeout(() => {
+      channelTimer = null;
+      void runChannelTick();
+    }, Math.max(0, delayMs));
+    if (unrefTimers) channelTimer.unref?.();
+  }
+
+  function reconcileSocketManager(cfg) {
+    const mgr = ensureSocketManager();
+    if (!mgr) return;
+    if (hasActiveControlChannel(cfg)) {
+      mgr.reconcile?.(cfg);
+    } else {
+      mgr.reconcile?.(cfg);
+      mgr.stop?.();
+    }
+  }
+
+  function reconcileChannelServices(cfg) {
+    if (stopping || !running) return;
+
+    const active = hasActiveControlChannel(cfg);
+    reconcileSocketManager(cfg);
+
+    if (!active) {
+      channelTickQueued = false;
+      if (channelTimer) {
+        clearTimeout(channelTimer);
+        channelTimer = null;
+      }
+      try {
+        updatePollingRuntimeStatus(getDbFn(), cfg, [], Date.now());
+      } catch {
+        // ignore runtime status cleanup error
+      }
+      return;
+    }
+
+    const nextIntervalMs = getChannelDelayMs(cfg);
+    const intervalChanged = nextIntervalMs !== currentChannelIntervalMs;
+    currentChannelIntervalMs = nextIntervalMs;
+
+    if (!channelTickInFlight && !channelTimer) {
+      void runChannelTick();
+    } else if (intervalChanged && channelTimer && !channelTickInFlight) {
+      scheduleChannelTick(nextIntervalMs);
+    }
+  }
+
+  async function runChannelTick() {
+    if (stopping || !running) return;
+    if (channelTickInFlight) {
+      channelTickQueued = true;
+      return channelTickInFlight;
+    }
+
+    if (channelTimer) {
+      clearTimeout(channelTimer);
+      channelTimer = null;
+    }
+
+    let nextDelayMs = currentChannelIntervalMs;
+    let stillActive = false;
+
+    const work = (async () => {
+      try {
+        const db = getDbFn();
+        const cfg = loadConfigFn();
+        nextDelayMs = getChannelDelayMs(cfg);
+        currentChannelIntervalMs = nextDelayMs;
+
+        reconcileSocketManager(cfg);
+
+        if (!hasActiveControlChannel(cfg)) {
+          stillActive = false;
+          updatePollingRuntimeStatus(db, cfg, [], Date.now());
+          return;
+        }
+        stillActive = true;
+
+        const mgr = activeSocketManager;
+        const nowMs = Date.now();
+        const pollStartSeq = catchUpSignalSeq;
+        const prePollCatchUpSnapshot = new Map();
+        for (const s of cfg?.subscriptions || []) {
+          if (!s?.id) continue;
+          prePollCatchUpSnapshot.set(s.id, {
+            needs: Boolean(mgr?.needsCatchUp?.(s.id)),
+            epoch: mgr?.getCatchUpEpoch?.(s.id) ?? 0,
+          });
+        }
+
+        const results = await pollChannelsFn(db, cfg, {
+          nowMs,
+          fetchFn,
+          execFn,
+          notifyFn,
+          secretsPath,
+          shouldSkipSubscriptionPoll: (sub, cursorRow) => isSocketActiveForSub(mgr, sub, cursorRow),
+          onSubscriptionPolled: (sub, result) => {
+            if (!mgr || !result || result.skipped || result.error) return;
+            const snap = prePollCatchUpSnapshot.get(sub.id);
+            const currentEpoch = mgr.getCatchUpEpoch?.(sub.id) ?? 0;
+            if (snap?.needs === true && catchUpSignalSeq === pollStartSeq && currentEpoch === snap.epoch) {
+              mgr.markCatchUpDone?.(sub.id, snap.epoch);
+            }
+          },
+        });
+        updatePollingRuntimeStatus(db, cfg, results, nowMs);
+      } catch {
+        // keep non-overlapping channel polling loop alive across transient errors
+        stillActive = hasActiveControlChannel(loadConfigFn());
+      } finally {
+        channelTickInFlight = null;
+        if (!stopping && running && stillActive) {
+          if (channelTickQueued) {
+            channelTickQueued = false;
+            scheduleChannelTick(0);
+          } else {
+            scheduleChannelTick(nextDelayMs);
+          }
+        } else {
+          channelTickQueued = false;
+        }
+      }
+    })();
+
+    channelTickInFlight = work;
+    return work;
+  }
+
+  function triggerChannelPollNow() {
+    catchUpSignalSeq++;
+    if (stopping || !running) return Promise.resolve();
+    if (channelTickInFlight) {
+      channelTickQueued = true;
+      return channelTickInFlight;
+    }
+    if (channelTimer) {
+      clearTimeout(channelTimer);
+      channelTimer = null;
+    }
+    return runChannelTick();
+  }
+
+  async function runGithubTick() {
+    if (stopping || !running) return;
+    if (githubTickInFlight) return githubTickInFlight;
+
+    if (githubTimer) {
+      clearTimeout(githubTimer);
+      githubTimer = null;
+    }
+
+    let nextDelayMs = 30_000;
+    const work = (async () => {
+      const db = getDbFn();
+      try {
+        const cfg = loadConfigFn();
+        nextDelayMs = getGithubDelayMs(cfg);
+        await runTickFn(db, cfg, {
+          includeChannels: false,
+          fetchFn,
+          execFn,
+          notifyFn,
+        });
+        reconcileChannelServices(loadConfigFn());
+      } catch (err) {
+        try {
+          const nowMs = Date.now();
+          db.setKv(
+            'sidecar_heartbeat',
+            {
+              pid: process.pid,
+              running: true,
+              status: 'error',
+              lastTickAt: nowMs,
+              lastError: String(err?.message || err || 'Unknown daemon error'),
+              updatedAt: nowMs,
+            },
+            nowMs
+          );
+        } catch {
+          // ignore logging error
+        }
+      } finally {
+        githubTickInFlight = null;
+        if (!stopping && running) {
+          githubTimer = setTimeout(() => {
+            githubTimer = null;
+            void runGithubTick();
+          }, nextDelayMs);
+          if (unrefTimers) githubTimer.unref?.();
+        }
+      }
+    })();
+
+    githubTickInFlight = work;
+    return work;
+  }
+
+  function checkConfigChange() {
+    if (stopping || !running) return;
+    const mtimeMs = readMtimeMs(configPath);
+    if (mtimeMs !== lastConfigMtimeMs) {
+      lastConfigMtimeMs = mtimeMs;
+      try {
+        reconcileChannelServices(loadConfigFn());
+      } catch {
+        // ignore config reload errors during watch
+      }
+    }
+  }
+
+  function start() {
+    if (running) return;
+    stopping = false;
+    running = true;
+    lastConfigMtimeMs = readMtimeMs(configPath);
+    ensureSocketManager();
+
+    const initialCfg = loadConfigFn();
+    reconcileChannelServices(initialCfg);
+    void runGithubTick();
+
+    if (configPath && Number(configWatchIntervalMs) > 0) {
+      configWatchTimer = setInterval(checkConfigChange, Math.max(50, Number(configWatchIntervalMs)));
+      configWatchTimer.unref?.();
+    }
+  }
+
+  async function stop({ closeDb = false, writeStoppedHeartbeat = false, stoppedReason = 'stopped' } = {}) {
+    stopping = true;
+    running = false;
+    channelTickQueued = false;
+
+    if (githubTimer) {
+      clearTimeout(githubTimer);
+      githubTimer = null;
+    }
+    if (channelTimer) {
+      clearTimeout(channelTimer);
+      channelTimer = null;
+    }
+    if (configWatchTimer) {
+      clearInterval(configWatchTimer);
+      configWatchTimer = null;
+    }
+
+    activeSocketManager?.stop?.();
+
+    const pending = [githubTickInFlight, channelTickInFlight].filter(Boolean);
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
+    }
+
+    if (writeStoppedHeartbeat) {
+      try {
+        const db = getDbFn();
+        const nowMs = Date.now();
+        const prev = db.getKv('sidecar_heartbeat', {});
+        db.setKv(
+          'sidecar_heartbeat',
+          {
+            ...prev,
+            running: false,
+            status: 'stopped',
+            stoppedReason,
+            updatedAt: nowMs,
+          },
+          nowMs
+        );
+      } catch {
+        // ignore shutdown cleanup errors
+      }
+    }
+
+    if (closeDb) {
+      try {
+        closeDbFn?.();
+      } catch {
+        // ignore db close errors
+      }
+    }
+  }
+
+  return {
+    start,
+    stop,
+    isRunning: () => running,
+    isChannelLoopActive: () => Boolean(channelTimer || channelTickInFlight),
+    getSocketManager: () => activeSocketManager,
+    triggerChannelPollNow,
+    reconcileNow: (cfg = null) => reconcileChannelServices(cfg || loadConfigFn()),
+  };
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+const isMainModule =
+  Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
-const bootDb = getSharedDb();
-bootDb.setKv(
-  'sidecar_heartbeat',
-  {
-    pid: process.pid,
-    running: true,
-    status: 'starting',
-    lastTickAt: 0,
-    lastError: '',
-    updatedAt: Date.now(),
-  },
-  Date.now()
-);
+if (isMainModule) {
+  const runner = createSidecarRunner();
 
-void loop();
+  async function shutdown(signal) {
+    await runner.stop({
+      closeDb: true,
+      writeStoppedHeartbeat: true,
+      stoppedReason: signal,
+    });
+    process.exit(0);
+  }
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+  const bootDb = getSharedDb();
+  bootDb.setKv(
+    'sidecar_heartbeat',
+    {
+      pid: process.pid,
+      running: true,
+      status: 'starting',
+      lastTickAt: 0,
+      lastError: '',
+      updatedAt: Date.now(),
+    },
+    Date.now()
+  );
+
+  runner.start();
+}

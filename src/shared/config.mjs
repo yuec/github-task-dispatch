@@ -103,6 +103,8 @@ export function normalizeChannelAccountConfig(raw = {}) {
   const id = String(raw?.id || '').trim();
   if (!provider || !id) return null;
   const now = Date.now();
+  const rawTransport = String(raw?.transportMode || 'polling').trim().toLowerCase();
+  const transportMode = rawTransport === 'socket' ? 'socket' : 'polling';
   return {
     id,
     provider,
@@ -114,6 +116,9 @@ export function normalizeChannelAccountConfig(raw = {}) {
     accountName: String(raw?.accountName || '').trim(),
     scopes: normalizeStringArray(raw?.scopes),
     tokenMask: String(raw?.tokenMask || '').trim(),
+    transportMode,
+    hasAppToken: Boolean(raw?.hasAppToken),
+    appTokenMask: String(raw?.appTokenMask || '').trim(),
     createdAt: Number(raw?.createdAt || now),
     updatedAt: Number(raw?.updatedAt || now),
   };
@@ -176,6 +181,7 @@ export function createDefaultConfig() {
     version: 1,
     dispatchEnabled: false,
     pollIntervalSec: 30,
+    channelPollIntervalSec: 5,
     defaultModel: 'inherit',
     defaultFallbackModels: [],
     notifyDesktop: true,
@@ -215,10 +221,21 @@ export function normalizeConfig(raw = {}) {
     channelAccounts.push(norm);
   }
 
+  const rawChanSec =
+    raw.channelPollIntervalSec === undefined ||
+    raw.channelPollIntervalSec === null ||
+    raw.channelPollIntervalSec === ''
+      ? NaN
+      : Number(raw.channelPollIntervalSec);
+  const channelPollIntervalSec = Number.isFinite(rawChanSec)
+    ? Math.max(3, Math.min(300, Math.round(rawChanSec)))
+    : base.channelPollIntervalSec;
+
   return {
     version: 1,
     dispatchEnabled: Boolean(raw.dispatchEnabled ?? base.dispatchEnabled),
     pollIntervalSec: Math.max(10, Math.min(3600, Number(raw.pollIntervalSec ?? base.pollIntervalSec))),
+    channelPollIntervalSec,
     defaultModel: String(raw.defaultModel || base.defaultModel).trim() || 'inherit',
     defaultFallbackModels: normalizeStringArray(raw.defaultFallbackModels),
     notifyDesktop: raw.notifyDesktop !== false,

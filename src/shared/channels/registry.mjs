@@ -29,9 +29,11 @@ export class ChannelProviderRegistry {
         threads: false,
         mentions: true,
         channelDiscovery: true,
+        attachments: false,
         ...(provider.capabilities || {}),
       },
       credentialFields: Array.isArray(provider.credentialFields) ? provider.credentialFields : [],
+      onboarding: provider.onboarding || null,
     });
     return this.providers.get(id);
   }
@@ -49,6 +51,7 @@ export class ChannelProviderRegistry {
       description: p.description || '',
       capabilities: { ...p.capabilities },
       credentialFields: p.credentialFields.map((f) => ({ ...f })),
+      onboarding: p.onboarding ? structuredClone(p.onboarding) : null,
     }));
   }
 }

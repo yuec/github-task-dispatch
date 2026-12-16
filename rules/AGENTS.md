@@ -22,5 +22,6 @@ Messages starting with `[GitHub Task Dispatch -> <Unit>]` and ending with `ref: 
 Messages starting with `[GitHub Task Dispatch Channel -> <Unit>]` and ending with `ref: provider=<provider> sub=<subscriptionId> repo=<owner/repo> channel=<channelId> thread=<threadId> msg=<messageId>` are notifications forwarded from a human communication channel linked to Control:
 
 1. Call `gh_dispatch_channel_read(subscriptionId, channelId, threadId, refresh=true)` when full channel or thread context is needed.
-2. Decide whether and what to respond based on the repository context; confirm with the user before posting irreversible or broad announcements.
-3. Reply using `gh_dispatch_channel_send(subscriptionId, channelId, threadId, text)` (supports `dryRun=true` for previewing). Never invent tokens or leak credentials.
+2. When the message lists `Attachments:` with `file_id=<id>`, call `gh_dispatch_channel_read_attachment(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` to inspect images inline (returned as an image content block when within the 4 MiB limit) and retrieve the cached `localPath` (`0o600` local storage). Reuse the inspected screenshot details or `localPath` when creating, triaging, or updating GitHub Issues/PRs.
+3. Decide whether and what to respond based on the repository context; confirm with the user before posting irreversible or broad announcements.
+4. Reply using `gh_dispatch_channel_send(subscriptionId, channelId, threadId, text)` (supports `dryRun=true` for previewing). Never invent tokens or leak credentials.

@@ -23,6 +23,11 @@ Use the `github-task-dispatch` MCP tools (`gh_dispatch_*` and `open_task_dispatc
 ## Control Human Communication Channel (Optional)
 
 - Configure external communication channels (currently **Slack**, extensible via `ChannelProviderRegistry`) selectively on `Control` roles from the UI or `gh_dispatch_channel_list_providers()`.
+- **One-Click Slack App Manifest**: In the Control Channel setup dialog, use the prefilled Slack App Manifest create link (`createAppUrl` / `socketCreateAppUrl`) to bootstrap required Bot Scopes (`channels:read`, `channels:history`, `groups:read`, `groups:history`, `im:read`, `im:history`, `app_mentions:read`, `chat:write`, `users:read`, `files:read`, plus `connections:write` and bot event subscriptions when enabling Socket Mode).
+- **Transport Modes & Independent Channel Polling**:
+  - Control channels poll independently from the 30s GitHub loop at `channelPollIntervalSec` (default `5` seconds, range `3` to `300` seconds, configurable via UI or `gh_dispatch_update_config`).
+  - Optionally enable **Slack Socket Mode** (`transportMode="socket"`) with an App-Level Token (`xapp-...`) stored in `0o600` `channel-secrets.json` for real-time WebSocket event delivery with automatic reconnect and HTTP polling fallback. Inspect live transport health via `gh_dispatch_status()` (`channelRuntimeStatus`) or the UI Logs tab.
+- **Attachments & Screenshots**: When a channel message includes files or screenshots (`Attachments: file_id=...`), call `gh_dispatch_channel_read_attachment(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` to download/cache the file locally (`localPath`) and view inline images (<= 4 MiB) before creating or updating GitHub Issues.
 - When Control needs to read discussion context or send an escalation/decision card to the configured channel, use `gh_dispatch_channel_read(...)` and `gh_dispatch_channel_send(..., dryRun=true)` before posting.
 
 ## Troubleshooting & Safety

@@ -181,12 +181,18 @@ export class DispatchDb {
         direction TEXT DEFAULT 'inbound',
         text TEXT DEFAULT '',
         raw_json TEXT DEFAULT '{}',
+        attachments_json TEXT DEFAULT '[]',
         created_at_ms INTEGER DEFAULT 0,
         PRIMARY KEY (subscription_id, provider, channel_id, message_id)
       );
       CREATE INDEX IF NOT EXISTS idx_channel_messages_lookup
         ON channel_messages (subscription_id, provider, channel_id, created_at_ms);
     `);
+
+    const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
+    if (!cmCols.some((c) => c.name === 'attachments_json')) {
+      this.conn.exec(`ALTER TABLE channel_messages ADD COLUMN attachments_json TEXT DEFAULT '[]'`);
+    }
   }
 
   close() {
@@ -1130,17 +1136,24 @@ export class DispatchDb {
     const stmt = this.conn.prepare(
       `INSERT INTO channel_messages (
          subscription_id, provider, channel_id, message_id, thread_id,
-         sender_id, sender_name, bot_id, is_bot, direction, text, raw_json, created_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         sender_id, sender_name, bot_id, is_bot, direction, text, raw_json, attachments_json, created_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id, provider, channel_id, message_id) DO UPDATE SET
          sender_name = excluded.sender_name,
          text = excluded.text,
-         raw_json = excluded.raw_json`
+         raw_json = excluded.raw_json,
+         attachments_json = CASE
+           WHEN excluded.attachments_json <> '[]' THEN excluded.attachments_json
+           ELSE channel_messages.attachments_json
+         END`
     );
     let inserted = 0;
     this.conn.exec('BEGIN IMMEDIATE');
     try {
       for (const m of messages) {
+        const attachments = Array.isArray(m.attachments)
+          ? m.attachments
+          : parseJsonSafe(m.attachments_json, []);
         stmt.run(
           subscriptionId,
           provider,
@@ -1154,6 +1167,7 @@ export class DispatchDb {
           String(m.direction || 'inbound'),
           String(m.text || ''),
           JSON.stringify(m.raw || {}),
+          JSON.stringify(Array.isArray(attachments) ? attachments : []),
           Number(m.createdAtMs || 0)
         );
         inserted++;
@@ -1195,7 +1209,60 @@ export class DispatchDb {
       ...r,
       is_bot: Boolean(r.is_bot),
       raw: parseJsonSafe(r.raw_json, {}),
+      attachments: parseJsonSafe(r.attachments_json, []),
     }));
+  }
+
+  findChannelAttachment(subscriptionId, fileId, { provider = '', channelId = '', messageId = '' } = {}) {
+    const subId = String(subscriptionId || '').trim();
+    const targetId = String(fileId || '').trim();
+    if (!subId || !targetId) return null;
+
+    const where = [
+      'subscription_id = ?',
+      'attachments_json IS NOT NULL',
+      "attachments_json <> '[]'",
+      "attachments_json <> ''",
+    ];
+    const params = [subId];
+    if (provider) {
+      where.push('provider = ?');
+      params.push(String(provider).trim());
+    }
+    if (channelId) {
+      where.push('channel_id = ?');
+      params.push(String(channelId).trim());
+    }
+    if (messageId) {
+      where.push('message_id = ?');
+      params.push(String(messageId).trim());
+    }
+
+    const rows = this.conn
+      .prepare(
+        `SELECT subscription_id, provider, channel_id, message_id, attachments_json
+         FROM channel_messages
+         WHERE ${where.join(' AND ')}
+         ORDER BY created_at_ms DESC, message_id DESC
+         LIMIT 500`
+      )
+      .all(...params);
+
+    for (const r of rows) {
+      const list = parseJsonSafe(r.attachments_json, []);
+      if (!Array.isArray(list)) continue;
+      const matched = list.find((a) => a && String(a.id || '').trim() === targetId);
+      if (matched) {
+        return {
+          subscriptionId: r.subscription_id,
+          provider: r.provider,
+          channelId: r.channel_id,
+          messageId: r.message_id,
+          attachment: matched,
+        };
+      }
+    }
+    return null;
   }
 }
 

@@ -1,5 +1,16 @@
 import * as React from 'react';
-import { CheckCircle2, MessageCircle, Plus, RefreshCw, Send, Trash2 } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  MessageCircle,
+  Plus,
+  RefreshCw,
+  Send,
+  Settings2,
+  Trash2,
+} from 'lucide-react';
 import type {
   AppState,
   ChannelAccountConfig,
@@ -40,16 +51,24 @@ interface ControlChannelDialogProps {
   subscription: SubscriptionConfig | null;
   providers: ChannelProviderMeta[];
   accounts: ChannelAccountConfig[];
+  channelPollIntervalSec?: number;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (nextState: AppState) => void;
   onClose: () => void;
   onSaved: (summary: string) => void;
 }
 
+function clampChannelPollInterval(val: string | number, fallback = 5): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return Math.max(3, Math.min(300, Math.round(fallback)));
+  return Math.max(3, Math.min(300, Math.round(n)));
+}
+
 export function ControlChannelDialog({
   subscription,
   providers,
   accounts,
+  channelPollIntervalSec = 5,
   callUiTool,
   onStateUpdated,
   onClose,
@@ -62,6 +81,13 @@ export function ControlChannelDialog({
   const [accountLabel, setAccountLabel] = React.useState<string>('');
   const [credValues, setCredValues] = React.useState<Record<string, string>>({});
   const [verifying, setVerifying] = React.useState<boolean>(false);
+
+  const [transportMode, setTransportMode] = React.useState<'polling' | 'socket'>('polling');
+  const [appToken, setAppToken] = React.useState<string>('');
+  const [pollIntervalSecInput, setPollIntervalSecInput] = React.useState<string>(
+    String(clampChannelPollInterval(channelPollIntervalSec, 5))
+  );
+  const [advancedOpen, setAdvancedOpen] = React.useState<boolean>(false);
 
   const [targets, setTargets] = React.useState<TargetChannelItem[]>([]);
   const [loadingTargets, setLoadingTargets] = React.useState<boolean>(false);
@@ -79,12 +105,25 @@ export function ControlChannelDialog({
   const [dialogError, setDialogError] = React.useState<string>('');
   const [dialogInfo, setDialogInfo] = React.useState<string>('');
 
+  const latestAccountsRef = React.useRef(accounts);
+  latestAccountsRef.current = accounts;
+  const latestPollSecRef = React.useRef(channelPollIntervalSec);
+  latestPollSecRef.current = channelPollIntervalSec;
+
   React.useEffect(() => {
     if (!subscription) return;
     const ch = subscription.humanChannel;
     const prov = ch?.enabled && ch?.provider ? ch.provider : 'none';
+    const nextAcctId = ch?.accountId || '';
+    const curAccounts = latestAccountsRef.current;
+    const initialAcct =
+      curAccounts.find((a) => a.id === nextAcctId) ||
+      (prov !== 'none' ? curAccounts.find((a) => a.provider === prov) : undefined) ||
+      null;
+    const initialMode = initialAcct?.transportMode === 'socket' ? 'socket' : 'polling';
+
     setSelectedProvider(prov);
-    setAccountId(ch?.accountId || '');
+    setAccountId(nextAcctId);
     setChannelId(ch?.channelId || '');
     setChannelName(ch?.channelName || '');
     setManualChannelInput(ch?.channelId || '');
@@ -93,6 +132,10 @@ export function ControlChannelDialog({
     setNotifyOnEscalation(ch?.notifyOnEscalation !== false);
     setCredValues({});
     setAccountLabel('');
+    setTransportMode(initialMode);
+    setAppToken('');
+    setPollIntervalSecInput(String(clampChannelPollInterval(latestPollSecRef.current, 5)));
+    setAdvancedOpen(initialMode === 'socket');
     setShowNewAccount(false);
     setShowManualChannel(false);
     setDialogError('');
@@ -109,15 +152,51 @@ export function ControlChannelDialog({
     [accounts, selectedProvider]
   );
 
+  const selectedAccount = React.useMemo(
+    () => providerAccounts.find((a) => a.id === accountId) || null,
+    [providerAccounts, accountId]
+  );
+
   React.useEffect(() => {
     if (selectedProvider === 'none') return;
     if (!accountId && providerAccounts.length > 0) {
-      setAccountId(providerAccounts[0].id);
+      const firstAcct = providerAccounts[0];
+      const nextMode = firstAcct.transportMode === 'socket' ? 'socket' : 'polling';
+      setAccountId(firstAcct.id);
+      setTransportMode(nextMode);
+      setAppToken('');
+      setAdvancedOpen(nextMode === 'socket');
       setShowNewAccount(false);
     } else if (providerAccounts.length === 0) {
       setShowNewAccount(true);
     }
   }, [selectedProvider, providerAccounts, accountId]);
+
+  const handleSelectExistingAccount = (nextAcctId: string) => {
+    setAccountId(nextAcctId);
+    const nextAcct = providerAccounts.find((a) => a.id === nextAcctId) || null;
+    const nextMode = nextAcct?.transportMode === 'socket' ? 'socket' : 'polling';
+    setTransportMode(nextMode);
+    setAppToken('');
+    setAdvancedOpen(nextMode === 'socket');
+  };
+
+  const handleToggleNewAccount = () => {
+    setShowNewAccount((prev) => {
+      const next = !prev;
+      if (next) {
+        setTransportMode('polling');
+        setAppToken('');
+        setAdvancedOpen(false);
+      } else if (selectedAccount) {
+        const nextMode = selectedAccount.transportMode === 'socket' ? 'socket' : 'polling';
+        setTransportMode(nextMode);
+        setAppToken('');
+        setAdvancedOpen(nextMode === 'socket');
+      }
+      return next;
+    });
+  };
 
   const loadTargets = React.useCallback(
     async (acctId: string) => {
@@ -149,22 +228,43 @@ export function ControlChannelDialog({
 
   const handleSaveAccount = async () => {
     if (!providerMeta) return;
+    const trimmedAppToken = appToken.trim();
+    if (transportMode === 'socket') {
+      if (!trimmedAppToken) {
+        setDialogError('Socket Mode 需要填写 App-Level Token (xapp-...)');
+        return;
+      }
+      if (!trimmedAppToken.startsWith('xapp-')) {
+        setDialogError('App-Level Token 须以 xapp- 开头');
+        return;
+      }
+    }
+
     setVerifying(true);
     setDialogError('');
     setDialogInfo('');
     try {
+      const credentialsPayload: Record<string, string> = {
+        ...credValues,
+        ...(transportMode === 'socket' && trimmedAppToken ? { appToken: trimmedAppToken } : {}),
+      };
       const res = await callUiTool('ui_channel_save_account', {
         provider: providerMeta.id,
         label: accountLabel.trim(),
-        credentials: credValues,
+        transportMode,
+        credentials: credentialsPayload,
       });
       if (res?.state) onStateUpdated(res.state);
       const newAcctId = res?.account?.id || '';
+      const savedMode = res?.account?.transportMode === 'socket' ? 'socket' : transportMode;
       if (newAcctId) {
         setAccountId(newAcctId);
         setShowNewAccount(false);
         setCredValues({});
+        setAppToken('');
         setAccountLabel('');
+        setTransportMode(savedMode);
+        setAdvancedOpen(savedMode === 'socket');
         setDialogInfo(
           `验证成功: ${res?.verifyResult?.workspaceName || ''} (${res?.verifyResult?.accountName || ''})`
         );
@@ -225,9 +325,49 @@ export function ControlChannelDialog({
 
   const handleSave = async () => {
     if (!subscription) return;
+    const trimmedAppToken = appToken.trim();
+    const editingExistingAccount =
+      selectedProvider !== 'none' && !showNewAccount && Boolean(selectedAccount);
+    const modeChanged =
+      editingExistingAccount &&
+      transportMode !== (selectedAccount?.transportMode || 'polling');
+    const shouldUpdateAccount =
+      editingExistingAccount && (modeChanged || trimmedAppToken.length > 0);
+
+    if (shouldUpdateAccount) {
+      if (transportMode === 'socket' && !selectedAccount?.hasAppToken && !trimmedAppToken) {
+        setDialogError('切换为 Socket Mode 需要填写 App-Level Token (xapp-...)');
+        return;
+      }
+      if (trimmedAppToken && !trimmedAppToken.startsWith('xapp-')) {
+        setDialogError('App-Level Token 须以 xapp- 开头');
+        return;
+      }
+    }
+
     setSaving(true);
     setDialogError('');
     try {
+      if (shouldUpdateAccount && selectedAccount) {
+        const acctRes = await callUiTool('ui_channel_save_account', {
+          accountRecordId: selectedAccount.id,
+          provider: selectedAccount.provider,
+          label: selectedAccount.label,
+          transportMode,
+          credentials: trimmedAppToken ? { appToken: trimmedAppToken } : {},
+        });
+        if (acctRes?.state) onStateUpdated(acctRes.state);
+      }
+
+      const baselinePoll = clampChannelPollInterval(channelPollIntervalSec, 5);
+      const nextPollSec = clampChannelPollInterval(pollIntervalSecInput, baselinePoll);
+      if (nextPollSec !== baselinePoll) {
+        const toggleRes = await callUiTool('ui_toggle_dispatch', {
+          channelPollIntervalSec: nextPollSec,
+        });
+        if (toggleRes?.state) onStateUpdated(toggleRes.state);
+      }
+
       const payload = await persistConfiguration();
       if (!payload) return;
       onClose();
@@ -270,7 +410,20 @@ export function ControlChannelDialog({
     : channelId.trim() || manualChannelInput.trim();
   const canSave =
     !saving &&
-    (selectedProvider === 'none' || (Boolean(accountId) && Boolean(effectiveChannelId)));
+    (selectedProvider === 'none' ||
+      (!showNewAccount && Boolean(accountId) && Boolean(effectiveChannelId)));
+
+  const onboarding = providerMeta?.onboarding || null;
+  const onboardingUrl = onboarding
+    ? transportMode === 'socket' && onboarding.socketCreateAppUrl
+      ? onboarding.socketCreateAppUrl
+      : onboarding.createAppUrl
+    : '';
+  const onboardingSteps = onboarding
+    ? transportMode === 'socket' && onboarding.socketSteps?.length
+      ? onboarding.socketSteps
+      : onboarding.steps
+    : [];
 
   return (
     <Dialog open={Boolean(subscription)} onOpenChange={(open) => !open && onClose()}>
@@ -359,7 +512,7 @@ export function ControlChannelDialog({
                       type="button"
                       variant="ghost"
                       size="xs"
-                      onClick={() => setShowNewAccount((v) => !v)}
+                      onClick={handleToggleNewAccount}
                     >
                       <Plus className="h-3 w-3" />
                       <span>{showNewAccount ? '使用已有连接' : '新增连接'}</span>
@@ -369,7 +522,7 @@ export function ControlChannelDialog({
 
                 {!showNewAccount && providerAccounts.length > 0 ? (
                   <div className="flex items-center gap-2">
-                    <Select value={accountId || undefined} onValueChange={setAccountId}>
+                    <Select value={accountId || undefined} onValueChange={handleSelectExistingAccount}>
                       <SelectTrigger className="flex-1">
                         <SelectValue placeholder="选择已授权连接" />
                       </SelectTrigger>
@@ -396,6 +549,35 @@ export function ControlChannelDialog({
                   </div>
                 ) : (
                   <div className="space-y-2.5 rounded-md border border-border bg-muted/40 p-3">
+                    {onboarding && onboardingUrl && (
+                      <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-foreground">
+                            快速创建 {providerMeta.name} 应用
+                          </span>
+                          <Badge variant={transportMode === 'socket' ? 'info' : 'secondary'}>
+                            {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'}
+                          </Badge>
+                        </div>
+                        <a
+                          href={onboardingUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-2 text-xs font-medium text-primary-foreground shadow-xs transition-colors hover:bg-primary/90"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                          <span>{onboarding.createAppLabel || '一键创建 Slack App（预填权限）'}</span>
+                        </a>
+                        {onboardingSteps.length > 0 && (
+                          <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-muted-foreground">
+                            {onboardingSteps.map((step, idx) => (
+                              <li key={idx}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+                    )}
+
                     <div className="space-y-1">
                       <label className="text-[11px] font-medium">连接备注名称 (可选)</label>
                       <Input
@@ -404,7 +586,9 @@ export function ControlChannelDialog({
                         placeholder={`如: 工作区 ${providerMeta.name} 机器人`}
                       />
                     </div>
-                    {providerMeta.credentialFields.map((field) => (
+                    {(providerMeta.credentialFields || [])
+                      .filter((field) => field.key !== 'appToken')
+                      .map((field) => (
                       <div key={field.key} className="space-y-1">
                         <label className="text-[11px] font-medium">{field.label}</label>
                         <Input
@@ -433,6 +617,90 @@ export function ControlChannelDialog({
                     </div>
                   </div>
                 )}
+
+                {/* Progressive Disclosure: Advanced Transport & Polling Settings */}
+                <div className="rounded-md border border-border bg-muted/20">
+                  <button
+                    type="button"
+                    aria-expanded={advancedOpen}
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[11px] font-medium transition-colors hover:bg-muted/40"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {advancedOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                      )}
+                      <Settings2 className="h-3.5 w-3.5 text-muted-foreground" />
+                      <span>高级选项: 传输模式与轮询频率</span>
+                    </span>
+                    <span className="text-[10px] text-muted-foreground">
+                      {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'} |{' '}
+                      {clampChannelPollInterval(pollIntervalSecInput, channelPollIntervalSec)}s
+                    </span>
+                  </button>
+
+                  {advancedOpen && (
+                    <div className="space-y-2.5 border-t border-border p-3">
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium">传输模式</label>
+                        <Select
+                          value={transportMode}
+                          onValueChange={(v) => setTransportMode(v as 'polling' | 'socket')}
+                        >
+                          <SelectTrigger>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="polling">HTTP 轮询（默认）</SelectItem>
+                            <SelectItem value="socket">Socket Mode 实时长连接</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
+                      {transportMode === 'socket' && (
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-medium">
+                            App-Level Token (xapp-...)
+                          </label>
+                          <Input
+                            type="password"
+                            value={appToken}
+                            onChange={(e) => setAppToken(e.target.value)}
+                            placeholder={
+                              !showNewAccount && selectedAccount?.hasAppToken
+                                ? `已保存 (${selectedAccount.appTokenMask || 'xapp-...'})，留空保持不变`
+                                : 'xapp-...'
+                            }
+                            className="font-mono"
+                          />
+                          <p className="text-[11px] text-muted-foreground">
+                            在 Slack App 的 Basic Information -&gt; App-Level Tokens 生成，勾选 connections:write 权限。
+                          </p>
+                        </div>
+                      )}
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium">
+                          Control 渠道轮询频率 (秒)
+                        </label>
+                        <Input
+                          type="number"
+                          min={3}
+                          max={300}
+                          value={pollIntervalSecInput}
+                          onChange={(e) => setPollIntervalSecInput(e.target.value)}
+                          placeholder="5"
+                          className="font-mono"
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          范围 3 - 300 秒，默认 5 秒；Socket Mode 重连或异常时将自动按此频率降级轮询。
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
 
                 {accountId && !showNewAccount && (
                   <>

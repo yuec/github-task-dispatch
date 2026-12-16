@@ -72,13 +72,16 @@ export function LogsView({
         </Card>
 
         <Card className="p-3">
-          <div className="text-[11px] text-muted-foreground">轮询周期</div>
-          <div className="mt-1 flex items-center justify-between">
-            <span className="text-sm font-semibold">{state.config.pollIntervalSec}s</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] text-muted-foreground">轮询周期</div>
             <Button variant="outline" size="xs" onClick={onRefreshState}>
               <RefreshCw className="h-3 w-3" />
               <span>刷新</span>
             </Button>
+          </div>
+          <div className="mt-1 space-y-0.5 text-xs font-semibold">
+            <div>GitHub: {state.config.pollIntervalSec}s</div>
+            <div>Control 渠道: {state.config.channelPollIntervalSec ?? 5}s</div>
           </div>
         </Card>
       </div>
@@ -96,23 +99,70 @@ export function LogsView({
           );
           const providerLabel =
             channelProviders.find((p) => p.id === ch.provider)?.name || ch.provider;
+          const account = (state.config.channelAccounts || []).find(
+            (a) => a.id === ch.accountId
+          );
+          const runtime = ch.accountId ? state.channelRuntimeStatus?.[ch.accountId] : undefined;
+          const transportMode =
+            runtime?.transportMode || account?.transportMode || 'polling';
+          const lastError = runtime?.lastError || cursor?.last_error || '';
+
+          let statusBadge: {
+            label: string;
+            variant: 'success' | 'info' | 'warning' | 'destructive' | 'secondary';
+          };
+          if (transportMode === 'socket') {
+            if (runtime?.status === 'connected') {
+              statusBadge = { label: 'Socket 实时已连接', variant: 'success' };
+            } else if (runtime?.status === 'reconnecting' || runtime?.status === 'fallback_polling') {
+              statusBadge = { label: 'Socket 重连中 (已降级轮询)', variant: 'warning' };
+            } else if (runtime?.status === 'error') {
+              statusBadge = { label: 'Socket 异常 (已降级轮询)', variant: 'destructive' };
+            } else if (runtime?.status === 'polling') {
+              statusBadge = { label: '轮询中', variant: 'secondary' };
+            } else {
+              statusBadge = { label: 'Socket 连接中', variant: 'info' };
+            }
+          } else {
+            statusBadge = {
+              label: '轮询中',
+              variant: lastError ? 'warning' : 'success',
+            };
+          }
+
           return (
-            <Card key={sub.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
-              <div className="flex items-center gap-2">
-                <MessageCircle className="h-3.5 w-3.5 text-indigo-500" />
-                <span className="font-medium">Control 沟通渠道:</span>
-                <Badge variant="info">{providerLabel}</Badge>
-                <span className="font-mono">{ch.channelName ? `#${ch.channelName}` : ch.channelId}</span>
-              </div>
-              <div className="flex items-center gap-2 text-[11px]">
-                {cursor?.last_error ? (
-                  <Badge variant="destructive">{cursor.last_error}</Badge>
-                ) : (
-                  <Badge variant="success">
-                    已连接 {cursor?.last_poll_at ? `(${formatTimeAgo(cursor.last_poll_at)})` : ''}
+            <Card key={sub.id} className="flex flex-col gap-1.5 p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <MessageCircle className="h-3.5 w-3.5 text-indigo-500" />
+                  <span className="font-medium">Control 沟通渠道:</span>
+                  <Badge variant="info">{providerLabel}</Badge>
+                  <span className="font-mono">
+                    {ch.channelName ? `#${ch.channelName}` : ch.channelId}
+                  </span>
+                  <Badge variant={transportMode === 'socket' ? 'info' : 'outline'}>
+                    {transportMode === 'socket' ? 'Socket Mode' : 'HTTP 轮询'}
                   </Badge>
-                )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <Badge variant={statusBadge.variant}>{statusBadge.label}</Badge>
+                  {cursor?.last_poll_at ? (
+                    <span className="text-muted-foreground">
+                      最近轮询: {formatTimeAgo(cursor.last_poll_at)}
+                    </span>
+                  ) : null}
+                  {transportMode === 'socket' && runtime?.lastEventAt ? (
+                    <span className="text-muted-foreground">
+                      最近事件: {formatTimeAgo(runtime.lastEventAt)}
+                    </span>
+                  ) : null}
+                </div>
               </div>
+              {lastError && (
+                <div className="truncate rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[11px] text-destructive">
+                  最近错误: {lastError}
+                </div>
+              )}
             </Card>
           );
         })}

@@ -12,6 +12,7 @@ import {
   getChannelSecret,
   listChannelProviders,
   maskSecret,
+  readControlChannelAttachment,
   readControlChannelHistory,
   sendControlChannelMessage,
   setChannelSecret,
@@ -281,6 +282,7 @@ function buildUiState(
   const channelCursors = subIds.size
     ? db.listChannelCursors().filter((c) => subIds.has(c.subscription_id))
     : [];
+  const channelRuntimeStatus = db.getKv('channel_runtime_status', {}) || {};
 
   return {
     version: getPluginVersion(),
@@ -291,6 +293,7 @@ function buildUiState(
     lastBindEvent: db.getKv('last_bind_event', null),
     channelProviders: listChannelProviders(),
     channelCursors,
+    channelRuntimeStatus,
     sidecar,
     auth,
     toolchain: getToolchainStatus(),
@@ -454,6 +457,8 @@ server.registerTool(
         version: state.version,
         dispatchEnabled: cfg.dispatchEnabled,
         pollIntervalSec: cfg.pollIntervalSec,
+        channelPollIntervalSec: cfg.channelPollIntervalSec,
+        channelRuntimeStatus: state.channelRuntimeStatus,
         currentConversationId: convId,
         workspaceContext,
         sidecar: state.sidecar,
@@ -1014,6 +1019,7 @@ server.registerTool(
     inputSchema: {
       dispatchEnabled: z.boolean().optional(),
       pollIntervalSec: z.number().optional(),
+      channelPollIntervalSec: z.number().optional(),
       defaultModel: z.string().optional(),
       defaultFallbackModels: z.array(z.string()).optional(),
       notifyDesktop: z.boolean().optional(),
@@ -1026,6 +1032,9 @@ server.registerTool(
       ...cfg,
       ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
       ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+      ...(args.channelPollIntervalSec !== undefined
+        ? { channelPollIntervalSec: args.channelPollIntervalSec }
+        : {}),
       ...(args.defaultModel !== undefined ? { defaultModel: args.defaultModel } : {}),
       ...(args.defaultFallbackModels !== undefined ? { defaultFallbackModels: args.defaultFallbackModels } : {}),
       ...(args.notifyDesktop !== undefined ? { notifyDesktop: args.notifyDesktop } : {}),
@@ -1035,10 +1044,11 @@ server.registerTool(
       {
         dispatchEnabled: saved.dispatchEnabled,
         pollIntervalSec: saved.pollIntervalSec,
+        channelPollIntervalSec: saved.channelPollIntervalSec,
         defaultModel: saved.defaultModel,
         defaultFallbackModels: saved.defaultFallbackModels,
       },
-      `Updated config (dispatchEnabled=${saved.dispatchEnabled}, pollIntervalSec=${saved.pollIntervalSec})`
+      `Updated config (dispatchEnabled=${saved.dispatchEnabled}, pollIntervalSec=${saved.pollIntervalSec}, channelPollIntervalSec=${saved.channelPollIntervalSec})`
     );
   }
 );
@@ -1455,6 +1465,7 @@ server.registerTool(
     inputSchema: {
       dispatchEnabled: z.boolean().optional(),
       pollIntervalSec: z.number().optional(),
+      channelPollIntervalSec: z.number().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -1465,6 +1476,9 @@ server.registerTool(
       ...cfg,
       ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
       ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+      ...(args.channelPollIntervalSec !== undefined
+        ? { channelPollIntervalSec: args.channelPollIntervalSec }
+        : {}),
     });
     const workspaceContext = await detectWorkspaceContext(db);
     return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
@@ -1665,6 +1679,86 @@ server.registerTool(
 );
 
 server.registerTool(
+  'gh_dispatch_channel_read_attachment',
+  {
+    title: 'Read Control Channel Attachment',
+    description:
+      'Download (or read from local cache) a file or image attachment from the external human communication channel bound to a Control role, returning localPath and inline image content when within size limits.',
+    inputSchema: {
+      subscriptionId: z.string().describe('Control subscription ID.'),
+      fileId: z.string().describe('Platform file/attachment ID from the channel message.'),
+      channelId: z.string().optional().describe('Optional channel ID override.'),
+      messageId: z.string().optional().describe('Optional message ID/timestamp to disambiguate attachment.'),
+      refresh: z.boolean().optional().describe('Force re-download from provider, bypassing cache and cached scopes.'),
+      includeBase64: z.boolean().optional().describe('Include inline image content block for images <= 4 MiB (default true).'),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await readControlChannelAttachment(db, cfg, {
+      subscriptionId: args.subscriptionId,
+      fileId: args.fileId,
+      channelId: args.channelId || '',
+      messageId: args.messageId || '',
+      refresh: Boolean(args.refresh),
+    });
+
+    const localPath = res.localPath || res.filePath || '';
+    const wantBase64 = args.includeBase64 !== false;
+    const isInlineReady = Boolean(res.inlineImageIncluded ?? res.inlineImage);
+    const inlineImageIncluded = Boolean(wantBase64 && isInlineReady && res.base64Data);
+    const inlineSkippedReason =
+      res.inlineSkippedReason ||
+      (!wantBase64 && res.isImage
+        ? 'include_base64_false'
+        : res.isImage && !isInlineReady
+          ? 'exceeds_inline_limit'
+          : undefined);
+
+    const structured = {
+      ok: Boolean(res.ok),
+      provider: res.provider,
+      subscriptionId: res.subscriptionId,
+      channelId: res.channelId,
+      fileId: res.fileId,
+      name: res.name,
+      mimeType: res.mimeType,
+      size: res.size,
+      isImage: Boolean(res.isImage),
+      cached: Boolean(res.cached),
+      localPath,
+      sha256: res.sha256,
+      inlineImageIncluded,
+      ...(inlineSkippedReason ? { inlineSkippedReason } : {}),
+    };
+
+    const summaryLines = [
+      `Attachment: ${res.name} (fileId=${res.fileId}, mimeType=${res.mimeType}, size=${res.size} bytes)`,
+      `localPath=${localPath}`,
+      `cached=${Boolean(res.cached)} sha256=${res.sha256} inlineImageIncluded=${inlineImageIncluded}`,
+    ];
+    if (inlineSkippedReason) {
+      summaryLines.push(`inlineSkippedReason=${inlineSkippedReason}`);
+    }
+
+    const content = [{ type: 'text', text: summaryLines.join('\n') }];
+    if (inlineImageIncluded) {
+      content.push({
+        type: 'image',
+        data: res.base64Data,
+        mimeType: res.mimeType,
+      });
+    }
+
+    return {
+      content,
+      structuredContent: structured,
+    };
+  }
+);
+
+server.registerTool(
   'ui_channel_save_account',
   {
     title: 'UI Verify & Save Channel Account',
@@ -1672,8 +1766,9 @@ server.registerTool(
     inputSchema: {
       provider: z.string(),
       label: z.string().optional(),
-      credentials: z.record(z.string()),
+      credentials: z.record(z.string()).optional(),
       accountRecordId: z.string().optional(),
+      transportMode: z.enum(['polling', 'socket']).optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -1682,21 +1777,75 @@ server.registerTool(
     if (!provider) {
       throw new Error(`未注册的沟通平台: ${args.provider}`);
     }
-    const verified = await provider.verifyCredentials(args.credentials || {});
-    const recordId =
-      String(args.accountRecordId || '').trim() ||
-      `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
-
-    setChannelSecret(recordId, args.credentials || {});
-    const firstCredentialVal = Object.values(args.credentials || {})[0] || '';
-
     const db = getSharedDb();
     const cfg = loadConfig();
+    const requestedId = String(args.accountRecordId || '').trim();
+    const existingAccount = requestedId
+      ? (cfg.channelAccounts || []).find((a) => a.id === requestedId) || null
+      : null;
+    const existingSecret = requestedId ? getChannelSecret(requestedId) || {} : {};
+    const incomingCreds =
+      args.credentials && typeof args.credentials === 'object' ? args.credentials : {};
+
+    const effectiveTransportMode =
+      args.transportMode || existingAccount?.transportMode || 'polling';
+
+    const mergedCreds = {};
+    for (const [k, v] of Object.entries(existingSecret)) {
+      if (k === 'updatedAt' || v === undefined || v === null) continue;
+      mergedCreds[k] = String(v).trim();
+    }
+    for (const [k, v] of Object.entries(incomingCreds)) {
+      if (v === undefined || v === null) continue;
+      const trimmed = String(v).trim();
+      if (k === 'appToken') {
+        if (trimmed) {
+          mergedCreds.appToken = trimmed;
+        } else {
+          delete mergedCreds.appToken;
+        }
+      } else if (trimmed) {
+        mergedCreds[k] = trimmed;
+      }
+    }
+
+    const effectiveBotToken = String(mergedCreds.botToken || '').trim();
+    const effectiveAppToken = String(mergedCreds.appToken || '').trim();
+    const isSlackOrBotToken =
+      provider.id === 'slack' ||
+      Object.prototype.hasOwnProperty.call(incomingCreds, 'botToken') ||
+      Object.prototype.hasOwnProperty.call(existingSecret, 'botToken');
+
+    if (isSlackOrBotToken && !effectiveBotToken) {
+      throw new Error('缺少 Bot Token，请填写后再保存');
+    }
+    if (effectiveTransportMode === 'socket') {
+      if (!effectiveAppToken) {
+        throw new Error('Socket Mode 需要填写 App-Level Token (xapp-...)');
+      }
+      if (!effectiveAppToken.startsWith('xapp-')) {
+        throw new Error('Slack App-Level Token 格式无效，应以 xapp- 开头');
+      }
+    }
+
+    const verified = await provider.verifyCredentials(mergedCreds);
+    const recordId = requestedId || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
+
+    setChannelSecret(recordId, mergedCreds);
+    const primaryToken =
+      effectiveBotToken ||
+      Object.entries(mergedCreds)
+        .filter(([k]) => k !== 'appToken')
+        .map(([, v]) => String(v || '').trim())
+        .find(Boolean) ||
+      '';
+
     const { config: nextCfg, account } = upsertChannelAccount(cfg, {
       id: recordId,
       provider: provider.id,
       label:
         String(args.label || '').trim() ||
+        existingAccount?.label ||
         [verified.workspaceName, verified.accountName].filter(Boolean).join(' / ') ||
         provider.name,
       workspaceId: verified.workspaceId || '',
@@ -1705,7 +1854,10 @@ server.registerTool(
       botId: verified.botId || '',
       accountName: verified.accountName || '',
       scopes: verified.scopes || [],
-      tokenMask: maskSecret(firstCredentialVal),
+      tokenMask: maskSecret(primaryToken),
+      transportMode: effectiveTransportMode,
+      hasAppToken: Boolean(effectiveAppToken),
+      appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
     });
     const saved = saveConfig(nextCfg);
     const workspaceContext = await detectWorkspaceContext(db, { extra });

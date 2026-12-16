@@ -769,6 +769,7 @@ export function App() {
         subscription={channelTargetSub}
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
+        channelPollIntervalSec={state.config.channelPollIntervalSec ?? 5}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onClose={() => setChannelTargetSub(null)}

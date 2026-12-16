@@ -51,6 +51,9 @@ export interface ChannelAccountConfig {
   accountName: string;
   scopes: string[];
   tokenMask: string;
+  transportMode?: 'polling' | 'socket';
+  hasAppToken?: boolean;
+  appTokenMask?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -64,6 +67,17 @@ export interface ChannelCredentialField {
   helpText?: string;
 }
 
+export interface ChannelOnboardingMeta {
+  createAppLabel: string;
+  createAppUrl: string;
+  socketCreateAppUrl?: string;
+  requiredBotScopes: string[];
+  appLevelScopes?: string[];
+  socketBotEvents?: string[];
+  steps: string[];
+  socketSteps?: string[];
+}
+
 export interface ChannelProviderMeta {
   id: string;
   name: string;
@@ -75,8 +89,24 @@ export interface ChannelProviderMeta {
     threads: boolean;
     mentions: boolean;
     channelDiscovery: boolean;
+    attachments?: boolean;
   };
   credentialFields: ChannelCredentialField[];
+  onboarding?: ChannelOnboardingMeta | null;
+}
+
+export interface ChannelRuntimeStatus {
+  accountId: string;
+  provider: string;
+  transportMode: 'polling' | 'socket';
+  status: string;
+  lastError: string;
+  connectedAt: number;
+  lastEventAt: number;
+  nextRetryAt: number;
+  retryCount: number;
+  subscriptionIds: string[];
+  updatedAt: number;
 }
 
 export interface ChannelCursorInfo {
@@ -124,6 +154,7 @@ export interface DispatcherConfig {
   version: number;
   dispatchEnabled: boolean;
   pollIntervalSec: number;
+  channelPollIntervalSec?: number;
   defaultModel: string;
   defaultFallbackModels: string[];
   notifyDesktop: boolean;
@@ -266,6 +297,7 @@ export interface AppState {
   lastBindEvent?: BindEventRecord | null;
   channelProviders?: ChannelProviderMeta[];
   channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
   toolchain: {

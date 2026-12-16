@@ -1,7 +1,16 @@
+import path from 'node:path';
 import { executeDispatchTarget } from '../dispatcher.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
+import { compareSlackTs } from './adapters/slack-adapter.mjs';
+import {
+  findCachedAttachment,
+  readCachedAttachment,
+  writeCachedAttachment,
+} from './attachment-cache.mjs';
 import { getChannelProvider } from './registry.mjs';
 import { getChannelSecret } from './secret-store.mjs';
+
+export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -13,6 +22,50 @@ function hasMentionHandle(text, handle) {
   const escaped = escapeRegExp(clean);
   const re = new RegExp(`(?:^|[\\s(\\[{])@${escaped}(?=$|[\\s.,!?:;)\\]\\u3000-\\u303f\\uff00-\\uffef])`, 'i');
   return re.test(text);
+}
+
+function compareChannelCursor(providerId, candidate, current) {
+  const a = String(candidate || '').trim();
+  const b = String(current || '').trim();
+  if (!a) return -1;
+  if (!b) return 1;
+  if (a === b) return 0;
+  if (providerId === 'slack' || (/^\d+(\.\d+)?$/.test(a) && /^\d+(\.\d+)?$/.test(b))) {
+    return compareSlackTs(a, b);
+  }
+  return a > b ? 1 : -1;
+}
+
+function inferMimeTypeFromName(name = '') {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  switch (ext) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.gif':
+      return 'image/gif';
+    case '.webp':
+      return 'image/webp';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.bmp':
+      return 'image/bmp';
+    case '.pdf':
+      return 'application/pdf';
+    case '.json':
+      return 'application/json';
+    case '.md':
+      return 'text/markdown';
+    case '.txt':
+    case '.log':
+      return 'text/plain';
+    case '.csv':
+      return 'text/csv';
+    default:
+      return 'application/octet-stream';
+  }
 }
 
 /**
@@ -29,7 +82,9 @@ export function evaluateInboundChannelMessage(
   if (!subscription?.enabled || !ch?.enabled) {
     return { matched: false, reason: 'disabled' };
   }
-  if (!msg || !msg.channelId || !msg.messageId || !String(msg.text || '').trim()) {
+  const hasText = Boolean(String(msg?.text || '').trim());
+  const hasAttachments = Array.isArray(msg?.attachments) && msg.attachments.length > 0;
+  if (!msg || !msg.channelId || !msg.messageId || (!hasText && !hasAttachments)) {
     return { matched: false, reason: 'empty_or_invalid' };
   }
 
@@ -92,19 +147,51 @@ export function buildControlChannelPrompt({ subscription, provider, msg }) {
   const ch = subscription.humanChannel || {};
   const channelLabel = ch.channelName ? `#${ch.channelName}` : msg.channelId;
   const effectiveThread = msg.threadId || msg.messageId;
+  const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+  const trimmedText = String(msg.text || '').trim();
+  const messageLine =
+    !trimmedText && attachments.length > 0
+      ? 'Message: (no text; see attachments)'
+      : `Message: ${trimmedText}`;
+
   const lines = [
     `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider.name} / ${channelLabel})`,
     `Repo: ${subscription.repo}`,
     `From: ${msg.senderName || msg.senderId || 'human'}`,
-    `Message: ${String(msg.text || '').trim()}`,
+    messageLine,
+  ];
+
+  if (attachments.length > 0) {
+    lines.push('Attachments:');
+    for (const att of attachments) {
+      const fileId = String(att?.id || '').trim();
+      const name = String(att?.name || fileId || 'attachment').trim();
+      const mime = String(att?.mimeType || 'application/octet-stream').trim();
+      const size = Number(att?.size || 0);
+      const type = att?.isImage ? 'image' : 'file';
+      lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
+    }
+  }
+
+  lines.push(
     '',
     'Instructions:',
     `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", refresh=true).`,
     `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
-    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", text="...").`,
+    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", text="...").`
+  );
+
+  if (attachments.length > 0) {
+    lines.push(
+      `4. To inspect or download an attached file or image, call gh_dispatch_channel_read_attachment(subscriptionId="${subscription.id}", fileId="<file_id>", channelId="${msg.channelId}", messageId="${msg.messageId}").`
+    );
+  }
+
+  lines.push(
     '',
-    `ref: provider=${provider.id} sub=${subscription.id} repo=${subscription.repo} channel=${msg.channelId} thread=${effectiveThread} msg=${msg.messageId}`,
-  ];
+    `ref: provider=${provider.id} sub=${subscription.id} repo=${subscription.repo} channel=${msg.channelId} thread=${effectiveThread} msg=${msg.messageId}`
+  );
+
   return lines.join('\n');
 }
 
@@ -127,10 +214,145 @@ function countTrailingBotMessages(db, subscriptionId, providerId, channelId) {
   return count;
 }
 
+export async function dispatchInboundChannelMessage({
+  db,
+  cfg,
+  subscription,
+  account,
+  provider,
+  msg,
+  updateCursor = true,
+  nowMs = Date.now(),
+  execFn = null,
+  notifyFn = null,
+}) {
+  const ch = subscription?.humanChannel || {};
+  const targetChannel = String(msg?.channelId || ch.channelId || '').trim();
+  if (!subscription || !provider || !targetChannel || !msg?.messageId) {
+    return {
+      persisted: false,
+      matched: false,
+      reason: 'invalid_input',
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated: false,
+    };
+  }
+
+  const trailingBotCount = countTrailingBotMessages(db, subscription.id, provider.id, targetChannel);
+
+  db.upsertChannelMessages(subscription.id, provider.id, targetChannel, [
+    {
+      ...msg,
+      channelId: targetChannel,
+      direction: 'inbound',
+    },
+  ]);
+
+  let cursorUpdated = false;
+  if (updateCursor) {
+    const cursorRow = db.getChannelCursor(subscription.id, provider.id, targetChannel);
+    if (!cursorRow?.cursor || compareChannelCursor(provider.id, msg.messageId, cursorRow.cursor) > 0) {
+      db.upsertChannelCursor(subscription.id, provider.id, targetChannel, {
+        cursor: String(msg.messageId),
+        lastPollAt: nowMs,
+        lastError: '',
+        nowMs,
+      });
+      cursorUpdated = true;
+    }
+  }
+
+  const evalRes = evaluateInboundChannelMessage(subscription, account, msg, { trailingBotCount });
+  if (!evalRes.matched) {
+    return {
+      persisted: true,
+      matched: false,
+      reason: evalRes.reason,
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated,
+    };
+  }
+
+  if (cfg?.dispatchEnabled !== true) {
+    return {
+      persisted: true,
+      matched: true,
+      reason: 'dispatch_disabled',
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated,
+    };
+  }
+
+  const synthItem = {
+    repo: subscription.repo,
+    number: 0,
+    kind: 'issue',
+    title: `[${provider.name}] ${ch.channelName ? `#${ch.channelName}` : targetChannel}: ${msg.senderName}`,
+    html_url: '',
+    labels: [],
+  };
+
+  const { targets } = selectDispatchTargets(db, subscription, synthItem, {}, { nowMs, force: true });
+  const target = targets[0];
+  if (!target) {
+    return {
+      persisted: true,
+      matched: true,
+      reason: 'no_target',
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated,
+    };
+  }
+
+  const eventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
+  const promptOverride = buildControlChannelPrompt({
+    subscription,
+    account,
+    provider,
+    msg,
+  });
+
+  const dispatchResult = await executeDispatchTarget(db, cfg, {
+    subscription,
+    target: { ...target, slot: 'channel' },
+    item: synthItem,
+    signals: {},
+    triggerReason: `channel:${provider.id}:${evalRes.reason}`,
+    eventKey,
+    promptOverride,
+    ignoreCooldown: true,
+    trackOccupancy: false,
+    nowMs,
+    execFn,
+    notifyFn,
+  });
+
+  return {
+    persisted: true,
+    matched: true,
+    reason: evalRes.reason,
+    dispatched: Boolean(dispatchResult?.dispatched),
+    dispatchResult,
+    cursorUpdated,
+  };
+}
+
 export async function pollControlChannels(
   db,
   cfg,
-  { nowMs = Date.now(), fetchFn, execFn = null, notifyFn = null, secretsPath = '' } = {}
+  {
+    nowMs = Date.now(),
+    fetchFn,
+    execFn = null,
+    notifyFn = null,
+    secretsPath = '',
+    shouldSkipSubscriptionPoll = null,
+    onSubscriptionPolled = null,
+  } = {}
 ) {
   const results = [];
   const subs = (cfg?.subscriptions || []).filter(
@@ -147,7 +369,20 @@ export async function pollControlChannels(
     const ch = sub.humanChannel;
     const provider = getChannelProvider(ch.provider);
     if (!provider) {
-      results.push({ subscriptionId: sub.id, provider: ch.provider, error: `Unknown provider: ${ch.provider}` });
+      const errRes = { subscriptionId: sub.id, provider: ch.provider, error: `Unknown provider: ${ch.provider}` };
+      results.push(errRes);
+      continue;
+    }
+
+    const cursorRow = db.getChannelCursor(sub.id, provider.id, ch.channelId);
+    if (typeof shouldSkipSubscriptionPoll === 'function' && shouldSkipSubscriptionPoll(sub, cursorRow)) {
+      results.push({
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: ch.channelId,
+        skipped: true,
+        reason: 'socket_active',
+      });
       continue;
     }
 
@@ -159,12 +394,15 @@ export async function pollControlChannels(
         lastError: errMsg,
         nowMs,
       });
-      results.push({ subscriptionId: sub.id, provider: provider.id, error: errMsg });
+      const errRes = { subscriptionId: sub.id, provider: provider.id, channelId: ch.channelId, error: errMsg };
+      results.push(errRes);
+      if (typeof onSubscriptionPolled === 'function') {
+        await onSubscriptionPolled(sub, errRes);
+      }
       continue;
     }
 
     try {
-      const cursorRow = db.getChannelCursor(sub.id, provider.id, ch.channelId);
       const isColdStart = !cursorRow?.cursor;
       const fetched = await provider.fetchMessages(secret, {
         channelId: ch.channelId,
@@ -177,103 +415,83 @@ export async function pollControlChannels(
       const fallbackCursor = String((nowMs / 1000).toFixed(6));
       const nextCursor = fetched?.nextCursor || cursorRow?.cursor || fallbackCursor;
 
-      if (msgs.length > 0) {
-        db.upsertChannelMessages(
-          sub.id,
-          provider.id,
-          ch.channelId,
-          msgs.map((m) => ({
-            ...m,
-            direction: 'inbound',
-          }))
-        );
-      }
-
       // Cold start: seed cursor from current tip without replaying old channel history!
       if (isColdStart) {
+        if (msgs.length > 0) {
+          db.upsertChannelMessages(
+            sub.id,
+            provider.id,
+            ch.channelId,
+            msgs.map((m) => ({
+              ...m,
+              direction: 'inbound',
+            }))
+          );
+        }
         db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
           cursor: nextCursor,
           lastPollAt: nowMs,
           lastError: '',
           nowMs,
         });
-        results.push({
+        const coldRes = {
           subscriptionId: sub.id,
           provider: provider.id,
           channelId: ch.channelId,
           coldStartSeeded: true,
           cachedCount: msgs.length,
           dispatchedCount: 0,
-        });
+        };
+        results.push(coldRes);
+        if (typeof onSubscriptionPolled === 'function') {
+          await onSubscriptionPolled(sub, coldRes);
+        }
         continue;
       }
 
       let dispatchedCount = 0;
-      const trailingBotCount = countTrailingBotMessages(db, sub.id, provider.id, ch.channelId);
-
       for (const msg of msgs) {
-        const evalRes = evaluateInboundChannelMessage(sub, account, msg, { trailingBotCount });
-        if (!evalRes.matched) continue;
-
-        if (cfg.dispatchEnabled !== true) {
-          continue;
-        }
-
-        const synthItem = {
-          repo: sub.repo,
-          number: 0,
-          kind: 'issue',
-          title: `[${provider.name}] ${ch.channelName ? `#${ch.channelName}` : ch.channelId}: ${msg.senderName}`,
-          html_url: '',
-          labels: [],
-        };
-
-        const { targets } = selectDispatchTargets(db, sub, synthItem, {}, { nowMs, force: true });
-        const target = targets[0];
-        if (!target) continue;
-
-        const eventKey = `ch:${provider.id}:${sub.id}:${ch.channelId}:${msg.messageId}`;
-        const promptOverride = buildControlChannelPrompt({
+        const res = await dispatchInboundChannelMessage({
+          db,
+          cfg,
           subscription: sub,
           account,
           provider,
           msg,
-        });
-
-        const dispatchRes = await executeDispatchTarget(db, cfg, {
-          subscription: sub,
-          target: { ...target, slot: 'channel' },
-          item: synthItem,
-          signals: {},
-          triggerReason: `channel:${provider.id}:${evalRes.reason}`,
-          eventKey,
-          promptOverride,
-          ignoreCooldown: true,
-          trackOccupancy: false,
+          updateCursor: false,
           nowMs,
           execFn,
           notifyFn,
         });
-
-        if (dispatchRes?.dispatched) {
+        if (res?.dispatched) {
           dispatchedCount++;
         }
       }
 
+      const latestRow = db.getChannelCursor(sub.id, provider.id, ch.channelId);
+      const effectiveCursor =
+        latestRow?.cursor && compareChannelCursor(provider.id, latestRow.cursor, nextCursor) > 0
+          ? latestRow.cursor
+          : nextCursor;
+
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
-        cursor: nextCursor,
+        cursor: effectiveCursor,
         lastPollAt: nowMs,
         lastError: '',
         nowMs,
       });
 
-      results.push({
+      const okRes = {
         subscriptionId: sub.id,
         provider: provider.id,
         channelId: ch.channelId,
         fetchedCount: msgs.length,
         dispatchedCount,
-      });
+      };
+      results.push(okRes);
+      if (typeof onSubscriptionPolled === 'function') {
+        await onSubscriptionPolled(sub, okRes);
+      }
     } catch (err) {
       const errMsg = String(err?.message || err || 'Channel poll failed').trim();
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
@@ -281,12 +499,16 @@ export async function pollControlChannels(
         lastError: errMsg,
         nowMs,
       });
-      results.push({
+      const errRes = {
         subscriptionId: sub.id,
         provider: provider.id,
         channelId: ch.channelId,
         error: errMsg,
-      });
+      };
+      results.push(errRes);
+      if (typeof onSubscriptionPolled === 'function') {
+        await onSubscriptionPolled(sub, errRes);
+      }
     }
   }
 
@@ -452,5 +674,139 @@ export async function readControlChannelHistory(
     channelId: targetChannel,
     threadId: String(threadId || ''),
     messages: cached,
+  };
+}
+
+export async function readControlChannelAttachment(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    fileId,
+    channelId = '',
+    messageId = '',
+    refresh = false,
+    maxBytes,
+    cacheDir = '',
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+    allowLocalTestServer = false,
+    allowedHosts = [],
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) {
+    throw new Error(`Subscription not found: ${subscriptionId}`);
+  }
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.provider || !ch.accountId) {
+    throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
+  }
+  const cleanFileId = String(fileId || '').trim();
+  if (!cleanFileId) {
+    throw new Error('fileId is required');
+  }
+
+  const provider = getChannelProvider(ch.provider);
+  if (!provider) {
+    throw new Error(`Channel provider not registered: ${ch.provider}`);
+  }
+
+  const dbMatch =
+    db?.findChannelAttachment?.(sub.id, cleanFileId, {
+      provider: provider.id,
+      channelId: String(channelId || '').trim(),
+      messageId: String(messageId || '').trim(),
+    }) || null;
+
+  const targetChannel = String(channelId || dbMatch?.channelId || ch.channelId || '').trim();
+  const targetMessageId = String(messageId || dbMatch?.messageId || '').trim();
+  const attachmentMeta = dbMatch?.attachment || null;
+
+  if (!refresh && targetChannel) {
+    const cachedPath = findCachedAttachment(cacheDir, {
+      provider: provider.id,
+      channelId: targetChannel,
+      fileId: cleanFileId,
+    });
+    if (cachedPath) {
+      const cached = readCachedAttachment(cachedPath);
+      if (cached) {
+        const name = attachmentMeta?.name || cached.name || cleanFileId;
+        const mimeType = attachmentMeta?.mimeType || inferMimeTypeFromName(name);
+        const isImage = Boolean(
+          attachmentMeta?.isImage ?? mimeType.toLowerCase().startsWith('image/')
+        );
+        const inlineImage = isImage && cached.size <= INLINE_IMAGE_MAX_BYTES;
+        return {
+          ok: true,
+          provider: provider.id,
+          subscriptionId: sub.id,
+          channelId: targetChannel,
+          messageId: targetMessageId,
+          fileId: cleanFileId,
+          name,
+          mimeType,
+          size: cached.size,
+          isImage,
+          sha256: cached.sha256,
+          cached: true,
+          filePath: cached.filePath,
+          inlineImage,
+          base64Data: inlineImage ? cached.buffer.toString('base64') : null,
+        };
+      }
+    }
+  }
+
+  if (typeof provider.downloadAttachment !== 'function') {
+    throw new Error(`Channel provider "${provider.id}" does not support attachment downloads`);
+  }
+
+  const secret = getChannelSecret(ch.accountId, secretsPath);
+  if (!secret) {
+    throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
+  }
+  const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+
+  const downloaded = await provider.downloadAttachment(secret, attachmentMeta || cleanFileId, {
+    grantedScopes: refresh ? [] : account?.scopes || [],
+    maxBytes,
+    fetchFn,
+    sleepFn,
+    allowLocalTestServer,
+    allowedHosts,
+  });
+
+  const written = writeCachedAttachment(cacheDir, {
+    provider: provider.id,
+    channelId: targetChannel || 'unknown',
+    fileId: downloaded.id || cleanFileId,
+    name: downloaded.name || cleanFileId,
+    buffer: downloaded.buffer,
+  });
+
+  const isImage = Boolean(
+    downloaded.isImage || String(downloaded.mimeType || '').toLowerCase().startsWith('image/')
+  );
+  const inlineImage = isImage && downloaded.size <= INLINE_IMAGE_MAX_BYTES;
+
+  return {
+    ok: true,
+    provider: provider.id,
+    subscriptionId: sub.id,
+    channelId: targetChannel,
+    messageId: targetMessageId,
+    fileId: downloaded.id || cleanFileId,
+    name: downloaded.name,
+    mimeType: downloaded.mimeType,
+    size: downloaded.size,
+    isImage,
+    sha256: downloaded.sha256 || written.sha256,
+    cached: false,
+    filePath: written.filePath,
+    inlineImage,
+    base64Data: inlineImage ? downloaded.buffer.toString('base64') : null,
   };
 }
