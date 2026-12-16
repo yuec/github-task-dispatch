@@ -1,0 +1,187 @@
+export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
+export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
+
+export interface PoolMemberConfig {
+  memberId: string;
+  unit: string;
+  conversationId: string;
+  model: string;
+  fallbackModels: string[];
+  modelFamily: string;
+  capabilities: string[];
+  maxConcurrent: number;
+  enabled: boolean;
+}
+
+export interface SubscriptionRulesConfig {
+  itemKinds: Array<'issue' | 'pr'>;
+  allLabels: string[];
+  anyLabels: string[];
+  excludeLabels: string[];
+  wakeAgentIds: string[];
+  watchMentions: string[];
+  allowSelfWakeMarkers: boolean;
+  respectLeases: boolean;
+  bestOf2Enabled: boolean;
+  bestOf2Slots: string[];
+}
+
+export interface SubscriptionConfig {
+  id: string;
+  repo: string;
+  name: string;
+  unit: string;
+  role: RoleKind;
+  enabled: boolean;
+  routeMode: RouteMode;
+  conversationId: string;
+  maxConcurrent: number;
+  model: string;
+  fallbackModels: string[];
+  playbookPath: string;
+  promptTemplate: string;
+  cooldownSec: number;
+  rules: SubscriptionRulesConfig;
+  poolMembers: PoolMemberConfig[];
+}
+
+export interface RepoConfig {
+  id: string;
+  repo: string;
+  alias: string;
+  localPath: string;
+  enabled: boolean;
+  factoryConfigPath: string;
+  allowSelfWakeMarkers: boolean;
+}
+
+export interface DispatcherConfig {
+  version: number;
+  dispatchEnabled: boolean;
+  pollIntervalSec: number;
+  defaultModel: string;
+  defaultFallbackModels: string[];
+  notifyDesktop: boolean;
+  defaultOccupancyTtlMin: number;
+  repos: RepoConfig[];
+  subscriptions: SubscriptionConfig[];
+}
+
+export interface LeaseRecord {
+  issue?: number;
+  slot?: string;
+  unit?: string;
+  machine?: string;
+  model?: string;
+  nonce?: string;
+  acquiredAt?: string;
+  expiresAt?: string;
+  status?: string;
+}
+
+export interface TaskItem {
+  repo: string;
+  number: number;
+  kind: 'issue' | 'pr';
+  title: string;
+  body: string;
+  state: string;
+  is_draft: boolean;
+  is_merged: boolean;
+  author_login: string;
+  html_url: string;
+  labels: string[];
+  stage: string;
+  priority: string;
+  priority_rank: number;
+  track: string;
+  is_best_of_2: boolean;
+  has_winner: boolean;
+  has_human_override: boolean;
+  active_leases: Record<string, LeaseRecord>;
+  updated_at_iso: string;
+  updated_at_ms: number;
+}
+
+export interface TaskEvent {
+  repo: string;
+  number: number;
+  event_uid: string;
+  event_type: string;
+  author_login: string;
+  is_bot: boolean;
+  review_state: string;
+  body: string;
+  created_at_iso: string;
+  created_at_ms: number;
+}
+
+export interface OccupancyItem {
+  member_id: string;
+  subscription_id: string;
+  repo: string;
+  number: number;
+  slot: string;
+  conversation_id: string;
+  unit: string;
+  acquired_at: number;
+  expires_at: number;
+  status: string;
+}
+
+export interface DispatchLogItem {
+  id: number;
+  event_key: string;
+  subscription_id: string;
+  repo: string;
+  number: number;
+  unit: string;
+  slot: string;
+  route_mode: string;
+  target_conversation_id: string;
+  model_requested: string;
+  model_used: string;
+  fallback_attempts: Array<{ model: string; ok: boolean; error?: string }>;
+  rule_reason: string;
+  status: string;
+  detail: string;
+  prompt_preview: string;
+  retry_count: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorkspaceContext {
+  localPath: string;
+  repo: string;
+  hasFactoryConfig: boolean;
+  factoryConfigPath: string;
+}
+
+export interface SidecarHealth {
+  running: boolean;
+  status: string;
+  lastTickAt: number;
+  lastError: string;
+  updatedAt: number;
+  stale: boolean;
+}
+
+export interface AppState {
+  version: string;
+  config: DispatcherConfig;
+  currentConversationId: string;
+  workspaceContext: WorkspaceContext | null;
+  sidecar: SidecarHealth;
+  auth: { ok: boolean; login: string; error: string };
+  toolchain: {
+    gh: { bin: string; found: boolean };
+    git: { bin: string; found: boolean };
+    agentapi: { bin: string; found: boolean };
+  };
+  syncStates: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
+  tasks: TaskItem[];
+  occupancies: OccupancyItem[];
+  dispatchLogs: DispatchLogItem[];
+  initialFocus?: { repo?: string; subscriptionId?: string; view?: string };
+}

@@ -1,0 +1,284 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { runTickOnce } from '../src/shared/orchestrator.mjs';
+import { importFactoryConfig } from '../src/shared/workspace.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+test('imports Factory v3 config.json with all 5 roles and preserves conversation bindings on re-import', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-factory-import-'));
+  const cfgPath = path.join(dir, 'config.json');
+  const fixtureRepoDir = path.join(dir, 'sample-repo');
+  fs.mkdirSync(path.join(fixtureRepoDir, 'factory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(fixtureRepoDir, 'factory', 'config.json'),
+    JSON.stringify({
+      version: '3.0.0',
+      repo: 'acme/factory-platform',
+      units: {
+        control: { id: 'Control', github: 'alice' },
+        planner: { id: 'Planner', github: 'alice' },
+        sensor: { id: 'Sensor', github: 'alice' },
+        workers: [
+          {
+            id: 'Worker-A',
+            github: 'alice',
+            modelFamily: 'gemini',
+            capabilities: ['cap:worker-a', 'fullstack'],
+          },
+          {
+            id: 'Worker-B',
+            github: 'alice',
+            modelFamily: 'claude-or-codex',
+            capabilities: ['cap:worker-b', 'fullstack'],
+          },
+        ],
+        judges: [
+          {
+            id: 'Judge',
+            github: 'alice',
+            modelFamily: 'heterogeneous',
+            requireDifferentModelFromAuthor: true,
+          },
+        ],
+      },
+    }),
+    'utf8'
+  );
+
+  try {
+    const initial = await importFactoryConfig(createDefaultConfig(), {
+      localPath: fixtureRepoDir,
+      configPath: cfgPath,
+    });
+    assert.equal(initial.applied, true);
+    assert.equal(initial.identityMode, 'single-account');
+    assert.equal(initial.repo.repo, 'acme/factory-platform');
+    assert.equal(initial.subscriptions.length, 5);
+
+    const workerPool = initial.subscriptions.find((s) => s.role === 'worker');
+    assert.equal(workerPool.routeMode, 'pool');
+    assert.equal(workerPool.poolMembers.length, 2);
+    assert.equal(workerPool.poolMembers[0].unit, 'Worker-A');
+    assert.ok(workerPool.poolMembers[0].capabilities.includes('cap:worker-a'));
+    assert.equal(workerPool.poolMembers[1].unit, 'Worker-B');
+    assert.ok(workerPool.poolMembers[1].capabilities.includes('cap:worker-b'));
+
+    // Bind a conversationId and re-import; binding must survive!
+    const bound = bindConversation(initial.config, {
+      subscriptionId: workerPool.id,
+      memberId: 'worker-a',
+      conversationId: 'conv-keep-me',
+    });
+    saveConfig(bound.config, cfgPath);
+
+    const reimported = await importFactoryConfig(bound.config, {
+      localPath: fixtureRepoDir,
+      configPath: cfgPath,
+    });
+    const rePool = reimported.subscriptions.find((s) => s.role === 'worker');
+    assert.equal(rePool.poolMembers[0].conversationId, 'conv-keep-me');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runTickOnce respects dispatchEnabled=false safety default and executes full ETag/304 + Judge rejection cycle when enabled', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-e2e-cycle-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  const cfgPath = path.join(dir, 'config.json');
+  try {
+    let cfg = createDefaultConfig();
+    cfg.repos.push({
+      id: 'repo:acme/v3',
+      repo: 'acme/v3',
+      alias: 'v3',
+      localPath: '',
+      enabled: true,
+      factoryConfigPath: 'factory/config.json',
+      allowSelfWakeMarkers: true,
+    });
+    cfg.subscriptions.push(
+      {
+        id: 'sub:worker',
+        repo: 'acme/v3',
+        name: 'Worker Pool',
+        unit: 'Worker',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'pool',
+        cooldownSec: 0,
+        rules: { itemKinds: ['issue'], allLabels: ['stage:work'], excludeLabels: ['stage:blocked'] },
+        poolMembers: [{ memberId: 'wa', unit: 'Worker-A', conversationId: 'conv-wa', maxConcurrent: 1 }],
+      },
+      {
+        id: 'sub:judge',
+        repo: 'acme/v3',
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-judge',
+        cooldownSec: 0,
+        rules: { itemKinds: ['issue'], allLabels: ['stage:judge'], excludeLabels: ['stage:blocked'] },
+      }
+    );
+
+    let remoteStage = 'stage:work';
+    let etagVal = '"etag-1"';
+    const agentApiCalls = [];
+
+    const mockExec = async (bin, args) => {
+      if (bin.endsWith('gh') || bin === 'gh') {
+        if (args[0] === 'api' && args[1] === 'user') {
+          return { stdout: JSON.stringify({ login: 'yuec', name: 'yuec' }), stderr: '' };
+        }
+        if (args.includes('-i') && args[2].includes('/issues?state=open')) {
+          if (args.includes(`If-None-Match: ${etagVal}`)) {
+            return { stdout: 'HTTP/2 304 Not Modified\r\n\r\n', stderr: '' };
+          }
+          const payload = [
+            {
+              number: 501,
+              title: 'Factory v3 E2E pipeline',
+              body: 'Acceptance tests required',
+              state: 'open',
+              user: { login: 'yuec' },
+              labels: [{ name: remoteStage }, { name: 'P0' }],
+              updated_at: `2026-12-16T10:0${etagVal.slice(-2, -1)}:00Z`,
+              html_url: 'https://github.com/acme/v3/issues/501',
+            },
+          ];
+          return {
+            stdout: `HTTP/2 200 OK\r\nETag: ${etagVal}\r\n\r\n${JSON.stringify(payload)}`,
+            stderr: '',
+          };
+        }
+        if (args.includes('-i') && args[2].includes('/comments')) {
+          return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+        }
+      }
+      // agentapi call
+      agentApiCalls.push(args);
+      return { stdout: 'dispatched', stderr: '' };
+    };
+
+    // 1. Safe default dispatchEnabled=false: syncs task to Layer 1, sends ZERO agentapi wakeups!
+    await runTickOnce(db, cfg, { nowMs: 1_000_000, execFn: mockExec });
+    assert.equal(db.listRepoItems({ repo: 'acme/v3' }).length, 1);
+    assert.equal(agentApiCalls.length, 0);
+
+    // 2. Enable dispatch -> immediately dispatches the previously synced stage:work issue to Worker-A!
+    cfg = saveConfig({ ...cfg, dispatchEnabled: true }, cfgPath);
+    await runTickOnce(db, cfg, { nowMs: 1_005_000, execFn: mockExec });
+    assert.equal(agentApiCalls.length, 1);
+    assert.equal(agentApiCalls[0].includes('conv-wa'), true);
+
+    // 3. Move to stage:judge -> frees stage:work epoch & occupancy, wakes Judge!
+    remoteStage = 'stage:judge';
+    etagVal = '"etag-2"';
+    await runTickOnce(db, cfg, { nowMs: 1_010_000, execFn: mockExec });
+    assert.equal(agentApiCalls.length, 2);
+    assert.equal(agentApiCalls[1].includes('conv-judge'), true);
+
+    // 4. 304 Not Modified sends ZERO extra wakeups
+    await runTickOnce(db, cfg, { nowMs: 1_020_000, execFn: mockExec });
+    assert.equal(agentApiCalls.length, 2);
+
+    // 5. Judge rejects back to stage:work -> re-entry epoch=2 wakes Worker-A again cleanly!
+    remoteStage = 'stage:work';
+    etagVal = '"etag-3"';
+    await runTickOnce(db, cfg, { nowMs: 1_030_000, execFn: mockExec });
+    assert.equal(agentApiCalls.length, 3);
+    assert.equal(agentApiCalls[2].includes('conv-wa'), true);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoint and all gh_dispatch_* tools', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-smoke-'));
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  const pending = new Map();
+
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(t);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const initRes = await rpc(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-harness', version: '1.0.0' },
+    });
+    assert.equal(initRes.result.serverInfo.name, 'github-task-dispatch');
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+    const toolsRes = await rpc(2, 'tools/list', {});
+    const toolNames = toolsRes.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('open_task_dispatch'));
+    assert.ok(toolNames.includes('gh_dispatch_import_factory'));
+    assert.ok(toolNames.includes('gh_dispatch_trigger'));
+    assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
+
+    const openTool = toolsRes.result.tools.find((t) => t.name === 'open_task_dispatch');
+    assert.equal(openTool._meta.ui.resourceUri, 'ui://task-dispatch/app.html');
+    assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+
+    const resRead = await rpc(3, 'resources/read', { uri: 'ui://task-dispatch/app.html' });
+    const html = resRead.result.contents[0].text;
+    assert.equal(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.ok(html.includes('<script>') && html.includes('<style>'));
+    assert.equal(html.includes('\u00b7'), false);
+
+    // Calling open_task_dispatch with empty {} must succeed cleanly
+    const openCall = await rpc(4, 'tools/call', { name: 'open_task_dispatch', arguments: {} });
+    assert.equal(openCall.result.isError, undefined);
+    assert.equal(openCall.result.structuredContent.config.dispatchEnabled, false);
+  } finally {
+    child.kill('SIGTERM');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

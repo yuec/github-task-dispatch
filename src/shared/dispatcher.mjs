@@ -1,0 +1,501 @@
+import { execFile } from 'node:child_process';
+import { platform } from 'node:os';
+import { promisify } from 'node:util';
+import { resolveAgentApiBin } from './paths.mjs';
+import { buildDispatchPrompt } from './prompt-builder.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export const AUTO_RETRY_DELAYS_MS = [15_000, 60_000, 180_000];
+export const MAX_AUTO_RETRIES = AUTO_RETRY_DELAYS_MS.length;
+export const QUOTA_ERROR_RE =
+  /(quota|rate.?limit|429|capacity|exhausted|overloaded|resource_exhausted|unavailable|too many requests|model.*not.*found)/i;
+
+export function buildModelTryChain(primaryModel = 'inherit', fallbackModels = [], cfg = null) {
+  const rawPrimary = String(primaryModel || cfg?.defaultModel || 'inherit').trim() || 'inherit';
+  const rawFallbacks = [
+    ...(Array.isArray(fallbackModels) ? fallbackModels : []),
+    ...(Array.isArray(cfg?.defaultFallbackModels) ? cfg.defaultFallbackModels : []),
+  ]
+    .map((m) => String(m || '').trim())
+    .filter(Boolean);
+
+  const chain = [];
+  const seen = new Set();
+  chain.push(rawPrimary);
+  seen.add(rawPrimary);
+
+  for (const fb of rawFallbacks) {
+    if (fb === 'inherit' || seen.has(fb)) continue;
+    seen.add(fb);
+    chain.push(fb);
+  }
+  return chain;
+}
+
+export function isQuotaOrCapacityError(errText = '') {
+  return QUOTA_ERROR_RE.test(String(errText || ''));
+}
+
+export function parseNewConversationId(output = '') {
+  const text = String(output || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    const id = parsed?.conversationId || parsed?.conversation_id || parsed?.id || '';
+    if (id) return String(id).trim();
+  } catch {
+    // fallback regex match
+  }
+  const m = text.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+  if (m) return m[1];
+  const kv = text.match(/conversation(?:_?id)?[:=]\s*([a-zA-Z0-9._:-]+)/i);
+  return kv ? kv[1] : '';
+}
+
+export function scheduleFailedDispatchRetry(
+  db,
+  eventKey,
+  detail = '',
+  { retryable = true, targetConversationId = undefined, fallbackAttempts = undefined, nowMs = Date.now() } = {}
+) {
+  const prev = db.getDispatchByEventKey(eventKey);
+  const curRetries = Number(prev?.retry_count || 0);
+  const cleanDetail = String(detail || '').trim();
+  if (!retryable || curRetries >= MAX_AUTO_RETRIES) {
+    db.updateDispatchStatus(
+      eventKey,
+      'failed',
+      {
+        detail: cleanDetail || 'Dispatch failed (max retries reached)',
+        targetConversationId,
+        fallbackAttempts,
+        retryCount: curRetries,
+        nextRetryAt: 0,
+      },
+      nowMs
+    );
+    return { scheduled: false, retryCount: curRetries, nextRetryAt: 0 };
+  }
+
+  const delayMs = AUTO_RETRY_DELAYS_MS[curRetries];
+  const nextCount = curRetries + 1;
+  const nextRetryAt = Number(nowMs) + delayMs;
+  const annotated = cleanDetail
+    ? `${cleanDetail} (retry ${nextCount}/${MAX_AUTO_RETRIES} in ${Math.round(delayMs / 1000)}s)`
+    : `Dispatch failed (retry ${nextCount}/${MAX_AUTO_RETRIES} in ${Math.round(delayMs / 1000)}s)`;
+
+  db.updateDispatchStatus(
+    eventKey,
+    'failed',
+    {
+      detail: annotated,
+      targetConversationId,
+      fallbackAttempts,
+      retryCount: nextCount,
+      nextRetryAt,
+    },
+    nowMs
+  );
+  return { scheduled: true, retryCount: nextCount, nextRetryAt };
+}
+
+export async function sendDesktopNotification(title, body, { execFn = execFileAsync } = {}) {
+  if (process.env.GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT === '1') {
+    return false;
+  }
+  try {
+    if (platform() === 'darwin') {
+      await execFn('osascript', [
+        '-e',
+        `display notification ${JSON.stringify(String(body || ''))} with title ${JSON.stringify(String(title || ''))}`,
+      ]);
+      return true;
+    }
+    await execFn('notify-send', [String(title || ''), String(body || '')]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function executeDispatchTarget(
+  db,
+  cfg,
+  {
+    subscription,
+    target,
+    item,
+    signals = {},
+    triggerReason = 'stage_rule',
+    eventKey,
+    summary = '',
+    ignoreCooldown = false,
+    force = false,
+    dryRun = false,
+    promptOverride = '',
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+  }
+) {
+  if (!subscription || !item || !target) {
+    throw new Error('Missing subscription, item, or target');
+  }
+
+  const slot = target.slot || 'default';
+  const unit = target.unit || subscription.unit;
+  const routeMode = target.routeMode || subscription.routeMode || 'per-role';
+  const effectiveEventKey =
+    eventKey ||
+    `manual:${subscription.id}:${item.repo}#${item.number}:${slot}:${nowMs}:${Math.random().toString(36).slice(2, 6)}`;
+
+  const prompt = promptOverride
+    ? String(promptOverride)
+    : buildDispatchPrompt({
+        subscription,
+        item,
+        signals,
+        slot,
+        unit,
+        triggerReason,
+        eventKey: effectiveEventKey,
+        summary,
+      });
+
+  const modelChain = buildModelTryChain(
+    target.model ?? subscription.model,
+    target.fallbackModels ?? subscription.fallbackModels,
+    cfg
+  );
+
+  if (dryRun) {
+    return {
+      dispatched: false,
+      dryRun: true,
+      status: target.status,
+      routeMode,
+      unit,
+      slot,
+      conversationId: target.conversationId || '',
+      modelChain,
+      eventKey: effectiveEventKey,
+      prompt,
+    };
+  }
+
+  // Handle non-ready scheduling outcomes
+  if (target.status === 'skipped_leased' || target.status === 'skipped_occupied') {
+    return {
+      dispatched: false,
+      status: target.status,
+      reason: target.reason,
+      slot,
+      unit,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  if (target.status === 'queued_busy' || target.status === 'unconfigured') {
+    const claimed = db.claimDispatchEvent({
+      eventKey: effectiveEventKey,
+      subscriptionId: subscription.id,
+      repo: item.repo,
+      number: item.number,
+      unit,
+      slot,
+      routeMode,
+      ruleReason: triggerReason,
+      modelRequested: modelChain[0] || 'inherit',
+      promptPreview: prompt,
+      nowMs,
+    });
+    if (claimed || force) {
+      db.updateDispatchStatus(
+        effectiveEventKey,
+        target.status,
+        {
+          detail: target.reason || target.status,
+          unit,
+          slot,
+          routeMode,
+          promptPreview: prompt,
+        },
+        nowMs
+      );
+    }
+    return {
+      dispatched: false,
+      status: target.status,
+      reason: target.reason,
+      slot,
+      unit,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  // Cooldown guard
+  if (!ignoreCooldown && !force) {
+    const cooldownMs = Math.max(0, Number(subscription.cooldownSec ?? 20)) * 1000;
+    if (cooldownMs > 0) {
+      const lastAt = db.getLastDispatchedAtForSubscription(subscription.id, item.repo, item.number);
+      if (lastAt && nowMs - lastAt < cooldownMs) {
+        return {
+          dispatched: false,
+          status: 'cooldown',
+          reason: `cooldown (${Math.ceil((lastAt + cooldownMs - nowMs) / 1000)}s remaining)`,
+          slot,
+          unit,
+          eventKey: effectiveEventKey,
+        };
+      }
+    }
+  }
+
+  // Claim atomically unless already queued_busy or forced retry
+  const prevLog = db.getDispatchByEventKey(effectiveEventKey);
+  if (prevLog) {
+    const allowedReopen =
+      force || prevLog.status === 'queued_busy' || prevLog.status === 'failed';
+    if (!allowedReopen) {
+      return {
+        dispatched: false,
+        status: 'already_processed',
+        reason: `event already processed (${prevLog.status})`,
+        eventKey: effectiveEventKey,
+      };
+    }
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'claimed',
+      {
+        unit,
+        slot,
+        routeMode,
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+  } else {
+    const claimed = db.claimDispatchEvent({
+      eventKey: effectiveEventKey,
+      subscriptionId: subscription.id,
+      repo: item.repo,
+      number: item.number,
+      unit,
+      slot,
+      routeMode,
+      ruleReason: triggerReason,
+      modelRequested: modelChain[0] || 'inherit',
+      promptPreview: prompt,
+      nowMs,
+    });
+    if (!claimed) {
+      return {
+        dispatched: false,
+        status: 'already_processed',
+        reason: 'claim race lost',
+        eventKey: effectiveEventKey,
+      };
+    }
+  }
+
+  const runExec =
+    execFn ||
+    ((bin, args, opts = {}) =>
+      execFileAsync(bin, args, { encoding: 'utf8', timeout: 30_000, ...opts }));
+
+  const notifyRunner =
+    notifyFn || ((t, b) => sendDesktopNotification(t, b, { execFn: runExec }));
+
+  // active-pane mode
+  if (routeMode === 'active-pane') {
+    const hasOwner = db.hasLiveActivePaneOwner(item.repo, nowMs);
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'pending_pane',
+      {
+        detail: hasOwner ? 'Waiting for live active pane' : 'Waiting for active pane (none online)',
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+    db.upsertSubscriptionItem(
+      subscription.id,
+      item.repo,
+      item.number,
+      { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
+      nowMs
+    );
+    if (!hasOwner && cfg?.notifyDesktop !== false) {
+      try {
+        await notifyRunner(
+          `[${unit}] ${item.repo} #${item.number}`,
+          `${item.title} (open GitHub Task Dispatch pane to receive)`
+        );
+      } catch {
+        // desktop notify failure must not abort
+      }
+    }
+    return {
+      dispatched: true,
+      status: 'pending_pane',
+      routeMode,
+      unit,
+      slot,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  // notify-only mode
+  if (routeMode === 'notify-only') {
+    if (cfg?.notifyDesktop !== false) {
+      await notifyRunner(`[${unit}] ${item.repo} #${item.number}`, item.title || item.html_url);
+    }
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'notified',
+      {
+        detail: 'Desktop notification sent & unread incremented',
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+    db.upsertSubscriptionItem(
+      subscription.id,
+      item.repo,
+      item.number,
+      { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
+      nowMs
+    );
+    return {
+      dispatched: true,
+      status: 'notified',
+      routeMode,
+      unit,
+      slot,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  // agentapi delivery modes: pool | per-role | ephemeral
+  const agentapiBin = resolveAgentApiBin();
+  const attempts = [];
+  let lastError = '';
+  let sentConvId = target.conversationId || '';
+  let usedModel = '';
+  let sentDetail = '';
+
+  for (let i = 0; i < modelChain.length; i++) {
+    const model = modelChain[i];
+    const modelFlags = model && model !== 'inherit' ? [`--model=${model}`] : [];
+    try {
+      let args;
+      if (routeMode === 'ephemeral' || target.isEphemeral) {
+        args = [
+          'new-conversation',
+          ...modelFlags,
+          `--title=[${unit}] ${item.repo}#${item.number}`,
+          prompt,
+        ];
+      } else {
+        if (!sentConvId) {
+          throw new Error(`Missing conversationId for ${routeMode} dispatch (${unit})`);
+        }
+        args = ['send-message', '--as-user', ...modelFlags, sentConvId, prompt];
+      }
+
+      const res = await runExec(agentapiBin, args);
+      const stdout = String(res?.stdout || '').trim();
+      const stderr = String(res?.stderr || '').trim();
+      usedModel = model;
+      sentDetail = stdout || stderr || 'sent';
+      if (routeMode === 'ephemeral' || target.isEphemeral) {
+        const parsedId = parseNewConversationId(stdout);
+        if (parsedId) sentConvId = parsedId;
+      }
+      attempts.push({ model, ok: true });
+      break;
+    } catch (err) {
+      const errText = String(err?.stderr || err?.message || err || '').trim();
+      lastError = errText;
+      attempts.push({ model, ok: false, error: errText });
+      const hasMoreModels = i < modelChain.length - 1;
+      if (hasMoreModels && isQuotaOrCapacityError(errText)) {
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (usedModel) {
+    const ttlMs = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45)) * 60_000;
+    const memberId = target.memberId || subscription.id;
+    db.acquireOccupancy({
+      memberId,
+      subscriptionId: subscription.id,
+      repo: item.repo,
+      number: item.number,
+      slot,
+      conversationId: sentConvId,
+      unit,
+      ttlMs,
+      nowMs,
+    });
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'sent',
+      {
+        detail: sentDetail,
+        targetConversationId: sentConvId,
+        modelUsed: usedModel,
+        fallbackAttempts: attempts,
+        retryCount: 0,
+        nextRetryAt: 0,
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+    db.upsertSubscriptionItem(
+      subscription.id,
+      item.repo,
+      item.number,
+      {
+        pending_dispatch: 1,
+        last_dispatch_action: triggerReason,
+        last_dispatched_at: nowMs,
+        increment_unread: 1,
+      },
+      nowMs
+    );
+    return {
+      dispatched: true,
+      status: 'sent',
+      routeMode,
+      unit,
+      slot,
+      conversationId: sentConvId,
+      modelUsed: usedModel,
+      fallbackAttempts: attempts,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  const retryInfo = scheduleFailedDispatchRetry(db, effectiveEventKey, lastError, {
+    retryable: true,
+    targetConversationId: sentConvId,
+    fallbackAttempts: attempts,
+    nowMs,
+  });
+  return {
+    dispatched: false,
+    status: 'failed',
+    routeMode,
+    unit,
+    slot,
+    detail: lastError,
+    fallbackAttempts: attempts,
+    eventKey: effectiveEventKey,
+    ...retryInfo,
+  };
+}

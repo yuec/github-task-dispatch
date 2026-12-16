@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { normalizeConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import {
+  buildModelTryChain,
+  executeDispatchTarget,
+  parseNewConversationId,
+} from '../src/shared/dispatcher.mjs';
+import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
+import { processDueRetries } from '../src/shared/orchestrator.mjs';
+import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
+
+function createTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-disp-test-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  return {
+    db,
+    cleanup: () => {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('fallbackModels cascades automatically on 429 quota error and logs attempts', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const cfg = normalizeConfig({ dispatchEnabled: true });
+    const sub = {
+      id: 'sub:worker',
+      repo: 'acme/app',
+      unit: 'Worker-A',
+      role: 'worker',
+      routeMode: 'pool',
+      model: 'pro',
+      fallbackModels: ['flash', 'flash_lite'],
+      playbookPath: 'factory/playbooks/worker.md',
+      cooldownSec: 0,
+    };
+    const item = {
+      repo: 'acme/app',
+      number: 99,
+      kind: 'issue',
+      title: 'Quota resilience check',
+      state: 'open',
+      html_url: 'https://github.com/acme/app/issues/99',
+      labels: ['stage:work', 'P0'],
+    };
+
+    const triedModels = [];
+    const execFn = async (_bin, args) => {
+      const mFlag = args.find((a) => a.startsWith('--model=')) || 'inherit';
+      triedModels.push(mFlag);
+      if (mFlag === '--model=pro') {
+        const err = new Error('429 RESOURCE_EXHAUSTED: model capacity exceeded');
+        err.stderr = '429 RESOURCE_EXHAUSTED';
+        throw err;
+      }
+      return { stdout: 'delivered ok', stderr: '' };
+    };
+
+    const res = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'pool',
+        unit: 'Worker-A',
+        memberId: 'worker-a',
+        conversationId: 'conv-wa',
+        model: 'pro',
+        fallbackModels: ['flash', 'flash_lite'],
+      },
+      item,
+      eventKey: 'rule:sub:worker:acme/app#99:e1',
+      execFn,
+    });
+
+    assert.equal(res.dispatched, true);
+    assert.equal(res.status, 'sent');
+    assert.equal(res.modelUsed, 'flash');
+    assert.deepEqual(triedModels, ['--model=pro', '--model=flash']);
+
+    const logged = db.getDispatchByEventKey('rule:sub:worker:acme/app#99:e1');
+    assert.equal(logged.model_requested, 'pro');
+    assert.equal(logged.model_used, 'flash');
+    assert.equal(logged.fallback_attempts.length, 2);
+    assert.equal(logged.fallback_attempts[0].ok, false);
+    assert.equal(logged.fallback_attempts[1].ok, true);
+  } finally {
+    cleanup();
+  }
+});
+
+test('transient failure schedules exponential backoff retry and processDueRetries recovers', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = {
+      id: 'sub:judge',
+      repo: 'acme/app',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: 'conv-judge',
+      model: 'pro',
+      fallbackModels: [],
+      cooldownSec: 0,
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:judge'],
+        respectLeases: false,
+      },
+    };
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [sub],
+    });
+    const t0 = 1_700_000_000_000;
+    const item = db.upsertRepoItem(
+      {
+        repo: 'acme/app',
+        number: 105,
+        kind: 'issue',
+        title: 'Retry recovery test',
+        state: 'open',
+        labels: ['stage:judge'],
+        stage: 'stage:judge',
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    const failExec = async () => {
+      throw new Error('ECONNREFUSED temporary ipc socket error');
+    };
+    const r1 = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'per-role',
+        unit: 'Judge',
+        memberId: sub.id,
+        conversationId: 'conv-judge',
+        model: 'pro',
+      },
+      item,
+      eventKey: 'rule:sub:judge:acme/app#105:e1',
+      nowMs: t0,
+      execFn: failExec,
+    });
+    assert.equal(r1.status, 'failed');
+    assert.equal(r1.scheduled, true);
+    assert.equal(r1.retryCount, 1);
+
+    // Before backoff elapsed -> nothing retried
+    const before = await processDueRetries(db, cfg, { nowMs: t0 + 5_000 });
+    assert.equal(before.length, 0);
+
+    // After 15s backoff elapsed -> retried cleanly!
+    const okExec = async () => ({ stdout: 'sent retry', stderr: '' });
+    const after = await processDueRetries(db, cfg, { nowMs: t0 + 16_000, execFn: okExec });
+    assert.equal(after.length, 1);
+    assert.equal(after[0].status, 'sent');
+  } finally {
+    cleanup();
+  }
+});
+
+test('ephemeral route creates new conversation via agentapi new-conversation and records conversationId', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const cfg = normalizeConfig({ dispatchEnabled: true });
+    const sub = {
+      id: 'sub:ephem',
+      repo: 'acme/app',
+      unit: 'Planner',
+      role: 'planner',
+      routeMode: 'ephemeral',
+      model: 'inherit',
+      fallbackModels: [],
+      cooldownSec: 0,
+    };
+    const item = {
+      repo: 'acme/app',
+      number: 33,
+      kind: 'issue',
+      title: 'Split auth refactor',
+      state: 'open',
+      html_url: 'https://github.com/acme/app/issues/33',
+      labels: ['stage:plan'],
+    };
+
+    let capturedCmd = [];
+    const execFn = async (_bin, args) => {
+      capturedCmd = args;
+      return { stdout: JSON.stringify({ conversationId: '11111111-2222-3333-4444-555555555555' }), stderr: '' };
+    };
+
+    const res = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'ephemeral',
+        unit: 'Planner',
+        memberId: 'ephemeral:sub:ephem',
+        isEphemeral: true,
+        model: 'inherit',
+      },
+      item,
+      eventKey: 'ephem:1',
+      execFn,
+    });
+
+    assert.equal(capturedCmd[0], 'new-conversation');
+    assert.equal(res.status, 'sent');
+    assert.equal(res.conversationId, '11111111-2222-3333-4444-555555555555');
+    assert.equal(
+      parseNewConversationId('Created conversation 11111111-2222-3333-4444-555555555555'),
+      '11111111-2222-3333-4444-555555555555'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('prompt builder injects playbookPath, branch hint, human-override alert, and trailing ref without U+00B7', () => {
+  const item = {
+    repo: 'acme/app',
+    number: 88,
+    kind: 'issue',
+    title: 'Fix ledger rounding',
+    html_url: 'https://github.com/acme/app/issues/88',
+    labels: ['stage:work', 'P0', 'track:full', 'mode:best-of-2'],
+  };
+  const events = [
+    {
+      event_uid: 'c1',
+      author_login: 'yuec',
+      created_at_iso: '2026-12-16T10:00:00Z',
+      body: '<!-- factory:human-override -->\n必须保持两阶段幂等，不允许修改 0000-0043 迁移。',
+    },
+  ];
+  const signals = extractItemSignals(item, events);
+  const prompt = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:worker',
+      unit: 'Worker',
+      role: 'worker',
+      playbookPath: 'factory/playbooks/worker.md',
+    },
+    item,
+    signals,
+    slot: 'candidate-b',
+    unit: 'Worker-B',
+    triggerReason: 'stage_enter',
+    eventKey: 'rule:sub:worker:acme/app#88:e1:candidate-b',
+  });
+
+  assert.ok(prompt.includes('factory/playbooks/worker.md'));
+  assert.ok(prompt.includes('work/issue-88-candidate-b'));
+  assert.ok(prompt.includes('HUMAN OVERRIDE ALERT'));
+  assert.ok(prompt.includes('必须保持两阶段幂等'));
+  assert.ok(prompt.includes('ref: repo=acme/app number=88 kind=issue sub=sub:worker unit=Worker-B slot=candidate-b'));
+  assert.equal(prompt.includes('\u00b7'), false);
+  assert.deepEqual(buildModelTryChain('pro', ['flash', 'pro', 'inherit', 'flash_lite']), [
+    'pro',
+    'flash',
+    'flash_lite',
+  ]);
+});

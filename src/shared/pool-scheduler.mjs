@@ -1,0 +1,340 @@
+import { normalizeLabels } from './factory-protocol.mjs';
+
+function hasRequiredCapabilities(member, requiredCaps = []) {
+  if (!Array.isArray(requiredCaps) || requiredCaps.length === 0) return true;
+  const memCaps = new Set((member.capabilities || []).map((c) => c.toLowerCase()));
+  return requiredCaps.every((cap) => memCaps.has(cap.toLowerCase()));
+}
+
+/**
+ * Determine concrete dispatch targets for a subscription on a candidate item.
+ * Handles `pool`, `per-role`, `ephemeral`, `active-pane`, and `notify-only` modes,
+ * respecting active `factory:lease`, `mode:best-of-2` dual slots, and `maxConcurrent` backpressure.
+ */
+export function selectDispatchTargets(
+  db,
+  subscription,
+  item,
+  signals,
+  { nowMs = Date.now(), slotOverride = '', force = false } = {}
+) {
+  const mode = subscription.routeMode || 'per-role';
+  const rules = subscription.rules || {};
+  const activeLeases = signals?.activeLeases || {};
+
+  // Non-pool single-target modes
+  if (mode === 'notify-only') {
+    return {
+      targets: [
+        {
+          status: 'ready',
+          slot: slotOverride || 'default',
+          routeMode: 'notify-only',
+          unit: subscription.unit,
+          conversationId: '',
+          memberId: '',
+          model: subscription.model || 'inherit',
+          fallbackModels: subscription.fallbackModels || [],
+          isEphemeral: false,
+        },
+      ],
+    };
+  }
+
+  if (mode === 'active-pane') {
+    return {
+      targets: [
+        {
+          status: 'ready',
+          slot: slotOverride || 'default',
+          routeMode: 'active-pane',
+          unit: subscription.unit,
+          conversationId: '',
+          memberId: '',
+          model: subscription.model || 'inherit',
+          fallbackModels: subscription.fallbackModels || [],
+          isEphemeral: false,
+        },
+      ],
+    };
+  }
+
+  if (mode === 'ephemeral') {
+    const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
+    const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
+    if (!force && busyCount >= limit) {
+      return {
+        targets: [
+          {
+            status: 'queued_busy',
+            slot: slotOverride || 'default',
+            routeMode: 'ephemeral',
+            unit: subscription.unit,
+            reason: `subscription_busy (${busyCount}/${limit})`,
+          },
+        ],
+      };
+    }
+    return {
+      targets: [
+        {
+          status: 'ready',
+          slot: slotOverride || 'default',
+          routeMode: 'ephemeral',
+          unit: subscription.unit,
+          conversationId: '',
+          memberId: `ephemeral:${subscription.id}`,
+          model: subscription.model || 'inherit',
+          fallbackModels: subscription.fallbackModels || [],
+          isEphemeral: true,
+        },
+      ],
+    };
+  }
+
+  if (mode === 'per-role') {
+    const slot = slotOverride || 'default';
+    if (!force && rules.respectLeases && activeLeases[slot]) {
+      return {
+        targets: [
+          {
+            status: 'skipped_leased',
+            slot,
+            routeMode: 'per-role',
+            unit: activeLeases[slot].unit || subscription.unit,
+            reason: `leased_on_github:${activeLeases[slot].unit}`,
+          },
+        ],
+      };
+    }
+    const existingLocal = db.listActiveOccupancy({
+      subscriptionId: subscription.id,
+      repo: item.repo,
+      number: item.number,
+      slot,
+      nowMs,
+    });
+    if (!force && existingLocal.length > 0) {
+      return {
+        targets: [
+          {
+            status: 'skipped_occupied',
+            slot,
+            routeMode: 'per-role',
+            unit: existingLocal[0].unit || subscription.unit,
+            reason: `occupied_locally:${existingLocal[0].unit}`,
+          },
+        ],
+      };
+    }
+    if (!subscription.conversationId) {
+      return {
+        targets: [
+          {
+            status: 'unconfigured',
+            slot,
+            routeMode: 'per-role',
+            unit: subscription.unit,
+            reason: 'missing_conversation_id',
+          },
+        ],
+      };
+    }
+    const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
+    const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
+    if (!force && busyCount >= limit) {
+      return {
+        targets: [
+          {
+            status: 'queued_busy',
+            slot,
+            routeMode: 'per-role',
+            unit: subscription.unit,
+            reason: `role_busy (${busyCount}/${limit})`,
+          },
+        ],
+      };
+    }
+    return {
+      targets: [
+        {
+          status: 'ready',
+          slot,
+          routeMode: 'per-role',
+          unit: subscription.unit,
+          conversationId: subscription.conversationId,
+          memberId: subscription.id,
+          model: subscription.model || 'inherit',
+          fallbackModels: subscription.fallbackModels || [],
+          isEphemeral: false,
+        },
+      ],
+    };
+  }
+
+  // `pool` mode: multi-coder pool + factory:lease + Best-of-2 + capabilities + backpressure
+  const labels = normalizeLabels(item.labels ?? item.labels_json);
+  const isBestOf2 = Boolean(rules.bestOf2Enabled && (signals?.isBestOf2 || labels.includes('mode:best-of-2')));
+  const hasWinner = Boolean(signals?.hasWinner || labels.includes('best-of-2:winner'));
+  const slots = slotOverride
+    ? [slotOverride]
+    : isBestOf2 && !hasWinner
+      ? rules.bestOf2Slots?.length
+        ? rules.bestOf2Slots
+        : ['candidate-a', 'candidate-b']
+      : ['default'];
+
+  const requiredCaps = Array.isArray(signals?.requiredCaps)
+    ? signals.requiredCaps
+    : labels.filter((l) => l.startsWith('cap:'));
+
+  // Track units/modelFamilies already holding another slot on this same issue (for Best-of-2 separation)
+  const takenUnitsOnItem = new Set();
+  const takenFamiliesOnItem = new Set();
+
+  for (const [slotName, lease] of Object.entries(activeLeases)) {
+    if (!slots.includes(slotName) && !isBestOf2) continue;
+    if (lease?.unit) takenUnitsOnItem.add(String(lease.unit).toLowerCase());
+    if (lease?.model) takenFamiliesOnItem.add(String(lease.model).toLowerCase());
+  }
+
+  const allLocalForItem = db.listActiveOccupancy({
+    subscriptionId: subscription.id,
+    repo: item.repo,
+    number: item.number,
+    nowMs,
+  });
+  for (const occ of allLocalForItem) {
+    if (occ.unit) takenUnitsOnItem.add(String(occ.unit).toLowerCase());
+  }
+
+  const allMembers = Array.isArray(subscription.poolMembers) ? subscription.poolMembers : [];
+  const selectedIdsInCall = new Set();
+  const lastDispatchedCache = new Map();
+  for (const m of allMembers) {
+    const row = db.conn
+      .prepare(
+        `SELECT MAX(updated_at) AS last_at FROM dispatch_log WHERE subscription_id = ? AND target_conversation_id = ? AND status = 'sent'`
+      )
+      .get(subscription.id, m.conversationId || '__none__');
+    lastDispatchedCache.set(m.memberId, Number(row?.last_at || 0));
+  }
+
+  const targets = [];
+
+  for (const slot of slots) {
+    // 1. Respect GitHub CAS lease for this slot
+    if (!force && rules.respectLeases && activeLeases[slot]) {
+      const lease = activeLeases[slot];
+      if (lease.unit) takenUnitsOnItem.add(String(lease.unit).toLowerCase());
+      targets.push({
+        status: 'skipped_leased',
+        slot,
+        routeMode: 'pool',
+        unit: lease.unit || subscription.unit,
+        reason: `leased_on_github:${lease.unit || 'unknown'}`,
+      });
+      continue;
+    }
+
+    // 2. Respect local occupancy for this (item, slot)
+    const occForSlot = allLocalForItem.find((o) => o.slot === slot);
+    if (!force && occForSlot) {
+      targets.push({
+        status: 'skipped_occupied',
+        slot,
+        routeMode: 'pool',
+        unit: occForSlot.unit || subscription.unit,
+        reason: `occupied_locally:${occForSlot.unit || occForSlot.member_id}`,
+      });
+      continue;
+    }
+
+    // 3. Find eligible idle pool members
+    const enabledBound = allMembers.filter(
+      (m) => m.enabled !== false && m.conversationId && hasRequiredCapabilities(m, requiredCaps)
+    );
+
+    if (enabledBound.length === 0) {
+      targets.push({
+        status: 'unconfigured',
+        slot,
+        routeMode: 'pool',
+        unit: subscription.unit,
+        reason:
+          requiredCaps.length > 0
+            ? `no_bound_member_with_caps:${requiredCaps.join(',')}`
+            : 'no_bound_pool_member',
+      });
+      continue;
+    }
+
+    const candidates = enabledBound
+      .filter((m) => {
+        if (selectedIdsInCall.has(m.memberId)) return false;
+        if (slots.length > 1 && takenUnitsOnItem.has(String(m.unit).toLowerCase())) {
+          return false;
+        }
+        if (!force) {
+          const busy = db.countActiveOccupancyForMember(m.memberId, nowMs);
+          if (busy >= Math.max(1, Number(m.maxConcurrent) || 1)) {
+            return false;
+          }
+        }
+        return true;
+      })
+      .map((m) => {
+        const busy = db.countActiveOccupancyForMember(m.memberId, nowMs);
+        const fam = String(m.modelFamily || '').toLowerCase();
+        const sameFamilyPenalty =
+          slots.length > 1 && fam && takenFamiliesOnItem.has(fam) ? 1 : 0;
+        const lastAt = lastDispatchedCache.get(m.memberId) || 0;
+        return { member: m, busy, sameFamilyPenalty, lastAt };
+      })
+      .sort((a, b) => {
+        if (a.sameFamilyPenalty !== b.sameFamilyPenalty) {
+          return a.sameFamilyPenalty - b.sameFamilyPenalty;
+        }
+        if (a.busy !== b.busy) return a.busy - b.busy;
+        return a.lastAt - b.lastAt;
+      });
+
+    if (candidates.length === 0) {
+      targets.push({
+        status: 'queued_busy',
+        slot,
+        routeMode: 'pool',
+        unit: subscription.unit,
+        reason: 'all_eligible_workers_busy',
+      });
+      continue;
+    }
+
+    const chosen = candidates[0].member;
+    selectedIdsInCall.add(chosen.memberId);
+    takenUnitsOnItem.add(String(chosen.unit).toLowerCase());
+    if (chosen.modelFamily) {
+      takenFamiliesOnItem.add(String(chosen.modelFamily).toLowerCase());
+    }
+
+    targets.push({
+      status: 'ready',
+      slot,
+      routeMode: 'pool',
+      unit: chosen.unit,
+      memberId: chosen.memberId,
+      conversationId: chosen.conversationId,
+      model:
+        chosen.model && chosen.model !== 'inherit'
+          ? chosen.model
+          : subscription.model || 'inherit',
+      fallbackModels:
+        Array.isArray(chosen.fallbackModels) && chosen.fallbackModels.length > 0
+          ? chosen.fallbackModels
+          : subscription.fallbackModels || [],
+      isEphemeral: false,
+    });
+  }
+
+  return { targets };
+}

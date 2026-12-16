@@ -1,0 +1,25 @@
+---
+name: github-task-dispatch
+description: Use when opening GitHub Task Dispatch Kanban, importing Factory v3 role configs, binding Antigravity windows to roles or Worker pools, dispatching/previewing GitHub tasks, checking Sidecar health, or releasing busy worker slots.
+---
+
+# GitHub Task Dispatch
+
+Use the `github-task-dispatch` MCP tools (`gh_dispatch_*` and `open_task_dispatch`) to orchestrate multi-role GitHub development across Antigravity windows without duplicate API polling or state collisions.
+
+## Quick Setup Workflow
+
+1. **Open UI**: Call `open_task_dispatch` with empty `{}` to open the Stage Kanban sidebar/pane.
+2. **One-Click Factory Import**: Call `gh_dispatch_import_factory()` (auto-detects current workspace's `factory/config.json`) to create `Control`, `Planner`, `Sensor`, `Worker Pool`, and `Judge` subscriptions.
+3. **Bind Antigravity Windows**: In each role's Antigravity conversation window, ask the agent or call:
+   - Control window: `gh_dispatch_bind_conversation(subscriptionId="sub:owner__repo:control")`
+   - Planner/Sensor/Judge windows: same for each subscriptionId
+   - Coder Window 1: `gh_dispatch_bind_conversation(subscriptionId="sub:owner__repo:worker-pool", memberId="worker-a")`
+   - Coder Window 2: `gh_dispatch_bind_conversation(subscriptionId="sub:owner__repo:worker-pool", memberId="worker-b")`
+4. **Enable Automatic Dispatch**: `dispatchEnabled` defaults to `false` for safety. Once bindings are verified, toggle it on via the UI header or `gh_dispatch_update_config(dispatchEnabled=true)`.
+
+## Troubleshooting & Safety
+
+- Always preview with `gh_dispatch_trigger(..., dryRun=true)` before live testing a rule change.
+- If a worker window finishes early or crashes while holding a local busy slot, inspect `gh_dispatch_status()` and free it with `gh_dispatch_release_slot(...)`.
+- Never write personal tokens or GitHub PATs into repository config; all GitHub operations use local `gh` CLI authentication.

@@ -1,0 +1,245 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { normalizeConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
+
+function createTempDb() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-pool-test-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  return {
+    db,
+    cleanup: () => {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeWorkerPoolSub() {
+  return {
+    id: 'sub:worker-pool',
+    repo: 'acme/app',
+    name: 'Worker Pool',
+    unit: 'Worker',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'pool',
+    model: 'pro',
+    fallbackModels: ['flash'],
+    playbookPath: 'factory/playbooks/worker.md',
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:work'],
+      anyLabels: [],
+      excludeLabels: ['stage:blocked'],
+      wakeAgentIds: ['worker'],
+      respectLeases: true,
+      bestOf2Enabled: true,
+      bestOf2Slots: ['candidate-a', 'candidate-b'],
+    },
+    poolMembers: [
+      {
+        memberId: 'worker-a',
+        unit: 'Worker-A',
+        conversationId: 'conv-wa',
+        model: 'pro',
+        fallbackModels: ['flash'],
+        modelFamily: 'gemini',
+        capabilities: ['cap:worker-a', 'fullstack'],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+      {
+        memberId: 'worker-b',
+        unit: 'Worker-B',
+        conversationId: 'conv-wb',
+        model: 'claude-sonnet',
+        fallbackModels: [],
+        modelFamily: 'claude-or-codex',
+        capabilities: ['cap:worker-b', 'fullstack'],
+        maxConcurrent: 1,
+        enabled: true,
+      },
+    ],
+  };
+}
+
+test('skips active factory:lease and re-allows dispatch after lease expiration or release', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = makeWorkerPoolSub();
+    const item = { repo: 'acme/app', number: 10, kind: 'issue', state: 'open', labels: ['stage:work'] };
+    const t0 = Date.parse('2026-12-16T08:00:00Z');
+    const leasePayload = {
+      issue: 10,
+      slot: 'default',
+      unit: 'Worker-A',
+      machine: 'mac1',
+      model: 'gemini',
+      nonce: 'n1',
+      acquiredAt: '2026-12-16T08:00:00Z',
+      expiresAt: '2026-12-16T08:45:00Z',
+      status: 'active',
+    };
+    const comments = [{ body: `<!-- factory:lease ${JSON.stringify(leasePayload)} -->` }];
+
+    // Active lease at t0 + 10m -> skipped_leased
+    const sigActive = extractItemSignals(item, comments, t0 + 10 * 60_000);
+    const res1 = selectDispatchTargets(db, sub, item, sigActive, { nowMs: t0 + 10 * 60_000 });
+    assert.equal(res1.targets[0].status, 'skipped_leased');
+
+    // Lease expired at t0 + 50m -> ready!
+    const sigExpired = extractItemSignals(item, comments, t0 + 50 * 60_000);
+    const res2 = selectDispatchTargets(db, sub, item, sigExpired, { nowMs: t0 + 50 * 60_000 });
+    assert.equal(res2.targets[0].status, 'ready');
+    assert.equal(res2.targets.length, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('mode:best-of-2 splits candidate-a and candidate-b across distinct heterogeneous workers', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = makeWorkerPoolSub();
+    const item = {
+      repo: 'acme/app',
+      number: 20,
+      kind: 'issue',
+      state: 'open',
+      labels: ['stage:work', 'mode:best-of-2'],
+    };
+    const now = Date.now();
+    const signals = extractItemSignals(item, [], now);
+    const { targets } = selectDispatchTargets(db, sub, item, signals, { nowMs: now });
+
+    assert.equal(targets.length, 2);
+    assert.equal(targets[0].status, 'ready');
+    assert.equal(targets[0].slot, 'candidate-a');
+    assert.equal(targets[1].status, 'ready');
+    assert.equal(targets[1].slot, 'candidate-b');
+    assert.notEqual(targets[0].memberId, targets[1].memberId);
+
+    // If candidate-a is already leased by Worker-A on GitHub, candidate-b must pick Worker-B only!
+    const leaseA = {
+      issue: 20,
+      slot: 'candidate-a',
+      unit: 'Worker-A',
+      model: 'gemini',
+      nonce: 'na',
+      acquiredAt: new Date(now - 60_000).toISOString(),
+      expiresAt: new Date(now + 30 * 60_000).toISOString(),
+      status: 'active',
+    };
+    const sigHalf = extractItemSignals(
+      item,
+      [{ body: `<!-- factory:lease ${JSON.stringify(leaseA)} -->` }],
+      now
+    );
+    const resHalf = selectDispatchTargets(db, sub, item, sigHalf, { nowMs: now });
+    assert.equal(resHalf.targets[0].status, 'skipped_leased');
+    assert.equal(resHalf.targets[1].status, 'ready');
+    assert.equal(resHalf.targets[1].memberId, 'worker-b');
+  } finally {
+    cleanup();
+  }
+});
+
+test('worker pool queues 3rd issue during full occupancy and automatically dispatches upon stage exit', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = makeWorkerPoolSub();
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [sub],
+    });
+    const now = Date.now();
+
+    for (const [num, prio] of [
+      [101, 'P0'],
+      [102, 'P1'],
+      [103, 'P2'],
+    ]) {
+      db.upsertRepoItem(
+        {
+          repo: 'acme/app',
+          number: num,
+          kind: 'issue',
+          title: `Task ${num}`,
+          state: 'open',
+          labels: ['stage:work', prio],
+          stage: 'stage:work',
+          priority: prio,
+          priority_rank: prio === 'P0' ? 0 : prio === 'P1' ? 1 : 2,
+          updated_at_ms: now + num,
+        },
+        now
+      );
+    }
+
+    const calls = [];
+    const execFn = async (_bin, args) => {
+      calls.push(args[args.length - 2]); // convId precedes prompt
+      return { stdout: 'ok', stderr: '' };
+    };
+
+    // Tick 1: #101 -> Worker-A, #102 -> Worker-B, #103 -> queued_busy
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn });
+    assert.equal(calls.length, 2);
+    assert.equal(
+      tick1.dispatched.find((d) => d.number === 103)?.status,
+      'queued_busy'
+    );
+
+    // Move #101 out of stage:work -> stage:judge (frees Worker-A)
+    db.upsertRepoItem(
+      {
+        ...db.getRepoItem('acme/app', 101),
+        labels: ['stage:judge', 'P0'],
+        stage: 'stage:judge',
+        updated_at_ms: now + 5000,
+      },
+      now + 5000
+    );
+
+    // Tick 2: Worker-A was freed -> queued #103 is automatically dispatched to conv-wa!
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: now + 5000,
+      execFn,
+    });
+    assert.equal(calls.length, 3);
+    assert.equal(calls[2], 'conv-wa');
+    assert.equal(tick2.dispatched.find((d) => d.number === 103)?.status, 'sent');
+  } finally {
+    cleanup();
+  }
+});
+
+test('capability label cap:worker-b routes exclusively to capable pool member', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = makeWorkerPoolSub();
+    const item = {
+      repo: 'acme/app',
+      number: 55,
+      kind: 'issue',
+      state: 'open',
+      labels: ['stage:work', 'cap:worker-b'],
+    };
+    const now = Date.now();
+    const signals = extractItemSignals(item, [], now);
+    const { targets } = selectDispatchTargets(db, sub, item, signals, { nowMs: now });
+    assert.equal(targets[0].status, 'ready');
+    assert.equal(targets[0].memberId, 'worker-b');
+  } finally {
+    cleanup();
+  }
+});

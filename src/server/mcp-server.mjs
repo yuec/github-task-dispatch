@@ -1,0 +1,1062 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import {
+  bindConversation,
+  loadConfig,
+  normalizeConversationId,
+  normalizeRepoSlug,
+  removeRepo,
+  removeSubscription,
+  ROUTE_MODES,
+  saveConfig,
+  upsertRepo,
+  upsertSubscription,
+} from '../shared/config.mjs';
+import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
+import { executeDispatchTarget } from '../shared/dispatcher.mjs';
+import { extractItemSignals } from '../shared/factory-protocol.mjs';
+import {
+  checkGhAuth,
+  listAccessibleRepos,
+  postGitHubComment,
+  syncRepo,
+  syncSingleTask,
+} from '../shared/github-sync.mjs';
+import { runTickOnce } from '../shared/orchestrator.mjs';
+import { getToolchainStatus } from '../shared/paths.mjs';
+import { selectDispatchTargets } from '../shared/pool-scheduler.mjs';
+import { detectWorkspaceRepo, importFactoryConfig } from '../shared/workspace.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
+const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
+const APP_URI = 'ui://task-dispatch/app.html';
+const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+
+function getPluginVersion() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+    return String(manifest?.version || '1.0.0');
+  } catch {
+    return '1.0.0';
+  }
+}
+
+function readBuiltAppHtml() {
+  const override = process.env.GITHUB_TASK_DISPATCH_APP_HTML?.trim();
+  const target = override ? path.resolve(override) : DIST_APP_HTML;
+  if (fs.existsSync(target)) {
+    return fs.readFileSync(target, 'utf8');
+  }
+  return `<!doctype html><html><body style="font-family:system-ui;padding:16px"><h3>GitHub Task Dispatch UI not built yet</h3><p>Run <code>npm run build</code> in <code>${PLUGIN_ROOT}</code>.</p></body></html>`;
+}
+
+function extractCallConversationId(extra, argConvId = '') {
+  const explicit = normalizeConversationId(argConvId);
+  if (explicit) return explicit;
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+  const fromMeta =
+    normalizeConversationId(meta?.conversationId) ||
+    normalizeConversationId(meta?.['com.google.antigravity/conversationId']) ||
+    normalizeConversationId(meta?.['com.google.antigravity/message']?.conversationId);
+  if (fromMeta) return fromMeta;
+  return normalizeConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID || '');
+}
+
+async function detectWorkspaceContext(db, workspacePath = '') {
+  const candidates = [];
+  if (workspacePath) candidates.push(workspacePath);
+  const saved = db.getKv('workspace_context', null);
+  if (saved?.localPath) candidates.push(saved.localPath);
+  candidates.push(process.cwd());
+
+  for (const p of candidates) {
+    const info = await detectWorkspaceRepo(p);
+    if (info) {
+      db.setKv('workspace_context', info, Date.now());
+      return info;
+    }
+  }
+  return saved;
+}
+
+function getSidecarHealth(db) {
+  const hb = db.getKv('sidecar_heartbeat', null);
+  if (!hb) {
+    return {
+      running: false,
+      status: 'not_started',
+      lastTickAt: 0,
+      lastError: '',
+      updatedAt: 0,
+      stale: false,
+    };
+  }
+  const stale = Date.now() - Number(hb.updatedAt || 0) > 90_000;
+  return {
+    ...hb,
+    stale,
+    running: !stale && hb.status !== 'stopped',
+  };
+}
+
+function jsonToolResponse(payload, summaryText = '') {
+  const text = summaryText || JSON.stringify(payload, null, 2);
+  return {
+    content: [{ type: 'text', text }],
+    structuredContent: payload,
+  };
+}
+
+function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = null } = {}) {
+  const nowMs = Date.now();
+  db.reapExpiredOccupancy(nowMs);
+  const sidecar = getSidecarHealth(db);
+  const auth = db.getKv('gh_auth_cache', null) || { ok: false, login: '', error: '' };
+  const tasks = db.listRepoItems({ state: 'open', limit: 250 });
+  const occupancies = db.listActiveOccupancy({ nowMs });
+  const dispatchLogs = db.listDispatchLogs({ limit: 80 });
+  const syncStates = {};
+  for (const r of cfg.repos || []) {
+    syncStates[r.repo] = db.getRepoSyncState(r.repo);
+  }
+
+  return {
+    version: getPluginVersion(),
+    config: cfg,
+    currentConversationId,
+    workspaceContext,
+    sidecar,
+    auth,
+    toolchain: getToolchainStatus(),
+    syncStates,
+    tasks,
+    occupancies,
+    dispatchLogs,
+  };
+}
+
+async function performManualTrigger(db, cfg, { repo, number, subscriptionId = '', slot = '', dryRun = false, force = true }) {
+  const slug = normalizeRepoSlug(repo);
+  const item = db.getRepoItem(slug, Number(number));
+  if (!item) {
+    throw new Error(`Task not cached locally yet: ${slug}#${number}. Run gh_dispatch_read_task with refresh=true first.`);
+  }
+  const sub =
+    (subscriptionId
+      ? cfg.subscriptions.find((s) => s.id === subscriptionId)
+      : cfg.subscriptions.find((s) => s.repo === slug && s.enabled)) || null;
+  if (!sub) {
+    throw new Error(`No matching subscription found for ${slug} (subscriptionId=${subscriptionId || 'auto'})`);
+  }
+
+  const nowMs = Date.now();
+  const events = db.listRepoEvents(slug, Number(number));
+  const signals = extractItemSignals(item, events, nowMs);
+  const { targets } = selectDispatchTargets(db, sub, item, signals, {
+    nowMs,
+    slotOverride: slot,
+    force,
+  });
+
+  const target = targets[0];
+  if (!target) {
+    throw new Error(`Scheduler returned no targets for ${sub.id}`);
+  }
+
+  return executeDispatchTarget(db, cfg, {
+    subscription: sub,
+    target,
+    item,
+    signals,
+    triggerReason: 'manual_trigger',
+    ignoreCooldown: true,
+    force,
+    dryRun,
+    nowMs,
+  });
+}
+
+const server = new McpServer({
+  name: 'github-task-dispatch',
+  version: getPluginVersion(),
+});
+
+// Register Single-File HTML MCP App Resource
+server.registerResource(
+  'task-dispatch-ui',
+  APP_URI,
+  {
+    title: 'GitHub Task Dispatch UI',
+    description: 'Interactive Factory v3 stage kanban, worker pool configurator, and task inspector.',
+    mimeType: APP_MIME_TYPE,
+  },
+  async () => ({
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: APP_MIME_TYPE,
+        text: readBuiltAppHtml(),
+        _meta: {
+          ui: {
+            prefersBorder: true,
+          },
+        },
+      },
+    ],
+  })
+);
+
+// Main Antigravity UI Entrypoint Tool
+server.registerTool(
+  'open_task_dispatch',
+  {
+    title: 'GitHub Task Dispatch',
+    description:
+      'Open or focus the GitHub Task Dispatch Factory v3 kanban, worker pool manager, and task inspector UI in Antigravity.',
+    inputSchema: {
+      repo: z.string().optional().describe('Optional owner/repo filter to focus.'),
+      subscriptionId: z.string().optional().describe('Optional subscription ID to focus.'),
+      view: z.enum(['board', 'roles', 'logs']).optional().describe('Optional initial UI view tab.'),
+      workspacePath: z.string().optional().describe('Optional workspace directory path for auto-detecting factory/config.json.'),
+      conversationId: z.string().optional().describe('Optional current Antigravity conversationId.'),
+    },
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'GitHub Task Dispatch', hideFloatingComposer: true },
+          { type: 'global', title: 'GitHub Task Dispatch' },
+        ],
+      },
+    },
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const convId = extractCallConversationId(extra, args?.conversationId);
+    const workspaceContext = await detectWorkspaceContext(db, args?.workspacePath);
+
+    if (workspaceContext?.repo) {
+      db.registerActivePaneOwner(workspaceContext.repo, extra?.sessionId || 'ui', {
+        conversationId: convId,
+      });
+    }
+
+    const state = buildUiState(db, cfg, {
+      currentConversationId: convId,
+      workspaceContext,
+    });
+    return jsonToolResponse(
+      { ...state, initialFocus: { repo: args?.repo || '', subscriptionId: args?.subscriptionId || '', view: args?.view || 'board' } },
+      `GitHub Task Dispatch ready: ${cfg.repos.length} repos, ${cfg.subscriptions.length} subscriptions, autoDispatch=${cfg.dispatchEnabled}`
+    );
+  }
+);
+
+// ---------- Model-Facing Tools ----------
+server.registerTool(
+  'gh_dispatch_status',
+  {
+    title: 'Dispatch Status',
+    description:
+      'Inspect GitHub Task Dispatch health, Sidecar heartbeat, gh CLI auth status, active worker slot occupancies, and recent dispatch logs.',
+    inputSchema: {},
+  },
+  async (_args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const auth = await checkGhAuth();
+    db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+    const workspaceContext = await detectWorkspaceContext(db);
+    const convId = extractCallConversationId(extra);
+    const state = buildUiState(db, cfg, { currentConversationId: convId, workspaceContext });
+    return jsonToolResponse(
+      {
+        version: state.version,
+        dispatchEnabled: cfg.dispatchEnabled,
+        pollIntervalSec: cfg.pollIntervalSec,
+        currentConversationId: convId,
+        workspaceContext,
+        sidecar: state.sidecar,
+        auth,
+        toolchain: state.toolchain,
+        reposCount: cfg.repos.length,
+        subscriptionsCount: cfg.subscriptions.length,
+        activeOccupancies: state.occupancies,
+        recentDispatches: state.dispatchLogs.slice(0, 15),
+      },
+      `Dispatch=${cfg.dispatchEnabled ? 'ON' : 'PAUSED'} | Auth=${auth.ok ? auth.login : 'ERROR'} | Sidecar=${state.sidecar.running ? 'RUNNING' : state.sidecar.status} | BusySlots=${state.occupancies.length}`
+    );
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_list_repos',
+  {
+    title: 'List Configured Repositories',
+    description: 'List configured GitHub repositories, their role subscriptions, and workspace detection context.',
+    inputSchema: {},
+  },
+  async () => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      workspaceContext,
+      repos: cfg.repos,
+      subscriptions: cfg.subscriptions,
+    });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_upsert_repo',
+  {
+    title: 'Add or Update Repository',
+    description: 'Register or update a GitHub repository (owner/name) in GitHub Task Dispatch.',
+    inputSchema: {
+      repo: z.string().describe('GitHub repository in owner/name format.'),
+      alias: z.string().optional(),
+      localPath: z.string().optional(),
+      enabled: z.boolean().optional(),
+      allowSelfWakeMarkers: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const { config: nextCfg, repo } = upsertRepo(cfg, args);
+    const saved = saveConfig(nextCfg);
+    return jsonToolResponse({ repo, totalRepos: saved.repos.length }, `Saved repo ${repo.repo}`);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_remove_repo',
+  {
+    title: 'Remove Repository',
+    description: 'Remove a GitHub repository and its associated subscriptions from configuration.',
+    inputSchema: {
+      repo: z.string().describe('Repository slug (owner/name) or repo id.'),
+    },
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const { config: nextCfg, removed } = removeRepo(cfg, args.repo);
+    if (removed) saveConfig(nextCfg);
+    return jsonToolResponse({ removed, repo: args.repo });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_import_factory',
+  {
+    title: 'Import factory/config.json',
+    description:
+      'Auto-discover and import Factory v3 role subscriptions (Control, Planner, Sensor, Worker Pool, Judge) from a local or remote factory/config.json.',
+    inputSchema: {
+      localPath: z.string().optional().describe('Local repository path or direct path to factory/config.json.'),
+      repo: z.string().optional().describe('GitHub owner/name to fetch remote factory/config.json if localPath is omitted.'),
+      dryRun: z.boolean().optional().describe('Preview generated subscriptions without writing config.json.'),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    let localPath = args?.localPath || '';
+    if (!localPath && !args?.repo) {
+      const ws = await detectWorkspaceContext(db);
+      if (ws?.localPath) localPath = ws.localPath;
+    }
+    const result = await importFactoryConfig(cfg, {
+      localPath,
+      repo: args?.repo || '',
+      dryRun: Boolean(args?.dryRun),
+    });
+    return jsonToolResponse(
+      result,
+      `${result.dryRun ? '[DRY RUN] ' : ''}Parsed ${result.subscriptions.length} roles for ${result.repo.repo} (${result.identityMode})`
+    );
+  }
+);
+
+const poolMemberSchema = z.object({
+  memberId: z.string().optional(),
+  unit: z.string(),
+  conversationId: z.string().optional(),
+  model: z.string().optional(),
+  fallbackModels: z.array(z.string()).optional(),
+  modelFamily: z.string().optional(),
+  capabilities: z.array(z.string()).optional(),
+  maxConcurrent: z.number().optional(),
+  enabled: z.boolean().optional(),
+});
+
+server.registerTool(
+  'gh_dispatch_upsert_subscription',
+  {
+    title: 'Upsert Role Subscription',
+    description:
+      'Create or update a role/worker pool subscription with compound labels (allLabels/anyLabels/excludeLabels), playbookPath, routeMode, and fallbackModels.',
+    inputSchema: {
+      id: z.string().optional(),
+      repo: z.string(),
+      name: z.string().optional(),
+      unit: z.string(),
+      role: z.enum(['control', 'planner', 'sensor', 'worker', 'judge', 'custom']).optional(),
+      enabled: z.boolean().optional(),
+      routeMode: z.enum(ROUTE_MODES).optional(),
+      conversationId: z.string().optional(),
+      maxConcurrent: z.number().optional(),
+      model: z.string().optional(),
+      fallbackModels: z.array(z.string()).optional(),
+      playbookPath: z.string().optional(),
+      promptTemplate: z.string().optional(),
+      cooldownSec: z.number().optional(),
+      rules: z
+        .object({
+          itemKinds: z.array(z.enum(['issue', 'pr'])).optional(),
+          allLabels: z.array(z.string()).optional(),
+          anyLabels: z.array(z.string()).optional(),
+          excludeLabels: z.array(z.string()).optional(),
+          wakeAgentIds: z.array(z.string()).optional(),
+          watchMentions: z.array(z.string()).optional(),
+          allowSelfWakeMarkers: z.boolean().optional(),
+          respectLeases: z.boolean().optional(),
+          bestOf2Enabled: z.boolean().optional(),
+          bestOf2Slots: z.array(z.string()).optional(),
+        })
+        .optional(),
+      poolMembers: z.array(poolMemberSchema).optional(),
+    },
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const { config: nextCfg, subscription } = upsertSubscription(cfg, args);
+    saveConfig(nextCfg);
+    return jsonToolResponse({ subscription }, `Saved subscription ${subscription.id}`);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_remove_subscription',
+  {
+    title: 'Remove Role Subscription',
+    description: 'Delete a role subscription by ID.',
+    inputSchema: {
+      subscriptionId: z.string(),
+    },
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const { config: nextCfg, removed } = removeSubscription(cfg, args.subscriptionId);
+    if (removed) saveConfig(nextCfg);
+    return jsonToolResponse({ removed, subscriptionId: args.subscriptionId });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_bind_conversation',
+  {
+    title: 'Bind Window Conversation',
+    description:
+      'Bind an Antigravity conversationId (defaults to the caller conversationId if omitted) to a role subscription or specific Worker Pool member.',
+    inputSchema: {
+      subscriptionId: z.string().describe('Target subscription ID.'),
+      memberId: z.string().optional().describe('Pool memberId or unit name (e.g. worker-a) when binding a pool slot.'),
+      conversationId: z.string().optional().describe('Explicit Antigravity conversation ID. Auto-detected from caller if omitted.'),
+      model: z.string().optional().describe('Optional model override (inherit, pro, flash, flash_lite, etc.).'),
+      fallbackModels: z.array(z.string()).optional(),
+    },
+  },
+  async (args, extra) => {
+    const convId = extractCallConversationId(extra, args?.conversationId);
+    if (!convId) {
+      throw new Error('Could not detect conversationId from caller metadata; pass conversationId explicitly.');
+    }
+    const cfg = loadConfig();
+    const res = bindConversation(cfg, {
+      subscriptionId: args.subscriptionId,
+      memberId: args.memberId,
+      conversationId: convId,
+      model: args.model,
+      fallbackModels: args.fallbackModels,
+    });
+    saveConfig(res.config);
+    return jsonToolResponse(
+      {
+        subscriptionId: res.subscription.id,
+        memberId: res.member?.memberId || null,
+        unit: res.member?.unit || res.subscription.unit,
+        conversationId: convId,
+      },
+      `Bound ${convId} -> ${res.member?.unit || res.subscription.unit} (${res.subscription.id})`
+    );
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_list_tasks',
+  {
+    title: 'List GitHub Tasks',
+    description: 'Query cached GitHub Issues & PRs sorted by Factory v3 priority (P0-P3) and stage.',
+    inputSchema: {
+      repo: z.string().optional(),
+      stage: z.string().optional(),
+      priority: z.string().optional(),
+      state: z.enum(['open', 'closed']).optional(),
+      kind: z.enum(['issue', 'pr']).optional(),
+      query: z.string().optional(),
+      limit: z.number().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const items = db.listRepoItems({
+      repo: args?.repo ? normalizeRepoSlug(args.repo) : '',
+      stage: args?.stage || '',
+      priority: args?.priority || '',
+      state: args?.state || 'open',
+      kind: args?.kind || '',
+      query: args?.query || '',
+      limit: args?.limit || 100,
+    });
+    return jsonToolResponse({ count: items.length, tasks: items }, `Listed ${items.length} tasks`);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_read_task',
+  {
+    title: 'Read Full GitHub Task & Timeline',
+    description:
+      'Read canonical Issue/PR body, labels, active factory:lease locks, human overrides, and full comment/review timeline. Set refresh=true to fetch latest directly from GitHub.',
+    inputSchema: {
+      repo: z.string(),
+      number: z.number(),
+      refresh: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const slug = normalizeRepoSlug(args.repo);
+    const num = Number(args.number);
+    if (args?.refresh) {
+      await syncSingleTask(db, slug, num);
+    }
+    const item = db.getRepoItem(slug, num);
+    if (!item) {
+      throw new Error(`Task not found: ${slug}#${num}. Pass refresh=true to fetch from GitHub.`);
+    }
+    const events = db.listRepoEvents(slug, num);
+    const signals = extractItemSignals(item, events);
+    const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 20 });
+    return jsonToolResponse({
+      item,
+      signals,
+      events,
+      dispatchLogs: logs,
+    });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_trigger',
+  {
+    title: 'Trigger or Dry-Run Task Dispatch',
+    description:
+      'Manually dispatch a task (or run dryRun=true to preview target worker, model chain, and rendered prompt without invoking agentapi).',
+    inputSchema: {
+      repo: z.string(),
+      number: z.number(),
+      subscriptionId: z.string().optional(),
+      slot: z.string().optional(),
+      dryRun: z.boolean().optional(),
+      force: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await performManualTrigger(db, cfg, {
+      repo: args.repo,
+      number: args.number,
+      subscriptionId: args.subscriptionId || '',
+      slot: args.slot || '',
+      dryRun: Boolean(args.dryRun),
+      force: args.force !== false,
+    });
+    return jsonToolResponse(res);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_release_slot',
+  {
+    title: 'Release Worker Occupancy Slot',
+    description: 'Release busy local worker occupancy slots for a specific task or pool member.',
+    inputSchema: {
+      repo: z.string().optional(),
+      number: z.number().optional(),
+      subscriptionId: z.string().optional(),
+      memberId: z.string().optional(),
+      slot: z.string().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const released = db.releaseOccupancy({
+      repo: args?.repo ? normalizeRepoSlug(args.repo) : '',
+      number: args?.number,
+      subscriptionId: args?.subscriptionId || '',
+      memberId: args?.memberId || '',
+      slot: args?.slot || '',
+    });
+    return jsonToolResponse({ released }, `Released ${released} worker slot(s)`);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_reply',
+  {
+    title: 'Reply to GitHub Issue or PR',
+    description:
+      'Post a comment to a GitHub Issue or PR. Supports dryRun=true for previewing before posting.',
+    inputSchema: {
+      repo: z.string(),
+      number: z.number(),
+      body: z.string(),
+      dryRun: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const slug = normalizeRepoSlug(args.repo);
+    const num = Number(args.number);
+    const body = String(args.body || '').trim();
+    if (!body) throw new Error('Comment body cannot be empty');
+    if (args.dryRun) {
+      return jsonToolResponse({ dryRun: true, repo: slug, number: num, body });
+    }
+    const comment = await postGitHubComment(slug, num, body);
+    const db = getSharedDb();
+    await syncSingleTask(db, slug, num);
+    return jsonToolResponse({ posted: true, id: comment.id, html_url: comment.html_url });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_sync_now',
+  {
+    title: 'Sync Repositories Now',
+    description: 'Synchronize one or all enabled repositories from GitHub now (and optionally run auto-dispatch if enabled).',
+    inputSchema: {
+      repo: z.string().optional(),
+      forceFull: z.boolean().optional(),
+      evaluateOnly: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    if (args?.repo) {
+      const slug = normalizeRepoSlug(args.repo);
+      const targetRepo = cfg.repos.find((r) => r.repo === slug);
+      if (!targetRepo) throw new Error(`Repo not configured: ${slug}`);
+      const res = await syncRepo(db, targetRepo, { forceFull: Boolean(args.forceFull) });
+      return jsonToolResponse(res);
+    }
+    if (args?.evaluateOnly) {
+      const res = await runTickOnce(db, cfg, { skipSync: true });
+      return jsonToolResponse(res);
+    }
+    const res = await runTickOnce(db, cfg);
+    return jsonToolResponse(res);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_update_config',
+  {
+    title: 'Update Global Dispatcher Settings',
+    description: 'Enable/disable automatic dispatching (dispatchEnabled), set poll interval, or configure default model fallbacks.',
+    inputSchema: {
+      dispatchEnabled: z.boolean().optional(),
+      pollIntervalSec: z.number().optional(),
+      defaultModel: z.string().optional(),
+      defaultFallbackModels: z.array(z.string()).optional(),
+      notifyDesktop: z.boolean().optional(),
+      defaultOccupancyTtlMin: z.number().optional(),
+    },
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const saved = saveConfig({
+      ...cfg,
+      ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
+      ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+      ...(args.defaultModel !== undefined ? { defaultModel: args.defaultModel } : {}),
+      ...(args.defaultFallbackModels !== undefined ? { defaultFallbackModels: args.defaultFallbackModels } : {}),
+      ...(args.notifyDesktop !== undefined ? { notifyDesktop: args.notifyDesktop } : {}),
+      ...(args.defaultOccupancyTtlMin !== undefined ? { defaultOccupancyTtlMin: args.defaultOccupancyTtlMin } : {}),
+    });
+    return jsonToolResponse(
+      {
+        dispatchEnabled: saved.dispatchEnabled,
+        pollIntervalSec: saved.pollIntervalSec,
+        defaultModel: saved.defaultModel,
+        defaultFallbackModels: saved.defaultFallbackModels,
+      },
+      `Updated config (dispatchEnabled=${saved.dispatchEnabled}, pollIntervalSec=${saved.pollIntervalSec})`
+    );
+  }
+);
+
+// ---------- App-Only RPC Tools ----------
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+server.registerTool(
+  'ui_get_state',
+  {
+    title: 'UI Get State',
+    description: 'App-only snapshot loader.',
+    inputSchema: { conversationId: z.string().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const convId = extractCallConversationId(extra, args?.conversationId);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse(
+      buildUiState(db, cfg, { currentConversationId: convId, workspaceContext })
+    );
+  }
+);
+
+server.registerTool(
+  'ui_read_task',
+  {
+    title: 'UI Read Task',
+    description: 'App-only task timeline reader.',
+    inputSchema: { repo: z.string(), number: z.number(), refresh: z.boolean().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const slug = normalizeRepoSlug(args.repo);
+    const num = Number(args.number);
+    if (args.refresh) {
+      await syncSingleTask(db, slug, num);
+    }
+    const item = db.getRepoItem(slug, num);
+    const events = db.listRepoEvents(slug, num);
+    const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 30 });
+    return jsonToolResponse({ item, events, dispatchLogs: logs });
+  }
+);
+
+server.registerTool(
+  'ui_sync_now',
+  {
+    title: 'UI Sync Now',
+    description: 'App-only sync trigger.',
+    inputSchema: { repo: z.string().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = args?.repo
+      ? await syncRepo(
+          db,
+          cfg.repos.find((r) => r.repo === normalizeRepoSlug(args.repo)) || {
+            repo: normalizeRepoSlug(args.repo),
+          },
+          { forceFull: true }
+        )
+      : await runTickOnce(db, cfg);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      syncResult: res,
+      state: buildUiState(db, cfg, { workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_import_factory',
+  {
+    title: 'UI Import Factory Config',
+    description: 'App-only factory/config.json importer.',
+    inputSchema: { localPath: z.string().optional(), repo: z.string().optional(), dryRun: z.boolean().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await importFactoryConfig(cfg, {
+      localPath: args?.localPath || '',
+      repo: args?.repo || '',
+      dryRun: Boolean(args?.dryRun),
+    });
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      importResult: res,
+      state: buildUiState(db, res.config || cfg, { workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_save_repo',
+  {
+    title: 'UI Save Repo',
+    description: 'App-only repo upsert.',
+    inputSchema: {
+      repo: z.string(),
+      alias: z.string().optional(),
+      localPath: z.string().optional(),
+      enabled: z.boolean().optional(),
+      allowSelfWakeMarkers: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg } = upsertRepo(cfg, args);
+    const saved = saveConfig(nextCfg);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_delete_repo',
+  {
+    title: 'UI Delete Repo',
+    description: 'App-only repo delete.',
+    inputSchema: { repo: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg } = removeRepo(cfg, args.repo);
+    const saved = saveConfig(nextCfg);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_save_subscription',
+  {
+    title: 'UI Save Subscription',
+    description: 'App-only subscription upsert.',
+    inputSchema: { subscription: z.record(z.any()) },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg } = upsertSubscription(cfg, args.subscription);
+    const saved = saveConfig(nextCfg);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_delete_subscription',
+  {
+    title: 'UI Delete Subscription',
+    description: 'App-only subscription delete.',
+    inputSchema: { subscriptionId: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg } = removeSubscription(cfg, args.subscriptionId);
+    const saved = saveConfig(nextCfg);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_bind_conversation',
+  {
+    title: 'UI Bind Conversation',
+    description: 'App-only window binding helper.',
+    inputSchema: {
+      subscriptionId: z.string(),
+      memberId: z.string().optional(),
+      conversationId: z.string().optional(),
+      model: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const convId = extractCallConversationId(extra, args.conversationId);
+    if (!convId) throw new Error('No conversationId available to bind');
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = bindConversation(cfg, {
+      subscriptionId: args.subscriptionId,
+      memberId: args.memberId || '',
+      conversationId: convId,
+      model: args.model,
+    });
+    const saved = saveConfig(res.config);
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      boundConversationId: convId,
+      state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_toggle_dispatch',
+  {
+    title: 'UI Toggle Auto Dispatch',
+    description: 'App-only global auto-dispatch and polling toggle.',
+    inputSchema: {
+      dispatchEnabled: z.boolean().optional(),
+      pollIntervalSec: z.number().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const saved = saveConfig({
+      ...cfg,
+      ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
+      ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+    });
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_trigger_dispatch',
+  {
+    title: 'UI Manual Dispatch',
+    description: 'App-only manual dispatch / dry-run preview.',
+    inputSchema: {
+      repo: z.string(),
+      number: z.number(),
+      subscriptionId: z.string().optional(),
+      slot: z.string().optional(),
+      dryRun: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await performManualTrigger(db, cfg, {
+      repo: args.repo,
+      number: args.number,
+      subscriptionId: args.subscriptionId || '',
+      slot: args.slot || '',
+      dryRun: Boolean(args.dryRun),
+      force: true,
+    });
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      triggerResult: res,
+      state: buildUiState(db, cfg, { workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_release_slot',
+  {
+    title: 'UI Release Occupancy Slot',
+    description: 'App-only slot release.',
+    inputSchema: {
+      repo: z.string().optional(),
+      number: z.number().optional(),
+      subscriptionId: z.string().optional(),
+      memberId: z.string().optional(),
+      slot: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const released = db.releaseOccupancy({
+      repo: args?.repo || '',
+      number: args?.number,
+      subscriptionId: args?.subscriptionId || '',
+      memberId: args?.memberId || '',
+      slot: args?.slot || '',
+    });
+    const cfg = loadConfig();
+    const workspaceContext = await detectWorkspaceContext(db);
+    return jsonToolResponse({
+      released,
+      state: buildUiState(db, cfg, { workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_post_comment',
+  {
+    title: 'UI Post GitHub Comment',
+    description: 'App-only GitHub comment poster.',
+    inputSchema: {
+      repo: z.string(),
+      number: z.number(),
+      body: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const slug = normalizeRepoSlug(args.repo);
+    const num = Number(args.number);
+    const comment = await postGitHubComment(slug, num, args.body);
+    const db = getSharedDb();
+    await syncSingleTask(db, slug, num);
+    const item = db.getRepoItem(slug, num);
+    const events = db.listRepoEvents(slug, num);
+    return jsonToolResponse({ posted: true, commentId: comment.id, item, events });
+  }
+);
+
+server.registerTool(
+  'ui_list_github_repos',
+  {
+    title: 'UI List Accessible GitHub Repos',
+    description: 'App-only gh repo list fetcher.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const repos = await listAccessibleRepos({ limit: 30 });
+    return jsonToolResponse({ repos });
+  }
+);
+
+function handleExit() {
+  closeSharedDb();
+  process.exit(0);
+}
+
+process.on('SIGINT', handleExit);
+process.on('SIGTERM', handleExit);
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

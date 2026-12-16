@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["../../src/sidecar/daemon.mjs"],
+  "restart_policy": "always",
+  "display_name": "GitHub Task Dispatcher",
+  "description": "ETag-aware GitHub poller and Factory v3 multi-role task dispatcher with worker pool leasing, Best-of-2 scheduling, backpressure, and model fallback."
+}

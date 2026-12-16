@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="gtd-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#1e293b" />
+    </linearGradient>
+    <linearGradient id="gtd-accent" x1="14" y1="16" x2="50" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#6366f1" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#gtd-bg)" stroke="#334155" stroke-width="2" />
+  <path d="M18 32h10l6-12h12" stroke="url(#gtd-accent)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M28 32l6 12h12" stroke="#22c55e" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M28 32h18" stroke="#94a3b8" stroke-width="2.6" stroke-linecap="round" stroke-dasharray="3 4" />
+  <circle cx="17" cy="32" r="4.5" fill="#38bdf8" />
+  <circle cx="47" cy="20" r="4.2" fill="#818cf8" />
+  <circle cx="47" cy="32" r="3.8" fill="#cbd5e1" />
+  <circle cx="47" cy="44" r="4.2" fill="#22c55e" />
+</svg>

@@ -1,0 +1,15 @@
+{
+  "name": "github-task-dispatch",
+  "displayName": "GitHub Task Dispatch",
+  "version": "1.0.0",
+  "description": "Role-aware GitHub task dispatcher and Factory v3 kanban for Antigravity: 2-layer isolated state, compound stage rules with re-entry, multi-coder worker pools with CAS lease & Best-of-2 scheduling, playbook injection, and model fallback.",
+  "logo": "assets/logo.svg",
+  "author": "yuec",
+  "homepage": "https://github.com/yuec/github-task-dispatch",
+  "repository": "https://github.com/yuec/github-task-dispatch",
+  "suggestedPrompts": [
+    "打开 GitHub Task Dispatch 看板并检查当前工作区",
+    "从当前仓库的 factory/config.json 一键导入全部角色订阅与 Worker 池",
+    "查看 GitHub Task Dispatch 调度状态、Worker 占用和最近投递日志"
+  ]
+}

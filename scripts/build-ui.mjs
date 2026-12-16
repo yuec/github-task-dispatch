@@ -1,0 +1,66 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import esbuild from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+
+const htmlTemplatePath = path.join(ROOT, 'src', 'ui', 'index.html');
+const cssInPath = path.join(ROOT, 'src', 'ui', 'globals.css');
+const entryPath = path.join(ROOT, 'src', 'ui', 'main.tsx');
+const outDir = path.join(ROOT, 'dist');
+const outHtmlPath = path.join(outDir, 'app.html');
+const manifestPath = path.join(ROOT, 'plugin.json');
+const pluginVersion = JSON.parse(fs.readFileSync(manifestPath, 'utf8')).version || '1.0.0';
+const tailwindBin = path.join(ROOT, 'node_modules', '.bin', 'tailwindcss');
+
+const rawCssCode = execFileSync(tailwindBin, ['-i', cssInPath, '--minify'], {
+  cwd: ROOT,
+  encoding: 'utf8',
+  maxBuffer: 20 * 1024 * 1024,
+});
+
+const bundleResult = await esbuild.build({
+  entryPoints: [entryPath],
+  bundle: true,
+  write: false,
+  format: 'iife',
+  platform: 'browser',
+  target: ['es2022'],
+  jsx: 'automatic',
+  minify: true,
+  charset: 'ascii',
+  tsconfig: path.join(ROOT, 'tsconfig.json'),
+  alias: { '@': path.join(ROOT, 'src', 'ui') },
+  define: {
+    __GTD_VERSION__: JSON.stringify(pluginVersion),
+    'process.env.NODE_ENV': '"production"',
+  },
+});
+
+const safeCssCode = rawCssCode.replace(/<\/style>/gi, '<\\/style>').replaceAll('\u00b7', ' ');
+const safeJsCode = bundleResult.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
+const htmlTemplate = fs.readFileSync(htmlTemplatePath, 'utf8');
+
+const finalHtml = htmlTemplate
+  .replace('<!-- INJECT_CSS -->', () => `<style>${safeCssCode}</style>`)
+  .replace('<!-- INJECT_JS -->', () => `<script>${safeJsCode}</script>`);
+
+if (finalHtml.includes('<script src=') || finalHtml.includes('<link rel="stylesheet"')) {
+  throw new Error('Built HTML must be completely self-contained without external links');
+}
+if (finalHtml.includes('\u00b7')) {
+  throw new Error('Built HTML must NOT contain U+00B7');
+}
+
+const bytes = Buffer.byteLength(finalHtml, 'utf8');
+if (bytes >= 10 * 1024 * 1024) {
+  throw new Error(`Built HTML exceeds 10 MiB limit (${bytes} bytes)`);
+}
+
+fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(outHtmlPath, finalHtml, 'utf8');
+console.log(`Built ${outHtmlPath} (${(bytes / 1024).toFixed(1)} KiB)`);
