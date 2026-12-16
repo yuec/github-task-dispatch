@@ -2,9 +2,11 @@ import * as React from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   KeyRound,
   MessageCircle,
@@ -12,9 +14,11 @@ import {
   RefreshCw,
   Send,
   Settings2,
+  ShieldAlert,
   Sparkles,
   Trash2,
   Unlink,
+  UserPlus,
 } from 'lucide-react';
 import type {
   AppState,
@@ -25,6 +29,7 @@ import type {
   HumanChannelConfig,
   SlackAppFactorySummary,
   SlackOAuthStatus,
+  SlackScopeGap,
   SubscriptionConfig,
 } from '@/types';
 import { getControlChannelHealth } from '@/lib/status';
@@ -73,6 +78,8 @@ const WIZARD_STEP_TITLES = [
 ] as const;
 
 const RESERVED_BOT_NAMES = new Set(['slack', 'slackbot', 'channel', 'here', 'everyone']);
+const DEFAULT_OAUTH_REDIRECT_URI =
+  'https://yuec.github.io/github-task-dispatch/oauth-callback.html';
 
 interface TargetChannelItem {
   id: string;
@@ -89,11 +96,19 @@ interface CreatedManualApp {
   socketTokenPageUrl: string;
 }
 
+interface UpgradeManualApp {
+  appId: string;
+  installPageUrl: string;
+  factoryMissing?: boolean;
+  addedScopes: string[];
+}
+
 interface ControlChannelDialogProps {
   subscription: SubscriptionConfig | null;
   providers: ChannelProviderMeta[];
   accounts: ChannelAccountConfig[];
   appFactory?: SlackAppFactorySummary | null;
+  channelScopeGaps?: Record<string, SlackScopeGap>;
   initialOAuthStatus?: SlackOAuthStatus | null;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
@@ -132,6 +147,7 @@ export function ControlChannelDialog({
   providers,
   accounts,
   appFactory = null,
+  channelScopeGaps = {},
   initialOAuthStatus = null,
   channelCursors = [],
   channelRuntimeStatus = {},
@@ -183,6 +199,13 @@ export function ControlChannelDialog({
   const [createdBotTokenInput, setCreatedBotTokenInput] = React.useState<string>('');
   const [createdAppTokenInput, setCreatedAppTokenInput] = React.useState<string>('');
   const [oauthStatus, setOauthStatus] = React.useState<SlackOAuthStatus | null>(null);
+  const [duplicateBotAccount, setDuplicateBotAccount] =
+    React.useState<ChannelAccountConfig | null>(null);
+  const [upgradingScopes, setUpgradingScopes] = React.useState<boolean>(false);
+  const [upgradeManualApp, setUpgradeManualApp] = React.useState<UpgradeManualApp | null>(null);
+  const [upgradeBotTokenInput, setUpgradeBotTokenInput] = React.useState<string>('');
+  const [joiningChannel, setJoiningChannel] = React.useState<boolean>(false);
+  const [copiedInvite, setCopiedInvite] = React.useState<boolean>(false);
 
   // Transport & polling state
   const [transportMode, setTransportMode] = React.useState<'polling' | 'socket'>('polling');
@@ -262,6 +285,11 @@ export function ControlChannelDialog({
     setCreatedBotTokenInput('');
     setCreatedAppTokenInput('');
     setOauthStatus(latestOAuthRef.current || null);
+    setDuplicateBotAccount(null);
+    setUpgradeManualApp(null);
+    setUpgradeBotTokenInput('');
+    setJoiningChannel(false);
+    setCopiedInvite(false);
     setManualManifestOpen(false);
     setShowManualChannel(false);
     setDialogError('');
@@ -346,12 +374,20 @@ export function ControlChannelDialog({
         setOauthStatus(nextStatus);
 
         if (nextStatus.status === 'succeeded' && nextStatus.accountRecordId) {
+          const updatedAcct = (res?.state?.config?.channelAccounts || []).find(
+            (a: ChannelAccountConfig) => a.id === nextStatus.accountRecordId
+          );
+          const nextMode = updatedAcct?.transportMode === 'socket' ? 'socket' : 'polling';
           setAccountId(nextStatus.accountRecordId);
-          setTransportMode('polling');
+          setTransportMode(nextMode);
           setAppToken('');
+          setAdvancedOpen(nextMode === 'socket');
           setShowNewAccount(false);
           setSwitchingAccount(false);
           setCreatedManualApp(null);
+          setUpgradeManualApp(null);
+          setUpgradeBotTokenInput('');
+          setDuplicateBotAccount(null);
           setDialogError('');
           setDialogInfo(
             `授权成功: ${nextStatus.workspaceName || 'Slack'} (${nextStatus.accountName || nextStatus.botName})`
@@ -381,10 +417,15 @@ export function ControlChannelDialog({
     setTransportMode(nextMode);
     setAppToken('');
     setAdvancedOpen(nextMode === 'socket');
+    setUpgradeManualApp(null);
+    setUpgradeBotTokenInput('');
   };
 
   const handleToggleNewAccount = () => {
     setDialogError('');
+    setDuplicateBotAccount(null);
+    setUpgradeManualApp(null);
+    setUpgradeBotTokenInput('');
     setShowNewAccount((prev) => {
       const next = !prev;
       if (next) {
@@ -401,20 +442,24 @@ export function ControlChannelDialog({
   };
 
   const handleSaveManualAccount = async (overrides?: {
+    accountRecordId?: string;
     appId?: string;
     botToken?: string;
     appTokenOverride?: string;
     transport?: 'polling' | 'socket';
   }) => {
     if (!providerMeta) return;
+    const existingForUpdate = overrides?.accountRecordId
+      ? providerAccounts.find((a) => a.id === overrides.accountRecordId) || null
+      : null;
     const modeToUse = overrides?.transport || transportMode;
     const rawAppToken = (overrides?.appTokenOverride ?? appToken).trim();
     if (modeToUse === 'socket') {
-      if (!rawAppToken) {
+      if (!rawAppToken && !existingForUpdate?.hasAppToken) {
         setDialogError('Socket Mode 需要填写 App-Level Token (xapp-...)');
         return;
       }
-      if (!rawAppToken.startsWith('xapp-')) {
+      if (rawAppToken && !rawAppToken.startsWith('xapp-')) {
         setDialogError('App-Level Token 须以 xapp- 开头');
         return;
       }
@@ -436,8 +481,9 @@ export function ControlChannelDialog({
     try {
       const res = await callUiTool('ui_channel_save_account', {
         provider: providerMeta.id,
-        label: accountLabel.trim(),
-        appId: overrides?.appId || '',
+        ...(overrides?.accountRecordId ? { accountRecordId: overrides.accountRecordId } : {}),
+        label: existingForUpdate ? existingForUpdate.label : accountLabel.trim(),
+        appId: overrides?.appId || existingForUpdate?.appId || '',
         transportMode: modeToUse,
         credentials: credsPayload,
       });
@@ -451,6 +497,9 @@ export function ControlChannelDialog({
         setCreatedManualApp(null);
         setCreatedBotTokenInput('');
         setCreatedAppTokenInput('');
+        setUpgradeManualApp(null);
+        setUpgradeBotTokenInput('');
+        setDuplicateBotAccount(null);
         setCredValues({});
         setAppToken('');
         setAccountLabel('');
@@ -512,21 +561,27 @@ export function ControlChannelDialog({
     }
   };
 
-  const handleSaveRedirectUri = async () => {
+  const handleSaveRedirectUri = async (overrideUri?: string) => {
     setSavingFactory(true);
     setDialogError('');
     setDialogInfo('');
     try {
+      const nextUri = overrideUri !== undefined ? overrideUri : factoryUriInput.trim();
       const res = await callUiTool('ui_channel_save_app_factory', {
         provider: 'slack',
-        oauthRedirectUri: factoryUriInput.trim(),
+        oauthRedirectUri: nextUri,
       });
-      if (res?.state) onStateUpdated(res.state);
-      setDialogInfo(
-        factoryUriInput.trim()
-          ? '已保存 OAuth 回调地址，创建 Bot 后可一键完成授权'
-          : '已清除 OAuth 回调地址，将使用标准安装链接方式'
-      );
+      if (res?.state) {
+        onStateUpdated(res.state);
+        setFactoryUriInput(res.state.channelAppFactory?.slack?.oauthRedirectUri || '');
+      }
+      if (nextUri === 'manual') {
+        setDialogInfo('已切换为手动复制 Bot Token 安装模式');
+      } else if (!nextUri) {
+        setDialogInfo('已恢复默认一键 OAuth 授权（GitHub Pages 回调）');
+      } else {
+        setDialogInfo('已保存自定义 OAuth 回调地址');
+      }
     } catch (err: any) {
       setDialogError(err?.message || '保存回调地址失败');
     } finally {
@@ -534,7 +589,7 @@ export function ControlChannelDialog({
     }
   };
 
-  const handleCreateSlackBotApp = async () => {
+  const handleCreateSlackBotApp = async (allowDuplicate = false) => {
     const nameErr = validateBotNameLocal(botNameInput);
     if (nameErr) {
       setDialogError(nameErr);
@@ -549,12 +604,26 @@ export function ControlChannelDialog({
         displayName: botNameInput.trim(),
         socketMode: factorySocketMode,
         label: accountLabel.trim(),
+        allowDuplicate,
       });
       if (res?.state) onStateUpdated(res.state);
+      if (res?.duplicate && res?.existingAccount) {
+        setDuplicateBotAccount(res.existingAccount as ChannelAccountConfig);
+        setDialogInfo('工作区中已有同名 Bot，可直接复用或继续创建新应用');
+        return;
+      }
+      setDuplicateBotAccount(null);
       if (res?.mode === 'oauth' && res?.oauthStatus) {
         setCreatedManualApp(null);
         setOauthStatus(res.oauthStatus);
-        setDialogInfo('Slack Bot 应用已创建，请点击下方按钮前往 Slack 授权安装');
+        if (res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
+          void onOpenExternalUrl(res.oauthStatus.authorizeUrl);
+        }
+        setDialogInfo(
+          res?.reusedPending
+            ? '已复用未完成的 Bot 应用，请在浏览器完成 Slack 授权'
+            : 'Bot 应用已创建，已打开浏览器前往 Slack 授权（如未弹出请点击下方按钮）'
+        );
       } else {
         setOauthStatus(null);
         setCreatedManualApp({
@@ -583,6 +652,89 @@ export function ControlChannelDialog({
     } catch {
       setOauthStatus(null);
     }
+  };
+
+  const handleUpgradeScopes = async () => {
+    if (!selectedAccount) return;
+    setUpgradingScopes(true);
+    setDialogError('');
+    setDialogInfo('');
+    try {
+      const res = await callUiTool('ui_channel_upgrade_slack_scopes', {
+        accountId: selectedAccount.id,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.mode === 'oauth' && res?.oauthStatus) {
+        setUpgradeManualApp(null);
+        setOauthStatus(res.oauthStatus);
+        if (res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
+          void onOpenExternalUrl(res.oauthStatus.authorizeUrl);
+        }
+        setDialogInfo('已自动补全缺失权限，请在浏览器完成重新授权...');
+      } else {
+        setOauthStatus(null);
+        setUpgradeManualApp({
+          appId: res?.appId || selectedAccount.appId || '',
+          installPageUrl: res?.installPageUrl || '',
+          factoryMissing: Boolean(res?.factoryMissing),
+          addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
+        });
+        setUpgradeBotTokenInput('');
+        if (res?.installPageUrl && onOpenExternalUrl) {
+          void onOpenExternalUrl(res.installPageUrl);
+        }
+        setDialogInfo(
+          res?.factoryMissing
+            ? '请在打开的 Slack 页面手动添加缺失权限并点击 Reinstall to Workspace，再粘贴新 Bot Token'
+            : '已自动补全 Manifest 权限，请在打开的 Slack 页面点击 Reinstall to Workspace 后粘贴新 Bot Token'
+        );
+      }
+    } catch (err: any) {
+      setDialogError(err?.message || '自动补全权限失败');
+    } finally {
+      setUpgradingScopes(false);
+    }
+  };
+
+  const handleJoinChannel = async () => {
+    if (!accountId || !effectiveChannelId) return;
+    setJoiningChannel(true);
+    setDialogError('');
+    try {
+      await callUiTool('ui_channel_join_target', {
+        accountId,
+        channelId: effectiveChannelId,
+      });
+      await loadTargets(accountId);
+      setDialogInfo(`Bot 已自动加入 #${selectedTargetObj?.name || effectiveChannelId}`);
+    } catch (err: any) {
+      setDialogError(err?.message || '自动加入频道失败，请尝试在 Slack 内执行 /invite');
+    } finally {
+      setJoiningChannel(false);
+    }
+  };
+
+  const handleCopyInvite = async (botHandle: string) => {
+    const cmd = `/invite @${botHandle || 'Control'}`;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+      } else {
+        throw new Error('clipboard_unavailable');
+      }
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = cmd;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopiedInvite(true);
+    setTimeout(() => setCopiedInvite(false), 1800);
   };
 
   const effectiveChannelId = showManualChannel
@@ -735,6 +887,7 @@ export function ControlChannelDialog({
 
   const resolvedPollSec = clampChannelPollInterval(pollIntervalSecInput, channelPollIntervalSec);
   const selectedTargetObj = targets.find((t) => t.id === effectiveChannelId) || null;
+  const selectedAccountGap = selectedAccount ? channelScopeGaps?.[selectedAccount.id] || null : null;
   const botNameError = botNameInput.trim() ? validateBotNameLocal(botNameInput) : '';
 
   const liveHealth = React.useMemo(
@@ -744,6 +897,137 @@ export function ControlChannelDialog({
         : null,
     [subscription, channelCursors, channelRuntimeStatus, accounts]
   );
+
+  const renderScopeGapBanner = () => {
+    if (!selectedAccount) return null;
+    const showReauthWaiting = oauthWaiting && oauthStatus?.authorizeUrl && !showNewAccount;
+    const showManualUpgrade =
+      upgradeManualApp && (!upgradeManualApp.appId || upgradeManualApp.appId === selectedAccount.appId || !selectedAccount.appId);
+    if (!selectedAccountGap && !showReauthWaiting && !showManualUpgrade) return null;
+
+    return (
+      <div className="space-y-2">
+        {selectedAccountGap && (
+          <Alert variant="warning">
+            <ShieldAlert />
+            <AlertDescription className="space-y-2">
+              <div className="font-medium text-foreground">
+                当前 Bot 缺少以下能力权限，可能影响部分功能：
+              </div>
+              {selectedAccountGap.uses.length > 0 && (
+                <div className="text-[11px] leading-relaxed">
+                  受影响能力: {selectedAccountGap.uses.join('、')}
+                </div>
+              )}
+              <div className="font-mono text-[10px] text-muted-foreground">
+                缺失 Scopes: {selectedAccountGap.missing.join(', ')}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={upgradingScopes}
+                  onClick={() => void handleUpgradeScopes()}
+                >
+                  {upgradingScopes ? (
+                    <>
+                      <Spinner className="h-3 w-3" />
+                      <span>补全中...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles className="h-3 w-3" />
+                      <span>补全权限并重新授权</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {showReauthWaiting && oauthStatus?.authorizeUrl && (
+          <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+            <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+              <Spinner className="h-3.5 w-3.5 text-indigo-500" />
+              <span>等待你在浏览器完成重新授权...</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href={oauthStatus.authorizeUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => openHref(e, oauthStatus.authorizeUrl)}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>打开 Slack 重新授权</span>
+              </a>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => void handleCancelOAuth()}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {showManualUpgrade && upgradeManualApp && (
+          <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5">
+            <div className="text-[11px] font-medium text-foreground">
+              {upgradeManualApp.factoryMissing
+                ? '尚未配置 App Factory Refresh Token，请手动补充权限后重装：'
+                : 'Manifest 权限已更新，请前往 Slack 重新安装并更新 Bot Token：'}
+            </div>
+            {upgradeManualApp.factoryMissing && upgradeManualApp.addedScopes.length > 0 && (
+              <div className="font-mono text-[10px] text-muted-foreground">
+                请补充 Bot Token Scopes: {upgradeManualApp.addedScopes.join(', ')}
+              </div>
+            )}
+            {upgradeManualApp.installPageUrl && (
+              <a
+                href={upgradeManualApp.installPageUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => openHref(e, upgradeManualApp.installPageUrl)}
+                className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                <span>前往 Slack 点击 Reinstall to Workspace</span>
+              </a>
+            )}
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="password"
+                value={upgradeBotTokenInput}
+                onChange={(e) => setUpgradeBotTokenInput(e.target.value)}
+                placeholder="粘贴重装后的新 Bot Token (xoxb-...)"
+                className="flex-1 font-mono"
+              />
+              <Button
+                type="button"
+                size="xs"
+                disabled={verifying || !upgradeBotTokenInput.trim()}
+                onClick={() =>
+                  void handleSaveManualAccount({
+                    accountRecordId: selectedAccount.id,
+                    appId: upgradeManualApp.appId || selectedAccount.appId,
+                    botToken: upgradeBotTokenInput,
+                    transport: selectedAccount.transportMode === 'socket' ? 'socket' : 'polling',
+                  })
+                }
+              >
+                {verifying ? '验证中...' : '更新'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
 
   // Reusable Account Connect section (used by both Wizard Step 2 and Manage -> Switch Bot)
   const renderAccountConnectSection = () => {
@@ -848,6 +1132,8 @@ export function ControlChannelDialog({
                 )}
               </div>
             )}
+
+            {renderScopeGapBanner()}
           </div>
         ) : (
           <Tabs
@@ -995,7 +1281,10 @@ export function ControlChannelDialog({
                     <Input
                       id="factory-bot-name"
                       value={botNameInput}
-                      onChange={(e) => setBotNameInput(e.target.value)}
+                      onChange={(e) => {
+                        setBotNameInput(e.target.value);
+                        setDuplicateBotAccount(null);
+                      }}
                       placeholder="Control"
                     />
                     {botNameError ? (
@@ -1035,27 +1324,41 @@ export function ControlChannelDialog({
                           ) : (
                             <ChevronRight className="h-3 w-3" />
                           )}
-                          <span>可选: OAuth 回调中转地址（配置后支持免粘贴一键授权）</span>
-                        </span>
-                        {appFactory.oauthRedirectUri && (
-                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
-                            已配
+                          <span>
+                            {appFactory.oauthRedirectUri
+                              ? '授权方式: 免粘贴一键 OAuth（默认已启用）'
+                              : '授权方式: 手动复制 Bot Token（已切换）'}
                           </span>
+                        </span>
+                        {appFactory.oauthRedirectUri ? (
+                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
+                            一键授权
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-muted-foreground">手动</span>
                         )}
                       </button>
                     </CollapsibleTrigger>
                     <CollapsibleContent>
-                      <div className="mt-1.5 space-y-1.5 rounded-md border border-border bg-muted/20 p-2.5">
+                      <div className="mt-1.5 space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
                         <Input
                           value={factoryUriInput}
                           onChange={(e) => setFactoryUriInput(e.target.value)}
-                          placeholder="https://<user>.github.io/<repo>/oauth-callback.html"
+                          placeholder={DEFAULT_OAUTH_REDIRECT_URI}
                           className="font-mono text-[11px]"
                         />
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[10px] text-muted-foreground">
-                            留空则创建后直接打开 Slack 页面复制 xoxb- Token
-                          </span>
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={savingFactory}
+                            onClick={() =>
+                              void handleSaveRedirectUri(appFactory.oauthRedirectUri ? 'manual' : '')
+                            }
+                          >
+                            {appFactory.oauthRedirectUri ? '切换为手动复制安装' : '恢复默认一键授权'}
+                          </Button>
                           <Button
                             type="button"
                             size="xs"
@@ -1070,12 +1373,59 @@ export function ControlChannelDialog({
                     </CollapsibleContent>
                   </Collapsible>
 
+                  {duplicateBotAccount && (
+                    <Alert variant="warning">
+                      <AlertCircle />
+                      <AlertDescription className="space-y-2">
+                        <div>
+                          工作区已存在同名 Bot「{duplicateBotAccount.accountName || duplicateBotAccount.label}」
+                          {duplicateBotAccount.tokenMask ? ` (${duplicateBotAccount.tokenMask})` : ''}。
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            onClick={() => {
+                              handleSelectExistingAccount(duplicateBotAccount.id);
+                              setDuplicateBotAccount(null);
+                              setShowNewAccount(false);
+                              setSwitchingAccount(false);
+                              setDialogInfo(
+                                `已复用已有 Bot: ${duplicateBotAccount.label || duplicateBotAccount.accountName}`
+                              );
+                              if (mode === 'wizard') setWizardStep(2);
+                            }}
+                          >
+                            直接复用该 Bot
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={creatingApp}
+                            onClick={() => void handleCreateSlackBotApp(true)}
+                          >
+                            仍创建新 Bot
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => setDuplicateBotAccount(null)}
+                          >
+                            取消
+                          </Button>
+                        </div>
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
                   <Button
                     type="button"
                     size="sm"
                     className="w-full"
                     disabled={creatingApp || Boolean(botNameError)}
-                    onClick={() => void handleCreateSlackBotApp()}
+                    onClick={() => void handleCreateSlackBotApp(false)}
                   >
                     {creatingApp ? (
                       <>
@@ -1383,10 +1733,35 @@ export function ControlChannelDialog({
         )}
 
         {!showManualChannel && selectedTargetObj && !selectedTargetObj.isMember && (
-          <p className="text-[11px] text-amber-600 dark:text-amber-400">
-            Bot 尚未加入 #{selectedTargetObj.name}，请在 Slack 内执行 /invite @
-            {selectedAccount?.accountName || 'Control'}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+            <span className="min-w-0 flex-1">
+              {selectedTargetObj.kind === 'private_channel'
+                ? `私有频道 #${selectedTargetObj.name} 需手动邀请: 在 Slack 发送 /invite @${selectedAccount?.accountName || 'Control'}`
+                : `Bot 尚未加入公开频道 #${selectedTargetObj.name}，进群后方可收发消息`}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {selectedTargetObj.kind !== 'private_channel' && (
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={joiningChannel || loadingTargets}
+                  onClick={() => void handleJoinChannel()}
+                >
+                  <UserPlus className="h-3 w-3" />
+                  <span>{joiningChannel ? '加入中...' : '一键加入频道'}</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void handleCopyInvite(selectedAccount?.accountName || 'Control')}
+              >
+                {copiedInvite ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                <span>{copiedInvite ? '已复制' : '复制 /invite'}</span>
+              </Button>
+            </div>
+          </div>
         )}
       </div>
 
@@ -1668,6 +2043,8 @@ export function ControlChannelDialog({
                     )}
                   </div>
                 </div>
+
+                {renderScopeGapBanner()}
 
                 {renderChannelAndRulesSection()}
               </div>

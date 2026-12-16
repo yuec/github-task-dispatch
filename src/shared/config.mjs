@@ -183,7 +183,7 @@ function normalizeChannelFactoryMeta(raw = {}) {
   const uri = String(slackRaw.oauthRedirectUri || '').trim();
   return {
     slack: {
-      oauthRedirectUri: /^https:\/\/[^\s]+$/i.test(uri) ? uri : '',
+      oauthRedirectUri: uri === 'manual' ? 'manual' : /^https:\/\/[^\s]+$/i.test(uri) ? uri : '',
     },
   };
 }

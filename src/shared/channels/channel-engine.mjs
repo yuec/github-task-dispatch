@@ -14,6 +14,8 @@ export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
 export const DEFAULT_INBOX_MAX_RETRIES = 3;
 
+const inFlightConversations = new Set();
+
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -22,7 +24,11 @@ function hasMentionHandle(text, handle) {
   const clean = String(handle || '').trim();
   if (!clean) return false;
   const escaped = escapeRegExp(clean);
-  const re = new RegExp(`(?:^|[\\s(\\[{])@${escaped}(?=$|[\\s.,!?:;)\\]\\u3000-\\u303f\\uff00-\\uffef])`, 'i');
+  const left = `(?:^|[\\s(\\[{\\u3000-\\u303f\\uff00-\\uffef，。！？：；、])`;
+  const right = /^[A-Za-z0-9._-]+$/.test(clean)
+    ? `(?=$|[^A-Za-z0-9._-])`
+    : `(?=$|[\\s.,!?:;)\\]\\u3000-\\u303f\\uff00-\\uffef，。！？：；、])`;
+  const re = new RegExp(`${left}@${escaped}${right}`, 'i');
   return re.test(text);
 }
 
@@ -78,7 +84,7 @@ export function evaluateInboundChannelMessage(
   subscription,
   account,
   msg,
-  { trailingBotCount = 0 } = {}
+  { trailingBotCount = 0, automatedUserIds = new Set(), automatedBotIds = new Set() } = {}
 ) {
   const ch = subscription?.humanChannel;
   if (!subscription?.enabled || !ch?.enabled) {
@@ -98,51 +104,76 @@ export function evaluateInboundChannelMessage(
     return { matched: false, reason: 'self_bot_message' };
   }
 
-  // Bot ping-pong circuit breaker
-  const maxHops = Math.max(1, Number(ch.maxAutomatedHops ?? 8));
-  if (msg.isBot && trailingBotCount >= maxHops) {
-    return { matched: false, reason: 'max_automated_hops_exceeded' };
-  }
-
   const text = String(msg.text || '');
+  const rawText = String(msg.raw?.text || '');
   const lower = text.toLowerCase();
   const mode = ch.triggerMode || 'mention';
 
   const handles = Array.from(
     new Set(
-      [account?.accountName, subscription.unit, 'control']
+      [account?.accountName, account?.label, subscription.unit, subscription.name, 'control']
         .map((s) => String(s || '').trim())
         .filter(Boolean)
     )
   );
-  const hasUidMention = Boolean(account?.accountId && text.includes(`<@${account.accountId}>`));
+  const uidToken = account?.accountId ? `<@${account.accountId}>` : '';
+  const hasUidMention = Boolean(
+    uidToken && (text.includes(uidToken) || rawText.includes(uidToken))
+  );
   const isMentioned =
     hasUidMention ||
     handles.some((h) => hasMentionHandle(text, h)) ||
     Boolean(msg.isDirectMessage);
 
+  let matchedReason = '';
   if (mode === 'all') {
-    return { matched: true, reason: 'all_messages' };
-  }
-
-  if (mode === 'keyword') {
+    matchedReason = 'all_messages';
+  } else if (mode === 'keyword') {
     if (isMentioned) {
-      return { matched: true, reason: 'mention' };
-    }
-    for (const kw of ch.triggerKeywords || []) {
-      const cleanKw = String(kw || '').trim().toLowerCase();
-      if (cleanKw && lower.includes(cleanKw)) {
-        return { matched: true, reason: `keyword:${kw}` };
+      matchedReason = hasUidMention ? `mention:<@${account.accountId}>` : 'mention';
+    } else {
+      for (const kw of ch.triggerKeywords || []) {
+        const cleanKw = String(kw || '').trim().toLowerCase();
+        if (cleanKw && lower.includes(cleanKw)) {
+          matchedReason = `keyword:${kw}`;
+          break;
+        }
+      }
+      if (!matchedReason) {
+        return { matched: false, reason: 'no_keyword_or_mention' };
       }
     }
-    return { matched: false, reason: 'no_keyword_or_mention' };
+  } else {
+    if (!isMentioned) {
+      return { matched: false, reason: 'no_mention' };
+    }
+    matchedReason = hasUidMention ? `mention:<@${account.accountId}>` : 'mention';
   }
 
-  // Default: 'mention'
-  if (isMentioned) {
-    return { matched: true, reason: hasUidMention ? `mention:<@${account.accountId}>` : 'mention' };
+  // Thread-scoped bot ping-pong circuit breaker after rule match
+  const isAutomated =
+    Boolean(msg.isBot) ||
+    Boolean(msg.botId) ||
+    (msg.senderId && automatedUserIds.has(String(msg.senderId))) ||
+    (msg.botId && automatedBotIds.has(String(msg.botId)));
+  const maxHops = Math.max(1, Number(ch.maxAutomatedHops ?? 8));
+  if (isAutomated && trailingBotCount >= maxHops) {
+    return {
+      matched: false,
+      blocked: true,
+      reason: 'max_automated_hops_exceeded',
+      hop: trailingBotCount + 1,
+      maxHops,
+    };
   }
-  return { matched: false, reason: 'no_mention' };
+
+  return {
+    matched: true,
+    reason: matchedReason,
+    isAutomated,
+    hop: isAutomated ? trailingBotCount : 0,
+    maxHops,
+  };
 }
 
 export function buildControlChannelPrompt({ subscription, provider, msg }) {
@@ -371,7 +402,30 @@ export async function dispatchInboundChannelMessage({
     };
   }
 
-  const trailingBotCount = countTrailingBotMessages(db, subscription.id, provider.id, targetChannel);
+  const automatedUserIds = new Set();
+  const automatedBotIds = new Set();
+  for (const acct of Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : []) {
+    if (acct?.accountId) automatedUserIds.add(String(acct.accountId));
+    if (acct?.botId) automatedBotIds.add(String(acct.botId));
+  }
+  if (account?.id && typeof db.listChannelUsers === 'function') {
+    for (const u of db.listChannelUsers(account.id, { includeBots: true })) {
+      if (u?.is_bot && u.user_id) {
+        automatedUserIds.add(String(u.user_id));
+      }
+    }
+  }
+
+  const trailingBotCount =
+    typeof db.countTrailingAutomatedMessages === 'function'
+      ? db.countTrailingAutomatedMessages(
+          subscription.id,
+          provider.id,
+          targetChannel,
+          msg.threadId || '',
+          { automatedUserIds, automatedBotIds }
+        )
+      : countTrailingBotMessages(db, subscription.id, provider.id, targetChannel);
 
   db.upsertChannelMessages(subscription.id, provider.id, targetChannel, [
     {
@@ -404,7 +458,51 @@ export async function dispatchInboundChannelMessage({
     return changed;
   };
 
-  const evalRes = evaluateInboundChannelMessage(subscription, account, msg, { trailingBotCount });
+  const evalRes = evaluateInboundChannelMessage(subscription, account, msg, {
+    trailingBotCount,
+    automatedUserIds,
+    automatedBotIds,
+  });
+  if (evalRes.blocked) {
+    const blockedEventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
+    const prompt = buildControlChannelPrompt({
+      subscription,
+      account,
+      provider,
+      msg,
+    });
+    const ins = db.enqueueChannelInbox(
+      {
+        eventKey: blockedEventKey,
+        subscriptionId: subscription.id,
+        provider: provider.id,
+        channelId: targetChannel,
+        messageId: String(msg.messageId),
+        threadId: String(msg.threadId || ''),
+        senderId: String(msg.senderId || ''),
+        senderName: String(msg.senderName || ''),
+        textPreview: String(msg.text || '').trim().slice(0, 240),
+        attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+        matchedReason: evalRes.reason,
+        prompt,
+        status: 'blocked_hop_limit',
+        lastError: `连续自动化消息已达上限 (${evalRes.hop}/${evalRes.maxHops})，等待人工介入重置`,
+        maxRetries: DEFAULT_INBOX_MAX_RETRIES,
+      },
+      nowMs
+    );
+    const cursorUpdated = advanceCursorSafely();
+    return {
+      persisted: true,
+      matched: false,
+      blocked: true,
+      reason: evalRes.reason,
+      enqueued: ins.inserted,
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated,
+    };
+  }
   if (!evalRes.matched) {
     const cursorUpdated = advanceCursorSafely();
     return {
@@ -521,6 +619,7 @@ export async function drainChannelInbox(
     sleepFn,
     secretsPath = '',
     staleClaimMs = 60_000,
+    claimHeartbeatMs = 15_000,
     retryDelaysMs = CHANNEL_INBOX_RETRY_DELAYS_MS,
   } = {}
 ) {
@@ -626,6 +725,11 @@ export async function drainChannelInbox(
       continue;
     }
 
+    const busyKey = target.conversationId ? String(target.conversationId) : '';
+    if (busyKey && inFlightConversations.has(busyKey)) {
+      continue;
+    }
+
     const claimedIds = db.claimChannelInboxItems(
       group.map((r) => r.id),
       nowMs
@@ -648,6 +752,22 @@ export async function drainChannelInbox(
     let dispatchResult = null;
     let execErr = '';
 
+    if (busyKey) {
+      inFlightConversations.add(busyKey);
+    }
+    const hbIntervalMs = Math.max(20, Number(claimHeartbeatMs) || 15_000);
+    const claimHeartbeat =
+      typeof db.touchChannelInboxClaim === 'function'
+        ? setInterval(() => {
+            try {
+              db.touchChannelInboxClaim(claimedIds, Date.now());
+            } catch {
+              // ignore heartbeat error
+            }
+          }, hbIntervalMs)
+        : null;
+    claimHeartbeat?.unref?.();
+
     try {
       dispatchResult = await executeDispatchTarget(db, cfg, {
         subscription: sub,
@@ -667,6 +787,11 @@ export async function drainChannelInbox(
       lastDispatchResult = dispatchResult;
     } catch (err) {
       execErr = String(err?.message || err || 'Channel dispatch execution failed').trim();
+    } finally {
+      if (claimHeartbeat) clearInterval(claimHeartbeat);
+      if (busyKey) {
+        inFlightConversations.delete(busyKey);
+      }
     }
 
     if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
@@ -878,6 +1003,8 @@ export async function pollControlChannels(
         seededCursor: isColdStart ? '' : cursorRow.seeded_cursor || cursorRow.cursor,
         threadWatermarks: existingThreadWatermarks,
         limit: isColdStart ? 10 : 50,
+        db,
+        accountId: account.id,
         fetchFn,
         sleepFn,
       });
@@ -1060,10 +1187,16 @@ export async function sendControlChannelMessage(
     };
   }
 
+  const knownUsers =
+    typeof db?.listChannelUsers === 'function'
+      ? db.listChannelUsers(ch.accountId, { includeBots: true })
+      : [];
+
   const sent = await provider.sendMessage(secret, {
     channelId: targetChannel,
     text: cleanText,
     threadId: String(threadId || ''),
+    knownUsers,
     fetchFn,
   });
 

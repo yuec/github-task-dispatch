@@ -1207,6 +1207,7 @@ export function App() {
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
         appFactory={state.channelAppFactory?.slack || null}
+        channelScopeGaps={state.channelScopeGaps || {}}
         initialOAuthStatus={state.channelOAuthStatus || null}
         channelCursors={state.channelCursors || []}
         channelRuntimeStatus={state.channelRuntimeStatus || {}}

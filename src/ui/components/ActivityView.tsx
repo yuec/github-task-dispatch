@@ -99,13 +99,15 @@ export function ActivityView({
                   ? { label: '投递失败', variant: 'destructive' as const }
                   : item.status === 'waiting_target'
                     ? { label: '等待绑定窗口', variant: 'warning' as const }
-                    : {
-                        label:
-                          item.retry_count > 0
-                            ? `重试中 (${item.retry_count}/${item.max_retries || 3})`
-                            : '待投递',
-                        variant: 'info' as const,
-                      };
+                    : item.status === 'blocked_hop_limit'
+                      ? { label: '防循环拦截', variant: 'warning' as const }
+                      : {
+                          label:
+                            item.retry_count > 0
+                              ? `重试中 (${item.retry_count}/${item.max_retries || 3})`
+                              : '待投递',
+                          variant: 'info' as const,
+                        };
 
               return (
                 <Item key={item.id} className="items-start">

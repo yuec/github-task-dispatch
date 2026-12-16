@@ -10,10 +10,26 @@ import {
 
 const SLACK_API_BASE = 'https://slack.com/api';
 
+export const DEFAULT_SLACK_OAUTH_REDIRECT_URI =
+  'https://yuec.github.io/github-task-dispatch/oauth-callback.html';
+
 export const SLACK_APP_FACTORY_SECRET_KEY = 'provider_factory:slack';
 export const SLACK_APP_FACTORY_LOCK_KEY = 'slack_app_factory_refresh_lock';
 export const SLACK_APP_FACTORY_ERROR_KV = 'slack_app_factory_error';
 export const SLACK_PENDING_APP_PREFIX = 'pending_slack_app:';
+export const SLACK_PENDING_BY_NAME_PREFIX = 'pending_slack_app_name:';
+
+export const SLACK_SCOPE_USES = [
+  ['读取公开频道列表与消息', ['channels:read', 'channels:history']],
+  ['自动加入公开频道', ['channels:join']],
+  ['读取私有频道列表与消息', ['groups:read', 'groups:history']],
+  ['读取私聊消息', ['im:read', 'im:history']],
+  ['接收 @提及事件', ['app_mentions:read']],
+  ['发送消息与回复', ['chat:write']],
+  ['添加消息回应表情', ['reactions:write']],
+  ['识别工作区成员名字', ['users:read']],
+  ['读取消息图片与附件', ['files:read']],
+];
 
 export const TERMINAL_REFRESH_ERRORS = new Set([
   'invalid_grant',
@@ -80,6 +96,7 @@ export function validateSlackBotName(raw = '') {
 export function validateHttpsRedirectUri(raw = '') {
   const clean = String(raw || '').trim();
   if (!clean) return '';
+  if (clean === 'manual') return 'manual';
   let parsed;
   try {
     parsed = new URL(clean);
@@ -153,16 +170,89 @@ export async function rotateSlackConfigToken({
   };
 }
 
-export function resolveEffectiveOAuthRedirectUri({ cfg = null, overrideUri } = {}) {
+export function resolveEffectiveOAuthRedirectUri({
+  cfg = null,
+  overrideUri,
+  manualInstall = false,
+} = {}) {
+  if (manualInstall === true) return '';
   if (overrideUri !== undefined) {
-    return String(overrideUri || '').trim();
+    const clean = String(overrideUri || '').trim();
+    return clean === 'manual' ? '' : clean;
   }
   const fromCfg = String(cfg?.channelFactoryMeta?.slack?.oauthRedirectUri || '').trim();
+  if (fromCfg === 'manual') return '';
   if (fromCfg) return fromCfg;
   const fromEnv = String(
     process.env.GTD_SLACK_OAUTH_REDIRECT_URI || process.env.SLACK_OAUTH_REDIRECT_URI || ''
   ).trim();
-  return fromEnv;
+  if (fromEnv === 'manual') return '';
+  if (fromEnv) return fromEnv;
+  return DEFAULT_SLACK_OAUTH_REDIRECT_URI;
+}
+
+export function findDuplicateSlackAccount(cfg = null, botName = '') {
+  const targetKey = String(botName || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+  if (!targetKey) return null;
+  for (const acct of Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : []) {
+    if (!acct || acct.provider !== 'slack') continue;
+    const acctNameKey = String(acct.accountName || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
+    const labelKey = String(acct.label || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
+    if ((acctNameKey && acctNameKey === targetKey) || (labelKey && labelKey === targetKey)) {
+      return acct;
+    }
+  }
+  return null;
+}
+
+export function computeSlackScopeGap(
+  grantedScopes = [],
+  requiredScopes = SLACK_BOT_SCOPES
+) {
+  if (!Array.isArray(grantedScopes) || grantedScopes.length === 0) return null;
+  const grantedSet = new Set(grantedScopes.map((s) => String(s || '').trim()).filter(Boolean));
+  const missing = requiredScopes.filter((s) => !grantedSet.has(s));
+  if (missing.length === 0) return null;
+  const missingSet = new Set(missing);
+  const uses = SLACK_SCOPE_USES.filter(([, scopes]) => scopes.some((s) => missingSet.has(s))).map(
+    ([use]) => use
+  );
+  return { missing, uses };
+}
+
+export async function discoverSlackBotAppId({
+  botToken,
+  botId = '',
+  appId = '',
+  fetchFn = globalThis.fetch,
+  timeoutMs = 8_000,
+} = {}) {
+  const existingAppId = String(appId || '').trim();
+  if (existingAppId) return existingAppId;
+  const cleanToken = String(botToken || '').trim();
+  const cleanBotId = String(botId || '').trim();
+  if (!cleanToken || !cleanBotId || typeof fetchFn !== 'function') return '';
+  const url = `${SLACK_API_BASE}/bots.info?bot=${encodeURIComponent(cleanBotId)}`;
+  const res = await fetchFn(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${cleanToken}`,
+    },
+    signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+  });
+  if (!res.ok) return '';
+  const data = await res.json();
+  if (!data?.ok) return '';
+  return String(data?.bot?.app_id || '').trim();
 }
 
 export function getSafeSlackAppFactorySummary({
@@ -449,6 +539,7 @@ export async function createSlackBotApp({
   description = 'GitHub Task Dispatch Control channel bridge',
   socketMode = false,
   redirectUri = '',
+  allowDuplicate = false,
   secretsPath = '',
   fetchFn = globalThis.fetch,
   sleepFn = defaultSleep,
@@ -458,7 +549,8 @@ export async function createSlackBotApp({
   if (!nameCheck.ok) {
     throw new Error(nameCheck.error);
   }
-  const cleanRedirectUri = validateHttpsRedirectUri(redirectUri);
+  const validatedRedirect = validateHttpsRedirectUri(redirectUri);
+  const cleanRedirectUri = validatedRedirect === 'manual' ? '' : validatedRedirect;
   const manifest = buildSlackAppManifest({
     appName: nameCheck.name,
     displayName: String(displayName || nameCheck.name).trim() || nameCheck.name,
@@ -467,47 +559,156 @@ export async function createSlackBotApp({
     redirectUri: cleanRedirectUri,
   });
 
-  const data = await slackConfigTokenCall({
-    db,
-    method: 'apps.manifest.create',
-    body: { manifest: JSON.stringify(manifest) },
-    secretsPath,
-    fetchFn,
-    sleepFn,
-    timeoutMs,
-  });
-
-  const appId = String(data?.app_id || '').trim();
-  const clientId = String(data?.credentials?.client_id || '').trim();
-  const clientSecret = String(data?.credentials?.client_secret || '').trim();
-  if (!appId || !clientId || !clientSecret) {
-    throw new Error('Slack apps.manifest.create 未返回完整的 app_id / client_id / client_secret');
+  const normalizedKey = nameCheck.name.toLowerCase();
+  const byNameSecretKey = `${SLACK_PENDING_BY_NAME_PREFIX}${normalizedKey}`;
+  const lockKey = `slack_create_app:${normalizedKey}`;
+  const hasLock = Boolean(
+    db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function'
+  );
+  const lockOwner = `${process.pid}-${crypto.randomUUID()}`;
+  if (hasLock) {
+    const acquired = db.tryAcquireLock(lockKey, lockOwner, 60_000);
+    if (!acquired) {
+      throw new Error('该 Bot 正在创建中，请稍后重试');
+    }
   }
 
-  setChannelSecret(
-    `${SLACK_PENDING_APP_PREFIX}${appId}`,
-    {
+  try {
+    if (!allowDuplicate) {
+      const cached = getChannelSecret(byNameSecretKey, secretsPath);
+      const ageMs = Date.now() - Number(cached?.createdAt || 0);
+      if (
+        cached?.appId &&
+        cached?.clientId &&
+        cached?.clientSecret &&
+        Boolean(cached.socketMode) === Boolean(socketMode) &&
+        String(cached.redirectUri || '') === cleanRedirectUri &&
+        ageMs >= 0 &&
+        ageMs < 24 * 3600 * 1000
+      ) {
+        return {
+          appId: cached.appId,
+          clientId: cached.clientId,
+          clientSecret: cached.clientSecret,
+          oauthAuthorizeUrl: String(cached.oauthAuthorizeUrl || ''),
+          installPageUrl: `https://api.slack.com/apps/${cached.appId}/oauth`,
+          socketTokenPageUrl: `https://api.slack.com/apps/${cached.appId}/general`,
+          botName: cached.botName || nameCheck.name,
+          socketMode: Boolean(socketMode),
+          reusedPending: true,
+          manifest,
+        };
+      }
+    }
+
+    const data = await slackConfigTokenCall({
+      db,
+      method: 'apps.manifest.create',
+      body: { manifest: JSON.stringify(manifest) },
+      secretsPath,
+      fetchFn,
+      sleepFn,
+      timeoutMs,
+    });
+
+    const appId = String(data?.app_id || '').trim();
+    const clientId = String(data?.credentials?.client_id || '').trim();
+    const clientSecret = String(data?.credentials?.client_secret || '').trim();
+    if (!appId || !clientId || !clientSecret) {
+      throw new Error('Slack apps.manifest.create 未返回完整的 app_id / client_id / client_secret');
+    }
+
+    const pendingRecord = {
       appId,
       clientId,
       clientSecret,
       botName: nameCheck.name,
       socketMode: Boolean(socketMode),
+      redirectUri: cleanRedirectUri,
+      oauthAuthorizeUrl: String(data?.oauth_authorize_url || '').trim(),
       createdAt: Date.now(),
-    },
-    secretsPath
-  );
+    };
 
-  return {
-    appId,
-    clientId,
-    clientSecret,
-    oauthAuthorizeUrl: String(data?.oauth_authorize_url || '').trim(),
-    installPageUrl: `https://api.slack.com/apps/${appId}/oauth`,
-    socketTokenPageUrl: `https://api.slack.com/apps/${appId}/general`,
-    botName: nameCheck.name,
-    socketMode: Boolean(socketMode),
-    manifest,
-  };
+    setChannelSecret(`${SLACK_PENDING_APP_PREFIX}${appId}`, pendingRecord, secretsPath);
+    setChannelSecret(byNameSecretKey, pendingRecord, secretsPath);
+
+    return {
+      appId,
+      clientId,
+      clientSecret,
+      oauthAuthorizeUrl: pendingRecord.oauthAuthorizeUrl,
+      installPageUrl: `https://api.slack.com/apps/${appId}/oauth`,
+      socketTokenPageUrl: `https://api.slack.com/apps/${appId}/general`,
+      botName: nameCheck.name,
+      socketMode: Boolean(socketMode),
+      reusedPending: false,
+      manifest,
+    };
+  } finally {
+    if (hasLock) {
+      try {
+        db.releaseLock(lockKey, lockOwner);
+      } catch {
+        // ignore unlock failure
+      }
+    }
+  }
+}
+
+export async function addMissingSlackBotScopes({
+  db = null,
+  appId,
+  targetScopes = SLACK_BOT_SCOPES,
+  redirectUri = '',
+  secretsPath = '',
+  fetchFn = globalThis.fetch,
+  sleepFn = defaultSleep,
+  timeoutMs = 10_000,
+} = {}) {
+  const cleanAppId = String(appId || '').trim();
+  if (!cleanAppId) {
+    throw new Error('缺少 Slack App ID，无法自动升级应用权限');
+  }
+  const validatedRedirect = redirectUri ? validateHttpsRedirectUri(redirectUri) : '';
+  const cleanRedirect = validatedRedirect === 'manual' ? '' : validatedRedirect;
+  const exported = await slackConfigTokenCall({
+    db,
+    method: 'apps.manifest.export',
+    body: { app_id: cleanAppId },
+    secretsPath,
+    fetchFn,
+    sleepFn,
+    timeoutMs,
+  });
+  const manifest = exported?.manifest;
+  const have = manifest?.oauth_config?.scopes?.bot;
+  if (!Array.isArray(have)) {
+    throw new Error('Slack 应用 Manifest 未包含 Bot scopes 列表');
+  }
+  const missing = targetScopes.filter((s) => !have.includes(s));
+  const existingUrls = Array.isArray(manifest.oauth_config.redirect_urls)
+    ? manifest.oauth_config.redirect_urls
+    : [];
+  const needsRedirect = Boolean(cleanRedirect) && !existingUrls.includes(cleanRedirect);
+  if (missing.length === 0 && !needsRedirect) {
+    return { updated: false, addedScopes: [], manifest };
+  }
+  if (missing.length > 0) {
+    manifest.oauth_config.scopes.bot = [...have, ...missing];
+  }
+  if (needsRedirect) {
+    manifest.oauth_config.redirect_urls = [...existingUrls, cleanRedirect];
+  }
+  await slackConfigTokenCall({
+    db,
+    method: 'apps.manifest.update',
+    body: { app_id: cleanAppId, manifest: JSON.stringify(manifest) },
+    secretsPath,
+    fetchFn,
+    sleepFn,
+    timeoutMs,
+  });
+  return { updated: true, addedScopes: missing, manifest };
 }
 
 export async function exchangeSlackOAuthCode({
@@ -689,6 +890,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     botName: '',
     label: '',
     socketMode: false,
+    existingAccountRecordId: '',
     authorizeUrl: '',
     redirectUri: '',
     localCallbackUrl: '',
@@ -758,6 +960,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     botName = 'Control',
     label = '',
     socketMode = false,
+    existingAccountRecordId = '',
     redirectUri,
     preferredPort = 0,
     timeoutMs = 5 * 60 * 1000,
@@ -765,7 +968,9 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   } = {}) {
     const cleanClientId = String(clientId || '').trim();
     const cleanClientSecret = String(clientSecret || '').trim();
-    const cleanRedirect = validateHttpsRedirectUri(redirectUri);
+    const validatedRedirect = validateHttpsRedirectUri(redirectUri);
+    const cleanRedirect = validatedRedirect === 'manual' ? '' : validatedRedirect;
+    const cleanExistingId = String(existingAccountRecordId || '').trim();
     if (!cleanClientId || !cleanClientSecret || !cleanRedirect) {
       throw new Error('启动本地 OAuth 授权服务缺少 clientId / clientSecret / redirectUri');
     }
@@ -881,6 +1086,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
                 botName,
                 label,
                 socketMode: Boolean(socketMode),
+                existingAccountRecordId: cleanExistingId,
               })
             : {
                 accountRecordId: '',
@@ -992,12 +1198,13 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
       botName: String(botName || 'Control').trim(),
       label: String(label || '').trim(),
       socketMode: Boolean(socketMode),
+      existingAccountRecordId: cleanExistingId,
       authorizeUrl,
       redirectUri: cleanRedirect,
       localCallbackUrl,
       port: actualPort,
       error: '',
-      accountRecordId: '',
+      accountRecordId: cleanExistingId,
       accountName: '',
       workspaceName: '',
       expiresAt: now + timeoutMs,

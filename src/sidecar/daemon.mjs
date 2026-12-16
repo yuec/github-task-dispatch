@@ -1,11 +1,104 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ChannelSocketManager, pollControlChannels } from '../shared/channels/index.mjs';
+import {
+  ChannelSocketManager,
+  SLACK_APP_FACTORY_SECRET_KEY,
+  ensureFreshSlackConfigToken,
+  getChannelSecret,
+  pollControlChannels,
+  syncSlackWorkspaceUsers,
+} from '../shared/channels/index.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
-import { getConfigPath } from '../shared/paths.mjs';
+import { getConfigPath, getDataDir } from '../shared/paths.mjs';
+
+export function getSidecarLockPath(dataDirOverride = '') {
+  return path.join(dataDirOverride || getDataDir(), 'sidecar.lock');
+}
+
+function isProcessAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function acquireSidecarLock(
+  lockPath = getSidecarLockPath(),
+  { pid = process.pid, isPidAlive = isProcessAlive } = {}
+) {
+  const target = path.resolve(lockPath);
+  const dir = path.dirname(target);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  const tryCreate = () => {
+    const fd = fs.openSync(
+      target,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+      0o600
+    );
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid, startedAt: Date.now() }), 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { acquired: true, lockPath: target, pid };
+  };
+
+  try {
+    return tryCreate();
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+
+  let holder = null;
+  try {
+    holder = JSON.parse(fs.readFileSync(target, 'utf8'));
+  } catch {
+    holder = null;
+  }
+
+  if (holder?.pid && holder.pid !== pid && isPidAlive(holder.pid)) {
+    return { acquired: false, lockPath: target, holder };
+  }
+
+  try {
+    fs.rmSync(target, { force: true });
+    return tryCreate();
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      return { acquired: false, lockPath: target, holder };
+    }
+    throw err;
+  }
+}
+
+export function releaseSidecarLock(lockHandle) {
+  if (!lockHandle?.acquired || !lockHandle?.lockPath) return false;
+  try {
+    if (!fs.existsSync(lockHandle.lockPath)) return false;
+    const data = JSON.parse(fs.readFileSync(lockHandle.lockPath, 'utf8'));
+    if (data?.pid && lockHandle.pid && data.pid !== lockHandle.pid) {
+      return false;
+    }
+  } catch {
+    // remove corrupted lock if owned
+  }
+  try {
+    fs.rmSync(lockHandle.lockPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function hasActiveControlChannel(cfg) {
   return (cfg?.subscriptions || []).some(
@@ -125,6 +218,11 @@ export function createSidecarRunner({
   socketReconcileIntervalMs = 60_000,
   sleepWatchIntervalMs = 5_000,
   sleepDriftThresholdMs = 15_000,
+  factoryRefreshIntervalMs = 60_000,
+  userSyncIntervalMs = 60_000,
+  ensureFreshConfigTokenFn = ensureFreshSlackConfigToken,
+  syncWorkspaceUsersFn = syncSlackWorkspaceUsers,
+  getChannelSecretFn = getChannelSecret,
   nowFn = () => Date.now(),
   socketManager = null,
   socketManagerFactory = null,
@@ -149,6 +247,8 @@ export function createSidecarRunner({
   let activeSocketManager = socketManager;
   let catchUpSignalSeq = 0;
   let lastSleepWatchAt = nowFn();
+  let lastFactoryRefreshAt = 0;
+  const lastUserSyncAt = new Map();
   const lastReconcilePollAt = new Map();
 
   function ensureSocketManager() {
@@ -291,6 +391,57 @@ export function createSidecarRunner({
 
         const mgr = activeSocketManager;
         const nowMs = nowFn();
+
+        // Background App Factory config token refresh (keeps xoxe-1-... alive proactively)
+        if (
+          Number(factoryRefreshIntervalMs) > 0 &&
+          nowMs - lastFactoryRefreshAt >= Number(factoryRefreshIntervalMs)
+        ) {
+          lastFactoryRefreshAt = nowMs;
+          const factorySecret = getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+          if (factorySecret?.configRefreshToken) {
+            await ensureFreshConfigTokenFn({
+              db,
+              bufferMs: 30 * 60 * 1000,
+              secretsPath,
+              fetchFn,
+            }).catch(() => {});
+          }
+        }
+
+        // Background Slack workspace user directory sync (powers @mention resolution)
+        if (Number(userSyncIntervalMs) > 0 && typeof db?.upsertChannelUsers === 'function') {
+          const activeSlackAcctIds = new Set();
+          for (const sub of cfg?.subscriptions || []) {
+            if (
+              sub?.enabled !== false &&
+              sub?.role === 'control' &&
+              sub?.humanChannel?.enabled &&
+              sub.humanChannel.provider === 'slack' &&
+              sub.humanChannel.accountId
+            ) {
+              activeSlackAcctIds.add(sub.humanChannel.accountId);
+            }
+          }
+          for (const acctId of activeSlackAcctIds) {
+            const prevSync = lastUserSyncAt.get(acctId) || 0;
+            if (nowMs - prevSync < Number(userSyncIntervalMs)) continue;
+            lastUserSyncAt.set(acctId, nowMs);
+            const secret = getChannelSecretFn(acctId, secretsPath);
+            if (!secret?.botToken) continue;
+            const users = await syncWorkspaceUsersFn(secret, { maxPages: 3, fetchFn }).catch(
+              () => []
+            );
+            if (Array.isArray(users) && users.length > 0) {
+              try {
+                db.upsertChannelUsers(acctId, users, nowMs);
+              } catch {
+                // ignore DB user cache failure
+              }
+            }
+          }
+        }
+
         const pollStartSeq = catchUpSignalSeq;
         const prePollCatchUpSnapshot = new Map();
         for (const s of cfg?.subscriptions || []) {
@@ -543,6 +694,11 @@ const isMainModule =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
+  const daemonLock = acquireSidecarLock();
+  if (!daemonLock.acquired) {
+    process.exit(0);
+  }
+
   const runner = createSidecarRunner();
 
   async function shutdown(signal) {
@@ -551,6 +707,7 @@ if (isMainModule) {
       writeStoppedHeartbeat: true,
       stoppedReason: signal,
     });
+    releaseSidecarLock(daemonLock);
     process.exit(0);
   }
 

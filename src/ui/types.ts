@@ -95,6 +95,11 @@ export interface SlackAppFactorySummary {
   updatedAt: number;
 }
 
+export interface SlackScopeGap {
+  missing: string[];
+  uses: string[];
+}
+
 export interface SlackOAuthStatus {
   status: 'idle' | 'waiting' | 'exchanging' | 'succeeded' | 'failed' | 'expired' | 'cancelled' | string;
   appId: string;
@@ -107,6 +112,7 @@ export interface SlackOAuthStatus {
   port: number;
   error: string;
   accountRecordId: string;
+  existingAccountRecordId?: string;
   accountName: string;
   workspaceName: string;
   expiresAt: number;
@@ -181,6 +187,7 @@ export interface ChannelInboxSummary {
   pendingCount: number;
   waitingTargetCount: number;
   failedCount: number;
+  blockedHopCount?: number;
   items: ChannelInboxItem[];
 }
 
@@ -370,6 +377,7 @@ export interface AppState {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;
+  channelScopeGaps?: Record<string, SlackScopeGap>;
   channelAppFactory?: {
     slack?: SlackAppFactorySummary;
   };

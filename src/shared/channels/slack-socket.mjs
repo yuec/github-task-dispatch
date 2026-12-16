@@ -1,6 +1,7 @@
 import {
+  extractSlackMentionUserIds,
   normalizeSlackMsg,
-  resolveSlackSenderNames,
+  resolveSlackUserDirectory,
   slackAdapter,
 } from './adapters/slack-adapter.mjs';
 import { dispatchInboundChannelMessage } from './channel-engine.mjs';
@@ -631,11 +632,13 @@ export class ChannelSocketManager {
     );
     if (matchingSubs.length === 0) return;
 
-    const senderNames = await resolveSlackSenderNames(
-      secret.botToken,
-      rawEvent?.user ? [rawEvent.user] : [],
-      { fetchFn: this.fetchFn }
-    );
+    const userIdsToResolve = extractSlackMentionUserIds([rawEvent]);
+    const senderNames = await resolveSlackUserDirectory(secret.botToken, {
+      db: this.db,
+      accountId,
+      userIds: userIdsToResolve,
+      fetchFn: this.fetchFn,
+    });
     const msg = normalizeSlackMsg(rawEvent, channelId, senderNames);
     const nowMs = Date.now();
 

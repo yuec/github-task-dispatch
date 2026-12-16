@@ -526,14 +526,22 @@ test('Factory 6: createSlackOAuthSessionManager verifies state, exchanges code, 
   }
 });
 
-test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_* surface, and masks factory tokens in ui_get_state', async () => {
+test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/scope-upgrade flows, and masks factory tokens in ui_get_state', async () => {
   const env = makeTempEnv('gtd-mcp-factory-');
   const preloadPath = path.join(env.dir, 'mock-fetch.mjs');
+  const fetchLogPath = path.join(env.dir, 'fetch-events.jsonl');
   fs.writeFileSync(
     preloadPath,
     `
+    import fs from 'node:fs';
+    const logPath = ${JSON.stringify(fetchLogPath)};
+    let createCount = 0;
+    const logEvent = (entry) => {
+      fs.appendFileSync(logPath, JSON.stringify(entry) + '\\n');
+    };
     globalThis.fetch = async (url, init) => {
-      if (String(url).endsWith('/tooling.tokens.rotate')) {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/tooling.tokens.rotate')) {
         return {
           ok: true,
           status: 200,
@@ -547,21 +555,58 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
           }),
         };
       }
-      if (String(url).endsWith('/apps.manifest.create')) {
+      if (urlStr.endsWith('/apps.manifest.create')) {
+        createCount += 1;
+        const appId = createCount === 1 ? 'A_MCP_001' : 'A_MCP_00' + createCount;
+        logEvent({ endpoint: 'apps.manifest.create', appId });
         return {
           ok: true,
           status: 200,
           json: async () => ({
             ok: true,
-            app_id: 'A_MCP_001',
+            app_id: appId,
             credentials: {
-              client_id: 'C_MCP_001',
-              client_secret: 'S_MCP_001',
+              client_id: 'C_MCP_' + createCount,
+              client_secret: 'S_MCP_' + createCount,
             },
           }),
         };
       }
-      if (String(url).includes('/auth.test')) {
+      if (urlStr.endsWith('/apps.manifest.export')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            manifest: {
+              display_information: { name: 'Control' },
+              oauth_config: {
+                redirect_urls: [],
+                scopes: { bot: ['channels:read', 'chat:write'] },
+              },
+            },
+          }),
+        };
+      }
+      if (urlStr.endsWith('/apps.manifest.update')) {
+        const payload = JSON.parse(String(init?.body || '{}'));
+        const manifest =
+          typeof payload.manifest === 'string'
+            ? JSON.parse(payload.manifest)
+            : payload.manifest || {};
+        logEvent({
+          endpoint: 'apps.manifest.update',
+          appId: payload.app_id,
+          scopes: manifest?.oauth_config?.scopes?.bot || [],
+          redirectUrls: manifest?.oauth_config?.redirect_urls || [],
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+        };
+      }
+      if (urlStr.includes('/auth.test')) {
         return {
           ok: true,
           status: 200,
@@ -576,7 +621,42 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
           }),
         };
       }
-      throw new Error('Unexpected fetch in MCP test: ' + url);
+      if (urlStr.includes('/bots.info')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            bot: { id: 'B_BOT_MCP', app_id: 'A_MCP_001' },
+          }),
+        };
+      }
+      if (urlStr.includes('/users.list')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            members: [
+              { id: 'U_ALICE', name: 'alice', real_name: 'Alice Chen', profile: { display_name: 'Alice' } },
+            ],
+            response_metadata: { next_cursor: '' },
+          }),
+        };
+      }
+      if (urlStr.includes('/conversations.join')) {
+        const payload = JSON.parse(String(init?.body || '{}'));
+        logEvent({ endpoint: 'conversations.join', channel: payload.channel });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            channel: { id: payload.channel },
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch in MCP test: ' + urlStr);
     };
     `
   );
@@ -591,6 +671,8 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
     assert.ok(names.includes('ui_channel_save_app_factory'));
     assert.ok(names.includes('ui_channel_create_slack_app'));
     assert.ok(names.includes('ui_channel_oauth_status'));
+    assert.ok(names.includes('ui_channel_join_target'));
+    assert.ok(names.includes('ui_channel_upgrade_slack_scopes'));
     assert.ok(names.includes('ui_open_external_url'));
     const ghTools = names.filter((n) => n.startsWith('gh_dispatch_'));
     assert.equal(ghTools.length > 0, true);
@@ -606,52 +688,167 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
     const savePayload = saveFactoryRes.result?.structuredContent;
     assert.equal(savePayload.appFactory.configured, true);
     assert.equal(savePayload.appFactory.teamId, 'T_MCP');
+    assert.equal(
+      savePayload.appFactory.oauthRedirectUri,
+      'https://yuec.github.io/github-task-dispatch/oauth-callback.html'
+    );
     assert.equal(JSON.stringify(savePayload).includes('xoxe-mock-mcp-cfg'), false);
 
-    const createAppRes = await client.rpc(4, 'tools/call', {
+    // Default create uses zero-paste OAuth redirect URI
+    const createOAuthRes = await client.rpc(4, 'tools/call', {
       name: 'ui_channel_create_slack_app',
       arguments: {
         botName: 'Control',
         socketMode: false,
       },
     });
-    const createPayload = createAppRes.result?.structuredContent;
-    assert.equal(createPayload.mode, 'manual_install');
-    assert.equal(createPayload.appId, 'A_MCP_001');
+    const oauthCreatePayload = createOAuthRes.result?.structuredContent;
+    assert.equal(oauthCreatePayload.duplicate, false);
+    assert.equal(oauthCreatePayload.mode, 'oauth');
+    assert.equal(oauthCreatePayload.appId, 'A_MCP_001');
+    assert.equal(
+      oauthCreatePayload.oauthStatus.redirectUri,
+      'https://yuec.github.io/github-task-dispatch/oauth-callback.html'
+    );
 
-    const accountRes = await client.rpc(5, 'tools/call', {
+    // Cancel OAuth and call again with same options: reuses cached pending app without extra manifest create
+    const cancelOAuthRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_oauth_status',
+      arguments: { action: 'cancel' },
+    });
+    assert.equal(cancelOAuthRes.result?.structuredContent?.oauthStatus?.status, 'cancelled');
+
+    const reuseOAuthRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_create_slack_app',
+      arguments: {
+        botName: 'Control',
+        socketMode: false,
+      },
+    });
+    const reusePayload = reuseOAuthRes.result?.structuredContent;
+    assert.equal(reusePayload.mode, 'oauth');
+    assert.equal(reusePayload.reusedPending, true);
+    assert.equal(reusePayload.appId, 'A_MCP_001');
+    await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_oauth_status',
+      arguments: { action: 'cancel' },
+    });
+
+    // Manual install flag switches mode to manual_install (different redirectUri creates A_MCP_002)
+    const createManualRes = await client.rpc(8, 'tools/call', {
+      name: 'ui_channel_create_slack_app',
+      arguments: {
+        botName: 'Control',
+        socketMode: false,
+        manualInstall: true,
+      },
+    });
+    const manualPayload = createManualRes.result?.structuredContent;
+    assert.equal(manualPayload.mode, 'manual_install');
+    assert.equal(manualPayload.reusedPending, false);
+    assert.equal(manualPayload.appId, 'A_MCP_002');
+
+    const accountRes = await client.rpc(9, 'tools/call', {
       name: 'ui_channel_save_account',
       arguments: {
         provider: 'slack',
-        appId: 'A_MCP_001',
+        appId: 'A_MCP_002',
         credentials: { botToken: 'xoxb-mock-mcp-bot' },
         transportMode: 'polling',
       },
     });
-    assert.equal(accountRes.result?.structuredContent?.account?.appId, 'A_MCP_001');
+    const savedAcct = accountRes.result?.structuredContent?.account;
+    assert.equal(savedAcct?.appId, 'A_MCP_002');
     assert.equal(
-      getChannelSecret(`${SLACK_PENDING_APP_PREFIX}A_MCP_001`, env.secretsPath),
+      getChannelSecret(`${SLACK_PENDING_APP_PREFIX}A_MCP_002`, env.secretsPath),
       null
     );
+    assert.equal(getChannelSecret('slack_pending_name:control', env.secretsPath), null);
 
-    const stateRes = await client.rpc(6, 'tools/call', {
+    // Duplicate bot guard catches existing Control bot unless allowDuplicate=true
+    const dupRes = await client.rpc(10, 'tools/call', {
+      name: 'ui_channel_create_slack_app',
+      arguments: { botName: 'Control', socketMode: false },
+    });
+    const dupPayload = dupRes.result?.structuredContent;
+    assert.equal(dupPayload.duplicate, true);
+    assert.equal(dupPayload.existingAccount?.id, savedAcct.id);
+
+    const allowDupRes = await client.rpc(11, 'tools/call', {
+      name: 'ui_channel_create_slack_app',
+      arguments: { botName: 'Control', socketMode: false, manualInstall: true, allowDuplicate: true },
+    });
+    const allowDupPayload = allowDupRes.result?.structuredContent;
+    assert.equal(allowDupPayload.duplicate, false);
+    assert.equal(allowDupPayload.appId, 'A_MCP_003');
+
+    // Join public channel via ui_channel_join_target
+    const joinRes = await client.rpc(12, 'tools/call', {
+      name: 'ui_channel_join_target',
+      arguments: { accountId: savedAcct.id, channelId: 'C_PUBLIC_1' },
+    });
+    assert.equal(joinRes.result?.structuredContent?.ok, true);
+    assert.equal(joinRes.result?.structuredContent?.channelId, 'C_PUBLIC_1');
+
+    // Upgrade Slack scopes patches manifest scopes + redirect_urls and starts OAuth in-place
+    const upgradeRes = await client.rpc(13, 'tools/call', {
+      name: 'ui_channel_upgrade_slack_scopes',
+      arguments: { accountId: savedAcct.id },
+    });
+    const upgradePayload = upgradeRes.result?.structuredContent;
+    assert.equal(upgradePayload.updated, true);
+    assert.equal(upgradePayload.mode, 'oauth');
+    assert.ok(upgradePayload.addedScopes.includes('channels:join'));
+    assert.equal(upgradePayload.oauthStatus?.existingAccountRecordId, savedAcct.id);
+    await client.rpc(14, 'tools/call', {
+      name: 'ui_channel_oauth_status',
+      arguments: { action: 'cancel' },
+    });
+
+    const stateRes = await client.rpc(15, 'tools/call', {
       name: 'ui_get_state',
       arguments: {},
     });
     const uiState = stateRes.result?.structuredContent;
     assert.equal(uiState.channelAppFactory?.slack?.configured, true);
+    assert.equal(uiState.channelInboxSummary?.blockedHopCount, 0);
+    assert.ok(uiState.channelScopeGaps?.[savedAcct.id]?.missing?.includes('channels:join'));
     assert.equal(JSON.stringify(uiState).includes('xoxe-mock-mcp-cfg'), false);
     assert.equal(JSON.stringify(uiState).includes('xoxb-mock-mcp-bot'), false);
+    assert.equal(JSON.stringify(uiState).includes('S_MCP_2'), false);
+
     // config.json must not contain refresh token
     const savedCfg = loadConfig(env.cfgPath);
     assert.equal(JSON.stringify(savedCfg).includes('xoxe-mock-mcp-ref'), false);
-    assert.equal(savedCfg.channelAccounts[0].appId, 'A_MCP_001');
+    assert.equal(savedCfg.channelAccounts[0].appId, 'A_MCP_002');
 
-    const badOpenRes = await client.rpc(7, 'tools/call', {
+    const badOpenRes = await client.rpc(16, 'tools/call', {
       name: 'ui_open_external_url',
       arguments: { url: 'javascript:alert(1)' },
     });
     assert.equal(badOpenRes.result?.isError, true);
+
+    const events = fs
+      .readFileSync(fetchLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    const manifestUpdates = events.filter((e) => e.endpoint === 'apps.manifest.update');
+    assert.equal(manifestUpdates.length, 1);
+    assert.ok(manifestUpdates[0].scopes.includes('channels:join'));
+    assert.ok(
+      manifestUpdates[0].redirectUrls.includes(
+        'https://yuec.github.io/github-task-dispatch/oauth-callback.html'
+      )
+    );
+    assert.equal(
+      events.filter((e) => e.endpoint === 'apps.manifest.create').length,
+      3
+    );
+    assert.equal(
+      events.filter((e) => e.endpoint === 'conversations.join').length,
+      1
+    );
   } finally {
     await client.close();
     env.cleanup();

@@ -264,6 +264,17 @@ export class DispatchDb {
         expires_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS channel_users (
+        account_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        name TEXT DEFAULT '',
+        display_name TEXT DEFAULT '',
+        real_name TEXT DEFAULT '',
+        is_bot INTEGER DEFAULT 0,
+        updated_at INTEGER DEFAULT 0,
+        PRIMARY KEY (account_id, user_id)
+      );
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
@@ -1481,6 +1492,29 @@ export class DispatchDb {
     return claimedIds;
   }
 
+  touchChannelInboxClaim(ids, nowMs = Date.now()) {
+    const cleanIds = Array.from(
+      new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
+    );
+    if (cleanIds.length === 0) return 0;
+    const stmt = this.conn.prepare(
+      `UPDATE channel_inbox SET claimed_at = ?, updated_at = ? WHERE id = ? AND status = 'claimed'`
+    );
+    let touched = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of cleanIds) {
+        const res = stmt.run(Number(nowMs), Number(nowMs), id);
+        touched += Number(res?.changes || 0);
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return touched;
+  }
+
   updateChannelInboxStatus(ids, status, patch = {}, nowMs = Date.now()) {
     const cleanIds = Array.from(
       new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
@@ -1529,7 +1563,7 @@ export class DispatchDb {
   }
 
   resetChannelInboxForRetry({ id = null, subscriptionId = '' } = {}, nowMs = Date.now()) {
-    const where = [`status IN ('failed', 'waiting_target', 'pending')`];
+    const where = [`status IN ('failed', 'waiting_target', 'pending', 'blocked_hop_limit')`];
     const params = [Number(nowMs)];
     if (id !== null && id !== undefined && Number(id) > 0) {
       where.push('id = ?');
@@ -1705,6 +1739,148 @@ export class DispatchDb {
       }
     }
     return null;
+  }
+
+  countTrailingAutomatedMessages(
+    subscriptionId,
+    provider,
+    channelId,
+    threadId = '',
+    { automatedUserIds = new Set(), automatedBotIds = new Set(), limit = 25 } = {}
+  ) {
+    const subId = String(subscriptionId || '').trim();
+    const prov = String(provider || '').trim();
+    const chan = String(channelId || '').trim();
+    if (!subId || !prov || !chan) return 0;
+
+    const cleanThread = String(threadId || '').trim();
+    const maxLimit = Math.max(1, Math.min(100, Number(limit) || 25));
+
+    const rows = cleanThread
+      ? this.conn
+          .prepare(
+            `SELECT sender_id, bot_id, is_bot, direction, raw_json
+             FROM channel_messages
+             WHERE subscription_id = ? AND provider = ? AND channel_id = ?
+               AND (thread_id = ? OR message_id = ?)
+             ORDER BY created_at_ms DESC, message_id DESC
+             LIMIT ?`
+          )
+          .all(subId, prov, chan, cleanThread, cleanThread, maxLimit)
+      : this.conn
+          .prepare(
+            `SELECT sender_id, bot_id, is_bot, direction, raw_json
+             FROM channel_messages
+             WHERE subscription_id = ? AND provider = ? AND channel_id = ?
+               AND (thread_id = '' OR thread_id IS NULL)
+             ORDER BY created_at_ms DESC, message_id DESC
+             LIMIT ?`
+          )
+          .all(subId, prov, chan, maxLimit);
+
+    let count = 0;
+    for (const row of rows) {
+      const raw = parseJsonSafe(row.raw_json, {}) || {};
+      if (raw.source === 'ui_sent') break;
+      const isAutomated =
+        row.direction === 'outbound' ||
+        Boolean(row.is_bot) ||
+        Boolean(String(row.bot_id || '').trim()) ||
+        raw.source === 'agent_sent' ||
+        raw.subtype === 'bot_message' ||
+        (row.sender_id && automatedUserIds.has(String(row.sender_id))) ||
+        (row.bot_id && automatedBotIds.has(String(row.bot_id)));
+      if (isAutomated) {
+        count++;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
+  upsertChannelUsers(accountId, users = [], nowMs = Date.now()) {
+    const cleanAcct = String(accountId || '').trim();
+    if (!cleanAcct || !Array.isArray(users) || users.length === 0) return 0;
+    const stmt = this.conn.prepare(
+      `INSERT INTO channel_users (account_id, user_id, name, display_name, real_name, is_bot, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(account_id, user_id) DO UPDATE SET
+         name = excluded.name,
+         display_name = excluded.display_name,
+         real_name = excluded.real_name,
+         is_bot = excluded.is_bot,
+         updated_at = excluded.updated_at`
+    );
+    let upserted = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const u of users) {
+        const uid = String(u?.userId || u?.id || '').trim();
+        if (!uid) continue;
+        stmt.run(
+          cleanAcct,
+          uid,
+          String(u?.name || '').trim(),
+          String(u?.displayName || u?.display_name || '').trim(),
+          String(u?.realName || u?.real_name || '').trim(),
+          u?.isBot || u?.is_bot ? 1 : 0,
+          Number(nowMs)
+        );
+        upserted++;
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return upserted;
+  }
+
+  listChannelUsers(accountId, { includeBots = true } = {}) {
+    const cleanAcct = String(accountId || '').trim();
+    if (!cleanAcct) return [];
+    const sql = includeBots
+      ? 'SELECT * FROM channel_users WHERE account_id = ? ORDER BY display_name ASC, name ASC'
+      : 'SELECT * FROM channel_users WHERE account_id = ? AND is_bot = 0 ORDER BY display_name ASC, name ASC';
+    return this.conn
+      .prepare(sql)
+      .all(cleanAcct)
+      .map((r) => ({
+        user_id: r.user_id,
+        id: r.user_id,
+        name: r.name || '',
+        display_name: r.display_name || '',
+        real_name: r.real_name || '',
+        is_bot: Boolean(r.is_bot),
+        updated_at: Number(r.updated_at || 0),
+      }));
+  }
+
+  getChannelUser(accountId, userId) {
+    const cleanAcct = String(accountId || '').trim();
+    const cleanUid = String(userId || '').trim();
+    if (!cleanAcct || !cleanUid) return null;
+    const r = this.conn
+      .prepare('SELECT * FROM channel_users WHERE account_id = ? AND user_id = ?')
+      .get(cleanAcct, cleanUid);
+    if (!r) return null;
+    return {
+      user_id: r.user_id,
+      id: r.user_id,
+      name: r.name || '',
+      display_name: r.display_name || '',
+      real_name: r.real_name || '',
+      is_bot: Boolean(r.is_bot),
+      updated_at: Number(r.updated_at || 0),
+    };
+  }
+
+  deleteChannelUsers(accountId) {
+    const cleanAcct = String(accountId || '').trim();
+    if (!cleanAcct) return 0;
+    const res = this.conn.prepare('DELETE FROM channel_users WHERE account_id = ?').run(cleanAcct);
+    return Number(res?.changes || 0);
   }
 }
 

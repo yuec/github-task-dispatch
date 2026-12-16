@@ -10,6 +10,7 @@ const MAX_ATTACHMENT_REDIRECTS = 3;
 export const SLACK_BOT_SCOPES = [
   'channels:read',
   'channels:history',
+  'channels:join',
   'groups:read',
   'groups:history',
   'im:read',
@@ -216,47 +217,139 @@ export async function slackApiCall(
   throw new Error(`Slack rate limit exhausted on ${method}`);
 }
 
-async function resolveSlackUserName(botToken, userId, { fetchFn, sleepFn } = {}) {
-  const uid = String(userId || '').trim();
-  if (!uid) return '';
-  if (userDisplayCache.has(uid)) {
-    return userDisplayCache.get(uid);
+export function normalizeSlackUser(u) {
+  const profile = u?.profile || {};
+  const id = String(u?.id || u?.user_id || '').trim();
+  const name = String(u?.name || id).trim();
+  const displayName = String(profile.display_name || u?.real_name || name || id).trim();
+  return {
+    id,
+    user_id: id,
+    name,
+    display_name: displayName,
+    real_name: String(u?.real_name || '').trim(),
+    is_bot: Boolean(u?.is_bot || u?.is_app_user),
+  };
+}
+
+export function extractSlackMentionUserIds(rawMessages = []) {
+  const ids = new Set();
+  for (const m of Array.isArray(rawMessages) ? rawMessages : []) {
+    if (!m) continue;
+    const sender = String(m.user || '').trim();
+    if (sender) ids.add(sender);
+    const matches = String(m.text || '').matchAll(/<@([A-Z0-9_]+)(?:\|[^>]+)?>/g);
+    for (const match of matches) {
+      const mentioned = String(match[1] || '').trim();
+      if (mentioned) ids.add(mentioned);
+    }
   }
-  try {
+  return Array.from(ids);
+}
+
+export async function syncSlackWorkspaceUsers(
+  credentials = {},
+  { maxPages = 5, fetchFn, sleepFn } = {}
+) {
+  const botToken = String(credentials?.botToken || '').trim();
+  if (!botToken) return [];
+  const clampedPages = Math.max(1, Math.min(20, Number(maxPages) || 5));
+  const users = [];
+  const seenCursors = new Set();
+  let cursor = '';
+
+  for (let page = 0; page < clampedPages; page++) {
     const res = await slackApiCall(
-      'users.info',
+      'users.list',
       botToken,
-      { user: uid },
-      { httpMethod: 'GET', retries: 0, timeoutMs: 3000, fetchFn, sleepFn }
+      {
+        limit: 200,
+        ...(cursor ? { cursor } : {}),
+      },
+      { httpMethod: 'GET', fetchFn, sleepFn, retries: 1 }
     );
-    const u = res?.user || {};
-    const profile = u.profile || {};
-    const name = String(profile.display_name || u.real_name || u.name || uid).trim();
-    if (userDisplayCache.size > 500) userDisplayCache.clear();
-    userDisplayCache.set(uid, name);
-    return name;
-  } catch {
-    return uid;
+    for (const rawUser of Array.isArray(res?.members) ? res.members : []) {
+      if (!rawUser || rawUser.deleted) continue;
+      const norm = normalizeSlackUser(rawUser);
+      if (norm.id) users.push(norm);
+    }
+    const next = String(res?.response_metadata?.next_cursor || '').trim();
+    if (!next || seenCursors.has(next)) break;
+    seenCursors.add(next);
+    cursor = next;
   }
+
+  return users;
+}
+
+export async function resolveSlackUserDirectory(
+  botToken,
+  { db = null, accountId = '', userIds = [], fetchFn, sleepFn } = {}
+) {
+  const namesMap = new Map();
+  if (db && accountId && typeof db.listChannelUsers === 'function') {
+    for (const u of db.listChannelUsers(accountId, { includeBots: true })) {
+      const label = String(u.display_name || u.real_name || u.name || '').trim();
+      if (u.user_id && label) {
+        namesMap.set(u.user_id, label);
+      }
+    }
+  }
+
+  const missingIds = Array.from(
+    new Set(
+      (Array.isArray(userIds) ? userIds : [])
+        .map((u) => String(u || '').trim())
+        .filter((u) => u && (!namesMap.has(u) || namesMap.get(u) === u))
+    )
+  ).slice(0, 15);
+
+  if (!botToken || missingIds.length === 0) {
+    return namesMap;
+  }
+
+  const resolvedRecords = [];
+  await Promise.all(
+    missingIds.map(async (uid) => {
+      if (userDisplayCache.has(uid)) {
+        const cached = userDisplayCache.get(uid);
+        if (cached && cached !== uid) {
+          namesMap.set(uid, cached);
+          return;
+        }
+      }
+      try {
+        const res = await slackApiCall(
+          'users.info',
+          botToken,
+          { user: uid },
+          { httpMethod: 'GET', retries: 0, timeoutMs: 3000, fetchFn, sleepFn }
+        );
+        const norm = normalizeSlackUser(res?.user || { id: uid });
+        const label = norm.display_name || norm.name || uid;
+        if (userDisplayCache.size > 500) userDisplayCache.clear();
+        userDisplayCache.set(uid, label);
+        namesMap.set(uid, label);
+        resolvedRecords.push(norm);
+      } catch {
+        if (!namesMap.has(uid)) namesMap.set(uid, uid);
+      }
+    })
+  );
+
+  if (db && accountId && resolvedRecords.length > 0 && typeof db.upsertChannelUsers === 'function') {
+    try {
+      db.upsertChannelUsers(accountId, resolvedRecords, Date.now());
+    } catch {
+      // ignore non-fatal DB cache write error
+    }
+  }
+
+  return namesMap;
 }
 
 export async function resolveSlackSenderNames(botToken, userIds = [], { fetchFn, sleepFn } = {}) {
-  const uniqueUserIds = Array.from(
-    new Set((Array.isArray(userIds) ? userIds : []).map((u) => String(u || '').trim()).filter(Boolean))
-  ).slice(0, 12);
-
-  const senderNames = new Map();
-  if (!botToken || uniqueUserIds.length === 0) {
-    return senderNames;
-  }
-
-  await Promise.all(
-    uniqueUserIds.map(async (uid) => {
-      const displayName = await resolveSlackUserName(botToken, uid, { fetchFn, sleepFn });
-      senderNames.set(uid, displayName);
-    })
-  );
-  return senderNames;
+  return resolveSlackUserDirectory(botToken, { userIds, fetchFn, sleepFn });
 }
 
 const IMAGE_FILETYPES = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp']);
@@ -294,6 +387,152 @@ function normalizeSlackFiles(files) {
   return out;
 }
 
+export function decodeSlackEntities(str) {
+  return String(str || '').replace(/&(amp|lt|gt);/g, (m, entity) => {
+    if (entity === 'amp') return '&';
+    if (entity === 'lt') return '<';
+    if (entity === 'gt') return '>';
+    return m;
+  });
+}
+
+export function cleanSlackMessageText(rawText, resolvedNamesMap = null) {
+  const raw = String(rawText || '');
+  if (!raw.trim()) return '';
+  let text = raw.replace(/<@([A-Z0-9_]+)(?:\|([^>]+))?>/g, (full, uid, inlineLabel) => {
+    const resolved =
+      resolvedNamesMap && typeof resolvedNamesMap.get === 'function'
+        ? String(resolvedNamesMap.get(uid) || '').trim()
+        : '';
+    if (resolved && resolved !== uid) return `@${resolved}`;
+    const fallback = String(inlineLabel || '').trim();
+    return fallback ? `@${fallback}` : full;
+  });
+  text = text
+    .replace(/<mailto:([^|>\s]+)\|([^>]+)>/g, '$2')
+    .replace(/<mailto:([^>\s]+)>/g, '$1')
+    .replace(/<(https?:\/\/[^|>\s]+)\|([^>]+)>/g, (_, url, label) =>
+      label.trim() === url.trim() ? url : `${label} (${url})`
+    )
+    .replace(/<(https?:\/\/[^>\s]+)>/g, '$1')
+    .replace(/<#[A-Z0-9_]+\|([^>]+)>/g, '#$1')
+    .replace(/<!(here|channel|everyone)(?:\|[^>]*)?>/gi, (_, kind) => `@${kind.toLowerCase()}`);
+  return decodeSlackEntities(text);
+}
+
+export function formatSlackOutgoingMentions(text, users = []) {
+  const src = String(text || '');
+  const byLowerKey = new Map([
+    ['here', { key: 'here', slack: '<!here>', display: '@here', isBot: false }],
+    ['channel', { key: 'channel', slack: '<!channel>', display: '@channel', isBot: false }],
+    ['everyone', { key: 'everyone', slack: '<!everyone>', display: '@everyone', isBot: false }],
+  ]);
+  const idToDisplay = new Map();
+  for (const u of Array.isArray(users) ? users : []) {
+    const uid = String(u?.id || u?.user_id || '').trim();
+    if (!uid || uid === 'USLACKBOT') continue;
+    const label = String(u.display_name || u.real_name || u.name || uid).trim();
+    if (!label) continue;
+    idToDisplay.set(uid, label);
+    for (const candidateRaw of [u.display_name, u.name, u.real_name]) {
+      const candidate = String(candidateRaw || '').trim();
+      if (!candidate) continue;
+      const lower = candidate.toLowerCase();
+      const existing = byLowerKey.get(lower);
+      if (!existing || (!u.is_bot && existing.isBot)) {
+        byLowerKey.set(lower, {
+          key: candidate,
+          slack: `<@${uid}>`,
+          display: `@${label}`,
+          isBot: Boolean(u.is_bot),
+        });
+      }
+    }
+  }
+
+  const candidates = Array.from(byLowerKey.values()).sort((a, b) => b.key.length - a.key.length);
+  const codeSegments = src.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  let slackOut = '';
+  let displayOut = '';
+  let resolvedCount = 0;
+
+  for (const seg of codeSegments) {
+    if (!seg) continue;
+    if (
+      (seg.startsWith('```') && seg.endsWith('```') && seg.length >= 6) ||
+      (seg.startsWith('`') && seg.endsWith('`') && seg.length >= 2)
+    ) {
+      slackOut += seg;
+      displayOut += seg;
+      continue;
+    }
+
+    const tokenParts = seg.split(/(<@[A-Z0-9_]+>|<!(?:here|channel|everyone)(?:\|[^>]+)?>)/g);
+    for (const part of tokenParts) {
+      if (!part) continue;
+      const userTok = part.match(/^<@([A-Z0-9_]+)>$/);
+      if (userTok) {
+        slackOut += part;
+        displayOut += `@${idToDisplay.get(userTok[1]) || userTok[1]}`;
+        continue;
+      }
+      const bcTok = part.match(/^<!(here|channel|everyone)(?:\|[^>]+)?>$/);
+      if (bcTok) {
+        slackOut += part;
+        displayOut += `@${bcTok[1]}`;
+        continue;
+      }
+
+      const partLower = part.toLowerCase();
+      let idx = 0;
+      while (idx < part.length) {
+        const at = part.indexOf('@', idx);
+        if (at === -1) {
+          const tail = part.slice(idx);
+          slackOut += tail;
+          displayOut += tail;
+          break;
+        }
+        if (at > idx) {
+          const head = part.slice(idx, at);
+          slackOut += head;
+          displayOut += head;
+        }
+        const prevCh = at > 0 ? part[at - 1] : '';
+        if (prevCh && /[A-Za-z0-9._+-]/.test(prevCh)) {
+          slackOut += '@';
+          displayOut += '@';
+          idx = at + 1;
+          continue;
+        }
+        let matched = null;
+        for (const c of candidates) {
+          const kLower = c.key.toLowerCase();
+          if (!partLower.startsWith(kLower, at + 1)) continue;
+          const endPos = at + 1 + c.key.length;
+          const nextCh = endPos < part.length ? part[endPos] : '';
+          if (!nextCh || !/[A-Za-z0-9._-]/.test(nextCh)) {
+            matched = { entry: c, endPos };
+            break;
+          }
+        }
+        if (matched) {
+          slackOut += matched.entry.slack;
+          displayOut += matched.entry.display;
+          resolvedCount += 1;
+          idx = matched.endPos;
+        } else {
+          slackOut += '@';
+          displayOut += '@';
+          idx = at + 1;
+        }
+      }
+    }
+  }
+
+  return { slackText: slackOut, displayText: displayOut, resolvedCount };
+}
+
 export function normalizeSlackMsg(m, channelId, senderNames = new Map()) {
   const ts = String(m?.ts || '').trim();
   const threadTs = String(m?.thread_ts || '').trim();
@@ -307,6 +546,15 @@ export function normalizeSlackMsg(m, channelId, senderNames = new Map()) {
     'unknown';
   const attachments = normalizeSlackFiles(m?.files);
 
+  let rawText = String(m?.text || '').trim();
+  if (!rawText && Array.isArray(m?.attachments) && m.attachments.length > 0) {
+    rawText = m.attachments
+      .map((a) => String(a?.fallback || a?.text || a?.title || '').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+  const text = cleanSlackMessageText(rawText, senderNames).trim();
+
   return {
     messageId: ts,
     threadId: threadTs && threadTs !== ts ? threadTs : '',
@@ -316,7 +564,7 @@ export function normalizeSlackMsg(m, channelId, senderNames = new Map()) {
     botId,
     isBot,
     isDirectMessage: String(channelId || '').startsWith('D'),
-    text: String(m?.text || '').trim(),
+    text,
     attachments,
     createdAtMs: slackTsToMs(ts),
     raw: {
@@ -324,6 +572,8 @@ export function normalizeSlackMsg(m, channelId, senderNames = new Map()) {
       thread_ts: threadTs || undefined,
       subtype: m?.subtype || undefined,
       reply_count: Number(m?.reply_count || 0),
+      bot_id: botId || undefined,
+      text: rawText || undefined,
     },
   };
 }
@@ -583,6 +833,8 @@ export const slackAdapter = {
       maxPages = 5,
       maxThreadsToSync = 15,
       maxThreadPages = 3,
+      db = null,
+      accountId = '',
       fetchFn,
       sleepFn,
     } = {}
@@ -773,7 +1025,8 @@ export const slackAdapter = {
       if (oldestCursor && compareSlackTs(ts, oldestCursor) <= 0) continue;
       const hasText = Boolean(String(m?.text || '').trim());
       const hasFiles = normalizeSlackFiles(m?.files).length > 0;
-      if (!hasText && !hasFiles) continue;
+      const hasSlackAtts = Array.isArray(m?.attachments) && m.attachments.length > 0;
+      if (!hasText && !hasFiles && !hasSlackAtts) continue;
       dedupMap.set(ts, m);
     }
 
@@ -781,17 +1034,25 @@ export const slackAdapter = {
       if (SKIP_SUBTYPES.has(String(r?.subtype || ''))) continue;
       const hasText = Boolean(String(r?.text || '').trim());
       const hasFiles = normalizeSlackFiles(r?.files).length > 0;
-      if (!hasText && !hasFiles) continue;
+      const hasSlackAtts = Array.isArray(r?.attachments) && r.attachments.length > 0;
+      if (!hasText && !hasFiles && !hasSlackAtts) continue;
       dedupMap.set(ts, r);
     }
 
-    const senderNames = await resolveSlackSenderNames(
-      botToken,
-      Array.from(dedupMap.values()).map((m) => m?.user),
-      { fetchFn, sleepFn }
-    );
+    const rawValues = Array.from(dedupMap.values());
+    const userIdsToResolve = extractSlackMentionUserIds(rawValues);
+    const senderNames =
+      db && accountId
+        ? await resolveSlackUserDirectory(botToken, {
+            db,
+            accountId,
+            userIds: userIdsToResolve,
+            fetchFn,
+            sleepFn,
+          })
+        : await resolveSlackSenderNames(botToken, userIdsToResolve, { fetchFn, sleepFn });
 
-    const messages = Array.from(dedupMap.values())
+    const messages = rawValues
       .map((m) => normalizeSlackMsg(m, cleanChannel, senderNames))
       .sort((a, b) => compareSlackTs(a.messageId, b.messageId));
 
@@ -823,7 +1084,10 @@ export const slackAdapter = {
     };
   },
 
-  async fetchThread(credentials = {}, { channelId, threadId, limit = 50, fetchFn, sleepFn } = {}) {
+  async fetchThread(
+    credentials = {},
+    { channelId, threadId, limit = 50, db = null, accountId = '', fetchFn, sleepFn } = {}
+  ) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
     const cleanThread = String(threadId || '').trim();
@@ -841,27 +1105,72 @@ export const slackAdapter = {
       { httpMethod: 'GET', fetchFn, sleepFn }
     );
     const list = Array.isArray(rep?.messages) ? rep.messages : [];
-    const senderNames = await resolveSlackSenderNames(
-      botToken,
-      list.map((m) => m?.user),
-      { fetchFn, sleepFn }
-    );
+    const userIdsToResolve = extractSlackMentionUserIds(list);
+    const senderNames =
+      db && accountId
+        ? await resolveSlackUserDirectory(botToken, {
+            db,
+            accountId,
+            userIds: userIdsToResolve,
+            fetchFn,
+            sleepFn,
+          })
+        : await resolveSlackSenderNames(botToken, userIdsToResolve, { fetchFn, sleepFn });
     return list
-      .filter((m) => Boolean(String(m?.text || '').trim()) || normalizeSlackFiles(m?.files).length > 0)
+      .filter(
+        (m) =>
+          Boolean(String(m?.text || '').trim()) ||
+          normalizeSlackFiles(m?.files).length > 0 ||
+          (Array.isArray(m?.attachments) && m.attachments.length > 0)
+      )
       .map((m) => normalizeSlackMsg(m, cleanChannel, senderNames))
       .sort((a, b) => compareSlackTs(a.messageId, b.messageId));
   },
 
-  async sendMessage(credentials = {}, { channelId, text, threadId = '', fetchFn, sleepFn } = {}) {
+  async joinConversation(credentials = {}, { channelId, fetchFn, sleepFn } = {}) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
-    const cleanText = String(text || '').trim();
     if (!cleanChannel) throw new Error('Slack channelId 不能为空');
-    if (!cleanText) throw new Error('发送消息内容不能为空');
+    try {
+      const res = await slackApiCall(
+        'conversations.join',
+        botToken,
+        { channel: cleanChannel },
+        { httpMethod: 'POST', fetchFn, sleepFn }
+      );
+      return {
+        ok: true,
+        alreadyInChannel: Boolean(res?.already_in_channel),
+        channelId: String(res?.channel?.id || cleanChannel),
+      };
+    } catch (err) {
+      const code = err?.slackError || '';
+      if (code === 'already_in_channel') {
+        return { ok: true, alreadyInChannel: true, channelId: cleanChannel };
+      }
+      if (code === 'method_not_supported_for_channel_type' || code === 'channel_not_found') {
+        const privErr = new Error('私有频道不支持自动加入，请在目标频道内手动发送 /invite 邀请该机器人');
+        privErr.slackError = code;
+        throw privErr;
+      }
+      throw err;
+    }
+  },
 
+  async sendMessage(
+    credentials = {},
+    { channelId, text, threadId = '', knownUsers = [], fetchFn, sleepFn } = {}
+  ) {
+    const botToken = String(credentials.botToken || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const rawText = String(text || '').trim();
+    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+    if (!rawText) throw new Error('发送消息内容不能为空');
+
+    const { slackText } = formatSlackOutgoingMentions(rawText, knownUsers);
     const body = {
       channel: cleanChannel,
-      text: cleanText,
+      text: slackText || rawText,
     };
     if (threadId && String(threadId).trim()) {
       body.thread_ts = String(threadId).trim();

@@ -8,10 +8,15 @@ import { z } from 'zod';
 import { listLocalConversations, openInSystemBrowser } from '../shared/antigravity.mjs';
 import {
   SLACK_PENDING_APP_PREFIX,
+  SLACK_PENDING_BY_NAME_PREFIX,
+  addMissingSlackBotScopes,
+  computeSlackScopeGap,
   createSlackBotApp,
   createSlackOAuthSessionManager,
   deleteChannelSecret,
+  discoverSlackBotAppId,
   drainChannelInbox,
+  findDuplicateSlackAccount,
   getChannelProvider,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
@@ -23,6 +28,7 @@ import {
   saveSlackAppFactory,
   sendControlChannelMessage,
   setChannelSecret,
+  syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
 import {
   bindConversation,
@@ -81,47 +87,80 @@ const slackOAuthManager = createSlackOAuthSessionManager({
     scope,
     botName,
     label,
+    existingAccountRecordId,
   }) => {
     const provider = getChannelProvider('slack');
     if (!provider) {
       throw new Error('Slack 渠道适配器未注册');
     }
     const verified = await provider.verifyCredentials({ botToken: accessToken });
-    const recordId = `chacct:slack:${randomUUID().slice(0, 8)}`;
-    const cleanAppId = String(appId || '').trim();
-    setChannelSecret(recordId, {
+    const cfg = loadConfig();
+    const cleanExistingId = String(existingAccountRecordId || '').trim();
+    const existingAccount = cleanExistingId
+      ? (cfg.channelAccounts || []).find((a) => a.id === cleanExistingId) || null
+      : null;
+    const recordId = existingAccount?.id || `chacct:slack:${randomUUID().slice(0, 8)}`;
+    const existingSecret = existingAccount ? getChannelSecret(recordId) || {} : {};
+    const cleanAppId = String(appId || existingAccount?.appId || existingSecret.appId || '').trim();
+
+    const nextSecret = {
+      ...existingSecret,
       botToken: accessToken,
       ...(cleanAppId ? { appId: cleanAppId } : {}),
       ...(clientId ? { clientId } : {}),
       ...(clientSecret ? { clientSecret } : {}),
-    });
+    };
+    setChannelSecret(recordId, nextSecret);
+
     if (cleanAppId) {
       deleteChannelSecret(`${SLACK_PENDING_APP_PREFIX}${cleanAppId}`);
     }
+    const normBotName = String(botName || existingAccount?.accountName || verified.accountName || '')
+      .trim()
+      .toLowerCase();
+    if (normBotName) {
+      deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${normBotName}`);
+    }
 
-    const cfg = loadConfig();
+    const effectiveAppToken = String(nextSecret.appToken || '').trim();
     const { config: nextCfg } = upsertChannelAccount(cfg, {
       id: recordId,
       provider: 'slack',
       label:
         String(label || '').trim() ||
+        existingAccount?.label ||
         [verified.workspaceName || teamName, verified.accountName || botName]
           .filter(Boolean)
           .join(' / ') ||
         'Slack Bot',
       appId: cleanAppId,
-      workspaceId: verified.workspaceId || teamId || '',
-      workspaceName: verified.workspaceName || teamName || '',
-      accountId: verified.accountId || botUserId || '',
-      botId: verified.botId || '',
-      accountName: verified.accountName || botName || '',
-      scopes: verified.scopes?.length ? verified.scopes : scope || [],
+      workspaceId: verified.workspaceId || teamId || existingAccount?.workspaceId || '',
+      workspaceName: verified.workspaceName || teamName || existingAccount?.workspaceName || '',
+      accountId: verified.accountId || botUserId || existingAccount?.accountId || '',
+      botId: verified.botId || existingAccount?.botId || '',
+      accountName: verified.accountName || botName || existingAccount?.accountName || '',
+      scopes: verified.scopes?.length
+        ? verified.scopes
+        : Array.isArray(scope) && scope.length
+          ? scope
+          : existingAccount?.scopes || [],
       tokenMask: maskSecret(accessToken),
-      transportMode: 'polling',
-      hasAppToken: false,
-      appTokenMask: '',
+      transportMode: existingAccount?.transportMode || (effectiveAppToken ? 'socket' : 'polling'),
+      hasAppToken: Boolean(effectiveAppToken),
+      appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
     });
     saveConfig(nextCfg);
+
+    try {
+      const db = getSharedDb();
+      const syncedUsers = await syncSlackWorkspaceUsers({ botToken: accessToken });
+      if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
+        db.upsertChannelUsers(recordId, syncedUsers);
+      }
+    } catch {
+      // non-fatal; daemon or message polling retries user sync
+    }
+
     return {
       accountRecordId: recordId,
       accountName: verified.accountName || botName || '',
@@ -355,7 +394,7 @@ function buildUiState(
   const channelInboxRows = subIds.size
     ? db
         .listChannelInboxItems({
-          statuses: ['pending', 'waiting_target', 'claimed', 'failed'],
+          statuses: ['pending', 'waiting_target', 'claimed', 'failed', 'blocked_hop_limit'],
           limit: 50,
         })
         .filter((i) => subIds.has(i.subscription_id))
@@ -365,8 +404,18 @@ function buildUiState(
       .length,
     waitingTargetCount: channelInboxRows.filter((i) => i.status === 'waiting_target').length,
     failedCount: channelInboxRows.filter((i) => i.status === 'failed').length,
+    blockedHopCount: channelInboxRows.filter((i) => i.status === 'blocked_hop_limit').length,
     items: channelInboxRows.slice(0, 20),
   };
+
+  const channelScopeGaps = {};
+  for (const acct of cfg.channelAccounts || []) {
+    if (acct.provider !== 'slack') continue;
+    const gap = computeSlackScopeGap(acct.scopes);
+    if (gap) {
+      channelScopeGaps[acct.id] = gap;
+    }
+  }
 
   return {
     version: getPluginVersion(),
@@ -380,6 +429,7 @@ function buildUiState(
     channelCursors,
     channelRuntimeStatus,
     channelInboxSummary,
+    channelScopeGaps,
     channelAppFactory: {
       slack: getSafeSlackAppFactorySummary({ db, cfg }),
     },
@@ -1965,7 +2015,14 @@ server.registerTool(
 
     const verified = await provider.verifyCredentials(mergedCreds);
     const recordId = requestedId || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
-    const cleanAppId = String(args.appId || existingAccount?.appId || '').trim();
+    let cleanAppId = String(args.appId || existingAccount?.appId || existingSecret.appId || '').trim();
+    if (provider.id === 'slack' && !cleanAppId && effectiveBotToken) {
+      cleanAppId = await discoverSlackBotAppId({
+        botToken: effectiveBotToken,
+        botId: verified.botId,
+        appId: cleanAppId,
+      }).catch(() => '');
+    }
     if (cleanAppId && provider.id === 'slack') {
       const pendingKey = `${SLACK_PENDING_APP_PREFIX}${cleanAppId}`;
       const pendingApp = getChannelSecret(pendingKey);
@@ -1977,6 +2034,10 @@ server.registerTool(
         }
         deleteChannelSecret(pendingKey);
       }
+    }
+    const savedBotName = String(verified.accountName || '').trim().toLowerCase();
+    if (provider.id === 'slack' && savedBotName) {
+      deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${savedBotName}`);
     }
 
     setChannelSecret(recordId, mergedCreds);
@@ -2009,6 +2070,16 @@ server.registerTool(
       appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
     });
     const saved = saveConfig(nextCfg);
+    if (provider.id === 'slack' && effectiveBotToken) {
+      try {
+        const syncedUsers = await syncSlackWorkspaceUsers({ botToken: effectiveBotToken });
+        if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
+          db.upsertChannelUsers(recordId, syncedUsers);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       account,
@@ -2037,6 +2108,7 @@ server.registerTool(
     const cfg = loadConfig();
     const { config: nextCfg, removed } = removeChannelAccount(cfg, args.accountId);
     deleteChannelSecret(args.accountId);
+    db.deleteChannelUsers(args.accountId);
     const saved = removed ? saveConfig(nextCfg) : cfg;
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
@@ -2272,13 +2344,33 @@ server.registerTool(
       displayName: z.string().optional(),
       socketMode: z.boolean().optional(),
       label: z.string().optional(),
+      allowDuplicate: z.boolean().optional(),
+      manualInstall: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const redirectUri = resolveEffectiveOAuthRedirectUri({ cfg });
+    if (!args.allowDuplicate) {
+      const existingAccount = findDuplicateSlackAccount(cfg, args.botName);
+      if (existingAccount) {
+        const workspaceContext = await detectWorkspaceContext(db, { extra });
+        return jsonToolResponse({
+          duplicate: true,
+          existingAccount,
+          state: buildUiState(db, cfg, {
+            currentConversationId: extractCallConversationId(extra),
+            workspaceContext,
+          }),
+        });
+      }
+    }
+
+    const redirectUri = resolveEffectiveOAuthRedirectUri({
+      cfg,
+      manualInstall: Boolean(args.manualInstall),
+    });
     const created = await createSlackBotApp({
       db,
       botName: args.botName,
@@ -2298,6 +2390,146 @@ server.registerTool(
         label: String(args.label || '').trim(),
         socketMode: Boolean(args.socketMode),
         redirectUri,
+        existingAccountRecordId: '',
+      });
+      mode = 'oauth';
+    }
+
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      duplicate: false,
+      reusedPending: Boolean(created.reusedPending),
+      mode,
+      appId: created.appId,
+      botName: created.botName,
+      socketMode: created.socketMode,
+      installPageUrl: created.installPageUrl,
+      socketTokenPageUrl: created.socketTokenPageUrl,
+      oauthStatus,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_join_target',
+  {
+    title: 'UI Join Slack Channel',
+    description: 'App-only tool to make the selected Bot join a public Slack channel via conversations.join.',
+    inputSchema: {
+      accountId: z.string().min(1),
+      channelId: z.string().min(1),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const acct = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
+    if (!acct) {
+      throw new Error(`未找到渠道账号: ${args.accountId}`);
+    }
+    const provider = getChannelProvider(acct.provider);
+    if (!provider || typeof provider.joinConversation !== 'function') {
+      throw new Error(`渠道 ${acct.provider} 暂不支持自动加入频道`);
+    }
+    const secret = getChannelSecret(acct.id);
+    if (!secret) {
+      throw new Error('渠道凭证不存在，请重新连接 Bot');
+    }
+    const result = await provider.joinConversation(secret, { channelId: args.channelId });
+    return jsonToolResponse(result);
+  }
+);
+
+server.registerTool(
+  'ui_channel_upgrade_slack_scopes',
+  {
+    title: 'UI Upgrade Slack Bot Scopes and Re-authorize',
+    description:
+      'App-only tool to patch missing Bot scopes via apps.manifest.update and trigger in-place OAuth or reinstall.',
+    inputSchema: {
+      accountId: z.string().min(1),
+      manualInstall: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    let cfg = loadConfig();
+    const acct = (cfg.channelAccounts || []).find(
+      (a) => a.id === args.accountId && a.provider === 'slack'
+    );
+    if (!acct) {
+      throw new Error(`未找到 Slack 账号: ${args.accountId}`);
+    }
+    const secret = getChannelSecret(acct.id) || {};
+    if (!secret.botToken) {
+      throw new Error('缺少 Slack Bot Token，请重新连接 Bot');
+    }
+
+    const appId = await discoverSlackBotAppId({
+      botToken: secret.botToken,
+      botId: acct.botId,
+      appId: acct.appId || secret.appId || '',
+    });
+    if (!appId) {
+      throw new Error(
+        '未能识别该 Bot 对应的 Slack App ID，请前往 api.slack.com/apps 手动补充缺失权限后重新连接。'
+      );
+    }
+
+    if (appId !== acct.appId || appId !== secret.appId) {
+      setChannelSecret(acct.id, { ...secret, appId });
+      const { config: patchedCfg } = upsertChannelAccount(cfg, { ...acct, appId });
+      cfg = saveConfig(patchedCfg);
+    }
+
+    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg });
+    const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
+    if (!factorySummary.configured) {
+      const gap = computeSlackScopeGap(acct.scopes);
+      const workspaceContext = await detectWorkspaceContext(db, { extra });
+      return jsonToolResponse({
+        mode: 'manual_install',
+        factoryMissing: true,
+        updated: false,
+        addedScopes: gap?.missing || [],
+        appId,
+        installPageUrl,
+        state: buildUiState(db, cfg, {
+          currentConversationId: extractCallConversationId(extra),
+          workspaceContext,
+        }),
+      });
+    }
+
+    const redirectUri = resolveEffectiveOAuthRedirectUri({
+      cfg,
+      manualInstall: Boolean(args.manualInstall),
+    });
+    const clientId = String(secret.clientId || '').trim();
+    const clientSecret = String(secret.clientSecret || '').trim();
+    const upgraded = await addMissingSlackBotScopes({
+      db,
+      appId,
+      redirectUri: clientId && clientSecret && redirectUri ? redirectUri : '',
+    });
+
+    let mode = 'manual_install';
+    let oauthStatus = null;
+    if (redirectUri && clientId && clientSecret) {
+      oauthStatus = await slackOAuthManager.start({
+        clientId,
+        clientSecret,
+        appId,
+        botName: acct.accountName || acct.label || 'Control',
+        label: acct.label || '',
+        socketMode: acct.transportMode === 'socket',
+        redirectUri,
+        existingAccountRecordId: acct.id,
       });
       mode = 'oauth';
     }
@@ -2305,11 +2537,11 @@ server.registerTool(
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       mode,
-      appId: created.appId,
-      botName: created.botName,
-      socketMode: created.socketMode,
-      installPageUrl: created.installPageUrl,
-      socketTokenPageUrl: created.socketTokenPageUrl,
+      factoryMissing: false,
+      updated: upgraded.updated,
+      addedScopes: upgraded.addedScopes,
+      appId,
+      installPageUrl,
       oauthStatus,
       state: buildUiState(db, cfg, {
         currentConversationId: extractCallConversationId(extra),
