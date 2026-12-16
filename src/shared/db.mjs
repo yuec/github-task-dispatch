@@ -257,6 +257,13 @@ export class DispatchDb {
         ON channel_inbox (status, next_retry_at, created_at);
       CREATE INDEX IF NOT EXISTS idx_channel_inbox_sub
         ON channel_inbox (subscription_id, status, updated_at);
+
+      CREATE TABLE IF NOT EXISTS distributed_locks (
+        lock_key TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
@@ -295,6 +302,53 @@ export class DispatchDb {
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
       )
       .run(key, JSON.stringify(value ?? null), nowMs);
+  }
+
+  tryAcquireLock(lockKey, ownerId, ttlMs = 15_000, nowMs = Date.now()) {
+    const key = String(lockKey || '').trim();
+    const owner = String(ownerId || '').trim();
+    if (!key || !owner) return false;
+    const ttl = Math.max(1000, Number(ttlMs) || 15_000);
+    const expiresAt = nowMs + ttl;
+
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.conn
+        .prepare('SELECT owner_id, expires_at FROM distributed_locks WHERE lock_key = ?')
+        .get(key);
+      if (existing && Number(existing.expires_at) > nowMs && existing.owner_id !== owner) {
+        this.conn.exec('ROLLBACK');
+        return false;
+      }
+      this.conn
+        .prepare(
+          `INSERT INTO distributed_locks (lock_key, owner_id, expires_at, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(lock_key) DO UPDATE SET
+             owner_id = excluded.owner_id,
+             expires_at = excluded.expires_at,
+             updated_at = excluded.updated_at`
+        )
+        .run(key, owner, expiresAt, nowMs);
+      this.conn.exec('COMMIT');
+      return true;
+    } catch (err) {
+      try {
+        this.conn.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  releaseLock(lockKey, ownerId) {
+    const key = String(lockKey || '').trim();
+    const owner = String(ownerId || '').trim();
+    if (!key || !owner) return;
+    this.conn
+      .prepare('DELETE FROM distributed_locks WHERE lock_key = ? AND owner_id = ?')
+      .run(key, owner);
   }
 
   // ---------- Active Pane Ownership ----------

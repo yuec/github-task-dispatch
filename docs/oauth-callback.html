@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Slack OAuth Relay - GitHub Task Dispatch</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #f6f7f9;
+      color: #181a1f;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      max-width: 440px;
+      margin: 20px;
+      padding: 28px 24px;
+      border-radius: 14px;
+      background: #ffffff;
+      border: 1px solid #e2e5ec;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    p {
+      margin: 0 0 16px;
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: #525866;
+    }
+    a.btn {
+      display: inline-block;
+      padding: 9px 16px;
+      border-radius: 8px;
+      background: #181a1f;
+      color: #ffffff;
+      text-decoration: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .hidden {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="title">正在返回 Antigravity 本地服务...</h1>
+    <p id="detail">正在将 Slack 授权结果安全传回本地插件，请稍候。</p>
+    <a id="fallbackBtn" class="btn hidden" href="#">手动完成跳转</a>
+  </div>
+  <script>
+    (function () {
+      var titleEl = document.getElementById('title');
+      var detailEl = document.getElementById('detail');
+      var fallbackBtn = document.getElementById('fallbackBtn');
+
+      function showError(msg) {
+        titleEl.textContent = '无法完成本地回跳';
+        detailEl.textContent = msg;
+      }
+
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var state = params.get('state') || '';
+        var match = state.match(/^[0-9a-f]{32,128}\.(\d{4,5})$/);
+        if (!match) {
+          showError('缺少或无效的 state 参数，无法定位本地回调端口。请返回 Antigravity 重新发起授权。');
+          return;
+        }
+        var port = Number(match[1]);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          showError('回调端口超出合法范围，请返回 Antigravity 重新发起授权。');
+          return;
+        }
+
+        var localParams = new URLSearchParams();
+        var code = params.get('code');
+        var err = params.get('error');
+        if (code) localParams.set('code', code);
+        if (err) localParams.set('error', err);
+        localParams.set('state', state);
+
+        var targetUrl = 'http://127.0.0.1:' + port + '/oauth/callback?' + localParams.toString();
+        fallbackBtn.href = targetUrl;
+        fallbackBtn.classList.remove('hidden');
+        window.location.replace(targetUrl);
+      } catch (e) {
+        showError('处理回调参数失败，请返回 Antigravity 重试。');
+      }
+    })();
+  </script>
+</body>
+</html>

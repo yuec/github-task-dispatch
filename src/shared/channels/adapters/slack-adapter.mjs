@@ -32,24 +32,39 @@ export const SLACK_APP_LEVEL_SCOPES = ['connections:write'];
 
 export function buildSlackAppManifest({
   appName = 'GitHub Task Dispatch Control',
+  displayName = 'Control',
+  description = 'GitHub Task Dispatch Control channel bridge',
   socketMode = false,
+  redirectUri = '',
 } = {}) {
+  const cleanName =
+    String(appName || 'GitHub Task Dispatch Control').trim().slice(0, 35) || 'GitHub Task Dispatch';
+  const cleanDisplayName =
+    String(displayName || 'Control').trim().slice(0, 80) || 'Control';
+  const cleanDesc =
+    String(description || 'GitHub Task Dispatch Control channel bridge').trim().slice(0, 175) ||
+    'GitHub Task Dispatch Control channel bridge';
+  const cleanRedirect = String(redirectUri || '').trim();
+
+  const oauthConfig = {
+    ...(cleanRedirect ? { redirect_urls: [cleanRedirect] } : {}),
+    scopes: {
+      bot: [...SLACK_BOT_SCOPES],
+    },
+  };
+
   const manifest = {
     display_information: {
-      name: String(appName || 'GitHub Task Dispatch Control').trim().slice(0, 35) || 'GitHub Task Dispatch',
-      description: 'GitHub Task Dispatch Control channel bridge',
+      name: cleanName,
+      description: cleanDesc,
     },
     features: {
       bot_user: {
-        display_name: 'Control',
+        display_name: cleanDisplayName,
         always_online: Boolean(socketMode),
       },
     },
-    oauth_config: {
-      scopes: {
-        bot: [...SLACK_BOT_SCOPES],
-      },
-    },
+    oauth_config: oauthConfig,
     settings: {
       org_deploy_enabled: false,
       socket_mode_enabled: Boolean(socketMode),
@@ -471,6 +486,8 @@ export const slackAdapter = {
     },
   ],
   onboarding: {
+    appFactorySupported: true,
+    configTokensUrl: 'https://api.slack.com/apps',
     createAppLabel: '一键创建 Slack App（预填 Manifest）',
     createAppUrl: buildSlackAppCreateUrl({ socketMode: false }),
     socketCreateAppUrl: buildSlackAppCreateUrl({ socketMode: true }),

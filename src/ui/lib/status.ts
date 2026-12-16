@@ -2,6 +2,7 @@ import type {
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
+  ChannelCursorInfo,
   ChannelRuntimeStatus,
   PoolMemberConfig,
   SubscriptionConfig,
@@ -263,5 +264,108 @@ export function getChannelRuntimeBadge(
     label: lastError ? '轮询异常' : '轮询中',
     variant: lastError ? 'warning' : 'success',
     transportMode,
+  };
+}
+
+export interface ControlChannelHealth {
+  enabled: boolean;
+  provider: string;
+  providerLabel: string;
+  channelDisplay: string;
+  transportMode: 'polling' | 'socket';
+  healthState: 'unconfigured' | 'connected' | 'polling' | 'reconnecting' | 'error';
+  statusLabel: string;
+  errorText: string;
+  account: ChannelAccountConfig | null;
+}
+
+export function getControlChannelHealth(
+  sub: SubscriptionConfig | null | undefined,
+  channelCursors: ChannelCursorInfo[] = [],
+  channelRuntimeStatus: Record<string, ChannelRuntimeStatus> = {},
+  accounts: ChannelAccountConfig[] = []
+): ControlChannelHealth {
+  const ch = sub?.humanChannel;
+  const enabled = Boolean(ch?.enabled && ch?.provider && ch?.channelId);
+  if (!enabled || !ch) {
+    return {
+      enabled: false,
+      provider: '',
+      providerLabel: '',
+      channelDisplay: '',
+      transportMode: 'polling',
+      healthState: 'unconfigured',
+      statusLabel: '未配置',
+      errorText: '',
+      account: null,
+    };
+  }
+
+  const account = accounts.find((a) => a.id === ch.accountId) || null;
+  const runtime = ch.accountId ? channelRuntimeStatus?.[ch.accountId] : undefined;
+  const cursor = channelCursors.find(
+    (c) =>
+      c.subscription_id === sub?.id &&
+      c.provider === ch.provider &&
+      c.channel_id === ch.channelId
+  );
+  const transportMode: 'polling' | 'socket' =
+    runtime?.transportMode || (account?.transportMode === 'socket' ? 'socket' : 'polling');
+  const providerLabel = ch.provider === 'slack' ? 'Slack' : ch.provider.toUpperCase();
+  const channelDisplay = ch.channelName ? `#${ch.channelName}` : ch.channelId;
+  const errorText = String(runtime?.lastError || cursor?.last_error || '').trim();
+
+  if (runtime?.status === 'error' || errorText) {
+    return {
+      enabled: true,
+      provider: ch.provider,
+      providerLabel,
+      channelDisplay,
+      transportMode,
+      healthState: 'error',
+      statusLabel: transportMode === 'socket' ? 'Socket 异常' : '轮询异常',
+      errorText: errorText || '连接异常',
+      account,
+    };
+  }
+
+  if (runtime?.status === 'reconnecting' || runtime?.status === 'fallback_polling') {
+    return {
+      enabled: true,
+      provider: ch.provider,
+      providerLabel,
+      channelDisplay,
+      transportMode,
+      healthState: 'reconnecting',
+      statusLabel: 'Socket 重连中',
+      errorText: '',
+      account,
+    };
+  }
+
+  if (transportMode === 'socket' && runtime?.status === 'connected') {
+    return {
+      enabled: true,
+      provider: ch.provider,
+      providerLabel,
+      channelDisplay,
+      transportMode,
+      healthState: 'connected',
+      statusLabel: 'Socket 实时已连接',
+      errorText: '',
+      account,
+    };
+  }
+
+  return {
+    enabled: true,
+    provider: ch.provider,
+    providerLabel,
+    channelDisplay,
+    transportMode,
+    healthState: transportMode === 'socket' ? 'connected' : 'polling',
+    statusLabel: transportMode === 'socket' ? 'Socket 连接中' : 'HTTP 轮询中',
+    errorText: '',
+    account,
   };
 }

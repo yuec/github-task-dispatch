@@ -1,10 +1,19 @@
 import { ChevronRight, MessageCircle, Plus, Users } from 'lucide-react';
-import type { BindingWaitState, BindWindowTarget, SubscriptionConfig } from '@/types';
+import type {
+  BindingWaitState,
+  BindWindowTarget,
+  ChannelAccountConfig,
+  ChannelCursorInfo,
+  ChannelRuntimeStatus,
+  SubscriptionConfig,
+} from '@/types';
 import {
   buildRoleBindTarget,
+  getControlChannelHealth,
   getRoleReadiness,
   type ThisWindowInfo,
 } from '@/lib/status';
+import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -37,8 +46,12 @@ interface TeamSheetProps {
   thisWindow: ThisWindowInfo;
   thisWindowHasRole: boolean;
   conversationTitles: Record<string, string>;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  channelAccounts?: ChannelAccountConfig[];
   onBindThisWindow: (to: BindWindowTarget) => Promise<void> | void;
   onOpenRoleDetail: (sub: SubscriptionConfig) => void;
+  onOpenHumanChannel?: (sub: SubscriptionConfig) => void;
   onOpenCreateCustom: () => void;
 }
 
@@ -57,8 +70,12 @@ export function TeamSheet({
   thisWindow,
   thisWindowHasRole,
   conversationTitles,
+  channelCursors = [],
+  channelRuntimeStatus = {},
+  channelAccounts = [],
   onBindThisWindow,
   onOpenRoleDetail,
+  onOpenHumanChannel,
   onOpenCreateCustom,
 }: TeamSheetProps) {
   const convId = thisWindow.convId;
@@ -102,10 +119,15 @@ export function TeamSheet({
             <ItemGroup>
               {subscriptions.map((sub) => {
                 const readiness = getRoleReadiness(sub, bindingWait);
-                const ch = sub.humanChannel;
-                const chEnabled = Boolean(
-                  sub.role === 'control' && ch?.enabled && ch?.provider && ch?.channelId
-                );
+                const chHealth =
+                  sub.role === 'control'
+                    ? getControlChannelHealth(
+                        sub,
+                        channelCursors,
+                        channelRuntimeStatus,
+                        channelAccounts
+                      )
+                    : null;
                 const isThisWindow = Boolean(
                   convId &&
                     (sub.routeMode === 'pool'
@@ -145,10 +167,30 @@ export function TeamSheet({
                       </ItemTitle>
 
                       <ItemDescription>
-                        {chEnabled && ch && (
-                          <span className="mr-1.5 inline-flex items-center gap-0.5 font-medium text-foreground/80">
-                            <MessageCircle className="inline h-3 w-3" />
-                            <span>{ch.channelName ? `#${ch.channelName}` : ch.channelId}</span>
+                        {chHealth?.enabled && (
+                          <span
+                            className={cn(
+                              'mr-1.5 inline-flex items-center gap-1 font-medium',
+                              chHealth.healthState === 'error'
+                                ? 'text-destructive'
+                                : 'text-foreground/80'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'h-1.5 w-1.5 shrink-0 rounded-full',
+                                chHealth.healthState === 'error'
+                                  ? 'bg-destructive'
+                                  : chHealth.healthState === 'reconnecting'
+                                    ? 'bg-amber-500'
+                                    : 'bg-emerald-500'
+                              )}
+                            />
+                            <span className="font-mono">
+                              {chHealth.healthState === 'error'
+                                ? `${chHealth.channelDisplay} (异常)`
+                                : chHealth.channelDisplay}
+                            </span>
                           </span>
                         )}
                         <span>{destination}</span>
@@ -156,6 +198,21 @@ export function TeamSheet({
                     </ItemContent>
 
                     <ItemActions>
+                      {sub.role === 'control' && onOpenHumanChannel && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          title="配置外部沟通渠道"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenChange(false);
+                            onOpenHumanChannel(sub);
+                          }}
+                        >
+                          <MessageCircle className="h-3.5 w-3.5" />
+                          <span>{chHealth?.enabled ? '渠道' : '接 Slack'}</span>
+                        </Button>
+                      )}
                       {readiness.state === 'needs_bind' ? (
                         <Button
                           size="xs"

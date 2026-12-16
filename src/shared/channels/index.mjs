@@ -55,9 +55,9 @@ export {
 } from './slack-socket.mjs';
 
 export {
-  SLACK_APP_LEVEL_SCOPES,
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
+  SLACK_APP_LEVEL_SCOPES,
   buildSlackAppCreateUrl,
   buildSlackAppManifest,
   compareSlackTs,
@@ -66,3 +66,22 @@ export {
   slackAdapter,
   slackApiCall,
 } from './adapters/slack-adapter.mjs';
+
+export {
+  SLACK_APP_FACTORY_ERROR_KV,
+  SLACK_APP_FACTORY_LOCK_KEY,
+  SLACK_APP_FACTORY_SECRET_KEY,
+  SLACK_PENDING_APP_PREFIX,
+  TERMINAL_REFRESH_ERRORS,
+  buildSlackOAuthAuthorizeUrl,
+  createSlackBotApp,
+  createSlackOAuthSessionManager,
+  ensureFreshSlackConfigToken,
+  exchangeSlackOAuthCode,
+  getSafeSlackAppFactorySummary,
+  resolveEffectiveOAuthRedirectUri,
+  rotateSlackConfigToken,
+  saveSlackAppFactory,
+  validateHttpsRedirectUri,
+  validateSlackBotName,
+} from './slack-app-factory.mjs';

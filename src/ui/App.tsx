@@ -1088,6 +1088,9 @@ export function App() {
           conversationTitles={state.conversationTitles || {}}
           bindingWait={bindingWait}
           identifying={Boolean(identifyWait)}
+          channelCursors={state.channelCursors || []}
+          channelRuntimeStatus={state.channelRuntimeStatus || {}}
+          channelAccounts={state.config.channelAccounts || []}
           onIdentify={() => void startIdentifyWindow()}
           onSwitchRole={handleSwitchThisWindowRole}
           onUnbind={handleUnbind}
@@ -1096,6 +1099,7 @@ export function App() {
             setDetailSubId(sub.id);
             setDetailTab('overview');
           }}
+          onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
@@ -1156,6 +1160,10 @@ export function App() {
         subscription={humanChannelSub}
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
+        appFactory={state.channelAppFactory?.slack || null}
+        initialOAuthStatus={state.channelOAuthStatus || null}
+        channelCursors={state.channelCursors || []}
+        channelRuntimeStatus={state.channelRuntimeStatus || {}}
         channelPollIntervalSec={state.config.channelPollIntervalSec || 5}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
@@ -1198,6 +1206,9 @@ export function App() {
         thisWindow={thisWindow}
         thisWindowHasRole={thisWindowHasRole}
         conversationTitles={state.conversationTitles || {}}
+        channelCursors={state.channelCursors || []}
+        channelRuntimeStatus={state.channelRuntimeStatus || {}}
+        channelAccounts={state.config.channelAccounts || []}
         onBindThisWindow={(to) =>
           thisWindow.convId
             ? handleSwitchWindowMode(to, 'bound', thisWindow.convId)
@@ -1208,6 +1219,7 @@ export function App() {
           setDetailSubId(sub.id);
           setDetailTab('overview');
         }}
+        onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
         onOpenCreateCustom={openCreateCustomRole}
       />
 

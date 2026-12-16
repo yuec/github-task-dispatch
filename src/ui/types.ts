@@ -45,6 +45,7 @@ export interface ChannelAccountConfig {
   id: string;
   provider: string;
   label: string;
+  appId?: string;
   workspaceId: string;
   workspaceName: string;
   accountId: string;
@@ -69,6 +70,8 @@ export interface ChannelCredentialField {
 }
 
 export interface ChannelOnboardingMeta {
+  appFactorySupported?: boolean;
+  configTokensUrl?: string;
   createAppLabel: string;
   createAppUrl: string;
   socketCreateAppUrl?: string;
@@ -77,6 +80,37 @@ export interface ChannelOnboardingMeta {
   socketBotEvents?: string[];
   steps: string[];
   socketSteps?: string[];
+}
+
+export interface SlackAppFactorySummary {
+  configured: boolean;
+  hasRefreshToken: boolean;
+  refreshTokenMask: string;
+  tokenMask: string;
+  teamId: string;
+  userId: string;
+  expiresAt: number;
+  oauthRedirectUri: string;
+  authError: { code?: string; message?: string; updatedAt?: number } | null;
+  updatedAt: number;
+}
+
+export interface SlackOAuthStatus {
+  status: 'idle' | 'waiting' | 'exchanging' | 'succeeded' | 'failed' | 'expired' | 'cancelled' | string;
+  appId: string;
+  botName: string;
+  label: string;
+  socketMode: boolean;
+  authorizeUrl: string;
+  redirectUri: string;
+  localCallbackUrl: string;
+  port: number;
+  error: string;
+  accountRecordId: string;
+  accountName: string;
+  workspaceName: string;
+  expiresAt: number;
+  updatedAt: number;
 }
 
 export interface ChannelProviderMeta {
@@ -193,6 +227,11 @@ export interface DispatcherConfig {
   repos: RepoConfig[];
   subscriptions: SubscriptionConfig[];
   channelAccounts?: ChannelAccountConfig[];
+  channelFactoryMeta?: {
+    slack?: {
+      oauthRedirectUri?: string;
+    };
+  };
 }
 
 export interface LeaseRecord {
@@ -331,6 +370,10 @@ export interface AppState {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;
+  channelAppFactory?: {
+    slack?: SlackAppFactorySummary;
+  };
+  channelOAuthStatus?: SlackOAuthStatus | null;
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
   toolchain: {

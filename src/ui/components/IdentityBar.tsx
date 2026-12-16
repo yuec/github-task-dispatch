@@ -1,8 +1,11 @@
 import * as React from 'react';
-import { ChevronDown, Settings } from 'lucide-react';
+import { ChevronDown, MessageCircle, Settings } from 'lucide-react';
 import type {
   BindingWaitState,
   BindWindowTarget,
+  ChannelAccountConfig,
+  ChannelCursorInfo,
+  ChannelRuntimeStatus,
   PoolMemberConfig,
   SubscriptionConfig,
 } from '@/types';
@@ -10,6 +13,7 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   findWindowAssignments,
+  getControlChannelHealth,
   getRoleReadiness,
   type ThisWindowInfo,
 } from '@/lib/status';
@@ -45,10 +49,14 @@ interface IdentityBarProps {
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
   identifying: boolean;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  channelAccounts?: ChannelAccountConfig[];
   onIdentify: () => void;
   onSwitchRole: (from: BindWindowTarget | null, to: BindWindowTarget) => Promise<void> | void;
   onUnbind: (target: BindWindowTarget) => Promise<void> | void;
   onOpenRoleDetail: (sub: SubscriptionConfig) => void;
+  onOpenHumanChannel: (sub: SubscriptionConfig) => void;
   onOpenTeam: () => void;
 }
 
@@ -74,10 +82,14 @@ export function IdentityBar({
   conversationTitles,
   bindingWait,
   identifying,
+  channelCursors = [],
+  channelRuntimeStatus = {},
+  channelAccounts = [],
   onIdentify,
   onSwitchRole,
   onUnbind,
   onOpenRoleDetail,
+  onOpenHumanChannel,
   onOpenTeam,
 }: IdentityBarProps) {
   const [pendingSwitch, setPendingSwitch] = React.useState<{
@@ -112,6 +124,19 @@ export function IdentityBar({
         : 'ready'
       : toAvatarStatus(getRoleReadiness(primary.sub, bindingWait).state)
     : 'none';
+
+  const primaryChannelHealth = React.useMemo(
+    () =>
+      primary?.sub.role === 'control'
+        ? getControlChannelHealth(
+            primary.sub,
+            channelCursors,
+            channelRuntimeStatus,
+            channelAccounts
+          )
+        : null,
+    [primary, channelCursors, channelRuntimeStatus, channelAccounts]
+  );
 
   // Expand team members (excluding current window's own assignment)
   const { readyMembers, pendingCount } = React.useMemo(() => {
@@ -157,6 +182,12 @@ export function IdentityBar({
         }
       }
     }
+
+    ready.sort((a, b) => {
+      const aCtrl = a.sub.role === 'control' ? 0 : 1;
+      const bCtrl = b.sub.role === 'control' ? 0 : 1;
+      return aCtrl - bCtrl;
+    });
 
     return { readyMembers: ready, pendingCount: pending };
   }, [subscriptions, convId]);
@@ -306,8 +337,40 @@ export function IdentityBar({
                           </span>
                           <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
                         </div>
-                        <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
-                          {windowTitle}
+                        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
+                          <span className="truncate">{windowTitle}</span>
+                          {primaryChannelHealth?.enabled && (
+                            <>
+                              <span aria-hidden="true" className="shrink-0 text-muted-foreground/50">
+                                /
+                              </span>
+                              <span
+                                className={cn(
+                                  'inline-flex shrink-0 items-center gap-1 font-medium',
+                                  primaryChannelHealth.healthState === 'error'
+                                    ? 'text-destructive'
+                                    : 'text-foreground/80'
+                                )}
+                                title={`${primaryChannelHealth.providerLabel} ${primaryChannelHealth.channelDisplay} (${primaryChannelHealth.statusLabel})${primaryChannelHealth.errorText ? `: ${primaryChannelHealth.errorText}` : ''}`}
+                              >
+                                <span
+                                  className={cn(
+                                    'h-1.5 w-1.5 shrink-0 rounded-full',
+                                    primaryChannelHealth.healthState === 'error'
+                                      ? 'bg-destructive'
+                                      : primaryChannelHealth.healthState === 'reconnecting'
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500'
+                                  )}
+                                />
+                                <span className="max-w-[96px] truncate font-mono">
+                                  {primaryChannelHealth.healthState === 'error'
+                                    ? 'Slack 异常'
+                                    : primaryChannelHealth.channelDisplay}
+                                </span>
+                              </span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </>
@@ -381,6 +444,47 @@ export function IdentityBar({
 
                 {primary && currentTarget && (
                   <>
+                    {primary.sub.role === 'control' && (
+                      <DropdownMenuItem
+                        className="justify-between"
+                        onSelect={() => onOpenHumanChannel(primary.sub)}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <MessageCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                          <span>外部沟通渠道</span>
+                        </span>
+                        {primaryChannelHealth?.enabled ? (
+                          <span
+                            className={cn(
+                              'ml-2 flex max-w-[108px] items-center gap-1 text-[10px]',
+                              primaryChannelHealth.healthState === 'error'
+                                ? 'font-medium text-destructive'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'h-1.5 w-1.5 shrink-0 rounded-full',
+                                primaryChannelHealth.healthState === 'error'
+                                  ? 'bg-destructive'
+                                  : primaryChannelHealth.healthState === 'reconnecting'
+                                    ? 'bg-amber-500'
+                                    : 'bg-emerald-500'
+                              )}
+                            />
+                            <span className="truncate font-mono">
+                              {primaryChannelHealth.healthState === 'error'
+                                ? '连接异常'
+                                : primaryChannelHealth.channelDisplay}
+                            </span>
+                          </span>
+                        ) : (
+                          <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                            未配置
+                          </span>
+                        )}
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onSelect={() => onOpenRoleDetail(primary.sub)}>
                       查看角色详情
                     </DropdownMenuItem>
@@ -469,7 +573,64 @@ export function IdentityBar({
                           <div className="truncate rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
                             {bindInfo}
                           </div>
-                          <div className="flex justify-end">
+                          {item.sub.role === 'control' && (() => {
+                            const itemChHealth = getControlChannelHealth(
+                              item.sub,
+                              channelCursors,
+                              channelRuntimeStatus,
+                              channelAccounts
+                            );
+                            return (
+                              <div className="flex items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2 py-1 text-[11px]">
+                                <span className="flex items-center gap-1 text-muted-foreground">
+                                  <MessageCircle className="h-3 w-3 shrink-0" />
+                                  <span>外部渠道</span>
+                                </span>
+                                {itemChHealth.enabled ? (
+                                  <span
+                                    className={cn(
+                                      'flex min-w-0 items-center gap-1 font-medium',
+                                      itemChHealth.healthState === 'error'
+                                        ? 'text-destructive'
+                                        : 'text-foreground'
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        'h-1.5 w-1.5 shrink-0 rounded-full',
+                                        itemChHealth.healthState === 'error'
+                                          ? 'bg-destructive'
+                                          : itemChHealth.healthState === 'reconnecting'
+                                            ? 'bg-amber-500'
+                                            : 'bg-emerald-500'
+                                      )}
+                                    />
+                                    <span className="truncate font-mono">
+                                      {itemChHealth.healthState === 'error'
+                                        ? '连接异常'
+                                        : itemChHealth.channelDisplay}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="text-muted-foreground">未配置</span>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          <div className="flex items-center justify-end gap-1.5">
+                            {item.sub.role === 'control' && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                onClick={() => {
+                                  setOpenPopoverKey('');
+                                  onOpenHumanChannel(item.sub);
+                                }}
+                              >
+                                沟通渠道
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="xs"

@@ -110,6 +110,7 @@ export function normalizeChannelAccountConfig(raw = {}) {
     id,
     provider,
     label: String(raw?.label || raw?.workspaceName || raw?.accountName || provider).trim(),
+    appId: String(raw?.appId || '').trim(),
     workspaceId: String(raw?.workspaceId || '').trim(),
     workspaceName: String(raw?.workspaceName || '').trim(),
     accountId: String(raw?.accountId || '').trim(),
@@ -177,6 +178,16 @@ export function normalizeSubscriptionConfig(raw = {}) {
   };
 }
 
+function normalizeChannelFactoryMeta(raw = {}) {
+  const slackRaw = raw?.slack && typeof raw.slack === 'object' ? raw.slack : {};
+  const uri = String(slackRaw.oauthRedirectUri || '').trim();
+  return {
+    slack: {
+      oauthRedirectUri: /^https:\/\/[^\s]+$/i.test(uri) ? uri : '',
+    },
+  };
+}
+
 export function createDefaultConfig() {
   return {
     version: 1,
@@ -190,6 +201,7 @@ export function createDefaultConfig() {
     repos: [],
     subscriptions: [],
     channelAccounts: [],
+    channelFactoryMeta: normalizeChannelFactoryMeta(),
   };
 }
 
@@ -247,6 +259,7 @@ export function normalizeConfig(raw = {}) {
     repos,
     subscriptions,
     channelAccounts,
+    channelFactoryMeta: normalizeChannelFactoryMeta(raw.channelFactoryMeta),
   };
 }
 
