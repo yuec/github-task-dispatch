@@ -30,6 +30,7 @@ export class ChannelProviderRegistry {
         mentions: true,
         channelDiscovery: true,
         attachments: false,
+        reactions: false,
         ...(provider.capabilities || {}),
       },
       credentialFields: Array.isArray(provider.credentialFields) ? provider.credentialFields : [],

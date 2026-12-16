@@ -12,6 +12,45 @@ function parseJsonSafe(str, fallback = null) {
   }
 }
 
+function compareWatermarkTs(a = '', b = '') {
+  const sa = String(a || '').trim();
+  const sb = String(b || '').trim();
+  if (sa === sb) return 0;
+  if (!sa) return -1;
+  if (!sb) return 1;
+  const na = Number(sa);
+  const nb = Number(sb);
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) {
+    return na - nb;
+  }
+  return sa < sb ? -1 : 1;
+}
+
+function capThreadWatermarks(input = {}, maxEntries = 100) {
+  const entries =
+    input instanceof Map
+      ? Array.from(input.entries())
+      : input && typeof input === 'object'
+        ? Object.entries(input)
+        : [];
+  const merged = new Map();
+  for (const [k, v] of entries) {
+    const key = String(k || '').trim();
+    const val = String(v || '').trim();
+    if (!key || !val) continue;
+    const prev = merged.get(key);
+    if (!prev || compareWatermarkTs(val, prev) > 0) {
+      merged.set(key, val);
+    }
+  }
+  const sorted = Array.from(merged.entries()).sort((a, b) => compareWatermarkTs(b[1], a[1]));
+  const capped = {};
+  for (const [k, v] of sorted.slice(0, maxEntries)) {
+    capped[k] = v;
+  }
+  return capped;
+}
+
 export class DispatchDb {
   constructor(dbPath = getDbPath()) {
     this.dbPath = dbPath;
@@ -162,6 +201,8 @@ export class DispatchDb {
         provider TEXT NOT NULL,
         channel_id TEXT NOT NULL,
         cursor TEXT DEFAULT '',
+        seeded_cursor TEXT DEFAULT '',
+        thread_watermarks_json TEXT DEFAULT '{}',
         last_poll_at INTEGER DEFAULT 0,
         last_error TEXT DEFAULT '',
         updated_at INTEGER DEFAULT 0,
@@ -187,11 +228,48 @@ export class DispatchDb {
       );
       CREATE INDEX IF NOT EXISTS idx_channel_messages_lookup
         ON channel_messages (subscription_id, provider, channel_id, created_at_ms);
+
+      CREATE TABLE IF NOT EXISTS channel_inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_key TEXT UNIQUE NOT NULL,
+        subscription_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        thread_id TEXT DEFAULT '',
+        sender_id TEXT DEFAULT '',
+        sender_name TEXT DEFAULT '',
+        text_preview TEXT DEFAULT '',
+        attachments_json TEXT DEFAULT '[]',
+        matched_reason TEXT DEFAULT '',
+        prompt TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        retry_count INTEGER DEFAULT 0,
+        max_retries INTEGER DEFAULT 3,
+        next_retry_at INTEGER DEFAULT 0,
+        claimed_at INTEGER DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        ack_reacted INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_inbox_due
+        ON channel_inbox (status, next_retry_at, created_at);
+      CREATE INDEX IF NOT EXISTS idx_channel_inbox_sub
+        ON channel_inbox (subscription_id, status, updated_at);
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
     if (!cmCols.some((c) => c.name === 'attachments_json')) {
       this.conn.exec(`ALTER TABLE channel_messages ADD COLUMN attachments_json TEXT DEFAULT '[]'`);
+    }
+
+    const ccCols = this.conn.prepare('PRAGMA table_info(channel_cursors)').all();
+    if (!ccCols.some((c) => c.name === 'seeded_cursor')) {
+      this.conn.exec(`ALTER TABLE channel_cursors ADD COLUMN seeded_cursor TEXT DEFAULT ''`);
+    }
+    if (!ccCols.some((c) => c.name === 'thread_watermarks_json')) {
+      this.conn.exec(`ALTER TABLE channel_cursors ADD COLUMN thread_watermarks_json TEXT DEFAULT '{}'`);
     }
   }
 
@@ -1001,6 +1079,7 @@ export class DispatchDb {
       for (const sid of subIds) {
         this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(sid);
         this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(sid);
+        this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(sid);
       }
       this.conn.exec('COMMIT');
 
@@ -1045,13 +1124,15 @@ export class DispatchDb {
       const oRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE subscription_id = ?').run(subId);
       const cRes = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
       const mRes = this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(subId);
+      const iRes = this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(subId);
       this.conn.exec('COMMIT');
       return (
         Number(sRes?.changes || 0) +
         Number(eRes?.changes || 0) +
         Number(oRes?.changes || 0) +
         Number(cRes?.changes || 0) +
-        Number(mRes?.changes || 0)
+        Number(mRes?.changes || 0) +
+        Number(iRes?.changes || 0)
       );
     } catch (err) {
       this.conn.exec('ROLLBACK');
@@ -1060,32 +1141,70 @@ export class DispatchDb {
   }
 
   // ---------- External Human Channel State ----------
+  #hydrateChannelCursor(row) {
+    if (!row) return null;
+    const threadWatermarks = capThreadWatermarks(
+      parseJsonSafe(row.thread_watermarks_json, {}),
+      100
+    );
+    return {
+      ...row,
+      seeded_cursor: String(row.seeded_cursor || ''),
+      thread_watermarks_json: JSON.stringify(threadWatermarks),
+      thread_watermarks: threadWatermarks,
+    };
+  }
+
   getChannelCursor(subscriptionId, provider, channelId) {
-    return (
-      this.conn
-        .prepare(
-          `SELECT * FROM channel_cursors WHERE subscription_id = ? AND provider = ? AND channel_id = ?`
-        )
-        .get(subscriptionId, provider, channelId) || {
+    const row = this.conn
+      .prepare(
+        `SELECT * FROM channel_cursors WHERE subscription_id = ? AND provider = ? AND channel_id = ?`
+      )
+      .get(subscriptionId, provider, channelId);
+    if (!row) {
+      return {
         subscription_id: subscriptionId,
         provider,
         channel_id: channelId,
         cursor: '',
+        seeded_cursor: '',
+        thread_watermarks_json: '{}',
+        thread_watermarks: {},
         last_poll_at: 0,
         last_error: '',
         updated_at: 0,
-      }
-    );
+      };
+    }
+    return this.#hydrateChannelCursor(row);
   }
 
   upsertChannelCursor(subscriptionId, provider, channelId, patch = {}) {
     const prev = this.getChannelCursor(subscriptionId, provider, channelId);
     const nowMs = patch.nowMs ?? Date.now();
+    let nextWatermarks = prev.thread_watermarks || {};
+    if (patch.threadWatermarks !== undefined) {
+      if (patch.replaceThreadWatermarks === true) {
+        nextWatermarks = capThreadWatermarks(patch.threadWatermarks, 100);
+      } else {
+        const incoming =
+          patch.threadWatermarks instanceof Map
+            ? Object.fromEntries(patch.threadWatermarks.entries())
+            : patch.threadWatermarks && typeof patch.threadWatermarks === 'object'
+              ? patch.threadWatermarks
+              : {};
+        nextWatermarks = capThreadWatermarks({ ...nextWatermarks, ...incoming }, 100);
+      }
+    }
     const next = {
       subscription_id: subscriptionId,
       provider,
       channel_id: channelId,
       cursor: patch.cursor !== undefined ? String(patch.cursor) : String(prev.cursor || ''),
+      seeded_cursor:
+        patch.seededCursor !== undefined
+          ? String(patch.seededCursor)
+          : String(prev.seeded_cursor || ''),
+      thread_watermarks_json: JSON.stringify(nextWatermarks),
       last_poll_at:
         patch.lastPollAt !== undefined ? Number(patch.lastPollAt) : Number(prev.last_poll_at || 0),
       last_error:
@@ -1095,10 +1214,13 @@ export class DispatchDb {
     this.conn
       .prepare(
         `INSERT INTO channel_cursors (
-           subscription_id, provider, channel_id, cursor, last_poll_at, last_error, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+           subscription_id, provider, channel_id, cursor, seeded_cursor, thread_watermarks_json,
+           last_poll_at, last_error, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(subscription_id, provider, channel_id) DO UPDATE SET
            cursor = excluded.cursor,
+           seeded_cursor = excluded.seeded_cursor,
+           thread_watermarks_json = excluded.thread_watermarks_json,
            last_poll_at = excluded.last_poll_at,
            last_error = excluded.last_error,
            updated_at = excluded.updated_at`
@@ -1108,11 +1230,34 @@ export class DispatchDb {
         next.provider,
         next.channel_id,
         next.cursor,
+        next.seeded_cursor,
+        next.thread_watermarks_json,
         next.last_poll_at,
         next.last_error,
         next.updated_at
       );
-    return next;
+    return {
+      ...next,
+      thread_watermarks: nextWatermarks,
+    };
+  }
+
+  getChannelThreadLatestMap(subscriptionId, provider, channelId) {
+    const rows = this.conn
+      .prepare(
+        `SELECT thread_id, MAX(message_id) AS latest_ts
+         FROM channel_messages
+         WHERE subscription_id = ? AND provider = ? AND channel_id = ? AND thread_id <> ''
+         GROUP BY thread_id`
+      )
+      .all(subscriptionId, provider, channelId);
+    const out = {};
+    for (const r of rows) {
+      if (r.thread_id && r.latest_ts) {
+        out[r.thread_id] = String(r.latest_ts);
+      }
+    }
+    return capThreadWatermarks(out, 100);
   }
 
   resetChannelCursor(subscriptionId) {
@@ -1123,12 +1268,255 @@ export class DispatchDb {
   }
 
   listChannelCursors({ subscriptionId = '' } = {}) {
-    if (subscriptionId) {
-      return this.conn
-        .prepare('SELECT * FROM channel_cursors WHERE subscription_id = ? ORDER BY updated_at DESC')
-        .all(subscriptionId);
+    const rows = subscriptionId
+      ? this.conn
+          .prepare('SELECT * FROM channel_cursors WHERE subscription_id = ? ORDER BY updated_at DESC')
+          .all(subscriptionId)
+      : this.conn.prepare('SELECT * FROM channel_cursors ORDER BY updated_at DESC').all();
+    return rows.map((r) => this.#hydrateChannelCursor(r));
+  }
+
+  // ---------- Persistent Channel Inbox Queue ----------
+  #hydrateChannelInbox(row) {
+    if (!row) return null;
+    return {
+      ...row,
+      ack_reacted: Boolean(row.ack_reacted),
+      attachments: parseJsonSafe(row.attachments_json, []),
+    };
+  }
+
+  getChannelInboxByEventKey(eventKey) {
+    const row = this.conn
+      .prepare('SELECT * FROM channel_inbox WHERE event_key = ?')
+      .get(String(eventKey || ''));
+    return this.#hydrateChannelInbox(row);
+  }
+
+  getChannelInboxById(id) {
+    const row = this.conn
+      .prepare('SELECT * FROM channel_inbox WHERE id = ?')
+      .get(Number(id));
+    return this.#hydrateChannelInbox(row);
+  }
+
+  enqueueChannelInbox(item, nowMs = Date.now()) {
+    const eventKey = String(item?.eventKey || '').trim();
+    if (!eventKey) {
+      throw new Error('channel_inbox requires eventKey');
     }
-    return this.conn.prepare('SELECT * FROM channel_cursors ORDER BY updated_at DESC').all();
+    const attachmentsJson = JSON.stringify(Array.isArray(item.attachments) ? item.attachments : []);
+    const textPreview = String(item.textPreview || '').trim().slice(0, 240);
+    const status = String(item.status || 'pending').trim() || 'pending';
+    const maxRetries = Math.max(0, Math.min(10, Number(item.maxRetries ?? 3)));
+    const info = this.conn
+      .prepare(
+        `INSERT OR IGNORE INTO channel_inbox (
+           event_key, subscription_id, provider, channel_id, message_id, thread_id,
+           sender_id, sender_name, text_preview, attachments_json, matched_reason,
+           prompt, status, retry_count, max_retries, next_retry_at, claimed_at,
+           last_error, ack_reacted, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        eventKey,
+        String(item.subscriptionId || ''),
+        String(item.provider || ''),
+        String(item.channelId || ''),
+        String(item.messageId || ''),
+        String(item.threadId || ''),
+        String(item.senderId || ''),
+        String(item.senderName || ''),
+        textPreview,
+        attachmentsJson,
+        String(item.matchedReason || ''),
+        String(item.prompt || ''),
+        status,
+        Number(item.retryCount || 0),
+        maxRetries,
+        Number(item.nextRetryAt || 0),
+        Number(item.claimedAt || 0),
+        String(item.lastError || ''),
+        item.ackReacted ? 1 : 0,
+        Number(item.createdAt || nowMs),
+        Number(item.updatedAt || nowMs)
+      );
+    return {
+      inserted: Number(info?.changes || 0) > 0,
+      row: this.getChannelInboxByEventKey(eventKey),
+    };
+  }
+
+  listDueChannelInbox({ subscriptionId = '', nowMs = Date.now(), limit = 50 } = {}) {
+    const where = [`((status = 'pending' AND next_retry_at <= ?) OR status = 'waiting_target')`];
+    const params = [Number(nowMs)];
+    if (subscriptionId) {
+      where.push('subscription_id = ?');
+      params.push(String(subscriptionId).trim());
+    }
+    params.push(Math.max(1, Math.min(200, Number(limit) || 50)));
+    return this.conn
+      .prepare(
+        `SELECT * FROM channel_inbox
+         WHERE ${where.join(' AND ')}
+         ORDER BY created_at ASC, id ASC LIMIT ?`
+      )
+      .all(...params)
+      .map((r) => this.#hydrateChannelInbox(r));
+  }
+
+  listChannelInboxItems({ subscriptionId = '', statuses = [], limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    if (subscriptionId) {
+      where.push('subscription_id = ?');
+      params.push(String(subscriptionId).trim());
+    }
+    const cleanStatuses = Array.isArray(statuses)
+      ? statuses.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    if (cleanStatuses.length > 0) {
+      where.push(`status IN (${cleanStatuses.map(() => '?').join(', ')})`);
+      params.push(...cleanStatuses);
+    }
+    const sql = `SELECT * FROM channel_inbox ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY updated_at DESC, id DESC LIMIT ?`;
+    params.push(Math.max(1, Math.min(200, Number(limit) || 50)));
+    return this.conn
+      .prepare(sql)
+      .all(...params)
+      .map((r) => this.#hydrateChannelInbox(r));
+  }
+
+  reclaimStaleChannelInboxClaims(staleMs = 60_000, nowMs = Date.now()) {
+    const cutoff = Number(nowMs) - Math.max(1000, Number(staleMs) || 60_000);
+    const res = this.conn
+      .prepare(
+        `UPDATE channel_inbox
+         SET status = 'pending', claimed_at = 0, next_retry_at = ?, updated_at = ?
+         WHERE status = 'claimed' AND claimed_at > 0 AND claimed_at <= ?`
+      )
+      .run(Number(nowMs), Number(nowMs), cutoff);
+    return Number(res?.changes || 0);
+  }
+
+  claimChannelInboxItems(ids = [], nowMs = Date.now()) {
+    const cleanIds = Array.from(
+      new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
+    );
+    if (cleanIds.length === 0) return [];
+    const stmt = this.conn.prepare(
+      `UPDATE channel_inbox
+       SET status = 'claimed', claimed_at = ?, updated_at = ?
+       WHERE id = ? AND status IN ('pending', 'waiting_target')`
+    );
+    const claimedIds = [];
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of cleanIds) {
+        const res = stmt.run(Number(nowMs), Number(nowMs), id);
+        if (Number(res?.changes || 0) > 0) {
+          claimedIds.push(id);
+        }
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return claimedIds;
+  }
+
+  updateChannelInboxStatus(ids, status, patch = {}, nowMs = Date.now()) {
+    const cleanIds = Array.from(
+      new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
+    );
+    if (cleanIds.length === 0) return 0;
+
+    const sets = ['status = ?', 'updated_at = ?'];
+    const params = [String(status), Number(nowMs)];
+    if (patch.claimedAt !== undefined) {
+      sets.push('claimed_at = ?');
+      params.push(Number(patch.claimedAt));
+    } else if (status !== 'claimed') {
+      sets.push('claimed_at = 0');
+    }
+    if (patch.retryCount !== undefined) {
+      sets.push('retry_count = ?');
+      params.push(Number(patch.retryCount));
+    }
+    if (patch.nextRetryAt !== undefined) {
+      sets.push('next_retry_at = ?');
+      params.push(Number(patch.nextRetryAt));
+    }
+    if (patch.lastError !== undefined) {
+      sets.push('last_error = ?');
+      params.push(String(patch.lastError));
+    }
+    if (patch.ackReacted !== undefined) {
+      sets.push('ack_reacted = ?');
+      params.push(patch.ackReacted ? 1 : 0);
+    }
+
+    const stmt = this.conn.prepare(`UPDATE channel_inbox SET ${sets.join(', ')} WHERE id = ?`);
+    let updated = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of cleanIds) {
+        const res = stmt.run(...params, id);
+        updated += Number(res?.changes || 0);
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return updated;
+  }
+
+  resetChannelInboxForRetry({ id = null, subscriptionId = '' } = {}, nowMs = Date.now()) {
+    const where = [`status IN ('failed', 'waiting_target', 'pending')`];
+    const params = [Number(nowMs)];
+    if (id !== null && id !== undefined && Number(id) > 0) {
+      where.push('id = ?');
+      params.push(Number(id));
+    }
+    if (subscriptionId) {
+      where.push('subscription_id = ?');
+      params.push(String(subscriptionId).trim());
+    }
+    const res = this.conn
+      .prepare(
+        `UPDATE channel_inbox
+         SET status = 'pending', retry_count = 0, next_retry_at = 0, claimed_at = 0, last_error = '', updated_at = ?
+         WHERE ${where.join(' AND ')}`
+      )
+      .run(...params);
+    return Number(res?.changes || 0);
+  }
+
+  dismissChannelInboxItem(id, nowMs = Date.now()) {
+    const res = this.conn
+      .prepare(
+        `UPDATE channel_inbox
+         SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
+         WHERE id = ? AND status <> 'sent'`
+      )
+      .run(Number(nowMs), Number(id));
+    return Number(res?.changes || 0);
+  }
+
+  dismissChannelInboxForSubscription(subscriptionId, nowMs = Date.now()) {
+    const subId = String(subscriptionId || '').trim();
+    if (!subId) return 0;
+    const res = this.conn
+      .prepare(
+        `UPDATE channel_inbox
+         SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
+         WHERE subscription_id = ? AND status IN ('pending', 'waiting_target', 'claimed', 'failed')`
+      )
+      .run(Number(nowMs), subId);
+    return Number(res?.changes || 0);
   }
 
   upsertChannelMessages(subscriptionId, provider, channelId, messages = []) {

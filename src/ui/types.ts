@@ -37,6 +37,7 @@ export interface HumanChannelConfig {
   triggerMode: 'mention' | 'keyword' | 'all';
   triggerKeywords: string[];
   notifyOnEscalation: boolean;
+  ackReaction?: boolean;
   maxAutomatedHops: number;
 }
 
@@ -90,6 +91,7 @@ export interface ChannelProviderMeta {
     mentions: boolean;
     channelDiscovery: boolean;
     attachments?: boolean;
+    reactions?: boolean;
   };
   credentialFields: ChannelCredentialField[];
   onboarding?: ChannelOnboardingMeta | null;
@@ -117,6 +119,35 @@ export interface ChannelCursorInfo {
   last_poll_at: number;
   last_error: string;
   updated_at: number;
+}
+
+export interface ChannelInboxItem {
+  id: number;
+  event_key: string;
+  subscription_id: string;
+  provider: string;
+  channel_id: string;
+  message_id: string;
+  thread_id: string;
+  sender_id: string;
+  sender_name: string;
+  text_preview: string;
+  matched_reason: string;
+  status: 'pending' | 'waiting_target' | 'claimed' | 'sent' | 'failed' | 'dismissed' | string;
+  retry_count: number;
+  max_retries: number;
+  next_retry_at: number;
+  last_error: string;
+  ack_reacted: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChannelInboxSummary {
+  pendingCount: number;
+  waitingTargetCount: number;
+  failedCount: number;
+  items: ChannelInboxItem[];
 }
 
 export interface SubscriptionConfig {
@@ -298,6 +329,7 @@ export interface AppState {
   channelProviders?: ChannelProviderMeta[];
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  channelInboxSummary?: ChannelInboxSummary;
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
   toolchain: {

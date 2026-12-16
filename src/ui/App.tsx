@@ -511,6 +511,14 @@ export function App() {
 
   const hasRepos = state.config.repos.length > 0;
   const activeSubs = state.config.subscriptions.filter((s) => s.repo === activeRepo);
+  const activeSubIds = new Set(activeSubs.map((s) => s.id));
+  const activeInboxItems = (state.channelInboxSummary?.items || []).filter((i) =>
+    activeSubIds.has(i.subscription_id)
+  );
+  const activeFailedInboxCount = activeInboxItems.filter((i) => i.status === 'failed').length;
+  const activeWaitingInboxCount = activeInboxItems.filter(
+    (i) => i.status === 'waiting_target'
+  ).length;
   const activeTasks = state.tasks.filter((t) => t.repo === activeRepo);
   const activeOccupancies = state.occupancies.filter((o) => o.repo === activeRepo);
   const activeLogs = state.dispatchLogs.filter((l) => l.repo === activeRepo);
@@ -652,6 +660,21 @@ export function App() {
               <TabsTrigger value="logs">
                 <Activity className="h-3.5 w-3.5" />
                 <span>运行日志 ({activeLogs.length})</span>
+                {activeFailedInboxCount > 0 ? (
+                  <span
+                    className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-destructive px-1 text-[10px] font-semibold text-destructive-foreground"
+                    title={`有 ${activeFailedInboxCount} 条渠道消息投递失败`}
+                  >
+                    {activeFailedInboxCount}
+                  </span>
+                ) : activeWaitingInboxCount > 0 ? (
+                  <span
+                    className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white"
+                    title={`有 ${activeWaitingInboxCount} 条渠道消息等待绑定窗口`}
+                  >
+                    {activeWaitingInboxCount}
+                  </span>
+                ) : null}
               </TabsTrigger>
             </TabsList>
             {busyMsg && <span className="shrink-0 text-[11px] text-primary">{busyMsg}</span>}
@@ -697,7 +720,33 @@ export function App() {
               channelProviders={state.channelProviders || []}
               occupancies={activeOccupancies}
               dispatchLogs={activeLogs}
+              channelInboxItems={activeInboxItems}
               onRefreshState={() => void refreshState()}
+              onRetryChannelInbox={async (args) => {
+                setErrorMsg('');
+                try {
+                  const res = await callUiTool('ui_channel_retry_inbox', args);
+                  if (res?.state) applyNextState(res.state);
+                  const sent = Number(res?.drainResult?.dispatchedCount || 0);
+                  showToast(
+                    sent > 0
+                      ? `已重新投递 ${sent} 组渠道消息`
+                      : `已重置 ${res?.resetCount || 0} 条消息等待投递`
+                  );
+                } catch (err: any) {
+                  setErrorMsg(err?.message || '重试渠道消息失败');
+                }
+              }}
+              onDismissChannelInbox={async (id) => {
+                setErrorMsg('');
+                try {
+                  const res = await callUiTool('ui_channel_dismiss_inbox', { id });
+                  if (res?.state) applyNextState(res.state);
+                  showToast('已忽略该条未送达消息');
+                } catch (err: any) {
+                  setErrorMsg(err?.message || '忽略渠道消息失败');
+                }
+              }}
               onReleaseSlot={async (args) => {
                 const res = await callUiTool('ui_release_slot', args);
                 if (res?.state) applyNextState(res.state);

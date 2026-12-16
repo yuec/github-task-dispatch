@@ -33,9 +33,13 @@ export {
 } from './attachment-cache.mjs';
 
 export {
+  CHANNEL_INBOX_RETRY_DELAYS_MS,
+  DEFAULT_INBOX_MAX_RETRIES,
   INLINE_IMAGE_MAX_BYTES,
+  buildCoalescedControlChannelPrompt,
   buildControlChannelPrompt,
   dispatchInboundChannelMessage,
+  drainChannelInbox,
   evaluateInboundChannelMessage,
   pollControlChannels,
   readControlChannelAttachment,

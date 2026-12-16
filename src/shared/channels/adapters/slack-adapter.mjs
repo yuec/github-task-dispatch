@@ -16,6 +16,7 @@ export const SLACK_BOT_SCOPES = [
   'im:history',
   'app_mentions:read',
   'chat:write',
+  'reactions:write',
   'users:read',
   'files:read',
 ];
@@ -456,6 +457,7 @@ export const slackAdapter = {
     mentions: true,
     channelDiscovery: true,
     attachments: true,
+    reactions: true,
   },
   credentialFields: [
     {
@@ -555,7 +557,18 @@ export const slackAdapter = {
 
   async fetchMessages(
     credentials = {},
-    { channelId, oldestCursor = '', limit = 30, fetchFn, sleepFn } = {}
+    {
+      channelId,
+      oldestCursor = '',
+      seededCursor = '',
+      threadWatermarks = null,
+      limit = 50,
+      maxPages = 5,
+      maxThreadsToSync = 15,
+      maxThreadPages = 3,
+      fetchFn,
+      sleepFn,
+    } = {}
   ) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
@@ -563,59 +576,180 @@ export const slackAdapter = {
       throw new Error('Slack channelId 不能为空');
     }
 
-    const params = {
-      channel: cleanChannel,
-      limit: Math.max(1, Math.min(100, Number(limit) || 30)),
-    };
-    if (oldestCursor) {
-      params.oldest = oldestCursor;
-      params.inclusive = 'false';
+    const clampedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
+    const clampedMaxPages = Math.max(1, Math.min(20, Number(maxPages) || 5));
+    const clampedMaxThreads = Math.max(1, Math.min(50, Number(maxThreadsToSync) || 15));
+    const clampedMaxThreadPages = Math.max(1, Math.min(10, Number(maxThreadPages) || 3));
+
+    const watermarksIn =
+      threadWatermarks instanceof Map
+        ? Object.fromEntries(threadWatermarks.entries())
+        : threadWatermarks && typeof threadWatermarks === 'object'
+          ? threadWatermarks
+          : {};
+
+    const topLevelMsgs = [];
+    const seenTopTs = new Set();
+    const seenHistoryCursors = new Set();
+    let pageCursor = '';
+    let truncated = false;
+
+    for (let page = 0; page < clampedMaxPages; page++) {
+      const params = {
+        channel: cleanChannel,
+        limit: clampedLimit,
+      };
+      if (pageCursor) {
+        params.cursor = pageCursor;
+      }
+
+      const hist = await slackApiCall('conversations.history', botToken, params, {
+        httpMethod: 'GET',
+        fetchFn,
+        sleepFn,
+      });
+
+      const pageMsgs = Array.isArray(hist?.messages) ? hist.messages : [];
+      let newInPage = 0;
+      let minPageTs = '';
+
+      for (const m of pageMsgs) {
+        const ts = String(m?.ts || '').trim();
+        if (!ts) continue;
+        if (!minPageTs || compareSlackTs(ts, minPageTs) < 0) {
+          minPageTs = ts;
+        }
+        if (!seenTopTs.has(ts)) {
+          seenTopTs.add(ts);
+          topLevelMsgs.push(m);
+          newInPage++;
+        }
+      }
+
+      const nextPageCursor = String(hist?.response_metadata?.next_cursor || '').trim();
+      if (!oldestCursor || !nextPageCursor || pageMsgs.length === 0 || newInPage === 0) {
+        break;
+      }
+      if (minPageTs && compareSlackTs(minPageTs, oldestCursor) <= 0) {
+        break;
+      }
+      if (seenHistoryCursors.has(nextPageCursor)) {
+        break;
+      }
+      seenHistoryCursors.add(nextPageCursor);
+
+      if (page + 1 >= clampedMaxPages) {
+        truncated = true;
+        break;
+      }
+      pageCursor = nextPageCursor;
     }
 
-    const hist = await slackApiCall('conversations.history', botToken, params, {
-      httpMethod: 'GET',
-      fetchFn,
-      sleepFn,
-    });
-    const rawList = Array.isArray(hist?.messages) ? [...hist.messages] : [];
+    const updatedThreadWatermarks = {};
+    const acceptedReplies = new Map();
 
-    // Also poll active threads updated after oldestCursor so thread replies reach Control
-    if (oldestCursor) {
-      const updatedThreads = rawList
-        .filter(
-          (m) =>
-            Number(m?.reply_count || 0) > 0 &&
-            m?.latest_reply &&
-            compareSlackTs(m.latest_reply, oldestCursor) > 0
-        )
-        .slice(0, 5);
+    const getThreadBaseline = (parentTs) => {
+      const base = String(seededCursor || oldestCursor || '').trim();
+      const wm = String(watermarksIn[parentTs] || '').trim();
+      if (wm && (!base || compareSlackTs(wm, base) > 0)) {
+        return wm;
+      }
+      return base;
+    };
+
+    if (!oldestCursor) {
+      // Cold start: seed latest_reply watermarks for active threads so old history is not replayed
+      for (const m of topLevelMsgs) {
+        const ts = String(m?.ts || '').trim();
+        const latestReply = String(m?.latest_reply || '').trim();
+        if (ts && Number(m?.reply_count || 0) > 0 && latestReply) {
+          updatedThreadWatermarks[ts] = latestReply;
+        }
+      }
+    } else {
+      // Poll updated threads even when parent.ts <= oldestCursor (Slack history omits parent when oldest is set)
+      const updatedThreads = topLevelMsgs
+        .filter((m) => {
+          const ts = String(m?.ts || '').trim();
+          const latestReply = String(m?.latest_reply || '').trim();
+          if (!ts || Number(m?.reply_count || 0) <= 0 || !latestReply) return false;
+          const baseline = getThreadBaseline(ts);
+          return !baseline || compareSlackTs(latestReply, baseline) > 0;
+        })
+        .sort((a, b) => compareSlackTs(String(b.latest_reply || ''), String(a.latest_reply || '')))
+        .slice(0, clampedMaxThreads);
 
       for (const parent of updatedThreads) {
+        const parentTs = String(parent.ts || '').trim();
+        const baseline = getThreadBaseline(parentTs);
         try {
-          const rep = await slackApiCall(
-            'conversations.replies',
-            botToken,
-            {
+          const threadMsgs = [];
+          const seenReplyTs = new Set();
+          const seenReplyCursors = new Set();
+          let replyCursor = '';
+
+          for (let rPage = 0; rPage < clampedMaxThreadPages; rPage++) {
+            const repParams = {
               channel: cleanChannel,
-              ts: parent.ts,
-              oldest: oldestCursor,
-              inclusive: 'false',
-              limit: 25,
-            },
-            { httpMethod: 'GET', fetchFn, sleepFn }
-          );
-          for (const replyMsg of rep?.messages || []) {
-            if (replyMsg.ts === parent.ts) continue;
-            rawList.push(replyMsg);
+              ts: parentTs,
+              limit: 100,
+            };
+            if (baseline) {
+              repParams.oldest = baseline;
+              repParams.inclusive = 'false';
+            }
+            if (replyCursor) {
+              repParams.cursor = replyCursor;
+            }
+
+            const rep = await slackApiCall('conversations.replies', botToken, repParams, {
+              httpMethod: 'GET',
+              fetchFn,
+              sleepFn,
+            });
+            const repPageMsgs = Array.isArray(rep?.messages) ? rep.messages : [];
+            let newReplyCount = 0;
+            for (const replyMsg of repPageMsgs) {
+              const rTs = String(replyMsg?.ts || '').trim();
+              if (!rTs || seenReplyTs.has(rTs)) continue;
+              seenReplyTs.add(rTs);
+              threadMsgs.push(replyMsg);
+              newReplyCount++;
+            }
+
+            const nextReplyCursor = String(rep?.response_metadata?.next_cursor || '').trim();
+            if (!nextReplyCursor || repPageMsgs.length === 0 || newReplyCount === 0) {
+              break;
+            }
+            if (seenReplyCursors.has(nextReplyCursor)) {
+              break;
+            }
+            seenReplyCursors.add(nextReplyCursor);
+            replyCursor = nextReplyCursor;
+          }
+
+          let maxReplyTs = String(parent.latest_reply || '').trim();
+          for (const replyMsg of threadMsgs) {
+            const rTs = String(replyMsg?.ts || '').trim();
+            if (!rTs || rTs === parentTs) continue;
+            if (!maxReplyTs || compareSlackTs(rTs, maxReplyTs) > 0) {
+              maxReplyTs = rTs;
+            }
+            if (!baseline || compareSlackTs(rTs, baseline) > 0) {
+              acceptedReplies.set(rTs, replyMsg);
+            }
+          }
+          if (maxReplyTs) {
+            updatedThreadWatermarks[parentTs] = maxReplyTs;
           }
         } catch {
-          // thread read failure must not block channel history
+          // Leave updatedThreadWatermarks[parentTs] unset so next poll retries this thread
         }
       }
     }
 
     const dedupMap = new Map();
-    for (const m of rawList) {
+    for (const m of topLevelMsgs) {
       const ts = String(m?.ts || '').trim();
       if (!ts) continue;
       if (SKIP_SUBTYPES.has(String(m?.subtype || ''))) continue;
@@ -624,6 +758,14 @@ export const slackAdapter = {
       const hasFiles = normalizeSlackFiles(m?.files).length > 0;
       if (!hasText && !hasFiles) continue;
       dedupMap.set(ts, m);
+    }
+
+    for (const [ts, r] of acceptedReplies.entries()) {
+      if (SKIP_SUBTYPES.has(String(r?.subtype || ''))) continue;
+      const hasText = Boolean(String(r?.text || '').trim());
+      const hasFiles = normalizeSlackFiles(r?.files).length > 0;
+      if (!hasText && !hasFiles) continue;
+      dedupMap.set(ts, r);
     }
 
     const senderNames = await resolveSlackSenderNames(
@@ -642,15 +784,26 @@ export const slackAdapter = {
         nextCursor = m.messageId;
       }
     }
-    // Include raw history timestamps (even if filtered by subtype) so cursor never stalls on noisy system events
-    for (const m of rawList) {
+    // Include raw top-level history timestamps (even if filtered by subtype) so cursor never stalls on noisy system events
+    for (const m of topLevelMsgs) {
       const ts = String(m?.ts || '').trim();
       if (ts && compareSlackTs(ts, nextCursor) > 0) {
         nextCursor = ts;
       }
+      if (!oldestCursor) {
+        const latestReply = String(m?.latest_reply || '').trim();
+        if (latestReply && compareSlackTs(latestReply, nextCursor) > 0) {
+          nextCursor = latestReply;
+        }
+      }
     }
 
-    return { messages, nextCursor };
+    return {
+      messages,
+      nextCursor,
+      threadWatermarks: updatedThreadWatermarks,
+      truncated,
+    };
   },
 
   async fetchThread(credentials = {}, { channelId, threadId, limit = 50, fetchFn, sleepFn } = {}) {
@@ -709,6 +862,39 @@ export const slackAdapter = {
       messageId: String(res.ts || ''),
       threadId: String(body.thread_ts || res?.message?.thread_ts || ''),
     };
+  },
+
+  async addReaction(credentials = {}, { channelId, messageId, reaction = 'eyes', fetchFn, sleepFn } = {}) {
+    const botToken = String(credentials.botToken || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanTs = String(messageId || '').trim();
+    const cleanName = String(reaction || 'eyes').trim() || 'eyes';
+    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+    if (!cleanTs) throw new Error('Slack messageId 不能为空');
+
+    try {
+      await slackApiCall(
+        'reactions.add',
+        botToken,
+        {
+          channel: cleanChannel,
+          timestamp: cleanTs,
+          name: cleanName,
+        },
+        {
+          httpMethod: 'POST',
+          retries: 1,
+          fetchFn,
+          sleepFn,
+        }
+      );
+      return { ok: true, alreadyReacted: false };
+    } catch (err) {
+      if (err?.slackError === 'already_reacted') {
+        return { ok: true, alreadyReacted: true };
+      }
+      throw err;
+    }
   },
 
   async downloadAttachment(credentials = {}, attachmentOrId, opts = {}) {

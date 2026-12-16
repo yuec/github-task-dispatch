@@ -1,8 +1,9 @@
 import * as React from 'react';
-import { MessageCircle, RefreshCw, Unlock } from 'lucide-react';
+import { AlertTriangle, MessageCircle, RefreshCw, RotateCcw, Unlock, X } from 'lucide-react';
 import type {
   AppState,
   ChannelCursorInfo,
+  ChannelInboxItem,
   ChannelProviderMeta,
   DispatchLogItem,
   OccupancyItem,
@@ -18,10 +19,13 @@ interface LogsViewProps {
   subscriptions?: SubscriptionConfig[];
   channelCursors?: ChannelCursorInfo[];
   channelProviders?: ChannelProviderMeta[];
+  channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
   onRefreshState: () => void;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
+  onRetryChannelInbox?: (args: { id?: number; subscriptionId?: string }) => void;
+  onDismissChannelInbox?: (id: number) => void;
 }
 
 export function LogsView({
@@ -29,10 +33,13 @@ export function LogsView({
   subscriptions = [],
   channelCursors = [],
   channelProviders = [],
+  channelInboxItems = [],
   occupancies,
   dispatchLogs,
   onRefreshState,
   onReleaseSlot,
+  onRetryChannelInbox,
+  onDismissChannelInbox,
 }: LogsViewProps) {
   const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
 
@@ -166,6 +173,101 @@ export function LogsView({
             </Card>
           );
         })}
+
+      {/* Undelivered Channel Inbox Queue (hidden when 0) */}
+      {channelInboxItems.length > 0 && (
+        <Card className="border-amber-500/35 p-3">
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold">
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
+              <span>未送达的渠道消息 ({channelInboxItems.length})</span>
+            </div>
+            {onRetryChannelInbox && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => onRetryChannelInbox({})}
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>全部重试</span>
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {channelInboxItems.map((item) => {
+              const badge =
+                item.status === 'failed'
+                  ? { label: '投递失败', variant: 'destructive' as const }
+                  : item.status === 'waiting_target'
+                    ? { label: '等待绑定窗口', variant: 'warning' as const }
+                    : {
+                        label:
+                          item.retry_count > 0
+                            ? `重试中 (${item.retry_count}/${item.max_retries || 3})`
+                            : '待投递',
+                        variant: 'info' as const,
+                      };
+              return (
+                <div
+                  key={item.id}
+                  className="flex flex-col gap-1 rounded-md border border-border bg-muted/30 p-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <Badge variant={badge.variant}>{badge.label}</Badge>
+                      <span className="font-medium">{item.sender_name || item.sender_id || 'human'}</span>
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {item.channel_id}
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {formatTimeAgo(item.updated_at)}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {onRetryChannelInbox && (
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          onClick={() =>
+                            onRetryChannelInbox({
+                              id: item.id,
+                              subscriptionId: item.subscription_id,
+                            })
+                          }
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>立即重试</span>
+                        </Button>
+                      )}
+                      {onDismissChannelInbox && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => onDismissChannelInbox(item.id)}
+                          aria-label="忽略消息"
+                        >
+                          <X className="h-3 w-3" />
+                          <span>忽略</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {item.text_preview && (
+                    <div className="truncate text-[11px] text-foreground/90">
+                      {item.text_preview}
+                    </div>
+                  )}
+                  {item.last_error && (
+                    <div className="truncate text-[11px] text-destructive">
+                      {item.last_error}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      )}
 
       {/* Active Busy Slots (hidden when 0) */}
       {occupancies.length > 0 && (

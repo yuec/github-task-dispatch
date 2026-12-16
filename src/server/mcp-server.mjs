@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { listLocalConversations } from '../shared/antigravity.mjs';
 import {
   deleteChannelSecret,
+  drainChannelInbox,
   getChannelProvider,
   getChannelSecret,
   listChannelProviders,
@@ -283,6 +284,21 @@ function buildUiState(
     ? db.listChannelCursors().filter((c) => subIds.has(c.subscription_id))
     : [];
   const channelRuntimeStatus = db.getKv('channel_runtime_status', {}) || {};
+  const channelInboxRows = subIds.size
+    ? db
+        .listChannelInboxItems({
+          statuses: ['pending', 'waiting_target', 'claimed', 'failed'],
+          limit: 50,
+        })
+        .filter((i) => subIds.has(i.subscription_id))
+    : [];
+  const channelInboxSummary = {
+    pendingCount: channelInboxRows.filter((i) => i.status === 'pending' || i.status === 'claimed')
+      .length,
+    waitingTargetCount: channelInboxRows.filter((i) => i.status === 'waiting_target').length,
+    failedCount: channelInboxRows.filter((i) => i.status === 'failed').length,
+    items: channelInboxRows.slice(0, 20),
+  };
 
   return {
     version: getPluginVersion(),
@@ -294,6 +310,7 @@ function buildUiState(
     channelProviders: listChannelProviders(),
     channelCursors,
     channelRuntimeStatus,
+    channelInboxSummary,
     sidecar,
     auth,
     toolchain: getToolchainStatus(),
@@ -459,6 +476,7 @@ server.registerTool(
         pollIntervalSec: cfg.pollIntervalSec,
         channelPollIntervalSec: cfg.channelPollIntervalSec,
         channelRuntimeStatus: state.channelRuntimeStatus,
+        channelInboxSummary: state.channelInboxSummary,
         currentConversationId: convId,
         workspaceContext,
         sidecar: state.sidecar,
@@ -817,6 +835,9 @@ server.registerTool(
       },
       Date.now()
     );
+    if (res.config.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
+      await drainChannelInbox(db, res.config, { subscriptionId: res.subscription.id }).catch(() => {});
+    }
     return jsonToolResponse(
       {
         subscriptionId: res.subscription.id,
@@ -1435,6 +1456,9 @@ server.registerTool(
       },
       boundAt
     );
+    if (saved.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
+      await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
+    }
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
       boundConversationId: convId,
@@ -1960,6 +1984,7 @@ server.registerTool(
     const saved = saveConfig(nextCfg);
     if (targetChanged) {
       db.resetChannelCursor(existing.id);
+      db.dismissChannelInboxForSubscription(existing.id);
     }
 
     const workspaceContext = await detectWorkspaceContext(db, { extra });
@@ -1995,6 +2020,68 @@ server.registerTool(
       text: String(args.text || '').trim() || defaultText,
     });
     return jsonToolResponse(res);
+  }
+);
+
+server.registerTool(
+  'ui_channel_retry_inbox',
+  {
+    title: 'UI Retry Undelivered Channel Messages',
+    description: 'App-only tool to reset failed or waiting Control channel inbox items and drain immediately.',
+    inputSchema: {
+      id: z.number().optional(),
+      subscriptionId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const resetCount = db.resetChannelInboxForRetry({
+      id: args?.id,
+      subscriptionId: args?.subscriptionId || '',
+    });
+    const drainResult = await drainChannelInbox(db, cfg, {
+      subscriptionId: args?.subscriptionId || '',
+    }).catch((err) => ({
+      dispatchedCount: 0,
+      failedCount: 1,
+      error: String(err?.message || err || 'Retry failed'),
+    }));
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      resetCount,
+      drainResult,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_dismiss_inbox',
+  {
+    title: 'UI Dismiss Undelivered Channel Message',
+    description: 'App-only tool to dismiss an undelivered Control channel inbox item.',
+    inputSchema: {
+      id: z.number(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const dismissed = db.dismissChannelInboxItem(args.id) > 0;
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      dismissed,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
   }
 );
 

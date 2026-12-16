@@ -94,6 +94,7 @@ export function normalizeHumanChannelConfig(raw = {}) {
     triggerMode,
     triggerKeywords: normalizeStringArray(raw?.triggerKeywords),
     notifyOnEscalation: raw?.notifyOnEscalation !== false,
+    ackReaction: raw?.ackReaction !== false,
     maxAutomatedHops: Math.max(1, Math.min(20, Number(raw?.maxAutomatedHops ?? 8))),
   };
 }

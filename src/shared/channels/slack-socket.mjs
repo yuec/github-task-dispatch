@@ -16,7 +16,6 @@ export const SOCKET_IGNORED_SUBTYPES = new Set([
   'channel_name',
   'channel_archive',
   'channel_unarchive',
-  'message_changed',
   'message_deleted',
   'message_replied',
   'channel_posting_permissions',
@@ -95,9 +94,11 @@ export class SlackSocketClient {
     this.disconnectTimer = null;
     this.dedupCache = new Map();
     this.#connecting = false;
+    this.#connectSeq = 0;
   }
 
   #connecting = false;
+  #connectSeq = 0;
 
   getStatus() {
     return {
@@ -187,6 +188,7 @@ export class SlackSocketClient {
   stop() {
     this.stopped = true;
     this.#connecting = false;
+    this.#connectSeq++;
     this.#clearTimers();
     const activeWs = this.ws;
     this.ws = null;
@@ -202,9 +204,30 @@ export class SlackSocketClient {
     this.#emitStatus();
   }
 
+  forceReconnect(reason = 'forced_reconnect') {
+    if (this.stopped) return;
+    this.#connecting = false;
+    this.#connectSeq++;
+    this.#clearTimers();
+    const activeWs = this.ws;
+    this.ws = null;
+    if (activeWs) {
+      try {
+        activeWs.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    this.retryCount = 0;
+    this.nextRetryAt = 0;
+    this.lastError = String(reason || '').trim();
+    void this.connect();
+  }
+
   async connect() {
     if (this.stopped || this.#connecting) return;
     this.#connecting = true;
+    const mySeq = ++this.#connectSeq;
 
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -237,7 +260,7 @@ export class SlackSocketClient {
         throw new Error('Missing Slack App-Level Token (xapp-...)');
       }
       const conn = await this.openConnectionFn(creds);
-      if (this.stopped) {
+      if (this.stopped || mySeq !== this.#connectSeq) {
         this.#connecting = false;
         return;
       }
@@ -335,6 +358,39 @@ export class SlackSocketClient {
           const event = payload?.payload?.event;
           if (!event || typeof event !== 'object') return;
           if (event.type !== 'message' && event.type !== 'app_mention') return;
+
+          if (event.type === 'message' && event.subtype === 'message_changed') {
+            const edited = event.message;
+            if (!edited || typeof edited !== 'object') return;
+            if (edited.subtype && SOCKET_IGNORED_SUBTYPES.has(String(edited.subtype))) {
+              return;
+            }
+            const channelId = String(event.channel || edited.channel || '').trim();
+            const ts = String(edited.ts || '').trim();
+            if (!channelId || !ts) return;
+
+            const hasText = Boolean(String(edited.text || '').trim());
+            const hasFiles =
+              Array.isArray(edited.files) &&
+              edited.files.some((f) => f && f.mode !== 'tombstone' && String(f.id || '').trim());
+            if (!hasText && !hasFiles) return;
+
+            const normalizedEvent = {
+              ...edited,
+              type: 'message',
+              channel: channelId,
+              subtype: String(edited.subtype || ''),
+            };
+
+            Promise.resolve(
+              this.onMessageEvent?.(normalizedEvent, payload, {
+                isAttachmentEnrichment: false,
+                isMessageEdit: true,
+              })
+            ).catch(() => {});
+            return;
+          }
+
           if (event.type === 'message' && SOCKET_IGNORED_SUBTYPES.has(String(event.subtype || ''))) {
             return;
           }
@@ -357,6 +413,7 @@ export class SlackSocketClient {
           Promise.resolve(
             this.onMessageEvent?.(event, payload, {
               isAttachmentEnrichment: dedup.isAttachmentEnrichment,
+              isMessageEdit: false,
             })
           ).catch(() => {});
         }
@@ -605,6 +662,8 @@ export class ChannelSocketManager {
         nowMs,
         execFn: this.execFn,
         notifyFn: this.notifyFn,
+        fetchFn: this.fetchFn,
+        secretsPath: this.secretsPath,
       });
     }
 
@@ -670,6 +729,24 @@ export class ChannelSocketManager {
         this.#persistAccountStatus(accountId);
       }
     }
+  }
+
+  forceReconnectAll(reason = 'system_resume') {
+    const allCatchUpSubIds = [];
+    for (const [accountId, client] of this.clients.entries()) {
+      const subIds = this.accountSubscriptions.get(accountId) || [];
+      for (const sid of subIds) {
+        this.needsCatchUpSet.add(sid);
+        this.catchUpEpochs.set(sid, (this.catchUpEpochs.get(sid) || 0) + 1);
+        allCatchUpSubIds.push(sid);
+      }
+      client.forceReconnect(reason);
+      this.#persistAccountStatus(accountId);
+    }
+    if (allCatchUpSubIds.length > 0 && typeof this.onNeedCatchUp === 'function') {
+      Promise.resolve(this.onNeedCatchUp(allCatchUpSubIds)).catch(() => {});
+    }
+    return allCatchUpSubIds.length;
   }
 
   stop() {

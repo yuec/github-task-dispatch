@@ -198,6 +198,9 @@ export async function processDueRetries(
   const results = [];
 
   for (const row of due) {
+    if (String(row.event_key || '').startsWith('ch:') || Number(row.number || 0) <= 0) {
+      continue;
+    }
     const sub = (cfg.subscriptions || []).find((s) => s.id === row.subscription_id && s.enabled !== false);
     const item = db.getRepoItem(row.repo, row.number);
     if (!sub || !item || item.state !== 'open') {

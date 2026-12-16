@@ -122,6 +122,10 @@ export function createSidecarRunner({
   configPath = getConfigPath(),
   secretsPath = '',
   configWatchIntervalMs = 3000,
+  socketReconcileIntervalMs = 60_000,
+  sleepWatchIntervalMs = 5_000,
+  sleepDriftThresholdMs = 15_000,
+  nowFn = () => Date.now(),
   socketManager = null,
   socketManagerFactory = null,
   SocketManagerClass = ChannelSocketManager,
@@ -136,6 +140,7 @@ export function createSidecarRunner({
   let githubTimer = null;
   let channelTimer = null;
   let configWatchTimer = null;
+  let sleepWatchTimer = null;
   let githubTickInFlight = null;
   let channelTickInFlight = null;
   let channelTickQueued = false;
@@ -143,6 +148,8 @@ export function createSidecarRunner({
   let currentChannelIntervalMs = 5000;
   let activeSocketManager = socketManager;
   let catchUpSignalSeq = 0;
+  let lastSleepWatchAt = nowFn();
+  const lastReconcilePollAt = new Map();
 
   function ensureSocketManager() {
     if (activeSocketManager) return activeSocketManager;
@@ -173,16 +180,27 @@ export function createSidecarRunner({
     return activeSocketManager;
   }
 
-  function isSocketActiveForSub(mgr, sub, cursorRow) {
+  function isSocketActiveForSub(mgr, sub, cursorRow, nowMs = nowFn()) {
     if (!mgr || !cursorRow?.cursor) return false;
     if (mgr.needsCatchUp?.(sub.id)) return false;
-    if (typeof mgr.isSubscriptionSocketActive === 'function') {
-      return Boolean(mgr.isSubscriptionSocketActive(sub.id));
+    const connected =
+      typeof mgr.isSubscriptionSocketActive === 'function'
+        ? Boolean(mgr.isSubscriptionSocketActive(sub.id))
+        : typeof mgr.isSubscriptionSocketConnected === 'function'
+          ? Boolean(mgr.isSubscriptionSocketConnected(sub.id))
+          : false;
+    if (!connected) return false;
+    const lastPollAt = Math.max(
+      Number(cursorRow?.last_poll_at || 0),
+      lastReconcilePollAt.get(sub.id) || 0
+    );
+    if (
+      Number(socketReconcileIntervalMs) > 0 &&
+      nowMs - lastPollAt >= Number(socketReconcileIntervalMs)
+    ) {
+      return false;
     }
-    if (typeof mgr.isSubscriptionSocketConnected === 'function') {
-      return Boolean(mgr.isSubscriptionSocketConnected(sub.id));
-    }
-    return false;
+    return true;
   }
 
   function scheduleChannelTick(delayMs) {
@@ -272,7 +290,7 @@ export function createSidecarRunner({
         stillActive = true;
 
         const mgr = activeSocketManager;
-        const nowMs = Date.now();
+        const nowMs = nowFn();
         const pollStartSeq = catchUpSignalSeq;
         const prePollCatchUpSnapshot = new Map();
         for (const s of cfg?.subscriptions || []) {
@@ -289,9 +307,11 @@ export function createSidecarRunner({
           execFn,
           notifyFn,
           secretsPath,
-          shouldSkipSubscriptionPoll: (sub, cursorRow) => isSocketActiveForSub(mgr, sub, cursorRow),
+          shouldSkipSubscriptionPoll: (sub, cursorRow) => isSocketActiveForSub(mgr, sub, cursorRow, nowMs),
           onSubscriptionPolled: (sub, result) => {
-            if (!mgr || !result || result.skipped || result.error) return;
+            if (!result || result.skipped || result.error) return;
+            lastReconcilePollAt.set(sub.id, nowMs);
+            if (!mgr) return;
             const snap = prePollCatchUpSnapshot.get(sub.id);
             const currentEpoch = mgr.getCatchUpEpoch?.(sub.id) ?? 0;
             if (snap?.needs === true && catchUpSignalSeq === pollStartSeq && currentEpoch === snap.epoch) {
@@ -405,11 +425,33 @@ export function createSidecarRunner({
     }
   }
 
+  function checkSleepDrift() {
+    const currentMs = nowFn();
+    const elapsedMs = currentMs - lastSleepWatchAt;
+    lastSleepWatchAt = currentMs;
+    const thresholdMs =
+      Math.max(100, Number(sleepWatchIntervalMs) || 5_000) +
+      Math.max(500, Number(sleepDriftThresholdMs) || 15_000);
+    if (elapsedMs > thresholdMs) {
+      try {
+        if (hasActiveControlChannel(loadConfigFn())) {
+          activeSocketManager?.forceReconnectAll?.('sleep_wake_detected');
+          void triggerChannelPollNow();
+        }
+      } catch {
+        // ignore wakeup recovery error
+      }
+      return true;
+    }
+    return false;
+  }
+
   function start() {
     if (running) return;
     stopping = false;
     running = true;
     lastConfigMtimeMs = readMtimeMs(configPath);
+    lastSleepWatchAt = nowFn();
     ensureSocketManager();
 
     const initialCfg = loadConfigFn();
@@ -418,7 +460,11 @@ export function createSidecarRunner({
 
     if (configPath && Number(configWatchIntervalMs) > 0) {
       configWatchTimer = setInterval(checkConfigChange, Math.max(50, Number(configWatchIntervalMs)));
-      configWatchTimer.unref?.();
+      if (unrefTimers) configWatchTimer.unref?.();
+    }
+    if (Number(sleepWatchIntervalMs) > 0) {
+      sleepWatchTimer = setInterval(checkSleepDrift, Math.max(50, Number(sleepWatchIntervalMs)));
+      if (unrefTimers) sleepWatchTimer.unref?.();
     }
   }
 
@@ -438,6 +484,10 @@ export function createSidecarRunner({
     if (configWatchTimer) {
       clearInterval(configWatchTimer);
       configWatchTimer = null;
+    }
+    if (sleepWatchTimer) {
+      clearInterval(sleepWatchTimer);
+      sleepWatchTimer = null;
     }
 
     activeSocketManager?.stop?.();
@@ -484,6 +534,7 @@ export function createSidecarRunner({
     isChannelLoopActive: () => Boolean(channelTimer || channelTickInFlight),
     getSocketManager: () => activeSocketManager,
     triggerChannelPollNow,
+    checkSleepDriftNow: checkSleepDrift,
     reconcileNow: (cfg = null) => reconcileChannelServices(cfg || loadConfigFn()),
   };
 }

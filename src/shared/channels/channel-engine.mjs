@@ -11,6 +11,8 @@ import { getChannelProvider } from './registry.mjs';
 import { getChannelSecret } from './secret-store.mjs';
 
 export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
+export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
+export const DEFAULT_INBOX_MAX_RETRIES = 3;
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -195,6 +197,131 @@ export function buildControlChannelPrompt({ subscription, provider, msg }) {
   return lines.join('\n');
 }
 
+export function buildCoalescedControlChannelPrompt({ subscription, provider, items = [] }) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return '';
+  }
+  if (items.length === 1) {
+    return String(items[0].prompt || '');
+  }
+
+  const last = items[items.length - 1];
+  const ch = subscription?.humanChannel || {};
+  const channelLabel = ch.channelName ? `#${ch.channelName}` : last.channel_id;
+  const effectiveThread = last.thread_id || last.message_id;
+
+  const attachmentMap = new Map();
+  for (const it of items) {
+    for (const att of Array.isArray(it.attachments) ? it.attachments : []) {
+      const fileId = String(att?.id || '').trim();
+      const key = fileId || `${att?.name || 'attachment'}:${att?.size || 0}`;
+      if (!attachmentMap.has(key)) {
+        attachmentMap.set(key, att);
+      }
+    }
+  }
+  const mergedAttachments = Array.from(attachmentMap.values());
+
+  const lines = [
+    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider?.name || last.provider} / ${channelLabel})`,
+    `Repo: ${subscription.repo}`,
+    `Messages (${items.length} coalesced in sequence):`,
+  ];
+
+  items.forEach((it, idx) => {
+    const preview = String(it.text_preview || '').trim();
+    const hasAtts = Array.isArray(it.attachments) && it.attachments.length > 0;
+    const msgLine = !preview && hasAtts ? '(no text; see attachments)' : preview;
+    lines.push(
+      `[${idx + 1}] From ${it.sender_name || it.sender_id || 'human'} (msg=${it.message_id}): ${msgLine}`
+    );
+  });
+
+  if (mergedAttachments.length > 0) {
+    lines.push('Attachments:');
+    for (const att of mergedAttachments) {
+      const fileId = String(att?.id || '').trim();
+      const name = String(att?.name || fileId || 'attachment').trim();
+      const mime = String(att?.mimeType || 'application/octet-stream').trim();
+      const size = Number(att?.size || 0);
+      const type = att?.isImage ? 'image' : 'file';
+      lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
+    }
+  }
+
+  lines.push(
+    '',
+    'Instructions:',
+    `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}", refresh=true).`,
+    `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
+    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}", text="...").`
+  );
+
+  if (mergedAttachments.length > 0) {
+    lines.push(
+      `4. To inspect or download an attached file or image, call gh_dispatch_channel_read_attachment(subscriptionId="${subscription.id}", fileId="<file_id>", channelId="${last.channel_id}", messageId="${last.message_id}").`
+    );
+  }
+
+  lines.push(
+    '',
+    `ref: provider=${provider?.id || last.provider} sub=${subscription.id} repo=${subscription.repo} channel=${last.channel_id} thread=${effectiveThread} msg=${last.message_id}`
+  );
+
+  return lines.join('\n');
+}
+
+function mergeWatermarks(...maps) {
+  const merged = {};
+  for (const map of maps) {
+    if (!map || typeof map !== 'object') continue;
+    const entries = map instanceof Map ? Array.from(map.entries()) : Object.entries(map);
+    for (const [k, v] of entries) {
+      const key = String(k || '').trim();
+      const val = String(v || '').trim();
+      if (!key || !val) continue;
+      if (!merged[key] || compareChannelCursor('slack', val, merged[key]) > 0) {
+        merged[key] = val;
+      }
+    }
+  }
+  return merged;
+}
+
+async function tryAddAckReaction({
+  provider,
+  secret,
+  account,
+  subscription,
+  channelId,
+  messageIds = [],
+  fetchFn,
+  sleepFn,
+}) {
+  if (subscription?.humanChannel?.ackReaction === false) return [];
+  if (typeof provider?.addReaction !== 'function' || !secret) return [];
+  const scopes = Array.isArray(account?.scopes) ? account.scopes : [];
+  if (!scopes.includes('reactions:write')) return [];
+
+  const reactedIds = [];
+  for (const mid of messageIds) {
+    if (!mid) continue;
+    try {
+      await provider.addReaction(secret, {
+        channelId,
+        messageId: mid,
+        reaction: 'eyes',
+        fetchFn,
+        sleepFn,
+      });
+      reactedIds.push(mid);
+    } catch {
+      // best-effort ack reaction must never fail delivery
+    }
+  }
+  return reactedIds;
+}
+
 function countTrailingBotMessages(db, subscriptionId, providerId, channelId) {
   const recent = db.listChannelMessages({
     subscriptionId,
@@ -222,9 +349,13 @@ export async function dispatchInboundChannelMessage({
   provider,
   msg,
   updateCursor = true,
+  drain = true,
   nowMs = Date.now(),
   execFn = null,
   notifyFn = null,
+  fetchFn,
+  sleepFn,
+  secretsPath = '',
 }) {
   const ch = subscription?.humanChannel || {};
   const targetChannel = String(msg?.channelId || ch.channelId || '').trim();
@@ -233,6 +364,7 @@ export async function dispatchInboundChannelMessage({
       persisted: false,
       matched: false,
       reason: 'invalid_input',
+      enqueued: false,
       dispatched: false,
       dispatchResult: null,
       cursorUpdated: false,
@@ -249,26 +381,37 @@ export async function dispatchInboundChannelMessage({
     },
   ]);
 
-  let cursorUpdated = false;
-  if (updateCursor) {
+  const advanceCursorSafely = () => {
+    if (!updateCursor) return false;
     const cursorRow = db.getChannelCursor(subscription.id, provider.id, targetChannel);
+    const patch = {
+      lastPollAt: nowMs,
+      lastError: '',
+      nowMs,
+    };
+    let changed = false;
     if (!cursorRow?.cursor || compareChannelCursor(provider.id, msg.messageId, cursorRow.cursor) > 0) {
-      db.upsertChannelCursor(subscription.id, provider.id, targetChannel, {
-        cursor: String(msg.messageId),
-        lastPollAt: nowMs,
-        lastError: '',
-        nowMs,
-      });
-      cursorUpdated = true;
+      patch.cursor = String(msg.messageId);
+      changed = true;
     }
-  }
+    if (msg.threadId) {
+      patch.threadWatermarks = { [msg.threadId]: String(msg.messageId) };
+      changed = true;
+    }
+    if (changed) {
+      db.upsertChannelCursor(subscription.id, provider.id, targetChannel, patch);
+    }
+    return changed;
+  };
 
   const evalRes = evaluateInboundChannelMessage(subscription, account, msg, { trailingBotCount });
   if (!evalRes.matched) {
+    const cursorUpdated = advanceCursorSafely();
     return {
       persisted: true,
       matched: false,
       reason: evalRes.reason,
+      enqueued: false,
       dispatched: false,
       dispatchResult: null,
       cursorUpdated,
@@ -276,32 +419,12 @@ export async function dispatchInboundChannelMessage({
   }
 
   if (cfg?.dispatchEnabled !== true) {
+    const cursorUpdated = advanceCursorSafely();
     return {
       persisted: true,
       matched: true,
       reason: 'dispatch_disabled',
-      dispatched: false,
-      dispatchResult: null,
-      cursorUpdated,
-    };
-  }
-
-  const synthItem = {
-    repo: subscription.repo,
-    number: 0,
-    kind: 'issue',
-    title: `[${provider.name}] ${ch.channelName ? `#${ch.channelName}` : targetChannel}: ${msg.senderName}`,
-    html_url: '',
-    labels: [],
-  };
-
-  const { targets } = selectDispatchTargets(db, subscription, synthItem, {}, { nowMs, force: true });
-  const target = targets[0];
-  if (!target) {
-    return {
-      persisted: true,
-      matched: true,
-      reason: 'no_target',
+      enqueued: false,
       dispatched: false,
       dispatchResult: null,
       cursorUpdated,
@@ -309,35 +432,360 @@ export async function dispatchInboundChannelMessage({
   }
 
   const eventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
-  const promptOverride = buildControlChannelPrompt({
+  const prevLog = db.getDispatchByEventKey(eventKey);
+  if (prevLog && ['sent', 'pending_pane', 'notified', 'claimed'].includes(prevLog.status)) {
+    const cursorUpdated = advanceCursorSafely();
+    return {
+      persisted: true,
+      matched: true,
+      reason: evalRes.reason,
+      enqueued: false,
+      dispatched: false,
+      dispatchResult: { dispatched: false, status: 'already_processed', eventKey },
+      cursorUpdated,
+    };
+  }
+
+  const prompt = buildControlChannelPrompt({
     subscription,
     account,
     provider,
     msg,
   });
 
-  const dispatchResult = await executeDispatchTarget(db, cfg, {
-    subscription,
-    target: { ...target, slot: 'channel' },
-    item: synthItem,
-    signals: {},
-    triggerReason: `channel:${provider.id}:${evalRes.reason}`,
-    eventKey,
-    promptOverride,
-    ignoreCooldown: true,
-    trackOccupancy: false,
+  const ins = db.enqueueChannelInbox(
+    {
+      eventKey,
+      subscriptionId: subscription.id,
+      provider: provider.id,
+      channelId: targetChannel,
+      messageId: String(msg.messageId),
+      threadId: String(msg.threadId || ''),
+      senderId: String(msg.senderId || ''),
+      senderName: String(msg.senderName || ''),
+      textPreview: String(msg.text || '').trim().slice(0, 240),
+      attachments: Array.isArray(msg.attachments) ? msg.attachments : [],
+      matchedReason: evalRes.reason,
+      prompt,
+      status: 'pending',
+      maxRetries: DEFAULT_INBOX_MAX_RETRIES,
+    },
+    nowMs
+  );
+
+  // Advance cursor ONLY after durable SQLite enqueue
+  const cursorUpdated = advanceCursorSafely();
+
+  if (!drain) {
+    return {
+      persisted: true,
+      matched: true,
+      reason: evalRes.reason,
+      enqueued: ins.inserted,
+      dispatched: false,
+      dispatchResult: null,
+      cursorUpdated,
+    };
+  }
+
+  const drainRes = await drainChannelInbox(db, cfg, {
+    subscriptionId: subscription.id,
     nowMs,
     execFn,
     notifyFn,
+    fetchFn,
+    sleepFn,
+    secretsPath,
   });
 
   return {
     persisted: true,
     matched: true,
     reason: evalRes.reason,
-    dispatched: Boolean(dispatchResult?.dispatched),
-    dispatchResult,
+    enqueued: ins.inserted,
+    dispatched: drainRes.dispatchedCount > 0,
+    dispatchResult: drainRes.lastDispatchResult,
     cursorUpdated,
+  };
+}
+
+export async function drainChannelInbox(
+  db,
+  cfg,
+  {
+    subscriptionId = '',
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+    staleClaimMs = 60_000,
+    retryDelaysMs = CHANNEL_INBOX_RETRY_DELAYS_MS,
+  } = {}
+) {
+  const reclaimedCount = db.reclaimStaleChannelInboxClaims(staleClaimMs, nowMs);
+  const dueRows = db.listDueChannelInbox({ subscriptionId, nowMs, limit: 50 });
+
+  if (dueRows.length === 0) {
+    return {
+      reclaimedCount,
+      dispatchedCount: 0,
+      deliveredMessageCount: 0,
+      waitingTargetCount: 0,
+      retriedCount: 0,
+      failedCount: 0,
+      lastDispatchResult: null,
+    };
+  }
+
+  const subMap = new Map((cfg?.subscriptions || []).map((s) => [s.id, s]));
+  const activeRows = [];
+  for (const row of dueRows) {
+    const sub = subMap.get(row.subscription_id);
+    if (!sub || sub.enabled === false || !sub.humanChannel?.enabled) {
+      db.updateChannelInboxStatus(
+        row.id,
+        'dismissed',
+        { lastError: '订阅已停用或渠道监听已关闭' },
+        nowMs
+      );
+      continue;
+    }
+    activeRows.push(row);
+  }
+
+  // Keep pending/waiting rows durably persisted while auto-dispatch is paused
+  if (cfg?.dispatchEnabled !== true || activeRows.length === 0) {
+    return {
+      reclaimedCount,
+      dispatchedCount: 0,
+      deliveredMessageCount: 0,
+      waitingTargetCount: 0,
+      retriedCount: 0,
+      failedCount: 0,
+      lastDispatchResult: null,
+    };
+  }
+
+  const groups = new Map();
+  for (const row of activeRows) {
+    const bucket = row.thread_id || '__root__';
+    const key = `${row.subscription_id}::${row.provider}::${row.channel_id}::${bucket}`;
+    let grp = groups.get(key);
+    if (!grp) {
+      grp = [];
+      groups.set(key, grp);
+    }
+    grp.push(row);
+  }
+
+  let dispatchedCount = 0;
+  let deliveredMessageCount = 0;
+  let waitingTargetCount = 0;
+  let retriedCount = 0;
+  let failedCount = 0;
+  let lastDispatchResult = null;
+
+  for (const group of groups.values()) {
+    const first = group[0];
+    const last = group[group.length - 1];
+    const sub = subMap.get(first.subscription_id);
+    const provider = getChannelProvider(first.provider);
+    if (!sub || !provider) {
+      db.updateChannelInboxStatus(
+        group.map((r) => r.id),
+        'dismissed',
+        { lastError: `Unknown provider or subscription (${first.provider})` },
+        nowMs
+      );
+      continue;
+    }
+
+    const ch = sub.humanChannel || {};
+    const channelLabel = ch.channelName ? `#${ch.channelName}` : first.channel_id;
+    const synthItem = {
+      repo: sub.repo,
+      number: 0,
+      kind: 'issue',
+      title: `[${provider.name}] ${channelLabel}: ${last.sender_name || last.sender_id || 'human'}`,
+      html_url: '',
+      labels: [],
+    };
+
+    const { targets } = selectDispatchTargets(db, sub, synthItem, {}, { nowMs, force: true });
+    const target = targets[0];
+    if (!target || target.status === 'unconfigured') {
+      db.updateChannelInboxStatus(
+        group.map((r) => r.id),
+        'waiting_target',
+        { lastError: target?.reason || '未绑定 Control 接收窗口' },
+        nowMs
+      );
+      waitingTargetCount += group.length;
+      continue;
+    }
+
+    const claimedIds = db.claimChannelInboxItems(
+      group.map((r) => r.id),
+      nowMs
+    );
+    if (claimedIds.length === 0) continue;
+    const claimedSet = new Set(claimedIds);
+    const claimedRows = group.filter((r) => claimedSet.has(r.id));
+    const primaryRow = claimedRows[claimedRows.length - 1];
+
+    const combinedPrompt =
+      claimedRows.length === 1
+        ? primaryRow.prompt
+        : buildCoalescedControlChannelPrompt({
+            subscription: sub,
+            provider,
+            items: claimedRows,
+          });
+
+    const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));
+    let dispatchResult = null;
+    let execErr = '';
+
+    try {
+      dispatchResult = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
+        target: { ...target, slot: 'channel' },
+        item: synthItem,
+        signals: {},
+        triggerReason: `channel:${provider.id}:${primaryRow.matched_reason || 'inbound'}`,
+        eventKey: primaryRow.event_key,
+        promptOverride: combinedPrompt,
+        ignoreCooldown: true,
+        force: maxPrevRetry > 0,
+        trackOccupancy: false,
+        nowMs,
+        execFn,
+        notifyFn,
+      });
+      lastDispatchResult = dispatchResult;
+    } catch (err) {
+      execErr = String(err?.message || err || 'Channel dispatch execution failed').trim();
+    }
+
+    if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
+      db.updateChannelInboxStatus(
+        claimedIds,
+        'sent',
+        { lastError: '', nextRetryAt: 0 },
+        nowMs
+      );
+
+      // Mark secondary coalesced event_keys in dispatch_log so duplicate checks remain consistent
+      for (const extra of claimedRows.slice(0, -1)) {
+        const existingExtra = db.getDispatchByEventKey(extra.event_key);
+        if (!existingExtra) {
+          db.claimDispatchEvent({
+            eventKey: extra.event_key,
+            subscriptionId: sub.id,
+            repo: sub.repo,
+            number: 0,
+            unit: sub.unit,
+            slot: 'channel',
+            routeMode: dispatchResult.routeMode || sub.routeMode || 'per-role',
+            modelRequested: sub.model || 'inherit',
+            ruleReason: `channel:${provider.id}:coalesced`,
+            promptPreview: extra.prompt,
+            nowMs,
+          });
+        }
+        db.updateDispatchStatus(
+          extra.event_key,
+          'sent',
+          {
+            detail: `coalesced into ${primaryRow.event_key}`,
+            targetConversationId: dispatchResult.conversationId || '',
+            nextRetryAt: 0,
+          },
+          nowMs
+        );
+      }
+
+      const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+      const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
+      const toReactIds = claimedRows.filter((r) => !r.ack_reacted).map((r) => r.message_id);
+      if (toReactIds.length > 0) {
+        const reacted = await tryAddAckReaction({
+          provider,
+          secret,
+          account,
+          subscription: sub,
+          channelId: first.channel_id,
+          messageIds: toReactIds,
+          fetchFn,
+          sleepFn,
+        });
+        if (reacted.length > 0) {
+          const reactedSet = new Set(reacted);
+          const reactedInboxIds = claimedRows
+            .filter((r) => reactedSet.has(r.message_id))
+            .map((r) => r.id);
+          if (reactedInboxIds.length > 0) {
+            db.updateChannelInboxStatus(reactedInboxIds, 'sent', { ackReacted: true }, nowMs);
+          }
+        }
+      }
+
+      if (dispatchResult?.dispatched) {
+        dispatchedCount += 1;
+      }
+      deliveredMessageCount += claimedIds.length;
+    } else if (dispatchResult?.status === 'unconfigured') {
+      db.updateChannelInboxStatus(
+        claimedIds,
+        'waiting_target',
+        { lastError: dispatchResult.reason || '未绑定 Control 接收窗口' },
+        nowMs
+      );
+      waitingTargetCount += claimedIds.length;
+    } else {
+      const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
+      const nextRetry = maxPrevRetry + 1;
+      const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
+      if (nextRetry <= maxRetries) {
+        const delayIdx = Math.min(nextRetry - 1, retryDelaysMs.length - 1);
+        const delayMs = Math.max(50, Number(retryDelaysMs[delayIdx] || 5_000));
+        db.updateChannelInboxStatus(
+          claimedIds,
+          'pending',
+          {
+            retryCount: nextRetry,
+            nextRetryAt: nowMs + delayMs,
+            lastError: errDetail,
+          },
+          nowMs
+        );
+        retriedCount += claimedIds.length;
+      } else {
+        db.updateChannelInboxStatus(
+          claimedIds,
+          'failed',
+          {
+            retryCount: nextRetry,
+            nextRetryAt: 0,
+            lastError: errDetail,
+          },
+          nowMs
+        );
+        failedCount += claimedIds.length;
+      }
+    }
+  }
+
+  return {
+    reclaimedCount,
+    dispatchedCount,
+    deliveredMessageCount,
+    waitingTargetCount,
+    retriedCount,
+    failedCount,
+    lastDispatchResult,
   };
 }
 
@@ -347,11 +795,13 @@ export async function pollControlChannels(
   {
     nowMs = Date.now(),
     fetchFn,
+    sleepFn,
     execFn = null,
     notifyFn = null,
     secretsPath = '',
     shouldSkipSubscriptionPoll = null,
     onSubscriptionPolled = null,
+    skipInboxDrain = false,
   } = {}
 ) {
   const results = [];
@@ -376,6 +826,17 @@ export async function pollControlChannels(
 
     const cursorRow = db.getChannelCursor(sub.id, provider.id, ch.channelId);
     if (typeof shouldSkipSubscriptionPoll === 'function' && shouldSkipSubscriptionPoll(sub, cursorRow)) {
+      if (!skipInboxDrain) {
+        await drainChannelInbox(db, cfg, {
+          subscriptionId: sub.id,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          sleepFn,
+          secretsPath,
+        });
+      }
       results.push({
         subscriptionId: sub.id,
         provider: provider.id,
@@ -404,11 +865,21 @@ export async function pollControlChannels(
 
     try {
       const isColdStart = !cursorRow?.cursor;
+      const existingThreadWatermarks = isColdStart
+        ? {}
+        : mergeWatermarks(
+            cursorRow?.thread_watermarks,
+            db.getChannelThreadLatestMap(sub.id, provider.id, ch.channelId)
+          );
+
       const fetched = await provider.fetchMessages(secret, {
         channelId: ch.channelId,
         oldestCursor: isColdStart ? '' : cursorRow.cursor,
-        limit: isColdStart ? 10 : 30,
+        seededCursor: isColdStart ? '' : cursorRow.seeded_cursor || cursorRow.cursor,
+        threadWatermarks: existingThreadWatermarks,
+        limit: isColdStart ? 10 : 50,
         fetchFn,
+        sleepFn,
       });
 
       const msgs = Array.isArray(fetched?.messages) ? fetched.messages : [];
@@ -430,6 +901,8 @@ export async function pollControlChannels(
         }
         db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
           cursor: nextCursor,
+          seededCursor: nextCursor,
+          threadWatermarks: fetched?.threadWatermarks || {},
           lastPollAt: nowMs,
           lastError: '',
           nowMs,
@@ -449,8 +922,14 @@ export async function pollControlChannels(
         continue;
       }
 
-      let dispatchedCount = 0;
+      let enqueuedCount = 0;
+      const replyWatermarks = {};
       for (const msg of msgs) {
+        if (msg.threadId && msg.messageId) {
+          if (!replyWatermarks[msg.threadId] || compareChannelCursor(provider.id, msg.messageId, replyWatermarks[msg.threadId]) > 0) {
+            replyWatermarks[msg.threadId] = String(msg.messageId);
+          }
+        }
         const res = await dispatchInboundChannelMessage({
           db,
           cfg,
@@ -459,12 +938,16 @@ export async function pollControlChannels(
           provider,
           msg,
           updateCursor: false,
+          drain: false,
           nowMs,
           execFn,
           notifyFn,
+          fetchFn,
+          sleepFn,
+          secretsPath,
         });
-        if (res?.dispatched) {
-          dispatchedCount++;
+        if (res?.enqueued) {
+          enqueuedCount++;
         }
       }
 
@@ -476,16 +959,37 @@ export async function pollControlChannels(
 
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
         cursor: effectiveCursor,
+        seededCursor: cursorRow.seeded_cursor || latestRow?.seeded_cursor || cursorRow.cursor,
+        threadWatermarks: mergeWatermarks(
+          existingThreadWatermarks,
+          fetched?.threadWatermarks,
+          replyWatermarks
+        ),
         lastPollAt: nowMs,
         lastError: '',
         nowMs,
       });
+
+      let dispatchedCount = 0;
+      if (!skipInboxDrain) {
+        const drainRes = await drainChannelInbox(db, cfg, {
+          subscriptionId: sub.id,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          sleepFn,
+          secretsPath,
+        });
+        dispatchedCount = drainRes.dispatchedCount;
+      }
 
       const okRes = {
         subscriptionId: sub.id,
         provider: provider.id,
         channelId: ch.channelId,
         fetchedCount: msgs.length,
+        enqueuedCount,
         dispatchedCount,
       };
       results.push(okRes);
