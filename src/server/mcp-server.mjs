@@ -206,7 +206,43 @@ function jsonToolResponse(payload, summaryText = '') {
   };
 }
 
-function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = null } = {}) {
+const TITLE_CACHE_TTL_MS = 20_000;
+let convTitlesCacheAt = 0;
+
+async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
+  const persisted = db.getKv('conversation_titles', {}) || {};
+  const nowMs = Date.now();
+  if (!forceRefresh && convTitlesCacheAt && nowMs - convTitlesCacheAt < TITLE_CACHE_TTL_MS) {
+    return persisted;
+  }
+  try {
+    const res = await listLocalConversations({ pageSize: 50, timeoutMs: 800 });
+    convTitlesCacheAt = nowMs;
+    if (!res?.available || !Array.isArray(res.conversations)) {
+      return persisted;
+    }
+    let changed = false;
+    const merged = { ...persisted };
+    for (const c of res.conversations) {
+      if (c?.id && c?.title && merged[c.id] !== c.title) {
+        merged[c.id] = c.title;
+        changed = true;
+      }
+    }
+    if (changed) {
+      db.setKv('conversation_titles', merged, nowMs);
+    }
+    return merged;
+  } catch {
+    return persisted;
+  }
+}
+
+function buildUiState(
+  db,
+  cfg,
+  { currentConversationId = '', workspaceContext = null, conversationTitles = null } = {}
+) {
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
   const sidecar = getSidecarHealth(db);
@@ -233,6 +269,8 @@ function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = 
     config: cfg,
     currentConversationId,
     workspaceContext,
+    conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
+    lastBindEvent: db.getKv('last_bind_event', null),
     sidecar,
     auth,
     toolchain: getToolchainStatus(),
@@ -361,9 +399,11 @@ server.registerTool(
       });
     }
 
+    const conversationTitles = await resolveConversationTitles(db);
     const state = buildUiState(db, cfg, {
       currentConversationId: convId,
       workspaceContext,
+      conversationTitles,
     });
     return jsonToolResponse(
       { ...state, initialFocus: { repo: args?.repo || '', subscriptionId: args?.subscriptionId || '', view: args?.view || 'board' } },
@@ -737,6 +777,18 @@ server.registerTool(
       fallbackModels: args.fallbackModels,
     });
     saveConfig(res.config);
+    const db = getSharedDb();
+    db.setKv(
+      'last_bind_event',
+      {
+        subscriptionId: res.subscription.id,
+        memberId: res.member?.memberId || '',
+        conversationId: convId,
+        windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
+        boundAt: Date.now(),
+      },
+      Date.now()
+    );
     return jsonToolResponse(
       {
         subscriptionId: res.subscription.id,
@@ -986,8 +1038,9 @@ server.registerTool(
     const convId =
       extractCallConversationId(extra, args?.conversationId) ||
       normalizeConversationId(workspaceContext?.conversationId || '');
+    const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse(
-      buildUiState(db, cfg, { currentConversationId: convId, workspaceContext })
+      buildUiState(db, cfg, { currentConversationId: convId, workspaceContext, conversationTitles })
     );
   }
 );
@@ -1334,9 +1387,22 @@ server.registerTool(
       model: args.model,
     });
     const saved = saveConfig(res.config);
+    const boundAt = Date.now();
+    db.setKv(
+      'last_bind_event',
+      {
+        subscriptionId: res.subscription.id,
+        memberId: res.member?.memberId || '',
+        conversationId: convId,
+        windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
+        boundAt,
+      },
+      boundAt
+    );
+    const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
       boundConversationId: convId,
-      state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext }),
+      state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext, conversationTitles }),
     });
   }
 );

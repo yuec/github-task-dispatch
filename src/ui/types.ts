@@ -170,11 +170,37 @@ export interface SidecarHealth {
   stale: boolean;
 }
 
+export interface BindEventRecord {
+  subscriptionId: string;
+  memberId?: string;
+  conversationId?: string;
+  windowMode?: string;
+  boundAt: number;
+}
+
+export interface BindingWaitState {
+  subscriptionId: string;
+  memberId: string;
+  unitLabel: string;
+  prevConvId: string;
+  startedAt: number;
+}
+
+export interface BindWindowTarget {
+  subscriptionId: string;
+  memberId: string;
+  label: string;
+  currentMode: 'bound' | 'ephemeral' | 'other';
+  currentConvId: string;
+}
+
 export interface AppState {
   version: string;
   config: DispatcherConfig;
   currentConversationId: string;
   workspaceContext: WorkspaceContext | null;
+  conversationTitles?: Record<string, string>;
+  lastBindEvent?: BindEventRecord | null;
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
   toolchain: {

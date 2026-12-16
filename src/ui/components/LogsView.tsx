@@ -1,0 +1,188 @@
+import * as React from 'react';
+import { RefreshCw, Unlock } from 'lucide-react';
+import type { AppState, DispatchLogItem, OccupancyItem } from '@/types';
+import { formatTimeAgo } from '@/lib/utils';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+
+interface LogsViewProps {
+  state: AppState;
+  occupancies: OccupancyItem[];
+  dispatchLogs: DispatchLogItem[];
+  onRefreshState: () => void;
+  onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
+}
+
+export function LogsView({
+  state,
+  occupancies,
+  dispatchLogs,
+  onRefreshState,
+  onReleaseSlot,
+}: LogsViewProps) {
+  const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
+
+  return (
+    <div className="flex flex-col gap-3">
+      {Number(state.pendingPaneCount || 0) > 0 && (
+        <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          当前有 <strong>{state.pendingPaneCount}</strong> 条待认领的 active-pane 派发。
+        </div>
+      )}
+
+      {/* Compact Health Summary */}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <Card className="p-3">
+          <div className="text-[11px] text-muted-foreground">Sidecar 守护进程</div>
+          <div className="mt-1 flex items-center gap-1.5 text-xs font-semibold">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                state.sidecar.running ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+            <span>{state.sidecar.running ? '运行中' : state.sidecar.status}</span>
+          </div>
+          <div className="mt-1 text-[11px] text-muted-foreground">
+            最近轮询: {formatTimeAgo(state.sidecar.lastTickAt)}
+          </div>
+        </Card>
+
+        <Card className="p-3">
+          <div className="text-[11px] text-muted-foreground">CLI 工具链</div>
+          <div className="mt-1 space-y-0.5 font-mono text-[11px]">
+            <div>
+              gh: {state.toolchain.gh.found ? 'OK' : 'MISSING'} ({state.auth.login || '未登录'})
+            </div>
+            <div>agentapi: {state.toolchain.agentapi.found ? 'OK' : 'MISSING'}</div>
+          </div>
+        </Card>
+
+        <Card className="p-3">
+          <div className="text-[11px] text-muted-foreground">轮询周期</div>
+          <div className="mt-1 flex items-center justify-between">
+            <span className="text-sm font-semibold">{state.config.pollIntervalSec}s</span>
+            <Button variant="outline" size="xs" onClick={onRefreshState}>
+              <RefreshCw className="h-3 w-3" />
+              <span>刷新</span>
+            </Button>
+          </div>
+        </Card>
+      </div>
+
+      {/* Active Busy Slots (hidden when 0) */}
+      {occupancies.length > 0 && (
+        <Card className="p-3">
+          <div className="mb-2 text-xs font-semibold">
+            活跃占用槽位 ({occupancies.length})
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {occupancies.map((occ) => (
+              <div
+                key={`${occ.member_id}:${occ.repo}#${occ.number}:${occ.slot}`}
+                className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
+              >
+                <div className="min-w-0 truncate">
+                  <strong>{occ.unit}</strong> {'→'} #{occ.number} ({occ.slot})
+                  <span className="ml-2 text-[11px] text-muted-foreground">
+                    剩余 {Math.max(0, Math.round((occ.expires_at - Date.now()) / 60_000))}m
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() =>
+                    onReleaseSlot({
+                      repo: occ.repo,
+                      number: occ.number,
+                      memberId: occ.member_id,
+                      slot: occ.slot,
+                    })
+                  }
+                  className="shrink-0 text-amber-700 dark:text-amber-300"
+                >
+                  <Unlock className="h-3 w-3" />
+                  <span>释放</span>
+                </Button>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {/* Dispatch Logs */}
+      <Card className="p-3">
+        <div className="mb-2 text-xs font-semibold">最近派发日志</div>
+        {dispatchLogs.length === 0 ? (
+          <div className="py-8 text-center text-xs text-muted-foreground">
+            当前仓库暂无派发记录
+          </div>
+        ) : (
+          <div className="flex flex-col gap-2">
+            {dispatchLogs.map((log) => (
+              <div
+                key={log.id}
+                className="rounded-md border border-border bg-muted/30 p-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Badge
+                      variant={
+                        log.status === 'sent'
+                          ? 'success'
+                          : log.status === 'queued_busy'
+                            ? 'warning'
+                            : log.status === 'failed'
+                              ? 'destructive'
+                              : 'info'
+                      }
+                    >
+                      {log.status}
+                    </Badge>
+                    <span className="font-medium">
+                      {log.unit || log.subscription_id} ({log.slot}) {'→'} #{log.number}
+                    </span>
+                    {log.model_used && (
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        {log.model_used}
+                        {log.fallback_attempts.length > 1 ? ` (回退 x${log.fallback_attempts.length})` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                    <span>{formatTimeAgo(log.updated_at)}</span>
+                    {log.prompt_preview && (
+                      <Button
+                        variant="link"
+                        size="xs"
+                        className="h-auto p-0 text-[11px]"
+                        onClick={() =>
+                          setExpandedLogId(expandedLogId === log.id ? null : log.id)
+                        }
+                      >
+                        {expandedLogId === log.id ? '收起' : 'Prompt'}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {log.detail && (
+                  <div className="mt-1 truncate text-[11px] text-muted-foreground">
+                    {log.detail}
+                  </div>
+                )}
+
+                {expandedLogId === log.id && log.prompt_preview && (
+                  <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono text-[11px]">
+                    {log.prompt_preview}
+                  </pre>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+    </div>
+  );
+}

@@ -1,0 +1,346 @@
+import * as React from 'react';
+import { CheckCircle2, FolderOpen, RefreshCw } from 'lucide-react';
+import type { AppState } from '@/types';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+
+interface FactoryInitDialogProps {
+  repo: string;
+  initialLocalPath: string;
+  hasExistingSubs: boolean;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onClose: () => void;
+  onSuccess: (nextState: AppState | null, summary: string) => void;
+}
+
+export function FactoryInitDialog({
+  repo,
+  initialLocalPath,
+  hasExistingSubs,
+  callUiTool,
+  onClose,
+  onSuccess,
+}: FactoryInitDialogProps) {
+  const [localPath, setLocalPath] = React.useState(initialLocalPath);
+  const [syncLabels, setSyncLabels] = React.useState(true);
+  const [writeScaffold, setWriteScaffold] = React.useState(true);
+  const [overwrite, setOverwrite] = React.useState(false);
+  const [replaceExisting, setReplaceExisting] = React.useState(hasExistingSubs);
+  const [preview, setPreview] = React.useState<any>(null);
+  const [loadingPreview, setLoadingPreview] = React.useState(false);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [pickingDir, setPickingDir] = React.useState(false);
+  const [autoDetectedPath, setAutoDetectedPath] = React.useState(Boolean(initialLocalPath));
+  const [modalError, setModalError] = React.useState('');
+
+  const userEditedPathRef = React.useRef(Boolean(initialLocalPath));
+  const lastLoadedPathRef = React.useRef<string | null>(null);
+
+  const loadPreview = React.useCallback(async () => {
+    setLoadingPreview(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_init_factory', {
+        repo,
+        localPath,
+        syncLabels,
+        writeScaffold,
+        overwrite,
+        applySubscriptions: true,
+        replaceExisting,
+        dryRun: true,
+      });
+      const initRes = res?.initResult || null;
+      setPreview(initRes);
+      if (!userEditedPathRef.current && initRes?.localPath && initRes.localPath !== localPath) {
+        lastLoadedPathRef.current = initRes.localPath;
+        setLocalPath(initRes.localPath);
+        setAutoDetectedPath(Boolean(initRes.autoDetected || initRes.localPathValid));
+      } else if (initRes?.localPathValid && initRes?.autoDetected) {
+        setAutoDetectedPath(true);
+      }
+    } catch (err: any) {
+      setModalError(err?.message || '加载预览失败');
+    } finally {
+      setLoadingPreview(false);
+    }
+  }, [callUiTool, repo, localPath, syncLabels, writeScaffold, overwrite, replaceExisting]);
+
+  React.useEffect(() => {
+    if (!repo) return;
+    if (lastLoadedPathRef.current !== null && lastLoadedPathRef.current === localPath) {
+      lastLoadedPathRef.current = null;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void loadPreview();
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [loadPreview, repo, localPath]);
+
+  const handlePickDirectory = async () => {
+    setPickingDir(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_pick_directory', {
+        defaultPath: localPath || undefined,
+        prompt: `选择 ${repo} 本地仓库目录`,
+      });
+      if (res?.ok && res?.path) {
+        userEditedPathRef.current = true;
+        lastLoadedPathRef.current = null;
+        setAutoDetectedPath(false);
+        setLocalPath(res.path);
+      } else if (res?.unsupported || (res?.error && !res?.canceled)) {
+        setModalError(res.error || '当前系统不支持弹窗选目录，请直接粘贴本地绝对路径');
+      }
+    } catch (err: any) {
+      setModalError(err?.message || '打开文件夹选择器失败');
+    } finally {
+      setPickingDir(false);
+    }
+  };
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_init_factory', {
+        repo,
+        localPath,
+        syncLabels,
+        writeScaffold,
+        overwrite,
+        applySubscriptions: true,
+        replaceExisting,
+        dryRun: false,
+      });
+      const r = res?.initResult;
+      const parts = [
+        syncLabels || writeScaffold
+          ? `已为 ${repo} 完成 Factory v3 初始化`
+          : `已为 ${repo} 套用 Factory v3 五角色规则`,
+      ];
+      if (r?.labelResult) {
+        parts.push(`标签 ${r.labelResult.syncedCount}/${r.labelResult.total}`);
+      }
+      if (Array.isArray(r?.fileResults) && r.fileResults.length > 0) {
+        const created = r.fileResults.filter(
+          (f: any) => f.action === 'created' || f.action === 'overwritten'
+        ).length;
+        const skipped = r.fileResults.filter((f: any) => f.action === 'skipped_exists').length;
+        parts.push(`写入 ${created} 份文件${skipped ? `（跳过已有 ${skipped} 份）` : ''}`);
+      }
+      if (r?.labelResult?.failedCount > 0) {
+        parts.push(`${r.labelResult.failedCount} 个标签同步失败`);
+      }
+      onSuccess(res?.state || null, parts.join('，'));
+    } catch (err: any) {
+      setModalError(err?.message || '初始化失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const canSubmit =
+    !submitting &&
+    !loadingPreview &&
+    (!writeScaffold || Boolean(preview?.localPathValid));
+
+  const submitLabel = submitting
+    ? '执行中...'
+    : !syncLabels && !writeScaffold
+      ? '仅套用五角色规则'
+      : '确认初始化';
+
+  return (
+    <Dialog open={Boolean(repo)} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="max-w-lg">
+        <DialogHeader>
+          <DialogTitle>配置 / 初始化 Factory v3</DialogTitle>
+          <DialogDescription className="font-mono">{repo}</DialogDescription>
+        </DialogHeader>
+
+        <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+          {modalError && (
+            <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive">
+              {modalError}
+            </div>
+          )}
+
+          <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px] text-sky-700 dark:text-sky-300">
+            安全边界：仅写入本地工作区与幂等补齐 GitHub 标签，绝不自动执行 git commit 或 git push。
+          </div>
+
+          {/* Toggle Options */}
+          <div className="space-y-2.5">
+            <div className="flex items-start justify-between gap-3 rounded-md border border-border p-2.5">
+              <div className="space-y-0.5">
+                <div className="font-medium">
+                  同步 {preview?.labelsPlan?.length || 23} 个标准 GitHub 标签
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  幂等补齐 stage:* / P0-P3 / track:* / mode:best-of-2 / rc:* / 叫停，不删已有标签
+                </div>
+              </div>
+              <Switch checked={syncLabels} onCheckedChange={setSyncLabels} />
+            </div>
+
+            <div className="space-y-2 rounded-md border border-border p-2.5">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-medium">生成本地 factory/ 脚手架（8 份文件）</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    含 config.json、5 份角色手册、advisories.md 与独立锁脚本 lease.mjs
+                  </div>
+                </div>
+                <Switch checked={writeScaffold} onCheckedChange={setWriteScaffold} />
+              </div>
+
+              {writeScaffold && (
+                <div className="space-y-2 rounded-md bg-muted/50 p-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Input
+                      value={localPath}
+                      onChange={(e) => {
+                        userEditedPathRef.current = true;
+                        lastLoadedPathRef.current = null;
+                        setAutoDetectedPath(false);
+                        setLocalPath(e.target.value);
+                      }}
+                      placeholder="填写该仓库本地目录（如 /Users/.../repo）"
+                      className="min-w-[180px] flex-1 font-mono"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={pickingDir || loadingPreview}
+                      onClick={handlePickDirectory}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>{pickingDir ? '选择中...' : '选择文件夹'}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon"
+                      disabled={loadingPreview}
+                      onClick={() => void loadPreview()}
+                      title="刷新预览"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingPreview ? 'animate-spin' : ''}`} />
+                    </Button>
+                  </div>
+
+                  {preview?.localPathValid && autoDetectedPath && (
+                    <div className="flex items-center gap-1 text-[11px] text-emerald-600 dark:text-emerald-300">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>已自动识别本机仓库目录</span>
+                    </div>
+                  )}
+
+                  {preview && !preview.localPathValid && (
+                    <div className="text-[11px] text-amber-600 dark:text-amber-300">
+                      {preview.localPathHint || '请输入有效的本地仓库目录'}
+                    </div>
+                  )}
+
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={overwrite}
+                      onChange={(e) => setOverwrite(e.target.checked)}
+                    />
+                    <span>覆盖已有同名文件（默认跳过不覆盖）</span>
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {hasExistingSubs && (
+              <div className="flex items-start justify-between gap-3 rounded-md border border-border p-2.5">
+                <div className="space-y-0.5">
+                  <div className="font-medium">替换该仓库已有角色订阅</div>
+                  <div className="text-[11px] text-muted-foreground">
+                    移除极简模式等旧订阅，切换为 Factory v3 五角色流水线
+                  </div>
+                </div>
+                <Switch checked={replaceExisting} onCheckedChange={setReplaceExisting} />
+              </div>
+            )}
+          </div>
+
+          {/* Preview Box */}
+          {preview && (syncLabels || writeScaffold) && (
+            <div className="space-y-2 rounded-md border border-border bg-muted/40 p-2.5">
+              <div className="font-semibold">
+                {loadingPreview ? '正在更新执行计划...' : '执行计划预览'}
+              </div>
+
+              {syncLabels && Array.isArray(preview.labelsPlan) && (
+                <div>
+                  <div className="mb-1 text-[11px] text-muted-foreground">
+                    GitHub 标签 ({preview.labelsPlan.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {preview.labelsPlan.map((lbl: any) => (
+                      <Badge key={lbl.name} variant="secondary" className="font-mono">
+                        {lbl.name}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {writeScaffold && Array.isArray(preview.filesPlan) && (
+                <div>
+                  <div className="mb-1 text-[11px] text-muted-foreground">
+                    本地脚手架文件 ({preview.filesPlan.length})
+                  </div>
+                  <div className="space-y-1">
+                    {preview.filesPlan.map((f: any) => (
+                      <div key={f.relPath} className="flex items-center justify-between font-mono text-[11px]">
+                        <span className="truncate">{f.relPath}</span>
+                        <Badge
+                          variant={
+                            f.action === 'skip_exists'
+                              ? 'warning'
+                              : f.action === 'overwrite'
+                                ? 'destructive'
+                                : 'success'
+                          }
+                        >
+                          {f.action === 'skip_exists' ? '已存在跳过' : f.action === 'overwrite' ? '覆盖' : '新建'}
+                        </Badge>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            取消
+          </Button>
+          <Button disabled={!canSubmit} onClick={handleConfirm}>
+            {submitLabel}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

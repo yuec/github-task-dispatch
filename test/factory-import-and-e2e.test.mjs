@@ -295,6 +295,31 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     const openCall = await rpc(4, 'tools/call', { name: 'open_task_dispatch', arguments: {} });
     assert.equal(openCall.result.isError, undefined);
     assert.equal(openCall.result.structuredContent.config.dispatchEnabled, false);
+    assert.equal(typeof openCall.result.structuredContent.conversationTitles, 'object');
+
+    // Preset + gh_dispatch_bind_conversation updates lastBindEvent reflected in ui_get_state
+    await rpc(5, 'tools/call', {
+      name: 'gh_dispatch_apply_preset',
+      arguments: { repo: 'acme/smoke-bind', preset: 'factory-v3' },
+    });
+    const bindCall = await rpc(6, 'tools/call', {
+      name: 'gh_dispatch_bind_conversation',
+      arguments: {
+        subscriptionId: 'sub:acme__smoke-bind:control',
+        conversationId: 'conv-smoke-bound-1',
+      },
+    });
+    assert.equal(bindCall.result.isError, undefined);
+
+    const stateCall = await rpc(7, 'tools/call', { name: 'ui_get_state', arguments: {} });
+    assert.equal(
+      stateCall.result.structuredContent.lastBindEvent?.conversationId,
+      'conv-smoke-bound-1'
+    );
+    assert.equal(
+      stateCall.result.structuredContent.lastBindEvent?.subscriptionId,
+      'sub:acme__smoke-bind:control'
+    );
   } finally {
     child.kill('SIGTERM');
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -374,9 +399,20 @@ test('fetchRemoteFactoryConfig maps 404 to friendly message and detectWorkspaceR
     /未找到 factory\/config\.json（HTTP 404）/
   );
 
-  const info = await detectWorkspaceRepo(PROJECT_ROOT);
-  assert.equal(info.repo, 'yuec/github-task-dispatch');
-  assert.equal(info.hasFactoryConfig, false);
+  const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-plain-ws-'));
+  try {
+    fs.mkdirSync(path.join(plainDir, '.git'), { recursive: true });
+    fs.writeFileSync(
+      path.join(plainDir, '.git', 'config'),
+      '[remote "origin"]\n\turl = git@github.com:acme/plain-ws.git\n',
+      'utf8'
+    );
+    const info = await detectWorkspaceRepo(plainDir);
+    assert.equal(info.repo, 'acme/plain-ws');
+    assert.equal(info.hasFactoryConfig, false);
+  } finally {
+    fs.rmSync(plainDir, { recursive: true, force: true });
+  }
 });
 
 test('connectRepoSmart connects plain repos gracefully on 404 without throwing and syncs items', async () => {
