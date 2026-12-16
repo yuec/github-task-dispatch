@@ -1063,7 +1063,7 @@ export function App() {
                                 </span>
                                 {isWorkspaceFactory && (
                                   <span className="rounded bg-indigo-500/20 px-1.5 py-0.2 text-[10px] font-medium text-indigo-600 dark:text-indigo-300">
-                                    当前工作区 / Factory v3
+                                    含 Factory v3 配置
                                   </span>
                                 )}
                                 {already && (
