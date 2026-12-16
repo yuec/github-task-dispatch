@@ -242,7 +242,7 @@ export async function connectRepoSmart(
   let syncError = '';
   if (sync && db && savedRepo) {
     try {
-      syncResult = await syncRepo(db, savedRepo, { forceFull: false, execFn });
+      syncResult = await syncRepo(db, savedRepo, { forceFull: false, skipDetails: true, execFn });
       if (syncResult?.error) syncError = syncResult.error;
     } catch (err) {
       syncError = String(err?.message || err || '');

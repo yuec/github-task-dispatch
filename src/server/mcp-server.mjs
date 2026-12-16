@@ -828,7 +828,8 @@ server.registerTool(
     const db = getSharedDb();
     const slug = normalizeRepoSlug(args.repo);
     const num = Number(args.number);
-    if (args.refresh) {
+    const existing = db.getRepoItem(slug, num);
+    if (args.refresh || !existing || !existing.events_synced_at) {
       await syncSingleTask(db, slug, num);
     }
     db.clearUnreadForItem(slug, num);

@@ -199,7 +199,7 @@ export async function syncItemDetails(
 export async function syncRepo(
   db,
   repoConfig,
-  { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false } = {}
+  { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false, skipDetails = false } = {}
 ) {
   const repo = repoConfig.repo;
   const syncState = db.getRepoSyncState(repo);
@@ -259,6 +259,7 @@ export async function syncRepo(
 
     const seenOpenNumbers = new Set();
     let detailFetched = 0;
+    const detailQueue = [];
 
     for (const raw of remoteItems) {
       const number = Number(raw.number);
@@ -266,21 +267,30 @@ export async function syncRepo(
       const prev = db.getRepoItem(repo, number);
       const remoteUpdatedMs = Date.parse(raw.updated_at || '') || 0;
       const needDetails =
-        forceFull || !prev || !prev.events_synced_at || remoteUpdatedMs > Number(prev.updated_at_ms || 0);
+        !skipDetails &&
+        (forceFull || !prev || !prev.events_synced_at || remoteUpdatedMs > Number(prev.updated_at_ms || 0));
 
       if (needDetails) {
-        await syncItemDetails(db, repo, raw, { nowMs, execFn });
-        detailFetched++;
+        detailQueue.push(raw);
       } else {
         const events = db.listRepoEvents(repo, number);
         const signals = extractItemSignals(raw, events, nowMs);
         db.upsertRepoItem(
           {
-            ...prev,
-            title: raw.title || prev.title,
-            body: raw.body ?? prev.body,
+            ...(prev || {}),
+            repo,
+            number,
+            kind: raw.pull_request || raw.kind === 'pr' ? 'pr' : 'issue',
+            title: raw.title || prev?.title || '',
+            body: raw.body ?? prev?.body ?? '',
             state: raw.state || 'open',
+            is_draft: Boolean(raw.draft || prev?.is_draft),
+            is_merged: Boolean(raw.pull_request?.merged_at || raw.merged_at || prev?.is_merged),
+            author_login: raw.user?.login || prev?.author_login || '',
+            html_url: raw.html_url || prev?.html_url || `https://github.com/${repo}/issues/${number}`,
             labels: signals.labels,
+            assignees: (raw.assignees || []).map((a) => (typeof a === 'string' ? a : a.login)).filter(Boolean),
+            reviewers: (raw.requested_reviewers || []).map((r) => (typeof r === 'string' ? r : r.login)).filter(Boolean),
             stage: signals.stage,
             priority: signals.priority,
             priority_rank: signals.priorityRank,
@@ -289,12 +299,26 @@ export async function syncRepo(
             has_winner: signals.hasWinner,
             has_human_override: signals.hasHumanOverride,
             active_leases: signals.activeLeases,
-            updated_at_iso: raw.updated_at || prev.updated_at_iso,
-            updated_at_ms: remoteUpdatedMs || prev.updated_at_ms,
+            events_etag: prev?.events_etag || '',
+            events_synced_at: prev?.events_synced_at || 0,
+            updated_at_iso: raw.updated_at || prev?.updated_at_iso || '',
+            updated_at_ms: remoteUpdatedMs || prev?.updated_at_ms || nowMs,
           },
           nowMs
         );
       }
+    }
+
+    if (detailQueue.length > 0) {
+      let nextIdx = 0;
+      const workers = Array.from({ length: Math.min(8, detailQueue.length) }, async () => {
+        while (nextIdx < detailQueue.length) {
+          const raw = detailQueue[nextIdx++];
+          await syncItemDetails(db, repo, raw, { nowMs, execFn });
+          detailFetched++;
+        }
+      });
+      await Promise.all(workers);
     }
 
     // Reconcile items that were open locally only when complete open set was retrieved
@@ -310,7 +334,8 @@ export async function syncRepo(
     db.upsertRepoSyncState(
       repo,
       {
-        etag: res.etag || '',
+        // Keep etag empty on fast skipDetails pass so next full sync populates comment timelines
+        etag: skipDetails ? '' : res.etag || '',
         last_poll_at: nowMs,
         last_error: '',
         last_error_transient: false,
