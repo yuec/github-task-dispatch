@@ -259,6 +259,7 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: ['candidate-a', 'candidate-b'],
       },
       poolMembers: [],
+      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 
@@ -295,6 +296,7 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: ['candidate-a', 'candidate-b'],
       },
       poolMembers: [],
+      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 
@@ -331,6 +333,7 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: ['candidate-a', 'candidate-b'],
       },
       poolMembers: [],
+      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 

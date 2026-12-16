@@ -82,6 +82,43 @@ export function normalizeSubscriptionRules(raw = {}) {
   };
 }
 
+export function normalizeHumanChannelConfig(raw = {}) {
+  const triggerRaw = String(raw?.triggerMode || 'mention').trim().toLowerCase();
+  const triggerMode = ['mention', 'keyword', 'all'].includes(triggerRaw) ? triggerRaw : 'mention';
+  return {
+    enabled: Boolean(raw?.enabled),
+    provider: String(raw?.provider || '').trim().toLowerCase(),
+    accountId: String(raw?.accountId || '').trim(),
+    channelId: String(raw?.channelId || '').trim(),
+    channelName: String(raw?.channelName || '').trim(),
+    triggerMode,
+    triggerKeywords: normalizeStringArray(raw?.triggerKeywords),
+    notifyOnEscalation: raw?.notifyOnEscalation !== false,
+    maxAutomatedHops: Math.max(1, Math.min(20, Number(raw?.maxAutomatedHops ?? 8))),
+  };
+}
+
+export function normalizeChannelAccountConfig(raw = {}) {
+  const provider = String(raw?.provider || '').trim().toLowerCase();
+  const id = String(raw?.id || '').trim();
+  if (!provider || !id) return null;
+  const now = Date.now();
+  return {
+    id,
+    provider,
+    label: String(raw?.label || raw?.workspaceName || raw?.accountName || provider).trim(),
+    workspaceId: String(raw?.workspaceId || '').trim(),
+    workspaceName: String(raw?.workspaceName || '').trim(),
+    accountId: String(raw?.accountId || '').trim(),
+    botId: String(raw?.botId || '').trim(),
+    accountName: String(raw?.accountName || '').trim(),
+    scopes: normalizeStringArray(raw?.scopes),
+    tokenMask: String(raw?.tokenMask || '').trim(),
+    createdAt: Number(raw?.createdAt || now),
+    updatedAt: Number(raw?.updatedAt || now),
+  };
+}
+
 export function normalizeRepoConfig(raw = {}) {
   const repo = normalizeRepoSlug(raw.repo || raw.slug);
   if (!repo) return null;
@@ -130,6 +167,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
     cooldownSec: Math.max(0, Math.min(3600, Number(raw.cooldownSec ?? 20))),
     rules: normalizeSubscriptionRules(raw.rules),
     poolMembers,
+    humanChannel: normalizeHumanChannelConfig(raw.humanChannel),
   };
 }
 
@@ -144,6 +182,7 @@ export function createDefaultConfig() {
     defaultOccupancyTtlMin: 45,
     repos: [],
     subscriptions: [],
+    channelAccounts: [],
   };
 }
 
@@ -167,6 +206,15 @@ export function normalizeConfig(raw = {}) {
     subscriptions.push(norm);
   }
 
+  const channelAccounts = [];
+  const seenAccounts = new Set();
+  for (const a of Array.isArray(raw.channelAccounts) ? raw.channelAccounts : []) {
+    const norm = normalizeChannelAccountConfig(a);
+    if (!norm || seenAccounts.has(norm.id)) continue;
+    seenAccounts.add(norm.id);
+    channelAccounts.push(norm);
+  }
+
   return {
     version: 1,
     dispatchEnabled: Boolean(raw.dispatchEnabled ?? base.dispatchEnabled),
@@ -180,6 +228,7 @@ export function normalizeConfig(raw = {}) {
     ),
     repos,
     subscriptions,
+    channelAccounts,
   };
 }
 
@@ -325,4 +374,44 @@ export function bindConversation(
     sub.fallbackModels = normalizeStringArray(fallbackModels);
   }
   return { config: next, subscription: sub, member: null };
+}
+
+export function upsertChannelAccount(cfg, accountInput) {
+  const norm = normalizeChannelAccountConfig(accountInput);
+  if (!norm) {
+    throw new Error('Invalid channel account configuration (id and provider are required)');
+  }
+  const next = normalizeConfig(cfg);
+  const idx = next.channelAccounts.findIndex((a) => a.id === norm.id);
+  if (idx >= 0) {
+    next.channelAccounts[idx] = {
+      ...next.channelAccounts[idx],
+      ...norm,
+      createdAt: next.channelAccounts[idx].createdAt || norm.createdAt,
+      updatedAt: Date.now(),
+    };
+  } else {
+    next.channelAccounts.push(norm);
+  }
+  return { config: next, account: idx >= 0 ? next.channelAccounts[idx] : norm };
+}
+
+export function removeChannelAccount(cfg, accountId) {
+  const id = String(accountId || '').trim();
+  const next = normalizeConfig(cfg);
+  const before = next.channelAccounts.length;
+  next.channelAccounts = next.channelAccounts.filter((a) => a.id !== id);
+  const removed = next.channelAccounts.length < before;
+  if (removed) {
+    for (const sub of next.subscriptions) {
+      if (sub.humanChannel?.accountId === id) {
+        sub.humanChannel = {
+          ...sub.humanChannel,
+          enabled: false,
+          accountId: '',
+        };
+      }
+    }
+  }
+  return { config: next, removed };
 }

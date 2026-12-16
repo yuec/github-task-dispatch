@@ -16,3 +16,11 @@ Messages starting with `[GitHub Task Dispatch -> <Unit>]` and ending with `ref: 
 3. If the task contains a `HUMAN OVERRIDE ALERT`, treat that instruction as highest priority.
 4. For Worker roles, claim the CAS lease for your assigned slot (`--issue <N> --unit <Unit> --slot <slot>`) inside an isolated git worktree before modifying code.
 5. Never post GitHub comments autonomously unless your role SOP explicitly authorizes it or the user confirms; use `gh_dispatch_reply(..., dryRun=true)` when previewing.
+
+## Control Human Channel Messages (`[GitHub Task Dispatch Channel -> <Unit>]`)
+
+Messages starting with `[GitHub Task Dispatch Channel -> <Unit>]` and ending with `ref: provider=<provider> sub=<subscriptionId> repo=<owner/repo> channel=<channelId> thread=<threadId> msg=<messageId>` are notifications forwarded from a human communication channel linked to Control:
+
+1. Call `gh_dispatch_channel_read(subscriptionId, channelId, threadId, refresh=true)` when full channel or thread context is needed.
+2. Decide whether and what to respond based on the repository context; confirm with the user before posting irreversible or broad announcements.
+3. Reply using `gh_dispatch_channel_send(subscriptionId, channelId, threadId, text)` (supports `dryRun=true` for previewing). Never invent tokens or leak credentials.

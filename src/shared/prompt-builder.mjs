@@ -132,9 +132,17 @@ export function buildDispatchPrompt({
       `${step}. Decompose into bounded slices with P0-P3 + track labels + concrete positive/negative acceptance cases, then advance stage.`
     );
   } else if (role === 'control') {
-    lines.push(
-      `${step}. Triage blockers / human gates / merge queue; resolve or escalate concise decision card to human via Slack if needed.`
-    );
+    const ch = subscription?.humanChannel;
+    if (ch?.enabled && ch.notifyOnEscalation !== false && ch.channelId) {
+      const label = ch.channelName ? `#${ch.channelName}` : ch.channelId;
+      lines.push(
+        `${step}. Triage blockers / human gates / merge queue; if human input is needed, send a concise decision card via gh_dispatch_channel_send(subscriptionId="${subscription.id}", text="...") (${ch.provider} / ${label}).`
+      );
+    } else {
+      lines.push(
+        `${step}. Triage blockers / human gates / merge queue; resolve or escalate a concise decision summary to the user.`
+      );
+    }
   }
 
   if (summary) {

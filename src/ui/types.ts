@@ -28,6 +28,67 @@ export interface SubscriptionRulesConfig {
   bestOf2Slots: string[];
 }
 
+export interface HumanChannelConfig {
+  enabled: boolean;
+  provider: string;
+  accountId: string;
+  channelId: string;
+  channelName: string;
+  triggerMode: 'mention' | 'keyword' | 'all';
+  triggerKeywords: string[];
+  notifyOnEscalation: boolean;
+  maxAutomatedHops: number;
+}
+
+export interface ChannelAccountConfig {
+  id: string;
+  provider: string;
+  label: string;
+  workspaceId: string;
+  workspaceName: string;
+  accountId: string;
+  botId: string;
+  accountName: string;
+  scopes: string[];
+  tokenMask: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ChannelCredentialField {
+  key: string;
+  label: string;
+  type: 'text' | 'password';
+  required?: boolean;
+  placeholder?: string;
+  helpText?: string;
+}
+
+export interface ChannelProviderMeta {
+  id: string;
+  name: string;
+  status: string;
+  description: string;
+  capabilities: {
+    inbound: boolean;
+    outbound: boolean;
+    threads: boolean;
+    mentions: boolean;
+    channelDiscovery: boolean;
+  };
+  credentialFields: ChannelCredentialField[];
+}
+
+export interface ChannelCursorInfo {
+  subscription_id: string;
+  provider: string;
+  channel_id: string;
+  cursor: string;
+  last_poll_at: number;
+  last_error: string;
+  updated_at: number;
+}
+
 export interface SubscriptionConfig {
   id: string;
   repo: string;
@@ -46,6 +107,7 @@ export interface SubscriptionConfig {
   cooldownSec: number;
   rules: SubscriptionRulesConfig;
   poolMembers: PoolMemberConfig[];
+  humanChannel?: HumanChannelConfig;
 }
 
 export interface RepoConfig {
@@ -68,6 +130,7 @@ export interface DispatcherConfig {
   defaultOccupancyTtlMin: number;
   repos: RepoConfig[];
   subscriptions: SubscriptionConfig[];
+  channelAccounts?: ChannelAccountConfig[];
 }
 
 export interface LeaseRecord {
@@ -201,6 +264,8 @@ export interface AppState {
   workspaceContext: WorkspaceContext | null;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
+  channelProviders?: ChannelProviderMeta[];
+  channelCursors?: ChannelCursorInfo[];
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
   toolchain: {

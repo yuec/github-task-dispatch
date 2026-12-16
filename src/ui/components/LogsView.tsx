@@ -1,6 +1,13 @@
 import * as React from 'react';
-import { RefreshCw, Unlock } from 'lucide-react';
-import type { AppState, DispatchLogItem, OccupancyItem } from '@/types';
+import { MessageCircle, RefreshCw, Unlock } from 'lucide-react';
+import type {
+  AppState,
+  ChannelCursorInfo,
+  ChannelProviderMeta,
+  DispatchLogItem,
+  OccupancyItem,
+  SubscriptionConfig,
+} from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -8,6 +15,9 @@ import { Card } from '@/components/ui/card';
 
 interface LogsViewProps {
   state: AppState;
+  subscriptions?: SubscriptionConfig[];
+  channelCursors?: ChannelCursorInfo[];
+  channelProviders?: ChannelProviderMeta[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
   onRefreshState: () => void;
@@ -16,6 +26,9 @@ interface LogsViewProps {
 
 export function LogsView({
   state,
+  subscriptions = [],
+  channelCursors = [],
+  channelProviders = [],
   occupancies,
   dispatchLogs,
   onRefreshState,
@@ -69,6 +82,40 @@ export function LogsView({
           </div>
         </Card>
       </div>
+
+      {/* Control Human Channel Status Strip (only when linked) */}
+      {subscriptions
+        .filter((s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId)
+        .map((sub) => {
+          const ch = sub.humanChannel!;
+          const cursor = channelCursors.find(
+            (c) =>
+              c.subscription_id === sub.id &&
+              c.provider === ch.provider &&
+              c.channel_id === ch.channelId
+          );
+          const providerLabel =
+            channelProviders.find((p) => p.id === ch.provider)?.name || ch.provider;
+          return (
+            <Card key={sub.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+              <div className="flex items-center gap-2">
+                <MessageCircle className="h-3.5 w-3.5 text-indigo-500" />
+                <span className="font-medium">Control 沟通渠道:</span>
+                <Badge variant="info">{providerLabel}</Badge>
+                <span className="font-mono">{ch.channelName ? `#${ch.channelName}` : ch.channelId}</span>
+              </div>
+              <div className="flex items-center gap-2 text-[11px]">
+                {cursor?.last_error ? (
+                  <Badge variant="destructive">{cursor.last_error}</Badge>
+                ) : (
+                  <Badge variant="success">
+                    已连接 {cursor?.last_poll_at ? `(${formatTimeAgo(cursor.last_poll_at)})` : ''}
+                  </Badge>
+                )}
+              </div>
+            </Card>
+          );
+        })}
 
       {/* Active Busy Slots (hidden when 0) */}
       {occupancies.length > 0 && (

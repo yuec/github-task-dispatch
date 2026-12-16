@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,14 +7,27 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { listLocalConversations } from '../shared/antigravity.mjs';
 import {
+  deleteChannelSecret,
+  getChannelProvider,
+  getChannelSecret,
+  listChannelProviders,
+  maskSecret,
+  readControlChannelHistory,
+  sendControlChannelMessage,
+  setChannelSecret,
+} from '../shared/channels/index.mjs';
+import {
   bindConversation,
   loadConfig,
   normalizeConversationId,
+  normalizeHumanChannelConfig,
   normalizeRepoSlug,
+  removeChannelAccount,
   removeRepo,
   removeSubscription,
   ROUTE_MODES,
   saveConfig,
+  upsertChannelAccount,
   upsertRepo,
   upsertSubscription,
 } from '../shared/config.mjs';
@@ -263,6 +277,10 @@ function buildUiState(
   }
 
   const pendingPaneCount = db.countPendingPaneDispatches();
+  const subIds = new Set((cfg.subscriptions || []).map((s) => s.id));
+  const channelCursors = subIds.size
+    ? db.listChannelCursors().filter((c) => subIds.has(c.subscription_id))
+    : [];
 
   return {
     version: getPluginVersion(),
@@ -271,6 +289,8 @@ function buildUiState(
     workspaceContext,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
     lastBindEvent: db.getKv('last_bind_event', null),
+    channelProviders: listChannelProviders(),
+    channelCursors,
     sidecar,
     auth,
     toolchain: getToolchainStatus(),
@@ -503,9 +523,12 @@ server.registerTool(
     const cfg = loadConfig();
     const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, args.repo);
     if (removed) {
+      const removedSubIds = cfg.subscriptions
+        .filter((s) => s.repo === removedRepo)
+        .map((s) => s.id);
       saveConfig(nextCfg);
       if (removedRepo) {
-        db.deleteRepoData(removedRepo);
+        db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
       }
     }
     return jsonToolResponse({ removed, repo: removedRepo || args.repo });
@@ -1192,7 +1215,10 @@ server.registerTool(
     const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, args.repo);
     const saved = removed ? saveConfig(nextCfg) : cfg;
     if (removed && removedRepo) {
-      db.deleteRepoData(removedRepo);
+      const removedSubIds = cfg.subscriptions
+        .filter((s) => s.repo === removedRepo)
+        .map((s) => s.id);
+      db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
     }
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
@@ -1545,6 +1571,278 @@ server.registerTool(
   async () => {
     const repos = await listAccessibleRepos({ limit: 30 });
     return jsonToolResponse({ repos });
+  }
+);
+
+// ---------- Control Human Channel Tools ----------
+server.registerTool(
+  'gh_dispatch_channel_list_providers',
+  {
+    title: 'List Control Channel Providers & Bindings',
+    description:
+      'List registered external human communication channel providers (e.g. Slack), masked channel accounts, and Control role bindings.',
+    inputSchema: {},
+  },
+  async () => {
+    const cfg = loadConfig();
+    const db = getSharedDb();
+    const controlBindings = cfg.subscriptions
+      .filter((s) => s.role === 'control')
+      .map((s) => ({
+        subscriptionId: s.id,
+        repo: s.repo,
+        unit: s.unit,
+        humanChannel: s.humanChannel,
+      }));
+    return jsonToolResponse({
+      providers: listChannelProviders(),
+      accounts: cfg.channelAccounts || [],
+      controlBindings,
+      cursors: db.listChannelCursors(),
+    });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_channel_read',
+  {
+    title: 'Read Control Channel Messages',
+    description:
+      'Read recent messages or thread context from the external human communication channel bound to a Control role.',
+    inputSchema: {
+      subscriptionId: z.string().describe('Control subscription ID.'),
+      channelId: z.string().optional().describe('Optional channel ID override.'),
+      threadId: z.string().optional().describe('Optional thread identifier / timestamp.'),
+      limit: z.number().optional(),
+      refresh: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await readControlChannelHistory(db, cfg, {
+      subscriptionId: args.subscriptionId,
+      channelId: args.channelId || '',
+      threadId: args.threadId || '',
+      limit: args.limit || 30,
+      refresh: args.refresh !== false,
+    });
+    return jsonToolResponse(res);
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_channel_send',
+  {
+    title: 'Send Message via Control Channel',
+    description:
+      'Send a message or thread reply to humans via the external communication channel bound to Control. Supports dryRun=true.',
+    inputSchema: {
+      subscriptionId: z.string().describe('Control subscription ID.'),
+      text: z.string().describe('Message content to send.'),
+      channelId: z.string().optional().describe('Optional channel ID override.'),
+      threadId: z.string().optional().describe('Optional thread identifier to reply in-thread.'),
+      dryRun: z.boolean().optional(),
+    },
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await sendControlChannelMessage(db, cfg, {
+      subscriptionId: args.subscriptionId,
+      text: args.text,
+      channelId: args.channelId || '',
+      threadId: args.threadId || '',
+      dryRun: Boolean(args.dryRun),
+    });
+    return jsonToolResponse(
+      res,
+      res.dryRun
+        ? `[DRY RUN] Would send to ${res.provider}/${res.channelId}`
+        : `Sent via ${res.provider} to ${res.channelId} (msg=${res.messageId})`
+    );
+  }
+);
+
+server.registerTool(
+  'ui_channel_save_account',
+  {
+    title: 'UI Verify & Save Channel Account',
+    description: 'App-only channel credential verifier and secret saver.',
+    inputSchema: {
+      provider: z.string(),
+      label: z.string().optional(),
+      credentials: z.record(z.string()),
+      accountRecordId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const provider = getChannelProvider(args.provider);
+    if (!provider) {
+      throw new Error(`未注册的沟通平台: ${args.provider}`);
+    }
+    const verified = await provider.verifyCredentials(args.credentials || {});
+    const recordId =
+      String(args.accountRecordId || '').trim() ||
+      `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
+
+    setChannelSecret(recordId, args.credentials || {});
+    const firstCredentialVal = Object.values(args.credentials || {})[0] || '';
+
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg, account } = upsertChannelAccount(cfg, {
+      id: recordId,
+      provider: provider.id,
+      label:
+        String(args.label || '').trim() ||
+        [verified.workspaceName, verified.accountName].filter(Boolean).join(' / ') ||
+        provider.name,
+      workspaceId: verified.workspaceId || '',
+      workspaceName: verified.workspaceName || '',
+      accountId: verified.accountId || '',
+      botId: verified.botId || '',
+      accountName: verified.accountName || '',
+      scopes: verified.scopes || [],
+      tokenMask: maskSecret(firstCredentialVal),
+    });
+    const saved = saveConfig(nextCfg);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      account,
+      verifyResult: {
+        accountName: verified.accountName,
+        workspaceName: verified.workspaceName,
+      },
+      state: buildUiState(db, saved, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_delete_account',
+  {
+    title: 'UI Delete Channel Account',
+    description: 'App-only channel account deleter.',
+    inputSchema: { accountId: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { config: nextCfg, removed } = removeChannelAccount(cfg, args.accountId);
+    deleteChannelSecret(args.accountId);
+    const saved = removed ? saveConfig(nextCfg) : cfg;
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      removed,
+      state: buildUiState(db, saved, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_list_targets',
+  {
+    title: 'UI List Channel Conversations',
+    description: 'App-only channel targets discovery.',
+    inputSchema: { accountId: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const account = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
+    if (!account) {
+      throw new Error('未找到对应的渠道连接账号');
+    }
+    const provider = getChannelProvider(account.provider);
+    if (!provider) {
+      throw new Error(`未注册的平台: ${account.provider}`);
+    }
+    const secret = getChannelSecret(account.id);
+    if (!secret) {
+      throw new Error('渠道凭证已缺失，请重新验证保存 Token');
+    }
+    const channels = await provider.listConversations(secret);
+    return jsonToolResponse({ channels });
+  }
+);
+
+server.registerTool(
+  'ui_channel_configure_control',
+  {
+    title: 'UI Configure Control Human Channel',
+    description: 'App-only Control humanChannel updater.',
+    inputSchema: {
+      subscriptionId: z.string(),
+      humanChannel: z.record(z.any()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const existing = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
+    if (!existing) {
+      throw new Error(`Subscription not found: ${args.subscriptionId}`);
+    }
+    const nextChannel = normalizeHumanChannelConfig(args.humanChannel);
+    const prevCh = existing.humanChannel || {};
+    const targetChanged =
+      !nextChannel.enabled ||
+      prevCh.provider !== nextChannel.provider ||
+      prevCh.channelId !== nextChannel.channelId ||
+      prevCh.accountId !== nextChannel.accountId;
+
+    const { config: nextCfg } = upsertSubscription(cfg, {
+      ...existing,
+      humanChannel: nextChannel,
+    });
+    const saved = saveConfig(nextCfg);
+    if (targetChanged) {
+      db.resetChannelCursor(existing.id);
+    }
+
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      state: buildUiState(db, saved, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_test_send',
+  {
+    title: 'UI Send Channel Test Message',
+    description: 'App-only test sender verifying Control channel connectivity.',
+    inputSchema: {
+      subscriptionId: z.string(),
+      channelId: z.string().optional(),
+      text: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const sub = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
+    const defaultText = `[GitHub Task Dispatch] 联通测试成功 (${sub?.repo || ''} Control 已连接)`;
+    const res = await sendControlChannelMessage(db, cfg, {
+      subscriptionId: args.subscriptionId,
+      channelId: args.channelId || '',
+      text: String(args.text || '').trim() || defaultText,
+    });
+    return jsonToolResponse(res);
   }
 );
 

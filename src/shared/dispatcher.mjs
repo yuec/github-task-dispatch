@@ -133,6 +133,7 @@ export async function executeDispatchTarget(
     ignoreCooldown = false,
     force = false,
     dryRun = false,
+    trackOccupancy = true,
     promptOverride = '',
     nowMs = Date.now(),
     execFn = null,
@@ -429,19 +430,21 @@ export async function executeDispatchTarget(
   }
 
   if (usedModel) {
-    const ttlMs = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45)) * 60_000;
-    const memberId = target.memberId || subscription.id;
-    db.acquireOccupancy({
-      memberId,
-      subscriptionId: subscription.id,
-      repo: item.repo,
-      number: item.number,
-      slot,
-      conversationId: sentConvId,
-      unit,
-      ttlMs,
-      nowMs,
-    });
+    if (trackOccupancy) {
+      const ttlMs = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45)) * 60_000;
+      const memberId = target.memberId || subscription.id;
+      db.acquireOccupancy({
+        memberId,
+        subscriptionId: subscription.id,
+        repo: item.repo,
+        number: item.number,
+        slot,
+        conversationId: sentConvId,
+        unit,
+        ttlMs,
+        nowMs,
+      });
+    }
     db.updateDispatchStatus(
       effectiveEventKey,
       'sent',

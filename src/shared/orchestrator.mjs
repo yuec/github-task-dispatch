@@ -1,3 +1,4 @@
+import { pollControlChannels } from './channels/index.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals } from './factory-protocol.mjs';
 import { checkGhAuth, syncRepo } from './github-sync.mjs';
@@ -242,7 +243,7 @@ export async function processDueRetries(
 export async function runTickOnce(
   db,
   cfg,
-  { nowMs = Date.now(), execFn = null, notifyFn = null, skipSync = false } = {}
+  { nowMs = Date.now(), execFn = null, notifyFn = null, skipSync = false, fetchFn } = {}
 ) {
   const auth = await resolveAuthCached(db, { nowMs, execFn });
   const enabledRepos = (cfg.repos || []).filter((r) => r.enabled !== false);
@@ -277,6 +278,12 @@ export async function runTickOnce(
   }
 
   const retryResults = await processDueRetries(db, cfg, { nowMs, execFn, notifyFn });
+  const channelResults = await pollControlChannels(db, cfg, {
+    nowMs,
+    fetchFn,
+    execFn,
+    notifyFn,
+  });
   const activeOccupancies = db.listActiveOccupancy({ nowMs }).length;
 
   db.setKv(
@@ -301,6 +308,7 @@ export async function runTickOnce(
     syncResults,
     dispatchResults,
     retryResults,
+    channelResults,
     activeOccupancies,
     lastError,
   };

@@ -28,6 +28,7 @@ import type {
 import { parseToolResponse } from '@/lib/utils';
 import { BoardView } from '@/components/BoardView';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
+import { ControlChannelDialog } from '@/components/ControlChannelDialog';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import { LogsView } from '@/components/LogsView';
 import { ModeSetupView } from '@/components/ModeSetupView';
@@ -92,6 +93,7 @@ export function App() {
   // Modals / Sheets
   const [bindTarget, setBindTarget] = React.useState<BindWindowTarget | null>(null);
   const [bindingWait, setBindingWait] = React.useState<BindingWaitState | null>(null);
+  const [channelTargetSub, setChannelTargetSub] = React.useState<SubscriptionConfig | null>(null);
   const [initFactoryRepo, setInitFactoryRepo] = React.useState('');
   const [editingSub, setEditingSub] = React.useState<SubscriptionConfig | null>(null);
 
@@ -681,6 +683,7 @@ export function App() {
                 })
               }
               onOpenBindDialog={(target) => setBindTarget(target)}
+              onOpenHumanChannel={(sub) => setChannelTargetSub(sub)}
               onOpenRoleSettings={(sub) => setEditingSub(sub)}
               onOpenCreateCustom={openCreateCustomRole}
             />
@@ -689,6 +692,9 @@ export function App() {
           <TabsContent value="logs" className="p-3">
             <LogsView
               state={state}
+              subscriptions={activeSubs}
+              channelCursors={state.channelCursors || []}
+              channelProviders={state.channelProviders || []}
               occupancies={activeOccupancies}
               dispatchLogs={activeLogs}
               onRefreshState={() => void refreshState()}
@@ -756,6 +762,17 @@ export function App() {
           handleSwitchWindowMode(target, 'bound', convId, convTitle)
         }
         onSwitchEphemeral={(target) => handleSwitchWindowMode(target, 'ephemeral')}
+      />
+
+      {/* Control Human Communication Channel Dialog */}
+      <ControlChannelDialog
+        subscription={channelTargetSub}
+        providers={state.channelProviders || []}
+        accounts={state.config.channelAccounts || []}
+        callUiTool={callUiTool}
+        onStateUpdated={applyNextState}
+        onClose={() => setChannelTargetSub(null)}
+        onSaved={(summary) => showToast(summary)}
       />
 
       {/* Factory v3 Initializer Dialog */}

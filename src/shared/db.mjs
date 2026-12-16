@@ -156,6 +156,36 @@ export class DispatchDb {
         value_json TEXT DEFAULT 'null',
         updated_at INTEGER DEFAULT 0
       );
+
+      CREATE TABLE IF NOT EXISTS channel_cursors (
+        subscription_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        cursor TEXT DEFAULT '',
+        last_poll_at INTEGER DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        updated_at INTEGER DEFAULT 0,
+        PRIMARY KEY (subscription_id, provider, channel_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS channel_messages (
+        subscription_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        thread_id TEXT DEFAULT '',
+        sender_id TEXT DEFAULT '',
+        sender_name TEXT DEFAULT '',
+        bot_id TEXT DEFAULT '',
+        is_bot INTEGER DEFAULT 0,
+        direction TEXT DEFAULT 'inbound',
+        text TEXT DEFAULT '',
+        raw_json TEXT DEFAULT '{}',
+        created_at_ms INTEGER DEFAULT 0,
+        PRIMARY KEY (subscription_id, provider, channel_id, message_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_messages_lookup
+        ON channel_messages (subscription_id, provider, channel_id, created_at_ms);
     `);
   }
 
@@ -938,13 +968,23 @@ export class DispatchDb {
   /**
    * Purge all cached Layer 1 & Layer 2 records for a removed repository.
    */
-  deleteRepoData(repo) {
+  deleteRepoData(repo, { subscriptionIds = [] } = {}) {
     const slug = String(repo || '').trim();
     if (!slug) {
       return { deletedItems: 0, deletedEvents: 0, deletedLogs: 0, deletedOccupancies: 0 };
     }
     this.conn.exec('BEGIN IMMEDIATE');
     try {
+      const linkedSubsRows = this.conn
+        .prepare('SELECT DISTINCT subscription_id FROM subscription_items WHERE repo = ?')
+        .all(slug);
+      const subIds = Array.from(
+        new Set([
+          ...linkedSubsRows.map((r) => r.subscription_id).filter(Boolean),
+          ...(Array.isArray(subscriptionIds) ? subscriptionIds.filter(Boolean) : []),
+        ])
+      );
+
       this.conn.prepare('DELETE FROM repos_sync_state WHERE repo = ?').run(slug);
       const itemsRes = this.conn.prepare('DELETE FROM repo_items WHERE repo = ?').run(slug);
       const eventsRes = this.conn.prepare('DELETE FROM repo_events WHERE repo = ?').run(slug);
@@ -952,6 +992,10 @@ export class DispatchDb {
       this.conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
       const occRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
       const logsRes = this.conn.prepare('DELETE FROM dispatch_log WHERE repo = ?').run(slug);
+      for (const sid of subIds) {
+        this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(sid);
+        this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(sid);
+      }
       this.conn.exec('COMMIT');
 
       const owners = this.getKv('active_pane_owners', null);
@@ -993,12 +1037,165 @@ export class DispatchDb {
       const sRes = this.conn.prepare('DELETE FROM subscription_items WHERE subscription_id = ?').run(subId);
       const eRes = this.conn.prepare('DELETE FROM label_epochs WHERE subscription_id = ?').run(subId);
       const oRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE subscription_id = ?').run(subId);
+      const cRes = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
+      const mRes = this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(subId);
       this.conn.exec('COMMIT');
-      return Number(sRes?.changes || 0) + Number(eRes?.changes || 0) + Number(oRes?.changes || 0);
+      return (
+        Number(sRes?.changes || 0) +
+        Number(eRes?.changes || 0) +
+        Number(oRes?.changes || 0) +
+        Number(cRes?.changes || 0) +
+        Number(mRes?.changes || 0)
+      );
     } catch (err) {
       this.conn.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  // ---------- External Human Channel State ----------
+  getChannelCursor(subscriptionId, provider, channelId) {
+    return (
+      this.conn
+        .prepare(
+          `SELECT * FROM channel_cursors WHERE subscription_id = ? AND provider = ? AND channel_id = ?`
+        )
+        .get(subscriptionId, provider, channelId) || {
+        subscription_id: subscriptionId,
+        provider,
+        channel_id: channelId,
+        cursor: '',
+        last_poll_at: 0,
+        last_error: '',
+        updated_at: 0,
+      }
+    );
+  }
+
+  upsertChannelCursor(subscriptionId, provider, channelId, patch = {}) {
+    const prev = this.getChannelCursor(subscriptionId, provider, channelId);
+    const nowMs = patch.nowMs ?? Date.now();
+    const next = {
+      subscription_id: subscriptionId,
+      provider,
+      channel_id: channelId,
+      cursor: patch.cursor !== undefined ? String(patch.cursor) : String(prev.cursor || ''),
+      last_poll_at:
+        patch.lastPollAt !== undefined ? Number(patch.lastPollAt) : Number(prev.last_poll_at || 0),
+      last_error:
+        patch.lastError !== undefined ? String(patch.lastError) : String(prev.last_error || ''),
+      updated_at: nowMs,
+    };
+    this.conn
+      .prepare(
+        `INSERT INTO channel_cursors (
+           subscription_id, provider, channel_id, cursor, last_poll_at, last_error, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(subscription_id, provider, channel_id) DO UPDATE SET
+           cursor = excluded.cursor,
+           last_poll_at = excluded.last_poll_at,
+           last_error = excluded.last_error,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        next.subscription_id,
+        next.provider,
+        next.channel_id,
+        next.cursor,
+        next.last_poll_at,
+        next.last_error,
+        next.updated_at
+      );
+    return next;
+  }
+
+  resetChannelCursor(subscriptionId) {
+    const subId = String(subscriptionId || '').trim();
+    if (!subId) return 0;
+    const res = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
+    return Number(res?.changes || 0);
+  }
+
+  listChannelCursors({ subscriptionId = '' } = {}) {
+    if (subscriptionId) {
+      return this.conn
+        .prepare('SELECT * FROM channel_cursors WHERE subscription_id = ? ORDER BY updated_at DESC')
+        .all(subscriptionId);
+    }
+    return this.conn.prepare('SELECT * FROM channel_cursors ORDER BY updated_at DESC').all();
+  }
+
+  upsertChannelMessages(subscriptionId, provider, channelId, messages = []) {
+    if (!Array.isArray(messages) || messages.length === 0) return 0;
+    const stmt = this.conn.prepare(
+      `INSERT INTO channel_messages (
+         subscription_id, provider, channel_id, message_id, thread_id,
+         sender_id, sender_name, bot_id, is_bot, direction, text, raw_json, created_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id, provider, channel_id, message_id) DO UPDATE SET
+         sender_name = excluded.sender_name,
+         text = excluded.text,
+         raw_json = excluded.raw_json`
+    );
+    let inserted = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const m of messages) {
+        stmt.run(
+          subscriptionId,
+          provider,
+          channelId,
+          String(m.messageId),
+          String(m.threadId || ''),
+          String(m.senderId || ''),
+          String(m.senderName || ''),
+          String(m.botId || ''),
+          m.isBot ? 1 : 0,
+          String(m.direction || 'inbound'),
+          String(m.text || ''),
+          JSON.stringify(m.raw || {}),
+          Number(m.createdAtMs || 0)
+        );
+        inserted++;
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return inserted;
+  }
+
+  listChannelMessages({ subscriptionId, provider = '', channelId = '', threadId = '', limit = 40 } = {}) {
+    const where = ['subscription_id = ?'];
+    const params = [subscriptionId];
+    if (provider) {
+      where.push('provider = ?');
+      params.push(provider);
+    }
+    if (channelId) {
+      where.push('channel_id = ?');
+      params.push(channelId);
+    }
+    if (threadId) {
+      where.push('(thread_id = ? OR message_id = ?)');
+      params.push(threadId, threadId);
+    }
+    const maxLimit = Math.max(1, Math.min(200, Number(limit) || 40));
+    params.push(maxLimit);
+    const rows = this.conn
+      .prepare(
+        `SELECT * FROM (
+           SELECT * FROM channel_messages WHERE ${where.join(' AND ')}
+           ORDER BY created_at_ms DESC, message_id DESC LIMIT ?
+         ) sub ORDER BY created_at_ms ASC, message_id ASC`
+      )
+      .all(...params);
+    return rows.map((r) => ({
+      ...r,
+      is_bot: Boolean(r.is_bot),
+      raw: parseJsonSafe(r.raw_json, {}),
+    }));
   }
 }
 

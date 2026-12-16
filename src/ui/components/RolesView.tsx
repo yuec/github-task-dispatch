@@ -2,6 +2,7 @@ import {
   Bot,
   CheckCircle2,
   Cpu,
+  MessageCircle,
   MoreHorizontal,
   Plus,
   RefreshCw,
@@ -26,6 +27,7 @@ interface RolesViewProps {
   bindingWait: BindingWaitState | null;
   onBindCurrentWindow: (sub: SubscriptionConfig, member?: PoolMemberConfig) => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
+  onOpenHumanChannel: (sub: SubscriptionConfig) => void;
   onOpenRoleSettings: (sub: SubscriptionConfig) => void;
   onOpenCreateCustom: () => void;
 }
@@ -37,6 +39,7 @@ export function RolesView({
   bindingWait,
   onBindCurrentWindow,
   onOpenBindDialog,
+  onOpenHumanChannel,
   onOpenRoleSettings,
   onOpenCreateCustom,
 }: RolesViewProps) {
@@ -230,6 +233,55 @@ export function RolesView({
                   </Button>
                 </div>
               )}
+
+              {/* Control-only opt-in External Human Channel Strip */}
+              {sub.role === 'control' && (() => {
+                const ch = sub.humanChannel;
+                const chEnabled = Boolean(ch?.enabled && ch?.provider && ch?.channelId);
+                const triggerLabel =
+                  ch?.triggerMode === 'all'
+                    ? '全部消息'
+                    : ch?.triggerMode === 'keyword'
+                      ? '关键词'
+                      : '@提及';
+                return (
+                  <div
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs ${
+                      chEnabled
+                        ? 'border-indigo-500/30 bg-indigo-500/5'
+                        : 'border-dashed border-border'
+                    }`}
+                  >
+                    {chEnabled && ch ? (
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <MessageCircle className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                        <Badge variant="info" className="shrink-0 uppercase">
+                          {ch.provider}
+                        </Badge>
+                        <span className="truncate font-medium">
+                          {ch.channelName ? `#${ch.channelName}` : ch.channelId}
+                        </span>
+                        <span className="shrink-0 text-[10px] text-muted-foreground">
+                          {triggerLabel}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] text-muted-foreground">
+                        <MessageCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">人类沟通: 仅本地对话</span>
+                      </div>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onOpenHumanChannel(sub)}
+                      className="shrink-0 bg-background"
+                    >
+                      {chEnabled ? '管理渠道' : '接入渠道'}
+                    </Button>
+                  </div>
+                );
+              })()}
 
               {sub.routeMode === 'pool' && (
                 <div className="space-y-1.5">

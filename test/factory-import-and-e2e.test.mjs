@@ -277,6 +277,10 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     assert.ok(toolNames.includes('gh_dispatch_import_factory'));
     assert.ok(toolNames.includes('gh_dispatch_apply_preset'));
     assert.ok(toolNames.includes('gh_dispatch_init_factory'));
+    assert.ok(toolNames.includes('gh_dispatch_channel_list_providers'));
+    assert.ok(toolNames.includes('gh_dispatch_channel_read'));
+    assert.ok(toolNames.includes('gh_dispatch_channel_send'));
+    assert.ok(toolNames.includes('ui_channel_save_account'));
     assert.ok(toolNames.includes('ui_pick_directory'));
     assert.ok(toolNames.includes('gh_dispatch_trigger'));
     assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
@@ -296,6 +300,9 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     assert.equal(openCall.result.isError, undefined);
     assert.equal(openCall.result.structuredContent.config.dispatchEnabled, false);
     assert.equal(typeof openCall.result.structuredContent.conversationTitles, 'object');
+    assert.ok(
+      openCall.result.structuredContent.channelProviders.some((p) => p.id === 'slack')
+    );
 
     // Preset + gh_dispatch_bind_conversation updates lastBindEvent reflected in ui_get_state
     await rpc(5, 'tools/call', {

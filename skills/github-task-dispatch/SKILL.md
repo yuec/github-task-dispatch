@@ -20,6 +20,11 @@ Use the `github-task-dispatch` MCP tools (`gh_dispatch_*` and `open_task_dispatc
    - Coder Window 2: `gh_dispatch_bind_conversation(subscriptionId="sub:owner__repo:worker-pool", memberId="worker-b")`
 4. **Enable Automatic Dispatch**: `dispatchEnabled` defaults to `false` for safety. Once bindings are verified, toggle it on via the UI header or `gh_dispatch_update_config(dispatchEnabled=true)`.
 
+## Control Human Communication Channel (Optional)
+
+- Configure external communication channels (currently **Slack**, extensible via `ChannelProviderRegistry`) selectively on `Control` roles from the UI or `gh_dispatch_channel_list_providers()`.
+- When Control needs to read discussion context or send an escalation/decision card to the configured channel, use `gh_dispatch_channel_read(...)` and `gh_dispatch_channel_send(..., dryRun=true)` before posting.
+
 ## Troubleshooting & Safety
 
 - Always preview with `gh_dispatch_trigger(..., dryRun=true)` before live testing a rule change.
