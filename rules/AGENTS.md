@@ -7,6 +7,13 @@ When you receive a local handshake message starting with `[GitHub Task Dispatch 
 2. Call `gh_dispatch_bind_conversation(subscriptionId, memberId?, conversationId="<value>")` once so this window is registered as the target conversation for that role.
 3. Reply briefly to the user confirming the window is bound. Do NOT post anything to GitHub.
 
+## Window Identify Handshake (`[GitHub Task Dispatch Identify]`)
+
+When you receive a local handshake message starting with `[GitHub Task Dispatch Identify]`:
+1. Read `ANTIGRAVITY_CONVERSATION_ID` from your runtime environment (run a fast read-only command such as `printenv ANTIGRAVITY_CONVERSATION_ID` if needed).
+2. Call `gh_dispatch_identify_window(conversationId="<value>")` once so the task dispatch panel knows which conversation window is active.
+3. Reply briefly to the user confirming the window is identified. Do NOT post anything to GitHub.
+
 ## Dispatched Task Execution (`[GitHub Task Dispatch -> <Unit>]`)
 
 Messages starting with `[GitHub Task Dispatch -> <Unit>]` and ending with `ref: repo=<owner/repo> number=<N> kind=<issue|pr> sub=<subscriptionId> unit=<Unit> slot=<slot> stage=<stage> event=<eventKey>` are local dispatch tasks routed to this Antigravity conversation by the GitHub Task Dispatch plugin:

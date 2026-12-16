@@ -12,12 +12,15 @@ import type {
   BindWindowTarget,
   BindingWaitState,
   DispatchLogItem,
-  PoolMemberConfig,
   SubscriptionConfig,
   TaskEvent,
   TaskItem,
 } from '@/types';
-import { computeSetupProgress } from '@/lib/status';
+import {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  computeSetupProgress,
+} from '@/lib/status';
 import { parseToolResponse } from '@/lib/utils';
 import { ActivityView } from '@/components/ActivityView';
 import { AppHeader } from '@/components/AppHeader';
@@ -31,6 +34,7 @@ import { RoleDetailSheet } from '@/components/RoleDetailSheet';
 import { TaskSheet } from '@/components/TaskSheet';
 import { TasksView } from '@/components/TasksView';
 import { TeamView } from '@/components/TeamView';
+import type { ThisWindowInfo } from '@/components/ThisWindowCard';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -81,6 +85,8 @@ export function App() {
   // Binding & setup dialogs
   const [bindTarget, setBindTarget] = React.useState<BindWindowTarget | null>(null);
   const [bindingWait, setBindingWait] = React.useState<BindingWaitState | null>(null);
+  const [identifyWait, setIdentifyWait] = React.useState<{ startedAt: number } | null>(null);
+  const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
   const [humanChannelSubId, setHumanChannelSubId] = React.useState<string>('');
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
 
@@ -205,13 +211,16 @@ export function App() {
     };
 
     app.onhostcontextchanged = (ctx) => {
+      setHostContext(ctx);
       applyHostTheme(ctx);
     };
 
     app
       .connect()
       .then(async () => {
-        applyHostTheme(app.getHostContext());
+        const ctx = app.getHostContext();
+        setHostContext(ctx);
+        applyHostTheme(ctx);
         const snapshot = await app.callServerTool({ name: 'ui_get_state', arguments: {} });
         const parsed = parseToolResponse<AppState>(snapshot);
         if (parsed?.config) {
@@ -289,6 +298,51 @@ export function App() {
       clearInterval(interval);
     };
   }, [bindingWait, callUiTool, applyNextState, toast]);
+
+  // Continuous 2s polling while waiting for current window identification
+  React.useEffect(() => {
+    if (!identifyWait) return;
+    let cancelled = false;
+
+    const checkIdentifyOnce = async () => {
+      if (cancelled) return;
+      if (Date.now() - identifyWait.startedAt >= 45_000) {
+        setIdentifyWait(null);
+        toast({
+          variant: 'destructive',
+          title: '识别本窗口超时',
+          description: '请确认当前对话已开启且未中断后重试',
+        });
+        return;
+      }
+      try {
+        const next = (await callUiTool('ui_get_state')) as AppState | null;
+        if (cancelled || !next?.config) return;
+        applyNextState(next);
+
+        const iw = next.identifiedWindow;
+        if (iw?.conversationId && Number(iw.identifiedAt || 0) >= identifyWait.startedAt) {
+          const title =
+            next.conversationTitles?.[iw.conversationId] || iw.conversationId.slice(0, 8);
+          setIdentifyWait(null);
+          toast({
+            title: '已识别本窗口',
+            description: `当前对话: ${title}`,
+          });
+        }
+      } catch {
+        // ignore transient poll errors while identify completes
+      }
+    };
+
+    const initialTimer = setTimeout(() => void checkIdentifyOnce(), 1200);
+    const interval = setInterval(() => void checkIdentifyOnce(), 2000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [identifyWait, callUiTool, applyNextState, toast]);
 
   const refreshGithubRepos = React.useCallback(async () => {
     setGhReposLoading(true);
@@ -468,28 +522,28 @@ export function App() {
     }
   }, [activeRepo, callUiTool, applyNextState, toast]);
 
-  const buildRoleBindTarget = React.useCallback(
-    (sub: SubscriptionConfig): BindWindowTarget => ({
-      subscriptionId: sub.id,
-      memberId: '',
-      label: sub.name,
-      currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
-      currentConvId: sub.conversationId || '',
-    }),
-    []
-  );
-
-  const buildMemberBindTarget = React.useCallback(
-    (sub: SubscriptionConfig, member: PoolMemberConfig): BindWindowTarget => ({
-      subscriptionId: sub.id,
-      memberId: member.memberId,
-      label: member.unit,
-      currentMode:
-        member.windowMode === 'ephemeral' && !member.conversationId ? 'ephemeral' : 'bound',
-      currentConvId: member.conversationId || '',
-    }),
-    []
-  );
+  const thisWindow = React.useMemo<ThisWindowInfo>(() => {
+    if (state?.currentConversationId) {
+      return { convId: state.currentConversationId, source: 'host', identifiedAt: 0 };
+    }
+    const hc = (hostContext || appRef.current?.getHostContext()) as
+      | Record<string, unknown>
+      | undefined;
+    const rawHc = hc?.conversationId ?? hc?.['com.google.antigravity/conversationId'];
+    const fromHostCtx = typeof rawHc === 'string' ? rawHc.trim() : '';
+    if (fromHostCtx) {
+      return { convId: fromHostCtx, source: 'host', identifiedAt: 0 };
+    }
+    const iw = state?.identifiedWindow;
+    if (iw?.conversationId) {
+      return {
+        convId: iw.conversationId,
+        source: 'identified',
+        identifiedAt: Number(iw.identifiedAt || 0),
+      };
+    }
+    return { convId: '', source: '', identifiedAt: 0 };
+  }, [state?.currentConversationId, state?.identifiedWindow, hostContext]);
 
   const handleSwitchWindowMode = React.useCallback(
     async (
@@ -526,11 +580,87 @@ export function App() {
     [callUiTool, applyNextState, toast]
   );
 
+  const handleUnbind = React.useCallback(
+    async (target: BindWindowTarget) => {
+      const sub = (state?.config.subscriptions || []).find((s) => s.id === target.subscriptionId);
+      if (!sub) return;
+      setErrorMsg('');
+      setBusyMsg('解除绑定...');
+      try {
+        const nextSub = structuredClone(sub);
+        if (target.memberId) {
+          const member = nextSub.poolMembers.find((m) => m.memberId === target.memberId);
+          if (member) {
+            member.conversationId = '';
+            member.windowMode = 'bound';
+          }
+        } else {
+          nextSub.conversationId = '';
+        }
+        const res = await callUiTool('ui_save_subscription', { subscription: nextSub });
+        if (res?.state) applyNextState(res.state as AppState);
+        toast(`已解除 ${target.label} 的窗口绑定`);
+      } catch (err: any) {
+        const msg = err?.message || '解除窗口绑定失败';
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '解除失败', description: msg });
+      } finally {
+        setBusyMsg('');
+      }
+    },
+    [state?.config.subscriptions, callUiTool, applyNextState, toast]
+  );
+
+  const handleSwitchThisWindowRole = React.useCallback(
+    async (from: BindWindowTarget | null, to: BindWindowTarget) => {
+      if (!thisWindow.convId) return;
+      if (from) {
+        await handleUnbind(from);
+      }
+      await handleSwitchWindowMode(to, 'bound', thisWindow.convId);
+    },
+    [thisWindow.convId, handleUnbind, handleSwitchWindowMode]
+  );
+
+  const startIdentifyWindow = React.useCallback(async () => {
+    setErrorMsg('');
+    const app = appRef.current;
+    if (!app) {
+      toast({ variant: 'destructive', title: '无法识别本窗口', description: '当前不在活跃对话中，无法识别' });
+      return;
+    }
+    try {
+      const identifyText = [
+        '[GitHub Task Dispatch Identify] 请识别当前 Antigravity 对话窗口。',
+        '请立即获取环境变量 ANTIGRAVITY_CONVERSATION_ID 的值，然后调用一次 MCP 工具 gh_dispatch_identify_window(conversationId="<该值>")，最后简短回复已识别即可（不要发评论到 GitHub）。',
+      ].join('\n');
+      const sendRes = await app.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: identifyText }],
+      });
+      if (!sendRes?.isError) {
+        setIdentifyWait({ startedAt: Date.now() });
+        toast({
+          title: '已向当前对话发送识别指令',
+          description: '等待当前对话自动上报身份...',
+        });
+        return;
+      }
+    } catch {
+      // Not inside an active conversation pane
+    }
+    toast({
+      variant: 'destructive',
+      title: '无法识别本窗口',
+      description: '当前不在活跃对话中，无法识别',
+    });
+  }, [toast]);
+
   const startBindCurrentHandshake = React.useCallback(
     async (target: BindWindowTarget) => {
       setErrorMsg('');
-      if (state?.currentConversationId) {
-        await handleSwitchWindowMode(target, 'bound', state.currentConversationId);
+      if (thisWindow.source === 'host' && thisWindow.convId) {
+        await handleSwitchWindowMode(target, 'bound', thisWindow.convId);
         return;
       }
 
@@ -568,7 +698,7 @@ export function App() {
       setBindTarget(target);
       toast('当前不在活跃对话中，请从列表选择一个已有对话');
     },
-    [state?.currentConversationId, handleSwitchWindowMode, toast]
+    [thisWindow, handleSwitchWindowMode, toast]
   );
 
   const openCreateCustomRole = React.useCallback(() => {
@@ -972,6 +1102,13 @@ export function App() {
               <TeamView
                 subscriptions={activeSubs}
                 bindingWait={bindingWait}
+                thisWindow={thisWindow}
+                conversationTitles={state.conversationTitles || {}}
+                identifying={Boolean(identifyWait)}
+                onIdentify={() => void startIdentifyWindow()}
+                onUnbind={handleUnbind}
+                onSwitchRole={handleSwitchThisWindowRole}
+                onBindThisWindow={(to) => handleSwitchThisWindowRole(null, to)}
                 onOpenRoleDetail={(sub) => {
                   setNewRoleDraft(null);
                   setDetailSubId(sub.id);
@@ -1083,6 +1220,7 @@ export function App() {
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={bindingWait}
+        thisWindowConvId={thisWindow.convId}
         activeTab={detailTab}
         onTabChange={setDetailTab}
         onClose={() => {
@@ -1090,6 +1228,7 @@ export function App() {
           setDetailSubId('');
         }}
         onOpenBindDialog={(target) => setBindTarget(target)}
+        onUnbind={handleUnbind}
         onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
         onSaveSub={handleSaveSub}
         onDeleteSub={handleDeleteSub}

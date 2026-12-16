@@ -284,6 +284,7 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     assert.ok(toolNames.includes('ui_pick_directory'));
     assert.ok(toolNames.includes('gh_dispatch_trigger'));
     assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
+    assert.ok(toolNames.includes('gh_dispatch_identify_window'));
 
     const openTool = toolsRes.result.tools.find((t) => t.name === 'open_task_dispatch');
     assert.equal(openTool._meta.ui.resourceUri, 'ui://task-dispatch/app.html');
@@ -327,6 +328,74 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
       stateCall.result.structuredContent.lastBindEvent?.subscriptionId,
       'sub:acme__smoke-bind:control'
     );
+  } finally {
+    child.kill('SIGTERM');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('gh_dispatch_identify_window records identifiedWindow and ui_get_state exposes it', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-identify-'));
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GTD_NO_SIDECAR_AUTOSTART: '1',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(t);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-harness', version: '1.0.0' },
+    });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+    const targetUuid = '11111111-2222-3333-4444-555555555555';
+    const identifyCall = await rpc(2, 'tools/call', {
+      name: 'gh_dispatch_identify_window',
+      arguments: { conversationId: targetUuid },
+    });
+    assert.equal(identifyCall.result.isError, undefined);
+    assert.equal(identifyCall.result.structuredContent.conversationId, targetUuid);
+
+    const stateCall = await rpc(3, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: {},
+    });
+    assert.equal(stateCall.result.isError, undefined);
+    assert.equal(stateCall.result.structuredContent.identifiedWindow?.conversationId, targetUuid);
+    assert.ok(Number(stateCall.result.structuredContent.identifiedWindow?.identifiedAt) > 0);
   } finally {
     child.kill('SIGTERM');
     fs.rmSync(dataDir, { recursive: true, force: true });

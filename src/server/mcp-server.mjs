@@ -307,6 +307,7 @@ function buildUiState(
     workspaceContext,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
     lastBindEvent: db.getKv('last_bind_event', null),
+    identifiedWindow: db.getKv('identified_window', null),
     channelProviders: listChannelProviders(),
     channelCursors,
     channelRuntimeStatus,
@@ -835,6 +836,10 @@ server.registerTool(
       },
       Date.now()
     );
+    if (windowMode !== 'ephemeral' && convId) {
+      const now = Date.now();
+      db.setKv('identified_window', { conversationId: convId, identifiedAt: now }, now);
+    }
     if (res.config.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
       await drainChannelInbox(db, res.config, { subscriptionId: res.subscription.id }).catch(() => {});
     }
@@ -849,6 +854,34 @@ server.registerTool(
       windowMode === 'ephemeral'
         ? `Switched ${res.member?.unit || res.subscription.unit} to automatic new window mode (ephemeral)`
         : `Bound ${convId} -> ${res.member?.unit || res.subscription.unit} (${res.subscription.id})`
+    );
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_identify_window',
+  {
+    title: 'Identify Current Window',
+    description:
+      'Record the current Antigravity conversationId so the task dispatch sidebar knows which chat window is open beside it.',
+    inputSchema: {
+      conversationId: z
+        .string()
+        .optional()
+        .describe('Current Antigravity conversation ID (ANTIGRAVITY_CONVERSATION_ID).'),
+    },
+  },
+  async (args, extra) => {
+    const convId = extractCallConversationId(extra, args?.conversationId);
+    if (!convId) {
+      throw new Error('Could not detect conversationId; pass conversationId explicitly.');
+    }
+    const db = getSharedDb();
+    const now = Date.now();
+    db.setKv('identified_window', { conversationId: convId, identifiedAt: now }, now);
+    return jsonToolResponse(
+      { conversationId: convId },
+      `Identified current window ${convId}`
     );
   }
 );
@@ -1456,6 +1489,9 @@ server.registerTool(
       },
       boundAt
     );
+    if (windowMode !== 'ephemeral' && convId && !args?.conversationId) {
+      db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
+    }
     if (saved.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
       await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
     }

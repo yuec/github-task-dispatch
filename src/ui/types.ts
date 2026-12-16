@@ -326,6 +326,7 @@ export interface AppState {
   workspaceContext: WorkspaceContext | null;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
+  identifiedWindow?: { conversationId: string; identifiedAt: number } | null;
   channelProviders?: ChannelProviderMeta[];
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;

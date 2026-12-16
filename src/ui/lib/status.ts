@@ -1,5 +1,6 @@
 import type {
   BindingWaitState,
+  BindWindowTarget,
   ChannelAccountConfig,
   ChannelRuntimeStatus,
   PoolMemberConfig,
@@ -176,6 +177,56 @@ export function computeSetupProgress(
     remainingCount: 0,
     nextAction: null,
   };
+}
+
+export function buildRoleBindTarget(sub: SubscriptionConfig): BindWindowTarget {
+  return {
+    subscriptionId: sub.id,
+    memberId: '',
+    label: sub.name,
+    currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
+    currentConvId: sub.conversationId || '',
+  };
+}
+
+export function buildMemberBindTarget(
+  sub: SubscriptionConfig,
+  member: PoolMemberConfig
+): BindWindowTarget {
+  return {
+    subscriptionId: sub.id,
+    memberId: member.memberId,
+    label: member.unit,
+    currentMode:
+      member.windowMode === 'ephemeral' && !member.conversationId ? 'ephemeral' : 'bound',
+    currentConvId: member.conversationId || '',
+  };
+}
+
+export interface WindowAssignment {
+  sub: SubscriptionConfig;
+  member?: PoolMemberConfig;
+  label: string;
+}
+
+export function findWindowAssignments(
+  subs: SubscriptionConfig[],
+  convId: string
+): WindowAssignment[] {
+  if (!convId) return [];
+  const results: WindowAssignment[] = [];
+  for (const sub of subs) {
+    if (sub.routeMode === 'pool') {
+      for (const m of sub.poolMembers || []) {
+        if (m.conversationId === convId) {
+          results.push({ sub, member: m, label: `${sub.name} / ${m.unit}` });
+        }
+      }
+    } else if (sub.conversationId === convId) {
+      results.push({ sub, label: sub.name });
+    }
+  }
+  return results;
 }
 
 export function getChannelRuntimeBadge(

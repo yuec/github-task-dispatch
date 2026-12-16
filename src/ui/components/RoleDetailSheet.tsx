@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { Cpu, MessageCircle, Monitor } from 'lucide-react';
 import type {
   BindingWaitState,
@@ -5,9 +6,23 @@ import type {
   OccupancyItem,
   SubscriptionConfig,
 } from '@/types';
-import { getRoleReadiness } from '@/lib/status';
+import {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  getRoleReadiness,
+} from '@/lib/status';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -36,10 +51,12 @@ interface RoleDetailSheetProps {
   occupancies: OccupancyItem[];
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
+  thisWindowConvId?: string;
   activeTab: 'overview' | 'settings';
   onTabChange: (tab: 'overview' | 'settings') => void;
   onClose: () => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
+  onUnbind: (target: BindWindowTarget) => Promise<void> | void;
   onOpenHumanChannel: (sub: SubscriptionConfig) => void;
   onSaveSub: (sub: SubscriptionConfig) => Promise<void>;
   onDeleteSub: (subscriptionId: string) => Promise<void>;
@@ -51,14 +68,18 @@ export function RoleDetailSheet({
   occupancies,
   conversationTitles,
   bindingWait,
+  thisWindowConvId = '',
   activeTab,
   onTabChange,
   onClose,
   onOpenBindDialog,
+  onUnbind,
   onOpenHumanChannel,
   onSaveSub,
   onDeleteSub,
 }: RoleDetailSheetProps) {
+  const [confirmUnbind, setConfirmUnbind] = React.useState<BindWindowTarget | null>(null);
+  const [unbinding, setUnbinding] = React.useState(false);
   const isNewRole = Boolean(sub && !sub.id);
   const readiness = sub ? getRoleReadiness(sub, bindingWait) : null;
   const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
@@ -133,6 +154,9 @@ export function RoleDetailSheet({
                             <ItemContent>
                               <ItemTitle>
                                 <span>{m.unit}</span>
+                                {thisWindowConvId && m.conversationId === thisWindowConvId && (
+                                  <Badge variant="info">本窗口</Badge>
+                                )}
                                 <Badge
                                   variant={
                                     busyOcc.length >= m.maxConcurrent ? 'warning' : 'success'
@@ -159,21 +183,35 @@ export function RoleDetailSheet({
                               </ItemDescription>
                             </ItemContent>
                             <ItemActions>
-                              <Button
-                                size="xs"
-                                variant={needsBind ? 'default' : 'outline'}
-                                onClick={() =>
-                                  onOpenBindDialog({
-                                    subscriptionId: sub.id,
-                                    memberId: m.memberId,
-                                    label: m.unit,
-                                    currentMode: isEphemMember ? 'ephemeral' : 'bound',
-                                    currentConvId: m.conversationId,
-                                  })
-                                }
-                              >
-                                {needsBind ? '绑定' : '更换'}
-                              </Button>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="xs"
+                                  variant={needsBind ? 'default' : 'outline'}
+                                  onClick={() =>
+                                    onOpenBindDialog({
+                                      subscriptionId: sub.id,
+                                      memberId: m.memberId,
+                                      label: m.unit,
+                                      currentMode: isEphemMember ? 'ephemeral' : 'bound',
+                                      currentConvId: m.conversationId,
+                                    })
+                                  }
+                                >
+                                  {needsBind ? '绑定' : '更换'}
+                                </Button>
+                                {isBoundMember && (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    disabled={unbinding}
+                                    onClick={() =>
+                                      setConfirmUnbind(buildMemberBindTarget(sub, m))
+                                    }
+                                  >
+                                    解除
+                                  </Button>
+                                )}
+                              </div>
                             </ItemActions>
                           </Item>
                         );
@@ -198,6 +236,9 @@ export function RoleDetailSheet({
                                       ? '固定对话窗口'
                                       : '待绑定接收窗口'}
                             </span>
+                            {thisWindowConvId && sub.conversationId === thisWindowConvId && (
+                              <Badge variant="info">本窗口</Badge>
+                            )}
                           </ItemTitle>
                           <ItemDescription>
                             {bindingWait?.subscriptionId === sub.id && !bindingWait.memberId ? (
@@ -216,25 +257,37 @@ export function RoleDetailSheet({
                         </ItemContent>
                         {(sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral') && (
                           <ItemActions>
-                            <Button
-                              size="xs"
-                              variant={
-                                sub.routeMode === 'per-role' && !sub.conversationId
-                                  ? 'default'
-                                  : 'outline'
-                              }
-                              onClick={() =>
-                                onOpenBindDialog({
-                                  subscriptionId: sub.id,
-                                  memberId: '',
-                                  label: sub.name,
-                                  currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
-                                  currentConvId: sub.conversationId,
-                                })
-                              }
-                            >
-                              更换
-                            </Button>
+                            <div className="flex items-center gap-1">
+                              <Button
+                                size="xs"
+                                variant={
+                                  sub.routeMode === 'per-role' && !sub.conversationId
+                                    ? 'default'
+                                    : 'outline'
+                                }
+                                onClick={() =>
+                                  onOpenBindDialog({
+                                    subscriptionId: sub.id,
+                                    memberId: '',
+                                    label: sub.name,
+                                    currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
+                                    currentConvId: sub.conversationId,
+                                  })
+                                }
+                              >
+                                更换
+                              </Button>
+                              {sub.routeMode === 'per-role' && Boolean(sub.conversationId) && (
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  disabled={unbinding}
+                                  onClick={() => setConfirmUnbind(buildRoleBindTarget(sub))}
+                                >
+                                  解除
+                                </Button>
+                              )}
+                            </div>
                           </ItemActions>
                         )}
                       </Item>
@@ -319,6 +372,35 @@ export function RoleDetailSheet({
           </Tabs>
         )}
       </SheetContent>
+
+      <AlertDialog
+        open={Boolean(confirmUnbind)}
+        onOpenChange={(open) => !open && setConfirmUnbind(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>解除窗口绑定？</AlertDialogTitle>
+            <AlertDialogDescription>
+              解除后「{confirmUnbind?.label}」将变为待绑定状态，需要重新绑定或设为自动新开窗口。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (!confirmUnbind) return;
+                const target = confirmUnbind;
+                setConfirmUnbind(null);
+                setUnbinding(true);
+                Promise.resolve(onUnbind(target)).finally(() => setUnbinding(false));
+              }}
+            >
+              确认解除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </Sheet>
   );
 }
