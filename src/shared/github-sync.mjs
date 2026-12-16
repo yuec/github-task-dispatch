@@ -353,11 +353,21 @@ export async function fetchRemoteFactoryConfig(
   factoryConfigPath = 'factory/config.json',
   { execFn = execFileAsync } = {}
 ) {
-  const { stdout } = await runGh(
-    ['api', `/repos/${repo}/contents/${factoryConfigPath}`, '-H', 'Accept: application/vnd.github.raw'],
-    { execFn }
-  );
-  return JSON.parse(stdout);
+  try {
+    const { stdout } = await runGh(
+      ['api', `/repos/${repo}/contents/${factoryConfigPath}`, '-H', 'Accept: application/vnd.github.raw'],
+      { execFn }
+    );
+    return JSON.parse(stdout);
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || err || '');
+    if (/\b404\b|Not Found/i.test(msg)) {
+      throw new Error(
+        `仓库 ${repo} 未找到 ${factoryConfigPath}（HTTP 404）。该仓库未初始化 Factory v3 编排配置，如需监控请点「添加」作为普通仓库接入。`
+      );
+    }
+    throw err;
+  }
 }
 
 export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync } = {}) {

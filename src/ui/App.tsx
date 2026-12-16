@@ -120,6 +120,8 @@ export function App() {
   const [newRepoSlug, setNewRepoSlug] = React.useState<string>('');
   const [showAddRepo, setShowAddRepo] = React.useState<boolean>(false);
   const [showRepoPicker, setShowRepoPicker] = React.useState<boolean>(false);
+  const repoPickerAutoInitRef = React.useRef<boolean>(false);
+  const ghRepoFilterRef = React.useRef<HTMLInputElement | null>(null);
   const [ghRepos, setGhRepos] = React.useState<Array<{ nameWithOwner: string; description: string; isPrivate: boolean; updatedAt: string }>>([]);
   const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
   const [ghRepoQuery, setGhRepoQuery] = React.useState<string>('');
@@ -394,16 +396,16 @@ export function App() {
   }, [callUiTool]);
 
   React.useEffect(() => {
-    if (
-      tab === 'roles' &&
-      state &&
-      state.config.repos.length === 0 &&
-      !ghReposFetched &&
-      !ghReposLoading
-    ) {
-      void loadGithubRepos();
+    if (tab === 'roles' && state) {
+      if (state.config.repos.length === 0 && !repoPickerAutoInitRef.current) {
+        repoPickerAutoInitRef.current = true;
+        setShowRepoPicker(true);
+      }
+      if (!ghReposFetched && !ghReposLoading && (showRepoPicker || state.config.repos.length === 0)) {
+        void loadGithubRepos();
+      }
     }
-  }, [tab, state, ghReposFetched, ghReposLoading, loadGithubRepos]);
+  }, [tab, state, showRepoPicker, ghReposFetched, ghReposLoading, loadGithubRepos]);
 
   const handleSaveSubscription = async (sub: SubscriptionConfig) => {
     setErrorMsg('');
@@ -453,7 +455,7 @@ export function App() {
 
   const ws = state.workspaceContext;
   const repoNeedsImport = Boolean(
-    ws?.repo &&
+    ws?.hasFactoryConfig &&
       !(state.config.subscriptions || []).some((s) => s.repo === ws.repo)
   );
 
@@ -557,19 +559,12 @@ export function App() {
         </div>
       )}
 
-      {repoNeedsImport && (
+      {tab !== 'roles' && repoNeedsImport && (
         <div className="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs">
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-sky-500" />
             <span>
-              检测到当前工作区 <strong>{ws!.repo}</strong>
-              {ws!.hasFactoryConfig ? (
-                <>
-                  {' '}含 <code>factory/config.json</code>
-                </>
-              ) : (
-                '（可从远端主分支尝试导入 factory/config.json）'
-              )}
+              检测到当前工作区 <strong>{ws!.repo}</strong> 含 <code>factory/config.json</code>
             </span>
           </div>
           <button
@@ -757,7 +752,7 @@ export function App() {
             {/* Quick Actions Bar */}
             <div className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-lg p-3">
               <div className="flex flex-wrap items-center gap-2">
-                {ws?.repo && (
+                {repoNeedsImport && ws && (
                   <button
                     onClick={() => handleImportFactory(ws.localPath, ws.repo)}
                     className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
@@ -771,12 +766,19 @@ export function App() {
                   onClick={() => {
                     const next = !showRepoPicker;
                     setShowRepoPicker(next);
-                    if (next && !ghReposFetched) void loadGithubRepos();
+                    if (next) {
+                      if (!ghReposFetched) void loadGithubRepos();
+                      setTimeout(() => ghRepoFilterRef.current?.focus(), 30);
+                    }
                   }}
-                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition ${
+                    showRepoPicker
+                      ? 'gtd-card border-blue-500/60 text-blue-600 dark:text-sky-400'
+                      : 'bg-blue-600 text-white hover:bg-blue-700'
+                  }`}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  <span>从 GitHub 选择仓库</span>
+                  <span>{showRepoPicker ? '收起 GitHub 仓库列表' : '从 GitHub 选择仓库'}</span>
                 </button>
 
                 <button
@@ -860,7 +862,7 @@ export function App() {
               </div>
             )}
 
-            {(showRepoPicker || (state.config.repos.length === 0 && state.config.subscriptions.length === 0)) && (
+            {showRepoPicker && (
               <div className="gtd-panel space-y-2.5 rounded-lg p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -871,19 +873,29 @@ export function App() {
                       含个人、协作者及组织仓库（例如含 factory/config.json 的项目仓可点「导入 Factory v3」直接生成 5 角色 + Worker 池）
                     </div>
                   </div>
-                  <button
-                    onClick={loadGithubRepos}
-                    disabled={ghReposLoading}
-                    className="gtd-card inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${ghReposLoading ? 'animate-spin' : ''}`} />
-                    <span>刷新列表</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={loadGithubRepos}
+                      disabled={ghReposLoading}
+                      className="gtd-card inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${ghReposLoading ? 'animate-spin' : ''}`} />
+                      <span>刷新列表</span>
+                    </button>
+                    <button
+                      onClick={() => setShowRepoPicker(false)}
+                      className="gtd-card rounded p-1 opacity-70 hover:opacity-100"
+                      title="收起列表"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="relative flex items-center">
                   <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 opacity-50" />
                   <input
+                    ref={ghRepoFilterRef}
                     type="text"
                     value={ghRepoQuery}
                     onChange={(e) => setGhRepoQuery(e.target.value)}
@@ -935,19 +947,21 @@ export function App() {
                               )}
                             </div>
                             <div className="flex shrink-0 items-center gap-1.5">
-                              <button
-                                onClick={() => handleImportFactory(undefined, r.nameWithOwner)}
-                                disabled={Boolean(busyMsg)}
-                                className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40"
-                              >
-                                导入 Factory v3
-                              </button>
+                              {!(ws && r.nameWithOwner === ws.repo && !ws.hasFactoryConfig) && (
+                                <button
+                                  onClick={() => handleImportFactory(undefined, r.nameWithOwner)}
+                                  disabled={Boolean(busyMsg)}
+                                  className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                                >
+                                  导入 Factory v3
+                                </button>
+                              )}
                               <button
                                 onClick={() => handleAddRepo(r.nameWithOwner)}
                                 disabled={already || Boolean(busyMsg)}
                                 className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80 disabled:opacity-40"
                               >
-                                添加
+                                {already ? '已添加' : '添加'}
                               </button>
                             </div>
                           </div>

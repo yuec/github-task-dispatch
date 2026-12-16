@@ -75,13 +75,31 @@ export async function detectWorkspaceRepo(targetPath = process.cwd(), { execFn =
   if (!repo) return null;
 
   const factoryConfigPath = path.join(rootDir, 'factory', 'config.json');
-  const hasFactoryConfig = fs.existsSync(factoryConfigPath) && fs.statSync(factoryConfigPath).isFile();
+  let hasFactoryConfig = fs.existsSync(factoryConfigPath) && fs.statSync(factoryConfigPath).isFile();
+  let resolvedFactoryPath = hasFactoryConfig ? factoryConfigPath : '';
+
+  if (!hasFactoryConfig) {
+    const gitBin = resolveGitBin();
+    for (const refSpec of ['origin/main:factory/config.json', 'main:factory/config.json']) {
+      try {
+        await execFn(gitBin, ['-C', rootDir, 'cat-file', '-e', refSpec], {
+          encoding: 'utf8',
+          timeout: 1500,
+        });
+        hasFactoryConfig = true;
+        resolvedFactoryPath = refSpec;
+        break;
+      } catch {
+        // ref does not contain factory/config.json
+      }
+    }
+  }
 
   return {
     localPath: rootDir,
     repo,
     hasFactoryConfig,
-    factoryConfigPath: hasFactoryConfig ? factoryConfigPath : '',
+    factoryConfigPath: resolvedFactoryPath,
     detectedAt: Date.now(),
   };
 }
@@ -105,6 +123,25 @@ export async function importFactoryConfig(
       if (probed) {
         detectedLocal = probed.localPath;
         if (!resolvedRepo) resolvedRepo = probed.repo;
+      }
+    }
+  }
+
+  if (!factoryJson && detectedLocal) {
+    const gitBin = resolveGitBin();
+    const gitExec = execFn || execFileAsync;
+    for (const refSpec of ['origin/main:factory/config.json', 'main:factory/config.json']) {
+      try {
+        const out = await gitExec(gitBin, ['-C', detectedLocal, 'show', refSpec], {
+          encoding: 'utf8',
+          timeout: 2000,
+        });
+        if (out?.stdout) {
+          factoryJson = JSON.parse(out.stdout);
+          break;
+        }
+      } catch {
+        // fallback to GitHub API below
       }
     }
   }

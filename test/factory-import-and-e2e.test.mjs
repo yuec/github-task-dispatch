@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { runWorkspaceHook } from '../scripts/workspace-hook.mjs';
 import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
-import { listAccessibleRepos } from '../src/shared/github-sync.mjs';
+import { listAccessibleRepos, fetchRemoteFactoryConfig } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
-import { importFactoryConfig } from '../src/shared/workspace.mjs';
+import { detectWorkspaceRepo, importFactoryConfig } from '../src/shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -343,4 +343,22 @@ test('listAccessibleRepos fetches owner/collaborator/org repos and workspace-hoo
     db.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('fetchRemoteFactoryConfig maps 404 to friendly message and detectWorkspaceRepo marks plain repos false', async () => {
+  await assert.rejects(
+    () =>
+      fetchRemoteFactoryConfig('acme/no-factory', 'factory/config.json', {
+        execFn: async () => {
+          const err = new Error('gh: Not Found (HTTP 404)');
+          err.stderr = 'gh: Not Found (HTTP 404)';
+          throw err;
+        },
+      }),
+    /未找到 factory\/config\.json（HTTP 404）/
+  );
+
+  const info = await detectWorkspaceRepo(PROJECT_ROOT);
+  assert.equal(info.repo, 'yuec/github-task-dispatch');
+  assert.equal(info.hasFactoryConfig, false);
 });
