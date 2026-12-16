@@ -1,3 +1,51 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export function validateExternalHttpUrl(value) {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > 32_768 ||
+    !/^https?:\/\/[^/\s]/i.test(value) ||
+    /[\\\x00-\x1f\x7f]/.test(value)
+  ) {
+    return '';
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (!parsed.hostname || parsed.username || parsed.password) return '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+export async function openInSystemBrowser(
+  value,
+  { platform = process.platform, runFileFn = execFileAsync } = {}
+) {
+  const href = validateExternalHttpUrl(String(value || '').trim());
+  if (!href) return false;
+  const options = { timeout: 10_000, windowsHide: true };
+  try {
+    if (platform === 'darwin') {
+      await runFileFn('/usr/bin/open', ['-u', href], options);
+    } else if (platform === 'win32') {
+      await runFileFn('rundll32.exe', ['url.dll,FileProtocolHandler', href], options);
+    } else if (platform === 'linux') {
+      await runFileFn('xdg-open', [href], options);
+    } else {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function listLocalConversations({
   fetchFn = globalThis.fetch,
   pageSize = 30,

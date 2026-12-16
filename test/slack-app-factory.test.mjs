@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { openInSystemBrowser, validateExternalHttpUrl } from '../src/shared/antigravity.mjs';
 import {
   SLACK_APP_FACTORY_ERROR_KV,
   SLACK_APP_FACTORY_SECRET_KEY,
@@ -590,9 +591,10 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
     assert.ok(names.includes('ui_channel_save_app_factory'));
     assert.ok(names.includes('ui_channel_create_slack_app'));
     assert.ok(names.includes('ui_channel_oauth_status'));
+    assert.ok(names.includes('ui_open_external_url'));
     const ghTools = names.filter((n) => n.startsWith('gh_dispatch_'));
     assert.equal(ghTools.length > 0, true);
-    assert.equal(ghTools.some((n) => n.includes('factory_token') || n.includes('oauth')), false);
+    assert.equal(ghTools.some((n) => n.includes('factory_token') || n.includes('oauth') || n.includes('open_external')), false);
 
     const saveFactoryRes = await client.rpc(3, 'tools/call', {
       name: 'ui_channel_save_app_factory',
@@ -644,8 +646,67 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, preserves gh_dispatch_*
     const savedCfg = loadConfig(env.cfgPath);
     assert.equal(JSON.stringify(savedCfg).includes('xoxe-mock-mcp-ref'), false);
     assert.equal(savedCfg.channelAccounts[0].appId, 'A_MCP_001');
+
+    const badOpenRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_open_external_url',
+      arguments: { url: 'javascript:alert(1)' },
+    });
+    assert.equal(badOpenRes.result?.isError, true);
   } finally {
     await client.close();
     env.cleanup();
   }
+});
+
+test('Factory 8: validateExternalHttpUrl & openInSystemBrowser safely invoke platform launcher', async () => {
+  assert.equal(validateExternalHttpUrl('https://api.slack.com/apps'), 'https://api.slack.com/apps');
+  assert.equal(
+    validateExternalHttpUrl('https://github.com/acme/repo/issues/1'),
+    'https://github.com/acme/repo/issues/1'
+  );
+  assert.equal(validateExternalHttpUrl('javascript:alert(1)'), '');
+  assert.equal(validateExternalHttpUrl('file:///etc/passwd'), '');
+  assert.equal(validateExternalHttpUrl('https://user:pass@api.slack.com/apps'), '');
+  assert.equal(validateExternalHttpUrl('https://api.slack.com/apps\\bad'), '');
+  assert.equal(validateExternalHttpUrl('https://api.slack.com/apps\nbad'), '');
+
+  const invocations = [];
+  const mockRun = async (bin, args) => {
+    invocations.push({ bin, args });
+  };
+
+  assert.equal(
+    await openInSystemBrowser('https://api.slack.com/apps', {
+      platform: 'darwin',
+      runFileFn: mockRun,
+    }),
+    true
+  );
+  assert.equal(
+    await openInSystemBrowser('https://api.slack.com/apps', {
+      platform: 'linux',
+      runFileFn: mockRun,
+    }),
+    true
+  );
+  assert.equal(
+    await openInSystemBrowser('https://api.slack.com/apps', {
+      platform: 'win32',
+      runFileFn: mockRun,
+    }),
+    true
+  );
+  assert.equal(
+    await openInSystemBrowser('javascript:alert(1)', {
+      platform: 'darwin',
+      runFileFn: mockRun,
+    }),
+    false
+  );
+
+  assert.deepEqual(invocations, [
+    { bin: '/usr/bin/open', args: ['-u', 'https://api.slack.com/apps'] },
+    { bin: 'xdg-open', args: ['https://api.slack.com/apps'] },
+    { bin: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', 'https://api.slack.com/apps'] },
+  ]);
 });

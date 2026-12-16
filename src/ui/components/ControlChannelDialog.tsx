@@ -100,6 +100,7 @@ interface ControlChannelDialogProps {
   channelPollIntervalSec?: number;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (nextState: AppState) => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onClose: () => void;
   onSaved: (summary: string) => void;
 }
@@ -137,10 +138,21 @@ export function ControlChannelDialog({
   channelPollIntervalSec = 5,
   callUiTool,
   onStateUpdated,
+  onOpenExternalUrl,
   onClose,
   onSaved,
 }: ControlChannelDialogProps) {
   const initialChannel = subscription?.humanChannel;
+
+  const openHref = (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
+    if (!url) return;
+    e.preventDefault();
+    if (onOpenExternalUrl) {
+      void onOpenExternalUrl(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   // Dual-mode state
   const [mode, setMode] = React.useState<'wizard' | 'manage'>('wizard');
@@ -825,7 +837,10 @@ export function ControlChannelDialog({
                     href={`https://api.slack.com/apps/${selectedAccount.appId}/oauth`}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex shrink-0 items-center gap-1 text-primary hover:underline"
+                    onClick={(e) =>
+                      openHref(e, `https://api.slack.com/apps/${selectedAccount.appId}/oauth`)
+                    }
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-primary hover:underline"
                   >
                     <span>App 设置</span>
                     <ExternalLink className="h-3 w-3" />
@@ -884,7 +899,10 @@ export function ControlChannelDialog({
                       href={onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
                       target="_blank"
                       rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                      onClick={(e) =>
+                        openHref(e, onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
                     >
                       <span>前往 api.slack.com/apps 页面底部 Generate Token</span>
                       <ExternalLink className="h-3 w-3" />
@@ -1084,7 +1102,8 @@ export function ControlChannelDialog({
                           href={oauthStatus.authorizeUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                          onClick={(e) => openHref(e, oauthStatus.authorizeUrl)}
+                          className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           <span>前往 Slack 一键授权</span>
@@ -1118,7 +1137,8 @@ export function ControlChannelDialog({
                           href={createdManualApp.installPageUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                          onClick={(e) => openHref(e, createdManualApp.installPageUrl)}
+                          className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
                           <span>1. 打开 Slack 安装到工作区并复制 Bot Token</span>
@@ -1128,7 +1148,8 @@ export function ControlChannelDialog({
                             href={createdManualApp.socketTokenPageUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                            onClick={(e) => openHref(e, createdManualApp.socketTokenPageUrl)}
+                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
                           >
                             <ExternalLink className="h-3.5 w-3.5" />
                             <span>生成 App-Level Token (connections:write)</span>
@@ -1263,7 +1284,8 @@ export function ControlChannelDialog({
                           href={onboardingUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground hover:bg-muted"
+                          onClick={(e) => openHref(e, onboardingUrl)}
+                          className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground hover:bg-muted"
                         >
                           <ExternalLink className="h-3 w-3 shrink-0" />
                           <span>{onboarding.createAppLabel || '打开预填 Manifest 创建页'}</span>
@@ -1635,7 +1657,10 @@ export function ControlChannelDialog({
                         href={`https://api.slack.com/apps/${selectedAccount.appId}/oauth`}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                        onClick={(e) =>
+                          openHref(e, `https://api.slack.com/apps/${selectedAccount.appId}/oauth`)
+                        }
+                        className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
                       >
                         <span>App 后台</span>
                         <ExternalLink className="h-3 w-3" />

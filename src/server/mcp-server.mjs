@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { listLocalConversations } from '../shared/antigravity.mjs';
+import { listLocalConversations, openInSystemBrowser } from '../shared/antigravity.mjs';
 import {
   SLACK_PENDING_APP_PREFIX,
   createSlackBotApp,
@@ -2342,6 +2342,34 @@ server.registerTool(
         workspaceContext,
       }),
     });
+  }
+);
+
+server.registerTool(
+  'ui_open_external_url',
+  {
+    title: 'UI Open External URL in System Browser',
+    description:
+      'App-only helper to open a validated http/https URL in the user default system browser.',
+    inputSchema: {
+      url: z.string().min(1).max(32768),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const opened = await openInSystemBrowser(args.url);
+    if (!opened) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: '无法使用系统浏览器打开链接，请确认链接为合法的 http/https 地址',
+          },
+        ],
+      };
+    }
+    return jsonToolResponse({ opened: true, url: args.url }, 'opened');
   }
 );
 

@@ -46,6 +46,7 @@ interface TaskSheetProps {
   onChangeTriggerSlot: (slot: string) => void;
   onClose: () => void;
   onRefreshTask: (task: TaskItem) => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onTriggerDispatch: (dryRun: boolean) => Promise<void>;
   onPostComment: (body: string) => Promise<boolean>;
 }
@@ -63,6 +64,7 @@ export function TaskSheet({
   onChangeTriggerSlot,
   onClose,
   onRefreshTask,
+  onOpenExternalUrl,
   onTriggerDispatch,
   onPostComment,
 }: TaskSheetProps) {
@@ -127,6 +129,11 @@ export function TaskSheet({
                           href={task.html_url}
                           target="_blank"
                           rel="noreferrer"
+                          onClick={(e) => {
+                            if (!onOpenExternalUrl || !task.html_url) return;
+                            e.preventDefault();
+                            void onOpenExternalUrl(task.html_url);
+                          }}
                           aria-label="在 GitHub 打开"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />

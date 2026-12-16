@@ -111,6 +111,52 @@ export function App() {
     return parseToolResponse(res);
   }, []);
 
+  const openExternalUrl = React.useCallback(
+    async (rawUrl: string): Promise<boolean> => {
+      const url = String(rawUrl || '').trim();
+      if (!url) return false;
+      try {
+        await callUiTool('ui_open_external_url', { url });
+        return true;
+      } catch {
+        // Fallback to MCP host openLink
+      }
+      try {
+        const app = appRef.current;
+        if (app && typeof app.openLink === 'function') {
+          const res = await app.openLink({ url });
+          if (!res?.isError) return true;
+        }
+      } catch {
+        // Fallback to window.open
+      }
+      try {
+        if (window.open(url, '_blank', 'noopener,noreferrer')) return true;
+      } catch {
+        // Fallback to clipboard copy
+      }
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(url);
+          toast({
+            title: '已复制链接',
+            description: '未能直接拉起系统浏览器，请在浏览器中粘贴打开',
+          });
+          return false;
+        }
+      } catch {
+        // Clipboard unavailable
+      }
+      toast({
+        variant: 'destructive',
+        title: '无法打开外部链接',
+        description: url,
+      });
+      return false;
+    },
+    [callUiTool, toast]
+  );
+
   const applyHostTheme = React.useCallback((ctx?: McpUiHostContext) => {
     if (!ctx) return;
     if (ctx.theme) applyDocumentTheme(ctx.theme);
@@ -1167,6 +1213,7 @@ export function App() {
         channelPollIntervalSec={state.config.channelPollIntervalSec || 5}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
+        onOpenExternalUrl={openExternalUrl}
         onClose={() => setHumanChannelSubId('')}
         onSaved={(summary) => toast({ title: '渠道配置已更新', description: summary })}
       />
@@ -1262,6 +1309,7 @@ export function App() {
           setDryRunResult(null);
         }}
         onRefreshTask={(t) => void loadTaskDetails(t, true)}
+        onOpenExternalUrl={openExternalUrl}
         onTriggerDispatch={handleTriggerDispatch}
         onPostComment={handlePostComment}
       />
