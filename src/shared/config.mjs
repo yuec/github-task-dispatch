@@ -40,10 +40,17 @@ function normalizeStringArray(arr, { lower = false } = {}) {
 export function normalizePoolMember(raw = {}, idx = 0) {
   const unit = String(raw.unit || raw.id || `Worker-${idx + 1}`).trim();
   const memberId = String(raw.memberId || unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')).trim();
+  const convId = normalizeConversationId(raw.conversationId);
+  const rawWindowMode = String(raw.windowMode || '').trim();
+  const windowMode =
+    rawWindowMode === 'ephemeral' || rawWindowMode === 'bound'
+      ? rawWindowMode
+      : 'bound';
   return {
     memberId: memberId || `worker-${idx + 1}`,
     unit,
-    conversationId: normalizeConversationId(raw.conversationId),
+    windowMode,
+    conversationId: convId,
     model: String(raw.model || 'inherit').trim() || 'inherit',
     fallbackModels: normalizeStringArray(raw.fallbackModels),
     modelFamily: String(raw.modelFamily || '').trim(),
@@ -108,6 +115,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
     id,
     repo,
     name: String(raw.name || unit).trim(),
+    description: String(raw.description || '').trim(),
     unit,
     role,
     enabled: raw.enabled !== false,
@@ -256,15 +264,17 @@ export function removeSubscription(cfg, subscriptionId) {
 
 export function bindConversation(
   cfg,
-  { subscriptionId, memberId = '', conversationId, model, fallbackModels }
+  { subscriptionId, memberId = '', conversationId = '', windowMode = '', model, fallbackModels }
 ) {
   const next = normalizeConfig(cfg);
   const sub = next.subscriptions.find((s) => s.id === String(subscriptionId || '').trim());
   if (!sub) {
     throw new Error(`Subscription not found: ${subscriptionId}`);
   }
-  const cleanConvId = normalizeConversationId(conversationId);
-  if (!cleanConvId) {
+
+  const targetMode = String(windowMode || '').trim();
+  const cleanConvId = targetMode === 'ephemeral' ? '' : normalizeConversationId(conversationId);
+  if (targetMode !== 'ephemeral' && !cleanConvId) {
     throw new Error('Invalid conversationId');
   }
 
@@ -285,7 +295,13 @@ export function bindConversation(
           : `No pool member available in subscription ${sub.id}`
       );
     }
-    member.conversationId = cleanConvId;
+    if (targetMode === 'ephemeral') {
+      member.windowMode = 'ephemeral';
+      member.conversationId = '';
+    } else {
+      member.windowMode = 'bound';
+      member.conversationId = cleanConvId;
+    }
     if (model) member.model = String(model).trim();
     if (Array.isArray(fallbackModels)) {
       member.fallbackModels = normalizeStringArray(fallbackModels);
@@ -293,7 +309,15 @@ export function bindConversation(
     return { config: next, subscription: sub, member };
   }
 
-  sub.conversationId = cleanConvId;
+  if (targetMode === 'ephemeral') {
+    sub.routeMode = 'ephemeral';
+    sub.conversationId = '';
+  } else {
+    sub.conversationId = cleanConvId;
+    if (sub.routeMode === 'ephemeral') {
+      sub.routeMode = 'per-role';
+    }
+  }
   if (model) sub.model = String(model).trim();
   if (Array.isArray(fallbackModels)) {
     sub.fallbackModels = normalizeStringArray(fallbackModels);

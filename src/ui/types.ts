@@ -4,6 +4,7 @@ export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | '
 export interface PoolMemberConfig {
   memberId: string;
   unit: string;
+  windowMode?: 'ephemeral' | 'bound';
   conversationId: string;
   model: string;
   fallbackModels: string[];
@@ -30,6 +31,7 @@ export interface SubscriptionConfig {
   id: string;
   repo: string;
   name: string;
+  description?: string;
   unit: string;
   role: RoleKind;
   enabled: boolean;

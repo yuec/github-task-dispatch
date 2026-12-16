@@ -347,3 +347,85 @@ test('cross-repo worker-a occupancy is isolated by subscription_id and Best-of-2
     cleanup();
   }
 });
+
+test('pool members in ephemeral windowMode dispatch via new-conversation without conversationId and enforce backpressure', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = {
+      ...makeWorkerPoolSub(),
+      id: 'sub:ephem-pool',
+      poolMembers: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'pro',
+          modelFamily: 'gemini',
+          capabilities: ['cap:worker-a'],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-b',
+          unit: 'Worker-B',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'flash',
+          modelFamily: 'claude-or-codex',
+          capabilities: ['cap:worker-b'],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    };
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [sub],
+    });
+    const now = Date.now();
+    for (const [num, prio] of [
+      [201, 'P0'],
+      [202, 'P1'],
+      [203, 'P2'],
+    ]) {
+      db.upsertRepoItem(
+        {
+          repo: 'acme/app',
+          number: num,
+          kind: 'issue',
+          title: `Ephem pool task ${num}`,
+          state: 'open',
+          labels: ['stage:work', prio],
+          stage: 'stage:work',
+          priority: prio,
+          priority_rank: prio === 'P0' ? 0 : prio === 'P1' ? 1 : 2,
+          updated_at_ms: now + num,
+        },
+        now
+      );
+    }
+
+    let createdCount = 0;
+    const cmds = [];
+    const execFn = async (_bin, args) => {
+      createdCount++;
+      cmds.push(args[0]);
+      return {
+        stdout: JSON.stringify({ conversationId: `ephem-conv-${createdCount}` }),
+        stderr: '',
+      };
+    };
+
+    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: now, execFn });
+    assert.deepEqual(cmds, ['new-conversation', 'new-conversation']);
+    assert.equal(
+      res.dispatched.find((d) => d.number === 203)?.status,
+      'queued_busy'
+    );
+    assert.equal(db.countActiveOccupancyForSubscription('sub:ephem-pool', now), 2);
+  } finally {
+    cleanup();
+  }
+});

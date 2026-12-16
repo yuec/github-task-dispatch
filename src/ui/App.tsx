@@ -63,6 +63,14 @@ const PRIORITY_BADGE: Record<string, string> = {
   P3: 'bg-slate-500 text-white',
 };
 
+const ROLE_DESC_FALLBACK: Record<string, string> = {
+  control: '项目总控：负责需求澄清、阻塞排查、人工审批卡点与合并队列。建议绑定到你的常驻总控对话窗口。',
+  planner: '需求拆分师：将需求拆解为边界清晰的开发切片，补齐 P0-P3 优先级与验收标准。推荐按任务自动新开窗口（免绑定）。',
+  sensor: '测试先行守卫：在业务开发前先编写红灯自动化验收测试，防止实现跑偏。推荐按任务自动新开窗口（免绑定）。',
+  worker: '编码执行池：自动选空闲 Coder 抢锁、开独立 worktree 编码提 PR；Best-of-2 自动派发异构双 Coder 并行出双方案。',
+  judge: '独立异构裁判：PR 通过 CI 后独立核验代码、测试与截图，通过即推进合并队列，不通过自动打回返工。推荐按任务自动新开窗口（免绑定）。',
+};
+
 function parseToolResponse<T = any>(res: any): T {
   if (res?.structuredContent) return res.structuredContent as T;
   const text = res?.content?.[0]?.text;
@@ -126,8 +134,19 @@ export function App() {
   const [ghRepoQuery, setGhRepoQuery] = React.useState<string>('');
   const [ghReposFetched, setGhReposFetched] = React.useState<boolean>(false);
 
-  // Subscription editor modal
+  // Subscription editor & conversation picker state
   const [editingSub, setEditingSub] = React.useState<SubscriptionConfig | null>(null);
+  const [pickConvTarget, setPickConvTarget] = React.useState<{
+    subscriptionId: string;
+    memberId: string;
+    label: string;
+  } | null>(null);
+  const [localConvs, setLocalConvs] = React.useState<
+    Array<{ id: string; title: string; runState: string }>
+  >([]);
+  const [localConvsLoading, setLocalConvsLoading] = React.useState<boolean>(false);
+  const [localConvsAvailable, setLocalConvsAvailable] = React.useState<boolean | null>(null);
+  const [manualConvInput, setManualConvInput] = React.useState<string>('');
 
   // Log expanded preview
   const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
@@ -302,19 +321,93 @@ export function App() {
     }
   };
 
-  const handleBindCurrentWindow = async (subscriptionId: string, memberId = '') => {
+  const handleSwitchWindowMode = async (
+    subscriptionId: string,
+    windowMode: 'ephemeral' | 'bound',
+    memberId = '',
+    conversationId = ''
+  ) => {
     setErrorMsg('');
     try {
       const res = await callUiTool('ui_bind_conversation', {
         subscriptionId,
         memberId,
-        conversationId: state?.currentConversationId || undefined,
+        windowMode,
+        conversationId: conversationId || undefined,
       });
       if (res?.state) setState(res.state);
-      showToast(`已绑定当前窗口 -> ${memberId || subscriptionId}`);
+      showToast(
+        windowMode === 'ephemeral'
+          ? '已设为「按任务自动新开窗口（免绑定）」'
+          : `已绑定窗口 -> ${memberId || subscriptionId}`
+      );
     } catch (err: any) {
-      setErrorMsg(err?.message || '请确保在 Antigravity 会话面板打开，或点击编辑手动填入 conversationId');
+      setErrorMsg(err?.message || '切换窗口模式失败');
     }
+  };
+
+  const openConversationPicker = async (
+    subscriptionId: string,
+    memberId = '',
+    label = ''
+  ) => {
+    setPickConvTarget({ subscriptionId, memberId, label });
+    setManualConvInput('');
+    setLocalConvsLoading(true);
+    try {
+      const res = await callUiTool('ui_list_conversations', {});
+      setLocalConvsAvailable(Boolean(res?.available));
+      setLocalConvs(Array.isArray(res?.conversations) ? res.conversations : []);
+    } catch {
+      setLocalConvsAvailable(false);
+      setLocalConvs([]);
+    } finally {
+      setLocalConvsLoading(false);
+    }
+  };
+
+  const handleBindCurrentWindow = async (
+    subscriptionId: string,
+    memberId = '',
+    unitLabel = ''
+  ) => {
+    setErrorMsg('');
+    if (state?.currentConversationId) {
+      await handleSwitchWindowMode(
+        subscriptionId,
+        'bound',
+        memberId,
+        state.currentConversationId
+      );
+      return;
+    }
+
+    // No pre-detected conversationId: send handshake message into active conversation pane
+    const app = appRef.current;
+    if (app) {
+      try {
+        const handshakeText = [
+          `[GitHub Task Dispatch Bind] 请将当前 Antigravity 对话绑定为 ${unitLabel || memberId || subscriptionId} 的接收窗口。`,
+          `请立即获取环境变量 ANTIGRAVITY_CONVERSATION_ID 的值，然后调用一次 MCP 工具 gh_dispatch_bind_conversation(subscriptionId="${subscriptionId}"${memberId ? `, memberId="${memberId}"` : ''}, conversationId="<该值>")，最后简短回复已绑定即可（不要发评论到 GitHub）。`,
+        ].join('\n');
+        const sendRes = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: handshakeText }],
+        });
+        if (!sendRes?.isError) {
+          showToast('已向当前对话发送自动绑定指令，等待数秒自动生效...');
+          setTimeout(() => void refreshState(), 2500);
+          setTimeout(() => void refreshState(), 6000);
+          return;
+        }
+      } catch {
+        // Host declined or not in an active conversation (e.g. New Conversation screen)
+      }
+    }
+
+    // Graceful fallback: open conversation picker instead of failing with a red error
+    await openConversationPicker(subscriptionId, memberId, unitLabel || subscriptionId);
+    showToast('当前页不是已开始的对话窗口，请从列表选择已有窗口或先开启对话');
   };
 
   const handleTriggerDispatch = async (dryRun: boolean) => {
@@ -456,7 +549,14 @@ export function App() {
   const unboundSlotsCount = state.config.subscriptions.reduce((acc, s) => {
     if (!s.enabled) return acc;
     if (s.routeMode === 'per-role') return acc + (s.conversationId ? 0 : 1);
-    if (s.routeMode === 'pool') return acc + s.poolMembers.filter((m) => m.enabled && !m.conversationId).length;
+    if (s.routeMode === 'pool') {
+      return (
+        acc +
+        s.poolMembers.filter(
+          (m) => m.enabled && m.windowMode !== 'ephemeral' && !m.conversationId
+        ).length
+      );
+    }
     return acc;
   }, 0);
   const step2Done =
@@ -467,7 +567,7 @@ export function App() {
         s.routeMode === 'ephemeral' ||
         s.routeMode === 'notify-only' ||
         s.routeMode === 'active-pane' ||
-        s.poolMembers.some((m) => Boolean(m.conversationId))
+        s.poolMembers.some((m) => m.windowMode === 'ephemeral' || Boolean(m.conversationId))
     );
   const step3Done = step1Done && step2Done && state.config.dispatchEnabled;
   const setupIncomplete = !step1Done || !step2Done || !step3Done;
@@ -1032,7 +1132,7 @@ export function App() {
 
             {state.config.subscriptions.length > 0 && unboundSlotsCount > 0 && (
               <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs">
-                第 2 步：还有 <strong>{unboundSlotsCount}</strong> 个角色/Worker 未绑定窗口。切到对应 Antigravity 对话窗口，点击下方卡片的「绑定当前窗口」即可。
+                第 2 步：有 <strong>{unboundSlotsCount}</strong> 个固定角色窗口待绑定（其余「自动新开窗口」角色免绑定即可用）。若想固定到某窗口，切到该对话点击「绑定当前窗口」，或点「改用自动新开」。
               </div>
             )}
 
@@ -1044,26 +1144,38 @@ export function App() {
                   ...sub.rules.anyLabels,
                   ...sub.rules.wakeAgentIds.map((w) => `wake:${w}`),
                 ];
+                const roleDesc = sub.description || ROLE_DESC_FALLBACK[sub.role] || '';
                 return (
                   <div key={sub.id} className="gtd-card flex flex-col gap-2.5 rounded-lg p-3">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <Bot className="h-4 w-4 text-blue-500" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Bot className="h-4 w-4 shrink-0 text-blue-500" />
                           <span className="font-semibold">{sub.name}</span>
                           <span className="rounded px-1.5 py-0.5 text-[10px] font-medium" style={{ background: 'var(--gtd-bg-elevated)' }}>
-                            {sub.routeMode}
+                            {sub.routeMode === 'ephemeral'
+                              ? '自动新开窗口'
+                              : sub.routeMode === 'pool'
+                                ? '多人池调度'
+                                : sub.routeMode === 'per-role'
+                                  ? '固定窗口'
+                                  : sub.routeMode}
                           </span>
                           {!sub.enabled && (
                             <span className="rounded bg-slate-500/20 px-1.5 py-0.5 text-[10px]">已禁用</span>
                           )}
                         </div>
-                        <div className="mt-0.5 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                          {sub.repo} | {ruleHighlights.length > 0 ? ruleHighlights.join(', ') : '未设触发规则'}
+                        {roleDesc && (
+                          <div className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--gtd-fg)' }}>
+                            {roleDesc}
+                          </div>
+                        )}
+                        <div className="mt-1 text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                          {sub.repo} | 触发: {ruleHighlights.length > 0 ? ruleHighlights.join(', ') : '未设触发规则'}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
+                      <div className="flex shrink-0 items-center gap-1">
                         <button
                           onClick={() => setEditingSub(structuredClone(sub))}
                           className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80"
@@ -1082,18 +1194,56 @@ export function App() {
                       </div>
                     </div>
 
-                    {/* Window bindings */}
-                    {sub.routeMode === 'per-role' && (
-                      <div className="gtd-panel flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs">
-                        <div className="truncate font-mono text-[11px]">
-                          {sub.conversationId ? `已绑: ${sub.conversationId.slice(0, 18)}` : '未绑定窗口'}
+                    {/* Window bindings: ephemeral auto-open vs fixed bound */}
+                    {sub.routeMode === 'ephemeral' && (
+                      <div className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs">
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-300">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>来活自动新开独立窗口（免绑定）</span>
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => openConversationPicker(sub.id, '', sub.name)}
+                            className="gtd-card rounded px-2 py-0.5 text-[11px] hover:opacity-80"
+                          >
+                            选已有窗口
+                          </button>
+                          <button
+                            onClick={() => handleBindCurrentWindow(sub.id, '', sub.name)}
+                            className="gtd-card rounded px-2 py-0.5 text-[11px] hover:opacity-80"
+                          >
+                            改绑当前窗口
+                          </button>
                         </div>
-                        <button
-                          onClick={() => handleBindCurrentWindow(sub.id)}
-                          className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
-                        >
-                          绑定当前窗口
-                        </button>
+                      </div>
+                    )}
+
+                    {sub.routeMode === 'per-role' && (
+                      <div className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs">
+                        <div className="truncate font-mono text-[11px]">
+                          {sub.conversationId ? `✓ 已绑窗口: ${sub.conversationId.slice(0, 14)}...` : '待绑定常驻窗口'}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => openConversationPicker(sub.id, '', sub.name)}
+                            className="gtd-card rounded px-2 py-0.5 text-[11px] hover:opacity-80"
+                          >
+                            选窗口
+                          </button>
+                          <button
+                            onClick={() => handleSwitchWindowMode(sub.id, 'ephemeral')}
+                            className="gtd-card rounded px-2 py-0.5 text-[11px] hover:opacity-80"
+                            title="无需绑定固定对话，每次任务自动新开"
+                          >
+                            自动新开
+                          </button>
+                          <button
+                            onClick={() => handleBindCurrentWindow(sub.id, '', sub.name)}
+                            className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
+                          >
+                            绑定当前窗口
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -1103,13 +1253,14 @@ export function App() {
                           const busyOcc = state.occupancies.filter(
                             (o) => o.subscription_id === sub.id && o.member_id === m.memberId
                           );
+                          const isEphemMember = m.windowMode === 'ephemeral' && !m.conversationId;
                           return (
                             <div
                               key={m.memberId}
                               className="gtd-panel flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs"
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5 font-medium">
+                                <div className="flex flex-wrap items-center gap-1.5 font-medium">
                                   <Cpu className="h-3.5 w-3.5 text-indigo-500" />
                                   <span>{m.unit}</span>
                                   <span
@@ -1123,17 +1274,46 @@ export function App() {
                                       ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
                                       : `空闲 (${busyOcc.length}/${m.maxConcurrent})`}
                                   </span>
+                                  {m.modelFamily && (
+                                    <span className="text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                                      {m.modelFamily}
+                                    </span>
+                                  )}
                                 </div>
-                                <div className="truncate font-mono text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                                  {m.conversationId ? `已绑: ${m.conversationId.slice(0, 18)}` : '未绑定会话 ID'}
+                                <div className="truncate text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                                  {isEphemMember
+                                    ? '✓ 自动按任务新开窗口（免绑定）'
+                                    : m.conversationId
+                                      ? `✓ 固定窗口: ${m.conversationId.slice(0, 14)}...`
+                                      : '待绑定窗口'}
                                 </div>
                               </div>
-                              <button
-                                onClick={() => handleBindCurrentWindow(sub.id, m.memberId)}
-                                className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white hover:bg-blue-700"
-                              >
-                                绑定当前窗口
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  onClick={() => openConversationPicker(sub.id, m.memberId, m.unit)}
+                                  className="gtd-card rounded px-1.5 py-0.5 text-[10px] hover:opacity-80"
+                                >
+                                  选窗口
+                                </button>
+                                {!isEphemMember && (
+                                  <button
+                                    onClick={() => handleSwitchWindowMode(sub.id, 'ephemeral', m.memberId)}
+                                    className="gtd-card rounded px-1.5 py-0.5 text-[10px] hover:opacity-80"
+                                  >
+                                    自动新开
+                                  </button>
+                                )}
+                                <button
+                                  onClick={() => handleBindCurrentWindow(sub.id, m.memberId, m.unit)}
+                                  className={`rounded px-2 py-0.5 text-[11px] ${
+                                    isEphemMember
+                                      ? 'gtd-card hover:opacity-80'
+                                      : 'bg-blue-600 text-white hover:bg-blue-700'
+                                  }`}
+                                >
+                                  绑定当前窗口
+                                </button>
+                              </div>
                             </div>
                           );
                         })}
@@ -1478,6 +1658,100 @@ export function App() {
         </div>
       )}
 
+      {/* Conversation Picker Modal */}
+      {pickConvTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3">
+          <div className="gtd-card flex max-h-[85vh] w-full max-w-md flex-col rounded-lg shadow-xl">
+            <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--gtd-border)' }}>
+              <span className="font-semibold">为「{pickConvTarget.label || pickConvTarget.subscriptionId}」选择接收窗口</span>
+              <button onClick={() => setPickConvTarget(null)}>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-auto p-4 text-xs">
+              <div className="gtd-panel flex items-center justify-between gap-2 rounded-md p-2.5">
+                <div>
+                  <div className="font-medium">推荐：来活自动新开独立窗口（免绑定）</div>
+                  <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    每个任务自动创建独立干净对话，上下文不串台
+                  </div>
+                </div>
+                <button
+                  onClick={async () => {
+                    const target = pickConvTarget;
+                    setPickConvTarget(null);
+                    await handleSwitchWindowMode(target.subscriptionId, 'ephemeral', target.memberId);
+                  }}
+                  className="shrink-0 rounded bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700"
+                >
+                  启用自动新开
+                </button>
+              </div>
+
+              <div>
+                <div className="mb-1.5 font-semibold">或绑定到已有的 Antigravity 对话：</div>
+                {localConvsLoading ? (
+                  <div className="py-3 text-center" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    正在读取本地对话列表...
+                  </div>
+                ) : localConvsAvailable && localConvs.length > 0 ? (
+                  <div className="max-h-52 space-y-1.5 overflow-auto">
+                    {localConvs.map((c) => (
+                      <button
+                        key={c.id}
+                        onClick={async () => {
+                          const target = pickConvTarget;
+                          setPickConvTarget(null);
+                          await handleSwitchWindowMode(target.subscriptionId, 'bound', target.memberId, c.id);
+                        }}
+                        className="gtd-panel flex w-full items-center justify-between gap-2 rounded px-2.5 py-2 text-left hover:border-blue-500/60"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-medium">{c.title}</div>
+                          <div className="truncate font-mono text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                            {c.id}
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded bg-blue-600 px-2 py-0.5 text-[11px] text-white">
+                          绑定
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-2 rounded border p-2.5" style={{ borderColor: 'var(--gtd-border)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                      在左侧进入目标对话并打开右侧面板点「绑定当前窗口」，或直接把该对话发一句「绑定到 {pickConvTarget.label || pickConvTarget.subscriptionId}」即可自动完成；也可在此手动粘贴对话 ID：
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        value={manualConvInput}
+                        onChange={(e) => setManualConvInput(e.target.value)}
+                        placeholder="粘贴会话 UUID..."
+                        className="gtd-input flex-1 rounded px-2 py-1 font-mono text-xs"
+                      />
+                      <button
+                        disabled={!manualConvInput.trim()}
+                        onClick={async () => {
+                          const target = pickConvTarget;
+                          const val = manualConvInput.trim();
+                          setPickConvTarget(null);
+                          await handleSwitchWindowMode(target.subscriptionId, 'bound', target.memberId, val);
+                        }}
+                        className="rounded bg-blue-600 px-2.5 py-1 text-xs font-medium text-white disabled:opacity-40"
+                      >
+                        绑定
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Subscription Editor Modal */}
       {editingSub && (
         <SubscriptionModal
@@ -1570,6 +1844,16 @@ function SubscriptionModal({
               />
             </label>
           </div>
+
+          <label className="block space-y-1">
+            <span>角色能力说明</span>
+            <input
+              value={form.description || ''}
+              onChange={(e) => setForm({ ...form, description: e.target.value })}
+              className="gtd-input w-full rounded px-2 py-1"
+              placeholder="简要介绍该角色负责哪些任务"
+            />
+          </label>
 
           {form.routeMode === 'per-role' && (
             <label className="block space-y-1">
@@ -1706,6 +1990,7 @@ function SubscriptionModal({
                         {
                           memberId: `worker-${form.poolMembers.length + 1}`,
                           unit: `Worker-${form.poolMembers.length + 1}`,
+                          windowMode: 'ephemeral',
                           conversationId: '',
                           model: 'inherit',
                           fallbackModels: ['flash'],
@@ -1745,11 +2030,30 @@ function SubscriptionModal({
                     />
                   </div>
                   <div className="flex gap-1.5">
+                    <select
+                      value={m.windowMode || (m.conversationId ? 'bound' : 'ephemeral')}
+                      onChange={(e) =>
+                        updateMember(idx, {
+                          windowMode: e.target.value as 'ephemeral' | 'bound',
+                          ...(e.target.value === 'ephemeral' ? { conversationId: '' } : {}),
+                        })
+                      }
+                      className="gtd-input rounded px-1.5 py-0.5 text-[11px]"
+                    >
+                      <option value="ephemeral">自动新开</option>
+                      <option value="bound">固定窗口</option>
+                    </select>
                     <input
                       value={m.conversationId}
-                      onChange={(e) => updateMember(idx, { conversationId: e.target.value })}
-                      placeholder="Conversation ID"
-                      className="gtd-input flex-1 rounded px-1.5 py-0.5 font-mono"
+                      onChange={(e) =>
+                        updateMember(idx, {
+                          conversationId: e.target.value,
+                          windowMode: e.target.value.trim() ? 'bound' : m.windowMode,
+                        })
+                      }
+                      placeholder={m.windowMode === 'ephemeral' ? '免绑定 (自动新开)' : 'Conversation ID'}
+                      disabled={m.windowMode === 'ephemeral'}
+                      className="gtd-input flex-1 rounded px-1.5 py-0.5 font-mono disabled:opacity-50"
                     />
                     <input
                       value={m.capabilities.join(', ')}

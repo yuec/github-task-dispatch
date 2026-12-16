@@ -253,9 +253,12 @@ export function selectDispatchTargets(
       continue;
     }
 
-    // 3. Find eligible idle pool members
+    // 3. Find eligible idle pool members (either ephemeral auto-new-window or bound conversationId)
     const enabledBound = allMembers.filter(
-      (m) => m.enabled !== false && m.conversationId && hasRequiredCapabilities(m, requiredCaps)
+      (m) =>
+        m.enabled !== false &&
+        (m.windowMode === 'ephemeral' || Boolean(m.conversationId)) &&
+        hasRequiredCapabilities(m, requiredCaps)
     );
 
     if (enabledBound.length === 0) {
@@ -324,13 +327,14 @@ export function selectDispatchTargets(
       takenFamiliesOnItem.add(String(chosen.modelFamily).toLowerCase());
     }
 
+    const useEphemeral = chosen.windowMode === 'ephemeral' || !chosen.conversationId;
     targets.push({
       status: 'ready',
       slot,
-      routeMode: 'pool',
+      routeMode: useEphemeral ? 'ephemeral' : 'pool',
       unit: chosen.unit,
       memberId: chosen.memberId,
-      conversationId: chosen.conversationId,
+      conversationId: useEphemeral ? '' : chosen.conversationId,
       model:
         chosen.model && chosen.model !== 'inherit'
           ? chosen.model
@@ -339,7 +343,7 @@ export function selectDispatchTargets(
         Array.isArray(chosen.fallbackModels) && chosen.fallbackModels.length > 0
           ? chosen.fallbackModels
           : subscription.fallbackModels || [],
-      isEphemeral: false,
+      isEphemeral: useEphemeral,
     });
   }
 

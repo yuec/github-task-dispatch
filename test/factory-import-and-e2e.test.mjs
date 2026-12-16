@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { listLocalConversations } from '../src/shared/antigravity.mjs';
 import { runWorkspaceHook } from '../scripts/workspace-hook.mjs';
 import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
@@ -468,5 +469,70 @@ test('multi-account factory config disables allowSelfWakeMarkers and syncRepo pa
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('imported roles carry Chinese capability descriptions, default unbound ephemeral flow, and toggleable windowMode', async () => {
+  const parsed = parseFactoryConfigToSubscriptions(
+    {
+      repo: 'acme/ux-check',
+      units: {
+        control: { id: 'Control', github: 'alice' },
+        planner: { id: 'Planner', github: 'alice' },
+        sensor: { id: 'Sensor', github: 'alice' },
+        workers: [{ id: 'Worker-A', github: 'alice', modelFamily: 'gemini' }],
+        judges: [{ id: 'Judge', github: 'alice' }],
+      },
+    },
+    { repo: 'acme/ux-check' }
+  );
+
+  for (const sub of parsed.subscriptions) {
+    assert.ok(sub.description && sub.description.length >= 10);
+  }
+  assert.equal(parsed.subscriptions.find((s) => s.role === 'control').routeMode, 'per-role');
+  assert.equal(parsed.subscriptions.find((s) => s.role === 'planner').routeMode, 'ephemeral');
+  assert.equal(parsed.subscriptions.find((s) => s.role === 'sensor').routeMode, 'ephemeral');
+  assert.equal(parsed.subscriptions.find((s) => s.role === 'judge').routeMode, 'ephemeral');
+  assert.equal(
+    parsed.subscriptions.find((s) => s.role === 'worker').poolMembers[0].windowMode,
+    'ephemeral'
+  );
+
+  // Bind then switch back to ephemeral
+  const cfgWithSubs = { ...createDefaultConfig(), subscriptions: parsed.subscriptions };
+  const bound = bindConversation(cfgWithSubs, {
+    subscriptionId: 'sub:acme__ux-check:planner',
+    conversationId: 'conv-planner-99',
+  });
+  assert.equal(bound.subscription.routeMode, 'per-role');
+  assert.equal(bound.subscription.conversationId, 'conv-planner-99');
+
+  const reverted = bindConversation(bound.config, {
+    subscriptionId: 'sub:acme__ux-check:planner',
+    windowMode: 'ephemeral',
+  });
+  assert.equal(reverted.subscription.routeMode, 'ephemeral');
+  assert.equal(reverted.subscription.conversationId, '');
+
+  // Test listLocalConversations title resolution
+  process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:9999';
+  process.env.ANTIGRAVITY_CSRF_TOKEN = 'test-csrf';
+  try {
+    const convRes = await listLocalConversations({
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            { id: 'c1', annotations: { title: '项目总控' }, state: { runState: 'idle' } },
+          ],
+        }),
+      }),
+    });
+    assert.equal(convRes.available, true);
+    assert.equal(convRes.conversations[0].title, '项目总控');
+  } finally {
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
   }
 });

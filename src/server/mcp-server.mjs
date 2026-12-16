@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { listLocalConversations } from '../shared/antigravity.mjs';
 import {
   bindConversation,
   loadConfig,
@@ -285,11 +286,13 @@ server.registerTool(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const convId = extractCallConversationId(extra, args?.conversationId);
     const workspaceContext = await detectWorkspaceContext(db, {
       workspacePath: args?.workspacePath || '',
       extra,
     });
+    const convId =
+      extractCallConversationId(extra, args?.conversationId) ||
+      normalizeConversationId(workspaceContext?.conversationId || '');
 
     if (workspaceContext?.repo) {
       db.registerActivePaneOwner(workspaceContext.repo, extra?.sessionId || 'ui', {
@@ -543,25 +546,28 @@ server.registerTool(
   {
     title: 'Bind Window Conversation',
     description:
-      'Bind an Antigravity conversationId (defaults to the caller conversationId if omitted) to a role subscription or specific Worker Pool member.',
+      'Bind an Antigravity conversationId (defaults to the caller conversationId if omitted) to a role subscription or Worker Pool member, or set windowMode="ephemeral" for automatic new window per task.',
     inputSchema: {
       subscriptionId: z.string().describe('Target subscription ID.'),
       memberId: z.string().optional().describe('Pool memberId or unit name (e.g. worker-a) when binding a pool slot.'),
       conversationId: z.string().optional().describe('Explicit Antigravity conversation ID. Auto-detected from caller if omitted.'),
+      windowMode: z.enum(['bound', 'ephemeral']).optional().describe('Set "ephemeral" to auto-create a fresh window per task without binding.'),
       model: z.string().optional().describe('Optional model override (inherit, pro, flash, flash_lite, etc.).'),
       fallbackModels: z.array(z.string()).optional(),
     },
   },
   async (args, extra) => {
-    const convId = extractCallConversationId(extra, args?.conversationId);
-    if (!convId) {
-      throw new Error('Could not detect conversationId from caller metadata; pass conversationId explicitly.');
+    const windowMode = args?.windowMode || '';
+    const convId = windowMode === 'ephemeral' ? '' : extractCallConversationId(extra, args?.conversationId);
+    if (windowMode !== 'ephemeral' && !convId) {
+      throw new Error('Could not detect conversationId from caller metadata; pass conversationId explicitly or use windowMode="ephemeral".');
     }
     const cfg = loadConfig();
     const res = bindConversation(cfg, {
       subscriptionId: args.subscriptionId,
       memberId: args.memberId,
       conversationId: convId,
+      windowMode,
       model: args.model,
       fallbackModels: args.fallbackModels,
     });
@@ -571,9 +577,12 @@ server.registerTool(
         subscriptionId: res.subscription.id,
         memberId: res.member?.memberId || null,
         unit: res.member?.unit || res.subscription.unit,
+        windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
         conversationId: convId,
       },
-      `Bound ${convId} -> ${res.member?.unit || res.subscription.unit} (${res.subscription.id})`
+      windowMode === 'ephemeral'
+        ? `Switched ${res.member?.unit || res.subscription.unit} to automatic new window mode (ephemeral)`
+        : `Bound ${convId} -> ${res.member?.unit || res.subscription.unit} (${res.subscription.id})`
     );
   }
 );
@@ -808,8 +817,10 @@ server.registerTool(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const convId = extractCallConversationId(extra, args?.conversationId);
     const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const convId =
+      extractCallConversationId(extra, args?.conversationId) ||
+      normalizeConversationId(workspaceContext?.conversationId || '');
     return jsonToolResponse(
       buildUiState(db, cfg, { currentConversationId: convId, workspaceContext })
     );
@@ -1002,32 +1013,55 @@ server.registerTool(
   'ui_bind_conversation',
   {
     title: 'UI Bind Conversation',
-    description: 'App-only window binding helper.',
+    description: 'App-only window binding or ephemeral mode switch helper.',
     inputSchema: {
       subscriptionId: z.string(),
       memberId: z.string().optional(),
       conversationId: z.string().optional(),
+      windowMode: z.enum(['bound', 'ephemeral']).optional(),
       model: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
-    const convId = extractCallConversationId(extra, args.conversationId);
-    if (!convId) throw new Error('No conversationId available to bind');
     const db = getSharedDb();
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const windowMode = args?.windowMode || '';
+    const convId =
+      windowMode === 'ephemeral'
+        ? ''
+        : extractCallConversationId(extra, args.conversationId) ||
+          normalizeConversationId(workspaceContext?.conversationId || '');
+    if (windowMode !== 'ephemeral' && !convId) {
+      throw new Error('No conversationId available to bind');
+    }
     const cfg = loadConfig();
     const res = bindConversation(cfg, {
       subscriptionId: args.subscriptionId,
       memberId: args.memberId || '',
       conversationId: convId,
+      windowMode,
       model: args.model,
     });
     const saved = saveConfig(res.config);
-    const workspaceContext = await detectWorkspaceContext(db);
     return jsonToolResponse({
       boundConversationId: convId,
       state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext }),
     });
+  }
+);
+
+server.registerTool(
+  'ui_list_conversations',
+  {
+    title: 'UI List Antigravity Conversations',
+    description: 'App-only local Antigravity conversation list reader.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const res = await listLocalConversations({ pageSize: 30 });
+    return jsonToolResponse(res);
   }
 );
 
