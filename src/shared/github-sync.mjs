@@ -360,10 +360,18 @@ export async function fetchRemoteFactoryConfig(
   return JSON.parse(stdout);
 }
 
-export async function listAccessibleRepos({ limit = 30, execFn = execFileAsync } = {}) {
+export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync } = {}) {
+  const perPage = Math.max(1, Math.min(100, Number(limit) || 40));
   const { stdout } = await runGh(
-    ['repo', 'list', '--limit', String(limit), '--json', 'nameWithOwner,description,isPrivate,updatedAt'],
+    ['api', `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`],
     { execFn }
   );
-  return JSON.parse(stdout);
+  const raw = JSON.parse(stdout);
+  if (!Array.isArray(raw)) return [];
+  return raw.map((r) => ({
+    nameWithOwner: String(r.full_name || '').trim(),
+    description: String(r.description || '').trim(),
+    isPrivate: Boolean(r.private),
+    updatedAt: String(r.pushed_at || r.updated_at || ''),
+  }));
 }

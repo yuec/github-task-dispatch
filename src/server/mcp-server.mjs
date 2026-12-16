@@ -68,12 +68,50 @@ function extractCallConversationId(extra, argConvId = '') {
   return normalizeConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID || '');
 }
 
-async function detectWorkspaceContext(db, workspacePath = '') {
-  const candidates = [];
-  if (workspacePath) candidates.push(workspacePath);
+async function collectCallWorkspacePaths({ workspacePath = '', extra = null } = {}) {
+  const candidatePaths = [];
+  if (workspacePath && String(workspacePath).trim()) {
+    candidatePaths.push(String(workspacePath).trim());
+  }
+  const meta = extra?._meta;
+  if (Array.isArray(meta?.workspacePaths)) {
+    candidatePaths.push(...meta.workspacePaths);
+  } else if (typeof meta?.workspacePath === 'string' && meta.workspacePath.trim()) {
+    candidatePaths.push(meta.workspacePath.trim());
+  }
+  if (candidatePaths.length === 0) {
+    try {
+      if (server.server.getClientCapabilities?.()?.roots) {
+        const rootsRes = await Promise.race([
+          server.server.listRoots(),
+          new Promise((resolve) => setTimeout(() => resolve(null), 600)),
+        ]);
+        const roots = Array.isArray(rootsRes?.roots) ? rootsRes.roots : [];
+        for (const r of roots) {
+          if (typeof r?.uri === 'string' && r.uri.startsWith('file://')) {
+            try {
+              candidatePaths.push(fileURLToPath(r.uri));
+            } catch {
+              // ignore malformed file URI
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore if host does not support roots
+    }
+  }
+  return Array.from(new Set(candidatePaths.map((p) => String(p || '').trim()).filter(Boolean)));
+}
+
+async function detectWorkspaceContext(db, { workspacePath = '', extra = null } = {}) {
+  const hostPaths = await collectCallWorkspacePaths({ workspacePath, extra });
   const saved = db.getKv('workspace_context', null);
-  if (saved?.localPath) candidates.push(saved.localPath);
-  candidates.push(process.cwd());
+  const candidates = [
+    ...hostPaths,
+    ...(saved?.localPath ? [saved.localPath] : []),
+    process.cwd(),
+  ];
 
   for (const p of candidates) {
     const info = await detectWorkspaceRepo(p);
@@ -240,7 +278,10 @@ server.registerTool(
     const db = getSharedDb();
     const cfg = loadConfig();
     const convId = extractCallConversationId(extra, args?.conversationId);
-    const workspaceContext = await detectWorkspaceContext(db, args?.workspacePath);
+    const workspaceContext = await detectWorkspaceContext(db, {
+      workspacePath: args?.workspacePath || '',
+      extra,
+    });
 
     if (workspaceContext?.repo) {
       db.registerActivePaneOwner(workspaceContext.repo, extra?.sessionId || 'ui', {
@@ -273,7 +314,7 @@ server.registerTool(
     const cfg = loadConfig();
     const auth = await checkGhAuth();
     db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
-    const workspaceContext = await detectWorkspaceContext(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     const convId = extractCallConversationId(extra);
     const state = buildUiState(db, cfg, { currentConversationId: convId, workspaceContext });
     return jsonToolResponse(
@@ -303,10 +344,10 @@ server.registerTool(
     description: 'List configured GitHub repositories, their role subscriptions, and workspace detection context.',
     inputSchema: {},
   },
-  async () => {
+  async (_args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const workspaceContext = await detectWorkspaceContext(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       workspaceContext,
       repos: cfg.repos,
@@ -365,12 +406,12 @@ server.registerTool(
       dryRun: z.boolean().optional().describe('Preview generated subscriptions without writing config.json.'),
     },
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     let localPath = args?.localPath || '';
     if (!localPath && !args?.repo) {
-      const ws = await detectWorkspaceContext(db);
+      const ws = await detectWorkspaceContext(db, { extra });
       if (ws?.localPath) localPath = ws.localPath;
     }
     const result = await importFactoryConfig(cfg, {
@@ -731,7 +772,7 @@ server.registerTool(
     const db = getSharedDb();
     const cfg = loadConfig();
     const convId = extractCallConversationId(extra, args?.conversationId);
-    const workspaceContext = await detectWorkspaceContext(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse(
       buildUiState(db, cfg, { currentConversationId: convId, workspaceContext })
     );
@@ -768,7 +809,7 @@ server.registerTool(
     inputSchema: { repo: z.string().optional() },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     const res = args?.repo
@@ -780,7 +821,7 @@ server.registerTool(
           { forceFull: true }
         )
       : await runTickOnce(db, cfg);
-    const workspaceContext = await detectWorkspaceContext(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       syncResult: res,
       state: buildUiState(db, cfg, { workspaceContext }),
@@ -796,7 +837,7 @@ server.registerTool(
     inputSchema: { localPath: z.string().optional(), repo: z.string().optional(), dryRun: z.boolean().optional() },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     const res = await importFactoryConfig(cfg, {
@@ -804,7 +845,7 @@ server.registerTool(
       repo: args?.repo || '',
       dryRun: Boolean(args?.dryRun),
     });
-    const workspaceContext = await detectWorkspaceContext(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       importResult: res,
       state: buildUiState(db, res.config || cfg, { workspaceContext }),

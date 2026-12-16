@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { runWorkspaceHook } from '../scripts/workspace-hook.mjs';
 import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { listAccessibleRepos } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
 import { importFactoryConfig } from '../src/shared/workspace.mjs';
 
@@ -280,5 +282,65 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
   } finally {
     child.kill('SIGTERM');
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('listAccessibleRepos fetches owner/collaborator/org repos and workspace-hook parses stdin JSON', async () => {
+  let calledArgs = [];
+  const repos = await listAccessibleRepos({
+    limit: 25,
+    execFn: async (_bin, args) => {
+      calledArgs = args;
+      return {
+        stdout: JSON.stringify([
+          {
+            full_name: 'partner-org/shared-service',
+            description: 'Collaborator repo',
+            private: true,
+            pushed_at: '2026-12-16T10:00:00Z',
+          },
+        ]),
+        stderr: '',
+      };
+    },
+  });
+  assert.ok(calledArgs[1].includes('affiliation=owner,collaborator,organization_member'));
+  assert.deepEqual(repos, [
+    {
+      nameWithOwner: 'partner-org/shared-service',
+      description: 'Collaborator repo',
+      isPrivate: true,
+      updatedAt: '2026-12-16T10:00:00Z',
+    },
+  ]);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-hook-test-'));
+  const repoDir = path.join(tmpDir, 'my-repo');
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'factory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, '.git', 'config'),
+    '[remote "origin"]\n\turl = git@github.com:partner-org/shared-service.git\n',
+    'utf8'
+  );
+  fs.writeFileSync(path.join(repoDir, 'factory', 'config.json'), '{}', 'utf8');
+  const db = new DispatchDb(path.join(tmpDir, 'dispatch.db'));
+  try {
+    const detected = await runWorkspaceHook({
+      rawStdin: JSON.stringify({
+        conversationId: 'conv-hook-1',
+        workspacePaths: [repoDir],
+      }),
+      fallbackCwd: tmpDir,
+      db,
+    });
+    assert.equal(detected.repo, 'partner-org/shared-service');
+    assert.equal(detected.hasFactoryConfig, true);
+    const saved = db.getKv('workspace_context');
+    assert.equal(saved.conversationId, 'conv-hook-1');
+    assert.equal(saved.repo, 'partner-org/shared-service');
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

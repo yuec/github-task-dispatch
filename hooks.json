@@ -7,6 +7,13 @@
         "command": "node ./scripts/workspace-hook.mjs",
         "timeout": 5
       }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/workspace-hook.mjs",
+        "timeout": 5
+      }
     ]
   }
 }

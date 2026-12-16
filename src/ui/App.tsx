@@ -13,6 +13,7 @@ import {
   CheckCircle2,
   Clock,
   Cpu,
+  Download,
   ExternalLink,
   FolderGit2,
   GitBranch,
@@ -24,6 +25,7 @@ import {
   Plus,
   Power,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   Trash2,
@@ -114,9 +116,14 @@ export function App() {
   const [replyText, setReplyText] = React.useState<string>('');
   const [confirmReply, setConfirmReply] = React.useState<boolean>(false);
 
-  // Repo add modal
+  // Repo add & GitHub picker state
   const [newRepoSlug, setNewRepoSlug] = React.useState<string>('');
   const [showAddRepo, setShowAddRepo] = React.useState<boolean>(false);
+  const [showRepoPicker, setShowRepoPicker] = React.useState<boolean>(false);
+  const [ghRepos, setGhRepos] = React.useState<Array<{ nameWithOwner: string; description: string; isPrivate: boolean; updatedAt: string }>>([]);
+  const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
+  const [ghRepoQuery, setGhRepoQuery] = React.useState<string>('');
+  const [ghReposFetched, setGhReposFetched] = React.useState<boolean>(false);
 
   // Subscription editor modal
   const [editingSub, setEditingSub] = React.useState<SubscriptionConfig | null>(null);
@@ -357,19 +364,46 @@ export function App() {
     }
   };
 
-  const handleAddRepo = async () => {
-    if (!newRepoSlug.trim()) return;
+  const handleAddRepo = async (slugOverride?: string) => {
+    const slug = (slugOverride ?? newRepoSlug).trim();
+    if (!slug) return;
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_save_repo', { repo: newRepoSlug.trim(), enabled: true });
+      const res = await callUiTool('ui_save_repo', { repo: slug, enabled: true });
       if (res?.state) setState(res.state);
-      setNewRepoSlug('');
+      if (!slugOverride) setNewRepoSlug('');
       setShowAddRepo(false);
-      showToast('仓库已添加');
+      showToast(`已添加仓库 ${slug}`);
     } catch (err: any) {
       setErrorMsg(err?.message || 'Failed to save repo');
     }
   };
+
+  const loadGithubRepos = React.useCallback(async () => {
+    setGhReposLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_list_github_repos', {});
+      setGhRepos(Array.isArray(res?.repos) ? res.repos : []);
+      setGhReposFetched(true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || '读取 GitHub 仓库列表失败（请确认 gh auth 状态）');
+    } finally {
+      setGhReposLoading(false);
+    }
+  }, [callUiTool]);
+
+  React.useEffect(() => {
+    if (
+      tab === 'roles' &&
+      state &&
+      state.config.repos.length === 0 &&
+      !ghReposFetched &&
+      !ghReposLoading
+    ) {
+      void loadGithubRepos();
+    }
+  }, [tab, state, ghReposFetched, ghReposLoading, loadGithubRepos]);
 
   const handleSaveSubscription = async (sub: SubscriptionConfig) => {
     setErrorMsg('');
@@ -605,12 +639,29 @@ export function App() {
             </div>
 
             {filteredTasks.length === 0 ? (
-              <div className="gtd-panel flex flex-1 flex-col items-center justify-center rounded-lg p-8 text-center">
-                <Kanban className="mb-2 h-8 w-8 opacity-40" />
-                <div className="text-sm font-medium">暂无匹配的开源 Issue 或 PR</div>
-                <p className="mt-1 max-w-sm text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
-                  请先在「角色与池」导入或添加仓库，然后点击右上角「同步」拉取任务。
+              <div className="gtd-panel flex flex-1 flex-col items-center justify-center gap-3 rounded-lg p-8 text-center">
+                <Kanban className="h-8 w-8 opacity-40" />
+                <div className="text-sm font-medium">
+                  {state.config.repos.length === 0 ? '尚未接入 GitHub 仓库' : '暂无匹配的开源 Issue 或 PR'}
+                </div>
+                <p className="max-w-sm text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
+                  {state.config.repos.length === 0
+                    ? '先在「角色与池」从你的 GitHub 仓库选择并一键导入 factory/config.json 或添加仓库。'
+                    : '请点击右上角「同步」拉取仓库中的开放任务，或调整筛选条件。'}
                 </p>
+                {state.config.repos.length === 0 && (
+                  <button
+                    onClick={() => {
+                      setTab('roles');
+                      setShowRepoPicker(true);
+                      if (!ghReposFetched) void loadGithubRepos();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>选择 GitHub 仓库接入</span>
+                  </button>
+                )}
               </div>
             ) : (
               /* Responsive Kanban: multi-column grid on wide screens, clean list on narrow pane */
@@ -717,11 +768,23 @@ export function App() {
                 )}
 
                 <button
+                  onClick={() => {
+                    const next = !showRepoPicker;
+                    setShowRepoPicker(next);
+                    if (next && !ghReposFetched) void loadGithubRepos();
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>从 GitHub 选择仓库</span>
+                </button>
+
+                <button
                   onClick={() => setShowAddRepo((v) => !v)}
                   className="gtd-card inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  <span>添加仓库</span>
+                  <span>手动输入</span>
                 </button>
 
                 <button
@@ -772,20 +835,126 @@ export function App() {
             </div>
 
             {showAddRepo && (
-              <div className="gtd-card flex items-center gap-2 rounded-lg p-2.5">
+              <div className="gtd-card flex flex-wrap items-center gap-2 rounded-lg p-2.5">
                 <input
                   type="text"
                   value={newRepoSlug}
                   onChange={(e) => setNewRepoSlug(e.target.value)}
-                  placeholder="输入 GitHub 仓库 owner/name"
-                  className="gtd-input flex-1 rounded-md px-2.5 py-1 text-xs"
+                  placeholder="输入 GitHub 仓库 owner/name（如 owner/repo）"
+                  className="gtd-input min-w-[220px] flex-1 rounded-md px-2.5 py-1 text-xs"
                 />
                 <button
-                  onClick={handleAddRepo}
-                  className="rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white"
+                  onClick={() => handleImportFactory(undefined, newRepoSlug.trim())}
+                  disabled={!newRepoSlug.trim() || Boolean(busyMsg)}
+                  className="rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white disabled:opacity-40"
                 >
-                  保存
+                  导入 Factory v3
                 </button>
+                <button
+                  onClick={() => handleAddRepo()}
+                  disabled={!newRepoSlug.trim()}
+                  className="gtd-panel rounded-md px-3 py-1 text-xs font-medium disabled:opacity-40"
+                >
+                  仅添加仓库
+                </button>
+              </div>
+            )}
+
+            {(showRepoPicker || (state.config.repos.length === 0 && state.config.subscriptions.length === 0)) && (
+              <div className="gtd-panel space-y-2.5 rounded-lg p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold">
+                      {state.config.repos.length === 0 ? '快速开始：接入 GitHub 仓库与 Factory v3 角色' : '从 GitHub 仓库列表接入'}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                      含个人、协作者及组织仓库（例如含 factory/config.json 的项目仓可点「导入 Factory v3」直接生成 5 角色 + Worker 池）
+                    </div>
+                  </div>
+                  <button
+                    onClick={loadGithubRepos}
+                    disabled={ghReposLoading}
+                    className="gtd-card inline-flex items-center gap-1 rounded px-2 py-1 text-[11px]"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${ghReposLoading ? 'animate-spin' : ''}`} />
+                    <span>刷新列表</span>
+                  </button>
+                </div>
+
+                <div className="relative flex items-center">
+                  <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 opacity-50" />
+                  <input
+                    type="text"
+                    value={ghRepoQuery}
+                    onChange={(e) => setGhRepoQuery(e.target.value)}
+                    placeholder="过滤仓库名称或描述..."
+                    className="gtd-input w-full rounded-md py-1 pl-8 pr-2.5 text-xs"
+                  />
+                </div>
+
+                {ghReposLoading ? (
+                  <div className="py-4 text-center text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    正在通过 gh CLI 读取你有权限的仓库列表...
+                  </div>
+                ) : ghRepos.length === 0 ? (
+                  <div className="gtd-card rounded p-3 text-center text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    暂未读取到仓库列表，请点右上角「手动输入」填写 owner/name 或检查 gh auth 状态。
+                  </div>
+                ) : (
+                  <div className="max-h-60 space-y-1.5 overflow-auto">
+                    {ghRepos
+                      .filter((r) => {
+                        const q = ghRepoQuery.trim().toLowerCase();
+                        if (!q) return true;
+                        return `${r.nameWithOwner} ${r.description}`.toLowerCase().includes(q);
+                      })
+                      .map((r) => {
+                        const already = state.config.repos.some((cr) => cr.repo === r.nameWithOwner);
+                        return (
+                          <div
+                            key={r.nameWithOwner}
+                            className="gtd-card flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5 font-medium">
+                                <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-sky-500" />
+                                <span className="truncate font-mono">{r.nameWithOwner}</span>
+                                <span className="rounded px-1.5 py-0.2 text-[10px]" style={{ background: 'var(--gtd-bg-elevated)' }}>
+                                  {r.isPrivate ? 'Private' : 'Public'}
+                                </span>
+                                {already && (
+                                  <span className="rounded bg-emerald-500/20 px-1.5 py-0.2 text-[10px] text-emerald-600 dark:text-emerald-300">
+                                    已接入
+                                  </span>
+                                )}
+                              </div>
+                              {r.description && (
+                                <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                                  {r.description}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                onClick={() => handleImportFactory(undefined, r.nameWithOwner)}
+                                disabled={Boolean(busyMsg)}
+                                className="rounded bg-blue-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                              >
+                                导入 Factory v3
+                              </button>
+                              <button
+                                onClick={() => handleAddRepo(r.nameWithOwner)}
+                                disabled={already || Boolean(busyMsg)}
+                                className="gtd-panel rounded px-2 py-1 text-[11px] hover:opacity-80 disabled:opacity-40"
+                              >
+                                添加
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
               </div>
             )}
 
