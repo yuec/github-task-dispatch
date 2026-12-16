@@ -17,7 +17,13 @@ import {
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
 import { fetchRemoteFactoryConfig, listAccessibleRepos, syncRepo } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
-import { connectRepoSmart, detectWorkspaceRepo, importFactoryConfig } from '../src/shared/workspace.mjs';
+import {
+  connectRepoSmart,
+  detectWorkspaceRepo,
+  findLocalRepoPath,
+  importFactoryConfig,
+  pickLocalDirectory,
+} from '../src/shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -271,6 +277,7 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     assert.ok(toolNames.includes('gh_dispatch_import_factory'));
     assert.ok(toolNames.includes('gh_dispatch_apply_preset'));
     assert.ok(toolNames.includes('gh_dispatch_init_factory'));
+    assert.ok(toolNames.includes('ui_pick_directory'));
     assert.ok(toolNames.includes('gh_dispatch_trigger'));
     assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
 
@@ -714,6 +721,49 @@ test('Tier B initFactoryRepository previews, creates 23 labels + 8 standalone fi
     assert.ok(init2.fileResults.every((f) => f.action === 'skipped_exists'));
     assert.match(fs.readFileSync(advisoriesPath, 'utf8'), /Keep me!/);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('findLocalRepoPath discovers local git checkouts, caches repo_local_paths, and pickLocalDirectory parses macOS chooser output', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-find-local-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  try {
+    const searchRoot = path.join(dir, 'projects');
+    const nestedRepo = path.join(searchRoot, 'owner', 'my-repo');
+    fs.mkdirSync(path.join(nestedRepo, '.git'), { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedRepo, '.git', 'config'),
+      '[remote "origin"]\n\turl = git@github.com:owner/my-repo.git\n',
+      'utf8'
+    );
+
+    const found = findLocalRepoPath('owner/my-repo', { searchRoots: [searchRoot], db });
+    assert.equal(found, nestedRepo);
+    assert.equal(db.getKv('repo_local_paths', {})['owner/my-repo'], nestedRepo);
+
+    const selfFound = findLocalRepoPath('yuec/github-task-dispatch', {
+      searchRoots: [path.dirname(path.dirname(PROJECT_ROOT))],
+    });
+    assert.equal(fs.realpathSync(selfFound), fs.realpathSync(PROJECT_ROOT));
+
+    const okPick = await pickLocalDirectory({
+      platform: 'darwin',
+      execFn: async () => ({ stdout: '/Users/demo/repo/\n', stderr: '' }),
+    });
+    assert.deepEqual(okPick, { ok: true, canceled: false, path: '/Users/demo/repo' });
+
+    const cancelPick = await pickLocalDirectory({
+      platform: 'darwin',
+      execFn: async () => {
+        const err = new Error('User canceled. (-128)');
+        err.stderr = 'execution error: User canceled. (-128)';
+        throw err;
+      },
+    });
+    assert.deepEqual(cancelPick, { ok: false, canceled: true, path: '' });
+  } finally {
+    db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

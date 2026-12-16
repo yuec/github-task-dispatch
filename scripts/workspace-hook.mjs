@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { closeSharedDb, getSharedDb } from '../src/shared/db.mjs';
-import { detectWorkspaceRepo } from '../src/shared/workspace.mjs';
+import { detectWorkspaceRepo, rememberRepoLocalPath } from '../src/shared/workspace.mjs';
 
 export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd()) {
   let payload = {};
@@ -30,10 +30,15 @@ export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd()) {
 
 export async function runWorkspaceHook({ rawStdin = '', fallbackCwd = process.cwd(), db = null } = {}) {
   const { conversationId, candidatePaths } = extractHookPayload(rawStdin, fallbackCwd);
+  let primaryInfo = null;
+  let targetDb = null;
   for (const p of candidatePaths) {
     const info = await detectWorkspaceRepo(p);
-    if (info) {
-      const targetDb = db || getSharedDb();
+    if (!info) continue;
+    if (!targetDb) targetDb = db || getSharedDb();
+    rememberRepoLocalPath(targetDb, info.repo, info.localPath);
+    if (!primaryInfo) {
+      primaryInfo = info;
       targetDb.setKv(
         'workspace_context',
         {
@@ -42,10 +47,9 @@ export async function runWorkspaceHook({ rawStdin = '', fallbackCwd = process.cw
         },
         Date.now()
       );
-      return info;
     }
   }
-  return null;
+  return primaryInfo;
 }
 
 function readStdinSafe() {

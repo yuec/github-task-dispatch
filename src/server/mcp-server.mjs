@@ -31,7 +31,14 @@ import {
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { selectDispatchTargets } from '../shared/pool-scheduler.mjs';
-import { detectWorkspaceRepo, importFactoryConfig, connectRepoSmart } from '../shared/workspace.mjs';
+import {
+  connectRepoSmart,
+  detectWorkspaceRepo,
+  findLocalRepoPath,
+  importFactoryConfig,
+  pickLocalDirectory,
+  rememberRepoLocalPath,
+} from '../shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -109,20 +116,66 @@ async function collectCallWorkspacePaths({ workspacePath = '', extra = null } = 
 async function detectWorkspaceContext(db, { workspacePath = '', extra = null } = {}) {
   const hostPaths = await collectCallWorkspacePaths({ workspacePath, extra });
   const saved = db.getKv('workspace_context', null);
-  const candidates = [
+  const candidates = Array.from(
+    new Set([
+      ...hostPaths,
+      ...(saved?.localPath ? [saved.localPath] : []),
+      process.cwd(),
+    ])
+  );
+
+  let primaryInfo = null;
+  for (const p of candidates) {
+    const info = await detectWorkspaceRepo(p);
+    if (!info) continue;
+    rememberRepoLocalPath(db, info.repo, info.localPath);
+    if (!primaryInfo) {
+      primaryInfo = info;
+      db.setKv('workspace_context', info, Date.now());
+    }
+  }
+  return primaryInfo || saved;
+}
+
+async function resolveLocalPathForRepo(
+  db,
+  cfg,
+  repoSlug,
+  { explicitLocalPath = '', extra = null } = {}
+) {
+  const trimmed = String(explicitLocalPath || '').trim();
+  if (trimmed) {
+    return { localPath: trimmed, autoDetected: false };
+  }
+  const configuredLocal = String(
+    (cfg?.repos || []).find((r) => r.repo === repoSlug)?.localPath || ''
+  ).trim();
+  if (configuredLocal && fs.existsSync(configuredLocal)) {
+    try {
+      if (fs.statSync(configuredLocal).isDirectory()) {
+        rememberRepoLocalPath(db, repoSlug, configuredLocal);
+        return { localPath: configuredLocal, autoDetected: true };
+      }
+    } catch {
+      // ignore invalid path
+    }
+  }
+
+  const hostPaths = await collectCallWorkspacePaths({ extra });
+  const savedWs = db.getKv('workspace_context', null);
+  const knownPaths = [
     ...hostPaths,
-    ...(saved?.localPath ? [saved.localPath] : []),
+    ...(savedWs?.localPath ? [savedWs.localPath] : []),
+    ...(cfg?.repos || []).map((r) => r.localPath).filter(Boolean),
     process.cwd(),
   ];
 
-  for (const p of candidates) {
-    const info = await detectWorkspaceRepo(p);
-    if (info) {
-      db.setKv('workspace_context', info, Date.now());
-      return info;
-    }
+  const found = findLocalRepoPath(repoSlug, { db, knownPaths });
+  if (found) {
+    rememberRepoLocalPath(db, repoSlug, found);
+    return { localPath: found, autoDetected: true };
   }
-  return saved;
+  return { localPath: '', autoDetected: false };
 }
 
 function getSidecarHealth(db) {
@@ -577,9 +630,8 @@ server.registerTool(
     const db = getSharedDb();
     const cfg = loadConfig();
     const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
-    const ws = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
-    const localPath = ws?.repo === slug ? ws.localPath : '';
+    const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { extra });
     const res = applyRepoPreset(cfg, {
       repo: args.repo,
       preset: args.preset,
@@ -620,11 +672,12 @@ server.registerTool(
     const cfg = loadConfig();
     const slug = normalizeRepoSlug(args.repo);
     const ws = await detectWorkspaceContext(db, { extra });
-    const configuredRepo = cfg.repos.find((r) => r.repo === slug);
-    const resolvedLocalPath =
-      args?.localPath ||
-      configuredRepo?.localPath ||
-      (ws?.repo === slug ? ws.localPath : '');
+    const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
+      db,
+      cfg,
+      slug,
+      { explicitLocalPath: args?.localPath || '', extra }
+    );
     const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
 
     const res = await initFactoryRepository(cfg, {
@@ -638,6 +691,7 @@ server.registerTool(
       replaceExisting: Boolean(args.replaceExisting),
       dryRun: Boolean(args.dryRun),
     });
+    res.autoDetected = autoDetected;
 
     if (!args.dryRun && res.localPath && ws?.repo === res.repo) {
       await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
@@ -1005,9 +1059,14 @@ server.registerTool(
     const db = getSharedDb();
     const cfg = loadConfig();
     const convId = extractCallConversationId(extra);
+    const slug = normalizeRepoSlug(args.repo);
+    const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, {
+      explicitLocalPath: args?.localPath || '',
+      extra,
+    });
     const res = await connectRepoSmart(db, cfg, {
       repo: args.repo,
-      localPath: args?.localPath || '',
+      localPath,
       sync: true,
     });
     const workspaceContext = await detectWorkspaceContext(db, { extra });
@@ -1106,10 +1165,11 @@ server.registerTool(
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
     const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+    const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { extra });
     const res = applyRepoPreset(cfg, {
       repo: args.repo,
       preset: args.preset,
-      localPath: workspaceContext?.repo === slug ? workspaceContext.localPath : '',
+      localPath,
       authLogin,
       replaceExisting: Boolean(args.replaceExisting),
     });
@@ -1147,11 +1207,12 @@ server.registerTool(
     const convId = extractCallConversationId(extra);
     let workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
-    const configuredRepo = cfg.repos.find((r) => r.repo === slug);
-    const resolvedLocalPath =
-      args?.localPath ||
-      configuredRepo?.localPath ||
-      (workspaceContext?.repo === slug ? workspaceContext.localPath : '');
+    const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
+      db,
+      cfg,
+      slug,
+      { explicitLocalPath: args?.localPath || '', extra }
+    );
     const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
 
     const res = await initFactoryRepository(cfg, {
@@ -1165,6 +1226,7 @@ server.registerTool(
       replaceExisting: Boolean(args.replaceExisting),
       dryRun: Boolean(args.dryRun),
     });
+    res.autoDetected = autoDetected;
 
     if (!args.dryRun && res.localPath && workspaceContext?.repo === res.repo) {
       workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
@@ -1175,6 +1237,26 @@ server.registerTool(
       initResult: res,
       state: buildUiState(db, nextCfg, { currentConversationId: convId, workspaceContext }),
     });
+  }
+);
+
+server.registerTool(
+  'ui_pick_directory',
+  {
+    title: 'UI Pick Local Directory',
+    description: 'App-only native folder chooser for selecting a local repository checkout directory.',
+    inputSchema: {
+      defaultPath: z.string().optional(),
+      prompt: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const res = await pickLocalDirectory({
+      prompt: args?.prompt || '选择 Git 仓库本地目录',
+      defaultPath: args?.defaultPath || '',
+    });
+    return jsonToolResponse(res);
   }
 );
 

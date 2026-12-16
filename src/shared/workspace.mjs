@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -20,6 +21,293 @@ export function parseGitRemoteUrl(rawUrl = '') {
   if (!s) return '';
   if (!/github\.com/i.test(s)) return '';
   return normalizeRepoSlug(s);
+}
+
+const SKIP_SCAN_DIRS = new Set([
+  'node_modules',
+  'dist',
+  'build',
+  'target',
+  'vendor',
+  'Pods',
+  'Library',
+  'Applications',
+  'venv',
+  '.venv',
+  '__pycache__',
+  'tmp',
+]);
+
+function readOriginUrlInDir(repoRootDir) {
+  try {
+    const gitConfig = path.join(repoRootDir, '.git', 'config');
+    if (fs.existsSync(gitConfig) && fs.statSync(gitConfig).isFile()) {
+      const text = fs.readFileSync(gitConfig, 'utf8');
+      const m = text.match(/\[remote\s+"origin"\][\s\S]*?url\s*=\s*(.+)/);
+      return m ? m[1].trim() : '';
+    }
+  } catch {
+    // ignore permission/read errors
+  }
+  return '';
+}
+
+function isDirSafe(p) {
+  try {
+    return Boolean(p && fs.existsSync(p) && fs.statSync(p).isDirectory());
+  } catch {
+    return false;
+  }
+}
+
+export function rememberRepoLocalPath(db, repo, localPath) {
+  const slug = normalizeRepoSlug(repo);
+  const abs = localPath ? path.resolve(String(localPath)) : '';
+  if (!db || !slug || !isDirSafe(abs)) return '';
+  try {
+    const cur = db.getKv('repo_local_paths', {}) || {};
+    const key = slug.toLowerCase();
+    if (cur[key] === abs) return abs;
+    db.setKv('repo_local_paths', { ...cur, [key]: abs }, Date.now());
+  } catch {
+    // non-fatal
+  }
+  return abs;
+}
+
+export function getRememberedRepoLocalPath(db, repo) {
+  const slug = normalizeRepoSlug(repo);
+  if (!db || !slug) return '';
+  try {
+    const cur = db.getKv('repo_local_paths', {}) || {};
+    const candidate = String(cur[slug.toLowerCase()] || '').trim();
+    if (candidate && isDirSafe(candidate)) {
+      return candidate;
+    }
+  } catch {
+    // non-fatal
+  }
+  return '';
+}
+
+function buildDefaultSearchRoots(knownPaths = [], db = null) {
+  const roots = [];
+  const seen = new Set();
+  const home = os.homedir();
+  const fsRoot = path.parse(home).root;
+
+  const addRoot = (dir) => {
+    if (!isDirSafe(dir)) return;
+    const resolved = path.resolve(dir);
+    if (resolved === fsRoot || resolved === home) return;
+    if (seen.has(resolved)) return;
+    seen.add(resolved);
+    roots.push(resolved);
+  };
+
+  // 1. Ancestors of already known repo paths (great when another repo sits beside it)
+  const extraHints = [...(Array.isArray(knownPaths) ? knownPaths : [])];
+  try {
+    const rememberedMap = db?.getKv?.('repo_local_paths', {}) || {};
+    extraHints.push(...Object.values(rememberedMap));
+  } catch {
+    // ignore
+  }
+  for (const hint of extraHints) {
+    if (!hint) continue;
+    const resolved = path.resolve(String(hint));
+    addRoot(path.dirname(resolved));
+    addRoot(path.dirname(path.dirname(resolved)));
+  }
+
+  // 2. Standard developer workspace folders under ~
+  const defaultSubdirs = [
+    'project',
+    'projects',
+    'Projects',
+    'code',
+    'Code',
+    'workspace',
+    'Workspace',
+    'Developer',
+    'dev',
+    'src',
+    'repos',
+    'github',
+    path.join('Documents', 'GitHub'),
+    'Desktop',
+  ];
+  for (const sub of defaultSubdirs) {
+    addRoot(path.join(home, sub));
+  }
+
+  return roots;
+}
+
+/**
+ * Locate the local checkout directory for `owner/repo` using remembered paths, known workspace hints,
+ * and a fast bounded BFS scan of standard local project directories (zero subprocess spawns).
+ */
+export function findLocalRepoPath(
+  repo,
+  { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800 } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) return '';
+  const targetLower = slug.toLowerCase();
+  const [ownerLower, nameLower] = targetLower.split('/');
+
+  // Fast check 1: remembered repo path in SQLite KV
+  const remembered = getRememberedRepoLocalPath(db, slug);
+  if (remembered) {
+    const rememberedSlug = parseGitRemoteUrl(readOriginUrlInDir(remembered)).toLowerCase();
+    if (!rememberedSlug || rememberedSlug === targetLower) {
+      return remembered;
+    }
+  }
+
+  // Fast check 2: provided knownPaths / workspace roots
+  for (const p of Array.isArray(knownPaths) ? knownPaths : []) {
+    if (!p) continue;
+    try {
+      const fast = readGitRemoteFromConfigFile(String(p));
+      if (fast && parseGitRemoteUrl(fast.remoteUrl).toLowerCase() === targetLower) {
+        rememberRepoLocalPath(db, slug, fast.rootDir);
+        return fast.rootDir;
+      }
+    } catch {
+      // ignore invalid paths
+    }
+  }
+
+  // Fast check 3: bounded BFS across developer directories
+  const roots = Array.isArray(searchRoots)
+    ? searchRoots.map((r) => path.resolve(String(r))).filter((r) => isDirSafe(r))
+    : buildDefaultSearchRoots(knownPaths, db);
+
+  const visited = new Set();
+  const queue = roots.map((dir) => ({ dir, depth: 0 }));
+  let dirsVisited = 0;
+
+  while (queue.length > 0 && dirsVisited < maxDirsVisited) {
+    const { dir, depth } = queue.shift();
+    let real = dir;
+    try {
+      real = fs.realpathSync(dir);
+    } catch {
+      real = path.resolve(dir);
+    }
+    if (visited.has(real)) continue;
+    visited.add(real);
+    dirsVisited++;
+
+    // Check if `dir` itself is a git repository
+    let hasDotGit = false;
+    try {
+      hasDotGit = fs.existsSync(path.join(dir, '.git'));
+    } catch {
+      hasDotGit = false;
+    }
+
+    if (hasDotGit) {
+      const originUrl = readOriginUrlInDir(dir);
+      if (originUrl && parseGitRemoteUrl(originUrl).toLowerCase() === targetLower) {
+        rememberRepoLocalPath(db, slug, dir);
+        return dir;
+      }
+      // Do not descend into subdirectories of another git repository
+      continue;
+    }
+
+    if (depth >= maxDepth) continue;
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const prioritized = [];
+    const others = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const name = entry.name;
+      if (!name || name.startsWith('.') || SKIP_SCAN_DIRS.has(name)) continue;
+      const childPath = path.join(dir, name);
+      const lower = name.toLowerCase();
+      if (lower === nameLower || lower === ownerLower || lower.includes(nameLower)) {
+        prioritized.push({ dir: childPath, depth: depth + 1 });
+      } else {
+        others.push({ dir: childPath, depth: depth + 1 });
+      }
+    }
+
+    // Check high-signal matching directory names immediately before siblings
+    for (let i = prioritized.length - 1; i >= 0; i--) {
+      queue.unshift(prioritized[i]);
+    }
+    for (const o of others) {
+      queue.push(o);
+    }
+  }
+
+  return '';
+}
+
+function escapeAppleScriptString(str = '') {
+  return String(str).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Open a native folder selection dialog on macOS via osascript.
+ */
+export async function pickLocalDirectory({
+  prompt = '选择 Git 仓库本地目录',
+  defaultPath = '',
+  execFn = execFileAsync,
+  platform = process.platform,
+} = {}) {
+  if (platform !== 'darwin') {
+    return {
+      ok: false,
+      canceled: false,
+      unsupported: true,
+      path: '',
+      error: '当前系统不支持弹窗选目录，请直接粘贴本地绝对路径',
+    };
+  }
+
+  const promptEsc = escapeAppleScriptString(prompt);
+  const absDefault = defaultPath ? path.resolve(String(defaultPath)) : '';
+  const defaultClause = isDirSafe(absDefault)
+    ? ` default location POSIX file "${escapeAppleScriptString(absDefault)}"`
+    : '';
+  const script = `POSIX path of (choose folder with prompt "${promptEsc}"${defaultClause})`;
+
+  try {
+    const { stdout } = await execFn('osascript', ['-e', script], {
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    const raw = String(stdout || '').trim();
+    const cleaned = raw === '/' ? '/' : raw.replace(/\/+$/, '');
+    if (!cleaned) {
+      return { ok: false, canceled: true, path: '' };
+    }
+    return { ok: true, canceled: false, path: cleaned };
+  } catch (err) {
+    const msg = `${err?.stderr || ''}\n${err?.message || err || ''}`;
+    if (/User canceled|(-128)/i.test(msg)) {
+      return { ok: false, canceled: true, path: '' };
+    }
+    return {
+      ok: false,
+      canceled: false,
+      path: '',
+      error: String(err?.stderr || err?.message || '选择文件夹失败').trim(),
+    };
+  }
 }
 
 function readGitRemoteFromConfigFile(dirPath) {
@@ -203,6 +491,11 @@ export async function connectRepoSmart(
     throw new Error('Repository owner/name is required');
   }
 
+  let effectiveLocalPath = String(localPath || '').trim();
+  if (!effectiveLocalPath && slug) {
+    effectiveLocalPath = findLocalRepoPath(slug, { db });
+  }
+
   let mode = 'plain';
   let resultPayload = null;
   let savedCfg = cfg;
@@ -211,7 +504,7 @@ export async function connectRepoSmart(
   try {
     const imported = await importFactoryConfig(cfg, {
       repo: slug,
-      localPath,
+      localPath: effectiveLocalPath,
       dryRun: false,
       configPath,
       execFn,
@@ -224,18 +517,22 @@ export async function connectRepoSmart(
     if (err?.code !== 'FACTORY_CONFIG_NOT_FOUND' && !/\b404\b|Not Found/i.test(String(err?.message || ''))) {
       throw err;
     }
-    const targetSlug = slug || (await detectWorkspaceRepo(localPath, { execFn }))?.repo;
+    const targetSlug = slug || (await detectWorkspaceRepo(effectiveLocalPath, { execFn }))?.repo;
     if (!targetSlug) {
       throw new Error('Invalid repository slug (expected owner/name)');
     }
     const upserted = upsertRepo(cfg, {
       repo: targetSlug,
-      localPath,
+      localPath: effectiveLocalPath,
       enabled: true,
     });
     savedCfg = saveConfig(upserted.config, configPath);
     savedRepo = upserted.repo;
     mode = 'plain';
+  }
+
+  if (savedRepo?.localPath && db) {
+    rememberRepoLocalPath(db, savedRepo.repo, savedRepo.localPath);
   }
 
   let syncResult = null;

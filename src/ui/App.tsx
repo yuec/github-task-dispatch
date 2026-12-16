@@ -16,6 +16,7 @@ import {
   Download,
   ExternalLink,
   FolderGit2,
+  FolderOpen,
   GitBranch,
   GitPullRequest,
   Kanban,
@@ -2302,7 +2303,11 @@ function FactoryInitModal({
   const [preview, setPreview] = React.useState<any>(null);
   const [loadingPreview, setLoadingPreview] = React.useState<boolean>(false);
   const [submitting, setSubmitting] = React.useState<boolean>(false);
+  const [pickingDir, setPickingDir] = React.useState<boolean>(false);
+  const [autoDetectedPath, setAutoDetectedPath] = React.useState<boolean>(Boolean(initialLocalPath));
   const [modalError, setModalError] = React.useState<string>('');
+  const userEditedPathRef = React.useRef<boolean>(Boolean(initialLocalPath));
+  const lastLoadedPathRef = React.useRef<string | null>(null);
 
   const loadPreview = React.useCallback(async () => {
     setLoadingPreview(true);
@@ -2318,7 +2323,15 @@ function FactoryInitModal({
         replaceExisting,
         dryRun: true,
       });
-      setPreview(res?.initResult || null);
+      const initRes = res?.initResult || null;
+      setPreview(initRes);
+      if (!userEditedPathRef.current && initRes?.localPath && initRes.localPath !== localPath) {
+        lastLoadedPathRef.current = initRes.localPath;
+        setLocalPath(initRes.localPath);
+        setAutoDetectedPath(Boolean(initRes.autoDetected || initRes.localPathValid));
+      } else if (initRes?.localPathValid && initRes?.autoDetected) {
+        setAutoDetectedPath(true);
+      }
     } catch (err: any) {
       setModalError(err?.message || '加载预览失败');
     } finally {
@@ -2327,11 +2340,38 @@ function FactoryInitModal({
   }, [callUiTool, repo, localPath, syncLabels, writeScaffold, overwrite, replaceExisting]);
 
   React.useEffect(() => {
+    if (lastLoadedPathRef.current !== null && lastLoadedPathRef.current === localPath) {
+      lastLoadedPathRef.current = null;
+      return;
+    }
     const timer = setTimeout(() => {
       void loadPreview();
     }, 200);
     return () => clearTimeout(timer);
-  }, [loadPreview]);
+  }, [loadPreview, localPath]);
+
+  const handlePickDirectory = async () => {
+    setPickingDir(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_pick_directory', {
+        defaultPath: localPath || undefined,
+        prompt: `选择 ${repo} 本地仓库目录`,
+      });
+      if (res?.ok && res?.path) {
+        userEditedPathRef.current = true;
+        lastLoadedPathRef.current = null;
+        setAutoDetectedPath(false);
+        setLocalPath(res.path);
+      } else if (res?.unsupported || (res?.error && !res?.canceled)) {
+        setModalError(res.error || '当前系统不支持弹窗选目录，请直接粘贴本地绝对路径');
+      }
+    } catch (err: any) {
+      setModalError(err?.message || '打开文件夹选择器失败');
+    } finally {
+      setPickingDir(false);
+    }
+  };
 
   const handleConfirm = async () => {
     setSubmitting(true);
@@ -2433,14 +2473,30 @@ function FactoryInitModal({
 
             {writeScaffold && (
               <div className="gtd-panel space-y-2 rounded-md p-2.5">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <input
                     value={localPath}
-                    onChange={(e) => setLocalPath(e.target.value)}
+                    onChange={(e) => {
+                      userEditedPathRef.current = true;
+                      lastLoadedPathRef.current = null;
+                      setAutoDetectedPath(false);
+                      setLocalPath(e.target.value);
+                    }}
                     placeholder="填写该仓库本地路径（如 /Users/.../repo）"
-                    className="gtd-input flex-1 rounded px-2 py-1 font-mono text-xs"
+                    className="gtd-input min-w-[180px] flex-1 rounded px-2 py-1 font-mono text-xs"
                   />
                   <button
+                    type="button"
+                    onClick={handlePickDirectory}
+                    disabled={pickingDir || loadingPreview}
+                    className="gtd-card inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-[11px] hover:opacity-90 disabled:opacity-40"
+                    title="打开系统文件夹选择框"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    <span>{pickingDir ? '选择中...' : '选择文件夹'}</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void loadPreview()}
                     disabled={loadingPreview}
                     className="gtd-card shrink-0 rounded px-2 py-1 text-[11px]"
@@ -2448,6 +2504,11 @@ function FactoryInitModal({
                     刷新预览
                   </button>
                 </div>
+                {preview?.localPathValid && autoDetectedPath && (
+                  <div className="text-[11px] text-emerald-600 dark:text-emerald-300">
+                    ✓ 已自动识别本机目录
+                  </div>
+                )}
                 {preview && !preview.localPathValid && (
                   <div className="text-[11px] text-amber-600 dark:text-amber-300">
                     {preview.localPathHint || '请输入有效的本地仓库目录'}
