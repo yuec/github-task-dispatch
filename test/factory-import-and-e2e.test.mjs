@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,11 @@ import { listLocalConversations } from '../src/shared/antigravity.mjs';
 import { runWorkspaceHook } from '../scripts/workspace-hook.mjs';
 import { bindConversation, createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import {
+  applyRepoPreset,
+  initFactoryRepository,
+  STANDARD_FACTORY_LABELS,
+} from '../src/shared/factory-init.mjs';
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
 import { fetchRemoteFactoryConfig, listAccessibleRepos, syncRepo } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
@@ -264,6 +269,8 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     const toolNames = toolsRes.result.tools.map((t) => t.name);
     assert.ok(toolNames.includes('open_task_dispatch'));
     assert.ok(toolNames.includes('gh_dispatch_import_factory'));
+    assert.ok(toolNames.includes('gh_dispatch_apply_preset'));
+    assert.ok(toolNames.includes('gh_dispatch_init_factory'));
     assert.ok(toolNames.includes('gh_dispatch_trigger'));
     assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
 
@@ -534,5 +541,179 @@ test('imported roles carry Chinese capability descriptions, default unbound ephe
   } finally {
     delete process.env.ANTIGRAVITY_LS_ADDRESS;
     delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+  }
+});
+
+test('Tier A presets: simple dispatches label-less open Issue/PR without duplicate polls, and factory-v3 creates 5 roles', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-preset-e2e-'));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  const cfgPath = path.join(dir, 'config.json');
+  try {
+    const simpleRes = applyRepoPreset(createDefaultConfig(), {
+      repo: 'acme/small-app',
+      preset: 'simple',
+      configPath: cfgPath,
+    });
+    assert.equal(simpleRes.subscriptions.length, 2);
+    const coderSub = simpleRes.subscriptions.find((s) => s.unit === 'Coder');
+    const reviewerSub = simpleRes.subscriptions.find((s) => s.unit === 'Reviewer');
+    assert.equal(coderSub.rules.matchAllOpen, true);
+    assert.equal(coderSub.routeMode, 'ephemeral');
+    assert.equal(reviewerSub.rules.matchAllOpen, true);
+    assert.equal(reviewerSub.routeMode, 'ephemeral');
+
+    const enabledCfg = saveConfig({ ...simpleRes.config, dispatchEnabled: true }, cfgPath);
+    const agentApiCalls = [];
+    const mockExec = async (bin, args) => {
+      if (bin.endsWith('gh') || bin === 'gh') {
+        if (args[0] === 'api' && args[1] === 'user') {
+          return { stdout: JSON.stringify({ login: 'alice', name: 'alice' }), stderr: '' };
+        }
+        if (args.includes('-i') && args[2].includes('/issues?state=open')) {
+          return {
+            stdout: `HTTP/2 200 OK\r\nETag: "s1"\r\n\r\n${JSON.stringify([
+              {
+                number: 11,
+                title: 'Add dark mode toggle',
+                body: 'No labels at all',
+                state: 'open',
+                user: { login: 'alice' },
+                labels: [],
+                updated_at: '2026-12-16T10:00:00Z',
+                html_url: 'https://github.com/acme/small-app/issues/11',
+              },
+              {
+                number: 12,
+                title: 'Fix typo in README',
+                body: 'PR without labels',
+                state: 'open',
+                pull_request: { url: 'https://api.github.com/repos/acme/small-app/pulls/12' },
+                user: { login: 'bob' },
+                labels: [],
+                updated_at: '2026-12-16T10:05:00Z',
+                html_url: 'https://github.com/acme/small-app/pull/12',
+              },
+            ])}`,
+            stderr: '',
+          };
+        }
+        return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+      }
+      agentApiCalls.push(args);
+      return { stdout: JSON.stringify({ conversationId: `conv-${agentApiCalls.length}` }), stderr: '' };
+    };
+
+    const tick1 = await runTickOnce(db, enabledCfg, { nowMs: 1_000_000, execFn: mockExec });
+    assert.equal(tick1.dispatchResults.filter((r) => r.status === 'sent').length, 2);
+    assert.equal(agentApiCalls.length, 2);
+    assert.ok(agentApiCalls.every((a) => a[0] === 'new-conversation'));
+    assert.ok(agentApiCalls.some((a) => a.includes('--title=[Coder] acme/small-app#11')));
+    assert.ok(agentApiCalls.some((a) => a.includes('--title=[Reviewer] acme/small-app#12')));
+
+    // Second tick must NOT re-dispatch the already-active open items
+    const tick2 = await runTickOnce(db, enabledCfg, { nowMs: 1_040_000, execFn: mockExec });
+    assert.equal(tick2.dispatchResults.filter((r) => r.status === 'sent').length, 0);
+    assert.equal(agentApiCalls.length, 2);
+
+    // Factory v3 preset creates all 5 roles
+    const v3Res = applyRepoPreset(enabledCfg, {
+      repo: 'acme/small-app',
+      preset: 'factory-v3',
+      replaceExisting: true,
+      configPath: cfgPath,
+    });
+    assert.equal(v3Res.subscriptions.length, 5);
+    assert.ok(v3Res.subscriptions.some((s) => s.role === 'control'));
+    assert.ok(v3Res.subscriptions.some((s) => s.role === 'worker'));
+    assert.ok(v3Res.subscriptions.some((s) => s.role === 'judge'));
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Tier B initFactoryRepository previews, creates 23 labels + 8 standalone files without push, skips existing on re-run, and passes lease --self-test', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-factory-init-'));
+  const repoDir = path.join(dir, 'target-repo');
+  const cfgPath = path.join(dir, 'config.json');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  try {
+    const labelCalls = [];
+    const gitCalls = [];
+    const mockExec = async (bin, args) => {
+      if (bin.endsWith('git') || bin === 'git') {
+        gitCalls.push(args);
+        throw new Error('no git calls expected during initFactoryRepository');
+      }
+      if (args[0] === 'label' && args[1] === 'create') {
+        labelCalls.push(args);
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+    };
+
+    // 1. Dry-run preview writes zero files and executes zero commands
+    const dry = await initFactoryRepository(createDefaultConfig(), {
+      repo: 'acme/new-project',
+      localPath: repoDir,
+      authLogin: 'alice',
+      dryRun: true,
+      configPath: cfgPath,
+      execFn: mockExec,
+    });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.localPathValid, true);
+    assert.equal(dry.labelsPlan.length, STANDARD_FACTORY_LABELS.length);
+    assert.equal(STANDARD_FACTORY_LABELS.length, 23);
+    assert.equal(dry.filesPlan.length, 8);
+    assert.ok(dry.filesPlan.every((f) => f.action === 'create'));
+    assert.equal(labelCalls.length, 0);
+    assert.equal(fs.existsSync(path.join(repoDir, 'factory', 'config.json')), false);
+
+    // 2. Execute initialization -> 23 labels (--force) + 8 local files + 5 imported roles, zero git push
+    const init1 = await initFactoryRepository(createDefaultConfig(), {
+      repo: 'acme/new-project',
+      localPath: repoDir,
+      authLogin: 'alice',
+      dryRun: false,
+      configPath: cfgPath,
+      execFn: mockExec,
+    });
+    assert.equal(init1.applied, true);
+    assert.equal(init1.gitPush, false);
+    assert.equal(gitCalls.length, 0);
+    assert.equal(labelCalls.length, 23);
+    assert.ok(labelCalls.every((a) => a.includes('--force')));
+    assert.equal(init1.labelResult.syncedCount, 23);
+    assert.equal(init1.labelResult.failedCount, 0);
+    assert.equal(init1.fileResults.length, 8);
+    assert.ok(init1.fileResults.every((f) => f.action === 'created'));
+    assert.equal(init1.importedSubscriptions.length, 5);
+
+    const leaseScriptPath = path.join(repoDir, 'factory', 'runner', 'lease.mjs');
+    assert.equal(fs.existsSync(leaseScriptPath), true);
+    // Standalone lease.mjs must pass its own --self-test without repo dependencies
+    const selfTestOut = execFileSync(process.execPath, [leaseScriptPath, '--self-test'], {
+      encoding: 'utf8',
+    });
+    assert.match(selfTestOut, /passed/);
+
+    // 3. Re-run with overwrite=false must NOT clobber customized advisories.md
+    const advisoriesPath = path.join(repoDir, 'factory', 'advisories.md');
+    fs.writeFileSync(advisoriesPath, '# Custom Advisories\nKeep me!\n', 'utf8');
+    const init2 = await initFactoryRepository(init1.config, {
+      repo: 'acme/new-project',
+      localPath: repoDir,
+      authLogin: 'alice',
+      overwrite: false,
+      dryRun: false,
+      configPath: cfgPath,
+      execFn: mockExec,
+    });
+    assert.ok(init2.fileResults.every((f) => f.action === 'skipped_exists'));
+    assert.match(fs.readFileSync(advisoriesPath, 'utf8'), /Keep me!/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

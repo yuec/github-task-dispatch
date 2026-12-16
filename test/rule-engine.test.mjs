@@ -181,3 +181,40 @@ test('sortCandidatesByPriority sorts P0 > P1 > P2 > P3 > unranked, then older up
     [4, 3, 5, 1, 2]
   );
 });
+
+test('matchAllOpen matches label-less open items by itemKinds while respecting excludeLabels and preserving default false', () => {
+  // Default (matchAllOpen false/omitted) returns false when no labels configured
+  assert.equal(
+    matchesLabelCompoundRule(
+      { kind: 'issue', state: 'open', labels: [] },
+      { itemKinds: ['issue'], allLabels: [], anyLabels: [], excludeLabels: [] }
+    ),
+    false
+  );
+
+  const coderRule = {
+    itemKinds: ['issue'],
+    matchAllOpen: true,
+    allLabels: [],
+    anyLabels: [],
+    excludeLabels: ['blocked', 'wontfix', '叫停'],
+  };
+  assert.equal(matchesLabelCompoundRule({ kind: 'issue', state: 'open', labels: [] }, coderRule), true);
+  assert.equal(matchesLabelCompoundRule({ kind: 'pr', state: 'open', labels: [] }, coderRule), false);
+  assert.equal(matchesLabelCompoundRule({ kind: 'issue', state: 'closed', labels: [] }, coderRule), false);
+  assert.equal(
+    matchesLabelCompoundRule({ kind: 'issue', state: 'open', labels: ['blocked'] }, coderRule),
+    false
+  );
+
+  const reviewerRule = {
+    itemKinds: ['pr'],
+    matchAllOpen: true,
+    allLabels: [],
+    anyLabels: [],
+    excludeLabels: ['wip'],
+  };
+  assert.equal(matchesLabelCompoundRule({ kind: 'pr', state: 'open', labels: [] }, reviewerRule), true);
+  assert.equal(matchesLabelCompoundRule({ kind: 'issue', state: 'open', labels: [] }, reviewerRule), false);
+  assert.equal(matchesLabelCompoundRule({ kind: 'pr', state: 'open', labels: ['wip'] }, reviewerRule), false);
+});

@@ -1,0 +1,1032 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  normalizeConfig,
+  normalizeRepoSlug,
+  saveConfig,
+  upsertRepo,
+  upsertSubscription,
+} from './config.mjs';
+import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
+import { resolveGhBin } from './paths.mjs';
+import { importFactoryConfig } from './workspace.mjs';
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * 23 standard Factory v3 GitHub labels (stage, priority, track, mode, root-cause, guard).
+ * Strictly zero U+00B7 and zero private/customer identifiers.
+ */
+export const STANDARD_FACTORY_LABELS = [
+  // Stages (9)
+  { name: 'stage:spec', color: '0EA5E9', description: 'Factory stage: 需求澄清与规格确认 (Control)' },
+  { name: 'stage:plan', color: '6366F1', description: 'Factory stage: 任务拆解与优先级评估 (Planner)' },
+  { name: 'stage:sensor', color: 'F59E0B', description: 'Factory stage: 验收测试先行编写 (Sensor)' },
+  { name: 'stage:work', color: '10B981', description: 'Factory stage: 隔离分支编码实现 (Worker Pool)' },
+  { name: 'stage:judge', color: '8B5CF6', description: 'Factory stage: 独立异构验收审查 (Judge)' },
+  { name: 'stage:human-gate', color: 'E11D48', description: 'Factory stage: 等待人工审批确认 (Control)' },
+  { name: 'stage:merge-queue', color: '14B8A6', description: 'Factory stage: 排队等待合并进主干 (Control)' },
+  { name: 'stage:blocked', color: 'DC2626', description: 'Factory stage: 执行阻塞待介入 (Control)' },
+  { name: 'stage:done', color: '16A34A', description: 'Factory stage: 已验收闭环归档' },
+
+  // Priorities (4)
+  { name: 'P0', color: 'B91C1C', description: '紧急阻断级任务，优先调度' },
+  { name: 'P1', color: 'EA580C', description: '高优先级任务' },
+  { name: 'P2', color: '0284C7', description: '标准优先级任务' },
+  { name: 'P3', color: '64748B', description: '低优先级或延后优化项' },
+
+  // Tracks (2)
+  { name: 'track:fast', color: '22C55E', description: '快速通道: 小改动/低风险直接实施并验证' },
+  { name: 'track:full', color: '2563EB', description: '完整通道: 按 Spec/Plan/Sensor/Work/Judge 全流程执行' },
+
+  // Modes (2)
+  { name: 'mode:best-of-2', color: 'C026D3', description: '双 Coder 异构并行竞优模式' },
+  { name: 'best-of-2:winner', color: 'A21CAF', description: 'Best-of-2 优胜方案已选定' },
+
+  // Root-cause / RSI (5)
+  { name: 'rc:spec', color: 'FB7185', description: '返工归因: 需求口径或规格不明确' },
+  { name: 'rc:split', color: 'F472B6', description: '返工归因: 任务拆分粒度或边界问题' },
+  { name: 'rc:ui', color: 'E879F9', description: '返工归因: 界面交互或视觉走查问题' },
+  { name: 'rc:code', color: 'F97316', description: '返工归因: 代码实现或逻辑缺陷' },
+  { name: 'rc:ci-ops', color: '94A3B8', description: '返工归因: 构建、环境或 CI 运维问题' },
+
+  // Pause guard (1)
+  { name: '叫停', color: '991B1B', description: '人工紧急叫停，暂停一切自动派发' },
+];
+
+export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const maintainer = String(authLogin || '').trim() || 'maintainer';
+
+  return {
+    version: '3.0.0',
+    repo: slug,
+    mode: 'route-b-software-factory',
+    identityModes: ['single-account', 'multi-account', 'hybrid'],
+    units: {
+      control: {
+        id: 'Control',
+        github: maintainer,
+        writesCode: false,
+      },
+      planner: {
+        id: 'Planner',
+        github: maintainer,
+        writesCode: false,
+        maxCoreFilesPerSlice: 20,
+        maxMigrationsPerSlice: 1,
+      },
+      sensor: {
+        id: 'Sensor',
+        github: maintainer,
+        writesAppCode: false,
+        branchPrefix: 'sensor/',
+      },
+      workers: [
+        {
+          id: 'Worker-A',
+          github: maintainer,
+          modelFamily: 'gemini',
+          branchPrefix: 'work/',
+          capabilities: ['cap:worker-a', 'fullstack'],
+        },
+        {
+          id: 'Worker-B',
+          github: maintainer,
+          modelFamily: 'claude-or-codex',
+          branchPrefix: 'work/',
+          capabilities: ['cap:worker-b', 'fullstack'],
+        },
+      ],
+      judges: [
+        {
+          id: 'Judge',
+          github: maintainer,
+          modelFamily: 'heterogeneous',
+          requireDifferentModelFromAuthor: true,
+          writesCode: false,
+          capabilities: ['cap:judge'],
+        },
+      ],
+    },
+    stages: [
+      'stage:spec',
+      'stage:plan',
+      'stage:sensor',
+      'stage:work',
+      'stage:judge',
+      'stage:human-gate',
+      'stage:merge-queue',
+      'stage:done',
+      'stage:blocked',
+    ],
+    priorities: ['P0', 'P1', 'P2', 'P3'],
+    tracks: ['track:fast', 'track:full'],
+    modes: ['mode:best-of-2', 'best-of-2:winner'],
+    rcLabels: ['rc:spec', 'rc:split', 'rc:ui', 'rc:code', 'rc:ci-ops'],
+    leases: {
+      ttlMinutes: 45,
+      maxRetries: 2,
+    },
+  };
+}
+
+export function buildPresetSubscriptions(
+  repo,
+  preset,
+  { localPath = '', authLogin = '', existingSubscriptions = [] } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const repoSlugKey = slug.replace('/', '__');
+  const existingForRepo = (Array.isArray(existingSubscriptions) ? existingSubscriptions : []).filter(
+    (s) => s.repo === slug
+  );
+
+  if (preset === 'simple') {
+    const coderId = `sub:${repoSlugKey}:coder`;
+    const prevCoder =
+      existingForRepo.find((s) => s.id === coderId) ||
+      existingForRepo.find((s) => s.unit === 'Coder') ||
+      null;
+
+    const reviewerId = `sub:${repoSlugKey}:reviewer`;
+    const prevReviewer =
+      existingForRepo.find((s) => s.id === reviewerId) ||
+      existingForRepo.find((s) => s.unit === 'Reviewer') ||
+      null;
+
+    return [
+      {
+        id: coderId,
+        repo: slug,
+        name: 'Coder',
+        description:
+          '研发编码助手：自动承接仓库中所有开放 Issue，无需贴标签，来活自动新开独立窗口编码并提 PR。',
+        unit: 'Coder',
+        role: 'worker',
+        enabled: true,
+        routeMode: prevCoder?.conversationId ? prevCoder.routeMode || 'per-role' : 'ephemeral',
+        conversationId: prevCoder?.conversationId || '',
+        maxConcurrent: prevCoder?.maxConcurrent || 1,
+        model: prevCoder?.model || 'inherit',
+        fallbackModels: prevCoder?.fallbackModels?.length ? prevCoder.fallbackModels : ['flash'],
+        playbookPath: '',
+        promptTemplate: prevCoder?.promptTemplate || '',
+        cooldownSec: 20,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: true,
+          allLabels: [],
+          anyLabels: [],
+          excludeLabels: ['blocked', 'wontfix', '叫停'],
+          wakeAgentIds: ['coder', 'worker'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+          bestOf2Enabled: false,
+          bestOf2Slots: ['candidate-a', 'candidate-b'],
+        },
+        poolMembers: [],
+      },
+      {
+        id: reviewerId,
+        repo: slug,
+        name: 'Reviewer',
+        description:
+          '代码审查助手：自动审查仓库中所有开放 PR，核验变更逻辑、边界与测试，来活自动新开窗口输出评审结论。',
+        unit: 'Reviewer',
+        role: 'judge',
+        enabled: true,
+        routeMode: prevReviewer?.conversationId ? prevReviewer.routeMode || 'per-role' : 'ephemeral',
+        conversationId: prevReviewer?.conversationId || '',
+        maxConcurrent: prevReviewer?.maxConcurrent || 1,
+        model: prevReviewer?.model || 'pro',
+        fallbackModels: prevReviewer?.fallbackModels?.length ? prevReviewer.fallbackModels : ['flash'],
+        playbookPath: '',
+        promptTemplate: prevReviewer?.promptTemplate || '',
+        cooldownSec: 20,
+        rules: {
+          itemKinds: ['pr'],
+          matchAllOpen: true,
+          allLabels: [],
+          anyLabels: [],
+          excludeLabels: ['blocked', 'wip', '叫停'],
+          wakeAgentIds: ['reviewer', 'judge'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+          bestOf2Enabled: false,
+          bestOf2Slots: ['candidate-a', 'candidate-b'],
+        },
+        poolMembers: [],
+      },
+    ];
+  }
+
+  if (preset === 'factory-v3') {
+    const factoryJson = buildDefaultFactoryConfigJson(slug, { authLogin });
+    return parseFactoryConfigToSubscriptions(factoryJson, {
+      repo: slug,
+      localPath,
+      existingSubscriptions,
+    }).subscriptions;
+  }
+
+  throw new Error(`Unknown preset "${preset}". Valid presets: simple, factory-v3`);
+}
+
+export function applyRepoPreset(
+  cfg,
+  {
+    repo,
+    preset = 'simple',
+    localPath = '',
+    authLogin = '',
+    replaceExisting = false,
+    configPath,
+  } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+
+  let nextCfg = normalizeConfig(cfg);
+  const existingRepo = nextCfg.repos.find((r) => r.repo === slug);
+  const resolvedLocalPath = String(localPath || existingRepo?.localPath || '').trim();
+
+  nextCfg = upsertRepo(nextCfg, {
+    repo: slug,
+    localPath: resolvedLocalPath,
+    enabled: true,
+  }).config;
+
+  if (replaceExisting) {
+    nextCfg = {
+      ...nextCfg,
+      subscriptions: nextCfg.subscriptions.filter((s) => s.repo !== slug),
+    };
+  }
+
+  const subscriptions = buildPresetSubscriptions(slug, preset, {
+    localPath: resolvedLocalPath,
+    authLogin,
+    existingSubscriptions: nextCfg.subscriptions,
+  });
+
+  for (const sub of subscriptions) {
+    nextCfg = upsertSubscription(nextCfg, sub).config;
+  }
+
+  const savedCfg = saveConfig(nextCfg, configPath);
+  const savedRepo = savedCfg.repos.find((r) => r.repo === slug);
+  return {
+    preset,
+    repo: savedRepo,
+    subscriptions,
+    config: savedCfg,
+  };
+}
+
+function renderControlPlaybook(repo) {
+  return `# Control 总控角色手册 (${repo})
+
+> 职责定位：维护需求口径、协调跨角色阻塞、审核高风险人工卡点，并把关合并队列。默认不直接修改业务实现代码。
+
+## 触发范围
+
+- 标签命中：\`stage:spec\` / \`stage:human-gate\` / \`stage:blocked\` / \`stage:merge-queue\`
+- 显式唤醒：\`<!-- wake:control:... -->\`
+
+## 标准动作
+
+1. 先调用 \`gh_dispatch_read_task(repo="${repo}", number=<N>, refresh=true)\` 读取完整上下文与历史时间线。
+2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
+3. 针对不同阶段执行处置：
+   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单后推进到 \`stage:plan\` 或 \`stage:work\`。
+   - \`stage:blocked\`：定位阻塞原因；可自动解除则清理阻碍并流转回对应 stage，否则向人类提交简洁决策卡片。
+   - \`stage:human-gate\` / \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，通知人类或推进合入并标记 \`stage:done\`。
+`;
+}
+
+function renderPlannerPlaybook(repo) {
+  return `# Planner 需求拆分角色手册 (${repo})
+
+> 职责定位：将复杂需求拆解为边界清晰、可独立验证的实施切片，补齐优先级与验收标准。
+
+## 触发范围
+
+- 标签命中：\`stage:plan\`（且未标记 \`stage:blocked\` / \`叫停\`）
+- 显式唤醒：\`<!-- wake:planner:... -->\`
+
+## 标准动作
+
+1. 调用 \`gh_dispatch_read_task(repo="${repo}", number=<N>, refresh=true)\` 阅读原始需求与设计文档。
+2. 明确本切片修改边界（避免多人改同一热区文件）、数据库或接口契约影响以及回滚风险。
+3. 为拆出的每个开发子单补充：
+   - 优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）
+   - 通道标签（\`track:fast\` 或 \`track:full\`）
+   - 正向/反向/边界验收例（至少各 1 条）
+4. 就绪后流转到 \`stage:sensor\`（\`track:full\`）或 \`stage:work\`（\`track:fast\`）。
+`;
+}
+
+function renderSensorPlaybook(repo) {
+  return `# Sensor 测试先行守卫手册 (${repo})
+
+> 职责定位：在业务代码实施前，将验收标准落地为可复现的自动化红灯测试，防止实现偏离口径。
+
+## 触发范围
+
+- 标签命中：\`stage:sensor\`（且未标记 \`stage:blocked\` / \`叫停\`）
+- 显式唤醒：\`<!-- wake:sensor:... -->\`
+
+## 标准动作
+
+1. 先读取 Issue 完整正文、验收例及 \`factory/advisories.md\`。
+2. 在独立分支 \`sensor/issue-<N>\` 中新增或完善自动化测试（单测 / 集成 / E2E），严禁修改业务功能实现去凑绿灯。
+3. 本地运行新增测试，确认在未实现功能前处于预期的失败状态（红灯基线）。
+4. 将测试基线结果与复现命令发回 Issue 评论（不擅自跳过现有测试），随后推进到 \`stage:work\`。
+`;
+}
+
+function renderWorkerPlaybook(repo) {
+  return `# Worker 编码执行手册 (${repo})
+
+> 职责定位：领取就绪开发单，在隔离分支/worktree 中完成高质量实现与验证，提交可独立审查的 PR。
+
+## 触发范围
+
+- 标签命中：\`stage:work\`（且未标记 \`stage:blocked\` / \`叫停\`）
+- 双方案竞优：带 \`mode:best-of-2\` 时并行认领 \`candidate-a\` / \`candidate-b\` 槽位
+
+## 标准动作
+
+1. 先读取完整 Issue 与时间线，确认是否有 \`HUMAN OVERRIDE ALERT\`。
+2. 编码前先抢占 CAS 租约，避免多窗口撞车：
+   \`\`\`bash
+   node factory/runner/lease.mjs acquire --issue <N> --unit Worker-A --slot default
+   \`\`\`
+3. 创建独立 worktree 与分支 \`work/issue-<N>\`（Best-of-2 用 \`work/issue-<N>-<slot>\`），严禁直接在 \`main\` 提交。
+4. 聚焦改动范围，补齐或更新测试并跑通全部校验（typecheck / build / test / lint），然后提交 PR（正文关联 \`Closes #<N>\` 及验证命令输出）。
+5. PR 就绪后流转到 \`stage:judge\` 并释放本地租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）。
+`;
+}
+
+function renderJudgePlaybook(repo) {
+  return `# Judge 独立验收裁判手册 (${repo})
+
+> 职责定位：以独立视角核验代码 Diff、测试覆盖与验收标准；严格依据实测结果出具通过或打回结论。
+
+## 触发范围
+
+- 标签命中：\`stage:judge\`（且未标记 \`stage:blocked\` / \`叫停\`）
+- 显式唤醒：\`<!-- wake:judge:... -->\`
+
+## 核验清单
+
+1. 阅读关联 Issue 的验收条件、\`factory/advisories.md\` 及 PR 全量 Diff。
+2. 核对下列硬性条件：
+   - 改动范围聚焦，无无端破坏性重构或遗漏的边界校验
+   - 无未解释的跳测/降级断言，未引入敏感信息或调试残留
+   - CI 或本地复验日志真实可追溯（不采信未复测的口头声称）
+3. 输出结构化评审意见：
+   - 全部通过：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
+   - 存在缺陷：明确列出阻断项、补打对应归因标签（\`rc:*\`）并打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒）。
+`;
+}
+
+function renderAdvisoriesDoc(repo) {
+  return `# Factory v3 Advisories (${repo})
+
+> 记录跨角色共享的仓库规范、高危禁忌与历史经验教训；所有角色执行前须先速览本文件。
+
+## 通用工程红线
+
+1. 严禁直接向主分支（\`main\`）强推，所有变更均须在独立分支开发并通过 PR 检查。
+2. 严禁提交真实密钥、个人 Token 或客户敏感数据。
+3. 严禁通过跳过/删除断言或放宽校验来伪造测试通过。
+4. 多窗口并行实施同一仓库时，必须先通过 \`factory/runner/lease.mjs\` 抢占对应槽位租约再改代码。
+`;
+}
+
+function renderLeaseRunnerScript() {
+  return `#!/usr/bin/env node
+// Standalone Factory v3 CAS lease runner over GitHub Issue comments.
+// Uses only Node.js built-ins (>=22) and the gh CLI.
+//
+// Usage:
+//   node factory/runner/lease.mjs acquire --issue 10 --unit Worker-A [--slot default] [--machine local] [--model gemini] [--ttl 45] [--repo owner/repo]
+//   node factory/runner/lease.mjs renew   --issue 10 --unit Worker-A [--slot default] [--ttl 45] [--repo owner/repo]
+//   node factory/runner/lease.mjs release --issue 10 --unit Worker-A [--slot default] [--note "done"] [--repo owner/repo]
+//   node factory/runner/lease.mjs status  --issue 10 [--slot default] [--repo owner/repo]
+//   node factory/runner/lease.mjs --self-test
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const LEASE_RE = /<!--\\s*factory:lease\\s*(\\{[\\s\\S]*?\\})\\s*-->/g;
+
+function resolveGhBin() {
+  for (const candidate of ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh']) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // ignore
+    }
+  }
+  return 'gh';
+}
+
+function loadFactoryConfig() {
+  const __filename = fileURLToPath(import.meta.url);
+  const cfgPath = path.resolve(path.dirname(__filename), '..', 'config.json');
+  if (!fs.existsSync(cfgPath)) return {};
+  try {
+    return JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+export function parseLeaseRecords(comments = []) {
+  const records = [];
+  for (const c of comments) {
+    const body = typeof c === 'string' ? c : c?.body ?? '';
+    for (const m of body.matchAll(LEASE_RE)) {
+      try {
+        const obj = JSON.parse(m[1]);
+        records.push({
+          ...obj,
+          slot: String(obj.slot || 'default'),
+          commentId: c?.id ?? null,
+          createdAt: c?.created_at ?? obj.acquiredAt ?? null,
+          githubUser: c?.user?.login ?? null,
+        });
+      } catch {
+        // ignore malformed JSON
+      }
+    }
+  }
+  return records;
+}
+
+export function activeLeaseForSlot(comments = [], slot = 'default', nowMs = Date.now()) {
+  const targetSlot = String(slot || 'default');
+  const records = parseLeaseRecords(comments).filter((r) => (r.slot || 'default') === targetSlot);
+  let active = null;
+  for (const r of records) {
+    if (r.status === 'released' || r.status === 'expired') {
+      if (!active || !active.nonce || r.nonce === active.nonce || r.unit === active.unit) {
+        active = null;
+      }
+      continue;
+    }
+    if (r.status === 'active') {
+      const exp = Date.parse(r.expiresAt ?? '');
+      const expired = !Number.isFinite(exp) || exp <= nowMs;
+      if (expired) {
+        if (active && active.nonce === r.nonce) active = null;
+        continue;
+      }
+      if (!active) {
+        active = r;
+      } else if (active.nonce === r.nonce && active.unit === r.unit) {
+        active = r;
+      }
+    }
+  }
+  return active;
+}
+
+export function formatLeaseComment(payload, note = '') {
+  const tag = \`<!-- factory:lease \${JSON.stringify(payload)} -->\`;
+  if (payload.status === 'released') {
+    return \`\${tag}\\n【\${payload.unit}】释放租约 (slot=\${payload.slot})\${note ? \`：\${note}\` : ''}\`;
+  }
+  return \`\${tag}\\n【\${payload.unit}】【认领】分支工作开始 (slot=\${payload.slot}, machine=\${payload.machine}, model=\${payload.model}, expiresAt=\${payload.expiresAt})\${note ? \`\\n\${note}\` : ''}\`;
+}
+
+async function ghJson(args, { execFn = execFileAsync } = {}) {
+  const { stdout } = await execFn(resolveGhBin(), args, {
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return stdout ? JSON.parse(stdout) : null;
+}
+
+async function listIssueComments(repo, issue, opts) {
+  return (await ghJson(['api', '--paginate', \`/repos/\${repo}/issues/\${issue}/comments?per_page=100\`], opts)) || [];
+}
+
+async function postIssueComment(repo, issue, body, opts) {
+  return ghJson(
+    ['api', '-X', 'POST', \`/repos/\${repo}/issues/\${issue}/comments\`, '-f', \`body=\${body}\`],
+    opts
+  );
+}
+
+export async function acquireLease({
+  repo,
+  issue,
+  unit,
+  slot = 'default',
+  machine = os.hostname(),
+  model = 'default',
+  ttlMinutes = 45,
+  execFn = execFileAsync,
+}) {
+  const existing = await listIssueComments(repo, issue, { execFn });
+  const current = activeLeaseForSlot(existing, slot);
+  if (current) {
+    return {
+      ok: false,
+      reason: \`slot=\${slot} already leased by \${current.unit}@\${current.machine || 'unknown'} until \${current.expiresAt}\`,
+      holder: current,
+    };
+  }
+
+  const now = Date.now();
+  const nonce = randomUUID().slice(0, 8);
+  const payload = {
+    issue: Number(issue),
+    slot,
+    unit,
+    machine,
+    model,
+    nonce,
+    acquiredAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + Number(ttlMinutes) * 60_000).toISOString(),
+    status: 'active',
+  };
+  await postIssueComment(repo, issue, formatLeaseComment(payload), { execFn });
+
+  // Optimistic CAS re-read check
+  const after = await listIssueComments(repo, issue, { execFn });
+  const winner = activeLeaseForSlot(after, slot);
+  if (!winner || winner.nonce !== nonce) {
+    await postIssueComment(
+      repo,
+      issue,
+      formatLeaseComment({ ...payload, status: 'released' }, 'CAS conflict backoff'),
+      { execFn }
+    );
+    return {
+      ok: false,
+      reason: \`CAS conflict lost to \${winner?.unit ?? '?'}@\${winner?.machine ?? '?'}\`,
+      holder: winner,
+    };
+  }
+  return { ok: true, lease: winner };
+}
+
+export async function renewLease({ repo, issue, unit, slot = 'default', ttlMinutes = 45, execFn = execFileAsync }) {
+  const existing = await listIssueComments(repo, issue, { execFn });
+  const current = activeLeaseForSlot(existing, slot);
+  if (!current || current.unit !== unit) {
+    return { ok: false, reason: \`No active lease held by \${unit} on slot=\${slot}\` };
+  }
+  const now = Date.now();
+  const payload = {
+    ...current,
+    expiresAt: new Date(now + Number(ttlMinutes) * 60_000).toISOString(),
+    status: 'active',
+  };
+  await postIssueComment(repo, issue, formatLeaseComment(payload, 'renewed'), { execFn });
+  return { ok: true, lease: payload };
+}
+
+export async function releaseLease({ repo, issue, unit, slot = 'default', note = '', execFn = execFileAsync }) {
+  const existing = await listIssueComments(repo, issue, { execFn });
+  const current = activeLeaseForSlot(existing, slot);
+  if (current && current.unit !== unit) {
+    return { ok: false, reason: \`Slot=\${slot} held by \${current.unit}, cannot release from \${unit}\` };
+  }
+  const payload = {
+    issue: Number(issue),
+    slot,
+    unit,
+    nonce: current?.nonce || 'manual',
+    status: 'released',
+  };
+  await postIssueComment(repo, issue, formatLeaseComment(payload, note || 'completed'), { execFn });
+  return { ok: true, released: payload };
+}
+
+export function runSelfTest() {
+  const base = Date.parse('2026-12-01T00:00:00Z');
+  const activePayload = {
+    issue: 1,
+    slot: 'default',
+    unit: 'Worker-A',
+    machine: 'host-1',
+    model: 'gemini',
+    nonce: 'aaa111',
+    acquiredAt: new Date(base).toISOString(),
+    expiresAt: new Date(base + 30 * 60_000).toISOString(),
+    status: 'active',
+  };
+  const latePayload = {
+    issue: 1,
+    slot: 'default',
+    unit: 'Worker-B',
+    machine: 'host-2',
+    model: 'codex',
+    nonce: 'bbb222',
+    acquiredAt: new Date(base + 1_000).toISOString(),
+    expiresAt: new Date(base + 31 * 60_000).toISOString(),
+    status: 'active',
+  };
+  const comments = [
+    { id: 1, body: formatLeaseComment(activePayload) },
+    { id: 2, body: formatLeaseComment(latePayload) },
+  ];
+  const winner = activeLeaseForSlot(comments, 'default', base + 5_000);
+  assert.equal(winner?.unit, 'Worker-A');
+  assert.equal(winner?.nonce, 'aaa111');
+
+  const renewed = {
+    ...activePayload,
+    expiresAt: new Date(base + 90 * 60_000).toISOString(),
+  };
+  comments.push({ id: 3, body: formatLeaseComment(renewed, 'renewed') });
+  const afterRenew = activeLeaseForSlot(comments, 'default', base + 60 * 60_000);
+  assert.equal(afterRenew?.unit, 'Worker-A');
+
+  // Expired check
+  assert.equal(activeLeaseForSlot(comments, 'default', base + 120 * 60_000), null);
+
+  // Explicit release
+  comments.push({ id: 4, body: formatLeaseComment({ ...activePayload, status: 'released' }) });
+  assert.equal(activeLeaseForSlot(comments, 'default', base + 10_000), null);
+
+  console.log('lease.mjs --self-test passed');
+}
+
+function parseCliArgs(argv) {
+  const cmd = argv[0] || '';
+  const opts = {};
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        opts[key] = true;
+      } else {
+        opts[key] = next;
+        i++;
+      }
+    }
+  }
+  return { cmd, opts };
+}
+
+async function main() {
+  if (process.argv.includes('--self-test')) {
+    runSelfTest();
+    return;
+  }
+  const { cmd, opts } = parseCliArgs(process.argv.slice(2));
+  const cfg = loadFactoryConfig();
+  const repo = String(opts.repo || cfg.repo || '').trim();
+  const issue = Number(opts.issue);
+  const slot = String(opts.slot || 'default');
+  const unit = String(opts.unit || '');
+  const ttlMinutes = Number(opts.ttl || cfg.leases?.ttlMinutes || 45);
+
+  if (!repo || !Number.isFinite(issue)) {
+    console.error('Usage: lease.mjs <acquire|renew|release|status> --issue <N> [--unit <Unit>] [--repo <owner/name>]');
+    process.exit(1);
+  }
+
+  let res;
+  if (cmd === 'acquire') {
+    if (!unit) throw new Error('--unit is required');
+    res = await acquireLease({
+      repo,
+      issue,
+      unit,
+      slot,
+      machine: String(opts.machine || os.hostname()),
+      model: String(opts.model || 'default'),
+      ttlMinutes,
+    });
+  } else if (cmd === 'renew') {
+    if (!unit) throw new Error('--unit is required');
+    res = await renewLease({ repo, issue, unit, slot, ttlMinutes });
+  } else if (cmd === 'release') {
+    if (!unit) throw new Error('--unit is required');
+    res = await releaseLease({ repo, issue, unit, slot, note: String(opts.note || '') });
+  } else if (cmd === 'status') {
+    const comments = await listIssueComments(repo, issue);
+    const active = activeLeaseForSlot(comments, slot);
+    res = { ok: true, slot, active };
+  } else {
+    throw new Error(\`Unknown command: \${cmd}\`);
+  }
+
+  console.log(JSON.stringify(res, null, 2));
+  if (res && res.ok === false) process.exit(2);
+}
+
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      fs.realpathSync(path.resolve(process.argv[1])) ===
+      fs.realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  }
+})();
+if (isMain) {
+  main().catch((err) => {
+    console.error(err?.message || err);
+    process.exit(1);
+  });
+}
+`;
+}
+
+export function buildFactoryScaffoldFiles(repo, { authLogin = '' } = {}) {
+  const configObj = buildDefaultFactoryConfigJson(repo, { authLogin });
+  return [
+    {
+      relPath: 'factory/config.json',
+      content: `${JSON.stringify(configObj, null, 2)}\n`,
+      executable: false,
+    },
+    {
+      relPath: 'factory/playbooks/control.md',
+      content: renderControlPlaybook(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/playbooks/planner.md',
+      content: renderPlannerPlaybook(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/playbooks/sensor.md',
+      content: renderSensorPlaybook(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/playbooks/worker.md',
+      content: renderWorkerPlaybook(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/playbooks/judge.md',
+      content: renderJudgePlaybook(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/advisories.md',
+      content: renderAdvisoriesDoc(configObj.repo),
+      executable: false,
+    },
+    {
+      relPath: 'factory/runner/lease.mjs',
+      content: renderLeaseRunnerScript(),
+      executable: true,
+    },
+  ];
+}
+
+export async function syncFactoryLabels(
+  repo,
+  { labels = STANDARD_FACTORY_LABELS, execFn = execFileAsync } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const list = Array.isArray(labels) ? labels : STANDARD_FACTORY_LABELS;
+  const ghBin = resolveGhBin();
+  const results = new Array(list.length);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (nextIdx < list.length) {
+      const idx = nextIdx++;
+      const label = list[idx];
+      const args = [
+        'label',
+        'create',
+        label.name,
+        '--repo',
+        slug,
+        '--color',
+        label.color,
+        '--description',
+        label.description,
+        '--force',
+      ];
+      try {
+        await execFn(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        results[idx] = { name: label.name, ok: true };
+      } catch (err) {
+        const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
+        results[idx] = { name: label.name, ok: false, error: msg };
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(6, Math.max(1, list.length)) }, () => worker())
+  );
+
+  const syncedCount = results.filter((r) => r?.ok).length;
+  const failedCount = results.length - syncedCount;
+  return {
+    total: results.length,
+    syncedCount,
+    failedCount,
+    results,
+  };
+}
+
+export async function initFactoryRepository(
+  cfg,
+  {
+    repo,
+    localPath = '',
+    authLogin = '',
+    syncLabels = true,
+    writeScaffold = true,
+    overwrite = false,
+    applySubscriptions = true,
+    replaceExisting = false,
+    dryRun = false,
+    configPath,
+    execFn = execFileAsync,
+  } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+
+  const baseCfg = normalizeConfig(cfg);
+  const existingRepo = baseCfg.repos.find((r) => r.repo === slug);
+  const resolvedLocalInput = String(localPath || existingRepo?.localPath || '').trim();
+  const absLocalPath = resolvedLocalInput ? path.resolve(resolvedLocalInput) : '';
+  const localPathValid = Boolean(
+    absLocalPath && fs.existsSync(absLocalPath) && fs.statSync(absLocalPath).isDirectory()
+  );
+
+  let localPathHint = '';
+  if (!resolvedLocalInput) {
+    localPathHint =
+      '请填写仓库在本地磁盘的绝对路径（如 /Users/.../repo），或取消勾选本地脚手架仅同步 GitHub 标签。';
+  } else if (!localPathValid) {
+    localPathHint = `目录不存在或不可访问: ${absLocalPath}`;
+  }
+
+  if (!dryRun && writeScaffold && !localPathValid) {
+    throw new Error(localPathHint || '写入 factory/ 脚手架需要有效的本地仓库目录路径');
+  }
+
+  const scaffoldFiles = buildFactoryScaffoldFiles(slug, { authLogin });
+  const filesPlan = scaffoldFiles.map((f) => {
+    let exists = false;
+    let absTarget = '';
+    if (localPathValid) {
+      absTarget = path.resolve(absLocalPath, f.relPath);
+      if (!absTarget.startsWith(`${absLocalPath}${path.sep}`)) {
+        throw new Error(`Unsafe scaffold path: ${f.relPath}`);
+      }
+      exists = fs.existsSync(absTarget);
+    }
+    return {
+      relPath: f.relPath,
+      executable: Boolean(f.executable),
+      exists,
+      action: exists ? (overwrite ? 'overwrite' : 'skip_exists') : 'create',
+    };
+  });
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      applied: false,
+      repo: slug,
+      localPath: absLocalPath || resolvedLocalInput,
+      localPathValid,
+      localPathHint,
+      syncLabels: Boolean(syncLabels),
+      writeScaffold: Boolean(writeScaffold),
+      applySubscriptions: Boolean(applySubscriptions),
+      labelsPlan: syncLabels ? STANDARD_FACTORY_LABELS : [],
+      filesPlan: writeScaffold ? filesPlan : [],
+      willImportRoles: applySubscriptions ? 5 : 0,
+      gitPush: false,
+    };
+  }
+
+  let labelResult = null;
+  if (syncLabels) {
+    labelResult = await syncFactoryLabels(slug, { execFn });
+  }
+
+  const fileResults = [];
+  if (writeScaffold) {
+    for (let i = 0; i < scaffoldFiles.length; i++) {
+      const f = scaffoldFiles[i];
+      const plan = filesPlan[i];
+      const absTarget = path.resolve(absLocalPath, f.relPath);
+      if (plan.action === 'skip_exists') {
+        fileResults.push({ relPath: f.relPath, action: 'skipped_exists' });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+      fs.writeFileSync(absTarget, f.content, { encoding: 'utf8' });
+      if (f.executable) {
+        try {
+          fs.chmodSync(absTarget, 0o755);
+        } catch {
+          // ignore on filesystems that don't support chmod
+        }
+      }
+      fileResults.push({
+        relPath: f.relPath,
+        action: plan.action === 'overwrite' ? 'overwritten' : 'created',
+      });
+    }
+  }
+
+  let nextCfg = baseCfg;
+  if (replaceExisting) {
+    nextCfg = {
+      ...nextCfg,
+      subscriptions: nextCfg.subscriptions.filter((s) => s.repo !== slug),
+    };
+  }
+
+  let importedSubscriptions = [];
+  const effectiveLocalPath = localPathValid ? absLocalPath : existingRepo?.localPath || '';
+
+  if (applySubscriptions) {
+    const localFactoryCfgPath = effectiveLocalPath
+      ? path.join(effectiveLocalPath, 'factory', 'config.json')
+      : '';
+    if (localFactoryCfgPath && fs.existsSync(localFactoryCfgPath)) {
+      const imported = await importFactoryConfig(nextCfg, {
+        repo: slug,
+        localPath: effectiveLocalPath,
+        dryRun: false,
+        configPath,
+        execFn,
+      });
+      nextCfg = imported.config;
+      importedSubscriptions = imported.subscriptions;
+    } else {
+      const presetRes = applyRepoPreset(nextCfg, {
+        repo: slug,
+        preset: 'factory-v3',
+        localPath: effectiveLocalPath,
+        authLogin,
+        replaceExisting: false,
+        configPath,
+      });
+      nextCfg = presetRes.config;
+      importedSubscriptions = presetRes.subscriptions;
+    }
+  } else {
+    nextCfg = upsertRepo(nextCfg, {
+      repo: slug,
+      localPath: effectiveLocalPath,
+      enabled: true,
+    }).config;
+    nextCfg = saveConfig(nextCfg, configPath);
+  }
+
+  return {
+    dryRun: false,
+    applied: true,
+    repo: slug,
+    localPath: effectiveLocalPath,
+    labelResult,
+    fileResults,
+    importedSubscriptions,
+    config: nextCfg,
+    gitPush: false,
+  };
+}

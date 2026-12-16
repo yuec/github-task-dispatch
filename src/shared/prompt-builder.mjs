@@ -104,21 +104,29 @@ export function buildDispatchPrompt({
   }
 
   if (role === 'worker') {
+    if (subscription?.rules?.respectLeases !== false) {
+      lines.push(
+        `${step}. Claim CAS lease before editing code: \`node factory/runner/lease.mjs acquire --issue ${item.number} --unit ${effectiveUnit} --slot ${slot}\`.`
+      );
+      step++;
+    }
     lines.push(
-      `${step}. Claim CAS lease before editing code: \`node factory/runner/lease.mjs acquire --issue ${item.number} --unit ${effectiveUnit} --slot ${slot}\`.`
-    );
-    step++;
-    lines.push(
-      `${step}. Do work inside an isolated git worktree for branch \`${branchHint}\`, push PR when verified, and respect Sensor tests and release checklist.`
+      `${step}. Do work inside an isolated git worktree for branch \`${branchHint}\`, run relevant tests, and open/update the PR when verified${playbookPath ? ' (respect Sensor tests and release checklist)' : ''}.`
     );
   } else if (role === 'sensor') {
     lines.push(
       `${step}. Write regression/acceptance tests strictly in branch \`${branchHint}\`, verify baseline red light, commit & advance stage.`
     );
   } else if (role === 'judge') {
-    lines.push(
-      `${step}. Independently verify CI, code diff, acceptance cases, and UI evidence; post structured Judge review verdict.`
-    );
+    if (playbookPath) {
+      lines.push(
+        `${step}. Independently verify CI, code diff, acceptance cases, and UI evidence; post structured Judge review verdict.`
+      );
+    } else {
+      lines.push(
+        `${step}. Review the PR diff, edge cases, and test coverage, and prepare structured review feedback before commenting or approving.`
+      );
+    }
   } else if (role === 'planner') {
     lines.push(
       `${step}. Decompose into bounded slices with P0-P3 + track labels + concrete positive/negative acceptance cases, then advance stage.`

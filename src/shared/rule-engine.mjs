@@ -34,7 +34,7 @@ export function matchesLabelCompoundRule(item, rules = {}) {
   const anyLabels = Array.isArray(rules.anyLabels) ? rules.anyLabels : [];
 
   if (allLabels.length === 0 && anyLabels.length === 0) {
-    return false;
+    return Boolean(rules.matchAllOpen);
   }
 
   for (const req of allLabels) {

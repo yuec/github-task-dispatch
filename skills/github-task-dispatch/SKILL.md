@@ -10,7 +10,9 @@ Use the `github-task-dispatch` MCP tools (`gh_dispatch_*` and `open_task_dispatc
 ## Quick Setup Workflow
 
 1. **Open UI**: Call `open_task_dispatch` with empty `{}` to open the Stage Kanban sidebar/pane.
-2. **One-Click Factory Import**: Call `gh_dispatch_import_factory()` (auto-detects current workspace's `factory/config.json`) to create `Control`, `Planner`, `Sensor`, `Worker Pool`, and `Judge` subscriptions.
+2. **One-Click Factory Import or Plain-Repo Preset**:
+   - Call `gh_dispatch_import_factory()` (auto-detects current workspace's `factory/config.json`) or `gh_dispatch_connect_repo(repo)` for smart auto-detection.
+   - For plain repositories without `factory/config.json`, call `gh_dispatch_apply_preset(repo, preset="simple")` for zero-config Coder + Reviewer dispatch on open Issues/PRs, or `gh_dispatch_init_factory(repo, dryRun=true)` -> `dryRun=false` to idempotently bootstrap 23 standard labels and local `factory/` scaffold files without pushing.
 3. **Bind Antigravity Windows**: In each role's Antigravity conversation window, ask the agent or call:
    - Control window: `gh_dispatch_bind_conversation(subscriptionId="sub:owner__repo:control")`
    - Planner/Sensor/Judge windows: same for each subscriptionId

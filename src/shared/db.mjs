@@ -934,6 +934,72 @@ export class DispatchDb {
         fallback_attempts: parseJsonSafe(r.fallback_attempts_json, []),
       }));
   }
+
+  /**
+   * Purge all cached Layer 1 & Layer 2 records for a removed repository.
+   */
+  deleteRepoData(repo) {
+    const slug = String(repo || '').trim();
+    if (!slug) {
+      return { deletedItems: 0, deletedEvents: 0, deletedLogs: 0, deletedOccupancies: 0 };
+    }
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      this.conn.prepare('DELETE FROM repos_sync_state WHERE repo = ?').run(slug);
+      const itemsRes = this.conn.prepare('DELETE FROM repo_items WHERE repo = ?').run(slug);
+      const eventsRes = this.conn.prepare('DELETE FROM repo_events WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM subscription_items WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
+      const occRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
+      const logsRes = this.conn.prepare('DELETE FROM dispatch_log WHERE repo = ?').run(slug);
+      this.conn.exec('COMMIT');
+
+      const owners = this.getKv('active_pane_owners', null);
+      if (owners && typeof owners === 'object') {
+        let changed = false;
+        const cleaned = {};
+        for (const [k, v] of Object.entries(owners)) {
+          if (v && v.repo === slug) {
+            changed = true;
+            continue;
+          }
+          cleaned[k] = v;
+        }
+        if (changed) {
+          this.setKv('active_pane_owners', cleaned);
+        }
+      }
+
+      return {
+        deletedItems: Number(itemsRes?.changes || 0),
+        deletedEvents: Number(eventsRes?.changes || 0),
+        deletedLogs: Number(logsRes?.changes || 0),
+        deletedOccupancies: Number(occRes?.changes || 0),
+      };
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Purge subscription-scoped caches when a subscription is deleted.
+   */
+  deleteSubscriptionData(subscriptionId) {
+    const subId = String(subscriptionId || '').trim();
+    if (!subId) return 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const sRes = this.conn.prepare('DELETE FROM subscription_items WHERE subscription_id = ?').run(subId);
+      const eRes = this.conn.prepare('DELETE FROM label_epochs WHERE subscription_id = ?').run(subId);
+      const oRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE subscription_id = ?').run(subId);
+      this.conn.exec('COMMIT');
+      return Number(sRes?.changes || 0) + Number(eRes?.changes || 0) + Number(oRes?.changes || 0);
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+  }
 }
 
 let sharedDb = null;

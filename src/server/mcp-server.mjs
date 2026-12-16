@@ -19,6 +19,7 @@ import {
 } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { executeDispatchTarget } from '../shared/dispatcher.mjs';
+import { applyRepoPreset, initFactoryRepository } from '../shared/factory-init.mjs';
 import { extractItemSignals } from '../shared/factory-protocol.mjs';
 import {
   checkGhAuth,
@@ -157,9 +158,16 @@ function buildUiState(db, cfg, { currentConversationId = '', workspaceContext = 
   db.reapExpiredOccupancy(nowMs);
   const sidecar = getSidecarHealth(db);
   const auth = db.getKv('gh_auth_cache', null) || { ok: false, login: '', error: '' };
-  const tasks = db.listRepoItems({ state: 'open', limit: 250 });
-  const occupancies = db.listActiveOccupancy({ nowMs });
-  const dispatchLogs = db.listDispatchLogs({ limit: 80 });
+  const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+  const tasks = configuredRepos.size
+    ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
+    : [];
+  const occupancies = configuredRepos.size
+    ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+    : [];
+  const dispatchLogs = configuredRepos.size
+    ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo))
+    : [];
   const syncStates = {};
   for (const r of cfg.repos || []) {
     syncStates[r.repo] = db.getRepoSyncState(r.repo);
@@ -398,10 +406,16 @@ server.registerTool(
     },
   },
   async (args) => {
+    const db = getSharedDb();
     const cfg = loadConfig();
-    const { config: nextCfg, removed } = removeRepo(cfg, args.repo);
-    if (removed) saveConfig(nextCfg);
-    return jsonToolResponse({ removed, repo: args.repo });
+    const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, args.repo);
+    if (removed) {
+      saveConfig(nextCfg);
+      if (removedRepo) {
+        db.deleteRepoData(removedRepo);
+      }
+    }
+    return jsonToolResponse({ removed, repo: removedRepo || args.repo });
   }
 );
 
@@ -469,6 +483,7 @@ server.registerTool(
 const poolMemberSchema = z.object({
   memberId: z.string().optional(),
   unit: z.string(),
+  windowMode: z.enum(['bound', 'ephemeral']).optional(),
   conversationId: z.string().optional(),
   model: z.string().optional(),
   fallbackModels: z.array(z.string()).optional(),
@@ -502,6 +517,7 @@ server.registerTool(
       rules: z
         .object({
           itemKinds: z.array(z.enum(['issue', 'pr'])).optional(),
+          matchAllOpen: z.boolean().optional(),
           allLabels: z.array(z.string()).optional(),
           anyLabels: z.array(z.string()).optional(),
           excludeLabels: z.array(z.string()).optional(),
@@ -534,10 +550,105 @@ server.registerTool(
     },
   },
   async (args) => {
+    const db = getSharedDb();
     const cfg = loadConfig();
     const { config: nextCfg, removed } = removeSubscription(cfg, args.subscriptionId);
-    if (removed) saveConfig(nextCfg);
+    if (removed) {
+      saveConfig(nextCfg);
+      db.deleteSubscriptionData(args.subscriptionId);
+    }
     return jsonToolResponse({ removed, subscriptionId: args.subscriptionId });
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_apply_preset',
+  {
+    title: 'Apply Role Preset Template',
+    description:
+      'Apply a zero-invasion role preset template ("simple" for label-less Coder + Reviewer, or "factory-v3" for 5-role pipeline) to a repository without modifying repository files.',
+    inputSchema: {
+      repo: z.string().describe('GitHub repository in owner/name format.'),
+      preset: z.enum(['simple', 'factory-v3']).describe('Preset name: simple or factory-v3.'),
+      replaceExisting: z.boolean().optional().describe('Replace existing subscriptions on this repository.'),
+    },
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+    const ws = await detectWorkspaceContext(db, { extra });
+    const slug = normalizeRepoSlug(args.repo);
+    const localPath = ws?.repo === slug ? ws.localPath : '';
+    const res = applyRepoPreset(cfg, {
+      repo: args.repo,
+      preset: args.preset,
+      localPath,
+      authLogin,
+      replaceExisting: Boolean(args.replaceExisting),
+    });
+    return jsonToolResponse(
+      {
+        preset: res.preset,
+        repo: res.repo,
+        subscriptions: res.subscriptions,
+      },
+      `Applied preset "${res.preset}" (${res.subscriptions.length} roles) to ${res.repo.repo}`
+    );
+  }
+);
+
+server.registerTool(
+  'gh_dispatch_init_factory',
+  {
+    title: 'Initialize Factory v3 Repository Infrastructure',
+    description:
+      'Idempotently sync standard Factory v3 GitHub labels and optionally generate local factory/ scaffold files (never pushes to remote). Supports dryRun=true preview.',
+    inputSchema: {
+      repo: z.string().describe('GitHub repository in owner/name format.'),
+      localPath: z.string().optional().describe('Local checkout directory to write factory/ files.'),
+      syncLabels: z.boolean().optional().describe('Create/update 23 standard Factory v3 labels on GitHub (default true).'),
+      writeScaffold: z.boolean().optional().describe('Write factory/config.json, playbooks, advisories, and lease.mjs locally (default true).'),
+      overwrite: z.boolean().optional().describe('Overwrite existing local factory/ files (default false).'),
+      applySubscriptions: z.boolean().optional().describe('Import 5 Factory v3 role subscriptions into plugin config (default true).'),
+      replaceExisting: z.boolean().optional().describe('Replace existing subscriptions on this repo (default false).'),
+      dryRun: z.boolean().optional().describe('Preview plan without calling gh or writing files.'),
+    },
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const slug = normalizeRepoSlug(args.repo);
+    const ws = await detectWorkspaceContext(db, { extra });
+    const configuredRepo = cfg.repos.find((r) => r.repo === slug);
+    const resolvedLocalPath =
+      args?.localPath ||
+      configuredRepo?.localPath ||
+      (ws?.repo === slug ? ws.localPath : '');
+    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+
+    const res = await initFactoryRepository(cfg, {
+      repo: args.repo,
+      localPath: resolvedLocalPath,
+      authLogin,
+      syncLabels: args.syncLabels !== false,
+      writeScaffold: args.writeScaffold !== false,
+      overwrite: Boolean(args.overwrite),
+      applySubscriptions: args.applySubscriptions !== false,
+      replaceExisting: Boolean(args.replaceExisting),
+      dryRun: Boolean(args.dryRun),
+    });
+
+    if (!args.dryRun && res.localPath && ws?.repo === res.repo) {
+      await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
+    }
+
+    return jsonToolResponse(
+      res,
+      args.dryRun
+        ? `[DRY RUN] Factory v3 init plan for ${res.repo}: labels=${res.labelsPlan.length}, files=${res.filesPlan.length}`
+        : `Initialized Factory v3 on ${res.repo} (labels=${res.labelResult?.syncedCount || 0}/${res.labelResult?.total || 0}, files=${res.fileResults.length})`
+    );
   }
 );
 
@@ -963,13 +1074,107 @@ server.registerTool(
     inputSchema: { repo: z.string() },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const { config: nextCfg } = removeRepo(cfg, args.repo);
-    const saved = saveConfig(nextCfg);
-    const workspaceContext = await detectWorkspaceContext(db);
+    const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, args.repo);
+    const saved = removed ? saveConfig(nextCfg) : cfg;
+    if (removed && removedRepo) {
+      db.deleteRepoData(removedRepo);
+    }
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_apply_preset',
+  {
+    title: 'UI Apply Role Preset',
+    description: 'App-only role preset template applier.',
+    inputSchema: {
+      repo: z.string(),
+      preset: z.enum(['simple', 'factory-v3']),
+      replaceExisting: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const convId = extractCallConversationId(extra);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const slug = normalizeRepoSlug(args.repo);
+    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+    const res = applyRepoPreset(cfg, {
+      repo: args.repo,
+      preset: args.preset,
+      localPath: workspaceContext?.repo === slug ? workspaceContext.localPath : '',
+      authLogin,
+      replaceExisting: Boolean(args.replaceExisting),
+    });
+    return jsonToolResponse({
+      presetResult: {
+        preset: res.preset,
+        repo: res.repo,
+        subscriptions: res.subscriptions,
+      },
+      state: buildUiState(db, res.config, { currentConversationId: convId, workspaceContext }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_init_factory',
+  {
+    title: 'UI Initialize Factory v3',
+    description: 'App-only Factory v3 repository initializer.',
+    inputSchema: {
+      repo: z.string(),
+      localPath: z.string().optional(),
+      syncLabels: z.boolean().optional(),
+      writeScaffold: z.boolean().optional(),
+      overwrite: z.boolean().optional(),
+      applySubscriptions: z.boolean().optional(),
+      replaceExisting: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const convId = extractCallConversationId(extra);
+    let workspaceContext = await detectWorkspaceContext(db, { extra });
+    const slug = normalizeRepoSlug(args.repo);
+    const configuredRepo = cfg.repos.find((r) => r.repo === slug);
+    const resolvedLocalPath =
+      args?.localPath ||
+      configuredRepo?.localPath ||
+      (workspaceContext?.repo === slug ? workspaceContext.localPath : '');
+    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+
+    const res = await initFactoryRepository(cfg, {
+      repo: args.repo,
+      localPath: resolvedLocalPath,
+      authLogin,
+      syncLabels: args.syncLabels !== false,
+      writeScaffold: args.writeScaffold !== false,
+      overwrite: Boolean(args.overwrite),
+      applySubscriptions: args.applySubscriptions !== false,
+      replaceExisting: Boolean(args.replaceExisting),
+      dryRun: Boolean(args.dryRun),
+    });
+
+    if (!args.dryRun && res.localPath && workspaceContext?.repo === res.repo) {
+      workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
+    }
+
+    const nextCfg = res.config || cfg;
+    return jsonToolResponse({
+      initResult: res,
+      state: buildUiState(db, nextCfg, { currentConversationId: convId, workspaceContext }),
+    });
   }
 );
 
@@ -1002,8 +1207,11 @@ server.registerTool(
   async (args) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const { config: nextCfg } = removeSubscription(cfg, args.subscriptionId);
-    const saved = saveConfig(nextCfg);
+    const { config: nextCfg, removed } = removeSubscription(cfg, args.subscriptionId);
+    const saved = removed ? saveConfig(nextCfg) : cfg;
+    if (removed) {
+      db.deleteSubscriptionData(args.subscriptionId);
+    }
     const workspaceContext = await detectWorkspaceContext(db);
     return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
   }

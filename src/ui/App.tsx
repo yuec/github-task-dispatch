@@ -31,6 +31,7 @@ import {
   Trash2,
   Unlock,
   Users,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -134,8 +135,9 @@ export function App() {
   const [ghRepoQuery, setGhRepoQuery] = React.useState<string>('');
   const [ghReposFetched, setGhReposFetched] = React.useState<boolean>(false);
 
-  // Subscription editor & conversation picker state
+  // Subscription editor, factory initializer & conversation picker state
   const [editingSub, setEditingSub] = React.useState<SubscriptionConfig | null>(null);
+  const [initFactoryRepo, setInitFactoryRepo] = React.useState<string>('');
   const [pickConvTarget, setPickConvTarget] = React.useState<{
     subscriptionId: string;
     memberId: string;
@@ -289,8 +291,12 @@ export function App() {
     setReplyText('');
     const repoSubs = (state?.config?.subscriptions || []).filter((s) => s.repo === task.repo);
     const matchingSub =
-      repoSubs.find((s) => s.rules.allLabels.includes(task.stage) || s.rules.anyLabels.includes(task.stage)) ||
-      repoSubs[0];
+      repoSubs.find(
+        (s) =>
+          s.rules.allLabels.includes(task.stage) ||
+          s.rules.anyLabels.includes(task.stage) ||
+          (s.rules.matchAllOpen && s.rules.itemKinds.includes(task.kind))
+      ) || repoSubs[0];
     setTriggerSubId(matchingSub?.id || '');
     setTriggerSlot('');
 
@@ -510,6 +516,28 @@ export function App() {
     }
   };
 
+  const handleApplyPreset = async (
+    repo: string,
+    preset: 'simple' | 'factory-v3',
+    replaceExisting = false
+  ) => {
+    setBusyMsg(`正在套用预设 (${preset})...`);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_apply_preset', { repo, preset, replaceExisting });
+      if (res?.state) setState(res.state);
+      showToast(
+        preset === 'simple'
+          ? `已为 ${repo} 启用极简研发双角色（Coder + Reviewer）`
+          : `已为 ${repo} 套用 Factory v3 五角色规则`
+      );
+    } catch (err: any) {
+      setErrorMsg(err?.message || '套用预设失败');
+    } finally {
+      setBusyMsg('');
+    }
+  };
+
   const filteredTasks = React.useMemo(() => {
     const items = state?.tasks || [];
     const q = query.trim().toLowerCase();
@@ -571,6 +599,9 @@ export function App() {
     );
   const step3Done = step1Done && step2Done && state.config.dispatchEnabled;
   const setupIncomplete = !step1Done || !step2Done || !step3Done;
+  const reposWithoutSubs = state.config.repos.filter(
+    (r) => !state.config.subscriptions.some((s) => s.repo === r.repo)
+  );
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -720,7 +751,9 @@ export function App() {
               {!step1Done
                 ? '先选一个仓库接入'
                 : !step2Done
-                  ? '点卡片中的「绑定当前窗口」'
+                  ? state.config.subscriptions.length === 0
+                    ? '选一套角色模板，或初始化 Factory v3'
+                    : '点卡片中的「绑定当前窗口」'
                   : '确认绑定后点右上角开启自动派发'}
             </span>
           </div>
@@ -788,7 +821,7 @@ export function App() {
               <div className="gtd-panel flex flex-1 flex-col items-center justify-center gap-3 rounded-lg p-8 text-center">
                 <Kanban className="h-8 w-8 opacity-40" />
                 <div className="text-sm font-medium">
-                  {state.config.repos.length === 0 ? '尚未接入 GitHub 仓库' : '暂无匹配的开源 Issue 或 PR'}
+                  {state.config.repos.length === 0 ? '尚未接入 GitHub 仓库' : '暂无匹配的开放 Issue 或 PR'}
                 </div>
                 <p className="max-w-sm text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
                   {state.config.repos.length === 0
@@ -942,6 +975,7 @@ export function App() {
                           cooldownSec: 20,
                           rules: {
                             itemKinds: ['issue'],
+                            matchAllOpen: false,
                             allLabels: ['stage:work'],
                             anyLabels: [],
                             excludeLabels: ['stage:blocked'],
@@ -1105,30 +1139,114 @@ export function App() {
             {/* Repositories List */}
             {state.config.repos.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
-                {state.config.repos.map((r) => (
-                  <div key={r.id} className="gtd-card flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs">
-                    <FolderGit2 className="h-3.5 w-3.5 text-sky-500" />
-                    <span className="font-medium">{r.repo}</span>
-                    <button
-                      onClick={async () => {
-                        const res = await callUiTool('ui_delete_repo', { repo: r.repo });
-                        if (res?.state) setState(res.state);
-                      }}
-                      className="ml-1 opacity-50 hover:text-red-500 hover:opacity-100"
-                      title="移除仓库及其订阅"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
+                {state.config.repos.map((r) => {
+                  const hasFactorySubs = state.config.subscriptions.some(
+                    (s) =>
+                      s.repo === r.repo &&
+                      (s.rules.allLabels.includes('stage:work') || s.role === 'control')
+                  );
+                  return (
+                    <div key={r.id} className="gtd-card flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs">
+                      <FolderGit2 className="h-3.5 w-3.5 text-sky-500" />
+                      <span className="font-medium">{r.repo}</span>
+                      {!hasFactorySubs && (
+                        <button
+                          onClick={() => setInitFactoryRepo(r.repo)}
+                          className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 hover:bg-indigo-500/25 dark:text-indigo-300"
+                          title="为该仓库同步标准标签并生成本地 Factory v3 配置"
+                        >
+                          <Wrench className="h-2.5 w-2.5" />
+                          <span>初始化 Factory v3</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={async () => {
+                          try {
+                            const res = await callUiTool('ui_delete_repo', { repo: r.repo });
+                            if (res?.state) setState(res.state);
+                            if (selectedRepo === r.repo) setSelectedRepo('');
+                            if (inspectTask?.repo === r.repo) setInspectTask(null);
+                            showToast(`已移除仓库 ${r.repo} 并清理缓存`);
+                          } catch (err: any) {
+                            setErrorMsg(err?.message || '移除仓库失败');
+                          }
+                        }}
+                        className="ml-1 opacity-50 hover:text-red-500 hover:opacity-100"
+                        title="移除仓库及其订阅"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
-            {state.config.repos.length > 0 && state.config.subscriptions.length === 0 && (
-              <div className="gtd-panel rounded-lg p-3 text-xs" style={{ color: 'var(--gtd-fg-muted)' }}>
-                已接入普通仓库，目前暂无自动派发角色。如需按标签向指定窗口派发任务，请点击上方「自定义角色」。
+            {reposWithoutSubs.map((plainRepo) => (
+              <div key={plainRepo.id} className="gtd-panel space-y-2.5 rounded-lg p-3">
+                <div>
+                  <div className="text-xs font-semibold">
+                    仓库 <span className="font-mono">{plainRepo.repo}</span> 尚未配置派发角色
+                  </div>
+                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    小项目可直接零改仓启用极简双角色；需要多角色流水线时可套用或初始化 Factory v3。
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                  <div className="gtd-card flex flex-col justify-between gap-2.5 rounded-md p-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+                        <span>极简研发双角色</span>
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                          推荐小项目 / 零改仓
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--gtd-fg-muted)' }}>
+                        Coder（接管所有开放 Issue）+ Reviewer（接管所有开放 PR），免贴标签、自动新开窗口即刻可用。
+                      </p>
+                    </div>
+                    <div>
+                      <button
+                        onClick={() => handleApplyPreset(plainRepo.repo, 'simple')}
+                        disabled={Boolean(busyMsg)}
+                        className="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                      >
+                        一键启用双角色
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="gtd-card flex flex-col justify-between gap-2.5 rounded-md p-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+                        <span>标准 Factory v3 五角色流水线</span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--gtd-fg-muted)' }}>
+                        Control / Planner / Sensor / Worker Pool / Judge 五角色，按 stage:* 标签驱动并支持 Best-of-2。
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() => handleApplyPreset(plainRepo.repo, 'factory-v3')}
+                        disabled={Boolean(busyMsg)}
+                        className="gtd-panel rounded px-2.5 py-1.5 text-xs font-medium hover:opacity-85 disabled:opacity-40"
+                      >
+                        仅套用五角色规则
+                      </button>
+                      <button
+                        onClick={() => setInitFactoryRepo(plainRepo.repo)}
+                        disabled={Boolean(busyMsg)}
+                        className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+                      >
+                        <Wrench className="h-3.5 w-3.5" />
+                        <span>初始化 Factory v3 仓库</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </div>
-            )}
+            ))}
 
             {state.config.subscriptions.length > 0 && unboundSlotsCount > 0 && (
               <div className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs">
@@ -1171,7 +1289,12 @@ export function App() {
                           </div>
                         )}
                         <div className="mt-1 text-[10px]" style={{ color: 'var(--gtd-fg-muted)' }}>
-                          {sub.repo} | 触发: {ruleHighlights.length > 0 ? ruleHighlights.join(', ') : '未设触发规则'}
+                          {sub.repo} | 触发:{' '}
+                          {ruleHighlights.length > 0
+                            ? ruleHighlights.join(', ')
+                            : sub.rules.matchAllOpen
+                              ? `全部开放 ${sub.rules.itemKinds.map((k) => (k === 'pr' ? 'PR' : 'Issue')).join(' / ')}${sub.rules.excludeLabels.length > 0 ? ` (排除: ${sub.rules.excludeLabels.join(', ')})` : ''}`
+                              : '未设触发规则'}
                         </div>
                       </div>
 
@@ -1761,6 +1884,25 @@ export function App() {
           onSave={handleSaveSubscription}
         />
       )}
+
+      {/* Factory v3 Initializer Modal */}
+      {initFactoryRepo && (
+        <FactoryInitModal
+          repo={initFactoryRepo}
+          initialLocalPath={
+            state.config.repos.find((r) => r.repo === initFactoryRepo)?.localPath ||
+            (ws && ws.repo === initFactoryRepo ? ws.localPath : '')
+          }
+          hasExistingSubs={state.config.subscriptions.some((s) => s.repo === initFactoryRepo)}
+          callUiTool={callUiTool}
+          onClose={() => setInitFactoryRepo('')}
+          onSuccess={(nextState, summary) => {
+            if (nextState) setState(nextState);
+            setInitFactoryRepo('');
+            showToast(summary);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -1948,6 +2090,48 @@ function SubscriptionModal({
             <label className="inline-flex items-center gap-1.5">
               <input
                 type="checkbox"
+                checked={form.rules.itemKinds.includes('issue')}
+                onChange={(e) => {
+                  const hasPr = form.rules.itemKinds.includes('pr');
+                  const nextKinds: Array<'issue' | 'pr'> = e.target.checked
+                    ? hasPr
+                      ? ['issue', 'pr']
+                      : ['issue']
+                    : ['pr'];
+                  setForm({ ...form, rules: { ...form.rules, itemKinds: nextKinds } });
+                }}
+              />
+              <span>监听 Issue</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={form.rules.itemKinds.includes('pr')}
+                onChange={(e) => {
+                  const hasIssue = form.rules.itemKinds.includes('issue');
+                  const nextKinds: Array<'issue' | 'pr'> = e.target.checked
+                    ? hasIssue
+                      ? ['issue', 'pr']
+                      : ['pr']
+                    : ['issue'];
+                  setForm({ ...form, rules: { ...form.rules, itemKinds: nextKinds } });
+                }}
+              />
+              <span>监听 PR</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={Boolean(form.rules.matchAllOpen)}
+                onChange={(e) =>
+                  setForm({ ...form, rules: { ...form.rules, matchAllOpen: e.target.checked } })
+                }
+              />
+              <span>无标签全量匹配 (matchAllOpen)</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <input
+                type="checkbox"
                 checked={form.rules.allowSelfWakeMarkers}
                 onChange={(e) =>
                   setForm({ ...form, rules: { ...form.rules, allowSelfWakeMarkers: e.target.checked } })
@@ -2088,6 +2272,279 @@ function SubscriptionModal({
             className="rounded bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700"
           >
             保存配置
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FactoryInitModal({
+  repo,
+  initialLocalPath,
+  hasExistingSubs,
+  callUiTool,
+  onClose,
+  onSuccess,
+}: {
+  repo: string;
+  initialLocalPath: string;
+  hasExistingSubs: boolean;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onClose: () => void;
+  onSuccess: (nextState: AppState | null, summary: string) => void;
+}) {
+  const [localPath, setLocalPath] = React.useState<string>(initialLocalPath);
+  const [syncLabels, setSyncLabels] = React.useState<boolean>(true);
+  const [writeScaffold, setWriteScaffold] = React.useState<boolean>(true);
+  const [overwrite, setOverwrite] = React.useState<boolean>(false);
+  const [replaceExisting, setReplaceExisting] = React.useState<boolean>(hasExistingSubs);
+  const [preview, setPreview] = React.useState<any>(null);
+  const [loadingPreview, setLoadingPreview] = React.useState<boolean>(false);
+  const [submitting, setSubmitting] = React.useState<boolean>(false);
+  const [modalError, setModalError] = React.useState<string>('');
+
+  const loadPreview = React.useCallback(async () => {
+    setLoadingPreview(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_init_factory', {
+        repo,
+        localPath,
+        syncLabels,
+        writeScaffold,
+        overwrite,
+        applySubscriptions: true,
+        replaceExisting,
+        dryRun: true,
+      });
+      setPreview(res?.initResult || null);
+    } catch (err: any) {
+      setModalError(err?.message || '加载预览失败');
+    } finally {
+      setLoadingPreview(false);
+    }
+  }, [callUiTool, repo, localPath, syncLabels, writeScaffold, overwrite, replaceExisting]);
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadPreview();
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [loadPreview]);
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    setModalError('');
+    try {
+      const res = await callUiTool('ui_init_factory', {
+        repo,
+        localPath,
+        syncLabels,
+        writeScaffold,
+        overwrite,
+        applySubscriptions: true,
+        replaceExisting,
+        dryRun: false,
+      });
+      const r = res?.initResult;
+      const parts = [`已为 ${repo} 完成 Factory v3 初始化`];
+      if (r?.labelResult) {
+        parts.push(`标签 ${r.labelResult.syncedCount}/${r.labelResult.total}`);
+      }
+      if (Array.isArray(r?.fileResults) && r.fileResults.length > 0) {
+        const created = r.fileResults.filter((f: any) => f.action === 'created' || f.action === 'overwritten').length;
+        const skipped = r.fileResults.filter((f: any) => f.action === 'skipped_exists').length;
+        parts.push(`文件写入 ${created} 份${skipped ? `（跳过已有 ${skipped} 份）` : ''}`);
+      }
+      if (r?.labelResult?.failedCount > 0) {
+        parts.push(`有 ${r.labelResult.failedCount} 个标签同步失败`);
+      }
+      onSuccess(res?.state || null, parts.join('，'));
+    } catch (err: any) {
+      setModalError(err?.message || '初始化失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const canSubmit =
+    !submitting &&
+    !loadingPreview &&
+    (syncLabels || writeScaffold) &&
+    (!writeScaffold || Boolean(preview?.localPathValid));
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3">
+      <div className="gtd-card flex max-h-[90vh] w-full max-w-lg flex-col rounded-lg shadow-xl">
+        <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--gtd-border)' }}>
+          <div className="min-w-0">
+            <div className="font-semibold">初始化 Factory v3 仓库</div>
+            <div className="truncate font-mono text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+              {repo}
+            </div>
+          </div>
+          <button onClick={onClose}>
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-3 overflow-auto p-4 text-xs">
+          {modalError && (
+            <div className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-2 text-red-600 dark:text-red-300">
+              {modalError}
+            </div>
+          )}
+
+          <div className="rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-700 dark:text-sky-300">
+            安全边界：仅写入本地工作区与幂等补齐 GitHub 标签，绝不自动执行 git commit 或 git push。
+          </div>
+
+          <div className="space-y-2">
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={syncLabels}
+                onChange={(e) => setSyncLabels(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                <strong>同步 {preview?.labelsPlan?.length || 23} 个标准 GitHub 标签</strong>
+                <span className="block text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                  使用 --force 幂等补齐 stage:* / P0-P3 / track:* / mode:best-of-2 / rc:* / 叫停，不删已有标签
+                </span>
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                checked={writeScaffold}
+                onChange={(e) => setWriteScaffold(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                <strong>在本地仓库生成 factory/ 脚手架（8 份文件）</strong>
+                <span className="block text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                  含 config.json、5 份角色手册、advisories.md 与独立无依赖锁脚本 lease.mjs
+                </span>
+              </span>
+            </label>
+
+            {writeScaffold && (
+              <div className="gtd-panel space-y-2 rounded-md p-2.5">
+                <div className="flex items-center gap-2">
+                  <input
+                    value={localPath}
+                    onChange={(e) => setLocalPath(e.target.value)}
+                    placeholder="填写该仓库本地路径（如 /Users/.../repo）"
+                    className="gtd-input flex-1 rounded px-2 py-1 font-mono text-xs"
+                  />
+                  <button
+                    onClick={() => void loadPreview()}
+                    disabled={loadingPreview}
+                    className="gtd-card shrink-0 rounded px-2 py-1 text-[11px]"
+                  >
+                    刷新预览
+                  </button>
+                </div>
+                {preview && !preview.localPathValid && (
+                  <div className="text-[11px] text-amber-600 dark:text-amber-300">
+                    {preview.localPathHint || '请输入有效的本地仓库目录'}
+                  </div>
+                )}
+                <label className="inline-flex items-center gap-1.5 text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={overwrite}
+                    onChange={(e) => setOverwrite(e.target.checked)}
+                  />
+                  <span>覆盖已有同名文件（默认跳过不覆盖）</span>
+                </label>
+              </div>
+            )}
+
+            {hasExistingSubs && (
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={replaceExisting}
+                  onChange={(e) => setReplaceExisting(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong>替换该仓库已有角色订阅</strong>
+                  <span className="block text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    升级时移除极简双角色等旧订阅，切换为 Factory v3 五角色流水线
+                  </span>
+                </span>
+              </label>
+            )}
+          </div>
+
+          {/* Preview List */}
+          {preview && (
+            <div className="gtd-panel space-y-2 rounded-md p-2.5">
+              <div className="font-semibold">
+                {loadingPreview ? '正在生成预览...' : '执行计划预览'}
+              </div>
+              {syncLabels && Array.isArray(preview.labelsPlan) && (
+                <div>
+                  <div className="mb-1 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    GitHub 标签 ({preview.labelsPlan.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {preview.labelsPlan.map((lbl: any) => (
+                      <span
+                        key={lbl.name}
+                        className="rounded px-1.5 py-0.5 font-mono text-[10px]"
+                        style={{ background: 'var(--gtd-bg-elevated)' }}
+                      >
+                        {lbl.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {writeScaffold && Array.isArray(preview.filesPlan) && (
+                <div>
+                  <div className="mb-1 text-[11px]" style={{ color: 'var(--gtd-fg-muted)' }}>
+                    本地脚手架文件 ({preview.filesPlan.length})
+                  </div>
+                  <div className="space-y-1">
+                    {preview.filesPlan.map((f: any) => (
+                      <div key={f.relPath} className="flex items-center justify-between font-mono text-[11px]">
+                        <span className="truncate">{f.relPath}</span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] ${
+                            f.action === 'skip_exists'
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              : f.action === 'overwrite'
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {f.action === 'skip_exists' ? '已存在跳过' : f.action === 'overwrite' ? '覆盖' : '新建'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex justify-end gap-2 border-t px-4 py-2.5" style={{ borderColor: 'var(--gtd-border)' }}>
+          <button onClick={onClose} className="gtd-panel rounded px-3 py-1 text-xs">
+            取消
+          </button>
+          <button
+            onClick={handleConfirm}
+            disabled={!canSubmit}
+            className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-40"
+          >
+            {submitting ? '初始化中...' : '确认初始化'}
           </button>
         </div>
       </div>

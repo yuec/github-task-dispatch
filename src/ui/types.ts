@@ -16,6 +16,7 @@ export interface PoolMemberConfig {
 
 export interface SubscriptionRulesConfig {
   itemKinds: Array<'issue' | 'pr'>;
+  matchAllOpen?: boolean;
   allLabels: string[];
   anyLabels: string[];
   excludeLabels: string[];

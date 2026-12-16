@@ -67,6 +67,7 @@ export function normalizeSubscriptionRules(raw = {}) {
   const bestOf2Slots = normalizeStringArray(raw.bestOf2Slots);
   return {
     itemKinds: itemKindsRaw.length > 0 ? itemKindsRaw : ['issue'],
+    matchAllOpen: Boolean(raw.matchAllOpen),
     allLabels: normalizeStringArray(raw.allLabels),
     anyLabels: normalizeStringArray(raw.anyLabels),
     excludeLabels: normalizeStringArray(raw.excludeLabels),
@@ -228,12 +229,13 @@ export function removeRepo(cfg, repoOrId) {
   const key = String(repoOrId || '').trim();
   const slug = normalizeRepoSlug(key);
   const next = normalizeConfig(cfg);
-  const before = next.repos.length;
-  next.repos = next.repos.filter((r) => r.id !== key && r.repo !== slug && r.repo !== key);
-  if (next.repos.length < before) {
-    next.subscriptions = next.subscriptions.filter((s) => s.repo !== (slug || key));
+  const target = next.repos.find((r) => r.id === key || r.repo === slug || r.repo === key);
+  if (!target) {
+    return { config: next, removed: false, removedRepo: '' };
   }
-  return { config: next, removed: next.repos.length < before };
+  next.repos = next.repos.filter((r) => r.repo !== target.repo);
+  next.subscriptions = next.subscriptions.filter((s) => s.repo !== target.repo);
+  return { config: next, removed: true, removedRepo: target.repo };
 }
 
 export function upsertSubscription(cfg, subInput) {

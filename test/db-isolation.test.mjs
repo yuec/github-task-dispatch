@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { normalizeConfig } from '../src/shared/config.mjs';
+import { normalizeConfig, removeRepo } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 
@@ -143,6 +143,65 @@ test('2-layer SQLite shares Layer 1 facts while 100% isolating Layer 2 across 4 
     assert.equal(plannerSubState.unread_count, 0);
     assert.equal(plannerSubState.last_dispatched_at, 0);
     assert.ok(res.dispatched.length >= 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test('db.deleteRepoData purges all cached tables & active_pane_owners for deleted repo without touching others', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const now = Date.now();
+    for (const r of ['acme/old-repo', 'acme/keep-repo']) {
+      db.upsertRepoSyncState(r, { etag: '"e1"', last_poll_at: now }, now);
+      db.upsertRepoItem({ repo: r, number: 1, kind: 'issue', title: `Task ${r}`, state: 'open' }, now);
+      db.upsertRepoEvents(r, 1, [{ event_uid: 'c1', author_login: 'alice', body: 'hi', created_at_ms: now }]);
+      db.upsertSubscriptionItem(`sub:${r}:coder`, r, 1, { unread_count: 2 }, now);
+      db.setLabelEpoch(`sub:${r}:coder`, r, 1, 'stage_rule', { isActive: true, epoch: 1 }, now);
+      db.acquireOccupancy({ memberId: `m:${r}`, subscriptionId: `sub:${r}:coder`, repo: r, number: 1, slot: 'default', unit: 'Coder', nowMs: now });
+      db.claimDispatchEvent({ eventKey: `ev:${r}:1`, subscriptionId: `sub:${r}:coder`, repo: r, number: 1, nowMs: now });
+      db.registerActivePaneOwner(r, 'pane-1', { conversationId: 'conv-1', nowMs: now });
+    }
+
+    const purged = db.deleteRepoData('acme/old-repo');
+    assert.equal(purged.deletedItems, 1);
+    assert.equal(purged.deletedEvents, 1);
+    assert.equal(purged.deletedLogs, 1);
+    assert.equal(purged.deletedOccupancies, 1);
+
+    assert.equal(db.listRepoItems({ repo: 'acme/old-repo' }).length, 0);
+    assert.equal(db.listRepoEvents('acme/old-repo', 1).length, 0);
+    assert.equal(db.listDispatchLogs({ repo: 'acme/old-repo' }).length, 0);
+    assert.equal(db.listActiveOccupancy({ repo: 'acme/old-repo' }).length, 0);
+    assert.equal(db.getLabelEpoch('sub:acme/old-repo:coder', 'acme/old-repo', 1, 'stage_rule').epoch, 0);
+    assert.equal(db.hasLiveActivePaneOwner('acme/old-repo', now), false);
+
+    // Other repo remains completely intact
+    assert.equal(db.listRepoItems({ repo: 'acme/keep-repo' }).length, 1);
+    assert.equal(db.listRepoEvents('acme/keep-repo', 1).length, 1);
+    assert.equal(db.listDispatchLogs({ repo: 'acme/keep-repo' }).length, 1);
+    assert.equal(db.listActiveOccupancy({ repo: 'acme/keep-repo' }).length, 1);
+    assert.equal(db.hasLiveActivePaneOwner('acme/keep-repo', now), true);
+
+    // removeRepo supports both owner/name and repo:owner/name id
+    const cfg = normalizeConfig({
+      repos: [{ repo: 'acme/old-repo' }, { repo: 'acme/keep-repo' }],
+      subscriptions: [
+        { id: 's1', repo: 'acme/old-repo', unit: 'Coder' },
+        { id: 's2', repo: 'acme/keep-repo', unit: 'Coder' },
+      ],
+    });
+    const r1 = removeRepo(cfg, 'repo:acme/old-repo');
+    assert.equal(r1.removed, true);
+    assert.equal(r1.removedRepo, 'acme/old-repo');
+    assert.equal(r1.config.repos.length, 1);
+    assert.equal(r1.config.subscriptions.length, 1);
+    assert.equal(r1.config.subscriptions[0].repo, 'acme/keep-repo');
+
+    const r2 = removeRepo(cfg, 'acme/keep-repo');
+    assert.equal(r2.removed, true);
+    assert.equal(r2.removedRepo, 'acme/keep-repo');
+    assert.equal(r2.config.subscriptions.length, 1);
   } finally {
     cleanup();
   }
