@@ -454,16 +454,31 @@ export async function importFactoryConfig(
     existingSubscriptions: cfg.subscriptions || [],
   });
 
+  const baseCfg = normalizeConfig(cfg);
+  const existingRepo = baseCfg.repos.find((r) => r.repo === parsed.repo.repo);
+  const defaultAlias = parsed.repo.repo.split('/')[1] || parsed.repo.repo;
+  const mergedRepo = {
+    ...parsed.repo,
+    localPath: parsed.repo.localPath || existingRepo?.localPath || '',
+    alias:
+      existingRepo?.alias && existingRepo.alias !== defaultAlias
+        ? existingRepo.alias
+        : parsed.repo.alias,
+    enabled: existingRepo ? existingRepo.enabled : parsed.repo.enabled,
+  };
+
   if (dryRun) {
     return {
       dryRun: true,
       applied: false,
       ...parsed,
+      repo: mergedRepo,
     };
   }
 
-  let nextCfg = normalizeConfig(cfg);
-  nextCfg = upsertRepo(nextCfg, parsed.repo).config;
+  let nextCfg = baseCfg;
+  const upsertedRepoRes = upsertRepo(nextCfg, mergedRepo);
+  nextCfg = upsertedRepoRes.config;
   for (const sub of parsed.subscriptions) {
     nextCfg = upsertSubscription(nextCfg, sub).config;
   }
@@ -473,6 +488,7 @@ export async function importFactoryConfig(
     dryRun: false,
     applied: true,
     ...parsed,
+    repo: upsertedRepoRes.repo,
     config: savedCfg,
   };
 }
@@ -500,6 +516,7 @@ export async function connectRepoSmart(
   let resultPayload = null;
   let savedCfg = cfg;
   let savedRepo = null;
+  let factoryProbeError = '';
 
   try {
     const imported = await importFactoryConfig(cfg, {
@@ -514,12 +531,16 @@ export async function connectRepoSmart(
     savedCfg = imported.config;
     savedRepo = imported.repo;
   } catch (err) {
-    if (err?.code !== 'FACTORY_CONFIG_NOT_FOUND' && !/\b404\b|Not Found/i.test(String(err?.message || ''))) {
-      throw err;
-    }
+    const isNotFound =
+      err?.code === 'FACTORY_CONFIG_NOT_FOUND' ||
+      /\b404\b|Not Found/i.test(String(err?.message || ''));
     const targetSlug = slug || (await detectWorkspaceRepo(effectiveLocalPath, { execFn }))?.repo;
     if (!targetSlug) {
+      if (!isNotFound) throw err;
       throw new Error('Invalid repository slug (expected owner/name)');
+    }
+    if (!isNotFound) {
+      factoryProbeError = String(err?.stderr || err?.message || err || '').trim();
     }
     const upserted = upsertRepo(cfg, {
       repo: targetSlug,
@@ -545,6 +566,9 @@ export async function connectRepoSmart(
       syncError = String(err?.message || err || '');
     }
   }
+  if (!syncError && factoryProbeError) {
+    syncError = factoryProbeError;
+  }
 
   return {
     mode,
@@ -553,6 +577,7 @@ export async function connectRepoSmart(
     importedSubscriptions: resultPayload?.subscriptions || [],
     syncResult,
     syncError,
+    factoryProbeError,
     config: savedCfg,
   };
 }

@@ -1,0 +1,2335 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+if (typeof globalThis.requestAnimationFrame !== 'function') {
+  globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+}
+
+function makeTempDir(prefix = 'gtd-m5-ui-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function createRadixInlineStubPlugin() {
+  const inlineStubModule = `
+import * as React from 'react';
+
+function renderSlotOrTag(Tag, { asChild, children, ...props }, ref) {
+  if (asChild && React.isValidElement(children)) {
+    return React.cloneElement(children, { ...props, ref });
+  }
+  return React.createElement(Tag, { ...props, ref }, children);
+}
+
+const makeEl = (Tag, extraProps = {}) =>
+  React.forwardRef((props, ref) => renderSlotOrTag(Tag, { ...extraProps, ...props }, ref));
+
+const DialogValueCtx = React.createContext({ onOpenChange: () => {}, open: true });
+
+const BaseRoot = ({ open, onOpenChange, value, defaultValue, onValueChange, decorative: _dec, children, ...rest }) => {
+  if (open === false) return null;
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    DialogValueCtx.Provider,
+    { value: { onOpenChange: onOpenChange || (() => {}), open: open !== false, value: value ?? defaultValue, onValueChange } },
+    React.createElement('div', { 'data-stub-root': '1', ...(value !== undefined ? { 'data-value': value } : {}), ...rest }, content)
+  );
+};
+const TriggeredRoot = ({ open, onOpenChange, value, defaultValue, onValueChange, children, ...rest }) => {
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    DialogValueCtx.Provider,
+    { value: { onOpenChange: onOpenChange || (() => {}), open: open !== false, value: value ?? defaultValue, onValueChange } },
+    React.createElement('div', { 'data-stub-root': '1', ...(value !== undefined ? { 'data-value': value } : {}), ...rest }, content)
+  );
+};
+const SwitchRoot = React.forwardRef(({ checked, defaultChecked, onCheckedChange, disabled, children, ...rest }, ref) => {
+  const isChecked = Boolean(checked ?? defaultChecked);
+  return React.createElement(
+    'button',
+    {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': isChecked,
+      disabled,
+      onClick: () => !disabled && onCheckedChange?.(!isChecked),
+      ...rest,
+      ref,
+    },
+    children
+  );
+});
+export const Provider = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Portal = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Overlay = makeEl('div', { 'data-stub-overlay': '1' });
+export const Content = React.forwardRef(({ children, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onPointerDownOutside, onInteractOutside, sideOffset, align, side, position, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  if (ctx.open === false) return null;
+  return React.createElement('div', { 'data-stub-content': '1', ...props, ref }, children);
+});
+export const Trigger = makeEl('button', { type: 'button', 'data-stub-trigger': '1' });
+export const Close = makeEl('button', { type: 'button', 'data-stub-close': '1' });
+export const Title = makeEl('h2');
+export const Description = makeEl('p');
+export const Header = makeEl('div');
+export const Footer = makeEl('div');
+export const Action = makeEl('button', { type: 'button' });
+export const Cancel = makeEl('button', { type: 'button' });
+export const Anchor = makeEl('div');
+export const List = makeEl('div', { role: 'tablist' });
+export const Group = makeEl('div');
+export const Label = makeEl('div');
+export const Separator = React.forwardRef(({ decorative, ...props }, ref) =>
+  React.createElement('hr', { ...props, ref })
+);
+export const Icon = makeEl('span');
+export const Viewport = makeEl('div');
+export const Value = ({ placeholder, children }) => React.createElement('span', null, children ?? placeholder ?? '');
+export const ItemText = makeEl('span');
+export const ItemIndicator = makeEl('span');
+export const Indicator = makeEl('span');
+export const Thumb = makeEl('span');
+export const Slot = makeEl('span');
+
+export const Item = React.forwardRef(({ value, disabled, onSelect, onClick, children, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const handleClick = (e) => {
+    onClick?.(e);
+    onSelect?.(e);
+    if (value !== undefined) ctx.onValueChange?.(value);
+  };
+  return React.createElement(
+    'button',
+    { type: 'button', disabled, 'data-value': value, onClick: handleClick, ...props, ref },
+    children
+  );
+});
+`;
+
+  const radixPackages = new Set([
+    '@radix-ui/react-alert-dialog',
+    '@radix-ui/react-collapsible',
+    '@radix-ui/react-dialog',
+    '@radix-ui/react-dropdown-menu',
+    '@radix-ui/react-popover',
+    '@radix-ui/react-radio-group',
+    '@radix-ui/react-select',
+    '@radix-ui/react-separator',
+    '@radix-ui/react-slot',
+    '@radix-ui/react-switch',
+    '@radix-ui/react-tabs',
+    '@radix-ui/react-tooltip',
+  ]);
+
+  return {
+    name: 'radix-inline-stub',
+    setup(build) {
+      build.onResolve({ filter: /^@radix-ui\/react-/ }, (args) => {
+        if (radixPackages.has(args.path)) {
+          return { path: args.path, namespace: 'radix-inline-stub' };
+        }
+        return null;
+      });
+      build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, (args) => {
+        if (args.path === '@radix-ui/react-switch') {
+          return {
+            contents: `${inlineStubModule}\nexport { SwitchRoot as Root };`,
+            loader: 'js',
+          };
+        }
+        if (
+          args.path === '@radix-ui/react-popover' ||
+          args.path === '@radix-ui/react-tooltip' ||
+          args.path === '@radix-ui/react-alert-dialog'
+        ) {
+          return {
+            contents: `${inlineStubModule}\nexport { TriggeredRoot as Root };`,
+            loader: 'js',
+          };
+        }
+        return {
+          contents: `${inlineStubModule}\nexport { BaseRoot as Root };`,
+          loader: 'js',
+        };
+      });
+    },
+  };
+}
+
+async function loadM5UiHarness(tempDir) {
+  const reactShimPath = path.join(tempDir, 'react-shim.mjs');
+  const entryPath = path.join(tempDir, 'm5-entry.ts');
+  const outPath = path.join(tempDir, 'm5-bundle.mjs');
+
+  fs.writeFileSync(
+    reactShimPath,
+    `
+export const Fragment = Symbol.for('react.fragment');
+const ELEMENT_TYPE = Symbol.for('react.transitional.element');
+
+let currentCtx = null;
+let rootState = null;
+
+function areDepsEqual(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+export function createElement(type, props, ...children) {
+  const finalProps = { ...(props || {}) };
+  if (children.length === 1) {
+    finalProps.children = children[0];
+  } else if (children.length > 1) {
+    finalProps.children = children;
+  }
+  return { $$typeof: ELEMENT_TYPE, type, props: finalProps, key: finalProps.key ?? null };
+}
+
+export function isValidElement(node) {
+  return Boolean(node && typeof node === 'object' && node.$$typeof === ELEMENT_TYPE);
+}
+
+export function cloneElement(el, extraProps = {}, ...children) {
+  if (!isValidElement(el)) return el;
+  const merged = { ...el.props, ...extraProps };
+  if (children.length === 1) merged.children = children[0];
+  else if (children.length > 1) merged.children = children;
+  return { ...el, props: merged };
+}
+
+export function forwardRef(renderFn) {
+  const comp = (props) => renderFn(props, props?.ref ?? null);
+  comp.__isForwardRef = true;
+  return comp;
+}
+
+export function memo(Comp) {
+  return Comp;
+}
+
+export function createContext(defaultValue) {
+  const ctx = { _currentValue: defaultValue };
+  ctx.Provider = ({ value, children }) => ({
+    $$typeof: ELEMENT_TYPE,
+    type: '__CONTEXT_PROVIDER__',
+    props: { ctx, value, children },
+    key: null,
+  });
+  return ctx;
+}
+
+export function useContext(ctx) {
+  return ctx?._currentValue;
+}
+
+export function useState(initial) {
+  const c = currentCtx;
+  const mountState = c.mountState;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = typeof initial === 'function' ? initial() : initial;
+  }
+  const setState = (updater) => {
+    const prev = c.hooks[idx];
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (!Object.is(prev, next)) {
+      c.hooks[idx] = next;
+      if (mountState) mountState.dirty = true;
+    }
+  };
+  return [c.hooks[idx], setState];
+}
+
+export function useRef(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = { current: initial };
+  }
+  return c.hooks[idx];
+}
+
+export function useMemo(factory, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (prev && areDepsEqual(prev.deps, deps)) {
+    return prev.value;
+  }
+  const value = factory();
+  c.hooks[idx] = { deps, value };
+  return value;
+}
+
+export function useCallback(fn, deps) {
+  return useMemo(() => fn, deps);
+}
+
+export function useEffect(effect, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (!prev || !deps || !areDepsEqual(prev.deps, deps)) {
+    const rec = { deps, cleanup: prev?.cleanup || null, effect };
+    c.hooks[idx] = rec;
+    if (rootState) {
+      rootState.pendingEffects.push(rec);
+    }
+  }
+}
+
+export function useId() {
+  const ref = useRef(null);
+  if (!ref.current) ref.current = 'id-' + Math.random().toString(36).slice(2, 8);
+  return ref.current;
+}
+
+export const Children = {
+  toArray(children) {
+    if (children === null || children === undefined || typeof children === 'boolean') return [];
+    return Array.isArray(children) ? children.flat(Infinity) : [children];
+  },
+};
+
+export const __mountedApis = [];
+
+export function __unmountAll() {
+  while (__mountedApis.length > 0) {
+    const api = __mountedApis.pop();
+    try { api.unmount(); } catch {}
+  }
+}
+
+export function __mount(Component, initialProps = {}) {
+  const instances = new Map();
+  let seenKeys = new Set();
+  let currentProps = initialProps;
+  const state = { dirty: false, pendingEffects: [] };
+
+  function renderNode(node, pathKey, parentDom = null) {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) {
+      return node.map((child, i) => renderNode(child, pathKey + '.' + i, parentDom));
+    }
+    if (!isValidElement(node)) return null;
+
+    if (node.type === Fragment) {
+      return renderNode(node.props?.children, pathKey + '.frag', parentDom);
+    }
+
+    if (node.type === '__CONTEXT_PROVIDER__') {
+      const { ctx, value, children } = node.props;
+      const prevVal = ctx._currentValue;
+      ctx._currentValue = value;
+      try {
+        return renderNode(children, pathKey + '.ctx', parentDom);
+      } finally {
+        ctx._currentValue = prevVal;
+      }
+    }
+
+    if (typeof node.type === 'function') {
+      const key = node.key !== null ? pathKey + ':' + String(node.key) : pathKey;
+      seenKeys.add(key);
+      let inst = instances.get(key);
+      if (!inst || inst.type !== node.type) {
+        if (inst) {
+          for (const h of inst.hooks) {
+            if (h && typeof h.cleanup === 'function') {
+              try { h.cleanup(); } catch {}
+            }
+          }
+        }
+        inst = { type: node.type, hooks: [], hookIdx: 0, mountState: state };
+        instances.set(key, inst);
+      }
+      inst.mountState = state;
+      inst.hookIdx = 0;
+      const prevCtx = currentCtx;
+      currentCtx = inst;
+      let rendered;
+      try {
+        rendered = node.type(node.props);
+      } finally {
+        currentCtx = prevCtx;
+      }
+      return renderNode(rendered, key + '>', parentDom);
+    }
+
+    const domEl = {
+      tag: String(node.type),
+      props: { ...(node.props || {}) },
+      parent: parentDom,
+      children: [],
+    };
+    domEl.children = toFlatChildren(renderNode(node.props?.children, pathKey + '/' + domEl.tag, domEl));
+    return domEl;
+  }
+
+  function toFlatChildren(val) {
+    if (val === null || val === undefined) return [];
+    if (Array.isArray(val)) return val.flatMap(toFlatChildren);
+    return [val];
+  }
+
+  function flushEffects() {
+    let rounds = 0;
+    while ((state.pendingEffects.length > 0 || state.dirty) && rounds < 12) {
+      rounds++;
+      if (state.dirty && state.pendingEffects.length === 0) {
+        renderNow();
+        continue;
+      }
+      const queue = state.pendingEffects.splice(0, state.pendingEffects.length);
+      for (const rec of queue) {
+        if (typeof rec.cleanup === 'function') {
+          try { rec.cleanup(); } catch {}
+        }
+        rec.cleanup = rec.effect();
+      }
+      if (state.dirty) {
+        renderNow();
+      }
+    }
+  }
+
+  let tree = null;
+  function renderNow() {
+    rootState = state;
+    state.dirty = false;
+    seenKeys = new Set();
+    tree = renderNode(createElement(Component, currentProps), 'root', null);
+    for (const [k, inst] of instances.entries()) {
+      if (!seenKeys.has(k)) {
+        for (const h of inst.hooks) {
+          if (h && typeof h.cleanup === 'function') {
+            try { h.cleanup(); } catch {}
+          }
+        }
+        instances.delete(k);
+      }
+    }
+  }
+
+  function sync() {
+    flushEffects();
+    if (state.dirty) {
+      renderNow();
+      flushEffects();
+    }
+  }
+
+  function update(nextProps) {
+    currentProps = nextProps;
+    renderNow();
+    sync();
+    return api;
+  }
+
+  function findAll(predicate, node = tree, out = []) {
+    if (!node || typeof node === 'string') return out;
+    if (Array.isArray(node)) {
+      for (const c of node) findAll(predicate, c, out);
+      return out;
+    }
+    if (predicate(node)) out.push(node);
+    for (const c of node.children || []) findAll(predicate, c, out);
+    return out;
+  }
+
+  function textOf(node = tree) {
+    if (node === null || node === undefined) return '';
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    return (node.children || []).map(textOf).join('');
+  }
+
+  function clickElement(el, extraEvent = {}) {
+    let stopped = false;
+    let cur = el;
+    const event = {
+      ...extraEvent,
+      target: extraEvent.target || { closest: () => null },
+      currentTarget: el,
+      preventDefault() {},
+      stopPropagation() { stopped = true; },
+    };
+    while (cur) {
+      if (typeof cur.props?.onClick === 'function') {
+        cur.props.onClick(event);
+      }
+      if (stopped) break;
+      cur = cur.parent;
+    }
+    sync();
+    return { stopped };
+  }
+
+  function changeValue(el, value) {
+    el.props?.onChange?.({ target: { value }, currentTarget: { value }, preventDefault() {} });
+    sync();
+  }
+
+  function blurElement(el) {
+    el.props?.onBlur?.({ target: { value: el.props?.value }, preventDefault() {} });
+    sync();
+  }
+
+  async function settle(ms = 10) {
+    await new Promise((r) => setTimeout(r, ms));
+    if (state.dirty || state.pendingEffects.length > 0) {
+      renderNow();
+      sync();
+    }
+  }
+
+  renderNow();
+  sync();
+
+  const api = {
+    get tree() { return tree; },
+    renderNow,
+    flushEffects,
+    sync,
+    settle,
+    update,
+    findAll,
+    textOf,
+    clickElement,
+    changeValue,
+    blurElement,
+    unmount() {
+      for (const inst of instances.values()) {
+        for (const h of inst.hooks) {
+          if (h && typeof h.cleanup === 'function') {
+            try { h.cleanup(); } catch {}
+          }
+        }
+      }
+    },
+  };
+  __mountedApis.push(api);
+  return api;
+}
+
+export default {
+  Fragment,
+  createElement,
+  isValidElement,
+  cloneElement,
+  forwardRef,
+  memo,
+  createContext,
+  useContext,
+  useState,
+  useRef,
+  useMemo,
+  useCallback,
+  useEffect,
+  useId,
+  Children,
+};
+`,
+    'utf8'
+  );
+
+  const jsxRuntimeSrc = `
+import { Fragment, createElement } from 'react';
+export { Fragment };
+export function jsx(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export function jsxs(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export const jsxDEV = jsx;
+`;
+
+  const extAppsSrc = `
+export class App {
+  async connect() {}
+  getHostContext() { return undefined; }
+  async callServerTool() { return { content: [{ type: 'text', text: '{}' }] }; }
+  async openLink() { return { isError: false }; }
+}
+export function applyDocumentTheme() {}
+export function applyHostFonts() {}
+export function applyHostStyleVariables() {}
+`;
+
+  fs.writeFileSync(
+    entryPath,
+    `
+export { __mount, __unmountAll, createElement } from 'react';
+export { ToastProvider } from '@/components/ui/toaster';
+export { TooltipProvider } from '@/components/ui/tooltip';
+export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+export { BotConnectStep } from '@/components/slack/BotConnectStep';
+export { ChannelPickStep } from '@/components/slack/ChannelPickStep';
+export { RulesFields } from '@/components/slack/RulesFields';
+export { AdvancedSettings } from '@/components/slack/AdvancedSettings';
+export { IssueRow, ScopeFixControls } from '@/components/slack/IssueRow';
+export { PermissionsUpgradeView } from '@/components/slack/PermissionsUpgradeView';
+export { useSlackChannelController } from '@/components/slack/useSlackChannelController';
+export { ChannelMessagesView } from '@/components/ChannelMessagesView';
+export { ChannelMessageRow, ChannelComposer, ChannelThreadSheet } from '@/components/ChannelMessageShared';
+`,
+    'utf8'
+  );
+
+  const reactShimSrc = fs.readFileSync(reactShimPath, 'utf8');
+  const shimAliasPlugin = {
+    name: 'react-and-ext-apps-shim',
+    setup(build) {
+      build.onResolve({ filter: /^react$/ }, () => ({
+        path: 'react-shim',
+        namespace: 'test-react-shim',
+      }));
+      build.onResolve({ filter: /^react\/jsx-runtime$|^react\/jsx-dev-runtime$/ }, () => ({
+        path: 'jsx-runtime-shim',
+        namespace: 'test-jsx-runtime',
+      }));
+      build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
+        path: 'ext-apps-shim',
+        namespace: 'test-ext-apps',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-react-shim' }, () => ({
+        contents: reactShimSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-jsx-runtime' }, () => ({
+        contents: jsxRuntimeSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-ext-apps' }, () => ({
+        contents: extAppsSrc,
+        loader: 'js',
+      }));
+    },
+  };
+
+  await esbuild.build({
+    entryPoints: [entryPath],
+    outfile: outPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node22'],
+    jsx: 'automatic',
+    tsconfig: path.join(PROJECT_ROOT, 'tsconfig.json'),
+    alias: { '@': path.join(PROJECT_ROOT, 'src', 'ui') },
+    plugins: [shimAliasPlugin, createRadixInlineStubPlugin()],
+    define: { __GTD_VERSION__: '"1.0.0"' },
+  });
+
+  return import(pathToFileURL(outPath).href);
+}
+
+function makeAccount(id, overrides = {}) {
+  return {
+    id,
+    provider: 'slack',
+    label: `Workspace / ${overrides.accountName || 'Control'}`,
+    appId: overrides.appId ?? 'A_CTRL_1',
+    workspaceId: 'T_1',
+    workspaceName: 'Acme',
+    accountId: `U_${id}`,
+    botId: `B_${id}`,
+    accountName: overrides.accountName || 'Control',
+    scopes:
+      overrides.scopes !== undefined
+        ? overrides.scopes
+        : ['channels:read', 'channels:history', 'groups:read', 'groups:write', 'chat:write', 'files:read', 'files:write'],
+    tokenMask: 'xoxb-***1111',
+    transportMode: overrides.transportMode || 'polling',
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+function makeSub(id, overrides = {}) {
+  return {
+    id,
+    repo: overrides.repo || 'acme/app',
+    name: overrides.name || 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    routeMode: 'per-role',
+    conversationId: 'conv-1',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: [],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: [],
+      anyLabels: [],
+      excludeLabels: [],
+      wakeAgentIds: [],
+      watchMentions: [],
+      allowSelfWakeMarkers: true,
+      respectLeases: false,
+      bestOf2Enabled: false,
+      bestOf2Slots: [],
+    },
+    poolMembers: [],
+    humanChannel: overrides.humanChannel,
+  };
+}
+
+const SLACK_PROVIDER_META = {
+  id: 'slack',
+  name: 'Slack',
+  status: 'ready',
+  description: 'Slack',
+  capabilities: {
+    inbound: true,
+    outbound: true,
+    threads: true,
+    mentions: true,
+    channelDiscovery: true,
+    attachments: true,
+  },
+  credentialFields: [{ key: 'botToken', label: 'Bot Token', type: 'password', required: true }],
+  onboarding: {
+    appFactorySupported: true,
+    configTokensUrl: 'https://api.slack.com/apps',
+    createAppLabel: 'Create',
+    createAppUrl: 'https://api.slack.com/apps',
+    requiredBotScopes: ['channels:read', 'groups:write', 'chat:write'],
+    steps: [],
+  },
+};
+
+function mountController(ui, initialProps) {
+  let latestCtl = null;
+  function Wrapper(props) {
+    latestCtl = ui.useSlackChannelController(props);
+    return null;
+  }
+  const mounted = ui.__mount(Wrapper, initialProps);
+  return {
+    mounted,
+    get ctl() {
+      return latestCtl;
+    },
+  };
+}
+
+function wrapProviders(ui, node) {
+  return ui.createElement(
+    ui.ToastProvider,
+    null,
+    ui.createElement(ui.TooltipProvider, null, node)
+  );
+}
+
+test('M5.1 (P0-2 & P1-1): handleCreateSlackBotApp & handleUpgradeScopes clear factoryTokenInput on duplicate/refreshTokenSaved, pass subscriptionId, and handle create_error/manual_install', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const calls = [];
+    const stateUpdates = [];
+    const sub = makeSub('sub:acme__app:control');
+
+    const { mounted } = mountController(ui, {
+      subscription: sub,
+      providers: [SLACK_PROVIDER_META],
+      accounts: [],
+      appFactory: { configured: false, hasRefreshToken: false, refreshTokenMask: '', tokenMask: '', teamId: '', userId: '', expiresAt: 0, oauthRedirectUri: '', authError: null, updatedAt: 0 },
+      callUiTool: async (name, args) => {
+        calls.push({ name, args });
+        if (name === 'ui_channel_create_slack_app') {
+          if (args.botName === 'DupBot') {
+            return {
+              duplicate: true,
+              refreshTokenSaved: true,
+              existingAccount: makeAccount('acct-dup', { accountName: 'DupBot' }),
+              state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+            };
+          }
+          if (args.botName === 'FailCreate') {
+            return {
+              duplicate: false,
+              mode: 'create_error',
+              refreshTokenSaved: true,
+              errorMessage: 'invalid_manifest',
+              state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+            };
+          }
+          return {
+            duplicate: false,
+            mode: 'manual_install',
+            appId: 'A_MANUAL_1',
+            botName: args.botName,
+            installPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/oauth',
+            oauthError: 'EADDRINUSE',
+            refreshTokenSaved: true,
+            state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+          };
+        }
+        if (name === 'ui_channel_upgrade_slack_scopes') {
+          return {
+            mode: 'manual_install',
+            appId: 'A_UPG_1',
+            installPageUrl: 'https://api.slack.com/apps/A_UPG_1/oauth',
+            addedScopes: ['files:read'],
+            oauthError: 'port_busy',
+            refreshTokenSaved: true,
+            state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+          };
+        }
+        return {};
+      },
+      onStateUpdated: (s) => stateUpdates.push(s),
+      onClose: () => {},
+      onSaved: () => {},
+    });
+
+    // Helper getter via wrapper re-access isn't needed if we re-read via render
+    let ctlRef = null;
+    function Probe(props) {
+      ctlRef = ui.useSlackChannelController(props);
+      return null;
+    }
+    mounted.unmount();
+    const probeMounted = ui.__mount(Probe, {
+      subscription: sub,
+      providers: [SLACK_PROVIDER_META],
+      accounts: [makeAccount('acct-1')],
+      appFactory: { configured: false, hasRefreshToken: false, refreshTokenMask: '', tokenMask: '', teamId: '', userId: '', expiresAt: 0, oauthRedirectUri: '', authError: null, updatedAt: 0 },
+      callUiTool: async (name, args) => {
+        calls.push({ name, args });
+        if (name === 'ui_channel_create_slack_app') {
+          if (args.botName === 'DupBot') {
+            return {
+              duplicate: true,
+              refreshTokenSaved: true,
+              existingAccount: makeAccount('acct-dup', { accountName: 'DupBot' }),
+              state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+            };
+          }
+          if (args.botName === 'FailCreate') {
+            return {
+              duplicate: false,
+              mode: 'create_error',
+              refreshTokenSaved: true,
+              errorMessage: 'invalid_manifest',
+              state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+            };
+          }
+          return {
+            duplicate: false,
+            mode: 'manual_install',
+            appId: 'A_MANUAL_1',
+            botName: args.botName,
+            installPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/oauth',
+            oauthError: 'EADDRINUSE',
+            refreshTokenSaved: true,
+            state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+          };
+        }
+        if (name === 'ui_channel_upgrade_slack_scopes') {
+          return {
+            mode: 'manual_install',
+            appId: 'A_UPG_1',
+            installPageUrl: 'https://api.slack.com/apps/A_UPG_1/oauth',
+            addedScopes: ['files:read'],
+            oauthError: 'port_busy',
+            refreshTokenSaved: true,
+            state: { channelAppFactory: { slack: { configured: true, authError: null } } },
+          };
+        }
+        return { channels: [] };
+      },
+      onStateUpdated: (s) => stateUpdates.push(s),
+      onClose: () => {},
+      onSaved: () => {},
+    });
+
+    // 1. Duplicate branch clears factoryTokenInput & editingFactoryToken
+    ctlRef.setBotNameInput('DupBot');
+    ctlRef.setFactoryTokenInput('xoxe-1-single-use-a');
+    ctlRef.setEditingFactoryToken(true);
+    probeMounted.sync();
+    await ctlRef.handleCreateSlackBotApp(false);
+    probeMounted.sync();
+    assert.equal(ctlRef.factoryTokenInput, '');
+    assert.equal(ctlRef.editingFactoryToken, false);
+    assert.ok(ctlRef.duplicateBotAccount);
+    assert.equal(calls.find((c) => c.name === 'ui_channel_create_slack_app').args.subscriptionId, sub.id);
+
+    // 2. create_error branch clears token, updates state, and surfaces errorMessage
+    ctlRef.setBotNameInput('FailCreate');
+    ctlRef.setFactoryTokenInput('xoxe-1-single-use-b');
+    ctlRef.setEditingFactoryToken(true);
+    probeMounted.sync();
+    await ctlRef.handleCreateSlackBotApp(false);
+    probeMounted.sync();
+    assert.equal(ctlRef.factoryTokenInput, '');
+    assert.equal(ctlRef.editingFactoryToken, false);
+    assert.match(ctlRef.errors.bot, /invalid_manifest/);
+    assert.ok(stateUpdates.length >= 2);
+
+    // 3. manual_install fallback renders createdManualApp & records oauthError
+    ctlRef.setBotNameInput('ManBot');
+    probeMounted.sync();
+    await ctlRef.handleCreateSlackBotApp(false);
+    probeMounted.sync();
+    assert.equal(ctlRef.createdManualApp?.appId, 'A_MANUAL_1');
+    assert.match(ctlRef.errors.bot, /EADDRINUSE/);
+
+    // 4. handleUpgradeScopes passes subscriptionId & handles manual_install fallback
+    ctlRef.setView('permissions');
+    probeMounted.sync();
+    await ctlRef.handleUpgradeScopes('xoxe-1-upg');
+    probeMounted.sync();
+    const upgCall = calls.find((c) => c.name === 'ui_channel_upgrade_slack_scopes');
+    assert.equal(upgCall.args.subscriptionId, sub.id);
+    assert.equal(ctlRef.upgradeManualApp?.appId, 'A_UPG_1');
+    assert.match(ctlRef.errors.issue, /port_busy/);
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.2 (P1-4): OAuth polling and handleSaveManualAccount route errors/notices to channel during setupStep=1 and editing=channel', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const acct = makeAccount('acct-1', { scopes: ['channels:read', 'chat:write'] });
+
+    let oauthTickStatus = {
+      status: 'failed',
+      error: 'oauth_cancelled_in_step1',
+      existingAccountRecordId: 'acct-1',
+      subscriptionId: sub.id,
+    };
+
+    const mounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: makeSub('sub:acme__app:control', {
+          humanChannel: {
+            enabled: false,
+            provider: 'slack',
+            accountId: 'acct-1',
+            channelId: '',
+            channelName: '',
+            triggerMode: 'mention',
+            triggerKeywords: [],
+            notifyOnEscalation: true,
+            maxAutomatedHops: 8,
+          },
+        }),
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        initialOAuthStatus: {
+          status: 'waiting',
+          appId: 'A_CTRL_1',
+          botName: 'Control',
+          label: 'Control',
+          socketMode: false,
+          authorizeUrl: 'https://slack.com/oauth/authorize',
+          redirectUri: 'https://example.com/cb',
+          localCallbackUrl: '',
+          port: 0,
+          error: '',
+          accountRecordId: '',
+          existingAccountRecordId: 'acct-1',
+          accountName: 'Control',
+          workspaceName: 'Acme',
+          expiresAt: Date.now() + 60_000,
+          updatedAt: Date.now(),
+          subscriptionId: sub.id,
+        },
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_list_targets') return { channels: [{ id: 'C_1', name: 'ctrl-app', kind: 'private_channel', isMember: true }] };
+          if (name === 'ui_channel_oauth_status') return { oauthStatus: oauthTickStatus };
+          if (name === 'ui_channel_save_account') throw new Error('bad_manual_token_in_channel');
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+
+    // Wait >1500ms for OAuth poll tick while on setupStep === 1 (ChannelPickStep mounted)
+    await mounted.settle(1650);
+    assert.match(mounted.textOf(), /oauth_cancelled_in_step1/);
+
+    // Now test manage mode with focus='channel' (editing === 'channel') + handleSaveManualAccount failure
+    let ctlRef = null;
+    const ctlMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_list_targets') return { channels: [] };
+          if (name === 'ui_channel_save_account') throw new Error('invalid_bot_token_channel_area');
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await ctlMount.settle(20);
+    assert.equal(ctlRef.editing, 'channel');
+    await ctlRef.handleSaveManualAccount({ accountRecordId: 'acct-1', botToken: 'xoxb-bad' });
+    ctlMount.sync();
+    assert.match(ctlRef.errors.channel, /invalid_bot_token_channel_area/);
+    assert.equal(ctlRef.errors.bot, '');
+    assert.equal(ctlRef.errors.issue, '');
+
+    mounted.unmount();
+    ctlMount.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.3 (P1-5): ChannelMessageRow renders 重试 on missingScope and ChannelMessagesView clears missingScope previews once files:read is granted', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    let allowAttachment = false;
+    let attachmentReadCalls = 0;
+
+    const msgWithAttachments = {
+      subscription_id: sub.id,
+      provider: 'slack',
+      channel_id: 'C_1',
+      message_id: '1700.001',
+      thread_id: '',
+      sender_id: 'U_ALICE',
+      sender_name: 'Alice',
+      bot_id: '',
+      is_bot: false,
+      isSelfBot: false,
+      direction: 'inbound',
+      text: 'See files',
+      created_at_ms: 1700001000,
+      replyCount: 0,
+      latestReplyAtMs: 0,
+      linkedTask: null,
+      inboxStatus: '',
+      inboxId: null,
+      inboxError: '',
+      attachments: [
+        { id: 'F_IMG', name: 'shot.png', mimeType: 'image/png', size: 128, isImage: true },
+        { id: 'F_DOC', name: 'log.txt', mimeType: 'text/plain', size: 64, isImage: false },
+      ],
+    };
+
+    // 1. ChannelMessageRow renders 重试 in both image & non-image missingScope branches
+    const retryCalls = [];
+    const rowMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessageRow, props)),
+      {
+        message: msgWithAttachments,
+        previews: {
+          [`${sub.id}::F_IMG`]: { fileId: 'F_IMG', loaded: true, missingScope: true, error: 'missing_scope' },
+          [`${sub.id}::F_DOC`]: { fileId: 'F_DOC', loaded: true, missingScope: true, error: 'missing_scope' },
+        },
+        onLoadAttachment: (att, _m, refresh) => retryCalls.push({ id: att.id, refresh }),
+        onPreviewImage: () => {},
+        onOpenChannelSettings: () => {},
+      }
+    );
+    const retryBtns = rowMounted.findAll(
+      (el) => el.tag === 'button' && rowMounted.textOf(el).trim() === '重试'
+    );
+    assert.equal(retryBtns.length, 2);
+    rowMounted.clickElement(retryBtns[0]);
+    rowMounted.clickElement(retryBtns[1]);
+    assert.deepEqual(retryCalls, [
+      { id: 'F_IMG', refresh: true },
+      { id: 'F_DOC', refresh: true },
+    ]);
+    rowMounted.unmount();
+
+    // 2. ChannelMessagesView clears missingScope previews & reloads images once files:read gap clears
+    const acctMissing = makeAccount('acct-1', { scopes: ['channels:read', 'chat:write'] });
+    const acctGranted = makeAccount('acct-1', {
+      scopes: ['channels:read', 'chat:write', 'files:read'],
+    });
+    const baseViewProps = {
+      repo: 'acme/app',
+      subscriptions: [sub],
+      channelAccounts: [acctMissing],
+      channelScopeGaps: {
+        'acct-1': { missing: ['files:read'], uses: ['查看附件'] },
+      },
+      inboxItems: [],
+      tasks: [],
+      active: true,
+      callUiTool: async (name, args) => {
+        if (name === 'ui_channel_list_messages') {
+          return {
+            messages: [msgWithAttachments],
+            knownUsers: [],
+            channelId: 'C_1',
+            channelName: 'ctrl-app',
+            scopeGap: allowAttachment ? null : { missing: ['files:read'], uses: ['查看附件'] },
+          };
+        }
+        if (name === 'ui_channel_read_attachment') {
+          attachmentReadCalls += 1;
+          if (!allowAttachment) {
+            return { ok: false, missingScope: true, error: '缺少 files:read 权限' };
+          }
+          return {
+            ok: true,
+            name: 'shot.png',
+            mimeType: 'image/png',
+            size: 128,
+            isImage: true,
+            inlineImage: true,
+            dataUrl: 'data:image/png;base64,AA==',
+          };
+        }
+        return {};
+      },
+      onOpenTask: () => {},
+      onOpenChannelSettings: () => {},
+      onStateUpdated: () => {},
+    };
+
+    const viewMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessagesView, props)),
+      baseViewProps
+    );
+    await viewMounted.settle(30);
+    assert.equal(attachmentReadCalls, 1);
+    assert.match(viewMounted.textOf(), /需要补充 files:read 权限/);
+
+    // Upgrade scopes -> clear gap -> should automatically clear missingScope and re-fetch image!
+    allowAttachment = true;
+    viewMounted.update({
+      ...baseViewProps,
+      channelAccounts: [acctGranted],
+      channelScopeGaps: {},
+    });
+    await viewMounted.settle(30);
+    assert.equal(attachmentReadCalls, 2);
+    assert.equal(viewMounted.textOf().includes('需要补充 files:read 权限'), false);
+    viewMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.4 (P1-6): unknown scopes (account.scopes=[]) shows 权限状态未知 warning badge and keeps ScopeFixControls visible', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-empty-scopes',
+        channelId: 'C_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const acctEmptyScopes = makeAccount('acct-empty-scopes', { scopes: [] });
+
+    const mounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctEmptyScopes],
+        channelScopeGaps: {},
+        focus: 'permissions',
+        callUiTool: async () => ({ channels: [] }),
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await mounted.settle(20);
+    const text = mounted.textOf();
+    assert.match(text, /权限状态未知/);
+    assert.equal(text.includes('权限已齐全'), false);
+    assert.match(text, /一键补[齐全]权限并前往授权/);
+    mounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.5 (P1-7 & F44): Bot switch staging/rollback, isRecommendedEnabled strict check, invisible channel recovery, name_taken inline rename, setup guard, and IssueRow channel_not_found CTAs', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acctA = makeAccount('acct-a', { accountName: 'OldControl' });
+    const acctB = makeAccount('acct-b', { accountName: 'NewControl', appId: 'A_NEW_B' });
+    const sub = makeSub('sub:acme__app:control', {
+      repo: 'acme/app',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-a',
+        channelId: 'C_OLD_PRIV',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    const configureCalls = [];
+    const createTargetCalls = [];
+    let botBHasOldChannel = false;
+    let botBOldIsMember = false;
+    let failConfigure = false;
+
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctA, acctB],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            if (args.accountId === 'acct-a') {
+              return {
+                channels: [
+                  { id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true },
+                ],
+              };
+            }
+            return {
+              channels: botBHasOldChannel
+                ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: botBOldIsMember }]
+                : [{ id: 'C_OTHER', name: 'general', kind: 'public_channel', isMember: true }],
+            };
+          }
+          if (name === 'ui_channel_configure_control') {
+            configureCalls.push(args);
+            if (failConfigure) throw new Error('persist_failed');
+            return {};
+          }
+          if (name === 'ui_channel_create_target') {
+            createTargetCalls.push(args);
+            if (!args.channelName) {
+              return {
+                ok: false,
+                nameTaken: true,
+                slackError: 'name_taken',
+                channelName: 'ctrl-app',
+                suggestedChannelName: 'ctrl-app-2',
+                users: [],
+              };
+            }
+            return {
+              ok: true,
+              created: true,
+              channelId: 'G_NEW_2',
+              channelName: args.channelName,
+              kind: 'private_channel',
+              isMember: true,
+              inviteErrors: [{ userId: 'U_ERR', slackError: 'not_in_team' }],
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+
+    // Expand Row 1 (机器人) and click acct-b
+    const botRowBtn = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('机器人') && typeof el.props?.onClick === 'function'
+    )[0];
+    dlgMounted.clickElement(botRowBtn);
+    const botBItem = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('NewControl') && typeof el.props?.onClick === 'function'
+    )[0];
+    dlgMounted.clickElement(botBItem);
+    await dlgMounted.settle(30);
+
+    // 1. Must NOT have persisted (acct-b, C_OLD_PRIV), must auto-expand Row 2 with recovery card, and must NOT show green 已启用!
+    assert.equal(configureCalls.length, 0);
+    const stepText = dlgMounted.textOf();
+    assert.match(stepText, /对当前 Bot 不可见/);
+    assert.match(stepText, /复制 \/invite @NewControl 命令/);
+    assert.match(stepText, /已邀请，刷新检查/);
+    assert.equal(stepText.includes('已启用'), false);
+    assert.match(stepText, /启用 #ctrl-app/);
+
+    // 2. Click "启用 #ctrl-app" -> hits name_taken -> renders customName input pre-filled with ctrl-app-2
+    const enablePrivBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('启用 #ctrl-app')
+    )[0];
+    dlgMounted.clickElement(enablePrivBtn);
+    await dlgMounted.settle(20);
+    assert.match(dlgMounted.textOf(), /已被工作区中不可见或已归档的频道占用/);
+    const customInput = dlgMounted.findAll(
+      (el) => el.tag === 'input' && el.props?.value === 'ctrl-app-2'
+    )[0];
+    assert.ok(customInput);
+    dlgMounted.changeValue(customInput, 'ctrl-app-v2');
+    const createAndBindBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('创建并绑定')
+    )[0];
+    dlgMounted.clickElement(createAndBindBtn);
+    await dlgMounted.settle(20);
+    assert.equal(createTargetCalls[1].channelName, 'ctrl-app-v2');
+    assert.equal(configureCalls.length, 1);
+    assert.equal(configureCalls[0].humanChannel.accountId, 'acct-b');
+    assert.equal(configureCalls[0].humanChannel.channelId, 'G_NEW_2');
+    // P1-2: inviteErrors warning surfaced
+    assert.match(dlgMounted.textOf(), /自动邀请以下成员失败/);
+
+    // 3. Test [已邀请，刷新检查] path & rollback on configure error
+    const subForInvite = makeSub('sub:acme__app:control2', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-a',
+        channelId: 'C_OLD_PRIV',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    let ctlRef = null;
+    const ctlMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: subForInvite,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctA, acctB],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels:
+                args.accountId === 'acct-b' && botBHasOldChannel
+                  ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: botBOldIsMember }]
+                  : [],
+            };
+          }
+          if (name === 'ui_channel_configure_control') {
+            if (failConfigure) throw new Error('server_500');
+            return {};
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await ctlMount.settle(20);
+    await ctlRef.switchManageAccount('acct-b');
+    ctlMount.sync();
+    assert.equal(ctlRef.stagedAccountId, 'acct-b');
+    assert.equal(ctlRef.editing, 'channel');
+
+    // Now simulate user inviting NewControl in Slack, then clicking [已邀请，刷新检查]
+    botBHasOldChannel = true;
+    botBOldIsMember = true;
+    failConfigure = true;
+    await ctlRef.handleCheckInvisibleChannel();
+    ctlMount.sync();
+    // Apply failed -> rolled back channel/staged error surfaced
+    assert.match(ctlRef.errors.general, /server_500/);
+
+    // Retry when configure succeeds -> binds (acct-b, C_OLD_PRIV)
+    failConfigure = false;
+    await ctlRef.handleCheckInvisibleChannel();
+    ctlMount.sync();
+    assert.equal(ctlRef.stagedAccountId, '');
+
+    // Also test rollback on switchManageAccount when channel IS already valid & member
+    await ctlRef.switchManageAccount('acct-a');
+    ctlMount.sync();
+    failConfigure = true;
+    await ctlRef.switchManageAccount('acct-b');
+    ctlMount.sync();
+    assert.equal(ctlRef.accountId, 'acct-a');
+    ctlMount.unmount();
+
+    // 4. setup Step 2 blocks 启用 when channelId is unverified stale channel
+    const setupMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: makeSub('sub:acme__app:setup', {
+          humanChannel: {
+            enabled: false,
+            provider: 'slack',
+            accountId: 'acct-b',
+            channelId: 'C_STALE_OLD',
+            channelName: 'ctrl-app',
+            triggerMode: 'all',
+            triggerKeywords: [],
+            notifyOnEscalation: true,
+            maxAutomatedHops: 8,
+          },
+        }),
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctB],
+        focus: 'channel',
+        callUiTool: async () => ({ channels: [] }),
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await setupMounted.settle(20);
+    const enableSetupBtn = setupMounted.findAll(
+      (el) => el.tag === 'button' && setupMounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.equal(enableSetupBtn.props.disabled, true);
+    setupMounted.unmount();
+
+    // 5. IssueRow connection with channel_not_found renders /invite + 切换 / 新建频道 + 重新测试
+    let switchedToChannel = false;
+    const issueRowMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.IssueRow, props)),
+      {
+        ctl: {
+          topIssue: {
+            kind: 'connection',
+            text: '未找到目标 Slack 频道（可能已归档或 ID 有误）(channel_not_found)',
+          },
+          selectedAccount: acctB,
+          showManualChannel: false,
+          selectedTargetObj: null,
+          effectiveChannelId: 'C_OLD_PRIV',
+          effectiveScopeGap: null,
+          joiningChannel: false,
+          loadingTargets: false,
+          testing: false,
+          saving: false,
+          copiedInvite: false,
+          errors: { issue: '' },
+          notice: null,
+          handleCopyInvite: async () => {},
+          handleJoinChannel: async () => {},
+          handleTestSend: async () => {},
+          setEditing: (row) => {
+            if (row === 'channel') switchedToChannel = true;
+          },
+          setView: () => {},
+        },
+      }
+    );
+    const issueText = issueRowMounted.textOf();
+    assert.match(issueText, /若刚更换或重建了 Bot，私有频道需在 Slack 内重新邀请该 Bot，或切换\/新建频道/);
+    assert.match(issueText, /复制 \/invite @NewControl 命令/);
+    assert.match(issueText, /切换 \/ 新建频道/);
+    assert.match(issueText, /重新测试/);
+    const switchBtn = issueRowMounted.findAll(
+      (el) => el.tag === 'button' && issueRowMounted.textOf(el).includes('切换 / 新建频道')
+    )[0];
+    issueRowMounted.clickElement(switchBtn);
+    assert.equal(switchedToChannel, true);
+    issueRowMounted.unmount();
+    dlgMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.6 (P1-8): collapsing Row 1 mid-OAuth for new Bot does not hijack IssueRow and still binds new Bot on completion', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acctOld = makeAccount('acct-old', { accountName: 'OldBot' });
+    const acctNew = makeAccount('acct-new', { accountName: 'NewBot' });
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-old',
+        channelId: 'C_SHARED',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    const configureCalls = [];
+    let pollStage = 'waiting';
+    let ctlRef = null;
+
+    const mounted = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctOld, acctNew],
+        initialOAuthStatus: {
+          status: 'waiting',
+          appId: 'A_NEW',
+          botName: 'NewBot',
+          label: 'NewBot',
+          socketMode: false,
+          authorizeUrl: 'https://slack.com/oauth/new',
+          redirectUri: 'https://example.com/cb',
+          localCallbackUrl: '',
+          port: 0,
+          error: '',
+          accountRecordId: '',
+          existingAccountRecordId: '',
+          accountName: '',
+          workspaceName: '',
+          expiresAt: Date.now() + 60_000,
+          updatedAt: Date.now(),
+          subscriptionId: sub.id,
+        },
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels: [
+                { id: 'C_SHARED', name: 'ctrl-app', kind: 'private_channel', isMember: true },
+              ],
+            };
+          }
+          if (name === 'ui_channel_oauth_status') {
+            if (pollStage === 'succeeded') {
+              return {
+                oauthStatus: {
+                  status: 'succeeded',
+                  appId: 'A_NEW',
+                  botName: 'NewBot',
+                  label: 'NewBot',
+                  socketMode: false,
+                  authorizeUrl: '',
+                  redirectUri: '',
+                  localCallbackUrl: '',
+                  port: 0,
+                  error: '',
+                  accountRecordId: 'acct-new',
+                  existingAccountRecordId: '',
+                  accountName: 'NewBot',
+                  workspaceName: 'Acme',
+                  expiresAt: Date.now() + 60_000,
+                  updatedAt: Date.now(),
+                  subscriptionId: sub.id,
+                },
+              };
+            }
+            return { oauthStatus: ctlRef.oauthStatus };
+          }
+          if (name === 'ui_channel_configure_control') {
+            configureCalls.push(args);
+            return {};
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+
+    // Collapse Row 1 mid-OAuth (editing === null)
+    ctlRef.setEditing(null);
+    mounted.sync();
+    // topIssue MUST remain null (IssueRow must NOT hijack new-Bot OAuth!)
+    assert.equal(ctlRef.topIssue, null);
+
+    // OAuth finishes -> even though editing === null, new Bot is bound!
+    pollStage = 'succeeded';
+    await mounted.settle(1650);
+    assert.equal(configureCalls.length, 1);
+    assert.equal(configureCalls[0].humanChannel.accountId, 'acct-new');
+    mounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.7 (P1-9): applyConfig serializes queue, rolls back on error, RulesFields has 保存关键词, and 完成 flushes pending keywordsCsv', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'keyword',
+        triggerKeywords: ['urgent'],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const acct = makeAccount('acct-1');
+    const savedPayloads = [];
+    let closedCount = 0;
+    let rejectNextSave = false;
+
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return { channels: [{ id: 'C_1', name: 'ctrl-app', kind: 'private_channel', isMember: true }] };
+          }
+          if (name === 'ui_channel_configure_control') {
+            await new Promise((r) => setTimeout(r, 15));
+            if (rejectNextSave) {
+              throw new Error('save_conflict');
+            }
+            savedPayloads.push(args.humanChannel);
+            return {};
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {
+          closedCount += 1;
+        },
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+
+    // Expand Row 3 (唤醒规则) -> renders 保存关键词 button
+    const rulesRowBtn = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('唤醒规则') && typeof el.props?.onClick === 'function'
+    )[0];
+    dlgMounted.clickElement(rulesRowBtn);
+    assert.match(dlgMounted.textOf(), /保存关键词/);
+
+    // Edit keywords and simultaneously toggle notifyOnEscalation Switch -> serialized!
+    const kwInput = dlgMounted.findAll(
+      (el) => el.tag === 'input' && el.props?.value === 'urgent'
+    )[0];
+    dlgMounted.changeValue(kwInput, 'urgent, blocker');
+    const switchBtn = dlgMounted.findAll((el) => el.props?.role === 'switch')[0];
+    dlgMounted.blurElement(kwInput);
+    dlgMounted.clickElement(switchBtn);
+    await dlgMounted.settle(60);
+
+    assert.equal(savedPayloads.length, 2);
+    assert.deepEqual(savedPayloads[1].triggerKeywords, ['urgent', 'blocker']);
+    assert.equal(savedPayloads[1].notifyOnEscalation, false);
+
+    // Type new keywords without clicking 保存关键词, then click 完成 while save fails -> stays open + rolls back!
+    const kwInput2 = dlgMounted.findAll(
+      (el) => el.tag === 'input' && typeof el.props?.value === 'string' && el.props.value.includes('urgent')
+    )[0];
+    dlgMounted.changeValue(kwInput2, 'urgent, blocker, deploy');
+    rejectNextSave = true;
+    const doneBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '完成'
+    )[0];
+    dlgMounted.clickElement(doneBtn);
+    await dlgMounted.settle(40);
+    assert.equal(closedCount, 0);
+    assert.match(dlgMounted.textOf(), /save_conflict/);
+
+    // Fix server error & click 完成 again -> succeeds & closes
+    rejectNextSave = false;
+    const kwInput3 = dlgMounted.findAll(
+      (el) => el.tag === 'input' && typeof el.props?.value === 'string' && el.props.value.includes('urgent')
+    )[0];
+    dlgMounted.changeValue(kwInput3, 'urgent, deploy');
+    dlgMounted.clickElement(doneBtn);
+    await dlgMounted.settle(40);
+    assert.equal(closedCount, 1);
+    assert.deepEqual(savedPayloads[savedPayloads.length - 1].triggerKeywords, ['urgent', 'deploy']);
+
+    dlgMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.8 (P1-10): monotonic request-ID guards, ChannelThreadSheet reset, syncWarning preservation, keyed ChannelComposer, and orphaned activeThread cleanup', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const subA = makeSub('sub:a', {
+      repo: 'acme/app',
+      name: 'SubA',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_A',
+        channelName: 'ctrl-a',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const subB = makeSub('sub:b', {
+      repo: 'acme/app',
+      name: 'SubB',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_B',
+        channelName: 'ctrl-b',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    const msgA = {
+      subscription_id: 'sub:a',
+      provider: 'slack',
+      channel_id: 'C_A',
+      message_id: '1700.1',
+      thread_id: '',
+      sender_id: 'U_1',
+      sender_name: 'Alice',
+      bot_id: '',
+      is_bot: false,
+      isSelfBot: false,
+      direction: 'inbound',
+      text: 'MSG_FROM_SUB_A',
+      created_at_ms: 1700001000,
+      replyCount: 1,
+      latestReplyAtMs: 1700002000,
+      linkedTask: null,
+      inboxStatus: '',
+      inboxId: null,
+      inboxError: '',
+      attachments: [],
+    };
+    const msgB = {
+      ...msgA,
+      subscription_id: 'sub:b',
+      channel_id: 'C_B',
+      message_id: '1700.2',
+      text: 'MSG_FROM_SUB_B',
+    };
+
+    let resolveSlowA = null;
+    let nextSyncWarning = '';
+    const viewMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessagesView, props)),
+      {
+        repo: 'acme/app',
+        subscriptions: [subA, subB],
+        channelAccounts: [makeAccount('acct-1')],
+        channelScopeGaps: {},
+        inboxItems: [],
+        tasks: [],
+        active: true,
+        callUiTool: async (_name, args) => {
+          if (args.subscriptionId === 'sub:a' && !args.threadId) {
+            return new Promise((resolve) => {
+              resolveSlowA = () =>
+                resolve({
+                  messages: [msgA],
+                  knownUsers: [],
+                  channelId: 'C_A',
+                  channelName: 'ctrl-a',
+                  syncWarning: '',
+                });
+            });
+          }
+          if (args.subscriptionId === 'sub:b' && !args.threadId) {
+            return {
+              messages: [msgB],
+              knownUsers: [],
+              channelId: 'C_B',
+              channelName: 'ctrl-b',
+              syncWarning: args.refresh ? nextSyncWarning : '',
+            };
+          }
+          return { messages: [], knownUsers: [] };
+        },
+        onOpenTask: () => {},
+        onOpenChannelSettings: () => {},
+        onStateUpdated: () => {},
+      }
+    );
+
+    // Type draft in SubA composer, then switch to SubB while SubA request is still in-flight
+    const taA = viewMounted.findAll((el) => el.tag === 'textarea')[0];
+    viewMounted.changeValue(taA, 'unsent draft for A');
+    const subSelectItemB = viewMounted.findAll(
+      (el) => el.props?.['data-value'] === 'sub:b'
+    )[0];
+    viewMounted.clickElement(subSelectItemB);
+    await viewMounted.settle(20);
+
+    // Now resolve slow SubA response -> MUST be discarded by monotonic loadGenRef!
+    resolveSlowA?.();
+    await viewMounted.settle(20);
+    assert.match(viewMounted.textOf(), /MSG_FROM_SUB_B/);
+    assert.equal(viewMounted.textOf().includes('MSG_FROM_SUB_A'), false);
+
+    // Keyed <ChannelComposer>: draft from SubA must NOT leak into SubB
+    const taB = viewMounted.findAll((el) => el.tag === 'textarea')[0];
+    assert.equal(taB.props.value, '');
+
+    // Manual refresh warning must persist across background refresh=false poll!
+    nextSyncWarning = 'slack_rate_limited';
+    const refreshBtn = viewMounted.findAll(
+      (el) => el.tag === 'button' && viewMounted.textOf(el).includes('刷新')
+    )[0];
+    viewMounted.clickElement(refreshBtn);
+    await viewMounted.settle(20);
+    assert.match(viewMounted.textOf(), /slack_rate_limited/);
+
+    // Wait >3s for background refresh=false poll -> warning must remain!
+    await viewMounted.settle(3100);
+    assert.match(viewMounted.textOf(), /slack_rate_limited/);
+
+    // Test ChannelThreadSheet reset & monotonic threadGenRef
+    let resolveSlowThread1 = null;
+    const threadMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelThreadSheet, props)),
+      {
+        open: true,
+        onOpenChange: () => {},
+        subscriptionId: 'sub:a',
+        channelId: 'C_A',
+        channelName: 'ctrl-a',
+        threadId: 'T_1',
+        repo: 'acme/app',
+        knownUsers: [],
+        previews: {},
+        onLoadAttachment: () => {},
+        onPreviewImage: () => {},
+        onEnsurePreviews: () => {},
+        callUiTool: async (_name, args) => {
+          if (args.threadId === 'T_1') {
+            return new Promise((resolve) => {
+              resolveSlowThread1 = () =>
+                resolve({
+                  messages: [{ ...msgA, message_id: 'T_1', text: 'THREAD_1_MSG' }],
+                });
+            });
+          }
+          return {
+            messages: [{ ...msgB, message_id: 'T_2', text: 'THREAD_2_MSG' }],
+          };
+        },
+      }
+    );
+    // Switch to T_2 while T_1 is slow
+    threadMounted.update({
+      open: true,
+      onOpenChange: () => {},
+      subscriptionId: 'sub:a',
+      channelId: 'C_A',
+      channelName: 'ctrl-a',
+      threadId: 'T_2',
+      repo: 'acme/app',
+      knownUsers: [],
+      previews: {},
+      onLoadAttachment: () => {},
+      onPreviewImage: () => {},
+      onEnsurePreviews: () => {},
+      callUiTool: async () => ({
+        messages: [{ ...msgB, message_id: 'T_2', text: 'THREAD_2_MSG' }],
+      }),
+    });
+    await threadMounted.settle(20);
+    resolveSlowThread1?.();
+    await threadMounted.settle(20);
+    assert.match(threadMounted.textOf(), /THREAD_2_MSG/);
+    assert.equal(threadMounted.textOf().includes('THREAD_1_MSG'), false);
+
+    // Orphaned activeThread closes when channelSubs removes its subscription
+    let consumed = false;
+    const orphanView = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessagesView, props)),
+      {
+        repo: 'acme/app',
+        subscriptions: [subA],
+        channelAccounts: [makeAccount('acct-1')],
+        channelScopeGaps: {},
+        inboxItems: [],
+        tasks: [],
+        active: true,
+        requestedThread: { subscriptionId: 'sub:missing', channelId: 'C_X', threadId: 'T_X' },
+        onConsumeRequestedThread: () => {
+          consumed = true;
+        },
+        callUiTool: async () => ({ messages: [msgA], knownUsers: [] }),
+        onOpenTask: () => {},
+        onOpenChannelSettings: () => {},
+        onStateUpdated: () => {},
+      }
+    );
+    await orphanView.settle(20);
+    assert.equal(consumed, true);
+    viewMounted.unmount();
+    threadMounted.unmount();
+    orphanView.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.9 (P2-1, P2-2, P2-5, P2-6, P2-7, P2-8): join missing_scope, OAuth subscriptionId filter, app_not_found manual appId="", permissions without channelId, AdvancedSettings authError, appendFiles break', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sub1 = makeSub('sub:1', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: '',
+        channelName: '',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const acct1 = makeAccount('acct-1', { appId: 'A_DEAD_OLD', transportMode: 'socket' });
+
+    // P2-2 & P2-6: unrelated subscriptionId OAuth ignored; focus='permissions' opens permissions even when channelId === ''
+    let ctlRef = null;
+    const stateUpdates = [];
+    const ctlMounted = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub1,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct1],
+        focus: 'permissions',
+        initialOAuthStatus: {
+          status: 'waiting',
+          appId: 'A_OTHER',
+          botName: 'Other',
+          label: 'Other',
+          socketMode: false,
+          authorizeUrl: 'https://slack.com/other',
+          redirectUri: '',
+          localCallbackUrl: '',
+          port: 0,
+          error: '',
+          accountRecordId: '',
+          accountName: '',
+          workspaceName: '',
+          expiresAt: Date.now() + 60_000,
+          updatedAt: Date.now(),
+          subscriptionId: 'sub:other',
+        },
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_join_target') {
+            return {
+              ok: false,
+              slackError: 'missing_scope',
+              needed: 'channels:join',
+              error: '缺少 channels:join 权限',
+            };
+          }
+          if (name === 'ui_channel_test_send') {
+            return { ok: true, messageId: '1700.99', state: { updatedFromTestSend: true } };
+          }
+          if (name === 'ui_channel_list_targets') {
+            return { channels: [] };
+          }
+          return {};
+        },
+        onStateUpdated: (s) => stateUpdates.push(s),
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await ctlMounted.settle(20);
+    assert.equal(ctlRef.view, 'permissions');
+    assert.equal(ctlRef.oauthStatus, null);
+
+    // P2-1: handleJoinChannel structured missing_scope
+    await ctlRef.selectChannel({ id: 'C_PUB', name: 'general', kind: 'public_channel' }, { fromManual: true });
+    ctlMounted.sync();
+    assert.equal(ctlRef.manualChannelConfirmed, true);
+    await ctlRef.handleJoinChannel();
+    ctlMounted.sync();
+    assert.equal(ctlRef.joinTargetScopeMissing, 'channels:join');
+    assert.ok(ctlRef.effectiveScopeGap?.missing?.includes('channels:join'));
+
+    // P2-7: handleTestSend calls onStateUpdated
+    await ctlRef.handleTestSend();
+    ctlMounted.sync();
+    assert.ok(stateUpdates.some((s) => s.updatedFromTestSend === true));
+
+    // P2-5: PermissionsUpgradeView passes appId='' when entering manual fallback from app_not_found
+    let manualAppSet = null;
+    const permMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.PermissionsUpgradeView, props)),
+      {
+        ctl: {
+          selectedAccount: acct1,
+          accountId: acct1.id,
+          accountAvatars: {},
+          effectiveScopeGap: { missing: ['files:read'], uses: ['查看附件'] },
+          liveHealth: null,
+          upgradeFactoryReauth: null,
+          appFactory: null,
+          upgradeAppMissing: {
+            appId: 'A_DEAD_OLD',
+            installPageUrl: 'https://api.slack.com/apps/A_DEAD_OLD/oauth',
+            addedScopes: ['files:read'],
+            errorCode: 'app_not_found',
+            errorMessage: 'app_not_found',
+            refreshTokenSaved: false,
+          },
+          upgradeManualApp: null,
+          oauthWaiting: false,
+          notice: null,
+          errors: { issue: '' },
+          setUpgradeAppMissing: () => {},
+          setUpgradeManualApp: (v) => {
+            manualAppSet = v;
+          },
+          setUpgradeBotTokenInput: () => {},
+        },
+        onSwitchToManage: () => {},
+      }
+    );
+    const manualFallbackBtn = permMounted.findAll(
+      (el) => el.tag === 'button' && permMounted.textOf(el).includes('手动粘贴新 Bot Token')
+    )[0];
+    permMounted.clickElement(manualFallbackBtn);
+    assert.equal(manualAppSet.appId, '');
+    assert.equal(manualAppSet.fromAppNotFound, true);
+
+    // P2-8: AdvancedSettings shows token editor when appFactory.authError is set
+    const advMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.AdvancedSettings, props)),
+      {
+        ctl: {
+          appFactory: { configured: true, authError: { code: 'token_revoked' }, refreshTokenMask: 'xoxe-***' },
+          editingFactoryToken: false,
+          factoryTokenInput: '',
+          setFactoryTokenInput: () => {},
+          setEditingFactoryToken: () => {},
+          savingFactory: false,
+          handleSaveAppFactory: async () => {},
+          transportMode: 'polling',
+          setTransportMode: () => {},
+          saving: false,
+          selectedAccount: acct1,
+          applyTransport: async () => {},
+          pollIntervalSecInput: '3',
+          setPollIntervalSecInput: () => {},
+          applyPollInterval: async () => {},
+          factoryUriInput: '',
+          setFactoryUriInput: () => {},
+          handleSaveRedirectUri: async () => {},
+          errors: { advanced: '' },
+          notice: null,
+        },
+      }
+    );
+    assert.match(advMounted.textOf(), /验证并保存/);
+
+    // P2-8: SlackChannelDialog Row 5 summary reads saved props (socket | 15s), not draft
+    const subConfigured = makeSub('sub:cfg', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const row5Dlg = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: subConfigured,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct1],
+        channelPollIntervalSec: 15,
+        callUiTool: async () => ({ channels: [] }),
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await row5Dlg.settle(20);
+    assert.match(row5Dlg.textOf(), /Socket \| 15s/);
+
+    // P2-8: ChannelComposer.appendFiles uses break (preserves earlier valid files)
+    const sharedSrc = fs.readFileSync(
+      path.join(PROJECT_ROOT, 'src/ui/components/ChannelMessageShared.tsx'),
+      'utf8'
+    );
+    assert.match(sharedSrc, /if\s*\(totalSize\s*>\s*MAX_PANEL_BYTES\)\s*\{[\s\S]*?break;\s*\}/);
+
+    ctlMounted.unmount();
+    permMounted.unmount();
+    advMounted.unmount();
+    row5Dlg.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.11 (P1-9 & F44 Gate 2 fixes): selectChannel rolls back all channel/trigger fields on manage save failure and cancelling invite selection clears pendingInviteChannelName', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acct = makeAccount('acct-1');
+    const sub = makeSub('sub:acme__app:control', {
+      repo: 'acme/app',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_OLD',
+        channelName: 'ctrl-old',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    // 1. selectChannel in manage mode must NOT corrupt applyConfig rollback snapshot
+    let ctlRef = null;
+    const ctlMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels: [
+                { id: 'C_OLD', name: 'ctrl-old', kind: 'private_channel', isMember: true },
+                { id: 'C_NEW', name: 'general', kind: 'public_channel', isMember: true },
+              ],
+            };
+          }
+          if (name === 'ui_channel_configure_control') {
+            throw new Error('channel_save_failed');
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await ctlMount.settle(20);
+
+    const ok = await ctlRef.selectChannel(
+      { id: 'C_NEW', name: 'general', kind: 'public_channel' },
+      { fromManual: true }
+    );
+    ctlMount.sync();
+    assert.equal(ok, false);
+    assert.equal(ctlRef.channelId, 'C_OLD');
+    assert.equal(ctlRef.channelName, 'ctrl-old');
+    assert.equal(ctlRef.manualChannelInput, 'C_OLD');
+    assert.equal(ctlRef.manualChannelConfirmed, false);
+    assert.equal(ctlRef.triggerMode, 'all');
+    assert.match(ctlRef.errors.general, /channel_save_failed/);
+    ctlMount.unmount();
+
+    // 2. Cancelling invite selection after name_taken -> custom rename clears pendingInviteChannelName
+    const createCalls = [];
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return { channels: [] };
+          }
+          if (name === 'ui_channel_create_target') {
+            createCalls.push(args);
+            if (!args.channelName) {
+              return {
+                ok: false,
+                nameTaken: true,
+                slackError: 'name_taken',
+                channelName: 'ctrl-app',
+                suggestedChannelName: 'ctrl-app-2',
+                users: [{ user_id: 'U_ALICE', display_name: 'Alice' }],
+              };
+            }
+            return {
+              ok: false,
+              needsInviteSelection: true,
+              channelName: args.channelName,
+              users: [{ user_id: 'U_ALICE', display_name: 'Alice' }],
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+
+    // Trigger name_taken -> customName 'ctrl-app-2' -> needsInviteSelection
+    const enableBtn1 = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('启用 #ctrl-app')
+    )[0];
+    dlgMounted.clickElement(enableBtn1);
+    await dlgMounted.settle(20);
+
+    const createBindBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('创建并绑定')
+    )[0];
+    dlgMounted.clickElement(createBindBtn);
+    await dlgMounted.settle(20);
+    assert.match(dlgMounted.textOf(), /#ctrl-app-2 - 选择邀请成员/);
+
+    // Click 取消 inside invite selection panel -> clears pendingInviteChannelName
+    const cancelInviteBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '取消'
+    )[0];
+    dlgMounted.clickElement(cancelInviteBtn);
+    await dlgMounted.settle(10);
+    assert.equal(dlgMounted.textOf().includes('选择邀请成员'), false);
+
+    // Click "启用 #ctrl-app" again -> MUST NOT send channelName: 'ctrl-app-2'
+    const enableBtn2 = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('启用 #ctrl-app')
+    )[0];
+    dlgMounted.clickElement(enableBtn2);
+    await dlgMounted.settle(20);
+    assert.equal(createCalls.length, 3);
+    assert.equal(createCalls[2].channelName, undefined);
+
+    dlgMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.10: static hygiene check (zero U+00B7 across M5 owned files and test)', () => {
+  const files = [
+    'src/ui/components/ChannelMessagesView.tsx',
+    'src/ui/components/ChannelMessageShared.tsx',
+    'src/ui/components/slack/types.ts',
+    'src/ui/components/slack/useSlackChannelController.ts',
+    'src/ui/components/slack/SlackChannelDialog.tsx',
+    'src/ui/components/slack/BotConnectStep.tsx',
+    'src/ui/components/slack/ChannelPickStep.tsx',
+    'src/ui/components/slack/RulesFields.tsx',
+    'src/ui/components/slack/AdvancedSettings.tsx',
+    'src/ui/components/slack/IssueRow.tsx',
+    'src/ui/components/slack/PermissionsUpgradeView.tsx',
+    'test/m5-ui-slack-fixes.test.mjs',
+  ];
+  for (const rel of files) {
+    const content = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+    assert.equal(content.includes('\u00b7'), false, `${rel} must not contain U+00B7`);
+  }
+});

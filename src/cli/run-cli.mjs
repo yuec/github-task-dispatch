@@ -159,10 +159,17 @@ const COMMAND_HELP = {
   ].join('\n'),
 };
 
-function parseBoolLiteral(val) {
+function tryParseBoolLiteral(val) {
+  if (val === undefined || val === null) return undefined;
   const s = String(val).trim().toLowerCase();
   if (s === 'true' || s === '1' || s === 'yes') return true;
   if (s === 'false' || s === '0' || s === 'no') return false;
+  return undefined;
+}
+
+function parseBoolLiteral(val) {
+  const parsed = tryParseBoolLiteral(val);
+  if (parsed !== undefined) return parsed;
   throw new Error(`Invalid boolean value: ${val}`);
 }
 
@@ -209,8 +216,9 @@ function parseArgs(tokens) {
         flags[rawKey] = parseBoolLiteral(explicitVal);
       } else {
         const next = tokens[i + 1];
-        if (next === 'true' || next === 'false') {
-          flags[rawKey] = parseBoolLiteral(next);
+        const parsedNext = tryParseBoolLiteral(next);
+        if (parsedNext !== undefined) {
+          flags[rawKey] = parsedNext;
           i += 1;
         } else {
           flags[rawKey] = true;
@@ -401,9 +409,16 @@ export async function runCli(
     }
 
     case 'window identify': {
-      const convId =
-        normalizeConversationId(getStrFlag(flags, 'conversation', 'conversation-id') || '') ||
-        normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+      const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
+      let convId = '';
+      if (explicitConv !== undefined) {
+        convId = normalizeConversationId(explicitConv);
+        if (!convId) {
+          throw new Error(`Invalid conversationId: ${explicitConv}`);
+        }
+      } else {
+        convId = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+      }
       data = opIdentifyWindow(db, { conversationId: convId });
       break;
     }
@@ -414,11 +429,18 @@ export async function runCli(
         throw new Error('--sub <subscriptionId> is required');
       }
       const windowMode = getStrFlag(flags, 'mode', 'window-mode') || '';
-      const convId =
-        windowMode === 'ephemeral'
-          ? ''
-          : normalizeConversationId(getStrFlag(flags, 'conversation', 'conversation-id') || '') ||
-            normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+      const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
+      let convId = '';
+      if (windowMode !== 'ephemeral') {
+        if (explicitConv !== undefined) {
+          convId = normalizeConversationId(explicitConv);
+          if (!convId) {
+            throw new Error(`Invalid conversationId: ${explicitConv}`);
+          }
+        } else {
+          convId = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+        }
+      }
       data = await opBindConversation(db, cfg, {
         subscriptionId,
         memberId: getStrFlag(flags, 'member', 'member-id') || '',
@@ -453,17 +475,21 @@ export async function runCli(
       const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
       if (!repo) throw new Error('--repo <owner/repo> is required');
       data = stripConfig(
-        opUpsertRepo(cfg, {
-          repo,
-          ...(getStrFlag(flags, 'alias') !== undefined ? { alias: getStrFlag(flags, 'alias') } : {}),
-          ...(getStrFlag(flags, 'local-path', 'path') !== undefined
-            ? { localPath: getStrFlag(flags, 'local-path', 'path') }
-            : {}),
-          ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),
-          ...(flags['allow-self-wake-markers'] !== undefined
-            ? { allowSelfWakeMarkers: Boolean(flags['allow-self-wake-markers']) }
-            : {}),
-        })
+        opUpsertRepo(
+          cfg,
+          {
+            repo,
+            ...(getStrFlag(flags, 'alias') !== undefined ? { alias: getStrFlag(flags, 'alias') } : {}),
+            ...(getStrFlag(flags, 'local-path', 'path') !== undefined
+              ? { localPath: getStrFlag(flags, 'local-path', 'path') }
+              : {}),
+            ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),
+            ...(flags['allow-self-wake-markers'] !== undefined
+              ? { allowSelfWakeMarkers: Boolean(flags['allow-self-wake-markers']) }
+              : {}),
+          },
+          { db }
+        )
       );
       break;
     }
@@ -556,6 +582,9 @@ export async function runCli(
           : {}),
         ...(getStrFlag(flags, 'repo') !== undefined ? { repo: getStrFlag(flags, 'repo') } : {}),
         ...(getStrFlag(flags, 'name') !== undefined ? { name: getStrFlag(flags, 'name') } : {}),
+        ...(getStrFlag(flags, 'description') !== undefined
+          ? { description: getStrFlag(flags, 'description') }
+          : {}),
         ...(getStrFlag(flags, 'unit') !== undefined ? { unit: getStrFlag(flags, 'unit') } : {}),
         ...(getStrFlag(flags, 'role') !== undefined ? { role: getStrFlag(flags, 'role') } : {}),
         ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),

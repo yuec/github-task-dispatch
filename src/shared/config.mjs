@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getConfigPath } from './paths.mjs';
@@ -265,16 +266,166 @@ export function normalizeConfig(raw = {}) {
   };
 }
 
-export function loadConfig(configPath = getConfigPath()) {
+function isPidAliveForLock(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return false;
   try {
-    if (!fs.existsSync(configPath)) {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function getConfigLockPath(configPath = getConfigPath()) {
+  const resolved = path.resolve(configPath || getConfigPath());
+  const dir = path.dirname(resolved);
+  const base = path.basename(resolved);
+  return base === 'config.json' ? path.join(dir, '.config.lock') : `${resolved}.lock`;
+}
+
+function tryAcquireConfigLockOnce(lockPath, nonce, staleMs) {
+  const dir = path.dirname(lockPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  try {
+    const fd = fs.openSync(lockPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, nonce, startedAt: Date.now() }),
+        'utf8'
+      );
+    } finally {
+      fs.closeSync(fd);
+    }
+    const stat = fs.statSync(lockPath);
+    return { acquired: true, ino: stat.ino };
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
+  }
+
+  let prevStat = null;
+  let holder = null;
+  try {
+    prevStat = fs.statSync(lockPath);
+    holder = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch {
+    holder = null;
+  }
+  if (!prevStat) {
+    return { acquired: false, retryImmediately: true };
+  }
+
+  const now = Date.now();
+  const ageMs = now - Number(holder?.startedAt || prevStat.mtimeMs || now);
+  const holderAlive = holder?.pid ? isPidAliveForLock(holder.pid) : false;
+  const isStale = holder?.pid ? !holderAlive || ageMs > staleMs : ageMs > Math.min(staleMs, 1000);
+
+  if (isStale) {
+    try {
+      const curStat = fs.statSync(lockPath);
+      if (curStat.ino === prevStat.ino) {
+        fs.rmSync(lockPath, { force: true });
+        return { acquired: false, retryImmediately: true };
+      }
+    } catch (statErr) {
+      if (statErr?.code === 'ENOENT') {
+        return { acquired: false, retryImmediately: true };
+      }
+    }
+  }
+  return { acquired: false, retryImmediately: false };
+}
+
+function releaseConfigLockFile(lockPath, acquiredIno) {
+  try {
+    const curStat = fs.statSync(lockPath);
+    if (curStat.ino === acquiredIno) {
+      fs.rmSync(lockPath, { force: true });
+    }
+  } catch {
+    // ignore if already removed
+  }
+}
+
+export async function withConfigLock(
+  fn,
+  { configPath = getConfigPath(), timeoutMs = 5000, staleMs = 30_000 } = {}
+) {
+  const lockPath = getConfigLockPath(configPath);
+  const nonce = crypto.randomUUID().slice(0, 8);
+  const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 5000);
+  let acquiredIno = null;
+
+  while (true) {
+    const attempt = tryAcquireConfigLockOnce(lockPath, nonce, staleMs);
+    if (attempt.acquired) {
+      acquiredIno = attempt.ino;
+      break;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out acquiring config lock: ${lockPath}`);
+    }
+    if (!attempt.retryImmediately) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    releaseConfigLockFile(lockPath, acquiredIno);
+  }
+}
+
+export function withConfigLockSync(
+  fn,
+  { configPath = getConfigPath(), timeoutMs = 5000, staleMs = 30_000 } = {}
+) {
+  const lockPath = getConfigLockPath(configPath);
+  const nonce = crypto.randomUUID().slice(0, 8);
+  const deadline = Date.now() + Math.max(100, Number(timeoutMs) || 5000);
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  let acquiredIno = null;
+
+  while (true) {
+    const attempt = tryAcquireConfigLockOnce(lockPath, nonce, staleMs);
+    if (attempt.acquired) {
+      acquiredIno = attempt.ino;
+      break;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out acquiring config lock: ${lockPath}`);
+    }
+    if (!attempt.retryImmediately) {
+      Atomics.wait(sleepBuf, 0, 0, 15);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    releaseConfigLockFile(lockPath, acquiredIno);
+  }
+}
+
+export function loadConfig(configPath = getConfigPath()) {
+  let text = '';
+  try {
+    text = fs.readFileSync(configPath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
       return createDefaultConfig();
     }
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    return normalizeConfig(raw);
-  } catch {
-    return createDefaultConfig();
+    throw err;
   }
+  const raw = JSON.parse(text);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid config JSON object in ${configPath}`);
+  }
+  return normalizeConfig(raw);
 }
 
 export function saveConfig(cfg, configPath = getConfigPath()) {
@@ -283,7 +434,7 @@ export function saveConfig(cfg, configPath = getConfigPath()) {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-  const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
+  const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomUUID().slice(0, 8)}`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(normalized, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
@@ -320,15 +471,60 @@ export function removeRepo(cfg, repoOrId) {
   return { config: next, removed: true, removedRepo: target.repo };
 }
 
-export function upsertSubscription(cfg, subInput) {
-  const norm = normalizeSubscriptionConfig(subInput);
+function pickDefinedFields(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
+
+export function upsertSubscription(
+  cfg,
+  subInput,
+  { mergeExisting = false, ensureUniqueId = false } = {}
+) {
+  const next = normalizeConfig(cfg);
+  const requestedId = String(subInput?.id || '').trim();
+  const existingIdx = requestedId ? next.subscriptions.findIndex((s) => s.id === requestedId) : -1;
+  const existing = existingIdx >= 0 ? next.subscriptions[existingIdx] : null;
+
+  let effectiveInput = subInput;
+  if (mergeExisting && existing) {
+    const patch = pickDefinedFields(subInput);
+    effectiveInput = {
+      ...existing,
+      ...patch,
+      id: existing.id,
+      rules:
+        patch.rules && typeof patch.rules === 'object'
+          ? { ...(existing.rules || {}), ...pickDefinedFields(patch.rules) }
+          : existing.rules,
+      humanChannel:
+        patch.humanChannel && typeof patch.humanChannel === 'object'
+          ? { ...(existing.humanChannel || {}), ...pickDefinedFields(patch.humanChannel) }
+          : existing.humanChannel,
+    };
+  }
+
+  let norm = normalizeSubscriptionConfig(effectiveInput);
   if (!norm) {
     throw new Error('Invalid subscription configuration (repo is required)');
   }
-  const next = normalizeConfig(cfg);
   if (!next.repos.some((r) => r.repo === norm.repo)) {
     next.repos.push(normalizeRepoConfig({ repo: norm.repo }));
   }
+
+  if (ensureUniqueId && !requestedId && next.subscriptions.some((s) => s.id === norm.id)) {
+    const baseId = norm.id;
+    let candidateId = `${baseId}-${crypto.randomUUID().slice(0, 6)}`;
+    while (next.subscriptions.some((s) => s.id === candidateId)) {
+      candidateId = `${baseId}-${crypto.randomUUID().slice(0, 6)}`;
+    }
+    norm = { ...norm, id: candidateId };
+  }
+
   const idx = next.subscriptions.findIndex((s) => s.id === norm.id);
   if (idx >= 0) {
     next.subscriptions[idx] = norm;

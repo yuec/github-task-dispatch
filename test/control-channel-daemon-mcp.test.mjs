@@ -642,6 +642,17 @@ test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, cha
             }),
           };
         }
+        if (String(url).includes('https://slack.com/api/apps.connections.open')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              ok: true,
+              url: 'wss://wss-primary.slack.com/link/?ticket=mock-mcp',
+            }),
+          };
+        }
         return origFetch(url, init);
       };
       `,

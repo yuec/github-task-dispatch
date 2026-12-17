@@ -1,0 +1,1341 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  SLACK_APP_FACTORY_SECRET_KEY,
+  SLACK_BOT_SCOPES,
+  SLACK_PENDING_APP_PREFIX,
+  SLACK_PENDING_BY_NAME_PREFIX,
+  getChannelSecret,
+  setChannelSecret,
+} from '../src/shared/channels/index.mjs';
+import {
+  createDefaultConfig,
+  loadConfig,
+  normalizeConfig,
+  saveConfig,
+  upsertChannelAccount,
+  upsertSubscription,
+} from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { getRememberedRepoLocalPath } from '../src/shared/workspace.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function makeTempEnv(prefix = 'gtd-m3-fix-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const cfgPath = path.join(dir, 'config.json');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  return {
+    dir,
+    dbPath,
+    cfgPath,
+    secretsPath,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function makeFakeGhBin(binDir, scriptBody) {
+  fs.mkdirSync(binDir, { recursive: true });
+  const binPath = path.join(binDir, 'gh');
+  fs.writeFileSync(binPath, `#!/usr/bin/env node\n${scriptBody}\n`, { mode: 0o755 });
+  return binPath;
+}
+
+function initGitRepo(repoDir, remoteUrl) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+  execFileSync('git', ['remote', 'add', 'origin', remoteUrl], { cwd: repoDir, stdio: 'ignore' });
+}
+
+function startMcpStdioClient({ dataDir, preloadPath = '', extraEnv = {} }) {
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const nodeArgs = preloadPath
+    ? ['--import', pathToFileURL(preloadPath).href, serverPath]
+    : [serverPath];
+  const child = spawn(process.execPath, nodeArgs, {
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  const pending = new Map();
+
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(t);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  return {
+    child,
+    rpc,
+    async init() {
+      const initRes = await rpc(1, 'initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'm3-test-client', version: '1.0.0' },
+      });
+      child.stdin.write(
+        `${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`
+      );
+      return initRes;
+    },
+    async close() {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => {
+        child.once('exit', resolve);
+        setTimeout(resolve, 1000);
+      });
+    },
+  };
+}
+
+test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller currentConversationId via buildStateForCall', async () => {
+  const env = makeTempEnv('gtd-m3-p03-');
+  const repoDir = path.join(env.dir, 'acme-app');
+  initGitRepo(repoDir, 'https://github.com/acme/app.git');
+  fs.mkdirSync(path.join(repoDir, 'factory'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'factory', 'config.json'),
+    JSON.stringify({
+      repo: 'acme/app',
+      subscriptions: [
+        {
+          id: 'sub:acme__app:worker',
+          repo: 'acme/app',
+          unit: 'Worker',
+          role: 'worker',
+          routeMode: 'per-role',
+        },
+      ],
+    })
+  );
+  const ghBin = makeFakeGhBin(
+    path.join(env.dir, 'bin'),
+    `
+    const args = process.argv.slice(2);
+    if (args[0] === 'api' && args[1] === 'user') {
+      process.stdout.write(JSON.stringify({ login: 'octocat' }));
+      process.exit(0);
+    }
+    if (args[0] === 'issue' || args[0] === 'pr') {
+      process.stdout.write('[]');
+      process.exit(0);
+    }
+    if (args[0] === 'api' && String(args[1] || '').includes('/issues')) {
+      process.stdout.write('[]');
+      process.exit(0);
+    }
+    process.stdout.write('[]');
+    `
+  );
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertRepoItem({
+    repo: 'acme/app',
+    number: 10,
+    kind: 'issue',
+    title: 'Sample task',
+    state: 'open',
+    html_url: 'https://github.com/acme/app/issues/10',
+    labels: [],
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-1',
+    repo: 'acme/app',
+    number: 10,
+    subscriptionId: 'sub:acme__app:worker',
+    slot: 'default',
+  });
+  db.close();
+
+  let cfg = normalizeConfig({
+    repos: [{ repo: 'acme/app', alias: 'app', localPath: repoDir, enabled: true }],
+    subscriptions: [
+      {
+        id: 'sub:acme__app:worker',
+        repo: 'acme/app',
+        name: 'Worker',
+        unit: 'Worker',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'per-role',
+      },
+    ],
+  });
+  saveConfig(cfg, env.cfgPath);
+
+  const client = startMcpStdioClient({
+    dataDir: env.dir,
+    extraEnv: {
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-host-A',
+      GITHUB_TASK_DISPATCH_GH_BIN: ghBin,
+    },
+  });
+
+  try {
+    await client.init();
+
+    // 1. tools/list strictly 4 tools <= 30 chars
+    const toolsRes = await client.rpc(2, 'tools/list', {});
+    const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
+    assert.deepEqual(
+      [...toolNames].sort(),
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+    );
+    for (const n of toolNames) {
+      assert.ok(n.length <= 30, `Tool name too long: ${n}`);
+    }
+
+    // 2. ui_bind_conversation targeting conv-target-B must keep caller currentConversationId = conv-host-A
+    const bindTargetRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          conversationId: 'conv-target-B',
+          windowMode: 'bound',
+        },
+      },
+    });
+    assert.equal(bindTargetRes.result?.structuredContent?.boundConversationId, 'conv-target-B');
+    assert.equal(
+      bindTargetRes.result?.structuredContent?.state?.currentConversationId,
+      'conv-host-A'
+    );
+
+    // 3. ui_bind_conversation switching to ephemeral must keep caller currentConversationId = conv-host-A
+    const bindEphRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: 'sub:acme__app:worker',
+          windowMode: 'ephemeral',
+        },
+      },
+    });
+    assert.equal(bindEphRes.result?.structuredContent?.boundConversationId, '');
+    assert.equal(
+      bindEphRes.result?.structuredContent?.state?.currentConversationId,
+      'conv-host-A'
+    );
+
+    // 4. All 8 previously omitted handlers preserve currentConversationId = conv-host-A
+    const calls = [
+      ['ui_toggle_dispatch', { dispatchEnabled: true }],
+      ['ui_sync_now', { repo: 'acme/app' }],
+      ['ui_trigger_dispatch', { repo: 'acme/app', number: 10, dryRun: true }],
+      ['ui_release_slot', { repo: 'acme/app', number: 10 }],
+      ['ui_save_subscription', { subscription: { repo: 'acme/app', unit: 'Reviewer', role: 'judge' } }],
+      ['ui_delete_subscription', { subscriptionId: 'sub:acme__app:reviewer' }],
+      ['ui_import_factory', { localPath: repoDir }],
+      ['ui_delete_repo', { repo: 'acme/app' }],
+    ];
+    let id = 10;
+    for (const [action, params] of calls) {
+      const res = await client.rpc(id++, 'tools/call', {
+        name: 'ui_action',
+        arguments: { action, params },
+      });
+      assert.equal(res.result?.isError, undefined, `${action} failed: ${JSON.stringify(res)}`);
+      assert.equal(
+        res.result?.structuredContent?.state?.currentConversationId,
+        'conv-host-A',
+        `${action} dropped currentConversationId`
+      );
+    }
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P2-3: slow async RPCs reload loadConfig() after I/O so newer config edits are not overwritten or masked', async () => {
+  const env = makeTempEnv('gtd-m3-p23-');
+  const preloadPath = path.join(env.dir, 'preload-slow.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const cfgPath = ${JSON.stringify(env.cfgPath)};
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('chat.postMessage')) {
+        await new Promise((r) => setTimeout(r, 80));
+        // Simulate a concurrent config update while Slack send I/O is in flight
+        const cur = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        cur.dispatchEnabled = true;
+        fs.writeFileSync(cfgPath, JSON.stringify(cur, null, 2));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ ok: true, channel: 'C_SLOW', ts: '1700000999.000100', message: {} }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.dispatchEnabled = false;
+  cfg.repos.push({ repo: 'acme/slow', alias: 'slow', enabled: true });
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-slow',
+    provider: 'slack',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    scopes: ['chat:write'],
+  }).config;
+  cfg.subscriptions.push({
+    id: 'sub:acme__slow:control',
+    repo: 'acme/slow',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-slow', channelId: 'C_SLOW' },
+  });
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-slow', { botToken: 'xoxb-mock-slow-1' }, env.secretsPath);
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+    const res = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__slow:control',
+          text: 'hello slow path',
+        },
+      },
+    });
+    assert.equal(res.result?.isError, undefined);
+    assert.equal(res.result?.structuredContent?.ok, true);
+    assert.equal(res.result?.structuredContent?.state?.config?.dispatchEnabled, true);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P0-2: ui_channel_create_slack_app handles refreshTokenSaved create_error, token_expired, subscriptionId, and OAuth listen manual_install fallback', async () => {
+  const env = makeTempEnv('gtd-m3-p02-');
+  const preloadPath = path.join(env.dir, 'preload-p02.mjs');
+  const failListenFlag = path.join(env.dir, 'fail-listen.flag');
+  const modeFile = path.join(env.dir, 'create-mode.txt');
+  fs.writeFileSync(modeFile, 'invalid_manifest');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    import net from 'node:net';
+    const failFlag = ${JSON.stringify(failListenFlag)};
+    const modeFile = ${JSON.stringify(modeFile)};
+    const origListen = net.Server.prototype.listen;
+    net.Server.prototype.listen = function (...args) {
+      if (fs.existsSync(failFlag)) {
+        const err = new Error('EADDRINUSE simulated');
+        queueMicrotask(() => this.emit('error', err));
+        return this;
+      }
+      return origListen.apply(this, args);
+    };
+    let rotateCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/tooling.tokens.rotate')) {
+        rotateCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            token: 'xoxe-mock-cfg-' + rotateCount,
+            refresh_token: 'xoxe-mock-ref-rotated-' + rotateCount,
+            team_id: 'T_P02',
+            user_id: 'U_P02',
+            exp: Math.floor((Date.now() + 3600_000) / 1000),
+          }),
+        };
+      }
+      if (u.endsWith('/apps.manifest.create')) {
+        const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+        if (auth.includes('xoxe-expired')) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'token_expired' }) };
+        }
+        const mode = fs.readFileSync(modeFile, 'utf8').trim();
+        if (mode === 'invalid_manifest') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'invalid_manifest' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            app_id: 'A_P02_OK',
+            credentials: { client_id: 'C_P02', client_secret: 'S_P02' },
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  saveConfig(createDefaultConfig(), env.cfgPath);
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Single-use token saved, createSlackBotApp fails with invalid_manifest -> returns structured create_error + state
+    const errRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'ControlP02',
+          configRefreshToken: 'xoxe-1-singleuse-p02',
+          subscriptionId: 'sub:acme__p02:control',
+        },
+      },
+    });
+    assert.equal(errRes.result?.isError, undefined);
+    const errPayload = errRes.result?.structuredContent;
+    assert.equal(errPayload.duplicate, false);
+    assert.equal(errPayload.mode, 'create_error');
+    assert.equal(errPayload.refreshTokenSaved, true);
+    assert.equal(errPayload.errorCode, 'invalid_manifest');
+    assert.equal(errPayload.state?.channelAppFactory?.slack?.configured, true);
+    assert.equal(
+      getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath)?.configRefreshToken,
+      'xoxe-mock-ref-rotated-1'
+    );
+
+    // 2. OAuth local listen fails after createSlackBotApp succeeds -> manual_install fallback with oauthError & state
+    fs.writeFileSync(modeFile, 'ok');
+    fs.writeFileSync(failListenFlag, '1');
+    const oauthFailRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'ControlP02',
+          subscriptionId: 'sub:acme__p02:control',
+        },
+      },
+    });
+    assert.equal(oauthFailRes.result?.isError, undefined);
+    const manualFallback = oauthFailRes.result?.structuredContent;
+    assert.equal(manualFallback.duplicate, false);
+    assert.equal(manualFallback.mode, 'manual_install');
+    assert.equal(manualFallback.appId, 'A_P02_OK');
+    assert.ok(manualFallback.installPageUrl.includes('A_P02_OK'));
+    assert.ok(manualFallback.socketTokenPageUrl.includes('A_P02_OK'));
+    assert.match(manualFallback.oauthError, /EADDRINUSE/);
+    assert.ok(manualFallback.state);
+
+    // 3. Successful OAuth start propagates subscriptionId on oauthStatus
+    fs.rmSync(failListenFlag, { force: true });
+    const okRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'ControlP02',
+          subscriptionId: 'sub:acme__p02:control',
+        },
+      },
+    });
+    const okPayload = okRes.result?.structuredContent;
+    assert.equal(okPayload.mode, 'oauth');
+    assert.equal(okPayload.reusedPending, true);
+    assert.equal(okPayload.oauthStatus?.subscriptionId, 'sub:acme__p02:control');
+    await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: { action: 'ui_channel_oauth_status', params: { action: 'cancel' } },
+    });
+
+    // 4. Expired configToken without refreshToken -> factory_reauth_required
+    setChannelSecret(
+      SLACK_APP_FACTORY_SECRET_KEY,
+      { configToken: 'xoxe-expired-no-ref', configRefreshToken: '', expiresAt: Date.now() - 1000 },
+      env.secretsPath
+    );
+    const expRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'ControlP02Exp', allowDuplicate: true },
+      },
+    });
+    assert.equal(expRes.result?.isError, undefined);
+    assert.equal(expRes.result?.structuredContent?.mode, 'factory_reauth_required');
+    assert.equal(expRes.result?.structuredContent?.errorCode, 'token_expired');
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P1-1: ui_channel_upgrade_slack_scopes saves token before discovery, defers appId persist, handles token_expired & OAuth listen fallback', async () => {
+  const env = makeTempEnv('gtd-m3-p11-');
+  const preloadPath = path.join(env.dir, 'preload-p11.mjs');
+  const failListenFlag = path.join(env.dir, 'fail-listen.flag');
+  const botModeFile = path.join(env.dir, 'bot-mode.txt');
+  fs.writeFileSync(botModeFile, 'revoked');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    import net from 'node:net';
+    const failFlag = ${JSON.stringify(failListenFlag)};
+    const botModeFile = ${JSON.stringify(botModeFile)};
+    const origListen = net.Server.prototype.listen;
+    net.Server.prototype.listen = function (...args) {
+      if (fs.existsSync(failFlag)) {
+        const err = new Error('EACCES oauth bind');
+        queueMicrotask(() => this.emit('error', err));
+        return this;
+      }
+      return origListen.apply(this, args);
+    };
+    let rotateCount = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/tooling.tokens.rotate')) {
+        rotateCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            token: 'xoxe-mock-p11-cfg-' + rotateCount,
+            refresh_token: 'xoxe-mock-p11-ref-' + rotateCount,
+            team_id: 'T_P11',
+            user_id: 'U_P11',
+            exp: Math.floor((Date.now() + 3600_000) / 1000),
+          }),
+        };
+      }
+      if (u.includes('/bots.info')) {
+        const mode = fs.readFileSync(botModeFile, 'utf8').trim();
+        if (mode === 'revoked') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'token_revoked' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, bot: { id: 'B_P11', app_id: 'A_DISCOVERED' } }) };
+      }
+      if (u.endsWith('/apps.manifest.export')) {
+        const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+        if (auth.includes('xoxe-expired')) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'token_expired' }) };
+        }
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.app_id === 'A_DISCOVERED') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'access_denied' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            manifest: {
+              oauth_config: { redirect_urls: [], scopes: { bot: ['channels:read', 'chat:write'] } },
+            },
+          }),
+        };
+      }
+      if (u.endsWith('/apps.manifest.update')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-no-appid',
+    provider: 'slack',
+    accountId: 'U_BOT_1',
+    botId: 'B_P11',
+    appId: '',
+    scopes: ['channels:read', 'chat:write'],
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-with-appid',
+    provider: 'slack',
+    accountId: 'U_BOT_2',
+    botId: 'B_BOT_2',
+    appId: 'A_READY_P11',
+    scopes: ['channels:read', 'chat:write'],
+  }).config;
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-no-appid', { botToken: 'xoxb-mock-revoked-1' }, env.secretsPath);
+  setChannelSecret(
+    'acct-with-appid',
+    { botToken: 'xoxb-mock-ready-2', appId: 'A_READY_P11', clientId: 'C_R', clientSecret: 'S_R' },
+    env.secretsPath
+  );
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. bots.info fails (token_revoked), but incoming refresh token was saved FIRST
+    const res1 = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'acct-no-appid',
+          configRefreshToken: 'xoxe-1-p11-fresh',
+        },
+      },
+    });
+    assert.equal(res1.result?.isError, undefined);
+    const p1 = res1.result?.structuredContent;
+    assert.equal(p1.mode, 'app_not_found');
+    assert.equal(p1.refreshTokenSaved, true);
+    assert.equal(p1.errorCode, 'token_revoked');
+    assert.equal(p1.state?.channelAppFactory?.slack?.configured, true);
+
+    // 2. bots.info discovers A_DISCOVERED, but manifest.export fails -> A_DISCOVERED must NOT be persisted!
+    fs.writeFileSync(botModeFile, 'ok');
+    const res2 = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'acct-no-appid',
+          configRefreshToken: 'xoxe-1-p11-fresh-2',
+        },
+      },
+    });
+    const p2 = res2.result?.structuredContent;
+    assert.equal(p2.mode, 'manifest_error');
+    assert.equal(p2.appId, 'A_DISCOVERED');
+    const cfgAfterFail = loadConfig(env.cfgPath);
+    assert.equal(cfgAfterFail.channelAccounts.find((a) => a.id === 'acct-no-appid').appId, '');
+    assert.equal(getChannelSecret('acct-no-appid', env.secretsPath).appId, undefined);
+
+    // 3. OAuth listen error after manifest.update -> manual_install fallback + subscriptionId on success
+    fs.writeFileSync(failListenFlag, '1');
+    const res3 = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'acct-with-appid',
+          subscriptionId: 'sub:acme__p11:control',
+        },
+      },
+    });
+    const p3 = res3.result?.structuredContent;
+    assert.equal(p3.updated, true);
+    assert.equal(p3.mode, 'manual_install');
+    assert.equal(p3.appId, 'A_READY_P11');
+    assert.match(p3.oauthError, /EACCES/);
+    assert.ok(p3.state);
+
+    fs.rmSync(failListenFlag, { force: true });
+    const res4 = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'acct-with-appid',
+          subscriptionId: 'sub:acme__p11:control',
+        },
+      },
+    });
+    assert.equal(res4.result?.structuredContent?.mode, 'oauth');
+    assert.equal(
+      res4.result?.structuredContent?.oauthStatus?.subscriptionId,
+      'sub:acme__p11:control'
+    );
+    await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: { action: 'ui_channel_oauth_status', params: { action: 'cancel' } },
+    });
+
+    // 4. token_expired without refresh token -> factory_reauth_required
+    setChannelSecret(
+      SLACK_APP_FACTORY_SECRET_KEY,
+      { configToken: 'xoxe-expired', configRefreshToken: '', expiresAt: Date.now() - 1000 },
+      env.secretsPath
+    );
+    const res5 = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: { accountId: 'acct-with-appid' },
+      },
+    });
+    assert.equal(res5.result?.isError, undefined);
+    assert.equal(res5.result?.structuredContent?.mode, 'factory_reauth_required');
+    assert.equal(res5.result?.structuredContent?.errorCode, 'token_expired');
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P1-3 & P2-5: ui_channel_save_account verifies appToken, rediscovers appId on botToken change, preserves scopes/appId, clears errors, and delete cleans up', async () => {
+  const env = makeTempEnv('gtd-m3-p13-');
+  const preloadPath = path.join(env.dir, 'preload-p13.mjs');
+  const omitScopeFlag = path.join(env.dir, 'omit-scopes.flag');
+  const badSocketFlag = path.join(env.dir, 'bad-socket.flag');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const omitScopeFlag = ${JSON.stringify(omitScopeFlag)};
+    const badSocketFlag = ${JSON.stringify(badSocketFlag)};
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/auth.test')) {
+        const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+        const isBot2 = auth.includes('xoxb-mock-new-222');
+        const headers = fs.existsSync(omitScopeFlag)
+          ? new Map()
+          : new Map([['x-oauth-scopes', isBot2 ? 'channels:read,chat:write,files:read' : 'channels:read,chat:write']]);
+        return {
+          ok: true,
+          status: 200,
+          headers,
+          json: async () => ({
+            ok: true,
+            user_id: isBot2 ? 'U_BOT_2' : 'U_BOT_1',
+            bot_id: isBot2 ? 'B_BOT_2' : 'B_BOT_1',
+            user: 'verified_name',
+            team_id: 'T_P13',
+            team: 'P13 Team',
+          }),
+        };
+      }
+      if (u.includes('/bots.info')) {
+        const isBot2 = u.includes('bot=B_BOT_2');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            bot: { id: isBot2 ? 'B_BOT_2' : 'B_BOT_1', app_id: isBot2 ? 'A_NEW_2' : 'A_OLD_1' },
+          }),
+        };
+      }
+      if (u.includes('/apps.connections.open')) {
+        if (fs.existsSync(badSocketFlag)) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'invalid_auth' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, url: 'wss://wss.slack.com/ok' }) };
+      }
+      if (u.includes('/users.list')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, members: [], response_metadata: { next_cursor: '' } }) };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push({ repo: 'acme/p13', alias: 'p13', enabled: true });
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-p13',
+    provider: 'slack',
+    appId: 'A_OLD_1',
+    accountId: 'U_BOT_1',
+    botId: 'B_BOT_1',
+    accountName: 'old_bot',
+    scopes: ['channels:read', 'chat:write'],
+    transportMode: 'polling',
+  }).config;
+  cfg.subscriptions.push({
+    id: 'sub:acme__p13:control',
+    repo: 'acme/p13',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-p13', channelId: 'C_P13' },
+  });
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-p13', { botToken: 'xoxb-mock-old-111', appId: 'A_OLD_1' }, env.secretsPath);
+  setChannelSecret(`${SLACK_PENDING_APP_PREFIX}A_NEW_2`, { appId: 'A_NEW_2', botName: 'Display Bot Name', clientId: 'C2', clientSecret: 'S2' }, env.secretsPath);
+  setChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}display bot name`, { appId: 'A_NEW_2' }, env.secretsPath);
+  setChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}verified_name`, { appId: 'A_NEW_2' }, env.secretsPath);
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertChannelCursor('sub:acme__p13:control', 'slack', 'C_P13', { cursor: '1700.1', lastError: 'old_auth_err' });
+  db.setKv('channel_runtime_status', { 'acct-p13': { status: 'error', lastError: 'old_auth_err' } });
+  db.enqueueChannelInbox({
+    eventKey: 'ch:slack:sub:acme__p13:control:C_P13:1',
+    subscriptionId: 'sub:acme__p13:control',
+    provider: 'slack',
+    channelId: 'C_P13',
+    messageId: '1',
+    senderId: 'U1',
+    senderName: 'Alice',
+    textPreview: 'hi',
+    prompt: 'hi',
+    status: 'pending',
+  });
+  db.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Socket mode rejects bad appToken via apps.connections.open
+    fs.writeFileSync(badSocketFlag, '1');
+    const badSockRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-p13',
+          transportMode: 'socket',
+          credentials: { appToken: 'xapp-mock-bad-sock' },
+        },
+      },
+    });
+    assert.equal(badSockRes.result?.isError, true);
+
+    // 2. Valid socket appToken-only update preserves existing appId & scopes (even if x-oauth-scopes header absent), clears cursor/runtime errors
+    fs.rmSync(badSocketFlag, { force: true });
+    fs.writeFileSync(omitScopeFlag, '1');
+    const okSockRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-p13',
+          transportMode: 'socket',
+          credentials: { appToken: 'xapp-mock-good-sock' },
+        },
+      },
+    });
+    assert.equal(okSockRes.result?.isError, undefined);
+    const sockAcct = okSockRes.result?.structuredContent?.account;
+    assert.equal(sockAcct.appId, 'A_OLD_1');
+    assert.deepEqual(sockAcct.scopes, ['channels:read', 'chat:write']);
+    const stateAfterSave = okSockRes.result?.structuredContent?.state;
+    assert.equal(stateAfterSave.channelCursors[0].last_error, '');
+    assert.equal(stateAfterSave.channelRuntimeStatus['acct-p13'], undefined);
+
+    // 3. Changing botToken rediscovers new appId (A_NEW_2) and deletes BOTH pending-by-name keys
+    fs.rmSync(omitScopeFlag, { force: true });
+    const botChangeRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-p13',
+          credentials: { botToken: 'xoxb-mock-new-222' },
+        },
+      },
+    });
+    const changedAcct = botChangeRes.result?.structuredContent?.account;
+    assert.equal(changedAcct.appId, 'A_NEW_2');
+    assert.equal(getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}display bot name`, env.secretsPath), null);
+    assert.equal(getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}verified_name`, env.secretsPath), null);
+
+    // 4. ui_channel_delete_account resets cursor, dismisses inbox, clears runtime status, and cancels matching OAuth
+    const delRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_delete_account',
+        params: { accountId: 'acct-p13' },
+      },
+    });
+    assert.equal(delRes.result?.structuredContent?.removed, true);
+    const verifyDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(verifyDb.listChannelCursors({ subscriptionId: 'sub:acme__p13:control' }).length, 0);
+      assert.equal(
+        verifyDb.listChannelInboxItems({ subscriptionId: 'sub:acme__p13:control', statuses: ['pending'] }).length,
+        0
+      );
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P1-2, F44, P2-1, P2-7, P2-13: create_target inviteErrors/name_taken, join_target, test_send, scope refresh, retry_inbox scoping, and send_message state', async () => {
+  const env = makeTempEnv('gtd-m3-chan-');
+  const preloadPath = path.join(env.dir, 'preload-chan.mjs');
+  const joinFailFlag = path.join(env.dir, 'join-fail.flag');
+  const scopeUpgradeFlag = path.join(env.dir, 'scope-upgrade.flag');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const joinFailFlag = ${JSON.stringify(joinFailFlag)};
+    const scopeUpgradeFlag = ${JSON.stringify(scopeUpgradeFlag)};
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/auth.test')) {
+        const scopes = fs.existsSync(scopeUpgradeFlag)
+          ? ${JSON.stringify(SLACK_BOT_SCOPES.join(','))}
+          : 'channels:read,groups:write,chat:write';
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['x-oauth-scopes', scopes]]),
+          json: async () => ({ ok: true, user_id: 'U_BOT', bot_id: 'B_BOT', user: 'Control', team_id: 'T1', team: 'Team' }),
+        };
+      }
+      if (u.includes('/conversations.list')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            ok: true,
+            channels: [{ id: 'C_VIS', name: 'ctrl-taken-2', is_private: true, is_member: true }],
+            response_metadata: { next_cursor: '' },
+          }),
+        };
+      }
+      if (u.includes('/conversations.create')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.name === 'ctrl-taken') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'name_taken' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, channel: { id: 'G_NEW_1', name: body.name, is_private: true } }) };
+      }
+      if (u.includes('/conversations.invite')) {
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: 'user_not_found' }) };
+      }
+      if (u.includes('/conversations.join')) {
+        if (fs.existsSync(joinFailFlag)) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'missing_scope', needed: 'channels:join' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, channel: { id: 'C_PUB_1' } }) };
+      }
+      if (u.includes('/conversations.history')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, messages: [], response_metadata: { next_cursor: '' } }) };
+      }
+      if (u.includes('/chat.postMessage')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, channel: 'C_PUB_1', ts: '1700000777.000100', message: {} }) };
+      }
+      if (u.includes('/files.getUploadURLExternal')) {
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: 'missing_scope', needed: 'files:write' }) };
+      }
+      if (u.includes('/users.list')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, members: [{ id: 'U_ALICE', name: 'alice', profile: { display_name: 'Alice' } }], response_metadata: { next_cursor: '' } }) };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.dispatchEnabled = false;
+  cfg.repos.push({ repo: 'acme/chan', alias: 'chan', enabled: true });
+  cfg.repos.push({ repo: 'acme/other', alias: 'other', enabled: true });
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-chan',
+    provider: 'slack',
+    accountId: 'U_BOT',
+    botId: 'B_BOT',
+    installerUserId: 'U_INSTALLER',
+    scopes: ['channels:read', 'groups:write', 'chat:write'],
+  }).config;
+  cfg.subscriptions.push({
+    id: 'sub:acme__chan:control',
+    repo: 'acme/chan',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-chan', channelId: 'C_PUB_1' },
+  });
+  cfg.subscriptions.push({
+    id: 'sub:acme__other:control',
+    repo: 'acme/other',
+    name: 'OtherControl',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'acct-chan', channelId: 'C_OTHER' },
+  });
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-chan', { botToken: 'xoxb-mock-chan-1' }, env.secretsPath);
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertChannelCursor('sub:acme__chan:control', 'slack', 'C_PUB_1', { cursor: '1700.1', lastError: 'stale_err' });
+  db.setKv('channel_runtime_status', { 'acct-chan': { status: 'error', lastError: 'stale_err', transportMode: 'polling' } });
+  const itemA = db.enqueueChannelInbox({
+    eventKey: 'ch:slack:sub:acme__chan:control:C_PUB_1:10',
+    subscriptionId: 'sub:acme__chan:control',
+    provider: 'slack',
+    channelId: 'C_PUB_1',
+    messageId: '10',
+    senderId: 'U1',
+    senderName: 'Alice',
+    textPreview: 'a',
+    prompt: 'a',
+    status: 'failed',
+  }).row;
+  const itemB = db.enqueueChannelInbox({
+    eventKey: 'ch:slack:sub:acme__other:control:C_OTHER:20',
+    subscriptionId: 'sub:acme__other:control',
+    provider: 'slack',
+    channelId: 'C_OTHER',
+    messageId: '20',
+    senderId: 'U1',
+    senderName: 'Alice',
+    textPreview: 'b',
+    prompt: 'b',
+    status: 'waiting_target',
+  }).row;
+  db.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. ui_channel_create_target forwards inviteErrors on partial invite failure
+    const createRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-chan', repo: 'acme/chan' },
+      },
+    });
+    const cp = createRes.result?.structuredContent;
+    assert.equal(cp.ok, true);
+    assert.equal(cp.channelId, 'G_NEW_1');
+    assert.equal(cp.inviteErrors.length, 1);
+    assert.equal(cp.inviteErrors[0].slackError, 'user_not_found');
+
+    // 2. F44 name_taken returns structured JSON (not isError) with suggestedChannelName skipping visible ctrl-taken-2
+    const takenRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-chan', repo: 'acme/taken', channelName: 'ctrl-taken' },
+      },
+    });
+    assert.equal(takenRes.result?.isError, undefined);
+    const tp = takenRes.result?.structuredContent;
+    assert.equal(tp.ok, false);
+    assert.equal(tp.nameTaken, true);
+    assert.equal(tp.slackError, 'name_taken');
+    assert.equal(tp.channelName, 'ctrl-taken');
+    assert.equal(tp.suggestedChannelName, 'ctrl-taken-3');
+
+    // 3. ui_channel_join_target missing_scope returns structured payload; success clears errors & refreshes scopes
+    fs.writeFileSync(joinFailFlag, '1');
+    const joinMiss = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_join_target',
+        params: { accountId: 'acct-chan', channelId: 'C_PUB_1' },
+      },
+    });
+    assert.equal(joinMiss.result?.isError, undefined);
+    assert.equal(joinMiss.result?.structuredContent?.slackError, 'missing_scope');
+    assert.equal(joinMiss.result?.structuredContent?.needed, 'channels:join');
+
+    fs.rmSync(joinFailFlag, { force: true });
+    fs.writeFileSync(scopeUpgradeFlag, '1');
+    const joinOk = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_join_target',
+        params: { accountId: 'acct-chan', channelId: 'C_PUB_1' },
+      },
+    });
+    assert.equal(joinOk.result?.structuredContent?.ok, true);
+    assert.equal(joinOk.result?.structuredContent?.state?.channelCursors.find((c) => c.subscription_id === 'sub:acme__chan:control')?.last_error, '');
+    assert.equal(joinOk.result?.structuredContent?.state?.channelRuntimeStatus['acct-chan'].lastError, '');
+    assert.equal(joinOk.result?.structuredContent?.state?.channelScopeGaps['acct-chan'], undefined);
+
+    // 4. ui_channel_test_send returns state and clears cursor/runtime errors
+    const dbErr = new DispatchDb(env.dbPath);
+    dbErr.upsertChannelCursor('sub:acme__chan:control', 'slack', 'C_PUB_1', { cursor: '1700.1', lastError: 'err_before_test' });
+    dbErr.setKv('channel_runtime_status', { 'acct-chan': { status: 'error', lastError: 'err_before_test', transportMode: 'polling' } });
+    dbErr.close();
+    const testSendRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_test_send',
+        params: { subscriptionId: 'sub:acme__chan:control' },
+      },
+    });
+    assert.equal(testSendRes.result?.structuredContent?.ok, true);
+    assert.equal(testSendRes.result?.structuredContent?.state?.channelCursors.find((c) => c.subscription_id === 'sub:acme__chan:control')?.last_error, '');
+    assert.equal(testSendRes.result?.structuredContent?.state?.channelRuntimeStatus['acct-chan'].lastError, '');
+
+    // 5. ui_channel_retry_inbox with id only scopes to itemA's subscription and reports dispatchEnabled: false
+    const retryRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_retry_inbox',
+        params: { id: itemA.id },
+      },
+    });
+    const rp = retryRes.result?.structuredContent;
+    assert.equal(rp.dispatchEnabled, false);
+    assert.equal(rp.resetCount, 1);
+    const verifyDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(verifyDb.getChannelInboxById(itemA.id).status, 'pending');
+      assert.equal(verifyDb.getChannelInboxById(itemB.id).status, 'waiting_target');
+    } finally {
+      verifyDb.close();
+    }
+
+    // 6. ui_channel_send_message returns state even when lacksFileWriteScope triggers
+    const sendMissingScopeRes = await client.rpc(8, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__chan:control',
+          text: 'upload',
+          files: [{ name: 'a.txt', data: Buffer.from('hello').toString('base64') }],
+        },
+      },
+    });
+    assert.equal(sendMissingScopeRes.result?.structuredContent?.ok, false);
+    assert.equal(sendMissingScopeRes.result?.structuredContent?.missingScope, true);
+    assert.ok(sendMissingScopeRes.result?.structuredContent?.state);
+
+    // 7. P2-13: ui_channel_list_targets and ui_channel_list_messages (refresh: true) persist refreshed scopes
+    fs.rmSync(scopeUpgradeFlag, { force: true });
+    const listTargetsRes = await client.rpc(9, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_targets',
+        params: { accountId: 'acct-chan' },
+      },
+    });
+    assert.ok(listTargetsRes.result?.structuredContent?.channels);
+    assert.ok(listTargetsRes.result?.structuredContent?.state?.channelScopeGaps?.['acct-chan']);
+
+    fs.writeFileSync(scopeUpgradeFlag, '1');
+    const listMsgsRes = await client.rpc(10, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_messages',
+        params: { subscriptionId: 'sub:acme__chan:control', refresh: true },
+      },
+    });
+    assert.equal(listMsgsRes.result?.structuredContent?.scopeGap, null);
+    assert.deepEqual(
+      loadConfig(env.cfgPath).channelAccounts.find((a) => a.id === 'acct-chan').scopes,
+      SLACK_BOT_SCOPES
+    );
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('P0-7, P1-13, P1-18, P1-19, P2-1: subscription uniqueness, replaceExisting dispatch_log purge, path validation/memory, sync slug check, and post_comment warning', async () => {
+  const env = makeTempEnv('gtd-m3-repo-');
+  const repoDir = path.join(env.dir, 'acme-repo');
+  initGitRepo(repoDir, 'https://github.com/acme/repo.git');
+
+  const commentSyncFlag = path.join(env.dir, 'fail-sync.flag');
+  const ghBin = makeFakeGhBin(
+    path.join(env.dir, 'bin'),
+    `
+    import fs from 'node:fs';
+    const args = process.argv.slice(2);
+    if (args[0] === 'api' && args[1] === 'user') {
+      process.stdout.write(JSON.stringify({ login: 'octocat' }));
+      process.exit(0);
+    }
+    if (args[0] === 'label' && args[1] === 'create') {
+      process.exit(0);
+    }
+    if (args.some((a) => String(a).includes('/comments')) && args.includes('POST')) {
+      process.stdout.write(JSON.stringify({ id: 9001, body: 'hi' }));
+      process.exit(0);
+    }
+    if (
+      (args[0] === 'issue' && args[1] === 'view') ||
+      args.some((a) => String(a).includes('/issues/5'))
+    ) {
+      if (fs.existsSync(${JSON.stringify(commentSyncFlag)})) {
+        process.stderr.write('simulated gh timeout');
+        process.exit(1);
+      }
+      process.stdout.write(JSON.stringify({ number: 5, title: 'T5', state: 'OPEN', labels: [] }));
+      process.exit(0);
+    }
+    process.stdout.write('[]');
+    `
+  );
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertRepoItem({
+    repo: 'acme/repo',
+    number: 5,
+    kind: 'issue',
+    title: 'T5',
+    state: 'open',
+    html_url: 'https://github.com/acme/repo/issues/5',
+  });
+  db.claimDispatchEvent({
+    eventKey: 'sub:acme__repo:worker:5:e1',
+    subscriptionId: 'sub:acme__repo:worker',
+    repo: 'acme/repo',
+    number: 5,
+    unit: 'Worker',
+    slot: 'default',
+  });
+  db.close();
+
+  const initCfg = normalizeConfig({
+    repos: [{ repo: 'acme/repo', alias: 'repo', localPath: repoDir, enabled: true }],
+    subscriptions: [
+      {
+        id: 'sub:acme__repo:worker',
+        repo: 'acme/repo',
+        name: 'Worker',
+        unit: 'Worker',
+        role: 'worker',
+        enabled: true,
+      },
+    ],
+  });
+  saveConfig(initCfg, env.cfgPath);
+
+  const client = startMcpStdioClient({
+    dataDir: env.dir,
+    extraEnv: {
+      GITHUB_TASK_DISPATCH_GH_BIN: ghBin,
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-repo-1',
+    },
+  });
+
+  try {
+    await client.init();
+
+    // 1. P1-13: ui_save_subscription without id allocates unique ID instead of overwriting
+    const subAdd = await client.rpc(2, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_subscription',
+        params: { subscription: { repo: 'acme/repo', unit: 'Worker', role: 'custom' } },
+      },
+    });
+    const subs = subAdd.result?.structuredContent?.state?.config?.subscriptions || [];
+    assert.equal(subs.length, 2);
+    assert.notEqual(subs[0].id, subs[1].id);
+
+    // 2. P0-7 + P1-19: ui_init_factory replaceExisting purges dispatch_log even for same-ID replacement & remembers localPath
+    const initRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_init_factory',
+        params: {
+          repo: 'acme/repo',
+          localPath: repoDir,
+          replaceExisting: true,
+        },
+      },
+    });
+    assert.equal(initRes.result?.isError, undefined);
+    const verifyDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(verifyDb.getDispatchByEventKey('sub:acme__repo:worker:5:e1'), null);
+      assert.equal(getRememberedRepoLocalPath(verifyDb, 'acme/repo'), repoDir);
+    } finally {
+      verifyDb.close();
+    }
+
+    // 3. P1-19: ui_connect_repo rejects non-existent localPath
+    const badPathRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_connect_repo',
+        params: { repo: 'acme/other', localPath: path.join(env.dir, 'missing-dir') },
+      },
+    });
+    assert.equal(badPathRes.result?.isError, true);
+
+    // 4. P2-1: ui_sync_now rejects invalid non-empty repo slug
+    const badSyncRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_sync_now',
+        params: { repo: 'not-a-valid-slug' },
+      },
+    });
+    assert.equal(badSyncRes.result?.isError, true);
+
+    // 5. P1-18: ui_post_comment returns posted: true + syncWarning + state when post-comment sync fails
+    fs.writeFileSync(commentSyncFlag, '1');
+    const commentRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_post_comment',
+        params: { repo: 'acme/repo', number: 5, body: 'Hello from UI' },
+      },
+    });
+    assert.equal(commentRes.result?.isError, undefined);
+    const cp = commentRes.result?.structuredContent;
+    assert.equal(cp.posted, true);
+    assert.equal(cp.commentId, 9001);
+    assert.match(cp.syncWarning, /simulated gh timeout|Command failed/i);
+    assert.equal(cp.state?.currentConversationId, 'conv-repo-1');
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});

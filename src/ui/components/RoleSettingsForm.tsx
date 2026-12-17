@@ -1,7 +1,8 @@
 import * as React from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { AlertCircle, Plus, Trash2 } from 'lucide-react';
 import type { PoolMemberConfig, RouteMode, SubscriptionConfig } from '@/types';
 import { splitCsv } from '@/lib/utils';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,23 +42,87 @@ export function RoleSettingsForm({
   onDelete,
 }: RoleSettingsFormProps) {
   const [form, setForm] = React.useState<SubscriptionConfig>(() => structuredClone(sub));
+  const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
+    (sub.fallbackModels || []).join(', ')
+  );
+  const [allLabelsDraft, setAllLabelsDraft] = React.useState(() =>
+    (sub.rules?.allLabels || []).join(', ')
+  );
+  const [anyLabelsDraft, setAnyLabelsDraft] = React.useState(() =>
+    (sub.rules?.anyLabels || []).join(', ')
+  );
+  const [excludeLabelsDraft, setExcludeLabelsDraft] = React.useState(() =>
+    (sub.rules?.excludeLabels || []).join(', ')
+  );
+  const [wakeAgentIdsDraft, setWakeAgentIdsDraft] = React.useState(() =>
+    (sub.rules?.wakeAgentIds || []).join(', ')
+  );
+  const [memberCapsDrafts, setMemberCapsDrafts] = React.useState<Record<string, string>>(() =>
+    Object.fromEntries(
+      (sub.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
+    )
+  );
   const [saving, setSaving] = React.useState(false);
+  const [errorMsg, setErrorMsg] = React.useState('');
 
+  const syncFromSub = React.useCallback((source: SubscriptionConfig) => {
+    const cloned = structuredClone(source);
+    setForm(cloned);
+    setFallbackModelsDraft((cloned.fallbackModels || []).join(', '));
+    setAllLabelsDraft((cloned.rules?.allLabels || []).join(', '));
+    setAnyLabelsDraft((cloned.rules?.anyLabels || []).join(', '));
+    setExcludeLabelsDraft((cloned.rules?.excludeLabels || []).join(', '));
+    setWakeAgentIdsDraft((cloned.rules?.wakeAgentIds || []).join(', '));
+    setMemberCapsDrafts(
+      Object.fromEntries(
+        (cloned.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
+      )
+    );
+    setErrorMsg('');
+  }, []);
+
+  const prevSubIdRef = React.useRef(sub.id);
   React.useEffect(() => {
-    setForm(structuredClone(sub));
-  }, [sub]);
+    if (prevSubIdRef.current !== sub.id) {
+      prevSubIdRef.current = sub.id;
+      syncFromSub(sub);
+    }
+  }, [sub.id, sub, syncFromSub]);
 
   const updateMember = (idx: number, patch: Partial<PoolMemberConfig>) => {
-    const next = [...form.poolMembers];
-    next[idx] = { ...next[idx], ...patch };
-    setForm({ ...form, poolMembers: next });
+    setForm((prev) => {
+      const next = [...prev.poolMembers];
+      next[idx] = { ...next[idx], ...patch };
+      return { ...prev, poolMembers: next };
+    });
   };
+
+  const buildSubmitPayload = (): SubscriptionConfig => ({
+    ...form,
+    fallbackModels: splitCsv(fallbackModelsDraft),
+    rules: {
+      ...form.rules,
+      allLabels: splitCsv(allLabelsDraft),
+      anyLabels: splitCsv(anyLabelsDraft),
+      excludeLabels: splitCsv(excludeLabelsDraft),
+      wakeAgentIds: splitCsv(wakeAgentIdsDraft),
+    },
+    poolMembers: form.poolMembers.map((m) => ({
+      ...m,
+      capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),
+    })),
+  });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const payload = buildSubmitPayload();
     setSaving(true);
+    setErrorMsg('');
     try {
-      await onSave(form);
+      await onSave(payload);
+      syncFromSub(payload);
+    } catch (err: any) {
+      setErrorMsg(err?.message || '保存角色设置失败');
     } finally {
       setSaving(false);
     }
@@ -66,6 +131,12 @@ export function RoleSettingsForm({
   return (
     <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
       <SheetBody className="space-y-3 text-xs">
+        {errorMsg && (
+          <Alert variant="destructive">
+            <AlertCircle />
+            <AlertDescription>{errorMsg}</AlertDescription>
+          </Alert>
+        )}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>所属仓库</Label>
@@ -165,8 +236,9 @@ export function RoleSettingsForm({
           <div className="space-y-1">
             <Label>降级回退链 (逗号分隔)</Label>
             <Input
-              value={form.fallbackModels.join(', ')}
-              onChange={(e) => setForm({ ...form, fallbackModels: splitCsv(e.target.value) })}
+              value={fallbackModelsDraft}
+              onChange={(e) => setFallbackModelsDraft(e.target.value)}
+              onBlur={() => setForm((prev) => ({ ...prev, fallbackModels: splitCsv(fallbackModelsDraft) }))}
               placeholder="flash, flash_lite"
               className="font-mono"
             />
@@ -189,9 +261,13 @@ export function RoleSettingsForm({
           <div className="space-y-1">
             <Label>必须满足标签 (ALL)</Label>
             <Input
-              value={form.rules.allLabels.join(', ')}
-              onChange={(e) =>
-                setForm({ ...form, rules: { ...form.rules, allLabels: splitCsv(e.target.value) } })
+              value={allLabelsDraft}
+              onChange={(e) => setAllLabelsDraft(e.target.value)}
+              onBlur={() =>
+                setForm((prev) => ({
+                  ...prev,
+                  rules: { ...prev.rules, allLabels: splitCsv(allLabelsDraft) },
+                }))
               }
               className="font-mono"
             />
@@ -199,9 +275,13 @@ export function RoleSettingsForm({
           <div className="space-y-1">
             <Label>命中任一标签 (ANY)</Label>
             <Input
-              value={form.rules.anyLabels.join(', ')}
-              onChange={(e) =>
-                setForm({ ...form, rules: { ...form.rules, anyLabels: splitCsv(e.target.value) } })
+              value={anyLabelsDraft}
+              onChange={(e) => setAnyLabelsDraft(e.target.value)}
+              onBlur={() =>
+                setForm((prev) => ({
+                  ...prev,
+                  rules: { ...prev.rules, anyLabels: splitCsv(anyLabelsDraft) },
+                }))
               }
               className="font-mono"
             />
@@ -212,12 +292,13 @@ export function RoleSettingsForm({
           <div className="space-y-1">
             <Label>排除标签 (NOT)</Label>
             <Input
-              value={form.rules.excludeLabels.join(', ')}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  rules: { ...form.rules, excludeLabels: splitCsv(e.target.value) },
-                })
+              value={excludeLabelsDraft}
+              onChange={(e) => setExcludeLabelsDraft(e.target.value)}
+              onBlur={() =>
+                setForm((prev) => ({
+                  ...prev,
+                  rules: { ...prev.rules, excludeLabels: splitCsv(excludeLabelsDraft) },
+                }))
               }
               className="font-mono"
             />
@@ -225,12 +306,13 @@ export function RoleSettingsForm({
           <div className="space-y-1">
             <Label>Wake 标记 IDs</Label>
             <Input
-              value={form.rules.wakeAgentIds.join(', ')}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  rules: { ...form.rules, wakeAgentIds: splitCsv(e.target.value) },
-                })
+              value={wakeAgentIdsDraft}
+              onChange={(e) => setWakeAgentIdsDraft(e.target.value)}
+              onBlur={() =>
+                setForm((prev) => ({
+                  ...prev,
+                  rules: { ...prev.rules, wakeAgentIds: splitCsv(wakeAgentIdsDraft) },
+                }))
               }
               className="font-mono"
             />
@@ -328,14 +410,23 @@ export function RoleSettingsForm({
                 type="button"
                 variant="outline"
                 size="xs"
-                onClick={() =>
+                onClick={() => {
+                  const usedIds = new Set(form.poolMembers.map((m) => m.memberId));
+                  const usedUnits = new Set(form.poolMembers.map((m) => m.unit.toLowerCase()));
+                  let nextIdx = 1;
+                  while (usedIds.has(`worker-${nextIdx}`) || usedUnits.has(`worker-${nextIdx}`)) {
+                    nextIdx += 1;
+                  }
+                  const newMemberId = `worker-${nextIdx}`;
+                  const newUnit = `Worker-${nextIdx}`;
+                  setMemberCapsDrafts((prev) => ({ ...prev, [newMemberId]: '' }));
                   setForm({
                     ...form,
                     poolMembers: [
                       ...form.poolMembers,
                       {
-                        memberId: `worker-${form.poolMembers.length + 1}`,
-                        unit: `Worker-${form.poolMembers.length + 1}`,
+                        memberId: newMemberId,
+                        unit: newUnit,
                         windowMode: 'ephemeral',
                         conversationId: '',
                         model: 'inherit',
@@ -346,8 +437,8 @@ export function RoleSettingsForm({
                         enabled: true,
                       },
                     ],
-                  })
-                }
+                  });
+                }}
               >
                 <Plus className="h-3 w-3" />
                 <span>添加成员</span>
@@ -412,8 +503,12 @@ export function RoleSettingsForm({
                     className="h-7 flex-1 font-mono"
                   />
                   <Input
-                    value={m.capabilities.join(', ')}
-                    onChange={(e) => updateMember(idx, { capabilities: splitCsv(e.target.value) })}
+                    value={memberCapsDrafts[m.memberId] ?? m.capabilities.join(', ')}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMemberCapsDrafts((prev) => ({ ...prev, [m.memberId]: val }));
+                    }}
+                    onBlur={(e) => updateMember(idx, { capabilities: splitCsv(e.target.value) })}
                     placeholder="caps"
                     className="h-7 w-24 font-mono"
                   />
@@ -422,12 +517,17 @@ export function RoleSettingsForm({
                     variant="ghost"
                     size="icon"
                     className="h-7 w-7 text-destructive"
-                    onClick={() =>
+                    onClick={() => {
+                      setMemberCapsDrafts((prev) => {
+                        const next = { ...prev };
+                        delete next[m.memberId];
+                        return next;
+                      });
                       setForm({
                         ...form,
                         poolMembers: form.poolMembers.filter((_, i) => i !== idx),
-                      })
-                    }
+                      });
+                    }}
                     aria-label="移除成员"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -468,8 +568,11 @@ export function RoleSettingsForm({
                     variant="destructive"
                     onClick={async () => {
                       setSaving(true);
+                      setErrorMsg('');
                       try {
                         await onDelete(form.id);
+                      } catch (err: any) {
+                        setErrorMsg(err?.message || '删除角色失败');
                       } finally {
                         setSaving(false);
                       }

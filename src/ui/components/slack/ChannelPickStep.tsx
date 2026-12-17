@@ -24,14 +24,38 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
   const recommendedChannelName = previewControlChannelName(ctl.subscription?.repo);
   const isRecommendedEnabled = Boolean(
     ctl.effectiveChannelId &&
-      (ctl.selectedTargetObj
-        ? ctl.selectedTargetObj.name === recommendedChannelName &&
-          ctl.selectedTargetObj.kind === 'private_channel'
-        : ctl.channelName === recommendedChannelName)
+      ctl.selectedTargetObj &&
+      ctl.selectedTargetObj.name === recommendedChannelName &&
+      ctl.selectedTargetObj.kind === 'private_channel' &&
+      ctl.selectedTargetObj.isMember
   );
   const missingGroupsWrite =
     Boolean(ctl.createTargetScopeMissing) ||
     Boolean(ctl.effectiveScopeGap?.missing?.includes('groups:write'));
+  const missingJoinScope =
+    Boolean(ctl.joinTargetScopeMissing) ||
+    Boolean(ctl.effectiveScopeGap?.missing?.includes('channels:join'));
+  const showChannelScopeControls =
+    missingGroupsWrite ||
+    missingJoinScope ||
+    Boolean(ctl.upgradeManualApp) ||
+    Boolean(ctl.upgradeFactoryReauth) ||
+    Boolean(ctl.upgradeAppMissing) ||
+    (ctl.oauthWaiting && Boolean(ctl.oauthStatus?.existingAccountRecordId));
+  const showInvisibleChannelRecovery = Boolean(
+    ctl.channelId &&
+      !ctl.showManualChannel &&
+      !ctl.manualChannelConfirmed &&
+      !ctl.loadingTargets &&
+      ctl.targetsLoadedForAccount === ctl.accountId &&
+      !ctl.selectedTargetObj
+  );
+  const botHandle = ctl.selectedAccount?.accountName || 'Control';
+  const showFallbackSelectItem = Boolean(
+    ctl.channelId &&
+      !ctl.targets.some((t) => t.id === ctl.channelId) &&
+      (ctl.manualChannelConfirmed || ctl.targetsLoadedForAccount !== ctl.accountId)
+  );
 
   return (
     <div className="space-y-3">
@@ -66,6 +90,89 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
           </Button>
         )}
       </div>
+
+      {/* 1b. Name taken inline rename & create */}
+      {ctl.nameTakenState && (
+        <Alert variant="warning">
+          <ShieldAlert />
+          <AlertDescription className="space-y-2">
+            <div className="font-medium text-foreground">
+              频道名 #{ctl.nameTakenState.channelName} 已被工作区中不可见或已归档的频道占用
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              可修改频道名后一键创建新的专属私有频道并绑定（建议 #{ctl.nameTakenState.suggestedChannelName}）：
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Input
+                value={ctl.nameTakenState.customName}
+                onChange={(e) =>
+                  ctl.setNameTakenState((prev) =>
+                    prev ? { ...prev, customName: e.target.value } : prev
+                  )
+                }
+                placeholder={ctl.nameTakenState.suggestedChannelName}
+                className="min-w-[160px] flex-1 font-mono text-[11px]"
+              />
+              <Button
+                type="button"
+                size="xs"
+                disabled={
+                  ctl.creatingPrivateChannel || !ctl.nameTakenState.customName.trim()
+                }
+                onClick={() =>
+                  void ctl.handleCreatePrivateChannel(ctl.nameTakenState!.customName.trim())
+                }
+              >
+                {ctl.creatingPrivateChannel ? '创建中...' : '创建并绑定'}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={ctl.creatingPrivateChannel}
+                onClick={() => ctl.setNameTakenState(null)}
+              >
+                取消
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {/* 1c. Invisible old private channel recovery (F44) */}
+      {showInvisibleChannelRecovery && (
+        <Alert variant="warning">
+          <ShieldAlert />
+          <AlertDescription className="space-y-2">
+            <div className="font-medium text-foreground">
+              频道 #{ctl.channelName || ctl.channelId} 对当前 Bot 不可见
+            </div>
+            <div className="text-[11px] leading-relaxed text-muted-foreground">
+              若刚更换或重建了 Bot，旧私有频道需在 Slack 内重新邀请该 Bot 进群以保留原消息历史；也可直接从下方选择已有频道，或点击上方按钮新建替代私有频道。
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void ctl.handleCopyInvite(botHandle)}
+              >
+                <Copy className="h-3 w-3" />
+                <span>{ctl.copiedInvite ? '已复制' : `复制 /invite @${botHandle} 命令`}</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                disabled={ctl.loadingTargets || !ctl.accountId}
+                onClick={() => void ctl.handleCheckInvisibleChannel()}
+              >
+                <RefreshCw className={`h-3 w-3 ${ctl.loadingTargets ? 'animate-spin' : ''}`} />
+                <span>{ctl.loadingTargets ? '检查中...' : '已邀请，刷新检查'}</span>
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* 2. Invite selection panel */}
       {ctl.needsInviteSelection && (
@@ -155,7 +262,7 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
               size="xs"
               variant="ghost"
               disabled={ctl.creatingPrivateChannel}
-              onClick={() => ctl.setNeedsInviteSelection(false)}
+              onClick={() => ctl.cancelInviteSelection()}
             >
               取消
             </Button>
@@ -173,7 +280,7 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
             size="icon"
             className="h-6 w-6"
             disabled={ctl.loadingTargets || !ctl.accountId}
-            onClick={() => void ctl.loadTargets(ctl.accountId)}
+            onClick={() => void ctl.loadTargets(ctl.accountId, { force: true })}
             title="刷新频道列表"
           >
             <RefreshCw className={`h-3 w-3 ${ctl.loadingTargets ? 'animate-spin' : ''}`} />
@@ -197,6 +304,11 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
               />
             </SelectTrigger>
             <SelectContent>
+              {showFallbackSelectItem && (
+                <SelectItem value={ctl.channelId}>
+                  {ctl.channelName ? `#${ctl.channelName} (${ctl.channelId})` : ctl.channelId}
+                </SelectItem>
+              )}
               {ctl.targets.map((t) => (
                 <SelectItem key={t.id} value={t.id}>
                   {t.kind === 'im'
@@ -220,11 +332,14 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
               variant="outline"
               disabled={!ctl.manualChannelInput.trim() || ctl.saving}
               onClick={() =>
-                void ctl.selectChannel({
-                  id: ctl.manualChannelInput.trim(),
-                  name: '',
-                  kind: 'channel',
-                })
+                void ctl.selectChannel(
+                  {
+                    id: ctl.manualChannelInput.trim(),
+                    name: '',
+                    kind: 'channel',
+                  },
+                  { fromManual: true }
+                )
               }
             >
               确定
@@ -277,12 +392,18 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
         </div>
       )}
 
-      {/* 5. Missing groups:write warning */}
-      {missingGroupsWrite && (
+      {/* 5. Missing scope warning & inline scope upgrade */}
+      {showChannelScopeControls && (
         <Alert variant="warning">
           <ShieldAlert />
           <AlertDescription className="space-y-2">
-            <div>创建专属私有频道需要 groups:write 权限。</div>
+            <div>
+              {missingGroupsWrite
+                ? '创建专属私有频道需要 groups:write 权限。'
+                : missingJoinScope
+                  ? '自动加入公开频道需要 channels:join 权限，也可在 Slack 内手动 /invite。'
+                  : '当前 Bot 权限升级处理中：'}
+            </div>
             <ScopeFixControls ctl={ctl} area="channel" defaultButtonLabel="补全权限" />
           </AlertDescription>
         </Alert>

@@ -29,7 +29,8 @@ interface AdvancedSettingsProps {
 }
 
 export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
-  const showTokenEditor = !ctl.appFactory?.configured || ctl.editingFactoryToken;
+  const showTokenEditor =
+    !ctl.appFactory?.configured || Boolean(ctl.appFactory?.authError) || ctl.editingFactoryToken;
 
   return (
     <div className="space-y-3">
@@ -137,7 +138,7 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
               className="font-mono"
             />
             <div className="flex items-center justify-end gap-1.5">
-              {ctl.appFactory?.configured && (
+              {ctl.appFactory?.configured && !ctl.appFactory.authError && ctl.editingFactoryToken && (
                 <Button
                   type="button"
                   size="xs"

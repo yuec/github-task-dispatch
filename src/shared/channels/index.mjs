@@ -115,6 +115,7 @@ export {
   createSlackBotApp,
   createSlackOAuthSessionManager,
   discoverSlackBotAppId,
+  discoverSlackBotAppIdResult,
   ensureFreshSlackConfigToken,
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,

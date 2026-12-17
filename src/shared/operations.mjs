@@ -14,6 +14,7 @@ import {
 } from './channels/index.mjs';
 import {
   bindConversation,
+  loadConfig,
   normalizeConversationId,
   normalizeRepoSlug,
   removeRepo,
@@ -22,6 +23,8 @@ import {
   saveConfig,
   upsertRepo,
   upsertSubscription,
+  withConfigLock,
+  withConfigLockSync,
 } from './config.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
 import { applyRepoPreset, initFactoryRepository } from './factory-init.mjs';
@@ -33,7 +36,7 @@ import {
   syncSingleTask,
 } from './github-sync.mjs';
 import { runTickOnce } from './orchestrator.mjs';
-import { getToolchainStatus } from './paths.mjs';
+import { getConfigPath, getToolchainStatus } from './paths.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import {
   connectRepoSmart,
@@ -62,9 +65,10 @@ const poolMemberSchema = z.object({
 
 const roleSubscriptionInputSchema = z.object({
   id: z.string().optional(),
-  repo: z.string().min(1),
+  repo: z.string().min(1).optional(),
   name: z.string().optional(),
-  unit: z.string().min(1),
+  description: z.string().optional(),
+  unit: z.string().min(1).optional(),
   role: z.enum(['control', 'planner', 'sensor', 'worker', 'judge', 'custom']).optional(),
   enabled: z.boolean().optional(),
   routeMode: z.enum(ROUTE_MODES).optional(),
@@ -91,7 +95,34 @@ const roleSubscriptionInputSchema = z.object({
     })
     .optional(),
   poolMembers: z.array(poolMemberSchema).optional(),
+  humanChannel: z
+    .object({
+      enabled: z.boolean().optional(),
+      provider: z.string().optional(),
+      accountId: z.string().optional(),
+      channelId: z.string().optional(),
+      channelName: z.string().optional(),
+      triggerMode: z.enum(['mention', 'keyword', 'all']).optional(),
+      triggerKeywords: z.array(z.string()).optional(),
+      notifyOnEscalation: z.boolean().optional(),
+      ackReaction: z.boolean().optional(),
+      maxAutomatedHops: z.number().optional(),
+    })
+    .passthrough()
+    .optional(),
 });
+
+function isProcessAliveSafe(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    return false;
+  }
+}
 
 export function getPluginVersion() {
   try {
@@ -102,7 +133,7 @@ export function getPluginVersion() {
   }
 }
 
-export function getSidecarHealth(db) {
+export function getSidecarHealth(db, { cfg = null } = {}) {
   const hb = db.getKv('sidecar_heartbeat', null);
   if (!hb) {
     return {
@@ -114,7 +145,20 @@ export function getSidecarHealth(db) {
       stale: false,
     };
   }
-  const stale = Date.now() - Number(hb.updatedAt || 0) > 90_000;
+  let effectiveCfg = cfg;
+  if (!effectiveCfg) {
+    try {
+      effectiveCfg = loadConfig();
+    } catch {
+      effectiveCfg = null;
+    }
+  }
+  const pollSec = Number(effectiveCfg?.pollIntervalSec ?? 60);
+  const ttlMs = Math.max(90_000, (Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 60) * 2000);
+  const ttlExpired = Date.now() - Number(hb.updatedAt || 0) > ttlMs;
+  const pidAlive = hb.pid ? isProcessAliveSafe(hb.pid) : null;
+  const deadPid = pidAlive === false;
+  const stale = deadPid || ttlExpired;
   return {
     ...hb,
     stale,
@@ -302,7 +346,7 @@ export async function opStatus(
     channelInboxSummary,
     currentConversationId: normalizeConversationId(currentConversationId),
     workspaceContext,
-    sidecar: getSidecarHealth(db),
+    sidecar: getSidecarHealth(db, { cfg }),
     auth,
     toolchain: getToolchainStatus(),
     reposCount: cfg.repos.length,
@@ -321,9 +365,36 @@ export async function opListRepos(db, cfg, { workspacePath = '', hostPaths = [] 
   };
 }
 
-export function opUpsertRepo(cfg, args) {
-  const { config: nextCfg, repo } = upsertRepo(cfg, args);
-  const saved = saveConfig(nextCfg);
+export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
+  const input = { ...(args || {}) };
+  if (input.localPath !== undefined) {
+    const trimmed = String(input.localPath).trim();
+    if (trimmed) {
+      let isValidDir = false;
+      try {
+        isValidDir = fs.existsSync(trimmed) && fs.statSync(trimmed).isDirectory();
+      } catch {
+        isValidDir = false;
+      }
+      if (!isValidDir) {
+        throw new Error(`本地目录不存在或不是有效文件夹: ${trimmed}`);
+      }
+    }
+    input.localPath = trimmed;
+  }
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, repo } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const { config: nextCfg, repo: nextRepo } = upsertRepo(currentCfg, input);
+      const persisted = saveConfig(nextCfg, targetConfigPath);
+      return { saved: persisted, repo: nextRepo };
+    },
+    { configPath: targetConfigPath }
+  );
+  if (db && repo?.localPath) {
+    rememberRepoLocalPath(db, repo.repo, repo.localPath);
+  }
   return {
     repo,
     totalRepos: saved.repos.length,
@@ -331,21 +402,34 @@ export function opUpsertRepo(cfg, args) {
   };
 }
 
-export function opRemoveRepo(db, cfg, { repo }) {
-  const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, repo);
-  let saved = cfg;
-  if (removed) {
-    const removedSubIds = cfg.subscriptions
-      .filter((s) => s.repo === removedRepo)
-      .map((s) => s.id);
-    saved = saveConfig(nextCfg);
-    if (removedRepo) {
-      db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
-      const rawLast = db.getKv('ui_last_active_repo', '');
-      const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
-      if (prevLast === removedRepo) {
-        db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
+export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, removed, removedRepo, removedSubIds } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const res = removeRepo(currentCfg, repo);
+      if (!res.removed) {
+        return { saved: currentCfg, removed: false, removedRepo: '', removedSubIds: [] };
       }
+      const oldSubIds = (currentCfg.subscriptions || [])
+        .filter((s) => s.repo === res.removedRepo)
+        .map((s) => s.id);
+      const persisted = saveConfig(res.config, targetConfigPath);
+      return {
+        saved: persisted,
+        removed: true,
+        removedRepo: res.removedRepo,
+        removedSubIds: oldSubIds,
+      };
+    },
+    { configPath: targetConfigPath }
+  );
+  if (removed && removedRepo) {
+    db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+    const rawLast = db.getKv('ui_last_active_repo', '');
+    const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
+    if (prevLast === removedRepo) {
+      db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
     }
   }
   return {
@@ -358,64 +442,166 @@ export function opRemoveRepo(db, cfg, { repo }) {
 export async function opImportFactory(
   db,
   cfg,
-  { localPath = '', repo = '', dryRun = false, hostPaths = [] } = {}
+  { localPath = '', repo = '', dryRun = false, hostPaths = [], configPath = '', execFn } = {}
 ) {
   let effectivePath = String(localPath || '').trim();
-  if (!effectivePath && !repo) {
+  const rawRepo = String(repo || '').trim();
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (rawRepo && !slug) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
+  if (!effectivePath && slug) {
+    const resolved = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
+    if (resolved?.localPath) effectivePath = resolved.localPath;
+  } else if (!effectivePath && !slug) {
     const ws = await detectWorkspaceContext(db, { hostPaths });
     if (ws?.localPath) effectivePath = ws.localPath;
   }
-  return importFactoryConfig(cfg, {
-    localPath: effectivePath,
-    repo: repo || '',
-    dryRun: Boolean(dryRun),
-  });
+  const targetConfigPath = configPath || getConfigPath();
+  const runImport = (baseCfg) =>
+    importFactoryConfig(baseCfg, {
+      localPath: effectivePath,
+      repo: slug || '',
+      dryRun: Boolean(dryRun),
+      configPath: targetConfigPath,
+      execFn,
+    });
+  const res = dryRun
+    ? await runImport(cfg)
+    : await withConfigLock(
+        async () => {
+          const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+          return runImport(currentCfg);
+        },
+        { configPath: targetConfigPath }
+      );
+  if (!dryRun && res?.applied && res?.repo?.repo && res?.repo?.localPath) {
+    rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+  }
+  return res;
 }
 
-export async function opConnectRepo(db, cfg, { repo, localPath = '', sync = true }) {
-  return connectRepoSmart(db, cfg, {
-    repo,
-    localPath: localPath || '',
-    sync: sync !== false,
-  });
+export async function opConnectRepo(
+  db,
+  cfg,
+  { repo, localPath = '', sync = true, configPath = '', execFn } = {}
+) {
+  const targetConfigPath = configPath || getConfigPath();
+  return withConfigLock(
+    async () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      return connectRepoSmart(db, currentCfg, {
+        repo,
+        localPath: localPath || '',
+        sync: sync !== false,
+        configPath: targetConfigPath,
+        execFn,
+      });
+    },
+    { configPath: targetConfigPath, timeoutMs: 15_000 }
+  );
 }
 
-export function opUpsertRole(cfg, args) {
+export function opUpsertRole(cfg, args, { configPath = '' } = {}) {
   const parsed = roleSubscriptionInputSchema.parse(args || {});
-  const { config: nextCfg, subscription } = upsertSubscription(cfg, parsed);
-  const saved = saveConfig(nextCfg);
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, subscription } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const existing = parsed.id
+        ? (currentCfg.subscriptions || []).find((s) => s.id === String(parsed.id).trim())
+        : null;
+      if (!existing && (!parsed.repo || !parsed.unit)) {
+        throw new Error('repo and unit are required when creating a new role subscription');
+      }
+      const roleInput = existing
+        ? {
+            ...parsed,
+            repo: parsed.repo || existing.repo,
+            unit: parsed.unit || existing.unit,
+          }
+        : parsed;
+      const { config: nextCfg, subscription: nextSub } = upsertSubscription(
+        currentCfg,
+        roleInput,
+        { mergeExisting: Boolean(existing) }
+      );
+      const persisted = saveConfig(nextCfg, targetConfigPath);
+      return { saved: persisted, subscription: nextSub };
+    },
+    { configPath: targetConfigPath }
+  );
   return { subscription, config: saved };
 }
 
-export function opRemoveRole(db, cfg, { subscriptionId }) {
+export function opRemoveRole(db, cfg, { subscriptionId, configPath = '' }) {
   const cleanId = String(subscriptionId || '').trim();
   if (!cleanId) {
     throw new Error('subscriptionId is required');
   }
-  const { config: nextCfg, removed } = removeSubscription(cfg, cleanId);
-  let saved = cfg;
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, removed } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const res = removeSubscription(currentCfg, cleanId);
+      const persisted = res.removed ? saveConfig(res.config, targetConfigPath) : currentCfg;
+      return { saved: persisted, removed: res.removed };
+    },
+    { configPath: targetConfigPath }
+  );
   if (removed) {
-    saved = saveConfig(nextCfg);
     db.deleteSubscriptionData(cleanId);
   }
   return { removed, subscriptionId: cleanId, config: saved };
 }
 
+async function resolveAuthLoginWithFallback(db, { execFn } = {}) {
+  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  if (!authLogin) {
+    const auth = await checkGhAuth(execFn ? { execFn } : undefined);
+    if (auth?.ok && auth.login) {
+      authLogin = auth.login;
+      db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+    }
+  }
+  return authLogin;
+}
+
 export async function opApplyPreset(
   db,
   cfg,
-  { repo, preset, replaceExisting = false, hostPaths = [] }
+  { repo, preset, replaceExisting = false, hostPaths = [], configPath = '', execFn }
 ) {
-  const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
   const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
   const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
-  const res = applyRepoPreset(cfg, {
-    repo,
-    preset,
-    localPath,
-    authLogin,
-    replaceExisting: Boolean(replaceExisting),
-  });
+  const targetConfigPath = configPath || getConfigPath();
+  const { res, prevSubIds } = await withConfigLock(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const oldSubIds = (currentCfg.subscriptions || [])
+        .filter((s) => s.repo === slug)
+        .map((s) => s.id);
+      const applied = applyRepoPreset(currentCfg, {
+        repo: slug,
+        preset,
+        localPath,
+        authLogin,
+        replaceExisting: Boolean(replaceExisting),
+        configPath: targetConfigPath,
+      });
+      return { res: applied, prevSubIds: oldSubIds };
+    },
+    { configPath: targetConfigPath }
+  );
+  if (replaceExisting) {
+    for (const oldSubId of prevSubIds) {
+      db.deleteSubscriptionData(oldSubId);
+    }
+  }
   return {
     preset: res.preset,
     repo: res.repo,
@@ -437,9 +623,14 @@ export async function opInitFactory(
     replaceExisting = false,
     dryRun = false,
     hostPaths = [],
+    configPath = '',
+    execFn,
   }
 ) {
   const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
   const ws = await detectWorkspaceContext(db, { hostPaths });
   const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
     db,
@@ -447,21 +638,62 @@ export async function opInitFactory(
     slug,
     { explicitLocalPath: localPath || '', hostPaths }
   );
-  const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
+  const targetConfigPath = configPath || getConfigPath();
 
-  const res = await initFactoryRepository(cfg, {
-    repo,
-    localPath: resolvedLocalPath,
-    authLogin,
-    syncLabels: syncLabels !== false,
-    writeScaffold: writeScaffold !== false,
-    overwrite: Boolean(overwrite),
-    applySubscriptions: applySubscriptions !== false,
-    replaceExisting: Boolean(replaceExisting),
-    dryRun: Boolean(dryRun),
-  });
+  let res;
+  let prevSubIds = [];
+  if (dryRun) {
+    res = await initFactoryRepository(cfg, {
+      repo: slug,
+      localPath: resolvedLocalPath,
+      authLogin,
+      syncLabels: syncLabels !== false,
+      writeScaffold: writeScaffold !== false,
+      overwrite: Boolean(overwrite),
+      applySubscriptions: applySubscriptions !== false,
+      replaceExisting: Boolean(replaceExisting),
+      dryRun: true,
+      configPath: targetConfigPath,
+      execFn,
+    });
+  } else {
+    const locked = await withConfigLock(
+      async () => {
+        const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+        const oldSubIds = (currentCfg.subscriptions || [])
+          .filter((s) => s.repo === slug)
+          .map((s) => s.id);
+        const initRes = await initFactoryRepository(currentCfg, {
+          repo: slug,
+          localPath: resolvedLocalPath,
+          authLogin,
+          syncLabels: syncLabels !== false,
+          writeScaffold: writeScaffold !== false,
+          overwrite: Boolean(overwrite),
+          applySubscriptions: applySubscriptions !== false,
+          replaceExisting: Boolean(replaceExisting),
+          dryRun: false,
+          configPath: targetConfigPath,
+          execFn,
+        });
+        return { initRes, oldSubIds };
+      },
+      { configPath: targetConfigPath, timeoutMs: 15_000 }
+    );
+    res = locked.initRes;
+    prevSubIds = locked.oldSubIds;
+  }
   res.autoDetected = autoDetected;
 
+  if (!dryRun && replaceExisting) {
+    for (const oldSubId of prevSubIds) {
+      db.deleteSubscriptionData(oldSubId);
+    }
+  }
+  if (!dryRun && res.localPath) {
+    rememberRepoLocalPath(db, slug, res.localPath);
+  }
   if (!dryRun && res.localPath && ws?.repo === res.repo) {
     await detectWorkspaceContext(db, { workspacePath: res.localPath, hostPaths });
   }
@@ -471,7 +703,15 @@ export async function opInitFactory(
 export async function opBindConversation(
   db,
   cfg,
-  { subscriptionId, memberId = '', conversationId = '', windowMode = '', model, fallbackModels }
+  {
+    subscriptionId,
+    memberId = '',
+    conversationId = '',
+    windowMode = '',
+    model,
+    fallbackModels,
+    configPath = '',
+  }
 ) {
   const mode = windowMode || '';
   const convId = mode === 'ephemeral' ? '' : normalizeConversationId(conversationId || '');
@@ -480,15 +720,23 @@ export async function opBindConversation(
       'Could not detect conversationId from ANTIGRAVITY_CONVERSATION_ID; pass --conversation explicitly or use --mode ephemeral.'
     );
   }
-  const res = bindConversation(cfg, {
-    subscriptionId,
-    memberId,
-    conversationId: convId,
-    windowMode: mode,
-    model,
-    fallbackModels,
-  });
-  saveConfig(res.config);
+  const targetConfigPath = configPath || getConfigPath();
+  const res = await withConfigLock(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const bound = bindConversation(currentCfg, {
+        subscriptionId,
+        memberId,
+        conversationId: convId,
+        windowMode: mode,
+        model,
+        fallbackModels,
+      });
+      saveConfig(bound.config, targetConfigPath);
+      return bound;
+    },
+    { configPath: targetConfigPath }
+  );
   const nowMs = Date.now();
   db.setKv(
     'last_bind_event',
@@ -537,8 +785,13 @@ export function opListTasks(
   db,
   { repo = '', stage = '', priority = '', state = 'open', kind = '', query = '', limit = 100 } = {}
 ) {
+  const rawRepo = String(repo || '').trim();
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (rawRepo && !slug) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
   const items = db.listRepoItems({
-    repo: repo ? normalizeRepoSlug(repo) : '',
+    repo: slug,
     stage: stage || '',
     priority: priority || '',
     state: state || 'open',
@@ -592,12 +845,26 @@ export function opReleaseSlot(
   db,
   { repo = '', number, subscriptionId = '', memberId = '', slot = '' } = {}
 ) {
+  const rawRepo = String(repo || '').trim();
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (rawRepo && !slug) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanMember = String(memberId || '').trim();
+  const cleanSlot = String(slot || '').trim();
+  const hasNumber = number !== undefined && number !== null && Number.isFinite(Number(number));
+  if (!slug && !hasNumber && !cleanSub && !cleanMember && !cleanSlot) {
+    throw new Error(
+      'At least one filter (--repo, --number, --sub, --member, or --slot) is required to release slots'
+    );
+  }
   const released = db.releaseOccupancy({
-    repo: repo ? normalizeRepoSlug(repo) : '',
+    repo: slug,
     number,
-    subscriptionId: subscriptionId || '',
-    memberId: memberId || '',
-    slot: slot || '',
+    subscriptionId: cleanSub,
+    memberId: cleanMember,
+    slot: cleanSlot,
   });
   return { released };
 }
@@ -625,8 +892,12 @@ export async function opSyncNow(
   cfg,
   { repo = '', forceFull = false, evaluateOnly = false } = {}
 ) {
-  if (repo) {
-    const slug = normalizeRepoSlug(repo);
+  const rawRepo = String(repo || '').trim();
+  if (rawRepo) {
+    const slug = normalizeRepoSlug(rawRepo);
+    if (!slug) {
+      throw new Error(`Invalid repository slug: ${repo}`);
+    }
     const targetRepo = cfg.repos.find((r) => r.repo === slug);
     if (!targetRepo) throw new Error(`Repo not configured: ${slug}`);
     return syncRepo(db, targetRepo, { forceFull: Boolean(forceFull) });
@@ -637,23 +908,33 @@ export async function opSyncNow(
   return runTickOnce(db, cfg);
 }
 
-export function opUpdateConfig(cfg, args) {
-  const saved = saveConfig({
-    ...cfg,
-    ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
-    ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
-    ...(args.channelPollIntervalSec !== undefined
-      ? { channelPollIntervalSec: args.channelPollIntervalSec }
-      : {}),
-    ...(args.defaultModel !== undefined ? { defaultModel: args.defaultModel } : {}),
-    ...(args.defaultFallbackModels !== undefined
-      ? { defaultFallbackModels: args.defaultFallbackModels }
-      : {}),
-    ...(args.notifyDesktop !== undefined ? { notifyDesktop: args.notifyDesktop } : {}),
-    ...(args.defaultOccupancyTtlMin !== undefined
-      ? { defaultOccupancyTtlMin: args.defaultOccupancyTtlMin }
-      : {}),
-  });
+export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
+  const targetConfigPath = configPath || getConfigPath();
+  const saved = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      return saveConfig(
+        {
+          ...currentCfg,
+          ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
+          ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+          ...(args.channelPollIntervalSec !== undefined
+            ? { channelPollIntervalSec: args.channelPollIntervalSec }
+            : {}),
+          ...(args.defaultModel !== undefined ? { defaultModel: args.defaultModel } : {}),
+          ...(args.defaultFallbackModels !== undefined
+            ? { defaultFallbackModels: args.defaultFallbackModels }
+            : {}),
+          ...(args.notifyDesktop !== undefined ? { notifyDesktop: args.notifyDesktop } : {}),
+          ...(args.defaultOccupancyTtlMin !== undefined
+            ? { defaultOccupancyTtlMin: args.defaultOccupancyTtlMin }
+            : {}),
+        },
+        targetConfigPath
+      );
+    },
+    { configPath: targetConfigPath }
+  );
   return {
     dispatchEnabled: saved.dispatchEnabled,
     pollIntervalSec: saved.pollIntervalSec,

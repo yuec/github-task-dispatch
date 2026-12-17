@@ -30,7 +30,14 @@ export interface UpgradeManualApp {
   installPageUrl: string;
   factoryMissing?: boolean;
   manualReason?: 'factory_missing' | 'factory_expired';
+  fromAppNotFound?: boolean;
   addedScopes: string[];
+}
+
+export interface NameTakenState {
+  channelName: string;
+  suggestedChannelName: string;
+  customName: string;
 }
 
 export interface UpgradeFactoryReauth {

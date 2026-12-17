@@ -217,6 +217,7 @@ export async function slackApiCall(
     if (!res.ok) {
       const err = new Error(`Slack HTTP ${res.status} on ${method}`);
       err.status = res.status;
+      if (res.status === 429) err.slackError = 'ratelimited';
       throw err;
     }
 
@@ -918,7 +919,38 @@ export const slackAdapter = {
       rawChannels = await fetchPages('public_channel,private_channel,im');
     } catch (err) {
       if (err?.slackError === 'missing_scope') {
-        rawChannels = await fetchPages('public_channel,private_channel');
+        try {
+          rawChannels = await fetchPages('public_channel,private_channel');
+        } catch (err2) {
+          if (err2?.slackError !== 'missing_scope') {
+            throw err2;
+          }
+          const merged = [];
+          const seenIds = new Set();
+          let scopeErrorCount = 0;
+          let lastScopeErr = err2;
+          for (const singleType of ['public_channel', 'private_channel', 'im']) {
+            try {
+              const part = await fetchPages(singleType);
+              for (const ch of part) {
+                const cid = String(ch?.id || '').trim();
+                if (!cid || seenIds.has(cid)) continue;
+                seenIds.add(cid);
+                merged.push(ch);
+              }
+            } catch (singleErr) {
+              if (singleErr?.slackError !== 'missing_scope') {
+                throw singleErr;
+              }
+              scopeErrorCount += 1;
+              lastScopeErr = singleErr;
+            }
+          }
+          if (scopeErrorCount === 3) {
+            throw lastScopeErr;
+          }
+          rawChannels = merged;
+        }
       } else {
         throw err;
       }
@@ -979,7 +1011,8 @@ export const slackAdapter = {
     }
 
     const targetName = normalizeSlackControlChannelName(channelName || repo);
-    const findChannelByName = async () => {
+    const visibleChannelNames = new Set();
+    const findChannelByTypes = async (types) => {
       const seenCursors = new Set();
       let cursor = '';
       for (let page = 0; page < 5; page++) {
@@ -987,7 +1020,7 @@ export const slackAdapter = {
           'conversations.list',
           botToken,
           {
-            types: 'public_channel,private_channel',
+            types,
             exclude_archived: true,
             limit: 200,
             ...(cursor ? { cursor } : {}),
@@ -995,6 +1028,10 @@ export const slackAdapter = {
           { httpMethod: 'GET', fetchFn, sleepFn }
         );
         const list = Array.isArray(res?.channels) ? res.channels : [];
+        for (const c of list) {
+          const cname = String(c?.name || '').trim().toLowerCase();
+          if (cname) visibleChannelNames.add(cname);
+        }
         const found = list.find(
           (c) => String(c?.name || '').trim().toLowerCase() === targetName
         );
@@ -1005,6 +1042,45 @@ export const slackAdapter = {
         cursor = next;
       }
       return null;
+    };
+
+    const suggestNextChannelName = (baseName) => {
+      const match = String(baseName || '').match(/^(.*?)-([2-9]\d*)$/);
+      const base = (match ? match[1] : String(baseName || 'ctrl-repo')).replace(/[-_]+$/g, '') || 'ctrl';
+      let nextNum = match ? Number(match[2]) + 1 : 2;
+      for (let i = 0; i < 100; i++) {
+        const suffix = `-${nextNum}`;
+        const maxBaseLen = Math.max(1, 80 - suffix.length);
+        const trimmedBase = base.slice(0, maxBaseLen).replace(/[-_]+$/g, '') || 'ctrl';
+        const candidate = `${trimmedBase}${suffix}`;
+        if (!visibleChannelNames.has(candidate)) {
+          return candidate;
+        }
+        nextNum += 1;
+      }
+      return `${base.slice(0, 74)}-${Date.now().toString(36).slice(-4)}`;
+    };
+
+    const findChannelByName = async () => {
+      try {
+        return await findChannelByTypes('public_channel,private_channel');
+      } catch (err) {
+        if (err?.slackError !== 'missing_scope') throw err;
+        let scopeErrorCount = 0;
+        let lastScopeErr = err;
+        for (const singleType of ['private_channel', 'public_channel']) {
+          try {
+            const found = await findChannelByTypes(singleType);
+            if (found) return found;
+          } catch (singleErr) {
+            if (singleErr?.slackError !== 'missing_scope') throw singleErr;
+            scopeErrorCount += 1;
+            lastScopeErr = singleErr;
+          }
+        }
+        if (scopeErrorCount === 2) throw lastScopeErr;
+        return null;
+      }
     };
 
     let channelId = '';
@@ -1049,11 +1125,15 @@ export const slackAdapter = {
               await this.joinConversation({ botToken }, { channelId, fetchFn, sleepFn });
             }
           } else {
-            const takenErr = new Error(
-              `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，请更换频道名或在 Slack 中先邀请该 Bot 加入`
-            );
-            takenErr.slackError = 'name_taken';
-            throw takenErr;
+            const suggestedChannelName = suggestNextChannelName(targetName);
+            return {
+              ok: false,
+              nameTaken: true,
+              slackError: 'name_taken',
+              channelName: targetName,
+              suggestedChannelName,
+              error: `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，可改用 #${suggestedChannelName} 或在 Slack 中先邀请该 Bot 加入`,
+            };
           }
         } else {
           throw err;
@@ -1075,6 +1155,7 @@ export const slackAdapter = {
     );
 
     const invitedUserIds = [];
+    const inviteErrors = [];
     for (const uid of uniqueInviteIds) {
       try {
         await slackApiCall(
@@ -1092,7 +1173,11 @@ export const slackAdapter = {
         if (err?.slackError === 'cant_invite_self') {
           continue;
         }
-        throw err;
+        inviteErrors.push({
+          userId: uid,
+          error: err?.message || String(err),
+          slackError: err?.slackError || '',
+        });
       }
     }
 
@@ -1105,6 +1190,7 @@ export const slackAdapter = {
       kind: isPrivate ? 'private_channel' : 'public_channel',
       isMember: true,
       invitedUserIds,
+      ...(inviteErrors.length > 0 ? { inviteErrors } : {}),
     };
   },
 
@@ -1113,6 +1199,7 @@ export const slackAdapter = {
     {
       channelId,
       oldestCursor = '',
+      latestCursor = '',
       seededCursor = '',
       threadWatermarks = null,
       limit = 50,
@@ -1127,6 +1214,7 @@ export const slackAdapter = {
   ) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
+    const cleanLatest = String(latestCursor || '').trim();
     if (!cleanChannel) {
       throw new Error('Slack channelId 不能为空');
     }
@@ -1148,12 +1236,17 @@ export const slackAdapter = {
     const seenHistoryCursors = new Set();
     let pageCursor = '';
     let truncated = false;
+    let minTopLevelTs = '';
 
     for (let page = 0; page < clampedMaxPages; page++) {
       const params = {
         channel: cleanChannel,
         limit: clampedLimit,
       };
+      if (cleanLatest) {
+        params.latest = cleanLatest;
+        params.inclusive = 'false';
+      }
       if (pageCursor) {
         params.cursor = pageCursor;
       }
@@ -1173,6 +1266,12 @@ export const slackAdapter = {
         if (!ts) continue;
         if (!minPageTs || compareSlackTs(ts, minPageTs) < 0) {
           minPageTs = ts;
+        }
+        if (
+          (!cleanLatest || compareSlackTs(ts, cleanLatest) < 0) &&
+          (!minTopLevelTs || compareSlackTs(ts, minTopLevelTs) < 0)
+        ) {
+          minTopLevelTs = ts;
         }
         if (!seenTopTs.has(ts)) {
           seenTopTs.add(ts);
@@ -1242,6 +1341,7 @@ export const slackAdapter = {
           const seenReplyTs = new Set();
           const seenReplyCursors = new Set();
           let replyCursor = '';
+          let hitMaxThreadPages = false;
 
           for (let rPage = 0; rPage < clampedMaxThreadPages; rPage++) {
             const repParams = {
@@ -1279,11 +1379,15 @@ export const slackAdapter = {
             if (seenReplyCursors.has(nextReplyCursor)) {
               break;
             }
+            if (rPage + 1 >= clampedMaxThreadPages) {
+              hitMaxThreadPages = true;
+              break;
+            }
             seenReplyCursors.add(nextReplyCursor);
             replyCursor = nextReplyCursor;
           }
 
-          let maxReplyTs = String(parent.latest_reply || '').trim();
+          let maxReplyTs = hitMaxThreadPages ? '' : String(parent.latest_reply || '').trim();
           for (const replyMsg of threadMsgs) {
             const rTs = String(replyMsg?.ts || '').trim();
             if (!rTs || rTs === parentTs) continue;
@@ -1309,6 +1413,7 @@ export const slackAdapter = {
       if (!ts) continue;
       if (SKIP_SUBTYPES.has(String(m?.subtype || ''))) continue;
       if (oldestCursor && compareSlackTs(ts, oldestCursor) <= 0) continue;
+      if (cleanLatest && compareSlackTs(ts, cleanLatest) >= 0) continue;
       const hasText = Boolean(String(m?.text || '').trim());
       const hasFiles = normalizeSlackFiles(m?.files).length > 0;
       const hasSlackAtts = Array.isArray(m?.attachments) && m.attachments.length > 0;
@@ -1351,7 +1456,7 @@ export const slackAdapter = {
     // Include raw top-level history timestamps (even if filtered by subtype) so cursor never stalls on noisy system events
     for (const m of topLevelMsgs) {
       const ts = String(m?.ts || '').trim();
-      if (ts && compareSlackTs(ts, nextCursor) > 0) {
+      if (ts && (!cleanLatest || compareSlackTs(ts, cleanLatest) < 0) && compareSlackTs(ts, nextCursor) > 0) {
         nextCursor = ts;
       }
       if (!oldestCursor) {
@@ -1367,12 +1472,13 @@ export const slackAdapter = {
       nextCursor,
       threadWatermarks: updatedThreadWatermarks,
       truncated,
+      minTopLevelTs,
     };
   },
 
   async fetchThread(
     credentials = {},
-    { channelId, threadId, limit = 50, db = null, accountId = '', fetchFn, sleepFn } = {}
+    { channelId, threadId, limit = 50, maxPages = 5, db = null, accountId = '', fetchFn, sleepFn } = {}
   ) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
@@ -1380,17 +1486,43 @@ export const slackAdapter = {
     if (!cleanChannel || !cleanThread) {
       return [];
     }
-    const rep = await slackApiCall(
-      'conversations.replies',
-      botToken,
-      {
-        channel: cleanChannel,
-        ts: cleanThread,
-        limit: Math.max(1, Math.min(100, Number(limit) || 50)),
-      },
-      { httpMethod: 'GET', fetchFn, sleepFn }
-    );
-    const list = Array.isArray(rep?.messages) ? rep.messages : [];
+    const clampedLimit = Math.max(1, Math.min(100, Number(limit) || 50));
+    const clampedMaxPages = Math.max(1, Math.min(10, Number(maxPages) || 5));
+
+    const list = [];
+    const seenTs = new Set();
+    const seenCursors = new Set();
+    let cursor = '';
+
+    for (let page = 0; page < clampedMaxPages; page++) {
+      const rep = await slackApiCall(
+        'conversations.replies',
+        botToken,
+        {
+          channel: cleanChannel,
+          ts: cleanThread,
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        },
+        { httpMethod: 'GET', fetchFn, sleepFn }
+      );
+      const pageList = Array.isArray(rep?.messages) ? rep.messages : [];
+      let newCount = 0;
+      for (const m of pageList) {
+        const ts = String(m?.ts || '').trim();
+        if (!ts || seenTs.has(ts)) continue;
+        seenTs.add(ts);
+        list.push(m);
+        newCount += 1;
+      }
+      const next = String(rep?.response_metadata?.next_cursor || '').trim();
+      if (!next || pageList.length === 0 || newCount === 0 || seenCursors.has(next)) {
+        break;
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+
     const userIdsToResolve = extractSlackMentionUserIds(list);
     const senderNames =
       db && accountId
@@ -1410,7 +1542,8 @@ export const slackAdapter = {
           (Array.isArray(m?.attachments) && m.attachments.length > 0)
       )
       .map((m) => normalizeSlackMsg(m, cleanChannel, senderNames))
-      .sort((a, b) => compareSlackTs(a.messageId, b.messageId));
+      .sort((a, b) => compareSlackTs(a.messageId, b.messageId))
+      .slice(-clampedLimit);
   },
 
   async joinConversation(credentials = {}, { channelId, fetchFn, sleepFn } = {}) {
@@ -1739,36 +1872,108 @@ export const slackAdapter = {
 
     const allowLocalTestServer = opts.allowLocalTestServer === true;
     const allowedHosts = Array.isArray(opts.allowedHosts) ? opts.allowedHosts : [];
+    const sleepFn = typeof opts.sleepFn === 'function' ? opts.sleepFn : defaultSleep;
+    const maxRetries = Math.max(0, Math.min(5, Number(opts.retries ?? 2)));
 
-    let currentUrl = attachment.downloadUrl;
-    const initialValidated = validateAttachmentUrl(currentUrl, { allowLocalTestServer, allowedHosts });
-    let sendAuth =
-      isSlackFirstPartyHost(initialValidated.host) || (allowLocalTestServer && initialValidated.isLocal);
+    const probeAuthOrScope = async () => {
+      if (fileId) {
+        try {
+          await slackApiCall(
+            'files.info',
+            botToken,
+            { file: fileId },
+            { httpMethod: 'GET', retries: 0, fetchFn, sleepFn, timeoutMs: 5000 }
+          );
+        } catch (probeErr) {
+          if (probeErr?.slackError === 'missing_scope') {
+            return { slackError: 'missing_scope', needed: String(probeErr?.needed || 'files:read') };
+          }
+          if (
+            ['invalid_auth', 'token_revoked', 'not_authed', 'account_inactive'].includes(
+              probeErr?.slackError
+            )
+          ) {
+            return { slackError: probeErr.slackError };
+          }
+        }
+      }
+      try {
+        let probedScopes = [];
+        await slackApiCall(
+          'auth.test',
+          botToken,
+          {},
+          {
+            httpMethod: 'POST',
+            retries: 0,
+            fetchFn,
+            sleepFn,
+            timeoutMs: 5000,
+            onHeaders: (headers) => {
+              const rawScopes = headers?.get?.('x-oauth-scopes') || '';
+              if (rawScopes) {
+                probedScopes = rawScopes
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+              }
+            },
+          }
+        );
+        if (probedScopes.length > 0 && !probedScopes.includes('files:read')) {
+          return { slackError: 'missing_scope', needed: 'files:read' };
+        }
+      } catch (authErr) {
+        if (
+          ['invalid_auth', 'token_revoked', 'not_authed', 'account_inactive'].includes(
+            authErr?.slackError
+          )
+        ) {
+          return { slackError: authErr.slackError };
+        }
+      }
+      return null;
+    };
 
     let res = null;
-    for (let hop = 0; hop <= MAX_ATTACHMENT_REDIRECTS; hop++) {
-      const validated = validateAttachmentUrl(currentUrl, { allowLocalTestServer, allowedHosts });
-      const headers = sendAuth ? { Authorization: `Bearer ${botToken}` } : {};
-      res = await fetchFn(validated.url, {
-        method: 'GET',
-        headers,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
-      });
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let currentUrl = attachment.downloadUrl;
+      const initialValidated = validateAttachmentUrl(currentUrl, { allowLocalTestServer, allowedHosts });
+      let sendAuth =
+        isSlackFirstPartyHost(initialValidated.host) || (allowLocalTestServer && initialValidated.isLocal);
 
-      if (res.status >= 300 && res.status < 400) {
-        if (hop >= MAX_ATTACHMENT_REDIRECTS) {
-          throw new Error('下载 Slack 附件重定向次数过多');
+      res = null;
+      for (let hop = 0; hop <= MAX_ATTACHMENT_REDIRECTS; hop++) {
+        const validated = validateAttachmentUrl(currentUrl, { allowLocalTestServer, allowedHosts });
+        const headers = sendAuth ? { Authorization: `Bearer ${botToken}` } : {};
+        res = await fetchFn(validated.url, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+        });
+
+        if (res.status >= 300 && res.status < 400) {
+          if (hop >= MAX_ATTACHMENT_REDIRECTS) {
+            throw new Error('下载 Slack 附件重定向次数过多');
+          }
+          const location = res.headers?.get?.('location');
+          if (!location) {
+            throw new Error(`Slack 附件下载返回重定向 (${res.status}) 但缺少 Location`);
+          }
+          const nextUrl = new URL(location, validated.url).toString();
+          const nextValidated = validateAttachmentUrl(nextUrl, { allowLocalTestServer, allowedHosts });
+          // Strip Authorization when redirecting off slack.com / *.slack.com
+          sendAuth = isSlackFirstPartyHost(nextValidated.host);
+          currentUrl = nextValidated.url;
+          continue;
         }
-        const location = res.headers?.get?.('location');
-        if (!location) {
-          throw new Error(`Slack 附件下载返回重定向 (${res.status}) 但缺少 Location`);
-        }
-        const nextUrl = new URL(location, validated.url).toString();
-        const nextValidated = validateAttachmentUrl(nextUrl, { allowLocalTestServer, allowedHosts });
-        // Strip Authorization when redirecting off slack.com / *.slack.com
-        sendAuth = isSlackFirstPartyHost(nextValidated.host);
-        currentUrl = nextValidated.url;
+        break;
+      }
+
+      if (res && res.status === 429 && attempt < maxRetries) {
+        const retryAfter = Math.max(1, Math.min(15, Number(res.headers?.get?.('retry-after') || 2)));
+        await sleepFn(retryAfter * 1000);
         continue;
       }
       break;
@@ -1778,21 +1983,45 @@ export const slackAdapter = {
       throw new Error('Slack 附件下载未收到响应');
     }
 
+    if (res.status === 429) {
+      const err = new Error('Slack 附件下载失败: HTTP 429');
+      err.status = 429;
+      err.slackError = 'ratelimited';
+      throw err;
+    }
+
     if (res.status === 401 || res.status === 403) {
-      throw new Error(
+      const err = new Error(
         `Slack 附件下载被拒绝 (HTTP ${res.status})，请检查 Bot Token 是否有效且已授予 files:read 权限`
       );
+      err.status = res.status;
+      const probed = await probeAuthOrScope();
+      if (probed?.slackError) {
+        err.slackError = probed.slackError;
+        if (probed.needed) err.needed = probed.needed;
+      } else if (res.status === 401) {
+        err.slackError = 'invalid_auth';
+      }
+      throw err;
     }
     if (!res.ok) {
-      throw new Error(`Slack 附件下载失败: HTTP ${res.status}`);
+      const err = new Error(`Slack 附件下载失败: HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
 
     const respContentType = String(res.headers?.get?.('content-type') || '').toLowerCase();
     const expectedMime = String(attachment.mimeType || '').toLowerCase();
     if (respContentType.includes('text/html') && !expectedMime.includes('text/html')) {
-      throw new Error(
+      const err = new Error(
         'Slack 附件下载返回了 HTML 页面而非文件内容，请确认 Bot Token 有效并拥有 files:read 权限'
       );
+      const probed = await probeAuthOrScope();
+      if (probed?.slackError) {
+        err.slackError = probed.slackError;
+        if (probed.needed) err.needed = probed.needed;
+      }
+      throw err;
     }
 
     const buffer = await readResponseBufferWithLimit(res, maxBytes);

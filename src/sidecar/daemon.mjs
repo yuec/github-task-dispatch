@@ -7,6 +7,7 @@ import {
   SLACK_APP_FACTORY_SECRET_KEY,
   TERMINAL_REFRESH_ERRORS,
   createChannelDispatchCoordinator,
+  drainChannelInbox,
   ensureFreshSlackConfigToken,
   fetchSlackAvatarDataUrl,
   fetchSlackBotAvatarUrl,
@@ -15,7 +16,7 @@ import {
   pollControlChannels,
   syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
-import { loadConfig, saveConfig, upsertChannelAccount } from '../shared/config.mjs';
+import { loadConfig, saveConfig, upsertChannelAccount, withConfigLock } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
@@ -46,15 +47,19 @@ export function acquireSidecarLock(
   }
 
   const tryCreate = () => {
-    const fd = fs.openSync(
-      target,
-      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-      0o600
-    );
+    const tmp = `${target}.tmp.${pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    fs.writeFileSync(tmp, JSON.stringify({ pid, startedAt: Date.now() }), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
     try {
-      fs.writeFileSync(fd, JSON.stringify({ pid, startedAt: Date.now() }), 'utf8');
+      fs.linkSync(tmp, target);
     } finally {
-      fs.closeSync(fd);
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore temp cleanup failure
+      }
     }
     return { acquired: true, lockPath: target, pid };
   };
@@ -65,8 +70,10 @@ export function acquireSidecarLock(
     if (err?.code !== 'EEXIST') throw err;
   }
 
+  let staleStat = null;
   let holder = null;
   try {
+    staleStat = fs.statSync(target);
     holder = JSON.parse(fs.readFileSync(target, 'utf8'));
   } catch {
     holder = null;
@@ -76,7 +83,46 @@ export function acquireSidecarLock(
     return { acquired: false, lockPath: target, holder };
   }
 
+  const reclaimLockPath = `${target}.reclaim`;
+  let reclaimFd = null;
   try {
+    reclaimFd = fs.openSync(
+      reclaimLockPath,
+      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+      0o600
+    );
+  } catch (reclaimErr) {
+    if (reclaimErr?.code === 'EEXIST') {
+      return { acquired: false, lockPath: target, holder };
+    }
+    throw reclaimErr;
+  }
+
+  try {
+    let curStat = null;
+    try {
+      curStat = fs.statSync(target);
+    } catch (statErr) {
+      if (statErr?.code === 'ENOENT') {
+        return tryCreate();
+      }
+      throw statErr;
+    }
+
+    if (staleStat && curStat.ino !== staleStat.ino) {
+      return { acquired: false, lockPath: target, holder };
+    }
+
+    let curHolder = holder;
+    try {
+      curHolder = JSON.parse(fs.readFileSync(target, 'utf8'));
+    } catch {
+      curHolder = null;
+    }
+    if (curHolder?.pid && curHolder.pid !== pid && isPidAlive(curHolder.pid)) {
+      return { acquired: false, lockPath: target, holder: curHolder };
+    }
+
     fs.rmSync(target, { force: true });
     return tryCreate();
   } catch (err) {
@@ -84,6 +130,19 @@ export function acquireSidecarLock(
       return { acquired: false, lockPath: target, holder };
     }
     throw err;
+  } finally {
+    if (reclaimFd !== null) {
+      try {
+        fs.closeSync(reclaimFd);
+      } catch {
+        // ignore close error
+      }
+      try {
+        fs.rmSync(reclaimLockPath, { force: true });
+      } catch {
+        // ignore reclaim lock cleanup error
+      }
+    }
   }
 }
 
@@ -218,6 +277,7 @@ export function createSidecarRunner({
   closeDbFn = closeSharedDb,
   runTickFn = runTickOnce,
   pollChannelsFn = pollControlChannels,
+  drainChannelsFn = drainChannelInbox,
   configPath = getConfigPath(),
   secretsPath = '',
   configWatchIntervalMs = 3000,
@@ -241,6 +301,7 @@ export function createSidecarRunner({
   execFn = null,
   notifyFn = null,
   unrefTimers = false,
+  stopGraceMs = 2000,
 } = {}) {
   let running = false;
   let stopping = false;
@@ -250,16 +311,83 @@ export function createSidecarRunner({
   let sleepWatchTimer = null;
   let githubTickInFlight = null;
   let channelTickInFlight = null;
+  let busyReleaseDrainPromise = null;
+  let busyReleaseDrainQueued = false;
   let channelTickQueued = false;
   let lastConfigMtimeMs = null;
   let currentChannelIntervalMs = 3000;
   let activeSocketManager = socketManager;
-  const activeDispatchCoordinator = dispatchCoordinator || createChannelDispatchCoordinator();
+
+  function scheduleBusyReleaseDrain() {
+    if (stopping || !running) return;
+    if (busyReleaseDrainPromise) {
+      busyReleaseDrainQueued = true;
+      return;
+    }
+    busyReleaseDrainPromise = Promise.resolve()
+      .then(async () => {
+        do {
+          busyReleaseDrainQueued = false;
+          if (stopping || !running) break;
+          const db = getDbFn();
+          const cfg = loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+          await drainChannelsFn(db, cfg, {
+            nowMs: nowFn(),
+            fetchFn,
+            execFn,
+            notifyFn,
+            secretsPath,
+            coordinator: activeDispatchCoordinator,
+            awaitInboxDrain,
+          });
+        } while (busyReleaseDrainQueued && !stopping && running);
+      })
+      .catch(() => {
+        // ignore re-drain errors so coordinator and daemon remain healthy
+      })
+      .finally(() => {
+        busyReleaseDrainPromise = null;
+      });
+  }
+
+  const activeDispatchCoordinator =
+    dispatchCoordinator ||
+    createChannelDispatchCoordinator({
+      onBusyReleased: scheduleBusyReleaseDrain,
+    });
   let catchUpSignalSeq = 0;
   let lastSleepWatchAt = nowFn();
   let lastFactoryRefreshAt = 0;
+  let lastHeartbeatRefreshAt = 0;
   const lastUserSyncAt = new Map();
   const lastReconcilePollAt = new Map();
+
+  function refreshSidecarHeartbeat(nowMs = Date.now(), { force = false } = {}) {
+    if (stopping || !running) return;
+    if (!force && nowMs - lastHeartbeatRefreshAt < 20_000) return;
+    lastHeartbeatRefreshAt = nowMs;
+    try {
+      const db = getDbFn();
+      if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
+      const prev = db.getKv('sidecar_heartbeat', null);
+      if (prev?.status === 'stopped') return;
+      db.setKv(
+        'sidecar_heartbeat',
+        {
+          ...(prev && typeof prev === 'object' ? prev : {}),
+          pid: process.pid,
+          running: true,
+          status: prev?.status || 'ok',
+          lastTickAt: Number(prev?.lastTickAt || 0),
+          lastError: String(prev?.lastError || ''),
+          updatedAt: nowMs,
+        },
+        nowMs
+      );
+    } catch {
+      // ignore heartbeat refresh failure
+    }
+  }
 
   function ensureSocketManager() {
     if (activeSocketManager) return activeSocketManager;
@@ -460,8 +588,9 @@ export function createSidecarRunner({
                 // ignore DB user cache failure
               }
             }
-            const latestCfg = loadConfigFn();
-            const slackAcct = (latestCfg?.channelAccounts || []).find((a) => a.id === acctId);
+            const initialCfg =
+              loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+            const slackAcct = (initialCfg?.channelAccounts || []).find((a) => a.id === acctId);
             if (slackAcct && slackAcct.provider === 'slack') {
               const fromUsers = Array.isArray(users)
                 ? users.find((u) => u.id === slackAcct.accountId)?.avatar_url || ''
@@ -479,17 +608,35 @@ export function createSidecarRunner({
                   typeof saveConfigFn === 'function' ||
                   loadConfigFn === loadConfig ||
                   configPath !== getConfigPath();
-                if (botAvatarUrl !== slackAcct.avatarUrl && canPersist) {
+                if (canPersist) {
                   try {
-                    const { config: nextCfg } = upsertChannelAccount(latestCfg, {
-                      ...slackAcct,
-                      avatarUrl: botAvatarUrl,
-                    });
-                    if (typeof saveConfigFn === 'function') {
-                      saveConfigFn(nextCfg);
-                    } else {
-                      saveConfig(nextCfg, configPath);
-                    }
+                    const lockCfgPath = configPath || getConfigPath();
+                    await withConfigLock(
+                      () => {
+                        const freshCfg =
+                          loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+                        const freshAcct = (freshCfg?.channelAccounts || []).find(
+                          (a) => a.id === acctId
+                        );
+                        if (
+                          !freshAcct ||
+                          freshAcct.provider !== 'slack' ||
+                          botAvatarUrl === freshAcct.avatarUrl
+                        ) {
+                          return;
+                        }
+                        const { config: nextCfg } = upsertChannelAccount(freshCfg, {
+                          ...freshAcct,
+                          avatarUrl: botAvatarUrl,
+                        });
+                        if (typeof saveConfigFn === 'function') {
+                          saveConfigFn(nextCfg);
+                        } else {
+                          saveConfig(nextCfg, configPath);
+                        }
+                      },
+                      { configPath: lockCfgPath }
+                    );
                   } catch {
                     // non-fatal config avatar save failure
                   }
@@ -531,9 +678,54 @@ export function createSidecarRunner({
           },
         });
         updatePollingRuntimeStatus(db, cfg, results, nowMs);
-      } catch {
+        refreshSidecarHeartbeat(Date.now());
+      } catch (err) {
+        const errMsg = String(err?.message || err || 'Unknown channel tick error').trim();
+        try {
+          const errDb = getDbFn();
+          const errNow = Date.now();
+          if (typeof errDb?.getKv === 'function' && typeof errDb?.setKv === 'function') {
+            const prevHb = errDb.getKv('sidecar_heartbeat', {});
+            errDb.setKv(
+              'sidecar_heartbeat',
+              {
+                ...(prevHb && typeof prevHb === 'object' ? prevHb : {}),
+                pid: process.pid,
+                running: true,
+                status: 'degraded',
+                lastChannelError: errMsg,
+                lastError: errMsg,
+                updatedAt: errNow,
+              },
+              errNow
+            );
+            const curRuntime = errDb.getKv('channel_runtime_status', {}) || {};
+            const nextRuntime = { ...curRuntime };
+            let runtimeChanged = false;
+            for (const [acctId, entry] of Object.entries(curRuntime)) {
+              if (entry?.transportMode === 'polling') {
+                nextRuntime[acctId] = {
+                  ...entry,
+                  status: 'error',
+                  lastError: errMsg,
+                  updatedAt: errNow,
+                };
+                runtimeChanged = true;
+              }
+            }
+            if (runtimeChanged) {
+              errDb.setKv('channel_runtime_status', nextRuntime, errNow);
+            }
+          }
+        } catch {
+          // ignore DB logging error during channel tick recovery
+        }
         // keep non-overlapping channel polling loop alive across transient errors
-        stillActive = hasActiveControlChannel(loadConfigFn());
+        try {
+          stillActive = hasActiveControlChannel(loadConfigFn());
+        } catch {
+          stillActive = false;
+        }
       } finally {
         channelTickInFlight = null;
         if (!stopping && running && stillActive) {
@@ -589,6 +781,7 @@ export function createSidecarRunner({
           execFn,
           notifyFn,
         });
+        lastHeartbeatRefreshAt = Date.now();
         reconcileChannelServices(loadConfigFn());
       } catch (err) {
         try {
@@ -641,6 +834,7 @@ export function createSidecarRunner({
     const currentMs = nowFn();
     const elapsedMs = currentMs - lastSleepWatchAt;
     lastSleepWatchAt = currentMs;
+    refreshSidecarHeartbeat(Date.now());
     const thresholdMs =
       Math.max(100, Number(sleepWatchIntervalMs) || 5_000) +
       Math.max(500, Number(sleepDriftThresholdMs) || 15_000);
@@ -680,10 +874,16 @@ export function createSidecarRunner({
     }
   }
 
-  async function stop({ closeDb = false, writeStoppedHeartbeat = false, stoppedReason = 'stopped' } = {}) {
+  async function stop({
+    closeDb = false,
+    writeStoppedHeartbeat = false,
+    stoppedReason = 'stopped',
+    stopGraceMs: stopGraceOverride,
+  } = {}) {
     stopping = true;
     running = false;
     channelTickQueued = false;
+    busyReleaseDrainQueued = false;
 
     if (githubTimer) {
       clearTimeout(githubTimer);
@@ -704,14 +904,42 @@ export function createSidecarRunner({
 
     activeSocketManager?.stop?.();
 
-    const pending = [githubTickInFlight, channelTickInFlight].filter(Boolean);
+    const pending = [githubTickInFlight, channelTickInFlight, busyReleaseDrainPromise].filter(
+      Boolean
+    );
     if (pending.length > 0) {
       await Promise.allSettled(pending);
     }
 
+    if (activeDispatchCoordinator.activeCount() > 0) {
+      const effectiveGraceMs = Math.max(
+        0,
+        Number(stopGraceOverride !== undefined ? stopGraceOverride : stopGraceMs) || 0
+      );
+      if (effectiveGraceMs > 0) {
+        let graceTimer = null;
+        const gracePromise = new Promise((resolve) => {
+          graceTimer = setTimeout(resolve, effectiveGraceMs);
+        });
+        try {
+          await Promise.race([activeDispatchCoordinator.waitForIdle(), gracePromise]);
+        } finally {
+          if (graceTimer) clearTimeout(graceTimer);
+        }
+      }
+    }
+
     try {
       const db = getDbFn();
-      activeDispatchCoordinator.releaseAll(db, Date.now());
+      const releaseNowMs = Date.now();
+      const activeIds = activeDispatchCoordinator.activeItemIds?.() || [];
+      const activeEventKeys = activeIds
+        .map((id) => db.getChannelInboxById?.(id)?.event_key)
+        .filter(Boolean);
+      activeDispatchCoordinator.releaseAll(db, releaseNowMs);
+      if (activeEventKeys.length > 0 && typeof db.releaseClaimedDispatches === 'function') {
+        db.releaseClaimedDispatches(activeEventKeys, releaseNowMs);
+      }
     } catch {
       // ignore claim release cleanup errors during shutdown
     }

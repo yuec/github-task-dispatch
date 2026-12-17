@@ -27,6 +27,7 @@ export function PermissionsUpgradeView({
   const workspaceDisplay = account?.workspaceName || 'Slack';
 
   const missingList = ctl.effectiveScopeGap?.missing || [];
+  const hasUnknownScopes = Boolean(account && (account.scopes?.length || 0) === 0);
   const usesText = ctl.effectiveScopeGap?.uses?.length
     ? ctl.effectiveScopeGap.uses.join('、')
     : '发送图片/文件、查看附件或管理专属私有频道';
@@ -65,16 +66,21 @@ export function PermissionsUpgradeView({
 
   const hasScopeSection =
     !ctl.upgradeAppMissing &&
-    (missingList.length > 0 || ctl.oauthWaiting || Boolean(ctl.upgradeManualApp));
+    (missingList.length > 0 ||
+      hasUnknownScopes ||
+      ctl.oauthWaiting ||
+      Boolean(ctl.upgradeManualApp));
   const showDefaultSteps =
     !needsRefreshTokenFix &&
     !ctl.oauthWaiting &&
     !ctl.upgradeManualApp &&
     !ctl.upgradeAppMissing;
   const isAllClear =
+    Boolean(account) &&
     !needsRefreshTokenFix &&
     !healthError &&
     !ctl.upgradeAppMissing &&
+    !hasUnknownScopes &&
     missingList.length === 0 &&
     !ctl.oauthWaiting &&
     !ctl.upgradeManualApp;
@@ -177,10 +183,11 @@ export function PermissionsUpgradeView({
                   const missing = ctl.upgradeAppMissing!;
                   ctl.setUpgradeAppMissing(null);
                   ctl.setUpgradeManualApp({
-                    appId: missing.appId,
-                    installPageUrl: missing.installPageUrl || 'https://api.slack.com/apps',
+                    appId: '',
+                    installPageUrl: 'https://api.slack.com/apps',
                     factoryMissing: true,
                     manualReason: 'factory_expired',
+                    fromAppNotFound: true,
                     addedScopes: missing.addedScopes,
                   });
                   ctl.setUpgradeBotTokenInput('');
@@ -220,7 +227,7 @@ export function PermissionsUpgradeView({
       {/* 5. Independent Issue Card 3: Missing Scopes & Action Box */}
       {hasScopeSection && (
         <>
-          {missingList.length > 0 && (
+          {missingList.length > 0 ? (
             <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-500/5 p-3">
               <div className="flex items-center gap-1.5 font-medium text-foreground">
                 <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -239,6 +246,18 @@ export function PermissionsUpgradeView({
                 ))}
               </div>
             </div>
+          ) : (
+            hasUnknownScopes && (
+              <div className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/5 p-3">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>权限状态未知（未记录当前 Scopes）</span>
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  当前 Bot 凭证未记录已授权的权限列表，可直接点击下方按钮核对并补齐所需权限（{usesText}）。
+                </div>
+              </div>
+            )
           )}
 
           <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">

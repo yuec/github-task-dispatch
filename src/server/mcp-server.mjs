@@ -16,7 +16,7 @@ import {
   createSlackOAuthSessionManager,
   decodePanelFiles,
   deleteChannelSecret,
-  discoverSlackBotAppId,
+  discoverSlackBotAppIdResult,
   drainChannelInbox,
   fetchSlackAvatarDataUrl,
   fetchSlackBotAvatarUrl,
@@ -51,6 +51,7 @@ import {
   upsertChannelAccount,
   upsertRepo,
   upsertSubscription,
+  withConfigLock,
 } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { applyRepoPreset, initFactoryRepository } from '../shared/factory-init.mjs';
@@ -105,66 +106,72 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       throw new Error('Slack 渠道适配器未注册');
     }
     const verified = await provider.verifyCredentials({ botToken: accessToken });
-    const cfg = loadConfig();
     const cleanExistingId = String(existingAccountRecordId || '').trim();
-    const existingAccount = cleanExistingId
-      ? (cfg.channelAccounts || []).find((a) => a.id === cleanExistingId) || null
-      : null;
-    const recordId = existingAccount?.id || `chacct:slack:${randomUUID().slice(0, 8)}`;
-    const existingSecret = existingAccount ? getChannelSecret(recordId) || {} : {};
-    const cleanAppId = String(appId || existingAccount?.appId || existingSecret.appId || '').trim();
+    const { savedCfg, savedAccount, recordId } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const existingAccount = cleanExistingId
+        ? (cfg.channelAccounts || []).find((a) => a.id === cleanExistingId) || null
+        : null;
+      const acctRecordId = existingAccount?.id || `chacct:slack:${randomUUID().slice(0, 8)}`;
+      const existingSecret = existingAccount ? getChannelSecret(acctRecordId) || {} : {};
+      const cleanAppId = String(appId || existingAccount?.appId || existingSecret.appId || '').trim();
 
-    const nextSecret = {
-      ...existingSecret,
-      botToken: accessToken,
-      ...(cleanAppId ? { appId: cleanAppId } : {}),
-      ...(clientId ? { clientId } : {}),
-      ...(clientSecret ? { clientSecret } : {}),
-    };
-    setChannelSecret(recordId, nextSecret);
+      const nextSecret = {
+        ...existingSecret,
+        botToken: accessToken,
+        ...(cleanAppId ? { appId: cleanAppId } : {}),
+        ...(clientId ? { clientId } : {}),
+        ...(clientSecret ? { clientSecret } : {}),
+      };
+      setChannelSecret(acctRecordId, nextSecret);
 
-    if (cleanAppId) {
-      deleteChannelSecret(`${SLACK_PENDING_APP_PREFIX}${cleanAppId}`);
-    }
-    const normBotName = String(botName || existingAccount?.accountName || verified.accountName || '')
-      .trim()
-      .toLowerCase();
-    if (normBotName) {
-      deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${normBotName}`);
-    }
-
-    const effectiveAppToken = String(nextSecret.appToken || '').trim();
-    const { config: nextCfg, account: savedAccount } = upsertChannelAccount(cfg, {
-      id: recordId,
-      provider: 'slack',
-      label:
-        String(label || '').trim() ||
-        existingAccount?.label ||
-        [verified.workspaceName || teamName, verified.accountName || botName]
+      if (cleanAppId) {
+        deleteChannelSecret(`${SLACK_PENDING_APP_PREFIX}${cleanAppId}`);
+      }
+      const pendingNameKeys = new Set(
+        [botName, existingAccount?.accountName, verified.accountName]
+          .map((n) => String(n || '').trim().toLowerCase())
           .filter(Boolean)
-          .join(' / ') ||
-        'Slack Bot',
-      appId: cleanAppId,
-      workspaceId: verified.workspaceId || teamId || existingAccount?.workspaceId || '',
-      workspaceName: verified.workspaceName || teamName || existingAccount?.workspaceName || '',
-      accountId: verified.accountId || botUserId || existingAccount?.accountId || '',
-      botId: verified.botId || existingAccount?.botId || '',
-      accountName: verified.accountName || botName || existingAccount?.accountName || '',
-      installerUserId: String(installerUserId || existingAccount?.installerUserId || '').trim(),
-      scopes: verified.scopes?.length
-        ? verified.scopes
-        : Array.isArray(scope) && scope.length
-          ? scope
-          : existingAccount?.scopes || [],
-      tokenMask: maskSecret(accessToken),
-      transportMode: existingAccount?.transportMode || (effectiveAppToken ? 'socket' : 'polling'),
-      hasAppToken: Boolean(effectiveAppToken),
-      appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
+      );
+      for (const nameKey of pendingNameKeys) {
+        deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${nameKey}`);
+      }
+
+      const effectiveAppToken = String(nextSecret.appToken || '').trim();
+      const { config: nextCfg, account: upsertedAccount } = upsertChannelAccount(cfg, {
+        id: acctRecordId,
+        provider: 'slack',
+        label:
+          String(label || '').trim() ||
+          existingAccount?.label ||
+          [verified.workspaceName || teamName, verified.accountName || botName]
+            .filter(Boolean)
+            .join(' / ') ||
+          'Slack Bot',
+        appId: cleanAppId,
+        workspaceId: verified.workspaceId || teamId || existingAccount?.workspaceId || '',
+        workspaceName: verified.workspaceName || teamName || existingAccount?.workspaceName || '',
+        accountId: verified.accountId || botUserId || existingAccount?.accountId || '',
+        botId: verified.botId || existingAccount?.botId || '',
+        accountName: verified.accountName || botName || existingAccount?.accountName || '',
+        installerUserId: String(installerUserId || existingAccount?.installerUserId || '').trim(),
+        scopes: verified.scopes?.length
+          ? verified.scopes
+          : Array.isArray(scope) && scope.length
+            ? scope
+            : existingAccount?.scopes || [],
+        tokenMask: maskSecret(accessToken),
+        transportMode: existingAccount?.transportMode || (effectiveAppToken ? 'socket' : 'polling'),
+        hasAppToken: Boolean(effectiveAppToken),
+        appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
+      });
+      const persistedCfg = saveConfig(nextCfg);
+      return { savedCfg: persistedCfg, savedAccount: upsertedAccount, recordId: acctRecordId };
     });
-    const savedCfg = saveConfig(nextCfg);
 
     try {
       const db = getSharedDb();
+      clearAccountRuntimeErrors(db, savedCfg, recordId);
       let syncedUsers = [];
       try {
         syncedUsers = await syncSlackWorkspaceUsers({ botToken: accessToken });
@@ -183,8 +190,8 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       accountRecordId: recordId,
       accountName: verified.accountName || botName || '',
       workspaceName: verified.workspaceName || teamName || '',
-      installerUserId: String(installerUserId || existingAccount?.installerUserId || '').trim(),
-      appId: cleanAppId,
+      installerUserId: String(installerUserId || savedAccount?.installerUserId || '').trim(),
+      appId: savedAccount?.appId || '',
     };
   },
 });
@@ -339,15 +346,19 @@ async function syncSlackAccountAvatar(
 
   if (candidateUrl && isAllowedSlackAvatarUrl(candidateUrl)) {
     if (candidateUrl !== account.avatarUrl) {
-      const latestCfg = loadConfig();
-      const latestAcct =
-        (latestCfg.channelAccounts || []).find((a) => a.id === account.id) || account;
-      const upserted = upsertChannelAccount(latestCfg, {
-        ...latestAcct,
-        avatarUrl: candidateUrl,
+      const updated = await withConfigLock(async () => {
+        const latestCfg = loadConfig();
+        const latestAcct =
+          (latestCfg.channelAccounts || []).find((a) => a.id === account.id) || account;
+        const upserted = upsertChannelAccount(latestCfg, {
+          ...latestAcct,
+          avatarUrl: candidateUrl,
+        });
+        const persisted = saveConfig(upserted.config);
+        return { cfg: persisted, account: upserted.account };
       });
-      nextCfg = saveConfig(upserted.config);
-      nextAcct = upserted.account;
+      nextCfg = updated.cfg;
+      nextAcct = updated.account;
     }
     await fetchSlackAvatarDataUrl(candidateUrl).catch(() => '');
   }
@@ -468,6 +479,129 @@ function buildUiState(
   };
 }
 
+function clearAccountRuntimeErrors(db, cfg, accountId, { channelId = '', keepRuntimeEntry = false } = {}) {
+  const cleanId = String(accountId || '').trim();
+  if (!cleanId || !db) return;
+  const cleanChannel = String(channelId || '').trim();
+  for (const sub of cfg?.subscriptions || []) {
+    if (sub?.humanChannel?.accountId === cleanId) {
+      if (!cleanChannel || !sub.humanChannel?.channelId || sub.humanChannel.channelId === cleanChannel) {
+        db.clearChannelCursorError?.(sub.id);
+      }
+    }
+  }
+  const rt = db.getKv('channel_runtime_status', {});
+  if (rt && typeof rt === 'object' && Object.prototype.hasOwnProperty.call(rt, cleanId)) {
+    const entry = rt[cleanId];
+    if (keepRuntimeEntry && entry && typeof entry === 'object') {
+      if (entry.lastError || entry.status === 'error') {
+        const nextStatus =
+          entry.status === 'error'
+            ? entry.transportMode === 'socket'
+              ? 'connected'
+              : 'polling'
+            : entry.status;
+        db.setKv(
+          'channel_runtime_status',
+          {
+            ...rt,
+            [cleanId]: {
+              ...entry,
+              status: nextStatus,
+              lastError: '',
+              updatedAt: Date.now(),
+            },
+          },
+          Date.now()
+        );
+      }
+    } else {
+      const nextRt = { ...rt };
+      delete nextRt[cleanId];
+      db.setKv('channel_runtime_status', nextRt, Date.now());
+    }
+  }
+}
+
+async function refreshSlackAccountScopes(cfg, accountId, provider, secret) {
+  const cleanId = String(accountId || '').trim();
+  if (
+    !cleanId ||
+    !provider ||
+    provider.id !== 'slack' ||
+    typeof provider.verifyCredentials !== 'function' ||
+    !secret?.botToken
+  ) {
+    return cfg;
+  }
+  try {
+    const verified = await provider.verifyCredentials(secret);
+    const nextScopes = Array.from(
+      new Set(
+        (Array.isArray(verified?.scopes) ? verified.scopes : [])
+          .map((s) => String(s || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (nextScopes.length === 0) {
+      return cfg;
+    }
+    const existingAcct = (cfg?.channelAccounts || []).find((a) => a.id === cleanId);
+    if (!existingAcct) return cfg;
+    const prevKey = [...(existingAcct.scopes || [])].sort().join(',');
+    const nextKey = [...nextScopes].sort().join(',');
+    if (prevKey === nextKey) {
+      return cfg;
+    }
+    return await withConfigLock(async () => {
+      const latestCfg = loadConfig();
+      const latestAcct = (latestCfg.channelAccounts || []).find((a) => a.id === cleanId);
+      if (!latestAcct) return latestCfg;
+      const latestPrevKey = [...(latestAcct.scopes || [])].sort().join(',');
+      if (latestPrevKey === nextKey) return latestCfg;
+      const { config: patchedCfg } = upsertChannelAccount(latestCfg, {
+        ...latestAcct,
+        scopes: nextScopes,
+      });
+      return saveConfig(patchedCfg);
+    });
+  } catch {
+    return cfg;
+  }
+}
+
+async function buildStateForCall(db, cfg, extra, overrides = {}) {
+  const workspaceContext =
+    overrides.workspaceContext !== undefined
+      ? overrides.workspaceContext
+      : await detectWorkspaceContext(db, { extra });
+  const currentConversationId =
+    overrides.currentConversationId !== undefined
+      ? overrides.currentConversationId
+      : extractCallConversationId(extra);
+  return buildUiState(db, cfg, {
+    ...overrides,
+    workspaceContext,
+    currentConversationId,
+  });
+}
+
+async function resolveAuthLogin(db) {
+  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  if (!authLogin) {
+    try {
+      const auth = await checkGhAuth();
+      if (auth?.ok && auth.login) {
+        authLogin = auth.login;
+        db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  return authLogin;
+}
+
 const server = new McpServer({
   name: 'github-task-dispatch',
   version: getPluginVersion(),
@@ -544,7 +678,7 @@ server.registerTool(
     }
 
     const conversationTitles = await resolveConversationTitles(db);
-    const state = buildUiState(db, cfg, {
+    const state = await buildStateForCall(db, cfg, extra, {
       currentConversationId: convId,
       workspaceContext,
       conversationTitles,
@@ -590,7 +724,11 @@ server.registerTool(
       normalizeConversationId(workspaceContext?.conversationId || '');
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse(
-      buildUiState(db, cfg, { currentConversationId: convId, workspaceContext, conversationTitles })
+      await buildStateForCall(db, cfg, extra, {
+        currentConversationId: convId,
+        workspaceContext,
+        conversationTitles,
+      })
     );
   }
 );
@@ -630,19 +768,25 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const res = args?.repo
+    const rawRepo = String(args?.repo || '').trim();
+    let slug = '';
+    if (rawRepo) {
+      slug = normalizeRepoSlug(rawRepo);
+      if (!slug) {
+        throw new Error(`Invalid repository slug (expected owner/name): ${args.repo}`);
+      }
+    }
+    const res = slug
       ? await syncRepo(
           db,
-          cfg.repos.find((r) => r.repo === normalizeRepoSlug(args.repo)) || {
-            repo: normalizeRepoSlug(args.repo),
-          },
+          cfg.repos.find((r) => r.repo === slug) || { repo: slug },
           { forceFull: true }
         )
       : await runTickOnce(db, cfg);
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       syncResult: res,
-      state: buildUiState(db, cfg, { workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -661,24 +805,43 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const convId = extractCallConversationId(extra);
+    if (args.localPath !== undefined) {
+      const trimmed = String(args.localPath).trim();
+      if (trimmed) {
+        let isValidDir = false;
+        try {
+          isValidDir = fs.existsSync(trimmed) && fs.statSync(trimmed).isDirectory();
+        } catch {
+          isValidDir = false;
+        }
+        if (!isValidDir) {
+          throw new Error(`本地目录不存在或不是有效文件夹: ${trimmed}`);
+        }
+      }
+    }
     const slug = normalizeRepoSlug(args.repo);
     const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, {
       explicitLocalPath: args?.localPath || '',
       extra,
     });
-    const res = await connectRepoSmart(db, cfg, {
-      repo: args.repo,
-      localPath,
-      sync: true,
-    });
+    const res = await withConfigLock(
+      async () => {
+        const currentCfg = loadConfig();
+        return connectRepoSmart(db, currentCfg, {
+          repo: args.repo,
+          localPath,
+          sync: true,
+        });
+      },
+      { timeoutMs: 15_000 }
+    );
     if (res?.repo?.repo) {
       db.setKv('ui_last_active_repo', res.repo.repo, Date.now());
     }
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       connectResult: res,
-      state: buildUiState(db, res.config, { currentConversationId: convId, workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -694,15 +857,40 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const res = await importFactoryConfig(cfg, {
-      localPath: args?.localPath || '',
-      repo: args?.repo || '',
-      dryRun: Boolean(args?.dryRun),
-    });
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    let effectivePath = String(args?.localPath || '').trim();
+    const rawRepo = String(args?.repo || '').trim();
+    const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+    if (rawRepo && !slug) {
+      throw new Error(`Invalid repository slug: ${args.repo}`);
+    }
+    if (!effectivePath && slug) {
+      const resolved = await resolveLocalPathForRepo(db, cfg, slug, { extra });
+      if (resolved?.localPath) {
+        effectivePath = resolved.localPath;
+      }
+    }
+    const dryRun = Boolean(args?.dryRun);
+    const res = dryRun
+      ? await importFactoryConfig(cfg, {
+          localPath: effectivePath,
+          repo: slug || '',
+          dryRun: true,
+        })
+      : await withConfigLock(async () => {
+          const currentCfg = loadConfig();
+          return importFactoryConfig(currentCfg, {
+            localPath: effectivePath,
+            repo: slug || '',
+            dryRun: false,
+          });
+        });
+    if (!dryRun && res?.applied && res?.repo?.repo && res?.repo?.localPath) {
+      rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+    }
+    const latestCfg = dryRun ? res.config || cfg : loadConfig();
     return jsonToolResponse({
       importResult: res,
-      state: buildUiState(db, res.config || cfg, { workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -723,7 +911,6 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
     let localPathPatch = {};
     if (args.localPath !== undefined) {
       const trimmed = String(args.localPath).trim();
@@ -740,20 +927,19 @@ registerUiAction(
       }
       localPathPatch = { localPath: trimmed };
     }
-    const { config: nextCfg, repo: savedRepo } = upsertRepo(cfg, {
-      ...args,
-      ...localPathPatch,
+    const { saved, savedRepo } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const { config: nextCfg, repo } = upsertRepo(cfg, {
+        ...args,
+        ...localPathPatch,
+      });
+      return { saved: saveConfig(nextCfg), savedRepo: repo };
     });
-    const saved = saveConfig(nextCfg);
     if (savedRepo?.localPath) {
       rememberRepoLocalPath(db, savedRepo.repo, savedRepo.localPath);
     }
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
-      state: buildUiState(db, saved, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, saved, extra),
     });
   }
 );
@@ -768,13 +954,16 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const { config: nextCfg, removed, removedRepo } = removeRepo(cfg, args.repo);
-    const saved = removed ? saveConfig(nextCfg) : cfg;
+    const { saved, removed, removedRepo, removedSubIds } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const { config: nextCfg, removed: didRemove, removedRepo: delRepo } = removeRepo(cfg, args.repo);
+      const oldSubIds = didRemove && delRepo
+        ? cfg.subscriptions.filter((s) => s.repo === delRepo).map((s) => s.id)
+        : [];
+      const persisted = didRemove ? saveConfig(nextCfg) : cfg;
+      return { saved: persisted, removed: didRemove, removedRepo: delRepo, removedSubIds: oldSubIds };
+    });
     if (removed && removedRepo) {
-      const removedSubIds = cfg.subscriptions
-        .filter((s) => s.repo === removedRepo)
-        .map((s) => s.id);
       db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
       const rawLast = db.getKv('ui_last_active_repo', '');
       const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
@@ -782,8 +971,7 @@ registerUiAction(
         db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
       }
     }
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
-    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+    return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
   }
 );
 
@@ -804,13 +992,9 @@ registerUiAction(
       throw new Error(`Repository not configured: ${args.repo}`);
     }
     db.setKv('ui_last_active_repo', slug, Date.now());
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       lastActiveRepo: slug,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, cfg, extra),
     });
   }
 );
@@ -830,40 +1014,36 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const convId = extractCallConversationId(extra);
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
-    const prevSubIds = (cfg.subscriptions || [])
-      .filter((s) => s.repo === slug)
-      .map((s) => s.id);
-    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+    const authLogin = await resolveAuthLogin(db);
     const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { extra });
-    const res = applyRepoPreset(cfg, {
-      repo: args.repo,
-      preset: args.preset,
-      localPath,
-      authLogin,
-      replaceExisting: Boolean(args.replaceExisting),
+    const { res, prevSubIds } = await withConfigLock(async () => {
+      const currentCfg = loadConfig();
+      const oldSubIds = (currentCfg.subscriptions || [])
+        .filter((s) => s.repo === slug)
+        .map((s) => s.id);
+      const applied = applyRepoPreset(currentCfg, {
+        repo: args.repo,
+        preset: args.preset,
+        localPath,
+        authLogin,
+        replaceExisting: Boolean(args.replaceExisting),
+      });
+      return { res: applied, prevSubIds: oldSubIds };
     });
     if (args.replaceExisting) {
-      const nextSubIds = new Set(
-        (res.config?.subscriptions || [])
-          .filter((s) => s.repo === slug)
-          .map((s) => s.id)
-      );
       for (const oldSubId of prevSubIds) {
-        if (!nextSubIds.has(oldSubId)) {
-          db.deleteSubscriptionData(oldSubId);
-        }
+        db.deleteSubscriptionData(oldSubId);
       }
     }
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       presetResult: {
         preset: res.preset,
         repo: res.repo,
         subscriptions: res.subscriptions,
       },
-      state: buildUiState(db, res.config, { currentConversationId: convId, workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -888,53 +1068,74 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const convId = extractCallConversationId(extra);
     let workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
-    const prevSubIds = (cfg.subscriptions || [])
-      .filter((s) => s.repo === slug)
-      .map((s) => s.id);
     const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
       db,
       cfg,
       slug,
       { explicitLocalPath: args?.localPath || '', extra }
     );
-    const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+    const authLogin = await resolveAuthLogin(db);
+    const dryRun = Boolean(args.dryRun);
 
-    const res = await initFactoryRepository(cfg, {
-      repo: args.repo,
-      localPath: resolvedLocalPath,
-      authLogin,
-      syncLabels: args.syncLabels !== false,
-      writeScaffold: args.writeScaffold !== false,
-      overwrite: Boolean(args.overwrite),
-      applySubscriptions: args.applySubscriptions !== false,
-      replaceExisting: Boolean(args.replaceExisting),
-      dryRun: Boolean(args.dryRun),
-    });
+    let res;
+    let prevSubIds = [];
+    if (dryRun) {
+      res = await initFactoryRepository(cfg, {
+        repo: args.repo,
+        localPath: resolvedLocalPath,
+        authLogin,
+        syncLabels: args.syncLabels !== false,
+        writeScaffold: args.writeScaffold !== false,
+        overwrite: Boolean(args.overwrite),
+        applySubscriptions: args.applySubscriptions !== false,
+        replaceExisting: Boolean(args.replaceExisting),
+        dryRun: true,
+      });
+    } else {
+      const locked = await withConfigLock(
+        async () => {
+          const currentCfg = loadConfig();
+          const oldSubIds = (currentCfg.subscriptions || [])
+            .filter((s) => s.repo === slug)
+            .map((s) => s.id);
+          const initRes = await initFactoryRepository(currentCfg, {
+            repo: args.repo,
+            localPath: resolvedLocalPath,
+            authLogin,
+            syncLabels: args.syncLabels !== false,
+            writeScaffold: args.writeScaffold !== false,
+            overwrite: Boolean(args.overwrite),
+            applySubscriptions: args.applySubscriptions !== false,
+            replaceExisting: Boolean(args.replaceExisting),
+            dryRun: false,
+          });
+          return { initRes, oldSubIds };
+        },
+        { timeoutMs: 15_000 }
+      );
+      res = locked.initRes;
+      prevSubIds = locked.oldSubIds;
+    }
     res.autoDetected = autoDetected;
 
-    if (!args.dryRun && res.localPath && workspaceContext?.repo === res.repo) {
-      workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
-    }
-
-    const nextCfg = res.config || cfg;
-    if (!args.dryRun && args.replaceExisting) {
-      const nextSubIds = new Set(
-        (nextCfg.subscriptions || [])
-          .filter((s) => s.repo === slug)
-          .map((s) => s.id)
-      );
-      for (const oldSubId of prevSubIds) {
-        if (!nextSubIds.has(oldSubId)) {
-          db.deleteSubscriptionData(oldSubId);
-        }
+    if (!dryRun && res.localPath) {
+      rememberRepoLocalPath(db, slug, res.localPath);
+      if (workspaceContext?.repo === res.repo) {
+        workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
       }
     }
+
+    if (!dryRun && args.replaceExisting) {
+      for (const oldSubId of prevSubIds) {
+        db.deleteSubscriptionData(oldSubId);
+      }
+    }
+    const latestCfg = dryRun ? res.config || cfg : loadConfig();
     return jsonToolResponse({
       initResult: res,
-      state: buildUiState(db, nextCfg, { currentConversationId: convId, workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
     });
   }
 );
@@ -967,13 +1168,16 @@ registerUiAction(
     inputSchema: { subscription: z.record(z.any()) },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const { config: nextCfg } = upsertSubscription(cfg, args.subscription);
-    const saved = saveConfig(nextCfg);
-    const workspaceContext = await detectWorkspaceContext(db);
-    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+    const saved = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const { config: nextCfg } = upsertSubscription(cfg, args.subscription, {
+        ensureUniqueId: !args.subscription?.id,
+      });
+      return saveConfig(nextCfg);
+    });
+    return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
   }
 );
 
@@ -985,16 +1189,20 @@ registerUiAction(
     inputSchema: { subscriptionId: z.string() },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const { config: nextCfg, removed } = removeSubscription(cfg, args.subscriptionId);
-    const saved = removed ? saveConfig(nextCfg) : cfg;
+    const { saved, removed } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const res = removeSubscription(cfg, args.subscriptionId);
+      return {
+        saved: res.removed ? saveConfig(res.config) : cfg,
+        removed: res.removed,
+      };
+    });
     if (removed) {
       db.deleteSubscriptionData(args.subscriptionId);
     }
-    const workspaceContext = await detectWorkspaceContext(db);
-    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+    return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
   }
 );
 
@@ -1015,6 +1223,7 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const callerConvId = extractCallConversationId(extra);
     const windowMode = args?.windowMode || '';
     const convId =
       windowMode === 'ephemeral'
@@ -1024,15 +1233,17 @@ registerUiAction(
     if (windowMode !== 'ephemeral' && !convId) {
       throw new Error('No conversationId available to bind');
     }
-    const cfg = loadConfig();
-    const res = bindConversation(cfg, {
-      subscriptionId: args.subscriptionId,
-      memberId: args.memberId || '',
-      conversationId: convId,
-      windowMode,
-      model: args.model,
+    const { saved, res } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const bound = bindConversation(cfg, {
+        subscriptionId: args.subscriptionId,
+        memberId: args.memberId || '',
+        conversationId: convId,
+        windowMode,
+        model: args.model,
+      });
+      return { saved: saveConfig(bound.config), res: bound };
     });
-    const saved = saveConfig(res.config);
     const boundAt = Date.now();
     db.setKv(
       'last_bind_event',
@@ -1051,11 +1262,16 @@ registerUiAction(
     if (saved.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
       await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
     }
+    const latestCfg = loadConfig();
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
       boundConversationId: convId,
       displaced: res.displaced || [],
-      state: buildUiState(db, saved, { currentConversationId: convId, workspaceContext, conversationTitles }),
+      state: await buildStateForCall(db, latestCfg, extra, {
+        currentConversationId: callerConvId,
+        workspaceContext,
+        conversationTitles,
+      }),
     });
   }
 );
@@ -1086,19 +1302,20 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const saved = saveConfig({
-      ...cfg,
-      ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
-      ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
-      ...(args.channelPollIntervalSec !== undefined
-        ? { channelPollIntervalSec: args.channelPollIntervalSec }
-        : {}),
+    const saved = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      return saveConfig({
+        ...cfg,
+        ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
+        ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
+        ...(args.channelPollIntervalSec !== undefined
+          ? { channelPollIntervalSec: args.channelPollIntervalSec }
+          : {}),
+      });
     });
-    const workspaceContext = await detectWorkspaceContext(db);
-    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+    return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
   }
 );
 
@@ -1116,7 +1333,7 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     const res = await performManualTrigger(db, cfg, {
@@ -1127,10 +1344,10 @@ registerUiAction(
       dryRun: Boolean(args.dryRun),
       force: true,
     });
-    const workspaceContext = await detectWorkspaceContext(db);
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       triggerResult: res,
-      state: buildUiState(db, cfg, { workspaceContext }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -1149,7 +1366,7 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const released = db.releaseOccupancy({
       repo: args?.repo || '',
@@ -1159,10 +1376,9 @@ registerUiAction(
       slot: args?.slot || '',
     });
     const cfg = loadConfig();
-    const workspaceContext = await detectWorkspaceContext(db);
     return jsonToolResponse({
       released,
-      state: buildUiState(db, cfg, { workspaceContext }),
+      state: await buildStateForCall(db, cfg, extra),
     });
   }
 );
@@ -1179,15 +1395,28 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const slug = normalizeRepoSlug(args.repo);
     const num = Number(args.number);
     const comment = await postGitHubComment(slug, num, args.body);
     const db = getSharedDb();
-    await syncSingleTask(db, slug, num);
+    let syncWarning = '';
+    try {
+      await syncSingleTask(db, slug, num);
+    } catch (err) {
+      syncWarning = String(err?.message || err || 'Sync after comment failed');
+    }
     const item = db.getRepoItem(slug, num);
     const events = db.listRepoEvents(slug, num);
-    return jsonToolResponse({ posted: true, commentId: comment.id, item, events });
+    const latestCfg = loadConfig();
+    return jsonToolResponse({
+      posted: true,
+      commentId: comment.id,
+      item,
+      events,
+      syncWarning,
+      state: await buildStateForCall(db, latestCfg, extra),
+    });
   }
 );
 
@@ -1215,21 +1444,16 @@ registerUiAction(
   },
   async (_args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
     const nowMs = Date.now();
     const auth = await checkGhAuth();
     db.setKv('gh_auth_cache', { ...auth, checkedAt: nowMs }, nowMs);
-    const sidecar = getSidecarHealth(db);
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const latestCfg = loadConfig();
+    const sidecar = getSidecarHealth(db, { cfg: latestCfg });
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
       sidecar,
       auth,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-        conversationTitles,
-      }),
+      state: await buildStateForCall(db, latestCfg, extra, { conversationTitles }),
     });
   }
 );
@@ -1309,20 +1533,46 @@ registerUiAction(
     }
 
     const verified = await provider.verifyCredentials(mergedCreds);
+    if (
+      effectiveTransportMode === 'socket' &&
+      typeof provider.openSocketConnection === 'function'
+    ) {
+      await provider.openSocketConnection({ appToken: effectiveAppToken });
+    }
     const recordId = requestedId || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
-    let cleanAppId = String(args.appId || existingAccount?.appId || existingSecret.appId || '').trim();
-    if (provider.id === 'slack' && !cleanAppId && effectiveBotToken) {
-      cleanAppId = await discoverSlackBotAppId({
+    const explicitAppId = String(args.appId || '').trim();
+    const incomingBotToken = String(incomingCreds.botToken || '').trim();
+    const botTokenChanged =
+      Boolean(incomingBotToken) &&
+      incomingBotToken !== String(existingSecret?.botToken || '').trim();
+    let cleanAppId = explicitAppId
+      ? explicitAppId
+      : botTokenChanged
+        ? ''
+        : String(existingAccount?.appId || existingSecret.appId || '').trim();
+    if (
+      provider.id === 'slack' &&
+      (!cleanAppId || (botTokenChanged && !explicitAppId)) &&
+      effectiveBotToken
+    ) {
+      const discovered = await discoverSlackBotAppIdResult({
         botToken: effectiveBotToken,
         botId: verified.botId,
-        appId: cleanAppId,
-      }).catch(() => '');
+        appId: '',
+      }).catch(() => ({ appId: '' }));
+      cleanAppId = String(discovered?.appId || '').trim();
     }
+    if (cleanAppId) {
+      mergedCreds.appId = cleanAppId;
+    } else {
+      delete mergedCreds.appId;
+    }
+    let pendingBotName = '';
     if (cleanAppId && provider.id === 'slack') {
       const pendingKey = `${SLACK_PENDING_APP_PREFIX}${cleanAppId}`;
       const pendingApp = getChannelSecret(pendingKey);
       if (pendingApp) {
-        if (!mergedCreds.appId) mergedCreds.appId = cleanAppId;
+        pendingBotName = String(pendingApp.botName || '').trim().toLowerCase();
         if (!mergedCreds.clientId && pendingApp.clientId) mergedCreds.clientId = pendingApp.clientId;
         if (!mergedCreds.clientSecret && pendingApp.clientSecret) {
           mergedCreds.clientSecret = pendingApp.clientSecret;
@@ -1330,9 +1580,15 @@ registerUiAction(
         deleteChannelSecret(pendingKey);
       }
     }
-    const savedBotName = String(verified.accountName || '').trim().toLowerCase();
-    if (provider.id === 'slack' && savedBotName) {
-      deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${savedBotName}`);
+    if (provider.id === 'slack') {
+      const nameKeys = new Set(
+        [pendingBotName, verified.accountName, existingAccount?.accountName]
+          .map((n) => String(n || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      for (const nameKey of nameKeys) {
+        deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${nameKey}`);
+      }
     }
 
     setChannelSecret(recordId, mergedCreds);
@@ -1344,32 +1600,44 @@ registerUiAction(
         .find(Boolean) ||
       '';
 
-    const { config: nextCfg, account } = upsertChannelAccount(cfg, {
-      id: recordId,
-      provider: provider.id,
-      label:
-        String(args.label || '').trim() ||
-        existingAccount?.label ||
-        [verified.workspaceName, verified.accountName].filter(Boolean).join(' / ') ||
-        provider.name,
-      appId: cleanAppId,
-      workspaceId: verified.workspaceId || '',
-      workspaceName: verified.workspaceName || '',
-      accountId: verified.accountId || '',
-      botId: verified.botId || '',
-      accountName: verified.accountName || '',
-      installerUserId:
-        args.installerUserId !== undefined
-          ? String(args.installerUserId || '').trim()
-          : String(existingAccount?.installerUserId || '').trim(),
-      scopes: verified.scopes || [],
-      tokenMask: maskSecret(primaryToken),
-      transportMode: effectiveTransportMode,
-      hasAppToken: Boolean(effectiveAppToken),
-      appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
+    const { saved: savedAfterUpsert, account: upsertedAccount } = await withConfigLock(async () => {
+      const latestCfg = loadConfig();
+      const latestExisting = requestedId
+        ? (latestCfg.channelAccounts || []).find((a) => a.id === requestedId) || existingAccount
+        : null;
+      const { config: nextCfg, account } = upsertChannelAccount(latestCfg, {
+        id: recordId,
+        provider: provider.id,
+        label:
+          String(args.label || '').trim() ||
+          latestExisting?.label ||
+          [verified.workspaceName, verified.accountName].filter(Boolean).join(' / ') ||
+          provider.name,
+        appId: cleanAppId,
+        workspaceId: verified.workspaceId || '',
+        workspaceName: verified.workspaceName || '',
+        accountId: verified.accountId || '',
+        botId: verified.botId || '',
+        accountName: verified.accountName || '',
+        installerUserId:
+          args.installerUserId !== undefined
+            ? String(args.installerUserId || '').trim()
+            : String(latestExisting?.installerUserId || '').trim(),
+        scopes: verified.scopes?.length
+          ? verified.scopes
+          : latestExisting?.scopes || [],
+        tokenMask: maskSecret(primaryToken),
+        transportMode: effectiveTransportMode,
+        hasAppToken: Boolean(effectiveAppToken),
+        appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
+      });
+      return { saved: saveConfig(nextCfg), account };
     });
-    let saved = saveConfig(nextCfg);
-    let savedAccount = account;
+
+    let saved = savedAfterUpsert;
+    let savedAccount = upsertedAccount;
+    clearAccountRuntimeErrors(db, saved, recordId);
+
     if (provider.id === 'slack' && effectiveBotToken) {
       let syncedUsers = [];
       try {
@@ -1394,17 +1662,14 @@ registerUiAction(
         // non-fatal
       }
     }
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       account: savedAccount,
       verifyResult: {
         accountName: verified.accountName,
         workspaceName: verified.workspaceName,
       },
-      state: buildUiState(db, saved, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -1419,18 +1684,28 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const { config: nextCfg, removed } = removeChannelAccount(cfg, args.accountId);
+    const { saved, removed, affectedSubIds } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const subIds = (cfg.subscriptions || [])
+        .filter((s) => s.humanChannel?.accountId === args.accountId)
+        .map((s) => s.id);
+      const { config: nextCfg, removed: didRemove } = removeChannelAccount(cfg, args.accountId);
+      const persisted = didRemove ? saveConfig(nextCfg) : cfg;
+      return { saved: persisted, removed: didRemove, affectedSubIds: subIds };
+    });
+    for (const subId of affectedSubIds) {
+      db.resetChannelCursor(subId);
+      db.dismissChannelInboxForSubscription(subId);
+    }
     deleteChannelSecret(args.accountId);
     db.deleteChannelUsers(args.accountId);
-    const saved = removed ? saveConfig(nextCfg) : cfg;
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    clearAccountRuntimeErrors(db, saved, args.accountId);
+    if (slackOAuthManager.getStatus()?.existingAccountRecordId === args.accountId) {
+      slackOAuthManager.cancel();
+    }
     return jsonToolResponse({
       removed,
-      state: buildUiState(db, saved, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, saved, extra),
     });
   }
 );
@@ -1443,7 +1718,7 @@ registerUiAction(
     inputSchema: { accountId: z.string() },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     const account = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
@@ -1459,7 +1734,11 @@ registerUiAction(
       throw new Error('渠道凭证已缺失，请重新验证保存 Token');
     }
     const channels = await provider.listConversations(secret, { db, accountId: account.id });
-    return jsonToolResponse({ channels });
+    const latestCfg = await refreshSlackAccountScopes(cfg, account.id, provider, secret);
+    return jsonToolResponse({
+      channels,
+      state: await buildStateForCall(db, latestCfg, extra),
+    });
   }
 );
 
@@ -1571,6 +1850,19 @@ registerUiAction(
         inviteUserIds,
         botUserId: account.accountId || '',
       });
+      if (result?.ok === false && result?.nameTaken) {
+        return jsonToolResponse({
+          ok: false,
+          nameTaken: true,
+          slackError: String(result.slackError || 'name_taken'),
+          channelName: String(result.channelName || targetName),
+          suggestedChannelName: String(result.suggestedChannelName || `${targetName}-2`),
+          error:
+            result.error ||
+            `频道名 #${result.channelName || targetName} 已被占用，请更换频道名后重试`,
+          users: nonBotUsers,
+        });
+      }
       return jsonToolResponse({
         ...result,
         ok: true,
@@ -1590,6 +1882,52 @@ registerUiAction(
           err?.message || 'missing_scope'
         );
       }
+      if (err?.slackError === 'name_taken' || String(err?.message || '').includes('name_taken')) {
+        let suggestedChannelName = '';
+        if (typeof provider.listConversations === 'function') {
+          try {
+            const visible = await provider.listConversations(secret, { db, accountId: account.id });
+            const takenNames = new Set(
+              (Array.isArray(visible) ? visible : [])
+                .map((c) => String(c?.name || '').trim().toLowerCase())
+                .filter(Boolean)
+            );
+            const match = targetName.match(/^(.*?)-([2-9]\d*)$/);
+            const base = (match ? match[1] : targetName).replace(/[-_]+$/g, '') || 'ctrl';
+            let n = match ? Number(match[2]) + 1 : 2;
+            for (let i = 0; i < 100; i += 1) {
+              const suffix = `-${n}`;
+              const maxBase = Math.max(1, 80 - suffix.length);
+              const candidate = `${base.slice(0, maxBase).replace(/[-_]+$/g, '') || 'ctrl'}${suffix}`;
+              if (!takenNames.has(candidate)) {
+                suggestedChannelName = candidate;
+                break;
+              }
+              n += 1;
+            }
+          } catch {
+            // fallback below
+          }
+        }
+        if (!suggestedChannelName) {
+          const match = targetName.match(/^(.*?)-([2-9]\d*)$/);
+          const base = (match ? match[1] : targetName).replace(/[-_]+$/g, '') || 'ctrl';
+          const n = match ? Number(match[2]) + 1 : 2;
+          const suffix = `-${n}`;
+          suggestedChannelName = `${base.slice(0, Math.max(1, 80 - suffix.length)).replace(/[-_]+$/g, '') || 'ctrl'}${suffix}`;
+        }
+        return jsonToolResponse({
+          ok: false,
+          nameTaken: true,
+          slackError: 'name_taken',
+          channelName: targetName,
+          suggestedChannelName,
+          error:
+            err?.message ||
+            `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，可改用 #${suggestedChannelName}`,
+          users: nonBotUsers,
+        });
+      }
       throw err;
     }
   }
@@ -1608,35 +1946,33 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
-    const existing = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
-    if (!existing) {
-      throw new Error(`Subscription not found: ${args.subscriptionId}`);
-    }
-    const nextChannel = normalizeHumanChannelConfig(args.humanChannel);
-    const prevCh = existing.humanChannel || {};
-    const targetChanged =
-      !nextChannel.enabled ||
-      prevCh.provider !== nextChannel.provider ||
-      prevCh.channelId !== nextChannel.channelId ||
-      prevCh.accountId !== nextChannel.accountId;
+    const { saved, targetChanged, subId } = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      const existing = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
+      if (!existing) {
+        throw new Error(`Subscription not found: ${args.subscriptionId}`);
+      }
+      const nextChannel = normalizeHumanChannelConfig(args.humanChannel);
+      const prevCh = existing.humanChannel || {};
+      const changed =
+        !nextChannel.enabled ||
+        prevCh.provider !== nextChannel.provider ||
+        prevCh.channelId !== nextChannel.channelId ||
+        prevCh.accountId !== nextChannel.accountId;
 
-    const { config: nextCfg } = upsertSubscription(cfg, {
-      ...existing,
-      humanChannel: nextChannel,
+      const { config: nextCfg } = upsertSubscription(cfg, {
+        ...existing,
+        humanChannel: nextChannel,
+      });
+      return { saved: saveConfig(nextCfg), targetChanged: changed, subId: existing.id };
     });
-    const saved = saveConfig(nextCfg);
     if (targetChanged) {
-      db.resetChannelCursor(existing.id);
-      db.dismissChannelInboxForSubscription(existing.id);
+      db.resetChannelCursor(subId);
+      db.dismissChannelInboxForSubscription(subId);
     }
 
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
-      state: buildUiState(db, saved, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, saved, extra),
     });
   }
 );
@@ -1653,7 +1989,7 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
     const sub = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
@@ -1663,7 +1999,23 @@ registerUiAction(
       channelId: args.channelId || '',
       text: String(args.text || '').trim() || defaultText,
     });
-    return jsonToolResponse(res);
+    const acctId = sub?.humanChannel?.accountId || '';
+    if (acctId) {
+      clearAccountRuntimeErrors(db, cfg, acctId, {
+        channelId: args.channelId || sub?.humanChannel?.channelId || '',
+        keepRuntimeEntry: true,
+      });
+      const provider = getChannelProvider(sub?.humanChannel?.provider || 'slack');
+      const secret = getChannelSecret(acctId);
+      if (provider && secret) {
+        await refreshSlackAccountScopes(cfg, acctId, provider, secret);
+      }
+    }
+    const latestCfg = loadConfig();
+    return jsonToolResponse({
+      ...res,
+      state: await buildStateForCall(db, latestCfg, extra),
+    });
   }
 );
 
@@ -1683,7 +2035,17 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const singleSubId = String(args?.subscriptionId || '').trim();
+    let singleSubId = String(args?.subscriptionId || '').trim();
+    const hasExplicitId = args?.id !== undefined && args?.id !== null;
+    let missingTargetId = false;
+    if (!singleSubId && hasExplicitId) {
+      const targetRow = db.getChannelInboxById?.(args.id);
+      if (targetRow?.subscription_id) {
+        singleSubId = String(targetRow.subscription_id).trim();
+      } else {
+        missingTargetId = true;
+      }
+    }
     const hasRepoFilter = Boolean(String(args?.repo || '').trim());
     const hasSubIdsFilter = args?.subscriptionIds !== undefined;
     let scopedSubIds;
@@ -1721,22 +2083,30 @@ registerUiAction(
       subscriptionId: singleSubId,
       ...(scopedSubIds !== undefined ? { subscriptionIds: scopedSubIds } : {}),
     });
-    const drainResult = await drainChannelInbox(db, cfg, {
-      subscriptionId: singleSubId,
-      ...(scopedSubIds !== undefined ? { subscriptionIds: scopedSubIds } : {}),
-    }).catch((err) => ({
-      dispatchedCount: 0,
-      failedCount: 1,
-      error: String(err?.message || err || 'Retry failed'),
-    }));
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const drainResult =
+      missingTargetId && scopedSubIds === undefined
+        ? {
+            dispatchedCount: 0,
+            failedCount: 0,
+            waitingTargetCount: 0,
+            retriedCount: 0,
+            deferredCount: 0,
+            skipped: true,
+          }
+        : await drainChannelInbox(db, cfg, {
+            subscriptionId: singleSubId,
+            ...(scopedSubIds !== undefined ? { subscriptionIds: scopedSubIds } : {}),
+          }).catch((err) => ({
+            dispatchedCount: 0,
+            failedCount: 1,
+            error: String(err?.message || err || 'Retry failed'),
+          }));
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       resetCount,
       drainResult,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      dispatchEnabled: latestCfg.dispatchEnabled === true,
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );
@@ -1755,13 +2125,9 @@ registerUiAction(
     const db = getSharedDb();
     const cfg = loadConfig();
     const dismissed = db.dismissChannelInboxItem(args.id) > 0;
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       dismissed,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, cfg, extra),
     });
   }
 );
@@ -1792,33 +2158,32 @@ registerUiAction(
       oauthRedirectUri: args?.oauthRedirectUri,
       clear: Boolean(args?.clear),
     });
-    let savedCfg = cfg;
+    let savedCfg = loadConfig();
     if (args?.oauthRedirectUri !== undefined) {
-      savedCfg = saveConfig({
-        ...cfg,
-        channelFactoryMeta: {
-          ...(cfg.channelFactoryMeta || {}),
-          slack: {
-            ...(cfg.channelFactoryMeta?.slack || {}),
-            oauthRedirectUri: res.oauthRedirectUri || '',
+      savedCfg = await withConfigLock(async () => {
+        const latestCfg = loadConfig();
+        return saveConfig({
+          ...latestCfg,
+          channelFactoryMeta: {
+            ...(latestCfg.channelFactoryMeta || {}),
+            slack: {
+              ...(latestCfg.channelFactoryMeta?.slack || {}),
+              oauthRedirectUri: res.oauthRedirectUri || '',
+            },
           },
-        },
+        });
       });
     }
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       appFactory: res.summary,
       cleared: res.cleared,
-      state: buildUiState(db, savedCfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, savedCfg, extra),
     });
   }
 );
 
 async function buildFactoryReauthResponse({ db, cfg, extra, err, fields = {} }) {
-  const workspaceContext = await detectWorkspaceContext(db, { extra });
+  const latestCfg = cfg || loadConfig();
   return jsonToolResponse({
     duplicate: false,
     mode: 'factory_reauth_required',
@@ -1829,10 +2194,7 @@ async function buildFactoryReauthResponse({ db, cfg, extra, err, fields = {} }) 
       err?.message ||
       'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌',
     ...fields,
-    state: buildUiState(db, cfg, {
-      currentConversationId: extractCallConversationId(extra),
-      workspaceContext,
-    }),
+    state: await buildStateForCall(db, latestCfg, extra),
   });
 }
 
@@ -1851,6 +2213,7 @@ registerUiAction(
       manualInstall: z.boolean().optional(),
       autoOpenBrowser: z.boolean().optional(),
       configRefreshToken: z.string().optional(),
+      subscriptionId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -1858,6 +2221,7 @@ registerUiAction(
     const db = getSharedDb();
     const cfg = loadConfig();
     const incomingRefreshToken = String(args.configRefreshToken || '').trim();
+    let refreshTokenSaved = false;
     if (incomingRefreshToken) {
       try {
         await saveSlackAppFactory({
@@ -1865,9 +2229,10 @@ registerUiAction(
           cfg,
           configRefreshToken: incomingRefreshToken,
         });
+        refreshTokenSaved = true;
       } catch (err) {
-        if (isTerminalSlackRefreshError(err)) {
-          return buildFactoryReauthResponse({ db, cfg, extra, err });
+        if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
+          return buildFactoryReauthResponse({ db, cfg: loadConfig(), extra, err });
         }
         throw err;
       }
@@ -1875,14 +2240,11 @@ registerUiAction(
     if (!args.allowDuplicate) {
       const existingAccount = findDuplicateSlackAccount(cfg, args.botName);
       if (existingAccount) {
-        const workspaceContext = await detectWorkspaceContext(db, { extra });
         return jsonToolResponse({
           duplicate: true,
+          refreshTokenSaved,
           existingAccount,
-          state: buildUiState(db, cfg, {
-            currentConversationId: extractCallConversationId(extra),
-            workspaceContext,
-          }),
+          state: await buildStateForCall(db, loadConfig(), extra),
         });
       }
     }
@@ -1901,26 +2263,44 @@ registerUiAction(
         redirectUri,
       });
     } catch (err) {
-      if (isTerminalSlackRefreshError(err)) {
-        return buildFactoryReauthResponse({ db, cfg, extra, err });
+      if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
+        return buildFactoryReauthResponse({ db, cfg: loadConfig(), extra, err });
+      }
+      if (refreshTokenSaved) {
+        return jsonToolResponse({
+          duplicate: false,
+          mode: 'create_error',
+          refreshTokenSaved: true,
+          errorCode: String(err?.slackError || '').trim(),
+          errorMessage: err?.message || String(err),
+          state: await buildStateForCall(db, loadConfig(), extra),
+        });
       }
       throw err;
     }
 
     let mode = 'manual_install';
     let oauthStatus = null;
+    let oauthError = '';
     if (redirectUri) {
-      oauthStatus = await slackOAuthManager.start({
-        clientId: created.clientId,
-        clientSecret: created.clientSecret,
-        appId: created.appId,
-        botName: created.botName,
-        label: String(args.label || '').trim(),
-        socketMode: Boolean(args.socketMode),
-        redirectUri,
-        existingAccountRecordId: '',
-      });
-      mode = 'oauth';
+      try {
+        oauthStatus = await slackOAuthManager.start({
+          clientId: created.clientId,
+          clientSecret: created.clientSecret,
+          appId: created.appId,
+          botName: created.botName,
+          label: String(args.label || '').trim(),
+          socketMode: Boolean(args.socketMode),
+          subscriptionId: String(args.subscriptionId || '').trim(),
+          redirectUri,
+          existingAccountRecordId: '',
+        });
+        mode = 'oauth';
+      } catch (err) {
+        mode = 'manual_install';
+        oauthStatus = null;
+        oauthError = err?.message || String(err);
+      }
     }
 
     const targetUrl = oauthStatus?.authorizeUrl || created.installPageUrl || '';
@@ -1931,7 +2311,6 @@ registerUiAction(
         ? await openInSystemBrowser(targetUrl)
         : false;
 
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       duplicate: false,
       reusedPending: Boolean(created.reusedPending),
@@ -1942,11 +2321,10 @@ registerUiAction(
       installPageUrl: created.installPageUrl,
       socketTokenPageUrl: created.socketTokenPageUrl,
       oauthStatus,
+      ...(oauthError ? { oauthError } : {}),
+      refreshTokenSaved,
       browserOpened: Boolean(browserOpened),
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, loadConfig(), extra),
     });
   }
 );
@@ -1962,7 +2340,8 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
+    const db = getSharedDb();
     const cfg = loadConfig();
     const acct = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
     if (!acct) {
@@ -1976,8 +2355,33 @@ registerUiAction(
     if (!secret) {
       throw new Error('渠道凭证不存在，请重新连接 Bot');
     }
-    const result = await provider.joinConversation(secret, { channelId: args.channelId });
-    return jsonToolResponse(result);
+    let result;
+    try {
+      result = await provider.joinConversation(secret, { channelId: args.channelId });
+    } catch (err) {
+      if (err?.slackError === 'missing_scope' || String(err?.message || '').includes('missing_scope')) {
+        return jsonToolResponse(
+          {
+            ok: false,
+            slackError: 'missing_scope',
+            needed: String(err?.needed || 'channels:join'),
+            error: err?.message || 'Slack Bot 权限不足 (missing_scope)',
+          },
+          err?.message || 'missing_scope'
+        );
+      }
+      throw err;
+    }
+    clearAccountRuntimeErrors(db, cfg, acct.id, {
+      channelId: args.channelId,
+      keepRuntimeEntry: true,
+    });
+    await refreshSlackAccountScopes(cfg, acct.id, provider, secret);
+    const latestCfg = loadConfig();
+    return jsonToolResponse({
+      ...result,
+      state: await buildStateForCall(db, latestCfg, extra),
+    });
   }
 );
 
@@ -1989,6 +2393,8 @@ registerUiAction(
       'App-only tool to patch missing Bot scopes via apps.manifest.update and trigger in-place OAuth or reinstall.',
     inputSchema: {
       accountId: z.string().min(1),
+      appId: z.string().optional(),
+      subscriptionId: z.string().optional(),
       configRefreshToken: z.string().optional(),
       manualInstall: z.boolean().optional(),
       autoOpenBrowser: z.boolean().optional(),
@@ -2009,24 +2415,10 @@ registerUiAction(
       throw new Error('缺少 Slack Bot Token，请重新连接 Bot');
     }
 
-    const appId = await discoverSlackBotAppId({
-      botToken: secret.botToken,
-      botId: acct.botId,
-      appId: acct.appId || secret.appId || '',
-    });
-    if (!appId) {
-      throw new Error(
-        '未能识别该 Bot 对应的 Slack App ID，请前往 api.slack.com/apps 手动补充缺失权限后重新连接。'
-      );
-    }
-
-    if (appId !== acct.appId || appId !== secret.appId) {
-      setChannelSecret(acct.id, { ...secret, appId });
-      const { config: patchedCfg } = upsertChannelAccount(cfg, { ...acct, appId });
-      cfg = saveConfig(patchedCfg);
-    }
-
-    const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
+    const preAppId = String(args.appId || acct.appId || secret.appId || '').trim();
+    const preInstallPageUrl = preAppId
+      ? `https://api.slack.com/apps/${encodeURIComponent(preAppId)}/oauth`
+      : 'https://api.slack.com/apps';
     const incomingRefreshToken = String(args.configRefreshToken || '').trim();
     let refreshTokenSaved = false;
     if (incomingRefreshToken) {
@@ -2038,18 +2430,18 @@ registerUiAction(
         });
         refreshTokenSaved = true;
       } catch (err) {
-        if (isTerminalSlackRefreshError(err)) {
+        if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
           const gap = computeSlackScopeGap(acct.scopes);
           return buildFactoryReauthResponse({
             db,
-            cfg,
+            cfg: loadConfig(),
             extra,
             err,
             fields: {
               updated: false,
               addedScopes: gap?.missing || [],
-              appId,
-              installPageUrl,
+              appId: preAppId,
+              installPageUrl: preInstallPageUrl,
               browserOpened: false,
             },
           });
@@ -2058,6 +2450,31 @@ registerUiAction(
       }
     }
 
+    const appIdLookup = await discoverSlackBotAppIdResult({
+      botToken: secret.botToken,
+      botId: acct.botId,
+      appId: preAppId,
+    });
+    const appId = String(appIdLookup?.appId || '').trim();
+    if (!appId) {
+      const gap = computeSlackScopeGap(acct.scopes);
+      return jsonToolResponse({
+        mode: 'app_not_found',
+        updated: false,
+        refreshTokenSaved,
+        appId: '',
+        installPageUrl: 'https://api.slack.com/apps',
+        addedScopes: gap?.missing || [],
+        browserOpened: false,
+        errorCode: String(appIdLookup?.errorCode || 'app_id_not_found'),
+        errorMessage:
+          appIdLookup?.errorMessage ||
+          '未能识别该 Bot 对应的 Slack App ID，请前往 api.slack.com/apps 手动补充缺失权限后重新连接。',
+        state: await buildStateForCall(db, loadConfig(), extra),
+      });
+    }
+
+    const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
     const factorySummary = getSafeSlackAppFactorySummary({ db, cfg });
     if (!factorySummary.configured) {
       const gap = computeSlackScopeGap(acct.scopes);
@@ -2067,19 +2484,16 @@ registerUiAction(
         process.env.GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN !== '1'
           ? await openInSystemBrowser(installPageUrl)
           : false;
-      const workspaceContext = await detectWorkspaceContext(db, { extra });
       return jsonToolResponse({
         mode: 'manual_install',
         factoryMissing: true,
         updated: false,
+        refreshTokenSaved,
         addedScopes: gap?.missing || [],
         appId,
         installPageUrl,
         browserOpened: Boolean(browserOpened),
-        state: buildUiState(db, cfg, {
-          currentConversationId: extractCallConversationId(extra),
-          workspaceContext,
-        }),
+        state: await buildStateForCall(db, loadConfig(), extra),
       });
     }
 
@@ -2097,11 +2511,11 @@ registerUiAction(
         redirectUri: clientId && clientSecret && redirectUri ? redirectUri : '',
       });
     } catch (err) {
-      if (isTerminalSlackRefreshError(err)) {
+      if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
         const gap = computeSlackScopeGap(acct.scopes);
         return buildFactoryReauthResponse({
           db,
-          cfg,
+          cfg: loadConfig(),
           extra,
           err,
           fields: {
@@ -2121,7 +2535,6 @@ registerUiAction(
         /\b(app_not_found|invalid_app_id)\b/i.test(errMsg);
       if (isAppNotFound) {
         const gap = computeSlackScopeGap(acct.scopes);
-        const workspaceContext = await detectWorkspaceContext(db, { extra });
         return jsonToolResponse({
           mode: 'app_not_found',
           updated: false,
@@ -2132,15 +2545,11 @@ registerUiAction(
           browserOpened: false,
           errorCode: errCode || 'app_not_found',
           errorMessage: errMsg,
-          state: buildUiState(db, cfg, {
-            currentConversationId: extractCallConversationId(extra),
-            workspaceContext,
-          }),
+          state: await buildStateForCall(db, loadConfig(), extra),
         });
       }
       if (refreshTokenSaved) {
         const gap = computeSlackScopeGap(acct.scopes);
-        const workspaceContext = await detectWorkspaceContext(db, { extra });
         return jsonToolResponse({
           mode: 'manifest_error',
           updated: false,
@@ -2151,29 +2560,44 @@ registerUiAction(
           browserOpened: false,
           errorCode: errCode || 'manifest_error',
           errorMessage: errMsg,
-          state: buildUiState(db, cfg, {
-            currentConversationId: extractCallConversationId(extra),
-            workspaceContext,
-          }),
+          state: await buildStateForCall(db, loadConfig(), extra),
         });
       }
       throw err;
     }
 
+    if (appId !== acct.appId || appId !== secret.appId) {
+      setChannelSecret(acct.id, { ...secret, appId });
+      cfg = await withConfigLock(async () => {
+        const latestCfg = loadConfig();
+        const latestAcct = (latestCfg.channelAccounts || []).find((a) => a.id === acct.id) || acct;
+        const { config: patchedCfg } = upsertChannelAccount(latestCfg, { ...latestAcct, appId });
+        return saveConfig(patchedCfg);
+      });
+    }
+
     let mode = 'manual_install';
     let oauthStatus = null;
+    let oauthError = '';
     if (redirectUri && clientId && clientSecret) {
-      oauthStatus = await slackOAuthManager.start({
-        clientId,
-        clientSecret,
-        appId,
-        botName: acct.accountName || acct.label || 'Control',
-        label: acct.label || '',
-        socketMode: acct.transportMode === 'socket',
-        redirectUri,
-        existingAccountRecordId: acct.id,
-      });
-      mode = 'oauth';
+      try {
+        oauthStatus = await slackOAuthManager.start({
+          clientId,
+          clientSecret,
+          appId,
+          botName: acct.accountName || acct.label || 'Control',
+          label: acct.label || '',
+          socketMode: acct.transportMode === 'socket',
+          subscriptionId: String(args.subscriptionId || '').trim(),
+          redirectUri,
+          existingAccountRecordId: acct.id,
+        });
+        mode = 'oauth';
+      } catch (err) {
+        mode = 'manual_install';
+        oauthStatus = null;
+        oauthError = err?.message || String(err);
+      }
     }
 
     const targetUrl = oauthStatus?.authorizeUrl || installPageUrl || '';
@@ -2184,7 +2608,6 @@ registerUiAction(
         ? await openInSystemBrowser(targetUrl)
         : false;
 
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       mode,
       factoryMissing: false,
@@ -2193,11 +2616,10 @@ registerUiAction(
       appId,
       installPageUrl,
       oauthStatus,
+      ...(oauthError ? { oauthError } : {}),
+      refreshTokenSaved,
       browserOpened: Boolean(browserOpened),
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, loadConfig(), extra),
     });
   }
 );
@@ -2217,13 +2639,9 @@ registerUiAction(
     const cfg = loadConfig();
     const oauthStatus =
       args?.action === 'cancel' ? slackOAuthManager.cancel() : slackOAuthManager.getStatus();
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       oauthStatus,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, cfg, extra),
     });
   }
 );
@@ -2274,7 +2692,7 @@ registerUiAction(
   },
   async (args) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
+    let cfg = loadConfig();
     const sub = (cfg.subscriptions || []).find((s) => s.id === String(args.subscriptionId || '').trim());
     if (!sub) {
       throw new Error(`未找到角色订阅：${args.subscriptionId}`);
@@ -2284,7 +2702,7 @@ registerUiAction(
       throw new Error(`角色「${sub.name}」尚未启用外部沟通渠道`);
     }
 
-    const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId) || null;
+    let account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId) || null;
     const targetChannel = String(args.channelId || ch.channelId || '').trim();
     const threadId = String(args.threadId || '').trim();
     const query = String(args.query || '').trim();
@@ -2302,6 +2720,15 @@ registerUiAction(
         });
       } catch (err) {
         syncWarning = err?.message || String(err);
+      }
+      const provider = getChannelProvider(ch.provider);
+      const secret = getChannelSecret(ch.accountId);
+      if (provider && secret) {
+        const refreshedCfg = await refreshSlackAccountScopes(cfg, ch.accountId, provider, secret);
+        if (refreshedCfg) {
+          cfg = refreshedCfg;
+          account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId) || account;
+        }
       }
     }
 
@@ -2554,22 +2981,22 @@ registerUiAction(
       });
     } catch (err) {
       if (!lacksFileWriteScope(files, err)) throw err;
+      const latestCfg = loadConfig();
       return jsonToolResponse({
         ok: false,
         missingScope: true,
         neededScope: 'files:write',
         error: '当前 Bot 缺少 files:write 权限，附件和文字未发出。请前往渠道设置一键补齐权限。',
+        state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
       });
     }
 
+    const latestCfg = loadConfig();
     return jsonToolResponse({
       ok: true,
       pending: Boolean(res.pending),
       sent: res,
-      state: buildUiState(db, cfg, {
-        currentConversationId: extractCallConversationId(extra),
-        workspaceContext,
-      }),
+      state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
     });
   }
 );

@@ -107,7 +107,11 @@ export function ScopeFixControls({
   const selectedAccount = ctl.selectedAccount;
   if (!selectedAccount) return null;
 
-  const showReauthWaiting = ctl.oauthWaiting && ctl.oauthStatus?.authorizeUrl && ctl.editing !== 'bot';
+  const showReauthWaiting =
+    ctl.oauthWaiting &&
+    Boolean(ctl.oauthStatus?.existingAccountRecordId) &&
+    ctl.oauthStatus?.authorizeUrl &&
+    ctl.editing !== 'bot';
   const showManualUpgrade =
     ctl.upgradeManualApp &&
     (!ctl.upgradeManualApp.appId ||
@@ -216,7 +220,7 @@ export function ScopeFixControls({
             onClick={() =>
               void ctl.handleSaveManualAccount({
                 accountRecordId: selectedAccount.id,
-                appId: manual.appId || selectedAccount.appId,
+                appId: manual.fromAppNotFound ? '' : manual.appId || selectedAccount.appId,
                 botToken: ctl.upgradeBotTokenInput,
               })
             }
@@ -265,10 +269,11 @@ export function ScopeFixControls({
             onClick={() => {
               ctl.setUpgradeAppMissing(null);
               ctl.setUpgradeManualApp({
-                appId: missing.appId,
-                installPageUrl: missing.installPageUrl || 'https://api.slack.com/apps',
+                appId: '',
+                installPageUrl: 'https://api.slack.com/apps',
                 factoryMissing: true,
                 manualReason: 'factory_expired',
+                fromAppNotFound: true,
                 addedScopes: missing.addedScopes,
               });
               ctl.setUpgradeBotTokenInput('');
@@ -374,13 +379,65 @@ export function IssueRow({ ctl }: IssueRowProps) {
   }
 
   if (issue.kind === 'connection') {
+    const isChannelOrMembershipError = /channel_not_found|not_in_channel/i.test(issue.text);
+    const isNotMember = Boolean(
+      !ctl.showManualChannel && ctl.selectedTargetObj && !ctl.selectedTargetObj.isMember
+    );
+    const botHandle = ctl.selectedAccount?.accountName || 'Control';
+    const showPublicJoin =
+      isNotMember && ctl.selectedTargetObj?.kind !== 'private_channel';
+    const showInviteCopy =
+      isChannelOrMembershipError ||
+      (isNotMember && ctl.selectedTargetObj?.kind === 'private_channel');
+
     return (
       <div className="space-y-1.5">
         <Alert variant="destructive">
           <AlertCircle />
-          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-            <span className="min-w-0 flex-1">{issue.text}</span>
-            <div className="flex items-center gap-1.5">
+          <AlertDescription className="space-y-2">
+            <div className="space-y-1">
+              <div>{issue.text}</div>
+              {isChannelOrMembershipError && (
+                <div className="text-[11px] opacity-90">
+                  若刚更换或重建了 Bot，私有频道需在 Slack 内重新邀请该 Bot，或切换/新建频道
+                </div>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {showPublicJoin && (
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={ctl.joiningChannel || ctl.loadingTargets}
+                  onClick={() => void ctl.handleJoinChannel()}
+                >
+                  <UserPlus className="h-3 w-3" />
+                  <span>{ctl.joiningChannel ? '加入中...' : '让 Bot 加入'}</span>
+                </Button>
+              )}
+              {showInviteCopy && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void ctl.handleCopyInvite(botHandle)}
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>
+                    {ctl.copiedInvite ? '已复制' : `复制 /invite @${botHandle} 命令`}
+                  </span>
+                </Button>
+              )}
+              {isChannelOrMembershipError && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => ctl.setEditing('channel')}
+                >
+                  切换 / 新建频道
+                </Button>
+              )}
               {ctl.effectiveScopeGap && (
                 <Button
                   type="button"

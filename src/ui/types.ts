@@ -113,6 +113,7 @@ export interface SlackScopeGap {
 
 export interface SlackOAuthStatus {
   status: 'idle' | 'waiting' | 'exchanging' | 'succeeded' | 'failed' | 'expired' | 'cancelled' | string;
+  subscriptionId?: string;
   appId: string;
   botName: string;
   label: string;

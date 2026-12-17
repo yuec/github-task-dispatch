@@ -13,6 +13,7 @@ interface AppHeaderProps {
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
   busyMsg: string;
+  dispatchToggling?: boolean;
   highlightDispatch?: boolean;
   alertCount: number;
   onSelectRepo: (repo: string) => void;
@@ -29,6 +30,7 @@ export function AppHeader({
   activeRepo,
   activeSubs,
   busyMsg,
+  dispatchToggling = false,
   highlightDispatch = false,
   alertCount,
   onSelectRepo,
@@ -80,12 +82,14 @@ export function AppHeader({
           {activeSubs.length > 0 && (
             <label
               className={cn(
-                'inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors',
+                'inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors',
+                dispatchToggling ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
                 highlightDispatch && 'bg-primary/10 ring-1 ring-primary/50'
               )}
             >
               <Switch
                 checked={state.config.dispatchEnabled}
+                disabled={dispatchToggling}
                 onCheckedChange={onToggleDispatch}
                 className="h-4 w-7 [&>span]:h-3 [&>span]:w-3 [&>span]:data-[state=checked]:translate-x-3"
               />

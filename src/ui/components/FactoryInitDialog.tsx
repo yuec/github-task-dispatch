@@ -50,8 +50,15 @@ export function FactoryInitDialog({
 
   const userEditedPathRef = React.useRef(Boolean(initialLocalPath));
   const lastLoadedPathRef = React.useRef<string | null>(null);
+  const previewReqIdRef = React.useRef(0);
+  const latestInitialLocalPathRef = React.useRef(initialLocalPath);
+  latestInitialLocalPathRef.current = initialLocalPath;
+  const latestHasExistingSubsRef = React.useRef(hasExistingSubs);
+  latestHasExistingSubsRef.current = hasExistingSubs;
 
   const loadPreview = React.useCallback(async () => {
+    if (!repo) return;
+    const reqId = ++previewReqIdRef.current;
     setLoadingPreview(true);
     setModalError('');
     try {
@@ -65,6 +72,7 @@ export function FactoryInitDialog({
         replaceExisting,
         dryRun: true,
       });
+      if (reqId !== previewReqIdRef.current) return;
       const initRes = res?.initResult || null;
       setPreview(initRes);
       if (!userEditedPathRef.current && initRes?.localPath && initRes.localPath !== localPath) {
@@ -75,9 +83,12 @@ export function FactoryInitDialog({
         setAutoDetectedPath(true);
       }
     } catch (err: any) {
+      if (reqId !== previewReqIdRef.current) return;
       setModalError(err?.message || '加载预览失败');
     } finally {
-      setLoadingPreview(false);
+      if (reqId === previewReqIdRef.current) {
+        setLoadingPreview(false);
+      }
     }
   }, [callUiTool, repo, localPath, syncLabels, writeScaffold, overwrite, replaceExisting]);
 
@@ -170,7 +181,23 @@ export function FactoryInitDialog({
 
   const [step, setStep] = React.useState<0 | 1>(0);
   React.useEffect(() => {
+    previewReqIdRef.current += 1;
+    const nextPath = latestInitialLocalPathRef.current;
+    const nextHasSubs = latestHasExistingSubsRef.current;
+    setLocalPath(nextPath);
+    setSyncLabels(true);
+    setWriteScaffold(true);
+    setOverwrite(false);
+    setReplaceExisting(nextHasSubs);
+    setPreview(null);
+    setLoadingPreview(false);
+    setSubmitting(false);
+    setPickingDir(false);
+    setAutoDetectedPath(Boolean(nextPath));
+    setModalError('');
     setStep(0);
+    userEditedPathRef.current = Boolean(nextPath);
+    lastLoadedPathRef.current = null;
   }, [repo]);
 
   return (

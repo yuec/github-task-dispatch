@@ -151,6 +151,9 @@ export function ChannelMessagesView({
   const wasNearBottomRef = React.useRef<boolean>(true);
   const prevLastMsgIdRef = React.useRef<string>('');
   const initialSyncedChannelsRef = React.useRef<Set<string>>(new Set());
+  const loadGenRef = React.useRef<number>(0);
+  const prevMissingFilesReadRef = React.useRef<Map<string, boolean>>(new Map());
+  const prevAccountScopesRef = React.useRef<Map<string, string>>(new Map());
 
   const loadQueueRef = React.useRef<
     Array<{
@@ -207,15 +210,19 @@ export function ChannelMessagesView({
     channelMeta.channelId || selectedSub?.humanChannel?.channelId || '';
   const effectiveChannelName =
     channelMeta.channelName || selectedSub?.humanChannel?.channelName || effectiveChannelId;
-  const effectiveScopeGap =
-    channelMeta.scopeGap || (selectedAccount ? channelScopeGaps[selectedAccount.id] || null : null);
+  const effectiveScopeGap = selectedAccount
+    ? channelScopeGaps[selectedAccount.id] || null
+    : channelMeta.scopeGap;
   const hasSelectedChannel = Boolean(effectiveChannelId);
+  const missingFilesRead = Boolean(effectiveScopeGap?.missing?.includes('files:read'));
 
   React.useEffect(() => {
-    if (!requestedThread || !channelSubs.some((s) => s.id === requestedThread.subscriptionId)) {
+    if (!requestedThread) return;
+    const targetSub = channelSubs.find((s) => s.id === requestedThread.subscriptionId);
+    if (!targetSub) {
+      onConsumeRequestedThread?.();
       return;
     }
-    const targetSub = channelSubs.find((s) => s.id === requestedThread.subscriptionId)!;
     setSelectedSubId(targetSub.id);
     setActiveThread({
       subscriptionId: targetSub.id,
@@ -230,6 +237,13 @@ export function ChannelMessagesView({
     onConsumeRequestedThread?.();
   }, [requestedThread, channelSubs, onConsumeRequestedThread]);
 
+  React.useEffect(() => {
+    if (!activeThread) return;
+    if (!channelSubs.some((s) => s.id === activeThread.subscriptionId)) {
+      setActiveThread(null);
+    }
+  }, [activeThread, channelSubs]);
+
   const drainAttachmentQueue = React.useCallback(() => {
     while (
       inFlightCountRef.current < MAX_CONCURRENT_ATTACHMENT_LOADS &&
@@ -237,19 +251,25 @@ export function ChannelMessagesView({
     ) {
       const nextJob = loadQueueRef.current.shift()!;
       const fileId = nextJob.att.id;
-      if (inFlightIdsRef.current.has(fileId)) continue;
-      inFlightIdsRef.current.add(fileId);
+      const previewKey = `${nextJob.subscriptionId}::${fileId}`;
+      if (inFlightIdsRef.current.has(previewKey)) continue;
+      inFlightIdsRef.current.add(previewKey);
       inFlightCountRef.current += 1;
 
-      setPreviews((prev) => ({
-        ...prev,
-        [fileId]: {
-          ...(prev[fileId] || { fileId }),
-          fileId,
-          loading: true,
-          error: undefined,
-        },
-      }));
+      setPreviews((prev) => {
+        const next = {
+          ...prev,
+          [previewKey]: {
+            ...(prev[previewKey] || { fileId }),
+            fileId,
+            loading: true,
+            missingScope: undefined,
+            error: undefined,
+          },
+        };
+        previewsRef.current = next;
+        return next;
+      });
 
       void callUiTool('ui_channel_read_attachment', {
         subscriptionId: nextJob.subscriptionId,
@@ -259,49 +279,50 @@ export function ChannelMessagesView({
         refresh: nextJob.refresh,
       })
         .then((res) => {
-          if (res?.missingScope) {
-            setPreviews((prev) => ({
+          setPreviews((prev) => {
+            const nextEntry: ChannelAttachmentPreview = res?.missingScope
+              ? {
+                  fileId,
+                  loading: false,
+                  loaded: true,
+                  missingScope: true,
+                  error: res.error || '缺少 files:read 权限',
+                }
+              : {
+                  fileId,
+                  loading: false,
+                  loaded: true,
+                  name: res?.name || nextJob.att.name,
+                  mimeType: res?.mimeType || nextJob.att.mimeType,
+                  size: Number(res?.size ?? nextJob.att.size ?? 0),
+                  isImage: Boolean(res?.isImage ?? nextJob.att.isImage),
+                  localPath: res?.localPath || '',
+                  inlineImage: Boolean(res?.inlineImage),
+                  dataUrl: res?.dataUrl || '',
+                  tooLarge: Boolean(nextJob.att.isImage && !res?.inlineImage),
+                };
+            const next = { ...prev, [previewKey]: nextEntry };
+            previewsRef.current = next;
+            return next;
+          });
+        })
+        .catch((err: any) => {
+          setPreviews((prev) => {
+            const next = {
               ...prev,
-              [fileId]: {
+              [previewKey]: {
                 fileId,
                 loading: false,
                 loaded: true,
-                missingScope: true,
-                error: res.error || '缺少 files:read 权限',
+                error: err?.message || '下载附件失败',
               },
-            }));
-            return;
-          }
-          setPreviews((prev) => ({
-            ...prev,
-            [fileId]: {
-              fileId,
-              loading: false,
-              loaded: true,
-              name: res?.name || nextJob.att.name,
-              mimeType: res?.mimeType || nextJob.att.mimeType,
-              size: Number(res?.size ?? nextJob.att.size ?? 0),
-              isImage: Boolean(res?.isImage ?? nextJob.att.isImage),
-              localPath: res?.localPath || '',
-              inlineImage: Boolean(res?.inlineImage),
-              dataUrl: res?.dataUrl || '',
-              tooLarge: Boolean(nextJob.att.isImage && !res?.inlineImage),
-            },
-          }));
-        })
-        .catch((err: any) => {
-          setPreviews((prev) => ({
-            ...prev,
-            [fileId]: {
-              fileId,
-              loading: false,
-              loaded: true,
-              error: err?.message || '下载附件失败',
-            },
-          }));
+            };
+            previewsRef.current = next;
+            return next;
+          });
         })
         .finally(() => {
-          inFlightIdsRef.current.delete(fileId);
+          inFlightIdsRef.current.delete(previewKey);
           inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
           drainAttachmentQueue();
         });
@@ -310,14 +331,22 @@ export function ChannelMessagesView({
 
   const handleLoadAttachment = React.useCallback(
     (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh = false) => {
-      if (!selectedSub || !att?.id) return;
-      if (!refresh && inFlightIdsRef.current.has(att.id)) return;
+      const targetSubId = msg.subscription_id || selectedSub?.id || '';
+      if (!targetSubId || !att?.id) return;
+      const previewKey = `${targetSubId}::${att.id}`;
+      if (!refresh && inFlightIdsRef.current.has(previewKey)) return;
       if (refresh) {
-        loadQueueRef.current = loadQueueRef.current.filter((j) => j.att.id !== att.id);
+        loadQueueRef.current = loadQueueRef.current.filter(
+          (j) => `${j.subscriptionId}::${j.att.id}` !== previewKey
+        );
       }
-      if (!loadQueueRef.current.some((j) => j.att.id === att.id)) {
+      if (
+        !loadQueueRef.current.some(
+          (j) => `${j.subscriptionId}::${j.att.id}` === previewKey
+        )
+      ) {
         loadQueueRef.current.push({
-          subscriptionId: selectedSub.id,
+          subscriptionId: targetSubId,
           att,
           msg,
           refresh,
@@ -332,9 +361,10 @@ export function ChannelMessagesView({
     (list: ChannelMessageItem[]) => {
       if (!selectedSub) return;
       for (const msg of list) {
+        const targetSubId = msg.subscription_id || selectedSub.id;
         for (const att of msg.attachments || []) {
           if (!att.isImage || att.size > AUTO_IMAGE_PREVIEW_MAX_BYTES) continue;
-          const existing = previewsRef.current[att.id];
+          const existing = previewsRef.current[`${targetSubId}::${att.id}`];
           if (existing?.loading || existing?.loaded || existing?.missingScope) continue;
           handleLoadAttachment(att, msg, false);
         }
@@ -343,19 +373,72 @@ export function ChannelMessagesView({
     [selectedSub, handleLoadAttachment]
   );
 
+  const clearMissingScopePreviewsForSub = React.useCallback((subId: string) => {
+    if (!subId) return false;
+    const prefix = `${subId}::`;
+    let clearedAny = false;
+    const prev = previewsRef.current;
+    const next: Record<string, ChannelAttachmentPreview> = {};
+    for (const [k, v] of Object.entries(prev)) {
+      if (k.startsWith(prefix) && v?.missingScope) {
+        clearedAny = true;
+        continue;
+      }
+      next[k] = v;
+    }
+    if (clearedAny) {
+      previewsRef.current = next;
+      setPreviews(next);
+    }
+    return clearedAny;
+  }, []);
+
+  React.useEffect(() => {
+    if (!selectedSub) return;
+    const subId = selectedSub.id;
+    const prevMissing = prevMissingFilesReadRef.current.get(subId);
+    const scopesKey = selectedAccount
+      ? [...(selectedAccount.scopes || [])].sort().join(',')
+      : '';
+    const prevScopes = prevAccountScopesRef.current.get(subId);
+
+    prevMissingFilesReadRef.current.set(subId, missingFilesRead);
+    prevAccountScopesRef.current.set(subId, scopesKey);
+
+    if (missingFilesRead) return;
+    const recoveredFromMissing = prevMissing === true;
+    const scopesChanged = prevScopes !== undefined && prevScopes !== scopesKey;
+    if (!recoveredFromMissing && !scopesChanged) return;
+
+    const clearedAny = clearMissingScopePreviewsForSub(subId);
+    if (clearedAny && messages.length > 0) {
+      ensurePreviews(messages);
+    }
+  }, [
+    selectedSub,
+    selectedAccount,
+    missingFilesRead,
+    messages,
+    clearMissingScopePreviewsForSub,
+    ensurePreviews,
+  ]);
+
   const loadMessages = React.useCallback(
     async (refresh: boolean, showSkeleton = false) => {
       if (!selectedSub || !selectedSub.humanChannel?.channelId) return null;
+      const reqGen = ++loadGenRef.current;
+      const reqSubId = selectedSub.id;
       if (showSkeleton) setLoading(true);
       if (refresh) setRefreshing(true);
       try {
         const res = await callUiTool('ui_channel_list_messages', {
-          subscriptionId: selectedSub.id,
+          subscriptionId: reqSubId,
           channelId: selectedSub.humanChannel?.channelId || '',
           query: debouncedQuery,
           limit: 80,
           refresh,
         });
+        if (reqGen !== loadGenRef.current) return null;
         const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
         const wrap = feedScrollRef.current;
         if (wrap) {
@@ -371,18 +454,35 @@ export function ChannelMessagesView({
           ),
           scopeGap: (res?.scopeGap as SlackScopeGap | null) || null,
         });
-        setSyncWarning(String(res?.syncWarning || ''));
+        if (refresh) {
+          setSyncWarning(String(res?.syncWarning || ''));
+          if (!missingFilesRead) {
+            clearMissingScopePreviewsForSub(reqSubId);
+          }
+        } else if (res?.syncWarning) {
+          setSyncWarning(String(res.syncWarning));
+        }
         ensurePreviews(list);
         return list;
       } catch (err: any) {
+        if (reqGen !== loadGenRef.current) return null;
         setSyncWarning(err?.message || '拉取消息失败');
         return null;
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqGen === loadGenRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [selectedSub, debouncedQuery, callUiTool, ensurePreviews]
+    [
+      selectedSub,
+      debouncedQuery,
+      callUiTool,
+      ensurePreviews,
+      missingFilesRead,
+      clearMissingScopePreviewsForSub,
+    ]
   );
 
   React.useEffect(() => {
@@ -394,6 +494,7 @@ export function ChannelMessagesView({
   }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.channelName]);
 
   React.useEffect(() => {
+    loadGenRef.current += 1;
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
     setMessages([]);
@@ -771,6 +872,7 @@ export function ChannelMessagesView({
       {/* Bottom Sticky Composer */}
       {effectiveChannelId && (
         <ChannelComposer
+          key={`${selectedSub.id}::${effectiveChannelId}::`}
           subscriptionId={selectedSub.id}
           channelId={effectiveChannelId}
           repo={repo}
@@ -836,46 +938,57 @@ export function ChannelMessagesView({
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 p-4">
-            {lightbox && previews[lightbox.att.id]?.dataUrl && (
-              <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md border border-border bg-muted/20 p-2">
-                <img
-                  src={previews[lightbox.att.id].dataUrl}
-                  alt={lightbox.att.name}
-                  className="max-h-[64vh] w-auto max-w-full rounded object-contain"
-                />
-              </div>
-            )}
-            {lightbox && previews[lightbox.att.id]?.localPath && (
-              <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-[11px]">
-                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
-                  {previews[lightbox.att.id].localPath}
-                </span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={async () => {
-                    const p = previews[lightbox.att.id]?.localPath || '';
-                    if (!p) return;
-                    try {
-                      await navigator.clipboard?.writeText(p);
-                      setCopiedLightboxPath(true);
-                      toast({ title: '已复制本地路径', description: p });
-                      setTimeout(() => setCopiedLightboxPath(false), 1800);
-                    } catch {
-                      toast({ variant: 'destructive', title: '复制失败', description: p });
-                    }
-                  }}
-                >
-                  {copiedLightboxPath ? (
-                    <Check className="h-3 w-3" />
-                  ) : (
-                    <Copy className="h-3 w-3" />
+            {(() => {
+              const lightboxPreview = lightbox
+                ? (lightbox.message.subscription_id
+                    ? previews[`${lightbox.message.subscription_id}::${lightbox.att.id}`]
+                    : undefined) ?? previews[lightbox.att.id]
+                : undefined;
+              return (
+                <>
+                  {lightbox && lightboxPreview?.dataUrl && (
+                    <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md border border-border bg-muted/20 p-2">
+                      <img
+                        src={lightboxPreview.dataUrl}
+                        alt={lightbox.att.name}
+                        className="max-h-[64vh] w-auto max-w-full rounded object-contain"
+                      />
+                    </div>
                   )}
-                  <span>{copiedLightboxPath ? '已复制' : '复制路径'}</span>
-                </Button>
-              </div>
-            )}
+                  {lightbox && lightboxPreview?.localPath && (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-[11px]">
+                      <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+                        {lightboxPreview.localPath}
+                      </span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={async () => {
+                          const p = lightboxPreview?.localPath || '';
+                          if (!p) return;
+                          try {
+                            await navigator.clipboard?.writeText(p);
+                            setCopiedLightboxPath(true);
+                            toast({ title: '已复制本地路径', description: p });
+                            setTimeout(() => setCopiedLightboxPath(false), 1800);
+                          } catch {
+                            toast({ variant: 'destructive', title: '复制失败', description: p });
+                          }
+                        }}
+                      >
+                        {copiedLightboxPath ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>{copiedLightboxPath ? '已复制' : '复制路径'}</span>
+                      </Button>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </DialogContent>
       </Dialog>

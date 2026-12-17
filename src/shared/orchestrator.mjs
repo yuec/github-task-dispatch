@@ -73,7 +73,7 @@ export async function evaluateAndDispatchRepo(
       const events = eventsByNumber.get(item.number) || [];
       const signals = signalsByNumber.get(item.number) || {};
       const transition = evaluateLabelTransition(db, subForEval, item, nowMs, {
-        commitEnter: cfg.dispatchEnabled === true,
+        commitEnter: false,
       });
 
       if (transition.exited || item.state !== 'open') {
@@ -90,6 +90,8 @@ export async function evaluateAndDispatchRepo(
           signals,
           triggerReason: transition.reason,
           baseEventKey: transition.eventKey,
+          isLabelTransition: true,
+          transitionEpoch: transition.epoch,
           summary: `${signals.stage || 'rule'} matched (${transition.reason})`,
         });
       } else if (matchesLabelCompoundRule(item, subForEval.rules) && queuedByNumber.has(item.number)) {
@@ -157,6 +159,7 @@ export async function evaluateAndDispatchRepo(
     );
 
     const multiSlot = targets.length > 1;
+    let shouldCommitEpoch = false;
     for (const target of targets) {
       const evKey =
         cand.exactEventKey ||
@@ -173,12 +176,33 @@ export async function evaluateAndDispatchRepo(
         execFn,
         notifyFn,
       });
+      if (
+        res.dispatched === true ||
+        res.status === 'sent' ||
+        res.status === 'notified' ||
+        res.status === 'pending_pane' ||
+        res.status === 'queued_busy' ||
+        res.status === 'already_processed' ||
+        (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0)
+      ) {
+        shouldCommitEpoch = true;
+      }
       dispatched.push({
         subscriptionId: cand.subscription.id,
         repo,
         number: cand.item.number,
         ...res,
       });
+    }
+    if (cand.isLabelTransition && shouldCommitEpoch) {
+      db.setLabelEpoch(
+        cand.subscription.id,
+        cand.item.repo,
+        cand.item.number,
+        'stage_rule',
+        { isActive: true, epoch: cand.transitionEpoch },
+        nowMs
+      );
     }
   }
 

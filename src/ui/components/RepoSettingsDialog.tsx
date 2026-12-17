@@ -319,9 +319,12 @@ export function RepoSettingsDialog({
                     variant="destructive"
                     onClick={async () => {
                       setDeleting(true);
+                      setErrorMsg('');
                       try {
                         await onDeleteRepo(repoConfig.repo);
                         onClose();
+                      } catch (err: any) {
+                        setErrorMsg(err?.message || '移除仓库失败');
                       } finally {
                         setDeleting(false);
                       }

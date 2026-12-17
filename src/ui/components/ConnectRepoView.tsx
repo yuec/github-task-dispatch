@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { FolderGit2, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, FolderGit2, RefreshCw, Search } from 'lucide-react';
 import type { RepoConfig, WorkspaceContext } from '@/types';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
@@ -30,6 +31,7 @@ interface ConnectRepoViewProps {
   ghRepos: GithubRepoSummary[];
   ghReposLoading: boolean;
   connectingRepo: string;
+  errorMsg?: string;
   onRefreshGithubRepos: () => void;
   onConnectRepo: (repo: string, localPath?: string) => void;
   isFirstRun?: boolean;
@@ -41,6 +43,7 @@ export function ConnectRepoView({
   ghRepos,
   ghReposLoading,
   connectingRepo,
+  errorMsg = '',
   onRefreshGithubRepos,
   onConnectRepo,
   isFirstRun = false,
@@ -165,76 +168,85 @@ export function ConnectRepoView({
         </Tooltip>
       </div>
 
-      {ghReposLoading ? (
-        <ItemGroup>
-          {[0, 1, 2].map((i) => (
-            <div key={i} className="flex items-center gap-3 px-3 py-2.5">
-              <Skeleton className="h-4 w-4 rounded" />
-              <div className="flex-1 space-y-1.5">
-                <Skeleton className="h-3.5 w-44" />
-                <Skeleton className="h-3 w-64" />
-              </div>
-              <Skeleton className="h-7 w-12" />
-            </div>
-          ))}
-        </ItemGroup>
-      ) : (
-        <div className="max-h-[340px] space-y-3 overflow-y-auto pr-0.5">
-          {showManualRow && (
-            <ItemGroup>
-              <Item>
-                <ItemMedia>
-                  <FolderGit2 className="h-3.5 w-3.5 text-primary" />
-                </ItemMedia>
-                <ItemContent>
-                  <ItemTitle>
-                    <span className="font-mono">{trimmedQuery}</span>
-                  </ItemTitle>
-                  <ItemDescription>手动输入仓库地址</ItemDescription>
-                </ItemContent>
-                <ItemActions>
-                  <Button
-                    size="sm"
-                    disabled={Boolean(connectingRepo)}
-                    onClick={() => onConnectRepo(trimmedQuery)}
-                  >
-                    {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
-                  </Button>
-                </ItemActions>
-              </Item>
-            </ItemGroup>
-          )}
-
-          {workspaceItem && (
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium text-muted-foreground">当前工作区</div>
-              <ItemGroup>{renderRepoRow(workspaceItem, !showManualRow)}</ItemGroup>
-            </div>
-          )}
-
-          {otherItems.length > 0 ? (
-            <div className="space-y-1.5">
-              {workspaceItem && (
-                <div className="text-xs font-medium text-muted-foreground">全部仓库</div>
-              )}
-              <ItemGroup>{otherItems.map((r) => renderRepoRow(r, false))}</ItemGroup>
-            </div>
-          ) : (
-            !workspaceItem &&
-            !showManualRow && (
-              <EmptyState
-                icon={<FolderGit2 className="h-7 w-7" />}
-                title={ghRepos.length === 0 ? '暂未读取到仓库列表' : '没有匹配的仓库'}
-                description={
-                  ghRepos.length === 0
-                    ? '请在上方直接输入 owner/name 后接入，或检查 gh CLI 登录状态。'
-                    : '换个关键词试试，或直接输入完整 owner/name。'
-                }
-              />
-            )
-          )}
-        </div>
+      {errorMsg && (
+        <Alert variant="destructive">
+          <AlertCircle />
+          <AlertDescription>{errorMsg}</AlertDescription>
+        </Alert>
       )}
+
+      <div className="max-h-[340px] space-y-3 overflow-y-auto pr-0.5">
+        {showManualRow && (
+          <ItemGroup>
+            <Item>
+              <ItemMedia>
+                <FolderGit2 className="h-3.5 w-3.5 text-primary" />
+              </ItemMedia>
+              <ItemContent>
+                <ItemTitle>
+                  <span className="font-mono">{trimmedQuery}</span>
+                </ItemTitle>
+                <ItemDescription>手动输入仓库地址</ItemDescription>
+              </ItemContent>
+              <ItemActions>
+                <Button
+                  size="sm"
+                  disabled={Boolean(connectingRepo)}
+                  onClick={() => onConnectRepo(trimmedQuery)}
+                >
+                  {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
+                </Button>
+              </ItemActions>
+            </Item>
+          </ItemGroup>
+        )}
+
+        {ghReposLoading ? (
+          <ItemGroup>
+            {[0, 1, 2].map((i) => (
+              <div key={i} className="flex items-center gap-3 px-3 py-2.5">
+                <Skeleton className="h-4 w-4 rounded" />
+                <div className="flex-1 space-y-1.5">
+                  <Skeleton className="h-3.5 w-44" />
+                  <Skeleton className="h-3 w-64" />
+                </div>
+                <Skeleton className="h-7 w-12" />
+              </div>
+            ))}
+          </ItemGroup>
+        ) : (
+          <>
+            {workspaceItem && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-muted-foreground">当前工作区</div>
+                <ItemGroup>{renderRepoRow(workspaceItem, !showManualRow)}</ItemGroup>
+              </div>
+            )}
+
+            {otherItems.length > 0 ? (
+              <div className="space-y-1.5">
+                {workspaceItem && (
+                  <div className="text-xs font-medium text-muted-foreground">全部仓库</div>
+                )}
+                <ItemGroup>{otherItems.map((r) => renderRepoRow(r, false))}</ItemGroup>
+              </div>
+            ) : (
+              !workspaceItem &&
+              !showManualRow && (
+                <EmptyState
+                  icon={<FolderGit2 className="h-7 w-7" />}
+                  title={ghRepos.length === 0 ? '暂未读取到仓库列表' : '没有匹配的仓库'}
+                  description={
+                    ghRepos.length === 0
+                      ? '请在上方直接输入 owner/name 后接入，或检查 gh CLI 登录状态。'
+                      : '换个关键词试试，或直接输入完整 owner/name。'
+                  }
+                />
+              )
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

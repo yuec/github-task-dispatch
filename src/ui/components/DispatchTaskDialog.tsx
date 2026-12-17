@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { ChevronDown, ChevronRight, Play } from 'lucide-react';
+import { AlertCircle, ChevronDown, ChevronRight, Play } from 'lucide-react';
 import type { SubscriptionConfig, TaskItem } from '@/types';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import {
@@ -29,10 +30,11 @@ interface DispatchTaskDialogProps {
   triggerSlot: string;
   dryRunResult: any;
   busy: boolean;
+  errorMsg?: string;
   onChangeTriggerSubId: (id: string) => void;
   onChangeTriggerSlot: (slot: string) => void;
   onClose: () => void;
-  onTriggerDispatch: (dryRun: boolean) => Promise<void>;
+  onTriggerDispatch: (dryRun: boolean) => Promise<boolean | void>;
 }
 
 export function DispatchTaskDialog({
@@ -43,12 +45,49 @@ export function DispatchTaskDialog({
   triggerSlot,
   dryRunResult,
   busy,
+  errorMsg = '',
   onChangeTriggerSubId,
   onChangeTriggerSlot,
   onClose,
   onTriggerDispatch,
 }: DispatchTaskDialogProps) {
   const [advancedOpen, setAdvancedOpen] = React.useState(false);
+  const [localError, setLocalError] = React.useState('');
+  const [shownDryRun, setShownDryRun] = React.useState<any>(dryRunResult);
+
+  const prevTargetRef = React.useRef(`${task?.repo || ''}#${task?.number || ''}:${triggerSubId}:${triggerSlot}`);
+  React.useEffect(() => {
+    const key = `${task?.repo || ''}#${task?.number || ''}:${triggerSubId}:${triggerSlot}`;
+    if (prevTargetRef.current !== key) {
+      prevTargetRef.current = key;
+      setShownDryRun(null);
+      setLocalError('');
+    }
+  }, [task?.repo, task?.number, triggerSubId, triggerSlot]);
+
+  React.useEffect(() => {
+    setShownDryRun(dryRunResult);
+  }, [dryRunResult]);
+
+  React.useEffect(() => {
+    if (!open) {
+      setLocalError('');
+    }
+  }, [open]);
+
+  const effectiveError = localError || errorMsg;
+
+  const handleAction = async (dryRun: boolean) => {
+    setLocalError('');
+    try {
+      const handled = await onTriggerDispatch(dryRun);
+      if (!dryRun && handled === true) {
+        onClose();
+      }
+    } catch (err: any) {
+      setLocalError(err?.message || (dryRun ? '预演失败' : '派发任务失败'));
+    }
+  };
 
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
@@ -59,6 +98,12 @@ export function DispatchTaskDialog({
         </DialogHeader>
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+          {effectiveError && (
+            <Alert variant="destructive">
+              <AlertCircle />
+              <AlertDescription>{effectiveError}</AlertDescription>
+            </Alert>
+          )}
           <div className="space-y-1.5">
             <Label>目标角色</Label>
             <Select
@@ -108,19 +153,19 @@ export function DispatchTaskDialog({
             </CollapsibleContent>
           </Collapsible>
 
-          {dryRunResult && (
+          {shownDryRun && (
             <div className="space-y-1.5 rounded-lg border border-border bg-muted/40 p-3 text-[11px]">
               <div className="font-medium text-foreground">
-                目标: {dryRunResult.unit} | Slot: {dryRunResult.slot} | Mode: {dryRunResult.routeMode} | Status: {dryRunResult.status}
+                目标: {shownDryRun.unit} | Slot: {shownDryRun.slot} | Mode: {shownDryRun.routeMode} | Status: {shownDryRun.status}
               </div>
-              {dryRunResult.modelChain && (
+              {shownDryRun.modelChain && (
                 <div className="text-muted-foreground">
-                  模型链: {dryRunResult.modelChain.join(' -> ')}
+                  模型链: {shownDryRun.modelChain.join(' -> ')}
                 </div>
               )}
-              {dryRunResult.prompt && (
+              {shownDryRun.prompt && (
                 <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono">
-                  {dryRunResult.prompt}
+                  {shownDryRun.prompt}
                 </pre>
               )}
             </div>
@@ -132,14 +177,14 @@ export function DispatchTaskDialog({
             variant="outline"
             size="sm"
             disabled={!triggerSubId || busy}
-            onClick={() => void onTriggerDispatch(true)}
+            onClick={() => void handleAction(true)}
           >
             预览
           </Button>
           <Button
             size="sm"
             disabled={!triggerSubId || busy}
-            onClick={() => void onTriggerDispatch(false)}
+            onClick={() => void handleAction(false)}
           >
             <Play className="h-3 w-3" />
             <span>派发</span>

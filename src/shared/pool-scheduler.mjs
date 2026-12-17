@@ -60,6 +60,41 @@ export function selectDispatchTargets(
   }
 
   if (mode === 'ephemeral') {
+    const slot = slotOverride || 'default';
+    if (!force && rules.respectLeases && activeLeases[slot]) {
+      return {
+        targets: [
+          {
+            status: 'skipped_leased',
+            slot,
+            routeMode: 'ephemeral',
+            unit: activeLeases[slot].unit || subscription.unit,
+            reason: `leased_on_github:${activeLeases[slot].unit || 'unknown'}`,
+          },
+        ],
+      };
+    }
+    const existingLocal = db
+      .listActiveOccupancy({
+        subscriptionId: subscription.id,
+        repo: item.repo,
+        number: item.number,
+        nowMs,
+      })
+      .filter((o) => o.slot === slot);
+    if (!force && existingLocal.length > 0) {
+      return {
+        targets: [
+          {
+            status: 'skipped_occupied',
+            slot,
+            routeMode: 'ephemeral',
+            unit: existingLocal[0].unit || subscription.unit,
+            reason: `occupied_locally:${existingLocal[0].unit || existingLocal[0].member_id}`,
+          },
+        ],
+      };
+    }
     const busyCount = db.countActiveOccupancyForSubscription(subscription.id, nowMs);
     const limit = Math.max(1, Number(subscription.maxConcurrent) || 1);
     if (!force && busyCount >= limit) {
@@ -67,7 +102,7 @@ export function selectDispatchTargets(
         targets: [
           {
             status: 'queued_busy',
-            slot: slotOverride || 'default',
+            slot,
             routeMode: 'ephemeral',
             unit: subscription.unit,
             reason: `subscription_busy (${busyCount}/${limit})`,
@@ -79,7 +114,7 @@ export function selectDispatchTargets(
       targets: [
         {
           status: 'ready',
-          slot: slotOverride || 'default',
+          slot,
           routeMode: 'ephemeral',
           unit: subscription.unit,
           conversationId: '',

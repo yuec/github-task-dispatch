@@ -1,4 +1,5 @@
 import { splitCsv } from '@/lib/utils';
+import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -26,9 +27,10 @@ export function RulesFields({ ctl, showEscalation }: RulesFieldsProps) {
           onValueChange={(v) => {
             const next = v as 'all' | 'mention' | 'keyword';
             ctl.setTriggerTouched(true);
-            ctl.setTriggerMode(next);
             if (ctl.view === 'manage') {
               void ctl.applyConfig({ triggerMode: next });
+            } else {
+              ctl.setTriggerMode(next);
             }
           }}
         >
@@ -43,16 +45,33 @@ export function RulesFields({ ctl, showEscalation }: RulesFieldsProps) {
         </Select>
 
         {ctl.triggerMode === 'keyword' && (
-          <Input
-            value={ctl.keywordsCsv}
-            onChange={(e) => ctl.setKeywordsCsv(e.target.value)}
-            onBlur={() => {
-              if (ctl.view === 'manage') {
-                void ctl.applyConfig({ triggerKeywords: splitCsv(ctl.keywordsCsv) });
-              }
-            }}
-            placeholder="关键词 (逗号分隔，如: 阻塞, 审批, 发布)"
-          />
+          <div className="flex items-center gap-1.5">
+            <Input
+              value={ctl.keywordsCsv}
+              onChange={(e) => ctl.setKeywordsCsv(e.target.value)}
+              onBlur={() => {
+                if (ctl.view === 'manage') {
+                  void ctl.flushPendingKeywords();
+                }
+              }}
+              placeholder="关键词 (逗号分隔，如: 阻塞, 审批, 发布)"
+              className="flex-1"
+            />
+            {ctl.view === 'manage' && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={ctl.saving}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() =>
+                  void ctl.applyConfig({ triggerKeywords: splitCsv(ctl.keywordsCsv) })
+                }
+              >
+                保存关键词
+              </Button>
+            )}
+          </div>
         )}
       </div>
 
@@ -67,9 +86,10 @@ export function RulesFields({ ctl, showEscalation }: RulesFieldsProps) {
           <Switch
             checked={ctl.notifyOnEscalation}
             onCheckedChange={(checked) => {
-              ctl.setNotifyOnEscalation(checked);
               if (ctl.view === 'manage') {
                 void ctl.applyConfig({ notifyOnEscalation: checked });
+              } else {
+                ctl.setNotifyOnEscalation(checked);
               }
             }}
           />

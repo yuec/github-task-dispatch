@@ -1,10 +1,14 @@
+import { createHash } from 'node:crypto';
 import {
   extractSlackMentionUserIds,
   normalizeSlackMsg,
   resolveSlackUserDirectory,
   slackAdapter,
 } from './adapters/slack-adapter.mjs';
-import { dispatchInboundChannelMessage } from './channel-engine.mjs';
+import {
+  buildControlChannelPrompt,
+  dispatchInboundChannelMessage,
+} from './channel-engine.mjs';
 import { getChannelSecret } from './secret-store.mjs';
 
 export const SOCKET_RETRY_DELAYS_MS = [1000, 2000, 5000, 10000, 30000, 60000];
@@ -493,7 +497,16 @@ export class ChannelSocketManager {
     this.needsCatchUpSet = new Set();
     this.catchUpEpochs = new Map();
     this.accountSubscriptions = new Map();
+    this.accountCredSignatures = new Map();
     this.eventQueues = new Map();
+  }
+
+  #buildCredSignature(account, secret) {
+    const tokenDigest = createHash('sha256')
+      .update(`${String(secret?.appToken || '')}\0${String(secret?.botToken || '')}`)
+      .digest('hex')
+      .slice(0, 16);
+    return `${Number(account?.updatedAt || 0)}:${Number(secret?.updatedAt || 0)}:${tokenDigest}`;
   }
 
   needsCatchUp(subscriptionId) {
@@ -655,6 +668,73 @@ export class ChannelSocketManager {
             direction: 'inbound',
           },
         ]);
+        const eventKey = `ch:${slackAdapter.id}:${sub.id}:${channelId}:${msg.messageId}`;
+        const existingInbox = this.db.getChannelInboxByEventKey?.(eventKey);
+        if (existingInbox) {
+          const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
+          const anchor =
+            effectiveThread && typeof this.db.getTaskByChannelThread === 'function'
+              ? this.db.getTaskByChannelThread({
+                  subscriptionId: sub.id,
+                  provider: slackAdapter.id,
+                  channelId,
+                  threadId: effectiveThread,
+                })
+              : null;
+          const item =
+            anchor && typeof this.db.getRepoItem === 'function'
+              ? this.db.getRepoItem(anchor.repo, anchor.number)
+              : null;
+          const anchoredTask = anchor
+            ? {
+                repo: anchor.repo,
+                number: anchor.number,
+                title: item?.title || '',
+                stage: item?.stage || '',
+                html_url: item?.html_url || '',
+                threadId: anchor.thread_id || effectiveThread,
+              }
+            : null;
+          const nextPrompt = buildControlChannelPrompt({
+            subscription: sub,
+            provider: slackAdapter,
+            msg,
+            anchoredTask,
+          });
+          const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          if (
+            existingInbox.status === 'pending' ||
+            existingInbox.status === 'waiting_target' ||
+            existingInbox.status === 'claimed' ||
+            existingInbox.status === 'sent'
+          ) {
+            this.db.updateChannelInboxStatus?.(
+              existingInbox.id,
+              existingInbox.status,
+              {
+                attachments,
+                prompt: nextPrompt,
+              },
+              nowMs
+            );
+          }
+          if (existingInbox.status === 'claimed' || existingInbox.status === 'sent') {
+            if (typeof this.notifyFn === 'function') {
+              try {
+                await this.notifyFn({
+                  type: 'channel_attachment_enriched',
+                  subscriptionId: sub.id,
+                  channelId,
+                  messageId: String(msg.messageId),
+                  threadId: String(msg.threadId || ''),
+                  attachments,
+                });
+              } catch {
+                // non-fatal notification error
+              }
+            }
+          }
+        }
         continue;
       }
       const updateCursor = !this.needsCatchUp(sub.id);
@@ -684,6 +764,7 @@ export class ChannelSocketManager {
     if (!cfg) return;
 
     const desiredAccounts = new Map();
+    const desiredCredSigs = new Map();
     for (const account of cfg.channelAccounts || []) {
       if (account.provider !== 'slack' || account.transportMode !== 'socket') continue;
       const secret = getChannelSecret(account.id, this.secretsPath);
@@ -694,6 +775,7 @@ export class ChannelSocketManager {
         account.id,
         subs.map((s) => s.id)
       );
+      desiredCredSigs.set(account.id, this.#buildCredSignature(account, secret));
     }
 
     // Stop and remove clients no longer desired
@@ -706,6 +788,7 @@ export class ChannelSocketManager {
           this.needsCatchUpSet.delete(sid);
         }
         this.accountSubscriptions.delete(accountId);
+        this.accountCredSignatures.delete(accountId);
         this.eventQueues.delete(accountId);
         this.#removeAccountStatus(accountId);
       }
@@ -713,7 +796,15 @@ export class ChannelSocketManager {
 
     // Create or update desired clients
     for (const [accountId, subIds] of desiredAccounts.entries()) {
+      const prevSubIds = this.accountSubscriptions.get(accountId) || [];
+      const prevSubSet = new Set(prevSubIds);
+      const addedSubIds = subIds.filter((sid) => !prevSubSet.has(sid));
       this.accountSubscriptions.set(accountId, subIds);
+
+      const nextCredSig = desiredCredSigs.get(accountId) || '';
+      const prevCredSig = this.accountCredSignatures.get(accountId) || '';
+      this.accountCredSignatures.set(accountId, nextCredSig);
+
       let client = this.clients.get(accountId);
       if (!client) {
         client = new SlackSocketClient({
@@ -735,6 +826,29 @@ export class ChannelSocketManager {
         this.#persistAccountStatus(accountId);
         client.start();
       } else {
+        const credsChanged = Boolean(prevCredSig && prevCredSig !== nextCredSig);
+        if (credsChanged) {
+          client.forceReconnect('credentials_updated');
+        } else if (addedSubIds.length > 0) {
+          const newlyAddedCatchUp = [];
+          for (const sid of addedSubIds) {
+            const sub = (cfg.subscriptions || []).find((s) => s.id === sid);
+            const chId = sub?.humanChannel?.channelId;
+            const cursorRow = chId ? this.db?.getChannelCursor?.(sid, 'slack', chId) : null;
+            if (cursorRow?.cursor) {
+              this.needsCatchUpSet.add(sid);
+              this.catchUpEpochs.set(sid, (this.catchUpEpochs.get(sid) || 0) + 1);
+              newlyAddedCatchUp.push(sid);
+            }
+          }
+          if (
+            newlyAddedCatchUp.length > 0 &&
+            client.status === 'connected' &&
+            typeof this.onNeedCatchUp === 'function'
+          ) {
+            Promise.resolve(this.onNeedCatchUp(newlyAddedCatchUp)).catch(() => {});
+          }
+        }
         this.#persistAccountStatus(accountId);
       }
     }
@@ -766,6 +880,7 @@ export class ChannelSocketManager {
     this.clients.clear();
     this.needsCatchUpSet.clear();
     this.accountSubscriptions.clear();
+    this.accountCredSignatures.clear();
     this.eventQueues.clear();
   }
 }

@@ -944,8 +944,19 @@ export async function initFactoryRepository(
   }
 
   let labelResult = null;
+  const warnings = [];
   if (syncLabels) {
     labelResult = await syncFactoryLabels(slug, { execFn });
+    if (labelResult.syncedCount === 0 && labelResult.failedCount > 0) {
+      const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';
+      throw new Error(`同步 GitHub 标签失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`);
+    }
+    if (labelResult.failedCount > 0) {
+      const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';
+      warnings.push(
+        `部分 GitHub 标签同步失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`
+      );
+    }
   }
 
   const fileResults = [];
@@ -1026,6 +1037,7 @@ export async function initFactoryRepository(
     repo: slug,
     localPath: effectiveLocalPath,
     labelResult,
+    warnings,
     fileResults,
     importedSubscriptions,
     config: nextCfg,

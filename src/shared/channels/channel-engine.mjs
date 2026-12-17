@@ -17,7 +17,7 @@ export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
 export const DEFAULT_INBOX_MAX_RETRIES = 3;
 
-export function createChannelDispatchCoordinator() {
+export function createChannelDispatchCoordinator({ onBusyReleased = null } = {}) {
   const activeEntries = new Map();
   const busyKeys = new Set();
   let nextRunId = 1;
@@ -27,12 +27,13 @@ export function createChannelDispatchCoordinator() {
     return Boolean(clean && busyKeys.has(clean));
   }
 
-  function begin({ ids = [], busyKey = '', db = null } = {}) {
+  function begin({ ids = [], eventKeys = [], busyKey = '', db = null } = {}) {
     const cleanBusyKey = String(busyKey || '').trim();
     const runId = nextRunId++;
     const entry = {
       runId,
       ids: Array.isArray(ids) ? [...ids] : [],
+      eventKeys: Array.isArray(eventKeys) ? [...eventKeys] : [],
       busyKey: cleanBusyKey,
       db,
       released: false,
@@ -75,8 +76,14 @@ export function createChannelDispatchCoordinator() {
           break;
         }
       }
-      if (!stillBusy) {
-        busyKeys.delete(entry.busyKey);
+      if (!stillBusy && busyKeys.delete(entry.busyKey)) {
+        if (typeof onBusyReleased === 'function') {
+          try {
+            onBusyReleased(entry.busyKey, entry);
+          } catch {
+            // ignore hook error
+          }
+        }
       }
     }
   }
@@ -107,14 +114,20 @@ export function createChannelDispatchCoordinator() {
         entry.heartbeatTimer = null;
       }
       const targetDb = dbOverride || entry.db;
-      if (targetDb && Array.isArray(entry.ids) && entry.ids.length > 0) {
-        let bucket = byDb.get(targetDb);
-        if (!bucket) {
-          bucket = [];
-          byDb.set(targetDb, bucket);
-        }
+      if (!targetDb) continue;
+      let bucket = byDb.get(targetDb);
+      if (!bucket) {
+        bucket = { ids: [], eventKeys: [] };
+        byDb.set(targetDb, bucket);
+      }
+      if (Array.isArray(entry.ids)) {
         for (const id of entry.ids) {
-          bucket.push(id);
+          bucket.ids.push(id);
+        }
+      }
+      if (Array.isArray(entry.eventKeys)) {
+        for (const ek of entry.eventKeys) {
+          if (ek) bucket.eventKeys.push(ek);
         }
       }
     }
@@ -122,9 +135,12 @@ export function createChannelDispatchCoordinator() {
     busyKeys.clear();
 
     let totalReleased = 0;
-    for (const [targetDb, ids] of byDb.entries()) {
-      if (typeof targetDb.releaseChannelInboxClaims === 'function') {
-        totalReleased += Number(targetDb.releaseChannelInboxClaims(ids, nowMs) || 0);
+    for (const [targetDb, bucket] of byDb.entries()) {
+      if (bucket.ids.length > 0 && typeof targetDb.releaseChannelInboxClaims === 'function') {
+        totalReleased += Number(targetDb.releaseChannelInboxClaims(bucket.ids, nowMs) || 0);
+      }
+      if (bucket.eventKeys.length > 0 && typeof targetDb.releaseClaimedDispatches === 'function') {
+        targetDb.releaseClaimedDispatches(bucket.eventKeys, nowMs);
       }
     }
     return totalReleased;
@@ -985,7 +1001,12 @@ export async function drainChannelInbox(
           });
 
     const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));
-    const entry = coord.begin({ ids: claimedIds, busyKey, db });
+    const entry = coord.begin({
+      ids: claimedIds,
+      eventKeys: claimedRows.map((r) => r.event_key).filter(Boolean),
+      busyKey,
+      db,
+    });
     const hbIntervalMs = Math.max(20, Number(claimHeartbeatMs) || 15_000);
     const claimHeartbeat =
       typeof db.touchChannelInboxClaim === 'function'
@@ -1017,6 +1038,8 @@ export async function drainChannelInbox(
             promptOverride: combinedPrompt,
             ignoreCooldown: true,
             force: maxPrevRetry > 0,
+            scheduleRetry: false,
+            reopenClaimed: true,
             trackOccupancy: false,
             nowMs,
             execFn,
@@ -1033,6 +1056,7 @@ export async function drainChannelInbox(
 
         const finishNowMs = awaitCompletion ? nowMs : Date.now();
         if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
+          if (entry.released) return;
           db.updateChannelInboxStatus(
             claimedIds,
             'sent',
@@ -1042,6 +1066,7 @@ export async function drainChannelInbox(
 
           // Mark secondary coalesced event_keys in dispatch_log so duplicate checks remain consistent
           for (const extra of claimedRows.slice(0, -1)) {
+            if (entry.released) return;
             const existingExtra = db.getDispatchByEventKey(extra.event_key);
             if (!existingExtra) {
               db.claimDispatchEvent({
@@ -1058,6 +1083,7 @@ export async function drainChannelInbox(
                 nowMs: finishNowMs,
               });
             }
+            if (entry.released) return;
             db.updateDispatchStatus(
               extra.event_key,
               'sent',
@@ -1089,7 +1115,7 @@ export async function drainChannelInbox(
               const reactedInboxIds = claimedRows
                 .filter((r) => reactedSet.has(r.message_id))
                 .map((r) => r.id);
-              if (reactedInboxIds.length > 0) {
+              if (reactedInboxIds.length > 0 && !entry.released) {
                 db.updateChannelInboxStatus(
                   reactedInboxIds,
                   'sent',
@@ -1117,6 +1143,7 @@ export async function drainChannelInbox(
             }
           }
         } else if (dispatchResult?.status === 'unconfigured') {
+          if (entry.released) return;
           db.updateChannelInboxStatus(
             claimedIds,
             'waiting_target',
@@ -1125,6 +1152,7 @@ export async function drainChannelInbox(
           );
           waitingTargetCount += claimedIds.length;
         } else {
+          if (entry.released) return;
           const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
           const nextRetry = maxPrevRetry + 1;
           const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
@@ -1181,6 +1209,101 @@ export async function drainChannelInbox(
     launchedCount: launchedPromises.length,
     lastDispatchResult,
   };
+}
+
+function deleteTaskChannelThreadRow(db, { repo, number, subscriptionId }) {
+  if (!db) return;
+  if (typeof db.deleteTaskChannelThread === 'function') {
+    db.deleteTaskChannelThread({ repo, number, subscriptionId });
+    return;
+  }
+  try {
+    db.conn
+      ?.prepare('DELETE FROM task_channel_threads WHERE repo = ? AND number = ? AND subscription_id = ?')
+      .run(String(repo || '').trim(), Number(number), String(subscriptionId || '').trim());
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+function reconcilePendingThreadAnchors(db, { subscriptionId, providerId, channelId, messages = [] }) {
+  if (
+    !db ||
+    typeof db.getKv !== 'function' ||
+    typeof db.setKv !== 'function' ||
+    typeof db.upsertTaskChannelThread !== 'function' ||
+    !Array.isArray(messages) ||
+    messages.length === 0
+  ) {
+    return 0;
+  }
+  const raw = db.getKv('pending_thread_anchors', []);
+  if (!Array.isArray(raw) || raw.length === 0) return 0;
+
+  const byFileId = new Map();
+  for (const m of messages) {
+    if (!m?.messageId || !Array.isArray(m.attachments)) continue;
+    for (const att of m.attachments) {
+      const fid = String(att?.id || '').trim();
+      if (fid) {
+        byFileId.set(fid, m);
+      }
+    }
+  }
+  if (byFileId.size === 0) return 0;
+
+  const now = Date.now();
+  const maxAgeMs = 7 * 24 * 3600 * 1000;
+  let resolvedCount = 0;
+  let changed = false;
+  const remaining = [];
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') {
+      changed = true;
+      continue;
+    }
+    if (entry.createdAt && now - Number(entry.createdAt) > maxAgeMs) {
+      changed = true;
+      continue;
+    }
+    const matchesScope =
+      entry.subscriptionId === subscriptionId &&
+      entry.provider === providerId &&
+      (!channelId || !entry.channelId || entry.channelId === channelId);
+    if (matchesScope) {
+      let matchedMsg = null;
+      for (const fid of Array.isArray(entry.fileIds) ? entry.fileIds : []) {
+        const hit = byFileId.get(String(fid || '').trim());
+        if (hit) {
+          matchedMsg = hit;
+          break;
+        }
+      }
+      if (matchedMsg) {
+        const resolvedThread = String(matchedMsg.threadId || matchedMsg.messageId || '').trim();
+        if (resolvedThread && Number(entry.number) > 0 && entry.repo) {
+          db.upsertTaskChannelThread({
+            repo: entry.repo,
+            number: Number(entry.number),
+            subscriptionId: entry.subscriptionId,
+            provider: entry.provider,
+            channelId: matchedMsg.channelId || entry.channelId || channelId,
+            threadId: resolvedThread,
+          });
+          resolvedCount += 1;
+          changed = true;
+          continue;
+        }
+      }
+    }
+    remaining.push(entry);
+  }
+
+  if (changed) {
+    db.setKv('pending_thread_anchors', remaining.length > 0 ? remaining : null, now);
+  }
+  return resolvedCount;
 }
 
 export async function pollControlChannels(
@@ -1270,24 +1393,90 @@ export async function pollControlChannels(
             db.getChannelThreadLatestMap(sub.id, provider.id, ch.channelId)
           );
 
-      const fetched = await provider.fetchMessages(secret, {
-        channelId: ch.channelId,
-        oldestCursor: isColdStart ? '' : cursorRow.cursor,
-        seededCursor: isColdStart ? '' : cursorRow.seeded_cursor || cursorRow.cursor,
-        threadWatermarks: existingThreadWatermarks,
-        limit: isColdStart ? 10 : 50,
-        db,
-        accountId: account.id,
-        fetchFn,
-        sleepFn,
-      });
+      const catchupKvKey = `channel_catchup:${sub.id}:${provider.id}:${ch.channelId}`;
+      const savedCatchup =
+        !isColdStart && typeof db.getKv === 'function' ? db.getKv(catchupKvKey, null) : null;
 
-      const msgs = Array.isArray(fetched?.messages) ? fetched.messages : [];
+      const runDownwardBackfill = async (initialCeilingTs, oldestBoundCursor) => {
+        let ceilingTs = String(initialCeilingTs || '').trim();
+        let oldestCoveredTs = ceilingTs;
+        let complete = false;
+        const extraMsgs = [];
+        const extraWatermarks = [];
+
+        for (let roundIdx = 0; roundIdx < 5; roundIdx++) {
+          const round = await provider.fetchMessages(secret, {
+            channelId: ch.channelId,
+            oldestCursor: oldestBoundCursor,
+            latestCursor: ceilingTs,
+            seededCursor: cursorRow.seeded_cursor || cursorRow.cursor,
+            threadWatermarks: existingThreadWatermarks,
+            limit: 100,
+            maxPages: 10,
+            db,
+            accountId: account.id,
+            fetchFn,
+            sleepFn,
+          });
+          if (Array.isArray(round?.messages) && round.messages.length > 0) {
+            extraMsgs.push(...round.messages);
+          }
+          if (round?.threadWatermarks) {
+            extraWatermarks.push(round.threadWatermarks);
+          }
+          if (!round?.truncated) {
+            complete = true;
+            break;
+          }
+          const roundMin = String(round?.minTopLevelTs || '').trim();
+          if (!roundMin || compareChannelCursor(provider.id, roundMin, ceilingTs) >= 0) {
+            break;
+          }
+          ceilingTs = roundMin;
+          oldestCoveredTs = roundMin;
+        }
+
+        return { extraMsgs, extraWatermarks, complete, oldestCoveredTs };
+      };
+
+      const mergeFetchedMessages = (lists) => {
+        const byId = new Map();
+        for (const list of lists) {
+          for (const m of Array.isArray(list) ? list : []) {
+            const mid = String(m?.messageId || '').trim();
+            if (!mid) continue;
+            byId.set(mid, m);
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) =>
+          compareChannelCursor(provider.id, a.messageId, b.messageId)
+        );
+      };
+
       const fallbackCursor = String((nowMs / 1000).toFixed(6));
-      const nextCursor = fetched?.nextCursor || cursorRow?.cursor || fallbackCursor;
 
       // Cold start: seed cursor from current tip without replaying old channel history!
       if (isColdStart) {
+        const fetched = await provider.fetchMessages(secret, {
+          channelId: ch.channelId,
+          oldestCursor: '',
+          seededCursor: '',
+          threadWatermarks: existingThreadWatermarks,
+          limit: 10,
+          db,
+          accountId: account.id,
+          fetchFn,
+          sleepFn,
+        });
+        const msgs = Array.isArray(fetched?.messages) ? fetched.messages : [];
+        const nextCursor = fetched?.nextCursor || cursorRow?.cursor || fallbackCursor;
+        reconcilePendingThreadAnchors(db, {
+          subscriptionId: sub.id,
+          providerId: provider.id,
+          channelId: ch.channelId,
+          messages: msgs,
+        });
+
         if (msgs.length > 0) {
           db.upsertChannelMessages(
             sub.id,
@@ -1321,6 +1510,136 @@ export async function pollControlChannels(
         }
         continue;
       }
+
+      let msgs = [];
+      let fetchedWatermarks = [];
+      let nextCursor = cursorRow?.cursor || fallbackCursor;
+
+      if (
+        savedCatchup?.catchupCeiling &&
+        compareChannelCursor(provider.id, savedCatchup.catchupCeiling, cursorRow.cursor) > 0
+      ) {
+        const backfill = await runDownwardBackfill(savedCatchup.catchupCeiling, cursorRow.cursor);
+        const msgLists = [backfill.extraMsgs];
+        fetchedWatermarks.push(...backfill.extraWatermarks);
+
+        let tipCursor = String(
+          savedCatchup.targetTip || savedCatchup.catchupCeiling || cursorRow.cursor
+        );
+
+        if (backfill.complete) {
+          const tipFetch = await provider.fetchMessages(secret, {
+            channelId: ch.channelId,
+            oldestCursor: tipCursor,
+            seededCursor: cursorRow.seeded_cursor || cursorRow.cursor,
+            threadWatermarks: existingThreadWatermarks,
+            limit: 50,
+            db,
+            accountId: account.id,
+            fetchFn,
+            sleepFn,
+          });
+          if (Array.isArray(tipFetch?.messages)) {
+            msgLists.push(tipFetch.messages);
+          }
+          if (tipFetch?.threadWatermarks) {
+            fetchedWatermarks.push(tipFetch.threadWatermarks);
+          }
+          const newTip = String(tipFetch?.nextCursor || tipCursor);
+          if (tipFetch?.truncated && tipFetch?.minTopLevelTs) {
+            const tipBackfill = await runDownwardBackfill(tipFetch.minTopLevelTs, tipCursor);
+            msgLists.push(tipBackfill.extraMsgs);
+            fetchedWatermarks.push(...tipBackfill.extraWatermarks);
+            if (
+              !tipBackfill.complete &&
+              compareChannelCursor(provider.id, tipBackfill.oldestCoveredTs, tipFetch.minTopLevelTs) <
+                0
+            ) {
+              db.setKv?.(
+                catchupKvKey,
+                {
+                  catchupCeiling: tipBackfill.oldestCoveredTs,
+                  targetTip: newTip,
+                  updatedAt: nowMs,
+                },
+                nowMs
+              );
+              nextCursor = tipCursor;
+            } else {
+              db.setKv?.(catchupKvKey, null, nowMs);
+              nextCursor = newTip;
+            }
+          } else {
+            db.setKv?.(catchupKvKey, null, nowMs);
+            nextCursor = newTip;
+          }
+        } else if (
+          compareChannelCursor(provider.id, backfill.oldestCoveredTs, savedCatchup.catchupCeiling) < 0
+        ) {
+          db.setKv?.(
+            catchupKvKey,
+            {
+              catchupCeiling: backfill.oldestCoveredTs,
+              targetTip: tipCursor,
+              updatedAt: nowMs,
+            },
+            nowMs
+          );
+          nextCursor = cursorRow.cursor;
+        } else {
+          db.setKv?.(catchupKvKey, null, nowMs);
+          nextCursor = tipCursor;
+        }
+
+        msgs = mergeFetchedMessages(msgLists);
+      } else {
+        const fetched = await provider.fetchMessages(secret, {
+          channelId: ch.channelId,
+          oldestCursor: cursorRow.cursor,
+          seededCursor: cursorRow.seeded_cursor || cursorRow.cursor,
+          threadWatermarks: existingThreadWatermarks,
+          limit: 50,
+          db,
+          accountId: account.id,
+          fetchFn,
+          sleepFn,
+        });
+        const msgLists = [Array.isArray(fetched?.messages) ? fetched.messages : []];
+        if (fetched?.threadWatermarks) {
+          fetchedWatermarks.push(fetched.threadWatermarks);
+        }
+        nextCursor = fetched?.nextCursor || cursorRow?.cursor || fallbackCursor;
+
+        if (fetched?.truncated && fetched?.minTopLevelTs) {
+          const backfill = await runDownwardBackfill(fetched.minTopLevelTs, cursorRow.cursor);
+          msgLists.push(backfill.extraMsgs);
+          fetchedWatermarks.push(...backfill.extraWatermarks);
+          if (
+            !backfill.complete &&
+            compareChannelCursor(provider.id, backfill.oldestCoveredTs, fetched.minTopLevelTs) < 0
+          ) {
+            db.setKv?.(
+              catchupKvKey,
+              {
+                catchupCeiling: backfill.oldestCoveredTs,
+                targetTip: nextCursor,
+                updatedAt: nowMs,
+              },
+              nowMs
+            );
+            nextCursor = cursorRow.cursor;
+          }
+        }
+
+        msgs = mergeFetchedMessages(msgLists);
+      }
+
+      reconcilePendingThreadAnchors(db, {
+        subscriptionId: sub.id,
+        providerId: provider.id,
+        channelId: ch.channelId,
+        messages: msgs,
+      });
 
       let enqueuedCount = 0;
       const replyWatermarks = {};
@@ -1362,7 +1681,7 @@ export async function pollControlChannels(
         seededCursor: cursorRow.seeded_cursor || latestRow?.seeded_cursor || cursorRow.cursor,
         threadWatermarks: mergeWatermarks(
           existingThreadWatermarks,
-          fetched?.threadWatermarks,
+          ...fetchedWatermarks,
           replyWatermarks
         ),
         lastPollAt: nowMs,
@@ -1484,6 +1803,7 @@ export async function sendControlChannelMessage(
     num > 0 ? normalizeRepoSlug(repo || sub.repo) || String(repo || sub.repo || '').trim() : '';
 
   let effectiveThreadId = String(threadId || '').trim();
+  let threadFromExistingAnchor = false;
   if (num > 0 && !effectiveThreadId && db && typeof db.getTaskChannelThread === 'function') {
     const existingAnchor = db.getTaskChannelThread({
       repo: resolvedRepo,
@@ -1494,6 +1814,7 @@ export async function sendControlChannelMessage(
     });
     if (existingAnchor?.thread_id) {
       effectiveThreadId = String(existingAnchor.thread_id).trim();
+      threadFromExistingAnchor = Boolean(effectiveThreadId);
     }
   }
 
@@ -1524,18 +1845,45 @@ export async function sendControlChannelMessage(
       ? db.listChannelUsers(ch.accountId, { includeBots: true })
       : [];
 
-  const sent = await provider.sendMessage(secret, {
-    channelId: targetChannel,
-    text: cleanText,
-    threadId: effectiveThreadId,
-    knownUsers,
-    files: outgoingFiles,
-    pollDelaysMs,
-    allowLocalTestServer,
-    allowedHosts,
-    fetchFn,
-    sleepFn,
-  });
+  let sent;
+  try {
+    sent = await provider.sendMessage(secret, {
+      channelId: targetChannel,
+      text: cleanText,
+      threadId: effectiveThreadId,
+      knownUsers,
+      files: outgoingFiles,
+      pollDelaysMs,
+      allowLocalTestServer,
+      allowedHosts,
+      fetchFn,
+      sleepFn,
+    });
+  } catch (err) {
+    if (threadFromExistingAnchor && err?.slackError === 'thread_not_found') {
+      deleteTaskChannelThreadRow(db, {
+        repo: resolvedRepo,
+        number: num,
+        subscriptionId: sub.id,
+      });
+      effectiveThreadId = '';
+      threadFromExistingAnchor = false;
+      sent = await provider.sendMessage(secret, {
+        channelId: targetChannel,
+        text: cleanText,
+        threadId: '',
+        knownUsers,
+        files: outgoingFiles,
+        pollDelaysMs,
+        allowLocalTestServer,
+        allowedHosts,
+        fetchFn,
+        sleepFn,
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const resolvedChannel = sent.channelId || targetChannel;
   const resolvedThreadId = String(sent.threadId || effectiveThreadId || '').trim();
@@ -1545,11 +1893,11 @@ export async function sendControlChannelMessage(
 
   const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
   if (db && sent?.messageId) {
-    db.upsertChannelMessages(sub.id, provider.id, targetChannel, [
+    db.upsertChannelMessages(sub.id, provider.id, resolvedChannel, [
       {
         messageId: sent.messageId,
         threadId: resolvedThreadId,
-        channelId: targetChannel,
+        channelId: resolvedChannel,
         senderId: account?.accountId || 'bot',
         senderName: account?.accountName || sub.unit,
         botId: account?.botId || '',
@@ -1571,6 +1919,33 @@ export async function sendControlChannelMessage(
         channelId: resolvedChannel,
         threadId: anchorThreadId,
       });
+    }
+  } else if (db && sent?.ok && sent?.pending && num > 0) {
+    if (effectiveThreadId && typeof db.upsertTaskChannelThread === 'function') {
+      db.upsertTaskChannelThread({
+        repo: resolvedRepo,
+        number: num,
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: resolvedChannel,
+        threadId: effectiveThreadId,
+      });
+    } else if (!effectiveThreadId && typeof db.getKv === 'function' && typeof db.setKv === 'function') {
+      const fileIds = resolvedAttachments.map((a) => String(a?.id || '').trim()).filter(Boolean);
+      if (fileIds.length > 0) {
+        const existingPending = db.getKv('pending_thread_anchors', []);
+        const list = Array.isArray(existingPending) ? [...existingPending] : [];
+        list.push({
+          repo: resolvedRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: provider.id,
+          channelId: resolvedChannel,
+          fileIds,
+          createdAt: Date.now(),
+        });
+        db.setKv('pending_thread_anchors', list.slice(-100));
+      }
     }
   }
 
@@ -1883,6 +2258,12 @@ export async function readControlChannelHistory(
     });
     const fetched = Array.isArray(res?.messages) ? res.messages : [];
     if (db && fetched.length > 0) {
+      reconcilePendingThreadAnchors(db, {
+        subscriptionId: sub.id,
+        providerId: provider.id,
+        channelId: targetChannel,
+        messages: fetched,
+      });
       db.upsertChannelMessages(sub.id, provider.id, targetChannel, fetched);
     }
     return {
@@ -1957,13 +2338,14 @@ export async function readControlChannelAttachment(
     }) || null;
 
   const targetChannel = String(channelId || dbMatch?.channelId || ch.channelId || '').trim();
+  const cacheChannelKey = targetChannel || 'unknown';
   const targetMessageId = String(messageId || dbMatch?.messageId || '').trim();
   const attachmentMeta = dbMatch?.attachment || null;
 
-  if (!refresh && targetChannel) {
+  if (!refresh) {
     const cachedPath = findCachedAttachment(cacheDir, {
       provider: provider.id,
-      channelId: targetChannel,
+      channelId: cacheChannelKey,
       fileId: cleanFileId,
     });
     if (cachedPath) {
@@ -2017,7 +2399,7 @@ export async function readControlChannelAttachment(
 
   const written = writeCachedAttachment(cacheDir, {
     provider: provider.id,
-    channelId: targetChannel || 'unknown',
+    channelId: cacheChannelKey,
     fileId: downloaded.id || cleanFileId,
     name: downloaded.name || cleanFileId,
     buffer: downloaded.buffer,

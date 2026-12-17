@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataDir } from '../paths.mjs';
@@ -157,7 +157,24 @@ export async function fetchSlackAvatarDataUrl(
     const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
     const cacheDir = getAvatarCacheDir(dataDir);
     fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(buildAvatarCachePath(cleanUrl, dataDir), dataUrl, { mode: 0o600 });
+    const targetPath = buildAvatarCachePath(cleanUrl, dataDir);
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 8)}`;
+    try {
+      fs.writeFileSync(tmpPath, dataUrl, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmpPath, targetPath);
+      try {
+        fs.chmodSync(targetPath, 0o600);
+      } catch {
+        // ignore on filesystems without POSIX permissions
+      }
+    } catch (writeErr) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      throw writeErr;
+    }
     pruneAvatarCacheDir(cacheDir);
 
     const cacheKey = `${dataDir || '__default__'}::${cleanUrl}`;

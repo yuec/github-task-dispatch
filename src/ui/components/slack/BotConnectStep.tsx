@@ -258,7 +258,9 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
               </Alert>
             )}
 
-            {ctl.oauthWaiting && ctl.oauthStatus?.authorizeUrl && (
+            {ctl.oauthWaiting &&
+              !ctl.oauthStatus?.existingAccountRecordId &&
+              ctl.oauthStatus?.authorizeUrl && (
               <div className="space-y-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
                 <div className="flex items-center gap-2 text-xs font-medium text-foreground">
                   <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
@@ -319,7 +321,16 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                     placeholder="粘贴安装后生成的 Bot Token (xoxb-...)"
                     className="font-mono"
                   />
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-end gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={ctl.verifying}
+                      onClick={() => ctl.cancelCreatedManualApp()}
+                    >
+                      取消 / 更换名称
+                    </Button>
                     <Button
                       type="button"
                       size="xs"

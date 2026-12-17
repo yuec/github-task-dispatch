@@ -638,6 +638,12 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
            json: async () => ({ ok: true, user_id: 'U_B', bot_id: 'B_B', user: 'bot', team_id: 'T1', team: 'Team' }),
          };
        }
+       if (String(url).includes('slack.com/api/apps.connections.open')) {
+         return {
+           ok: true, status: 200, headers: new Map(),
+           json: async () => ({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=mock' }),
+         };
+       }
        return orig(url, init);
      };`
   );

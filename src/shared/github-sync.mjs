@@ -139,11 +139,25 @@ export async function syncItemDetails(
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
   const commentsRes = await ghApiWithEtag(
-    `/repos/${repo}/issues/${number}/comments?per_page=100`,
+    `/repos/${repo}/issues/${number}/comments?per_page=100&page=1`,
     '',
     { execFn }
   );
-  const events = mapCommentsToEvents(commentsRes.data || []);
+  let allComments = Array.isArray(commentsRes.data) ? [...commentsRes.data] : [];
+  let reachedCommentsEnd = allComments.length < 100;
+  for (let page = 2; page <= 10 && !reachedCommentsEnd; page++) {
+    const nextRes = await ghApiWithEtag(
+      `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`,
+      '',
+      { execFn }
+    );
+    const batch = Array.isArray(nextRes.data) ? nextRes.data : [];
+    allComments = allComments.concat(batch);
+    if (batch.length < 100) {
+      reachedCommentsEnd = true;
+    }
+  }
+  const events = mapCommentsToEvents(allComments);
 
   if (kind === 'pr') {
     try {

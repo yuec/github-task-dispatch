@@ -66,15 +66,31 @@ export function App() {
   const [state, setState] = React.useState<AppState | null>(null);
   const [activeRepo, setActiveRepo] = React.useState<string>('');
   const [errorMsg, setErrorMsg] = React.useState<string>('');
-  const [busyMsg, setBusyMsg] = React.useState<string>('');
+  const [busyOps, setBusyOps] = React.useState<Array<{ id: number; label: string }>>([]);
+  const [dispatchToggling, setDispatchToggling] = React.useState<boolean>(false);
   const [checkingHealth, setCheckingHealth] = React.useState<boolean>(false);
+
+  const nextBusyIdRef = React.useRef(1);
+  const dispatchTogglingRef = React.useRef(false);
+  const beginBusy = React.useCallback((label: string) => {
+    const id = nextBusyIdRef.current++;
+    setBusyOps((prev) => [...prev, { id, label }]);
+    return id;
+  }, []);
+  const endBusy = React.useCallback((id: number) => {
+    setBusyOps((prev) => prev.filter((op) => op.id !== id));
+  }, []);
+  const busyMsg = busyOps.length > 0 ? busyOps[busyOps.length - 1].label : '';
 
   // Connect & Repo dialogs
   const [connectDialogOpen, setConnectDialogOpen] = React.useState<boolean>(false);
   const [repoSettingsOpen, setRepoSettingsOpen] = React.useState<boolean>(false);
   const [ghRepos, setGhRepos] = React.useState<GithubRepoSummary[]>([]);
-  const [ghReposLoading, setGhReposLoading] = React.useState<boolean>(false);
+  const [ghReposStatus, setGhReposStatus] = React.useState<'idle' | 'loading' | 'done' | 'error'>('idle');
+  const [ghReposError, setGhReposError] = React.useState<string>('');
+  const [connectError, setConnectError] = React.useState<string>('');
   const [connectingRepo, setConnectingRepo] = React.useState<string>('');
+  const ghReposLoading = ghReposStatus === 'loading';
 
   // Role detail sheet, Team sheet & Activity sheet
   const [teamSheetOpen, setTeamSheetOpen] = React.useState<boolean>(false);
@@ -85,6 +101,7 @@ export function App() {
 
   // Binding & setup dialogs
   const [bindTarget, setBindTarget] = React.useState<BindWindowTarget | null>(null);
+  const [bindPaneUnavailable, setBindPaneUnavailable] = React.useState<boolean>(false);
   const [bindingWait, setBindingWait] = React.useState<BindingWaitState | null>(null);
   const [identifyWait, setIdentifyWait] = React.useState<{ startedAt: number } | null>(null);
   const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
@@ -116,11 +133,16 @@ export function App() {
   const [triggerSubId, setTriggerSubId] = React.useState<string>('');
   const [triggerSlot, setTriggerSlot] = React.useState<string>('');
   const [dryRunResult, setDryRunResult] = React.useState<any>(null);
+  const [taskError, setTaskError] = React.useState<string>('');
+  const [dispatchError, setDispatchError] = React.useState<string>('');
 
   const appRef = React.useRef<McpExtApp | null>(null);
   const activeRepoRef = React.useRef<string>('');
   activeRepoRef.current = activeRepo;
   const applyNextStateRef = React.useRef<(next: AppState) => void>(() => {});
+  const taskReadReqIdRef = React.useRef(0);
+  const inspectedTaskKeyRef = React.useRef<{ repo: string; number: number } | null>(null);
+  inspectedTaskKeyRef.current = inspectedTaskKey;
 
   const callUiTool = React.useCallback(async (name: string, args: Record<string, any> = {}) => {
     const app = appRef.current;
@@ -198,9 +220,19 @@ export function App() {
     if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
   }, []);
 
-  const applyNextState = React.useCallback((next: AppState) => {
-    setState(next);
-    let saved = '';
+  const applyNextState = React.useCallback(
+    (next: AppState, { allowClearConversationId = false }: { allowClearConversationId?: boolean } = {}) => {
+      setState((prev) => {
+        if (!next) return prev;
+        const resolvedConvId = allowClearConversationId
+          ? next.currentConversationId || ''
+          : next.currentConversationId || prev?.currentConversationId || '';
+        return {
+          ...next,
+          currentConversationId: resolvedConvId,
+        };
+      });
+      let saved = '';
     try {
       saved = window.localStorage.getItem(ACTIVE_REPO_STORAGE_KEY) || '';
     } catch {
@@ -391,30 +423,43 @@ export function App() {
   }, [identifyWait, callUiTool, applyNextState, toast]);
 
   const refreshGithubRepos = React.useCallback(async () => {
-    setGhReposLoading(true);
+    setGhReposStatus('loading');
+    setGhReposError('');
     try {
       const res = await callUiTool('ui_list_github_repos');
       setGhRepos(Array.isArray(res?.repos) ? res.repos : []);
+      setGhReposStatus('done');
     } catch (err: any) {
       const msg = err?.message || '拉取 GitHub 仓库列表失败';
+      setGhReposError(msg);
+      setGhReposStatus('error');
       setErrorMsg(msg);
       toast({ variant: 'destructive', title: '无法拉取仓库列表', description: msg });
-    } finally {
-      setGhReposLoading(false);
     }
   }, [callUiTool, toast]);
 
   const repos = state?.config.repos || [];
   const hasRepos = repos.length > 0;
 
+  const prevConnectOpenRef = React.useRef(false);
   React.useEffect(() => {
-    if (!state) return;
-    if (!hasRepos || connectDialogOpen) {
-      if (ghRepos.length === 0 && !ghReposLoading) {
-        void refreshGithubRepos();
+    const wasOpen = prevConnectOpenRef.current;
+    prevConnectOpenRef.current = connectDialogOpen;
+    if (connectDialogOpen && !wasOpen) {
+      setConnectError('');
+      setGhReposError('');
+      if (ghReposStatus !== 'loading') {
+        setGhReposStatus('idle');
       }
     }
-  }, [state, hasRepos, connectDialogOpen, ghRepos.length, ghReposLoading, refreshGithubRepos]);
+  }, [connectDialogOpen, ghReposStatus]);
+
+  React.useEffect(() => {
+    if (!state) return;
+    if ((!hasRepos || connectDialogOpen) && ghReposStatus === 'idle') {
+      void refreshGithubRepos();
+    }
+  }, [state, hasRepos, connectDialogOpen, ghReposStatus, refreshGithubRepos]);
 
   const activeRepoConfig = React.useMemo(
     () => repos.find((r) => r.repo === activeRepo) || null,
@@ -518,8 +563,11 @@ export function App() {
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
+      if (dispatchTogglingRef.current) return;
+      dispatchTogglingRef.current = true;
+      setDispatchToggling(true);
       setErrorMsg('');
-      setBusyMsg(nextVal ? '开启中...' : '暂停中...');
+      const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
         const res = await callUiTool('ui_toggle_dispatch', { dispatchEnabled: nextVal });
         if (res?.state) applyNextState(res.state as AppState);
@@ -529,31 +577,48 @@ export function App() {
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
+        dispatchTogglingRef.current = false;
+        setDispatchToggling(false);
       }
     },
-    [callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSyncNow = React.useCallback(async () => {
     setErrorMsg('');
-    setBusyMsg('同步中...');
+    const opId = beginBusy('同步中...');
     try {
       const res = await callUiTool('ui_sync_now', activeRepo ? { repo: activeRepo } : {});
       if (res?.state) applyNextState(res.state as AppState);
-      toast(activeRepo ? `已同步 ${activeRepo}` : '已完成同步');
+      const sr = res?.syncResult;
+      const syncErr =
+        sr?.error ||
+        sr?.lastError ||
+        (Array.isArray(sr?.syncResults)
+          ? sr.syncResults.find((x: any) => x?.error)?.error
+          : '') ||
+        '';
+      if (syncErr) {
+        const msg = String(syncErr);
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '同步未完全成功', description: msg });
+      } else {
+        toast(activeRepo ? `已同步 ${activeRepo}` : '已完成同步');
+      }
     } catch (err: any) {
       const msg = err?.message || '同步仓库任务失败';
       setErrorMsg(msg);
       toast({ variant: 'destructive', title: '同步失败', description: msg });
     } finally {
-      setBusyMsg('');
+      endBusy(opId);
     }
-  }, [callUiTool, activeRepo, applyNextState, toast]);
+  }, [beginBusy, endBusy, callUiTool, activeRepo, applyNextState, toast]);
 
   const handleConnectRepo = React.useCallback(
     async (repo: string, localPath?: string) => {
       setErrorMsg('');
+      setConnectError('');
       setConnectingRepo(repo);
       try {
         const res = await callUiTool('ui_connect_repo', {
@@ -575,6 +640,7 @@ export function App() {
         toast({ title: '仓库已接入', description: repo });
       } catch (err: any) {
         const msg = err?.message || '接入仓库失败';
+        setConnectError(msg);
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '接入失败', description: msg });
       } finally {
@@ -587,7 +653,7 @@ export function App() {
   const handleApplySimplePreset = React.useCallback(async () => {
     if (!activeRepo) return;
     setErrorMsg('');
-    setBusyMsg('套用模板中...');
+    const opId = beginBusy('套用模板中...');
     try {
       const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
       if (res?.state) applyNextState(res.state as AppState);
@@ -597,9 +663,9 @@ export function App() {
       setErrorMsg(msg);
       toast({ variant: 'destructive', title: '应用失败', description: msg });
     } finally {
-      setBusyMsg('');
+      endBusy(opId);
     }
-  }, [activeRepo, callUiTool, applyNextState, toast]);
+  }, [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]);
 
   const thisWindow = React.useMemo<ThisWindowInfo>(() => {
     if (state?.currentConversationId) {
@@ -625,8 +691,8 @@ export function App() {
   }, [state?.currentConversationId, state?.identifiedWindow, hostContext]);
 
   const thisWindowHasRole = React.useMemo(
-    () => findWindowAssignments(activeSubs, thisWindow.convId).length > 0,
-    [activeSubs, thisWindow.convId]
+    () => findWindowAssignments(state?.config.subscriptions || [], thisWindow.convId).length > 0,
+    [state?.config.subscriptions, thisWindow.convId]
   );
 
   const currentWindowOccupiedBy = React.useMemo(() => {
@@ -657,6 +723,7 @@ export function App() {
             (m) => m.enabled !== false && m.windowMode !== 'ephemeral' && !m.conversationId
           ) || sub.poolMembers?.[0];
         if (targetMember) {
+          setBindPaneUnavailable(false);
           setBindTarget(buildMemberBindTarget(sub, targetMember));
         } else {
           setNewRoleDraft(null);
@@ -665,6 +732,7 @@ export function App() {
         }
         return;
       }
+      setBindPaneUnavailable(false);
       setBindTarget(buildRoleBindTarget(sub));
     },
     [state?.config.subscriptions]
@@ -687,6 +755,7 @@ export function App() {
         });
         if (res?.state) applyNextState(res.state as AppState);
         setBindTarget(null);
+        setBindPaneUnavailable(false);
         const resolvedTitle =
           convTitle ||
           res?.state?.conversationTitles?.[conversationId] ||
@@ -708,6 +777,7 @@ export function App() {
         const msg = err?.message || '设置窗口失败';
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
+        throw err;
       }
     },
     [callUiTool, applyNextState, toast]
@@ -718,7 +788,7 @@ export function App() {
       const sub = (state?.config.subscriptions || []).find((s) => s.id === target.subscriptionId);
       if (!sub) return;
       setErrorMsg('');
-      setBusyMsg('解除绑定...');
+      const opId = beginBusy('解除绑定...');
       try {
         const nextSub = structuredClone(sub);
         if (target.memberId) {
@@ -738,16 +808,16 @@ export function App() {
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '解除失败', description: msg });
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [state?.config.subscriptions, callUiTool, applyNextState, toast]
+    [state?.config.subscriptions, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSwitchThisWindowRole = React.useCallback(
     async (_from: BindWindowTarget | null, to: BindWindowTarget) => {
       if (!thisWindow.convId) return;
-      await handleSwitchWindowMode(to, 'bound', thisWindow.convId);
+      await handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {});
     },
     [thisWindow.convId, handleSwitchWindowMode]
   );
@@ -807,6 +877,7 @@ export function App() {
           });
           if (!sendRes?.isError) {
             setBindTarget(null);
+            setBindPaneUnavailable(false);
             setBindingWait({
               subscriptionId: target.subscriptionId,
               memberId: target.memberId,
@@ -825,6 +896,7 @@ export function App() {
         }
       }
 
+      setBindPaneUnavailable(true);
       setBindTarget(target);
       toast('当前不在活跃对话中，请从列表选择一个已有对话');
     },
@@ -869,7 +941,7 @@ export function App() {
   const handleSaveSub = React.useCallback(
     async (sub: SubscriptionConfig) => {
       setErrorMsg('');
-      setBusyMsg('保存角色...');
+      const opId = beginBusy('保存角色...');
       try {
         const prevIds = new Set((state?.config.subscriptions || []).map((s) => s.id));
         const res = await callUiTool('ui_save_subscription', { subscription: sub });
@@ -894,16 +966,16 @@ export function App() {
         toast({ variant: 'destructive', title: '保存失败', description: msg });
         throw err;
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [state, callUiTool, applyNextState, toast]
+    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDeleteSub = React.useCallback(
     async (subscriptionId: string) => {
       setErrorMsg('');
-      setBusyMsg('删除中...');
+      const opId = beginBusy('删除中...');
       try {
         const res = await callUiTool('ui_delete_subscription', { subscriptionId });
         if (res?.state) applyNextState(res.state as AppState);
@@ -914,15 +986,26 @@ export function App() {
         const msg = err?.message || '删除角色失败';
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '删除失败', description: msg });
+        throw err;
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const loadTaskDetails = React.useCallback(
     async (task: TaskItem, refresh = false) => {
+      const reqId = ++taskReadReqIdRef.current;
+      const prevKey = inspectedTaskKeyRef.current;
+      const isSameTask =
+        prevKey && prevKey.repo === task.repo && Number(prevKey.number) === Number(task.number);
+      if (!isSameTask) {
+        setTaskEvents([]);
+        setTaskLogs([]);
+      }
+      setTaskError('');
+      setDispatchError('');
       setInspectedTaskKey({ repo: task.repo, number: task.number });
       setFallbackTask(task);
       setDryRunResult(null);
@@ -940,13 +1023,16 @@ export function App() {
           number: task.number,
           refresh,
         });
+        if (reqId !== taskReadReqIdRef.current) return;
         const nextItem = res?.item || res?.task;
         if (nextItem) setFallbackTask(nextItem);
         setTaskEvents(Array.isArray(res?.events) ? res.events : []);
         const nextLogs = res?.dispatchLogs || res?.logs;
         setTaskLogs(Array.isArray(nextLogs) ? nextLogs : []);
       } catch (err: any) {
+        if (reqId !== taskReadReqIdRef.current) return;
         const msg = err?.message || '读取任务详情失败';
+        setTaskError(msg);
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '读取失败', description: msg });
       }
@@ -988,10 +1074,11 @@ export function App() {
   );
 
   const handleTriggerDispatch = React.useCallback(
-    async (dryRun: boolean) => {
-      if (!inspectedTask || !triggerSubId) return;
-      setBusyMsg(dryRun ? '预演中...' : '派发中...');
+    async (dryRun: boolean): Promise<boolean> => {
+      if (!inspectedTask || !triggerSubId) return false;
+      const opId = beginBusy(dryRun ? '预演中...' : '派发中...');
       setErrorMsg('');
+      setDispatchError('');
       try {
         const res = await callUiTool('ui_trigger_dispatch', {
           repo: inspectedTask.repo,
@@ -1002,52 +1089,99 @@ export function App() {
         });
         if (dryRun) {
           setDryRunResult(res?.triggerResult || res);
-        } else {
-          if (res?.state) applyNextState(res.state as AppState);
-          await loadTaskDetails(inspectedTask, false);
-          toast({ title: '已触发手动派发', description: `#${inspectedTask.number}` });
+          return false;
         }
+        if (res?.state) applyNextState(res.state as AppState);
+        await loadTaskDetails(inspectedTask, false);
+
+        const tr = res?.triggerResult;
+        if (tr && tr.dispatched === false) {
+          const st = String(tr.status || '');
+          const detail = String(tr.detail || tr.reason || st || '未触发派发');
+          const title =
+            st === 'unconfigured'
+              ? '角色尚未绑定窗口'
+              : st === 'queued_busy'
+                ? '角色忙碌，未立即派发'
+                : st.startsWith('skipped_')
+                  ? '派发已跳过'
+                  : st === 'failed'
+                    ? '手动派发失败'
+                    : '未触发派发';
+          setDispatchError(detail);
+          setErrorMsg(detail);
+          toast({ variant: 'destructive', title, description: detail });
+          return false;
+        }
+
+        toast({ title: '已触发手动派发', description: `#${inspectedTask.number}` });
+        return true;
       } catch (err: any) {
         const msg = err?.message || '派发任务失败';
+        setDispatchError(msg);
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '派发失败', description: msg });
+        return false;
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [inspectedTask, triggerSubId, triggerSlot, callUiTool, applyNextState, loadTaskDetails, toast]
+    [
+      inspectedTask,
+      triggerSubId,
+      triggerSlot,
+      beginBusy,
+      endBusy,
+      callUiTool,
+      applyNextState,
+      loadTaskDetails,
+      toast,
+    ]
   );
 
   const handlePostComment = React.useCallback(
     async (body: string) => {
       if (!inspectedTask || !body.trim()) return false;
-      setBusyMsg('发布中...');
+      const opId = beginBusy('发布中...');
       setErrorMsg('');
+      setTaskError('');
       try {
-        await callUiTool('ui_post_comment', {
+        const res = await callUiTool('ui_post_comment', {
           repo: inspectedTask.repo,
           number: inspectedTask.number,
           body,
         });
-        await loadTaskDetails(inspectedTask, true);
-        toast({ title: '评论已发布', description: `#${inspectedTask.number}` });
+        if (res?.state) applyNextState(res.state as AppState);
+        if (res?.item) setFallbackTask(res.item as TaskItem);
+        if (Array.isArray(res?.events)) setTaskEvents(res.events as TaskEvent[]);
+        if (Array.isArray(res?.dispatchLogs)) setTaskLogs(res.dispatchLogs as DispatchLogItem[]);
+        if (res?.syncWarning) {
+          toast({
+            variant: 'destructive',
+            title: '评论已发布，但刷新任务详情失败',
+            description: String(res.syncWarning),
+          });
+        } else {
+          toast({ title: '评论已发布', description: `#${inspectedTask.number}` });
+        }
         return true;
       } catch (err: any) {
         const msg = err?.message || '发布评论失败';
+        setTaskError(msg);
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '发送失败', description: msg });
         return false;
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [inspectedTask, callUiTool, loadTaskDetails, toast]
+    [inspectedTask, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDeleteRepo = React.useCallback(
     async (repo: string) => {
       setErrorMsg('');
-      setBusyMsg('移除仓库...');
+      const opId = beginBusy('移除仓库...');
       try {
         const res = await callUiTool('ui_delete_repo', { repo });
         if (res?.state) applyNextState(res.state as AppState);
@@ -1057,17 +1191,18 @@ export function App() {
         const msg = err?.message || '移除仓库失败';
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '移除失败', description: msg });
+        throw err;
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleReleaseSlot = React.useCallback(
     async (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => {
       setErrorMsg('');
-      setBusyMsg('释放中...');
+      const opId = beginBusy('释放中...');
       try {
         const res = await callUiTool('ui_release_slot', args);
         if (res?.state) applyNextState(res.state as AppState);
@@ -1077,10 +1212,10 @@ export function App() {
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '操作失败', description: msg });
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleRetryChannelInbox = React.useCallback(
@@ -1091,7 +1226,7 @@ export function App() {
       repo?: string;
     }) => {
       setErrorMsg('');
-      setBusyMsg('重试投递...');
+      const opId = beginBusy('重试投递...');
       try {
         const hasExplicitScope =
           args.id !== undefined ||
@@ -1103,16 +1238,48 @@ export function App() {
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
         if (res?.state) applyNextState(res.state as AppState);
-        toast('已重新入队投递');
+        const dr = res?.drainResult;
+        const drainFailed = Number(dr?.failedCount || 0) > 0 || Boolean(dr?.error);
+        const waitingTarget = Number(dr?.waitingTargetCount || 0) > 0;
+        if (drainFailed) {
+          const errDesc =
+            dr?.error ||
+            dr?.lastDispatchResult?.detail ||
+            dr?.lastDispatchResult?.reason ||
+            `仍有 ${dr.failedCount} 条消息投递失败`;
+          setErrorMsg(String(errDesc));
+          toast({
+            variant: 'destructive',
+            title: '重试投递失败',
+            description: String(errDesc),
+          });
+        } else if (
+          res?.dispatchEnabled === false ||
+          res?.state?.config?.dispatchEnabled === false
+        ) {
+          toast({
+            variant: 'destructive',
+            title: '已重置为待投递，但自动派发已暂停',
+            description: '请先开启右上角「自动派发」开关后才会投递到窗口',
+          });
+        } else if (waitingTarget && Number(dr?.dispatchedCount || 0) === 0) {
+          toast({
+            variant: 'destructive',
+            title: 'Control 窗口尚未绑定',
+            description: '请先为 Control 角色绑定接收窗口后再试',
+          });
+        } else {
+          toast('已重新入队投递');
+        }
       } catch (err: any) {
         const msg = err?.message || '重试外部渠道消息失败';
         setErrorMsg(msg);
         toast({ variant: 'destructive', title: '重试失败', description: msg });
       } finally {
-        setBusyMsg('');
+        endBusy(opId);
       }
     },
-    [activeRepo, callUiTool, applyNextState, toast]
+    [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleCheckHealth = React.useCallback(async () => {
@@ -1218,6 +1385,7 @@ export function App() {
         activeRepo={activeRepo}
         activeSubs={activeSubs}
         busyMsg={busyMsg}
+        dispatchToggling={dispatchToggling}
         highlightDispatch={
           hasRepos && activeSubs.length > 0 && setupProgress.nextAction?.kind === 'enable_dispatch'
         }
@@ -1278,7 +1446,10 @@ export function App() {
           onBindMember={(sub, member) =>
             void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
           }
-          onOpenBindDialog={(target) => setBindTarget(target)}
+          onOpenBindDialog={(target) => {
+            setBindPaneUnavailable(false);
+            setBindTarget(target);
+          }}
         />
       )}
 
@@ -1292,6 +1463,7 @@ export function App() {
                 ghRepos={ghRepos}
                 ghReposLoading={ghReposLoading}
                 connectingRepo={connectingRepo}
+                errorMsg={connectError || ghReposError}
                 onRefreshGithubRepos={refreshGithubRepos}
                 onConnectRepo={handleConnectRepo}
                 isFirstRun
@@ -1455,6 +1627,7 @@ export function App() {
               ghRepos={ghRepos}
               ghReposLoading={ghReposLoading}
               connectingRepo={connectingRepo}
+              errorMsg={connectError || ghReposError}
               onRefreshGithubRepos={refreshGithubRepos}
               onConnectRepo={handleConnectRepo}
               isFirstRun={false}
@@ -1484,9 +1657,16 @@ export function App() {
       <WindowBindDialog
         target={bindTarget}
         currentWindowOccupiedBy={currentWindowOccupiedBy}
+        currentPaneUnavailable={bindPaneUnavailable}
         callUiTool={callUiTool}
-        onClose={() => setBindTarget(null)}
-        onBindCurrent={(target) => void startBindCurrentHandshake(target)}
+        onClose={() => {
+          setBindTarget(null);
+          setBindPaneUnavailable(false);
+        }}
+        onBindCurrent={(target) => {
+          setBindPaneUnavailable(false);
+          void startBindCurrentHandshake(target);
+        }}
         onBindFixedId={(target, convId, convTitle) =>
           handleSwitchWindowMode(target, 'bound', convId, convTitle || '')
         }
@@ -1517,18 +1697,22 @@ export function App() {
       />
 
       {/* Factory v3 Init Wizard Dialog */}
-      <FactoryInitDialog
-        repo={factoryInitRepo}
-        initialLocalPath={factoryInitRepo ? workspaceLocalPathForRepo(factoryInitRepo) : ''}
-        hasExistingSubs={activeSubs.length > 0}
-        callUiTool={callUiTool}
-        onClose={() => setFactoryInitRepo('')}
-        onSuccess={(nextState, summary) => {
-          if (nextState) applyNextState(nextState);
-          setFactoryInitRepo('');
-          toast({ title: 'Factory v3 初始化完成', description: summary });
-        }}
-      />
+      {factoryInitRepo && (
+        <FactoryInitDialog
+          repo={factoryInitRepo}
+          initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
+          hasExistingSubs={(state?.config.subscriptions || []).some(
+            (s) => s.repo === factoryInitRepo
+          )}
+          callUiTool={callUiTool}
+          onClose={() => setFactoryInitRepo('')}
+          onSuccess={(nextState, summary) => {
+            if (nextState) applyNextState(nextState);
+            setFactoryInitRepo('');
+            toast({ title: 'Factory v3 初始化完成', description: summary });
+          }}
+        />
+      )}
 
       {/* Activity & Runtime Sheet */}
       <ActivitySheet
@@ -1559,10 +1743,13 @@ export function App() {
         channelAccountAvatars={state.channelAccountAvatars || {}}
         onBindThisWindow={(to) =>
           thisWindow.convId
-            ? handleSwitchWindowMode(to, 'bound', thisWindow.convId)
+            ? handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {})
             : startBindCurrentHandshake(to)
         }
-        onOpenBindDialog={(target) => setBindTarget(target)}
+        onOpenBindDialog={(target) => {
+          setBindPaneUnavailable(false);
+          setBindTarget(target);
+        }}
         onOpenRoleDetail={(sub) => {
           setNewRoleDraft(null);
           setDetailSubId(sub.id);
@@ -1588,7 +1775,10 @@ export function App() {
           setNewRoleDraft(null);
           setDetailSubId('');
         }}
-        onOpenBindDialog={(target) => setBindTarget(target)}
+        onOpenBindDialog={(target) => {
+          setBindPaneUnavailable(false);
+          setBindTarget(target);
+        }}
         onUnbind={handleUnbind}
         onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
         onSaveSub={handleSaveSub}
@@ -1605,20 +1795,40 @@ export function App() {
         triggerSlot={triggerSlot}
         dryRunResult={dryRunResult}
         busy={Boolean(busyMsg)}
+        errorMsg={taskError}
+        dispatchError={dispatchError}
         anchoredThread={inspectedTaskThread}
-        onChangeTriggerSubId={setTriggerSubId}
-        onChangeTriggerSlot={setTriggerSlot}
+        onChangeTriggerSubId={(id) => {
+          setTriggerSubId(id);
+          setDryRunResult(null);
+          setDispatchError('');
+        }}
+        onChangeTriggerSlot={(slot) => {
+          setTriggerSlot(slot);
+          setDryRunResult(null);
+          setDispatchError('');
+        }}
         onClose={() => {
+          taskReadReqIdRef.current += 1;
           setInspectedTaskKey(null);
           setFallbackTask(null);
+          setTaskEvents([]);
+          setTaskLogs([]);
           setDryRunResult(null);
+          setTaskError('');
+          setDispatchError('');
         }}
         onRefreshTask={(t) => void loadTaskDetails(t, true)}
         onOpenExternalUrl={openExternalUrl}
         onOpenSlackThread={(thread) => {
+          taskReadReqIdRef.current += 1;
           setInspectedTaskKey(null);
           setFallbackTask(null);
+          setTaskEvents([]);
+          setTaskLogs([]);
           setDryRunResult(null);
+          setTaskError('');
+          setDispatchError('');
           setMainTab('messages');
           setRequestedThread({
             subscriptionId: thread.subscription_id,
@@ -1628,6 +1838,7 @@ export function App() {
         }}
         onTriggerDispatch={handleTriggerDispatch}
         onPostComment={handlePostComment}
+        onClearDispatchError={() => setDispatchError('')}
       />
     </div>
   );

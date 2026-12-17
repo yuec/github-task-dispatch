@@ -1,6 +1,7 @@
 import * as React from 'react';
-import { CheckCircle2, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
 import type { BindWindowTarget } from '@/types';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -24,6 +25,7 @@ interface LocalConvItem {
 interface WindowBindDialogProps {
   target: BindWindowTarget | null;
   currentWindowOccupiedBy?: string;
+  currentPaneUnavailable?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onClose: () => void;
   onBindCurrent: (target: BindWindowTarget) => void;
@@ -34,6 +36,7 @@ interface WindowBindDialogProps {
 export function WindowBindDialog({
   target,
   currentWindowOccupiedBy = '',
+  currentPaneUnavailable = false,
   callUiTool,
   onClose,
   onBindCurrent,
@@ -48,19 +51,26 @@ export function WindowBindDialog({
   const [showManual, setShowManual] = React.useState(false);
   const [manualId, setManualId] = React.useState('');
   const [busyAction, setBusyAction] = React.useState(false);
+  const [errorMsg, setErrorMsg] = React.useState('');
 
   const latestOccupiedByRef = React.useRef(currentWindowOccupiedBy);
   latestOccupiedByRef.current = currentWindowOccupiedBy;
+  const latestPaneUnavailableRef = React.useRef(currentPaneUnavailable);
+  latestPaneUnavailableRef.current = currentPaneUnavailable;
 
   React.useEffect(() => {
     if (!target) return;
     let cancelled = false;
     const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
     const occupied = Boolean(latestOccupiedByRef.current);
-    setChoice(isEphemDefault ? 'ephemeral' : occupied ? 'existing' : 'current');
+    const paneUnavailable = Boolean(latestPaneUnavailableRef.current);
+    setChoice(
+      isEphemDefault ? 'ephemeral' : occupied || paneUnavailable ? 'existing' : 'current'
+    );
     setSelectedConvId(target.currentConvId || '');
     setShowManual(false);
     setManualId('');
+    setErrorMsg('');
     setLoading(true);
     callUiTool('ui_list_conversations', {})
       .then((res) => {
@@ -93,6 +103,7 @@ export function WindowBindDialog({
       return;
     }
     setBusyAction(true);
+    setErrorMsg('');
     try {
       if (choice === 'ephemeral') {
         await onSwitchEphemeral(target);
@@ -101,6 +112,8 @@ export function WindowBindDialog({
         await onBindFixedId(target, effectiveExistingId, picked?.title);
       }
       onClose();
+    } catch (err: any) {
+      setErrorMsg(err?.message || '设置窗口失败');
     } finally {
       setBusyAction(false);
     }
@@ -117,10 +130,19 @@ export function WindowBindDialog({
         </DialogHeader>
 
         {target && (
-          <div className="flex-1 overflow-y-auto p-4">
+          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {errorMsg && (
+              <Alert variant="destructive">
+                <AlertCircle />
+                <AlertDescription>{errorMsg}</AlertDescription>
+              </Alert>
+            )}
             <RadioGroup
               value={choice}
-              onValueChange={(v) => setChoice(v as 'current' | 'existing' | 'ephemeral')}
+              onValueChange={(v) => {
+                setChoice(v as 'current' | 'existing' | 'ephemeral');
+                if (errorMsg) setErrorMsg('');
+              }}
               className="gap-2.5"
             >
               {/* Option 1: Current conversation */}
@@ -130,6 +152,8 @@ export function WindowBindDialog({
                     <span>当前对话</span>
                     {currentWindowOccupiedBy ? (
                       <Badge variant="warning">已占用</Badge>
+                    ) : currentPaneUnavailable ? (
+                      <Badge variant="secondary">当前不可用</Badge>
                     ) : (
                       <Badge variant="success">推荐</Badge>
                     )}
@@ -137,11 +161,15 @@ export function WindowBindDialog({
                   <p className="text-[11px] text-muted-foreground">
                     向当前正在打开的左侧对话发送自动握手指令并绑定
                   </p>
-                  {currentWindowOccupiedBy && (
+                  {currentWindowOccupiedBy ? (
                     <p className="pt-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
                       当前对话正由 {currentWindowOccupiedBy} 占用，选择后将替换为 {target.label}
                     </p>
-                  )}
+                  ) : currentPaneUnavailable ? (
+                    <p className="pt-0.5 text-[11px] text-muted-foreground">
+                      当前不在活跃对话窗格中，建议选择已有对话或自动新开窗口
+                    </p>
+                  ) : null}
                 </div>
               </RadioCard>
 

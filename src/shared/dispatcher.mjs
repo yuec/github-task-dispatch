@@ -67,7 +67,7 @@ export function scheduleFailedDispatchRetry(
       eventKey,
       'failed',
       {
-        detail: cleanDetail || 'Dispatch failed (max retries reached)',
+        detail: cleanDetail || (retryable ? 'Dispatch failed (max retries reached)' : 'Dispatch failed'),
         targetConversationId,
         fallbackAttempts,
         retryCount: curRetries,
@@ -134,6 +134,8 @@ export async function executeDispatchTarget(
     force = false,
     dryRun = false,
     trackOccupancy = true,
+    scheduleRetry = true,
+    reopenClaimed = false,
     promptOverride = '',
     nowMs = Date.now(),
     execFn = null,
@@ -257,7 +259,11 @@ export async function executeDispatchTarget(
   const prevLog = db.getDispatchByEventKey(effectiveEventKey);
   if (prevLog) {
     const allowedReopen =
-      force || prevLog.status === 'queued_busy' || prevLog.status === 'failed';
+      force ||
+      prevLog.status === 'queued_busy' ||
+      prevLog.status === 'failed' ||
+      prevLog.status === 'unconfigured' ||
+      (reopenClaimed && prevLog.status === 'claimed');
     if (!allowedReopen) {
       return {
         dispatched: false,
@@ -485,7 +491,7 @@ export async function executeDispatchTarget(
   }
 
   const retryInfo = scheduleFailedDispatchRetry(db, effectiveEventKey, lastError, {
-    retryable: true,
+    retryable: scheduleRetry !== false,
     targetConversationId: sentConvId,
     fallbackAttempts: attempts,
     nowMs,

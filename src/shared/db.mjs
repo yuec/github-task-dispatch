@@ -1064,6 +1064,35 @@ export class DispatchDb {
     this.conn.prepare(`UPDATE dispatch_log SET ${sets.join(', ')} WHERE event_key = ?`).run(...params);
   }
 
+  releaseClaimedDispatches(eventKeys = [], nowMs = Date.now()) {
+    const cleanKeys = Array.from(
+      new Set(
+        (Array.isArray(eventKeys) ? eventKeys : [eventKeys])
+          .map((k) => String(k || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (cleanKeys.length === 0) return 0;
+    const stmt = this.conn.prepare(
+      `UPDATE dispatch_log
+       SET status = 'failed', next_retry_at = 0, detail = 'released_on_shutdown', updated_at = ?
+       WHERE event_key = ? AND status = 'claimed'`
+    );
+    let released = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const key of cleanKeys) {
+        const res = stmt.run(Number(nowMs), key);
+        released += Number(res?.changes || 0);
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return released;
+  }
+
   getLastDispatchedAtForSubscription(subscriptionId, repo, number) {
     const row = this.conn
       .prepare(
@@ -1078,7 +1107,11 @@ export class DispatchDb {
     return this.conn
       .prepare(
         `SELECT * FROM dispatch_log
-         WHERE status = 'failed' AND next_retry_at > 0 AND next_retry_at <= ?
+         WHERE status = 'failed'
+           AND next_retry_at > 0
+           AND next_retry_at <= ?
+           AND event_key NOT LIKE 'ch:%'
+           AND number > 0
          ORDER BY next_retry_at ASC LIMIT ?`
       )
       .all(nowMs, limit)
@@ -1233,6 +1266,7 @@ export class DispatchDb {
       const sRes = this.conn.prepare('DELETE FROM subscription_items WHERE subscription_id = ?').run(subId);
       const eRes = this.conn.prepare('DELETE FROM label_epochs WHERE subscription_id = ?').run(subId);
       const oRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE subscription_id = ?').run(subId);
+      const dRes = this.conn.prepare('DELETE FROM dispatch_log WHERE subscription_id = ?').run(subId);
       const cRes = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
       const mRes = this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(subId);
       const iRes = this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(subId);
@@ -1243,6 +1277,7 @@ export class DispatchDb {
         Number(sRes?.changes || 0) +
         Number(eRes?.changes || 0) +
         Number(oRes?.changes || 0) +
+        Number(dRes?.changes || 0) +
         Number(cRes?.changes || 0) +
         Number(mRes?.changes || 0) +
         Number(iRes?.changes || 0) +
@@ -1379,6 +1414,27 @@ export class DispatchDb {
     const subId = String(subscriptionId || '').trim();
     if (!subId) return 0;
     const res = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
+    return Number(res?.changes || 0);
+  }
+
+  clearChannelCursorError(subscriptionId, provider = '', channelId = '') {
+    const subId = String(subscriptionId || '').trim();
+    if (!subId) return 0;
+    const where = ['subscription_id = ?'];
+    const params = [Date.now(), subId];
+    const cleanProvider = String(provider || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    if (cleanProvider) {
+      where.push('provider = ?');
+      params.push(cleanProvider);
+    }
+    if (cleanChannel) {
+      where.push('channel_id = ?');
+      params.push(cleanChannel);
+    }
+    const res = this.conn
+      .prepare(`UPDATE channel_cursors SET last_error = '', updated_at = ? WHERE ${where.join(' AND ')}`)
+      .run(...params);
     return Number(res?.changes || 0);
   }
 
@@ -1628,6 +1684,14 @@ export class DispatchDb {
       sets.push('ack_reacted = ?');
       params.push(patch.ackReacted ? 1 : 0);
     }
+    if (patch.attachments !== undefined) {
+      sets.push('attachments_json = ?');
+      params.push(JSON.stringify(Array.isArray(patch.attachments) ? patch.attachments : []));
+    }
+    if (patch.prompt !== undefined) {
+      sets.push('prompt = ?');
+      params.push(String(patch.prompt));
+    }
 
     const stmt = this.conn.prepare(`UPDATE channel_inbox SET ${sets.join(', ')} WHERE id = ?`);
     let updated = 0;
@@ -1675,27 +1739,72 @@ export class DispatchDb {
   }
 
   dismissChannelInboxItem(id, nowMs = Date.now()) {
-    const res = this.conn
-      .prepare(
-        `UPDATE channel_inbox
-         SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
-         WHERE id = ? AND status <> 'sent'`
-      )
-      .run(Number(nowMs), Number(id));
-    return Number(res?.changes || 0);
+    const numId = Number(id);
+    const ts = Number(nowMs);
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.conn.prepare('SELECT event_key FROM channel_inbox WHERE id = ?').get(numId);
+      const res = this.conn
+        .prepare(
+          `UPDATE channel_inbox
+           SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
+           WHERE id = ? AND status <> 'sent'`
+        )
+        .run(ts, numId);
+      if (Number(res?.changes || 0) > 0 && row?.event_key) {
+        this.conn
+          .prepare(
+            `UPDATE dispatch_log
+             SET next_retry_at = 0, updated_at = ?
+             WHERE event_key = ? AND event_key LIKE 'ch:%'`
+          )
+          .run(ts, row.event_key);
+      }
+      this.conn.exec('COMMIT');
+      return Number(res?.changes || 0);
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   dismissChannelInboxForSubscription(subscriptionId, nowMs = Date.now()) {
     const subId = String(subscriptionId || '').trim();
     if (!subId) return 0;
-    const res = this.conn
-      .prepare(
-        `UPDATE channel_inbox
-         SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
-         WHERE subscription_id = ? AND status IN ('pending', 'waiting_target', 'claimed', 'failed')`
-      )
-      .run(Number(nowMs), subId);
-    return Number(res?.changes || 0);
+    const ts = Number(nowMs);
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.conn
+        .prepare(
+          `SELECT event_key FROM channel_inbox
+           WHERE subscription_id = ? AND status IN ('pending', 'waiting_target', 'claimed', 'failed')`
+        )
+        .all(subId);
+      const res = this.conn
+        .prepare(
+          `UPDATE channel_inbox
+           SET status = 'dismissed', claimed_at = 0, next_retry_at = 0, updated_at = ?
+           WHERE subscription_id = ? AND status IN ('pending', 'waiting_target', 'claimed', 'failed')`
+        )
+        .run(ts, subId);
+      if (Number(res?.changes || 0) > 0) {
+        const clearStmt = this.conn.prepare(
+          `UPDATE dispatch_log
+           SET next_retry_at = 0, updated_at = ?
+           WHERE event_key = ? AND event_key LIKE 'ch:%'`
+        );
+        for (const r of rows) {
+          if (r?.event_key) {
+            clearStmt.run(ts, r.event_key);
+          }
+        }
+      }
+      this.conn.exec('COMMIT');
+      return Number(res?.changes || 0);
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   upsertChannelMessages(subscriptionId, provider, channelId, messages = []) {
@@ -1708,7 +1817,15 @@ export class DispatchDb {
        ON CONFLICT(subscription_id, provider, channel_id, message_id) DO UPDATE SET
          sender_name = excluded.sender_name,
          text = excluded.text,
-         raw_json = excluded.raw_json,
+         raw_json = CASE
+           WHEN json_valid(channel_messages.raw_json)
+             AND json_valid(excluded.raw_json)
+             AND json_extract(channel_messages.raw_json, '$.source') IS NOT NULL
+             AND json_extract(channel_messages.raw_json, '$.source') <> ''
+             AND (json_extract(excluded.raw_json, '$.source') IS NULL OR json_extract(excluded.raw_json, '$.source') = '')
+           THEN json_set(excluded.raw_json, '$.source', json_extract(channel_messages.raw_json, '$.source'))
+           ELSE excluded.raw_json
+         END,
          attachments_json = CASE
            WHEN excluded.attachments_json <> '[]' THEN excluded.attachments_json
            ELSE channel_messages.attachments_json

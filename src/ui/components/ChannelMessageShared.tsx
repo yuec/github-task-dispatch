@@ -281,7 +281,10 @@ export function ChannelMessageRow({
         {message.attachments.length > 0 && (
           <div className="space-y-1.5 pt-0.5">
             {message.attachments.map((att) => {
-              const preview = previews[att.id];
+              const preview =
+                (message.subscription_id
+                  ? previews[`${message.subscription_id}::${att.id}`]
+                  : undefined) ?? previews[att.id];
               const sizeStr = formatFileSize(att.size);
               if (att.isImage) {
                 return (
@@ -340,16 +343,26 @@ export function ChannelMessageRow({
                         <ShieldAlert />
                         <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                           <span>查看图片「{att.name}」需要补充 files:read 权限</span>
-                          {onOpenChannelSettings && (
+                          <div className="flex items-center gap-1.5">
                             <Button
                               type="button"
                               size="xs"
                               variant="outline"
-                              onClick={onOpenChannelSettings}
+                              onClick={() => onLoadAttachment(att, message, true)}
                             >
-                              去补齐权限
+                              重试
                             </Button>
-                          )}
+                            {onOpenChannelSettings && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                onClick={onOpenChannelSettings}
+                              >
+                                去补齐权限
+                              </Button>
+                            )}
+                          </div>
                         </AlertDescription>
                       </Alert>
                     ) : (
@@ -420,16 +433,26 @@ export function ChannelMessageRow({
                       </div>
                     </div>
                     {preview?.missingScope ? (
-                      onOpenChannelSettings ? (
+                      <div className="flex items-center gap-1.5">
                         <Button
                           type="button"
                           size="xs"
                           variant="outline"
-                          onClick={onOpenChannelSettings}
+                          onClick={() => onLoadAttachment(att, message, true)}
                         >
-                          补齐权限
+                          重试
                         </Button>
-                      ) : null
+                        {onOpenChannelSettings ? (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={onOpenChannelSettings}
+                          >
+                            去补齐权限
+                          </Button>
+                        ) : null}
+                      </div>
                     ) : preview?.loading ? (
                       <Button type="button" size="xs" variant="ghost" disabled>
                         <Spinner className="h-3 w-3" />
@@ -675,7 +698,7 @@ export function ChannelComposer({
             title: '附件总大小超限',
             description: `侧栏直传单次合计不能超过 ${MAX_PANEL_BYTES / 1024 / 1024} MB`,
           });
-          return;
+          break;
         }
         const mimeType = file.type || 'application/octet-stream';
         const isImage = mimeType.startsWith('image/');
@@ -1220,12 +1243,16 @@ export function ChannelThreadSheet({
 
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const initialSyncedRef = React.useRef<string>('');
+  const threadGenRef = React.useRef<number>(0);
+  const fallbackUsersRef = React.useRef(fallbackUsers);
+  fallbackUsersRef.current = fallbackUsers;
   const ensurePreviewsRef = React.useRef(onEnsurePreviews);
   ensurePreviewsRef.current = onEnsurePreviews;
 
   const fetchThread = React.useCallback(
     async (refresh: boolean) => {
-      if (!subscriptionId || !threadId) return;
+      if (!subscriptionId || !threadId) return null;
+      const reqGen = ++threadGenRef.current;
       if (refresh) setRefreshing(true);
       try {
         const res = await callUiTool('ui_channel_list_messages', {
@@ -1235,30 +1262,45 @@ export function ChannelThreadSheet({
           limit: 100,
           refresh,
         });
+        if (reqGen !== threadGenRef.current) return null;
         const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
         setMessages(list);
         if (Array.isArray(res?.knownUsers) && res.knownUsers.length > 0) {
           setUsers(res.knownUsers as ChannelUserItem[]);
         }
-        setErrorMsg(res?.syncWarning || '');
+        if (refresh) {
+          setErrorMsg(res?.syncWarning || '');
+        } else if (res?.syncWarning) {
+          setErrorMsg(res.syncWarning);
+        }
         ensurePreviewsRef.current(list);
         return list;
       } catch (err: any) {
+        if (reqGen !== threadGenRef.current) return null;
         setErrorMsg(err?.message || '读取线程消息失败');
         return null;
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (reqGen === threadGenRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [subscriptionId, channelId, threadId, callUiTool]
   );
 
   React.useEffect(() => {
-    if (!open || !subscriptionId || !threadId) return;
+    threadGenRef.current += 1;
+    setMessages([]);
+    setUsers(fallbackUsersRef.current);
+    setErrorMsg('');
+    setRefreshing(false);
+    if (!open || !subscriptionId || !threadId) {
+      setLoading(false);
+      return;
+    }
     const threadKey = `${subscriptionId}::${channelId}::${threadId}`;
     setLoading(true);
-    setErrorMsg('');
 
     void fetchThread(false).then((list) => {
       if (list && list.length <= 1 && initialSyncedRef.current !== threadKey) {
@@ -1271,7 +1313,10 @@ export function ChannelThreadSheet({
     const timer = setInterval(() => {
       void fetchThread(false);
     }, 3000);
-    return () => clearInterval(timer);
+    return () => {
+      threadGenRef.current += 1;
+      clearInterval(timer);
+    };
   }, [open, subscriptionId, channelId, threadId, fetchThread]);
 
   const linkedTask = React.useMemo(
@@ -1380,6 +1425,7 @@ export function ChannelThreadSheet({
 
         {subscriptionId && channelId && threadId && (
           <ChannelComposer
+            key={`${subscriptionId}::${channelId}::${threadId}`}
             subscriptionId={subscriptionId}
             channelId={channelId}
             threadId={threadId}

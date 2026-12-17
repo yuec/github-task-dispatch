@@ -236,7 +236,7 @@ export function computeSlackScopeGap(
   return { missing, uses };
 }
 
-export async function discoverSlackBotAppId({
+export async function discoverSlackBotAppIdResult({
   botToken,
   botId = '',
   appId = '',
@@ -244,22 +244,52 @@ export async function discoverSlackBotAppId({
   timeoutMs = 8_000,
 } = {}) {
   const existingAppId = String(appId || '').trim();
-  if (existingAppId) return existingAppId;
+  if (existingAppId) return { appId: existingAppId };
   const cleanToken = String(botToken || '').trim();
   const cleanBotId = String(botId || '').trim();
-  if (!cleanToken || !cleanBotId || typeof fetchFn !== 'function') return '';
+  if (!cleanToken || !cleanBotId || typeof fetchFn !== 'function') {
+    return { appId: '' };
+  }
   const url = `${SLACK_API_BASE}/bots.info?bot=${encodeURIComponent(cleanBotId)}`;
-  const res = await fetchFn(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${cleanToken}`,
-    },
-    signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-  });
-  if (!res.ok) return '';
-  const data = await res.json();
-  if (!data?.ok) return '';
-  return String(data?.bot?.app_id || '').trim();
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+      },
+      signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+    });
+    if (!res.ok) {
+      return {
+        appId: '',
+        errorCode: res.status === 429 ? 'ratelimited' : `http_${res.status}`,
+        errorMessage: `Slack HTTP ${res.status} on bots.info`,
+      };
+    }
+    const data = await res.json();
+    if (!data?.ok) {
+      const errorCode = String(data?.error || 'unknown_error');
+      return {
+        appId: '',
+        errorCode,
+        needed: String(data?.needed || ''),
+        errorMessage: `Slack bots.info 失败: ${errorCode}`,
+      };
+    }
+    return { appId: String(data?.bot?.app_id || '').trim() };
+  } catch (err) {
+    return {
+      appId: '',
+      errorCode: String(err?.slackError || 'network_error'),
+      needed: String(err?.needed || ''),
+      errorMessage: err?.message || String(err),
+    };
+  }
+}
+
+export async function discoverSlackBotAppId(opts = {}) {
+  const res = await discoverSlackBotAppIdResult(opts);
+  return res.appId || '';
 }
 
 export function getSafeSlackAppFactorySummary({
@@ -300,12 +330,50 @@ export async function saveSlackAppFactory({
   clear = false,
   secretsPath = '',
   fetchFn = globalThis.fetch,
+  sleepFn = defaultSleep,
   timeoutMs = 10_000,
+  lockTimeoutMs = 6000,
 } = {}) {
+  const acquireFactoryLock = async () => {
+    const hasLock = Boolean(
+      db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function'
+    );
+    if (!hasLock) return { hasLock: false, ownerId: '' };
+    const ownerId = `${process.pid}-${crypto.randomUUID()}`;
+    let acquired = db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000);
+    if (!acquired) {
+      const deadline = Date.now() + Math.max(100, Number(lockTimeoutMs) || 6000);
+      while (Date.now() < deadline) {
+        await sleepFn(100);
+        if (db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000)) {
+          acquired = true;
+          break;
+        }
+      }
+    }
+    if (!acquired) {
+      const busyErr = new Error('Slack App Factory 正在刷新配置令牌，请稍后重试');
+      busyErr.code = 'LOCK_BUSY';
+      throw busyErr;
+    }
+    return { hasLock: true, ownerId };
+  };
+
   if (clear === true) {
-    deleteChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
-    if (db && typeof db.setKv === 'function') {
-      db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+    const lock = await acquireFactoryLock();
+    try {
+      deleteChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+      if (db && typeof db.setKv === 'function') {
+        db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+      }
+    } finally {
+      if (lock.hasLock) {
+        try {
+          db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, lock.ownerId);
+        } catch {
+          // ignore unlock error
+        }
+      }
     }
     const nextUri =
       oauthRedirectUri !== undefined
@@ -328,31 +396,44 @@ export async function saveSlackAppFactory({
   const cleanRefresh = String(configRefreshToken || '').trim();
   const cleanToken = String(configToken || '').trim();
 
-  if (cleanRefresh) {
-    const rotated = await rotateSlackConfigToken({
-      refreshToken: cleanRefresh,
-      fetchFn,
-      timeoutMs,
-    });
-    setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, rotated, secretsPath);
-    if (db && typeof db.setKv === 'function') {
-      db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
-    }
-  } else if (cleanToken) {
-    const existing = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath) || {};
-    setChannelSecret(
-      SLACK_APP_FACTORY_SECRET_KEY,
-      {
-        teamId: existing.teamId || '',
-        userId: existing.userId || '',
-        configRefreshToken: existing.configRefreshToken || '',
-        expiresAt: existing.expiresAt || 0,
-        configToken: cleanToken,
-      },
-      secretsPath
-    );
-    if (db && typeof db.setKv === 'function') {
-      db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+  if (cleanRefresh || cleanToken) {
+    const lock = await acquireFactoryLock();
+    try {
+      if (cleanRefresh) {
+        const rotated = await rotateSlackConfigToken({
+          refreshToken: cleanRefresh,
+          fetchFn,
+          timeoutMs,
+        });
+        setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, rotated, secretsPath);
+        if (db && typeof db.setKv === 'function') {
+          db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+        }
+      } else if (cleanToken) {
+        const existing = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath) || {};
+        setChannelSecret(
+          SLACK_APP_FACTORY_SECRET_KEY,
+          {
+            teamId: existing.teamId || '',
+            userId: existing.userId || '',
+            configRefreshToken: existing.configRefreshToken || '',
+            expiresAt: existing.expiresAt || 0,
+            configToken: cleanToken,
+          },
+          secretsPath
+        );
+        if (db && typeof db.setKv === 'function') {
+          db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+        }
+      }
+    } finally {
+      if (lock.hasLock) {
+        try {
+          db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, lock.ownerId);
+        } catch {
+          // ignore unlock error
+        }
+      }
     }
   } else if (!hasUriUpdate) {
     throw new Error('请填写 Slack App Configuration Refresh Token (xoxe-1-...)');
@@ -378,6 +459,7 @@ export async function ensureFreshSlackConfigToken({
   fetchFn = globalThis.fetch,
   sleepFn = defaultSleep,
   timeoutMs = 10_000,
+  lockTimeoutMs = 6000,
 } = {}) {
   const current = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
   if (!current || (!current.configToken && !current.configRefreshToken)) {
@@ -391,7 +473,9 @@ export async function ensureFreshSlackConfigToken({
 
   if (!current.configRefreshToken) {
     if (current.configToken && !force) return current;
-    throw new Error('配置令牌已过期且缺少 Refresh Token，请重新输入 xoxe-1-... 令牌');
+    const err = new Error('配置令牌已过期且缺少 Refresh Token，请重新输入 xoxe-1-... 令牌');
+    err.slackError = 'token_expired';
+    throw err;
   }
 
   const hasLock = Boolean(
@@ -403,7 +487,7 @@ export async function ensureFreshSlackConfigToken({
   if (hasLock) {
     acquired = db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000);
     if (!acquired) {
-      const deadline = Date.now() + 6000;
+      const deadline = Date.now() + Math.max(50, Number(lockTimeoutMs) || 6000);
       while (Date.now() < deadline) {
         await sleepFn(200);
         const reloaded = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
@@ -421,7 +505,17 @@ export async function ensureFreshSlackConfigToken({
       }
       if (!acquired) {
         const latestFallback = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
-        if (latestFallback?.configToken) return latestFallback;
+        const fallbackExpiresAt = Number(latestFallback?.expiresAt || 0);
+        if (
+          !force &&
+          latestFallback?.configToken &&
+          (!fallbackExpiresAt || Date.now() + bufferMs < fallbackExpiresAt)
+        ) {
+          return latestFallback;
+        }
+        const busyErr = new Error('Slack 配置令牌正在刷新中，请稍后重试');
+        busyErr.code = 'LOCK_BUSY';
+        throw busyErr;
       }
     }
   }
@@ -453,11 +547,25 @@ export async function ensureFreshSlackConfigToken({
   } catch (err) {
     const code = err?.slackError || '';
     if (TERMINAL_REFRESH_ERRORS.has(code) && db && typeof db.setKv === 'function') {
-      db.setKv(SLACK_APP_FACTORY_ERROR_KV, {
-        code,
-        message: 'Slack 配置 Refresh Token 已失效或被撤销，请重新生成并保存',
-        updatedAt: Date.now(),
-      });
+      let shouldWriteErrorKv = true;
+      try {
+        const latestAfterErr = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+        if (
+          !latestAfterErr?.configRefreshToken ||
+          latestAfterErr.configRefreshToken !== current.configRefreshToken
+        ) {
+          shouldWriteErrorKv = false;
+        }
+      } catch {
+        // ignore read error
+      }
+      if (shouldWriteErrorKv) {
+        db.setKv(SLACK_APP_FACTORY_ERROR_KV, {
+          code,
+          message: 'Slack 配置 Refresh Token 已失效或被撤销，请重新生成并保存',
+          updatedAt: Date.now(),
+        });
+      }
     }
     throw err;
   } finally {
@@ -485,33 +593,54 @@ async function slackConfigTokenCall({
     if (!token) {
       throw new Error('缺少有效的 Slack App Configuration Token');
     }
-    const res = await fetchFn(`${SLACK_API_BASE}/${method}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json; charset=utf-8',
-      },
-      body: JSON.stringify(body),
-      signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
-    });
-    if (!res.ok) {
-      const err = new Error(`Slack HTTP ${res.status} on ${method}`);
-      err.status = res.status;
-      if (res.status === 429) err.slackError = 'ratelimited';
+    const maxRetries = 2;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const res = await fetchFn(`${SLACK_API_BASE}/${method}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify(body),
+        signal: timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined,
+      });
+      if (res.status === 429 && attempt < maxRetries) {
+        const retryHeader = Number(res.headers?.get?.('retry-after') || 0);
+        const waitMs =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? Math.max(200, Math.min(15_000, retryHeader * 1000))
+            : 500 * Math.pow(2, attempt);
+        await sleepFn(waitMs);
+        continue;
+      }
+      if (!res.ok) {
+        const err = new Error(`Slack HTTP ${res.status} on ${method}`);
+        err.status = res.status;
+        if (res.status === 429) err.slackError = 'ratelimited';
+        throw err;
+      }
+      const data = await res.json();
+      if (data?.ok) return data;
+      const code = String(data?.error || 'unknown_error');
+      if (code === 'ratelimited' && attempt < maxRetries) {
+        const retryHeader = Number(res.headers?.get?.('retry-after') || 0);
+        const waitMs =
+          Number.isFinite(retryHeader) && retryHeader > 0
+            ? Math.max(200, Math.min(15_000, retryHeader * 1000))
+            : 500 * Math.pow(2, attempt);
+        await sleepFn(waitMs);
+        continue;
+      }
+      const details = Array.isArray(data?.errors)
+        ? data.errors
+            .map((e) => e?.message || JSON.stringify(e))
+            .filter(Boolean)
+            .join('; ')
+        : '';
+      const err = new Error(`Slack ${method} 失败: ${code}${details ? ` (${details})` : ''}`);
+      err.slackError = code;
       throw err;
     }
-    const data = await res.json();
-    if (data?.ok) return data;
-    const details = Array.isArray(data?.errors)
-      ? data.errors
-          .map((e) => e?.message || JSON.stringify(e))
-          .filter(Boolean)
-          .join('; ')
-      : '';
-    const code = String(data?.error || 'unknown_error');
-    const err = new Error(`Slack ${method} 失败: ${code}${details ? ` (${details})` : ''}`);
-    err.slackError = code;
-    throw err;
   };
 
   const factorySecret = await ensureFreshSlackConfigToken({
@@ -894,6 +1023,7 @@ export function buildSlackOAuthAuthorizeUrl({
 export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   let session = {
     status: 'idle',
+    subscriptionId: '',
     appId: '',
     botName: '',
     label: '',
@@ -923,13 +1053,23 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     }
   }
 
-  function closeServers() {
-    clearExpireTimer();
-    const list = activeServers;
-    activeServers = [];
+  function closeServers(
+    targetServers = activeServers,
+    expectedGen = sessionGen,
+    { force = false } = {}
+  ) {
+    if (expectedGen === undefined || expectedGen === sessionGen) {
+      clearExpireTimer();
+      activeServers = [];
+    }
+    const list = Array.isArray(targetServers) ? [...targetServers] : [];
     for (const srv of list) {
       try {
-        srv.closeAllConnections?.();
+        if (force) {
+          srv.closeAllConnections?.();
+        } else {
+          srv.closeIdleConnections?.();
+        }
         srv.close();
       } catch {
         // ignore close error
@@ -944,7 +1084,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   function cancel() {
     sessionGen += 1;
     expectedState = '';
-    closeServers();
+    closeServers(activeServers, sessionGen);
     if (session.status === 'waiting' || session.status === 'exchanging') {
       session = {
         ...session,
@@ -959,7 +1099,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   function close() {
     sessionGen += 1;
     expectedState = '';
-    closeServers();
+    closeServers(activeServers, sessionGen, { force: true });
   }
 
   async function start({
@@ -969,6 +1109,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     botName = 'Control',
     label = '',
     socketMode = false,
+    subscriptionId = '',
     existingAccountRecordId = '',
     redirectUri,
     preferredPort = 0,
@@ -980,12 +1121,14 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     const validatedRedirect = validateHttpsRedirectUri(redirectUri);
     const cleanRedirect = validatedRedirect === 'manual' ? '' : validatedRedirect;
     const cleanExistingId = String(existingAccountRecordId || '').trim();
+    const cleanSubId = String(subscriptionId || '').trim();
     if (!cleanClientId || !cleanClientSecret || !cleanRedirect) {
       throw new Error('启动本地 OAuth 授权服务缺少 clientId / clientSecret / redirectUri');
     }
 
-    closeServers();
+    closeServers(activeServers, sessionGen);
     const gen = ++sessionGen;
+    const sessionServers = [];
     let completed = false;
 
     const requestHandler = async (req, res) => {
@@ -1029,7 +1172,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
               detail: `Slack 返回错误: ${oauthErr}。请返回 Antigravity 重试。`,
             })
           );
-          res.once('finish', () => closeServers());
+          res.once('finish', () => closeServers(sessionServers, gen));
           return;
         }
 
@@ -1059,12 +1202,14 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
         }
         completed = true;
 
-        session = {
-          ...session,
-          status: 'exchanging',
-          error: '',
-          updatedAt: Date.now(),
-        };
+        if (gen === sessionGen) {
+          session = {
+            ...session,
+            status: 'exchanging',
+            error: '',
+            updatedAt: Date.now(),
+          };
+        }
 
         try {
           const tokenData = await exchangeSlackOAuthCode({
@@ -1095,6 +1240,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
                 botName,
                 label,
                 socketMode: Boolean(socketMode),
+                subscriptionId: cleanSubId,
                 existingAccountRecordId: cleanExistingId,
               })
             : {
@@ -1104,7 +1250,17 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
                 appId: tokenData.appId || appId,
               };
 
-          if (gen !== sessionGen) return;
+          if (gen !== sessionGen) {
+            res.writeHead(409, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(
+              renderCallbackHtml({
+                ok: false,
+                title: '授权流程已取消',
+                detail: '当前授权会话已被替换或取消，请返回 Antigravity 确认。',
+              })
+            );
+            return;
+          }
 
           session = {
             ...session,
@@ -1144,8 +1300,8 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
             })
           );
         } finally {
-          res.once('finish', () => closeServers());
-          const fallbackClose = setTimeout(() => closeServers(), 150);
+          res.once('finish', () => closeServers(sessionServers, gen));
+          const fallbackClose = setTimeout(() => closeServers(sessionServers, gen), 150);
           fallbackClose.unref?.();
         }
       } catch {
@@ -1153,7 +1309,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Internal Error');
         }
-        closeServers();
+        closeServers(sessionServers, gen);
       }
     };
 
@@ -1175,6 +1331,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
       throw new Error('本次 OAuth 授权已取消');
     }
 
+    sessionServers.push(primaryServer);
     activeServers.push(primaryServer);
     const actualPort = primaryServer.address()?.port || desiredPort;
     const localCallbackUrl = `http://127.0.0.1:${actualPort}/oauth/callback`;
@@ -1184,8 +1341,12 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
       const ipv6Server = http.createServer(requestHandler);
       try {
         await listenHttpServer(ipv6Server, actualPort, '::1');
-        if (gen !== sessionGen) ipv6Server.close();
-        else activeServers.push(ipv6Server);
+        if (gen !== sessionGen) {
+          ipv6Server.close();
+        } else {
+          sessionServers.push(ipv6Server);
+          activeServers.push(ipv6Server);
+        }
       } catch {
         try {
           ipv6Server.close();
@@ -1204,6 +1365,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     const now = Date.now();
     session = {
       status: 'waiting',
+      subscriptionId: cleanSubId,
       appId: String(appId || '').trim(),
       botName: String(botName || 'Control').trim(),
       label: String(label || '').trim(),
@@ -1229,7 +1391,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           error: 'Slack OAuth 授权超时（5 分钟内未完成），请重新发起授权',
           updatedAt: Date.now(),
         };
-        closeServers();
+        closeServers(sessionServers, gen);
       }
     }, timeoutMs);
     expireTimer.unref?.();

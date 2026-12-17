@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { ExternalLink, Lock, MessageSquare, RefreshCw, Send, ShieldAlert } from 'lucide-react';
+import { AlertCircle, ExternalLink, Lock, MessageSquare, RefreshCw, Send, ShieldAlert } from 'lucide-react';
 import type {
   DispatchLogItem,
   SubscriptionConfig,
@@ -48,6 +48,8 @@ interface TaskSheetProps {
   triggerSlot: string;
   dryRunResult: any;
   busy: boolean;
+  errorMsg?: string;
+  dispatchError?: string;
   anchoredThread?: TaskChannelThreadItem | null;
   onChangeTriggerSubId: (id: string) => void;
   onChangeTriggerSlot: (slot: string) => void;
@@ -55,8 +57,9 @@ interface TaskSheetProps {
   onRefreshTask: (task: TaskItem) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onOpenSlackThread?: (thread: TaskChannelThreadItem) => void;
-  onTriggerDispatch: (dryRun: boolean) => Promise<void>;
+  onTriggerDispatch: (dryRun: boolean) => Promise<boolean | void>;
   onPostComment: (body: string) => Promise<boolean>;
+  onClearDispatchError?: () => void;
 }
 
 export function TaskSheet({
@@ -68,6 +71,8 @@ export function TaskSheet({
   triggerSlot,
   dryRunResult,
   busy,
+  errorMsg = '',
+  dispatchError = '',
   anchoredThread = null,
   onChangeTriggerSubId,
   onChangeTriggerSlot,
@@ -77,25 +82,34 @@ export function TaskSheet({
   onOpenSlackThread,
   onTriggerDispatch,
   onPostComment,
+  onClearDispatchError,
 }: TaskSheetProps) {
   const [innerTab, setInnerTab] = React.useState<'details' | 'timeline'>('details');
   const [replyText, setReplyText] = React.useState('');
   const [dispatchOpen, setDispatchOpen] = React.useState(false);
+  const [localError, setLocalError] = React.useState('');
 
   React.useEffect(() => {
     setInnerTab('details');
     setReplyText('');
     setDispatchOpen(false);
+    setLocalError('');
   }, [task?.repo, task?.number]);
 
   const leaseEntries = Object.entries(task?.active_leases || {});
+  const effectiveError = localError || errorMsg;
 
   const handleConfirmSend = async () => {
     const clean = replyText.trim();
     if (!clean) return;
-    const ok = await onPostComment(clean);
-    if (ok) {
-      setReplyText('');
+    setLocalError('');
+    try {
+      const ok = await onPostComment(clean);
+      if (ok) {
+        setReplyText('');
+      }
+    } catch (err: any) {
+      setLocalError(err?.message || '发布评论失败');
     }
   };
 
@@ -171,6 +185,14 @@ export function TaskSheet({
 
           {task && (
             <>
+              {effectiveError && (
+                <div className="px-4 pt-2">
+                  <Alert variant="destructive">
+                    <AlertCircle />
+                    <AlertDescription>{effectiveError}</AlertDescription>
+                  </Alert>
+                </div>
+              )}
               <Tabs
                 value={innerTab}
                 onValueChange={(v) => setInnerTab(v as 'details' | 'timeline')}
@@ -344,7 +366,13 @@ export function TaskSheet({
               </Tabs>
 
               <SheetFooter>
-                <Button size="sm" onClick={() => setDispatchOpen(true)}>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    onClearDispatchError?.();
+                    setDispatchOpen(true);
+                  }}
+                >
                   派发...
                 </Button>
               </SheetFooter>
@@ -361,10 +389,20 @@ export function TaskSheet({
         triggerSlot={triggerSlot}
         dryRunResult={dryRunResult}
         busy={busy}
+        errorMsg={dispatchError}
         onChangeTriggerSubId={onChangeTriggerSubId}
         onChangeTriggerSlot={onChangeTriggerSlot}
-        onClose={() => setDispatchOpen(false)}
-        onTriggerDispatch={onTriggerDispatch}
+        onClose={() => {
+          onClearDispatchError?.();
+          setDispatchOpen(false);
+        }}
+        onTriggerDispatch={async (dryRun) => {
+          const handled = await onTriggerDispatch(dryRun);
+          if (!dryRun && handled === true) {
+            setDispatchOpen(false);
+          }
+          return handled;
+        }}
       />
     </>
   );

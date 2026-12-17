@@ -10,6 +10,7 @@ import { getControlChannelHealth } from '@/lib/status';
 import { splitCsv } from '@/lib/utils';
 import type {
   CreatedManualApp,
+  NameTakenState,
   SlackChannelDialogProps,
   SlackDialogFocus,
   SlackErrorArea,
@@ -20,6 +21,18 @@ import type {
   UpgradeManualApp,
   WorkspaceUserOption,
 } from './types';
+
+function matchesOAuthSubscription(
+  status: SlackOAuthStatus | null | undefined,
+  subId: string
+): SlackOAuthStatus | null {
+  if (!status) return null;
+  const oauthSubId = String(
+    (status as { subscriptionId?: string } | null | undefined)?.subscriptionId || ''
+  ).trim();
+  if (!oauthSubId || oauthSubId === subId) return status;
+  return null;
+}
 
 const RESERVED_BOT_NAMES = new Set(['slack', 'slackbot', 'channel', 'here', 'everyone']);
 export const DEFAULT_OAUTH_REDIRECT_URI =
@@ -129,13 +142,16 @@ export function useSlackChannelController({
 
   // Target channel & rules state
   const [targets, setTargets] = React.useState<ChannelTarget[]>([]);
-  const [targetsAccountId, setTargetsAccountId] = React.useState<string>('');
+  const [targetsLoadedForAccount, setTargetsLoadedForAccount] = React.useState<string>('');
   const [loadingTargets, setLoadingTargets] = React.useState<boolean>(false);
+  const [stagedAccountId, setStagedAccountId] = React.useState<string>('');
   const [channelId, setChannelId] = React.useState<string>('');
   const [channelName, setChannelName] = React.useState<string>('');
   const [manualChannelInput, setManualChannelInput] = React.useState<string>('');
   const [showManualChannel, setShowManualChannel] = React.useState<boolean>(false);
+  const [manualChannelConfirmed, setManualChannelConfirmed] = React.useState<boolean>(false);
   const [creatingPrivateChannel, setCreatingPrivateChannel] = React.useState<boolean>(false);
+  const [nameTakenState, setNameTakenState] = React.useState<NameTakenState | null>(null);
   const [needsInviteSelection, setNeedsInviteSelection] = React.useState<boolean>(false);
   const [pendingInviteChannelName, setPendingInviteChannelName] = React.useState<string>('');
   const [workspaceUsers, setWorkspaceUsers] = React.useState<WorkspaceUserOption[]>([]);
@@ -186,6 +202,32 @@ export function useSlackChannelController({
   editingRef.current = editing;
   const setupStepRef = React.useRef(setupStep);
   setupStepRef.current = setupStep;
+  const accountIdRef = React.useRef(accountId);
+  accountIdRef.current = accountId;
+  const stagedAccountIdRef = React.useRef(stagedAccountId);
+  stagedAccountIdRef.current = stagedAccountId;
+  const channelIdRef = React.useRef(channelId);
+  channelIdRef.current = channelId;
+  const channelNameRef = React.useRef(channelName);
+  channelNameRef.current = channelName;
+  const manualChannelInputRef = React.useRef(manualChannelInput);
+  manualChannelInputRef.current = manualChannelInput;
+  const showManualChannelRef = React.useRef(showManualChannel);
+  showManualChannelRef.current = showManualChannel;
+  const triggerModeRef = React.useRef(triggerMode);
+  triggerModeRef.current = triggerMode;
+  const keywordsCsvRef = React.useRef(keywordsCsv);
+  keywordsCsvRef.current = keywordsCsv;
+  const notifyOnEscalationRef = React.useRef(notifyOnEscalation);
+  notifyOnEscalationRef.current = notifyOnEscalation;
+  const targetsRef = React.useRef(targets);
+  targetsRef.current = targets;
+  const targetsLoadedForAccountRef = React.useRef(targetsLoadedForAccount);
+  targetsLoadedForAccountRef.current = targetsLoadedForAccount;
+  const targetsInFlightRef = React.useRef<{ acctId: string; promise: Promise<ChannelTarget[]> } | null>(null);
+  const targetsGenRef = React.useRef<number>(0);
+  const applyQueueRef = React.useRef<Promise<any>>(Promise.resolve());
+  const pendingApplyCountRef = React.useRef(0);
 
   React.useEffect(() => {
     const sub = subscriptionRef.current;
@@ -203,12 +245,21 @@ export function useSlackChannelController({
       setInlineRefreshTokenInput('');
       setInlineRefreshTokenError('');
       setDuplicateBotAccount(null);
+      setStagedAccountId('');
+      stagedAccountIdRef.current = '';
+      setTargets([]);
+      targetsRef.current = [];
+      setTargetsLoadedForAccount('');
+      targetsLoadedForAccountRef.current = '';
+      setManualChannelConfirmed(false);
+      setNameTakenState(null);
       setNeedsInviteSelection(false);
       setPendingInviteChannelName('');
       setWorkspaceUsers([]);
       setSelectedInviteUserIds([]);
       setManualInviteUserIdsInput('');
       setCreateTargetScopeMissing('');
+      setJoinTargetScopeMissing('');
       setErrors(EMPTY_ERRORS);
       setNotice(null);
       return;
@@ -227,11 +278,11 @@ export function useSlackChannelController({
     const initialFocus = latestFocusRef.current;
 
     setView(
-      isConfigured
-        ? initialFocus === 'permissions'
-          ? 'permissions'
-          : 'manage'
-        : 'setup'
+      initialFocus === 'permissions' && nextAcctId
+        ? 'permissions'
+        : isConfigured
+          ? 'manage'
+          : 'setup'
     );
     setSetupStep(initialFocus === 'channel' && nextAcctId ? 1 : 0);
     setEditing(
@@ -247,12 +298,25 @@ export function useSlackChannelController({
     setTriggerTouched(false);
 
     setAccountId(nextAcctId);
+    accountIdRef.current = nextAcctId;
+    setStagedAccountId('');
+    stagedAccountIdRef.current = '';
     setChannelId(nextChId);
-    setChannelName(ch?.channelName || '');
+    channelIdRef.current = nextChId;
+    const nextChName = ch?.channelName || '';
+    setChannelName(nextChName);
+    channelNameRef.current = nextChName;
     setManualChannelInput(nextChId);
-    setTriggerMode(ch?.triggerMode || 'mention');
-    setKeywordsCsv((ch?.triggerKeywords || []).join(', '));
-    setNotifyOnEscalation(ch?.notifyOnEscalation !== false);
+    manualChannelInputRef.current = nextChId;
+    const nextTrig = ch?.triggerMode || 'mention';
+    setTriggerMode(nextTrig);
+    triggerModeRef.current = nextTrig;
+    const nextKw = (ch?.triggerKeywords || []).join(', ');
+    setKeywordsCsv(nextKw);
+    keywordsCsvRef.current = nextKw;
+    const nextEsc = ch?.notifyOnEscalation !== false;
+    setNotifyOnEscalation(nextEsc);
+    notifyOnEscalationRef.current = nextEsc;
     setCredValues({});
     setAccountLabel('');
     setTransportMode(initialMode);
@@ -264,7 +328,7 @@ export function useSlackChannelController({
     setBotNameInput('Control');
     setCreatedManualApp(null);
     setCreatedBotTokenInput('');
-    setOauthStatus(latestOAuthRef.current || null);
+    setOauthStatus(matchesOAuthSubscription(latestOAuthRef.current, subscriptionId));
     setDuplicateBotAccount(null);
     setUpgradeManualApp(null);
     setUpgradeFactoryReauth(null);
@@ -275,18 +339,23 @@ export function useSlackChannelController({
     setJoiningChannel(false);
     setCopiedInvite(false);
     setShowManualChannel(false);
+    showManualChannelRef.current = false;
+    setManualChannelConfirmed(false);
     setCreatingPrivateChannel(false);
+    setNameTakenState(null);
     setNeedsInviteSelection(false);
     setPendingInviteChannelName('');
     setWorkspaceUsers([]);
     setSelectedInviteUserIds([]);
     setManualInviteUserIdsInput('');
     setCreateTargetScopeMissing('');
+    setJoinTargetScopeMissing('');
     setErrors(EMPTY_ERRORS);
     setNotice(null);
   }, [subscriptionId]);
 
   const [createTargetScopeMissing, setCreateTargetScopeMissing] = React.useState<string>('');
+  const [joinTargetScopeMissing, setJoinTargetScopeMissing] = React.useState<string>('');
 
   const providerMeta = React.useMemo(
     () => providers.find((p) => p.id === 'slack') || providers[0] || null,
@@ -308,34 +377,61 @@ export function useSlackChannelController({
       const firstAcct = providerAccounts[0];
       const nextMode = firstAcct.transportMode === 'socket' ? 'socket' : 'polling';
       setAccountId(firstAcct.id);
+      accountIdRef.current = firstAcct.id;
       setTransportMode(nextMode);
       setAppToken('');
     }
   }, [providerAccounts, accountId]);
 
   const loadTargets = React.useCallback(
-    async (acctId: string) => {
+    async (acctId: string, opts?: { force?: boolean }): Promise<ChannelTarget[]> => {
       if (!acctId) {
+        targetsGenRef.current += 1;
         setTargets([]);
-        setTargetsAccountId('');
-        return;
+        targetsRef.current = [];
+        setTargetsLoadedForAccount('');
+        targetsLoadedForAccountRef.current = '';
+        return [];
       }
+      if (!opts?.force && targetsInFlightRef.current?.acctId === acctId) {
+        return targetsInFlightRef.current.promise;
+      }
+      const reqGen = ++targetsGenRef.current;
       setLoadingTargets(true);
-      setTargetsAccountId('');
-      try {
-        const res = await callUiTool('ui_channel_list_targets', { accountId: acctId });
-        const list = Array.isArray(res?.channels) ? res.channels : [];
-        setTargets(list);
-        setTargetsAccountId(acctId);
-      } catch (err: any) {
-        setTargets([]);
-        setTargetsAccountId('');
-        setError('channel', err?.message || '读取频道列表失败，可先检查 Bot 权限或手动填写频道 ID');
-      } finally {
-        setLoadingTargets(false);
-      }
+      setTargetsLoadedForAccount('');
+      targetsLoadedForAccountRef.current = '';
+      const promise = (async () => {
+        try {
+          const res = await callUiTool('ui_channel_list_targets', { accountId: acctId });
+          if (res?.state) onStateUpdated(res.state);
+          const list: ChannelTarget[] = Array.isArray(res?.channels) ? res.channels : [];
+          if (reqGen === targetsGenRef.current && accountIdRef.current === acctId) {
+            setTargets(list);
+            targetsRef.current = list;
+            setTargetsLoadedForAccount(acctId);
+            targetsLoadedForAccountRef.current = acctId;
+          }
+          return list;
+        } catch (err: any) {
+          if (reqGen === targetsGenRef.current && accountIdRef.current === acctId) {
+            setTargets([]);
+            targetsRef.current = [];
+            setTargetsLoadedForAccount('');
+            targetsLoadedForAccountRef.current = '';
+            setError('channel', err?.message || '读取频道列表失败，可先检查 Bot 权限或手动填写频道 ID');
+          }
+          return [];
+        } finally {
+          if (reqGen === targetsGenRef.current) {
+            targetsInFlightRef.current = null;
+            setLoadingTargets(false);
+          }
+        }
+      })();
+      targetsInFlightRef.current = { acctId, promise };
+      return promise;
     },
-    [callUiTool, setError]
+    [callUiTool, onStateUpdated, setError]
   );
 
   React.useEffect(() => {
@@ -343,7 +439,9 @@ export function useSlackChannelController({
       void loadTargets(accountId);
     } else {
       setTargets([]);
-      setTargetsAccountId('');
+      targetsRef.current = [];
+      setTargetsLoadedForAccount('');
+      targetsLoadedForAccountRef.current = '';
     }
   }, [accountId, loadTargets]);
 
@@ -381,24 +479,35 @@ export function useSlackChannelController({
     }>
   ): HumanChannelConfig => {
     const initialChannel = subscriptionRef.current?.humanChannel;
-    const effAcct = overrides?.accountId !== undefined ? overrides.accountId : accountId;
-    const effChId = overrides?.channelId !== undefined ? overrides.channelId : effectiveChannelId;
-    const matched = targets.find((t) => t.id === effChId);
+    const effAcct =
+      overrides?.accountId !== undefined
+        ? overrides.accountId
+        : overrides?.channelId !== undefined
+          ? accountIdRef.current
+          : stagedAccountIdRef.current
+            ? initialChannel?.accountId || accountIdRef.current
+            : accountIdRef.current;
+    const currentEffectiveChId = showManualChannelRef.current
+      ? manualChannelInputRef.current.trim()
+      : channelIdRef.current.trim() || manualChannelInputRef.current.trim();
+    const effChId = overrides?.channelId !== undefined ? overrides.channelId : currentEffectiveChId;
+    const matched = targetsRef.current.find((t) => t.id === effChId);
     const effName =
       overrides?.channelName !== undefined
         ? overrides.channelName
-        : matched?.name || (effChId === initialChannel?.channelId ? channelName : '');
-    const effTrigger = overrides?.triggerMode !== undefined ? overrides.triggerMode : triggerMode;
+        : matched?.name || (effChId === initialChannel?.channelId ? channelNameRef.current : '');
+    const effTrigger =
+      overrides?.triggerMode !== undefined ? overrides.triggerMode : triggerModeRef.current;
     const effKeywords =
       overrides?.triggerKeywords !== undefined
         ? overrides.triggerKeywords
         : effTrigger === 'keyword'
-          ? splitCsv(keywordsCsv)
+          ? splitCsv(keywordsCsvRef.current)
           : [];
     const effEsc =
       overrides?.notifyOnEscalation !== undefined
         ? overrides.notifyOnEscalation
-        : notifyOnEscalation;
+        : notifyOnEscalationRef.current;
     const active = !forceDisable && Boolean(effAcct) && Boolean(effChId);
 
     return {
@@ -436,7 +545,7 @@ export function useSlackChannelController({
     return payload;
   };
 
-  const applyConfig = async (
+  const applyConfig = (
     overrides: Partial<{
       accountId: string;
       channelId: string;
@@ -445,39 +554,111 @@ export function useSlackChannelController({
       triggerKeywords: string[];
       notifyOnEscalation: boolean;
     }>
-  ) => {
-    if (overrides.accountId !== undefined) setAccountId(overrides.accountId);
-    if (overrides.channelId !== undefined) {
-      setChannelId(overrides.channelId);
-      setManualChannelInput(overrides.channelId);
-    }
-    if (overrides.channelName !== undefined) setChannelName(overrides.channelName);
-    if (overrides.triggerMode !== undefined) setTriggerMode(overrides.triggerMode);
-    if (overrides.triggerKeywords !== undefined) {
-      setKeywordsCsv(overrides.triggerKeywords.join(', '));
-    }
-    if (overrides.notifyOnEscalation !== undefined) {
-      setNotifyOnEscalation(overrides.notifyOnEscalation);
-    }
-
+  ): Promise<boolean> => {
+    pendingApplyCountRef.current += 1;
     setSaving(true);
     setError('general', '');
-    try {
-      await persistConfiguration(false, overrides);
-      showNotice('general', '已保存');
-    } catch (err: any) {
-      setError('general', err?.message || '保存配置失败');
-    } finally {
-      setSaving(false);
-    }
+
+    const task = applyQueueRef.current.then(async (): Promise<boolean> => {
+      const snapshot = {
+        accountId: accountIdRef.current,
+        stagedAccountId: stagedAccountIdRef.current,
+        channelId: channelIdRef.current,
+        channelName: channelNameRef.current,
+        manualChannelInput: manualChannelInputRef.current,
+        triggerMode: triggerModeRef.current,
+        keywordsCsv: keywordsCsvRef.current,
+        notifyOnEscalation: notifyOnEscalationRef.current,
+      };
+
+      if (overrides.accountId !== undefined) {
+        setAccountId(overrides.accountId);
+        accountIdRef.current = overrides.accountId;
+      }
+      if (overrides.channelId !== undefined) {
+        setChannelId(overrides.channelId);
+        channelIdRef.current = overrides.channelId;
+        setManualChannelInput(overrides.channelId);
+        manualChannelInputRef.current = overrides.channelId;
+      }
+      if (overrides.channelName !== undefined) {
+        setChannelName(overrides.channelName);
+        channelNameRef.current = overrides.channelName;
+      }
+      if (overrides.triggerMode !== undefined) {
+        setTriggerMode(overrides.triggerMode);
+        triggerModeRef.current = overrides.triggerMode;
+      }
+      if (overrides.triggerKeywords !== undefined) {
+        const joined = overrides.triggerKeywords.join(', ');
+        setKeywordsCsv(joined);
+        keywordsCsvRef.current = joined;
+      }
+      if (overrides.notifyOnEscalation !== undefined) {
+        setNotifyOnEscalation(overrides.notifyOnEscalation);
+        notifyOnEscalationRef.current = overrides.notifyOnEscalation;
+      }
+
+      try {
+        await persistConfiguration(false, overrides);
+        if (overrides.accountId !== undefined || overrides.channelId !== undefined) {
+          setStagedAccountId('');
+          stagedAccountIdRef.current = '';
+        }
+        showNotice('general', '已保存');
+        return true;
+      } catch (err: any) {
+        if (overrides.accountId !== undefined) {
+          setAccountId(snapshot.accountId);
+          accountIdRef.current = snapshot.accountId;
+          setStagedAccountId(snapshot.stagedAccountId);
+          stagedAccountIdRef.current = snapshot.stagedAccountId;
+        }
+        if (overrides.channelId !== undefined) {
+          setChannelId(snapshot.channelId);
+          channelIdRef.current = snapshot.channelId;
+          setManualChannelInput(snapshot.manualChannelInput);
+          manualChannelInputRef.current = snapshot.manualChannelInput;
+        }
+        if (overrides.channelName !== undefined) {
+          setChannelName(snapshot.channelName);
+          channelNameRef.current = snapshot.channelName;
+        }
+        if (overrides.triggerMode !== undefined) {
+          setTriggerMode(snapshot.triggerMode);
+          triggerModeRef.current = snapshot.triggerMode;
+        }
+        if (overrides.triggerKeywords !== undefined) {
+          setKeywordsCsv(snapshot.keywordsCsv);
+          keywordsCsvRef.current = snapshot.keywordsCsv;
+        }
+        if (overrides.notifyOnEscalation !== undefined) {
+          setNotifyOnEscalation(snapshot.notifyOnEscalation);
+          notifyOnEscalationRef.current = snapshot.notifyOnEscalation;
+        }
+        setError('general', err?.message || '保存配置失败');
+        return false;
+      } finally {
+        pendingApplyCountRef.current = Math.max(0, pendingApplyCountRef.current - 1);
+        if (pendingApplyCountRef.current === 0) {
+          setSaving(false);
+        }
+      }
+    });
+
+    applyQueueRef.current = task.catch(() => false);
+    return task;
   };
 
   const handleSelectExistingAccount = (nextAcctId: string) => {
     setAccountId(nextAcctId);
+    accountIdRef.current = nextAcctId;
     const nextAcct = providerAccounts.find((a) => a.id === nextAcctId) || null;
     const nextMode = nextAcct?.transportMode === 'socket' ? 'socket' : 'polling';
     setTransportMode(nextMode);
     setAppToken('');
+    setCreatedManualApp(null);
+    setCreatedBotTokenInput('');
     setUpgradeManualApp(null);
     setUpgradeFactoryReauth(null);
     setUpgradeAppMissing(null);
@@ -485,13 +666,74 @@ export function useSlackChannelController({
     setInlineRefreshTokenError('');
     setUpgradeBotTokenInput('');
     setDuplicateBotAccount(null);
+    setNameTakenState(null);
     setNeedsInviteSelection(false);
+    setManualChannelConfirmed(false);
     setCreateTargetScopeMissing('');
+    setJoinTargetScopeMissing('');
     setError('bot', '');
+  };
+
+  const switchManageAccount = async (nextAcctId: string) => {
+    const savedAcctId = subscriptionRef.current?.humanChannel?.accountId || '';
+    if (
+      nextAcctId === accountIdRef.current &&
+      !stagedAccountIdRef.current &&
+      nextAcctId === savedAcctId
+    ) {
+      setEditing(null);
+      return;
+    }
+
+    const prevAccountId = accountIdRef.current;
+    const prevTransportMode = transportMode;
+    handleSelectExistingAccount(nextAcctId);
+
+    const loaded = await loadTargets(nextAcctId, { force: true });
+    const curChId = channelIdRef.current.trim();
+    const matched = curChId ? loaded.find((t) => t.id === curChId) || null : null;
+
+    if (curChId && matched && matched.isMember === true) {
+      const ok = await applyConfig({
+        accountId: nextAcctId,
+        channelId: curChId,
+        channelName: matched.name || channelNameRef.current,
+      });
+      if (ok) {
+        setStagedAccountId('');
+        stagedAccountIdRef.current = '';
+        setEditing(null);
+      } else {
+        setAccountId(prevAccountId);
+        accountIdRef.current = prevAccountId;
+        setTransportMode(prevTransportMode);
+      }
+      return;
+    }
+
+    if (nextAcctId === savedAcctId) {
+      setStagedAccountId('');
+      stagedAccountIdRef.current = '';
+    } else {
+      setStagedAccountId(nextAcctId);
+      stagedAccountIdRef.current = nextAcctId;
+    }
+    setEditing('channel');
+  };
+
+  const resolveActiveFeedbackArea = (): SlackErrorArea => {
+    if (viewRef.current === 'setup') {
+      return setupStepRef.current === 1 ? 'channel' : 'bot';
+    }
+    if (editingRef.current === 'bot') return 'bot';
+    if (editingRef.current === 'channel') return 'channel';
+    return 'issue';
   };
 
   const handleSelectExistingAccountRef = React.useRef(handleSelectExistingAccount);
   handleSelectExistingAccountRef.current = handleSelectExistingAccount;
+  const switchManageAccountRef = React.useRef(switchManageAccount);
+  switchManageAccountRef.current = switchManageAccount;
   const applyConfigRef = React.useRef(applyConfig);
   applyConfigRef.current = applyConfig;
   const showNoticeRef = React.useRef(showNotice);
@@ -513,28 +755,49 @@ export function useSlackChannelController({
         if (cancelled) return;
         if (res?.state) onStateUpdated(res.state);
         const nextStatus = res?.oauthStatus as SlackOAuthStatus | undefined;
-        if (!nextStatus) return;
-        setOauthStatus(nextStatus);
+        const scopedStatus = matchesOAuthSubscription(nextStatus, subscriptionId);
+        if (!scopedStatus) {
+          if (nextStatus) setOauthStatus(null);
+          return;
+        }
+        setOauthStatus(scopedStatus);
 
-        if (nextStatus.status === 'succeeded' && nextStatus.accountRecordId) {
-          handleSelectExistingAccountRef.current(nextStatus.accountRecordId);
+        const isScopeUpgrade = Boolean(scopedStatus.existingAccountRecordId);
+        const activeArea = resolveActiveFeedbackArea();
+
+        if (scopedStatus.status === 'succeeded' && scopedStatus.accountRecordId) {
           setCreatedManualApp(null);
           setCreateTargetScopeMissing('');
-          if (viewRef.current === 'setup') {
-            setSetupStep(1);
-            showNoticeRef.current(
-              'bot',
-              `授权成功: ${nextStatus.workspaceName || 'Slack'} (${nextStatus.accountName || nextStatus.botName})`
-            );
-          } else if (editingRef.current === 'bot') {
-            void applyConfigRef.current({ accountId: nextStatus.accountRecordId });
-            setEditing('channel');
+          setJoinTargetScopeMissing('');
+          setUpgradeManualApp(null);
+          setUpgradeFactoryReauth(null);
+          setUpgradeAppMissing(null);
+
+          if (!isScopeUpgrade) {
+            if (viewRef.current === 'setup') {
+              handleSelectExistingAccountRef.current(scopedStatus.accountRecordId);
+              setSetupStep(1);
+              showNoticeRef.current(
+                'channel',
+                `授权成功: ${scopedStatus.workspaceName || 'Slack'} (${scopedStatus.accountName || scopedStatus.botName})`
+              );
+            } else {
+              if (viewRef.current === 'permissions') {
+                setView('manage');
+              }
+              void switchManageAccountRef.current(scopedStatus.accountRecordId);
+            }
           } else {
-            showNoticeRef.current('issue', '权限已补全并重新授权成功');
+            handleSelectExistingAccountRef.current(scopedStatus.accountRecordId);
+            if (viewRef.current === 'setup' && setupStepRef.current === 0) {
+              setSetupStep(1);
+              showNoticeRef.current('channel', '权限已补全并重新授权成功');
+            } else {
+              showNoticeRef.current(activeArea, '权限已补全并重新授权成功');
+            }
           }
-        } else if (nextStatus.status === 'failed' || nextStatus.status === 'expired') {
-          const area: SlackErrorArea = editingRef.current === 'bot' || viewRef.current === 'setup' ? 'bot' : 'issue';
-          setErrorRef.current(area, nextStatus.error || 'Slack OAuth 授权未完成，请重试');
+        } else if (scopedStatus.status === 'failed' || scopedStatus.status === 'expired') {
+          setErrorRef.current(activeArea, scopedStatus.error || 'Slack OAuth 授权未完成，请重试');
         }
       } catch {
         // ignore transient polling error
@@ -552,6 +815,7 @@ export function useSlackChannelController({
     accountRecordId?: string;
     appId?: string;
     botToken?: string;
+    area?: SlackErrorArea;
   }): Promise<string> => {
     if (!providerMeta) return '';
     const existingForUpdate = overrides?.accountRecordId
@@ -562,14 +826,28 @@ export function useSlackChannelController({
       ? { botToken: overrides.botToken.trim() }
       : { ...credValues };
 
+    const targetArea: SlackErrorArea =
+      overrides?.area ||
+      (viewRef.current === 'setup'
+        ? setupStepRef.current === 1
+          ? 'channel'
+          : 'bot'
+        : editingRef.current === 'bot'
+          ? 'bot'
+          : editingRef.current === 'channel'
+            ? 'channel'
+            : upgradeManualApp || viewRef.current === 'permissions'
+              ? 'issue'
+              : 'bot');
+
     setVerifying(true);
-    setError('bot', '');
+    setError(targetArea, '');
     try {
       const res = await callUiTool('ui_channel_save_account', {
         provider: providerMeta.id,
         ...(overrides?.accountRecordId ? { accountRecordId: overrides.accountRecordId } : {}),
         label: existingForUpdate ? existingForUpdate.label : accountLabel.trim(),
-        appId: overrides?.appId || existingForUpdate?.appId || '',
+        appId: overrides?.appId !== undefined ? overrides.appId : existingForUpdate?.appId || '',
         transportMode: 'polling',
         credentials: credsPayload,
       });
@@ -577,6 +855,7 @@ export function useSlackChannelController({
       const newAcctId = String(res?.account?.id || '');
       if (newAcctId) {
         setAccountId(newAcctId);
+        accountIdRef.current = newAcctId;
         setBotMode('auto');
         setCreatedManualApp(null);
         setCreatedBotTokenInput('');
@@ -592,19 +871,17 @@ export function useSlackChannelController({
         setTransportMode('polling');
         setAppToken('');
         setCreateTargetScopeMissing('');
+        setJoinTargetScopeMissing('');
+        setNameTakenState(null);
         setNeedsInviteSelection(false);
-        const noticeArea: SlackErrorArea =
-          upgradeManualApp || viewRef.current === 'permissions' ? 'issue' : 'bot';
         showNotice(
-          noticeArea,
+          targetArea,
           `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`
         );
       }
       return newAcctId;
     } catch (err: any) {
-      const area: SlackErrorArea =
-        upgradeManualApp || viewRef.current === 'permissions' ? 'issue' : 'bot';
-      setError(area, err?.message || '凭证校验失败');
+      setError(targetArea, err?.message || '凭证校验失败');
       return '';
     } finally {
       setVerifying(false);
@@ -618,8 +895,13 @@ export function useSlackChannelController({
       if (res?.state) onStateUpdated(res.state);
       if (accountId === targetAcctId) {
         setAccountId('');
+        accountIdRef.current = '';
+        setStagedAccountId('');
+        stagedAccountIdRef.current = '';
         setTargets([]);
-        setTargetsAccountId('');
+        targetsRef.current = [];
+        setTargetsLoadedForAccount('');
+        targetsLoadedForAccountRef.current = '';
       }
       showNotice('bot', '已移除机器人凭证');
     } catch (err: any) {
@@ -698,9 +980,20 @@ export function useSlackChannelController({
         label: accountLabel.trim(),
         allowDuplicate,
         autoOpenBrowser: true,
+        ...(subscriptionRef.current?.id ? { subscriptionId: subscriptionRef.current.id } : {}),
         ...(inlineToken ? { configRefreshToken: inlineToken } : {}),
       });
       if (res?.state) onStateUpdated(res.state);
+      const tokenAccepted = Boolean(
+        res?.duplicate ||
+          res?.refreshTokenSaved ||
+          (res?.state?.channelAppFactory?.slack?.configured &&
+            !res?.state?.channelAppFactory?.slack?.authError)
+      );
+      if (tokenAccepted) {
+        setFactoryTokenInput('');
+        setEditingFactoryToken(false);
+      }
       if (res?.duplicate && res?.existingAccount) {
         setDuplicateBotAccount(res.existingAccount as ChannelAccountConfig);
         showNotice('bot', '工作区中已有同名 Bot，可直接复用或继续创建');
@@ -714,6 +1007,11 @@ export function useSlackChannelController({
           res?.errorMessage ||
             'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌'
         );
+        return;
+      }
+      if (res?.mode === 'create_error') {
+        setDuplicateBotAccount(null);
+        setError('bot', res?.errorMessage || '自动创建 Slack Bot 失败');
         return;
       }
       setFactoryTokenInput('');
@@ -744,13 +1042,26 @@ export function useSlackChannelController({
         if (!res?.browserOpened && res?.installPageUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.installPageUrl);
         }
-        showNotice('bot', `Slack Bot 应用已创建 (${res?.appId || 'ok'})，请在安装后粘贴 Bot Token`);
+        if (res?.oauthError) {
+          setError(
+            'bot',
+            `本地 OAuth 启动失败 (${res.oauthError})，已切换为手动安装，请在安装后粘贴 Bot Token`
+          );
+        } else {
+          showNotice('bot', `Slack Bot 应用已创建 (${res?.appId || 'ok'})，请在安装后粘贴 Bot Token`);
+        }
       }
     } catch (err: any) {
       setError('bot', err?.message || '自动创建 Slack Bot 失败');
     } finally {
       setCreatingApp(false);
     }
+  };
+
+  const cancelCreatedManualApp = () => {
+    setCreatedManualApp(null);
+    setCreatedBotTokenInput('');
+    setError('bot', '');
   };
 
   const copyAuthLink = async (url: string) => {
@@ -776,9 +1087,7 @@ export function useSlackChannelController({
   const handleSaveInlineRefreshToken = async (targetAreaOverride?: SlackErrorArea) => {
     const cleanToken = inlineRefreshTokenInput.trim();
     if (!cleanToken) return;
-    const targetArea: SlackErrorArea =
-      targetAreaOverride ||
-      (viewRef.current === 'setup' || editingRef.current === 'channel' ? 'channel' : 'issue');
+    const targetArea: SlackErrorArea = targetAreaOverride || resolveActiveFeedbackArea();
     setSavingFactory(true);
     setInlineRefreshTokenError('');
     try {
@@ -805,8 +1114,7 @@ export function useSlackChannelController({
   const handleUpgradeScopes = async (refreshTokenOverride?: string) => {
     if (!selectedAccount) return;
     const cleanOverride = String(refreshTokenOverride || '').trim();
-    const targetArea: SlackErrorArea =
-      viewRef.current === 'setup' || editingRef.current === 'channel' ? 'channel' : 'issue';
+    const targetArea: SlackErrorArea = resolveActiveFeedbackArea();
     setUpgradingScopes(true);
     setUpgradeAppMissing(null);
     setError('issue', '');
@@ -815,9 +1123,19 @@ export function useSlackChannelController({
       const res = await callUiTool('ui_channel_upgrade_slack_scopes', {
         accountId: selectedAccount.id,
         autoOpenBrowser: true,
+        ...(subscriptionRef.current?.id ? { subscriptionId: subscriptionRef.current.id } : {}),
         ...(cleanOverride ? { configRefreshToken: cleanOverride } : {}),
       });
       if (res?.state) onStateUpdated(res.state);
+      const tokenAccepted = Boolean(
+        res?.refreshTokenSaved ||
+          (res?.state?.channelAppFactory?.slack?.configured &&
+            !res?.state?.channelAppFactory?.slack?.authError)
+      );
+      if (tokenAccepted) {
+        setFactoryTokenInput('');
+        setEditingFactoryToken(false);
+      }
       if (res?.mode === 'factory_reauth_required') {
         setOauthStatus(null);
         setUpgradeManualApp(null);
@@ -895,12 +1213,19 @@ export function useSlackChannelController({
         if (!res?.browserOpened && res?.installPageUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.installPageUrl);
         }
-        showNotice(
-          targetArea,
-          res?.factoryMissing
-            ? '请在打开的页面手动补充权限并重装，再粘贴新 Bot Token'
-            : '已更新权限配置，请在打开的页面重装后粘贴新 Bot Token'
-        );
+        if (res?.oauthError) {
+          setError(
+            targetArea,
+            `Manifest 权限已更新但本地 OAuth 启动失败 (${res.oauthError})，请重装后粘贴新 Bot Token`
+          );
+        } else {
+          showNotice(
+            targetArea,
+            res?.factoryMissing
+              ? '请在打开的页面手动补充权限并重装，再粘贴新 Bot Token'
+              : '已更新权限配置，请在打开的页面重装后粘贴新 Bot Token'
+          );
+        }
       }
     } catch (err: any) {
       const msg = err?.message || '自动补全权限失败';
@@ -923,57 +1248,159 @@ export function useSlackChannelController({
     }
   };
 
-  const selectChannel = async (target: { id: string; name: string; kind: string }) => {
+  const selectChannel = async (
+    target: { id: string; name: string; kind: string },
+    opts?: { fromManual?: boolean }
+  ): Promise<boolean> => {
     const cleanId = String(target.id || '').trim();
     const cleanName = String(target.name || '').trim();
+    const fromManual = Boolean(opts?.fromManual);
     const nextTrigger: 'all' | 'mention' | 'keyword' = !triggerTouched
       ? target.kind === 'private_channel' || target.kind === 'im'
         ? 'all'
         : 'mention'
-      : triggerMode;
-
-    setChannelId(cleanId);
-    setChannelName(cleanName);
-    setManualChannelInput(cleanId);
-    setShowManualChannel(false);
-    if (!triggerTouched) {
-      setTriggerMode(nextTrigger);
-    }
+      : triggerModeRef.current;
 
     if (viewRef.current === 'manage') {
-      await applyConfig({
+      const ok = await applyConfig({
+        accountId: accountIdRef.current,
         channelId: cleanId,
         channelName: cleanName,
         triggerMode: nextTrigger,
       });
+      if (ok) {
+        setShowManualChannel(false);
+        showManualChannelRef.current = false;
+        setManualChannelConfirmed(fromManual);
+        setNameTakenState(null);
+      }
+      return ok;
     }
+
+    setChannelId(cleanId);
+    channelIdRef.current = cleanId;
+    setChannelName(cleanName);
+    channelNameRef.current = cleanName;
+    setManualChannelInput(cleanId);
+    manualChannelInputRef.current = cleanId;
+    setShowManualChannel(false);
+    showManualChannelRef.current = false;
+    setManualChannelConfirmed(fromManual);
+    setNameTakenState(null);
+    if (!triggerTouched) {
+      setTriggerMode(nextTrigger);
+      triggerModeRef.current = nextTrigger;
+    }
+    return true;
+  };
+
+  const handleCheckInvisibleChannel = async () => {
+    const curAcct = accountIdRef.current;
+    const curChId = (showManualChannelRef.current
+      ? manualChannelInputRef.current
+      : channelIdRef.current || manualChannelInputRef.current
+    ).trim();
+    if (!curAcct || !curChId) return;
+    setError('channel', '');
+    const list = await loadTargets(curAcct, { force: true });
+    const matched = list.find((t) => t.id === curChId) || null;
+    if (matched && matched.isMember) {
+      const ok = await selectChannel(matched);
+      if (ok) {
+        showNotice('channel', `已确认 Bot 已加入 #${matched.name}`);
+      }
+      return;
+    }
+    if (matched) {
+      setChannelName(matched.name);
+      channelNameRef.current = matched.name;
+      setError(
+        'channel',
+        matched.kind === 'private_channel'
+          ? `已找到私有频道 #${matched.name}，但 Bot 尚未加入，请在 Slack 内执行 /invite`
+          : `已找到公开频道 #${matched.name}，但 Bot 尚未加入，请点击「让 Bot 加入」`
+      );
+      return;
+    }
+    setError(
+      'channel',
+      `仍未检测到 Bot 加入 #${channelNameRef.current || curChId}，请确认已在 Slack 内执行 /invite，或切换/新建频道`
+    );
   };
 
   const handleJoinChannel = async () => {
     if (!accountId || !effectiveChannelId) return;
-    const area: SlackErrorArea = viewRef.current === 'manage' && editingRef.current !== 'channel' ? 'issue' : 'channel';
+    const area: SlackErrorArea =
+      viewRef.current === 'manage' && editingRef.current !== 'channel' ? 'issue' : 'channel';
     setJoiningChannel(true);
     setError(area, '');
+    setJoinTargetScopeMissing('');
     try {
-      await callUiTool('ui_channel_join_target', {
+      const res = await callUiTool('ui_channel_join_target', {
         accountId,
         channelId: effectiveChannelId,
       });
-      await loadTargets(accountId);
-      showNotice(area, `Bot 已加入 #${selectedTargetObj?.name || effectiveChannelId}`);
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.slackError === 'missing_scope' || res?.ok === false) {
+        if (res?.slackError === 'missing_scope') {
+          setJoinTargetScopeMissing(res.needed || 'channels:join');
+        }
+        setError(area, res?.error || '当前 Bot 缺少 channels:join 权限，请先补全权限或手动 /invite');
+        return;
+      }
+      const list = await loadTargets(accountId, { force: true });
+      const joinedTarget = list.find((t) => t.id === effectiveChannelId) || null;
+      if (
+        viewRef.current === 'manage' &&
+        (stagedAccountIdRef.current ||
+          accountId !== (subscriptionRef.current?.humanChannel?.accountId || ''))
+      ) {
+        await applyConfig({
+          accountId,
+          channelId: effectiveChannelId,
+          channelName: joinedTarget?.name || channelNameRef.current,
+        });
+      }
+      showNotice(area, `Bot 已加入 #${joinedTarget?.name || selectedTargetObj?.name || effectiveChannelId}`);
     } catch (err: any) {
-      setError(area, err?.message || '自动加入频道失败，请尝试在 Slack 内执行 /invite');
+      const msg = err?.message || '自动加入频道失败，请尝试在 Slack 内执行 /invite';
+      if (err?.slackError === 'missing_scope' || /missing_scope/i.test(msg)) {
+        setJoinTargetScopeMissing(err?.needed || 'channels:join');
+      }
+      setError(area, msg);
     } finally {
       setJoiningChannel(false);
     }
   };
 
-  const handleCreatePrivateChannel = async (opts?: {
-    inviteUserIds?: string[];
-    skipInvite?: boolean;
-  }) => {
+  const cancelInviteSelection = () => {
+    setNeedsInviteSelection(false);
+    setPendingInviteChannelName('');
+  };
+
+  const handleCreatePrivateChannel = async (
+    optsOrName?:
+      | string
+      | {
+          channelName?: string;
+          inviteUserIds?: string[];
+          skipInvite?: boolean;
+        }
+  ) => {
     const sub = subscriptionRef.current;
     if (!sub || !accountId) return;
+    const isFreshDefaultCall = optsOrName === undefined;
+    if (isFreshDefaultCall) {
+      setNeedsInviteSelection(false);
+      setPendingInviteChannelName('');
+    }
+    const opts =
+      typeof optsOrName === 'string'
+        ? { channelName: optsOrName }
+        : optsOrName || {};
+    const requestedName = isFreshDefaultCall
+      ? ''
+      : String(opts.channelName || pendingInviteChannelName || '').trim();
     setCreatingPrivateChannel(true);
     setError('channel', '');
     setCreateTargetScopeMissing('');
@@ -981,19 +1408,36 @@ export function useSlackChannelController({
       const res = await callUiTool('ui_channel_create_target', {
         accountId,
         repo: sub.repo,
-        ...(pendingInviteChannelName ? { channelName: pendingInviteChannelName } : {}),
-        ...(opts?.inviteUserIds ? { inviteUserIds: opts.inviteUserIds } : {}),
-        ...(opts?.skipInvite ? { skipInvite: true } : {}),
+        ...(requestedName ? { channelName: requestedName } : {}),
+        ...(opts.inviteUserIds ? { inviteUserIds: opts.inviteUserIds } : {}),
+        ...(opts.skipInvite ? { skipInvite: true } : {}),
       });
       if (res?.slackError === 'missing_scope') {
         setCreateTargetScopeMissing(res.needed || 'groups:write');
         setError('channel', res.error || '当前 Bot 缺少 groups:write 权限，请先补全权限');
         return;
       }
+      if (res?.nameTaken || res?.slackError === 'name_taken') {
+        const takenName = String(
+          res.channelName || requestedName || previewControlChannelName(sub.repo)
+        );
+        const suggested = String(res.suggestedChannelName || `${takenName}-2`);
+        setNeedsInviteSelection(false);
+        setPendingInviteChannelName('');
+        setNameTakenState({
+          channelName: takenName,
+          suggestedChannelName: suggested,
+          customName: suggested,
+        });
+        return;
+      }
       if (res?.needsInviteSelection) {
         const users: WorkspaceUserOption[] = Array.isArray(res.users) ? res.users : [];
+        setNameTakenState(null);
         setNeedsInviteSelection(true);
-        setPendingInviteChannelName(res.channelName || previewControlChannelName(sub.repo));
+        setPendingInviteChannelName(
+          res.channelName || requestedName || previewControlChannelName(sub.repo)
+        );
         setWorkspaceUsers(users);
         setSelectedInviteUserIds(
           users.length === 1 ? [String(users[0].user_id || users[0].id || '')].filter(Boolean) : []
@@ -1010,20 +1454,45 @@ export function useSlackChannelController({
         const nextItem: ChannelTarget = {
           id: String(res.channelId),
           name: String(
-            res.channelName || pendingInviteChannelName || previewControlChannelName(sub.repo)
+            res.channelName || requestedName || previewControlChannelName(sub.repo)
           ),
           kind: String(res.kind || 'private_channel'),
           isMember: true,
         };
-        setTargets((prev) => [nextItem, ...prev.filter((t) => t.id !== nextItem.id)]);
+        setTargets((prev) => {
+          const next = [nextItem, ...prev.filter((t) => t.id !== nextItem.id)];
+          targetsRef.current = next;
+          return next;
+        });
+        setTargetsLoadedForAccount(accountId);
+        targetsLoadedForAccountRef.current = accountId;
+        setNameTakenState(null);
         setNeedsInviteSelection(false);
         setPendingInviteChannelName('');
         setManualInviteUserIdsInput('');
-        await selectChannel(nextItem);
-        showNotice(
-          'channel',
-          res.reused ? `已复用专属私有频道 #${nextItem.name}` : `已启用专属私有频道 #${nextItem.name}`
-        );
+        const savedOk = await selectChannel(nextItem);
+        if (!savedOk) return;
+        const inviteErrs = Array.isArray(res.inviteErrors) ? res.inviteErrors : [];
+        if (inviteErrs.length > 0) {
+          const failedList = inviteErrs
+            .map((e: any) =>
+              e?.slackError ? `${e.userId || '成员'} (${e.slackError})` : String(e?.userId || '成员')
+            )
+            .join(', ');
+          showNotice(
+            'channel',
+            res.reused ? `已复用专属私有频道 #${nextItem.name}` : `已启用专属私有频道 #${nextItem.name}`
+          );
+          setError(
+            'channel',
+            `频道已创建并绑定，但自动邀请以下成员失败：${failedList}，请在 Slack 内手动 /invite`
+          );
+        } else {
+          showNotice(
+            'channel',
+            res.reused ? `已复用专属私有频道 #${nextItem.name}` : `已启用专属私有频道 #${nextItem.name}`
+          );
+        }
       }
     } catch (err: any) {
       const msg = err?.message || '创建专属私有频道失败';
@@ -1177,6 +1646,7 @@ export function useSlackChannelController({
         subscriptionId: sub.id,
         channelId: effectiveChannelId,
       });
+      if (res?.state) onStateUpdated(res.state);
       showNotice('issue', `测试消息已发送 (${res?.messageId || 'ok'})`);
     } catch (err: any) {
       setError('issue', err?.message || '测试消息发送失败');
@@ -1185,19 +1655,45 @@ export function useSlackChannelController({
     }
   };
 
+  const savedKeywords = subscription?.humanChannel?.triggerKeywords || [];
+  const keywordsDirty =
+    view === 'manage' &&
+    triggerMode === 'keyword' &&
+    splitCsv(keywordsCsv).join('\n') !== savedKeywords.join('\n');
+
+  const flushPendingKeywords = async (): Promise<boolean> => {
+    if (viewRef.current !== 'manage' || triggerModeRef.current !== 'keyword') {
+      return true;
+    }
+    const saved = subscriptionRef.current?.humanChannel?.triggerKeywords || [];
+    const next = splitCsv(keywordsCsvRef.current);
+    if (next.join('\n') === saved.join('\n')) {
+      return true;
+    }
+    return applyConfig({ triggerKeywords: next });
+  };
+
   const onboarding = providerMeta?.onboarding || null;
   const onboardingUrl = onboarding?.createAppUrl || '';
   const selectedTargetObj =
-    targetsAccountId === accountId
+    targetsLoadedForAccount === accountId
       ? targets.find((t) => t.id === effectiveChannelId) || null
       : null;
   const selectedAccountGap = selectedAccount ? channelScopeGaps?.[selectedAccount.id] || null : null;
+  const missingExtraScopes = Array.from(
+    new Set(
+      [createTargetScopeMissing, joinTargetScopeMissing].filter((s): s is string => Boolean(s))
+    )
+  );
+  const extraScopeUses: string[] = [];
+  if (createTargetScopeMissing) extraScopeUses.push('创建或管理专属私有频道');
+  if (joinTargetScopeMissing) extraScopeUses.push('自动加入公开频道');
   const effectiveScopeGap: SlackScopeGap | null =
     selectedAccountGap ||
-    (createTargetScopeMissing
+    (missingExtraScopes.length > 0
       ? {
-          missing: [createTargetScopeMissing],
-          uses: ['创建或管理专属私有频道'],
+          missing: missingExtraScopes,
+          uses: extraScopeUses,
         }
       : null);
   const botNameError = botNameInput.trim() ? validateBotNameLocal(botNameInput) : '';
@@ -1219,7 +1715,10 @@ export function useSlackChannelController({
       return { kind: 'not_member', target: selectedTargetObj };
     }
     const isScopeOauthWaiting =
-      oauthWaiting && editing !== 'bot' && (view === 'manage' || view === 'permissions');
+      oauthWaiting &&
+      Boolean(oauthStatus?.existingAccountRecordId) &&
+      editing !== 'bot' &&
+      (view === 'manage' || view === 'permissions');
     if (
       effectiveScopeGap ||
       isScopeOauthWaiting ||
@@ -1236,6 +1735,7 @@ export function useSlackChannelController({
     selectedTargetObj,
     effectiveScopeGap,
     oauthWaiting,
+    oauthStatus?.existingAccountRecordId,
     editing,
     view,
     upgradeFactoryReauth,
@@ -1265,6 +1765,7 @@ export function useSlackChannelController({
 
     accountId,
     setAccountId,
+    stagedAccountId,
     accountLabel,
     setAccountLabel,
     credValues,
@@ -1314,6 +1815,7 @@ export function useSlackChannelController({
     resolvedPollSec,
 
     targets,
+    targetsLoadedForAccount,
     loadingTargets,
     channelId,
     channelName,
@@ -1323,7 +1825,10 @@ export function useSlackChannelController({
     setManualChannelInput,
     showManualChannel,
     setShowManualChannel,
+    manualChannelConfirmed,
     creatingPrivateChannel,
+    nameTakenState,
+    setNameTakenState,
     needsInviteSelection,
     setNeedsInviteSelection,
     pendingInviteChannelName,
@@ -1334,11 +1839,13 @@ export function useSlackChannelController({
     setManualInviteUserIdsInput,
     effectiveScopeGap,
     createTargetScopeMissing,
+    joinTargetScopeMissing,
 
     triggerMode,
     setTriggerMode,
     keywordsCsv,
     setKeywordsCsv,
+    keywordsDirty,
     notifyOnEscalation,
     setNotifyOnEscalation,
 
@@ -1357,19 +1864,24 @@ export function useSlackChannelController({
     openExternalUrl,
     loadTargets,
     applyConfig,
+    flushPendingKeywords,
     selectChannel,
+    handleCheckInvisibleChannel,
     handleSelectExistingAccount,
+    switchManageAccount,
     handleSaveManualAccount,
     handleDeleteAccount,
     handleSaveAppFactory,
     handleSaveRedirectUri,
     handleCreateSlackBotApp,
+    cancelCreatedManualApp,
     copyAuthLink,
     handleCancelOAuth,
     handleSaveInlineRefreshToken,
     handleUpgradeScopes,
     handleJoinChannel,
     handleCreatePrivateChannel,
+    cancelInviteSelection,
     handleCopyInvite,
     applyTransport,
     applyPollInterval,

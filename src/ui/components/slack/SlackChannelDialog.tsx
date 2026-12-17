@@ -34,7 +34,7 @@ import { IssueRow } from './IssueRow';
 import { PermissionsUpgradeView } from './PermissionsUpgradeView';
 import { RulesFields } from './RulesFields';
 import type { SlackChannelDialogProps, SlackSettingsRow } from './types';
-import { useSlackChannelController } from './useSlackChannelController';
+import { clampChannelPollInterval, useSlackChannelController } from './useSlackChannelController';
 
 const TRIGGER_LABELS: Record<'all' | 'mention' | 'keyword', string> = {
   all: '全部消息',
@@ -81,9 +81,31 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
   };
 
   const missingScopesCount = ctl.effectiveScopeGap?.missing?.length || 0;
+  const hasUnknownScopes = Boolean(
+    ctl.selectedAccount && (ctl.selectedAccount.scopes?.length || 0) === 0
+  );
+  const savedAccount = ctl.subscription?.humanChannel?.accountId
+    ? props.accounts.find((a) => a.id === ctl.subscription?.humanChannel?.accountId) ||
+      ctl.selectedAccount
+    : ctl.selectedAccount;
+  const savedTransportLabel = savedAccount?.transportMode === 'socket' ? 'Socket' : 'HTTP 轮询';
+  const savedPollSec = clampChannelPollInterval(props.channelPollIntervalSec ?? 3, 3);
+  const setupChannelBlocked = Boolean(
+    !ctl.effectiveChannelId ||
+      ctl.loadingTargets ||
+      (!ctl.manualChannelConfirmed && !ctl.selectedTargetObj)
+  );
+
+  const handleClose = async () => {
+    if (ctl.view === 'manage' && ctl.keywordsDirty) {
+      const ok = await ctl.flushPendingKeywords();
+      if (!ok) return;
+    }
+    props.onClose();
+  };
 
   return (
-    <Dialog open={Boolean(ctl.subscription)} onOpenChange={(open) => !open && props.onClose()}>
+    <Dialog open={Boolean(ctl.subscription)} onOpenChange={(open) => !open && void handleClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <div className="flex items-center gap-2 pr-6">
@@ -91,8 +113,12 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
               {ctl.view === 'permissions' ? '补齐 Slack Bot 权限' : 'Slack 沟通渠道'}
             </DialogTitle>
             {ctl.view === 'permissions' ? (
-              <Badge variant={missingScopesCount > 0 ? 'warning' : 'success'}>
-                {missingScopesCount > 0 ? `缺少 ${missingScopesCount} 项权限` : '权限已齐全'}
+              <Badge variant={missingScopesCount > 0 || hasUnknownScopes ? 'warning' : 'success'}>
+                {missingScopesCount > 0
+                  ? `缺少 ${missingScopesCount} 项权限`
+                  : hasUnknownScopes
+                    ? '权限状态未知'
+                    : '权限已齐全'}
               </Badge>
             ) : (
               ctl.view === 'manage' &&
@@ -202,6 +228,35 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
               {/* Single Top Issue or Healthy Test Row */}
               <IssueRow ctl={ctl} />
 
+              {ctl.oauthWaiting &&
+                !ctl.oauthStatus?.existingAccountRecordId &&
+                ctl.editing !== 'bot' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 px-3 py-2 text-[11px]">
+                    <div className="flex items-center gap-2 font-medium text-foreground">
+                      <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                      <span>正在等待新 Bot 完成 Slack OAuth 授权...</span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => ctl.setEditing('bot')}
+                      >
+                        查看
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void ctl.handleCancelOAuth()}
+                      >
+                        取消
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
               {/* 5 Immediate-Apply Settings Rows */}
               <ItemGroup>
                 {/* Row 1: 机器人 */}
@@ -227,12 +282,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                       <BotConnectStep
                         ctl={ctl}
                         onConnected={(id) => {
-                          if (id === ctl.accountId) {
-                            ctl.setEditing(null);
-                            return;
-                          }
-                          void ctl.applyConfig({ accountId: id });
-                          ctl.setEditing('channel');
+                          void ctl.switchManageAccount(id);
                         }}
                       />
                     </div>
@@ -287,7 +337,6 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                       checked={ctl.notifyOnEscalation}
                       disabled={ctl.saving}
                       onCheckedChange={(checked) => {
-                        ctl.setNotifyOnEscalation(checked);
                         void ctl.applyConfig({ notifyOnEscalation: checked });
                       }}
                     />
@@ -299,8 +348,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                   <Item onClick={() => toggleRow('advanced')}>
                     <span className="font-medium text-foreground">高级</span>
                     <span className="ml-auto truncate text-[11px] text-muted-foreground">
-                      {ctl.transportMode === 'socket' ? 'Socket' : 'HTTP 轮询'} |{' '}
-                      {ctl.resolvedPollSec}s
+                      {savedTransportLabel} | {savedPollSec}s
                     </span>
                     {ctl.editing === 'advanced' ? (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
@@ -327,8 +375,13 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                 variant="ghost"
                 size="sm"
                 onClick={() => {
-                  ctl.setView('manage');
-                  ctl.setEditing(null);
+                  if (ctl.effectiveChannelId) {
+                    ctl.setView('manage');
+                    ctl.setEditing(null);
+                  } else {
+                    ctl.setView('setup');
+                    ctl.setSetupStep(ctl.accountId ? 1 : 0);
+                  }
                 }}
               >
                 查看完整渠道设置
@@ -385,7 +438,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
           <div className="flex items-center gap-2">
             {ctl.view === 'manage' || ctl.view === 'permissions' ? (
-              <Button type="button" onClick={props.onClose}>
+              <Button type="button" disabled={ctl.saving} onClick={() => void handleClose()}>
                 完成
               </Button>
             ) : ctl.setupStep === 0 ? (
@@ -408,7 +461,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
             ) : (
               <Button
                 type="button"
-                disabled={ctl.saving || !ctl.effectiveChannelId}
+                disabled={ctl.saving || setupChannelBlocked}
                 onClick={() => void ctl.handleEnable()}
               >
                 {ctl.saving ? (
