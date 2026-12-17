@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ChannelSocketManager,
   SLACK_APP_FACTORY_SECRET_KEY,
+  createChannelDispatchCoordinator,
   ensureFreshSlackConfigToken,
   getChannelSecret,
   pollControlChannels,
@@ -119,8 +120,8 @@ function getGithubDelayMs(cfg) {
 }
 
 function getChannelDelayMs(cfg) {
-  const raw = Number(cfg?.channelPollIntervalSec ?? 5);
-  const sec = Number.isFinite(raw) ? Math.max(3, Math.min(300, Math.round(raw))) : 5;
+  const raw = Number(cfg?.channelPollIntervalSec ?? 3);
+  const sec = Number.isFinite(raw) ? Math.max(3, Math.min(300, Math.round(raw))) : 3;
   return sec * 1000;
 }
 
@@ -227,6 +228,8 @@ export function createSidecarRunner({
   socketManager = null,
   socketManagerFactory = null,
   SocketManagerClass = ChannelSocketManager,
+  dispatchCoordinator = null,
+  awaitInboxDrain = false,
   WebSocketCtor = globalThis.WebSocket,
   fetchFn = globalThis.fetch,
   execFn = null,
@@ -243,8 +246,9 @@ export function createSidecarRunner({
   let channelTickInFlight = null;
   let channelTickQueued = false;
   let lastConfigMtimeMs = null;
-  let currentChannelIntervalMs = 5000;
+  let currentChannelIntervalMs = 3000;
   let activeSocketManager = socketManager;
+  const activeDispatchCoordinator = dispatchCoordinator || createChannelDispatchCoordinator();
   let catchUpSignalSeq = 0;
   let lastSleepWatchAt = nowFn();
   let lastFactoryRefreshAt = 0;
@@ -263,6 +267,8 @@ export function createSidecarRunner({
         fetchFn,
         execFn,
         notifyFn,
+        dispatchCoordinator: activeDispatchCoordinator,
+        awaitInboxDrain,
         onNeedCatchUp: () => triggerChannelPollNow(),
       });
     } else if (SocketManagerClass) {
@@ -274,6 +280,8 @@ export function createSidecarRunner({
         fetchFn,
         execFn,
         notifyFn,
+        dispatchCoordinator: activeDispatchCoordinator,
+        awaitInboxDrain,
         onNeedCatchUp: () => triggerChannelPollNow(),
       });
     }
@@ -458,6 +466,8 @@ export function createSidecarRunner({
           execFn,
           notifyFn,
           secretsPath,
+          awaitInboxDrain,
+          dispatchCoordinator: activeDispatchCoordinator,
           shouldSkipSubscriptionPoll: (sub, cursorRow) => isSocketActiveForSub(mgr, sub, cursorRow, nowMs),
           onSubscriptionPolled: (sub, result) => {
             if (!result || result.skipped || result.error) return;
@@ -648,6 +658,13 @@ export function createSidecarRunner({
       await Promise.allSettled(pending);
     }
 
+    try {
+      const db = getDbFn();
+      activeDispatchCoordinator.releaseAll(db, Date.now());
+    } catch {
+      // ignore claim release cleanup errors during shutdown
+    }
+
     if (writeStoppedHeartbeat) {
       try {
         const db = getDbFn();
@@ -684,6 +701,7 @@ export function createSidecarRunner({
     isRunning: () => running,
     isChannelLoopActive: () => Boolean(channelTimer || channelTickInFlight),
     getSocketManager: () => activeSocketManager,
+    getDispatchCoordinator: () => activeDispatchCoordinator,
     triggerChannelPollNow,
     checkSleepDriftNow: checkSleepDrift,
     reconcileNow: (cfg = null) => reconcileChannelServices(cfg || loadConfigFn()),

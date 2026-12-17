@@ -1211,7 +1211,7 @@ export function App() {
         initialOAuthStatus={state.channelOAuthStatus || null}
         channelCursors={state.channelCursors || []}
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
-        channelPollIntervalSec={state.config.channelPollIntervalSec || 5}
+        channelPollIntervalSec={state.config.channelPollIntervalSec || 3}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onOpenExternalUrl={openExternalUrl}

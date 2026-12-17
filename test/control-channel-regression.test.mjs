@@ -617,7 +617,7 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
     [3, 3],
     [300, 300],
     [999, 300],
-    [NaN, 5],
+    [NaN, 3],
   ]) {
     assert.equal(normalizeConfig({ channelPollIntervalSec: input }).channelPollIntervalSec, expected);
   }

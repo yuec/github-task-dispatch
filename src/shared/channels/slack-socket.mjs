@@ -470,6 +470,8 @@ export class ChannelSocketManager {
     retryDelaysMs = SOCKET_RETRY_DELAYS_MS,
     jitterFn = defaultJitterFn,
     openConnectionFn = null,
+    dispatchCoordinator = null,
+    awaitInboxDrain = true,
   } = {}) {
     this.db = db;
     this.loadConfigFn = loadConfigFn;
@@ -484,6 +486,8 @@ export class ChannelSocketManager {
     this.retryDelaysMs = retryDelaysMs;
     this.jitterFn = jitterFn;
     this.openConnectionFn = openConnectionFn;
+    this.dispatchCoordinator = dispatchCoordinator;
+    this.awaitInboxDrain = awaitInboxDrain;
 
     this.clients = new Map();
     this.needsCatchUpSet = new Set();
@@ -662,6 +666,8 @@ export class ChannelSocketManager {
         provider: slackAdapter,
         msg,
         updateCursor,
+        awaitInboxDrain: this.awaitInboxDrain,
+        dispatchCoordinator: this.dispatchCoordinator,
         nowMs,
         execFn: this.execFn,
         notifyFn: this.notifyFn,

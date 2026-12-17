@@ -123,7 +123,7 @@ export function RepoSwitcher({
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">轮询周期</span>
             <span className="font-mono">
-              GitHub {state.config.pollIntervalSec}s | 渠道 {state.config.channelPollIntervalSec ?? 5}s
+              GitHub {state.config.pollIntervalSec}s | 渠道 {state.config.channelPollIntervalSec ?? 3}s
             </span>
           </div>
 

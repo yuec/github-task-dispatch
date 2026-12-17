@@ -1515,6 +1515,31 @@ export class DispatchDb {
     return touched;
   }
 
+  releaseChannelInboxClaims(ids = [], nowMs = Date.now()) {
+    const cleanIds = Array.from(
+      new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
+    );
+    if (cleanIds.length === 0) return 0;
+    const stmt = this.conn.prepare(
+      `UPDATE channel_inbox
+       SET status = 'pending', claimed_at = 0, next_retry_at = 0, updated_at = ?
+       WHERE id = ? AND status = 'claimed'`
+    );
+    let released = 0;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      for (const id of cleanIds) {
+        const res = stmt.run(Number(nowMs), id);
+        released += Number(res?.changes || 0);
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+    return released;
+  }
+
   updateChannelInboxStatus(ids, status, patch = {}, nowMs = Date.now()) {
     const cleanIds = Array.from(
       new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))

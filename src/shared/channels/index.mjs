@@ -38,6 +38,7 @@ export {
   INLINE_IMAGE_MAX_BYTES,
   buildCoalescedControlChannelPrompt,
   buildControlChannelPrompt,
+  createChannelDispatchCoordinator,
   dispatchInboundChannelMessage,
   drainChannelInbox,
   evaluateInboundChannelMessage,

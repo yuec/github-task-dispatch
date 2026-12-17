@@ -193,7 +193,7 @@ export function createDefaultConfig() {
     version: 1,
     dispatchEnabled: false,
     pollIntervalSec: 30,
-    channelPollIntervalSec: 5,
+    channelPollIntervalSec: 3,
     defaultModel: 'inherit',
     defaultFallbackModels: [],
     notifyDesktop: true,

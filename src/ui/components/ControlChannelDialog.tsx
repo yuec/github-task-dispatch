@@ -120,7 +120,7 @@ interface ControlChannelDialogProps {
   onSaved: (summary: string) => void;
 }
 
-function clampChannelPollInterval(val: string | number, fallback = 5): number {
+function clampChannelPollInterval(val: string | number, fallback = 3): number {
   const n = Number(val);
   if (!Number.isFinite(n)) return Math.max(3, Math.min(300, Math.round(fallback)));
   return Math.max(3, Math.min(300, Math.round(n)));
@@ -151,7 +151,7 @@ export function ControlChannelDialog({
   initialOAuthStatus = null,
   channelCursors = [],
   channelRuntimeStatus = {},
-  channelPollIntervalSec = 5,
+  channelPollIntervalSec = 3,
   callUiTool,
   onStateUpdated,
   onOpenExternalUrl,
@@ -211,7 +211,7 @@ export function ControlChannelDialog({
   const [transportMode, setTransportMode] = React.useState<'polling' | 'socket'>('polling');
   const [appToken, setAppToken] = React.useState<string>('');
   const [pollIntervalSecInput, setPollIntervalSecInput] = React.useState<string>(
-    String(clampChannelPollInterval(channelPollIntervalSec, 5))
+    String(clampChannelPollInterval(channelPollIntervalSec, 3))
   );
   const [advancedOpen, setAdvancedOpen] = React.useState<boolean>(false);
   const [manualManifestOpen, setManualManifestOpen] = React.useState<boolean>(false);
@@ -271,7 +271,7 @@ export function ControlChannelDialog({
     setAccountLabel('');
     setTransportMode(initialMode);
     setAppToken('');
-    setPollIntervalSecInput(String(clampChannelPollInterval(latestPollSecRef.current, 5)));
+    setPollIntervalSecInput(String(clampChannelPollInterval(latestPollSecRef.current, 3)));
     setAdvancedOpen(initialMode === 'socket');
     setShowNewAccount(false);
     setConnectTab('factory');
@@ -807,7 +807,7 @@ export function ControlChannelDialog({
         if (acctRes?.state) onStateUpdated(acctRes.state);
       }
 
-      const baselinePoll = clampChannelPollInterval(channelPollIntervalSec, 5);
+      const baselinePoll = clampChannelPollInterval(channelPollIntervalSec, 3);
       const nextPollSec = clampChannelPollInterval(pollIntervalSecInput, baselinePoll);
       if (nextPollSec !== baselinePoll) {
         const toggleRes = await callUiTool('ui_toggle_dispatch', {
@@ -1870,11 +1870,11 @@ export function ControlChannelDialog({
                   max={300}
                   value={pollIntervalSecInput}
                   onChange={(e) => setPollIntervalSecInput(e.target.value)}
-                  placeholder="5"
+                  placeholder="3"
                   className="font-mono"
                 />
                 <p className="text-[11px] text-muted-foreground">
-                  范围 3 - 300 秒，默认 5 秒；Socket Mode 异常时按此频率自动降级轮询。
+                  范围 3 - 300 秒，默认 3 秒；Socket Mode 异常时按此频率自动降级轮询。
                 </p>
               </div>
 

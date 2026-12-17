@@ -116,13 +116,13 @@ test('R3 config & secrets: channelPollIntervalSec clamps [3, 300], strips tokens
   const env = makeTempEnv('gtd-cfg-');
   try {
     const def = createDefaultConfig();
-    assert.equal(def.channelPollIntervalSec, 5);
+    assert.equal(def.channelPollIntervalSec, 3);
 
     assert.equal(normalizeConfig({ channelPollIntervalSec: 1 }).channelPollIntervalSec, 3);
     assert.equal(normalizeConfig({ channelPollIntervalSec: 301 }).channelPollIntervalSec, 300);
     assert.equal(normalizeConfig({ channelPollIntervalSec: 12.6 }).channelPollIntervalSec, 13);
-    assert.equal(normalizeConfig({ channelPollIntervalSec: '' }).channelPollIntervalSec, 5);
-    assert.equal(normalizeConfig({ channelPollIntervalSec: null }).channelPollIntervalSec, 5);
+    assert.equal(normalizeConfig({ channelPollIntervalSec: '' }).channelPollIntervalSec, 3);
+    assert.equal(normalizeConfig({ channelPollIntervalSec: null }).channelPollIntervalSec, 3);
 
     const normSock = normalizeChannelAccountConfig({
       id: 'acct-s1',

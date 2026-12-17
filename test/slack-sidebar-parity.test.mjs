@@ -13,6 +13,7 @@ import {
   addMissingSlackBotScopes,
   cleanSlackMessageText,
   computeSlackScopeGap,
+  createChannelDispatchCoordinator,
   createSlackBotApp,
   createSlackOAuthSessionManager,
   decodeSlackEntities,
@@ -994,6 +995,267 @@ test('Parity 6: sidecar lock enforces exclusive ownership & stale PID recovery, 
       await runner.stop({ closeDb: false });
     }
   } finally {
+    env.cleanup();
+  }
+});
+
+test('Parity 7: non-blocking drainChannelInbox returns immediately while background dispatch runs with per-conversation serialization', async () => {
+  const env = makeTempEnv('gtd-parity-async-drain-');
+  try {
+    const coordinator = createChannelDispatchCoordinator();
+    const { cfg, sub } = makeSlackControlSetup(env, {
+      subId: 'sub:acme__demo1:control',
+      conversationId: 'conv-bg-1',
+      channelId: 'C_MAIN_1',
+    });
+    const { sub: sub2 } = makeSlackControlSetup(env, {
+      subId: 'sub:acme__demo2:control',
+      conversationId: 'conv-bg-2',
+      channelId: 'C_MAIN_2',
+    });
+    cfg.dispatchEnabled = true;
+    cfg.subscriptions.push(sub2);
+    saveConfig(cfg, env.cfgPath);
+
+    env.db.enqueueChannelInbox(
+      {
+        eventKey: 'bg-slow-1',
+        subscriptionId: sub.id,
+        provider: 'slack',
+        channelId: 'C_MAIN_1',
+        threadId: 'T1',
+        messageId: '1700000501.000100',
+        senderId: 'U_1',
+        senderName: 'Alice',
+        textPreview: 'slow msg 1',
+        matchedReason: 'mention',
+        status: 'pending',
+      },
+      Date.now() - 100
+    );
+
+    let completedEvents = 0;
+    const makeSlowExec = () => async (_bin, args) => {
+      if (args.includes('conv-bg-1')) {
+        await new Promise((r) => setTimeout(r, 120));
+      } else {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return { stdout: 'ok', stderr: '' };
+    };
+
+    const t0 = Date.now();
+    const res1 = await drainChannelInbox(env.db, cfg, {
+      awaitCompletion: false,
+      coordinator,
+      claimHeartbeatMs: 25,
+      execFn: makeSlowExec(),
+      onCompleted: () => {
+        completedEvents += 1;
+      },
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(res1.launchedCount, 1);
+    assert.ok(elapsedMs < 60, `Expected non-blocking return, got ${elapsedMs}ms`);
+    assert.equal(coordinator.activeCount(), 1);
+    assert.equal(env.db.getChannelInboxByEventKey('bg-slow-1').status, 'claimed');
+
+    // Enqueue another message for busy conv-bg-1 plus one for idle conv-bg-2
+    env.db.enqueueChannelInbox(
+      {
+        eventKey: 'bg-same-conv-2',
+        subscriptionId: sub.id,
+        provider: 'slack',
+        channelId: 'C_MAIN_1',
+        threadId: 'T2',
+        messageId: '1700000502.000100',
+        senderId: 'U_1',
+        senderName: 'Alice',
+        textPreview: 'deferred same conv',
+        matchedReason: 'mention',
+        status: 'pending',
+      },
+      Date.now()
+    );
+    env.db.enqueueChannelInbox(
+      {
+        eventKey: 'bg-other-conv-1',
+        subscriptionId: sub2.id,
+        provider: 'slack',
+        channelId: 'C_MAIN_2',
+        threadId: 'T1',
+        messageId: '1700000503.000100',
+        senderId: 'U_2',
+        senderName: 'Bob',
+        textPreview: 'parallel other conv',
+        matchedReason: 'mention',
+        status: 'pending',
+      },
+      Date.now()
+    );
+
+    const res2 = await drainChannelInbox(env.db, cfg, {
+      awaitCompletion: false,
+      coordinator,
+      execFn: makeSlowExec(),
+      onCompleted: () => {
+        completedEvents += 1;
+      },
+    });
+
+    assert.equal(res2.deferredCount, 1);
+    assert.equal(res2.launchedCount, 1);
+    assert.equal(env.db.getChannelInboxByEventKey('bg-same-conv-2').status, 'pending');
+    assert.equal(env.db.getChannelInboxByEventKey('bg-other-conv-1').status, 'claimed');
+
+    await coordinator.waitForIdle();
+    assert.equal(coordinator.activeCount(), 0);
+    assert.equal(env.db.getChannelInboxByEventKey('bg-slow-1').status, 'sent');
+    assert.equal(env.db.getChannelInboxByEventKey('bg-other-conv-1').status, 'sent');
+    assert.equal(env.db.getChannelInboxByEventKey('bg-same-conv-2').status, 'pending');
+
+    // Next drain dispatches the deferred item cleanly
+    const res3 = await drainChannelInbox(env.db, cfg, {
+      awaitCompletion: false,
+      coordinator,
+      execFn: makeSlowExec(),
+      onCompleted: () => {
+        completedEvents += 1;
+      },
+    });
+    assert.equal(res3.launchedCount, 1);
+    await coordinator.waitForIdle();
+    assert.equal(env.db.getChannelInboxByEventKey('bg-same-conv-2').status, 'sent');
+    assert.equal(completedEvents, 3);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Parity 8: default 3s channel interval and Sidecar stop() immediately releases claimed inbox items safely', async () => {
+  const env = makeTempEnv('gtd-parity-stop-release-');
+  let verifyDb = null;
+  try {
+    const defCfg = createDefaultConfig();
+    assert.equal(defCfg.channelPollIntervalSec, 3);
+
+    const { cfg, sub } = makeSlackControlSetup(env, {
+      conversationId: 'conv-stop-1',
+    });
+    cfg.dispatchEnabled = true;
+    saveConfig(cfg, env.cfgPath);
+
+    env.db.enqueueChannelInbox(
+      {
+        eventKey: 'already-sent-1',
+        subscriptionId: sub.id,
+        provider: 'slack',
+        channelId: 'C_MAIN_1',
+        threadId: 'T0',
+        messageId: '1700000600.000100',
+        senderId: 'U_1',
+        senderName: 'Alice',
+        textPreview: 'done before stop',
+        matchedReason: 'mention',
+        status: 'sent',
+      },
+      Date.now() - 200
+    );
+    env.db.enqueueChannelInbox(
+      {
+        eventKey: 'in-flight-1',
+        subscriptionId: sub.id,
+        provider: 'slack',
+        channelId: 'C_MAIN_1',
+        threadId: 'T1',
+        messageId: '1700000601.000100',
+        senderId: 'U_1',
+        senderName: 'Alice',
+        textPreview: 'claimed while running',
+        matchedReason: 'mention',
+        status: 'pending',
+      },
+      Date.now() - 100
+    );
+
+    let resolveExec = null;
+    const hangingExec = () =>
+      new Promise((resolve) => {
+        resolveExec = resolve;
+      });
+
+    const coordinator = createChannelDispatchCoordinator();
+    let dbClosed = false;
+    let pollCycles = 0;
+
+    const runner = createSidecarRunner({
+      loadConfigFn: () => cfg,
+      getDbFn: () => {
+        if (dbClosed) throw new Error('DB already closed');
+        return env.db;
+      },
+      closeDbFn: () => {
+        dbClosed = true;
+        env.db.close();
+      },
+      runTickFn: async () => ({ skipped: true }),
+      pollChannelsFn: async (db, loadedCfg, opts) => {
+        pollCycles += 1;
+        await drainChannelInbox(db, loadedCfg, {
+          subscriptionId: sub.id,
+          awaitCompletion: opts.awaitInboxDrain,
+          coordinator: opts.dispatchCoordinator,
+          execFn: hangingExec,
+        });
+        return [];
+      },
+      configPath: env.cfgPath,
+      secretsPath: env.secretsPath,
+      dispatchCoordinator: coordinator,
+      configWatchIntervalMs: 0,
+      sleepWatchIntervalMs: 0,
+      socketReconcileIntervalMs: 0,
+      factoryRefreshIntervalMs: 0,
+      userSyncIntervalMs: 0,
+      unrefTimers: true,
+    });
+
+    await runner.start();
+    for (let i = 0; i < 40 && !resolveExec; i += 1) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(resolveExec, 'background execFn should have started');
+    assert.equal(coordinator.activeCount(), 1);
+    assert.equal(env.db.getChannelInboxByEventKey('in-flight-1').status, 'claimed');
+
+    // Non-blocking drain means a second poll tick does NOT block even while execFn is still hanging
+    await runner.triggerChannelPollNow();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(pollCycles >= 2);
+
+    // Stopping Sidecar with closeDb=true immediately releases active claimed inbox items before closing DB
+    await runner.stop({ closeDb: true });
+    assert.equal(dbClosed, true);
+    assert.equal(coordinator.activeCount(), 0);
+
+    verifyDb = new DispatchDb(env.dbPath);
+    const releasedRow = verifyDb.getChannelInboxByEventKey('in-flight-1');
+    assert.equal(releasedRow.status, 'pending');
+    assert.equal(releasedRow.claimed_at, 0);
+    assert.equal(releasedRow.next_retry_at, 0);
+    assert.equal(verifyDb.getChannelInboxByEventKey('already-sent-1').status, 'sent');
+
+    // Late completion of abandoned background task after DB close must not crash or mutate released DB rows
+    resolveExec({ stdout: 'late completion', stderr: '' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(verifyDb.getChannelInboxByEventKey('in-flight-1').status, 'pending');
+  } finally {
+    try {
+      verifyDb?.close();
+    } catch {
+      // ignore
+    }
     env.cleanup();
   }
 });

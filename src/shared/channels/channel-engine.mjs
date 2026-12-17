@@ -14,7 +14,141 @@ export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
 export const DEFAULT_INBOX_MAX_RETRIES = 3;
 
-const inFlightConversations = new Set();
+export function createChannelDispatchCoordinator() {
+  const activeEntries = new Map();
+  const busyKeys = new Set();
+  let nextRunId = 1;
+
+  function isBusy(busyKey) {
+    const clean = String(busyKey || '').trim();
+    return Boolean(clean && busyKeys.has(clean));
+  }
+
+  function begin({ ids = [], busyKey = '', db = null } = {}) {
+    const cleanBusyKey = String(busyKey || '').trim();
+    const runId = nextRunId++;
+    const entry = {
+      runId,
+      ids: Array.isArray(ids) ? [...ids] : [],
+      busyKey: cleanBusyKey,
+      db,
+      released: false,
+      heartbeatTimer: null,
+      promise: null,
+    };
+    activeEntries.set(runId, entry);
+    if (cleanBusyKey) {
+      busyKeys.add(cleanBusyKey);
+    }
+    return entry;
+  }
+
+  function setHeartbeat(entry, timer) {
+    if (!entry) return;
+    if (entry.released) {
+      if (timer) clearInterval(timer);
+      return;
+    }
+    entry.heartbeatTimer = timer || null;
+  }
+
+  function attachPromise(entry, promise) {
+    if (!entry) return;
+    entry.promise = promise || null;
+  }
+
+  function end(entry) {
+    if (!entry) return;
+    if (entry.heartbeatTimer) {
+      clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = null;
+    }
+    activeEntries.delete(entry.runId);
+    if (entry.busyKey) {
+      let stillBusy = false;
+      for (const other of activeEntries.values()) {
+        if (other.busyKey === entry.busyKey) {
+          stillBusy = true;
+          break;
+        }
+      }
+      if (!stillBusy) {
+        busyKeys.delete(entry.busyKey);
+      }
+    }
+  }
+
+  function activeCount() {
+    return activeEntries.size;
+  }
+
+  function activeItemIds() {
+    const ids = new Set();
+    for (const entry of activeEntries.values()) {
+      for (const id of entry.ids || []) {
+        ids.add(id);
+      }
+    }
+    return Array.from(ids);
+  }
+
+  function releaseAll(dbOverride = null, nowMs = Date.now()) {
+    const snapshot = Array.from(activeEntries.values());
+    if (snapshot.length === 0) return 0;
+
+    const byDb = new Map();
+    for (const entry of snapshot) {
+      entry.released = true;
+      if (entry.heartbeatTimer) {
+        clearInterval(entry.heartbeatTimer);
+        entry.heartbeatTimer = null;
+      }
+      const targetDb = dbOverride || entry.db;
+      if (targetDb && Array.isArray(entry.ids) && entry.ids.length > 0) {
+        let bucket = byDb.get(targetDb);
+        if (!bucket) {
+          bucket = [];
+          byDb.set(targetDb, bucket);
+        }
+        for (const id of entry.ids) {
+          bucket.push(id);
+        }
+      }
+    }
+    activeEntries.clear();
+    busyKeys.clear();
+
+    let totalReleased = 0;
+    for (const [targetDb, ids] of byDb.entries()) {
+      if (typeof targetDb.releaseChannelInboxClaims === 'function') {
+        totalReleased += Number(targetDb.releaseChannelInboxClaims(ids, nowMs) || 0);
+      }
+    }
+    return totalReleased;
+  }
+
+  async function waitForIdle() {
+    const pending = Array.from(activeEntries.values())
+      .map((e) => e.promise)
+      .filter(Boolean);
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
+
+  return {
+    isBusy,
+    begin,
+    setHeartbeat,
+    attachPromise,
+    end,
+    activeCount,
+    activeItemIds,
+    releaseAll,
+    waitForIdle,
+  };
+}
+
+const defaultDispatchCoordinator = createChannelDispatchCoordinator();
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -381,6 +515,8 @@ export async function dispatchInboundChannelMessage({
   msg,
   updateCursor = true,
   drain = true,
+  awaitInboxDrain = true,
+  dispatchCoordinator = null,
   nowMs = Date.now(),
   execFn = null,
   notifyFn = null,
@@ -594,6 +730,8 @@ export async function dispatchInboundChannelMessage({
     fetchFn,
     sleepFn,
     secretsPath,
+    awaitCompletion: awaitInboxDrain,
+    coordinator: dispatchCoordinator,
   });
 
   return {
@@ -602,6 +740,7 @@ export async function dispatchInboundChannelMessage({
     reason: evalRes.reason,
     enqueued: ins.inserted,
     dispatched: drainRes.dispatchedCount > 0,
+    launchedCount: drainRes.launchedCount || 0,
     dispatchResult: drainRes.lastDispatchResult,
     cursorUpdated,
   };
@@ -621,6 +760,9 @@ export async function drainChannelInbox(
     staleClaimMs = 60_000,
     claimHeartbeatMs = 15_000,
     retryDelaysMs = CHANNEL_INBOX_RETRY_DELAYS_MS,
+    awaitCompletion = true,
+    coordinator = null,
+    onCompleted = null,
   } = {}
 ) {
   const reclaimedCount = db.reclaimStaleChannelInboxClaims(staleClaimMs, nowMs);
@@ -634,6 +776,8 @@ export async function drainChannelInbox(
       waitingTargetCount: 0,
       retriedCount: 0,
       failedCount: 0,
+      deferredCount: 0,
+      launchedCount: 0,
       lastDispatchResult: null,
     };
   }
@@ -663,6 +807,8 @@ export async function drainChannelInbox(
       waitingTargetCount: 0,
       retriedCount: 0,
       failedCount: 0,
+      deferredCount: 0,
+      launchedCount: 0,
       lastDispatchResult: null,
     };
   }
@@ -679,12 +825,15 @@ export async function drainChannelInbox(
     grp.push(row);
   }
 
+  const coord = coordinator || defaultDispatchCoordinator;
   let dispatchedCount = 0;
   let deliveredMessageCount = 0;
   let waitingTargetCount = 0;
   let retriedCount = 0;
   let failedCount = 0;
+  let deferredCount = 0;
   let lastDispatchResult = null;
+  const launchedPromises = [];
 
   for (const group of groups.values()) {
     const first = group[0];
@@ -726,7 +875,8 @@ export async function drainChannelInbox(
     }
 
     const busyKey = target.conversationId ? String(target.conversationId) : '';
-    if (busyKey && inFlightConversations.has(busyKey)) {
+    if (busyKey && coord.isBusy(busyKey)) {
+      deferredCount += group.length;
       continue;
     }
 
@@ -749,16 +899,12 @@ export async function drainChannelInbox(
           });
 
     const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));
-    let dispatchResult = null;
-    let execErr = '';
-
-    if (busyKey) {
-      inFlightConversations.add(busyKey);
-    }
+    const entry = coord.begin({ ids: claimedIds, busyKey, db });
     const hbIntervalMs = Math.max(20, Number(claimHeartbeatMs) || 15_000);
     const claimHeartbeat =
       typeof db.touchChannelInboxClaim === 'function'
         ? setInterval(() => {
+            if (entry.released) return;
             try {
               db.touchChannelInboxClaim(claimedIds, Date.now());
             } catch {
@@ -767,139 +913,174 @@ export async function drainChannelInbox(
           }, hbIntervalMs)
         : null;
     claimHeartbeat?.unref?.();
+    coord.setHeartbeat(entry, claimHeartbeat);
 
-    try {
-      dispatchResult = await executeDispatchTarget(db, cfg, {
-        subscription: sub,
-        target: { ...target, slot: 'channel' },
-        item: synthItem,
-        signals: {},
-        triggerReason: `channel:${provider.id}:${primaryRow.matched_reason || 'inbound'}`,
-        eventKey: primaryRow.event_key,
-        promptOverride: combinedPrompt,
-        ignoreCooldown: true,
-        force: maxPrevRetry > 0,
-        trackOccupancy: false,
-        nowMs,
-        execFn,
-        notifyFn,
-      });
-      lastDispatchResult = dispatchResult;
-    } catch (err) {
-      execErr = String(err?.message || err || 'Channel dispatch execution failed').trim();
-    } finally {
-      if (claimHeartbeat) clearInterval(claimHeartbeat);
-      if (busyKey) {
-        inFlightConversations.delete(busyKey);
-      }
-    }
+    const taskPromise = (async () => {
+      let dispatchResult = null;
+      let execErr = '';
 
-    if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
-      db.updateChannelInboxStatus(
-        claimedIds,
-        'sent',
-        { lastError: '', nextRetryAt: 0 },
-        nowMs
-      );
-
-      // Mark secondary coalesced event_keys in dispatch_log so duplicate checks remain consistent
-      for (const extra of claimedRows.slice(0, -1)) {
-        const existingExtra = db.getDispatchByEventKey(extra.event_key);
-        if (!existingExtra) {
-          db.claimDispatchEvent({
-            eventKey: extra.event_key,
-            subscriptionId: sub.id,
-            repo: sub.repo,
-            number: 0,
-            unit: sub.unit,
-            slot: 'channel',
-            routeMode: dispatchResult.routeMode || sub.routeMode || 'per-role',
-            modelRequested: sub.model || 'inherit',
-            ruleReason: `channel:${provider.id}:coalesced`,
-            promptPreview: extra.prompt,
+      try {
+        try {
+          dispatchResult = await executeDispatchTarget(db, cfg, {
+            subscription: sub,
+            target: { ...target, slot: 'channel' },
+            item: synthItem,
+            signals: {},
+            triggerReason: `channel:${provider.id}:${primaryRow.matched_reason || 'inbound'}`,
+            eventKey: primaryRow.event_key,
+            promptOverride: combinedPrompt,
+            ignoreCooldown: true,
+            force: maxPrevRetry > 0,
+            trackOccupancy: false,
             nowMs,
+            execFn,
+            notifyFn,
           });
+          lastDispatchResult = dispatchResult;
+        } catch (err) {
+          execErr = String(err?.message || err || 'Channel dispatch execution failed').trim();
         }
-        db.updateDispatchStatus(
-          extra.event_key,
-          'sent',
-          {
-            detail: `coalesced into ${primaryRow.event_key}`,
-            targetConversationId: dispatchResult.conversationId || '',
-            nextRetryAt: 0,
-          },
-          nowMs
-        );
-      }
 
-      const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
-      const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
-      const toReactIds = claimedRows.filter((r) => !r.ack_reacted).map((r) => r.message_id);
-      if (toReactIds.length > 0) {
-        const reacted = await tryAddAckReaction({
-          provider,
-          secret,
-          account,
-          subscription: sub,
-          channelId: first.channel_id,
-          messageIds: toReactIds,
-          fetchFn,
-          sleepFn,
-        });
-        if (reacted.length > 0) {
-          const reactedSet = new Set(reacted);
-          const reactedInboxIds = claimedRows
-            .filter((r) => reactedSet.has(r.message_id))
-            .map((r) => r.id);
-          if (reactedInboxIds.length > 0) {
-            db.updateChannelInboxStatus(reactedInboxIds, 'sent', { ackReacted: true }, nowMs);
+        if (entry.released) {
+          return;
+        }
+
+        const finishNowMs = awaitCompletion ? nowMs : Date.now();
+        if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
+          db.updateChannelInboxStatus(
+            claimedIds,
+            'sent',
+            { lastError: '', nextRetryAt: 0 },
+            finishNowMs
+          );
+
+          // Mark secondary coalesced event_keys in dispatch_log so duplicate checks remain consistent
+          for (const extra of claimedRows.slice(0, -1)) {
+            const existingExtra = db.getDispatchByEventKey(extra.event_key);
+            if (!existingExtra) {
+              db.claimDispatchEvent({
+                eventKey: extra.event_key,
+                subscriptionId: sub.id,
+                repo: sub.repo,
+                number: 0,
+                unit: sub.unit,
+                slot: 'channel',
+                routeMode: dispatchResult.routeMode || sub.routeMode || 'per-role',
+                modelRequested: sub.model || 'inherit',
+                ruleReason: `channel:${provider.id}:coalesced`,
+                promptPreview: extra.prompt,
+                nowMs: finishNowMs,
+              });
+            }
+            db.updateDispatchStatus(
+              extra.event_key,
+              'sent',
+              {
+                detail: `coalesced into ${primaryRow.event_key}`,
+                targetConversationId: dispatchResult.conversationId || '',
+                nextRetryAt: 0,
+              },
+              finishNowMs
+            );
+          }
+
+          const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+          const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
+          const toReactIds = claimedRows.filter((r) => !r.ack_reacted).map((r) => r.message_id);
+          if (toReactIds.length > 0 && !entry.released) {
+            const reacted = await tryAddAckReaction({
+              provider,
+              secret,
+              account,
+              subscription: sub,
+              channelId: first.channel_id,
+              messageIds: toReactIds,
+              fetchFn,
+              sleepFn,
+            });
+            if (reacted.length > 0 && !entry.released) {
+              const reactedSet = new Set(reacted);
+              const reactedInboxIds = claimedRows
+                .filter((r) => reactedSet.has(r.message_id))
+                .map((r) => r.id);
+              if (reactedInboxIds.length > 0) {
+                db.updateChannelInboxStatus(
+                  reactedInboxIds,
+                  'sent',
+                  { ackReacted: true },
+                  finishNowMs
+                );
+              }
+            }
+          }
+
+          if (dispatchResult?.dispatched) {
+            dispatchedCount += 1;
+          }
+          deliveredMessageCount += claimedIds.length;
+          if (typeof onCompleted === 'function') {
+            try {
+              onCompleted({
+                ids: claimedIds,
+                subscriptionId: sub.id,
+                dispatchedCount: dispatchResult?.dispatched ? 1 : 0,
+                dispatchResult,
+              });
+            } catch {
+              // ignore callback error
+            }
+          }
+        } else if (dispatchResult?.status === 'unconfigured') {
+          db.updateChannelInboxStatus(
+            claimedIds,
+            'waiting_target',
+            { lastError: dispatchResult.reason || '未绑定 Control 接收窗口' },
+            finishNowMs
+          );
+          waitingTargetCount += claimedIds.length;
+        } else {
+          const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
+          const nextRetry = maxPrevRetry + 1;
+          const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
+          if (nextRetry <= maxRetries) {
+            const delayIdx = Math.min(nextRetry - 1, retryDelaysMs.length - 1);
+            const delayMs = Math.max(50, Number(retryDelaysMs[delayIdx] || 5_000));
+            db.updateChannelInboxStatus(
+              claimedIds,
+              'pending',
+              {
+                retryCount: nextRetry,
+                nextRetryAt: finishNowMs + delayMs,
+                lastError: errDetail,
+              },
+              finishNowMs
+            );
+            retriedCount += claimedIds.length;
+          } else {
+            db.updateChannelInboxStatus(
+              claimedIds,
+              'failed',
+              {
+                retryCount: nextRetry,
+                nextRetryAt: 0,
+                lastError: errDetail,
+              },
+              finishNowMs
+            );
+            failedCount += claimedIds.length;
           }
         }
+      } catch {
+        // Guard against DB writes failing if shutdown raced with post-exec cleanup
+      } finally {
+        coord.end(entry);
       }
+    })();
 
-      if (dispatchResult?.dispatched) {
-        dispatchedCount += 1;
-      }
-      deliveredMessageCount += claimedIds.length;
-    } else if (dispatchResult?.status === 'unconfigured') {
-      db.updateChannelInboxStatus(
-        claimedIds,
-        'waiting_target',
-        { lastError: dispatchResult.reason || '未绑定 Control 接收窗口' },
-        nowMs
-      );
-      waitingTargetCount += claimedIds.length;
-    } else {
-      const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
-      const nextRetry = maxPrevRetry + 1;
-      const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
-      if (nextRetry <= maxRetries) {
-        const delayIdx = Math.min(nextRetry - 1, retryDelaysMs.length - 1);
-        const delayMs = Math.max(50, Number(retryDelaysMs[delayIdx] || 5_000));
-        db.updateChannelInboxStatus(
-          claimedIds,
-          'pending',
-          {
-            retryCount: nextRetry,
-            nextRetryAt: nowMs + delayMs,
-            lastError: errDetail,
-          },
-          nowMs
-        );
-        retriedCount += claimedIds.length;
-      } else {
-        db.updateChannelInboxStatus(
-          claimedIds,
-          'failed',
-          {
-            retryCount: nextRetry,
-            nextRetryAt: 0,
-            lastError: errDetail,
-          },
-          nowMs
-        );
-        failedCount += claimedIds.length;
-      }
+    coord.attachPromise(entry, taskPromise);
+    launchedPromises.push(taskPromise);
+    if (awaitCompletion) {
+      await taskPromise;
     }
   }
 
@@ -910,6 +1091,8 @@ export async function drainChannelInbox(
     waitingTargetCount,
     retriedCount,
     failedCount,
+    deferredCount,
+    launchedCount: launchedPromises.length,
     lastDispatchResult,
   };
 }
@@ -927,6 +1110,8 @@ export async function pollControlChannels(
     shouldSkipSubscriptionPoll = null,
     onSubscriptionPolled = null,
     skipInboxDrain = false,
+    awaitInboxDrain = true,
+    dispatchCoordinator = null,
   } = {}
 ) {
   const results = [];
@@ -960,6 +1145,8 @@ export async function pollControlChannels(
           fetchFn,
           sleepFn,
           secretsPath,
+          awaitCompletion: awaitInboxDrain,
+          coordinator: dispatchCoordinator,
         });
       }
       results.push({
@@ -1098,6 +1285,7 @@ export async function pollControlChannels(
       });
 
       let dispatchedCount = 0;
+      let launchedCount = 0;
       if (!skipInboxDrain) {
         const drainRes = await drainChannelInbox(db, cfg, {
           subscriptionId: sub.id,
@@ -1107,8 +1295,11 @@ export async function pollControlChannels(
           fetchFn,
           sleepFn,
           secretsPath,
+          awaitCompletion: awaitInboxDrain,
+          coordinator: dispatchCoordinator,
         });
         dispatchedCount = drainRes.dispatchedCount;
+        launchedCount = drainRes.launchedCount || 0;
       }
 
       const okRes = {
@@ -1118,6 +1309,7 @@ export async function pollControlChannels(
         fetchedCount: msgs.length,
         enqueuedCount,
         dispatchedCount,
+        launchedCount,
       };
       results.push(okRes);
       if (typeof onSubscriptionPolled === 'function') {
