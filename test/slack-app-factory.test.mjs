@@ -1072,6 +1072,20 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
         };
       }
       if (urlStr.endsWith('/apps.manifest.create')) {
+        const authHeader = String(
+          init?.headers?.Authorization || init?.headers?.authorization || ''
+        );
+        if (authHeader.includes('xoxe-mock-fresh-cfg')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              app_id: 'A_REAUTH_NEW',
+              credentials: { client_id: 'C_NEW', client_secret: 'S_NEW' },
+            }),
+          };
+        }
         return {
           ok: true,
           status: 200,
@@ -1189,6 +1203,32 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
     assert.ok(upgradeRecoverPayload.oauthStatus?.authorizeUrl);
 
     await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
+    });
+
+    // One-step create with inline fresh configRefreshToken saves token, clears authError, and creates app
+    const createRecoverRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'ControlThree',
+          socketMode: false,
+          configRefreshToken: 'xoxe-1-fresh-recovery',
+        },
+      },
+    });
+    const createRecoverPayload = createRecoverRes.result?.structuredContent;
+    assert.equal(createRecoverPayload.mode, 'oauth');
+    assert.equal(createRecoverPayload.appId, 'A_REAUTH_NEW');
+    assert.equal(createRecoverPayload.state?.channelAppFactory?.slack?.authError, null);
+    assert.ok(createRecoverPayload.oauthStatus?.authorizeUrl);
+
+    await client.rpc(7, 'tools/call', {
       name: 'ui_channel_action',
       arguments: {
         action: 'ui_channel_oauth_status',

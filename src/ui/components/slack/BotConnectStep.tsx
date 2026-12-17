@@ -1,0 +1,457 @@
+import { Check, Copy, ExternalLink, KeyRound, Sparkles, Trash2 } from 'lucide-react';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Item, ItemGroup } from '@/components/ui/item';
+import { Label } from '@/components/ui/label';
+import { Separator } from '@/components/ui/separator';
+import { Spinner } from '@/components/ui/spinner';
+import type { SlackChannelController } from './useSlackChannelController';
+
+interface BotConnectStepProps {
+  ctl: SlackChannelController;
+  onConnected: (accountId: string) => void;
+}
+
+export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
+  const showTokenInput =
+    !ctl.appFactory?.configured || Boolean(ctl.appFactory?.authError) || ctl.editingFactoryToken;
+  const credentialFields = (ctl.providerMeta?.credentialFields || []).filter(
+    (f) => f.key !== 'appToken'
+  );
+  const manualFields =
+    credentialFields.length > 0
+      ? credentialFields
+      : [
+          {
+            key: 'botToken',
+            label: 'Bot Token (xoxb-...)',
+            placeholder: 'xoxb-...',
+            helpText: '',
+            type: 'password',
+          },
+        ];
+
+  return (
+    <div className="space-y-3">
+      {ctl.providerAccounts.length > 0 && (
+        <div className="space-y-2">
+          <div className="text-[11px] font-medium text-muted-foreground">已连接的机器人</div>
+          <ItemGroup>
+            {ctl.providerAccounts.map((a) => {
+              const isSelected = a.id === ctl.accountId;
+              return (
+                <Item
+                  key={a.id}
+                  onClick={() => onConnected(a.id)}
+                  className={isSelected ? 'bg-primary/5' : ''}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="truncate font-medium text-foreground">
+                      {a.label || a.accountName || a.id}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                      {a.workspaceName || 'Slack'} | {a.tokenMask || a.accountName}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {isSelected && <Check className="h-3.5 w-3.5 text-primary" />}
+                    {!isSelected && (
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="h-6 w-6 text-destructive hover:bg-destructive/10"
+                            title="移除该凭证"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>确认移除该渠道凭证？</AlertDialogTitle>
+                            <AlertDialogDescription>
+                              移除后当前账号绑定将失效，如需恢复需重新验证令牌。
+                            </AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel>取消</AlertDialogCancel>
+                            <AlertDialogAction
+                              variant="destructive"
+                              onClick={() => void ctl.handleDeleteAccount(a.id)}
+                            >
+                              确认移除
+                            </AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
+                    )}
+                  </div>
+                </Item>
+              );
+            })}
+          </ItemGroup>
+          <div className="flex items-center gap-2 pt-1">
+            <Separator className="flex-1" />
+            <span className="shrink-0 text-[10px] text-muted-foreground">或新建一个</span>
+            <Separator className="flex-1" />
+          </div>
+        </div>
+      )}
+
+      {ctl.botMode === 'auto' ? (
+        <div className="space-y-2.5">
+          <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+            <div className="space-y-1">
+              <Label htmlFor="slack-bot-name">Bot 名称</Label>
+              <Input
+                id="slack-bot-name"
+                value={ctl.botNameInput}
+                onChange={(e) => {
+                  ctl.setBotNameInput(e.target.value);
+                  ctl.setDuplicateBotAccount(null);
+                }}
+                placeholder="Control"
+              />
+              {ctl.botNameError && (
+                <p className="text-[11px] text-destructive">{ctl.botNameError}</p>
+              )}
+            </div>
+
+            {showTokenInput ? (
+              <div className="space-y-1.5 rounded-md border border-border bg-background p-2.5">
+                <Label htmlFor="slack-factory-refresh-token">Slack 配置令牌（Refresh Token）</Label>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  在 api.slack.com/apps 页面底部点击 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
+                </p>
+                <a
+                  href={ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(e) =>
+                    ctl.openHref(e, ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                >
+                  <span>前往 api.slack.com/apps 获取令牌</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+                <Input
+                  id="slack-factory-refresh-token"
+                  type="password"
+                  value={ctl.factoryTokenInput}
+                  onChange={(e) => ctl.setFactoryTokenInput(e.target.value)}
+                  placeholder="xoxe-1-..."
+                  className="font-mono"
+                />
+                {ctl.appFactory?.configured && !ctl.appFactory.authError && ctl.editingFactoryToken && (
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        ctl.setEditingFactoryToken(false);
+                        ctl.setFactoryTokenInput('');
+                      }}
+                    >
+                      取消更换
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span className="truncate font-mono">
+                  使用已保存的配置令牌 {ctl.appFactory?.refreshTokenMask || '已保存'}
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => ctl.setEditingFactoryToken(true)}
+                >
+                  更换
+                </Button>
+              </div>
+            )}
+
+            {ctl.errors.bot && <p className="text-[11px] text-destructive">{ctl.errors.bot}</p>}
+            {ctl.notice?.area === 'bot' && (
+              <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                {ctl.notice.text}
+              </p>
+            )}
+
+            {ctl.duplicateBotAccount && (
+              <Alert variant="warning">
+                <AlertDescription className="space-y-2">
+                  <div>
+                    工作区已存在同名 Bot「{ctl.duplicateBotAccount.accountName || ctl.duplicateBotAccount.label}」
+                    {ctl.duplicateBotAccount.tokenMask
+                      ? ` (${ctl.duplicateBotAccount.tokenMask})`
+                      : ''}
+                    。
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => {
+                        const existingId = ctl.duplicateBotAccount?.id || '';
+                        ctl.setDuplicateBotAccount(null);
+                        if (existingId) onConnected(existingId);
+                      }}
+                    >
+                      直接复用该 Bot
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={ctl.creatingApp}
+                      onClick={() => void ctl.handleCreateSlackBotApp(true)}
+                    >
+                      仍创建新 Bot
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => ctl.setDuplicateBotAccount(null)}
+                    >
+                      取消
+                    </Button>
+                  </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {ctl.oauthWaiting && ctl.oauthStatus?.authorizeUrl && (
+              <div className="space-y-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+                <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                  <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                  <span>已自动打开浏览器，请在 Slack 页面点击「Allow」完成授权...</span>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-1">
+                  <a
+                    href={ctl.oauthStatus.authorizeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) => ctl.openHref(e, ctl.oauthStatus!.authorizeUrl)}
+                    className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>未弹出？重新打开</span>
+                  </a>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void ctl.copyAuthLink(ctl.oauthStatus!.authorizeUrl)}
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>复制链接</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void ctl.handleCancelOAuth()}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {ctl.createdManualApp && (
+              <div className="space-y-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                <div className="text-[11px] font-medium text-foreground">
+                  已创建应用「{ctl.createdManualApp.botName}」，安装后请粘贴 Bot Token：
+                </div>
+                <a
+                  href={ctl.createdManualApp.installPageUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(e) => ctl.openHref(e, ctl.createdManualApp!.installPageUrl)}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:bg-muted"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>未弹出？重新打开安装页</span>
+                </a>
+                <div className="space-y-1.5">
+                  <Input
+                    type="password"
+                    value={ctl.createdBotTokenInput}
+                    onChange={(e) => ctl.setCreatedBotTokenInput(e.target.value)}
+                    placeholder="粘贴安装后生成的 Bot Token (xoxb-...)"
+                    className="font-mono"
+                  />
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={ctl.verifying || !ctl.createdBotTokenInput.trim()}
+                      onClick={() => {
+                        void (async () => {
+                          const newId = await ctl.handleSaveManualAccount({
+                            appId: ctl.createdManualApp!.appId,
+                            botToken: ctl.createdBotTokenInput,
+                          });
+                          if (newId) onConnected(newId);
+                        })();
+                      }}
+                    >
+                      {ctl.verifying ? '验证中...' : '验证并完成连接'}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {!ctl.oauthWaiting && !ctl.createdManualApp && !ctl.duplicateBotAccount && (
+              <Button
+                type="button"
+                size="sm"
+                className="w-full"
+                disabled={
+                  ctl.creatingApp ||
+                  Boolean(ctl.botNameError) ||
+                  !ctl.botNameInput.trim() ||
+                  (showTokenInput && !ctl.factoryTokenInput.trim())
+                }
+                onClick={() => void ctl.handleCreateSlackBotApp(false)}
+              >
+                {ctl.creatingApp ? (
+                  <>
+                    <Spinner className="h-3.5 w-3.5" />
+                    <span>正在创建并打开浏览器...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>创建并授权</span>
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              className="h-auto p-0 text-[11px] text-muted-foreground"
+              onClick={() => {
+                ctl.setBotMode('manual');
+                ctl.setError('bot', '');
+              }}
+            >
+              已有 Bot Token？手动接入
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
+            <div className="space-y-1">
+              <Label htmlFor="slack-manual-label">连接备注名称 (可选)</Label>
+              <Input
+                id="slack-manual-label"
+                value={ctl.accountLabel}
+                onChange={(e) => ctl.setAccountLabel(e.target.value)}
+                placeholder="如: Control 机器人"
+              />
+            </div>
+
+            {manualFields.map((field) => (
+              <div key={field.key} className="space-y-1">
+                <Label htmlFor={`slack-cred-${field.key}`}>{field.label}</Label>
+                <Input
+                  id={`slack-cred-${field.key}`}
+                  type={field.type === 'password' ? 'password' : 'text'}
+                  value={ctl.credValues[field.key] || ''}
+                  onChange={(e) =>
+                    ctl.setCredValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                  }
+                  placeholder={field.placeholder || ''}
+                  className="font-mono"
+                />
+                {field.helpText && (
+                  <p className="text-[11px] text-muted-foreground">{field.helpText}</p>
+                )}
+              </div>
+            ))}
+
+            {ctl.onboardingUrl && (
+              <a
+                href={ctl.onboardingUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => ctl.openHref(e, ctl.onboardingUrl)}
+                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+              >
+                <span>打开预填 Manifest 创建页</span>
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            )}
+
+            {ctl.errors.bot && <p className="text-[11px] text-destructive">{ctl.errors.bot}</p>}
+            {ctl.notice?.area === 'bot' && (
+              <p className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                {ctl.notice.text}
+              </p>
+            )}
+
+            <div className="flex justify-end pt-0.5">
+              <Button
+                type="button"
+                size="sm"
+                disabled={ctl.verifying}
+                onClick={() => {
+                  void (async () => {
+                    const newId = await ctl.handleSaveManualAccount();
+                    if (newId) onConnected(newId);
+                  })();
+                }}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>{ctl.verifying ? '验证中...' : '验证并连接'}</span>
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              variant="link"
+              size="xs"
+              className="h-auto p-0 text-[11px] text-muted-foreground"
+              onClick={() => {
+                ctl.setBotMode('auto');
+                ctl.setError('bot', '');
+              }}
+            >
+              返回自动创建
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -2619,12 +2619,28 @@ registerUiAction(
       allowDuplicate: z.boolean().optional(),
       manualInstall: z.boolean().optional(),
       autoOpenBrowser: z.boolean().optional(),
+      configRefreshToken: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
+    const incomingRefreshToken = String(args.configRefreshToken || '').trim();
+    if (incomingRefreshToken) {
+      try {
+        await saveSlackAppFactory({
+          db,
+          cfg,
+          configRefreshToken: incomingRefreshToken,
+        });
+      } catch (err) {
+        if (isTerminalSlackRefreshError(err)) {
+          return buildFactoryReauthResponse({ db, cfg, extra, err });
+        }
+        throw err;
+      }
+    }
     if (!args.allowDuplicate) {
       const existingAccount = findDuplicateSlackAccount(cfg, args.botName);
       if (existingAccount) {

@@ -1,0 +1,267 @@
+import { ExternalLink } from 'lucide-react';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Separator } from '@/components/ui/separator';
+import { DEFAULT_OAUTH_REDIRECT_URI, type SlackChannelController } from './useSlackChannelController';
+
+interface AdvancedSettingsProps {
+  ctl: SlackChannelController;
+}
+
+export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
+  const showTokenEditor = !ctl.appFactory?.configured || ctl.editingFactoryToken;
+
+  return (
+    <div className="space-y-3">
+      {/* 1. 接收方式 */}
+      <div className="space-y-1.5">
+        <Label>接收方式</Label>
+        <div className="flex items-center gap-1.5">
+          <Select
+            value={ctl.transportMode}
+            onValueChange={(v) => ctl.setTransportMode(v as 'polling' | 'socket')}
+          >
+            <SelectTrigger className="flex-1">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="polling">HTTP 轮询（默认）</SelectItem>
+              <SelectItem value="socket">Socket Mode 实时长连接</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={ctl.saving || !ctl.selectedAccount}
+            onClick={() => void ctl.applyTransport()}
+          >
+            应用
+          </Button>
+        </div>
+
+        {ctl.transportMode === 'socket' && (
+          <div className="space-y-1 pt-1">
+            <Label htmlFor="slack-adv-app-token">App-Level Token (xapp-...)</Label>
+            <Input
+              id="slack-adv-app-token"
+              type="password"
+              value={ctl.appToken}
+              onChange={(e) => ctl.setAppToken(e.target.value)}
+              placeholder={
+                ctl.selectedAccount?.hasAppToken
+                  ? `已保存 (${ctl.selectedAccount.appTokenMask || 'xapp-...'})，留空保持不变`
+                  : 'xapp-...'
+              }
+              className="font-mono"
+            />
+            <p className="text-[11px] text-muted-foreground">
+              在 Slack App Basic Information -&gt; App-Level Tokens 生成，勾选 connections:write。
+            </p>
+          </div>
+        )}
+      </div>
+
+      <Separator />
+
+      {/* 2. 轮询间隔 */}
+      <div className="space-y-1.5">
+        <Label htmlFor="slack-adv-poll-sec">轮询间隔（秒）</Label>
+        <div className="flex items-center gap-1.5">
+          <Input
+            id="slack-adv-poll-sec"
+            type="number"
+            min={3}
+            max={300}
+            value={ctl.pollIntervalSecInput}
+            onChange={(e) => ctl.setPollIntervalSecInput(e.target.value)}
+            placeholder="3"
+            className="flex-1 font-mono"
+          />
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={ctl.saving}
+            onClick={() => void ctl.applyPollInterval()}
+          >
+            应用
+          </Button>
+        </div>
+      </div>
+
+      <Separator />
+
+      {/* 3. Slack 配置令牌 */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <Label>Slack 配置令牌</Label>
+          {ctl.appFactory?.configured ? (
+            ctl.appFactory.authError ? (
+              <Badge variant="destructive">已失效</Badge>
+            ) : (
+              <Badge variant="success">已就绪</Badge>
+            )
+          ) : (
+            <Badge variant="secondary">未配置</Badge>
+          )}
+        </div>
+
+        {showTokenEditor ? (
+          <div className="space-y-2">
+            <Input
+              type="password"
+              value={ctl.factoryTokenInput}
+              onChange={(e) => ctl.setFactoryTokenInput(e.target.value)}
+              placeholder="粘贴 Refresh Token (xoxe-1-...)"
+              className="font-mono"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              {ctl.appFactory?.configured && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    ctl.setEditingFactoryToken(false);
+                    ctl.setFactoryTokenInput('');
+                  }}
+                >
+                  取消
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                disabled={ctl.savingFactory || !ctl.factoryTokenInput.trim()}
+                onClick={() => void ctl.handleSaveAppFactory(false)}
+              >
+                {ctl.savingFactory ? '验证中...' : '验证并保存'}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="truncate font-mono text-muted-foreground">
+              {ctl.appFactory?.refreshTokenMask || '已保存'}
+              {ctl.appFactory?.teamId ? ` (${ctl.appFactory.teamId})` : ''}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => ctl.setEditingFactoryToken(true)}
+              >
+                更换
+              </Button>
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button type="button" size="xs" variant="ghost" className="text-destructive">
+                    清除
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>清除 App Factory 配置令牌？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      清除后不影响已接入的 Bot，但下次自动创建新 Bot 时需要重新填写 Refresh Token。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant="destructive"
+                      onClick={() => void ctl.handleSaveAppFactory(true)}
+                    >
+                      确认清除
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <Separator />
+
+      {/* 4. OAuth 回调地址 */}
+      <div className="space-y-1.5">
+        <Label htmlFor="slack-adv-redirect-uri">OAuth 回调地址</Label>
+        <Input
+          id="slack-adv-redirect-uri"
+          value={ctl.factoryUriInput}
+          onChange={(e) => ctl.setFactoryUriInput(e.target.value)}
+          placeholder={DEFAULT_OAUTH_REDIRECT_URI}
+          className="font-mono text-[11px]"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={ctl.savingFactory}
+            onClick={() =>
+              void ctl.handleSaveRedirectUri(ctl.appFactory?.oauthRedirectUri ? 'manual' : '')
+            }
+          >
+            {ctl.appFactory?.oauthRedirectUri ? '切换为手动复制安装' : '恢复默认一键授权'}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={ctl.savingFactory}
+            onClick={() => void ctl.handleSaveRedirectUri()}
+          >
+            保存地址
+          </Button>
+        </div>
+      </div>
+
+      {ctl.selectedAccount?.appId && (
+        <>
+          <Separator />
+          <a
+            href={`https://api.slack.com/apps/${ctl.selectedAccount.appId}/oauth`}
+            target="_blank"
+            rel="noreferrer"
+            onClick={(e) =>
+              ctl.openHref(e, `https://api.slack.com/apps/${ctl.selectedAccount!.appId}/oauth`)
+            }
+            className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+          >
+            <span>打开 Slack App 后台</span>
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        </>
+      )}
+
+      {ctl.errors.advanced && <p className="text-[11px] text-destructive">{ctl.errors.advanced}</p>}
+      {ctl.notice?.area === 'advanced' && (
+        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
+      )}
+    </div>
+  );
+}

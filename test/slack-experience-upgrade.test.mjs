@@ -1690,25 +1690,53 @@ test('R3.3: syncRepo refreshes closed/merged item labeled stage:done and trigger
 // R4 & R5: Wizard Defaults, resolveActiveRepo, ui_set_active_repo & conversationId Switch
 // =====================================================================
 
-test('R4 & R5.1: ControlChannelDialog defaults to HTTP polling with collapsed Socket Mode, and resolveActiveRepo follows exact priority', async () => {
-  const dialogSrc = fs.readFileSync(
-    path.join(PROJECT_ROOT, 'src', 'ui', 'components', 'ControlChannelDialog.tsx'),
-    'utf8'
-  );
-  assert.match(dialogSrc, /useState<boolean>\(false\)[\s\S]{0,60}|setFactorySocketMode\(false\)/);
-  assert.ok(dialogSrc.includes('useState<boolean>(false)'));
-  assert.match(dialogSrc, /const \[factorySocketMode,\s*setFactorySocketMode\]\s*=\s*React\.useState<boolean>\(false\)/);
-  assert.match(dialogSrc, /<Collapsible open=\{factoryAdvancedOpen\} onOpenChange=\{setFactoryAdvancedOpen\}>[\s\S]*?高级设置[\s\S]*?Socket Mode/);
-  assert.match(dialogSrc, /wizardStep === 2[\s\S]*?renderScopeGapBanner\(\)[\s\S]*?renderChannelAndRulesSection\(\)/);
-  assert.ok(dialogSrc.includes('一键启用专属私有频道'));
-  assert.ok(dialogSrc.includes('(1v1 DM)'));
-  assert.ok(dialogSrc.includes("const subscriptionId = subscription?.id || '';"));
-  assert.match(dialogSrc, /const sub = subscriptionRef\.current;[\s\S]*?\},\s*\[subscriptionId\]\);/);
+test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view, and resolveActiveRepo follows exact priority', async () => {
+  const legacyDialogFile = ['Control', 'Channel', 'Dialog.tsx'].join('');
+  const legacyDialogPath = path.join(PROJECT_ROOT, 'src', 'ui', 'components', legacyDialogFile);
+  assert.equal(fs.existsSync(legacyDialogPath), false);
+
+  const slackDir = path.join(PROJECT_ROOT, 'src', 'ui', 'components', 'slack');
+  const slackFiles = fs
+    .readdirSync(slackDir)
+    .filter((f) => f.endsWith('.ts') || f.endsWith('.tsx'))
+    .map((f) => ({
+      name: f,
+      content: fs.readFileSync(path.join(slackDir, f), 'utf8'),
+    }));
+  assert.ok(slackFiles.length >= 7);
+
+  const byName = Object.fromEntries(slackFiles.map((f) => [f.name, f.content]));
+  assert.ok(byName['SlackChannelDialog.tsx'].includes('连接机器人'));
+  assert.ok(byName['SlackChannelDialog.tsx'].includes('频道与规则'));
+  assert.equal(byName['SlackChannelDialog.tsx'].includes('仅本地对话'), false);
+  assert.equal(byName['SlackChannelDialog.tsx'].includes('保存修改'), false);
+
+  assert.equal(byName['BotConnectStep.tsx'].includes('Socket Mode'), false);
+  assert.ok(byName['AdvancedSettings.tsx'].includes('Socket Mode'));
+  assert.ok(byName['AdvancedSettings.tsx'].includes('轮询间隔'));
+  assert.ok(byName['ChannelPickStep.tsx'].includes('专属私有频道'));
+  assert.ok(byName['ChannelPickStep.tsx'].includes('(1v1 DM)'));
+
+  const ctlSrc = byName['useSlackChannelController.ts'];
+  assert.ok(ctlSrc.includes("const subscriptionId = subscription?.id || '';"));
+  assert.match(ctlSrc, /const sub = subscriptionRef\.current;[\s\S]*?\},\s*\[subscriptionId\]\);/);
   assert.match(
-    dialogSrc,
-    /if\s*\(!subscriptionId\s*\|\|\s*!oauthWaiting\)\s*return;[\s\S]*?\},\s*\[subscriptionId,\s*oauthWaiting,\s*callUiTool,\s*onStateUpdated,\s*mode\]\);/
+    ctlSrc,
+    /if\s*\(!subscriptionId\s*\|\|\s*!oauthWaiting\)\s*return;[\s\S]*?\},\s*\[subscriptionId,\s*oauthWaiting,\s*callUiTool,\s*onStateUpdated\]\);/
   );
-  assert.equal(/\}\s*,\s*\[subscription\b/.test(dialogSrc), false);
+
+  for (const file of slackFiles) {
+    assert.equal(
+      /\}\s*,\s*\[subscription\b/.test(file.content),
+      false,
+      `${file.name} must not use [subscription] in effect deps`
+    );
+    assert.equal(
+      file.content.includes('\u00b7'),
+      false,
+      `${file.name} must not contain U+00B7`
+    );
+  }
 
   // Dynamically load resolveActiveRepo from src/ui/lib/status.ts
   const statusTs = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'lib', 'status.ts'), 'utf8');

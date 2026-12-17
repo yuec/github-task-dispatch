@@ -28,6 +28,7 @@ import {
   ChannelThreadSheet,
   formatFileSize,
 } from '@/components/ChannelMessageShared';
+import type { SlackDialogFocus } from '@/components/slack/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -78,6 +79,7 @@ function formatDateGroupLabel(ms: number): string {
 interface ChannelMessagesViewProps {
   repo: string;
   subscriptions: SubscriptionConfig[];
+  controlSubscriptionId?: string;
   channelAccounts: ChannelAccountConfig[];
   channelScopeGaps: Record<string, SlackScopeGap>;
   inboxItems: ChannelInboxItem[];
@@ -87,13 +89,14 @@ interface ChannelMessagesViewProps {
   onConsumeRequestedThread?: () => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onOpenTask: (repo: string, number: number) => void;
-  onOpenChannelSettings: (subscriptionId: string) => void;
+  onOpenChannelSettings: (subscriptionId: string, focus?: SlackDialogFocus) => void;
   onStateUpdated: (next: AppState) => void;
 }
 
 export function ChannelMessagesView({
   repo,
   subscriptions,
+  controlSubscriptionId = '',
   channelAccounts,
   channelScopeGaps,
   inboxItems,
@@ -452,8 +455,23 @@ export function ChannelMessagesView({
       <div className="p-3">
         <EmptyState
           icon={<MessageSquare className="h-7 w-7" />}
-          title="尚未配置 Slack 沟通频道"
-          description="请先为当前仓库的 Control 角色绑定 Slack Bot 与目标频道。"
+          title="尚未连接 Slack"
+          description={
+            controlSubscriptionId
+              ? '连接后可在 Slack 里与 Control 对话、接收阻塞与审批提醒'
+              : '当前仓库还没有 Control 角色，请先在团队配置中添加'
+          }
+          action={
+            controlSubscriptionId ? (
+              <Button
+                type="button"
+                size="xs"
+                onClick={() => onOpenChannelSettings(controlSubscriptionId, '')}
+              >
+                连接 Slack
+              </Button>
+            ) : undefined
+          }
         />
       </div>
     );
@@ -512,7 +530,7 @@ export function ChannelMessagesView({
           size="icon"
           variant="ghost"
           className="h-7 w-7"
-          onClick={() => onOpenChannelSettings(selectedSub.id)}
+          onClick={() => onOpenChannelSettings(selectedSub.id, '')}
           aria-label="Slack 渠道设置"
           title="Slack 渠道设置"
         >
@@ -534,7 +552,7 @@ export function ChannelMessagesView({
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => onOpenChannelSettings(selectedSub.id)}
+                  onClick={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
                 >
                   补齐权限
                 </Button>
@@ -621,7 +639,7 @@ export function ChannelMessagesView({
                           threadId: m.message_id,
                         })
                       }
-                      onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+                      onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
                     />
                   ))}
                 </ItemGroup>
@@ -641,7 +659,7 @@ export function ChannelMessagesView({
           openTasks={openTasks}
           scopeGap={effectiveScopeGap}
           callUiTool={callUiTool}
-          onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+          onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
           onSent={(res) => {
             if (res?.state) onStateUpdated(res.state as AppState);
             wasNearBottomRef.current = true;
@@ -669,7 +687,7 @@ export function ChannelMessagesView({
           setActiveThread(null);
           onOpenTask(r, num);
         }}
-        onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+        onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
         onStateUpdated={onStateUpdated}
         callUiTool={callUiTool}
       />

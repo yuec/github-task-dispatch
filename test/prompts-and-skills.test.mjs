@@ -221,10 +221,12 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
   assert.deepEqual(actualDirs, [...expectedSkills].sort());
 
   const registeredTools = collectRegisteredToolNames();
+  const skillContents = [];
   for (const skillName of expectedSkills) {
     const filePath = path.join(ROOT, 'skills', skillName, 'SKILL.md');
     assert.equal(fs.existsSync(filePath), true, `Missing ${filePath}`);
     const content = fs.readFileSync(filePath, 'utf8');
+    skillContents.push({ skillName, content });
     assert.equal(content.includes('\u00b7'), false, `Unexpected middle dot in ${skillName}/SKILL.md`);
 
     const meta = parseSkillFrontmatter(content);
@@ -239,6 +241,20 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
         `Skill ${skillName} references unregistered MCP tool ${toolName}`
       );
     }
+
+    for (const uiOnlyTool of ['ui_get_state', 'ui_action', 'ui_channel_action']) {
+      assert.equal(
+        content.includes(`\`${uiOnlyTool}`),
+        false,
+        `Skill ${skillName} must not expose UI-only tool ${uiOnlyTool}`
+      );
+    }
+  }
+
+  for (const toolName of registeredTools) {
+    if (toolName.startsWith('ui_')) continue;
+    const covered = skillContents.some(({ content }) => content.includes(`\`${toolName}`));
+    assert.equal(covered, true, `Model-facing MCP tool ${toolName} is missing from all skills`);
   }
 
   const rulesContent = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');

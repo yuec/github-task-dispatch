@@ -30,8 +30,9 @@ import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
-import { ControlChannelDialog } from '@/components/ControlChannelDialog';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
+import { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+import type { SlackDialogFocus } from '@/components/slack/types';
 import { IdentityBar } from '@/components/IdentityBar';
 import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
@@ -85,7 +86,13 @@ export function App() {
   const [identifyWait, setIdentifyWait] = React.useState<{ startedAt: number } | null>(null);
   const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
   const [humanChannelSubId, setHumanChannelSubId] = React.useState<string>('');
+  const [humanChannelFocus, setHumanChannelFocus] = React.useState<SlackDialogFocus>('');
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
+
+  const openHumanChannel = React.useCallback((subId: string, focus: SlackDialogFocus = '') => {
+    setHumanChannelSubId(subId);
+    setHumanChannelFocus(focus);
+  }, []);
 
   // Main view tabs & Slack thread navigation
   const [mainTab, setMainTab] = React.useState<'tasks' | 'messages'>('tasks');
@@ -438,6 +445,11 @@ export function App() {
       activeSubs.filter((s) =>
         Boolean(s.humanChannel?.enabled && s.humanChannel?.provider && s.humanChannel?.accountId)
       ),
+    [activeSubs]
+  );
+
+  const activeControlSubId = React.useMemo(
+    () => activeSubs.find((s) => s.role === 'control')?.id || '',
     [activeSubs]
   );
 
@@ -1233,6 +1245,7 @@ export function App() {
               <ChannelMessagesView
                 repo={activeRepo}
                 subscriptions={activeChannelSubs}
+                controlSubscriptionId={activeControlSubId}
                 channelAccounts={state.config.channelAccounts || []}
                 channelScopeGaps={state.channelScopeGaps || {}}
                 inboxItems={activeInboxItems}
@@ -1242,7 +1255,7 @@ export function App() {
                 onConsumeRequestedThread={() => setRequestedThread(null)}
                 callUiTool={callUiTool}
                 onOpenTask={openTaskByRepoAndNumber}
-                onOpenChannelSettings={(subId) => setHumanChannelSubId(subId)}
+                onOpenChannelSettings={openHumanChannel}
                 onStateUpdated={applyNextState}
               />
             </TabsContent>
@@ -1278,7 +1291,7 @@ export function App() {
             setDetailSubId(sub.id);
             setDetailTab('overview');
           }}
-          onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
+          onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
@@ -1334,8 +1347,8 @@ export function App() {
         onSwitchEphemeral={(target) => handleSwitchWindowMode(target, 'ephemeral')}
       />
 
-      {/* Control Human Channel Wizard Dialog */}
-      <ControlChannelDialog
+      {/* Control Human Channel Dialog */}
+      <SlackChannelDialog
         subscription={humanChannelSub}
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
@@ -1345,10 +1358,14 @@ export function App() {
         channelCursors={state.channelCursors || []}
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
         channelPollIntervalSec={state.config.channelPollIntervalSec || 3}
+        focus={humanChannelFocus}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onOpenExternalUrl={openExternalUrl}
-        onClose={() => setHumanChannelSubId('')}
+        onClose={() => {
+          setHumanChannelSubId('');
+          setHumanChannelFocus('');
+        }}
         onSaved={(summary) => toast({ title: '渠道配置已更新', description: summary })}
       />
 
@@ -1400,7 +1417,7 @@ export function App() {
           setDetailSubId(sub.id);
           setDetailTab('overview');
         }}
-        onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
+        onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
         onOpenCreateCustom={openCreateCustomRole}
       />
 
@@ -1420,7 +1437,7 @@ export function App() {
         }}
         onOpenBindDialog={(target) => setBindTarget(target)}
         onUnbind={handleUnbind}
-        onOpenHumanChannel={(sub) => setHumanChannelSubId(sub.id)}
+        onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
         onSaveSub={handleSaveSub}
         onDeleteSub={handleDeleteSub}
       />
