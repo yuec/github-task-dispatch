@@ -115,7 +115,18 @@ export function App() {
   const callUiTool = React.useCallback(async (name: string, args: Record<string, any> = {}) => {
     const app = appRef.current;
     if (!app) throw new Error('MCP App bridge not connected');
-    const res = await app.callServerTool({ name, arguments: args });
+    const res =
+      name === 'ui_get_state'
+        ? await app.callServerTool({ name: 'ui_get_state', arguments: args })
+        : name.startsWith('ui_channel_')
+          ? await app.callServerTool({
+              name: 'ui_channel_action',
+              arguments: { action: name, params: args },
+            })
+          : await app.callServerTool({
+              name: 'ui_action',
+              arguments: { action: name, params: args },
+            });
     if (res?.isError) {
       const first = res?.content?.[0];
       const msg = first && first.type === 'text' ? first.text : '';

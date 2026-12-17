@@ -14,6 +14,7 @@
 ## 2. 技术与安全边界
 
 - **最小依赖约束**：`package.json` 的生产 `dependencies` 严格保持 `@modelcontextprotocol/ext-apps`、`@modelcontextprotocol/sdk`、`zod` 三项，不新增重型第三方运行时依赖。
+- **MCP 工具数量上限控制**：所有仅供侧栏 UI 调用的新增操作统一通过 `registerUiAction` 挂载到 `ui_action` / `ui_channel_action` 两个聚合分发器上，严禁单独调用 `server.registerTool` 新增散装 `ui_*` 工具，确保服务器工具总数控制在 30 个以内，避免触发宿主单服务器工具上限或工具禁用。
 - **敏感凭证防护**：对外发送本地文件与面板附件前必须校验并拦截私钥、`.env`、`.ssh`/`.aws` 目录、插件密钥库及文本内嵌 Token/密钥；UI 状态与消息列表工具严禁向渲染层暴露未脱敏 Token 或私有下载链接 `downloadUrl`。
 - **文本与代码卫生**：
   - 源码、文档、测试、UI 文案及产物 `dist/app.html` 中禁止出现中点字符 `U+00B7`，统一使用 `|`、`-` 或顿号。

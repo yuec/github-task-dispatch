@@ -811,9 +811,10 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     const toolsRes = await client.rpc(2, 'tools/list');
     const tools = toolsRes.result?.tools || [];
     const names = tools.map((t) => t.name);
-    assert.ok(names.includes('ui_channel_list_messages'));
-    assert.ok(names.includes('ui_channel_send_message'));
-    assert.ok(names.includes('ui_channel_read_attachment'));
+    assert.ok(tools.length <= 30, `Expected <= 30 MCP tools, got ${tools.length}`);
+    assert.ok(names.includes('ui_get_state'));
+    assert.ok(names.includes('ui_action'));
+    assert.ok(names.includes('ui_channel_action'));
 
     const readOnlyTools = [
       'open_task_dispatch',
@@ -846,8 +847,11 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
     // ui_channel_list_messages enriches top-level message and strips downloadUrl
     const listRes = await client.rpc(4, 'tools/call', {
-      name: 'ui_channel_list_messages',
-      arguments: { subscriptionId: 'sub:acme__app:control', refresh: false },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_messages',
+        params: { subscriptionId: 'sub:acme__app:control', refresh: false },
+      },
     });
     const listPayload = listRes.result?.structuredContent;
     assert.equal(listPayload.messages.length, 1);
@@ -863,8 +867,11 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
     // ui_channel_read_attachment downloads & returns dataUrl + localPath
     const attRes = await client.rpc(5, 'tools/call', {
-      name: 'ui_channel_read_attachment',
-      arguments: { subscriptionId: 'sub:acme__app:control', fileId: 'F_IMG_1', channelId: 'C_ENG' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_read_attachment',
+        params: { subscriptionId: 'sub:acme__app:control', fileId: 'F_IMG_1', channelId: 'C_ENG' },
+      },
     });
     const attPayload = attRes.result?.structuredContent;
     assert.equal(attPayload.ok, true);
@@ -874,12 +881,15 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
     // ui_channel_send_message returns missingScope: true when files:write is missing
     const missRes = await client.rpc(6, 'tools/call', {
-      name: 'ui_channel_send_message',
+      name: 'ui_channel_action',
       arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        channelId: 'C_ENG',
-        text: 'Uploading screenshot',
-        files: [{ name: 'pic.png', data: Buffer.from([1, 2, 3]).toString('base64') }],
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__app:control',
+          channelId: 'C_ENG',
+          text: 'Uploading screenshot',
+          files: [{ name: 'pic.png', data: Buffer.from([1, 2, 3]).toString('base64') }],
+        },
       },
     });
     const missPayload = missRes.result?.structuredContent;
@@ -889,12 +899,15 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
     // Text-only ui_channel_send_message succeeds
     const sendTextRes = await client.rpc(7, 'tools/call', {
-      name: 'ui_channel_send_message',
+      name: 'ui_channel_action',
       arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        channelId: 'C_ENG',
-        threadId: '1700.100',
-        text: 'Hello @Alice',
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__app:control',
+          channelId: 'C_ENG',
+          threadId: '1700.100',
+          text: 'Hello @Alice',
+        },
       },
     });
     assert.equal(sendTextRes.result?.structuredContent?.ok, true);
@@ -915,12 +928,18 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
     // Save factory & create bot with autoOpenBrowser: true respects GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN=1
     await client.rpc(9, 'tools/call', {
-      name: 'ui_channel_save_app_factory',
-      arguments: { provider: 'slack', configRefreshToken: 'xoxe-mock-ref' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_app_factory',
+        params: { provider: 'slack', configRefreshToken: 'xoxe-mock-ref' },
+      },
     });
     const autoBotRes = await client.rpc(10, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
-      arguments: { botName: 'ControlAuto', socketMode: false, autoOpenBrowser: true },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'ControlAuto', socketMode: false, autoOpenBrowser: true },
+      },
     });
     const autoBotPayload = autoBotRes.result?.structuredContent;
     assert.equal(autoBotPayload.mode, 'oauth');
@@ -928,12 +947,18 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     assert.ok(autoBotPayload.oauthStatus?.authorizeUrl);
     // Cancel previous OAuth then test ui_channel_upgrade_slack_scopes with autoOpenBrowser: true
     await client.rpc(11, 'tools/call', {
-      name: 'ui_channel_oauth_status',
-      arguments: { action: 'cancel' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
     });
     const upgradeBrowserRes = await client.rpc(12, 'tools/call', {
-      name: 'ui_channel_upgrade_slack_scopes',
-      arguments: { accountId: 'acct-ctrl', autoOpenBrowser: true },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: { accountId: 'acct-ctrl', autoOpenBrowser: true },
+      },
     });
     const upgradePayload = upgradeBrowserRes.result?.structuredContent;
     assert.equal(upgradePayload.browserOpened, false);

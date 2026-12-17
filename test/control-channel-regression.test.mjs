@@ -642,18 +642,27 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
   try {
     await client.init();
     const r1 = await client.rpc(2, 'tools/call', {
-      name: 'ui_channel_save_account',
-      arguments: { provider: 'slack', transportMode: 'polling', credentials: { botToken: 'xoxb-mock-keep-1111' } },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: { provider: 'slack', transportMode: 'polling', credentials: { botToken: 'xoxb-mock-keep-1111' } },
+      },
     });
     const acctId = r1.result.structuredContent.account.id;
     const r2 = await client.rpc(3, 'tools/call', {
-      name: 'ui_channel_save_account',
-      arguments: { provider: 'slack', accountRecordId: acctId, transportMode: 'socket', credentials: { appToken: 'xapp-mock-keep-2222' } },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: { provider: 'slack', accountRecordId: acctId, transportMode: 'socket', credentials: { appToken: 'xapp-mock-keep-2222' } },
+      },
     });
     assert.equal(r2.result.structuredContent.account.transportMode, 'socket');
     const r3 = await client.rpc(4, 'tools/call', {
-      name: 'ui_channel_save_account',
-      arguments: { provider: 'slack', accountRecordId: acctId, transportMode: 'polling', credentials: {} },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: { provider: 'slack', accountRecordId: acctId, transportMode: 'polling', credentials: {} },
+      },
     });
     assert.equal(r3.result.structuredContent.account.transportMode, 'polling');
 

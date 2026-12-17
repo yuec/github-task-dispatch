@@ -698,8 +698,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 1. Auto-invites installerUserId
     const res1 = await client.rpc(2, 'tools/call', {
-      name: 'ui_channel_create_target',
-      arguments: { accountId: 'acct-oauth', repo: 'acme/app' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-oauth', repo: 'acme/app' },
+      },
     });
     const p1 = res1.result?.structuredContent;
     assert.equal(p1.ok, true);
@@ -707,8 +710,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 2. Falls back to appFactory.userId when workspaceId === teamId
     const res2 = await client.rpc(3, 'tools/call', {
-      name: 'ui_channel_create_target',
-      arguments: { accountId: 'acct-factory-fallback', repo: 'acme/app-two' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-factory-fallback', repo: 'acme/app-two' },
+      },
     });
     const p2 = res2.result?.structuredContent;
     assert.equal(p2.ok, true);
@@ -716,8 +722,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 3. Manual token (different workspace, no installerUserId) -> needsInviteSelection + non-bot users only
     const res3 = await client.rpc(4, 'tools/call', {
-      name: 'ui_channel_create_target',
-      arguments: { accountId: 'acct-manual', repo: 'acme/manual-repo' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-manual', repo: 'acme/manual-repo' },
+      },
     });
     const p3 = res3.result?.structuredContent;
     assert.equal(p3.ok, false);
@@ -730,11 +739,14 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 4. Re-call with explicit inviteUserIds -> creates & invites
     const res4 = await client.rpc(5, 'tools/call', {
-      name: 'ui_channel_create_target',
+      name: 'ui_channel_action',
       arguments: {
-        accountId: 'acct-manual',
-        repo: 'acme/manual-repo',
-        inviteUserIds: ['U_ALICE'],
+        action: 'ui_channel_create_target',
+        params: {
+          accountId: 'acct-manual',
+          repo: 'acme/manual-repo',
+          inviteUserIds: ['U_ALICE'],
+        },
       },
     });
     const p4 = res4.result?.structuredContent;
@@ -743,8 +755,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 5. skipInvite: true -> creates without inviting anyone
     const res5 = await client.rpc(6, 'tools/call', {
-      name: 'ui_channel_create_target',
-      arguments: { accountId: 'acct-manual', repo: 'acme/skip-repo', skipInvite: true },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-manual', repo: 'acme/skip-repo', skipInvite: true },
+      },
     });
     const p5 = res5.result?.structuredContent;
     assert.equal(p5.ok, true);
@@ -752,8 +767,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 6. missing_scope -> structured error payload
     const res6 = await client.rpc(7, 'tools/call', {
-      name: 'ui_channel_create_target',
-      arguments: { accountId: 'acct-oauth', repo: 'acme/noscope' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-oauth', repo: 'acme/noscope' },
+      },
     });
     const p6 = res6.result?.structuredContent;
     assert.equal(p6.ok, false);
@@ -762,12 +780,15 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 
     // 7. ui_channel_save_account partial update preserves installerUserId
     const res7 = await client.rpc(8, 'tools/call', {
-      name: 'ui_channel_save_account',
+      name: 'ui_channel_action',
       arguments: {
-        accountRecordId: 'acct-oauth',
-        provider: 'slack',
-        label: 'Renamed OAuth Account',
-        credentials: {},
+        action: 'ui_channel_save_account',
+        params: {
+          accountRecordId: 'acct-oauth',
+          provider: 'slack',
+          label: 'Renamed OAuth Account',
+          credentials: {},
+        },
       },
     });
     assert.equal(res7.result?.structuredContent?.account?.installerUserId, 'U_INSTALLER');
@@ -1801,8 +1822,11 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
     // 1. ui_set_active_repo persists acme/beta & ui_get_state returns it
     const setRes = await client.rpc(2, 'tools/call', {
-      name: 'ui_set_active_repo',
-      arguments: { repo: 'acme/beta' },
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_set_active_repo',
+        params: { repo: 'acme/beta' },
+      },
     });
     assert.equal(setRes.result?.structuredContent?.lastActiveRepo, 'acme/beta');
     assert.equal(setRes.result?.structuredContent?.state?.lastActiveRepo, 'acme/beta');
@@ -1815,8 +1839,11 @@ process.stdout.write(JSON.stringify({ ok: true }));
 
     // 2. ui_delete_repo on active acme/beta resets lastActiveRepo to remaining acme/alpha
     const delRes = await client.rpc(4, 'tools/call', {
-      name: 'ui_delete_repo',
-      arguments: { repo: 'acme/beta' },
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_delete_repo',
+        params: { repo: 'acme/beta' },
+      },
     });
     assert.equal(delRes.result?.structuredContent?.state?.lastActiveRepo, 'acme/alpha');
 
@@ -1890,10 +1917,13 @@ process.stdout.write(JSON.stringify({ ok: true }));
       dbForUiBind.close();
     }
     const uiBindRes = await client.rpc(6, 'tools/call', {
-      name: 'ui_bind_conversation',
+      name: 'ui_action',
       arguments: {
-        subscriptionId: sub.id,
-        conversationId: 'conv-ui-takeover',
+        action: 'ui_bind_conversation',
+        params: {
+          subscriptionId: sub.id,
+          conversationId: 'conv-ui-takeover',
+        },
       },
     });
     assert.equal(uiBindRes.result?.structuredContent?.boundConversationId, 'conv-ui-takeover');

@@ -668,21 +668,21 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
 
     const listRes = await client.rpc(2, 'tools/list');
     const names = (listRes.result?.tools || []).map((t) => t.name);
-    assert.ok(names.includes('ui_channel_save_app_factory'));
-    assert.ok(names.includes('ui_channel_create_slack_app'));
-    assert.ok(names.includes('ui_channel_oauth_status'));
-    assert.ok(names.includes('ui_channel_join_target'));
-    assert.ok(names.includes('ui_channel_upgrade_slack_scopes'));
-    assert.ok(names.includes('ui_open_external_url'));
+    assert.ok(names.includes('ui_get_state'));
+    assert.ok(names.includes('ui_action'));
+    assert.ok(names.includes('ui_channel_action'));
     const ghTools = names.filter((n) => n.startsWith('gh_dispatch_'));
     assert.equal(ghTools.length > 0, true);
     assert.equal(ghTools.some((n) => n.includes('factory_token') || n.includes('oauth') || n.includes('open_external')), false);
 
     const saveFactoryRes = await client.rpc(3, 'tools/call', {
-      name: 'ui_channel_save_app_factory',
+      name: 'ui_channel_action',
       arguments: {
-        provider: 'slack',
-        configRefreshToken: 'xoxe-mock-initial-mcp',
+        action: 'ui_channel_save_app_factory',
+        params: {
+          provider: 'slack',
+          configRefreshToken: 'xoxe-mock-initial-mcp',
+        },
       },
     });
     const savePayload = saveFactoryRes.result?.structuredContent;
@@ -696,10 +696,13 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
 
     // Default create uses zero-paste OAuth redirect URI
     const createOAuthRes = await client.rpc(4, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
+      name: 'ui_channel_action',
       arguments: {
-        botName: 'Control',
-        socketMode: false,
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'Control',
+          socketMode: false,
+        },
       },
     });
     const oauthCreatePayload = createOAuthRes.result?.structuredContent;
@@ -713,16 +716,22 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
 
     // Cancel OAuth and call again with same options: reuses cached pending app without extra manifest create
     const cancelOAuthRes = await client.rpc(5, 'tools/call', {
-      name: 'ui_channel_oauth_status',
-      arguments: { action: 'cancel' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
     });
     assert.equal(cancelOAuthRes.result?.structuredContent?.oauthStatus?.status, 'cancelled');
 
     const reuseOAuthRes = await client.rpc(6, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
+      name: 'ui_channel_action',
       arguments: {
-        botName: 'Control',
-        socketMode: false,
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'Control',
+          socketMode: false,
+        },
       },
     });
     const reusePayload = reuseOAuthRes.result?.structuredContent;
@@ -730,17 +739,23 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
     assert.equal(reusePayload.reusedPending, true);
     assert.equal(reusePayload.appId, 'A_MCP_001');
     await client.rpc(7, 'tools/call', {
-      name: 'ui_channel_oauth_status',
-      arguments: { action: 'cancel' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
     });
 
     // Manual install flag switches mode to manual_install (different redirectUri creates A_MCP_002)
     const createManualRes = await client.rpc(8, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
+      name: 'ui_channel_action',
       arguments: {
-        botName: 'Control',
-        socketMode: false,
-        manualInstall: true,
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'Control',
+          socketMode: false,
+          manualInstall: true,
+        },
       },
     });
     const manualPayload = createManualRes.result?.structuredContent;
@@ -749,12 +764,15 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
     assert.equal(manualPayload.appId, 'A_MCP_002');
 
     const accountRes = await client.rpc(9, 'tools/call', {
-      name: 'ui_channel_save_account',
+      name: 'ui_channel_action',
       arguments: {
-        provider: 'slack',
-        appId: 'A_MCP_002',
-        credentials: { botToken: 'xoxb-mock-mcp-bot' },
-        transportMode: 'polling',
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          appId: 'A_MCP_002',
+          credentials: { botToken: 'xoxb-mock-mcp-bot' },
+          transportMode: 'polling',
+        },
       },
     });
     const savedAcct = accountRes.result?.structuredContent?.account;
@@ -767,16 +785,22 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
 
     // Duplicate bot guard catches existing Control bot unless allowDuplicate=true
     const dupRes = await client.rpc(10, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
-      arguments: { botName: 'Control', socketMode: false },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'Control', socketMode: false },
+      },
     });
     const dupPayload = dupRes.result?.structuredContent;
     assert.equal(dupPayload.duplicate, true);
     assert.equal(dupPayload.existingAccount?.id, savedAcct.id);
 
     const allowDupRes = await client.rpc(11, 'tools/call', {
-      name: 'ui_channel_create_slack_app',
-      arguments: { botName: 'Control', socketMode: false, manualInstall: true, allowDuplicate: true },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'Control', socketMode: false, manualInstall: true, allowDuplicate: true },
+      },
     });
     const allowDupPayload = allowDupRes.result?.structuredContent;
     assert.equal(allowDupPayload.duplicate, false);
@@ -784,16 +808,22 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
 
     // Join public channel via ui_channel_join_target
     const joinRes = await client.rpc(12, 'tools/call', {
-      name: 'ui_channel_join_target',
-      arguments: { accountId: savedAcct.id, channelId: 'C_PUBLIC_1' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_join_target',
+        params: { accountId: savedAcct.id, channelId: 'C_PUBLIC_1' },
+      },
     });
     assert.equal(joinRes.result?.structuredContent?.ok, true);
     assert.equal(joinRes.result?.structuredContent?.channelId, 'C_PUBLIC_1');
 
     // Upgrade Slack scopes patches manifest scopes + redirect_urls and starts OAuth in-place
     const upgradeRes = await client.rpc(13, 'tools/call', {
-      name: 'ui_channel_upgrade_slack_scopes',
-      arguments: { accountId: savedAcct.id },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: { accountId: savedAcct.id },
+      },
     });
     const upgradePayload = upgradeRes.result?.structuredContent;
     assert.equal(upgradePayload.updated, true);
@@ -801,8 +831,11 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
     assert.ok(upgradePayload.addedScopes.includes('channels:join'));
     assert.equal(upgradePayload.oauthStatus?.existingAccountRecordId, savedAcct.id);
     await client.rpc(14, 'tools/call', {
-      name: 'ui_channel_oauth_status',
-      arguments: { action: 'cancel' },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
     });
 
     const stateRes = await client.rpc(15, 'tools/call', {
@@ -823,8 +856,11 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
     assert.equal(savedCfg.channelAccounts[0].appId, 'A_MCP_002');
 
     const badOpenRes = await client.rpc(16, 'tools/call', {
-      name: 'ui_open_external_url',
-      arguments: { url: 'javascript:alert(1)' },
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_open_external_url',
+        params: { url: 'javascript:alert(1)' },
+      },
     });
     assert.equal(badOpenRes.result?.isError, true);
 

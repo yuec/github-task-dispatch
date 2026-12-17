@@ -1110,23 +1110,29 @@ test('Reliability 7: MCP stdio exposes ui_channel_retry_inbox, ui_channel_dismis
     await client.init();
     const listRes = await client.rpc(2, 'tools/list');
     const names = (listRes?.result?.tools || []).map((t) => t.name);
-    assert.equal(names.includes('ui_channel_retry_inbox'), true);
-    assert.equal(names.includes('ui_channel_dismiss_inbox'), true);
+    assert.equal(names.includes('ui_action'), true);
+    assert.equal(names.includes('ui_channel_action'), true);
 
     const statusRes = await client.rpc(3, 'tools/call', { name: 'gh_dispatch_status', arguments: {} });
     const summary = statusRes?.result?.structuredContent?.channelInboxSummary;
     assert.equal(summary.failedCount, 2);
 
     const dismissRes = await client.rpc(4, 'tools/call', {
-      name: 'ui_channel_dismiss_inbox',
-      arguments: { id: ins1.row.id },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_dismiss_inbox',
+        params: { id: ins1.row.id },
+      },
     });
     assert.equal(dismissRes?.result?.structuredContent?.dismissed, true);
     assert.equal(dismissRes?.result?.structuredContent?.state?.channelInboxSummary?.failedCount, 1);
 
     const retryRes = await client.rpc(5, 'tools/call', {
-      name: 'ui_channel_retry_inbox',
-      arguments: { id: ins2.row.id, subscriptionId: cfg.subscriptions[0].id },
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_retry_inbox',
+        params: { id: ins2.row.id, subscriptionId: cfg.subscriptions[0].id },
+      },
     });
     assert.equal(retryRes?.result?.structuredContent?.resetCount, 1);
     // Since Control window is still unbound in cfg, draining immediately transitions it cleanly to waiting_target

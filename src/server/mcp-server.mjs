@@ -1268,6 +1268,19 @@ server.registerTool(
 // ---------- App-Only RPC Tools ----------
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
+const uiActionHandlers = new Map();
+const uiChannelActionHandlers = new Map();
+
+function registerUiAction(name, { inputSchema = {} } = {}, handler) {
+  const schema = z.object(inputSchema || {});
+  const entry = { schema, handler };
+  if (name.startsWith('ui_channel_')) {
+    uiChannelActionHandlers.set(name, entry);
+  } else {
+    uiActionHandlers.set(name, entry);
+  }
+}
+
 server.registerTool(
   'ui_get_state',
   {
@@ -1290,7 +1303,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_read_task',
   {
     title: 'UI Read Task',
@@ -1314,7 +1327,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_sync_now',
   {
     title: 'UI Sync Now',
@@ -1342,7 +1355,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_connect_repo',
   {
     title: 'UI Connect Repo Smart',
@@ -1378,7 +1391,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_import_factory',
   {
     title: 'UI Import Factory Config',
@@ -1402,7 +1415,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_save_repo',
   {
     title: 'UI Save Repo',
@@ -1426,7 +1439,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_delete_repo',
   {
     title: 'UI Delete Repo',
@@ -1455,7 +1468,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_set_active_repo',
   {
     title: 'UI Set Active Repository',
@@ -1483,7 +1496,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_apply_preset',
   {
     title: 'UI Apply Role Preset',
@@ -1521,7 +1534,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_init_factory',
   {
     title: 'UI Initialize Factory v3',
@@ -1577,7 +1590,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_pick_directory',
   {
     title: 'UI Pick Local Directory',
@@ -1597,7 +1610,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_save_subscription',
   {
     title: 'UI Save Subscription',
@@ -1615,7 +1628,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_delete_subscription',
   {
     title: 'UI Delete Subscription',
@@ -1636,7 +1649,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_bind_conversation',
   {
     title: 'UI Bind Conversation',
@@ -1698,7 +1711,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_list_conversations',
   {
     title: 'UI List Antigravity Conversations',
@@ -1712,7 +1725,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_toggle_dispatch',
   {
     title: 'UI Toggle Auto Dispatch',
@@ -1740,7 +1753,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_trigger_dispatch',
   {
     title: 'UI Manual Dispatch',
@@ -1773,7 +1786,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_release_slot',
   {
     title: 'UI Release Occupancy Slot',
@@ -1805,7 +1818,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_post_comment',
   {
     title: 'UI Post GitHub Comment',
@@ -1829,7 +1842,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_list_github_repos',
   {
     title: 'UI List Accessible GitHub Repos',
@@ -2048,7 +2061,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_save_account',
   {
     title: 'UI Verify & Save Channel Account',
@@ -2206,7 +2219,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_delete_account',
   {
     title: 'UI Delete Channel Account',
@@ -2232,7 +2245,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_list_targets',
   {
     title: 'UI List Channel Conversations',
@@ -2260,7 +2273,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_create_target',
   {
     title: 'UI Create or Reuse Dedicated Private Control Channel',
@@ -2387,7 +2400,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_configure_control',
   {
     title: 'UI Configure Control Human Channel',
@@ -2433,7 +2446,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_test_send',
   {
     title: 'UI Send Channel Test Message',
@@ -2459,7 +2472,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_retry_inbox',
   {
     title: 'UI Retry Undelivered Channel Messages',
@@ -2496,7 +2509,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_dismiss_inbox',
   {
     title: 'UI Dismiss Undelivered Channel Message',
@@ -2521,7 +2534,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_save_app_factory',
   {
     title: 'UI Save Slack App Factory Configuration',
@@ -2572,7 +2585,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_create_slack_app',
   {
     title: 'UI Create Slack Bot App via Manifest API',
@@ -2663,7 +2676,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_join_target',
   {
     title: 'UI Join Slack Channel',
@@ -2693,7 +2706,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_upgrade_slack_scopes',
   {
     title: 'UI Upgrade Slack Bot Scopes and Re-authorize',
@@ -2817,7 +2830,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_oauth_status',
   {
     title: 'UI Slack OAuth Session Status',
@@ -2843,7 +2856,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_open_external_url',
   {
     title: 'UI Open External URL in System Browser',
@@ -2871,7 +2884,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_list_messages',
   {
     title: 'UI List Control Channel Messages',
@@ -3044,7 +3057,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_send_message',
   {
     title: 'UI Send Control Channel Message',
@@ -3103,7 +3116,7 @@ server.registerTool(
   }
 );
 
-server.registerTool(
+registerUiAction(
   'ui_channel_read_attachment',
   {
     title: 'UI Read Control Channel Attachment',
@@ -3157,6 +3170,53 @@ server.registerTool(
       }
       throw err;
     }
+  }
+);
+
+server.registerTool(
+  'ui_action',
+  {
+    title: 'UI Action Dispatcher',
+    description: 'App-only dispatcher for UI repository, role, binding, and task actions.',
+    inputSchema: {
+      action: z.string().min(1),
+      params: z.record(z.string(), z.any()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const action = String(args?.action || '').trim();
+    const entry = uiActionHandlers.get(action);
+    if (!entry) {
+      throw new Error(`Unknown UI action: ${action}`);
+    }
+    const rawParams = args?.params && typeof args.params === 'object' ? args.params : {};
+    const parsed = entry.schema.parse(rawParams);
+    return entry.handler(parsed, extra);
+  }
+);
+
+server.registerTool(
+  'ui_channel_action',
+  {
+    title: 'UI Channel Action Dispatcher',
+    description:
+      'App-only dispatcher for UI Slack/channel onboarding, OAuth, messaging, and attachment actions.',
+    inputSchema: {
+      action: z.string().min(1),
+      params: z.record(z.string(), z.any()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const action = String(args?.action || '').trim();
+    const entry = uiChannelActionHandlers.get(action);
+    if (!entry) {
+      throw new Error(`Unknown UI channel action: ${action}`);
+    }
+    const rawParams = args?.params && typeof args.params === 'object' ? args.params : {};
+    const parsed = entry.schema.parse(rawParams);
+    return entry.handler(parsed, extra);
   }
 );
 

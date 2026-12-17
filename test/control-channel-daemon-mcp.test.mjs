@@ -525,15 +525,21 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
 
     // 2. ui_toggle_dispatch persists & clamps channelPollIntervalSec
     const toggleRes = await client1.rpc(3, 'tools/call', {
-      name: 'ui_toggle_dispatch',
-      arguments: { channelPollIntervalSec: 12 },
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_toggle_dispatch',
+        params: { channelPollIntervalSec: 12 },
+      },
     });
     assert.equal(toggleRes.result.isError, undefined);
     assert.equal(toggleRes.result.structuredContent.state.config.channelPollIntervalSec, 12);
 
     const clampLow = await client1.rpc(4, 'tools/call', {
-      name: 'ui_toggle_dispatch',
-      arguments: { channelPollIntervalSec: 1 },
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_toggle_dispatch',
+        params: { channelPollIntervalSec: 1 },
+      },
     });
     assert.equal(clampLow.result.structuredContent.state.config.channelPollIntervalSec, 3);
 
@@ -579,23 +585,29 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
 
     // 5. ui_channel_save_account rejects socket mode without xapp- token
     const missingAppToken = await client1.rpc(8, 'tools/call', {
-      name: 'ui_channel_save_account',
+      name: 'ui_channel_action',
       arguments: {
-        provider: 'slack',
-        accountRecordId: 'acct-mcp',
-        transportMode: 'socket',
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-mcp',
+          transportMode: 'socket',
+        },
       },
     });
     assert.equal(missingAppToken.result.isError, true);
     assert.match(missingAppToken.result.content[0].text, /xapp-/);
 
     const badAppToken = await client1.rpc(9, 'tools/call', {
-      name: 'ui_channel_save_account',
+      name: 'ui_channel_action',
       arguments: {
-        provider: 'slack',
-        accountRecordId: 'acct-mcp',
-        transportMode: 'socket',
-        credentials: { appToken: 'not-xapp-token' },
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-mcp',
+          transportMode: 'socket',
+          credentials: { appToken: 'not-xapp-token' },
+        },
       },
     });
     assert.equal(badAppToken.result.isError, true);
@@ -635,12 +647,15 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
     try {
       await client2.init();
       const saveRes = await client2.rpc(10, 'tools/call', {
-        name: 'ui_channel_save_account',
+        name: 'ui_channel_action',
         arguments: {
-          provider: 'slack',
-          accountRecordId: 'acct-mcp',
-          transportMode: 'socket',
-          credentials: { appToken: 'xapp-mock-mcp-2222' },
+          action: 'ui_channel_save_account',
+          params: {
+            provider: 'slack',
+            accountRecordId: 'acct-mcp',
+            transportMode: 'socket',
+            credentials: { appToken: 'xapp-mock-mcp-2222' },
+          },
         },
       });
       assert.equal(saveRes.result.isError, undefined);
