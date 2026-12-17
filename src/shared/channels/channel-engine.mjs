@@ -348,6 +348,29 @@ function formatAnchoredTaskLines(anchoredTask, fallbackThreadId = '') {
   ];
 }
 
+function formatAttachmentLines(attachments = []) {
+  if (!Array.isArray(attachments) || attachments.length === 0) {
+    return [];
+  }
+  const lines = ['Attachments:'];
+  for (const att of attachments) {
+    const fileId = String(att?.id || '').trim();
+    const name = String(att?.name || fileId || 'attachment').trim();
+    const mime = String(att?.mimeType || 'application/octet-stream').trim();
+    const size = Number(att?.size || 0);
+    const type = att?.isImage ? 'image' : 'file';
+    lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
+  }
+  return lines;
+}
+
+function formatTaskRefSuffix(anchoredTask) {
+  if (!anchoredTask || !anchoredTask.repo || !Number(anchoredTask.number)) {
+    return '';
+  }
+  return ` task=${anchoredTask.repo}#${Number(anchoredTask.number)}`;
+}
+
 function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, channelId, threadId }) {
   const cleanThread = String(threadId || '').trim();
   if (!db || !cleanThread || typeof db.getTaskByChannelThread !== 'function') {
@@ -388,48 +411,18 @@ export function buildControlChannelPrompt({
       ? 'Message: (no text; see attachments)'
       : `Message: ${trimmedText}`;
 
+  const senderLabel = msg.senderName || msg.senderId || 'human';
   const lines = [
-    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider.name} / ${channelLabel})`,
-    `Repo: ${subscription.repo}`,
+    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider.name} / ${channelLabel}) | ${senderLabel}`,
     ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
-    `From: ${msg.senderName || msg.senderId || 'human'}`,
     messageLine,
+    ...formatAttachmentLines(attachments),
   ];
 
-  if (attachments.length > 0) {
-    lines.push('Attachments:');
-    for (const att of attachments) {
-      const fileId = String(att?.id || '').trim();
-      const name = String(att?.name || fileId || 'attachment').trim();
-      const mime = String(att?.mimeType || 'application/octet-stream').trim();
-      const size = Number(att?.size || 0);
-      const type = att?.isImage ? 'image' : 'file';
-      lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
-    }
-  }
-
-  const sendTaskArgs =
-    anchoredTask && anchoredTask.repo && Number(anchoredTask.number)
-      ? `, repo="${anchoredTask.repo}", issueNumber=${Number(anchoredTask.number)}`
-      : '';
-
+  const taskRef = formatTaskRefSuffix(anchoredTask);
   lines.push(
     '',
-    'Instructions:',
-    `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", refresh=true).`,
-    `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
-    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}"${sendTaskArgs}, text="...").`
-  );
-
-  if (attachments.length > 0) {
-    lines.push(
-      `4. To inspect or download an attached file or image, call gh_dispatch_channel_read_attachment(subscriptionId="${subscription.id}", fileId="<file_id>", channelId="${msg.channelId}", messageId="${msg.messageId}").`
-    );
-  }
-
-  lines.push(
-    '',
-    `ref: provider=${provider.id} sub=${subscription.id} repo=${subscription.repo} channel=${msg.channelId} thread=${effectiveThread} msg=${msg.messageId}`
+    `ref: provider=${provider.id} sub=${subscription.id} repo=${subscription.repo} channel=${msg.channelId} thread=${effectiveThread} msg=${msg.messageId}${taskRef}`
   );
 
   return lines.join('\n');
@@ -466,10 +459,8 @@ export function buildCoalescedControlChannelPrompt({
   const mergedAttachments = Array.from(attachmentMap.values());
 
   const lines = [
-    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider?.name || last.provider} / ${channelLabel})`,
-    `Repo: ${subscription.repo}`,
+    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider?.name || last.provider} / ${channelLabel}) | ${items.length} messages (coalesced)`,
     ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
-    `Messages (${items.length} coalesced in sequence):`,
   ];
 
   items.forEach((it, idx) => {
@@ -477,44 +468,16 @@ export function buildCoalescedControlChannelPrompt({
     const hasAtts = Array.isArray(it.attachments) && it.attachments.length > 0;
     const msgLine = !preview && hasAtts ? '(no text; see attachments)' : preview;
     lines.push(
-      `[${idx + 1}] From ${it.sender_name || it.sender_id || 'human'} (msg=${it.message_id}): ${msgLine}`
+      `[${idx + 1}] ${it.sender_name || it.sender_id || 'human'} (msg=${it.message_id}): ${msgLine}`
     );
   });
 
-  if (mergedAttachments.length > 0) {
-    lines.push('Attachments:');
-    for (const att of mergedAttachments) {
-      const fileId = String(att?.id || '').trim();
-      const name = String(att?.name || fileId || 'attachment').trim();
-      const mime = String(att?.mimeType || 'application/octet-stream').trim();
-      const size = Number(att?.size || 0);
-      const type = att?.isImage ? 'image' : 'file';
-      lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
-    }
-  }
+  lines.push(...formatAttachmentLines(mergedAttachments));
 
-  const sendTaskArgs =
-    anchoredTask && anchoredTask.repo && Number(anchoredTask.number)
-      ? `, repo="${anchoredTask.repo}", issueNumber=${Number(anchoredTask.number)}`
-      : '';
-
+  const taskRef = formatTaskRefSuffix(anchoredTask);
   lines.push(
     '',
-    'Instructions:',
-    `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}", refresh=true).`,
-    `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
-    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}"${sendTaskArgs}, text="...").`
-  );
-
-  if (mergedAttachments.length > 0) {
-    lines.push(
-      `4. To inspect or download an attached file or image, call gh_dispatch_channel_read_attachment(subscriptionId="${subscription.id}", fileId="<file_id>", channelId="${last.channel_id}", messageId="${last.message_id}").`
-    );
-  }
-
-  lines.push(
-    '',
-    `ref: provider=${provider?.id || last.provider} sub=${subscription.id} repo=${subscription.repo} channel=${last.channel_id} thread=${effectiveThread} msg=${last.message_id}`
+    `ref: provider=${provider?.id || last.provider} sub=${subscription.id} repo=${subscription.repo} channel=${last.channel_id} thread=${effectiveThread} msg=${last.message_id}${taskRef}`
   );
 
   return lines.join('\n');

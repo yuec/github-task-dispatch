@@ -1069,7 +1069,8 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     });
     assert.match(prompt1, /Anchored Task: acme\/app #88 \[stage:human-gate\] - Fix OAuth redirect race/);
     assert.match(prompt1, /Anchored Thread: 1700000088\.000100/);
-    assert.match(prompt1, /repo="acme\/app", issueNumber=88/);
+    assert.match(prompt1, /task=acme\/app#88/);
+    assert.equal(prompt1.includes('Instructions:'), false);
 
     const coalesced = buildCoalescedControlChannelPrompt({
       subscription: sub,
@@ -1099,6 +1100,8 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     });
     assert.match(coalesced, /Anchored Task: acme\/app #88/);
     assert.match(coalesced, /Anchored Thread: 1700000088\.000100/);
+    assert.match(coalesced, /task=acme\/app#88/);
+    assert.equal(coalesced.includes('Instructions:'), false);
 
     const dispatchPrompt = buildDispatchPrompt({
       subscription: sub,
@@ -1111,7 +1114,9 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
       },
       signals: { stage: 'stage:human-gate' },
     });
-    assert.match(dispatchPrompt, /gh_dispatch_channel_send\(subscriptionId="sub:acme__app:control", repo="acme\/app", issueNumber=88/);
+    assert.match(dispatchPrompt, /Channel: slack \/ #ctrl-app \(escalation enabled\)/);
+    assert.match(dispatchPrompt, /ref: repo=acme\/app number=88 kind=issue sub=sub:acme__app:control/);
+    assert.equal(dispatchPrompt.includes('Instructions:'), false);
 
     // 2. Unit evaluation checks for thread_continuation vs rejections
     assert.equal(

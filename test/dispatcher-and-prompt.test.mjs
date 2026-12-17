@@ -270,6 +270,9 @@ test('prompt builder injects playbookPath, branch hint, human-override alert, an
   assert.ok(prompt.includes('HUMAN OVERRIDE ALERT'));
   assert.ok(prompt.includes('必须保持两阶段幂等'));
   assert.ok(prompt.includes('ref: repo=acme/app number=88 kind=issue sub=sub:worker unit=Worker-B slot=candidate-b'));
+  assert.equal(prompt.includes('Instructions:'), false);
+  assert.match(prompt, /Playbook: factory\/playbooks\/worker\.md/);
+  assert.match(prompt, /Lease: node factory\/runner\/lease\.mjs acquire --issue 88 --unit Worker-B --slot candidate-b/);
   assert.equal(prompt.includes('\u00b7'), false);
   assert.deepEqual(buildModelTryChain('pro', ['flash', 'pro', 'inherit', 'flash_lite']), [
     'pro',

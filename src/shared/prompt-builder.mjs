@@ -78,71 +78,30 @@ export function buildDispatchPrompt({
   ];
 
   if (branchHint) {
-    lines.push(`Suggested Branch: ${branchHint} (use isolated git worktree)`);
+    lines.push(`Branch: ${branchHint} (isolated worktree)`);
+  }
+
+  if (playbookPath) {
+    lines.push(`Playbook: ${playbookPath}`);
+  }
+
+  if (role === 'worker' && subscription?.rules?.respectLeases !== false) {
+    lines.push(
+      `Lease: node factory/runner/lease.mjs acquire --issue ${item.number} --unit ${effectiveUnit} --slot ${slot}`
+    );
+  }
+
+  if (role === 'control') {
+    const ch = subscription?.humanChannel;
+    if (ch?.enabled && ch.notifyOnEscalation !== false && ch.channelId) {
+      const label = ch.channelName ? `#${ch.channelName}` : ch.channelId;
+      lines.push(`Channel: ${ch.provider} / ${label} (escalation enabled)`);
+    }
   }
 
   if (humanOverrideBlock) {
     lines.push('');
     lines.push(humanOverrideBlock);
-  }
-
-  lines.push('');
-  lines.push('Instructions:');
-  lines.push(
-    `1. Read full task details and latest comments first: call gh_dispatch_read_task(repo="${item.repo}", number=${item.number}, refresh=true).`
-  );
-
-  let step = 2;
-  if (playbookPath) {
-    lines.push(
-      `${step}. Follow your role playbook at \`${playbookPath}\` and check \`factory/advisories.md\` if present.`
-    );
-    step++;
-  } else {
-    lines.push(`${step}. Check repository AGENTS.md and \`factory/advisories.md\` if present.`);
-    step++;
-  }
-
-  if (role === 'worker') {
-    if (subscription?.rules?.respectLeases !== false) {
-      lines.push(
-        `${step}. Claim CAS lease before editing code: \`node factory/runner/lease.mjs acquire --issue ${item.number} --unit ${effectiveUnit} --slot ${slot}\`.`
-      );
-      step++;
-    }
-    lines.push(
-      `${step}. Do work inside an isolated git worktree for branch \`${branchHint}\`, run relevant tests, and open/update the PR when verified${playbookPath ? ' (respect Sensor tests and release checklist)' : ''}.`
-    );
-  } else if (role === 'sensor') {
-    lines.push(
-      `${step}. Write regression/acceptance tests strictly in branch \`${branchHint}\`, verify baseline red light, commit & advance stage.`
-    );
-  } else if (role === 'judge') {
-    if (playbookPath) {
-      lines.push(
-        `${step}. Independently verify CI, code diff, acceptance cases, and UI evidence; post structured Judge review verdict.`
-      );
-    } else {
-      lines.push(
-        `${step}. Review the PR diff, edge cases, and test coverage, and prepare structured review feedback before commenting or approving.`
-      );
-    }
-  } else if (role === 'planner') {
-    lines.push(
-      `${step}. Decompose into bounded slices with P0-P3 + track labels + concrete positive/negative acceptance cases, then advance stage.`
-    );
-  } else if (role === 'control') {
-    const ch = subscription?.humanChannel;
-    if (ch?.enabled && ch.notifyOnEscalation !== false && ch.channelId) {
-      const label = ch.channelName ? `#${ch.channelName}` : ch.channelId;
-      lines.push(
-        `${step}. Triage blockers / human gates / merge queue; if human input is needed, send a concise decision card via gh_dispatch_channel_send(subscriptionId="${subscription.id}", repo="${item.repo}", issueNumber=${item.number}, text="...") (${ch.provider} / ${label}).`
-      );
-    } else {
-      lines.push(
-        `${step}. Triage blockers / human gates / merge queue; resolve or escalate a concise decision summary to the user.`
-      );
-    }
   }
 
   if (summary) {

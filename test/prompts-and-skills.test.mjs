@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  buildCoalescedControlChannelPrompt,
+  buildControlChannelPrompt,
+} from '../src/shared/channels/channel-engine.mjs';
+import { slackAdapter } from '../src/shared/channels/adapters/slack-adapter.mjs';
+import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+
+function parseSkillFrontmatter(raw) {
+  const match = raw.match(/^---\n([\s\S]*?)\n---\n/);
+  assert.ok(match, 'SKILL.md must start with YAML frontmatter');
+  const meta = {};
+  for (const line of match[1].split('\n')) {
+    const idx = line.indexOf(':');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    meta[key] = val;
+  }
+  return meta;
+}
+
+function collectRegisteredToolNames() {
+  const mcpSrc = fs.readFileSync(path.join(ROOT, 'src', 'server', 'mcp-server.mjs'), 'utf8');
+  const names = new Set();
+  for (const match of mcpSrc.matchAll(/server\.registerTool\(\s*'([^']+)'/g)) {
+    names.add(match[1]);
+  }
+  return names;
+}
+
+test('buildControlChannelPrompt and buildCoalescedControlChannelPrompt stay slim without Instructions boilerplate', () => {
+  const sub = {
+    id: 'sub:acme__app:control',
+    repo: 'acme/app',
+    unit: 'Control',
+    role: 'control',
+    humanChannel: {
+      enabled: true,
+      provider: 'slack',
+      channelId: 'C_CTRL_1',
+      channelName: 'ctrl-app',
+    },
+  };
+
+  const single = buildControlChannelPrompt({
+    subscription: sub,
+    provider: slackAdapter,
+    msg: {
+      channelId: 'C_CTRL_1',
+      messageId: '1700000100.000100',
+      threadId: '',
+      senderName: 'Alice',
+      text: 'Hello Control',
+    },
+  });
+
+  const singleLines = single.split('\n');
+  assert.ok(singleLines.length <= 5, `Expected <= 5 lines for plain Slack wakeup, got ${singleLines.length}`);
+  assert.equal(single.includes('Instructions:'), false);
+  assert.equal(single.includes('Repo: '), false);
+  assert.equal(single.includes('\u00b7'), false);
+  assert.match(single, /^\[GitHub Task Dispatch Channel -> Control\] \(Slack \/ #ctrl-app\) \| Alice/);
+  assert.match(single, /\nMessage: Hello Control\n/);
+  assert.match(
+    single,
+    /\nref: provider=slack sub=sub:acme__app:control repo=acme\/app channel=C_CTRL_1 thread=1700000100\.000100 msg=1700000100\.000100$/
+  );
+
+  const coalesced = buildCoalescedControlChannelPrompt({
+    subscription: sub,
+    provider: slackAdapter,
+    items: [
+      {
+        channel_id: 'C_CTRL_1',
+        message_id: '1700000200.000100',
+        thread_id: '1700000200.000050',
+        sender_name: 'Bob',
+        text_preview: 'First note',
+        attachments: [{ id: 'F1', name: 'log.txt', mimeType: 'text/plain', size: 12, isImage: false }],
+      },
+      {
+        channel_id: 'C_CTRL_1',
+        message_id: '1700000201.000200',
+        thread_id: '1700000200.000050',
+        sender_name: 'Carol',
+        text_preview: 'Second note',
+        attachments: [{ id: 'F1', name: 'log.txt', mimeType: 'text/plain', size: 12, isImage: false }],
+      },
+    ],
+    anchoredTask: {
+      repo: 'acme/app',
+      number: 42,
+      title: 'Fix retry loop',
+      stage: 'stage:blocked',
+      threadId: '1700000200.000050',
+    },
+  });
+
+  assert.equal(coalesced.includes('Instructions:'), false);
+  assert.equal(coalesced.includes('Repo: '), false);
+  assert.equal(coalesced.includes('\u00b7'), false);
+  assert.ok(coalesced.includes('2 messages (coalesced)'));
+  assert.match(coalesced, /\[1\] Bob \(msg=1700000200\.000100\): First note/);
+  assert.match(coalesced, /\[2\] Carol \(msg=1700000201\.000200\): Second note/);
+  assert.equal(coalesced.match(/file_id=F1/g)?.length, 1);
+  assert.match(coalesced, /Anchored Task: acme\/app #42 \[stage:blocked\] - Fix retry loop/);
+  assert.match(coalesced, /task=acme\/app#42$/);
+});
+
+test('buildDispatchPrompt omits Instructions for Worker and Control while preserving promptTemplate override', () => {
+  const item = {
+    repo: 'acme/app',
+    number: 19,
+    kind: 'issue',
+    title: 'Normalize config parser',
+    html_url: 'https://github.com/acme/app/issues/19',
+  };
+
+  const workerWithLease = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:worker',
+      unit: 'Worker',
+      role: 'worker',
+      rules: { respectLeases: true },
+    },
+    item,
+    signals: { stage: 'stage:work', priority: 'P1', track: 'track:fast' },
+    slot: 'slot-a',
+    unit: 'Worker-A',
+    eventKey: 'evt-1',
+  });
+  assert.equal(workerWithLease.includes('Instructions:'), false);
+  assert.equal(workerWithLease.includes('\u00b7'), false);
+  assert.match(workerWithLease, /^Branch: work\/issue-19-slot-a \(isolated worktree\)$/m);
+  assert.match(workerWithLease, /^Lease: node factory\/runner\/lease\.mjs acquire --issue 19 --unit Worker-A --slot slot-a$/m);
+
+  const workerNoLease = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:worker',
+      unit: 'Worker',
+      role: 'worker',
+      rules: { respectLeases: false },
+    },
+    item,
+    signals: { stage: 'stage:work' },
+    eventKey: 'evt-2',
+  });
+  assert.equal(workerNoLease.includes('Lease:'), false);
+  assert.equal(workerNoLease.includes('Instructions:'), false);
+
+  const controlWithChannel = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:control',
+      unit: 'Control',
+      role: 'control',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        channelId: 'C_CTRL_9',
+        channelName: 'ctrl-app',
+        notifyOnEscalation: true,
+      },
+    },
+    item,
+    signals: { stage: 'stage:human-gate' },
+    eventKey: 'evt-3',
+  });
+  assert.equal(controlWithChannel.includes('Instructions:'), false);
+  assert.match(controlWithChannel, /^Channel: slack \/ #ctrl-app \(escalation enabled\)$/m);
+
+  const controlNoChannel = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:control',
+      unit: 'Control',
+      role: 'control',
+    },
+    item,
+    signals: { stage: 'stage:human-gate' },
+    eventKey: 'evt-4',
+  });
+  assert.equal(controlNoChannel.includes('Channel:'), false);
+
+  const customPrompt = buildDispatchPrompt({
+    subscription: {
+      id: 'sub:custom',
+      unit: 'Custom',
+      role: 'worker',
+      promptTemplate: 'CUSTOM {{repo}} #{{number}} {{unit}}',
+    },
+    item,
+    signals: { stage: 'stage:work' },
+    eventKey: 'evt-5',
+  });
+  assert.match(customPrompt, /^CUSTOM acme\/app #19 Custom/);
+  assert.match(customPrompt, /ref: repo=acme\/app number=19 kind=issue sub=sub:custom/);
+});
+
+test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 4 protocol headers', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'skills', 'github-task-dispatch')), false);
+
+  const expectedSkills = [
+    'dispatch-channel',
+    'dispatch-tasks',
+    'dispatch-setup',
+    'dispatch-diagnostics',
+  ];
+  const actualDirs = fs
+    .readdirSync(path.join(ROOT, 'skills'), { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  assert.deepEqual(actualDirs, [...expectedSkills].sort());
+
+  const registeredTools = collectRegisteredToolNames();
+  for (const skillName of expectedSkills) {
+    const filePath = path.join(ROOT, 'skills', skillName, 'SKILL.md');
+    assert.equal(fs.existsSync(filePath), true, `Missing ${filePath}`);
+    const content = fs.readFileSync(filePath, 'utf8');
+    assert.equal(content.includes('\u00b7'), false, `Unexpected middle dot in ${skillName}/SKILL.md`);
+
+    const meta = parseSkillFrontmatter(content);
+    assert.equal(meta.name, skillName);
+    assert.ok(meta.description && meta.description.length > 20, `Missing description in ${skillName}`);
+
+    for (const match of content.matchAll(/`(gh_dispatch_[a-z0-9_]+|open_task_dispatch)\b/g)) {
+      const toolName = match[1];
+      assert.equal(
+        registeredTools.has(toolName),
+        true,
+        `Skill ${skillName} references unregistered MCP tool ${toolName}`
+      );
+    }
+  }
+
+  const rulesContent = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
+  assert.equal(rulesContent.includes('\u00b7'), false);
+  for (const header of [
+    '[GitHub Task Dispatch Bind]',
+    '[GitHub Task Dispatch Identify]',
+    '[GitHub Task Dispatch -> <Unit>]',
+    '[GitHub Task Dispatch Channel -> <Unit>]',
+  ]) {
+    assert.equal(rulesContent.includes(header), true, `rules/AGENTS.md missing ${header}`);
+  }
+});

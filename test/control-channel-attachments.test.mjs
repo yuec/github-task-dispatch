@@ -644,7 +644,11 @@ test('R1: buildControlChannelPrompt and readControlChannelAttachment handle inli
     assert.match(prompt, /Message: \(no text; see attachments\)/);
     assert.match(prompt, /Attachments:/);
     assert.match(prompt, /file_id=F_SCR_1 name="error\.png" mime=image\/png size=128 type=image/);
-    assert.match(prompt, /gh_dispatch_channel_read_attachment\(subscriptionId="sub:acme__app:control"/);
+    assert.equal(prompt.includes('Instructions:'), false);
+    assert.match(
+      prompt,
+      /ref: provider=slack sub=sub:acme__app:control repo=acme\/app channel=C_ENG thread=1700000200\.000100 msg=1700000200\.000100/
+    );
 
     // Persist message in DB
     db.upsertChannelMessages(sub.id, 'slack', 'C_ENG', [
