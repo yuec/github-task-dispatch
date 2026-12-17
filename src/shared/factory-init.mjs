@@ -331,11 +331,12 @@ function renderPlannerPlaybook(repo) {
 
 1. 调用 \`gh_dispatch_read_task(repo="${repo}", number=<N>, refresh=true)\` 阅读原始需求与设计文档。
 2. 明确本切片修改边界（避免多人改同一热区文件）、数据库或接口契约影响以及回滚风险。
-3. 为拆出的每个开发子单补充：
+3. **前置挑战者对抗（Challenger）**：对 \`track:full\`、拆单数 >= 2 或高风险需求，定稿前先拉只读 Challenger 子代理从需求口径歧义、迁移/并发扩散风险、反向边界用例、过度设计或多余交互步骤四个视角挑刺，并将取舍结论记入方案后再流转。
+4. 为拆出的每个开发子单补充：
    - 优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）
    - 通道标签（\`track:fast\` 或 \`track:full\`）
    - 正向/反向/边界验收例（至少各 1 条）
-4. 就绪后流转到 \`stage:sensor\`（\`track:full\`）或 \`stage:work\`（\`track:fast\`）。
+5. 就绪后流转到 \`stage:sensor\`（\`track:full\`）或 \`stage:work\`（\`track:fast\`）。
 `;
 }
 
@@ -398,6 +399,7 @@ function renderJudgePlaybook(repo) {
    - 改动范围聚焦，无无端破坏性重构或遗漏的边界校验
    - 无未解释的跳测/降级断言，未引入敏感信息或调试残留
    - CI 或本地复验日志真实可追溯（不采信未复测的口头声称）
+   - **评论家审查（Critic）**：检查是否引入多余的用户点击步骤、同屏多路径困惑、重复造轮子的 UI 原语或无收益的工程复杂度，高摩擦问题直接计入阻断打回项
 3. 输出结构化评审意见：
    - 全部通过：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
    - 存在缺陷：明确列出阻断项、补打对应归因标签（\`rc:*\`）并打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒）。
