@@ -10,7 +10,9 @@ import {
   SLACK_BOT_SCOPES,
   SLACK_PENDING_APP_PREFIX,
   SLACK_PENDING_BY_NAME_PREFIX,
+  findDuplicateSlackAccount,
   getChannelSecret,
+  isSlackAccountUnhealthy,
   setChannelSecret,
 } from '../src/shared/channels/index.mjs';
 import {
@@ -1349,6 +1351,417 @@ test('P0-7, P1-13, P1-18, P1-19, P2-1: subscription uniqueness, replaceExisting 
     assert.equal(cp.commentId, 9001);
     assert.match(cp.syncWarning, /simulated gh timeout|Command failed/i);
     assert.equal(cp.state?.currentConversationId, 'conv-repo-1');
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('isSlackAccountUnhealthy and findDuplicateSlackAccount filter terminal auth errors only when excludeInactive is enabled', () => {
+  const cfg = normalizeConfig({
+    channelAccounts: [
+      { id: 'acct-inactive', provider: 'slack', accountName: 'DeadBot', label: 'DeadBot' },
+      { id: 'acct-revoked', provider: 'slack', accountName: 'RevokedBot', label: 'Revoked Label' },
+      { id: 'acct-invalid', provider: 'slack', accountName: 'InvalidBot', label: 'InvalidBot' },
+      { id: 'acct-chan-err', provider: 'slack', accountName: 'ChanErrBot', label: 'ChanErrBot' },
+      { id: 'acct-shared-dead', provider: 'slack', accountName: 'SharedBot', label: 'SharedBot' },
+      { id: 'acct-shared-ok', provider: 'slack', accountName: 'SharedBot', label: 'SharedBot' },
+    ],
+  });
+  const runtimeStatus = {
+    'acct-inactive': { status: 'error', lastError: 'account_inactive' },
+    'acct-revoked': { status: 'error', lastError: 'Slack API error: token_revoked' },
+    'acct-invalid': { status: 'error', lastError: 'INVALID_AUTH' },
+    'acct-chan-err': { status: 'error', lastError: 'channel_not_found' },
+    'acct-archived': { status: 'error', lastError: 'is_archived' },
+    'acct-shared-dead': { status: 'error', lastError: 'account_inactive' },
+    'acct-shared-ok': { status: 'connected', lastError: '' },
+  };
+
+  assert.equal(isSlackAccountUnhealthy('acct-inactive', runtimeStatus), true);
+  assert.equal(isSlackAccountUnhealthy('acct-revoked', runtimeStatus), true);
+  assert.equal(isSlackAccountUnhealthy('acct-invalid', runtimeStatus), true);
+  assert.equal(isSlackAccountUnhealthy('acct-chan-err', runtimeStatus), false);
+  assert.equal(isSlackAccountUnhealthy('acct-archived', runtimeStatus), false);
+  assert.equal(isSlackAccountUnhealthy('acct-shared-ok', runtimeStatus), false);
+  assert.equal(isSlackAccountUnhealthy('acct-missing', runtimeStatus), false);
+  assert.equal(isSlackAccountUnhealthy('', runtimeStatus), false);
+  assert.equal(isSlackAccountUnhealthy('acct-inactive', null), false);
+
+  // 2-arg call preserves matching even when the account has a terminal auth error
+  assert.equal(findDuplicateSlackAccount(cfg, 'DeadBot')?.id, 'acct-inactive');
+  assert.equal(findDuplicateSlackAccount(cfg, '@Revoked Label')?.id, 'acct-revoked');
+  assert.equal(findDuplicateSlackAccount(cfg, 'InvalidBot')?.id, 'acct-invalid');
+  assert.equal(findDuplicateSlackAccount(cfg, 'SharedBot')?.id, 'acct-shared-dead');
+
+  // excludeInactive: true skips terminal auth errors while keeping healthy and channel-errored bots
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'DeadBot', { runtimeStatus, excludeInactive: true }),
+    null
+  );
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'RevokedBot', { runtimeStatus, excludeInactive: true }),
+    null
+  );
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'InvalidBot', { runtimeStatus, excludeInactive: true }),
+    null
+  );
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'ChanErrBot', { runtimeStatus, excludeInactive: true })?.id,
+    'acct-chan-err'
+  );
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'SharedBot', { runtimeStatus, excludeInactive: true })?.id,
+    'acct-shared-ok'
+  );
+});
+
+test('ui_channel_configure_control and ui_channel_create_slack_app distinguish channel errors from dead Bots', async () => {
+  const env = makeTempEnv('gtd-m3-deadbot-');
+  const preloadPath = path.join(env.dir, 'preload-deadbot.mjs');
+  const manifestCallsFile = path.join(env.dir, 'manifest-calls.json');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const manifestCallsFile = ${JSON.stringify(manifestCallsFile)};
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/apps.manifest.create')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const manifest = JSON.parse(String(body.manifest || '{}'));
+        const prev = fs.existsSync(manifestCallsFile)
+          ? JSON.parse(fs.readFileSync(manifestCallsFile, 'utf8'))
+          : [];
+        prev.push(manifest?.display_information?.name || '');
+        fs.writeFileSync(manifestCallsFile, JSON.stringify(prev));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            app_id: 'A_RECREATED_1',
+            credentials: { client_id: 'C_REC_1', client_secret: 'S_REC_1' },
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push(
+    { repo: 'acme/sock', alias: 'sock', enabled: true },
+    { repo: 'acme/dead', alias: 'dead', enabled: true }
+  );
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-sock',
+    provider: 'slack',
+    accountId: 'U_SOCK',
+    botId: 'B_SOCK',
+    accountName: 'SocketBot',
+    label: 'SocketBot',
+    transportMode: 'socket',
+    hasAppToken: true,
+    scopes: SLACK_BOT_SCOPES,
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-dead',
+    provider: 'slack',
+    accountId: 'U_DEAD',
+    botId: 'B_DEAD',
+    accountName: 'DeadControlBot',
+    label: 'DeadControlBot',
+    transportMode: 'polling',
+    scopes: SLACK_BOT_SCOPES,
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-healthy',
+    provider: 'slack',
+    accountId: 'U_FRESH',
+    botId: 'B_FRESH',
+    accountName: 'FreshControlBot',
+    label: 'FreshControlBot',
+    transportMode: 'socket',
+    hasAppToken: true,
+    scopes: SLACK_BOT_SCOPES,
+  }).config;
+  cfg.channelFactoryMeta = {
+    slack: { configured: true, teamId: 'T_TEST', userId: 'U_TEST', updatedAt: Date.now() },
+  };
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__sock:control',
+      repo: 'acme/sock',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-sock',
+        channelId: 'C_OLD_MISSING',
+      },
+    },
+    {
+      id: 'sub:acme__dead:control',
+      repo: 'acme/dead',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-dead',
+        channelId: 'C_DEAD_1',
+      },
+    }
+  );
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret(
+    'acct-sock',
+    { botToken: 'xoxb-mock-sock-a', appToken: 'xapp-mock-sock-a' },
+    env.secretsPath
+  );
+  setChannelSecret('acct-dead', { botToken: 'xoxb-mock-dead-a' }, env.secretsPath);
+  setChannelSecret(
+    'acct-healthy',
+    { botToken: 'xoxb-mock-healthy-b', appToken: 'xapp-mock-healthy-b' },
+    env.secretsPath
+  );
+  setChannelSecret(
+    SLACK_APP_FACTORY_SECRET_KEY,
+    {
+      configToken: 'xoxe-1-mock-cfg-a',
+      configRefreshToken: 'xoxe-1-mock-ref-a',
+      expiresAt: Date.now() + 3600_000,
+      teamId: 'T_TEST',
+      userId: 'U_TEST',
+    },
+    env.secretsPath
+  );
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertChannelCursor('sub:acme__sock:control', 'slack', 'C_OLD_MISSING', {
+    cursor: '1700.1',
+    lastError: 'channel_not_found',
+  });
+  const sockInbox = db.enqueueChannelInbox({
+    eventKey: 'ch:slack:sub:acme__sock:control:C_OLD_MISSING:1',
+    subscriptionId: 'sub:acme__sock:control',
+    provider: 'slack',
+    channelId: 'C_OLD_MISSING',
+    messageId: '1',
+    senderId: 'U1',
+    senderName: 'Alice',
+    textPreview: 'stale',
+    prompt: 'stale',
+    status: 'failed',
+  }).row;
+  db.upsertChannelCursor('sub:acme__dead:control', 'slack', 'C_DEAD_1', {
+    cursor: '1700.2',
+    lastError: 'account_inactive',
+  });
+  db.setKv('channel_runtime_status', {
+    'acct-sock': { status: 'error', lastError: 'channel_not_found', transportMode: 'socket' },
+    'acct-dead': { status: 'error', lastError: 'account_inactive', transportMode: 'polling' },
+    'acct-healthy': { status: 'connected', lastError: '', transportMode: 'socket' },
+  });
+  db.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Switching channelId on a socket account with channel_not_found clears lastError, sets status: connected, and clears cursor/inbox
+    const sockRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__sock:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-sock',
+            channelId: 'C_NEW_VALID',
+          },
+        },
+      },
+    });
+    assert.equal(sockRes.result?.isError, undefined);
+    const sockState = sockRes.result?.structuredContent?.state;
+    assert.equal(sockState.channelRuntimeStatus['acct-sock'].lastError, '');
+    assert.equal(sockState.channelRuntimeStatus['acct-sock'].status, 'connected');
+    assert.equal(sockState.channelRuntimeStatus['acct-sock'].transportMode, 'socket');
+    assert.equal(
+      sockState.channelCursors.filter((c) => c.subscription_id === 'sub:acme__sock:control').length,
+      0
+    );
+
+    const verifySockDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(verifySockDb.getChannelInboxById(sockInbox.id).status, 'dismissed');
+      // Also verify is_archived behaves identically when switching channelId
+      const rt = verifySockDb.getKv('channel_runtime_status', {});
+      verifySockDb.setKv('channel_runtime_status', {
+        ...rt,
+        'acct-sock': { status: 'error', lastError: 'is_archived', transportMode: 'socket' },
+      });
+    } finally {
+      verifySockDb.close();
+    }
+
+    const archivedRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__sock:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-sock',
+            channelId: 'C_NEW_VALID_2',
+          },
+        },
+      },
+    });
+    assert.equal(archivedRes.result?.isError, undefined);
+    const archivedState = archivedRes.result?.structuredContent?.state;
+    assert.equal(archivedState.channelRuntimeStatus['acct-sock'].lastError, '');
+    assert.equal(archivedState.channelRuntimeStatus['acct-sock'].status, 'connected');
+    assert.equal(archivedState.channelRuntimeStatus['acct-sock'].transportMode, 'socket');
+
+    // 2. Changing ONLY channelId on a dead Bot (account_inactive) preserves account_inactive on the Bot
+    const deadChanRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__dead:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-dead',
+            channelId: 'C_DEAD_2',
+          },
+        },
+      },
+    });
+    assert.equal(deadChanRes.result?.isError, undefined);
+    const deadChanState = deadChanRes.result?.structuredContent?.state;
+    assert.equal(deadChanState.channelRuntimeStatus['acct-dead'].status, 'error');
+    assert.equal(deadChanState.channelRuntimeStatus['acct-dead'].lastError, 'account_inactive');
+    assert.equal(deadChanState.channelRuntimeStatus['acct-dead'].transportMode, 'polling');
+    assert.equal(
+      deadChanState.config.subscriptions.find((s) => s.id === 'sub:acme__dead:control').humanChannel
+        .channelId,
+      'C_DEAD_2'
+    );
+
+    // 3. Switching accountId from the dead Bot to a healthy replacement Bot clears cursor/inbox and uses healthy state
+    const seedDeadDb = new DispatchDb(env.dbPath);
+    let deadInbox;
+    try {
+      seedDeadDb.upsertChannelCursor('sub:acme__dead:control', 'slack', 'C_DEAD_2', {
+        cursor: '1700.3',
+        lastError: 'account_inactive',
+      });
+      deadInbox = seedDeadDb.enqueueChannelInbox({
+        eventKey: 'ch:slack:sub:acme__dead:control:C_DEAD_2:2',
+        subscriptionId: 'sub:acme__dead:control',
+        provider: 'slack',
+        channelId: 'C_DEAD_2',
+        messageId: '2',
+        senderId: 'U2',
+        senderName: 'Bob',
+        textPreview: 'dead bot stale msg',
+        prompt: 'dead bot stale msg',
+        status: 'failed',
+      }).row;
+    } finally {
+      seedDeadDb.close();
+    }
+
+    const switchAcctRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__dead:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-healthy',
+            channelId: 'C_DEAD_2',
+          },
+        },
+      },
+    });
+    assert.equal(switchAcctRes.result?.isError, undefined);
+    const switchAcctState = switchAcctRes.result?.structuredContent?.state;
+    assert.equal(
+      switchAcctState.config.subscriptions.find((s) => s.id === 'sub:acme__dead:control')
+        .humanChannel.accountId,
+      'acct-healthy'
+    );
+    assert.equal(
+      switchAcctState.channelCursors.filter((c) => c.subscription_id === 'sub:acme__dead:control')
+        .length,
+      0
+    );
+    assert.equal(switchAcctState.channelRuntimeStatus['acct-healthy'].status, 'connected');
+    assert.equal(switchAcctState.channelRuntimeStatus['acct-healthy'].lastError, '');
+    assert.equal(switchAcctState.channelRuntimeStatus['acct-healthy'].transportMode, 'socket');
+    assert.equal(switchAcctState.channelRuntimeStatus['acct-dead'].lastError, 'account_inactive');
+
+    const verifySwitchDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(verifySwitchDb.getChannelInboxById(deadInbox.id).status, 'dismissed');
+    } finally {
+      verifySwitchDb.close();
+    }
+
+    // 4. ui_channel_create_slack_app (without allowDuplicate) skips dead account_inactive Bot, but blocks active/healthy Bot
+    const recreateRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'DeadControlBot',
+          manualInstall: true,
+        },
+      },
+    });
+    assert.equal(recreateRes.result?.isError, undefined);
+    const recreatePayload = recreateRes.result?.structuredContent;
+    assert.equal(recreatePayload.duplicate, false);
+    assert.equal(recreatePayload.mode, 'manual_install');
+    assert.equal(recreatePayload.appId, 'A_RECREATED_1');
+    assert.equal(recreatePayload.botName, 'DeadControlBot');
+
+    const dupRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: {
+          botName: 'FreshControlBot',
+          manualInstall: true,
+        },
+      },
+    });
+    assert.equal(dupRes.result?.isError, undefined);
+    const dupPayload = dupRes.result?.structuredContent;
+    assert.equal(dupPayload.duplicate, true);
+    assert.equal(dupPayload.existingAccount?.id, 'acct-healthy');
+
+    assert.deepEqual(JSON.parse(fs.readFileSync(manifestCallsFile, 'utf8')), ['DeadControlBot']);
   } finally {
     await client.close();
     env.cleanup();

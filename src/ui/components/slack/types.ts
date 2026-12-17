@@ -11,11 +11,11 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 
-export type SlackDialogFocus = '' | 'permissions' | 'channel' | 'advanced';
+export type SlackDialogFocus = '' | 'permissions' | 'bot' | 'channel' | 'advanced';
 
 export type SlackSettingsRow = 'bot' | 'channel' | 'rules' | 'advanced';
 
-export type SlackErrorArea = 'bot' | 'channel' | 'issue' | 'advanced' | 'general';
+export type SlackErrorArea = 'bot' | 'channel' | 'issue' | 'advanced' | 'factory' | 'general';
 
 export interface CreatedManualApp {
   appId: string;
@@ -29,7 +29,7 @@ export interface UpgradeManualApp {
   appId: string;
   installPageUrl: string;
   factoryMissing?: boolean;
-  manualReason?: 'factory_missing' | 'factory_expired';
+  manualReason?: 'factory_missing' | 'factory_expired' | 'app_not_found';
   fromAppNotFound?: boolean;
   addedScopes: string[];
 }
@@ -74,7 +74,8 @@ export interface WorkspaceUserOption {
 export type SlackTopIssue =
   | { kind: 'connection'; text: string }
   | { kind: 'not_member'; target: ChannelTarget }
-  | { kind: 'scope'; gap: SlackScopeGap | null };
+  | { kind: 'scope'; gap: SlackScopeGap | null }
+  | { kind: 'factory_reauth'; text: string };
 
 export interface SlackChannelDialogProps {
   subscription: SubscriptionConfig | null;

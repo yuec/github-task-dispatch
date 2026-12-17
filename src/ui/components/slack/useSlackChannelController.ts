@@ -79,6 +79,7 @@ const EMPTY_ERRORS: Record<SlackErrorArea, string> = {
   channel: '',
   issue: '',
   advanced: '',
+  factory: '',
   general: '',
 };
 
@@ -131,6 +132,7 @@ export function useSlackChannelController({
   const [inlineRefreshTokenInput, setInlineRefreshTokenInput] = React.useState<string>('');
   const [inlineRefreshTokenError, setInlineRefreshTokenError] = React.useState<string>('');
   const [upgradeBotTokenInput, setUpgradeBotTokenInput] = React.useState<string>('');
+  const [upgradeAppTokenInput, setUpgradeAppTokenInput] = React.useState<string>('');
   const [joiningChannel, setJoiningChannel] = React.useState<boolean>(false);
   const [copiedInvite, setCopiedInvite] = React.useState<boolean>(false);
 
@@ -248,6 +250,8 @@ export function useSlackChannelController({
       setUpgradeAppMissing(null);
       setInlineRefreshTokenInput('');
       setInlineRefreshTokenError('');
+      setUpgradeBotTokenInput('');
+      setUpgradeAppTokenInput('');
       setDuplicateBotAccount(null);
       setStagedAccountId('');
       stagedAccountIdRef.current = '';
@@ -293,11 +297,13 @@ export function useSlackChannelController({
     setSetupStep(initialFocus === 'channel' && nextAcctId ? 1 : 0);
     setEditing(
       isConfigured
-        ? initialFocus === 'channel'
-          ? 'channel'
-          : initialFocus === 'advanced'
-            ? 'advanced'
-            : null
+        ? initialFocus === 'bot'
+          ? 'bot'
+          : initialFocus === 'channel'
+            ? 'channel'
+            : initialFocus === 'advanced'
+              ? 'advanced'
+              : null
         : null
     );
     setBotMode('auto');
@@ -342,6 +348,7 @@ export function useSlackChannelController({
     setInlineRefreshTokenInput('');
     setInlineRefreshTokenError('');
     setUpgradeBotTokenInput('');
+    setUpgradeAppTokenInput('');
     setJoiningChannel(false);
     setCopiedInvite(false);
     setShowManualChannel(false);
@@ -673,6 +680,7 @@ export function useSlackChannelController({
     setInlineRefreshTokenInput('');
     setInlineRefreshTokenError('');
     setUpgradeBotTokenInput('');
+    setUpgradeAppTokenInput('');
     setDuplicateBotAccount(null);
     setNameTakenState(null);
     setFallbackFromChannel(null);
@@ -826,6 +834,8 @@ export function useSlackChannelController({
     accountRecordId?: string;
     appId?: string;
     botToken?: string;
+    appToken?: string;
+    fromAppNotFound?: boolean;
     area?: SlackErrorArea;
   }): Promise<string> => {
     if (!providerMeta) return '';
@@ -836,6 +846,33 @@ export function useSlackChannelController({
     const credsPayload: Record<string, string> = overrides?.botToken
       ? { botToken: overrides.botToken.trim() }
       : { ...credValues };
+    const incomingAppToken = String(
+      overrides?.appToken !== undefined ? overrides.appToken : credValues.appToken || ''
+    ).trim();
+    const wasSocketBefore = Boolean(
+      (existingForUpdate || selectedAccount)?.transportMode === 'socket'
+    );
+    const preserveSameAppSocket = Boolean(
+      existingForUpdate &&
+        !overrides?.fromAppNotFound &&
+        existingForUpdate.transportMode === 'socket' &&
+        existingForUpdate.hasAppToken
+    );
+    let nextTransportMode: 'polling' | 'socket';
+    if (incomingAppToken) {
+      nextTransportMode = 'socket';
+      credsPayload.appToken = incomingAppToken;
+    } else if (preserveSameAppSocket) {
+      nextTransportMode = 'socket';
+      delete credsPayload.appToken;
+    } else {
+      nextTransportMode = 'polling';
+      if (overrides?.fromAppNotFound) {
+        credsPayload.appToken = '';
+      } else {
+        delete credsPayload.appToken;
+      }
+    }
 
     const targetArea: SlackErrorArea =
       overrides?.area ||
@@ -859,12 +896,14 @@ export function useSlackChannelController({
         ...(overrides?.accountRecordId ? { accountRecordId: overrides.accountRecordId } : {}),
         label: existingForUpdate ? existingForUpdate.label : accountLabel.trim(),
         appId: overrides?.appId !== undefined ? overrides.appId : existingForUpdate?.appId || '',
-        transportMode: 'polling',
+        transportMode: nextTransportMode,
         credentials: credsPayload,
       });
       if (res?.state) onStateUpdated(res.state);
       const newAcctId = String(res?.account?.id || '');
       if (newAcctId) {
+        const savedMode: 'polling' | 'socket' =
+          res?.account?.transportMode === 'socket' ? 'socket' : 'polling';
         setAccountId(newAcctId);
         accountIdRef.current = newAcctId;
         setBotMode('auto');
@@ -876,10 +915,11 @@ export function useSlackChannelController({
         setInlineRefreshTokenInput('');
         setInlineRefreshTokenError('');
         setUpgradeBotTokenInput('');
+        setUpgradeAppTokenInput('');
         setDuplicateBotAccount(null);
         setCredValues({});
         setAccountLabel('');
-        setTransportMode('polling');
+        setTransportMode(savedMode);
         setAppToken('');
         setCreateTargetScopeMissing('');
         setJoinTargetScopeMissing('');
@@ -888,10 +928,12 @@ export function useSlackChannelController({
         setNeedsInviteSelection(false);
         setPendingInviteChannelName('');
         setPendingInviteIsDefault(false);
-        showNotice(
-          targetArea,
-          `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`
-        );
+        const baseNotice = `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`;
+        const finalNotice =
+          wasSocketBefore && savedMode === 'polling'
+            ? `${baseNotice}；已切换为 HTTP 轮询（如需恢复 Socket Mode，请在「高级」填写新 App 的 xapp-...）`
+            : baseNotice;
+        showNotice(targetArea, finalNotice);
       }
       return newAcctId;
     } catch (err: any) {
@@ -916,6 +958,11 @@ export function useSlackChannelController({
         targetsRef.current = [];
         setTargetsLoadedForAccount('');
         targetsLoadedForAccountRef.current = '';
+        if (viewRef.current === 'manage') {
+          setView('setup');
+          setSetupStep(0);
+          setEditing(null);
+        }
       }
       showNotice('bot', '已移除机器人凭证');
     } catch (err: any) {
@@ -925,7 +972,7 @@ export function useSlackChannelController({
 
   const handleSaveAppFactory = async (clear = false) => {
     setSavingFactory(true);
-    setError('advanced', '');
+    setError('factory', '');
     try {
       const args: Record<string, any> = clear
         ? { provider: 'slack', clear: true }
@@ -939,9 +986,9 @@ export function useSlackChannelController({
       setEditingFactoryToken(false);
       setUpgradeFactoryReauth(null);
       setInlineRefreshTokenInput('');
-      showNotice('advanced', clear ? '已清除配置令牌' : '已验证并保存配置令牌');
+      showNotice('factory', clear ? '已清除配置令牌' : '已验证并保存配置令牌');
     } catch (err: any) {
-      setError('advanced', err?.message || '保存配置令牌失败');
+      setError('factory', err?.message || '保存配置令牌失败');
     } finally {
       setSavingFactory(false);
     }
@@ -1224,6 +1271,7 @@ export function useSlackChannelController({
           addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
         });
         setUpgradeBotTokenInput('');
+        setUpgradeAppTokenInput('');
         if (!res?.browserOpened && res?.installPageUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.installPageUrl);
         }
@@ -1782,6 +1830,14 @@ export function useSlackChannelController({
     ) {
       return { kind: 'scope', gap: effectiveScopeGap };
     }
+    if (appFactory?.authError) {
+      return {
+        kind: 'factory_reauth',
+        text:
+          appFactory.authError.message ||
+          'Slack 配置令牌（Refresh Token）已失效，请前往高级设置更新。',
+      };
+    }
     return null;
   }, [
     liveHealth,
@@ -1795,6 +1851,7 @@ export function useSlackChannelController({
     upgradeFactoryReauth,
     upgradeAppMissing,
     upgradeManualApp,
+    appFactory?.authError,
   ]);
 
   return {
@@ -1857,6 +1914,8 @@ export function useSlackChannelController({
     setInlineRefreshTokenError,
     upgradeBotTokenInput,
     setUpgradeBotTokenInput,
+    upgradeAppTokenInput,
+    setUpgradeAppTokenInput,
     joiningChannel,
     copiedInvite,
 
@@ -1906,6 +1965,7 @@ export function useSlackChannelController({
     setNotifyOnEscalation,
 
     accountAvatars,
+    channelRuntimeStatus,
 
     saving,
     testing,

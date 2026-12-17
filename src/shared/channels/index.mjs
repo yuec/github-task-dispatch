@@ -120,6 +120,7 @@ export {
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,
   getSafeSlackAppFactorySummary,
+  isSlackAccountUnhealthy,
   isTerminalSlackRefreshError,
   resolveEffectiveOAuthRedirectUri,
   rotateSlackConfigToken,

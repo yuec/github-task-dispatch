@@ -186,11 +186,12 @@ export function PermissionsUpgradeView({
                     appId: '',
                     installPageUrl: 'https://api.slack.com/apps',
                     factoryMissing: true,
-                    manualReason: 'factory_expired',
+                    manualReason: 'app_not_found',
                     fromAppNotFound: true,
                     addedScopes: missing.addedScopes,
                   });
                   ctl.setUpgradeBotTokenInput('');
+                  ctl.setUpgradeAppTokenInput?.('');
                 }}
               >
                 手动粘贴新 Bot Token
@@ -263,21 +264,8 @@ export function PermissionsUpgradeView({
           <div className="space-y-2.5 rounded-lg border border-border bg-muted/20 p-3">
             <div className="text-xs font-medium text-foreground">处理步骤</div>
             {needsRefreshTokenFix && !ctl.oauthWaiting && !ctl.upgradeManualApp ? (
-              <div className="space-y-2 text-[11px] leading-relaxed text-muted-foreground">
-                <div>
-                  请先完成上方 Refresh Token 更新，更新后即可一键补齐权限；或直接改用手动前往 App 后台补充。
-                </div>
-                <div>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    className="px-0 text-[11px]"
-                    onClick={openManualFallback}
-                  >
-                    改用手动前往 App 后台补充
-                  </Button>
-                </div>
+              <div className="text-[11px] leading-relaxed text-muted-foreground">
+                请先完成上方 Refresh Token 更新，更新后即可一键补齐权限；也可点击上方「改用手动前往 App 后台补充」手动完成。
               </div>
             ) : (
               <>

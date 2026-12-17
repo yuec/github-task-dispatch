@@ -167,14 +167,18 @@ export function ScopeFixControls({
 
   if (showManualUpgrade && ctl.upgradeManualApp) {
     const manual = ctl.upgradeManualApp;
+    const isAppNotFoundManual =
+      manual.manualReason === 'app_not_found' || Boolean(manual.fromAppNotFound);
     return (
       <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5">
         <div className="text-[11px] font-medium text-foreground">
-          {manual.manualReason === 'factory_expired'
-            ? 'Config Refresh Token 已失效，请按以下步骤手动完成权限补齐：'
-            : manual.factoryMissing
-              ? '尚未配置 App Factory Refresh Token，请按以下步骤手动完成权限补齐：'
-              : 'Manifest 权限已自动更新，请按以下步骤完成重装并更新 Token：'}
+          {isAppNotFoundManual
+            ? '原 Slack App 已不存在，请按以下步骤新建或选择可用 App 并更新 Bot Token：'
+            : manual.manualReason === 'factory_expired'
+              ? 'Config Refresh Token 已失效，请按以下步骤手动完成权限补齐：'
+              : manual.factoryMissing
+                ? '尚未配置 App Factory Refresh Token，请按以下步骤手动完成权限补齐：'
+                : 'Manifest 权限已自动更新，请按以下步骤完成重装并更新 Token：'}
         </div>
         <div className="space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
           <div>
@@ -187,9 +191,11 @@ export function ScopeFixControls({
           </div>
           <div>
             2.{' '}
-            {manual.factoryMissing || manual.manualReason === 'factory_expired'
-              ? '在 OAuth & Permissions 添加上述缺失 Scopes 并点击 Reinstall to Workspace'
-              : '在打开的页面点击 Reinstall to Workspace 确认新权限'}
+            {isAppNotFoundManual
+              ? '在对应 Slack App 的 OAuth & Permissions 确认上述 Scopes 并安装到工作区'
+              : manual.factoryMissing || manual.manualReason === 'factory_expired'
+                ? '在 OAuth & Permissions 添加上述缺失 Scopes 并点击 Reinstall to Workspace'
+                : '在打开的页面点击 Reinstall to Workspace 确认新权限'}
           </div>
           <div>3. 粘贴重新安装后生成的新 Bot Token 并点击右侧「更新」验证</div>
         </div>
@@ -202,8 +208,21 @@ export function ScopeFixControls({
             className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            <span>前往 Slack App 后台并点击 Reinstall to Workspace</span>
+            <span>
+              {isAppNotFoundManual
+                ? '前往 Slack App 后台新建或打开可用 App'
+                : '前往 Slack App 后台并点击 Reinstall to Workspace'}
+            </span>
           </a>
+        )}
+        {manual.fromAppNotFound && selectedAccount.transportMode === 'socket' && (
+          <Input
+            type="password"
+            value={ctl.upgradeAppTokenInput || ''}
+            onChange={(e) => ctl.setUpgradeAppTokenInput?.(e.target.value)}
+            placeholder="可选：新 App 的 App-Level Token (xapp-...)，留空则切为 HTTP 轮询"
+            className="font-mono"
+          />
         )}
         <div className="flex items-center gap-1.5">
           <Input
@@ -222,6 +241,8 @@ export function ScopeFixControls({
                 accountRecordId: selectedAccount.id,
                 appId: manual.fromAppNotFound ? '' : manual.appId || selectedAccount.appId,
                 botToken: ctl.upgradeBotTokenInput,
+                appToken: ctl.upgradeAppTokenInput,
+                fromAppNotFound: Boolean(manual.fromAppNotFound),
               })
             }
           >
@@ -272,11 +293,12 @@ export function ScopeFixControls({
                 appId: '',
                 installPageUrl: 'https://api.slack.com/apps',
                 factoryMissing: true,
-                manualReason: 'factory_expired',
+                manualReason: 'app_not_found',
                 fromAppNotFound: true,
                 addedScopes: missing.addedScopes,
               });
               ctl.setUpgradeBotTokenInput('');
+              ctl.setUpgradeAppTokenInput?.('');
             }}
           >
             <span>手动粘贴新 Bot Token</span>
@@ -345,6 +367,32 @@ export function ScopeFixControls({
   );
 }
 
+function HealthyConnectionRow({ ctl }: { ctl: SlackChannelController }) {
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
+        <div className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400">
+          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+          <span>连接正常</span>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={!ctl.effectiveChannelId || ctl.testing || ctl.saving}
+          onClick={() => void ctl.handleTestSend()}
+        >
+          {ctl.testing ? '发送中...' : '发送测试'}
+        </Button>
+      </div>
+      {ctl.errors?.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
+      {ctl.notice?.area === 'issue' && (
+        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
+      )}
+    </div>
+  );
+}
+
 interface IssueRowProps {
   ctl: SlackChannelController;
 }
@@ -353,33 +401,14 @@ export function IssueRow({ ctl }: IssueRowProps) {
   const issue = ctl.topIssue;
 
   if (!issue) {
-    return (
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2">
-          <div className="flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400">
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-            <span>连接正常</span>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={!ctl.effectiveChannelId || ctl.testing || ctl.saving}
-            onClick={() => void ctl.handleTestSend()}
-          >
-            {ctl.testing ? '发送中...' : '发送测试'}
-          </Button>
-        </div>
-        {ctl.errors.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
-        {ctl.notice?.area === 'issue' && (
-          <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
-        )}
-      </div>
-    );
+    return <HealthyConnectionRow ctl={ctl} />;
   }
 
   if (issue.kind === 'connection') {
+    const isInactiveOrRevoked = /account_inactive|token_revoked|invalid_auth/i.test(issue.text);
+    const isArchivedChannel = /is_archived/i.test(issue.text);
     const isChannelOrMembershipError = /channel_not_found|not_in_channel/i.test(issue.text);
+    const showSwitchChannel = isChannelOrMembershipError || isArchivedChannel;
     const isNotMember = Boolean(
       !ctl.showManualChannel && ctl.selectedTargetObj && !ctl.selectedTargetObj.isMember
     );
@@ -397,6 +426,16 @@ export function IssueRow({ ctl }: IssueRowProps) {
           <AlertDescription className="space-y-2">
             <div className="space-y-1">
               <div>{issue.text}</div>
+              {isInactiveOrRevoked && (
+                <div className="text-[11px] opacity-90">
+                  检测到当前 Bot 凭证已失效或未激活。若该 Bot 已停用或删除，请直接更换或新建 Bot。
+                </div>
+              )}
+              {isArchivedChannel && (
+                <div className="text-[11px] opacity-90">
+                  目标频道已在 Slack 中归档，无法继续收发消息；请先在 Slack 取消归档，或直接切换/新建其他频道。
+                </div>
+              )}
               {isChannelOrMembershipError && (
                 <div className="text-[11px] opacity-90">
                   若刚更换或重建了 Bot，私有频道需在 Slack 内重新邀请该 Bot，或切换/新建频道
@@ -404,6 +443,11 @@ export function IssueRow({ ctl }: IssueRowProps) {
               )}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              {isInactiveOrRevoked && (
+                <Button type="button" size="xs" onClick={() => ctl.setEditing('bot')}>
+                  更换或新建 Bot
+                </Button>
+              )}
               {showPublicJoin && (
                 <Button
                   type="button"
@@ -428,11 +472,11 @@ export function IssueRow({ ctl }: IssueRowProps) {
                   </span>
                 </Button>
               )}
-              {isChannelOrMembershipError && (
+              {showSwitchChannel && (
                 <Button
                   type="button"
                   size="xs"
-                  variant="outline"
+                  variant={isArchivedChannel ? 'default' : 'outline'}
                   onClick={() => ctl.setEditing('channel')}
                 >
                   切换 / 新建频道
@@ -460,7 +504,7 @@ export function IssueRow({ ctl }: IssueRowProps) {
             </div>
           </AlertDescription>
         </Alert>
-        {ctl.errors.issue && ctl.errors.issue !== issue.text && (
+        {ctl.errors?.issue && ctl.errors.issue !== issue.text && (
           <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>
         )}
         {ctl.notice?.area === 'issue' && (
@@ -505,10 +549,42 @@ export function IssueRow({ ctl }: IssueRowProps) {
             )}
           </AlertDescription>
         </Alert>
-        {ctl.errors.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
+        {ctl.errors?.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
         {ctl.notice?.area === 'issue' && (
           <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
         )}
+      </div>
+    );
+  }
+
+  if (issue.kind === 'factory_reauth') {
+    const primaryCopy =
+      'Slack 配置令牌（Refresh Token）已失效，不影响当前收发，但新建 Bot 或一键补齐权限需先更新。';
+    const detailText = issue.text && issue.text !== primaryCopy ? issue.text : '';
+    return (
+      <div className="space-y-2">
+        <HealthyConnectionRow ctl={ctl} />
+        <Alert variant="warning">
+          <ShieldAlert />
+          <AlertDescription className="space-y-2">
+            <div className="space-y-0.5">
+              <div className="font-medium text-foreground">{primaryCopy}</div>
+              {detailText && (
+                <div className="text-[11px] text-muted-foreground">{detailText}</div>
+              )}
+            </div>
+            <div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => ctl.setEditing('advanced')}
+              >
+                更新配置令牌
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
       </div>
     );
   }
@@ -530,7 +606,7 @@ export function IssueRow({ ctl }: IssueRowProps) {
           <ScopeFixControls ctl={ctl} area="issue" defaultButtonLabel="补全权限并授权" />
         </AlertDescription>
       </Alert>
-      {ctl.errors.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
+      {ctl.errors?.issue && <p className="text-[11px] text-destructive">{ctl.errors.issue}</p>}
       {ctl.notice?.area === 'issue' && (
         <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
       )}

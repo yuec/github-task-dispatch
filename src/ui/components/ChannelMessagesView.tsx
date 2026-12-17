@@ -14,13 +14,16 @@ import type {
   ChannelAccountConfig,
   ChannelAttachmentItem,
   ChannelAttachmentPreview,
+  ChannelCursorInfo,
   ChannelInboxItem,
   ChannelMessageItem,
+  ChannelRuntimeStatus,
   ChannelUserItem,
   SlackScopeGap,
   SubscriptionConfig,
   TaskItem,
 } from '@/types';
+import { getControlChannelHealth } from '@/lib/status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import {
@@ -77,6 +80,19 @@ function formatDateGroupLabel(ms: number): string {
   return `${y}-${m}-${d}`;
 }
 
+function getConnectionRecoveryAction(errorText: string): {
+  label: string;
+  focus: SlackDialogFocus;
+} {
+  if (/account_inactive|token_revoked|invalid_auth/i.test(errorText)) {
+    return { label: '更换或新建 Bot', focus: 'bot' };
+  }
+  if (/channel_not_found|not_in_channel|is_archived/i.test(errorText)) {
+    return { label: '切换 / 新建频道', focus: 'channel' };
+  }
+  return { label: '查看渠道设置', focus: '' };
+}
+
 interface ChannelMessagesViewProps {
   repo: string;
   subscriptions: SubscriptionConfig[];
@@ -84,6 +100,8 @@ interface ChannelMessagesViewProps {
   channelAccounts: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   channelScopeGaps: Record<string, SlackScopeGap>;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
   active: boolean;
@@ -104,6 +122,8 @@ export function ChannelMessagesView({
   channelAccounts,
   channelAccountAvatars = {},
   channelScopeGaps,
+  channelCursors = [],
+  channelRuntimeStatus = {},
   inboxItems,
   tasks,
   active,
@@ -200,6 +220,20 @@ export function ChannelMessagesView({
     const acctId = selectedSub?.humanChannel?.accountId || '';
     return channelAccounts.find((a) => a.id === acctId) || null;
   }, [channelAccounts, selectedSub]);
+
+  const channelHealth = React.useMemo(
+    () =>
+      selectedSub
+        ? getControlChannelHealth(selectedSub, channelCursors, channelRuntimeStatus, channelAccounts)
+        : null,
+    [selectedSub, channelCursors, channelRuntimeStatus, channelAccounts]
+  );
+  const connectionErrorText =
+    channelHealth?.healthState === 'error' ? channelHealth.errorText || '连接异常' : '';
+  const connectionRecoveryAction = React.useMemo(
+    () => getConnectionRecoveryAction(connectionErrorText),
+    [connectionErrorText]
+  );
 
   const selfBotAvatarUrl = selectedAccount
     ? channelAccountAvatars[selectedAccount.id] || ''
@@ -702,17 +736,36 @@ export function ChannelMessagesView({
       </div>
 
       {/* Conditional warning banners */}
-      {(syncWarning ||
+      {(Boolean(connectionErrorText) ||
+        syncWarning ||
         failedInboxCount > 0 ||
         waitingTargetInboxCount > 0 ||
         missingFileScopes.length > 0) && (
         <div className="shrink-0 space-y-1.5 border-b border-border bg-background px-3 py-2">
+          {connectionErrorText && selectedSub && (
+            <Alert variant="destructive" className="py-2">
+              <AlertCircle />
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 flex-1">{connectionErrorText}</span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() =>
+                    onOpenChannelSettings(selectedSub.id, connectionRecoveryAction.focus)
+                  }
+                >
+                  {connectionRecoveryAction.label}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
           {missingFileScopes.length > 0 && (
             <Alert variant="warning" className="py-2">
               <ShieldAlert />
               <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  当前 Bot 缺少附件权限（{missingFileScopes.join(', ')}），可能无法查看或发送文件
+                <span className="min-w-0 flex-1">
+                  当前 Bot 缺少附件权限（{missingFileScopes.join(', ')}），无法查看或发送文件
                 </span>
                 <Button
                   type="button"

@@ -543,11 +543,18 @@ export function App() {
 
   const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
     if (!inspectedTask) return null;
-    const activeChannelSubIds = new Set(activeReadyChannelSubs.map((s) => s.id));
+    const activeSubChannelMap = new Map(
+      activeReadyChannelSubs.map((s) => [s.id, String(s.humanChannel?.channelId || '').trim()])
+    );
     const matches = (state?.taskChannelThreads || []).filter(
       (t) => t.repo === inspectedTask.repo && Number(t.number) === Number(inspectedTask.number)
     );
-    return matches.find((t) => activeChannelSubIds.has(t.subscription_id)) || matches[0] || null;
+    const activeMatch = matches.find((t) => {
+      const activeChannelId = activeSubChannelMap.get(t.subscription_id);
+      return Boolean(activeChannelId && activeChannelId === t.channel_id);
+    });
+    if (activeMatch) return activeMatch;
+    return activeReadyChannelSubs.length === 0 ? matches[0] || null : null;
   }, [inspectedTask, state?.taskChannelThreads, activeReadyChannelSubs]);
 
   const handleSelectRepo = React.useCallback(
@@ -1701,6 +1708,8 @@ export function App() {
                 channelAccounts={state.config.channelAccounts || []}
                 channelAccountAvatars={state.channelAccountAvatars || {}}
                 channelScopeGaps={state.channelScopeGaps || {}}
+                channelCursors={state.channelCursors || []}
+                channelRuntimeStatus={state.channelRuntimeStatus || {}}
                 inboxItems={activeInboxItems}
                 tasks={activeTasks}
                 active={mainTab === 'messages'}

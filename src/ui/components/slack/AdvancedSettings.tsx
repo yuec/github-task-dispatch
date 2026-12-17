@@ -34,6 +34,11 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
 
   return (
     <div className="space-y-3">
+      {ctl.errors?.advanced && <p className="text-[11px] text-destructive">{ctl.errors.advanced}</p>}
+      {ctl.notice?.area === 'advanced' && (
+        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
+      )}
+
       {/* 1. 接收方式 */}
       <div className="space-y-1.5">
         <Label>接收方式</Label>
@@ -128,6 +133,13 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
           )}
         </div>
 
+        {ctl.appFactory?.authError && (
+          <p className="text-[11px] text-destructive">
+            {ctl.appFactory.authError.message ||
+              '配置令牌已失效或被吊销，请重新生成并粘贴新的 Refresh Token'}
+          </p>
+        )}
+
         {showTokenEditor ? (
           <div className="space-y-2">
             <Input
@@ -203,6 +215,11 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
             </div>
           </div>
         )}
+
+        {ctl.errors?.factory && <p className="text-[11px] text-destructive">{ctl.errors.factory}</p>}
+        {ctl.notice?.area === 'factory' && (
+          <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
+        )}
       </div>
 
       <Separator />
@@ -257,11 +274,6 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
             <ExternalLink className="h-3 w-3" />
           </a>
         </>
-      )}
-
-      {ctl.errors.advanced && <p className="text-[11px] text-destructive">{ctl.errors.advanced}</p>}
-      {ctl.notice?.area === 'advanced' && (
-        <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
       )}
     </div>
   );

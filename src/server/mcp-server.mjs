@@ -25,6 +25,7 @@ import {
   getChannelSecret,
   getSafeSlackAppFactorySummary,
   isAllowedSlackAvatarUrl,
+  isSlackAccountUnhealthy,
   isTerminalSlackRefreshError,
   lacksFileWriteScope,
   listChannelProviders,
@@ -2152,7 +2153,16 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const { saved, targetChanged, subId } = await withConfigLock(async () => {
+    const {
+      saved,
+      targetChanged,
+      subId,
+      nextEnabled,
+      nextAccountId,
+      nextChannelId,
+      channelChanged,
+      accountChanged,
+    } = await withConfigLock(async () => {
       const cfg = loadConfig();
       const existing = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
       if (!existing) {
@@ -2170,11 +2180,29 @@ registerUiAction(
         ...existing,
         humanChannel: nextChannel,
       });
-      return { saved: saveConfig(nextCfg), targetChanged: changed, subId: existing.id };
+      return {
+        saved: saveConfig(nextCfg),
+        targetChanged: changed,
+        subId: existing.id,
+        nextEnabled: nextChannel.enabled,
+        nextAccountId: nextChannel.accountId || '',
+        nextChannelId: nextChannel.channelId || '',
+        channelChanged: (prevCh.channelId || '') !== (nextChannel.channelId || ''),
+        accountChanged: (prevCh.accountId || '') !== (nextChannel.accountId || ''),
+      };
     });
     if (targetChanged) {
       db.resetChannelCursor(subId);
       db.dismissChannelInboxForSubscription(subId);
+      if (nextEnabled && nextAccountId) {
+        const rt = db.getKv('channel_runtime_status', {});
+        if (accountChanged || (channelChanged && !isSlackAccountUnhealthy(nextAccountId, rt))) {
+          clearAccountRuntimeErrors(db, saved, nextAccountId, {
+            channelId: nextChannelId,
+            keepRuntimeEntry: true,
+          });
+        }
+      }
     }
 
     return jsonToolResponse({
@@ -2444,7 +2472,10 @@ registerUiAction(
       }
     }
     if (!args.allowDuplicate) {
-      const existingAccount = findDuplicateSlackAccount(cfg, args.botName);
+      const existingAccount = findDuplicateSlackAccount(cfg, args.botName, {
+        runtimeStatus: db.getKv('channel_runtime_status', {}),
+        excludeInactive: true,
+      });
       if (existingAccount) {
         return jsonToolResponse({
           duplicate: true,

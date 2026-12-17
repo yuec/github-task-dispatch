@@ -347,6 +347,11 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                 <div>
                   <Item onClick={() => toggleRow('advanced')}>
                     <span className="font-medium text-foreground">高级</span>
+                    {ctl.appFactory?.authError && (
+                      <Badge variant="destructive" className="ml-1.5 text-[10px]">
+                        配置令牌已失效
+                      </Badge>
+                    )}
                     <span className="ml-auto truncate text-[11px] text-muted-foreground">
                       {savedTransportLabel} | {savedPollSec}s
                     </span>

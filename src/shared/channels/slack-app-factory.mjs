@@ -198,7 +198,17 @@ export function resolveEffectiveOAuthRedirectUri({
   return DEFAULT_SLACK_OAUTH_REDIRECT_URI;
 }
 
-export function findDuplicateSlackAccount(cfg = null, botName = '') {
+const TERMINAL_BOT_AUTH_ERR_RE = /account_inactive|token_revoked|invalid_auth/i;
+
+export function isSlackAccountUnhealthy(accountId = '', runtimeStatus = null) {
+  const cleanId = String(accountId || '').trim();
+  if (!cleanId || !runtimeStatus || typeof runtimeStatus !== 'object') return false;
+  const entry = runtimeStatus[cleanId];
+  if (!entry || typeof entry !== 'object') return false;
+  return TERMINAL_BOT_AUTH_ERR_RE.test(String(entry.lastError || ''));
+}
+
+export function findDuplicateSlackAccount(cfg = null, botName = '', options = {}) {
   const targetKey = String(botName || '')
     .trim()
     .replace(/^@+/, '')
@@ -206,6 +216,9 @@ export function findDuplicateSlackAccount(cfg = null, botName = '') {
   if (!targetKey) return null;
   for (const acct of Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : []) {
     if (!acct || acct.provider !== 'slack') continue;
+    if (options?.excludeInactive && isSlackAccountUnhealthy(acct.id, options.runtimeStatus)) {
+      continue;
+    }
     const acctNameKey = String(acct.accountName || '')
       .trim()
       .replace(/^@+/, '')

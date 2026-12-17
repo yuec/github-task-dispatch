@@ -52,6 +52,14 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
           <ItemGroup>
             {ctl.providerAccounts.map((a) => {
               const isSelected = a.id === ctl.accountId;
+              const runtimeErr = String(ctl.channelRuntimeStatus?.[a.id]?.lastError || '');
+              const isDeadAccount =
+                /account_inactive|token_revoked|invalid_auth/i.test(runtimeErr) ||
+                (isSelected &&
+                  ctl.liveHealth?.healthState === 'error' &&
+                  /account_inactive|token_revoked|invalid_auth/i.test(
+                    ctl.liveHealth.errorText || ''
+                  ));
               return (
                 <Item
                   key={a.id}
@@ -84,7 +92,7 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                     onClick={(e) => e.stopPropagation()}
                   >
                     {isSelected && <Check className="h-3.5 w-3.5 text-primary" />}
-                    {!isSelected && (
+                    {(!isSelected || isDeadAccount) && (
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button
@@ -102,7 +110,9 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                           <AlertDialogHeader>
                             <AlertDialogTitle>确认移除该渠道凭证？</AlertDialogTitle>
                             <AlertDialogDescription>
-                              移除后当前账号绑定将失效，如需恢复需重新验证令牌。
+                              {isSelected
+                                ? '该失效凭证当前正被绑定，移除后将断开当前渠道并回到重新连接步骤。'
+                                : '移除后当前账号绑定将失效，如需恢复需重新验证令牌。'}
                             </AlertDialogDescription>
                           </AlertDialogHeader>
                           <AlertDialogFooter>
@@ -152,6 +162,12 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
             {showTokenInput ? (
               <div className="space-y-1.5 rounded-md border border-border bg-background p-2.5">
                 <Label htmlFor="slack-factory-refresh-token">Slack 配置令牌（Refresh Token）</Label>
+                {ctl.appFactory?.authError && (
+                  <p className="text-[11px] font-medium text-destructive">
+                    {ctl.appFactory.authError.message ||
+                      '当前 Slack 配置令牌已失效或被吊销，请重新生成并粘贴新的 Refresh Token'}
+                  </p>
+                )}
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
                   在 api.slack.com/apps 页面底部点击 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
                 </p>
@@ -426,6 +442,23 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                 )}
               </div>
             ))}
+
+            <div className="space-y-1">
+              <Label htmlFor="slack-cred-appToken">App-Level Token (xapp-...，可选)</Label>
+              <Input
+                id="slack-cred-appToken"
+                type="password"
+                value={ctl.credValues.appToken || ''}
+                onChange={(e) =>
+                  ctl.setCredValues((prev) => ({ ...prev, appToken: e.target.value }))
+                }
+                placeholder="xapp-..."
+                className="font-mono"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                填写 xapp-... 可保留或启用长连接模式；留空则使用 HTTP 轮询（后续也可在「高级」中配置）。
+              </p>
+            </div>
 
             {ctl.onboardingUrl && (
               <a
