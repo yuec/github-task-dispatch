@@ -1003,7 +1003,16 @@ export const slackAdapter = {
 
   async ensurePrivateChannel(
     credentials = {},
-    { repo = '', channelName = '', inviteUserIds = [], botUserId = '', fetchFn, sleepFn } = {}
+    {
+      repo = '',
+      channelName = '',
+      inviteUserIds = [],
+      botUserId = '',
+      autoSuffixOnNameTaken = false,
+      maxAutoSuffixAttempts = 10,
+      fetchFn,
+      sleepFn,
+    } = {}
   ) {
     const botToken = String(credentials?.botToken || '').trim();
     if (!botToken) {
@@ -1012,6 +1021,17 @@ export const slackAdapter = {
 
     const targetName = normalizeSlackControlChannelName(channelName || repo);
     const visibleChannelNames = new Set();
+    const visibleChannelsByName = new Map();
+    const recordVisibleChannel = (c) => {
+      const cname = String(c?.name || '').trim().toLowerCase();
+      if (!cname) return;
+      visibleChannelNames.add(cname);
+      const prev = visibleChannelsByName.get(cname);
+      if (!prev || (!prev.is_member && c?.is_member)) {
+        visibleChannelsByName.set(cname, c);
+      }
+    };
+
     const findChannelByTypes = async (types) => {
       const seenCursors = new Set();
       let cursor = '';
@@ -1029,8 +1049,7 @@ export const slackAdapter = {
         );
         const list = Array.isArray(res?.channels) ? res.channels : [];
         for (const c of list) {
-          const cname = String(c?.name || '').trim().toLowerCase();
-          if (cname) visibleChannelNames.add(cname);
+          recordVisibleChannel(c);
         }
         const found = list.find(
           (c) => String(c?.name || '').trim().toLowerCase() === targetName
@@ -1042,6 +1061,25 @@ export const slackAdapter = {
         cursor = next;
       }
       return null;
+    };
+
+    const findReusableSuffixedPrivateChannel = (baseName) => {
+      const escapedBase = String(baseName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (!escapedBase) return null;
+      const re = new RegExp(`^${escapedBase}-([2-9]\\d*)$`);
+      let best = null;
+      let bestNum = Infinity;
+      for (const [cname, c] of visibleChannelsByName.entries()) {
+        if (!c?.is_private || !c?.is_member) continue;
+        const match = cname.match(re);
+        if (!match) continue;
+        const num = Number(match[1]);
+        if (Number.isFinite(num) && num < bestNum) {
+          bestNum = num;
+          best = c;
+        }
+      }
+      return best;
     };
 
     const suggestNextChannelName = (baseName) => {
@@ -1083,14 +1121,17 @@ export const slackAdapter = {
       }
     };
 
+    const isReusableVisibleChannel = (c) => Boolean(c && (!c.is_private || c.is_member));
+
     let channelId = '';
     let resolvedName = targetName;
     let isPrivate = true;
     let created = false;
     let reused = false;
+    let fallbackFromName = '';
 
     const existing = await findChannelByName();
-    if (existing) {
+    if (isReusableVisibleChannel(existing)) {
       channelId = String(existing.id || '').trim();
       resolvedName = String(existing.name || targetName).trim();
       isPrivate = Boolean(existing.is_private);
@@ -1115,7 +1156,7 @@ export const slackAdapter = {
       } catch (err) {
         if (err?.slackError === 'name_taken') {
           const raced = await findChannelByName();
-          if (raced) {
+          if (isReusableVisibleChannel(raced)) {
             channelId = String(raced.id || '').trim();
             resolvedName = String(raced.name || targetName).trim();
             isPrivate = Boolean(raced.is_private);
@@ -1125,15 +1166,58 @@ export const slackAdapter = {
               await this.joinConversation({ botToken }, { channelId, fetchFn, sleepFn });
             }
           } else {
-            const suggestedChannelName = suggestNextChannelName(targetName);
-            return {
-              ok: false,
-              nameTaken: true,
-              slackError: 'name_taken',
-              channelName: targetName,
-              suggestedChannelName,
-              error: `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，可改用 #${suggestedChannelName} 或在 Slack 中先邀请该 Bot 加入`,
-            };
+            let resolvedFallback = false;
+            if (autoSuffixOnNameTaken === true) {
+              const reusableSuffix = findReusableSuffixedPrivateChannel(targetName);
+              if (reusableSuffix) {
+                channelId = String(reusableSuffix.id || '').trim();
+                resolvedName = String(reusableSuffix.name || targetName).trim();
+                isPrivate = true;
+                created = false;
+                reused = true;
+                fallbackFromName = targetName;
+                resolvedFallback = Boolean(channelId);
+              } else {
+                const maxAttempts = Math.max(1, Math.min(20, Number(maxAutoSuffixAttempts) || 10));
+                for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                  const candidate = suggestNextChannelName(targetName);
+                  visibleChannelNames.add(candidate);
+                  try {
+                    const fallbackRes = await slackApiCall(
+                      'conversations.create',
+                      botToken,
+                      { name: candidate, is_private: true },
+                      { httpMethod: 'POST', fetchFn, sleepFn }
+                    );
+                    channelId = String(fallbackRes?.channel?.id || '').trim();
+                    resolvedName = String(fallbackRes?.channel?.name || candidate).trim();
+                    isPrivate = fallbackRes?.channel?.is_private !== false;
+                    created = true;
+                    reused = false;
+                    fallbackFromName = targetName;
+                    resolvedFallback = Boolean(channelId);
+                    break;
+                  } catch (err2) {
+                    if (err2?.slackError === 'name_taken') {
+                      continue;
+                    }
+                    throw err2;
+                  }
+                }
+              }
+            }
+
+            if (!resolvedFallback) {
+              const suggestedChannelName = suggestNextChannelName(targetName);
+              return {
+                ok: false,
+                nameTaken: true,
+                slackError: 'name_taken',
+                channelName: targetName,
+                suggestedChannelName,
+                error: `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，可改用 #${suggestedChannelName} 或在 Slack 中先邀请该 Bot 加入`,
+              };
+            }
           }
         } else {
           throw err;
@@ -1190,6 +1274,7 @@ export const slackAdapter = {
       kind: isPrivate ? 'private_channel' : 'public_channel',
       isMember: true,
       invitedUserIds,
+      ...(fallbackFromName ? { fallbackFromName } : {}),
       ...(inviteErrors.length > 0 ? { inviteErrors } : {}),
     };
   },

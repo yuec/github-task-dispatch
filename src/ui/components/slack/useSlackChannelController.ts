@@ -10,6 +10,7 @@ import { getControlChannelHealth } from '@/lib/status';
 import { splitCsv } from '@/lib/utils';
 import type {
   CreatedManualApp,
+  FallbackFromChannelState,
   NameTakenState,
   SlackChannelDialogProps,
   SlackDialogFocus,
@@ -152,8 +153,11 @@ export function useSlackChannelController({
   const [manualChannelConfirmed, setManualChannelConfirmed] = React.useState<boolean>(false);
   const [creatingPrivateChannel, setCreatingPrivateChannel] = React.useState<boolean>(false);
   const [nameTakenState, setNameTakenState] = React.useState<NameTakenState | null>(null);
+  const [fallbackFromChannel, setFallbackFromChannel] =
+    React.useState<FallbackFromChannelState | null>(null);
   const [needsInviteSelection, setNeedsInviteSelection] = React.useState<boolean>(false);
   const [pendingInviteChannelName, setPendingInviteChannelName] = React.useState<string>('');
+  const [pendingInviteIsDefault, setPendingInviteIsDefault] = React.useState<boolean>(false);
   const [workspaceUsers, setWorkspaceUsers] = React.useState<WorkspaceUserOption[]>([]);
   const [selectedInviteUserIds, setSelectedInviteUserIds] = React.useState<string[]>([]);
   const [manualInviteUserIdsInput, setManualInviteUserIdsInput] = React.useState<string>('');
@@ -253,8 +257,10 @@ export function useSlackChannelController({
       targetsLoadedForAccountRef.current = '';
       setManualChannelConfirmed(false);
       setNameTakenState(null);
+      setFallbackFromChannel(null);
       setNeedsInviteSelection(false);
       setPendingInviteChannelName('');
+      setPendingInviteIsDefault(false);
       setWorkspaceUsers([]);
       setSelectedInviteUserIds([]);
       setManualInviteUserIdsInput('');
@@ -343,8 +349,10 @@ export function useSlackChannelController({
     setManualChannelConfirmed(false);
     setCreatingPrivateChannel(false);
     setNameTakenState(null);
+    setFallbackFromChannel(null);
     setNeedsInviteSelection(false);
     setPendingInviteChannelName('');
+    setPendingInviteIsDefault(false);
     setWorkspaceUsers([]);
     setSelectedInviteUserIds([]);
     setManualInviteUserIdsInput('');
@@ -667,7 +675,10 @@ export function useSlackChannelController({
     setUpgradeBotTokenInput('');
     setDuplicateBotAccount(null);
     setNameTakenState(null);
+    setFallbackFromChannel(null);
     setNeedsInviteSelection(false);
+    setPendingInviteChannelName('');
+    setPendingInviteIsDefault(false);
     setManualChannelConfirmed(false);
     setCreateTargetScopeMissing('');
     setJoinTargetScopeMissing('');
@@ -873,7 +884,10 @@ export function useSlackChannelController({
         setCreateTargetScopeMissing('');
         setJoinTargetScopeMissing('');
         setNameTakenState(null);
+        setFallbackFromChannel(null);
         setNeedsInviteSelection(false);
+        setPendingInviteChannelName('');
+        setPendingInviteIsDefault(false);
         showNotice(
           targetArea,
           `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`
@@ -1250,7 +1264,7 @@ export function useSlackChannelController({
 
   const selectChannel = async (
     target: { id: string; name: string; kind: string },
-    opts?: { fromManual?: boolean }
+    opts?: { fromManual?: boolean; preserveFallback?: boolean }
   ): Promise<boolean> => {
     const cleanId = String(target.id || '').trim();
     const cleanName = String(target.name || '').trim();
@@ -1273,6 +1287,9 @@ export function useSlackChannelController({
         showManualChannelRef.current = false;
         setManualChannelConfirmed(fromManual);
         setNameTakenState(null);
+        if (!opts?.preserveFallback) {
+          setFallbackFromChannel(null);
+        }
       }
       return ok;
     }
@@ -1287,6 +1304,9 @@ export function useSlackChannelController({
     showManualChannelRef.current = false;
     setManualChannelConfirmed(fromManual);
     setNameTakenState(null);
+    if (!opts?.preserveFallback) {
+      setFallbackFromChannel(null);
+    }
     if (!triggerTouched) {
       setTriggerMode(nextTrigger);
       triggerModeRef.current = nextTrigger;
@@ -1376,6 +1396,7 @@ export function useSlackChannelController({
   const cancelInviteSelection = () => {
     setNeedsInviteSelection(false);
     setPendingInviteChannelName('');
+    setPendingInviteIsDefault(false);
   };
 
   const handleCreatePrivateChannel = async (
@@ -1393,15 +1414,23 @@ export function useSlackChannelController({
     if (isFreshDefaultCall) {
       setNeedsInviteSelection(false);
       setPendingInviteChannelName('');
+      setPendingInviteIsDefault(false);
     }
     const opts =
       typeof optsOrName === 'string'
         ? { channelName: optsOrName }
         : optsOrName || {};
+    const explicitChannelName =
+      typeof optsOrName === 'string'
+        ? optsOrName.trim()
+        : String(opts.channelName || '').trim();
     const requestedName = isFreshDefaultCall
       ? ''
-      : String(opts.channelName || pendingInviteChannelName || '').trim();
+      : String(explicitChannelName || pendingInviteChannelName || '').trim();
+    const shouldAutoSuffix =
+      isFreshDefaultCall || (!explicitChannelName && pendingInviteIsDefault);
     setCreatingPrivateChannel(true);
+    setFallbackFromChannel(null);
     setError('channel', '');
     setCreateTargetScopeMissing('');
     try {
@@ -1411,6 +1440,7 @@ export function useSlackChannelController({
         ...(requestedName ? { channelName: requestedName } : {}),
         ...(opts.inviteUserIds ? { inviteUserIds: opts.inviteUserIds } : {}),
         ...(opts.skipInvite ? { skipInvite: true } : {}),
+        autoSuffixOnNameTaken: shouldAutoSuffix,
       });
       if (res?.slackError === 'missing_scope') {
         setCreateTargetScopeMissing(res.needed || 'groups:write');
@@ -1424,6 +1454,7 @@ export function useSlackChannelController({
         const suggested = String(res.suggestedChannelName || `${takenName}-2`);
         setNeedsInviteSelection(false);
         setPendingInviteChannelName('');
+        setPendingInviteIsDefault(false);
         setNameTakenState({
           channelName: takenName,
           suggestedChannelName: suggested,
@@ -1438,6 +1469,7 @@ export function useSlackChannelController({
         setPendingInviteChannelName(
           res.channelName || requestedName || previewControlChannelName(sub.repo)
         );
+        setPendingInviteIsDefault(shouldAutoSuffix);
         setWorkspaceUsers(users);
         setSelectedInviteUserIds(
           users.length === 1 ? [String(users[0].user_id || users[0].id || '')].filter(Boolean) : []
@@ -1459,6 +1491,9 @@ export function useSlackChannelController({
           kind: String(res.kind || 'private_channel'),
           isMember: true,
         };
+        targetsGenRef.current += 1;
+        targetsInFlightRef.current = null;
+        setLoadingTargets(false);
         setTargets((prev) => {
           const next = [nextItem, ...prev.filter((t) => t.id !== nextItem.id)];
           targetsRef.current = next;
@@ -1469,9 +1504,32 @@ export function useSlackChannelController({
         setNameTakenState(null);
         setNeedsInviteSelection(false);
         setPendingInviteChannelName('');
+        setPendingInviteIsDefault(false);
         setManualInviteUserIdsInput('');
-        const savedOk = await selectChannel(nextItem);
+
+        const fallbackFromName = String(res.fallbackFromName || '').trim();
+        const nextFallback: FallbackFromChannelState | null = fallbackFromName
+          ? {
+              originalName: fallbackFromName,
+              resolvedName: nextItem.name,
+              reused: Boolean(res.reused),
+            }
+          : null;
+        const savedOk = await selectChannel(nextItem, {
+          preserveFallback: Boolean(nextFallback),
+        });
         if (!savedOk) return;
+        setFallbackFromChannel(nextFallback);
+
+        const inSetup = viewRef.current === 'setup';
+        const noticeText = fallbackFromName
+          ? inSetup
+            ? `原频道 #${fallbackFromName} 已被占用，已自动${res.reused ? '复用' : '创建'}并选中 #${nextItem.name}，点击右下角「启用」即可生效`
+            : `原频道 #${fallbackFromName} 已被占用，已自动${res.reused ? '复用' : '创建'}并绑定 #${nextItem.name}`
+          : res.reused
+            ? `已复用专属私有频道 #${nextItem.name}`
+            : `已启用专属私有频道 #${nextItem.name}`;
+
         const inviteErrs = Array.isArray(res.inviteErrors) ? res.inviteErrors : [];
         if (inviteErrs.length > 0) {
           const failedList = inviteErrs
@@ -1479,20 +1537,16 @@ export function useSlackChannelController({
               e?.slackError ? `${e.userId || '成员'} (${e.slackError})` : String(e?.userId || '成员')
             )
             .join(', ');
-          showNotice(
-            'channel',
-            res.reused ? `已复用专属私有频道 #${nextItem.name}` : `已启用专属私有频道 #${nextItem.name}`
-          );
+          showNotice('channel', noticeText);
           setError(
             'channel',
             `频道已创建并绑定，但自动邀请以下成员失败：${failedList}，请在 Slack 内手动 /invite`
           );
         } else {
-          showNotice(
-            'channel',
-            res.reused ? `已复用专属私有频道 #${nextItem.name}` : `已启用专属私有频道 #${nextItem.name}`
-          );
+          showNotice('channel', noticeText);
         }
+      } else {
+        setError('channel', String(res?.error || '创建专属私有频道失败，请重试'));
       }
     } catch (err: any) {
       const msg = err?.message || '创建专属私有频道失败';
@@ -1829,6 +1883,8 @@ export function useSlackChannelController({
     creatingPrivateChannel,
     nameTakenState,
     setNameTakenState,
+    fallbackFromChannel,
+    setFallbackFromChannel,
     needsInviteSelection,
     setNeedsInviteSelection,
     pendingInviteChannelName,

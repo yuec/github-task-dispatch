@@ -948,7 +948,7 @@ test('P1-2, F44, P2-1, P2-7, P2-13: create_target inviteErrors/name_taken, join_
       }
       if (u.includes('/conversations.create')) {
         const body = JSON.parse(String(init?.body || '{}'));
-        if (body.name === 'ctrl-taken') {
+        if (body.name === 'ctrl-taken' || body.name === 'ctrl-auto') {
           return { ok: true, status: 200, json: async () => ({ ok: false, error: 'name_taken' }) };
         }
         return { ok: true, status: 200, json: async () => ({ ok: true, channel: { id: 'G_NEW_1', name: body.name, is_private: true } }) };
@@ -1059,7 +1059,7 @@ test('P1-2, F44, P2-1, P2-7, P2-13: create_target inviteErrors/name_taken, join_
     assert.equal(cp.inviteErrors.length, 1);
     assert.equal(cp.inviteErrors[0].slackError, 'user_not_found');
 
-    // 2. F44 name_taken returns structured JSON (not isError) with suggestedChannelName skipping visible ctrl-taken-2
+    // 2. F44 name_taken with explicit channelName returns structured JSON (not isError) with suggestedChannelName skipping visible ctrl-taken-2
     const takenRes = await client.rpc(3, 'tools/call', {
       name: 'ui_channel_action',
       arguments: {
@@ -1074,6 +1074,21 @@ test('P1-2, F44, P2-1, P2-7, P2-13: create_target inviteErrors/name_taken, join_
     assert.equal(tp.slackError, 'name_taken');
     assert.equal(tp.channelName, 'ctrl-taken');
     assert.equal(tp.suggestedChannelName, 'ctrl-taken-3');
+
+    // 2b. Default one-click call (no explicit channelName) auto-suffixes name_taken to ctrl-auto-2
+    const autoRes = await client.rpc(31, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: { accountId: 'acct-chan', repo: 'acme/auto' },
+      },
+    });
+    assert.equal(autoRes.result?.isError, undefined);
+    const ap = autoRes.result?.structuredContent;
+    assert.equal(ap.ok, true);
+    assert.equal(ap.created, true);
+    assert.equal(ap.channelName, 'ctrl-auto-2');
+    assert.equal(ap.fallbackFromName, 'ctrl-auto');
 
     // 3. ui_channel_join_target missing_scope returns structured payload; success clears errors & refreshes scopes
     fs.writeFileSync(joinFailFlag, '1');

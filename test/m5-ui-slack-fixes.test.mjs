@@ -2313,6 +2313,241 @@ test('M5.11 (P1-9 & F44 Gate 2 fixes): selectChannel rolls back all channel/trig
   }
 });
 
+test('M5.12: SelectViewport uses min-h, empty targets disable Select and show /invite guidance, one-click autoSuffix shows fallback alert and unlocks setup 启用, loadTargets race cannot clobber created target, and existing suffixed private channel is reused directly', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acct = makeAccount('acct-auto', { accountName: 'control' });
+    const sub = makeSub('sub:acme__app:control', {
+      repo: 'acme/app',
+      humanChannel: {
+        enabled: false,
+        provider: '',
+        accountId: '',
+        channelId: '',
+        channelName: '',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    // (a) + (b) Empty initial targets after advancing from Step 1 -> autoSuffix creation of ctrl-app-2
+    const createCalls = [];
+    const mounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return { channels: [] };
+          }
+          if (name === 'ui_channel_create_target') {
+            createCalls.push(args);
+            return {
+              ok: true,
+              created: true,
+              reused: false,
+              channelId: 'G_AUTO_2',
+              channelName: 'ctrl-app-2',
+              kind: 'private_channel',
+              isMember: true,
+              fallbackFromName: 'ctrl-app',
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await mounted.settle(20);
+
+    // Advance from Step 0 (bot already selected via fallback) to Step 1 (频道与规则)
+    const nextStepBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).trim() === '下一步'
+    )[0];
+    assert.ok(nextStepBtn, 'Expected 下一步 button on Step 0 when bot account exists');
+    mounted.clickElement(nextStepBtn);
+    await mounted.settle(20);
+
+    // 1. Check SelectViewport uses min-h-[var(--radix-select-trigger-height)] instead of h-[...]
+    const viewports = mounted.findAll(
+      (el) =>
+        typeof el.props?.className === 'string' &&
+        el.props.className.includes('var(--radix-select-trigger-height)')
+    );
+    assert.ok(viewports.length > 0, 'Expected SelectViewport with radix-select-trigger-height class');
+    for (const vp of viewports) {
+      assert.match(vp.props.className, /min-h-\[var\(--radix-select-trigger-height\)\]/);
+      assert.equal(/(?:^|\s)h-\[var\(--radix-select-trigger-height\)\]/.test(vp.props.className), false);
+    }
+
+    // 2. Empty targets disables Select root and surfaces /invite + 刷新频道列表 guidance
+    const channelTrigger = mounted.findAll(
+      (el) =>
+        el.props?.['data-stub-trigger'] === '1' &&
+        mounted.textOf(el).includes('暂无可见频道')
+    )[0];
+    assert.ok(channelTrigger, 'Expected empty-target placeholder on SelectTrigger');
+    assert.equal(channelTrigger.parent?.props?.['data-stub-root'], '1');
+    assert.equal(channelTrigger.parent?.props?.disabled, true);
+    const initialText = mounted.textOf();
+    assert.match(initialText, /当前 Bot 尚未加入任何频道/);
+    assert.match(initialText, /复制 \/invite @control/);
+    assert.match(initialText, /刷新频道列表/);
+
+    const bottomEnableBefore = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.equal(bottomEnableBefore.props.disabled, true);
+
+    // 3. Click "启用 #ctrl-app" -> autoSuffix creates #ctrl-app-2, shows fallback alert, and unlocks 启用
+    const createPrivBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('启用 #ctrl-app')
+    )[0];
+    assert.ok(createPrivBtn);
+    mounted.clickElement(createPrivBtn);
+    await mounted.settle(20);
+
+    assert.equal(createCalls.length, 1);
+    assert.equal(createCalls[0].autoSuffixOnNameTaken, true);
+    const afterCreateText = mounted.textOf();
+    assert.match(afterCreateText, /已启用/);
+    assert.match(afterCreateText, /原频道 #ctrl-app 已被占用，已自动创建新私有频道 #ctrl-app-2/);
+    assert.match(afterCreateText, /复制 \/invite @control 命令/);
+
+    const selectedTriggerAfter = mounted.findAll(
+      (el) =>
+        el.props?.['data-stub-trigger'] === '1' &&
+        el.parent?.props?.['data-value'] === 'G_AUTO_2'
+    )[0];
+    assert.ok(selectedTriggerAfter, 'Expected Select root value to become G_AUTO_2');
+    assert.equal(selectedTriggerAfter.parent?.props?.disabled, false);
+
+    const bottomEnableAfter = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.equal(bottomEnableAfter.props.disabled, false);
+
+    mounted.unmount();
+
+    // (c) Verify in-flight slow loadTargets cannot overwrite newly created channel from handleCreatePrivateChannel
+    let listReq = 0;
+    let resolveSlowList = null;
+    let ctlRef = null;
+    const raceMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_list_targets') {
+            listReq += 1;
+            if (listReq === 1) return { channels: [] };
+            return new Promise((resolve) => {
+              resolveSlowList = resolve;
+            });
+          }
+          if (name === 'ui_channel_create_target') {
+            return {
+              ok: true,
+              created: true,
+              reused: false,
+              channelId: 'G_RACE_2',
+              channelName: 'ctrl-app-2',
+              kind: 'private_channel',
+              isMember: true,
+              fallbackFromName: 'ctrl-app',
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await raceMount.settle(20);
+    const slowLoadPromise = ctlRef.loadTargets('acct-auto', { force: true });
+    await raceMount.settle(5);
+    await ctlRef.handleCreatePrivateChannel();
+    raceMount.sync();
+    resolveSlowList?.({ channels: [] });
+    await slowLoadPromise;
+    await raceMount.settle(20);
+    assert.equal(ctlRef.targets.some((t) => t.id === 'G_RACE_2'), true);
+    assert.equal(ctlRef.selectedTargetObj?.id, 'G_RACE_2');
+    raceMount.unmount();
+
+    // (d) When targets already contain joined private #ctrl-app-2, top card offers "启用 #ctrl-app-2" and selects directly without calling ui_channel_create_target
+    let reusedCreateCalls = 0;
+    const reuseMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels: [
+                { id: 'G_EXIST_2', name: 'ctrl-app-2', kind: 'private_channel', isMember: true },
+                { id: 'C_PUB', name: 'general', kind: 'public_channel', isMember: true },
+              ],
+            };
+          }
+          if (name === 'ui_channel_create_target') {
+            reusedCreateCalls += 1;
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await reuseMounted.settle(20);
+
+    const nextStepReuse = reuseMounted.findAll(
+      (el) => el.tag === 'button' && reuseMounted.textOf(el).trim() === '下一步'
+    )[0];
+    reuseMounted.clickElement(nextStepReuse);
+    await reuseMounted.settle(20);
+
+    const reuseTopBtn = reuseMounted.findAll(
+      (el) => el.tag === 'button' && reuseMounted.textOf(el).includes('启用 #ctrl-app-2')
+    )[0];
+    assert.ok(reuseTopBtn, 'Expected top button to promote already-joined #ctrl-app-2');
+    reuseMounted.clickElement(reuseTopBtn);
+    await reuseMounted.settle(20);
+
+    assert.equal(reusedCreateCalls, 0);
+    assert.match(reuseMounted.textOf(), /已启用/);
+    const enableAfterSelect = reuseMounted.findAll(
+      (el) => el.tag === 'button' && reuseMounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.equal(enableAfterSelect.props.disabled, false);
+
+    reuseMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('M5.10: static hygiene check (zero U+00B7 across M5 owned files and test)', () => {
   const files = [
     'src/ui/components/ChannelMessagesView.tsx',

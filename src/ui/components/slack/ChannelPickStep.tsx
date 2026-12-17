@@ -1,4 +1,5 @@
-import { Copy, Lock, RefreshCw, ShieldAlert, UserPlus } from 'lucide-react';
+import * as React from 'react';
+import { Copy, Info, Lock, RefreshCw, ShieldAlert, UserPlus } from 'lucide-react';
 import { splitCsv } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -20,12 +21,44 @@ interface ChannelPickStepProps {
   ctl: SlackChannelController;
 }
 
+export function isRepoPrivateChannelName(name = '', recommendedName = ''): boolean {
+  const cleanName = String(name || '').trim().toLowerCase();
+  const cleanRecommended = String(recommendedName || '').trim().toLowerCase();
+  if (!cleanName || !cleanRecommended) return false;
+  if (cleanName === cleanRecommended) return true;
+  const escaped = cleanRecommended.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${escaped}-[2-9]\\d*$`).test(cleanName);
+}
+
+function getRepoPrivateChannelRank(name = '', recommendedName = ''): number {
+  const cleanName = String(name || '').trim().toLowerCase();
+  const cleanRecommended = String(recommendedName || '').trim().toLowerCase();
+  if (cleanName === cleanRecommended) return 1;
+  const escaped = cleanRecommended.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = cleanName.match(new RegExp(`^${escaped}-([2-9]\\d*)$`));
+  return match ? Number(match[1]) : Infinity;
+}
+
 export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
   const recommendedChannelName = previewControlChannelName(ctl.subscription?.repo);
+  const existingRepoPrivateTarget = React.useMemo(() => {
+    const candidates = ctl.targets.filter(
+      (t) =>
+        t.kind === 'private_channel' &&
+        t.isMember &&
+        isRepoPrivateChannelName(t.name, recommendedChannelName)
+    );
+    if (candidates.length === 0) return null;
+    return [...candidates].sort(
+      (a, b) =>
+        getRepoPrivateChannelRank(a.name, recommendedChannelName) -
+        getRepoPrivateChannelRank(b.name, recommendedChannelName)
+    )[0];
+  }, [ctl.targets, recommendedChannelName]);
   const isRecommendedEnabled = Boolean(
     ctl.effectiveChannelId &&
       ctl.selectedTargetObj &&
-      ctl.selectedTargetObj.name === recommendedChannelName &&
+      isRepoPrivateChannelName(ctl.selectedTargetObj.name, recommendedChannelName) &&
       ctl.selectedTargetObj.kind === 'private_channel' &&
       ctl.selectedTargetObj.isMember
   );
@@ -56,6 +89,9 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
       !ctl.targets.some((t) => t.id === ctl.channelId) &&
       (ctl.manualChannelConfirmed || ctl.targetsLoadedForAccount !== ctl.accountId)
   );
+  const hasSelectableTargets = ctl.targets.length > 0 || showFallbackSelectItem;
+  const targetsLoaded =
+    ctl.targetsLoadedForAccount === ctl.accountId && !ctl.loadingTargets;
 
   return (
     <div className="space-y-3">
@@ -69,6 +105,16 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
         </div>
         {isRecommendedEnabled ? (
           <Badge variant="success">已启用</Badge>
+        ) : existingRepoPrivateTarget ? (
+          <Button
+            type="button"
+            size="xs"
+            disabled={ctl.creatingPrivateChannel || ctl.loadingTargets || ctl.saving || !ctl.accountId}
+            onClick={() => void ctl.selectChannel(existingRepoPrivateTarget)}
+          >
+            <Lock className="h-3 w-3" />
+            <span>启用 #{existingRepoPrivateTarget.name}</span>
+          </Button>
         ) : (
           <Button
             type="button"
@@ -90,6 +136,34 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
           </Button>
         )}
       </div>
+
+      {/* 1a. Auto-resolved suffix fallback info */}
+      {ctl.fallbackFromChannel && (
+        <Alert variant="info">
+          <Info />
+          <AlertDescription className="space-y-2">
+            <div className="font-medium text-foreground">
+              原频道 #{ctl.fallbackFromChannel.originalName} 已被占用，已自动
+              {ctl.fallbackFromChannel.reused ? '复用' : '创建'}新私有频道 #
+              {ctl.fallbackFromChannel.resolvedName}
+            </div>
+            <div className="text-[11px] leading-relaxed text-muted-foreground">
+              旧私有频道对新建或更换后的 Bot 不可见。如需继续使用原频道 #{ctl.fallbackFromChannel.originalName} 保留历史消息，可在 Slack 中邀请该 Bot 后刷新选择。
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void ctl.handleCopyInvite(botHandle)}
+              >
+                <Copy className="h-3 w-3" />
+                <span>{ctl.copiedInvite ? '已复制' : `复制 /invite @${botHandle} 命令`}</span>
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* 1b. Name taken inline rename & create */}
       {ctl.nameTakenState && (
@@ -296,11 +370,17 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                 void ctl.selectChannel({ id: found.id, name: found.name, kind: found.kind });
               }
             }}
-            disabled={ctl.loadingTargets}
+            disabled={ctl.loadingTargets || !hasSelectableTargets}
           >
             <SelectTrigger>
               <SelectValue
-                placeholder={ctl.loadingTargets ? '正在拉取频道列表...' : '选择一个频道'}
+                placeholder={
+                  ctl.loadingTargets
+                    ? '正在拉取频道列表...'
+                    : !hasSelectableTargets && targetsLoaded
+                      ? '暂无可见频道（请点上方按钮新建，或在 Slack 邀请 Bot）'
+                      : '选择一个频道'
+                }
               />
             </SelectTrigger>
             <SelectContent>
@@ -358,6 +438,54 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
             {ctl.showManualChannel ? '改从列表选择' : '手动填写频道 ID'}
           </Button>
         </div>
+
+        {!ctl.showManualChannel &&
+          targetsLoaded &&
+          !showInvisibleChannelRecovery &&
+          !ctl.nameTakenState &&
+          (ctl.targets.length === 0 ? (
+            <div className="space-y-2 rounded-md border border-border bg-muted/30 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+              <div>
+                当前 Bot 尚未加入任何频道，且工作区暂无可见公开频道。可点击上方「启用 #{recommendedChannelName}」新建专属私有频道；若之前已有私有频道，请在 Slack 内执行 /invite @{botHandle} 后刷新。
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void ctl.handleCopyInvite(botHandle)}
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>{ctl.copiedInvite ? '已复制' : `复制 /invite @${botHandle}`}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={ctl.loadingTargets || !ctl.accountId}
+                  onClick={() => void ctl.loadTargets(ctl.accountId, { force: true })}
+                >
+                  <RefreshCw className={`h-3 w-3 ${ctl.loadingTargets ? 'animate-spin' : ''}`} />
+                  <span>刷新频道列表</span>
+                </Button>
+              </div>
+            </div>
+          ) : !existingRepoPrivateTarget && !ctl.channelId ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span>
+                旧私有频道（如 #{recommendedChannelName}）需在 Slack 执行 /invite @{botHandle} 后才会出现在列表中
+              </span>
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                className="h-auto p-0 text-[11px]"
+                onClick={() => void ctl.handleCopyInvite(botHandle)}
+              >
+                {ctl.copiedInvite ? '已复制' : '复制 /invite'}
+              </Button>
+            </div>
+          ) : null)}
       </div>
 
       {/* 4. Non-member row */}

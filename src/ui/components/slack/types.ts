@@ -40,6 +40,12 @@ export interface NameTakenState {
   customName: string;
 }
 
+export interface FallbackFromChannelState {
+  originalName: string;
+  resolvedName: string;
+  reused: boolean;
+}
+
 export interface UpgradeFactoryReauth {
   appId: string;
   installPageUrl: string;

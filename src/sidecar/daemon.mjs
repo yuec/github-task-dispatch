@@ -784,7 +784,7 @@ export function createSidecarRunner({
         });
         for (const repoCfg of cfg?.repos || []) {
           if (repoCfg?.enabled === false) continue;
-          await checkFactoryConfigDrift(db, repoCfg, { execFn }).catch(() => {});
+          await checkFactoryConfigDrift(db, repoCfg, execFn ? { execFn } : {}).catch(() => {});
         }
         lastHeartbeatRefreshAt = Date.now();
         reconcileChannelServices(loadConfigFn());

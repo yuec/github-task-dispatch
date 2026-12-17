@@ -1954,6 +1954,7 @@ registerUiAction(
       inviteUserIds: z.array(z.string()).optional(),
       listUsersOnly: z.boolean().optional(),
       skipInvite: z.boolean().optional(),
+      autoSuffixOnNameTaken: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -2042,12 +2043,18 @@ registerUiAction(
       }
     }
 
+    const hasExplicitChannelName = Boolean(String(args.channelName || '').trim());
+    const autoSuffixOnNameTaken =
+      args.autoSuffixOnNameTaken === true ||
+      (!hasExplicitChannelName && args.autoSuffixOnNameTaken !== false);
+
     try {
       const result = await provider.ensurePrivateChannel(secret, {
         repo: args.repo,
         channelName: targetName,
         inviteUserIds,
         botUserId: account.accountId || '',
+        autoSuffixOnNameTaken,
       });
       if (result?.ok === false && result?.nameTaken) {
         return jsonToolResponse({

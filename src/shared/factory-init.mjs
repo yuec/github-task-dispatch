@@ -490,7 +490,8 @@ export function formatLeaseComment(payload, note = '') {
 }
 
 async function ghJson(args, { execFn = execFileAsync } = {}) {
-  const { stdout } = await execFn(resolveGhBin(), args, {
+  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
+  const { stdout } = await runner(resolveGhBin(), args, {
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
   });
@@ -788,6 +789,7 @@ export async function syncFactoryLabels(
   }
   const list = Array.isArray(labels) ? labels : STANDARD_FACTORY_LABELS;
   const ghBin = resolveGhBin();
+  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const results = new Array(list.length);
   let nextIdx = 0;
 
@@ -808,7 +810,7 @@ export async function syncFactoryLabels(
         '--force',
       ];
       try {
-        await execFn(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        await runner(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
         results[idx] = { name: label.name, ok: true };
       } catch (err) {
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
@@ -890,6 +892,7 @@ export async function syncMissingRepoLabels(
   }
 
   const ghBin = resolveGhBin();
+  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const results = new Array(missingLabels.length);
   let nextIdx = 0;
 
@@ -909,7 +912,7 @@ export async function syncMissingRepoLabels(
         label.description,
       ];
       try {
-        await execFn(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        await runner(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
         results[idx] = { name: label.name, ok: true, status: 'created' };
       } catch (err) {
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();

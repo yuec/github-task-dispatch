@@ -63,7 +63,8 @@ export function parseGhApiHttpOutput(rawOutput = '') {
 
 async function runGh(args, { execFn = execFileAsync, timeout = 25_000 } = {}) {
   const ghBin = resolveGhBin();
-  return execFn(ghBin, args, { encoding: 'utf8', timeout, maxBuffer: 25 * 1024 * 1024 });
+  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
+  return runner(ghBin, args, { encoding: 'utf8', timeout, maxBuffer: 25 * 1024 * 1024 });
 }
 
 export async function checkGhAuth({ execFn = execFileAsync } = {}) {

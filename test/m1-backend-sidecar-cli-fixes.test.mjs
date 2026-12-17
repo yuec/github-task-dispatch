@@ -19,9 +19,17 @@ import {
 } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { executeDispatchTarget } from '../src/shared/dispatcher.mjs';
-import { initFactoryRepository } from '../src/shared/factory-init.mjs';
+import {
+  initFactoryRepository,
+  syncFactoryLabels,
+  syncMissingRepoLabels,
+} from '../src/shared/factory-init.mjs';
 import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
-import { syncItemDetails } from '../src/shared/github-sync.mjs';
+import {
+  checkFactoryConfigDrift,
+  syncItemDetails,
+  syncRepo,
+} from '../src/shared/github-sync.mjs';
 import {
   getSidecarHealth,
   opApplyPreset,
@@ -32,7 +40,7 @@ import {
   opUpsertRepo,
   opUpsertRole,
 } from '../src/shared/operations.mjs';
-import { evaluateAndDispatchRepo, processDueRetries } from '../src/shared/orchestrator.mjs';
+import { evaluateAndDispatchRepo, processDueRetries, runTickOnce } from '../src/shared/orchestrator.mjs';
 import { selectDispatchTargets } from '../src/shared/pool-scheduler.mjs';
 import {
   connectRepoSmart,
@@ -1445,6 +1453,94 @@ test('P0-6: stop() graceTimer keeps event loop alive to release claims and close
     assert.equal(verifyDb.getKv('sidecar_heartbeat', null)?.status, 'stopped');
   } finally {
     verifyDb?.close();
+    env.cleanup();
+  }
+});
+
+test('Sidecar execFn null fallback: runTickOnce, syncRepo, checkFactoryConfigDrift, and label sync fall back to execFileAsync', async () => {
+  const env = makeTempEnv('gtd-execfn-null-');
+  const prevGhBin = process.env.GITHUB_TASK_DISPATCH_GH_BIN;
+  try {
+    const mockGhPath = path.join(env.dir, 'mock-gh.mjs');
+    fs.writeFileSync(
+      mockGhPath,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const joined = args.join(' ');
+if (joined.includes('api user')) {
+  console.log(JSON.stringify({ login: 'mock-octo', name: 'Mock Octo' }));
+  process.exit(0);
+}
+if (joined.includes('/labels?')) {
+  console.log(JSON.stringify([{ name: 'bug', color: 'D73A4A', description: 'Bug' }]));
+  process.exit(0);
+}
+if (joined.includes('label create')) {
+  process.exit(0);
+}
+if (joined.includes('/contents/factory/config.json')) {
+  console.log(JSON.stringify({ sha: 'sha-123', path: 'factory/config.json', content: Buffer.from('{"version":"3.0.0"}').toString('base64') }));
+  process.exit(0);
+}
+if (joined.includes('/issues?') || joined.includes('/events?') || joined.includes('/pulls?')) {
+  console.log('HTTP/2 200\\netag: "w/1"\\n\\n[]');
+  process.exit(0);
+}
+console.log('[]');
+`,
+      { mode: 0o755 }
+    );
+    process.env.GITHUB_TASK_DISPATCH_GH_BIN = mockGhPath;
+
+    const repoCfg = { repo: 'acme/null-exec', enabled: true };
+    const cfg = createDefaultConfig();
+    cfg.dispatchEnabled = false;
+    cfg.repos.push(repoCfg);
+    saveConfig(cfg, env.cfgPath);
+
+    env.db.setKv(
+      'factory_config_sync',
+      {
+        'acme/null-exec': {
+          lastImportedHash: 'hash-old',
+          lastCheckedAt: 0,
+        },
+      },
+      Date.now()
+    );
+
+    const tickRes = await runTickOnce(env.db, cfg, { execFn: null, includeChannels: false });
+    assert.equal(tickRes.auth.ok, true);
+    assert.equal(tickRes.lastError, '');
+
+    const syncRes = await syncRepo(env.db, repoCfg, { execFn: null });
+    assert.equal(syncRes.error, undefined);
+
+    const driftRes = await checkFactoryConfigDrift(env.db, repoCfg, {
+      execFn: null,
+      remoteCheckIntervalMs: 0,
+    });
+    assert.equal(driftRes.checked, true);
+
+    const stdRes = await syncFactoryLabels('acme/null-exec', {
+      labels: [{ name: 'stage:work', color: '000000', description: 'Work' }],
+      execFn: null,
+    });
+    assert.equal(stdRes.failedCount, 0);
+
+    const addRes = await syncMissingRepoLabels('acme/null-exec', {
+      labels: [{ name: 'custom:role', color: '112233', description: 'Custom' }],
+      dryRun: true,
+      execFn: null,
+    });
+    assert.equal(addRes.existingCount, 1);
+    assert.equal(addRes.failedCount, 0);
+  } finally {
+    if (prevGhBin === undefined) {
+      delete process.env.GITHUB_TASK_DISPATCH_GH_BIN;
+    } else {
+      process.env.GITHUB_TASK_DISPATCH_GH_BIN = prevGhBin;
+    }
     env.cleanup();
   }
 });

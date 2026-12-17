@@ -304,7 +304,7 @@ export async function runTickOnce(
       const sRes = await syncRepo(db, repoCfg, {
         authLogin: auth.login,
         nowMs,
-        execFn,
+        ...(execFn ? { execFn } : {}),
       });
       syncResults.push(sRes);
       if (sRes.error && !lastError) {

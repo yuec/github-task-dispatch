@@ -1483,3 +1483,103 @@ test('P1-21e & P2-12: ChannelSocketManager reconcile reconnects on credential up
     env.cleanup();
   }
 });
+
+test('slackAdapter.ensurePrivateChannel autoSuffixOnNameTaken resolves invisible old channel, reuses suffixed private channel, and stops at maxAutoSuffixAttempts', async () => {
+  const creds = { botToken: 'xoxb-mock-autosuffix' };
+
+  // (a) Invisible ctrl-app and invisible ctrl-app-2 both return name_taken -> creates ctrl-app-3
+  {
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({ ok: true, channels: [], response_metadata: { next_cursor: '' } });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          if (body.name === 'ctrl-app' || body.name === 'ctrl-app-2') {
+            return makeSlackResponse({ ok: false, error: 'name_taken' });
+          }
+          return makeSlackResponse({
+            ok: true,
+            channel: { id: 'G_AUTO_3', name: body.name, is_private: true },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-2', 'ctrl-app-3']);
+    assert.equal(res.ok, true);
+    assert.equal(res.created, true);
+    assert.equal(res.reused, false);
+    assert.equal(res.channelId, 'G_AUTO_3');
+    assert.equal(res.channelName, 'ctrl-app-3');
+    assert.equal(res.fallbackFromName, 'ctrl-app');
+  }
+
+  // (b) ctrl-app is invisible (name_taken) while Bot is already a member of private ctrl-app-2 -> reuses G_EXIST_2
+  {
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'G_EXIST_2', name: 'ctrl-app-2', is_private: true, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          return makeSlackResponse({ ok: false, error: 'name_taken' });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app']);
+    assert.equal(res.ok, true);
+    assert.equal(res.created, false);
+    assert.equal(res.reused, true);
+    assert.equal(res.channelId, 'G_EXIST_2');
+    assert.equal(res.channelName, 'ctrl-app-2');
+    assert.equal(res.fallbackFromName, 'ctrl-app');
+  }
+
+  // (c) All auto-suffix attempts hit name_taken -> returns structured nameTaken fallback
+  {
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      autoSuffixOnNameTaken: true,
+      maxAutoSuffixAttempts: 2,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({ ok: true, channels: [], response_metadata: { next_cursor: '' } });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          return makeSlackResponse({ ok: false, error: 'name_taken' });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-2', 'ctrl-app-3']);
+    assert.equal(res.ok, false);
+    assert.equal(res.nameTaken, true);
+    assert.equal(res.slackError, 'name_taken');
+    assert.equal(res.channelName, 'ctrl-app');
+    assert.equal(res.suggestedChannelName, 'ctrl-app-4');
+  }
+});
