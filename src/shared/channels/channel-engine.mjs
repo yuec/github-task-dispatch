@@ -825,6 +825,7 @@ export async function drainChannelInbox(
   cfg,
   {
     subscriptionId = '',
+    subscriptionIds = null,
     nowMs = Date.now(),
     execFn = null,
     notifyFn = null,
@@ -840,7 +841,7 @@ export async function drainChannelInbox(
   } = {}
 ) {
   const reclaimedCount = db.reclaimStaleChannelInboxClaims(staleClaimMs, nowMs);
-  const dueRows = db.listDueChannelInbox({ subscriptionId, nowMs, limit: 50 });
+  const dueRows = db.listDueChannelInbox({ subscriptionId, subscriptionIds, nowMs, limit: 50 });
 
   if (dueRows.length === 0) {
     return {

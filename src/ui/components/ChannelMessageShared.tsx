@@ -122,6 +122,8 @@ interface ChannelMessageRowProps {
   onOpenTask?: (repo: string, number: number) => void;
   onOpenThread?: (msg: ChannelMessageItem) => void;
   onOpenChannelSettings?: () => void;
+  onOpenActivity?: () => void;
+  onBindSubscription?: (subscriptionId: string) => void;
   isThreadHeader?: boolean;
   hideThreadAction?: boolean;
 }
@@ -135,6 +137,8 @@ export function ChannelMessageRow({
   onOpenTask,
   onOpenThread,
   onOpenChannelSettings,
+  onOpenActivity,
+  onBindSubscription,
   isThreadHeader = false,
   hideThreadAction = false,
 }: ChannelMessageRowProps) {
@@ -215,14 +219,40 @@ export function ChannelMessageRow({
             {formatClockTime(message.created_at_ms)}
           </span>
           {inboxMeta && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Badge variant="outline" className={cn('h-4 px-1.5 text-[10px]', inboxMeta.tone)}>
-                  {inboxMeta.label}
-                </Badge>
-              </TooltipTrigger>
-              {message.inboxError && <TooltipContent>{message.inboxError}</TooltipContent>}
-            </Tooltip>
+            <>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge variant="outline" className={cn('h-4 px-1.5 text-[10px]', inboxMeta.tone)}>
+                    {inboxMeta.label}
+                  </Badge>
+                </TooltipTrigger>
+                {message.inboxError && <TooltipContent>{message.inboxError}</TooltipContent>}
+              </Tooltip>
+              {message.inboxStatus === 'waiting_target' &&
+                (onBindSubscription || onOpenActivity) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onBindSubscription
+                        ? onBindSubscription(message.subscription_id)
+                        : onOpenActivity?.()
+                    }
+                    className="cursor-pointer text-[10px] font-medium text-primary hover:underline"
+                  >
+                    去绑定窗口
+                  </button>
+                )}
+              {(message.inboxStatus === 'failed' || message.inboxStatus === 'blocked_hop_limit') &&
+                onOpenActivity && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenActivity()}
+                    className="cursor-pointer text-[10px] font-medium text-primary hover:underline"
+                  >
+                    去处理
+                  </button>
+                )}
+            </>
           )}
           {message.linkedTask && (
             <button
@@ -1154,6 +1184,8 @@ interface ChannelThreadSheetProps {
   onEnsurePreviews: (msgs: ChannelMessageItem[]) => void;
   onOpenTask?: (repo: string, number: number) => void;
   onOpenChannelSettings?: () => void;
+  onOpenActivity?: () => void;
+  onBindSubscription?: (subscriptionId: string) => void;
   onStateUpdated?: (next: AppState) => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
 }
@@ -1175,6 +1207,8 @@ export function ChannelThreadSheet({
   onEnsurePreviews,
   onOpenTask,
   onOpenChannelSettings,
+  onOpenActivity,
+  onBindSubscription,
   onStateUpdated,
   callUiTool,
 }: ChannelThreadSheetProps) {
@@ -1244,6 +1278,20 @@ export function ChannelThreadSheet({
     () => messages.find((m) => m.linkedTask)?.linkedTask || null,
     [messages]
   );
+
+  const handleOpenActivityFromThread = onOpenActivity
+    ? () => {
+        onOpenChange(false);
+        onOpenActivity();
+      }
+    : undefined;
+
+  const handleBindSubscriptionFromThread = onBindSubscription
+    ? (subId: string) => {
+        onOpenChange(false);
+        onBindSubscription(subId);
+      }
+    : undefined;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -1319,6 +1367,8 @@ export function ChannelThreadSheet({
                   onPreviewImage={onPreviewImage}
                   onOpenTask={onOpenTask}
                   onOpenChannelSettings={onOpenChannelSettings}
+                  onOpenActivity={handleOpenActivityFromThread}
+                  onBindSubscription={handleBindSubscriptionFromThread}
                   isThreadHeader={idx === 0}
                   hideThreadAction
                 />

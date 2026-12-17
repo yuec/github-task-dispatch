@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, MessageSquare, X } from 'lucide-react';
+import { AlertCircle, MessageSquare, RefreshCw, X } from 'lucide-react';
 import {
   App as McpExtApp,
   applyDocumentTheme,
@@ -44,6 +44,7 @@ import { TeamSheet } from '@/components/TeamSheet';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
@@ -54,6 +55,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 declare const __GTD_VERSION__: string;
 
@@ -65,6 +67,7 @@ export function App() {
   const [activeRepo, setActiveRepo] = React.useState<string>('');
   const [errorMsg, setErrorMsg] = React.useState<string>('');
   const [busyMsg, setBusyMsg] = React.useState<string>('');
+  const [checkingHealth, setCheckingHealth] = React.useState<boolean>(false);
 
   // Connect & Repo dialogs
   const [connectDialogOpen, setConnectDialogOpen] = React.useState<boolean>(false);
@@ -448,6 +451,16 @@ export function App() {
     [activeSubs]
   );
 
+  const activeReadyChannelSubs = React.useMemo(
+    () => activeChannelSubs.filter((s) => Boolean(s.humanChannel?.channelId)),
+    [activeChannelSubs]
+  );
+
+  const activeDispatchLogs = React.useMemo(
+    () => (state?.dispatchLogs || []).filter((l) => l.repo === activeRepo),
+    [state, activeRepo]
+  );
+
   const activeControlSubId = React.useMemo(
     () => activeSubs.find((s) => s.role === 'control')?.id || '',
     [activeSubs]
@@ -481,12 +494,12 @@ export function App() {
 
   const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
     if (!inspectedTask) return null;
-    const activeChannelSubIds = new Set(activeChannelSubs.map((s) => s.id));
+    const activeChannelSubIds = new Set(activeReadyChannelSubs.map((s) => s.id));
     const matches = (state?.taskChannelThreads || []).filter(
       (t) => t.repo === inspectedTask.repo && Number(t.number) === Number(inspectedTask.number)
     );
     return matches.find((t) => activeChannelSubIds.has(t.subscription_id)) || matches[0] || null;
-  }, [inspectedTask, state?.taskChannelThreads, activeChannelSubs]);
+  }, [inspectedTask, state?.taskChannelThreads, activeReadyChannelSubs]);
 
   const handleSelectRepo = React.useCallback(
     (repo: string) => {
@@ -614,6 +627,47 @@ export function App() {
   const thisWindowHasRole = React.useMemo(
     () => findWindowAssignments(activeSubs, thisWindow.convId).length > 0,
     [activeSubs, thisWindow.convId]
+  );
+
+  const currentWindowOccupiedBy = React.useMemo(() => {
+    if (!bindTarget || !thisWindow.convId) return '';
+    const assignments = findWindowAssignments(
+      state?.config.subscriptions || [],
+      thisWindow.convId
+    ).filter(
+      (a) =>
+        !(
+          a.sub.id === bindTarget.subscriptionId &&
+          (a.member?.memberId || '') === bindTarget.memberId
+        )
+    );
+    return assignments
+      .map((a) => `${a.sub.repo !== activeRepo ? `${a.sub.repo} ` : ''}${a.label}`)
+      .join('、');
+  }, [bindTarget, thisWindow.convId, state?.config.subscriptions, activeRepo]);
+
+  const openBindForSubscription = React.useCallback(
+    (subscriptionId: string) => {
+      const sub = (state?.config.subscriptions || []).find((s) => s.id === subscriptionId);
+      if (!sub) return;
+      setActivitySheetOpen(false);
+      if (sub.routeMode === 'pool') {
+        const targetMember =
+          (sub.poolMembers || []).find(
+            (m) => m.enabled !== false && m.windowMode !== 'ephemeral' && !m.conversationId
+          ) || sub.poolMembers?.[0];
+        if (targetMember) {
+          setBindTarget(buildMemberBindTarget(sub, targetMember));
+        } else {
+          setNewRoleDraft(null);
+          setDetailSubId(sub.id);
+          setDetailTab('overview');
+        }
+        return;
+      }
+      setBindTarget(buildRoleBindTarget(sub));
+    },
+    [state?.config.subscriptions]
   );
 
   const handleSwitchWindowMode = React.useCallback(
@@ -1030,11 +1084,24 @@ export function App() {
   );
 
   const handleRetryChannelInbox = React.useCallback(
-    async (args: { id?: number; subscriptionId?: string }) => {
+    async (args: {
+      id?: number;
+      subscriptionId?: string;
+      subscriptionIds?: string[];
+      repo?: string;
+    }) => {
       setErrorMsg('');
       setBusyMsg('重试投递...');
       try {
-        const res = await callUiTool('ui_channel_retry_inbox', args);
+        const hasExplicitScope =
+          args.id !== undefined ||
+          Boolean(args.subscriptionId) ||
+          args.subscriptionIds !== undefined;
+        const payload =
+          !hasExplicitScope && !args.repo && activeRepo
+            ? { ...args, repo: activeRepo }
+            : args;
+        const res = await callUiTool('ui_channel_retry_inbox', payload);
         if (res?.state) applyNextState(res.state as AppState);
         toast('已重新入队投递');
       } catch (err: any) {
@@ -1045,8 +1112,40 @@ export function App() {
         setBusyMsg('');
       }
     },
-    [callUiTool, applyNextState, toast]
+    [activeRepo, callUiTool, applyNextState, toast]
   );
+
+  const handleCheckHealth = React.useCallback(async () => {
+    setCheckingHealth(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_check_health');
+      if (res?.state) applyNextState(res.state as AppState);
+      const sidecarOk = Boolean(res?.sidecar?.running ?? res?.state?.sidecar?.running);
+      const authOk = Boolean(res?.auth?.ok ?? res?.state?.auth?.ok);
+      if (sidecarOk && authOk) {
+        toast('运行状态正常');
+      } else if (!sidecarOk) {
+        toast({
+          variant: 'destructive',
+          title: 'Sidecar 仍未运行',
+          description: res?.sidecar?.lastError || '自动派发暂不可用',
+        });
+      } else {
+        toast({
+          variant: 'destructive',
+          title: 'GitHub CLI 仍未登录',
+          description: res?.auth?.error || '请先执行 gh auth login',
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || '检查运行健康状态失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '检查失败', description: msg });
+    } finally {
+      setCheckingHealth(false);
+    }
+  }, [callUiTool, applyNextState, toast]);
 
   const handleDismissChannelInbox = React.useCallback(
     async (id: number) => {
@@ -1132,9 +1231,22 @@ export function App() {
       />
 
       {healthIssue && (
-        <div className="flex shrink-0 items-center gap-1.5 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate">{healthIssue}</span>
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 truncate">{healthIssue}</span>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={checkingHealth}
+            onClick={() => void handleCheckHealth()}
+            className="shrink-0 border-destructive/30 bg-background/80 text-destructive hover:bg-background"
+          >
+            <RefreshCw className={`h-3 w-3 ${checkingHealth ? 'animate-spin' : ''}`} />
+            <span>{checkingHealth ? '检查中...' : '重新检查'}</span>
+          </Button>
         </div>
       )}
 
@@ -1166,11 +1278,7 @@ export function App() {
           onBindMember={(sub, member) =>
             void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
           }
-          onOpenRole={(sub) => {
-            setNewRoleDraft(null);
-            setDetailSubId(sub.id);
-            setDetailTab('overview');
-          }}
+          onOpenBindDialog={(target) => setBindTarget(target)}
         />
       )}
 
@@ -1219,11 +1327,42 @@ export function App() {
                 <TabsTrigger value="messages" className="gap-1.5 text-xs">
                   <MessageSquare className="h-3 w-3" />
                   <span>消息</span>
-                  {activeInboxItems.length > 0 && (
-                    <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                      {activeInboxItems.length}
-                    </Badge>
-                  )}
+                  {(() => {
+                    const inboxCount = activeInboxItems.length;
+                    if (inboxCount <= 0) return null;
+                    const hasInboxFailure = activeInboxItems.some(
+                      (i) => i.status === 'failed' || i.status === 'blocked_hop_limit'
+                    );
+                    const hasInboxAttention = activeInboxItems.some(
+                      (i) =>
+                        i.status === 'failed' ||
+                        i.status === 'waiting_target' ||
+                        i.status === 'blocked_hop_limit'
+                    );
+                    return (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Badge
+                            variant={
+                              hasInboxFailure
+                                ? 'destructive'
+                                : hasInboxAttention
+                                  ? 'warning'
+                                  : 'info'
+                            }
+                            className="h-4 px-1.5 text-[10px]"
+                          >
+                            {hasInboxAttention
+                              ? `${inboxCount} 待处理`
+                              : `${inboxCount} 队列中`}
+                          </Badge>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          入站指令队列中有 {inboxCount} 条消息待派发或处理（非未读聊天数）
+                        </TooltipContent>
+                      </Tooltip>
+                    );
+                  })()}
                 </TabsTrigger>
               </TabsList>
             </div>
@@ -1257,6 +1396,8 @@ export function App() {
                 callUiTool={callUiTool}
                 onOpenTask={openTaskByRepoAndNumber}
                 onOpenChannelSettings={openHumanChannel}
+                onOpenActivity={() => setActivitySheetOpen(true)}
+                onBindSubscription={openBindForSubscription}
                 onStateUpdated={applyNextState}
               />
             </TabsContent>
@@ -1332,6 +1473,8 @@ export function App() {
             ? state.workspaceContext.localPath
             : ''
         }
+        callUiTool={callUiTool}
+        onStateUpdated={applyNextState}
         onClose={() => setRepoSettingsOpen(false)}
         onOpenFactoryInit={(repo) => setFactoryInitRepo(repo)}
         onDeleteRepo={handleDeleteRepo}
@@ -1340,6 +1483,7 @@ export function App() {
       {/* Window Bind Dialog */}
       <WindowBindDialog
         target={bindTarget}
+        currentWindowOccupiedBy={currentWindowOccupiedBy}
         callUiTool={callUiTool}
         onClose={() => setBindTarget(null)}
         onBindCurrent={(target) => void startBindCurrentHandshake(target)}
@@ -1390,12 +1534,14 @@ export function App() {
       <ActivitySheet
         open={activitySheetOpen}
         onOpenChange={setActivitySheetOpen}
+        repo={activeRepo}
         channelInboxItems={activeInboxItems}
         occupancies={activeOccupancies}
-        dispatchLogs={state.dispatchLogs || []}
+        dispatchLogs={activeDispatchLogs}
         onReleaseSlot={(args) => void handleReleaseSlot(args)}
         onRetryChannelInbox={(args) => void handleRetryChannelInbox(args)}
         onDismissChannelInbox={(id) => void handleDismissChannelInbox(id)}
+        onBindSubscription={openBindForSubscription}
       />
 
       {/* Team Management Sheet */}
@@ -1416,6 +1562,7 @@ export function App() {
             ? handleSwitchWindowMode(to, 'bound', thisWindow.convId)
             : startBindCurrentHandshake(to)
         }
+        onOpenBindDialog={(target) => setBindTarget(target)}
         onOpenRoleDetail={(sub) => {
           setNewRoleDraft(null);
           setDetailSubId(sub.id);

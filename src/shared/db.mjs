@@ -1462,12 +1462,20 @@ export class DispatchDb {
     };
   }
 
-  listDueChannelInbox({ subscriptionId = '', nowMs = Date.now(), limit = 50 } = {}) {
+  listDueChannelInbox({ subscriptionId = '', subscriptionIds = null, nowMs = Date.now(), limit = 50 } = {}) {
     const where = [`((status = 'pending' AND next_retry_at <= ?) OR status = 'waiting_target')`];
     const params = [Number(nowMs)];
     if (subscriptionId) {
       where.push('subscription_id = ?');
       params.push(String(subscriptionId).trim());
+    }
+    if (Array.isArray(subscriptionIds)) {
+      const cleanSubIds = Array.from(
+        new Set(subscriptionIds.map((s) => String(s || '').trim()).filter(Boolean))
+      );
+      if (cleanSubIds.length === 0) return [];
+      where.push(`subscription_id IN (${cleanSubIds.map(() => '?').join(', ')})`);
+      params.push(...cleanSubIds);
     }
     params.push(Math.max(1, Math.min(200, Number(limit) || 50)));
     return this.conn
@@ -1637,7 +1645,7 @@ export class DispatchDb {
     return updated;
   }
 
-  resetChannelInboxForRetry({ id = null, subscriptionId = '' } = {}, nowMs = Date.now()) {
+  resetChannelInboxForRetry({ id = null, subscriptionId = '', subscriptionIds = null } = {}, nowMs = Date.now()) {
     const where = [`status IN ('failed', 'waiting_target', 'pending', 'blocked_hop_limit')`];
     const params = [Number(nowMs)];
     if (id !== null && id !== undefined && Number(id) > 0) {
@@ -1647,6 +1655,14 @@ export class DispatchDb {
     if (subscriptionId) {
       where.push('subscription_id = ?');
       params.push(String(subscriptionId).trim());
+    }
+    if (Array.isArray(subscriptionIds)) {
+      const cleanSubIds = Array.from(
+        new Set(subscriptionIds.map((s) => String(s || '').trim()).filter(Boolean))
+      );
+      if (cleanSubIds.length === 0) return 0;
+      where.push(`subscription_id IN (${cleanSubIds.map(() => '?').join(', ')})`);
+      params.push(...cleanSubIds);
     }
     const res = this.conn
       .prepare(

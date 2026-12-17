@@ -323,204 +323,212 @@ export function IdentityBar({
           </>
         ) : (
           <>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  disabled={working}
-                  className="-m-1 flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {primary ? (
-                    <>
-                      <RoleAvatar
-                        role={primary.sub.role}
-                        size="lg"
-                        status={primaryAvatarStatus}
-                        imageUrl={primaryBotAvatar}
-                        label={primary.label}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1">
-                          <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
-                            {primary.label}
-                          </span>
-                          <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                        </div>
-                        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
-                          <span className="truncate">{windowTitle}</span>
-                          {primaryChannelHealth?.enabled && (
-                            <>
-                              <span aria-hidden="true" className="shrink-0 text-muted-foreground/50">
-                                /
-                              </span>
-                              <span
-                                className={cn(
-                                  'inline-flex shrink-0 items-center gap-1 font-medium',
-                                  primaryChannelHealth.healthState === 'error'
-                                    ? 'text-destructive'
-                                    : 'text-foreground/80'
-                                )}
-                                title={`${primaryChannelHealth.providerLabel} ${primaryChannelHealth.channelDisplay} (${primaryChannelHealth.statusLabel})${primaryBotIdText ? ` | Bot ID: ${primaryBotIdText}` : ''}${primaryChannelHealth.errorText ? `: ${primaryChannelHealth.errorText}` : ''}`}
-                              >
-                                <span
-                                  className={cn(
-                                    'h-1.5 w-1.5 shrink-0 rounded-full',
-                                    primaryChannelHealth.healthState === 'error'
-                                      ? 'bg-destructive'
-                                      : primaryChannelHealth.healthState === 'reconnecting'
-                                        ? 'bg-amber-500'
-                                        : 'bg-emerald-500'
-                                  )}
-                                />
-                                <span className="max-w-[96px] truncate font-mono">
-                                  {primaryChannelHealth.healthState === 'error'
-                                    ? 'Slack 异常'
-                                    : primaryChannelHealth.channelDisplay}
-                                </span>
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <RoleAvatar role="custom" size="lg" dashed dashedIcon="plus" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1">
-                          <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
-                            本窗口未承担角色
-                          </span>
-                          <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
-                        </div>
-                        <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
-                          点击选择角色
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </button>
-              </DropdownMenuTrigger>
-
-              <DropdownMenuContent
-                side="top"
-                align="start"
-                sideOffset={8}
-                className="max-h-80 w-64 overflow-y-auto"
-              >
-                <DropdownMenuLabel>切换本窗口角色</DropdownMenuLabel>
-                {menuGroups.length === 0 ? (
-                  <DropdownMenuItem disabled>暂无其他可切换角色</DropdownMenuItem>
-                ) : (
-                  menuGroups.map((group, idx) =>
-                    group.members ? (
-                      <React.Fragment key={group.sub.id}>
-                        {idx > 0 && <DropdownMenuSeparator />}
-                        <DropdownMenuLabel>{group.sub.name}</DropdownMenuLabel>
-                        {group.members.map((m) => (
-                          <DropdownMenuItem
-                            key={m.target.memberId}
-                            className="justify-between pl-4"
-                            onSelect={() => handleSelectTarget(m.target)}
-                          >
-                            <span className="truncate font-medium">{m.unit}</span>
-                            <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                              {m.statusHint}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    disabled={working}
+                    className={cn(
+                      '-m-1 flex min-w-0 cursor-pointer items-center gap-2.5 rounded-md p-1 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      !(primary && primaryChannelHealth?.enabled) && 'flex-1'
+                    )}
+                  >
+                    {primary ? (
+                      <>
+                        <RoleAvatar
+                          role={primary.sub.role}
+                          size="lg"
+                          status={primaryAvatarStatus}
+                          imageUrl={primaryBotAvatar}
+                          label={primary.label}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                              {primary.label}
                             </span>
-                          </DropdownMenuItem>
-                        ))}
-                      </React.Fragment>
-                    ) : group.roleTarget ? (
-                      <DropdownMenuItem
-                        key={group.sub.id}
-                        className="justify-between"
-                        onSelect={() => handleSelectTarget(group.roleTarget!)}
-                      >
-                        <span className="truncate font-medium">{group.sub.name}</span>
-                        <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                          {group.sub.conversationId
-                            ? conversationTitles?.[group.sub.conversationId] || '已绑其他窗口'
-                            : group.sub.routeMode === 'ephemeral'
-                              ? '自动新开'
-                              : '待绑定'}
-                        </span>
-                      </DropdownMenuItem>
-                    ) : null
-                  )
-                )}
+                            <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </div>
+                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] leading-tight text-muted-foreground">
+                            <span className="truncate">{windowTitle}</span>
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <RoleAvatar role="custom" size="lg" dashed dashedIcon="plus" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1">
+                            <span className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                              本窗口未承担角色
+                            </span>
+                            <ChevronDown className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          </div>
+                          <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
+                            点击选择角色
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </button>
+                </DropdownMenuTrigger>
 
-                <DropdownMenuSeparator />
+                <DropdownMenuContent
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  className="max-h-80 w-64 overflow-y-auto"
+                >
+                  <DropdownMenuLabel>切换本窗口角色</DropdownMenuLabel>
+                  {menuGroups.length === 0 ? (
+                    <DropdownMenuItem disabled>暂无其他可切换角色</DropdownMenuItem>
+                  ) : (
+                    menuGroups.map((group, idx) =>
+                      group.members ? (
+                        <React.Fragment key={group.sub.id}>
+                          {idx > 0 && <DropdownMenuSeparator />}
+                          <DropdownMenuLabel>{group.sub.name}</DropdownMenuLabel>
+                          {group.members.map((m) => (
+                            <DropdownMenuItem
+                              key={m.target.memberId}
+                              className="justify-between pl-4"
+                              onSelect={() => handleSelectTarget(m.target)}
+                            >
+                              <span className="truncate font-medium">{m.unit}</span>
+                              <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                                {m.statusHint}
+                              </span>
+                            </DropdownMenuItem>
+                          ))}
+                        </React.Fragment>
+                      ) : group.roleTarget ? (
+                        <DropdownMenuItem
+                          key={group.sub.id}
+                          className="justify-between"
+                          onSelect={() => handleSelectTarget(group.roleTarget!)}
+                        >
+                          <span className="truncate font-medium">{group.sub.name}</span>
+                          <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                            {group.sub.conversationId
+                              ? conversationTitles?.[group.sub.conversationId] || '已绑其他窗口'
+                              : group.sub.routeMode === 'ephemeral'
+                                ? '自动新开'
+                                : '待绑定'}
+                          </span>
+                        </DropdownMenuItem>
+                      ) : null
+                    )
+                  )}
 
-                {primary && currentTarget && (
-                  <>
-                    {primary.sub.role === 'control' && (
-                      <DropdownMenuItem
-                        className="justify-between"
-                        onSelect={() => onOpenHumanChannel(primary.sub)}
-                      >
-                        <span className="flex items-center gap-1.5">
-                          <MessageCircle className="h-3.5 w-3.5 text-muted-foreground" />
-                          <span>外部沟通渠道</span>
-                        </span>
-                        {primaryChannelHealth?.enabled ? (
-                          <span
-                            className={cn(
-                              'ml-2 flex max-w-[108px] items-center gap-1 text-[10px]',
-                              primaryChannelHealth.healthState === 'error'
-                                ? 'font-medium text-destructive'
-                                : 'text-muted-foreground'
-                            )}
-                          >
+                  <DropdownMenuSeparator />
+
+                  {primary && currentTarget && (
+                    <>
+                      {primary.sub.role === 'control' && (
+                        <DropdownMenuItem
+                          className="justify-between"
+                          onSelect={() => onOpenHumanChannel(primary.sub)}
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <MessageCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                            <span>外部沟通渠道</span>
+                          </span>
+                          {primaryChannelHealth?.enabled ? (
                             <span
                               className={cn(
-                                'h-1.5 w-1.5 shrink-0 rounded-full',
+                                'ml-2 flex max-w-[108px] items-center gap-1 text-[10px]',
                                 primaryChannelHealth.healthState === 'error'
-                                  ? 'bg-destructive'
-                                  : primaryChannelHealth.healthState === 'reconnecting'
-                                    ? 'bg-amber-500'
-                                    : 'bg-emerald-500'
+                                  ? 'font-medium text-destructive'
+                                  : 'text-muted-foreground'
                               )}
-                            />
-                            <span className="truncate font-mono">
-                              {primaryChannelHealth.healthState === 'error'
-                                ? '连接异常'
-                                : primaryChannelHealth.channelDisplay}
+                            >
+                              <span
+                                className={cn(
+                                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                                  primaryChannelHealth.healthState === 'error'
+                                    ? 'bg-destructive'
+                                    : primaryChannelHealth.healthState === 'reconnecting'
+                                      ? 'bg-amber-500'
+                                      : 'bg-emerald-500'
+                                )}
+                              />
+                              <span className="truncate font-mono">
+                                {primaryChannelHealth.healthState === 'error'
+                                  ? '连接异常'
+                                  : primaryChannelHealth.channelDisplay}
+                              </span>
                             </span>
-                          </span>
-                        ) : (
-                          <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                            未配置
-                          </span>
-                        )}
+                          ) : (
+                            <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                              未配置
+                            </span>
+                          )}
+                        </DropdownMenuItem>
+                      )}
+                      <DropdownMenuItem onSelect={() => onOpenRoleDetail(primary.sub)}>
+                        查看角色详情
                       </DropdownMenuItem>
-                    )}
-                    <DropdownMenuItem onSelect={() => onOpenRoleDetail(primary.sub)}>
-                      查看角色详情
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      className="text-destructive focus:text-destructive"
-                      onSelect={() => setPendingUnbind(currentTarget)}
-                    >
-                      解除绑定
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                  </>
-                )}
-
-                <DropdownMenuItem
-                  disabled={identifying}
-                  className="justify-between"
-                  onSelect={() => onIdentify()}
-                >
-                  <span>{identifying ? '重新识别中...' : '重新识别本窗口'}</span>
-                  {thisWindow.source === 'identified' && (
-                    <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
-                      识别于 {formatTimeAgo(thisWindow.identifiedAt)}
-                    </span>
+                      <DropdownMenuItem
+                        className="text-destructive focus:text-destructive"
+                        onSelect={() => setPendingUnbind(currentTarget)}
+                      >
+                        解除绑定
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                    </>
                   )}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+
+                  <DropdownMenuItem
+                    disabled={identifying}
+                    className="justify-between"
+                    onSelect={() => onIdentify()}
+                  >
+                    <span>{identifying ? '重新识别中...' : '重新识别本窗口'}</span>
+                    {thisWindow.source === 'identified' && (
+                      <span className="ml-2 shrink-0 text-[10px] text-muted-foreground">
+                        识别于 {formatTimeAgo(thisWindow.identifiedAt)}
+                      </span>
+                    )}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+
+              {primary && primaryChannelHealth?.enabled && (
+                <button
+                  type="button"
+                  onClick={() => onOpenHumanChannel(primary.sub)}
+                  title={`${primaryChannelHealth.providerLabel} ${primaryChannelHealth.channelDisplay} (${primaryChannelHealth.statusLabel})${primaryBotIdText ? ` | Bot ID: ${primaryBotIdText}` : ''}${primaryChannelHealth.errorText ? `: ${primaryChannelHealth.errorText}` : ''}`}
+                  aria-label={
+                    primaryChannelHealth.healthState === 'error'
+                      ? 'Slack 异常，点击打开渠道设置'
+                      : `Slack 渠道 ${primaryChannelHealth.channelDisplay}，点击打开渠道设置`
+                  }
+                  className={cn(
+                    'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    primaryChannelHealth.healthState === 'error'
+                      ? 'bg-destructive/10 text-destructive hover:bg-destructive/15'
+                      : 'text-foreground/80 hover:bg-muted'
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 shrink-0 rounded-full',
+                      primaryChannelHealth.healthState === 'error'
+                        ? 'bg-destructive'
+                        : primaryChannelHealth.healthState === 'reconnecting'
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    )}
+                  />
+                  <span className="max-w-[96px] truncate font-mono">
+                    {primaryChannelHealth.healthState === 'error'
+                      ? 'Slack 异常'
+                      : primaryChannelHealth.channelDisplay}
+                  </span>
+                </button>
+              )}
+            </div>
 
             {/* Right: Team Ready Role Icons + Gear Manager */}
             <div className="ml-auto flex shrink-0 items-center gap-1.5">

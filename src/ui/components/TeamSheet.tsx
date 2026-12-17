@@ -8,6 +8,7 @@ import type {
   SubscriptionConfig,
 } from '@/types';
 import {
+  buildMemberBindTarget,
   buildRoleBindTarget,
   getControlChannelHealth,
   getRoleReadiness,
@@ -52,6 +53,7 @@ interface TeamSheetProps {
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   onBindThisWindow: (to: BindWindowTarget) => Promise<void> | void;
+  onOpenBindDialog: (target: BindWindowTarget) => void;
   onOpenRoleDetail: (sub: SubscriptionConfig) => void;
   onOpenHumanChannel?: (sub: SubscriptionConfig) => void;
   onOpenCreateCustom: () => void;
@@ -77,6 +79,7 @@ export function TeamSheet({
   channelAccounts = [],
   channelAccountAvatars = {},
   onBindThisWindow,
+  onOpenBindDialog,
   onOpenRoleDetail,
   onOpenHumanChannel,
   onOpenCreateCustom,
@@ -225,6 +228,20 @@ export function TeamSheet({
                             onOpenChange(false);
                             if (sub.routeMode === 'per-role' && !thisWindowHasRole) {
                               void onBindThisWindow(buildRoleBindTarget(sub));
+                            } else if (sub.routeMode === 'per-role') {
+                              onOpenBindDialog(buildRoleBindTarget(sub));
+                            } else if (sub.routeMode === 'pool') {
+                              const pendingMember = (sub.poolMembers || []).find(
+                                (m) =>
+                                  m.enabled !== false &&
+                                  m.windowMode !== 'ephemeral' &&
+                                  !m.conversationId
+                              );
+                              if (pendingMember) {
+                                onOpenBindDialog(buildMemberBindTarget(sub, pendingMember));
+                              } else {
+                                onOpenRoleDetail(sub);
+                              }
                             } else {
                               onOpenRoleDetail(sub);
                             }

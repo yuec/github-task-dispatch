@@ -34,21 +34,30 @@ import {
 } from '@/components/ui/item';
 
 interface ActivityViewProps {
+  repo?: string;
   channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
-  onRetryChannelInbox?: (args: { id?: number; subscriptionId?: string }) => void;
+  onRetryChannelInbox?: (args: {
+    id?: number;
+    subscriptionId?: string;
+    subscriptionIds?: string[];
+    repo?: string;
+  }) => void;
   onDismissChannelInbox?: (id: number) => void;
+  onBindSubscription?: (subscriptionId: string) => void;
 }
 
 export function ActivityView({
+  repo = '',
   channelInboxItems = [],
   occupancies,
   dispatchLogs,
   onReleaseSlot,
   onRetryChannelInbox,
   onDismissChannelInbox,
+  onBindSubscription,
 }: ActivityViewProps) {
   const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
   const [visibleCount, setVisibleCount] = React.useState(20);
@@ -83,7 +92,19 @@ export function ActivityView({
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => onRetryChannelInbox({})}
+                onClick={() => {
+                  const subIds = Array.from(
+                    new Set(channelInboxItems.map((i) => i.subscription_id).filter(Boolean))
+                  );
+                  onRetryChannelInbox({
+                    ...(repo ? { repo } : {}),
+                    ...(subIds.length === 1
+                      ? { subscriptionId: subIds[0] }
+                      : subIds.length > 1
+                        ? { subscriptionIds: subIds }
+                        : {}),
+                  });
+                }}
                 className="shrink-0 bg-background"
               >
                 <RotateCcw className="h-3 w-3" />
@@ -130,6 +151,15 @@ export function ActivityView({
                     )}
                   </ItemContent>
                   <ItemActions>
+                    {item.status === 'waiting_target' && onBindSubscription && (
+                      <Button
+                        variant="default"
+                        size="xs"
+                        onClick={() => onBindSubscription(item.subscription_id)}
+                      >
+                        去绑定窗口
+                      </Button>
+                    )}
                     {onRetryChannelInbox && (
                       <Button
                         variant="ghost"

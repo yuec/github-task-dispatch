@@ -92,6 +92,8 @@ interface ChannelMessagesViewProps {
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onOpenTask: (repo: string, number: number) => void;
   onOpenChannelSettings: (subscriptionId: string, focus?: SlackDialogFocus) => void;
+  onOpenActivity?: () => void;
+  onBindSubscription?: (subscriptionId: string) => void;
   onStateUpdated: (next: AppState) => void;
 }
 
@@ -110,6 +112,8 @@ export function ChannelMessagesView({
   callUiTool,
   onOpenTask,
   onOpenChannelSettings,
+  onOpenActivity,
+  onBindSubscription,
   onStateUpdated,
 }: ChannelMessagesViewProps) {
   const { toast } = useToast();
@@ -172,9 +176,11 @@ export function ChannelMessagesView({
       setSelectedSubId('');
       return;
     }
-    setSelectedSubId((prev) =>
-      channelSubs.some((s) => s.id === prev) ? prev : channelSubs[0].id
-    );
+    setSelectedSubId((prev) => {
+      if (channelSubs.some((s) => s.id === prev)) return prev;
+      const readySub = channelSubs.find((s) => Boolean(s.humanChannel?.channelId));
+      return readySub ? readySub.id : channelSubs[0].id;
+    });
   }, [channelSubs]);
 
   React.useEffect(() => {
@@ -203,6 +209,7 @@ export function ChannelMessagesView({
     channelMeta.channelName || selectedSub?.humanChannel?.channelName || effectiveChannelId;
   const effectiveScopeGap =
     channelMeta.scopeGap || (selectedAccount ? channelScopeGaps[selectedAccount.id] || null : null);
+  const hasSelectedChannel = Boolean(effectiveChannelId);
 
   React.useEffect(() => {
     if (!requestedThread || !channelSubs.some((s) => s.id === requestedThread.subscriptionId)) {
@@ -338,7 +345,7 @@ export function ChannelMessagesView({
 
   const loadMessages = React.useCallback(
     async (refresh: boolean, showSkeleton = false) => {
-      if (!selectedSub) return null;
+      if (!selectedSub || !selectedSub.humanChannel?.channelId) return null;
       if (showSkeleton) setLoading(true);
       if (refresh) setRefreshing(true);
       try {
@@ -379,6 +386,14 @@ export function ChannelMessagesView({
   );
 
   React.useEffect(() => {
+    setChannelMeta({
+      channelId: selectedSub?.humanChannel?.channelId || '',
+      channelName: selectedSub?.humanChannel?.channelName || '',
+      scopeGap: null,
+    });
+  }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.channelName]);
+
+  React.useEffect(() => {
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
     setMessages([]);
@@ -386,7 +401,7 @@ export function ChannelMessagesView({
   }, [selectedSub?.id, debouncedQuery]);
 
   React.useEffect(() => {
-    if (!active || !selectedSub) return;
+    if (!active || !selectedSub || !selectedSub.humanChannel?.channelId) return;
     const chKey = `${selectedSub.id}::${selectedSub.humanChannel?.channelId || ''}`;
     void loadMessages(false, messages.length === 0).then((list) => {
       if (
@@ -445,6 +460,17 @@ export function ChannelMessagesView({
     [inboxItems, selectedSub]
   );
 
+  const waitingTargetInboxCount = React.useMemo(
+    () =>
+      inboxItems.filter(
+        (i) =>
+          selectedSub &&
+          i.subscription_id === selectedSub.id &&
+          i.status === 'waiting_target'
+      ).length,
+    [inboxItems, selectedSub]
+  );
+
   const openTasks = React.useMemo(
     () => tasks.filter((t) => t.state === 'open'),
     [tasks]
@@ -497,7 +523,9 @@ export function ChannelMessagesView({
             <SelectContent>
               {channelSubs.map((sub) => (
                 <SelectItem key={sub.id} value={sub.id}>
-                  {sub.unit} (#{sub.humanChannel?.channelName || sub.humanChannel?.channelId})
+                  {sub.humanChannel?.channelId
+                    ? `${sub.unit} (#${sub.humanChannel?.channelName || sub.humanChannel?.channelId})`
+                    : `${sub.unit} (待选频道)`}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -516,7 +544,7 @@ export function ChannelMessagesView({
               <MessageSquare className="h-3 w-3 text-primary" />
             )}
             <span className="max-w-[140px] truncate">
-              #{effectiveChannelName || '未选频道'}
+              {hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接'}
             </span>
           </Badge>
         )}
@@ -525,33 +553,39 @@ export function ChannelMessagesView({
           <Badge
             variant="outline"
             className="h-7 max-w-[130px] gap-1 px-2 font-mono text-[10px] font-normal text-muted-foreground"
-            title={`@${selectedAccount?.accountName || 'Bot'} | Bot ID: ${selectedBotId}${effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
+            title={`@${selectedAccount?.accountName || 'Bot'} | Bot ID: ${selectedBotId}${hasSelectedChannel && effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
           >
             <span className="truncate">Bot: {selectedBotId}</span>
           </Badge>
         )}
 
-        <div className="relative min-w-[120px] flex-1">
-          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="搜索消息、发送人或回复..."
-            className="h-7 pl-7 text-xs"
-          />
-        </div>
+        {hasSelectedChannel ? (
+          <>
+            <div className="relative min-w-[120px] flex-1">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="搜索消息、发送人或回复..."
+                className="h-7 pl-7 text-xs"
+              />
+            </div>
 
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          disabled={refreshing}
-          onClick={() => void loadMessages(true, false)}
-          title="从 Slack 同步最新消息"
-        >
-          <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
-          <span>刷新</span>
-        </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={refreshing}
+              onClick={() => void loadMessages(true, false)}
+              title="从 Slack 同步最新消息"
+            >
+              <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
+              <span>刷新</span>
+            </Button>
+          </>
+        ) : (
+          <div className="flex-1" />
+        )}
 
         <Button
           type="button"
@@ -567,7 +601,10 @@ export function ChannelMessagesView({
       </div>
 
       {/* Conditional warning banners */}
-      {(syncWarning || failedInboxCount > 0 || missingFileScopes.length > 0) && (
+      {(syncWarning ||
+        failedInboxCount > 0 ||
+        waitingTargetInboxCount > 0 ||
+        missingFileScopes.length > 0) && (
         <div className="shrink-0 space-y-1.5 border-b border-border bg-background px-3 py-2">
           {missingFileScopes.length > 0 && (
             <Alert variant="warning" className="py-2">
@@ -590,8 +627,44 @@ export function ChannelMessagesView({
           {failedInboxCount > 0 && (
             <Alert variant="destructive" className="py-2">
               <AlertCircle />
-              <AlertDescription>
-                当前频道有 {failedInboxCount} 条入站指令派发失败或被防循环拦截，请在列表内查看状态标签
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  当前频道有 {failedInboxCount} 条入站指令派发失败或被防循环拦截，可前往活动面板重试或忽略
+                </span>
+                {onOpenActivity && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => onOpenActivity()}
+                  >
+                    前往活动与运行
+                  </Button>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+          {waitingTargetInboxCount > 0 && selectedSub && (
+            <Alert variant="warning" className="py-2">
+              <AlertCircle />
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  有 {waitingTargetInboxCount} 条入站消息正在等待「{selectedSub.name}」绑定接收窗口
+                </span>
+                {(onBindSubscription || onOpenActivity) && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      onBindSubscription
+                        ? onBindSubscription(selectedSub.id)
+                        : onOpenActivity?.()
+                    }
+                  >
+                    去绑定窗口
+                  </Button>
+                )}
               </AlertDescription>
             </Alert>
           )}
@@ -606,7 +679,22 @@ export function ChannelMessagesView({
 
       {/* Message Feed */}
       <div ref={feedScrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
-        {loading && messages.length === 0 ? (
+        {!hasSelectedChannel ? (
+          <EmptyState
+            icon={<MessageSquare className="h-7 w-7" />}
+            title="尚未选择目标频道"
+            description="已连接 Slack 机器人，选择目标频道或创建专属私有频道后即可收发消息与接收提醒。"
+            action={
+              <Button
+                type="button"
+                size="xs"
+                onClick={() => onOpenChannelSettings(selectedSub.id, 'channel')}
+              >
+                选择目标频道
+              </Button>
+            }
+          />
+        ) : loading && messages.length === 0 ? (
           <div className="space-y-2.5">
             <Skeleton className="h-16 w-full" />
             <Skeleton className="h-16 w-full" />
@@ -669,6 +757,8 @@ export function ChannelMessagesView({
                         })
                       }
                       onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
+                      onOpenActivity={onOpenActivity}
+                      onBindSubscription={onBindSubscription}
                     />
                   ))}
                 </ItemGroup>
@@ -718,6 +808,8 @@ export function ChannelMessagesView({
           onOpenTask(r, num);
         }}
         onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
+        onOpenActivity={onOpenActivity}
+        onBindSubscription={onBindSubscription}
         onStateUpdated={onStateUpdated}
         callUiTool={callUiTool}
       />

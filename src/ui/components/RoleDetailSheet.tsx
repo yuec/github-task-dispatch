@@ -283,7 +283,9 @@ export function RoleDetailSheet({
                                   })
                                 }
                               >
-                                更换
+                                {sub.routeMode === 'per-role' && !sub.conversationId
+                                  ? '绑定'
+                                  : '更换'}
                               </Button>
                               {sub.routeMode === 'per-role' && Boolean(sub.conversationId) && (
                                 <Button

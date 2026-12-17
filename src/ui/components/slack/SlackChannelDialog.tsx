@@ -227,6 +227,10 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                       <BotConnectStep
                         ctl={ctl}
                         onConnected={(id) => {
+                          if (id === ctl.accountId) {
+                            ctl.setEditing(null);
+                            return;
+                          }
                           void ctl.applyConfig({ accountId: id });
                           ctl.setEditing('channel');
                         }}

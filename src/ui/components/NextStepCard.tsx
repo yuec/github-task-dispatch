@@ -1,6 +1,15 @@
 import { AlertCircle, Sparkles } from 'lucide-react';
-import type { BindingWaitState, PoolMemberConfig, SubscriptionConfig } from '@/types';
-import { computeSetupProgress } from '@/lib/status';
+import type {
+  BindingWaitState,
+  BindWindowTarget,
+  PoolMemberConfig,
+  SubscriptionConfig,
+} from '@/types';
+import {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  computeSetupProgress,
+} from '@/lib/status';
 import { Spinner } from '@/components/ui/spinner';
 
 interface NextStepCardProps {
@@ -11,7 +20,7 @@ interface NextStepCardProps {
   busy?: boolean;
   onBindRole: (sub: SubscriptionConfig) => void;
   onBindMember: (sub: SubscriptionConfig, member: PoolMemberConfig) => void;
-  onOpenRole: (sub: SubscriptionConfig) => void;
+  onOpenBindDialog: (target: BindWindowTarget) => void;
 }
 
 export function NextStepCard({
@@ -22,7 +31,7 @@ export function NextStepCard({
   busy = false,
   onBindRole,
   onBindMember,
-  onOpenRole,
+  onOpenBindDialog,
 }: NextStepCardProps) {
   const progress = computeSetupProgress(subscriptions, dispatchEnabled, bindingWait);
   if (progress.isComplete || !progress.nextAction) {
@@ -60,7 +69,13 @@ export function NextStepCard({
         <button
           type="button"
           disabled={busy}
-          onClick={() => onOpenRole(action.sub)}
+          onClick={() =>
+            onOpenBindDialog(
+              action.kind === 'bind_role'
+                ? buildRoleBindTarget(action.sub)
+                : buildMemberBindTarget(action.sub, action.member)
+            )
+          }
           className="shrink-0 cursor-pointer font-medium text-primary hover:underline disabled:opacity-50"
         >
           去设置 &gt;

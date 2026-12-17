@@ -228,7 +228,7 @@ export function useSlackChannelController({
           : 'manage'
         : 'setup'
     );
-    setSetupStep(0);
+    setSetupStep(initialFocus === 'channel' && nextAcctId ? 1 : 0);
     setEditing(
       isConfigured
         ? initialFocus === 'channel'

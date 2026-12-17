@@ -79,7 +79,10 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                       {a.tokenMask ? ` | ${a.tokenMask}` : ''}
                     </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div
+                    className="flex shrink-0 items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     {isSelected && <Check className="h-3.5 w-3.5 text-primary" />}
                     {!isSelected && (
                       <AlertDialog>
@@ -90,11 +93,12 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                             size="icon"
                             className="h-6 w-6 text-destructive hover:bg-destructive/10"
                             title="移除该凭证"
+                            onClick={(e) => e.stopPropagation()}
                           >
                             <Trash2 className="h-3 w-3" />
                           </Button>
                         </AlertDialogTrigger>
-                        <AlertDialogContent>
+                        <AlertDialogContent onClick={(e) => e.stopPropagation()}>
                           <AlertDialogHeader>
                             <AlertDialogTitle>确认移除该渠道凭证？</AlertDialogTitle>
                             <AlertDialogDescription>

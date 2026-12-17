@@ -23,6 +23,7 @@ interface LocalConvItem {
 
 interface WindowBindDialogProps {
   target: BindWindowTarget | null;
+  currentWindowOccupiedBy?: string;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onClose: () => void;
   onBindCurrent: (target: BindWindowTarget) => void;
@@ -32,6 +33,7 @@ interface WindowBindDialogProps {
 
 export function WindowBindDialog({
   target,
+  currentWindowOccupiedBy = '',
   callUiTool,
   onClose,
   onBindCurrent,
@@ -47,11 +49,15 @@ export function WindowBindDialog({
   const [manualId, setManualId] = React.useState('');
   const [busyAction, setBusyAction] = React.useState(false);
 
+  const latestOccupiedByRef = React.useRef(currentWindowOccupiedBy);
+  latestOccupiedByRef.current = currentWindowOccupiedBy;
+
   React.useEffect(() => {
     if (!target) return;
     let cancelled = false;
     const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
-    setChoice(isEphemDefault ? 'ephemeral' : 'current');
+    const occupied = Boolean(latestOccupiedByRef.current);
+    setChoice(isEphemDefault ? 'ephemeral' : occupied ? 'existing' : 'current');
     setSelectedConvId(target.currentConvId || '');
     setShowManual(false);
     setManualId('');
@@ -122,11 +128,20 @@ export function WindowBindDialog({
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
                     <span>当前对话</span>
-                    <Badge variant="success">推荐</Badge>
+                    {currentWindowOccupiedBy ? (
+                      <Badge variant="warning">已占用</Badge>
+                    ) : (
+                      <Badge variant="success">推荐</Badge>
+                    )}
                   </div>
                   <p className="text-[11px] text-muted-foreground">
                     向当前正在打开的左侧对话发送自动握手指令并绑定
                   </p>
+                  {currentWindowOccupiedBy && (
+                    <p className="pt-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      当前对话正由 {currentWindowOccupiedBy} 占用，选择后将替换为 {target.label}
+                    </p>
+                  )}
                 </div>
               </RadioCard>
 

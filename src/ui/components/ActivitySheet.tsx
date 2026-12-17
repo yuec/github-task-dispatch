@@ -12,40 +12,55 @@ import {
 interface ActivitySheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  repo?: string;
   channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
-  onRetryChannelInbox?: (args: { id?: number; subscriptionId?: string }) => void;
+  onRetryChannelInbox?: (args: {
+    id?: number;
+    subscriptionId?: string;
+    subscriptionIds?: string[];
+    repo?: string;
+  }) => void;
   onDismissChannelInbox?: (id: number) => void;
+  onBindSubscription?: (subscriptionId: string) => void;
 }
 
 export function ActivitySheet({
   open,
   onOpenChange,
+  repo = '',
   channelInboxItems = [],
   occupancies,
   dispatchLogs,
   onReleaseSlot,
   onRetryChannelInbox,
   onDismissChannelInbox,
+  onBindSubscription,
 }: ActivitySheetProps) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent>
         <SheetHeader>
           <SheetTitle>活动与运行</SheetTitle>
-          <SheetDescription>未送达的渠道告警、活跃槽位占用与近期派发记录。</SheetDescription>
+          <SheetDescription>
+            {repo
+              ? `${repo} 的未送达渠道告警、活跃槽位占用与近期派发记录。`
+              : '未送达的渠道告警、活跃槽位占用与近期派发记录。'}
+          </SheetDescription>
         </SheetHeader>
 
         <SheetBody>
           <ActivityView
+            repo={repo}
             channelInboxItems={channelInboxItems}
             occupancies={occupancies}
             dispatchLogs={dispatchLogs}
             onReleaseSlot={onReleaseSlot}
             onRetryChannelInbox={onRetryChannelInbox}
             onDismissChannelInbox={onDismissChannelInbox}
+            onBindSubscription={onBindSubscription}
           />
         </SheetBody>
       </SheetContent>

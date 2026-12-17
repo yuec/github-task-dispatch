@@ -55,6 +55,7 @@ import {
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { applyRepoPreset, initFactoryRepository } from '../shared/factory-init.mjs';
 import {
+  checkGhAuth,
   listAccessibleRepos,
   postGitHubComment,
   syncRepo,
@@ -74,6 +75,7 @@ import {
   connectRepoSmart,
   importFactoryConfig,
   pickLocalDirectory,
+  rememberRepoLocalPath,
 } from '../shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -719,13 +721,40 @@ registerUiAction(
     },
     _meta: APP_ONLY_META,
   },
-  async (args) => {
+  async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const { config: nextCfg } = upsertRepo(cfg, args);
+    let localPathPatch = {};
+    if (args.localPath !== undefined) {
+      const trimmed = String(args.localPath).trim();
+      if (trimmed) {
+        let isValidDir = false;
+        try {
+          isValidDir = fs.existsSync(trimmed) && fs.statSync(trimmed).isDirectory();
+        } catch {
+          isValidDir = false;
+        }
+        if (!isValidDir) {
+          throw new Error(`本地目录不存在或不是有效文件夹: ${trimmed}`);
+        }
+      }
+      localPathPatch = { localPath: trimmed };
+    }
+    const { config: nextCfg, repo: savedRepo } = upsertRepo(cfg, {
+      ...args,
+      ...localPathPatch,
+    });
     const saved = saveConfig(nextCfg);
-    const workspaceContext = await detectWorkspaceContext(db);
-    return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+    if (savedRepo?.localPath) {
+      rememberRepoLocalPath(db, savedRepo.repo, savedRepo.localPath);
+    }
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      state: buildUiState(db, saved, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
   }
 );
 
@@ -804,6 +833,9 @@ registerUiAction(
     const convId = extractCallConversationId(extra);
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
+    const prevSubIds = (cfg.subscriptions || [])
+      .filter((s) => s.repo === slug)
+      .map((s) => s.id);
     const authLogin = db.getKv('gh_auth_cache', null)?.login || '';
     const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { extra });
     const res = applyRepoPreset(cfg, {
@@ -813,6 +845,18 @@ registerUiAction(
       authLogin,
       replaceExisting: Boolean(args.replaceExisting),
     });
+    if (args.replaceExisting) {
+      const nextSubIds = new Set(
+        (res.config?.subscriptions || [])
+          .filter((s) => s.repo === slug)
+          .map((s) => s.id)
+      );
+      for (const oldSubId of prevSubIds) {
+        if (!nextSubIds.has(oldSubId)) {
+          db.deleteSubscriptionData(oldSubId);
+        }
+      }
+    }
     return jsonToolResponse({
       presetResult: {
         preset: res.preset,
@@ -847,6 +891,9 @@ registerUiAction(
     const convId = extractCallConversationId(extra);
     let workspaceContext = await detectWorkspaceContext(db, { extra });
     const slug = normalizeRepoSlug(args.repo);
+    const prevSubIds = (cfg.subscriptions || [])
+      .filter((s) => s.repo === slug)
+      .map((s) => s.id);
     const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
       db,
       cfg,
@@ -873,6 +920,18 @@ registerUiAction(
     }
 
     const nextCfg = res.config || cfg;
+    if (!args.dryRun && args.replaceExisting) {
+      const nextSubIds = new Set(
+        (nextCfg.subscriptions || [])
+          .filter((s) => s.repo === slug)
+          .map((s) => s.id)
+      );
+      for (const oldSubId of prevSubIds) {
+        if (!nextSubIds.has(oldSubId)) {
+          db.deleteSubscriptionData(oldSubId);
+        }
+      }
+    }
     return jsonToolResponse({
       initResult: res,
       state: buildUiState(db, nextCfg, { currentConversationId: convId, workspaceContext }),
@@ -1143,6 +1202,35 @@ registerUiAction(
   async () => {
     const repos = await listAccessibleRepos({ limit: 30 });
     return jsonToolResponse({ repos });
+  }
+);
+
+registerUiAction(
+  'ui_check_health',
+  {
+    title: 'UI Check Runtime Health',
+    description: 'App-only live health re-check for gh CLI auth and Sidecar heartbeat.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async (_args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const nowMs = Date.now();
+    const auth = await checkGhAuth();
+    db.setKv('gh_auth_cache', { ...auth, checkedAt: nowMs }, nowMs);
+    const sidecar = getSidecarHealth(db);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const conversationTitles = await resolveConversationTitles(db);
+    return jsonToolResponse({
+      sidecar,
+      auth,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+        conversationTitles,
+      }),
+    });
   }
 );
 
@@ -1587,18 +1675,55 @@ registerUiAction(
     inputSchema: {
       id: z.number().optional(),
       subscriptionId: z.string().optional(),
+      subscriptionIds: z.array(z.string()).optional(),
+      repo: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
+    const singleSubId = String(args?.subscriptionId || '').trim();
+    const hasRepoFilter = Boolean(String(args?.repo || '').trim());
+    const hasSubIdsFilter = args?.subscriptionIds !== undefined;
+    let scopedSubIds;
+    if (!singleSubId && (hasSubIdsFilter || hasRepoFilter)) {
+      let repoSubIds = null;
+      if (hasRepoFilter) {
+        const slug = normalizeRepoSlug(args.repo);
+        repoSubIds = slug
+          ? (cfg.subscriptions || [])
+              .filter((s) => s.repo === slug)
+              .map((s) => s.id)
+          : [];
+      }
+      let explicitSubIds = null;
+      if (hasSubIdsFilter) {
+        explicitSubIds = Array.from(
+          new Set(
+            (Array.isArray(args.subscriptionIds) ? args.subscriptionIds : [])
+              .map((s) => String(s || '').trim())
+              .filter(Boolean)
+          )
+        );
+      }
+      if (repoSubIds !== null && explicitSubIds !== null) {
+        const repoSet = new Set(repoSubIds);
+        scopedSubIds = explicitSubIds.filter((id) => repoSet.has(id));
+      } else if (repoSubIds !== null) {
+        scopedSubIds = repoSubIds;
+      } else {
+        scopedSubIds = explicitSubIds || [];
+      }
+    }
     const resetCount = db.resetChannelInboxForRetry({
       id: args?.id,
-      subscriptionId: args?.subscriptionId || '',
+      subscriptionId: singleSubId,
+      ...(scopedSubIds !== undefined ? { subscriptionIds: scopedSubIds } : {}),
     });
     const drainResult = await drainChannelInbox(db, cfg, {
-      subscriptionId: args?.subscriptionId || '',
+      subscriptionId: singleSubId,
+      ...(scopedSubIds !== undefined ? { subscriptionIds: scopedSubIds } : {}),
     }).catch((err) => ({
       dispatchedCount: 0,
       failedCount: 1,
