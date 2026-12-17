@@ -1721,7 +1721,15 @@ export class DispatchDb {
     return inserted;
   }
 
-  listChannelMessages({ subscriptionId, provider = '', channelId = '', threadId = '', limit = 40 } = {}) {
+  listChannelMessages({
+    subscriptionId,
+    provider = '',
+    channelId = '',
+    threadId = '',
+    limit = 40,
+    topLevelOnly = false,
+    query = '',
+  } = {}) {
     const where = ['subscription_id = ?'];
     const params = [subscriptionId];
     if (provider) {
@@ -1735,6 +1743,28 @@ export class DispatchDb {
     if (threadId) {
       where.push('(thread_id = ? OR message_id = ?)');
       params.push(threadId, threadId);
+    } else if (topLevelOnly) {
+      where.push("(thread_id = '' OR thread_id = message_id)");
+    }
+    const q = String(query || '').trim().toLowerCase();
+    if (q) {
+      const pattern = `%${q.replace(/[%_\\]/g, '\\$&')}%`;
+      if (!threadId && topLevelOnly) {
+        where.push(
+          `(LOWER(text) LIKE ? ESCAPE '\\' OR LOWER(sender_name) LIKE ? ESCAPE '\\' OR EXISTS (` +
+            `SELECT 1 FROM channel_messages r ` +
+            `WHERE r.subscription_id = channel_messages.subscription_id ` +
+            `AND r.provider = channel_messages.provider ` +
+            `AND r.channel_id = channel_messages.channel_id ` +
+            `AND r.thread_id = channel_messages.message_id ` +
+            `AND (LOWER(r.text) LIKE ? ESCAPE '\\' OR LOWER(r.sender_name) LIKE ? ESCAPE '\\')` +
+            `))`
+        );
+        params.push(pattern, pattern, pattern, pattern);
+      } else {
+        where.push("(LOWER(text) LIKE ? ESCAPE '\\' OR LOWER(sender_name) LIKE ? ESCAPE '\\')");
+        params.push(pattern, pattern);
+      }
     }
     const maxLimit = Math.max(1, Math.min(200, Number(limit) || 40));
     params.push(maxLimit);
@@ -1752,6 +1782,37 @@ export class DispatchDb {
       raw: parseJsonSafe(r.raw_json, {}),
       attachments: parseJsonSafe(r.attachments_json, []),
     }));
+  }
+
+  getChannelThreadReplyCounts(subscriptionId, provider = '', channelId = '') {
+    const where = ['subscription_id = ?', "thread_id != ''", 'thread_id != message_id'];
+    const params = [subscriptionId];
+    if (provider) {
+      where.push('provider = ?');
+      params.push(provider);
+    }
+    if (channelId) {
+      where.push('channel_id = ?');
+      params.push(channelId);
+    }
+    const rows = this.conn
+      .prepare(
+        `SELECT thread_id, COUNT(*) AS cnt, MAX(created_at_ms) AS latest_at_ms
+         FROM channel_messages
+         WHERE ${where.join(' AND ')}
+         GROUP BY thread_id`
+      )
+      .all(...params);
+    const counts = {};
+    for (const row of rows) {
+      const tid = String(row.thread_id || '').trim();
+      if (!tid) continue;
+      counts[tid] = {
+        count: Number(row.cnt || 0),
+        latestAtMs: Number(row.latest_at_ms || 0),
+      };
+    }
+    return counts;
   }
 
   findChannelAttachment(subscriptionId, fileId, { provider = '', channelId = '', messageId = '' } = {}) {

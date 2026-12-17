@@ -11,6 +11,7 @@ import {
 } from './attachment-cache.mjs';
 import { getChannelProvider } from './registry.mjs';
 import { getChannelSecret } from './secret-store.mjs';
+import { readOutgoingFiles } from './outgoing-files.mjs';
 
 export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
@@ -1464,14 +1465,20 @@ export async function sendControlChannelMessage(
   cfg,
   {
     subscriptionId,
-    text,
+    text = '',
     channelId = '',
     threadId = '',
     repo = '',
     issueNumber = null,
+    files = [],
+    filePaths = [],
+    pollDelaysMs,
+    allowLocalTestServer = false,
+    allowedHosts = [],
     source = 'agent_sent',
     dryRun = false,
     fetchFn,
+    sleepFn,
     secretsPath = '',
   } = {}
 ) {
@@ -1487,8 +1494,14 @@ export async function sendControlChannelMessage(
   if (!targetChannel) {
     throw new Error('Target channelId is not configured');
   }
+  const outgoingFiles =
+    Array.isArray(files) && files.length > 0
+      ? files
+      : Array.isArray(filePaths) && filePaths.length > 0
+        ? readOutgoingFiles(filePaths)
+        : [];
   const cleanText = String(text || '').trim();
-  if (!cleanText) {
+  if (!cleanText && outgoingFiles.length === 0) {
     throw new Error('Message text cannot be empty');
   }
 
@@ -1526,6 +1539,11 @@ export async function sendControlChannelMessage(
       provider: provider.id,
       channelId: targetChannel,
       threadId: effectiveThreadId,
+      ...(outgoingFiles.length > 0
+        ? {
+            files: outgoingFiles.map((f) => ({ name: f.name, size: f.bytes.length })),
+          }
+        : {}),
       ...(num > 0
         ? {
             repo: resolvedRepo,
@@ -1547,11 +1565,17 @@ export async function sendControlChannelMessage(
     text: cleanText,
     threadId: effectiveThreadId,
     knownUsers,
+    files: outgoingFiles,
+    pollDelaysMs,
+    allowLocalTestServer,
+    allowedHosts,
     fetchFn,
+    sleepFn,
   });
 
   const resolvedChannel = sent.channelId || targetChannel;
   const resolvedThreadId = String(sent.threadId || effectiveThreadId || '').trim();
+  const resolvedAttachments = Array.isArray(sent.attachments) ? sent.attachments : [];
   const anchorThreadId =
     num > 0 ? String(sent.threadId || effectiveThreadId || sent.messageId || '').trim() : '';
 
@@ -1568,6 +1592,7 @@ export async function sendControlChannelMessage(
         isBot: true,
         direction: 'outbound',
         text: cleanText,
+        attachments: resolvedAttachments,
         createdAtMs: Date.now(),
         raw: { source: String(source || 'agent_sent') },
       },
@@ -1587,10 +1612,12 @@ export async function sendControlChannelMessage(
 
   return {
     ok: true,
+    pending: Boolean(sent?.pending),
     provider: provider.id,
     channelId: resolvedChannel,
     messageId: sent.messageId || '',
     threadId: resolvedThreadId,
+    attachments: resolvedAttachments,
     ...(num > 0
       ? {
           repo: resolvedRepo,
@@ -1836,6 +1863,8 @@ export async function readControlChannelHistory(
     channelId = '',
     threadId = '',
     limit = 30,
+    topLevelOnly = false,
+    query = '',
     refresh = true,
     fetchFn,
     secretsPath = '',
@@ -1865,6 +1894,8 @@ export async function readControlChannelHistory(
         channelId: targetChannel,
         threadId,
         limit,
+        db,
+        accountId: ch.accountId,
         fetchFn,
       });
       if (db && threadMsgs.length > 0) {
@@ -1882,6 +1913,8 @@ export async function readControlChannelHistory(
       channelId: targetChannel,
       oldestCursor: '',
       limit,
+      db,
+      accountId: ch.accountId,
       fetchFn,
     });
     const fetched = Array.isArray(res?.messages) ? res.messages : [];
@@ -1903,6 +1936,8 @@ export async function readControlChannelHistory(
         channelId: targetChannel,
         threadId,
         limit,
+        topLevelOnly,
+        query,
       })
     : [];
 

@@ -1,0 +1,744 @@
+import * as React from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  MessageSquare,
+  RefreshCw,
+  Search,
+  Settings2,
+  ShieldAlert,
+} from 'lucide-react';
+import type {
+  AppState,
+  ChannelAccountConfig,
+  ChannelAttachmentItem,
+  ChannelAttachmentPreview,
+  ChannelInboxItem,
+  ChannelMessageItem,
+  ChannelUserItem,
+  SlackScopeGap,
+  SubscriptionConfig,
+  TaskItem,
+} from '@/types';
+import { cn } from '@/lib/utils';
+import {
+  ChannelComposer,
+  ChannelMessageRow,
+  ChannelThreadSheet,
+  formatFileSize,
+} from '@/components/ChannelMessageShared';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { EmptyState } from '@/components/ui/empty';
+import { Input } from '@/components/ui/input';
+import { ItemGroup } from '@/components/ui/item';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Separator } from '@/components/ui/separator';
+import { Skeleton } from '@/components/ui/skeleton';
+import { useToast } from '@/components/ui/toaster';
+
+const AUTO_IMAGE_PREVIEW_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_CONCURRENT_ATTACHMENT_LOADS = 2;
+
+function formatDateGroupLabel(ms: number): string {
+  if (!ms) return '更早';
+  const target = new Date(ms);
+  if (Number.isNaN(target.getTime())) return '更早';
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfTarget = new Date(
+    target.getFullYear(),
+    target.getMonth(),
+    target.getDate()
+  ).getTime();
+  const diffDays = Math.round((startOfToday - startOfTarget) / 86_400_000);
+  if (diffDays === 0) return '今天';
+  if (diffDays === 1) return '昨天';
+  const y = target.getFullYear();
+  const m = String(target.getMonth() + 1).padStart(2, '0');
+  const d = String(target.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+interface ChannelMessagesViewProps {
+  repo: string;
+  subscriptions: SubscriptionConfig[];
+  channelAccounts: ChannelAccountConfig[];
+  channelScopeGaps: Record<string, SlackScopeGap>;
+  inboxItems: ChannelInboxItem[];
+  tasks: TaskItem[];
+  active: boolean;
+  requestedThread?: { subscriptionId: string; channelId: string; threadId: string } | null;
+  onConsumeRequestedThread?: () => void;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onOpenTask: (repo: string, number: number) => void;
+  onOpenChannelSettings: (subscriptionId: string) => void;
+  onStateUpdated: (next: AppState) => void;
+}
+
+export function ChannelMessagesView({
+  repo,
+  subscriptions,
+  channelAccounts,
+  channelScopeGaps,
+  inboxItems,
+  tasks,
+  active,
+  requestedThread = null,
+  onConsumeRequestedThread,
+  callUiTool,
+  onOpenTask,
+  onOpenChannelSettings,
+  onStateUpdated,
+}: ChannelMessagesViewProps) {
+  const { toast } = useToast();
+  const [selectedSubId, setSelectedSubId] = React.useState<string>('');
+  const [searchInput, setSearchInput] = React.useState<string>('');
+  const [debouncedQuery, setDebouncedQuery] = React.useState<string>('');
+  const [messages, setMessages] = React.useState<ChannelMessageItem[]>([]);
+  const [knownUsers, setKnownUsers] = React.useState<ChannelUserItem[]>([]);
+  const [channelMeta, setChannelMeta] = React.useState<{
+    channelId: string;
+    channelName: string;
+    scopeGap: SlackScopeGap | null;
+  }>({ channelId: '', channelName: '', scopeGap: null });
+  const [loading, setLoading] = React.useState<boolean>(false);
+  const [refreshing, setRefreshing] = React.useState<boolean>(false);
+  const [syncWarning, setSyncWarning] = React.useState<string>('');
+
+  const [previews, setPreviews] = React.useState<Record<string, ChannelAttachmentPreview>>({});
+  const previewsRef = React.useRef<Record<string, ChannelAttachmentPreview>>({});
+  previewsRef.current = previews;
+
+  const [activeThread, setActiveThread] = React.useState<{
+    subscriptionId: string;
+    channelId: string;
+    channelName: string;
+    threadId: string;
+  } | null>(null);
+  const [lightbox, setLightbox] = React.useState<{
+    att: ChannelAttachmentItem;
+    message: ChannelMessageItem;
+  } | null>(null);
+  const [copiedLightboxPath, setCopiedLightboxPath] = React.useState(false);
+
+  const feedScrollRef = React.useRef<HTMLDivElement | null>(null);
+  const wasNearBottomRef = React.useRef<boolean>(true);
+  const prevLastMsgIdRef = React.useRef<string>('');
+  const initialSyncedChannelsRef = React.useRef<Set<string>>(new Set());
+
+  const loadQueueRef = React.useRef<
+    Array<{
+      subscriptionId: string;
+      att: ChannelAttachmentItem;
+      msg: ChannelMessageItem;
+      refresh: boolean;
+    }>
+  >([]);
+  const inFlightIdsRef = React.useRef<Set<string>>(new Set());
+  const inFlightCountRef = React.useRef<number>(0);
+
+  const channelSubs = React.useMemo(
+    () =>
+      subscriptions.filter((s) =>
+        Boolean(s.humanChannel?.enabled && s.humanChannel?.provider && s.humanChannel?.accountId)
+      ),
+    [subscriptions]
+  );
+
+  React.useEffect(() => {
+    if (channelSubs.length === 0) {
+      setSelectedSubId('');
+      return;
+    }
+    setSelectedSubId((prev) =>
+      channelSubs.some((s) => s.id === prev) ? prev : channelSubs[0].id
+    );
+  }, [channelSubs]);
+
+  React.useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(searchInput.trim()), 280);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const selectedSub = React.useMemo(
+    () => channelSubs.find((s) => s.id === selectedSubId) || channelSubs[0] || null,
+    [channelSubs, selectedSubId]
+  );
+
+  const selectedAccount = React.useMemo(() => {
+    const acctId = selectedSub?.humanChannel?.accountId || '';
+    return channelAccounts.find((a) => a.id === acctId) || null;
+  }, [channelAccounts, selectedSub]);
+
+  const effectiveChannelId =
+    channelMeta.channelId || selectedSub?.humanChannel?.channelId || '';
+  const effectiveChannelName =
+    channelMeta.channelName || selectedSub?.humanChannel?.channelName || effectiveChannelId;
+  const effectiveScopeGap =
+    channelMeta.scopeGap || (selectedAccount ? channelScopeGaps[selectedAccount.id] || null : null);
+
+  React.useEffect(() => {
+    if (!requestedThread || !channelSubs.some((s) => s.id === requestedThread.subscriptionId)) {
+      return;
+    }
+    const targetSub = channelSubs.find((s) => s.id === requestedThread.subscriptionId)!;
+    setSelectedSubId(targetSub.id);
+    setActiveThread({
+      subscriptionId: targetSub.id,
+      channelId: requestedThread.channelId || targetSub.humanChannel?.channelId || '',
+      channelName:
+        targetSub.humanChannel?.channelName ||
+        requestedThread.channelId ||
+        targetSub.humanChannel?.channelId ||
+        '',
+      threadId: requestedThread.threadId,
+    });
+    onConsumeRequestedThread?.();
+  }, [requestedThread, channelSubs, onConsumeRequestedThread]);
+
+  const drainAttachmentQueue = React.useCallback(() => {
+    while (
+      inFlightCountRef.current < MAX_CONCURRENT_ATTACHMENT_LOADS &&
+      loadQueueRef.current.length > 0
+    ) {
+      const nextJob = loadQueueRef.current.shift()!;
+      const fileId = nextJob.att.id;
+      if (inFlightIdsRef.current.has(fileId)) continue;
+      inFlightIdsRef.current.add(fileId);
+      inFlightCountRef.current += 1;
+
+      setPreviews((prev) => ({
+        ...prev,
+        [fileId]: {
+          ...(prev[fileId] || { fileId }),
+          fileId,
+          loading: true,
+          error: undefined,
+        },
+      }));
+
+      void callUiTool('ui_channel_read_attachment', {
+        subscriptionId: nextJob.subscriptionId,
+        fileId,
+        channelId: nextJob.msg.channel_id,
+        messageId: nextJob.msg.message_id,
+        refresh: nextJob.refresh,
+      })
+        .then((res) => {
+          if (res?.missingScope) {
+            setPreviews((prev) => ({
+              ...prev,
+              [fileId]: {
+                fileId,
+                loading: false,
+                loaded: true,
+                missingScope: true,
+                error: res.error || '缺少 files:read 权限',
+              },
+            }));
+            return;
+          }
+          setPreviews((prev) => ({
+            ...prev,
+            [fileId]: {
+              fileId,
+              loading: false,
+              loaded: true,
+              name: res?.name || nextJob.att.name,
+              mimeType: res?.mimeType || nextJob.att.mimeType,
+              size: Number(res?.size ?? nextJob.att.size ?? 0),
+              isImage: Boolean(res?.isImage ?? nextJob.att.isImage),
+              localPath: res?.localPath || '',
+              inlineImage: Boolean(res?.inlineImage),
+              dataUrl: res?.dataUrl || '',
+              tooLarge: Boolean(nextJob.att.isImage && !res?.inlineImage),
+            },
+          }));
+        })
+        .catch((err: any) => {
+          setPreviews((prev) => ({
+            ...prev,
+            [fileId]: {
+              fileId,
+              loading: false,
+              loaded: true,
+              error: err?.message || '下载附件失败',
+            },
+          }));
+        })
+        .finally(() => {
+          inFlightIdsRef.current.delete(fileId);
+          inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+          drainAttachmentQueue();
+        });
+    }
+  }, [callUiTool]);
+
+  const handleLoadAttachment = React.useCallback(
+    (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh = false) => {
+      if (!selectedSub || !att?.id) return;
+      if (!refresh && inFlightIdsRef.current.has(att.id)) return;
+      if (refresh) {
+        loadQueueRef.current = loadQueueRef.current.filter((j) => j.att.id !== att.id);
+      }
+      if (!loadQueueRef.current.some((j) => j.att.id === att.id)) {
+        loadQueueRef.current.push({
+          subscriptionId: selectedSub.id,
+          att,
+          msg,
+          refresh,
+        });
+      }
+      drainAttachmentQueue();
+    },
+    [selectedSub, drainAttachmentQueue]
+  );
+
+  const ensurePreviews = React.useCallback(
+    (list: ChannelMessageItem[]) => {
+      if (!selectedSub) return;
+      for (const msg of list) {
+        for (const att of msg.attachments || []) {
+          if (!att.isImage || att.size > AUTO_IMAGE_PREVIEW_MAX_BYTES) continue;
+          const existing = previewsRef.current[att.id];
+          if (existing?.loading || existing?.loaded || existing?.missingScope) continue;
+          handleLoadAttachment(att, msg, false);
+        }
+      }
+    },
+    [selectedSub, handleLoadAttachment]
+  );
+
+  const loadMessages = React.useCallback(
+    async (refresh: boolean, showSkeleton = false) => {
+      if (!selectedSub) return null;
+      if (showSkeleton) setLoading(true);
+      if (refresh) setRefreshing(true);
+      try {
+        const res = await callUiTool('ui_channel_list_messages', {
+          subscriptionId: selectedSub.id,
+          channelId: selectedSub.humanChannel?.channelId || '',
+          query: debouncedQuery,
+          limit: 80,
+          refresh,
+        });
+        const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
+        const wrap = feedScrollRef.current;
+        if (wrap) {
+          wasNearBottomRef.current =
+            wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 90;
+        }
+        setMessages(list);
+        setKnownUsers(Array.isArray(res?.knownUsers) ? (res.knownUsers as ChannelUserItem[]) : []);
+        setChannelMeta({
+          channelId: String(res?.channelId || selectedSub.humanChannel?.channelId || ''),
+          channelName: String(
+            res?.channelName || selectedSub.humanChannel?.channelName || res?.channelId || ''
+          ),
+          scopeGap: (res?.scopeGap as SlackScopeGap | null) || null,
+        });
+        setSyncWarning(String(res?.syncWarning || ''));
+        ensurePreviews(list);
+        return list;
+      } catch (err: any) {
+        setSyncWarning(err?.message || '拉取消息失败');
+        return null;
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [selectedSub, debouncedQuery, callUiTool, ensurePreviews]
+  );
+
+  React.useEffect(() => {
+    if (!selectedSub) return;
+    prevLastMsgIdRef.current = '';
+    setMessages([]);
+    setSyncWarning('');
+  }, [selectedSub?.id, debouncedQuery]);
+
+  React.useEffect(() => {
+    if (!active || !selectedSub) return;
+    const chKey = `${selectedSub.id}::${selectedSub.humanChannel?.channelId || ''}`;
+    void loadMessages(false, messages.length === 0).then((list) => {
+      if (
+        list &&
+        list.length === 0 &&
+        !debouncedQuery &&
+        !initialSyncedChannelsRef.current.has(chKey)
+      ) {
+        initialSyncedChannelsRef.current.add(chKey);
+        void loadMessages(true, false);
+      }
+    });
+
+    const timer = setInterval(() => {
+      void loadMessages(false, false);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [active, selectedSub, debouncedQuery, loadMessages]);
+
+  React.useEffect(() => {
+    const lastId = messages[messages.length - 1]?.message_id || '';
+    const isInitialFill = !prevLastMsgIdRef.current && Boolean(lastId);
+    const hasNewTail = Boolean(lastId && lastId !== prevLastMsgIdRef.current);
+    prevLastMsgIdRef.current = lastId;
+
+    if ((isInitialFill || (hasNewTail && wasNearBottomRef.current)) && feedScrollRef.current) {
+      requestAnimationFrame(() => {
+        const el = feedScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    }
+  }, [messages]);
+
+  const dateGroups = React.useMemo(() => {
+    const groups: Array<{ label: string; items: ChannelMessageItem[] }> = [];
+    for (const msg of messages) {
+      const label = formatDateGroupLabel(msg.created_at_ms);
+      const last = groups[groups.length - 1];
+      if (!last || last.label !== label) {
+        groups.push({ label, items: [msg] });
+      } else {
+        last.items.push(msg);
+      }
+    }
+    return groups;
+  }, [messages]);
+
+  const failedInboxCount = React.useMemo(
+    () =>
+      inboxItems.filter(
+        (i) =>
+          selectedSub &&
+          i.subscription_id === selectedSub.id &&
+          (i.status === 'failed' || i.status === 'blocked_hop_limit')
+      ).length,
+    [inboxItems, selectedSub]
+  );
+
+  const openTasks = React.useMemo(
+    () => tasks.filter((t) => t.state === 'open'),
+    [tasks]
+  );
+
+  const missingFileScopes = React.useMemo(
+    () =>
+      (effectiveScopeGap?.missing || []).filter(
+        (s) => s === 'files:read' || s === 'files:write'
+      ),
+    [effectiveScopeGap]
+  );
+
+  if (!selectedSub) {
+    return (
+      <div className="p-3">
+        <EmptyState
+          icon={<MessageSquare className="h-7 w-7" />}
+          title="尚未配置 Slack 沟通频道"
+          description="请先为当前仓库的 Control 角色绑定 Slack Bot 与目标频道。"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {/* Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/20 px-3 py-2">
+        {channelSubs.length > 1 ? (
+          <Select value={selectedSub.id} onValueChange={setSelectedSubId}>
+            <SelectTrigger className="h-7 w-auto min-w-[140px] max-w-[200px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {channelSubs.map((sub) => (
+                <SelectItem key={sub.id} value={sub.id}>
+                  {sub.unit} (#{sub.humanChannel?.channelName || sub.humanChannel?.channelId})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        ) : (
+          <Badge variant="outline" className="h-7 gap-1 px-2 text-xs font-medium">
+            <MessageSquare className="h-3 w-3 text-primary" />
+            <span className="max-w-[140px] truncate">
+              #{effectiveChannelName || '未选频道'}
+            </span>
+          </Badge>
+        )}
+
+        <div className="relative min-w-[120px] flex-1">
+          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            placeholder="搜索消息、发送人或回复..."
+            className="h-7 pl-7 text-xs"
+          />
+        </div>
+
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={refreshing}
+          onClick={() => void loadMessages(true, false)}
+          title="从 Slack 同步最新消息"
+        >
+          <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
+          <span>刷新</span>
+        </Button>
+
+        <Button
+          type="button"
+          size="icon"
+          variant="ghost"
+          className="h-7 w-7"
+          onClick={() => onOpenChannelSettings(selectedSub.id)}
+          aria-label="Slack 渠道设置"
+          title="Slack 渠道设置"
+        >
+          <Settings2 className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+
+      {/* Conditional warning banners */}
+      {(syncWarning || failedInboxCount > 0 || missingFileScopes.length > 0) && (
+        <div className="shrink-0 space-y-1.5 border-b border-border bg-background px-3 py-2">
+          {missingFileScopes.length > 0 && (
+            <Alert variant="warning" className="py-2">
+              <ShieldAlert />
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  当前 Bot 缺少附件权限（{missingFileScopes.join(', ')}），可能无法查看或发送文件
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => onOpenChannelSettings(selectedSub.id)}
+                >
+                  补齐权限
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+          {failedInboxCount > 0 && (
+            <Alert variant="destructive" className="py-2">
+              <AlertCircle />
+              <AlertDescription>
+                当前频道有 {failedInboxCount} 条入站指令派发失败或被防循环拦截，请在列表内查看状态标签
+              </AlertDescription>
+            </Alert>
+          )}
+          {syncWarning && (
+            <Alert variant="warning" className="py-2">
+              <AlertCircle />
+              <AlertDescription>{syncWarning}</AlertDescription>
+            </Alert>
+          )}
+        </div>
+      )}
+
+      {/* Message Feed */}
+      <div ref={feedScrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+        {loading && messages.length === 0 ? (
+          <div className="space-y-2.5">
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+            <Skeleton className="h-16 w-full" />
+          </div>
+        ) : messages.length === 0 ? (
+          <EmptyState
+            icon={<MessageSquare className="h-7 w-7" />}
+            title={debouncedQuery ? '没有匹配的消息' : '频道暂无缓存消息'}
+            description={
+              debouncedQuery
+                ? '换个关键词试试，或清空搜索查看完整历史。'
+                : '可点击右上角「刷新」从 Slack 拉取历史消息，或直接在下方发送第一条消息。'
+            }
+            action={
+              debouncedQuery ? (
+                <Button type="button" size="xs" variant="outline" onClick={() => setSearchInput('')}>
+                  清空搜索
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={refreshing}
+                  onClick={() => void loadMessages(true, false)}
+                >
+                  立即从 Slack 同步
+                </Button>
+              )
+            }
+          />
+        ) : (
+          <div className="space-y-3">
+            {dateGroups.map((group) => (
+              <div key={group.label} className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <Separator className="flex-1" />
+                  <span className="shrink-0 text-[10px] font-medium text-muted-foreground">
+                    {group.label}
+                  </span>
+                  <Separator className="flex-1" />
+                </div>
+                <ItemGroup>
+                  {group.items.map((msg) => (
+                    <ChannelMessageRow
+                      key={`${msg.channel_id}::${msg.message_id}`}
+                      message={msg}
+                      previews={previews}
+                      onLoadAttachment={handleLoadAttachment}
+                      onPreviewImage={(att, m) => setLightbox({ att, message: m })}
+                      onOpenTask={onOpenTask}
+                      onOpenThread={(m) =>
+                        setActiveThread({
+                          subscriptionId: selectedSub.id,
+                          channelId: m.channel_id,
+                          channelName: effectiveChannelName,
+                          threadId: m.message_id,
+                        })
+                      }
+                      onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+                    />
+                  ))}
+                </ItemGroup>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Sticky Composer */}
+      {effectiveChannelId && (
+        <ChannelComposer
+          subscriptionId={selectedSub.id}
+          channelId={effectiveChannelId}
+          repo={repo}
+          knownUsers={knownUsers}
+          openTasks={openTasks}
+          scopeGap={effectiveScopeGap}
+          callUiTool={callUiTool}
+          onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+          onSent={(res) => {
+            if (res?.state) onStateUpdated(res.state as AppState);
+            wasNearBottomRef.current = true;
+            void loadMessages(false, false);
+          }}
+        />
+      )}
+
+      {/* Thread Sheet */}
+      <ChannelThreadSheet
+        open={Boolean(activeThread)}
+        onOpenChange={(open) => !open && setActiveThread(null)}
+        subscriptionId={activeThread?.subscriptionId || ''}
+        channelId={activeThread?.channelId || ''}
+        channelName={activeThread?.channelName || effectiveChannelName}
+        threadId={activeThread?.threadId || ''}
+        repo={repo}
+        knownUsers={knownUsers}
+        scopeGap={effectiveScopeGap}
+        previews={previews}
+        onLoadAttachment={handleLoadAttachment}
+        onPreviewImage={(att, m) => setLightbox({ att, message: m })}
+        onEnsurePreviews={ensurePreviews}
+        onOpenTask={(r, num) => {
+          setActiveThread(null);
+          onOpenTask(r, num);
+        }}
+        onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id)}
+        onStateUpdated={onStateUpdated}
+        callUiTool={callUiTool}
+      />
+
+      {/* Image Lightbox Dialog */}
+      <Dialog
+        open={Boolean(lightbox)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLightbox(null);
+            setCopiedLightboxPath(false);
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="truncate pr-6 text-sm">
+              {lightbox?.att.name || '图片预览'}
+            </DialogTitle>
+            <DialogDescription className="text-[11px]">
+              {lightbox
+                ? `${lightbox.att.mimeType} | ${formatFileSize(lightbox.att.size)}`
+                : ''}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3 p-4">
+            {lightbox && previews[lightbox.att.id]?.dataUrl && (
+              <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md border border-border bg-muted/20 p-2">
+                <img
+                  src={previews[lightbox.att.id].dataUrl}
+                  alt={lightbox.att.name}
+                  className="max-h-[64vh] w-auto max-w-full rounded object-contain"
+                />
+              </div>
+            )}
+            {lightbox && previews[lightbox.att.id]?.localPath && (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-2.5 py-1.5 text-[11px]">
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+                  {previews[lightbox.att.id].localPath}
+                </span>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={async () => {
+                    const p = previews[lightbox.att.id]?.localPath || '';
+                    if (!p) return;
+                    try {
+                      await navigator.clipboard?.writeText(p);
+                      setCopiedLightboxPath(true);
+                      toast({ title: '已复制本地路径', description: p });
+                      setTimeout(() => setCopiedLightboxPath(false), 1800);
+                    } catch {
+                      toast({ variant: 'destructive', title: '复制失败', description: p });
+                    }
+                  }}
+                >
+                  {copiedLightboxPath ? (
+                    <Check className="h-3 w-3" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  <span>{copiedLightboxPath ? '已复制' : '复制路径'}</span>
+                </Button>
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

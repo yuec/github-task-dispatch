@@ -668,6 +668,7 @@ export function ControlChannelDialog({
         socketMode: factorySocketMode,
         label: accountLabel.trim(),
         allowDuplicate,
+        autoOpenBrowser: true,
       });
       if (res?.state) onStateUpdated(res.state);
       if (res?.duplicate && res?.existingAccount) {
@@ -679,13 +680,13 @@ export function ControlChannelDialog({
       if (res?.mode === 'oauth' && res?.oauthStatus) {
         setCreatedManualApp(null);
         setOauthStatus(res.oauthStatus);
-        if (res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
+        if (!res.browserOpened && res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.oauthStatus.authorizeUrl);
         }
         setDialogInfo(
           res?.reusedPending
-            ? '已复用未完成的 Bot 应用，请在浏览器完成 Slack 授权'
-            : 'Bot 应用已创建，已打开浏览器前往 Slack 授权（如未弹出请点击下方按钮）'
+            ? '已复用未完成的 Bot 应用并自动打开浏览器，请在 Slack 点击「Allow」完成授权'
+            : 'Bot 应用已创建并自动打开浏览器，请在 Slack 点击「Allow」完成授权'
         );
       } else {
         setOauthStatus(null);
@@ -698,12 +699,27 @@ export function ControlChannelDialog({
         });
         setCreatedBotTokenInput('');
         setCreatedAppTokenInput('');
-        setDialogInfo(`Slack Bot 应用已创建 (${res?.appId || 'ok'})，安装后粘贴 Bot Token 即可完成`);
+        if (!res?.browserOpened && res?.installPageUrl && onOpenExternalUrl) {
+          void onOpenExternalUrl(res.installPageUrl);
+        }
+        setDialogInfo(
+          `Slack Bot 应用已创建 (${res?.appId || 'ok'})，已自动打开安装页，复制 Bot Token 粘贴到下方即可`
+        );
       }
     } catch (err: any) {
       setDialogError(err?.message || '自动创建 Slack Bot 失败');
     } finally {
       setCreatingApp(false);
+    }
+  };
+
+  const copyAuthLink = async (url: string) => {
+    if (!url) return;
+    try {
+      await navigator.clipboard?.writeText(url);
+      setDialogInfo('已复制授权链接，可粘贴到浏览器打开');
+    } catch {
+      setDialogInfo('请点击「未弹出？重新打开」手动打开链接');
     }
   };
 
@@ -725,15 +741,16 @@ export function ControlChannelDialog({
     try {
       const res = await callUiTool('ui_channel_upgrade_slack_scopes', {
         accountId: selectedAccount.id,
+        autoOpenBrowser: true,
       });
       if (res?.state) onStateUpdated(res.state);
       if (res?.mode === 'oauth' && res?.oauthStatus) {
         setUpgradeManualApp(null);
         setOauthStatus(res.oauthStatus);
-        if (res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
+        if (!res.browserOpened && res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.oauthStatus.authorizeUrl);
         }
-        setDialogInfo('已自动补全缺失权限，请在浏览器完成重新授权...');
+        setDialogInfo('已自动补全缺失权限并打开浏览器，请在 Slack 点击「Allow」完成重新授权...');
       } else {
         setOauthStatus(null);
         setUpgradeManualApp({
@@ -743,7 +760,7 @@ export function ControlChannelDialog({
           addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
         });
         setUpgradeBotTokenInput('');
-        if (res?.installPageUrl && onOpenExternalUrl) {
+        if (!res?.browserOpened && res?.installPageUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.installPageUrl);
         }
         setDialogInfo(
@@ -1084,47 +1101,58 @@ export function ControlChannelDialog({
               <div className="font-mono text-[10px] text-muted-foreground">
                 缺失 Scopes: {effectiveScopeGap.missing.join(', ')}
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <Button
-                  type="button"
-                  size="xs"
-                  disabled={upgradingScopes}
-                  onClick={() => void handleUpgradeScopes()}
-                >
-                  {upgradingScopes ? (
-                    <>
-                      <Spinner className="h-3 w-3" />
-                      <span>补全中...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-3 w-3" />
-                      <span>补全权限并重新授权</span>
-                    </>
-                  )}
-                </Button>
-              </div>
+              {!showReauthWaiting && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={upgradingScopes}
+                    onClick={() => void handleUpgradeScopes()}
+                  >
+                    {upgradingScopes ? (
+                      <>
+                        <Spinner className="h-3 w-3" />
+                        <span>正在补全并打开浏览器...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3 w-3" />
+                        <span>补全权限并前往授权</span>
+                      </>
+                    )}
+                  </Button>
+                </div>
+              )}
             </AlertDescription>
           </Alert>
         )}
 
         {showReauthWaiting && oauthStatus?.authorizeUrl && (
-          <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+          <div className="space-y-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
             <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-              <Spinner className="h-3.5 w-3.5 text-indigo-500" />
-              <span>等待你在浏览器完成重新授权...</span>
+              <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+              <span>已自动打开浏览器，请在 Slack 页面点击「Allow」完成重新授权...</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-1">
               <a
                 href={oauthStatus.authorizeUrl}
                 target="_blank"
                 rel="noreferrer"
                 onClick={(e) => openHref(e, oauthStatus.authorizeUrl)}
-                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
               >
-                <ExternalLink className="h-3.5 w-3.5" />
-                <span>打开 Slack 重新授权</span>
+                <ExternalLink className="h-3 w-3" />
+                <span>未弹出？重新打开</span>
               </a>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => void copyAuthLink(oauthStatus.authorizeUrl)}
+              >
+                <Copy className="h-3 w-3" />
+                <span>复制链接</span>
+              </Button>
               <Button
                 type="button"
                 size="xs"
@@ -1580,44 +1608,55 @@ export function ControlChannelDialog({
                     </Alert>
                   )}
 
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="w-full"
-                    disabled={creatingApp || Boolean(botNameError)}
-                    onClick={() => void handleCreateSlackBotApp(false)}
-                  >
-                    {creatingApp ? (
-                      <>
-                        <Spinner className="h-3.5 w-3.5" />
-                        <span>正在通过 Manifest API 创建...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>自动创建 Slack Bot</span>
-                      </>
-                    )}
-                  </Button>
+                  {!oauthWaiting && !createdManualApp && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="w-full"
+                      disabled={creatingApp || Boolean(botNameError)}
+                      onClick={() => void handleCreateSlackBotApp(false)}
+                    >
+                      {creatingApp ? (
+                        <>
+                          <Spinner className="h-3.5 w-3.5" />
+                          <span>正在创建并打开浏览器...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>创建 Bot 并前往授权</span>
+                        </>
+                      )}
+                    </Button>
+                  )}
 
                   {/* OAuth waiting card */}
                   {oauthWaiting && oauthStatus?.authorizeUrl && (
-                    <div className="space-y-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
+                    <div className="space-y-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
                       <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-                        <Spinner className="h-3.5 w-3.5 text-indigo-500" />
-                        <span>Bot 应用已创建，等待你在浏览器完成授权...</span>
+                        <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
+                        <span>已自动打开浏览器，请在 Slack 页面点击「Allow」完成授权...</span>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-end gap-1">
                         <a
                           href={oauthStatus.authorizeUrl}
                           target="_blank"
                           rel="noreferrer"
                           onClick={(e) => openHref(e, oauthStatus.authorizeUrl)}
-                          className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                          className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>前往 Slack 一键授权</span>
+                          <ExternalLink className="h-3 w-3" />
+                          <span>未弹出？重新打开</span>
                         </a>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void copyAuthLink(oauthStatus.authorizeUrl)}
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>复制链接</span>
+                        </Button>
                         <Button
                           type="button"
                           size="xs"
@@ -1635,23 +1674,23 @@ export function ControlChannelDialog({
                     <div className="space-y-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-medium text-foreground">
-                          已创建应用: {createdManualApp.botName}
+                          已创建应用并打开安装页: {createdManualApp.botName}
                         </span>
                         <Badge variant="outline" className="font-mono text-[10px]">
                           {createdManualApp.appId}
                         </Badge>
                       </div>
 
-                      <div className="flex flex-col gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <a
                           href={createdManualApp.installPageUrl}
                           target="_blank"
                           rel="noreferrer"
                           onClick={(e) => openHref(e, createdManualApp.installPageUrl)}
-                          className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                          className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:bg-muted"
                         >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>1. 打开 Slack 安装到工作区并复制 Bot Token</span>
+                          <ExternalLink className="h-3 w-3" />
+                          <span>未弹出？重新打开安装页</span>
                         </a>
                         {createdManualApp.socketMode && createdManualApp.socketTokenPageUrl && (
                           <a
@@ -1659,9 +1698,9 @@ export function ControlChannelDialog({
                             target="_blank"
                             rel="noreferrer"
                             onClick={(e) => openHref(e, createdManualApp.socketTokenPageUrl)}
-                            className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
+                            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:bg-muted"
                           >
-                            <ExternalLink className="h-3.5 w-3.5" />
+                            <ExternalLink className="h-3 w-3" />
                             <span>生成 App-Level Token (connections:write)</span>
                           </a>
                         )}

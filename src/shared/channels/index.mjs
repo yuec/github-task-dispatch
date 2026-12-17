@@ -80,6 +80,16 @@ export {
 } from './adapters/slack-adapter.mjs';
 
 export {
+  MAX_OUTGOING_BYTES,
+  MAX_OUTGOING_FILES,
+  MAX_PANEL_BYTES,
+  cleanOutgoingFileName,
+  decodePanelFiles,
+  lacksFileWriteScope,
+  readOutgoingFiles,
+} from './outgoing-files.mjs';
+
+export {
   DEFAULT_SLACK_OAUTH_REDIRECT_URI,
   SLACK_APP_FACTORY_ERROR_KV,
   SLACK_APP_FACTORY_LOCK_KEY,

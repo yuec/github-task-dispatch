@@ -351,6 +351,92 @@ export interface SidecarHealth {
   stale: boolean;
 }
 
+export interface ChannelAttachmentItem {
+  id: string;
+  name: string;
+  title?: string;
+  mimeType: string;
+  filetype?: string;
+  size: number;
+  isImage: boolean;
+}
+
+export interface ChannelLinkedTaskMeta {
+  repo: string;
+  number: number;
+  kind: 'issue' | 'pr' | string;
+  title: string;
+  state: string;
+}
+
+export interface ChannelMessageItem {
+  subscription_id: string;
+  provider: string;
+  channel_id: string;
+  message_id: string;
+  thread_id: string;
+  sender_id: string;
+  sender_name: string;
+  bot_id: string;
+  is_bot: boolean;
+  isSelfBot: boolean;
+  direction: 'inbound' | 'outbound' | string;
+  text: string;
+  created_at_ms: number;
+  replyCount: number;
+  latestReplyAtMs: number;
+  linkedTask: ChannelLinkedTaskMeta | null;
+  inboxStatus: string;
+  inboxId: number | null;
+  inboxError: string;
+  attachments: ChannelAttachmentItem[];
+}
+
+export interface ChannelUserItem {
+  id: string;
+  name: string;
+  displayName: string;
+  realName: string;
+  isBot: boolean;
+}
+
+export interface TaskChannelThreadItem {
+  repo: string;
+  number: number;
+  subscription_id: string;
+  provider: string;
+  channel_id: string;
+  thread_id: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChannelAttachmentPreview {
+  loading?: boolean;
+  loaded?: boolean;
+  fileId: string;
+  name?: string;
+  mimeType?: string;
+  size?: number;
+  isImage?: boolean;
+  localPath?: string;
+  inlineImage?: boolean;
+  dataUrl?: string;
+  tooLarge?: boolean;
+  missingScope?: boolean;
+  error?: string;
+}
+
+export interface PendingOutgoingFile {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  isImage: boolean;
+  previewUrl?: string;
+  base64: string;
+}
+
 export interface BindEventRecord {
   subscriptionId: string;
   memberId?: string;
@@ -389,6 +475,7 @@ export interface AppState {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;
   channelScopeGaps?: Record<string, SlackScopeGap>;
+  taskChannelThreads?: TaskChannelThreadItem[];
   channelAppFactory?: {
     slack?: SlackAppFactorySummary;
   };

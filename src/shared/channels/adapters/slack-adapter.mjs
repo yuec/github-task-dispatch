@@ -21,6 +21,7 @@ export const SLACK_BOT_SCOPES = [
   'reactions:write',
   'users:read',
   'files:read',
+  'files:write',
 ];
 
 export const SLACK_SOCKET_BOT_EVENTS = [
@@ -97,7 +98,7 @@ const USER_FRIENDLY_ERRORS = {
   not_in_channel: '该 Bot 尚未加入目标频道，请先在 Slack 频道内 /invite 邀请该机器人',
   channel_not_found: '未找到目标 Slack 频道（可能已归档或 ID 有误）',
   missing_scope:
-    'Slack Bot 权限 Scope 不足（需 channels:read / channels:history / chat:write / files:read，私有频道另需 groups:read / groups:history / groups:write）',
+    'Slack Bot 权限 Scope 不足（需 channels:read / channels:history / chat:write / files:read / files:write，私有频道另需 groups:read / groups:history / groups:write）',
   is_archived: '目标 Slack 频道已归档，无法发送消息',
 };
 
@@ -155,6 +156,7 @@ export async function slackApiCall(
   params = {},
   {
     httpMethod = 'GET',
+    form = false,
     retries = 2,
     timeoutMs = 10_000,
     fetchFn = globalThis.fetch,
@@ -190,6 +192,15 @@ export async function slackApiCall(
       }
       const queryStr = qs.toString();
       if (queryStr) url += `?${queryStr}`;
+    } else if (form) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8';
+      const formParams = new URLSearchParams();
+      for (const [k, v] of Object.entries(params || {})) {
+        if (v !== undefined && v !== null) {
+          formParams.set(k, String(v));
+        }
+      }
+      init.body = formParams.toString();
     } else {
       headers['Content-Type'] = 'application/json; charset=utf-8';
       init.body = JSON.stringify(params || {});
@@ -1379,21 +1390,175 @@ export const slackAdapter = {
 
   async sendMessage(
     credentials = {},
-    { channelId, text, threadId = '', knownUsers = [], fetchFn, sleepFn } = {}
+    {
+      channelId,
+      text = '',
+      threadId = '',
+      knownUsers = [],
+      files = [],
+      pollDelaysMs = [0, 500, 1000, 1500, 2000, 3000],
+      uploadTimeoutMs = 120_000,
+      allowLocalTestServer = false,
+      allowedHosts = [],
+      fetchFn = globalThis.fetch,
+      sleepFn = defaultSleep,
+    } = {}
   ) {
     const botToken = String(credentials.botToken || '').trim();
     const cleanChannel = String(channelId || '').trim();
     const rawText = String(text || '').trim();
-    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
-    if (!rawText) throw new Error('发送消息内容不能为空');
+    const fileList = Array.isArray(files)
+      ? files.filter((f) => f && Buffer.isBuffer(f.bytes) && f.bytes.length > 0)
+      : [];
+    const cleanThread = String(threadId || '').trim();
 
-    const { slackText } = formatSlackOutgoingMentions(rawText, knownUsers);
+    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+    if (!rawText && fileList.length === 0) throw new Error('发送消息内容不能为空');
+
+    const { slackText } = rawText ? formatSlackOutgoingMentions(rawText, knownUsers) : { slackText: '' };
+
+    if (fileList.length > 0) {
+      if (typeof fetchFn !== 'function') {
+        throw new Error('Runtime fetch is unavailable for Slack file upload');
+      }
+
+      const uploadErrors = {
+        file_uploads_disabled: '这个工作区关闭了上传文件。',
+        file_uploads_except_images_disabled: '这个工作区只允许上传图片。',
+        file_type_not_allowed: '这个工作区不允许上传这种类型的文件。',
+        blocked_file_type: '这个工作区不允许上传这种类型的文件。',
+        file_upload_size_restricted: '文件超过了这个工作区的大小限制。',
+        storage_limit_reached: '这个工作区的文件空间已满。',
+        file_upload_quota_exceeded: '这个账号本月的上传额度已用完。',
+        slack_connect_blocked_file_type: '与外部组织共享的频道不接收这种类型的文件。',
+        slack_connect_file_upload_sharing_blocked: '与外部组织共享的频道不允许上传文件。',
+        posting_to_channel_denied: '这个身份不能在这个频道发消息。',
+        not_in_channel: '这个身份还没有加入这个频道。',
+      };
+
+      const extractFileShares = (fileObj) =>
+        [fileObj?.shares?.public, fileObj?.shares?.private].flatMap((byChannel) =>
+          Object.entries(byChannel || {}).flatMap(([cid, list]) =>
+            (Array.isArray(list) ? list : []).map((share) => ({
+              channelId: cid,
+              ts: String(share?.ts || '').trim(),
+            }))
+          )
+        );
+
+      let uploaded = [];
+      try {
+        uploaded = await Promise.all(
+          fileList.map(async ({ name, bytes }) => {
+            const slot = await slackApiCall(
+              'files.getUploadURLExternal',
+              botToken,
+              { filename: name, length: bytes.length },
+              { httpMethod: 'POST', form: true, fetchFn, sleepFn }
+            );
+            const validatedUrl = validateAttachmentUrl(slot?.upload_url, {
+              allowLocalTestServer,
+              allowedHosts,
+            });
+            const uploadRes = await fetchFn(validatedUrl.url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: bytes,
+              signal: uploadTimeoutMs > 0 ? AbortSignal.timeout(uploadTimeoutMs) : undefined,
+            });
+            if (!uploadRes.ok) {
+              throw new Error(`上传「${name}」失败：HTTP ${uploadRes.status}`);
+            }
+            return { id: String(slot?.file_id || '').trim(), title: name };
+          })
+        );
+
+        const sharePayload = {
+          files: uploaded,
+          channel_id: cleanChannel,
+        };
+        if (slackText || rawText) {
+          sharePayload.initial_comment = slackText || rawText;
+        }
+        if (cleanThread) {
+          sharePayload.thread_ts = cleanThread;
+        }
+
+        await slackApiCall('files.completeUploadExternal', botToken, sharePayload, {
+          httpMethod: 'POST',
+          timeoutMs: 30_000,
+          fetchFn,
+          sleepFn,
+        });
+      } catch (err) {
+        if (uploadErrors[err?.slackError]) {
+          err.message = `附件没有发出：${uploadErrors[err.slackError]}`;
+        }
+        throw err;
+      }
+
+      const delays =
+        Array.isArray(pollDelaysMs) && pollDelaysMs.length > 0
+          ? pollDelaysMs
+          : [0, 500, 1000, 1500, 2000, 3000];
+      const readFileInfo = (fileId) =>
+        slackApiCall(
+          'files.info',
+          botToken,
+          { file: fileId },
+          { httpMethod: 'GET', retries: 0, fetchFn, sleepFn }
+        ).then((res) => res?.file);
+
+      for (const waitMs of delays) {
+        if (waitMs > 0) {
+          await sleepFn(waitMs);
+        }
+        let first = null;
+        try {
+          first = await readFileInfo(uploaded[0].id);
+        } catch (err) {
+          if (err?.slackError === 'missing_scope') {
+            break;
+          }
+          continue;
+        }
+        const share = extractFileShares(first).find((s) => s.channelId === cleanChannel && s.ts);
+        if (!share) continue;
+
+        const rest = await Promise.all(
+          uploaded
+            .slice(1)
+            .map(({ id, title }) => readFileInfo(id).catch(() => ({ id, name: title, title })))
+        );
+        const attachments = normalizeSlackFiles([first, ...rest]);
+        return {
+          ok: true,
+          pending: false,
+          channelId: cleanChannel,
+          messageId: share.ts,
+          threadId: cleanThread,
+          attachments,
+        };
+      }
+
+      return {
+        ok: true,
+        pending: true,
+        channelId: cleanChannel,
+        messageId: '',
+        threadId: cleanThread,
+        attachments: normalizeSlackFiles(
+          uploaded.map(({ id, title }) => ({ id, name: title, title }))
+        ),
+      };
+    }
+
     const body = {
       channel: cleanChannel,
       text: slackText || rawText,
     };
-    if (threadId && String(threadId).trim()) {
-      body.thread_ts = String(threadId).trim();
+    if (cleanThread) {
+      body.thread_ts = cleanThread;
     }
 
     const res = await slackApiCall('chat.postMessage', botToken, body, {
@@ -1404,9 +1569,11 @@ export const slackAdapter = {
 
     return {
       ok: true,
+      pending: false,
       channelId: String(res.channel || cleanChannel),
       messageId: String(res.ts || ''),
       threadId: String(body.thread_ts || res?.message?.thread_ts || ''),
+      attachments: [],
     };
   },
 

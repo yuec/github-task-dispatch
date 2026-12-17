@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, MessageSquare, X } from 'lucide-react';
 import {
   App as McpExtApp,
   applyDocumentTheme,
@@ -13,6 +13,7 @@ import type {
   BindingWaitState,
   DispatchLogItem,
   SubscriptionConfig,
+  TaskChannelThreadItem,
   TaskEvent,
   TaskItem,
 } from '@/types';
@@ -27,6 +28,7 @@ import {
 import { parseToolResponse } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
+import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
 import { ControlChannelDialog } from '@/components/ControlChannelDialog';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
@@ -40,6 +42,7 @@ import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
 import {
   Dialog,
   DialogContent,
@@ -48,6 +51,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
 
 declare const __GTD_VERSION__: string;
@@ -82,6 +86,14 @@ export function App() {
   const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
   const [humanChannelSubId, setHumanChannelSubId] = React.useState<string>('');
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
+
+  // Main view tabs & Slack thread navigation
+  const [mainTab, setMainTab] = React.useState<'tasks' | 'messages'>('tasks');
+  const [requestedThread, setRequestedThread] = React.useState<{
+    subscriptionId: string;
+    channelId: string;
+    threadId: string;
+  } | null>(null);
 
   // Task detail sheet
   const [inspectedTaskKey, setInspectedTaskKey] = React.useState<{
@@ -410,6 +422,20 @@ export function App() {
     );
   }, [state, activeSubs]);
 
+  const activeChannelSubs = React.useMemo(
+    () =>
+      activeSubs.filter((s) =>
+        Boolean(s.humanChannel?.enabled && s.humanChannel?.provider && s.humanChannel?.accountId)
+      ),
+    [activeSubs]
+  );
+
+  React.useEffect(() => {
+    if (activeChannelSubs.length === 0 && mainTab === 'messages') {
+      setMainTab('tasks');
+    }
+  }, [activeChannelSubs.length, mainTab]);
+
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
     if (!detailSubId) return null;
@@ -429,6 +455,15 @@ export function App() {
       ) || fallbackTask
     );
   }, [inspectedTaskKey, state, fallbackTask]);
+
+  const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
+    if (!inspectedTask) return null;
+    const activeChannelSubIds = new Set(activeChannelSubs.map((s) => s.id));
+    const matches = (state?.taskChannelThreads || []).filter(
+      (t) => t.repo === inspectedTask.repo && Number(t.number) === Number(inspectedTask.number)
+    );
+    return matches.find((t) => activeChannelSubIds.has(t.subscription_id)) || matches[0] || null;
+  }, [inspectedTask, state?.taskChannelThreads, activeChannelSubs]);
 
   const handleSelectRepo = React.useCallback(
     (repo: string) => {
@@ -842,6 +877,39 @@ export function App() {
     [activeSubs, callUiTool, toast]
   );
 
+  const openTaskByRepoAndNumber = React.useCallback(
+    (repoSlug: string, num: number) => {
+      const existing = (state?.tasks || []).find(
+        (t) => t.repo === repoSlug && Number(t.number) === Number(num)
+      );
+      const targetTask: TaskItem = existing || {
+        repo: repoSlug,
+        number: Number(num),
+        kind: 'issue',
+        title: `#${num}`,
+        body: '',
+        state: 'open',
+        is_draft: false,
+        is_merged: false,
+        author_login: '',
+        html_url: `https://github.com/${repoSlug}/issues/${num}`,
+        labels: [],
+        stage: '',
+        priority: '',
+        priority_rank: 99,
+        track: '',
+        is_best_of_2: false,
+        has_winner: false,
+        has_human_override: false,
+        active_leases: {},
+        updated_at_iso: '',
+        updated_at_ms: 0,
+      };
+      void loadTaskDetails(targetTask, !existing);
+    },
+    [state?.tasks, loadTaskDetails]
+  );
+
   const handleTriggerDispatch = React.useCallback(
     async (dryRun: boolean) => {
       if (!inspectedTask || !triggerSubId) return;
@@ -1083,38 +1151,101 @@ export function App() {
         />
       )}
 
-      <main className="min-h-0 flex-1 overflow-y-auto">
+      <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {!hasRepos ? (
-          <div className="mx-auto w-full max-w-lg p-3">
-            <ConnectRepoView
-              repos={repos}
-              workspaceContext={state.workspaceContext}
-              ghRepos={ghRepos}
-              ghReposLoading={ghReposLoading}
-              connectingRepo={connectingRepo}
-              onRefreshGithubRepos={refreshGithubRepos}
-              onConnectRepo={handleConnectRepo}
-              isFirstRun
-            />
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto w-full max-w-lg p-3">
+              <ConnectRepoView
+                repos={repos}
+                workspaceContext={state.workspaceContext}
+                ghRepos={ghRepos}
+                ghReposLoading={ghReposLoading}
+                connectingRepo={connectingRepo}
+                onRefreshGithubRepos={refreshGithubRepos}
+                onConnectRepo={handleConnectRepo}
+                isFirstRun
+              />
+            </div>
           </div>
         ) : activeSubs.length === 0 ? (
-          <div className="mx-auto w-full max-w-lg p-3">
-            <ModeSetupView
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <div className="mx-auto w-full max-w-lg p-3">
+              <ModeSetupView
+                repo={activeRepo}
+                busy={Boolean(busyMsg)}
+                onApplySimple={() => void handleApplySimplePreset()}
+                onOpenFactoryInit={() => setFactoryInitRepo(activeRepo)}
+                onOpenCreateCustom={openCreateCustomRole}
+              />
+            </div>
+          </div>
+        ) : activeChannelSubs.length > 0 ? (
+          <Tabs
+            value={mainTab}
+            onValueChange={(v) => setMainTab(v as 'tasks' | 'messages')}
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            <div className="flex shrink-0 items-center border-b border-border bg-background px-3 py-1.5">
+              <TabsList className="grid w-full grid-cols-2">
+                <TabsTrigger value="tasks" className="gap-1.5 text-xs">
+                  <span>任务</span>
+                  <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                    {activeTasks.length}
+                  </Badge>
+                </TabsTrigger>
+                <TabsTrigger value="messages" className="gap-1.5 text-xs">
+                  <MessageSquare className="h-3 w-3" />
+                  <span>消息</span>
+                  {activeInboxItems.length > 0 && (
+                    <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                      {activeInboxItems.length}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+              </TabsList>
+            </div>
+
+            <TabsContent value="tasks" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+              <TasksView
+                repo={activeRepo}
+                tasks={activeTasks}
+                subscriptions={activeSubs}
+                onInspectTask={(t) => void loadTaskDetails(t, false)}
+                onSyncNow={() => void handleSyncNow()}
+              />
+            </TabsContent>
+
+            <TabsContent
+              value="messages"
+              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
+            >
+              <ChannelMessagesView
+                repo={activeRepo}
+                subscriptions={activeChannelSubs}
+                channelAccounts={state.config.channelAccounts || []}
+                channelScopeGaps={state.channelScopeGaps || {}}
+                inboxItems={activeInboxItems}
+                tasks={activeTasks}
+                active={mainTab === 'messages'}
+                requestedThread={requestedThread}
+                onConsumeRequestedThread={() => setRequestedThread(null)}
+                callUiTool={callUiTool}
+                onOpenTask={openTaskByRepoAndNumber}
+                onOpenChannelSettings={(subId) => setHumanChannelSubId(subId)}
+                onStateUpdated={applyNextState}
+              />
+            </TabsContent>
+          </Tabs>
+        ) : (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <TasksView
               repo={activeRepo}
-              busy={Boolean(busyMsg)}
-              onApplySimple={() => void handleApplySimplePreset()}
-              onOpenFactoryInit={() => setFactoryInitRepo(activeRepo)}
-              onOpenCreateCustom={openCreateCustomRole}
+              tasks={activeTasks}
+              subscriptions={activeSubs}
+              onInspectTask={(t) => void loadTaskDetails(t, false)}
+              onSyncNow={() => void handleSyncNow()}
             />
           </div>
-        ) : (
-          <TasksView
-            repo={activeRepo}
-            tasks={activeTasks}
-            subscriptions={activeSubs}
-            onInspectTask={(t) => void loadTaskDetails(t, false)}
-            onSyncNow={() => void handleSyncNow()}
-          />
         )}
       </main>
 
@@ -1293,6 +1424,7 @@ export function App() {
         triggerSlot={triggerSlot}
         dryRunResult={dryRunResult}
         busy={Boolean(busyMsg)}
+        anchoredThread={inspectedTaskThread}
         onChangeTriggerSubId={setTriggerSubId}
         onChangeTriggerSlot={setTriggerSlot}
         onClose={() => {
@@ -1302,6 +1434,17 @@ export function App() {
         }}
         onRefreshTask={(t) => void loadTaskDetails(t, true)}
         onOpenExternalUrl={openExternalUrl}
+        onOpenSlackThread={(thread) => {
+          setInspectedTaskKey(null);
+          setFallbackTask(null);
+          setDryRunResult(null);
+          setMainTab('messages');
+          setRequestedThread({
+            subscriptionId: thread.subscription_id,
+            channelId: thread.channel_id,
+            threadId: thread.thread_id,
+          });
+        }}
         onTriggerDispatch={handleTriggerDispatch}
         onPostComment={handlePostComment}
       />

@@ -7,12 +7,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { listLocalConversations, openInSystemBrowser } from '../shared/antigravity.mjs';
 import {
+  MAX_OUTGOING_FILES,
   SLACK_PENDING_APP_PREFIX,
   SLACK_PENDING_BY_NAME_PREFIX,
   addMissingSlackBotScopes,
   computeSlackScopeGap,
   createSlackBotApp,
   createSlackOAuthSessionManager,
+  decodePanelFiles,
   deleteChannelSecret,
   discoverSlackBotAppId,
   drainChannelInbox,
@@ -20,10 +22,12 @@ import {
   getChannelProvider,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  lacksFileWriteScope,
   listChannelProviders,
   maskSecret,
   readControlChannelAttachment,
   readControlChannelHistory,
+  readOutgoingFiles,
   resolveEffectiveOAuthRedirectUri,
   saveSlackAppFactory,
   sendControlChannelMessage,
@@ -430,6 +434,10 @@ function buildUiState(
   const normLastSlug = normalizeRepoSlug(rawLastSlug) || String(rawLastSlug || '').trim();
   const lastActiveRepo = configuredRepos.has(normLastSlug) ? normLastSlug : '';
 
+  const taskChannelThreads = subIds.size
+    ? db.listTaskChannelThreads({ limit: 500 }).filter((t) => subIds.has(t.subscription_id))
+    : [];
+
   return {
     version: getPluginVersion(),
     config: cfg,
@@ -444,6 +452,7 @@ function buildUiState(
     channelRuntimeStatus,
     channelInboxSummary,
     channelScopeGaps,
+    taskChannelThreads,
     channelAppFactory: {
       slack: getSafeSlackAppFactorySummary({ db, cfg }),
     },
@@ -1889,10 +1898,11 @@ server.registerTool(
   {
     title: 'Send Message via Control Channel',
     description:
-      'Send a message or thread reply to humans via the external communication channel bound to Control. Supports dryRun=true.',
+      `Send a message, local file attachments (max ${MAX_OUTGOING_FILES}), or thread reply to humans via the external communication channel bound to Control. Supports dryRun=true.`,
     inputSchema: {
       subscriptionId: z.string().describe('Control subscription ID.'),
-      text: z.string().describe('Message content to send.'),
+      text: z.string().optional().describe('Message content to send (optional when filePaths are attached).'),
+      filePaths: z.array(z.string()).max(MAX_OUTGOING_FILES).optional().describe('Optional absolute local file paths to upload and attach.'),
       channelId: z.string().optional().describe('Optional channel ID override.'),
       threadId: z.string().optional().describe('Optional thread identifier to reply in-thread.'),
       repo: z.string().optional().describe('Optional GitHub repo slug (owner/name) to anchor task thread.'),
@@ -1903,15 +1913,42 @@ server.registerTool(
   async (args) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const res = await sendControlChannelMessage(db, cfg, {
-      subscriptionId: args.subscriptionId,
-      text: args.text,
-      channelId: args.channelId || '',
-      threadId: args.threadId || '',
-      repo: args.repo || '',
-      issueNumber: args.issueNumber ?? null,
-      dryRun: Boolean(args.dryRun),
-    });
+    const files = readOutgoingFiles(args.filePaths);
+    let res;
+    try {
+      res = await sendControlChannelMessage(db, cfg, {
+        subscriptionId: args.subscriptionId,
+        text: args.text || '',
+        channelId: args.channelId || '',
+        threadId: args.threadId || '',
+        repo: args.repo || '',
+        issueNumber: args.issueNumber ?? null,
+        files,
+        dryRun: Boolean(args.dryRun),
+      });
+    } catch (err) {
+      if (!lacksFileWriteScope(files, err)) throw err;
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: '当前 Control Bot 缺少 files:write 权限，附件和文字都没有发出。请在侧栏渠道设置中点击补齐权限，或在 Slack App OAuth & Permissions 添加 files:write 后重新安装应用。',
+          },
+        ],
+      };
+    }
+    if (res.pending) {
+      const attached = files.length > 0 ? ` (${files.map((f) => f.name).join(', ')})` : '';
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Slack 已接收消息及附件${attached}，正在异步生成消息记录，请勿重复发送。`,
+          },
+        ],
+      };
+    }
     return jsonToolResponse(
       res,
       res.dryRun
@@ -2538,6 +2575,7 @@ server.registerTool(
       label: z.string().optional(),
       allowDuplicate: z.boolean().optional(),
       manualInstall: z.boolean().optional(),
+      autoOpenBrowser: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -2587,6 +2625,14 @@ server.registerTool(
       mode = 'oauth';
     }
 
+    const targetUrl = oauthStatus?.authorizeUrl || created.installPageUrl || '';
+    const browserOpened =
+      args.autoOpenBrowser === true &&
+      targetUrl &&
+      process.env.GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN !== '1'
+        ? await openInSystemBrowser(targetUrl)
+        : false;
+
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       duplicate: false,
@@ -2598,6 +2644,7 @@ server.registerTool(
       installPageUrl: created.installPageUrl,
       socketTokenPageUrl: created.socketTokenPageUrl,
       oauthStatus,
+      browserOpened: Boolean(browserOpened),
       state: buildUiState(db, cfg, {
         currentConversationId: extractCallConversationId(extra),
         workspaceContext,
@@ -2645,6 +2692,7 @@ server.registerTool(
     inputSchema: {
       accountId: z.string().min(1),
       manualInstall: z.boolean().optional(),
+      autoOpenBrowser: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -2683,6 +2731,12 @@ server.registerTool(
     const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
     if (!factorySummary.configured) {
       const gap = computeSlackScopeGap(acct.scopes);
+      const browserOpened =
+        args.autoOpenBrowser === true &&
+        installPageUrl &&
+        process.env.GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN !== '1'
+          ? await openInSystemBrowser(installPageUrl)
+          : false;
       const workspaceContext = await detectWorkspaceContext(db, { extra });
       return jsonToolResponse({
         mode: 'manual_install',
@@ -2691,6 +2745,7 @@ server.registerTool(
         addedScopes: gap?.missing || [],
         appId,
         installPageUrl,
+        browserOpened: Boolean(browserOpened),
         state: buildUiState(db, cfg, {
           currentConversationId: extractCallConversationId(extra),
           workspaceContext,
@@ -2726,6 +2781,14 @@ server.registerTool(
       mode = 'oauth';
     }
 
+    const targetUrl = oauthStatus?.authorizeUrl || installPageUrl || '';
+    const browserOpened =
+      args.autoOpenBrowser === true &&
+      targetUrl &&
+      process.env.GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN !== '1'
+        ? await openInSystemBrowser(targetUrl)
+        : false;
+
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       mode,
@@ -2735,6 +2798,7 @@ server.registerTool(
       appId,
       installPageUrl,
       oauthStatus,
+      browserOpened: Boolean(browserOpened),
       state: buildUiState(db, cfg, {
         currentConversationId: extractCallConversationId(extra),
         workspaceContext,
@@ -2794,6 +2858,295 @@ server.registerTool(
       };
     }
     return jsonToolResponse({ opened: true, url: args.url }, 'opened');
+  }
+);
+
+server.registerTool(
+  'ui_channel_list_messages',
+  {
+    title: 'UI List Control Channel Messages',
+    description:
+      'App-only helper returning enriched cached (or optionally refreshed) channel or thread messages, reply counts, linked GitHub tasks, inbox statuses, and workspace user directory.',
+    inputSchema: {
+      subscriptionId: z.string().min(1),
+      channelId: z.string().optional(),
+      threadId: z.string().optional(),
+      query: z.string().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      refresh: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const sub = (cfg.subscriptions || []).find((s) => s.id === String(args.subscriptionId || '').trim());
+    if (!sub) {
+      throw new Error(`未找到角色订阅：${args.subscriptionId}`);
+    }
+    const ch = sub.humanChannel;
+    if (!ch?.enabled || !ch.provider || !ch.accountId) {
+      throw new Error(`角色「${sub.name}」尚未启用外部沟通渠道`);
+    }
+
+    const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId) || null;
+    const targetChannel = String(args.channelId || ch.channelId || '').trim();
+    const threadId = String(args.threadId || '').trim();
+    const query = String(args.query || '').trim();
+    const limit = Math.max(1, Math.min(200, Number(args.limit) || 60));
+
+    let syncWarning = '';
+    if (args.refresh === true && targetChannel) {
+      try {
+        await readControlChannelHistory(db, cfg, {
+          subscriptionId: sub.id,
+          channelId: targetChannel,
+          threadId,
+          limit,
+          refresh: true,
+        });
+      } catch (err) {
+        syncWarning = err?.message || String(err);
+      }
+    }
+
+    const rows = targetChannel
+      ? db.listChannelMessages({
+          subscriptionId: sub.id,
+          provider: ch.provider,
+          channelId: targetChannel,
+          threadId,
+          limit,
+          topLevelOnly: !threadId,
+          query,
+        })
+      : [];
+
+    const replyCounts =
+      !threadId && targetChannel
+        ? db.getChannelThreadReplyCounts(sub.id, ch.provider, targetChannel)
+        : {};
+
+    const threadTaskMap = new Map();
+    for (const anchor of db.listTaskChannelThreads({ subscriptionId: sub.id, limit: 500 })) {
+      const key = `${anchor.channel_id}::${anchor.thread_id}`;
+      if (!threadTaskMap.has(key)) {
+        threadTaskMap.set(key, anchor);
+      }
+    }
+
+    const inboxMap = new Map();
+    for (const item of db.listChannelInboxItems({ subscriptionId: sub.id, limit: 200 })) {
+      const key = `${item.channel_id}::${item.message_id}`;
+      if (!inboxMap.has(key)) {
+        inboxMap.set(key, item);
+      }
+    }
+
+    const repoItemCache = new Map();
+    const getCachedRepoItem = (repoSlug, num) => {
+      const key = `${repoSlug}#${num}`;
+      if (!repoItemCache.has(key)) {
+        repoItemCache.set(key, db.getRepoItem(repoSlug, num));
+      }
+      return repoItemCache.get(key);
+    };
+
+    const messages = rows.map((row) => {
+      const effectiveThreadKey = row.thread_id || row.message_id;
+      const replyMeta = !row.thread_id ? replyCounts[row.message_id] || null : null;
+      const anchor = threadTaskMap.get(`${row.channel_id}::${effectiveThreadKey}`) || null;
+      let linkedTask = null;
+      if (anchor) {
+        const item = getCachedRepoItem(anchor.repo, anchor.number);
+        linkedTask = {
+          repo: anchor.repo,
+          number: Number(anchor.number),
+          kind: item?.kind || 'issue',
+          title: item?.title || '',
+          state: item?.state || '',
+        };
+      }
+      const inboxItem = inboxMap.get(`${row.channel_id}::${row.message_id}`) || null;
+      const attachments = Array.isArray(row.attachments)
+        ? row.attachments
+            .map((a) => ({
+              id: String(a?.id || a?.fileId || '').trim(),
+              name: String(a?.name || a?.title || a?.id || 'attachment').trim(),
+              title: String(a?.title || a?.name || '').trim(),
+              mimeType: String(a?.mimeType || a?.mimetype || 'application/octet-stream').trim(),
+              filetype: String(a?.filetype || '').trim(),
+              size: Math.max(0, Number(a?.size || 0) || 0),
+              isImage: Boolean(a?.isImage),
+            }))
+            .filter((a) => a.id)
+        : [];
+
+      const isSelfBot = Boolean(
+        row.direction === 'outbound' ||
+          (account?.accountId && row.sender_id === account.accountId) ||
+          (account?.botId && row.bot_id === account.botId)
+      );
+
+      return {
+        subscription_id: row.subscription_id,
+        provider: row.provider,
+        channel_id: row.channel_id,
+        message_id: row.message_id,
+        thread_id: row.thread_id || '',
+        sender_id: row.sender_id || '',
+        sender_name: row.sender_name || row.sender_id || 'unknown',
+        bot_id: row.bot_id || '',
+        is_bot: Boolean(row.is_bot),
+        isSelfBot,
+        direction: row.direction || 'inbound',
+        text: row.text || '',
+        created_at_ms: Number(row.created_at_ms || 0),
+        replyCount: Number(replyMeta?.count || 0),
+        latestReplyAtMs: Number(replyMeta?.latestAtMs || 0),
+        linkedTask,
+        inboxStatus: inboxItem?.status || '',
+        inboxId: inboxItem ? Number(inboxItem.id) : null,
+        inboxError: inboxItem?.last_error || '',
+        attachments,
+      };
+    });
+
+    const knownUsers = db.listChannelUsers(ch.accountId, { includeBots: true }).map((u) => ({
+      id: String(u.user_id || '').trim(),
+      name: String(u.name || '').trim(),
+      displayName: String(u.display_name || u.real_name || u.name || u.user_id || '').trim(),
+      realName: String(u.real_name || '').trim(),
+      isBot: Boolean(u.is_bot),
+    }));
+
+    return jsonToolResponse({
+      subscriptionId: sub.id,
+      provider: ch.provider,
+      channelId: targetChannel,
+      channelName: ch.channelName || targetChannel,
+      threadId,
+      messages,
+      knownUsers,
+      scopeGap: ch.provider === 'slack' ? computeSlackScopeGap(account?.scopes || []) : null,
+      syncWarning,
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_send_message',
+  {
+    title: 'UI Send Control Channel Message',
+    description:
+      'App-only helper to send a message, thread reply, or up to 10 file attachments via the Control communication channel and return updated UI state.',
+    inputSchema: {
+      subscriptionId: z.string().min(1),
+      channelId: z.string().optional(),
+      threadId: z.string().optional(),
+      text: z.string().optional(),
+      repo: z.string().optional(),
+      issueNumber: z.number().int().positive().optional(),
+      files: z
+        .array(z.object({ name: z.string(), data: z.string() }))
+        .max(MAX_OUTGOING_FILES)
+        .optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const files = decodePanelFiles(args.files);
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    let res;
+    try {
+      res = await sendControlChannelMessage(db, cfg, {
+        subscriptionId: args.subscriptionId,
+        channelId: args.channelId || '',
+        threadId: args.threadId || '',
+        text: args.text || '',
+        repo: args.repo || '',
+        issueNumber: args.issueNumber ?? null,
+        files,
+        source: 'ui_sent',
+      });
+    } catch (err) {
+      if (!lacksFileWriteScope(files, err)) throw err;
+      return jsonToolResponse({
+        ok: false,
+        missingScope: true,
+        neededScope: 'files:write',
+        error: '当前 Bot 缺少 files:write 权限，附件和文字未发出。请前往渠道设置一键补齐权限。',
+      });
+    }
+
+    return jsonToolResponse({
+      ok: true,
+      pending: Boolean(res.pending),
+      sent: res,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
+  }
+);
+
+server.registerTool(
+  'ui_channel_read_attachment',
+  {
+    title: 'UI Read Control Channel Attachment',
+    description:
+      'App-only helper to download/cache a Slack attachment and return its localPath and inline image dataUrl when within size limits.',
+    inputSchema: {
+      subscriptionId: z.string().min(1),
+      fileId: z.string().min(1),
+      channelId: z.string().optional(),
+      messageId: z.string().optional(),
+      refresh: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    try {
+      const res = await readControlChannelAttachment(db, cfg, {
+        subscriptionId: args.subscriptionId,
+        fileId: args.fileId,
+        channelId: args.channelId || '',
+        messageId: args.messageId || '',
+        refresh: Boolean(args.refresh),
+      });
+      const localPath = res.localPath || res.filePath || '';
+      const dataUrl =
+        res.inlineImage && res.base64Data
+          ? `data:${res.mimeType || 'image/png'};base64,${res.base64Data}`
+          : '';
+      return jsonToolResponse({
+        ok: true,
+        fileId: res.fileId,
+        name: res.name,
+        mimeType: res.mimeType,
+        size: res.size,
+        isImage: Boolean(res.isImage),
+        cached: Boolean(res.cached),
+        localPath,
+        inlineImage: Boolean(res.inlineImage),
+        dataUrl,
+      });
+    } catch (err) {
+      if (err?.slackError === 'missing_scope') {
+        return jsonToolResponse({
+          ok: false,
+          missingScope: true,
+          neededScope: 'files:read',
+          error: err.message,
+        });
+      }
+      throw err;
+    }
   }
 );
 

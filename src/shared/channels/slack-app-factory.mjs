@@ -30,6 +30,7 @@ export const SLACK_SCOPE_USES = [
   ['添加消息回应表情', ['reactions:write']],
   ['识别工作区成员名字', ['users:read']],
   ['读取消息图片与附件', ['files:read']],
+  ['发送图片和文件', ['files:write']],
 ];
 
 export const TERMINAL_REFRESH_ERRORS = new Set([

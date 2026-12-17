@@ -1,6 +1,12 @@
 import * as React from 'react';
-import { ExternalLink, Lock, RefreshCw, Send, ShieldAlert } from 'lucide-react';
-import type { DispatchLogItem, SubscriptionConfig, TaskEvent, TaskItem } from '@/types';
+import { ExternalLink, Lock, MessageSquare, RefreshCw, Send, ShieldAlert } from 'lucide-react';
+import type {
+  DispatchLogItem,
+  SubscriptionConfig,
+  TaskChannelThreadItem,
+  TaskEvent,
+  TaskItem,
+} from '@/types';
 import { getDispatchStatusMeta } from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
 import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
@@ -42,11 +48,13 @@ interface TaskSheetProps {
   triggerSlot: string;
   dryRunResult: any;
   busy: boolean;
+  anchoredThread?: TaskChannelThreadItem | null;
   onChangeTriggerSubId: (id: string) => void;
   onChangeTriggerSlot: (slot: string) => void;
   onClose: () => void;
   onRefreshTask: (task: TaskItem) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
+  onOpenSlackThread?: (thread: TaskChannelThreadItem) => void;
   onTriggerDispatch: (dryRun: boolean) => Promise<void>;
   onPostComment: (body: string) => Promise<boolean>;
 }
@@ -60,11 +68,13 @@ export function TaskSheet({
   triggerSlot,
   dryRunResult,
   busy,
+  anchoredThread = null,
   onChangeTriggerSubId,
   onChangeTriggerSlot,
   onClose,
   onRefreshTask,
   onOpenExternalUrl,
+  onOpenSlackThread,
   onTriggerDispatch,
   onPostComment,
 }: TaskSheetProps) {
@@ -107,6 +117,18 @@ export function TaskSheet({
 
               {task && (
                 <div className="flex shrink-0 items-center gap-1">
+                  {anchoredThread && onOpenSlackThread && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => onOpenSlackThread(anchoredThread)}
+                    >
+                      <MessageSquare className="h-3 w-3" />
+                      <span>Slack 讨论</span>
+                    </Button>
+                  )}
+
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
