@@ -19,11 +19,13 @@ const INCLUDE_ITEMS = [
   'package-lock.json',
   'README.md',
   'assets',
+  'bin',
   'rules',
   'skills',
   'sidecars',
   'dist',
   'src/shared',
+  'src/cli',
   'src/server',
   'src/sidecar',
   'scripts/workspace-hook.mjs',
@@ -48,7 +50,7 @@ function main() {
   fs.mkdirSync(TARGET_ROOT, { recursive: true });
 
   // Clean managed subdirectories so stale files never accumulate
-  for (const dir of ['assets', 'rules', 'skills', 'sidecars', 'dist', 'src', 'scripts']) {
+  for (const dir of ['assets', 'bin', 'rules', 'skills', 'sidecars', 'dist', 'src', 'scripts']) {
     const p = path.join(TARGET_ROOT, dir);
     if (fs.existsSync(p)) {
       fs.rmSync(p, { recursive: true, force: true });
@@ -58,6 +60,8 @@ function main() {
   for (const rel of INCLUDE_ITEMS) {
     copyRel(rel);
   }
+
+  fs.chmodSync(path.join(TARGET_ROOT, 'bin', 'dispatch.mjs'), 0o755);
 
   // Install production runtime dependencies only (@modelcontextprotocol/sdk, zod, ext-apps)
   execFileSync('npm', ['ci', '--omit=dev'], {

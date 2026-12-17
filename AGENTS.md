@@ -14,7 +14,7 @@
 ## 2. 技术与安全边界
 
 - **最小依赖约束**：`package.json` 的生产 `dependencies` 严格保持 `@modelcontextprotocol/ext-apps`、`@modelcontextprotocol/sdk`、`zod` 三项，不新增重型第三方运行时依赖。
-- **MCP 工具数量上限控制**：所有仅供侧栏 UI 调用的新增操作统一通过 `registerUiAction` 挂载到 `ui_action` / `ui_channel_action` 两个聚合分发器上，严禁单独调用 `server.registerTool` 新增散装 `ui_*` 工具，确保服务器工具总数控制在 30 个以内，避免触发宿主单服务器工具上限或工具禁用。
+- **极简 MCP + 内置 CLI + Skill 架构**：`src/server/mcp-server.mjs` 严格仅暴露 4 个 MCP 工具（1 个模型可见 UI 入口 `open_task_dispatch` + 3 个仅供界面调用的 `ui_get_state` / `ui_action` / `ui_channel_action`），所有侧栏新增交互统一挂入 `registerUiAction` 分发器；其余运维/查询/绑定/频道发送能力全部由 `bin/dispatch.mjs` 内置 CLI 承担，并通过 4 个场景 Skill（`dispatch-*`）与 `rules/AGENTS.md` 暴露给模型。
 - **MCP 工具命名长度上限**：Antigravity 会将插件工具拼接为 `mcp_<pluginName>_<serverKey>_<toolName>` 并限制总长不超过 64 个字符（当前前缀 `mcp_github-task-dispatch_dispatch_` 已占 34 字符，因此每个注册工具名必须 `<= 30` 字符，超长会被宿主硬禁用且界面无法点击）。
 - **敏感凭证防护**：对外发送本地文件与面板附件前必须校验并拦截私钥、`.env`、`.ssh`/`.aws` 目录、插件密钥库及文本内嵌 Token/密钥；UI 状态与消息列表工具严禁向渲染层暴露未脱敏 Token 或私有下载链接 `downloadUrl`。
 - **文本与代码卫生**：

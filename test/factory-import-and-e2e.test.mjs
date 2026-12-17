@@ -222,7 +222,7 @@ test('runTickOnce respects dispatchEnabled=false safety default and executes ful
   }
 });
 
-test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoint and all gh_dispatch_* tools', async () => {
+test('MCP server stdio JSON-RPC handshake serves strictly 4 tools and CLI writes state read by ui_get_state', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-smoke-'));
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const child = spawn(process.execPath, [serverPath], {
@@ -273,19 +273,10 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
 
     const toolsRes = await rpc(2, 'tools/list', {});
     const toolNames = toolsRes.result.tools.map((t) => t.name);
-    assert.ok(toolNames.includes('open_task_dispatch'));
-    assert.ok(toolNames.includes('gh_dispatch_import_factory'));
-    assert.ok(toolNames.includes('gh_dispatch_apply_preset'));
-    assert.ok(toolNames.includes('gh_dispatch_init_factory'));
-    assert.ok(toolNames.includes('gh_dispatch_channel_list'));
-    assert.ok(toolNames.includes('gh_dispatch_channel_read'));
-    assert.ok(toolNames.includes('gh_dispatch_channel_send'));
-    assert.ok(toolNames.includes('ui_get_state'));
-    assert.ok(toolNames.includes('ui_action'));
-    assert.ok(toolNames.includes('ui_channel_action'));
-    assert.ok(toolNames.includes('gh_dispatch_trigger'));
-    assert.ok(toolNames.includes('gh_dispatch_bind_conversation'));
-    assert.ok(toolNames.includes('gh_dispatch_identify_window'));
+    assert.deepEqual(
+      [...toolNames].sort(),
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+    );
 
     const openTool = toolsRes.result.tools.find((t) => t.name === 'open_task_dispatch');
     assert.equal(openTool._meta.ui.resourceUri, 'ui://task-dispatch/app.html');
@@ -306,19 +297,18 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
       openCall.result.structuredContent.channelProviders.some((p) => p.id === 'slack')
     );
 
-    // Preset + gh_dispatch_bind_conversation updates lastBindEvent reflected in ui_get_state
-    await rpc(5, 'tools/call', {
-      name: 'gh_dispatch_apply_preset',
-      arguments: { repo: 'acme/smoke-bind', preset: 'factory-v3' },
-    });
-    const bindCall = await rpc(6, 'tools/call', {
-      name: 'gh_dispatch_bind_conversation',
-      arguments: {
-        subscriptionId: 'sub:acme__smoke-bind:control',
-        conversationId: 'conv-smoke-bound-1',
-      },
-    });
-    assert.equal(bindCall.result.isError, undefined);
+    // CLI preset + window bind updates lastBindEvent reflected in ui_get_state
+    const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    execFileSync(
+      process.execPath,
+      [binPath, 'factory', 'preset', '--repo', 'acme/smoke-bind', '--preset', 'factory-v3'],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dataDir }, encoding: 'utf8' }
+    );
+    execFileSync(
+      process.execPath,
+      [binPath, 'window', 'bind', '--sub', 'sub:acme__smoke-bind:control', '--conversation', 'conv-smoke-bound-1'],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dataDir }, encoding: 'utf8' }
+    );
 
     const stateCall = await rpc(7, 'tools/call', { name: 'ui_get_state', arguments: {} });
     assert.equal(
@@ -335,7 +325,7 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
   }
 });
 
-test('gh_dispatch_identify_window records identifiedWindow and ui_get_state exposes it', async () => {
+test('CLI window identify records identifiedWindow and ui_get_state exposes it', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-identify-'));
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const child = spawn(process.execPath, [serverPath], {
@@ -383,12 +373,13 @@ test('gh_dispatch_identify_window records identifiedWindow and ui_get_state expo
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
     const targetUuid = '11111111-2222-3333-4444-555555555555';
-    const identifyCall = await rpc(2, 'tools/call', {
-      name: 'gh_dispatch_identify_window',
-      arguments: { conversationId: targetUuid },
-    });
-    assert.equal(identifyCall.result.isError, undefined);
-    assert.equal(identifyCall.result.structuredContent.conversationId, targetUuid);
+    const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    const identifyOut = execFileSync(
+      process.execPath,
+      [binPath, 'window', 'identify', '--conversation', targetUuid],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dataDir }, encoding: 'utf8' }
+    );
+    assert.equal(JSON.parse(identifyOut).conversationId, targetUuid);
 
     const stateCall = await rpc(3, 'tools/call', {
       name: 'ui_get_state',

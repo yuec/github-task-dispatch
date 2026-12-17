@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -811,32 +811,16 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     const toolsRes = await client.rpc(2, 'tools/list');
     const tools = toolsRes.result?.tools || [];
     const names = tools.map((t) => t.name);
-    assert.ok(tools.length <= 30, `Expected <= 30 MCP tools, got ${tools.length}`);
-    assert.ok(names.includes('ui_get_state'));
-    assert.ok(names.includes('ui_action'));
-    assert.ok(names.includes('ui_channel_action'));
+    assert.deepEqual(
+      [...names].sort(),
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+    );
 
-    const readOnlyTools = [
-      'open_task_dispatch',
-      'gh_dispatch_status',
-      'gh_dispatch_list_repos',
-      'gh_dispatch_list_tasks',
-      'gh_dispatch_read_task',
-      'gh_dispatch_channel_list',
-      'gh_dispatch_channel_read',
-      'gh_dispatch_channel_read_file',
-    ];
-    for (const toolName of readOnlyTools) {
-      const def = tools.find((t) => t.name === toolName);
-      assert.equal(def?.annotations?.readOnlyHint, true, `${toolName} should expose readOnlyHint: true`);
-    }
-    for (const writeToolName of ['gh_dispatch_channel_send', 'gh_dispatch_reply']) {
-      const def = tools.find((t) => t.name === writeToolName);
-      assert.notEqual(
-        def?.annotations?.readOnlyHint,
-        true,
-        `${writeToolName} must not be marked readOnlyHint: true`
-      );
+    const openDef = tools.find((t) => t.name === 'open_task_dispatch');
+    assert.equal(openDef?.annotations?.readOnlyHint, true, 'open_task_dispatch should expose readOnlyHint: true');
+    for (const uiTool of ['ui_get_state', 'ui_action', 'ui_channel_action']) {
+      const def = tools.find((t) => t.name === uiTool);
+      assert.equal(def?._meta?.ui?.visibility?.includes('app'), true, `${uiTool} must be app-only`);
     }
 
     // ui_get_state includes taskChannelThreads
@@ -913,18 +897,19 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     assert.equal(sendTextRes.result?.structuredContent?.ok, true);
     assert.equal(sendTextRes.result?.structuredContent?.sent?.messageId, '1700.200');
 
-    // gh_dispatch_channel_send refuses secret filePaths
+    // CLI channel send refuses secret filePaths
     const envSecretPath = path.join(env.dir, '.env');
     fs.writeFileSync(envSecretPath, 'SECRET=1');
-    const secErrRes = await client.rpc(8, 'tools/call', {
-      name: 'gh_dispatch_channel_send',
-      arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        text: 'should fail',
-        filePaths: [envSecretPath],
-      },
-    });
-    assert.equal(secErrRes.result?.isError, true);
+    const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          [binPath, 'channel', 'send', '--sub', 'sub:acme__app:control', '--text', 'should fail', '--file', envSecretPath],
+          { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir }, encoding: 'utf8', stdio: 'pipe' }
+        ),
+      /status 1|secret|sensitive|\.env/i
+    );
 
     // Save factory & create bot with autoOpenBrowser: true respects GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN=1
     await client.rpc(9, 'tools/call', {

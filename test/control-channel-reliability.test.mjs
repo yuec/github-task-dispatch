@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1068,7 +1068,7 @@ test('Reliability 7: MCP stdio exposes ui_channel_retry_inbox, ui_channel_dismis
   const env = makeTempEnv('gtd-rel-mcp-');
   const cfg = makeControlConfig({ conversationId: '' }); // unbound so retry moves or reports waiting
   saveConfig(cfg, env.cfgPath);
-  // Seed cached auth so gh_dispatch_status doesn't shell out unnecessarily
+  // Seed cached auth state in DB before running status check
   env.db.setKv('gh_auth_cache', { ok: true, login: 'test-user', checkedAt: Date.now() }, Date.now());
 
   const ins1 = env.db.enqueueChannelInbox(
@@ -1105,6 +1105,7 @@ test('Reliability 7: MCP stdio exposes ui_channel_retry_inbox, ui_channel_dismis
   );
   env.db.close();
 
+  const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
   const client = startMcpStdioClient({ dataDir: env.dir });
   try {
     await client.init();
@@ -1113,8 +1114,11 @@ test('Reliability 7: MCP stdio exposes ui_channel_retry_inbox, ui_channel_dismis
     assert.equal(names.includes('ui_action'), true);
     assert.equal(names.includes('ui_channel_action'), true);
 
-    const statusRes = await client.rpc(3, 'tools/call', { name: 'gh_dispatch_status', arguments: {} });
-    const summary = statusRes?.result?.structuredContent?.channelInboxSummary;
+    const statusOut = execFileSync(process.execPath, [binPath, 'status'], {
+      env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir, GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh' },
+      encoding: 'utf8',
+    });
+    const summary = JSON.parse(statusOut)?.channelInboxSummary;
     assert.equal(summary.failedCount, 2);
 
     const dismissRes = await client.rpc(4, 'tools/call', {

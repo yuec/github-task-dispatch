@@ -5,20 +5,20 @@ description: Diagnose GitHub Task Dispatch Sidecar health, gh CLI authentication
 
 # Dispatch Diagnostics
 
-Diagnose delivery stalls, missing Slack messages, authentication errors, or stuck pool slots:
+Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` to diagnose delivery stalls, missing Slack messages, authentication errors, or stuck pool slots:
 
-1. Call `gh_dispatch_status()` first to inspect:
+1. Run `status` (`$GTD status`) first to inspect:
    - `dispatchEnabled`: confirm global auto-dispatch is `true`.
    - `sidecar`: check `running`, PID, heartbeat age, and restart/error state.
    - `auth`: verify local `gh` CLI authentication (`ok` and `login`). All GitHub calls rely on `gh` CLI rather than stored PATs.
    - `activeOccupancies` & `recentDispatches`: check if Worker slots are saturated or failing delivery (e.g., unbound `conversationId` or unreachable `agentapi`).
    - `channelRuntimeStatus` & `channelInboxSummary`: inspect Control Slack Bot transport mode (`polling` vs `socket`), last poll/heartbeat, reconnect status, missing Bot scopes (such as `files:read` or `files:write`), and pending/dead-letter inbox items.
-2. Call `gh_dispatch_list_repos()` when rule filters or subscription `windowMode` / `routeMode` settings look mismatched.
+2. Run `repo list` (`$GTD repo list`) when rule filters or subscription `windowMode` / `routeMode` settings look mismatched.
 
 ## Common Remediations
 
-- **Stuck Worker slot**: Free crashed/abandoned slots with `gh_dispatch_release_slot(...)`.
-- **Stale GitHub state**: Trigger an immediate refresh with `gh_dispatch_sync_now()`.
+- **Stuck Worker slot**: Free crashed/abandoned slots with `task release-slot` (`$GTD task release-slot ...`).
+- **Stale GitHub state**: Trigger an immediate refresh with `sync` (`$GTD sync`).
 - **Missing Slack scopes (`files:read`, `files:write`, etc.)**: Ask the user to open the Control channel dialog in the sidebar UI and click the missing-scope upgrade button (auto-updates the Bot manifest and opens OAuth).
 - **Socket Mode instability**: Confirm the App-Level Token (`xapp-...`); HTTP polling fallback (default `channelPollIntervalSec=5`) automatically covers missed intervals.
 - **Automated Bot loop guard or dead-letter messages**: Consecutive automated bot messages exceeding the hop limit are paused (`max_automated_hops_exceeded`) to prevent loops, and exhausted deliveries move to dead-letter in the sidebar Logs tab for manual retry or dismissal.

@@ -308,7 +308,7 @@ function renderControlPlaybook(repo) {
 
 ## 标准动作
 
-1. 先调用 \`gh_dispatch_read_task(repo="${repo}", number=<N>, refresh=true)\` 读取完整上下文与历史时间线。
+1. 先执行 \`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
 2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
 3. 针对不同阶段执行处置：
    - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单后推进到 \`stage:plan\` 或 \`stage:work\`。
@@ -329,7 +329,7 @@ function renderPlannerPlaybook(repo) {
 
 ## 标准动作
 
-1. 调用 \`gh_dispatch_read_task(repo="${repo}", number=<N>, refresh=true)\` 阅读原始需求与设计文档。
+1. 执行 \`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs task read --repo "${repo}" --number <N> --refresh\` 阅读原始需求与设计文档。
 2. 明确本切片修改边界（避免多人改同一热区文件）、数据库或接口契约影响以及回滚风险。
 3. **前置挑战者对抗（Challenger）**：对 \`track:full\`、拆单数 >= 2 或高风险需求，定稿前先拉只读 Challenger 子代理从需求口径歧义、迁移/并发扩散风险、反向边界用例、过度设计或多余交互步骤四个视角挑刺，并将取舍结论记入方案后再流转。
 4. 为拆出的每个开发子单补充：

@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "github-task-dispatch": "./bin/dispatch.mjs"
+  },
   "description": "Role-aware GitHub task dispatcher and Factory v3 orchestration plugin for Antigravity.",
   "license": "MIT",
   "engines": {

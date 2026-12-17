@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -293,7 +293,7 @@ test('Regression R1: attachment-cache rejects dot fileIds, neutralizes null byte
   }
 });
 
-test('Regression R1 MCP: gh_dispatch_channel_read_file with includeBase64=true skips non-image and >4MiB image', async () => {
+test('Regression R1 CLI: channel read-file skips inline base64 for non-image and >4MiB image', async () => {
   const env = makeTempDir('gtd-reg-mcp-att-');
   const db = new DispatchDb(path.join(env.dir, 'dispatch.db'));
   let cfg = createDefaultConfig();
@@ -328,27 +328,30 @@ test('Regression R1 MCP: gh_dispatch_channel_read_file with includeBase64=true s
   ]);
   db.close();
 
-  const client = startMcpClient({ dataDir: env.dir });
+  const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
   try {
-    await client.init();
-    const pdfRes = await client.rpc(2, 'tools/call', {
-      name: 'gh_dispatch_channel_read_file',
-      arguments: { subscriptionId: 'sub:acme__app:control', fileId: 'F_PDF', includeBase64: true },
-    });
-    assert.equal(pdfRes.result.content.length, 1);
-    assert.equal(pdfRes.result.structuredContent.isImage, false);
-    assert.equal(pdfRes.result.structuredContent.inlineImageIncluded, false);
+    const pdfOut = execFileSync(
+      process.execPath,
+      [binPath, 'channel', 'read-file', '--sub', 'sub:acme__app:control', '--file-id', 'F_PDF'],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir }, encoding: 'utf8' }
+    );
+    const pdfRes = JSON.parse(pdfOut);
+    assert.equal(pdfRes.isImage, false);
+    assert.equal(pdfRes.inlineImageIncluded, false);
+    assert.equal(Boolean(pdfRes.localPath), true);
+    assert.equal('base64Data' in pdfRes, false);
 
-    const bigRes = await client.rpc(3, 'tools/call', {
-      name: 'gh_dispatch_channel_read_file',
-      arguments: { subscriptionId: 'sub:acme__app:control', fileId: 'F_BIG', includeBase64: true },
-    });
-    assert.equal(bigRes.result.content.length, 1);
-    assert.equal(bigRes.result.structuredContent.isImage, true);
-    assert.equal(bigRes.result.structuredContent.inlineImageIncluded, false);
-    assert.equal(bigRes.result.structuredContent.inlineSkippedReason, 'exceeds_inline_limit');
+    const bigOut = execFileSync(
+      process.execPath,
+      [binPath, 'channel', 'read-file', '--sub', 'sub:acme__app:control', '--file-id', 'F_BIG'],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir }, encoding: 'utf8' }
+    );
+    const bigRes = JSON.parse(bigOut);
+    assert.equal(bigRes.isImage, true);
+    assert.equal(bigRes.inlineImageIncluded, false);
+    assert.equal(bigRes.inlineSkippedReason, 'exceeds_inline_limit');
+    assert.equal('base64Data' in bigRes, false);
   } finally {
-    await client.close();
     env.cleanup();
   }
 });

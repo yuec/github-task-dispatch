@@ -5,11 +5,11 @@ description: List, inspect, preview, manually dispatch, comment on, or release G
 
 # Dispatch Tasks
 
-Operate on cached and live GitHub Issues/PRs, Factory v3 stages, and Worker pool slots:
+Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` to operate on cached and live GitHub Issues/PRs, Factory v3 stages, and Worker pool slots:
 
-- `gh_dispatch_list_tasks(repo?, stage?, priority?, state?, kind?, query?, limit?)` - Query cached GitHub Issues & PRs ordered by priority (`P0`-`P3`) and stage.
-- `gh_dispatch_read_task(repo, number, refresh?)` - Read full Issue/PR body, labels, active `factory:lease` locks, human overrides, complete timeline, and dispatch logs. Always pass `refresh=true` before acting on a dispatched task.
-- `gh_dispatch_trigger(repo, number, subscriptionId?, slot?, dryRun?, force?)` - Preview (`dryRun=true`) or manually trigger dispatch to verify target window, model fallback chain, and rendered prompt.
-- `gh_dispatch_reply(repo, number, body, dryRun?)` - Post a comment on an Issue or PR. Preview first with `dryRun=true`; never post autonomously unless the role SOP explicitly authorizes it or the user confirms.
-- `gh_dispatch_release_slot(repo?, number?, subscriptionId?, memberId?, slot?)` - Release stale local Worker occupancy slots when a Worker finishes early, aborts, or gets stuck.
-- `gh_dispatch_sync_now(repo?, forceFull?, evaluateOnly?)` - Pull fresh GitHub state immediately for one or all repositories and optionally evaluate dispatch rules.
+- `task list` (`$GTD task list [--repo <owner/repo>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--query <q>] [--limit <n>]`) - Query cached GitHub Issues & PRs ordered by priority (`P0`-`P3`) and stage.
+- `task read` (`$GTD task read --repo <owner/repo> --number <n> [--refresh]`) - Read full Issue/PR body, labels, active `factory:lease` locks, human overrides, complete timeline, and dispatch logs. Pass `--refresh` before acting on a dispatched task.
+- `task trigger` (`$GTD task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]`) - Preview (`--dry-run`) or manually trigger dispatch to verify target window, model fallback chain, and rendered prompt.
+- `task reply` (`$GTD task reply --repo <owner/repo> --number <n> (--body "..." | --body-file <path> | --stdin) [--dry-run]`) - Post a comment on an Issue or PR. Preview first with `--dry-run`; never post autonomously unless the role SOP explicitly authorizes it or the user confirms.
+- `task release-slot` (`$GTD task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]`) - Release stale local Worker occupancy slots when a Worker finishes early, aborts, or gets stuck.
+- `sync` (`$GTD sync [--repo <owner/repo>] [--force-full] [--evaluate-only]`) - Pull fresh GitHub state immediately for one or all repositories and optionally evaluate dispatch rules.

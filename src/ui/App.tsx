@@ -708,7 +708,7 @@ export function App() {
     try {
       const identifyText = [
         '[GitHub Task Dispatch Identify] 请识别当前 Antigravity 对话窗口。',
-        '请立即获取环境变量 ANTIGRAVITY_CONVERSATION_ID 的值，然后调用一次 MCP 工具 gh_dispatch_identify_window(conversationId="<该值>")，最后简短回复已识别即可（不要发评论到 GitHub）。',
+        '请立即执行：`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window identify`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已识别即可（不要发评论到 GitHub）。',
       ].join('\n');
       const sendRes = await app.sendMessage({
         role: 'user',
@@ -745,7 +745,7 @@ export function App() {
         try {
           const handshakeText = [
             `[GitHub Task Dispatch Bind] 请将当前 Antigravity 对话绑定为 ${target.label} 的接收窗口。`,
-            `请立即获取环境变量 ANTIGRAVITY_CONVERSATION_ID 的值，然后调用一次 MCP 工具 gh_dispatch_bind_conversation(subscriptionId="${target.subscriptionId}"${target.memberId ? `, memberId="${target.memberId}"` : ''}, conversationId="<该值>")，最后简短回复已绑定即可（不要发评论到 GitHub）。`,
+            `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window bind --sub ${JSON.stringify(target.subscriptionId)}${target.memberId ? ` --member ${JSON.stringify(target.memberId)}` : ''}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
           ].join('\n');
           const sendRes = await app.sendMessage({
             role: 'user',

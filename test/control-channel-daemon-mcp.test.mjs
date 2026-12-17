@@ -435,7 +435,7 @@ test('R3 createSidecarRunner: inactive skip, non-overlapping independent loop, c
   }
 });
 
-test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_status, gh_dispatch_channel_read_file, and ui_channel_save_account partial update', async () => {
+test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, channel read-file CLI, and ui_channel_save_account partial update', async () => {
   const env = makeTempEnv('gtd-mcp-m2-');
   const client1 = startMcpStdioClient({ dataDir: env.dir });
 
@@ -518,10 +518,13 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
 
     await client1.init();
 
-    // 1. tools/list includes gh_dispatch_channel_read_file
+    // 1. tools/list exposes strictly the 4 minimalist MCP tools
     const toolsRes = await client1.rpc(2, 'tools/list', {});
     const toolNames = toolsRes.result.tools.map((t) => t.name);
-    assert.equal(toolNames.includes('gh_dispatch_channel_read_file'), true);
+    assert.deepEqual(
+      [...toolNames].sort(),
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+    );
 
     // 2. ui_toggle_dispatch persists & clamps channelPollIntervalSec
     const toggleRes = await client1.rpc(3, 'tools/call', {
@@ -543,45 +546,47 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
     });
     assert.equal(clampLow.result.structuredContent.state.config.channelPollIntervalSec, 3);
 
-    // 3. gh_dispatch_status exposes channelPollIntervalSec & channelRuntimeStatus
-    const statusRes = await client1.rpc(5, 'tools/call', {
-      name: 'gh_dispatch_status',
-      arguments: {},
+    // 3. CLI status exposes channelPollIntervalSec & channelRuntimeStatus
+    const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    const statusOut = execFileSync(process.execPath, [binPath, 'status'], {
+      env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir, GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh' },
+      encoding: 'utf8',
     });
-    assert.equal(statusRes.result.structuredContent.channelPollIntervalSec, 3);
-    assert.equal(statusRes.result.structuredContent.channelRuntimeStatus['acct-mcp'].status, 'polling');
+    const statusPayload = JSON.parse(statusOut);
+    assert.equal(statusPayload.channelPollIntervalSec, 3);
+    assert.equal(statusPayload.channelRuntimeStatus['acct-mcp'].status, 'polling');
 
-    // 4. gh_dispatch_channel_read_file returns text + image blocks & compact structuredContent
-    const attRes = await client1.rpc(6, 'tools/call', {
-      name: 'gh_dispatch_channel_read_file',
-      arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        fileId: 'F_MCP_1',
-      },
-    });
-    assert.equal(attRes.result.isError, undefined);
-    assert.equal(attRes.result.content.length, 2);
-    assert.equal(attRes.result.content[0].type, 'text');
-    assert.equal(attRes.result.content[1].type, 'image');
-    assert.equal(attRes.result.content[1].data, samplePng.toString('base64'));
-    assert.equal(attRes.result.content[1].mimeType, 'image/png');
-    assert.equal(attRes.result.structuredContent.ok, true);
-    assert.equal(attRes.result.structuredContent.cached, true);
-    assert.equal(attRes.result.structuredContent.inlineImageIncluded, true);
-    assert.equal('base64Data' in attRes.result.structuredContent, false);
+    // 4. CLI channel read-file returns cached path & compact metadata without base64Data
+    const attOut = execFileSync(
+      process.execPath,
+      [binPath, 'channel', 'read-file', '--sub', 'sub:acme__app:control', '--file-id', 'F_MCP_1'],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir }, encoding: 'utf8' }
+    );
+    const attPayload = JSON.parse(attOut);
+    assert.equal(attPayload.ok, true);
+    assert.equal(attPayload.cached, true);
+    assert.equal(Boolean(attPayload.localPath), true);
+    assert.equal(attPayload.inlineImageIncluded, true);
+    assert.equal('base64Data' in attPayload, false);
 
-    // includeBase64: false omits image block
-    const attNoInline = await client1.rpc(7, 'tools/call', {
-      name: 'gh_dispatch_channel_read_file',
-      arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        fileId: 'F_MCP_1',
-        includeBase64: false,
-      },
-    });
-    assert.equal(attNoInline.result.content.length, 1);
-    assert.equal(attNoInline.result.structuredContent.inlineImageIncluded, false);
-    assert.equal(attNoInline.result.structuredContent.inlineSkippedReason, 'include_base64_false');
+    // --no-include-base64 marks inlineSkippedReason cleanly
+    const attNoInlineOut = execFileSync(
+      process.execPath,
+      [
+        binPath,
+        'channel',
+        'read-file',
+        '--sub',
+        'sub:acme__app:control',
+        '--file-id',
+        'F_MCP_1',
+        '--no-include-base64',
+      ],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: env.dir }, encoding: 'utf8' }
+    );
+    const attNoInlinePayload = JSON.parse(attNoInlineOut);
+    assert.equal(attNoInlinePayload.inlineImageIncluded, false);
+    assert.equal(attNoInlinePayload.inlineSkippedReason, 'include_base64_false');
 
     // 5. ui_channel_save_account rejects socket mode without xapp- token
     const missingAppToken = await client1.rpc(8, 'tools/call', {

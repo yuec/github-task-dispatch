@@ -11,13 +11,31 @@ export function getPluginRoot() {
   return PLUGIN_ROOT;
 }
 
-export function getDataDir() {
+function hasExistingData(dir) {
+  return (
+    fs.existsSync(path.join(dir, 'dispatch.db')) ||
+    fs.existsSync(path.join(dir, 'config.json')) ||
+    fs.existsSync(path.join(dir, 'channel-secrets.json'))
+  );
+}
+
+export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
   const override =
-    process.env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() ||
-    process.env.PLUGIN_DATA?.trim();
+    env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() ||
+    env.PLUGIN_DATA?.trim();
+  const agyPluginDataParent = path.join(homeDir, '.gemini', 'antigravity', 'plugin_data');
+  const agyDir = path.join(agyPluginDataParent, 'github-task-dispatch');
+  const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'github-task-dispatch');
+
   const dir = override
     ? path.resolve(override)
-    : path.join(os.homedir(), '.gemini', 'config', 'plugin-data', 'github-task-dispatch');
+    : hasExistingData(agyDir)
+      ? agyDir
+      : hasExistingData(legacyDir)
+        ? legacyDir
+        : fs.existsSync(agyPluginDataParent)
+          ? agyDir
+          : legacyDir;
 
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

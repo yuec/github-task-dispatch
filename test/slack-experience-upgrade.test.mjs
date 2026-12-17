@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -873,7 +873,7 @@ test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on delet
   }
 });
 
-test('R2.2: sendControlChannelMessage & stdio MCP gh_dispatch_channel_send anchor thread on first send and reuse on subsequent send', async () => {
+test('R2.2: sendControlChannelMessage & CLI channel send anchor thread on first send and reuse on subsequent send', async () => {
   const env = makeTempEnv('gtd-r2-send-');
   try {
     const { cfg } = buildBaseSetup(env);
@@ -950,7 +950,7 @@ test('R2.2: sendControlChannelMessage & stdio MCP gh_dispatch_channel_send ancho
     env.cleanup();
   }
 
-  // Also test gh_dispatch_channel_send via stdio MCP
+  // Also test CLI channel send via bin/dispatch.mjs
   const mcpEnv = makeTempEnv('gtd-r2-mcp-send-');
   const postLogPath = path.join(mcpEnv.dir, 'posts.jsonl');
   const preloadPath = path.join(mcpEnv.dir, 'fetch-preload.mjs');
@@ -984,30 +984,51 @@ test('R2.2: sendControlChannelMessage & stdio MCP gh_dispatch_channel_send ancho
   saveConfig(cfg, mcpEnv.cfgPath);
   mcpEnv.db.close();
 
-  const client = startMcpStdioClient({ dataDir: mcpEnv.dir, preloadPath });
+  const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
   try {
-    await client.init();
-    const r1 = await client.rpc(2, 'tools/call', {
-      name: 'gh_dispatch_channel_send',
-      arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        repo: 'acme/app',
-        issueNumber: 77,
-        text: 'MCP anchor root',
-      },
-    });
-    assert.equal(r1.result?.structuredContent?.anchoredThreadId, '1700000201.000100');
+    const out1 = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        binPath,
+        'channel',
+        'send',
+        '--sub',
+        'sub:acme__app:control',
+        '--repo',
+        'acme/app',
+        '--issue',
+        '77',
+        '--text',
+        'MCP anchor root',
+      ],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: mcpEnv.dir }, encoding: 'utf8' }
+    );
+    const r1 = JSON.parse(out1);
+    assert.equal(r1.anchoredThreadId, '1700000201.000100');
 
-    const r2 = await client.rpc(3, 'tools/call', {
-      name: 'gh_dispatch_channel_send',
-      arguments: {
-        subscriptionId: 'sub:acme__app:control',
-        repo: 'acme/app',
-        issueNumber: 77,
-        text: 'MCP anchor reply',
-      },
-    });
-    assert.equal(r2.result?.structuredContent?.threadId, '1700000201.000100');
+    const out2 = execFileSync(
+      process.execPath,
+      [
+        '--import',
+        pathToFileURL(preloadPath).href,
+        binPath,
+        'channel',
+        'send',
+        '--sub',
+        'sub:acme__app:control',
+        '--repo',
+        'acme/app',
+        '--issue',
+        '77',
+        '--text',
+        'MCP anchor reply',
+      ],
+      { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: mcpEnv.dir }, encoding: 'utf8' }
+    );
+    const r2 = JSON.parse(out2);
+    assert.equal(r2.threadId, '1700000201.000100');
     const posts = fs
       .readFileSync(postLogPath, 'utf8')
       .trim()
@@ -1016,7 +1037,6 @@ test('R2.2: sendControlChannelMessage & stdio MCP gh_dispatch_channel_send ancho
     assert.equal(posts[0].thread_ts, undefined);
     assert.equal(posts[1].thread_ts, '1700000201.000100');
   } finally {
-    await client.close();
     mcpEnv.cleanup();
   }
 });
@@ -1880,15 +1900,21 @@ process.stdout.write(JSON.stringify({ ok: true }));
     });
     assert.equal(delRes.result?.structuredContent?.state?.lastActiveRepo, 'acme/alpha');
 
-    // 3. Switch Control conversationId via gh_dispatch_bind_conversation -> preserves everything & drains waiting_target
-    const bindRes = await client.rpc(5, 'tools/call', {
-      name: 'gh_dispatch_bind_conversation',
-      arguments: {
-        subscriptionId: sub.id,
-        conversationId: 'conv-new-takeover',
-      },
-    });
-    assert.equal(bindRes.result?.structuredContent?.conversationId, 'conv-new-takeover');
+    // 3. Switch Control conversationId via CLI window bind -> preserves everything & drains waiting_target
+    const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+    const bindOut = execFileSync(
+      process.execPath,
+      [binPath, 'window', 'bind', '--sub', sub.id, '--conversation', 'conv-new-takeover'],
+      {
+        env: {
+          ...process.env,
+          GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+          GITHUB_TASK_DISPATCH_AGENTAPI_BIN: fakeAgentBin,
+        },
+        encoding: 'utf8',
+      }
+    );
+    assert.equal(JSON.parse(bindOut).conversationId, 'conv-new-takeover');
 
     // Allow background non-blocking inbox drain (or inspect DB after brief check)
     const deadline = Date.now() + 3000;
@@ -2027,7 +2053,7 @@ test('R6: static hygiene scan finds zero U+00B7, zero forbidden keywords, zero r
     }
   };
 
-  for (const rel of ['src', 'test', 'rules', 'skills', 'README.md', path.join('dist', 'app.html')]) {
+  for (const rel of ['bin', 'src', 'test', 'rules', 'skills', 'README.md', path.join('dist', 'app.html')]) {
     walk(path.join(PROJECT_ROOT, rel));
   }
 

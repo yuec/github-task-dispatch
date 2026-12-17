@@ -1,0 +1,728 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { normalizeConversationId } from '../shared/config.mjs';
+import { getSharedDb } from '../shared/db.mjs';
+import { loadConfig } from '../shared/config.mjs';
+import {
+  opApplyPreset,
+  opBindConversation,
+  opChannelList,
+  opChannelRead,
+  opChannelReadFile,
+  opChannelSend,
+  opConnectRepo,
+  opIdentifyWindow,
+  opImportFactory,
+  opInitFactory,
+  opListRepos,
+  opListTasks,
+  opReadTask,
+  opReleaseSlot,
+  opRemoveRepo,
+  opRemoveRole,
+  opReplyTask,
+  opStatus,
+  opSyncNow,
+  opTriggerTask,
+  opUpdateConfig,
+  opUpsertRepo,
+  opUpsertRole,
+} from '../shared/operations.mjs';
+
+export const CLI_COMMANDS = Object.freeze([
+  'status',
+  'sync',
+  'config update',
+  'window identify',
+  'window bind',
+  'repo list',
+  'repo connect',
+  'repo upsert',
+  'repo remove',
+  'factory import',
+  'factory preset',
+  'factory init',
+  'role upsert',
+  'role remove',
+  'task list',
+  'task read',
+  'task trigger',
+  'task reply',
+  'task release-slot',
+  'channel list',
+  'channel read',
+  'channel send',
+  'channel read-file',
+]);
+
+const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
+
+const BOOLEAN_FLAGS = new Set([
+  'dry-run',
+  'refresh',
+  'overwrite',
+  'force-full',
+  'evaluate-only',
+  'replace-existing',
+  'stdin',
+  'sync',
+  'force',
+  'sync-labels',
+  'write-scaffold',
+  'apply-subscriptions',
+  'include-base64',
+  'enabled',
+  'allow-self-wake-markers',
+  'dispatch-enabled',
+  'notify-desktop',
+  'match-all-open',
+  'help',
+]);
+
+const REPEATABLE_FLAGS = new Set(['file', 'files', 'fallback-models', 'all-labels', 'any-labels', 'exclude-labels']);
+
+const COMMAND_HELP = {
+  root: [
+    'GitHub Task Dispatch CLI',
+    '',
+    'Usage:',
+    '  dispatch <command> [subcommand] [flags]',
+    '',
+    'Commands:',
+    '  status                                       Check Sidecar, gh auth, occupancies, and channel runtime',
+    '  sync [--repo <owner/repo>] [--force-full]    Pull GitHub issues/PRs and evaluate dispatch rules',
+    '  config update [flags]                        Update dispatchEnabled, polling intervals, and default models',
+    '  window identify [--conversation <id>]        Register current Antigravity window (auto-reads env)',
+    '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
+    '  repo list                                    List configured repositories and subscriptions',
+    '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
+    '  repo upsert --repo <owner/repo>              Add or update repository entry',
+    '  repo remove --repo <owner/repo|id>           Remove repository and cached data',
+    '  factory import [--local-path <dir>]          Import Factory v3 roles from factory/config.json',
+    '  factory preset --repo <r> --preset <p>       Apply zero-invasion preset (simple | factory-v3)',
+    '  factory init --repo <owner/repo>             Idempotently sync 23 labels and local factory/ scaffold',
+    '  role upsert --json <json> | [flags]          Create or update a role/worker pool subscription',
+    '  role remove --sub <subscriptionId>           Delete a role subscription by ID',
+    '  task list [--repo <r>] [--stage <s>]         Query cached issues and PRs sorted by priority',
+    '  task read --repo <r> --number <n>            Read full issue/PR body, signals, and timeline',
+    '  task trigger --repo <r> --number <n>         Manually trigger or --dry-run task dispatch',
+    '  task reply --repo <r> --number <n> --body    Post issue/PR comment (supports --dry-run)',
+    '  task release-slot [flags]                    Release local Worker occupancy slots',
+    '  channel list                                 List registered channel providers, accounts, and bindings',
+    '  channel read --sub <id> [flags]              Read channel or thread messages',
+    '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
+    '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
+    '',
+    'Run "dispatch <command> --help" for command details.',
+  ].join('\n'),
+  'config': [
+    'config commands:',
+    '  config update --dispatch-enabled <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min>',
+  ].join('\n'),
+  'window': [
+    'window commands:',
+    '  window identify [--conversation <id>]',
+    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>]',
+  ].join('\n'),
+  'repo': [
+    'repo commands:',
+    '  repo list [--workspace <path>]',
+    '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
+    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false]',
+    '  repo remove --repo <owner/repo|id>',
+  ].join('\n'),
+  'factory': [
+    'factory commands:',
+    '  factory import [--local-path <dir>] [--repo <owner/repo>] [--dry-run]',
+    '  factory preset --repo <owner/repo> --preset <simple|factory-v3> [--replace-existing]',
+    '  factory init --repo <owner/repo> [--local-path <dir>] [--no-sync-labels] [--no-write-scaffold] [--overwrite] [--no-apply-subscriptions] [--replace-existing] [--dry-run]',
+  ].join('\n'),
+  'role': [
+    'role commands:',
+    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> ...]',
+    '  role remove --sub <subscriptionId>',
+  ].join('\n'),
+  'task': [
+    'task commands:',
+    '  task list [--repo <r>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--query <q>] [--limit <n>]',
+    '  task read --repo <owner/repo> --number <n> [--refresh]',
+    '  task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]',
+    '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--dry-run]',
+    '  task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]',
+  ].join('\n'),
+  'channel': [
+    'channel commands:',
+    '  channel list',
+    '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
+    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--dry-run]',
+    '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
+  ].join('\n'),
+};
+
+function parseBoolLiteral(val) {
+  const s = String(val).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  throw new Error(`Invalid boolean value: ${val}`);
+}
+
+function parseArgs(tokens) {
+  const flags = {};
+  const positionals = [];
+
+  const pushFlag = (key, value) => {
+    if (REPEATABLE_FLAGS.has(key)) {
+      if (!Array.isArray(flags[key])) flags[key] = [];
+      flags[key].push(value);
+    } else {
+      flags[key] = value;
+    }
+  };
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') {
+      positionals.push(...tokens.slice(i + 1));
+      break;
+    }
+    if (tok === '-h' || tok === '--help') {
+      flags.help = true;
+      continue;
+    }
+    if (!tok.startsWith('--') || tok.length <= 2) {
+      positionals.push(tok);
+      continue;
+    }
+
+    const eqIdx = tok.indexOf('=');
+    const rawKey = eqIdx >= 0 ? tok.slice(2, eqIdx) : tok.slice(2);
+    const explicitVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : undefined;
+
+    if (rawKey.startsWith('no-') && explicitVal === undefined) {
+      const baseKey = rawKey.slice(3);
+      flags[baseKey] = false;
+      continue;
+    }
+
+    if (BOOLEAN_FLAGS.has(rawKey)) {
+      if (explicitVal !== undefined) {
+        flags[rawKey] = parseBoolLiteral(explicitVal);
+      } else {
+        const next = tokens[i + 1];
+        if (next === 'true' || next === 'false') {
+          flags[rawKey] = parseBoolLiteral(next);
+          i += 1;
+        } else {
+          flags[rawKey] = true;
+        }
+      }
+      continue;
+    }
+
+    if (explicitVal !== undefined) {
+      pushFlag(rawKey, explicitVal);
+    } else {
+      if (i + 1 >= tokens.length) {
+        throw new Error(`Missing value for --${rawKey}`);
+      }
+      pushFlag(rawKey, tokens[i + 1]);
+      i += 1;
+    }
+  }
+
+  return { flags, positionals };
+}
+
+function getCsvArray(flags, ...keys) {
+  const out = [];
+  let seen = false;
+  for (const key of keys) {
+    const v = flags[key];
+    if (v === undefined) continue;
+    seen = true;
+    const arr = Array.isArray(v) ? v : [v];
+    for (const item of arr) {
+      for (const part of String(item).split(',')) {
+        const trimmed = part.trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return seen ? out : undefined;
+}
+
+function getNumFlag(flags, ...keys) {
+  for (const key of keys) {
+    if (flags[key] !== undefined) {
+      const n = Number(flags[key]);
+      if (!Number.isFinite(n)) {
+        throw new Error(`Invalid number for --${key}: ${flags[key]}`);
+      }
+      return n;
+    }
+  }
+  return undefined;
+}
+
+function getStrFlag(flags, ...keys) {
+  for (const key of keys) {
+    if (flags[key] !== undefined) {
+      return String(flags[key]);
+    }
+  }
+  return undefined;
+}
+
+function readStdinText(providedStdin) {
+  if (providedStdin !== null && providedStdin !== undefined) {
+    return String(providedStdin);
+  }
+  try {
+    return fs.readFileSync(0, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function stripConfig(res) {
+  if (!res || typeof res !== 'object') return res;
+  const { config: _ignored, ...rest } = res;
+  return rest;
+}
+
+export async function runCli(
+  argv = [],
+  { env = process.env, cwd = process.cwd(), stdinText = null } = {}
+) {
+  const tokens = Array.isArray(argv) ? [...argv] : [];
+  if (tokens.length === 0) {
+    return { ok: true, exitCode: 0, text: COMMAND_HELP.root, data: null };
+  }
+
+  const parsedFirst = parseArgs(tokens);
+  const p0 = parsedFirst.positionals[0] || '';
+  const p1 = parsedFirst.positionals[1] || '';
+
+  if (parsedFirst.flags.help) {
+    if (p0 && COMMAND_HELP[p0]) {
+      return { ok: true, exitCode: 0, text: COMMAND_HELP[p0], data: null };
+    }
+    return { ok: true, exitCode: 0, text: COMMAND_HELP.root, data: null };
+  }
+
+  if (!p0) {
+    throw new Error('No command specified. Run "dispatch --help" for usage.');
+  }
+
+  let commandKey = '';
+  let restPositionalOffset = 1;
+  if (SINGLE_LEVEL_COMMANDS.has(p0)) {
+    commandKey = p0;
+  } else {
+    if (!p1) {
+      if (COMMAND_HELP[p0]) {
+        return { ok: true, exitCode: 0, text: COMMAND_HELP[p0], data: null };
+      }
+      throw new Error(`Unknown command "${p0}". Run "dispatch --help" for usage.`);
+    }
+    commandKey = `${p0} ${p1}`;
+    restPositionalOffset = 2;
+  }
+
+  if (!CLI_COMMANDS.includes(commandKey)) {
+    throw new Error(`Unknown command "${commandKey}". Run "dispatch --help" for usage.`);
+  }
+
+  const { flags } = parsedFirst;
+  const extraPos = parsedFirst.positionals.slice(restPositionalOffset);
+  const db = getSharedDb();
+  const cfg = loadConfig();
+
+  let data;
+  switch (commandKey) {
+    case 'status': {
+      data = await opStatus(db, cfg, {
+        currentConversationId:
+          getStrFlag(flags, 'conversation', 'conversation-id') || env.ANTIGRAVITY_CONVERSATION_ID || '',
+        workspacePath: getStrFlag(flags, 'workspace') || '',
+        hostPaths: [cwd],
+      });
+      break;
+    }
+
+    case 'sync': {
+      data = await opSyncNow(db, cfg, {
+        repo: getStrFlag(flags, 'repo') || extraPos[0] || '',
+        forceFull: Boolean(flags['force-full']),
+        evaluateOnly: Boolean(flags['evaluate-only']),
+      });
+      break;
+    }
+
+    case 'config update': {
+      data = opUpdateConfig(cfg, {
+        ...(flags['dispatch-enabled'] !== undefined ? { dispatchEnabled: Boolean(flags['dispatch-enabled']) } : {}),
+        ...(getNumFlag(flags, 'poll-interval', 'poll-interval-sec') !== undefined
+          ? { pollIntervalSec: getNumFlag(flags, 'poll-interval', 'poll-interval-sec') }
+          : {}),
+        ...(getNumFlag(flags, 'channel-poll-interval', 'channel-poll-interval-sec') !== undefined
+          ? {
+              channelPollIntervalSec: getNumFlag(
+                flags,
+                'channel-poll-interval',
+                'channel-poll-interval-sec'
+              ),
+            }
+          : {}),
+        ...(getStrFlag(flags, 'default-model', 'model') !== undefined
+          ? { defaultModel: getStrFlag(flags, 'default-model', 'model') }
+          : {}),
+        ...(getCsvArray(flags, 'fallback-models', 'default-fallback-models') !== undefined
+          ? {
+              defaultFallbackModels: getCsvArray(
+                flags,
+                'fallback-models',
+                'default-fallback-models'
+              ),
+            }
+          : {}),
+        ...(flags['notify-desktop'] !== undefined ? { notifyDesktop: Boolean(flags['notify-desktop']) } : {}),
+        ...(getNumFlag(flags, 'occupancy-ttl', 'default-occupancy-ttl-min') !== undefined
+          ? {
+              defaultOccupancyTtlMin: getNumFlag(
+                flags,
+                'occupancy-ttl',
+                'default-occupancy-ttl-min'
+              ),
+            }
+          : {}),
+      });
+      break;
+    }
+
+    case 'window identify': {
+      const convId =
+        normalizeConversationId(getStrFlag(flags, 'conversation', 'conversation-id') || '') ||
+        normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+      data = opIdentifyWindow(db, { conversationId: convId });
+      break;
+    }
+
+    case 'window bind': {
+      const subscriptionId = getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
+      if (!subscriptionId) {
+        throw new Error('--sub <subscriptionId> is required');
+      }
+      const windowMode = getStrFlag(flags, 'mode', 'window-mode') || '';
+      const convId =
+        windowMode === 'ephemeral'
+          ? ''
+          : normalizeConversationId(getStrFlag(flags, 'conversation', 'conversation-id') || '') ||
+            normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+      data = await opBindConversation(db, cfg, {
+        subscriptionId,
+        memberId: getStrFlag(flags, 'member', 'member-id') || '',
+        conversationId: convId,
+        windowMode,
+        model: getStrFlag(flags, 'model'),
+        fallbackModels: getCsvArray(flags, 'fallback-models'),
+      });
+      break;
+    }
+
+    case 'repo list': {
+      data = await opListRepos(db, cfg, {
+        workspacePath: getStrFlag(flags, 'workspace') || '',
+        hostPaths: [cwd],
+      });
+      break;
+    }
+
+    case 'repo connect': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo> is required');
+      data = await opConnectRepo(db, cfg, {
+        repo,
+        localPath: getStrFlag(flags, 'local-path', 'path') || '',
+        sync: flags.sync !== false,
+      });
+      break;
+    }
+
+    case 'repo upsert': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo> is required');
+      data = stripConfig(
+        opUpsertRepo(cfg, {
+          repo,
+          ...(getStrFlag(flags, 'alias') !== undefined ? { alias: getStrFlag(flags, 'alias') } : {}),
+          ...(getStrFlag(flags, 'local-path', 'path') !== undefined
+            ? { localPath: getStrFlag(flags, 'local-path', 'path') }
+            : {}),
+          ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),
+          ...(flags['allow-self-wake-markers'] !== undefined
+            ? { allowSelfWakeMarkers: Boolean(flags['allow-self-wake-markers']) }
+            : {}),
+        })
+      );
+      break;
+    }
+
+    case 'repo remove': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo|id> is required');
+      data = stripConfig(opRemoveRepo(db, cfg, { repo }));
+      break;
+    }
+
+    case 'factory import': {
+      data = await opImportFactory(db, cfg, {
+        localPath: getStrFlag(flags, 'local-path', 'path') || '',
+        repo: getStrFlag(flags, 'repo') || '',
+        dryRun: Boolean(flags['dry-run']),
+        hostPaths: [cwd],
+      });
+      break;
+    }
+
+    case 'factory preset': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const preset = getStrFlag(flags, 'preset') || extraPos[1] || '';
+      if (!repo || !preset) throw new Error('--repo <owner/repo> and --preset <simple|factory-v3> are required');
+      data = stripConfig(
+        await opApplyPreset(db, cfg, {
+          repo,
+          preset,
+          replaceExisting: Boolean(flags['replace-existing']),
+          hostPaths: [cwd],
+        })
+      );
+      break;
+    }
+
+    case 'factory init': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo> is required');
+      data = stripConfig(
+        await opInitFactory(db, cfg, {
+          repo,
+          localPath: getStrFlag(flags, 'local-path', 'path') || '',
+          syncLabels: flags['sync-labels'] !== false,
+          writeScaffold: flags['write-scaffold'] !== false,
+          overwrite: Boolean(flags.overwrite),
+          applySubscriptions: flags['apply-subscriptions'] !== false,
+          replaceExisting: Boolean(flags['replace-existing']),
+          dryRun: Boolean(flags['dry-run']),
+          hostPaths: [cwd],
+        })
+      );
+      break;
+    }
+
+    case 'role upsert': {
+      let jsonPayload = {};
+      const rawJson = getStrFlag(flags, 'json');
+      if (rawJson) {
+        jsonPayload = JSON.parse(rawJson);
+      } else if (flags.stdin) {
+        const raw = readStdinText(stdinText).trim();
+        if (!raw) throw new Error('--stdin specified but stdin was empty');
+        jsonPayload = JSON.parse(raw);
+      }
+      const allLabels = getCsvArray(flags, 'all-labels');
+      const anyLabels = getCsvArray(flags, 'any-labels');
+      const excludeLabels = getCsvArray(flags, 'exclude-labels');
+      const hasRules =
+        allLabels !== undefined ||
+        anyLabels !== undefined ||
+        excludeLabels !== undefined ||
+        flags['match-all-open'] !== undefined;
+      const mergedRules = hasRules
+        ? {
+            ...(jsonPayload.rules || {}),
+            ...(allLabels !== undefined ? { allLabels } : {}),
+            ...(anyLabels !== undefined ? { anyLabels } : {}),
+            ...(excludeLabels !== undefined ? { excludeLabels } : {}),
+            ...(flags['match-all-open'] !== undefined
+              ? { matchAllOpen: Boolean(flags['match-all-open']) }
+              : {}),
+          }
+        : jsonPayload.rules;
+
+      const payload = {
+        ...jsonPayload,
+        ...(getStrFlag(flags, 'id', 'sub', 'subscription-id') !== undefined
+          ? { id: getStrFlag(flags, 'id', 'sub', 'subscription-id') }
+          : {}),
+        ...(getStrFlag(flags, 'repo') !== undefined ? { repo: getStrFlag(flags, 'repo') } : {}),
+        ...(getStrFlag(flags, 'name') !== undefined ? { name: getStrFlag(flags, 'name') } : {}),
+        ...(getStrFlag(flags, 'unit') !== undefined ? { unit: getStrFlag(flags, 'unit') } : {}),
+        ...(getStrFlag(flags, 'role') !== undefined ? { role: getStrFlag(flags, 'role') } : {}),
+        ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),
+        ...(getStrFlag(flags, 'route-mode', 'mode') !== undefined
+          ? { routeMode: getStrFlag(flags, 'route-mode', 'mode') }
+          : {}),
+        ...(getStrFlag(flags, 'conversation', 'conversation-id') !== undefined
+          ? { conversationId: getStrFlag(flags, 'conversation', 'conversation-id') }
+          : {}),
+        ...(getNumFlag(flags, 'max-concurrent') !== undefined
+          ? { maxConcurrent: getNumFlag(flags, 'max-concurrent') }
+          : {}),
+        ...(getStrFlag(flags, 'model') !== undefined ? { model: getStrFlag(flags, 'model') } : {}),
+        ...(getCsvArray(flags, 'fallback-models') !== undefined
+          ? { fallbackModels: getCsvArray(flags, 'fallback-models') }
+          : {}),
+        ...(getStrFlag(flags, 'playbook', 'playbook-path') !== undefined
+          ? { playbookPath: getStrFlag(flags, 'playbook', 'playbook-path') }
+          : {}),
+        ...(getNumFlag(flags, 'cooldown', 'cooldown-sec') !== undefined
+          ? { cooldownSec: getNumFlag(flags, 'cooldown', 'cooldown-sec') }
+          : {}),
+        ...(mergedRules !== undefined ? { rules: mergedRules } : {}),
+      };
+      data = stripConfig(opUpsertRole(cfg, payload));
+      break;
+    }
+
+    case 'role remove': {
+      const subscriptionId =
+        getStrFlag(flags, 'sub', 'subscription', 'subscription-id', 'id') || extraPos[0] || '';
+      data = stripConfig(opRemoveRole(db, cfg, { subscriptionId }));
+      break;
+    }
+
+    case 'task list': {
+      data = opListTasks(db, {
+        repo: getStrFlag(flags, 'repo') || '',
+        stage: getStrFlag(flags, 'stage') || '',
+        priority: getStrFlag(flags, 'priority') || '',
+        state: getStrFlag(flags, 'state') || 'open',
+        kind: getStrFlag(flags, 'kind') || '',
+        query: getStrFlag(flags, 'query') || '',
+        limit: getNumFlag(flags, 'limit') || 100,
+      });
+      break;
+    }
+
+    case 'task read': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const number = getNumFlag(flags, 'number') ?? (extraPos[1] ? Number(extraPos[1]) : undefined);
+      data = await opReadTask(db, {
+        repo,
+        number,
+        refresh: Boolean(flags.refresh),
+      });
+      break;
+    }
+
+    case 'task trigger': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const number = getNumFlag(flags, 'number') ?? (extraPos[1] ? Number(extraPos[1]) : undefined);
+      if (!repo || !Number.isFinite(number) || number <= 0) {
+        throw new Error('--repo <owner/repo> and --number <n> are required');
+      }
+      data = await opTriggerTask(db, cfg, {
+        repo,
+        number,
+        subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
+        slot: getStrFlag(flags, 'slot') || '',
+        dryRun: Boolean(flags['dry-run']),
+        force: flags.force !== false,
+      });
+      break;
+    }
+
+    case 'task reply': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const number = getNumFlag(flags, 'number') ?? (extraPos[1] ? Number(extraPos[1]) : undefined);
+      const bodyFile = getStrFlag(flags, 'body-file');
+      let body = getStrFlag(flags, 'body') || '';
+      if (bodyFile) {
+        body = fs.readFileSync(path.resolve(cwd, bodyFile), 'utf8');
+      } else if (flags.stdin) {
+        body = readStdinText(stdinText);
+      }
+      data = await opReplyTask(db, {
+        repo,
+        number,
+        body,
+        dryRun: Boolean(flags['dry-run']),
+      });
+      break;
+    }
+
+    case 'task release-slot': {
+      data = opReleaseSlot(db, {
+        repo: getStrFlag(flags, 'repo') || '',
+        number: getNumFlag(flags, 'number'),
+        subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
+        memberId: getStrFlag(flags, 'member', 'member-id') || '',
+        slot: getStrFlag(flags, 'slot') || '',
+      });
+      break;
+    }
+
+    case 'channel list': {
+      data = opChannelList(db, cfg);
+      break;
+    }
+
+    case 'channel read': {
+      const subscriptionId =
+        getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
+      data = await opChannelRead(db, cfg, {
+        subscriptionId,
+        channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
+        threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
+        limit: getNumFlag(flags, 'limit') || 30,
+        refresh: flags.refresh !== false,
+      });
+      break;
+    }
+
+    case 'channel send': {
+      const subscriptionId =
+        getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
+      const textFile = getStrFlag(flags, 'text-file');
+      let text = getStrFlag(flags, 'text') || '';
+      if (textFile) {
+        text = fs.readFileSync(path.resolve(cwd, textFile), 'utf8');
+      } else if (flags.stdin) {
+        text = readStdinText(stdinText);
+      }
+      const singleFiles = Array.isArray(flags.file) ? flags.file.map(String) : [];
+      const csvFiles = getCsvArray(flags, 'files') || [];
+      const filePaths = [...singleFiles, ...csvFiles];
+
+      data = await opChannelSend(db, cfg, {
+        subscriptionId,
+        text,
+        filePaths,
+        channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
+        threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
+        repo: getStrFlag(flags, 'repo') || '',
+        issueNumber: getNumFlag(flags, 'issue', 'issue-number') ?? null,
+        dryRun: Boolean(flags['dry-run']),
+      });
+      break;
+    }
+
+    case 'channel read-file': {
+      const subscriptionId =
+        getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
+      const fileId = getStrFlag(flags, 'file-id', 'fileId') || extraPos[1] || '';
+      const res = await opChannelReadFile(db, cfg, {
+        subscriptionId,
+        fileId,
+        channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
+        messageId: getStrFlag(flags, 'message', 'message-id') || '',
+        refresh: Boolean(flags.refresh),
+        includeBase64: flags['include-base64'] !== false,
+      });
+      data = res.structured;
+      break;
+    }
+  }
+
+  return { ok: true, exitCode: 0, data, text: '' };
+}

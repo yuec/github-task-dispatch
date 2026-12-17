@@ -9,6 +9,7 @@ import {
 } from '../src/shared/channels/channel-engine.mjs';
 import { slackAdapter } from '../src/shared/channels/adapters/slack-adapter.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
+import { CLI_COMMANDS } from '../src/cli/run-cli.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -221,6 +222,11 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
   assert.deepEqual(actualDirs, [...expectedSkills].sort());
 
   const registeredTools = collectRegisteredToolNames();
+  assert.deepEqual(
+    [...registeredTools].sort(),
+    ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+  );
+
   const skillContents = [];
   for (const skillName of expectedSkills) {
     const filePath = path.join(ROOT, 'skills', skillName, 'SKILL.md');
@@ -228,12 +234,18 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
     const content = fs.readFileSync(filePath, 'utf8');
     skillContents.push({ skillName, content });
     assert.equal(content.includes('\u00b7'), false, `Unexpected middle dot in ${skillName}/SKILL.md`);
+    const legacyToolPrefix = ['gh', 'dispatch'].join('_') + '_';
+    assert.equal(
+      content.includes(legacyToolPrefix),
+      false,
+      `Skill ${skillName} must not reference legacy dispatcher tools`
+    );
 
     const meta = parseSkillFrontmatter(content);
     assert.equal(meta.name, skillName);
     assert.ok(meta.description && meta.description.length > 20, `Missing description in ${skillName}`);
 
-    for (const match of content.matchAll(/`(gh_dispatch_[a-z0-9_]+|open_task_dispatch)\b/g)) {
+    for (const match of content.matchAll(/`(open_task_dispatch|ui_[a-z0-9_]+)`/g)) {
       const toolName = match[1];
       assert.equal(
         registeredTools.has(toolName),
@@ -257,6 +269,11 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
     assert.equal(covered, true, `Model-facing MCP tool ${toolName} is missing from all skills`);
   }
 
+  for (const cmd of CLI_COMMANDS) {
+    const covered = skillContents.some(({ content }) => content.includes(`\`${cmd}\``));
+    assert.equal(covered, true, `CLI command "${cmd}" is missing from all skills`);
+  }
+
   const pluginMeta = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
   const mcpMeta = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp_config.json'), 'utf8'));
   const pluginName = pluginMeta.name;
@@ -274,6 +291,11 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
 
   const rulesContent = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
   assert.equal(rulesContent.includes('\u00b7'), false);
+  assert.equal(
+    rulesContent.includes(['gh', 'dispatch'].join('_') + '_'),
+    false,
+    'rules/AGENTS.md must not reference legacy dispatcher tools'
+  );
   for (const header of [
     '[GitHub Task Dispatch Bind]',
     '[GitHub Task Dispatch Identify]',
