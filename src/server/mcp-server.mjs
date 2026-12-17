@@ -544,11 +544,14 @@ server.registerResource(
   })
 );
 
+const READ_ONLY_TOOL = Object.freeze({ readOnlyHint: true, openWorldHint: true });
+
 // Main Antigravity UI Entrypoint Tool
 server.registerTool(
   'open_task_dispatch',
   {
     title: 'GitHub Task Dispatch',
+    annotations: READ_ONLY_TOOL,
     description:
       'Open or focus the GitHub Task Dispatch Factory v3 kanban, worker pool manager, and task inspector UI in Antigravity.',
     inputSchema: {
@@ -603,6 +606,7 @@ server.registerTool(
   'gh_dispatch_status',
   {
     title: 'Dispatch Status',
+    annotations: READ_ONLY_TOOL,
     description:
       'Inspect GitHub Task Dispatch health, Sidecar heartbeat, gh CLI auth status, active worker slot occupancies, and recent dispatch logs.',
     inputSchema: {},
@@ -642,6 +646,7 @@ server.registerTool(
   'gh_dispatch_list_repos',
   {
     title: 'List Configured Repositories',
+    annotations: READ_ONLY_TOOL,
     description: 'List configured GitHub repositories, their role subscriptions, and workspace detection context.',
     inputSchema: {},
   },
@@ -1041,6 +1046,7 @@ server.registerTool(
   'gh_dispatch_list_tasks',
   {
     title: 'List GitHub Tasks',
+    annotations: READ_ONLY_TOOL,
     description: 'Query cached GitHub Issues & PRs sorted by Factory v3 priority (P0-P3) and stage.',
     inputSchema: {
       repo: z.string().optional(),
@@ -1071,6 +1077,7 @@ server.registerTool(
   'gh_dispatch_read_task',
   {
     title: 'Read Full GitHub Task & Timeline',
+    annotations: READ_ONLY_TOOL,
     description:
       'Read canonical Issue/PR body, labels, active factory:lease locks, human overrides, and full comment/review timeline. Set refresh=true to fetch latest directly from GitHub.',
     inputSchema: {
@@ -1841,6 +1848,7 @@ server.registerTool(
   'gh_dispatch_channel_list_providers',
   {
     title: 'List Control Channel Providers & Bindings',
+    annotations: READ_ONLY_TOOL,
     description:
       'List registered external human communication channel providers (e.g. Slack), masked channel accounts, and Control role bindings.',
     inputSchema: {},
@@ -1869,6 +1877,7 @@ server.registerTool(
   'gh_dispatch_channel_read',
   {
     title: 'Read Control Channel Messages',
+    annotations: READ_ONLY_TOOL,
     description:
       'Read recent messages or thread context from the external human communication channel bound to a Control role.',
     inputSchema: {
@@ -1962,6 +1971,7 @@ server.registerTool(
   'gh_dispatch_channel_read_attachment',
   {
     title: 'Read Control Channel Attachment',
+    annotations: READ_ONLY_TOOL,
     description:
       'Download (or read from local cache) a file or image attachment from the external human communication channel bound to a Control role, returning localPath and inline image content when within size limits.',
     inputSchema: {

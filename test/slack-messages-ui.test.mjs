@@ -809,10 +809,34 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     await client.init();
 
     const toolsRes = await client.rpc(2, 'tools/list');
-    const names = (toolsRes.result?.tools || []).map((t) => t.name);
+    const tools = toolsRes.result?.tools || [];
+    const names = tools.map((t) => t.name);
     assert.ok(names.includes('ui_channel_list_messages'));
     assert.ok(names.includes('ui_channel_send_message'));
     assert.ok(names.includes('ui_channel_read_attachment'));
+
+    const readOnlyTools = [
+      'open_task_dispatch',
+      'gh_dispatch_status',
+      'gh_dispatch_list_repos',
+      'gh_dispatch_list_tasks',
+      'gh_dispatch_read_task',
+      'gh_dispatch_channel_list_providers',
+      'gh_dispatch_channel_read',
+      'gh_dispatch_channel_read_attachment',
+    ];
+    for (const toolName of readOnlyTools) {
+      const def = tools.find((t) => t.name === toolName);
+      assert.equal(def?.annotations?.readOnlyHint, true, `${toolName} should expose readOnlyHint: true`);
+    }
+    for (const writeToolName of ['gh_dispatch_channel_send', 'gh_dispatch_reply']) {
+      const def = tools.find((t) => t.name === writeToolName);
+      assert.notEqual(
+        def?.annotations?.readOnlyHint,
+        true,
+        `${writeToolName} must not be marked readOnlyHint: true`
+      );
+    }
 
     // ui_get_state includes taskChannelThreads
     const stateRes = await client.rpc(3, 'tools/call', { name: 'ui_get_state', arguments: {} });
