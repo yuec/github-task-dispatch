@@ -15,13 +15,23 @@ import {
   ensureFreshSlackConfigToken,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  isTerminalSlackRefreshError,
   rotateSlackConfigToken,
   saveSlackAppFactory,
+  setChannelSecret,
   validateHttpsRedirectUri,
   validateSlackBotName,
 } from '../src/shared/channels/index.mjs';
-import { createDefaultConfig, loadConfig, saveConfig } from '../src/shared/config.mjs';
+import {
+  createDefaultConfig,
+  loadConfig,
+  normalizeConfig,
+  saveConfig,
+  upsertChannelAccount,
+  upsertSubscription,
+} from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +62,7 @@ function startMcpStdioClient({ dataDir, preloadPath = '' }) {
     env: {
       ...process.env,
       GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -942,4 +953,250 @@ test('Factory 8: validateExternalHttpUrl & openInSystemBrowser safely invoke pla
     { bin: 'xdg-open', args: ['https://api.slack.com/apps'] },
     { bin: 'rundll32.exe', args: ['url.dll,FileProtocolHandler', 'https://api.slack.com/apps'] },
   ]);
+});
+
+test('Factory 9: terminal Refresh Token errors pause daemon retries and return inline recovery via MCP', async () => {
+  // 1. Helper classification
+  for (const code of ['invalid_refresh_token', 'invalid_grant', 'token_revoked', 'invalid_auth', 'not_authed']) {
+    const err = new Error('dead');
+    err.slackError = code;
+    assert.equal(isTerminalSlackRefreshError(err), true);
+  }
+  const transient = new Error('limit');
+  transient.slackError = 'ratelimited';
+  assert.equal(isTerminalSlackRefreshError(transient), false);
+  assert.equal(isTerminalSlackRefreshError(new Error('generic')), false);
+
+  // 2. Sidecar daemon skips background rotation once SLACK_APP_FACTORY_ERROR_KV has a terminal code
+  const daemonEnv = makeTempEnv('gtd-daemon-reauth-');
+  const db = new DispatchDb(daemonEnv.dbPath);
+  try {
+    let cfg = normalizeConfig(createDefaultConfig());
+    const acctRes = upsertChannelAccount(cfg, {
+      id: 'chacct:slack:t1',
+      provider: 'slack',
+      label: 'Ctrl',
+      accountId: 'U_BOT',
+      botId: 'B_BOT',
+    });
+    cfg = acctRes.config;
+    cfg = upsertSubscription(cfg, {
+      id: 'sub:acme__app:control',
+      repo: 'acme/app',
+      unit: 'Control',
+      role: 'control',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'chacct:slack:t1',
+        channelId: 'C_CTRL',
+      },
+    }).config;
+    saveConfig(cfg, daemonEnv.cfgPath);
+    setChannelSecret('chacct:slack:t1', { botToken: 'xoxb-mock-daemon' }, daemonEnv.secretsPath);
+
+    let nowMs = 100_000;
+    let refreshCalls = 0;
+    db.setKv(SLACK_APP_FACTORY_ERROR_KV, {
+      code: 'invalid_refresh_token',
+      message: 'dead',
+      updatedAt: nowMs,
+    });
+
+    const runner = createSidecarRunner({
+      getDbFn: () => db,
+      loadConfigFn: () => cfg,
+      pollChannelsFn: async () => [],
+      runTickFn: async () => {},
+      secretsPath: daemonEnv.secretsPath,
+      configPath: daemonEnv.cfgPath,
+      factoryRefreshIntervalMs: 60_000,
+      userSyncIntervalMs: 0,
+      configWatchIntervalMs: 0,
+      socketReconcileIntervalMs: 0,
+      sleepWatchIntervalMs: 0,
+      nowFn: () => nowMs,
+      ensureFreshConfigTokenFn: async () => {
+        refreshCalls += 1;
+      },
+      getChannelSecretFn: (key) =>
+        key === SLACK_APP_FACTORY_SECRET_KEY
+          ? { configRefreshToken: 'xoxe-dead-daemon-token' }
+          : { botToken: 'xoxb-mock-daemon' },
+    });
+
+    runner.start();
+    await runner.triggerChannelPollNow();
+    assert.equal(refreshCalls, 0);
+
+    // Clearing the terminal error resumes background rotation
+    db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+    nowMs += 65_000;
+    await runner.triggerChannelPollNow();
+    assert.equal(refreshCalls, 1);
+
+    await runner.stop();
+  } finally {
+    db.close();
+    daemonEnv.cleanup();
+  }
+
+  // 3. Stdio MCP ui_channel_create_slack_app + ui_channel_upgrade_slack_scopes inline recovery
+  const mcpEnv = makeTempEnv('gtd-mcp-reauth-');
+  const preloadPath = path.join(mcpEnv.dir, 'mock-reauth-fetch.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    `
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/tooling.tokens.rotate')) {
+        const body = String(init?.body || '');
+        if (body.includes('xoxe-1-fresh-recovery')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              token: 'xoxe-mock-fresh-cfg',
+              refresh_token: 'xoxe-1-next-rotated',
+              team_id: 'T_REAUTH',
+              user_id: 'U_REAUTH',
+              exp: Math.floor((Date.now() + 3600_000) / 1000),
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, error: 'invalid_refresh_token' }),
+        };
+      }
+      if (urlStr.endsWith('/apps.manifest.create')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, error: 'token_expired' }),
+        };
+      }
+      if (urlStr.endsWith('/apps.manifest.export')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            manifest: {
+              display_information: { name: 'Control' },
+              oauth_config: {
+                redirect_urls: [],
+                scopes: { bot: ['channels:read', 'chat:write'] },
+              },
+            },
+          }),
+        };
+      }
+      if (urlStr.endsWith('/apps.manifest.update')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      throw new Error('Unexpected fetch in Factory 9: ' + urlStr);
+    };
+    `
+  );
+
+  let cfg = normalizeConfig(createDefaultConfig());
+  cfg = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:reauth1',
+    provider: 'slack',
+    accountId: 'U_BOT_R1',
+    botId: 'B_BOT_R1',
+    appId: 'A_REAUTH_1',
+    scopes: ['channels:read', 'chat:write'],
+  }).config;
+  saveConfig(cfg, mcpEnv.cfgPath);
+  setChannelSecret(
+    'chacct:slack:reauth1',
+    {
+      botToken: 'xoxb-mock-reauth-bot',
+      appId: 'A_REAUTH_1',
+      clientId: 'C_REAUTH_1',
+      clientSecret: 'S_REAUTH_1',
+    },
+    mcpEnv.secretsPath
+  );
+  // Seed expired config token + dead refresh token
+  setChannelSecret(
+    SLACK_APP_FACTORY_SECRET_KEY,
+    {
+      configToken: 'xoxe-expired-cfg',
+      configRefreshToken: 'xoxe-1-dead-recovery',
+      expiresAt: Date.now() - 10_000,
+      teamId: 'T_REAUTH',
+    },
+    mcpEnv.secretsPath
+  );
+
+  const client = startMcpStdioClient({ dataDir: mcpEnv.dir, preloadPath });
+  try {
+    await client.init();
+
+    // Creating bot with dead refresh token returns factory_reauth_required + sets authError
+    const createFailRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'ControlTwo', socketMode: false },
+      },
+    });
+    assert.equal(createFailRes.result?.isError, undefined);
+    const createFailPayload = createFailRes.result?.structuredContent;
+    assert.equal(createFailPayload.mode, 'factory_reauth_required');
+    assert.equal(createFailPayload.factoryAuthExpired, true);
+    assert.equal(createFailPayload.errorCode, 'invalid_refresh_token');
+    assert.equal(
+      createFailPayload.state?.channelAppFactory?.slack?.authError?.code,
+      'invalid_refresh_token'
+    );
+
+    // Upgrading scopes with dead refresh token returns structured recovery payload (not a thrown error)
+    const upgradeFailRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: { accountId: 'chacct:slack:reauth1' },
+      },
+    });
+    assert.equal(upgradeFailRes.result?.isError, undefined);
+    const upgradeFailPayload = upgradeFailRes.result?.structuredContent;
+    assert.equal(upgradeFailPayload.mode, 'factory_reauth_required');
+    assert.equal(upgradeFailPayload.factoryAuthExpired, true);
+    assert.ok(upgradeFailPayload.addedScopes.includes('files:write'));
+
+    // One-step inline recovery: pass fresh configRefreshToken -> saves, clears authError, updates manifest, starts OAuth
+    const upgradeRecoverRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'chacct:slack:reauth1',
+          configRefreshToken: 'xoxe-1-fresh-recovery',
+        },
+      },
+    });
+    const upgradeRecoverPayload = upgradeRecoverRes.result?.structuredContent;
+    assert.equal(upgradeRecoverPayload.mode, 'oauth');
+    assert.equal(upgradeRecoverPayload.updated, true);
+    assert.ok(upgradeRecoverPayload.addedScopes.includes('files:write'));
+    assert.equal(upgradeRecoverPayload.state?.channelAppFactory?.slack?.authError, null);
+    assert.ok(upgradeRecoverPayload.oauthStatus?.authorizeUrl);
+
+    await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_oauth_status',
+        params: { action: 'cancel' },
+      },
+    });
+  } finally {
+    await client.close();
+    mcpEnv.cleanup();
+  }
 });

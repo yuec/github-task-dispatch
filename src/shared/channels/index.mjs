@@ -108,6 +108,7 @@ export {
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,
   getSafeSlackAppFactorySummary,
+  isTerminalSlackRefreshError,
   resolveEffectiveOAuthRedirectUri,
   rotateSlackConfigToken,
   saveSlackAppFactory,

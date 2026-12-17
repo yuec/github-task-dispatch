@@ -22,6 +22,7 @@ import {
   getChannelProvider,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  isTerminalSlackRefreshError,
   lacksFileWriteScope,
   listChannelProviders,
   maskSecret,
@@ -2585,6 +2586,25 @@ registerUiAction(
   }
 );
 
+async function buildFactoryReauthResponse({ db, cfg, extra, err, fields = {} }) {
+  const workspaceContext = await detectWorkspaceContext(db, { extra });
+  return jsonToolResponse({
+    duplicate: false,
+    mode: 'factory_reauth_required',
+    factoryMissing: false,
+    factoryAuthExpired: true,
+    errorCode: String(err?.slackError || 'invalid_refresh_token'),
+    errorMessage:
+      err?.message ||
+      'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌',
+    ...fields,
+    state: buildUiState(db, cfg, {
+      currentConversationId: extractCallConversationId(extra),
+      workspaceContext,
+    }),
+  });
+}
+
 registerUiAction(
   'ui_channel_create_slack_app',
   {
@@ -2624,13 +2644,21 @@ registerUiAction(
       cfg,
       manualInstall: Boolean(args.manualInstall),
     });
-    const created = await createSlackBotApp({
-      db,
-      botName: args.botName,
-      displayName: args.displayName || args.botName,
-      socketMode: Boolean(args.socketMode),
-      redirectUri,
-    });
+    let created;
+    try {
+      created = await createSlackBotApp({
+        db,
+        botName: args.botName,
+        displayName: args.displayName || args.botName,
+        socketMode: Boolean(args.socketMode),
+        redirectUri,
+      });
+    } catch (err) {
+      if (isTerminalSlackRefreshError(err)) {
+        return buildFactoryReauthResponse({ db, cfg, extra, err });
+      }
+      throw err;
+    }
 
     let mode = 'manual_install';
     let oauthStatus = null;
@@ -2714,6 +2742,7 @@ registerUiAction(
       'App-only tool to patch missing Bot scopes via apps.manifest.update and trigger in-place OAuth or reinstall.',
     inputSchema: {
       accountId: z.string().min(1),
+      configRefreshToken: z.string().optional(),
       manualInstall: z.boolean().optional(),
       autoOpenBrowser: z.boolean().optional(),
     },
@@ -2750,8 +2779,37 @@ registerUiAction(
       cfg = saveConfig(patchedCfg);
     }
 
-    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg });
     const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
+    const incomingRefreshToken = String(args.configRefreshToken || '').trim();
+    if (incomingRefreshToken) {
+      try {
+        await saveSlackAppFactory({
+          db,
+          cfg,
+          configRefreshToken: incomingRefreshToken,
+        });
+      } catch (err) {
+        if (isTerminalSlackRefreshError(err)) {
+          const gap = computeSlackScopeGap(acct.scopes);
+          return buildFactoryReauthResponse({
+            db,
+            cfg,
+            extra,
+            err,
+            fields: {
+              updated: false,
+              addedScopes: gap?.missing || [],
+              appId,
+              installPageUrl,
+              browserOpened: false,
+            },
+          });
+        }
+        throw err;
+      }
+    }
+
+    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg });
     if (!factorySummary.configured) {
       const gap = computeSlackScopeGap(acct.scopes);
       const browserOpened =
@@ -2782,11 +2840,32 @@ registerUiAction(
     });
     const clientId = String(secret.clientId || '').trim();
     const clientSecret = String(secret.clientSecret || '').trim();
-    const upgraded = await addMissingSlackBotScopes({
-      db,
-      appId,
-      redirectUri: clientId && clientSecret && redirectUri ? redirectUri : '',
-    });
+    let upgraded;
+    try {
+      upgraded = await addMissingSlackBotScopes({
+        db,
+        appId,
+        redirectUri: clientId && clientSecret && redirectUri ? redirectUri : '',
+      });
+    } catch (err) {
+      if (isTerminalSlackRefreshError(err)) {
+        const gap = computeSlackScopeGap(acct.scopes);
+        return buildFactoryReauthResponse({
+          db,
+          cfg,
+          extra,
+          err,
+          fields: {
+            updated: false,
+            addedScopes: gap?.missing || [],
+            appId,
+            installPageUrl,
+            browserOpened: false,
+          },
+        });
+      }
+      throw err;
+    }
 
     let mode = 'manual_install';
     let oauthStatus = null;

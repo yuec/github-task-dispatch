@@ -51,6 +51,11 @@ function isDeadConfigTokenError(err) {
   return err?.slackError === 'token_expired' || TERMINAL_REFRESH_ERRORS.has(err?.slackError);
 }
 
+export function isTerminalSlackRefreshError(err) {
+  const code = String(err?.slackError || '').trim();
+  return Boolean(code && (TERMINAL_REFRESH_ERRORS.has(code) || code === 'not_authed'));
+}
+
 function formatSlackRotateError(code) {
   switch (code) {
     case 'invalid_refresh_token':

@@ -3,7 +3,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ChannelSocketManager,
+  SLACK_APP_FACTORY_ERROR_KV,
   SLACK_APP_FACTORY_SECRET_KEY,
+  TERMINAL_REFRESH_ERRORS,
   createChannelDispatchCoordinator,
   ensureFreshSlackConfigToken,
   getChannelSecret,
@@ -406,7 +408,14 @@ export function createSidecarRunner({
           nowMs - lastFactoryRefreshAt >= Number(factoryRefreshIntervalMs)
         ) {
           lastFactoryRefreshAt = nowMs;
-          const factorySecret = getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+          const factoryAuthErr =
+            typeof db?.getKv === 'function' ? db.getKv(SLACK_APP_FACTORY_ERROR_KV, null) : null;
+          const hasTerminalFactoryErr = Boolean(
+            factoryAuthErr?.code && TERMINAL_REFRESH_ERRORS.has(factoryAuthErr.code)
+          );
+          const factorySecret = !hasTerminalFactoryErr
+            ? getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, secretsPath)
+            : null;
           if (factorySecret?.configRefreshToken) {
             await ensureFreshConfigTokenFn({
               db,

@@ -119,7 +119,15 @@ interface UpgradeManualApp {
   appId: string;
   installPageUrl: string;
   factoryMissing?: boolean;
+  manualReason?: 'factory_missing' | 'factory_expired';
   addedScopes: string[];
+}
+
+interface UpgradeFactoryReauth {
+  appId: string;
+  installPageUrl: string;
+  addedScopes: string[];
+  errorMessage: string;
 }
 
 interface ControlChannelDialogProps {
@@ -222,6 +230,9 @@ export function ControlChannelDialog({
     React.useState<ChannelAccountConfig | null>(null);
   const [upgradingScopes, setUpgradingScopes] = React.useState<boolean>(false);
   const [upgradeManualApp, setUpgradeManualApp] = React.useState<UpgradeManualApp | null>(null);
+  const [upgradeFactoryReauth, setUpgradeFactoryReauth] =
+    React.useState<UpgradeFactoryReauth | null>(null);
+  const [inlineRefreshTokenInput, setInlineRefreshTokenInput] = React.useState<string>('');
   const [upgradeBotTokenInput, setUpgradeBotTokenInput] = React.useState<string>('');
   const [joiningChannel, setJoiningChannel] = React.useState<boolean>(false);
   const [copiedInvite, setCopiedInvite] = React.useState<boolean>(false);
@@ -280,6 +291,8 @@ export function ControlChannelDialog({
       setOauthStatus(null);
       setCreatedManualApp(null);
       setUpgradeManualApp(null);
+      setUpgradeFactoryReauth(null);
+      setInlineRefreshTokenInput('');
       setDuplicateBotAccount(null);
       setNeedsInviteSelection(false);
       setPendingInviteChannelName('');
@@ -336,6 +349,8 @@ export function ControlChannelDialog({
     setOauthStatus(latestOAuthRef.current || null);
     setDuplicateBotAccount(null);
     setUpgradeManualApp(null);
+    setUpgradeFactoryReauth(null);
+    setInlineRefreshTokenInput('');
     setUpgradeBotTokenInput('');
     setJoiningChannel(false);
     setCopiedInvite(false);
@@ -477,6 +492,8 @@ export function ControlChannelDialog({
     setAppToken('');
     setAdvancedOpen(nextMode === 'socket');
     setUpgradeManualApp(null);
+    setUpgradeFactoryReauth(null);
+    setInlineRefreshTokenInput('');
     setUpgradeBotTokenInput('');
     setNeedsInviteSelection(false);
     setCreateTargetScopeMissing('');
@@ -486,6 +503,8 @@ export function ControlChannelDialog({
     setDialogError('');
     setDuplicateBotAccount(null);
     setUpgradeManualApp(null);
+    setUpgradeFactoryReauth(null);
+    setInlineRefreshTokenInput('');
     setUpgradeBotTokenInput('');
     setShowNewAccount((prev) => {
       const next = !prev;
@@ -612,6 +631,8 @@ export function ControlChannelDialog({
       if (res?.state) onStateUpdated(res.state);
       setFactoryTokenInput('');
       setEditingFactoryToken(false);
+      setUpgradeFactoryReauth(null);
+      setInlineRefreshTokenInput('');
       setDialogInfo(
         clear
           ? '已清除 Slack App Factory 配置令牌'
@@ -676,6 +697,12 @@ export function ControlChannelDialog({
         setDialogInfo('工作区中已有同名 Bot，可直接复用或继续创建新应用');
         return;
       }
+      if (res?.mode === 'factory_reauth_required') {
+        setDuplicateBotAccount(null);
+        setEditingFactoryToken(true);
+        setDialogError('');
+        return;
+      }
       setDuplicateBotAccount(null);
       if (res?.mode === 'oauth' && res?.oauthStatus) {
         setCreatedManualApp(null);
@@ -733,8 +760,9 @@ export function ControlChannelDialog({
     }
   };
 
-  const handleUpgradeScopes = async () => {
+  const handleUpgradeScopes = async (refreshTokenOverride?: string) => {
     if (!selectedAccount) return;
+    const cleanOverride = String(refreshTokenOverride || '').trim();
     setUpgradingScopes(true);
     setDialogError('');
     setDialogInfo('');
@@ -742,9 +770,26 @@ export function ControlChannelDialog({
       const res = await callUiTool('ui_channel_upgrade_slack_scopes', {
         accountId: selectedAccount.id,
         autoOpenBrowser: true,
+        ...(cleanOverride ? { configRefreshToken: cleanOverride } : {}),
       });
       if (res?.state) onStateUpdated(res.state);
+      if (res?.mode === 'factory_reauth_required') {
+        setOauthStatus(null);
+        setUpgradeManualApp(null);
+        setDialogError('');
+        setUpgradeFactoryReauth({
+          appId: res?.appId || selectedAccount.appId || '',
+          installPageUrl: res?.installPageUrl || '',
+          addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
+          errorMessage:
+            res?.errorMessage ||
+            'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌',
+        });
+        return;
+      }
       if (res?.mode === 'oauth' && res?.oauthStatus) {
+        setUpgradeFactoryReauth(null);
+        setInlineRefreshTokenInput('');
         setUpgradeManualApp(null);
         setOauthStatus(res.oauthStatus);
         if (!res.browserOpened && res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
@@ -752,11 +797,14 @@ export function ControlChannelDialog({
         }
         setDialogInfo('已自动补全缺失权限并打开浏览器，请在 Slack 点击「Allow」完成重新授权...');
       } else {
+        setUpgradeFactoryReauth(null);
+        setInlineRefreshTokenInput('');
         setOauthStatus(null);
         setUpgradeManualApp({
           appId: res?.appId || selectedAccount.appId || '',
           installPageUrl: res?.installPageUrl || '',
           factoryMissing: Boolean(res?.factoryMissing),
+          manualReason: res?.factoryMissing ? 'factory_missing' : undefined,
           addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
         });
         setUpgradeBotTokenInput('');
@@ -770,7 +818,21 @@ export function ControlChannelDialog({
         );
       }
     } catch (err: any) {
-      setDialogError(err?.message || '自动补全权限失败');
+      const msg = err?.message || '自动补全权限失败';
+      if (cleanOverride) {
+        setUpgradeFactoryReauth((prev) => ({
+          appId: prev?.appId || selectedAccount.appId || '',
+          installPageUrl:
+            prev?.installPageUrl ||
+            (selectedAccount.appId
+              ? `https://api.slack.com/apps/${encodeURIComponent(selectedAccount.appId)}/oauth`
+              : ''),
+          addedScopes: prev?.addedScopes || [],
+          errorMessage: msg,
+        }));
+      } else {
+        setDialogError(msg);
+      }
     } finally {
       setUpgradingScopes(false);
     }
@@ -1082,7 +1144,26 @@ export function ControlChannelDialog({
     const showReauthWaiting = oauthWaiting && oauthStatus?.authorizeUrl && !showNewAccount;
     const showManualUpgrade =
       upgradeManualApp && (!upgradeManualApp.appId || upgradeManualApp.appId === selectedAccount.appId || !selectedAccount.appId);
-    if (!effectiveScopeGap && !showReauthWaiting && !showManualUpgrade) return null;
+    const showFactoryReauth =
+      !showReauthWaiting &&
+      !showManualUpgrade &&
+      (Boolean(upgradeFactoryReauth) || (Boolean(effectiveScopeGap) && Boolean(appFactory?.authError)));
+    if (!effectiveScopeGap && !showReauthWaiting && !showManualUpgrade && !showFactoryReauth) {
+      return null;
+    }
+
+    const reauthErrorText =
+      upgradeFactoryReauth?.errorMessage ||
+      appFactory?.authError?.message ||
+      'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌';
+    const fallbackAppId = upgradeFactoryReauth?.appId || selectedAccount.appId || '';
+    const fallbackInstallUrl =
+      upgradeFactoryReauth?.installPageUrl ||
+      (fallbackAppId ? `https://api.slack.com/apps/${encodeURIComponent(fallbackAppId)}/oauth` : '');
+    const fallbackScopes =
+      upgradeFactoryReauth?.addedScopes?.length
+        ? upgradeFactoryReauth.addedScopes
+        : effectiveScopeGap?.missing || [];
 
     return (
       <div className="space-y-2">
@@ -1101,7 +1182,7 @@ export function ControlChannelDialog({
               <div className="font-mono text-[10px] text-muted-foreground">
                 缺失 Scopes: {effectiveScopeGap.missing.join(', ')}
               </div>
-              {!showReauthWaiting && (
+              {!showReauthWaiting && !showFactoryReauth && (
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   <Button
                     type="button"
@@ -1125,6 +1206,82 @@ export function ControlChannelDialog({
               )}
             </AlertDescription>
           </Alert>
+        )}
+
+        {showFactoryReauth && (
+          <div className="space-y-2 rounded-md border border-destructive/35 bg-destructive/5 p-2.5">
+            <div className="flex items-start gap-2 text-xs font-medium text-destructive">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{reauthErrorText}</span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              仅影响「自动建 Bot 与补权」，当前 Bot 收发文字消息不受影响。如曾与其他 Slack 插件共用同一条 Refresh Token，请单独点击一次 Generate Token，避免轮换互踢。
+            </p>
+            <a
+              href={onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) =>
+                openHref(e, onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+              }
+              className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+            >
+              <span>前往 api.slack.com/apps 页面底部 Generate Token</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+            <Input
+              type="password"
+              value={inlineRefreshTokenInput}
+              onChange={(e) => setInlineRefreshTokenInput(e.target.value)}
+              placeholder="粘贴新的 Refresh Token (xoxe-1-...)"
+              className="bg-background font-mono"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={upgradingScopes}
+                onClick={() => {
+                  setUpgradeFactoryReauth(null);
+                  setUpgradeManualApp({
+                    appId: fallbackAppId,
+                    installPageUrl:
+                      fallbackInstallUrl ||
+                      onboarding?.configTokensUrl ||
+                      'https://api.slack.com/apps',
+                    factoryMissing: true,
+                    manualReason: 'factory_expired',
+                    addedScopes: fallbackScopes,
+                  });
+                  setUpgradeBotTokenInput('');
+                  if (fallbackInstallUrl && onOpenExternalUrl) {
+                    void onOpenExternalUrl(fallbackInstallUrl);
+                  }
+                }}
+              >
+                <span>改用手动前往 App 后台补充</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                disabled={upgradingScopes || !inlineRefreshTokenInput.trim()}
+                onClick={() => void handleUpgradeScopes(inlineRefreshTokenInput)}
+              >
+                {upgradingScopes ? (
+                  <>
+                    <Spinner className="h-3 w-3" />
+                    <span>正在验证并补全...</span>
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="h-3 w-3" />
+                    <span>保存并继续补全权限</span>
+                  </>
+                )}
+              </Button>
+            </div>
+          </div>
         )}
 
         {showReauthWaiting && oauthStatus?.authorizeUrl && (
@@ -1168,9 +1325,11 @@ export function ControlChannelDialog({
         {showManualUpgrade && upgradeManualApp && (
           <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5">
             <div className="text-[11px] font-medium text-foreground">
-              {upgradeManualApp.factoryMissing
-                ? '尚未配置 App Factory Refresh Token，请手动补充权限后重装：'
-                : 'Manifest 权限已更新，请前往 Slack 重新安装并更新 Bot Token：'}
+              {upgradeManualApp.manualReason === 'factory_expired'
+                ? '请在 Slack App 后台手动添加缺失权限并点击 Reinstall to Workspace，然后粘贴新 Bot Token：'
+                : upgradeManualApp.factoryMissing
+                  ? '尚未配置 App Factory Refresh Token，请手动补充权限后重装：'
+                  : 'Manifest 权限已更新，请前往 Slack 重新安装并更新 Bot Token：'}
             </div>
             {upgradeManualApp.factoryMissing && upgradeManualApp.addedScopes.length > 0 && (
               <div className="font-mono text-[10px] text-muted-foreground">
@@ -1221,7 +1380,8 @@ export function ControlChannelDialog({
 
   // Reusable Account Connect section (used by both Wizard Step 2 and Manage -> Switch Bot)
   const renderAccountConnectSection = () => {
-    const showFactoryEditor = !appFactory?.configured || editingFactoryToken;
+    const showFactoryEditor =
+      !appFactory?.configured || Boolean(appFactory?.authError) || editingFactoryToken;
 
     return (
       <div className="space-y-3">
@@ -1383,6 +1543,9 @@ export function ControlChannelDialog({
                       <span>前往 api.slack.com/apps 页面底部 Generate Token</span>
                       <ExternalLink className="h-3 w-3" />
                     </a>
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">
+                      提示：如同时使用其他 Slack 插件，请单独点击一次 Generate Token，避免共用同一条令牌导致轮换失效。
+                    </p>
                     <Input
                       type="password"
                       value={factoryTokenInput}
