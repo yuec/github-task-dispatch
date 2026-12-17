@@ -4,6 +4,7 @@ import { normalizeConversationId } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import {
+  ensureSubscriptionLabelsSynced,
   opApplyPreset,
   opBindConversation,
   opChannelList,
@@ -11,6 +12,7 @@ import {
   opChannelReadFile,
   opChannelSend,
   opConnectRepo,
+  opFactoryLabelWorkflowTemplate,
   opIdentifyWindow,
   opImportFactory,
   opInitFactory,
@@ -22,6 +24,7 @@ import {
   opRemoveRole,
   opReplyTask,
   opStatus,
+  opSyncLabels,
   opSyncNow,
   opTriggerTask,
   opUpdateConfig,
@@ -42,6 +45,8 @@ export const CLI_COMMANDS = Object.freeze([
   'factory import',
   'factory preset',
   'factory init',
+  'factory sync-labels',
+  'factory label-workflow-template',
   'role upsert',
   'role remove',
   'task list',
@@ -68,6 +73,7 @@ const BOOLEAN_FLAGS = new Set([
   'sync',
   'force',
   'sync-labels',
+  'include-standard',
   'write-scaffold',
   'apply-subscriptions',
   'include-base64',
@@ -79,7 +85,15 @@ const BOOLEAN_FLAGS = new Set([
   'help',
 ]);
 
-const REPEATABLE_FLAGS = new Set(['file', 'files', 'fallback-models', 'all-labels', 'any-labels', 'exclude-labels']);
+const REPEATABLE_FLAGS = new Set([
+  'file',
+  'files',
+  'labels',
+  'fallback-models',
+  'all-labels',
+  'any-labels',
+  'exclude-labels',
+]);
 
 const COMMAND_HELP = {
   root: [
@@ -98,9 +112,11 @@ const COMMAND_HELP = {
     '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
     '  repo upsert --repo <owner/repo>              Add or update repository entry',
     '  repo remove --repo <owner/repo|id>           Remove repository and cached data',
-    '  factory import [--local-path <dir>]          Import Factory v3 roles from factory/config.json',
+    '  factory import [--local-path <dir>]          Import Factory v3 roles and sync missing labels',
     '  factory preset --repo <r> --preset <p>       Apply zero-invasion preset (simple | factory-v3)',
     '  factory init --repo <owner/repo>             Idempotently sync 23 labels and local factory/ scaffold',
+    '  factory sync-labels --repo <r> [flags]       Create missing workflow/role labels (additive only)',
+    '  factory label-workflow-template [--path <p>] Render optional GitHub Actions label-sync workflow YAML',
     '  role upsert --json <json> | [flags]          Create or update a role/worker pool subscription',
     '  role remove --sub <subscriptionId>           Delete a role subscription by ID',
     '  task list [--repo <r>] [--stage <s>]         Query cached issues and PRs sorted by priority',
@@ -133,13 +149,15 @@ const COMMAND_HELP = {
   ].join('\n'),
   'factory': [
     'factory commands:',
-    '  factory import [--local-path <dir>] [--repo <owner/repo>] [--dry-run]',
+    '  factory import [--local-path <dir>] [--repo <owner/repo>] [--no-sync-labels] [--dry-run]',
     '  factory preset --repo <owner/repo> --preset <simple|factory-v3> [--replace-existing]',
     '  factory init --repo <owner/repo> [--local-path <dir>] [--no-sync-labels] [--no-write-scaffold] [--overwrite] [--no-apply-subscriptions] [--replace-existing] [--dry-run]',
+    '  factory sync-labels --repo <owner/repo> [--labels <a,b>] [--include-standard] [--dry-run]',
+    '  factory label-workflow-template [--path <factory/config.json>]',
   ].join('\n'),
   'role': [
     'role commands:',
-    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> ...]',
+    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> ...] [--no-sync-labels]',
     '  role remove --sub <subscriptionId>',
   ].join('\n'),
   'task': [
@@ -506,7 +524,28 @@ export async function runCli(
         localPath: getStrFlag(flags, 'local-path', 'path') || '',
         repo: getStrFlag(flags, 'repo') || '',
         dryRun: Boolean(flags['dry-run']),
+        syncMissingLabels: flags['sync-labels'] !== false,
         hostPaths: [cwd],
+      });
+      break;
+    }
+
+    case 'factory sync-labels': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo> is required');
+      data = await opSyncLabels(db, cfg, {
+        repo,
+        labels: getCsvArray(flags, 'labels') || [],
+        includeStandard: Boolean(flags['include-standard']),
+        dryRun: Boolean(flags['dry-run']),
+        hostPaths: [cwd],
+      });
+      break;
+    }
+
+    case 'factory label-workflow-template': {
+      data = opFactoryLabelWorkflowTemplate({
+        factoryConfigPath: getStrFlag(flags, 'path', 'factory-config') || 'factory/config.json',
       });
       break;
     }
@@ -609,7 +648,23 @@ export async function runCli(
           : {}),
         ...(mergedRules !== undefined ? { rules: mergedRules } : {}),
       };
-      data = stripConfig(opUpsertRole(cfg, payload));
+      const upsertRes = opUpsertRole(cfg, payload);
+      data = stripConfig(upsertRes);
+      if (flags['sync-labels'] !== false && (flags['sync-labels'] === true || mergedRules !== undefined)) {
+        try {
+          const syncRes = await ensureSubscriptionLabelsSynced(
+            upsertRes.subscription.repo,
+            upsertRes.subscription
+          );
+          if (!syncRes?.skipped) {
+            data.labelSyncResult = syncRes;
+          }
+        } catch (err) {
+          data.labelSyncWarning = String(
+            err?.stderr || err?.message || err || 'Auto-sync labels failed'
+          ).trim();
+        }
+      }
       break;
     }
 

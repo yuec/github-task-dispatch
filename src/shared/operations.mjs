@@ -27,10 +27,20 @@ import {
   withConfigLockSync,
 } from './config.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
-import { applyRepoPreset, initFactoryRepository } from './factory-init.mjs';
-import { extractItemSignals } from './factory-protocol.mjs';
+import {
+  applyRepoPreset,
+  initFactoryRepository,
+  renderFactoryLabelsSyncWorkflowYaml,
+  syncMissingRepoLabels,
+} from './factory-init.mjs';
+import {
+  collectDesiredLabelsForRepo,
+  computeFactoryConfigHash,
+  extractItemSignals,
+} from './factory-protocol.mjs';
 import {
   checkGhAuth,
+  listRepoLabels,
   postGitHubComment,
   syncRepo,
   syncSingleTask,
@@ -43,6 +53,7 @@ import {
   detectWorkspaceRepo,
   findLocalRepoPath,
   importFactoryConfig,
+  recordFactoryConfigSyncBaseline,
   rememberRepoLocalPath,
 } from './workspace.mjs';
 
@@ -431,6 +442,12 @@ export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
     if (prevLast === removedRepo) {
       db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
     }
+    const syncStore = db.getKv('factory_config_sync', {});
+    if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
+      const nextStore = { ...syncStore };
+      delete nextStore[removedRepo];
+      db.setKv('factory_config_sync', nextStore, Date.now());
+    }
   }
   return {
     removed,
@@ -442,7 +459,15 @@ export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
 export async function opImportFactory(
   db,
   cfg,
-  { localPath = '', repo = '', dryRun = false, hostPaths = [], configPath = '', execFn } = {}
+  {
+    localPath = '',
+    repo = '',
+    dryRun = false,
+    syncMissingLabels = false,
+    hostPaths = [],
+    configPath = '',
+    execFn,
+  } = {}
 ) {
   let effectivePath = String(localPath || '').trim();
   const rawRepo = String(repo || '').trim();
@@ -475,8 +500,27 @@ export async function opImportFactory(
         },
         { configPath: targetConfigPath }
       );
-  if (!dryRun && res?.applied && res?.repo?.repo && res?.repo?.localPath) {
-    rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+  if (!dryRun && res?.applied && res?.repo?.repo) {
+    if (res?.repo?.localPath) {
+      rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+    }
+    if (db && res?.configHash) {
+      recordFactoryConfigSyncBaseline(db, res.repo.repo, {
+        configHash: res.configHash,
+        source: res.configSource || 'local',
+      });
+    }
+    if (syncMissingLabels && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
+      try {
+        res.labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
+          labels: res.declaredLabels,
+          dryRun: false,
+          execFn,
+        });
+      } catch (err) {
+        res.labelSyncWarning = String(err?.stderr || err?.message || err || '同步缺失标签失败').trim();
+      }
+    }
   }
   return res;
 }
@@ -693,11 +737,132 @@ export async function opInitFactory(
   }
   if (!dryRun && res.localPath) {
     rememberRepoLocalPath(db, slug, res.localPath);
+    const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
+    if (db && fs.existsSync(localCfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
+        const configHash = computeFactoryConfigHash(parsed);
+        if (configHash) {
+          recordFactoryConfigSyncBaseline(db, slug, { configHash, source: 'local' });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
   }
   if (!dryRun && res.localPath && ws?.repo === res.repo) {
     await detectWorkspaceContext(db, { workspacePath: res.localPath, hostPaths });
   }
   return res;
+}
+
+export async function ensureSubscriptionLabelsSynced(
+  repo,
+  subscription,
+  { execFn } = {}
+) {
+  const slug = normalizeRepoSlug(repo || subscription?.repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const labels = collectDesiredLabelsForRepo({
+    subscriptions: subscription ? [subscription] : [],
+  });
+  if (labels.length === 0) {
+    return {
+      repo: slug,
+      skipped: true,
+      reason: 'no_labels',
+      existingCount: 0,
+      desiredCount: 0,
+      skippedExisting: [],
+      missingLabels: [],
+      created: [],
+      failed: [],
+      syncedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+  return syncMissingRepoLabels(slug, {
+    labels,
+    dryRun: false,
+    ...(execFn ? { execFn } : {}),
+  });
+}
+
+export async function opListRepoLabels(repo, { execFn } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const labels = await listRepoLabels(slug, execFn ? { execFn } : undefined);
+  return { repo: slug, labels };
+}
+
+export async function opSyncLabels(
+  db,
+  cfg,
+  {
+    repo,
+    labels = [],
+    includeStandard = false,
+    dryRun = false,
+    hostPaths = [],
+    execFn,
+  } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const currentCfg = cfg || loadConfig();
+  const repoEntry = (currentCfg.repos || []).find((r) => r.repo === slug) || null;
+  const subscriptions = (currentCfg.subscriptions || []).filter(
+    (s) => s.repo === slug && s.enabled !== false
+  );
+
+  let factoryConfig = null;
+  let localPath = String(repoEntry?.localPath || '').trim();
+  if (!localPath && db) {
+    const resolved = await resolveLocalPathForRepo(db, currentCfg, slug, { hostPaths }).catch(
+      () => null
+    );
+    localPath = String(resolved?.localPath || '').trim();
+  }
+  const relFactoryPath = String(repoEntry?.factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  if (localPath) {
+    const candidate = path.join(path.resolve(localPath), relFactoryPath);
+    if (fs.existsSync(candidate)) {
+      try {
+        factoryConfig = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  const desired = collectDesiredLabelsForRepo({
+    subscriptions,
+    factoryConfig,
+    extraLabels: labels,
+    includeStandard: Boolean(includeStandard),
+  });
+
+  return syncMissingRepoLabels(slug, {
+    labels: desired,
+    dryRun: Boolean(dryRun),
+    ...(execFn ? { execFn } : {}),
+  });
+}
+
+export function opFactoryLabelWorkflowTemplate({ factoryConfigPath = 'factory/config.json' } = {}) {
+  const cleanPath = String(factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  return {
+    path: '.github/workflows/factory-labels-sync.yml',
+    factoryConfigPath: cleanPath,
+    yaml: renderFactoryLabelsSyncWorkflowYaml({ factoryConfigPath: cleanPath }),
+  };
 }
 
 export async function opBindConversation(

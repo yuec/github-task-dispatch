@@ -1,5 +1,16 @@
 import * as React from 'react';
-import { AlertCircle, FolderOpen, Sparkles, Trash2, Wrench } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  FileCode2,
+  FolderOpen,
+  RefreshCw,
+  Sparkles,
+  Tag,
+  Trash2,
+  Wrench,
+} from 'lucide-react';
 import type { AppState, RepoConfig, SubscriptionConfig } from '@/types';
 import { getRepoModeBadge, isFactoryConfiguredSubs } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -56,11 +67,18 @@ export function RepoSettingsDialog({
   const [pickingDir, setPickingDir] = React.useState(false);
   const [savingPath, setSavingPath] = React.useState(false);
   const [switchingSimple, setSwitchingSimple] = React.useState(false);
+  const [syncingLabels, setSyncingLabels] = React.useState(false);
+  const [importingFactory, setImportingFactory] = React.useState(false);
+  const [loadingWorkflow, setLoadingWorkflow] = React.useState(false);
+  const [workflowTemplate, setWorkflowTemplate] = React.useState<{ path: string; yaml: string } | null>(null);
+  const [copiedWorkflow, setCopiedWorkflow] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
 
   React.useEffect(() => {
     if (!open || !repoConfig) return;
     setLocalPathInput(repoConfig.localPath || workspaceLocalPath || '');
+    setWorkflowTemplate(null);
+    setCopiedWorkflow(false);
     setErrorMsg('');
   }, [open, repoConfig?.repo]);
 
@@ -140,15 +158,111 @@ export function RepoSettingsDialog({
     }
   };
 
+  const handleSyncLabels = async () => {
+    setSyncingLabels(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_sync_repo_labels', { repo: repoConfig.repo });
+      if (res?.state) onStateUpdated(res.state);
+      const r = res?.labelSyncResult;
+      if (r?.failedCount > 0 && r?.syncedCount === 0) {
+        const msg = r.failed?.[0]?.error || '同步 GitHub 标签失败';
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '同步标签失败', description: msg });
+      } else if (r?.created?.length > 0) {
+        toast({
+          title: `已补齐 ${r.created.length} 个缺失标签`,
+          description: r.created.join(', '),
+        });
+      } else {
+        toast({
+          title: '仓库标签已齐全',
+          description: `已检查 ${r?.desiredCount ?? 0} 个工作流与角色标签（跳过 ${r?.skippedExisting?.length ?? 0} 个已有标签）`,
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || '同步缺失标签失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '同步标签失败', description: msg });
+    } finally {
+      setSyncingLabels(false);
+    }
+  };
+
+  const handleImportFactoryNow = async () => {
+    setImportingFactory(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_import_factory', {
+        repo: repoConfig.repo,
+        syncMissingLabels: true,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      const count = res?.importResult?.subscriptions?.length ?? 0;
+      const customCount = res?.importResult?.customRoleCount ?? 0;
+      const createdLabels = res?.labelSyncResult?.created || [];
+      const parts = [`已同步 ${count} 个角色${customCount > 0 ? `（含 ${customCount} 个自定义角色）` : ''}`];
+      if (createdLabels.length > 0) {
+        parts.push(`补齐标签: ${createdLabels.join(', ')}`);
+      }
+      if (res?.labelSyncWarning) {
+        parts.push(`标签同步警告: ${res.labelSyncWarning}`);
+      }
+      toast({ title: 'Factory 配置已同步', description: parts.join(' | ') });
+    } catch (err: any) {
+      const msg = err?.message || '同步 Factory 配置失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '同步 Factory 配置失败', description: msg });
+    } finally {
+      setImportingFactory(false);
+    }
+  };
+
+  const handleToggleWorkflowTemplate = async () => {
+    if (workflowTemplate) {
+      setWorkflowTemplate(null);
+      return;
+    }
+    setLoadingWorkflow(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_get_label_workflow_template', { repo: repoConfig.repo });
+      if (res?.yaml) {
+        setWorkflowTemplate({
+          path: res.path || '.github/workflows/factory-labels-sync.yml',
+          yaml: res.yaml,
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || '生成 Workflow 模板失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '生成失败', description: msg });
+    } finally {
+      setLoadingWorkflow(false);
+    }
+  };
+
+  const handleCopyWorkflow = async () => {
+    if (!workflowTemplate?.yaml) return;
+    try {
+      await navigator.clipboard.writeText(workflowTemplate.yaml);
+      setCopiedWorkflow(true);
+      setTimeout(() => setCopiedWorkflow(false), 1800);
+      toast('已复制 Workflow YAML 到剪贴板');
+    } catch {
+      toast({ variant: 'destructive', title: '复制失败', description: '请手动选中上方 YAML 复制' });
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="flex max-h-[85vh] max-w-md flex-col">
         <DialogHeader>
           <DialogTitle>仓库设置</DialogTitle>
           <DialogDescription className="font-mono">{repoConfig.repo}</DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-3.5 p-4 text-xs">
+        <div className="space-y-3.5 overflow-y-auto p-4 text-xs">
           {errorMsg && (
             <Alert variant="destructive">
               <AlertCircle />
@@ -202,6 +316,68 @@ export function RepoSettingsDialog({
                   {savingPath ? '保存中...' : '保存路径'}
                 </Button>
               </div>
+            </div>
+
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="space-y-0.5">
+                <div className="font-medium">标签与流程同步</div>
+                <div className="text-[11px] text-muted-foreground">
+                  只增不删地补齐工作流与自定义角色所需标签，不覆盖仓库现有标签配色
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={syncingLabels || importingFactory}
+                  onClick={() => void handleSyncLabels()}
+                >
+                  <Tag className="h-3 w-3" />
+                  <span>{syncingLabels ? '同步中...' : '同步缺失标签'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={importingFactory || syncingLabels}
+                  onClick={() => void handleImportFactoryNow()}
+                >
+                  <RefreshCw className={`h-3 w-3 ${importingFactory ? 'animate-spin' : ''}`} />
+                  <span>{importingFactory ? '导入中...' : '同步 Factory 配置'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={loadingWorkflow}
+                  onClick={() => void handleToggleWorkflowTemplate()}
+                >
+                  <FileCode2 className="h-3 w-3" />
+                  <span>{workflowTemplate ? '收起 CI 模板' : '导出 CI 同步模板'}</span>
+                </Button>
+              </div>
+              {workflowTemplate && (
+                <div className="space-y-1.5 rounded border border-border bg-muted/30 p-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate font-mono text-muted-foreground">
+                      {workflowTemplate.path}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void handleCopyWorkflow()}
+                    >
+                      {copiedWorkflow ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedWorkflow ? '已复制' : '复制 YAML'}</span>
+                    </Button>
+                  </div>
+                  <pre className="max-h-36 overflow-auto rounded bg-background p-2 font-mono text-[10px] leading-relaxed text-foreground">
+                    {workflowTemplate.yaml}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
 
@@ -280,6 +456,68 @@ export function RepoSettingsDialog({
                   <Sparkles className="h-3.5 w-3.5" />
                   <span>{switchingSimple ? '切换中...' : '切换为极简模式'}</span>
                 </Button>
+              )}
+            </div>
+
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="space-y-0.5">
+                <div className="font-medium">标签与流程同步</div>
+                <div className="text-[11px] text-muted-foreground">
+                  只增不删地补齐工作流与自定义角色所需标签，不覆盖仓库现有标签配色
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={syncingLabels || importingFactory}
+                  onClick={() => void handleSyncLabels()}
+                >
+                  <Tag className="h-3 w-3" />
+                  <span>{syncingLabels ? '同步中...' : '同步缺失标签'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={importingFactory || syncingLabels}
+                  onClick={() => void handleImportFactoryNow()}
+                >
+                  <RefreshCw className={`h-3 w-3 ${importingFactory ? 'animate-spin' : ''}`} />
+                  <span>{importingFactory ? '导入中...' : '同步 Factory 配置'}</span>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={loadingWorkflow}
+                  onClick={() => void handleToggleWorkflowTemplate()}
+                >
+                  <FileCode2 className="h-3 w-3" />
+                  <span>{workflowTemplate ? '收起 CI 模板' : '导出 CI 同步模板'}</span>
+                </Button>
+              </div>
+              {workflowTemplate && (
+                <div className="space-y-1.5 rounded border border-border bg-muted/30 p-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="truncate font-mono text-muted-foreground">
+                      {workflowTemplate.path}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void handleCopyWorkflow()}
+                    >
+                      {copiedWorkflow ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedWorkflow ? '已复制' : '复制 YAML'}</span>
+                    </Button>
+                  </div>
+                  <pre className="max-h-36 overflow-auto rounded bg-background p-2 font-mono text-[10px] leading-relaxed text-foreground">
+                    {workflowTemplate.yaml}
+                  </pre>
+                </div>
               )}
             </div>
           </div>

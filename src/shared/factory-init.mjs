@@ -9,52 +9,18 @@ import {
   upsertRepo,
   upsertSubscription,
 } from './config.mjs';
-import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
+import {
+  collectDesiredLabelsForRepo,
+  parseFactoryConfigToSubscriptions,
+  STANDARD_FACTORY_LABELS,
+} from './factory-protocol.mjs';
+import { listRepoLabels } from './github-sync.mjs';
 import { resolveGhBin } from './paths.mjs';
 import { importFactoryConfig } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * 23 standard Factory v3 GitHub labels (stage, priority, track, mode, root-cause, guard).
- * Strictly zero U+00B7 and zero private/customer identifiers.
- */
-export const STANDARD_FACTORY_LABELS = [
-  // Stages (9)
-  { name: 'stage:spec', color: '0EA5E9', description: 'Factory stage: 需求澄清与规格确认 (Control)' },
-  { name: 'stage:plan', color: '6366F1', description: 'Factory stage: 任务拆解与优先级评估 (Planner)' },
-  { name: 'stage:sensor', color: 'F59E0B', description: 'Factory stage: 验收测试先行编写 (Sensor)' },
-  { name: 'stage:work', color: '10B981', description: 'Factory stage: 隔离分支编码实现 (Worker Pool)' },
-  { name: 'stage:judge', color: '8B5CF6', description: 'Factory stage: 独立异构验收审查 (Judge)' },
-  { name: 'stage:human-gate', color: 'E11D48', description: 'Factory stage: 等待人工审批确认 (Control)' },
-  { name: 'stage:merge-queue', color: '14B8A6', description: 'Factory stage: 排队等待合并进主干 (Control)' },
-  { name: 'stage:blocked', color: 'DC2626', description: 'Factory stage: 执行阻塞待介入 (Control)' },
-  { name: 'stage:done', color: '16A34A', description: 'Factory stage: 已验收闭环归档' },
-
-  // Priorities (4)
-  { name: 'P0', color: 'B91C1C', description: '紧急阻断级任务，优先调度' },
-  { name: 'P1', color: 'EA580C', description: '高优先级任务' },
-  { name: 'P2', color: '0284C7', description: '标准优先级任务' },
-  { name: 'P3', color: '64748B', description: '低优先级或延后优化项' },
-
-  // Tracks (2)
-  { name: 'track:fast', color: '22C55E', description: '快速通道: 小改动/低风险直接实施并验证' },
-  { name: 'track:full', color: '2563EB', description: '完整通道: 按 Spec/Plan/Sensor/Work/Judge 全流程执行' },
-
-  // Modes (2)
-  { name: 'mode:best-of-2', color: 'C026D3', description: '双 Coder 异构并行竞优模式' },
-  { name: 'best-of-2:winner', color: 'A21CAF', description: 'Best-of-2 优胜方案已选定' },
-
-  // Root-cause / RSI (5)
-  { name: 'rc:spec', color: 'FB7185', description: '返工归因: 需求口径或规格不明确' },
-  { name: 'rc:split', color: 'F472B6', description: '返工归因: 任务拆分粒度或边界问题' },
-  { name: 'rc:ui', color: 'E879F9', description: '返工归因: 界面交互或视觉走查问题' },
-  { name: 'rc:code', color: 'F97316', description: '返工归因: 代码实现或逻辑缺陷' },
-  { name: 'rc:ci-ops', color: '94A3B8', description: '返工归因: 构建、环境或 CI 运维问题' },
-
-  // Pause guard (1)
-  { name: '叫停', color: '991B1B', description: '人工紧急叫停，暂停一切自动派发' },
-];
+export { STANDARD_FACTORY_LABELS };
 
 export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
   const slug = normalizeRepoSlug(repo);
@@ -863,6 +829,210 @@ export async function syncFactoryLabels(
     failedCount,
     results,
   };
+}
+
+/**
+ * Strictly additive GitHub label sync: fetches existing labels first and creates ONLY missing ones
+ * without `--force`, preserving manual colors/descriptions and never deleting existing labels.
+ */
+export async function syncMissingRepoLabels(
+  repo,
+  { labels = [], dryRun = false, execFn = execFileAsync } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const desired = collectDesiredLabelsForRepo({ extraLabels: labels });
+  if (desired.length === 0) {
+    return {
+      repo: slug,
+      dryRun: Boolean(dryRun),
+      existingCount: 0,
+      desiredCount: 0,
+      skippedExisting: [],
+      missingLabels: [],
+      created: [],
+      failed: [],
+      syncedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
+  const existing = await listRepoLabels(slug, { execFn });
+  const existingSet = new Set(existing.map((l) => l.name.toLowerCase()));
+  const skippedExisting = [];
+  const missingLabels = [];
+
+  for (const label of desired) {
+    if (existingSet.has(label.name.toLowerCase())) {
+      skippedExisting.push(label.name);
+    } else {
+      missingLabels.push(label);
+    }
+  }
+
+  if (dryRun || missingLabels.length === 0) {
+    return {
+      repo: slug,
+      dryRun: Boolean(dryRun),
+      existingCount: existing.length,
+      desiredCount: desired.length,
+      skippedExisting,
+      missingLabels,
+      created: [],
+      failed: [],
+      syncedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+
+  const ghBin = resolveGhBin();
+  const results = new Array(missingLabels.length);
+  let nextIdx = 0;
+
+  const worker = async () => {
+    while (nextIdx < missingLabels.length) {
+      const idx = nextIdx++;
+      const label = missingLabels[idx];
+      const args = [
+        'label',
+        'create',
+        label.name,
+        '--repo',
+        slug,
+        '--color',
+        label.color,
+        '--description',
+        label.description,
+      ];
+      try {
+        await execFn(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        results[idx] = { name: label.name, ok: true, status: 'created' };
+      } catch (err) {
+        const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
+        if (/already exists/i.test(msg)) {
+          results[idx] = { name: label.name, ok: true, status: 'skipped_existing' };
+        } else {
+          results[idx] = { name: label.name, ok: false, status: 'failed', error: msg };
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(6, Math.max(1, missingLabels.length)) }, () => worker())
+  );
+
+  const created = [];
+  const failed = [];
+  for (const r of results) {
+    if (!r) continue;
+    if (r.status === 'created') {
+      created.push(r.name);
+    } else if (r.status === 'skipped_existing') {
+      skippedExisting.push(r.name);
+    } else if (!r.ok) {
+      failed.push({ name: r.name, error: r.error || 'gh label create failed' });
+    }
+  }
+
+  return {
+    repo: slug,
+    dryRun: false,
+    existingCount: existing.length,
+    desiredCount: desired.length,
+    skippedExisting,
+    missingLabels,
+    created,
+    failed,
+    syncedCount: created.length,
+    failedCount: failed.length,
+    results,
+  };
+}
+
+/**
+ * Render an optional additive GitHub Actions workflow template for syncing Factory labels on push.
+ */
+export function renderFactoryLabelsSyncWorkflowYaml({
+  factoryConfigPath = 'factory/config.json',
+} = {}) {
+  const cleanPath = String(factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  return `name: Sync Factory Workflow Labels
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '${cleanPath}'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sync-labels:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create missing Factory labels (additive only)
+        env:
+          GH_TOKEN: \${{ github.token }}
+          FACTORY_CONFIG_PATH: ${cleanPath}
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const { execFileSync } = require("node:child_process");
+          const repo = process.env.GITHUB_REPOSITORY;
+          const cfgPath = process.env.FACTORY_CONFIG_PATH || "factory/config.json";
+          if (!fs.existsSync(cfgPath)) process.exit(0);
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+          const desired = new Map();
+          const add = (entry) => {
+            const isObj = entry && typeof entry === "object";
+            const name = String(isObj ? entry.name : entry || "").trim();
+            if (!name) return;
+            const key = name.toLowerCase();
+            if (!desired.has(key)) {
+              const color = isObj && entry.color ? String(entry.color).replace(/^#/, "") : (key.startsWith("stage:") ? "0EA5E9" : "6366F1");
+              const desc = isObj && entry.description ? String(entry.description) : "Factory workflow label";
+              desired.set(key, { name, color: /^[0-9a-fA-F]{6}$/.test(color) ? color : "6366F1", desc: desc.slice(0, 100) });
+            }
+          };
+          for (const l of Array.isArray(cfg.labels) ? cfg.labels : []) add(l);
+          for (const s of Array.isArray(cfg.stages) ? cfg.stages : []) add(s);
+          const customRoles = Array.isArray(cfg.customRoles) ? cfg.customRoles : (Array.isArray(cfg.units?.customRoles) ? cfg.units.customRoles : []);
+          for (const cr of customRoles) {
+            const r = cr?.rules || cr || {};
+            for (const arr of [r.allLabels, r.anyLabels, r.excludeLabels]) {
+              for (const l of Array.isArray(arr) ? arr : []) add(l);
+            }
+          }
+          const existing = new Set();
+          for (let page = 1; page <= 5; page++) {
+            const raw = execFileSync("gh", ["api", "/repos/" + repo + "/labels?per_page=100&page=" + page], { encoding: "utf8" });
+            const list = JSON.parse(raw);
+            if (!Array.isArray(list) || list.length === 0) break;
+            for (const item of list) existing.add(String(item.name || "").toLowerCase());
+            if (list.length < 100) break;
+          }
+          for (const [key, spec] of desired.entries()) {
+            if (existing.has(key)) continue;
+            try {
+              execFileSync("gh", ["label", "create", spec.name, "--repo", repo, "--color", spec.color, "--description", spec.desc], { stdio: "inherit" });
+            } catch (err) {
+              console.warn("Skipped existing or failed label:", spec.name, err.message);
+            }
+          }
+          '
+`;
 }
 
 export async function initFactoryRepository(

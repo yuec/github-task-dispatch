@@ -18,6 +18,7 @@ import {
 } from '../shared/channels/index.mjs';
 import { loadConfig, saveConfig, upsertChannelAccount, withConfigLock } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
+import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
 
@@ -781,6 +782,10 @@ export function createSidecarRunner({
           execFn,
           notifyFn,
         });
+        for (const repoCfg of cfg?.repos || []) {
+          if (repoCfg?.enabled === false) continue;
+          await checkFactoryConfigDrift(db, repoCfg, { execFn }).catch(() => {});
+        }
         lastHeartbeatRefreshAt = Date.now();
         reconcileChannelServices(loadConfigFn());
       } catch (err) {

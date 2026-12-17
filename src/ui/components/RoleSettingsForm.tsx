@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { AlertCircle, Plus, Trash2 } from 'lucide-react';
-import type { PoolMemberConfig, RouteMode, SubscriptionConfig } from '@/types';
+import { AlertCircle, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
+import type { PoolMemberConfig, RepoLabelInfo, RouteMode, SubscriptionConfig } from '@/types';
 import { splitCsv } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -14,6 +14,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -31,13 +32,19 @@ import { Switch } from '@/components/ui/switch';
 interface RoleSettingsFormProps {
   sub: SubscriptionConfig;
   repos: string[];
-  onSave: (sub: SubscriptionConfig) => Promise<void>;
+  repoLabels?: RepoLabelInfo[];
+  loadingRepoLabels?: boolean;
+  onRefreshRepoLabels?: () => void;
+  onSave: (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => Promise<void>;
   onDelete: (subscriptionId: string) => Promise<void>;
 }
 
 export function RoleSettingsForm({
   sub,
   repos,
+  repoLabels = [],
+  loadingRepoLabels = false,
+  onRefreshRepoLabels,
   onSave,
   onDelete,
 }: RoleSettingsFormProps) {
@@ -64,6 +71,8 @@ export function RoleSettingsForm({
   );
   const [saving, setSaving] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
+  const [syncMissingLabels, setSyncMissingLabels] = React.useState(true);
+  const [activeLabelField, setActiveLabelField] = React.useState<'all' | 'any' | 'exclude'>('all');
 
   const syncFromSub = React.useCallback((source: SubscriptionConfig) => {
     const cloned = structuredClone(source);
@@ -119,12 +128,87 @@ export function RoleSettingsForm({
     setSaving(true);
     setErrorMsg('');
     try {
-      await onSave(payload);
+      await onSave(payload, { syncMissingLabels });
       syncFromSub(payload);
     } catch (err: any) {
       setErrorMsg(err?.message || '保存角色设置失败');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const existingLabelSet = React.useMemo(
+    () => new Set(repoLabels.map((l) => l.name.toLowerCase())),
+    [repoLabels]
+  );
+
+  const referencedLabels = React.useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of [
+      ...splitCsv(allLabelsDraft),
+      ...splitCsv(anyLabelsDraft),
+      ...splitCsv(excludeLabelsDraft),
+    ]) {
+      const lower = item.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      out.push(item);
+    }
+    return out;
+  }, [allLabelsDraft, anyLabelsDraft, excludeLabelsDraft]);
+
+  const missingLabelsPreview = React.useMemo(() => {
+    if (repoLabels.length === 0) return [];
+    return referencedLabels.filter((name) => !existingLabelSet.has(name.toLowerCase()));
+  }, [referencedLabels, repoLabels.length, existingLabelSet]);
+
+  const activeDraftValue =
+    activeLabelField === 'any'
+      ? anyLabelsDraft
+      : activeLabelField === 'exclude'
+        ? excludeLabelsDraft
+        : allLabelsDraft;
+
+  const activeLabelToken = React.useMemo(() => {
+    const parts = activeDraftValue.split(',');
+    return (parts[parts.length - 1] || '').trim().toLowerCase();
+  }, [activeDraftValue]);
+
+  const suggestedRepoLabels = React.useMemo(() => {
+    if (repoLabels.length === 0) return [];
+    const currentTokens = new Set(splitCsv(activeDraftValue).map((x) => x.toLowerCase()));
+    const unadded = repoLabels.filter((l) => !currentTokens.has(l.name.toLowerCase()));
+    if (!activeLabelToken) {
+      return unadded.slice(0, 10);
+    }
+    const matching = unadded.filter((l) => l.name.toLowerCase().includes(activeLabelToken));
+    if (matching.length > 0) {
+      return matching.slice(0, 10);
+    }
+    return unadded.slice(0, 10);
+  }, [repoLabels, activeDraftValue, activeLabelToken]);
+
+  const appendSuggestedLabel = (labelName: string) => {
+    const mergeCsv = (raw: string) => {
+      const current = splitCsv(raw);
+      if (current.some((item) => item.toLowerCase() === labelName.toLowerCase())) {
+        return current;
+      }
+      return [...current, labelName];
+    };
+    if (activeLabelField === 'any') {
+      const next = mergeCsv(anyLabelsDraft);
+      setAnyLabelsDraft(next.join(', '));
+      setForm((prev) => ({ ...prev, rules: { ...prev.rules, anyLabels: next } }));
+    } else if (activeLabelField === 'exclude') {
+      const next = mergeCsv(excludeLabelsDraft);
+      setExcludeLabelsDraft(next.join(', '));
+      setForm((prev) => ({ ...prev, rules: { ...prev.rules, excludeLabels: next } }));
+    } else {
+      const next = mergeCsv(allLabelsDraft);
+      setAllLabelsDraft(next.join(', '));
+      setForm((prev) => ({ ...prev, rules: { ...prev.rules, allLabels: next } }));
     }
   };
 
@@ -262,6 +346,7 @@ export function RoleSettingsForm({
             <Label>必须满足标签 (ALL)</Label>
             <Input
               value={allLabelsDraft}
+              onFocus={() => setActiveLabelField('all')}
               onChange={(e) => setAllLabelsDraft(e.target.value)}
               onBlur={() =>
                 setForm((prev) => ({
@@ -276,6 +361,7 @@ export function RoleSettingsForm({
             <Label>命中任一标签 (ANY)</Label>
             <Input
               value={anyLabelsDraft}
+              onFocus={() => setActiveLabelField('any')}
               onChange={(e) => setAnyLabelsDraft(e.target.value)}
               onBlur={() =>
                 setForm((prev) => ({
@@ -293,6 +379,7 @@ export function RoleSettingsForm({
             <Label>排除标签 (NOT)</Label>
             <Input
               value={excludeLabelsDraft}
+              onFocus={() => setActiveLabelField('exclude')}
               onChange={(e) => setExcludeLabelsDraft(e.target.value)}
               onBlur={() =>
                 setForm((prev) => ({
@@ -317,6 +404,75 @@ export function RoleSettingsForm({
               className="font-mono"
             />
           </div>
+        </div>
+
+        <div className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
+              <Tag className="h-3 w-3 text-muted-foreground" />
+              <span>保存时自动补齐缺失 GitHub 标签（只增不删）</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {onRefreshRepoLabels && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={loadingRepoLabels}
+                  onClick={() => onRefreshRepoLabels()}
+                  title="刷新仓库标签列表"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingRepoLabels ? 'animate-spin' : ''}`} />
+                </Button>
+              )}
+              <Switch
+                checked={syncMissingLabels}
+                onCheckedChange={setSyncMissingLabels}
+                aria-label="保存时自动补齐缺失 GitHub 标签"
+              />
+            </div>
+          </div>
+
+          {missingLabelsPreview.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 text-[11px]">
+              <span className="text-amber-600 dark:text-amber-400">
+                {syncMissingLabels ? '保存后将自动创建:' : '仓库暂缺以下标签:'}
+              </span>
+              {missingLabelsPreview.map((name) => (
+                <Badge key={name} variant="warning" className="font-mono">
+                  {name}
+                </Badge>
+              ))}
+            </div>
+          )}
+
+          {suggestedRepoLabels.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-[10px] text-muted-foreground">
+                点击插入仓库已有标签到「
+                {activeLabelField === 'any'
+                  ? 'ANY'
+                  : activeLabelField === 'exclude'
+                    ? 'NOT'
+                    : 'ALL'}
+                」:
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {suggestedRepoLabels.map((l) => (
+                  <Button
+                    key={l.name}
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="h-5 px-1.5 font-mono text-[10px]"
+                    onClick={() => appendSuggestedLabel(l.name)}
+                  >
+                    + {l.name}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">

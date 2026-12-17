@@ -54,10 +54,12 @@ import {
   withConfigLock,
 } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
-import { applyRepoPreset, initFactoryRepository } from '../shared/factory-init.mjs';
+import { applyRepoPreset, initFactoryRepository, syncMissingRepoLabels } from '../shared/factory-init.mjs';
+import { computeFactoryConfigHash } from '../shared/factory-protocol.mjs';
 import {
   checkGhAuth,
   listAccessibleRepos,
+  listRepoLabels,
   postGitHubComment,
   syncRepo,
   syncSingleTask,
@@ -65,8 +67,11 @@ import {
 import {
   buildChannelRuntimeSnapshot,
   detectWorkspaceContext as detectWorkspaceContextShared,
+  ensureSubscriptionLabelsSynced,
   getPluginVersion,
   getSidecarHealth,
+  opFactoryLabelWorkflowTemplate,
+  opSyncLabels,
   performManualTrigger,
   resolveLocalPathForRepo as resolveLocalPathForRepoShared,
 } from '../shared/operations.mjs';
@@ -76,6 +81,7 @@ import {
   connectRepoSmart,
   importFactoryConfig,
   pickLocalDirectory,
+  recordFactoryConfigSyncBaseline,
   rememberRepoLocalPath,
 } from '../shared/workspace.mjs';
 
@@ -448,12 +454,23 @@ function buildUiState(
     ? db.listTaskChannelThreads({ limit: 500 }).filter((t) => subIds.has(t.subscription_id))
     : [];
 
+  const rawSyncStore = db.getKv('factory_config_sync', {});
+  const factoryConfigDrift = {};
+  if (rawSyncStore && typeof rawSyncStore === 'object') {
+    for (const repoSlug of configuredRepos) {
+      if (rawSyncStore[repoSlug] && typeof rawSyncStore[repoSlug] === 'object') {
+        factoryConfigDrift[repoSlug] = rawSyncStore[repoSlug];
+      }
+    }
+  }
+
   return {
     version: getPluginVersion(),
     config: cfg,
     currentConversationId,
     workspaceContext,
     lastActiveRepo,
+    factoryConfigDrift,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
     lastBindEvent: db.getKv('last_bind_event', null),
     identifiedWindow: db.getKv('identified_window', null),
@@ -851,7 +868,12 @@ registerUiAction(
   {
     title: 'UI Import Factory Config',
     description: 'App-only factory/config.json importer.',
-    inputSchema: { localPath: z.string().optional(), repo: z.string().optional(), dryRun: z.boolean().optional() },
+    inputSchema: {
+      localPath: z.string().optional(),
+      repo: z.string().optional(),
+      dryRun: z.boolean().optional(),
+      syncMissingLabels: z.boolean().optional(),
+    },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
@@ -884,12 +906,34 @@ registerUiAction(
             dryRun: false,
           });
         });
-    if (!dryRun && res?.applied && res?.repo?.repo && res?.repo?.localPath) {
-      rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+    let labelSyncResult = null;
+    let labelSyncWarning = '';
+    if (!dryRun && res?.applied && res?.repo?.repo) {
+      if (res?.repo?.localPath) {
+        rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+      }
+      if (res?.configHash) {
+        recordFactoryConfigSyncBaseline(db, res.repo.repo, {
+          configHash: res.configHash,
+          source: res.configSource || 'local',
+        });
+      }
+      if (args?.syncMissingLabels !== false && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
+        try {
+          labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
+            labels: res.declaredLabels,
+            dryRun: false,
+          });
+        } catch (err) {
+          labelSyncWarning = String(err?.stderr || err?.message || err || '同步缺失标签失败').trim();
+        }
+      }
     }
     const latestCfg = dryRun ? res.config || cfg : loadConfig();
     return jsonToolResponse({
       importResult: res,
+      labelSyncResult,
+      labelSyncWarning,
       state: await buildStateForCall(db, latestCfg, extra),
     });
   }
@@ -969,6 +1013,12 @@ registerUiAction(
       const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
       if (prevLast === removedRepo) {
         db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
+      }
+      const syncStore = db.getKv('factory_config_sync', {});
+      if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
+        const nextStore = { ...syncStore };
+        delete nextStore[removedRepo];
+        db.setKv('factory_config_sync', nextStore, Date.now());
       }
     }
     return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
@@ -1122,6 +1172,18 @@ registerUiAction(
 
     if (!dryRun && res.localPath) {
       rememberRepoLocalPath(db, slug, res.localPath);
+      const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
+      if (fs.existsSync(localCfgPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
+          const configHash = computeFactoryConfigHash(parsed);
+          if (configHash) {
+            recordFactoryConfigSyncBaseline(db, slug, { configHash, source: 'local' });
+          }
+        } catch {
+          // non-fatal
+        }
+      }
       if (workspaceContext?.repo === res.repo) {
         workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
       }
@@ -1164,20 +1226,157 @@ registerUiAction(
   'ui_save_subscription',
   {
     title: 'UI Save Subscription',
-    description: 'App-only subscription upsert.',
-    inputSchema: { subscription: z.record(z.any()) },
+    description: 'App-only subscription upsert with optional additive label sync.',
+    inputSchema: {
+      subscription: z.record(z.any()),
+      syncMissingLabels: z.boolean().optional(),
+    },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const saved = await withConfigLock(async () => {
+    const { saved, subscription } = await withConfigLock(async () => {
       const cfg = loadConfig();
-      const { config: nextCfg } = upsertSubscription(cfg, args.subscription, {
+      const { config: nextCfg, subscription: nextSub } = upsertSubscription(cfg, args.subscription, {
         ensureUniqueId: !args.subscription?.id,
       });
-      return saveConfig(nextCfg);
+      return { saved: saveConfig(nextCfg), subscription: nextSub };
     });
-    return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
+    let labelSyncResult = null;
+    let labelSyncWarning = '';
+    if (args?.syncMissingLabels !== false && subscription?.repo) {
+      try {
+        const res = await ensureSubscriptionLabelsSynced(subscription.repo, subscription);
+        if (!res?.skipped) {
+          labelSyncResult = res;
+        }
+      } catch (err) {
+        labelSyncWarning = String(err?.stderr || err?.message || err || '自动补齐 GitHub 标签失败').trim();
+      }
+    }
+    return jsonToolResponse({
+      subscription,
+      labelSyncResult,
+      labelSyncWarning,
+      state: await buildStateForCall(db, saved, extra),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_list_repo_labels',
+  {
+    title: 'UI List Repository Labels',
+    description: 'App-only repository GitHub labels fetcher for rule autocomplete.',
+    inputSchema: { repo: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const slug = normalizeRepoSlug(args.repo);
+    if (!slug) {
+      throw new Error(`Invalid repository slug: ${args.repo}`);
+    }
+    try {
+      const labels = await listRepoLabels(slug);
+      return jsonToolResponse({ repo: slug, labels, error: '' });
+    } catch (err) {
+      return jsonToolResponse({
+        repo: slug,
+        labels: [],
+        error: String(err?.stderr || err?.message || err || '获取仓库标签失败').trim(),
+      });
+    }
+  }
+);
+
+registerUiAction(
+  'ui_sync_repo_labels',
+  {
+    title: 'UI Sync Repository Missing Labels',
+    description: 'App-only additive sync for missing workflow and role labels.',
+    inputSchema: {
+      repo: z.string(),
+      labels: z.array(z.string()).optional(),
+      includeStandard: z.boolean().optional(),
+      dryRun: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const labelSyncResult = await opSyncLabels(db, cfg, {
+      repo: args.repo,
+      labels: args.labels || [],
+      includeStandard: Boolean(args.includeStandard),
+      dryRun: Boolean(args.dryRun),
+    });
+    const latestCfg = loadConfig();
+    return jsonToolResponse({
+      labelSyncResult,
+      state: await buildStateForCall(db, latestCfg, extra),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_get_label_workflow_template',
+  {
+    title: 'UI Get Label Sync Workflow Template',
+    description: 'App-only generator for optional GitHub Actions additive label-sync YAML.',
+    inputSchema: { repo: z.string().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const cfg = loadConfig();
+    const slug = args?.repo ? normalizeRepoSlug(args.repo) : '';
+    const repoEntry = slug ? (cfg.repos || []).find((r) => r.repo === slug) : null;
+    return jsonToolResponse(
+      opFactoryLabelWorkflowTemplate({
+        factoryConfigPath: repoEntry?.factoryConfigPath || 'factory/config.json',
+      })
+    );
+  }
+);
+
+registerUiAction(
+  'ui_dismiss_factory_drift',
+  {
+    title: 'UI Dismiss Factory Config Drift Banner',
+    description: 'App-only dismissal for remote or local factory/config.json update alerts.',
+    inputSchema: {
+      repo: z.string(),
+      hash: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const slug = normalizeRepoSlug(args.repo);
+    if (!slug) {
+      throw new Error(`Invalid repository slug: ${args.repo}`);
+    }
+    const store = db.getKv('factory_config_sync', {});
+    if (store && typeof store === 'object' && store[slug]) {
+      const prev = store[slug];
+      const dismissedHash = String(args.hash || prev.latestHash || '').trim();
+      db.setKv(
+        'factory_config_sync',
+        {
+          ...store,
+          [slug]: {
+            ...prev,
+            dismissedHash,
+            hasUpdate: false,
+          },
+        },
+        Date.now()
+      );
+    }
+    return jsonToolResponse({
+      state: await buildStateForCall(db, cfg, extra),
+    });
   }
 );
 

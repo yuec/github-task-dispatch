@@ -12,6 +12,7 @@ import type {
   BindWindowTarget,
   BindingWaitState,
   DispatchLogItem,
+  RepoLabelInfo,
   SubscriptionConfig,
   TaskChannelThreadItem,
   TaskEvent,
@@ -98,6 +99,9 @@ export function App() {
   const [detailSubId, setDetailSubId] = React.useState<string>('');
   const [newRoleDraft, setNewRoleDraft] = React.useState<SubscriptionConfig | null>(null);
   const [detailTab, setDetailTab] = React.useState<'overview' | 'settings'>('overview');
+  const [repoLabelsMap, setRepoLabelsMap] = React.useState<Record<string, RepoLabelInfo[]>>({});
+  const [loadingRepoLabels, setLoadingRepoLabels] = React.useState<boolean>(false);
+  const [syncingFactoryDrift, setSyncingFactoryDrift] = React.useState<boolean>(false);
 
   // Binding & setup dialogs
   const [bindTarget, setBindTarget] = React.useState<BindWindowTarget | null>(null);
@@ -939,12 +943,17 @@ export function App() {
   }, [activeRepo]);
 
   const handleSaveSub = React.useCallback(
-    async (sub: SubscriptionConfig) => {
+    async (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => {
       setErrorMsg('');
       const opId = beginBusy('保存角色...');
       try {
         const prevIds = new Set((state?.config.subscriptions || []).map((s) => s.id));
-        const res = await callUiTool('ui_save_subscription', { subscription: sub });
+        const res = await callUiTool('ui_save_subscription', {
+          subscription: sub,
+          ...(opts?.syncMissingLabels !== undefined
+            ? { syncMissingLabels: opts.syncMissingLabels }
+            : {}),
+        });
         const nextState = res?.state as AppState | undefined;
         if (nextState) applyNextState(nextState);
         const created = !sub.id
@@ -959,7 +968,34 @@ export function App() {
           setDetailSubId(savedId);
           setDetailTab('overview');
         }
-        toast({ title: '角色设置已保存', description: sub.name });
+        const createdLabels: string[] = Array.isArray(res?.labelSyncResult?.created)
+          ? res.labelSyncResult.created
+          : [];
+        if (createdLabels.length > 0) {
+          setRepoLabelsMap((prev) => {
+            const existing = prev[sub.repo] || [];
+            const seen = new Set(existing.map((l) => l.name.toLowerCase()));
+            const merged = [...existing];
+            for (const name of createdLabels) {
+              if (!seen.has(name.toLowerCase())) {
+                seen.add(name.toLowerCase());
+                merged.push({ name, color: '0EA5E9', description: '' });
+              }
+            }
+            return { ...prev, [sub.repo]: merged };
+          });
+          toast({
+            title: `角色设置已保存，并自动补齐 ${createdLabels.length} 个标签`,
+            description: `${sub.name} (${createdLabels.join(', ')})`,
+          });
+        } else if (res?.labelSyncWarning) {
+          toast({
+            title: '角色设置已保存，但自动补齐标签失败',
+            description: String(res.labelSyncWarning),
+          });
+        } else {
+          toast({ title: '角色设置已保存', description: sub.name });
+        }
       } catch (err: any) {
         const msg = err?.message || '保存角色设置失败';
         setErrorMsg(msg);
@@ -970,6 +1006,79 @@ export function App() {
       }
     },
     [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
+  );
+
+  const loadRepoLabels = React.useCallback(
+    async (targetRepo: string, force = false) => {
+      if (!targetRepo) return;
+      if (!force && repoLabelsMap[targetRepo]) return;
+      setLoadingRepoLabels(true);
+      try {
+        const res = await callUiTool('ui_list_repo_labels', { repo: targetRepo });
+        if (Array.isArray(res?.labels)) {
+          setRepoLabelsMap((prev) => ({ ...prev, [targetRepo]: res.labels }));
+        }
+      } catch {
+        // non-fatal autocomplete fetch failure
+      } finally {
+        setLoadingRepoLabels(false);
+      }
+    },
+    [repoLabelsMap, callUiTool]
+  );
+
+  React.useEffect(() => {
+    if (detailSub?.repo && detailTab === 'settings') {
+      void loadRepoLabels(detailSub.repo, false);
+    }
+  }, [detailSub?.repo, detailTab, loadRepoLabels]);
+
+  const handleSyncFactoryDrift = React.useCallback(async () => {
+    if (!activeRepo) return;
+    setSyncingFactoryDrift(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_import_factory', {
+        repo: activeRepo,
+        syncMissingLabels: true,
+      });
+      if (res?.state) applyNextState(res.state as AppState);
+      const createdLabels: string[] = Array.isArray(res?.labelSyncResult?.created)
+        ? res.labelSyncResult.created
+        : [];
+      const subCount = res?.importResult?.subscriptions?.length ?? 0;
+      const customCount = res?.importResult?.customRoleCount ?? 0;
+      const parts = [`已同步 ${subCount} 个角色${customCount > 0 ? `（含 ${customCount} 个自定义角色）` : ''}`];
+      if (createdLabels.length > 0) {
+        parts.push(`并补齐 ${createdLabels.length} 个标签`);
+      }
+      toast({ title: 'Factory 配置已同步', description: parts.join('，') });
+      if (createdLabels.length > 0) {
+        void loadRepoLabels(activeRepo, true);
+      }
+    } catch (err: any) {
+      const msg = err?.message || '同步 Factory 配置失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '同步失败', description: msg });
+    } finally {
+      setSyncingFactoryDrift(false);
+    }
+  }, [activeRepo, callUiTool, applyNextState, toast, loadRepoLabels]);
+
+  const handleDismissFactoryDrift = React.useCallback(
+    async (hash = '') => {
+      if (!activeRepo) return;
+      try {
+        const res = await callUiTool('ui_dismiss_factory_drift', {
+          repo: activeRepo,
+          hash,
+        });
+        if (res?.state) applyNextState(res.state as AppState);
+      } catch {
+        // non-fatal
+      }
+    },
+    [activeRepo, callUiTool, applyNextState]
   );
 
   const handleDeleteSub = React.useCallback(
@@ -1435,6 +1544,38 @@ export function App() {
         </div>
       )}
 
+      {hasRepos && activeRepo && state.factoryConfigDrift?.[activeRepo]?.hasUpdate && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+          <span className="min-w-0 flex-1 truncate">
+            检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={syncingFactoryDrift}
+              onClick={() => void handleSyncFactoryDrift()}
+            >
+              {syncingFactoryDrift ? '同步中...' : '一键同步'}
+            </Button>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              disabled={syncingFactoryDrift}
+              onClick={() =>
+                void handleDismissFactoryDrift(
+                  state.factoryConfigDrift?.[activeRepo]?.latestHash || ''
+                )
+              }
+            >
+              忽略
+            </Button>
+          </div>
+        </div>
+      )}
+
       {hasRepos && activeSubs.length > 0 && (
         <NextStepCard
           subscriptions={activeSubs}
@@ -1769,6 +1910,11 @@ export function App() {
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
+        repoLabels={detailSub?.repo ? repoLabelsMap[detailSub.repo] || [] : []}
+        loadingRepoLabels={loadingRepoLabels}
+        onRefreshRepoLabels={
+          detailSub?.repo ? () => void loadRepoLabels(detailSub.repo, true) : undefined
+        }
         activeTab={detailTab}
         onTabChange={setDetailTab}
         onClose={() => {

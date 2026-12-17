@@ -5,6 +5,7 @@ import type {
   BindWindowTarget,
   ChannelAccountConfig,
   OccupancyItem,
+  RepoLabelInfo,
   SubscriptionConfig,
 } from '@/types';
 import {
@@ -58,13 +59,16 @@ interface RoleDetailSheetProps {
   thisWindowConvId?: string;
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
+  repoLabels?: RepoLabelInfo[];
+  loadingRepoLabels?: boolean;
+  onRefreshRepoLabels?: () => void;
   activeTab: 'overview' | 'settings';
   onTabChange: (tab: 'overview' | 'settings') => void;
   onClose: () => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
   onUnbind: (target: BindWindowTarget) => Promise<void> | void;
   onOpenHumanChannel: (sub: SubscriptionConfig) => void;
-  onSaveSub: (sub: SubscriptionConfig) => Promise<void>;
+  onSaveSub: (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => Promise<void>;
   onDeleteSub: (subscriptionId: string) => Promise<void>;
 }
 
@@ -77,6 +81,9 @@ export function RoleDetailSheet({
   thisWindowConvId = '',
   channelAccounts = [],
   channelAccountAvatars = {},
+  repoLabels = [],
+  loadingRepoLabels = false,
+  onRefreshRepoLabels,
   activeTab,
   onTabChange,
   onClose,
@@ -118,6 +125,9 @@ export function RoleDetailSheet({
           <RoleSettingsForm
             sub={sub}
             repos={repos}
+            repoLabels={repoLabels}
+            loadingRepoLabels={loadingRepoLabels}
+            onRefreshRepoLabels={onRefreshRepoLabels}
             onSave={onSaveSub}
             onDelete={onDeleteSub}
           />
@@ -395,6 +405,9 @@ export function RoleDetailSheet({
               <RoleSettingsForm
                 sub={sub}
                 repos={repos}
+                repoLabels={repoLabels}
+                loadingRepoLabels={loadingRepoLabels}
+                onRefreshRepoLabels={onRefreshRepoLabels}
                 onSave={onSaveSub}
                 onDelete={onDeleteSub}
               />

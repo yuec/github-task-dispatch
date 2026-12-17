@@ -392,12 +392,43 @@ export async function detectWorkspaceRepo(targetPath = process.cwd(), { execFn =
   };
 }
 
+export function recordFactoryConfigSyncBaseline(
+  db,
+  repo,
+  { configHash = '', source = 'local', nowMs = Date.now() } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!db || !slug || !configHash) return null;
+  const prevStore = db.getKv('factory_config_sync', {});
+  const nextEntry = {
+    ...(prevStore && typeof prevStore === 'object' ? prevStore[slug] : {}),
+    repo: slug,
+    lastImportedHash: configHash,
+    latestHash: configHash,
+    latestSource: source,
+    hasUpdate: false,
+    dismissedHash: '',
+    lastImportedAt: nowMs,
+    lastCheckedAt: nowMs,
+  };
+  db.setKv(
+    'factory_config_sync',
+    {
+      ...(prevStore && typeof prevStore === 'object' ? prevStore : {}),
+      [slug]: nextEntry,
+    },
+    nowMs
+  );
+  return nextEntry;
+}
+
 export async function importFactoryConfig(
   cfg,
   { localPath = '', repo = '', dryRun = false, configPath, execFn } = {}
 ) {
   let factoryJson = null;
   let detectedLocal = '';
+  let configSource = '';
   let resolvedRepo = normalizeRepoSlug(repo);
 
   if (localPath) {
@@ -406,6 +437,7 @@ export async function importFactoryConfig(
     if (fs.existsSync(candidate)) {
       factoryJson = JSON.parse(fs.readFileSync(candidate, 'utf8'));
       detectedLocal = abs.endsWith('.json') ? path.dirname(path.dirname(abs)) : abs;
+      configSource = 'local';
     } else {
       const probed = await detectWorkspaceRepo(abs.endsWith('.json') ? path.dirname(abs) : abs, { execFn });
       if (probed) {
@@ -426,6 +458,7 @@ export async function importFactoryConfig(
         });
         if (out?.stdout) {
           factoryJson = JSON.parse(out.stdout);
+          configSource = 'git';
           break;
         }
       } catch {
@@ -436,6 +469,7 @@ export async function importFactoryConfig(
 
   if (!factoryJson && resolvedRepo) {
     factoryJson = await fetchRemoteFactoryConfig(resolvedRepo, 'factory/config.json', { execFn });
+    configSource = 'remote';
   }
 
   if (!factoryJson) {
@@ -473,6 +507,8 @@ export async function importFactoryConfig(
       applied: false,
       ...parsed,
       repo: mergedRepo,
+      factoryConfig: factoryJson,
+      configSource,
     };
   }
 
@@ -489,6 +525,8 @@ export async function importFactoryConfig(
     applied: true,
     ...parsed,
     repo: upsertedRepoRes.repo,
+    factoryConfig: factoryJson,
+    configSource,
     config: savedCfg,
   };
 }
@@ -530,6 +568,12 @@ export async function connectRepoSmart(
     resultPayload = imported;
     savedCfg = imported.config;
     savedRepo = imported.repo;
+    if (db && savedRepo?.repo && imported?.configHash) {
+      recordFactoryConfigSyncBaseline(db, savedRepo.repo, {
+        configHash: imported.configHash,
+        source: imported.configSource || 'local',
+      });
+    }
   } catch (err) {
     const isNotFound =
       err?.code === 'FACTORY_CONFIG_NOT_FOUND' ||

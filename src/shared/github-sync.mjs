@@ -1,6 +1,9 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { promisify } from 'node:util';
-import { extractItemSignals } from './factory-protocol.mjs';
+import { normalizeRepoSlug } from './config.mjs';
+import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
 import { resolveGhBin } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -450,4 +453,159 @@ export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync }
     isPrivate: Boolean(r.private),
     updatedAt: String(r.pushed_at || r.updated_at || ''),
   }));
+}
+
+/**
+ * List existing GitHub labels on a repository (up to 500 labels, deduplicated case-insensitively).
+ */
+export async function listRepoLabels(repo, { execFn = execFileAsync } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const byLower = new Map();
+  for (let page = 1; page <= 5; page++) {
+    const { stdout } = await runGh(
+      ['api', `/repos/${slug}/labels?per_page=100&page=${page}`],
+      { execFn, timeout: 15_000 }
+    );
+    const items = JSON.parse(stdout);
+    if (!Array.isArray(items) || items.length === 0) break;
+    for (const raw of items) {
+      const name = String(raw?.name || '').trim();
+      if (!name) continue;
+      const lower = name.toLowerCase();
+      if (byLower.has(lower)) continue;
+      byLower.set(lower, {
+        name,
+        color: String(raw?.color || '').trim().replace(/^#/, '').toUpperCase(),
+        description: String(raw?.description || '').trim(),
+      });
+    }
+    if (items.length < 100) break;
+  }
+  return Array.from(byLower.values());
+}
+
+/**
+ * Fetch metadata (blob sha) for factory/config.json from GitHub Contents API without failing on 404.
+ */
+export async function fetchRemoteFactoryConfigMeta(
+  repo,
+  factoryConfigPath = 'factory/config.json',
+  { execFn = execFileAsync } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) return null;
+  try {
+    const { stdout } = await runGh(
+      ['api', `/repos/${slug}/contents/${factoryConfigPath}`],
+      { execFn, timeout: 15_000 }
+    );
+    const data = JSON.parse(stdout);
+    const sha = String(data?.sha || '').trim();
+    if (!sha && !data?.content) return null;
+    return {
+      sha,
+      path: String(data?.path || factoryConfigPath).trim(),
+    };
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || err || '');
+    if (/\b404\b|Not Found/i.test(msg)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Check whether local or remote factory/config.json changed since the last import baseline.
+ * Strictly no-ops unless a factory_config_sync baseline was already recorded for this repository.
+ */
+export async function checkFactoryConfigDrift(
+  db,
+  repoConfig,
+  { nowMs = Date.now(), execFn = execFileAsync, remoteCheckIntervalMs = 5 * 60_000 } = {}
+) {
+  const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
+  if (!db || !slug) {
+    return { checked: false, hasUpdate: false, latestHash: '' };
+  }
+  const store = db.getKv('factory_config_sync', {});
+  const entry = store && typeof store === 'object' ? store[slug] : null;
+  if (!entry?.lastImportedHash) {
+    return { checked: false, hasUpdate: false, latestHash: '' };
+  }
+
+  const factoryRel = String(repoConfig?.factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  const localPath = String(repoConfig?.localPath || '').trim();
+  const localFile = localPath ? path.join(path.resolve(localPath), factoryRel) : '';
+
+  let checked = false;
+  let latestHash = String(entry.latestHash || entry.lastImportedHash || '').trim();
+  let latestSource = String(entry.latestSource || 'local').trim();
+  let lastCheckedRemoteSha = String(entry.lastCheckedRemoteSha || '').trim();
+
+  if (localFile && fs.existsSync(localFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(localFile, 'utf8'));
+      const hash = computeFactoryConfigHash(parsed);
+      if (hash) {
+        latestHash = hash;
+        latestSource = 'local';
+        checked = true;
+      }
+    } catch {
+      // ignore local parse errors non-fatally
+    }
+  } else if (nowMs - Number(entry.lastCheckedAt || 0) >= remoteCheckIntervalMs) {
+    checked = true;
+    try {
+      const meta = await fetchRemoteFactoryConfigMeta(slug, factoryRel, { execFn });
+      if (meta?.sha) {
+        if (meta.sha !== lastCheckedRemoteSha || !latestHash) {
+          const remoteJson = await fetchRemoteFactoryConfig(slug, factoryRel, { execFn });
+          const hash = computeFactoryConfigHash(remoteJson);
+          if (hash) {
+            latestHash = hash;
+            latestSource = 'remote';
+          }
+          lastCheckedRemoteSha = meta.sha;
+        } else {
+          latestSource = 'remote';
+        }
+      }
+    } catch {
+      // ignore remote probe failures non-fatally
+    }
+  }
+
+  if (!checked) {
+    return {
+      checked: false,
+      hasUpdate: Boolean(entry.hasUpdate),
+      latestHash,
+    };
+  }
+
+  const hasUpdate = Boolean(
+    latestHash &&
+      latestHash !== entry.lastImportedHash &&
+      latestHash !== entry.dismissedHash
+  );
+
+  const nextStore = {
+    ...(store && typeof store === 'object' ? store : {}),
+    [slug]: {
+      ...entry,
+      latestHash,
+      latestSource,
+      lastCheckedRemoteSha,
+      hasUpdate,
+      lastCheckedAt: nowMs,
+    },
+  };
+  db.setKv('factory_config_sync', nextStore, nowMs);
+
+  return { checked: true, hasUpdate, latestHash, latestSource };
 }

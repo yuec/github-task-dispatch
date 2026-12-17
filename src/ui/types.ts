@@ -467,12 +467,42 @@ export interface BindWindowTarget {
   currentConvId: string;
 }
 
+export interface RepoLabelInfo {
+  name: string;
+  color: string;
+  description: string;
+}
+
+export interface LabelSyncResult {
+  repo: string;
+  dryRun?: boolean;
+  existingCount?: number;
+  desiredCount?: number;
+  skippedExisting?: string[];
+  created?: string[];
+  failed?: Array<{ name: string; error: string }>;
+  syncedCount?: number;
+  failedCount?: number;
+}
+
+export interface FactoryConfigDriftInfo {
+  repo?: string;
+  lastImportedHash?: string;
+  latestHash?: string;
+  latestSource?: string;
+  hasUpdate?: boolean;
+  dismissedHash?: string;
+  lastImportedAt?: number;
+  lastCheckedAt?: number;
+}
+
 export interface AppState {
   version: string;
   config: DispatcherConfig;
   currentConversationId: string;
   workspaceContext: WorkspaceContext | null;
   lastActiveRepo?: string;
+  factoryConfigDrift?: Record<string, FactoryConfigDriftInfo>;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
   identifiedWindow?: { conversationId: string; identifiedAt: number } | null;

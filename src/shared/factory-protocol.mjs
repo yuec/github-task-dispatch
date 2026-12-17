@@ -1,4 +1,5 @@
-import { normalizeRepoSlug } from './config.mjs';
+import { createHash } from 'node:crypto';
+import { normalizeRepoSlug, ROLES } from './config.mjs';
 
 export const LEASE_RE = /<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/g;
 export const WAKE_RE =
@@ -23,6 +24,220 @@ export const STAGE_LABELS = [
   'stage:blocked',
   'stage:done',
 ];
+
+/**
+ * 23 standard Factory v3 GitHub labels (stage, priority, track, mode, root-cause, guard).
+ * Strictly zero U+00B7 and zero private/customer identifiers.
+ */
+export const STANDARD_FACTORY_LABELS = [
+  // Stages (9)
+  { name: 'stage:spec', color: '0EA5E9', description: 'Factory stage: 需求澄清与规格确认 (Control)' },
+  { name: 'stage:plan', color: '6366F1', description: 'Factory stage: 任务拆解与优先级评估 (Planner)' },
+  { name: 'stage:sensor', color: 'F59E0B', description: 'Factory stage: 验收测试先行编写 (Sensor)' },
+  { name: 'stage:work', color: '10B981', description: 'Factory stage: 隔离分支编码实现 (Worker Pool)' },
+  { name: 'stage:judge', color: '8B5CF6', description: 'Factory stage: 独立异构验收审查 (Judge)' },
+  { name: 'stage:human-gate', color: 'E11D48', description: 'Factory stage: 等待人工审批确认 (Control)' },
+  { name: 'stage:merge-queue', color: '14B8A6', description: 'Factory stage: 排队等待合并进主干 (Control)' },
+  { name: 'stage:blocked', color: 'DC2626', description: 'Factory stage: 执行阻塞待介入 (Control)' },
+  { name: 'stage:done', color: '16A34A', description: 'Factory stage: 已验收闭环归档' },
+
+  // Priorities (4)
+  { name: 'P0', color: 'B91C1C', description: '紧急阻断级任务，优先调度' },
+  { name: 'P1', color: 'EA580C', description: '高优先级任务' },
+  { name: 'P2', color: '0284C7', description: '标准优先级任务' },
+  { name: 'P3', color: '64748B', description: '低优先级或延后优化项' },
+
+  // Tracks (2)
+  { name: 'track:fast', color: '22C55E', description: '快速通道: 小改动/低风险直接实施并验证' },
+  { name: 'track:full', color: '2563EB', description: '完整通道: 按 Spec/Plan/Sensor/Work/Judge 全流程执行' },
+
+  // Modes (2)
+  { name: 'mode:best-of-2', color: 'C026D3', description: '双 Coder 异构并行竞优模式' },
+  { name: 'best-of-2:winner', color: 'A21CAF', description: 'Best-of-2 优胜方案已选定' },
+
+  // Root-cause / RSI (5)
+  { name: 'rc:spec', color: 'FB7185', description: '返工归因: 需求口径或规格不明确' },
+  { name: 'rc:split', color: 'F472B6', description: '返工归因: 任务拆分粒度或边界问题' },
+  { name: 'rc:ui', color: 'E879F9', description: '返工归因: 界面交互或视觉走查问题' },
+  { name: 'rc:code', color: 'F97316', description: '返工归因: 代码实现或逻辑缺陷' },
+  { name: 'rc:ci-ops', color: '94A3B8', description: '返工归因: 构建、环境或 CI 运维问题' },
+
+  // Pause guard (1)
+  { name: '叫停', color: '991B1B', description: '人工紧急叫停，暂停一切自动派发' },
+];
+
+const STANDARD_LABELS_BY_LOWER = new Map(
+  STANDARD_FACTORY_LABELS.map((l) => [l.name.toLowerCase(), l])
+);
+
+function sanitizeHexColor(rawColor) {
+  const clean = String(rawColor || '').trim().replace(/^#/, '');
+  return /^[0-9a-fA-F]{6}$/.test(clean) ? clean.toUpperCase() : '';
+}
+
+/**
+ * Infer default color and description for a workflow label while respecting explicit overrides.
+ */
+export function inferDefaultLabelSpec(rawLabel) {
+  const isObj = rawLabel && typeof rawLabel === 'object' && !Array.isArray(rawLabel);
+  const name = String(isObj ? rawLabel.name : rawLabel || '').trim();
+  if (!name) return null;
+
+  const std = STANDARD_LABELS_BY_LOWER.get(name.toLowerCase()) || null;
+  const lower = name.toLowerCase();
+  const explicitColor = isObj ? sanitizeHexColor(rawLabel.color) : '';
+  const explicitDesc = isObj ? String(rawLabel.description || '').trim() : '';
+
+  let defaultColor = '6366F1';
+  let defaultDesc = 'Factory workflow label';
+
+  if (std) {
+    defaultColor = std.color;
+    defaultDesc = std.description;
+  } else if (lower.startsWith('stage:')) {
+    defaultColor = '0EA5E9';
+    defaultDesc = 'Factory custom stage label';
+  } else if (lower.startsWith('rc:')) {
+    defaultColor = 'F97316';
+    defaultDesc = 'Factory root-cause label';
+  } else if (lower.startsWith('track:')) {
+    defaultColor = '2563EB';
+    defaultDesc = 'Factory track label';
+  } else if (lower.startsWith('mode:')) {
+    defaultColor = 'C026D3';
+    defaultDesc = 'Factory mode label';
+  } else if (lower.startsWith('cap:')) {
+    defaultColor = '14B8A6';
+    defaultDesc = 'Factory capability label';
+  } else if (lower.startsWith('risk:')) {
+    defaultColor = 'DC2626';
+    defaultDesc = 'Factory risk label';
+  } else if (lower === 'p0') {
+    defaultColor = 'B91C1C';
+  } else if (lower === 'p1') {
+    defaultColor = 'EA580C';
+  } else if (lower === 'p2') {
+    defaultColor = '0284C7';
+  } else if (lower === 'p3') {
+    defaultColor = '64748B';
+  }
+
+  return {
+    name,
+    color: explicitColor || defaultColor,
+    description: (explicitDesc || defaultDesc).slice(0, 100),
+    hasExplicitMeta: Boolean(explicitColor || explicitDesc),
+  };
+}
+
+/**
+ * Collect deduplicated desired GitHub labels for a repository across factory/config.json and subscriptions.
+ */
+export function collectDesiredLabelsForRepo({
+  subscriptions = [],
+  factoryConfig = null,
+  extraLabels = [],
+  includeStandard = false,
+} = {}) {
+  const byLower = new Map();
+
+  const registerEntry = (raw, { priority = false } = {}) => {
+    const spec = inferDefaultLabelSpec(raw);
+    if (!spec) return;
+    const key = spec.name.toLowerCase();
+    const existing = byLower.get(key);
+    if (!existing) {
+      byLower.set(key, spec);
+      return;
+    }
+    if (priority && spec.hasExplicitMeta) {
+      byLower.set(key, {
+        name: existing.name,
+        color: spec.color || existing.color,
+        description: spec.description || existing.description,
+        hasExplicitMeta: true,
+      });
+    } else if (!existing.hasExplicitMeta && spec.hasExplicitMeta) {
+      byLower.set(key, {
+        ...existing,
+        color: spec.color,
+        description: spec.description,
+        hasExplicitMeta: true,
+      });
+    }
+  };
+
+  if (Array.isArray(factoryConfig?.labels)) {
+    for (const item of factoryConfig.labels) {
+      registerEntry(item, { priority: true });
+    }
+  }
+  if (includeStandard) {
+    for (const std of STANDARD_FACTORY_LABELS) {
+      registerEntry(std);
+    }
+  }
+  if (Array.isArray(factoryConfig?.stages)) {
+    for (const stage of factoryConfig.stages) {
+      registerEntry(stage);
+    }
+  }
+
+  const customRoles = [
+    ...(Array.isArray(factoryConfig?.units?.customRoles) ? factoryConfig.units.customRoles : []),
+    ...(Array.isArray(factoryConfig?.customRoles) ? factoryConfig.customRoles : []),
+  ];
+  for (const cr of customRoles) {
+    if (!cr || typeof cr !== 'object' || cr.enabled === false) continue;
+    const rules = cr.rules && typeof cr.rules === 'object' ? cr.rules : cr;
+    for (const arr of [rules.allLabels, rules.anyLabels, rules.excludeLabels]) {
+      if (!Array.isArray(arr)) continue;
+      for (const name of arr) registerEntry(name);
+    }
+  }
+
+  for (const sub of Array.isArray(subscriptions) ? subscriptions : []) {
+    if (!sub || sub.enabled === false) continue;
+    const rules = sub.rules || {};
+    for (const arr of [rules.allLabels, rules.anyLabels, rules.excludeLabels]) {
+      if (!Array.isArray(arr)) continue;
+      for (const name of arr) registerEntry(name);
+    }
+  }
+
+  for (const item of Array.isArray(extraLabels) ? extraLabels : []) {
+    registerEntry(item);
+  }
+
+  return Array.from(byLower.values()).map(({ name, color, description }) => ({
+    name,
+    color,
+    description,
+  }));
+}
+
+function stableSortValue(val) {
+  if (Array.isArray(val)) return val.map(stableSortValue);
+  if (val && typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      if (val[k] !== undefined) {
+        out[k] = stableSortValue(val[k]);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+/**
+ * Compute deterministic SHA-256 hash of a factory/config.json document for drift detection.
+ */
+export function computeFactoryConfigHash(factoryConfig) {
+  if (!factoryConfig || typeof factoryConfig !== 'object') return '';
+  const canonical = JSON.stringify(stableSortValue(factoryConfig));
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
 
 export function normalizeLabels(rawLabels = []) {
   return (Array.isArray(rawLabels) ? rawLabels : [])
@@ -461,6 +676,143 @@ export function parseFactoryConfigToSubscriptions(
     });
   }
 
+  // 6. Custom Roles (optional extension in factory/config.json: customRoles and/or units.customRoles)
+  const rawCustomRoles = [
+    ...(Array.isArray(units?.customRoles) ? units.customRoles : []),
+    ...(Array.isArray(factoryConfig?.customRoles) ? factoryConfig.customRoles : []),
+  ];
+  const usedSubIds = new Set(built.map((s) => s.id));
+  let customRoleCount = 0;
+
+  for (const cr of rawCustomRoles) {
+    if (!cr || typeof cr !== 'object') continue;
+    const unit = String(cr.unit || cr.id || cr.name || '').trim();
+    if (!unit) continue;
+
+    const rawId = String(cr.id || '').trim();
+    const slug = (rawId || unit)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || `role-${customRoleCount + 1}`;
+    let id = rawId.startsWith('sub:') ? rawId : `sub:${repoSlugKey}:custom-${slug}`;
+    if (usedSubIds.has(id)) {
+      let suffix = 2;
+      while (usedSubIds.has(`${id}-${suffix}`)) {
+        suffix += 1;
+      }
+      id = `${id}-${suffix}`;
+    }
+    usedSubIds.add(id);
+    customRoleCount += 1;
+
+    const roleCandidate = String(cr.role || 'custom').trim().toLowerCase();
+    const role = ROLES.includes(roleCandidate) ? roleCandidate : 'custom';
+    const prev =
+      existingForRepo.find((s) => s.id === id) ||
+      existingForRepo.find(
+        (s) => s.role === role && s.unit.toLowerCase() === unit.toLowerCase()
+      ) ||
+      null;
+
+    const rawRules = cr.rules && typeof cr.rules === 'object' ? cr.rules : {};
+    const normalizeList = (arr) =>
+      Array.isArray(arr)
+        ? Array.from(new Set(arr.map((v) => String(v || '').trim()).filter(Boolean)))
+        : [];
+    const rawMembers = Array.isArray(cr.poolMembers) ? cr.poolMembers : [];
+    const prevMembersById = new Map(
+      (prev?.poolMembers || []).map((m) => [m.memberId.toLowerCase(), m])
+    );
+    const poolMembers = rawMembers.map((m, i) => {
+      const mUnit = String(m?.unit || m?.id || `${unit}-${i + 1}`).trim();
+      const memberId = String(m?.memberId || mUnit)
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-');
+      const prevMem = prevMembersById.get(memberId) || null;
+      return {
+        memberId: memberId || `member-${i + 1}`,
+        unit: mUnit,
+        windowMode: prevMem?.conversationId
+          ? 'bound'
+          : prevMem?.windowMode || (m?.windowMode === 'bound' ? 'bound' : 'ephemeral'),
+        conversationId: prevMem?.conversationId || String(m?.conversationId || '').trim(),
+        model: prevMem?.model || String(m?.model || cr.model || 'inherit').trim() || 'inherit',
+        fallbackModels: prevMem?.fallbackModels?.length
+          ? prevMem.fallbackModels
+          : normalizeList(m?.fallbackModels || cr.fallbackModels || ['flash']),
+        modelFamily: String(m?.modelFamily || ''),
+        capabilities: normalizeList(m?.capabilities),
+        maxConcurrent: prevMem?.maxConcurrent || Number(m?.maxConcurrent) || 1,
+        enabled: prevMem ? prevMem.enabled !== false : m?.enabled !== false,
+      };
+    });
+
+    const defaultRouteMode = poolMembers.length > 0 ? 'pool' : 'ephemeral';
+    const wakeFallback = [unit.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')].filter(Boolean);
+    const allLabels = normalizeList(rawRules.allLabels ?? cr.allLabels);
+    const anyLabels = normalizeList(rawRules.anyLabels ?? cr.anyLabels);
+    const excludeLabels = normalizeList(
+      rawRules.excludeLabels ?? cr.excludeLabels ?? ['stage:blocked', '叫停']
+    );
+    const itemKinds = normalizeList(rawRules.itemKinds ?? cr.itemKinds).filter(
+      (k) => k === 'issue' || k === 'pr'
+    );
+    const wakeAgentIds = normalizeList(
+      rawRules.wakeAgentIds ?? cr.wakeAgentIds ?? wakeFallback
+    ).map((x) => x.toLowerCase());
+    const watchMentions = normalizeList(rawRules.watchMentions ?? cr.watchMentions).map((x) =>
+      x.replace(/^@+/, '').toLowerCase()
+    );
+
+    built.push({
+      id,
+      repo: resolvedRepo,
+      name: String(cr.name || unit).trim(),
+      description: String(cr.description || '').trim(),
+      unit,
+      role,
+      enabled: cr.enabled !== false,
+      routeMode: prev?.routeMode || String(cr.routeMode || defaultRouteMode),
+      conversationId: prev?.conversationId || '',
+      maxConcurrent: prev?.maxConcurrent || Number(cr.maxConcurrent) || 1,
+      model: prev?.model || String(cr.model || 'inherit').trim() || 'inherit',
+      fallbackModels: prev?.fallbackModels?.length
+        ? prev.fallbackModels
+        : normalizeList(cr.fallbackModels).length
+          ? normalizeList(cr.fallbackModels)
+          : ['flash'],
+      playbookPath: prev?.playbookPath || String(cr.playbookPath || '').trim(),
+      promptTemplate: prev?.promptTemplate || String(cr.promptTemplate || '').trim(),
+      cooldownSec: Math.max(0, Math.min(3600, Number(cr.cooldownSec ?? 20))),
+      rules: {
+        itemKinds: itemKinds.length > 0 ? itemKinds : ['issue'],
+        matchAllOpen: Boolean(rawRules.matchAllOpen ?? cr.matchAllOpen),
+        allLabels,
+        anyLabels,
+        excludeLabels,
+        wakeAgentIds,
+        watchMentions,
+        allowSelfWakeMarkers:
+          (rawRules.allowSelfWakeMarkers ?? cr.allowSelfWakeMarkers) !== false
+            ? allowSelfWakeMarkers
+            : false,
+        respectLeases: (rawRules.respectLeases ?? cr.respectLeases) !== false,
+        bestOf2Enabled: Boolean(rawRules.bestOf2Enabled),
+        bestOf2Slots: normalizeList(rawRules.bestOf2Slots).length
+          ? normalizeList(rawRules.bestOf2Slots)
+          : ['candidate-a', 'candidate-b'],
+      },
+      poolMembers,
+      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
+    });
+  }
+
+  const declaredLabels = collectDesiredLabelsForRepo({
+    subscriptions: built,
+    factoryConfig,
+  });
+  const configHash = computeFactoryConfigHash(factoryConfig);
+
   return {
     repo: {
       id: `repo:${resolvedRepo}`,
@@ -474,5 +826,8 @@ export function parseFactoryConfigToSubscriptions(
     identityMode: identityInfo.mode,
     githubLogins: identityInfo.logins,
     subscriptions: built,
+    customRoleCount,
+    declaredLabels,
+    configHash,
   };
 }
