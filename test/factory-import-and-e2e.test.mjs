@@ -277,7 +277,7 @@ test('MCP server stdio JSON-RPC handshake serves open_task_dispatch UI entrypoin
     assert.ok(toolNames.includes('gh_dispatch_import_factory'));
     assert.ok(toolNames.includes('gh_dispatch_apply_preset'));
     assert.ok(toolNames.includes('gh_dispatch_init_factory'));
-    assert.ok(toolNames.includes('gh_dispatch_channel_list_providers'));
+    assert.ok(toolNames.includes('gh_dispatch_channel_list'));
     assert.ok(toolNames.includes('gh_dispatch_channel_read'));
     assert.ok(toolNames.includes('gh_dispatch_channel_send'));
     assert.ok(toolNames.includes('ui_get_state'));

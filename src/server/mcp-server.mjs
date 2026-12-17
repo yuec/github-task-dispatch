@@ -790,7 +790,7 @@ const poolMemberSchema = z.object({
 });
 
 server.registerTool(
-  'gh_dispatch_upsert_subscription',
+  'gh_dispatch_upsert_role',
   {
     title: 'Upsert Role Subscription',
     description:
@@ -837,7 +837,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'gh_dispatch_remove_subscription',
+  'gh_dispatch_remove_role',
   {
     title: 'Remove Role Subscription',
     description: 'Delete a role subscription by ID.',
@@ -1859,7 +1859,7 @@ registerUiAction(
 
 // ---------- Control Human Channel Tools ----------
 server.registerTool(
-  'gh_dispatch_channel_list_providers',
+  'gh_dispatch_channel_list',
   {
     title: 'List Control Channel Providers & Bindings',
     annotations: READ_ONLY_TOOL,
@@ -1982,7 +1982,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'gh_dispatch_channel_read_attachment',
+  'gh_dispatch_channel_read_file',
   {
     title: 'Read Control Channel Attachment',
     annotations: READ_ONLY_TOOL,

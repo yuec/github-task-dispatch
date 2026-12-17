@@ -257,6 +257,21 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
     assert.equal(covered, true, `Model-facing MCP tool ${toolName} is missing from all skills`);
   }
 
+  const pluginMeta = JSON.parse(fs.readFileSync(path.join(ROOT, 'plugin.json'), 'utf8'));
+  const mcpMeta = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp_config.json'), 'utf8'));
+  const pluginName = pluginMeta.name;
+  const serverKeys = Object.keys(mcpMeta.mcpServers || {});
+  assert.ok(serverKeys.length > 0, 'mcp_config.json must define at least one server');
+  for (const serverKey of serverKeys) {
+    for (const toolName of registeredTools) {
+      const full = `mcp_${pluginName}_${serverKey}_${toolName}`;
+      assert.ok(
+        full.length <= 64,
+        `Full MCP tool identifier "${full}" (${full.length} chars) exceeds 64-char host limit`
+      );
+    }
+  }
+
   const rulesContent = fs.readFileSync(path.join(ROOT, 'rules', 'AGENTS.md'), 'utf8');
   assert.equal(rulesContent.includes('\u00b7'), false);
   for (const header of [

@@ -435,7 +435,7 @@ test('R3 createSidecarRunner: inactive skip, non-overlapping independent loop, c
   }
 });
 
-test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_status, gh_dispatch_channel_read_attachment, and ui_channel_save_account partial update', async () => {
+test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_status, gh_dispatch_channel_read_file, and ui_channel_save_account partial update', async () => {
   const env = makeTempEnv('gtd-mcp-m2-');
   const client1 = startMcpStdioClient({ dataDir: env.dir });
 
@@ -518,10 +518,10 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
 
     await client1.init();
 
-    // 1. tools/list includes gh_dispatch_channel_read_attachment
+    // 1. tools/list includes gh_dispatch_channel_read_file
     const toolsRes = await client1.rpc(2, 'tools/list', {});
     const toolNames = toolsRes.result.tools.map((t) => t.name);
-    assert.equal(toolNames.includes('gh_dispatch_channel_read_attachment'), true);
+    assert.equal(toolNames.includes('gh_dispatch_channel_read_file'), true);
 
     // 2. ui_toggle_dispatch persists & clamps channelPollIntervalSec
     const toggleRes = await client1.rpc(3, 'tools/call', {
@@ -551,9 +551,9 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
     assert.equal(statusRes.result.structuredContent.channelPollIntervalSec, 3);
     assert.equal(statusRes.result.structuredContent.channelRuntimeStatus['acct-mcp'].status, 'polling');
 
-    // 4. gh_dispatch_channel_read_attachment returns text + image blocks & compact structuredContent
+    // 4. gh_dispatch_channel_read_file returns text + image blocks & compact structuredContent
     const attRes = await client1.rpc(6, 'tools/call', {
-      name: 'gh_dispatch_channel_read_attachment',
+      name: 'gh_dispatch_channel_read_file',
       arguments: {
         subscriptionId: 'sub:acme__app:control',
         fileId: 'F_MCP_1',
@@ -572,7 +572,7 @@ test('R1 & R3 MCP stdio JSON-RPC: tools/list, ui_toggle_dispatch, gh_dispatch_st
 
     // includeBase64: false omits image block
     const attNoInline = await client1.rpc(7, 'tools/call', {
-      name: 'gh_dispatch_channel_read_attachment',
+      name: 'gh_dispatch_channel_read_file',
       arguments: {
         subscriptionId: 'sub:acme__app:control',
         fileId: 'F_MCP_1',

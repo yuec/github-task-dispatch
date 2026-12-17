@@ -21,5 +21,5 @@ Messages ending with `ref: provider=<provider> sub=<subscriptionId> repo=<owner/
 
 1. Map `ref:` keys directly to tool arguments: `sub` -> `subscriptionId`, `channel` -> `channelId`, `thread` -> `threadId`, `msg` -> `messageId`, and optional `task=<r>#<n>` -> `repo="<r>", issueNumber=<n>`.
 2. Call `gh_dispatch_channel_read(subscriptionId, channelId, threadId, refresh=true)` whenever prior channel or thread context is needed.
-3. When `Attachments:` lists `file_id=<id>`, call `gh_dispatch_channel_read_attachment(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` to inspect images inline (<= 4 MiB) and get the cached `localPath` (`0o600`). Reuse inspected screenshot details or `localPath` when triaging GitHub Issues/PRs.
+3. When `Attachments:` lists `file_id=<id>`, call `gh_dispatch_channel_read_file(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` to inspect images inline (<= 4 MiB) and get the cached `localPath` (`0o600`). Reuse inspected screenshot details or `localPath` when triaging GitHub Issues/PRs.
 4. Reply into the same thread with `gh_dispatch_channel_send(subscriptionId, channelId, threadId, text, filePaths?, repo?, issueNumber?, dryRun?)`. Confirm with the user before irreversible or broad channel announcements; never send credential/secret files or leak tokens.

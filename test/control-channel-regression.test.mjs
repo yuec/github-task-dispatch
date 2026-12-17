@@ -293,7 +293,7 @@ test('Regression R1: attachment-cache rejects dot fileIds, neutralizes null byte
   }
 });
 
-test('Regression R1 MCP: gh_dispatch_channel_read_attachment with includeBase64=true skips non-image and >4MiB image', async () => {
+test('Regression R1 MCP: gh_dispatch_channel_read_file with includeBase64=true skips non-image and >4MiB image', async () => {
   const env = makeTempDir('gtd-reg-mcp-att-');
   const db = new DispatchDb(path.join(env.dir, 'dispatch.db'));
   let cfg = createDefaultConfig();
@@ -332,7 +332,7 @@ test('Regression R1 MCP: gh_dispatch_channel_read_attachment with includeBase64=
   try {
     await client.init();
     const pdfRes = await client.rpc(2, 'tools/call', {
-      name: 'gh_dispatch_channel_read_attachment',
+      name: 'gh_dispatch_channel_read_file',
       arguments: { subscriptionId: 'sub:acme__app:control', fileId: 'F_PDF', includeBase64: true },
     });
     assert.equal(pdfRes.result.content.length, 1);
@@ -340,7 +340,7 @@ test('Regression R1 MCP: gh_dispatch_channel_read_attachment with includeBase64=
     assert.equal(pdfRes.result.structuredContent.inlineImageIncluded, false);
 
     const bigRes = await client.rpc(3, 'tools/call', {
-      name: 'gh_dispatch_channel_read_attachment',
+      name: 'gh_dispatch_channel_read_file',
       arguments: { subscriptionId: 'sub:acme__app:control', fileId: 'F_BIG', includeBase64: true },
     });
     assert.equal(bigRes.result.content.length, 1);

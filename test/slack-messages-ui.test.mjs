@@ -822,9 +822,9 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
       'gh_dispatch_list_repos',
       'gh_dispatch_list_tasks',
       'gh_dispatch_read_task',
-      'gh_dispatch_channel_list_providers',
+      'gh_dispatch_channel_list',
       'gh_dispatch_channel_read',
-      'gh_dispatch_channel_read_attachment',
+      'gh_dispatch_channel_read_file',
     ];
     for (const toolName of readOnlyTools) {
       const def = tools.find((t) => t.name === toolName);

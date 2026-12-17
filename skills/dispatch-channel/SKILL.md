@@ -7,10 +7,10 @@ description: Read and reply in Control's Slack channel, inspect incoming screens
 
 Use these tools when managing Control's external human communication channel (currently Slack, extensible via the provider registry):
 
-- `gh_dispatch_channel_list_providers` - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors.
+- `gh_dispatch_channel_list` - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors.
 - `gh_dispatch_channel_read(subscriptionId, channelId?, threadId?, limit?, refresh?)` - Read recent channel or thread history. Pass `refresh=true` when you need live messages beyond what was forwarded.
 - `gh_dispatch_channel_send(subscriptionId, text?, filePaths?, channelId?, threadId?, repo?, issueNumber?, dryRun?)` - Send a reply, decision card, or local file attachments.
-- `gh_dispatch_channel_read_attachment(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` - Download or read cached incoming attachments. Images <= 4 MiB return an inline image block when `includeBase64` is true (default), alongside the `0o600` `localPath`.
+- `gh_dispatch_channel_read_file(subscriptionId, fileId, channelId?, messageId?, refresh?, includeBase64?)` - Download or read cached incoming attachments. Images <= 4 MiB return an inline image block when `includeBase64` is true (default), alongside the `0o600` `localPath`.
 
 ## Workflow & Guardrails
 
