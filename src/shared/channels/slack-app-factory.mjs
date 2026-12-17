@@ -23,6 +23,7 @@ export const SLACK_SCOPE_USES = [
   ['读取公开频道列表与消息', ['channels:read', 'channels:history']],
   ['自动加入公开频道', ['channels:join']],
   ['读取私有频道列表与消息', ['groups:read', 'groups:history']],
+  ['创建或管理专属私有频道', ['groups:write']],
   ['读取私聊消息', ['im:read', 'im:history']],
   ['接收 @提及事件', ['app_mentions:read']],
   ['发送消息与回复', ['chat:write']],
@@ -761,6 +762,7 @@ export async function exchangeSlackOAuthCode({
   return {
     accessToken: String(data.access_token || '').trim(),
     botUserId: String(data.bot_user_id || '').trim(),
+    installerUserId: String(data.authed_user?.id || '').trim(),
     appId: String(data.app_id || '').trim(),
     teamId: String(data.team?.id || '').trim(),
     teamName: String(data.team?.name || '').trim(),
@@ -899,6 +901,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     accountRecordId: '',
     accountName: '',
     workspaceName: '',
+    installerUserId: '',
     expiresAt: 0,
     updatedAt: 0,
   };
@@ -1105,6 +1108,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
             accountRecordId: String(saved?.accountRecordId || ''),
             accountName: String(saved?.accountName || botName || ''),
             workspaceName: String(saved?.workspaceName || tokenData.teamName || ''),
+            installerUserId: String(saved?.installerUserId || tokenData.installerUserId || ''),
             updatedAt: Date.now(),
           };
 

@@ -535,6 +535,7 @@ export function createSidecarRunner({
         await runTickFn(db, cfg, {
           includeChannels: false,
           fetchFn,
+          secretsPath,
           execFn,
           notifyFn,
         });

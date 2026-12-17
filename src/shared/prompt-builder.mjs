@@ -136,7 +136,7 @@ export function buildDispatchPrompt({
     if (ch?.enabled && ch.notifyOnEscalation !== false && ch.channelId) {
       const label = ch.channelName ? `#${ch.channelName}` : ch.channelId;
       lines.push(
-        `${step}. Triage blockers / human gates / merge queue; if human input is needed, send a concise decision card via gh_dispatch_channel_send(subscriptionId="${subscription.id}", text="...") (${ch.provider} / ${label}).`
+        `${step}. Triage blockers / human gates / merge queue; if human input is needed, send a concise decision card via gh_dispatch_channel_send(subscriptionId="${subscription.id}", repo="${item.repo}", issueNumber=${item.number}, text="...") (${ch.provider} / ${label}).`
       );
     } else {
       lines.push(

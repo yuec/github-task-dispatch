@@ -116,6 +116,7 @@ export function normalizeChannelAccountConfig(raw = {}) {
     accountId: String(raw?.accountId || '').trim(),
     botId: String(raw?.botId || '').trim(),
     accountName: String(raw?.accountName || '').trim(),
+    installerUserId: String(raw?.installerUserId || '').trim(),
     scopes: normalizeStringArray(raw?.scopes),
     tokenMask: String(raw?.tokenMask || '').trim(),
     transportMode,
@@ -467,10 +468,15 @@ export function upsertChannelAccount(cfg, accountInput) {
   const next = normalizeConfig(cfg);
   const idx = next.channelAccounts.findIndex((a) => a.id === norm.id);
   if (idx >= 0) {
+    const existing = next.channelAccounts[idx];
     next.channelAccounts[idx] = {
-      ...next.channelAccounts[idx],
+      ...existing,
       ...norm,
-      createdAt: next.channelAccounts[idx].createdAt || norm.createdAt,
+      installerUserId:
+        accountInput?.installerUserId !== undefined
+          ? norm.installerUserId
+          : String(existing.installerUserId || '').trim(),
+      createdAt: existing.createdAt || norm.createdAt,
       updatedAt: Date.now(),
     };
   } else {

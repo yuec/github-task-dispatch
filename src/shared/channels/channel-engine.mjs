@@ -1,5 +1,7 @@
 import path from 'node:path';
+import { normalizeRepoSlug } from '../config.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
+import { extractItemSignals } from '../factory-protocol.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
 import { compareSlackTs } from './adapters/slack-adapter.mjs';
 import {
@@ -218,7 +220,12 @@ export function evaluateInboundChannelMessage(
   subscription,
   account,
   msg,
-  { trailingBotCount = 0, automatedUserIds = new Set(), automatedBotIds = new Set() } = {}
+  {
+    trailingBotCount = 0,
+    automatedUserIds = new Set(),
+    automatedBotIds = new Set(),
+    isControlThreadParticipant = false,
+  } = {}
 ) {
   const ch = subscription?.humanChannel;
   if (!subscription?.enabled || !ch?.enabled) {
@@ -237,6 +244,12 @@ export function evaluateInboundChannelMessage(
   if (account?.botId && msg.botId && msg.botId === account.botId) {
     return { matched: false, reason: 'self_bot_message' };
   }
+
+  const isAutomated =
+    Boolean(msg.isBot) ||
+    Boolean(msg.botId) ||
+    Boolean(msg.senderId && automatedUserIds.has(String(msg.senderId))) ||
+    Boolean(msg.botId && automatedBotIds.has(String(msg.botId)));
 
   const text = String(msg.text || '');
   const rawText = String(msg.raw?.text || '');
@@ -259,6 +272,11 @@ export function evaluateInboundChannelMessage(
     handles.some((h) => hasMentionHandle(text, h)) ||
     Boolean(msg.isDirectMessage);
 
+  const canThreadContinue =
+    !isAutomated &&
+    Boolean(String(msg.threadId || '').trim()) &&
+    Boolean(isControlThreadParticipant);
+
   let matchedReason = '';
   if (mode === 'all') {
     matchedReason = 'all_messages';
@@ -274,22 +292,24 @@ export function evaluateInboundChannelMessage(
         }
       }
       if (!matchedReason) {
-        return { matched: false, reason: 'no_keyword_or_mention' };
+        if (canThreadContinue) {
+          matchedReason = 'thread_continuation';
+        } else {
+          return { matched: false, reason: 'no_keyword_or_mention' };
+        }
       }
     }
   } else {
-    if (!isMentioned) {
+    if (isMentioned) {
+      matchedReason = hasUidMention ? `mention:<@${account.accountId}>` : 'mention';
+    } else if (canThreadContinue) {
+      matchedReason = 'thread_continuation';
+    } else {
       return { matched: false, reason: 'no_mention' };
     }
-    matchedReason = hasUidMention ? `mention:<@${account.accountId}>` : 'mention';
   }
 
   // Thread-scoped bot ping-pong circuit breaker after rule match
-  const isAutomated =
-    Boolean(msg.isBot) ||
-    Boolean(msg.botId) ||
-    (msg.senderId && automatedUserIds.has(String(msg.senderId))) ||
-    (msg.botId && automatedBotIds.has(String(msg.botId)));
   const maxHops = Math.max(1, Number(ch.maxAutomatedHops ?? 8));
   if (isAutomated && trailingBotCount >= maxHops) {
     return {
@@ -310,7 +330,53 @@ export function evaluateInboundChannelMessage(
   };
 }
 
-export function buildControlChannelPrompt({ subscription, provider, msg }) {
+function formatAnchoredTaskLines(anchoredTask, fallbackThreadId = '') {
+  if (!anchoredTask || !anchoredTask.repo || !Number(anchoredTask.number)) {
+    return [];
+  }
+  const parts = [
+    `${anchoredTask.repo} #${Number(anchoredTask.number)}`,
+    anchoredTask.stage ? `[${anchoredTask.stage}]` : '',
+    anchoredTask.title ? `- ${anchoredTask.title}` : '',
+    anchoredTask.html_url ? `(${anchoredTask.html_url})` : '',
+  ].filter(Boolean);
+  const threadVal = String(anchoredTask.threadId || fallbackThreadId || '').trim();
+  return [
+    `Anchored Task: ${parts.join(' ')}`,
+    ...(threadVal ? [`Anchored Thread: ${threadVal}`] : []),
+  ];
+}
+
+function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, channelId, threadId }) {
+  const cleanThread = String(threadId || '').trim();
+  if (!db || !cleanThread || typeof db.getTaskByChannelThread !== 'function') {
+    return null;
+  }
+  const anchor = db.getTaskByChannelThread({
+    subscriptionId,
+    provider: providerId,
+    channelId,
+    threadId: cleanThread,
+  });
+  if (!anchor) return null;
+  const item =
+    typeof db.getRepoItem === 'function' ? db.getRepoItem(anchor.repo, anchor.number) : null;
+  return {
+    repo: anchor.repo,
+    number: anchor.number,
+    title: item?.title || '',
+    stage: item?.stage || '',
+    html_url: item?.html_url || '',
+    threadId: anchor.thread_id || cleanThread,
+  };
+}
+
+export function buildControlChannelPrompt({
+  subscription,
+  provider,
+  msg,
+  anchoredTask = null,
+}) {
   const ch = subscription.humanChannel || {};
   const channelLabel = ch.channelName ? `#${ch.channelName}` : msg.channelId;
   const effectiveThread = msg.threadId || msg.messageId;
@@ -324,6 +390,7 @@ export function buildControlChannelPrompt({ subscription, provider, msg }) {
   const lines = [
     `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider.name} / ${channelLabel})`,
     `Repo: ${subscription.repo}`,
+    ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
     `From: ${msg.senderName || msg.senderId || 'human'}`,
     messageLine,
   ];
@@ -340,12 +407,17 @@ export function buildControlChannelPrompt({ subscription, provider, msg }) {
     }
   }
 
+  const sendTaskArgs =
+    anchoredTask && anchoredTask.repo && Number(anchoredTask.number)
+      ? `, repo="${anchoredTask.repo}", issueNumber=${Number(anchoredTask.number)}`
+      : '';
+
   lines.push(
     '',
     'Instructions:',
     `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", refresh=true).`,
     `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
-    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}", text="...").`
+    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${msg.channelId}", threadId="${effectiveThread}"${sendTaskArgs}, text="...").`
   );
 
   if (attachments.length > 0) {
@@ -362,7 +434,12 @@ export function buildControlChannelPrompt({ subscription, provider, msg }) {
   return lines.join('\n');
 }
 
-export function buildCoalescedControlChannelPrompt({ subscription, provider, items = [] }) {
+export function buildCoalescedControlChannelPrompt({
+  subscription,
+  provider,
+  items = [],
+  anchoredTask = null,
+}) {
   if (!Array.isArray(items) || items.length === 0) {
     return '';
   }
@@ -390,6 +467,7 @@ export function buildCoalescedControlChannelPrompt({ subscription, provider, ite
   const lines = [
     `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider?.name || last.provider} / ${channelLabel})`,
     `Repo: ${subscription.repo}`,
+    ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
     `Messages (${items.length} coalesced in sequence):`,
   ];
 
@@ -414,12 +492,17 @@ export function buildCoalescedControlChannelPrompt({ subscription, provider, ite
     }
   }
 
+  const sendTaskArgs =
+    anchoredTask && anchoredTask.repo && Number(anchoredTask.number)
+      ? `, repo="${anchoredTask.repo}", issueNumber=${Number(anchoredTask.number)}`
+      : '';
+
   lines.push(
     '',
     'Instructions:',
     `1. Read recent channel or thread context if needed via gh_dispatch_channel_read(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}", refresh=true).`,
     `2. Decide whether and what to respond based on repository context and rules. Confirm with the user before posting irreversible or broad channel announcements.`,
-    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}", text="...").`
+    `3. To reply directly into this conversation thread, call gh_dispatch_channel_send(subscriptionId="${subscription.id}", channelId="${last.channel_id}", threadId="${effectiveThread}"${sendTaskArgs}, text="...").`
   );
 
   if (mergedAttachments.length > 0) {
@@ -563,6 +646,22 @@ export async function dispatchInboundChannelMessage({
         )
       : countTrailingBotMessages(db, subscription.id, provider.id, targetChannel);
 
+  const isControlThreadParticipant =
+    msg.threadId && typeof db.hasControlBotParticipatedInThread === 'function'
+      ? Boolean(
+          db.hasControlBotParticipatedInThread(
+            subscription.id,
+            provider.id,
+            targetChannel,
+            msg.threadId,
+            {
+              accountId: account?.accountId || '',
+              botId: account?.botId || '',
+            }
+          )
+        )
+      : false;
+
   db.upsertChannelMessages(subscription.id, provider.id, targetChannel, [
     {
       ...msg,
@@ -594,10 +693,19 @@ export async function dispatchInboundChannelMessage({
     return changed;
   };
 
+  const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
+  const anchoredTask = resolveAnchoredTaskForThread(db, {
+    subscriptionId: subscription.id,
+    providerId: provider.id,
+    channelId: targetChannel,
+    threadId: effectiveThread,
+  });
+
   const evalRes = evaluateInboundChannelMessage(subscription, account, msg, {
     trailingBotCount,
     automatedUserIds,
     automatedBotIds,
+    isControlThreadParticipant,
   });
   if (evalRes.blocked) {
     const blockedEventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
@@ -606,6 +714,7 @@ export async function dispatchInboundChannelMessage({
       account,
       provider,
       msg,
+      anchoredTask,
     });
     const ins = db.enqueueChannelInbox(
       {
@@ -685,6 +794,7 @@ export async function dispatchInboundChannelMessage({
     account,
     provider,
     msg,
+    anchoredTask,
   });
 
   const ins = db.enqueueChannelInbox(
@@ -889,6 +999,16 @@ export async function drainChannelInbox(
     const claimedRows = group.filter((r) => claimedSet.has(r.id));
     const primaryRow = claimedRows[claimedRows.length - 1];
 
+    const anchoredTask =
+      claimedRows.length > 1
+        ? resolveAnchoredTaskForThread(db, {
+            subscriptionId: sub.id,
+            providerId: provider.id,
+            channelId: first.channel_id,
+            threadId: String(primaryRow.thread_id || primaryRow.message_id || '').trim(),
+          })
+        : null;
+
     const combinedPrompt =
       claimedRows.length === 1
         ? primaryRow.prompt
@@ -896,6 +1016,7 @@ export async function drainChannelInbox(
             subscription: sub,
             provider,
             items: claimedRows,
+            anchoredTask,
           });
 
     const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));
@@ -1341,7 +1462,18 @@ export async function pollControlChannels(
 export async function sendControlChannelMessage(
   db,
   cfg,
-  { subscriptionId, text, channelId = '', threadId = '', dryRun = false, fetchFn, secretsPath = '' } = {}
+  {
+    subscriptionId,
+    text,
+    channelId = '',
+    threadId = '',
+    repo = '',
+    issueNumber = null,
+    source = 'agent_sent',
+    dryRun = false,
+    fetchFn,
+    secretsPath = '',
+  } = {}
 ) {
   const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
   if (!sub) {
@@ -1369,12 +1501,38 @@ export async function sendControlChannelMessage(
     throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
   }
 
+  const parsedNum = Number(issueNumber);
+  const num = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.trunc(parsedNum) : 0;
+  const resolvedRepo =
+    num > 0 ? normalizeRepoSlug(repo || sub.repo) || String(repo || sub.repo || '').trim() : '';
+
+  let effectiveThreadId = String(threadId || '').trim();
+  if (num > 0 && !effectiveThreadId && db && typeof db.getTaskChannelThread === 'function') {
+    const existingAnchor = db.getTaskChannelThread({
+      repo: resolvedRepo,
+      number: num,
+      subscriptionId: sub.id,
+      provider: provider.id,
+      channelId: targetChannel,
+    });
+    if (existingAnchor?.thread_id) {
+      effectiveThreadId = String(existingAnchor.thread_id).trim();
+    }
+  }
+
   if (dryRun) {
     return {
       dryRun: true,
       provider: provider.id,
       channelId: targetChannel,
-      threadId: String(threadId || ''),
+      threadId: effectiveThreadId,
+      ...(num > 0
+        ? {
+            repo: resolvedRepo,
+            issueNumber: num,
+            anchoredThreadId: effectiveThreadId,
+          }
+        : {}),
       text: cleanText,
     };
   }
@@ -1387,17 +1545,22 @@ export async function sendControlChannelMessage(
   const sent = await provider.sendMessage(secret, {
     channelId: targetChannel,
     text: cleanText,
-    threadId: String(threadId || ''),
+    threadId: effectiveThreadId,
     knownUsers,
     fetchFn,
   });
+
+  const resolvedChannel = sent.channelId || targetChannel;
+  const resolvedThreadId = String(sent.threadId || effectiveThreadId || '').trim();
+  const anchorThreadId =
+    num > 0 ? String(sent.threadId || effectiveThreadId || sent.messageId || '').trim() : '';
 
   const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
   if (db && sent?.messageId) {
     db.upsertChannelMessages(sub.id, provider.id, targetChannel, [
       {
         messageId: sent.messageId,
-        threadId: sent.threadId || String(threadId || ''),
+        threadId: resolvedThreadId,
         channelId: targetChannel,
         senderId: account?.accountId || 'bot',
         senderName: account?.accountName || sub.unit,
@@ -1406,18 +1569,263 @@ export async function sendControlChannelMessage(
         direction: 'outbound',
         text: cleanText,
         createdAtMs: Date.now(),
-        raw: { source: 'agent_sent' },
+        raw: { source: String(source || 'agent_sent') },
       },
     ]);
+
+    if (num > 0 && anchorThreadId && typeof db.upsertTaskChannelThread === 'function') {
+      db.upsertTaskChannelThread({
+        repo: resolvedRepo,
+        number: num,
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: resolvedChannel,
+        threadId: anchorThreadId,
+      });
+    }
   }
 
   return {
     ok: true,
     provider: provider.id,
-    channelId: sent.channelId || targetChannel,
+    channelId: resolvedChannel,
     messageId: sent.messageId || '',
-    threadId: sent.threadId || String(threadId || ''),
+    threadId: resolvedThreadId,
+    ...(num > 0
+      ? {
+          repo: resolvedRepo,
+          issueNumber: num,
+          anchoredThreadId: anchorThreadId || effectiveThreadId,
+        }
+      : {}),
   };
+}
+
+export const ESCALATION_STAGES = new Set(['stage:human-gate', 'stage:blocked', 'stage:done']);
+
+export function formatControlEscalationMessage(item, signals = {}, events = []) {
+  const stage = String(signals?.stage || item?.stage || '').trim();
+  const kindLabel = item?.kind === 'pr' ? 'PR' : 'Issue';
+  const repoSlug = String(item?.repo || '').trim();
+  const num = Number(item?.number || 0);
+
+  let headline = `[状态更新] ${kindLabel} ${repoSlug} #${num}`;
+  if (stage === 'stage:human-gate') {
+    headline = `[需要人工审批] ${kindLabel} ${repoSlug} #${num}`;
+  } else if (stage === 'stage:blocked') {
+    headline = `[任务已阻塞] ${kindLabel} ${repoSlug} #${num}`;
+  } else if (stage === 'stage:done') {
+    headline = `[任务已完成] ${kindLabel} ${repoSlug} #${num}`;
+  }
+
+  const title = String(item?.title || '').trim() || `#${num}`;
+  const url = String(item?.html_url || (repoSlug && num ? `https://github.com/${repoSlug}/issues/${num}` : '')).trim();
+
+  let reasonText = '';
+  if (Array.isArray(events) && events.length > 0) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const cleaned = String(events[i]?.body || '')
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned) {
+        reasonText = cleaned;
+        break;
+      }
+    }
+  }
+  if (!reasonText && Array.isArray(signals?.humanOverrides) && signals.humanOverrides.length > 0) {
+    reasonText = String(signals.humanOverrides[signals.humanOverrides.length - 1]?.excerpt || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (reasonText.length > 200) {
+    reasonText = `${reasonText.slice(0, 197)}...`;
+  }
+
+  let nextStep = '可直接在本 Thread 回复处理意见，Control 将自动跟进。';
+  if (stage === 'stage:human-gate') {
+    nextStep = '请确认审批或合并意见；可直接在本 Thread 回复，Control 将自动跟进。';
+  } else if (stage === 'stage:blocked') {
+    nextStep = '任务当前受阻需要人工介入；可直接在本 Thread 回复处理指令，Control 将自动跟进。';
+  } else if (stage === 'stage:done') {
+    nextStep = '任务已完结；如需补充说明或后续操作，可直接在本 Thread 回复。';
+  }
+
+  const lines = [headline, `标题: ${title}`];
+  if (url) {
+    lines.push(`链接: ${url}`);
+  }
+  if (reasonText) {
+    lines.push(`原因/进展: ${reasonText}`);
+  }
+  lines.push(`下一步: ${nextStep}`);
+  return lines.join('\n');
+}
+
+export async function pushControlEscalationsForRepo(
+  db,
+  cfg,
+  repoConfig,
+  {
+    allRepoItems = null,
+    eventsByNumber = null,
+    signalsByNumber = null,
+    nowMs = Date.now(),
+    fetchFn,
+    secretsPath = '',
+  } = {}
+) {
+  const repo = String(repoConfig?.repo || '').trim();
+  if (!db || !repo) return [];
+
+  const controlSubs = (cfg?.subscriptions || []).filter(
+    (s) =>
+      s &&
+      s.enabled !== false &&
+      s.role === 'control' &&
+      s.repo === repo &&
+      s.humanChannel?.enabled === true &&
+      s.humanChannel?.notifyOnEscalation !== false &&
+      Boolean(s.humanChannel?.provider) &&
+      Boolean(s.humanChannel?.accountId) &&
+      Boolean(s.humanChannel?.channelId)
+  );
+  if (controlSubs.length === 0) {
+    return [];
+  }
+
+  const items = Array.isArray(allRepoItems)
+    ? allRepoItems
+    : db.listRepoItems({ repo, limit: 300 });
+  if (items.length === 0) {
+    return [];
+  }
+
+  const results = [];
+  for (const sub of controlSubs) {
+    for (const item of items) {
+      const itemRepo = String(item.repo || repo).trim();
+      const num = Number(item.number || 0);
+      if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
+
+      const events =
+        eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+      const signals =
+        signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
+      const stage = String(signals?.stage || item?.stage || '').trim();
+
+      for (const s of ESCALATION_STAGES) {
+        const ruleKey = `escalation:${s}`;
+        const eligible = stage === s && (item.state === 'open' || s === 'stage:done');
+        const prev = db.getLabelEpoch(sub.id, itemRepo, num, ruleKey);
+
+        if (!eligible) {
+          if (prev.is_active) {
+            db.setLabelEpoch(
+              sub.id,
+              itemRepo,
+              num,
+              ruleKey,
+              { isActive: false, epoch: prev.epoch },
+              nowMs
+            );
+          }
+          continue;
+        }
+
+        if (prev.is_active) {
+          continue;
+        }
+
+        const nextEpoch = Number(prev.epoch || 0) + 1;
+        const eventMarker = String(item.updated_at_iso || item.updated_at_ms || `e${nextEpoch}`);
+        const dedupKey = `esc:${sub.id}:${itemRepo}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
+
+        const claimed = db.claimEscalationPush({
+          dedupKey,
+          subscriptionId: sub.id,
+          repo: itemRepo,
+          number: num,
+          stage: s,
+          eventMarker,
+          channelId: sub.humanChannel.channelId,
+          nowMs,
+        });
+        if (!claimed) {
+          continue;
+        }
+
+        const anchor = db.getTaskChannelThread({
+          repo: itemRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: sub.humanChannel.provider,
+          channelId: sub.humanChannel.channelId,
+        });
+
+        try {
+          const res = await sendControlChannelMessage(db, cfg, {
+            subscriptionId: sub.id,
+            channelId: sub.humanChannel.channelId,
+            threadId: anchor?.thread_id || '',
+            repo: itemRepo,
+            issueNumber: num,
+            source: 'escalation_push',
+            text: formatControlEscalationMessage(item, signals, events),
+            fetchFn,
+            secretsPath,
+          });
+          const finalThreadId = String(
+            res.anchoredThreadId || res.threadId || res.messageId || ''
+          ).trim();
+          db.updateEscalationPushStatus(
+            dedupKey,
+            'sent',
+            {
+              channelId: res.channelId,
+              threadId: finalThreadId,
+              messageId: res.messageId,
+            },
+            nowMs
+          );
+          db.setLabelEpoch(
+            sub.id,
+            itemRepo,
+            num,
+            ruleKey,
+            { isActive: true, epoch: nextEpoch },
+            nowMs
+          );
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: s,
+            status: 'sent',
+            dedupKey,
+            channelId: res.channelId,
+            threadId: finalThreadId,
+            messageId: res.messageId,
+          });
+        } catch (err) {
+          const detail = String(err?.message || err || 'Escalation push failed').trim();
+          db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: s,
+            status: 'failed',
+            dedupKey,
+            error: detail,
+          });
+        }
+      }
+    }
+  }
+
+  return results;
 }
 
 export async function readControlChannelHistory(

@@ -1,4 +1,5 @@
 import type {
+  AppState,
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
@@ -7,6 +8,28 @@ import type {
   PoolMemberConfig,
   SubscriptionConfig,
 } from '@/types';
+
+export function resolveActiveRepo(
+  next: Pick<AppState, 'config' | 'initialFocus' | 'workspaceContext' | 'lastActiveRepo'>,
+  currentActiveRepo = '',
+  localStorageSaved = ''
+): string {
+  const configured = new Set((next?.config?.repos || []).map((r) => r.repo).filter(Boolean));
+  const candidates = [
+    next?.initialFocus?.repo,
+    currentActiveRepo,
+    next?.workspaceContext?.repo,
+    next?.lastActiveRepo,
+    localStorageSaved,
+  ];
+  for (const candidate of candidates) {
+    const slug = String(candidate || '').trim();
+    if (slug && configured.has(slug)) {
+      return slug;
+    }
+  }
+  return next?.config?.repos?.[0]?.repo || '';
+}
 
 export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'warning' | 'info' | 'destructive';
 

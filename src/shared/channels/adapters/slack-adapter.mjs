@@ -13,6 +13,7 @@ export const SLACK_BOT_SCOPES = [
   'channels:join',
   'groups:read',
   'groups:history',
+  'groups:write',
   'im:read',
   'im:history',
   'app_mentions:read',
@@ -96,7 +97,7 @@ const USER_FRIENDLY_ERRORS = {
   not_in_channel: '该 Bot 尚未加入目标频道，请先在 Slack 频道内 /invite 邀请该机器人',
   channel_not_found: '未找到目标 Slack 频道（可能已归档或 ID 有误）',
   missing_scope:
-    'Slack Bot 权限 Scope 不足（需 channels:read / channels:history / chat:write / files:read，私有频道另需 groups:read / groups:history）',
+    'Slack Bot 权限 Scope 不足（需 channels:read / channels:history / chat:write / files:read，私有频道另需 groups:read / groups:history / groups:write）',
   is_archived: '目标 Slack 频道已归档，无法发送消息',
 };
 
@@ -114,6 +115,19 @@ const userDisplayCache = new Map();
 
 function defaultSleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function normalizeSlackControlChannelName(repoOrName = '') {
+  const raw = String(repoOrName || '').trim();
+  const shortPart = raw.includes('/') ? raw.split('/').pop() : raw;
+  let slug = String(shortPart || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+  if (!slug) slug = 'repo';
+  const prefixed = slug.startsWith('ctrl-') && slug.length > 5 ? slug : `ctrl-${slug}`;
+  return prefixed.slice(0, 80).replace(/[-_]+$/g, '') || 'ctrl-repo';
 }
 
 export function compareSlackTs(a = '', b = '') {
@@ -715,6 +729,7 @@ export const slackAdapter = {
   name: 'Slack',
   status: 'available',
   description: '通过 Slack Bot 在指定频道或线程接收 @Control 指令，并将高风险阻塞或合并提醒发回频道。',
+  normalizeControlChannelName: normalizeSlackControlChannelName,
   capabilities: {
     inbound: true,
     outbound: true,
@@ -795,31 +810,236 @@ export const slackAdapter = {
 
   async listConversations(credentials = {}, opts = {}) {
     const botToken = String(credentials.botToken || '').trim();
-    const res = await slackApiCall(
-      'conversations.list',
-      botToken,
-      {
-        types: 'public_channel,private_channel',
-        exclude_archived: true,
-        limit: 200,
-      },
-      { httpMethod: 'GET', fetchFn: opts.fetchFn, sleepFn: opts.sleepFn }
+    const maxPages = Math.max(1, Math.min(20, Number(opts.maxPages) || 5));
+
+    const fetchPages = async (types) => {
+      const items = [];
+      const seenIds = new Set();
+      const seenCursors = new Set();
+      let cursor = '';
+
+      for (let page = 0; page < maxPages; page++) {
+        const res = await slackApiCall(
+          'conversations.list',
+          botToken,
+          {
+            types,
+            exclude_archived: true,
+            limit: 200,
+            ...(cursor ? { cursor } : {}),
+          },
+          { httpMethod: 'GET', fetchFn: opts.fetchFn, sleepFn: opts.sleepFn }
+        );
+
+        const pageChannels = Array.isArray(res?.channels) ? res.channels : [];
+        for (const c of pageChannels) {
+          const id = String(c?.id || '').trim();
+          if (!id || seenIds.has(id)) continue;
+          seenIds.add(id);
+          items.push(c);
+        }
+
+        const next = String(res?.response_metadata?.next_cursor || '').trim();
+        if (!next || pageChannels.length === 0 || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
+      return items;
+    };
+
+    let rawChannels;
+    try {
+      rawChannels = await fetchPages('public_channel,private_channel,im');
+    } catch (err) {
+      if (err?.slackError === 'missing_scope') {
+        rawChannels = await fetchPages('public_channel,private_channel');
+      } else {
+        throw err;
+      }
+    }
+
+    const activeChannels = rawChannels.filter((c) => !(c?.is_im && c?.is_user_deleted));
+    const imUserIds = Array.from(
+      new Set(
+        activeChannels
+          .filter((c) => c?.is_im && c?.user)
+          .map((c) => String(c.user || '').trim())
+          .filter(Boolean)
+      )
     );
 
-    const channels = Array.isArray(res?.channels) ? res.channels : [];
-    return channels
-      .map((c) => ({
-        id: String(c.id || '').trim(),
-        name: String(c.name || c.id || '').trim(),
-        kind: c.is_private ? 'private_channel' : 'public_channel',
-        isMember: Boolean(c.is_member),
-        memberCount: Number(c.num_members || 0),
-      }))
+    const userNames =
+      imUserIds.length > 0
+        ? await resolveSlackUserDirectory(botToken, {
+            db: opts.db || null,
+            accountId: opts.accountId || '',
+            userIds: imUserIds,
+            fetchFn: opts.fetchFn,
+            sleepFn: opts.sleepFn,
+          })
+        : new Map();
+
+    return activeChannels
+      .map((c) => {
+        const id = String(c.id || '').trim();
+        const isIm = Boolean(c.is_im);
+        const userId = isIm ? String(c.user || '').trim() : '';
+        const name = isIm
+          ? String((userId && userNames.get(userId)) || userId || id).trim()
+          : String(c.name || id).trim();
+        return {
+          id,
+          name,
+          kind: isIm ? 'im' : c.is_private ? 'private_channel' : 'public_channel',
+          isMember: isIm ? true : Boolean(c.is_member),
+          userId,
+          memberCount: Number(c.num_members || 0),
+        };
+      })
       .filter((c) => c.id)
       .sort((a, b) => {
         if (a.isMember !== b.isMember) return a.isMember ? -1 : 1;
         return a.name.localeCompare(b.name);
       });
+  },
+
+  async ensurePrivateChannel(
+    credentials = {},
+    { repo = '', channelName = '', inviteUserIds = [], botUserId = '', fetchFn, sleepFn } = {}
+  ) {
+    const botToken = String(credentials?.botToken || '').trim();
+    if (!botToken) {
+      throw new Error('Slack Bot Token 不能为空');
+    }
+
+    const targetName = normalizeSlackControlChannelName(channelName || repo);
+    const findChannelByName = async () => {
+      const seenCursors = new Set();
+      let cursor = '';
+      for (let page = 0; page < 5; page++) {
+        const res = await slackApiCall(
+          'conversations.list',
+          botToken,
+          {
+            types: 'public_channel,private_channel',
+            exclude_archived: true,
+            limit: 200,
+            ...(cursor ? { cursor } : {}),
+          },
+          { httpMethod: 'GET', fetchFn, sleepFn }
+        );
+        const list = Array.isArray(res?.channels) ? res.channels : [];
+        const found = list.find(
+          (c) => String(c?.name || '').trim().toLowerCase() === targetName
+        );
+        if (found) return found;
+        const next = String(res?.response_metadata?.next_cursor || '').trim();
+        if (!next || list.length === 0 || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
+      return null;
+    };
+
+    let channelId = '';
+    let resolvedName = targetName;
+    let isPrivate = true;
+    let created = false;
+    let reused = false;
+
+    const existing = await findChannelByName();
+    if (existing) {
+      channelId = String(existing.id || '').trim();
+      resolvedName = String(existing.name || targetName).trim();
+      isPrivate = Boolean(existing.is_private);
+      created = false;
+      reused = true;
+      if (!isPrivate && !existing.is_member) {
+        await this.joinConversation({ botToken }, { channelId, fetchFn, sleepFn });
+      }
+    } else {
+      try {
+        const createdRes = await slackApiCall(
+          'conversations.create',
+          botToken,
+          { name: targetName, is_private: true },
+          { httpMethod: 'POST', fetchFn, sleepFn }
+        );
+        channelId = String(createdRes?.channel?.id || '').trim();
+        resolvedName = String(createdRes?.channel?.name || targetName).trim();
+        isPrivate = createdRes?.channel?.is_private !== false;
+        created = true;
+        reused = false;
+      } catch (err) {
+        if (err?.slackError === 'name_taken') {
+          const raced = await findChannelByName();
+          if (raced) {
+            channelId = String(raced.id || '').trim();
+            resolvedName = String(raced.name || targetName).trim();
+            isPrivate = Boolean(raced.is_private);
+            created = false;
+            reused = true;
+            if (!isPrivate && !raced.is_member) {
+              await this.joinConversation({ botToken }, { channelId, fetchFn, sleepFn });
+            }
+          } else {
+            const takenErr = new Error(
+              `频道名 #${targetName} 已被工作区中不可见或已归档的频道占用，请更换频道名或在 Slack 中先邀请该 Bot 加入`
+            );
+            takenErr.slackError = 'name_taken';
+            throw takenErr;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (!channelId) {
+      throw new Error(`未能创建或解析 Slack 频道 #${targetName}`);
+    }
+
+    const cleanBotUserId = String(botUserId || '').trim();
+    const uniqueInviteIds = Array.from(
+      new Set(
+        (Array.isArray(inviteUserIds) ? inviteUserIds : [])
+          .map((u) => String(u || '').trim())
+          .filter((u) => u && (!cleanBotUserId || u !== cleanBotUserId))
+      )
+    );
+
+    const invitedUserIds = [];
+    for (const uid of uniqueInviteIds) {
+      try {
+        await slackApiCall(
+          'conversations.invite',
+          botToken,
+          { channel: channelId, users: uid },
+          { httpMethod: 'POST', fetchFn, sleepFn }
+        );
+        invitedUserIds.push(uid);
+      } catch (err) {
+        if (err?.slackError === 'already_in_channel') {
+          invitedUserIds.push(uid);
+          continue;
+        }
+        if (err?.slackError === 'cant_invite_self') {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    return {
+      ok: true,
+      created,
+      reused,
+      channelId,
+      channelName: resolvedName,
+      kind: isPrivate ? 'private_channel' : 'public_channel',
+      isMember: true,
+      invitedUserIds,
+    };
   },
 
   async fetchMessages(

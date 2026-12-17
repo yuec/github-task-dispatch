@@ -41,6 +41,15 @@ export interface HumanChannelConfig {
   maxAutomatedHops: number;
 }
 
+export interface ChannelTarget {
+  id: string;
+  name: string;
+  kind: string;
+  isMember: boolean;
+  userId?: string;
+  memberCount?: number;
+}
+
 export interface ChannelAccountConfig {
   id: string;
   provider: string;
@@ -51,6 +60,7 @@ export interface ChannelAccountConfig {
   accountId: string;
   botId: string;
   accountName: string;
+  installerUserId?: string;
   scopes: string[];
   tokenMask: string;
   transportMode?: 'polling' | 'socket';
@@ -370,6 +380,7 @@ export interface AppState {
   config: DispatcherConfig;
   currentConversationId: string;
   workspaceContext: WorkspaceContext | null;
+  lastActiveRepo?: string;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
   identifiedWindow?: { conversationId: string; identifiedAt: number } | null;

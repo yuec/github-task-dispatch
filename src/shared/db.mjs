@@ -275,6 +275,40 @@ export class DispatchDb {
         updated_at INTEGER DEFAULT 0,
         PRIMARY KEY (account_id, user_id)
       );
+
+      CREATE TABLE IF NOT EXISTS task_channel_threads (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        subscription_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (repo, number, subscription_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_task_channel_threads_reverse
+        ON task_channel_threads (subscription_id, provider, channel_id, thread_id);
+      CREATE INDEX IF NOT EXISTS idx_task_channel_threads_lookup
+        ON task_channel_threads (repo, number);
+
+      CREATE TABLE IF NOT EXISTS channel_escalation_log (
+        dedup_key TEXT PRIMARY KEY,
+        subscription_id TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        stage TEXT NOT NULL,
+        event_marker TEXT DEFAULT '',
+        channel_id TEXT DEFAULT '',
+        thread_id TEXT DEFAULT '',
+        message_id TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'claimed',
+        detail TEXT DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_escalation_log_sub
+        ON channel_escalation_log (subscription_id, repo, number, updated_at);
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
@@ -1141,6 +1175,8 @@ export class DispatchDb {
       this.conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
       const occRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
       const logsRes = this.conn.prepare('DELETE FROM dispatch_log WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM task_channel_threads WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM channel_escalation_log WHERE repo = ?').run(slug);
       for (const sid of subIds) {
         this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(sid);
         this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(sid);
@@ -1190,6 +1226,8 @@ export class DispatchDb {
       const cRes = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
       const mRes = this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(subId);
       const iRes = this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(subId);
+      const tRes = this.conn.prepare('DELETE FROM task_channel_threads WHERE subscription_id = ?').run(subId);
+      const escRes = this.conn.prepare('DELETE FROM channel_escalation_log WHERE subscription_id = ?').run(subId);
       this.conn.exec('COMMIT');
       return (
         Number(sRes?.changes || 0) +
@@ -1197,7 +1235,9 @@ export class DispatchDb {
         Number(oRes?.changes || 0) +
         Number(cRes?.changes || 0) +
         Number(mRes?.changes || 0) +
-        Number(iRes?.changes || 0)
+        Number(iRes?.changes || 0) +
+        Number(tRes?.changes || 0) +
+        Number(escRes?.changes || 0)
       );
     } catch (err) {
       this.conn.exec('ROLLBACK');
@@ -1906,6 +1946,338 @@ export class DispatchDb {
     if (!cleanAcct) return 0;
     const res = this.conn.prepare('DELETE FROM channel_users WHERE account_id = ?').run(cleanAcct);
     return Number(res?.changes || 0);
+  }
+
+  // ---------- Task <-> Channel Thread Anchors ----------
+  upsertTaskChannelThread(
+    { repo, number, subscriptionId, provider, channelId, threadId },
+    nowMs = Date.now()
+  ) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanProvider = String(provider || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanThread = String(threadId || '').trim();
+    if (
+      !cleanRepo ||
+      !Number.isFinite(num) ||
+      num <= 0 ||
+      !cleanSub ||
+      !cleanProvider ||
+      !cleanChannel ||
+      !cleanThread
+    ) {
+      throw new Error(
+        'upsertTaskChannelThread requires repo, positive number, subscriptionId, provider, channelId, and threadId'
+      );
+    }
+
+    const ts = Number(nowMs) || Date.now();
+    this.conn
+      .prepare(
+        `INSERT INTO task_channel_threads (
+           repo, number, subscription_id, provider, channel_id, thread_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(repo, number, subscription_id) DO UPDATE SET
+           provider = excluded.provider,
+           channel_id = excluded.channel_id,
+           thread_id = excluded.thread_id,
+           updated_at = excluded.updated_at`
+      )
+      .run(cleanRepo, num, cleanSub, cleanProvider, cleanChannel, cleanThread, ts, ts);
+
+    return this.getTaskChannelThread({
+      repo: cleanRepo,
+      number: num,
+      subscriptionId: cleanSub,
+    });
+  }
+
+  getTaskChannelThread({ repo, number, subscriptionId = '', provider = '', channelId = '' } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+
+    const where = ['repo = ?', 'number = ?'];
+    const params = [cleanRepo, num];
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanProvider = String(provider || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    if (cleanSub) {
+      where.push('subscription_id = ?');
+      params.push(cleanSub);
+    }
+    if (cleanProvider) {
+      where.push('provider = ?');
+      params.push(cleanProvider);
+    }
+    if (cleanChannel) {
+      where.push('channel_id = ?');
+      params.push(cleanChannel);
+    }
+
+    const row = this.conn
+      .prepare(
+        `SELECT * FROM task_channel_threads WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(...params);
+    return row || null;
+  }
+
+  getTaskByChannelThread({ subscriptionId, provider = '', channelId, threadId } = {}) {
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanProvider = String(provider || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanThread = String(threadId || '').trim();
+    if (!cleanSub || !cleanChannel || !cleanThread) return null;
+
+    const where = ['subscription_id = ?', 'channel_id = ?', 'thread_id = ?'];
+    const params = [cleanSub, cleanChannel, cleanThread];
+    if (cleanProvider) {
+      where.push('provider = ?');
+      params.push(cleanProvider);
+    }
+
+    const row = this.conn
+      .prepare(
+        `SELECT * FROM task_channel_threads WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT 1`
+      )
+      .get(...params);
+    return row || null;
+  }
+
+  listTaskChannelThreads({ subscriptionId = '', repo = '', limit = 100 } = {}) {
+    const where = [];
+    const params = [];
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    if (cleanSub) {
+      where.push('subscription_id = ?');
+      params.push(cleanSub);
+    }
+    if (cleanRepo) {
+      where.push('repo = ?');
+      params.push(cleanRepo);
+    }
+    const maxLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    params.push(maxLimit);
+    return this.conn
+      .prepare(
+        `SELECT * FROM task_channel_threads ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(...params);
+  }
+
+  hasControlBotParticipatedInThread(
+    subscriptionId,
+    provider,
+    channelId,
+    threadId,
+    { accountId = '', botId = '' } = {}
+  ) {
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanProv = String(provider || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanThread = String(threadId || '').trim();
+    if (!cleanSub || !cleanChannel || !cleanThread) return false;
+
+    const anchor = this.getTaskByChannelThread({
+      subscriptionId: cleanSub,
+      provider: cleanProv,
+      channelId: cleanChannel,
+      threadId: cleanThread,
+    });
+    if (anchor) return true;
+
+    const cleanAcctId = String(accountId || '').trim();
+    const cleanBotId = String(botId || '').trim();
+    const where = ['subscription_id = ?', 'channel_id = ?', '(thread_id = ? OR message_id = ?)'];
+    const params = [cleanSub, cleanChannel, cleanThread, cleanThread];
+    if (cleanProv) {
+      where.push('provider = ?');
+      params.push(cleanProv);
+    }
+
+    const rows = this.conn
+      .prepare(
+        `SELECT direction, sender_id, bot_id, raw_json
+         FROM channel_messages
+         WHERE ${where.join(' AND ')}`
+      )
+      .all(...params);
+
+    for (const row of rows) {
+      if (row.direction === 'outbound') return true;
+      if (cleanAcctId && String(row.sender_id || '').trim() === cleanAcctId) return true;
+      if (cleanBotId && String(row.bot_id || '').trim() === cleanBotId) return true;
+      const raw = parseJsonSafe(row.raw_json, {}) || {};
+      if (raw.source === 'agent_sent' || raw.source === 'escalation_push') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ---------- Channel Escalation Log ----------
+  claimEscalationPush({
+    dedupKey,
+    subscriptionId,
+    repo,
+    number,
+    stage,
+    eventMarker = '',
+    channelId = '',
+    threadId = '',
+    retryCooldownMs = 60_000,
+    staleClaimMs = 120_000,
+    nowMs = Date.now(),
+  }) {
+    const cleanKey = String(dedupKey || '').trim();
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanStage = String(stage || '').trim();
+    if (!cleanKey || !cleanSub || !cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanStage) {
+      throw new Error('claimEscalationPush requires dedupKey, subscriptionId, repo, positive number, and stage');
+    }
+
+    const ts = Number(nowMs) || Date.now();
+    const cooldownMs = Math.max(0, Number(retryCooldownMs ?? 60_000));
+    const staleMs = Math.max(0, Number(staleClaimMs ?? 120_000));
+
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.conn
+        .prepare('SELECT status, updated_at FROM channel_escalation_log WHERE dedup_key = ?')
+        .get(cleanKey);
+
+      if (existing) {
+        if (existing.status === 'sent') {
+          this.conn.exec('COMMIT');
+          return false;
+        }
+        const ageMs = ts - Number(existing.updated_at || 0);
+        if (existing.status === 'claimed' && ageMs < staleMs) {
+          this.conn.exec('COMMIT');
+          return false;
+        }
+        if (existing.status === 'failed' && ageMs < cooldownMs) {
+          this.conn.exec('COMMIT');
+          return false;
+        }
+      }
+
+      this.conn
+        .prepare(
+          `INSERT INTO channel_escalation_log (
+             dedup_key, subscription_id, repo, number, stage, event_marker,
+             channel_id, thread_id, message_id, status, detail, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'claimed', '', ?, ?)
+           ON CONFLICT(dedup_key) DO UPDATE SET
+             subscription_id = excluded.subscription_id,
+             repo = excluded.repo,
+             number = excluded.number,
+             stage = excluded.stage,
+             event_marker = excluded.event_marker,
+             channel_id = CASE WHEN excluded.channel_id <> '' THEN excluded.channel_id ELSE channel_escalation_log.channel_id END,
+             thread_id = CASE WHEN excluded.thread_id <> '' THEN excluded.thread_id ELSE channel_escalation_log.thread_id END,
+             status = 'claimed',
+             detail = '',
+             updated_at = excluded.updated_at`
+        )
+        .run(
+          cleanKey,
+          cleanSub,
+          cleanRepo,
+          num,
+          cleanStage,
+          String(eventMarker || ''),
+          String(channelId || ''),
+          String(threadId || ''),
+          ts,
+          ts
+        );
+
+      this.conn.exec('COMMIT');
+      return true;
+    } catch (err) {
+      try {
+        this.conn.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  updateEscalationPushStatus(
+    dedupKey,
+    status,
+    { channelId, threadId, messageId, detail } = {},
+    nowMs = Date.now()
+  ) {
+    const cleanKey = String(dedupKey || '').trim();
+    if (!cleanKey) return 0;
+    const sets = ['status = ?', 'updated_at = ?'];
+    const params = [String(status || '').trim(), Number(nowMs) || Date.now()];
+    if (channelId !== undefined) {
+      sets.push('channel_id = ?');
+      params.push(String(channelId));
+    }
+    if (threadId !== undefined) {
+      sets.push('thread_id = ?');
+      params.push(String(threadId));
+    }
+    if (messageId !== undefined) {
+      sets.push('message_id = ?');
+      params.push(String(messageId));
+    }
+    if (detail !== undefined) {
+      sets.push('detail = ?');
+      params.push(String(detail));
+    }
+    params.push(cleanKey);
+    const res = this.conn
+      .prepare(`UPDATE channel_escalation_log SET ${sets.join(', ')} WHERE dedup_key = ?`)
+      .run(...params);
+    return Number(res?.changes || 0);
+  }
+
+  getEscalationPushByKey(dedupKey) {
+    const cleanKey = String(dedupKey || '').trim();
+    if (!cleanKey) return null;
+    return (
+      this.conn.prepare('SELECT * FROM channel_escalation_log WHERE dedup_key = ?').get(cleanKey) || null
+    );
+  }
+
+  listEscalationPushes({ subscriptionId = '', repo = '', number = null, limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    if (cleanSub) {
+      where.push('subscription_id = ?');
+      params.push(cleanSub);
+    }
+    if (cleanRepo) {
+      where.push('repo = ?');
+      params.push(cleanRepo);
+    }
+    if (number !== null && number !== undefined) {
+      where.push('number = ?');
+      params.push(Number(number));
+    }
+    const maxLimit = Math.max(1, Math.min(500, Number(limit) || 50));
+    params.push(maxLimit);
+    return this.conn
+      .prepare(
+        `SELECT * FROM channel_escalation_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(...params);
   }
 }
 

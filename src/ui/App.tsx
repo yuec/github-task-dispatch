@@ -21,6 +21,7 @@ import {
   buildRoleBindTarget,
   computeSetupProgress,
   findWindowAssignments,
+  resolveActiveRepo,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { parseToolResponse } from '@/lib/utils';
@@ -166,29 +167,13 @@ export function App() {
 
   const applyNextState = React.useCallback((next: AppState) => {
     setState(next);
-    const nextRepos = next.config.repos || [];
-    let resolvedRepo = activeRepoRef.current;
-
-    if (next.initialFocus?.repo && nextRepos.some((r) => r.repo === next.initialFocus?.repo)) {
-      resolvedRepo = next.initialFocus.repo;
-    } else if (!resolvedRepo || !nextRepos.some((r) => r.repo === resolvedRepo)) {
-      let saved = '';
-      try {
-        saved = window.localStorage.getItem(ACTIVE_REPO_STORAGE_KEY) || '';
-      } catch {
-        saved = '';
-      }
-      if (saved && nextRepos.some((r) => r.repo === saved)) {
-        resolvedRepo = saved;
-      } else if (
-        next.workspaceContext?.repo &&
-        nextRepos.some((r) => r.repo === next.workspaceContext?.repo)
-      ) {
-        resolvedRepo = next.workspaceContext.repo;
-      } else {
-        resolvedRepo = nextRepos[0]?.repo || '';
-      }
+    let saved = '';
+    try {
+      saved = window.localStorage.getItem(ACTIVE_REPO_STORAGE_KEY) || '';
+    } catch {
+      saved = '';
     }
+    const resolvedRepo = resolveActiveRepo(next, activeRepoRef.current, saved);
 
     setActiveRepo(resolvedRepo);
     if (resolvedRepo) {
@@ -445,14 +430,20 @@ export function App() {
     );
   }, [inspectedTaskKey, state, fallbackTask]);
 
-  const handleSelectRepo = React.useCallback((repo: string) => {
-    setActiveRepo(repo);
-    try {
-      window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
-    } catch {
-      // Ignore
-    }
-  }, []);
+  const handleSelectRepo = React.useCallback(
+    (repo: string) => {
+      setActiveRepo(repo);
+      try {
+        window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
+      } catch {
+        // Ignore
+      }
+      if (repo) {
+        void callUiTool('ui_set_active_repo', { repo }).catch(() => {});
+      }
+    },
+    [callUiTool]
+  );
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {

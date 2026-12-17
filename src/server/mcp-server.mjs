@@ -79,6 +79,7 @@ const slackOAuthManager = createSlackOAuthSessionManager({
   onAuthorized: async ({
     accessToken,
     botUserId,
+    installerUserId,
     appId,
     clientId,
     clientSecret,
@@ -139,6 +140,7 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       accountId: verified.accountId || botUserId || existingAccount?.accountId || '',
       botId: verified.botId || existingAccount?.botId || '',
       accountName: verified.accountName || botName || existingAccount?.accountName || '',
+      installerUserId: String(installerUserId || existingAccount?.installerUserId || '').trim(),
       scopes: verified.scopes?.length
         ? verified.scopes
         : Array.isArray(scope) && scope.length
@@ -165,6 +167,7 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       accountRecordId: recordId,
       accountName: verified.accountName || botName || '',
       workspaceName: verified.workspaceName || teamName || '',
+      installerUserId: String(installerUserId || existingAccount?.installerUserId || '').trim(),
       appId: cleanAppId,
     };
   },
@@ -417,11 +420,22 @@ function buildUiState(
     }
   }
 
+  const rawLastActive = db.getKv('ui_last_active_repo', '');
+  const rawLastSlug =
+    typeof rawLastActive === 'string'
+      ? rawLastActive
+      : typeof rawLastActive?.repo === 'string'
+        ? rawLastActive.repo
+        : '';
+  const normLastSlug = normalizeRepoSlug(rawLastSlug) || String(rawLastSlug || '').trim();
+  const lastActiveRepo = configuredRepos.has(normLastSlug) ? normLastSlug : '';
+
   return {
     version: getPluginVersion(),
     config: cfg,
     currentConversationId,
     workspaceContext,
+    lastActiveRepo,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
     lastBindEvent: db.getKv('last_bind_event', null),
     identifiedWindow: db.getKv('identified_window', null),
@@ -675,6 +689,11 @@ server.registerTool(
       saveConfig(nextCfg);
       if (removedRepo) {
         db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+        const rawLast = db.getKv('ui_last_active_repo', '');
+        const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
+        if (prevLast === removedRepo) {
+          db.setKv('ui_last_active_repo', nextCfg.repos[0]?.repo || '', Date.now());
+        }
       }
     }
     return jsonToolResponse({ removed, repo: removedRepo || args.repo });
@@ -1332,6 +1351,9 @@ server.registerTool(
       localPath,
       sync: true,
     });
+    if (res?.repo?.repo) {
+      db.setKv('ui_last_active_repo', res.repo.repo, Date.now());
+    }
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
       connectResult: res,
@@ -1406,9 +1428,42 @@ server.registerTool(
         .filter((s) => s.repo === removedRepo)
         .map((s) => s.id);
       db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+      const rawLast = db.getKv('ui_last_active_repo', '');
+      const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
+      if (prevLast === removedRepo) {
+        db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
+      }
     }
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({ state: buildUiState(db, saved, { workspaceContext }) });
+  }
+);
+
+server.registerTool(
+  'ui_set_active_repo',
+  {
+    title: 'UI Set Active Repository',
+    description: 'App-only active repository persistence helper.',
+    inputSchema: { repo: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const slug = normalizeRepoSlug(args.repo);
+    const configured = Boolean(slug && (cfg.repos || []).some((r) => r.repo === slug));
+    if (!configured) {
+      throw new Error(`Repository not configured: ${args.repo}`);
+    }
+    db.setKv('ui_last_active_repo', slug, Date.now());
+    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    return jsonToolResponse({
+      lastActiveRepo: slug,
+      state: buildUiState(db, cfg, {
+        currentConversationId: extractCallConversationId(extra),
+        workspaceContext,
+      }),
+    });
   }
 );
 
@@ -1840,6 +1895,8 @@ server.registerTool(
       text: z.string().describe('Message content to send.'),
       channelId: z.string().optional().describe('Optional channel ID override.'),
       threadId: z.string().optional().describe('Optional thread identifier to reply in-thread.'),
+      repo: z.string().optional().describe('Optional GitHub repo slug (owner/name) to anchor task thread.'),
+      issueNumber: z.number().int().positive().optional().describe('Optional GitHub Issue or PR number to anchor 1:1 Slack thread.'),
       dryRun: z.boolean().optional(),
     },
   },
@@ -1851,6 +1908,8 @@ server.registerTool(
       text: args.text,
       channelId: args.channelId || '',
       threadId: args.threadId || '',
+      repo: args.repo || '',
+      issueNumber: args.issueNumber ?? null,
       dryRun: Boolean(args.dryRun),
     });
     return jsonToolResponse(
@@ -1953,6 +2012,7 @@ server.registerTool(
       credentials: z.record(z.string()).optional(),
       accountRecordId: z.string().optional(),
       appId: z.string().optional(),
+      installerUserId: z.string().optional(),
       transportMode: z.enum(['polling', 'socket']).optional(),
     },
     _meta: APP_ONLY_META,
@@ -2063,6 +2123,10 @@ server.registerTool(
       accountId: verified.accountId || '',
       botId: verified.botId || '',
       accountName: verified.accountName || '',
+      installerUserId:
+        args.installerUserId !== undefined
+          ? String(args.installerUserId || '').trim()
+          : String(existingAccount?.installerUserId || '').trim(),
       scopes: verified.scopes || [],
       tokenMask: maskSecret(primaryToken),
       transportMode: effectiveTransportMode,
@@ -2130,6 +2194,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async (args) => {
+    const db = getSharedDb();
     const cfg = loadConfig();
     const account = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
     if (!account) {
@@ -2143,8 +2208,135 @@ server.registerTool(
     if (!secret) {
       throw new Error('渠道凭证已缺失，请重新验证保存 Token');
     }
-    const channels = await provider.listConversations(secret);
+    const channels = await provider.listConversations(secret, { db, accountId: account.id });
     return jsonToolResponse({ channels });
+  }
+);
+
+server.registerTool(
+  'ui_channel_create_target',
+  {
+    title: 'UI Create or Reuse Dedicated Private Control Channel',
+    description:
+      'App-only tool to idempotently create or reuse a dedicated private Slack channel for a repository and invite workspace human members.',
+    inputSchema: {
+      accountId: z.string().min(1),
+      repo: z.string().min(1),
+      channelName: z.string().optional(),
+      inviteUserIds: z.array(z.string()).optional(),
+      listUsersOnly: z.boolean().optional(),
+      skipInvite: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const account = (cfg.channelAccounts || []).find((a) => a.id === args.accountId);
+    if (!account) {
+      throw new Error('未找到对应的渠道连接账号');
+    }
+    const provider = getChannelProvider(account.provider);
+    if (!provider || typeof provider.ensurePrivateChannel !== 'function') {
+      throw new Error(`渠道 ${account.provider} 暂不支持创建专属私有频道`);
+    }
+    const secret = getChannelSecret(account.id);
+    if (!secret) {
+      throw new Error('渠道凭证已缺失，请重新验证保存 Token');
+    }
+
+    const rawName = String(args.channelName || args.repo || '').trim();
+    const targetName =
+      typeof provider.normalizeControlChannelName === 'function'
+        ? provider.normalizeControlChannelName(rawName)
+        : `ctrl-${String(rawName.includes('/') ? rawName.split('/').pop() : rawName)
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '-')
+            .replace(/-+/g, '-')
+            .replace(/^[-_]+|[-_]+$/g, '') || 'repo'}`.slice(0, 80);
+
+    let nonBotUsers = db.listChannelUsers(account.id, { includeBots: false });
+    if (nonBotUsers.length === 0 || args.listUsersOnly === true) {
+      if (account.provider === 'slack' && secret.botToken) {
+        try {
+          const syncedUsers = await syncSlackWorkspaceUsers({ botToken: secret.botToken });
+          if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
+            db.upsertChannelUsers(account.id, syncedUsers);
+            nonBotUsers = db.listChannelUsers(account.id, { includeBots: false });
+          }
+        } catch {
+          // Catch missing_scope (e.g. users:read) or transient sync errors without crashing
+        }
+      }
+    }
+
+    if (args.listUsersOnly === true) {
+      return jsonToolResponse({
+        ok: false,
+        needsInviteSelection: true,
+        listUsersOnly: true,
+        channelName: targetName,
+        users: nonBotUsers,
+      });
+    }
+
+    const explicitInviteIds = Array.isArray(args.inviteUserIds)
+      ? Array.from(new Set(args.inviteUserIds.map((u) => String(u || '').trim()).filter(Boolean)))
+      : [];
+
+    let inviteUserIds = [];
+    if (args.skipInvite === true) {
+      inviteUserIds = [];
+    } else if (explicitInviteIds.length > 0) {
+      inviteUserIds = explicitInviteIds;
+    } else if (String(account.installerUserId || '').trim()) {
+      inviteUserIds = [String(account.installerUserId).trim()];
+    } else {
+      const appFactorySummary = getSafeSlackAppFactorySummary({ db, cfg });
+      const factoryUserId = String(appFactorySummary?.userId || '').trim();
+      const factoryTeamId = String(appFactorySummary?.teamId || '').trim();
+      const acctWorkspaceId = String(account.workspaceId || '').trim();
+      const workspaceMatches = !factoryTeamId || !acctWorkspaceId || factoryTeamId === acctWorkspaceId;
+      if (factoryUserId && workspaceMatches) {
+        inviteUserIds = [factoryUserId];
+      } else {
+        return jsonToolResponse({
+          ok: false,
+          needsInviteSelection: true,
+          channelName: targetName,
+          users: nonBotUsers,
+        });
+      }
+    }
+
+    try {
+      const result = await provider.ensurePrivateChannel(secret, {
+        repo: args.repo,
+        channelName: targetName,
+        inviteUserIds,
+        botUserId: account.accountId || '',
+      });
+      return jsonToolResponse({
+        ...result,
+        ok: true,
+        users: nonBotUsers,
+      });
+    } catch (err) {
+      if (err?.slackError === 'missing_scope' || String(err?.message || '').includes('missing_scope')) {
+        return jsonToolResponse(
+          {
+            ok: false,
+            slackError: 'missing_scope',
+            needed: String(err?.needed || 'groups:write'),
+            error: err?.message || 'Slack Bot 权限不足 (missing_scope)',
+            channelName: targetName,
+            users: nonBotUsers,
+          },
+          err?.message || 'missing_scope'
+        );
+      }
+      throw err;
+    }
   }
 );
 

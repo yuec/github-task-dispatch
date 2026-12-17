@@ -1,4 +1,4 @@
-import { pollControlChannels } from './channels/index.mjs';
+import { pollControlChannels, pushControlEscalationsForRepo } from './channels/index.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals } from './factory-protocol.mjs';
 import { checkGhAuth, syncRepo } from './github-sync.mjs';
@@ -25,12 +25,12 @@ export async function evaluateAndDispatchRepo(
   db,
   cfg,
   repoConfig,
-  { authLogin = '', nowMs = Date.now(), execFn = null, notifyFn = null } = {}
+  { authLogin = '', nowMs = Date.now(), execFn = null, notifyFn = null, fetchFn, secretsPath = '' } = {}
 ) {
   const repo = repoConfig.repo;
   const subs = (cfg.subscriptions || []).filter((s) => s.enabled !== false && s.repo === repo);
   if (subs.length === 0) {
-    return { repo, dispatched: [], skipped: [] };
+    return { repo, dispatched: [], skipped: [], escalations: [] };
   }
 
   // Reap expired local occupancies first
@@ -182,7 +182,16 @@ export async function evaluateAndDispatchRepo(
     }
   }
 
-  return { repo, dispatched };
+  const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
+    allRepoItems,
+    eventsByNumber,
+    signalsByNumber,
+    nowMs,
+    fetchFn,
+    secretsPath,
+  });
+
+  return { repo, dispatched, escalations };
 }
 
 /**
@@ -253,6 +262,7 @@ export async function runTickOnce(
     skipSync = false,
     includeChannels = true,
     fetchFn,
+    secretsPath = '',
   } = {}
 ) {
   const auth = await resolveAuthCached(db, { nowMs, execFn });
@@ -283,6 +293,8 @@ export async function runTickOnce(
       nowMs,
       execFn,
       notifyFn,
+      fetchFn,
+      secretsPath,
     });
     dispatchResults.push(...dRes.dispatched);
   }
@@ -296,6 +308,7 @@ export async function runTickOnce(
           fetchFn,
           execFn,
           notifyFn,
+          secretsPath,
         });
   const activeOccupancies = db.listActiveOccupancy({ nowMs }).length;
 

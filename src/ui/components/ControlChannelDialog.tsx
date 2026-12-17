@@ -9,6 +9,7 @@ import {
   Copy,
   ExternalLink,
   KeyRound,
+  Lock,
   MessageCircle,
   Plus,
   RefreshCw,
@@ -26,6 +27,7 @@ import type {
   ChannelCursorInfo,
   ChannelProviderMeta,
   ChannelRuntimeStatus,
+  ChannelTarget,
   HumanChannelConfig,
   SlackAppFactorySummary,
   SlackOAuthStatus,
@@ -81,11 +83,28 @@ const RESERVED_BOT_NAMES = new Set(['slack', 'slackbot', 'channel', 'here', 'eve
 const DEFAULT_OAUTH_REDIRECT_URI =
   'https://yuec.github.io/github-task-dispatch/oauth-callback.html';
 
-interface TargetChannelItem {
-  id: string;
-  name: string;
-  kind: string;
-  isMember: boolean;
+type TargetChannelItem = ChannelTarget;
+
+interface WorkspaceUserOption {
+  user_id: string;
+  id?: string;
+  name?: string;
+  display_name?: string;
+  real_name?: string;
+  is_bot?: boolean;
+}
+
+function previewControlChannelName(repo = ''): string {
+  const raw = String(repo || '').trim();
+  const shortPart = raw.includes('/') ? raw.split('/').pop() : raw;
+  let slug = String(shortPart || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+  if (!slug) slug = 'repo';
+  const prefixed = slug.startsWith('ctrl-') && slug.length > 5 ? slug : `ctrl-${slug}`;
+  return prefixed.slice(0, 80).replace(/[-_]+$/g, '') || 'ctrl-repo';
 }
 
 interface CreatedManualApp {
@@ -191,7 +210,7 @@ export function ControlChannelDialog({
   const [editingFactoryToken, setEditingFactoryToken] = React.useState<boolean>(false);
   const [savingFactory, setSavingFactory] = React.useState<boolean>(false);
   const [factoryUriInput, setFactoryUriInput] = React.useState<string>('');
-  const [oauthRedirectOpen, setOauthRedirectOpen] = React.useState<boolean>(false);
+  const [factoryAdvancedOpen, setFactoryAdvancedOpen] = React.useState<boolean>(false);
   const [botNameInput, setBotNameInput] = React.useState<string>('Control');
   const [factorySocketMode, setFactorySocketMode] = React.useState<boolean>(false);
   const [creatingApp, setCreatingApp] = React.useState<boolean>(false);
@@ -223,6 +242,14 @@ export function ControlChannelDialog({
   const [channelName, setChannelName] = React.useState<string>('');
   const [manualChannelInput, setManualChannelInput] = React.useState<string>('');
   const [showManualChannel, setShowManualChannel] = React.useState<boolean>(false);
+  const [creatingPrivateChannel, setCreatingPrivateChannel] = React.useState<boolean>(false);
+  const [needsInviteSelection, setNeedsInviteSelection] = React.useState<boolean>(false);
+  const [pendingInviteChannelName, setPendingInviteChannelName] = React.useState<string>('');
+  const [workspaceUsers, setWorkspaceUsers] = React.useState<WorkspaceUserOption[]>([]);
+  const [selectedInviteUserIds, setSelectedInviteUserIds] = React.useState<string[]>([]);
+  const [manualInviteUserIdsInput, setManualInviteUserIdsInput] = React.useState<string>('');
+  const [recommendedAllBanner, setRecommendedAllBanner] = React.useState<boolean>(false);
+  const [createTargetScopeMissing, setCreateTargetScopeMissing] = React.useState<string>('');
 
   const [triggerMode, setTriggerMode] = React.useState<'mention' | 'keyword' | 'all'>('mention');
   const [keywordsCsv, setKeywordsCsv] = React.useState<string>('');
@@ -233,6 +260,9 @@ export function ControlChannelDialog({
   const [dialogError, setDialogError] = React.useState<string>('');
   const [dialogInfo, setDialogInfo] = React.useState<string>('');
 
+  const subscriptionId = subscription?.id || '';
+  const subscriptionRef = React.useRef(subscription);
+  subscriptionRef.current = subscription;
   const latestAccountsRef = React.useRef(accounts);
   latestAccountsRef.current = accounts;
   const latestPollSecRef = React.useRef(channelPollIntervalSec);
@@ -243,8 +273,27 @@ export function ControlChannelDialog({
   latestOAuthRef.current = initialOAuthStatus;
 
   React.useEffect(() => {
-    if (!subscription) return;
-    const ch = subscription.humanChannel;
+    const sub = subscriptionRef.current;
+    if (!subscriptionId || !sub) {
+      setWizardStep(0);
+      setSwitchingAccount(false);
+      setOauthStatus(null);
+      setCreatedManualApp(null);
+      setUpgradeManualApp(null);
+      setDuplicateBotAccount(null);
+      setNeedsInviteSelection(false);
+      setPendingInviteChannelName('');
+      setWorkspaceUsers([]);
+      setSelectedInviteUserIds([]);
+      setManualInviteUserIdsInput('');
+      setRecommendedAllBanner(false);
+      setCreateTargetScopeMissing('');
+      setFactoryAdvancedOpen(false);
+      setDialogError('');
+      setDialogInfo('');
+      return;
+    }
+    const ch = sub.humanChannel;
     const isConfigured = Boolean(ch?.enabled && ch?.provider && ch?.accountId && ch?.channelId);
     const prov = ch?.enabled && ch?.provider ? ch.provider : 'none';
     const nextAcctId = ch?.accountId || '';
@@ -278,7 +327,7 @@ export function ControlChannelDialog({
     setFactoryTokenInput('');
     setEditingFactoryToken(false);
     setFactoryUriInput(latestAppFactoryRef.current?.oauthRedirectUri || '');
-    setOauthRedirectOpen(false);
+    setFactoryAdvancedOpen(false);
     setBotNameInput('Control');
     setFactorySocketMode(false);
     setCreatedManualApp(null);
@@ -292,9 +341,17 @@ export function ControlChannelDialog({
     setCopiedInvite(false);
     setManualManifestOpen(false);
     setShowManualChannel(false);
+    setCreatingPrivateChannel(false);
+    setNeedsInviteSelection(false);
+    setPendingInviteChannelName('');
+    setWorkspaceUsers([]);
+    setSelectedInviteUserIds([]);
+    setManualInviteUserIdsInput('');
+    setRecommendedAllBanner(false);
+    setCreateTargetScopeMissing('');
     setDialogError('');
     setDialogInfo('');
-  }, [subscription]);
+  }, [subscriptionId]);
 
   const providerMeta = React.useMemo(
     () => providers.find((p) => p.id === selectedProvider) || providers[0] || null,
@@ -361,7 +418,7 @@ export function ControlChannelDialog({
     oauthStatus?.status === 'waiting' || oauthStatus?.status === 'exchanging';
 
   React.useEffect(() => {
-    if (!subscription || !oauthWaiting) return;
+    if (!subscriptionId || !oauthWaiting) return;
     let cancelled = false;
 
     const tick = async () => {
@@ -388,6 +445,8 @@ export function ControlChannelDialog({
           setUpgradeManualApp(null);
           setUpgradeBotTokenInput('');
           setDuplicateBotAccount(null);
+          setCreateTargetScopeMissing('');
+          setNeedsInviteSelection(false);
           setDialogError('');
           setDialogInfo(
             `授权成功: ${nextStatus.workspaceName || 'Slack'} (${nextStatus.accountName || nextStatus.botName})`
@@ -408,7 +467,7 @@ export function ControlChannelDialog({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [subscription, oauthWaiting, callUiTool, onStateUpdated, mode]);
+  }, [subscriptionId, oauthWaiting, callUiTool, onStateUpdated, mode]);
 
   const handleSelectExistingAccount = (nextAcctId: string) => {
     setAccountId(nextAcctId);
@@ -419,6 +478,8 @@ export function ControlChannelDialog({
     setAdvancedOpen(nextMode === 'socket');
     setUpgradeManualApp(null);
     setUpgradeBotTokenInput('');
+    setNeedsInviteSelection(false);
+    setCreateTargetScopeMissing('');
   };
 
   const handleToggleNewAccount = () => {
@@ -505,6 +566,8 @@ export function ControlChannelDialog({
         setAccountLabel('');
         setTransportMode(savedMode);
         setAdvancedOpen(savedMode === 'socket');
+        setCreateTargetScopeMissing('');
+        setNeedsInviteSelection(false);
         setDialogInfo(
           `验证成功: ${res?.verifyResult?.workspaceName || ''} (${res?.verifyResult?.accountName || ''})`
         );
@@ -714,6 +777,90 @@ export function ControlChannelDialog({
     }
   };
 
+  const handleCreatePrivateChannel = async (opts?: {
+    inviteUserIds?: string[];
+    skipInvite?: boolean;
+  }) => {
+    if (!subscription || !accountId) return;
+    setCreatingPrivateChannel(true);
+    setDialogError('');
+    setDialogInfo('');
+    setCreateTargetScopeMissing('');
+    try {
+      const res = await callUiTool('ui_channel_create_target', {
+        accountId,
+        repo: subscription.repo,
+        ...(pendingInviteChannelName ? { channelName: pendingInviteChannelName } : {}),
+        ...(opts?.inviteUserIds ? { inviteUserIds: opts.inviteUserIds } : {}),
+        ...(opts?.skipInvite ? { skipInvite: true } : {}),
+      });
+      if (res?.slackError === 'missing_scope') {
+        setCreateTargetScopeMissing(res.needed || 'groups:write');
+        setDialogError(
+          res.error || '当前 Bot 缺少 groups:write 权限，请点击「补全权限并重新授权」'
+        );
+        return;
+      }
+      if (res?.needsInviteSelection) {
+        const users: WorkspaceUserOption[] = Array.isArray(res.users) ? res.users : [];
+        setNeedsInviteSelection(true);
+        setPendingInviteChannelName(
+          res.channelName || previewControlChannelName(subscription.repo)
+        );
+        setWorkspaceUsers(users);
+        setSelectedInviteUserIds(
+          users.length === 1
+            ? [String(users[0].user_id || users[0].id || '')].filter(Boolean)
+            : []
+        );
+        setDialogInfo(
+          users.length > 0
+            ? '请选择要拉入专属私有频道的 Slack 成员'
+            : '未拉取到成员列表，可手动填写 Slack User ID 或跳过邀请直接创建'
+        );
+        return;
+      }
+      if (res?.ok && res?.channelId) {
+        const nextItem: TargetChannelItem = {
+          id: String(res.channelId),
+          name: String(
+            res.channelName ||
+              pendingInviteChannelName ||
+              previewControlChannelName(subscription.repo)
+          ),
+          kind: String(res.kind || 'private_channel'),
+          isMember: true,
+        };
+        setTargets((prev) => {
+          const filtered = prev.filter((t) => t.id !== nextItem.id);
+          return [nextItem, ...filtered];
+        });
+        setChannelId(nextItem.id);
+        setChannelName(nextItem.name);
+        setManualChannelInput(nextItem.id);
+        setShowManualChannel(false);
+        setNeedsInviteSelection(false);
+        setPendingInviteChannelName('');
+        setManualInviteUserIdsInput('');
+        setTriggerMode('all');
+        setRecommendedAllBanner(true);
+        setDialogInfo(
+          res.reused
+            ? `已复用专属私有频道 #${nextItem.name}，并为您推荐切换为「全部消息（免 @）」`
+            : `已创建专属私有频道 #${nextItem.name}，并为您推荐切换为「全部消息（免 @）」`
+        );
+      }
+    } catch (err: any) {
+      const msg = err?.message || '创建专属私有频道失败';
+      if (msg.includes('missing_scope')) {
+        setCreateTargetScopeMissing('groups:write');
+      }
+      setDialogError(msg);
+    } finally {
+      setCreatingPrivateChannel(false);
+    }
+  };
+
   const handleCopyInvite = async (botHandle: string) => {
     const cmd = `/invite @${botHandle || 'Control'}`;
     try {
@@ -819,9 +966,16 @@ export function ControlChannelDialog({
       const payload = await persistConfiguration(false);
       if (!payload) return;
       onClose();
+      const matchedTarget = targets.find((t) => t.id === payload.channelId);
+      const targetDisplay =
+        matchedTarget?.kind === 'im'
+          ? `私聊 @${payload.channelName || payload.channelId}`
+          : payload.channelName
+            ? `#${payload.channelName}`
+            : payload.channelId;
       onSaved(
         payload.enabled
-          ? `已接入 ${payload.provider} 渠道 (${payload.channelName ? `#${payload.channelName}` : payload.channelId})`
+          ? `已接入 ${payload.provider} 渠道 (${targetDisplay})`
           : 'Control 已切换为仅使用 Antigravity 本地对话'
       );
     } catch (err: any) {
@@ -900,27 +1054,35 @@ export function ControlChannelDialog({
 
   const renderScopeGapBanner = () => {
     if (!selectedAccount) return null;
+    const effectiveScopeGap: SlackScopeGap | null =
+      selectedAccountGap ||
+      (createTargetScopeMissing
+        ? {
+            missing: [createTargetScopeMissing],
+            uses: ['创建或管理专属私有频道'],
+          }
+        : null);
     const showReauthWaiting = oauthWaiting && oauthStatus?.authorizeUrl && !showNewAccount;
     const showManualUpgrade =
       upgradeManualApp && (!upgradeManualApp.appId || upgradeManualApp.appId === selectedAccount.appId || !selectedAccount.appId);
-    if (!selectedAccountGap && !showReauthWaiting && !showManualUpgrade) return null;
+    if (!effectiveScopeGap && !showReauthWaiting && !showManualUpgrade) return null;
 
     return (
       <div className="space-y-2">
-        {selectedAccountGap && (
+        {effectiveScopeGap && (
           <Alert variant="warning">
             <ShieldAlert />
             <AlertDescription className="space-y-2">
               <div className="font-medium text-foreground">
                 当前 Bot 缺少以下能力权限，可能影响部分功能：
               </div>
-              {selectedAccountGap.uses.length > 0 && (
+              {effectiveScopeGap.uses.length > 0 && (
                 <div className="text-[11px] leading-relaxed">
-                  受影响能力: {selectedAccountGap.uses.join('、')}
+                  受影响能力: {effectiveScopeGap.uses.join('、')}
                 </div>
               )}
               <div className="font-mono text-[10px] text-muted-foreground">
-                缺失 Scopes: {selectedAccountGap.missing.join(', ')}
+                缺失 Scopes: {effectiveScopeGap.missing.join(', ')}
               </div>
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                 <Button
@@ -1296,78 +1458,76 @@ export function ControlChannelDialog({
                     )}
                   </div>
 
-                  <div className="space-y-1">
-                    <Label>接收消息方式</Label>
-                    <Select
-                      value={factorySocketMode ? 'socket' : 'polling'}
-                      onValueChange={(v) => setFactorySocketMode(v === 'socket')}
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="polling">HTTP 轮询（推荐，无需额外 App Token）</SelectItem>
-                        <SelectItem value="socket">Socket Mode 实时长连接</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  <Collapsible open={oauthRedirectOpen} onOpenChange={setOauthRedirectOpen}>
+                  <Collapsible open={factoryAdvancedOpen} onOpenChange={setFactoryAdvancedOpen}>
                     <CollapsibleTrigger asChild>
                       <button
                         type="button"
                         className="flex w-full cursor-pointer items-center justify-between rounded py-1 text-left text-[11px] text-muted-foreground hover:text-foreground"
                       >
                         <span className="flex items-center gap-1">
-                          {oauthRedirectOpen ? (
+                          {factoryAdvancedOpen ? (
                             <ChevronDown className="h-3 w-3" />
                           ) : (
                             <ChevronRight className="h-3 w-3" />
                           )}
+                          <Settings2 className="h-3 w-3" />
                           <span>
-                            {appFactory.oauthRedirectUri
-                              ? '授权方式: 免粘贴一键 OAuth（默认已启用）'
-                              : '授权方式: 手动复制 Bot Token（已切换）'}
+                            高级设置（{factorySocketMode ? 'Socket Mode' : '默认 3s HTTP 轮询'} |{' '}
+                            {appFactory.oauthRedirectUri ? '一键 OAuth' : '手动安装'}）
                           </span>
                         </span>
-                        {appFactory.oauthRedirectUri ? (
-                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
-                            一键授权
-                          </span>
-                        ) : (
-                          <span className="text-[10px] text-muted-foreground">手动</span>
-                        )}
                       </button>
                     </CollapsibleTrigger>
                     <CollapsibleContent>
-                      <div className="mt-1.5 space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
-                        <Input
-                          value={factoryUriInput}
-                          onChange={(e) => setFactoryUriInput(e.target.value)}
-                          placeholder={DEFAULT_OAUTH_REDIRECT_URI}
-                          className="font-mono text-[11px]"
-                        />
-                        <div className="flex flex-wrap items-center justify-between gap-1.5">
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            disabled={savingFactory}
-                            onClick={() =>
-                              void handleSaveRedirectUri(appFactory.oauthRedirectUri ? 'manual' : '')
-                            }
+                      <div className="mt-1.5 space-y-2.5 rounded-md border border-border bg-muted/20 p-2.5">
+                        <div className="space-y-1">
+                          <Label>接收消息方式</Label>
+                          <Select
+                            value={factorySocketMode ? 'socket' : 'polling'}
+                            onValueChange={(v) => setFactorySocketMode(v === 'socket')}
                           >
-                            {appFactory.oauthRedirectUri ? '切换为手动复制安装' : '恢复默认一键授权'}
-                          </Button>
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={savingFactory}
-                            onClick={() => void handleSaveRedirectUri()}
-                          >
-                            保存地址
-                          </Button>
+                            <SelectTrigger>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="polling">
+                                HTTP 轮询（推荐，默认 3s，无需额外 App Token）
+                              </SelectItem>
+                              <SelectItem value="socket">Socket Mode 实时长连接</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <Label>OAuth 回调地址</Label>
+                          <Input
+                            value={factoryUriInput}
+                            onChange={(e) => setFactoryUriInput(e.target.value)}
+                            placeholder={DEFAULT_OAUTH_REDIRECT_URI}
+                            className="font-mono text-[11px]"
+                          />
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={savingFactory}
+                              onClick={() =>
+                                void handleSaveRedirectUri(appFactory.oauthRedirectUri ? 'manual' : '')
+                              }
+                            >
+                              {appFactory.oauthRedirectUri ? '切换为手动复制安装' : '恢复默认一键授权'}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={savingFactory}
+                              onClick={() => void handleSaveRedirectUri()}
+                            >
+                              保存地址
+                            </Button>
+                          </div>
                         </div>
                       </div>
                     </CollapsibleContent>
@@ -1718,7 +1878,9 @@ export function ControlChannelDialog({
             <SelectContent>
               {targets.map((t) => (
                 <SelectItem key={t.id} value={t.id}>
-                  #{t.name} {t.isMember ? '(已进群)' : '(未邀进群)'}
+                  {t.kind === 'im'
+                    ? `私聊 @${t.name} (1v1 DM)`
+                    : `#${t.name} ${t.isMember ? '(已进群)' : '(未邀进群)'}`}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -1730,6 +1892,128 @@ export function ControlChannelDialog({
             placeholder="填写频道 ID (如 C01234567)"
             className="font-mono"
           />
+        )}
+
+        {accountId && subscription?.repo && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/25 px-2.5 py-2">
+            <div className="min-w-0 flex-1 text-[11px] text-muted-foreground">
+              推荐为当前仓库启用专属私有频道，互不干扰且支持免 @ 直聊
+            </div>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={creatingPrivateChannel || loadingTargets || !accountId}
+              onClick={() => void handleCreatePrivateChannel()}
+            >
+              {creatingPrivateChannel ? (
+                <>
+                  <Spinner className="h-3 w-3" />
+                  <span>启用中...</span>
+                </>
+              ) : (
+                <>
+                  <Lock className="h-3 w-3" />
+                  <span>
+                    一键启用专属私有频道 (#{previewControlChannelName(subscription.repo)})
+                  </span>
+                </>
+              )}
+            </Button>
+          </div>
+        )}
+
+        {needsInviteSelection && (
+          <div className="space-y-2.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-3">
+            <div className="font-medium text-foreground">
+              创建专属私有频道 #{pendingInviteChannelName || previewControlChannelName(subscription?.repo)} - 选择邀请成员
+            </div>
+
+            {workspaceUsers.length > 0 ? (
+              <div className="max-h-36 space-y-1.5 overflow-y-auto rounded border border-border bg-background p-2">
+                {workspaceUsers.map((u) => {
+                  const uid = String(u.user_id || u.id || '').trim();
+                  if (!uid) return null;
+                  const checked = selectedInviteUserIds.includes(uid);
+                  const label = String(u.display_name || u.real_name || u.name || uid).trim();
+                  return (
+                    <label
+                      key={uid}
+                      className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-muted/50"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const nextChecked = e.target.checked;
+                          setSelectedInviteUserIds((prev) =>
+                            nextChecked
+                              ? Array.from(new Set([...prev, uid]))
+                              : prev.filter((id) => id !== uid)
+                          );
+                        }}
+                        className="h-3.5 w-3.5 accent-primary"
+                      />
+                      <span className="truncate font-medium text-foreground">{label}</span>
+                      <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
+                        {uid}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                未能自动获取工作区成员列表（可能缺少 users:read 权限或尚未同步），可手动填写 Slack User ID 或跳过邀请直接创建。
+              </p>
+            )}
+
+            <div className="space-y-1">
+              <Input
+                value={manualInviteUserIdsInput}
+                onChange={(e) => setManualInviteUserIdsInput(e.target.value)}
+                placeholder="手动填写 Slack User ID (逗号分隔，如 U01234567)"
+                className="font-mono text-[11px]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                disabled={
+                  creatingPrivateChannel ||
+                  (selectedInviteUserIds.length === 0 && splitCsv(manualInviteUserIdsInput).length === 0)
+                }
+                onClick={() => {
+                  const combined = Array.from(
+                    new Set([...selectedInviteUserIds, ...splitCsv(manualInviteUserIdsInput)])
+                  );
+                  void handleCreatePrivateChannel({ inviteUserIds: combined });
+                }}
+              >
+                {creatingPrivateChannel ? '创建中...' : '确认创建并邀请成员'}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={creatingPrivateChannel}
+                onClick={() => void handleCreatePrivateChannel({ skipInvite: true })}
+              >
+                跳过邀请直接创建（稍后手动 /invite）
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={creatingPrivateChannel}
+                onClick={() => setNeedsInviteSelection(false)}
+              >
+                取消
+              </Button>
+            </div>
+          </div>
         )}
 
         {!showManualChannel && selectedTargetObj && !selectedTargetObj.isMember && (
@@ -1769,7 +2053,11 @@ export function ControlChannelDialog({
         <Label>消息唤醒 Control 规则</Label>
         <Select
           value={triggerMode}
-          onValueChange={(v) => setTriggerMode(v as 'mention' | 'keyword' | 'all')}
+          onValueChange={(v) => {
+            const next = v as 'mention' | 'keyword' | 'all';
+            setTriggerMode(next);
+            if (next !== 'all') setRecommendedAllBanner(false);
+          }}
         >
           <SelectTrigger>
             <SelectValue />
@@ -1780,6 +2068,15 @@ export function ControlChannelDialog({
             <SelectItem value="all">频道内所有非机器人自身消息</SelectItem>
           </SelectContent>
         </Select>
+
+        {recommendedAllBanner && triggerMode === 'all' && (
+          <Alert variant="info">
+            <Sparkles />
+            <AlertDescription>
+              已推荐切换为「全部消息（免 @）」：专属私有频道内直接发消息即可唤醒 Control，无需每次 @提及（仍可随时手动切回）。
+            </AlertDescription>
+          </Alert>
+        )}
 
         {triggerMode === 'keyword' && (
           <Input
@@ -2089,7 +2386,12 @@ export function ControlChannelDialog({
 
               {wizardStep === 1 && selectedProvider !== 'none' && renderAccountConnectSection()}
 
-              {wizardStep === 2 && selectedProvider !== 'none' && renderChannelAndRulesSection()}
+              {wizardStep === 2 && selectedProvider !== 'none' && (
+                <div className="space-y-3.5">
+                  {renderScopeGapBanner()}
+                  {renderChannelAndRulesSection()}
+                </div>
+              )}
             </>
           )}
         </div>
