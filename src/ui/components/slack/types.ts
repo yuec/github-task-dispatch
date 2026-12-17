@@ -40,6 +40,15 @@ export interface UpgradeFactoryReauth {
   errorMessage: string;
 }
 
+export interface UpgradeAppMissing {
+  appId: string;
+  installPageUrl: string;
+  addedScopes: string[];
+  errorCode: string;
+  errorMessage: string;
+  refreshTokenSaved: boolean;
+}
+
 export interface WorkspaceUserOption {
   user_id: string;
   id?: string;

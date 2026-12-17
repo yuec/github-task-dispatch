@@ -15,6 +15,7 @@ import type {
   SlackErrorArea,
   SlackSettingsRow,
   SlackTopIssue,
+  UpgradeAppMissing,
   UpgradeFactoryReauth,
   UpgradeManualApp,
   WorkspaceUserOption,
@@ -112,7 +113,9 @@ export function useSlackChannelController({
   const [upgradeManualApp, setUpgradeManualApp] = React.useState<UpgradeManualApp | null>(null);
   const [upgradeFactoryReauth, setUpgradeFactoryReauth] =
     React.useState<UpgradeFactoryReauth | null>(null);
+  const [upgradeAppMissing, setUpgradeAppMissing] = React.useState<UpgradeAppMissing | null>(null);
   const [inlineRefreshTokenInput, setInlineRefreshTokenInput] = React.useState<string>('');
+  const [inlineRefreshTokenError, setInlineRefreshTokenError] = React.useState<string>('');
   const [upgradeBotTokenInput, setUpgradeBotTokenInput] = React.useState<string>('');
   const [joiningChannel, setJoiningChannel] = React.useState<boolean>(false);
   const [copiedInvite, setCopiedInvite] = React.useState<boolean>(false);
@@ -196,7 +199,9 @@ export function useSlackChannelController({
       setCreatedManualApp(null);
       setUpgradeManualApp(null);
       setUpgradeFactoryReauth(null);
+      setUpgradeAppMissing(null);
       setInlineRefreshTokenInput('');
+      setInlineRefreshTokenError('');
       setDuplicateBotAccount(null);
       setNeedsInviteSelection(false);
       setPendingInviteChannelName('');
@@ -263,7 +268,9 @@ export function useSlackChannelController({
     setDuplicateBotAccount(null);
     setUpgradeManualApp(null);
     setUpgradeFactoryReauth(null);
+    setUpgradeAppMissing(null);
     setInlineRefreshTokenInput('');
+    setInlineRefreshTokenError('');
     setUpgradeBotTokenInput('');
     setJoiningChannel(false);
     setCopiedInvite(false);
@@ -473,7 +480,9 @@ export function useSlackChannelController({
     setAppToken('');
     setUpgradeManualApp(null);
     setUpgradeFactoryReauth(null);
+    setUpgradeAppMissing(null);
     setInlineRefreshTokenInput('');
+    setInlineRefreshTokenError('');
     setUpgradeBotTokenInput('');
     setDuplicateBotAccount(null);
     setNeedsInviteSelection(false);
@@ -573,7 +582,9 @@ export function useSlackChannelController({
         setCreatedBotTokenInput('');
         setUpgradeManualApp(null);
         setUpgradeFactoryReauth(null);
+        setUpgradeAppMissing(null);
         setInlineRefreshTokenInput('');
+        setInlineRefreshTokenError('');
         setUpgradeBotTokenInput('');
         setDuplicateBotAccount(null);
         setCredValues({});
@@ -762,12 +773,42 @@ export function useSlackChannelController({
     }
   };
 
+  const handleSaveInlineRefreshToken = async (targetAreaOverride?: SlackErrorArea) => {
+    const cleanToken = inlineRefreshTokenInput.trim();
+    if (!cleanToken) return;
+    const targetArea: SlackErrorArea =
+      targetAreaOverride ||
+      (viewRef.current === 'setup' || editingRef.current === 'channel' ? 'channel' : 'issue');
+    setSavingFactory(true);
+    setInlineRefreshTokenError('');
+    try {
+      const res = await callUiTool('ui_channel_save_app_factory', {
+        provider: 'slack',
+        configRefreshToken: cleanToken,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      setUpgradeFactoryReauth(null);
+      setInlineRefreshTokenInput('');
+      setInlineRefreshTokenError('');
+      setError('issue', '');
+      setError('channel', '');
+      showNotice(targetArea, 'Refresh Token 已更新成功');
+    } catch (err: any) {
+      setInlineRefreshTokenError(
+        err?.message || 'Refresh Token 验证失败，请在 api.slack.com/apps 重新生成后粘贴'
+      );
+    } finally {
+      setSavingFactory(false);
+    }
+  };
+
   const handleUpgradeScopes = async (refreshTokenOverride?: string) => {
     if (!selectedAccount) return;
     const cleanOverride = String(refreshTokenOverride || '').trim();
     const targetArea: SlackErrorArea =
       viewRef.current === 'setup' || editingRef.current === 'channel' ? 'channel' : 'issue';
     setUpgradingScopes(true);
+    setUpgradeAppMissing(null);
     setError('issue', '');
     setError('channel', '');
     try {
@@ -780,6 +821,7 @@ export function useSlackChannelController({
       if (res?.mode === 'factory_reauth_required') {
         setOauthStatus(null);
         setUpgradeManualApp(null);
+        setUpgradeAppMissing(null);
         setError(targetArea, '');
         setUpgradeFactoryReauth({
           appId: res?.appId || selectedAccount.appId || '',
@@ -791,10 +833,45 @@ export function useSlackChannelController({
         });
         return;
       }
+      if (res?.mode === 'app_not_found') {
+        setOauthStatus(null);
+        setUpgradeFactoryReauth(null);
+        setInlineRefreshTokenInput('');
+        setInlineRefreshTokenError('');
+        setUpgradeManualApp(null);
+        setError(targetArea, '');
+        setUpgradeAppMissing({
+          appId: res?.appId || selectedAccount.appId || '',
+          installPageUrl: res?.installPageUrl || '',
+          addedScopes: Array.isArray(res?.addedScopes) ? res.addedScopes : [],
+          errorCode: res?.errorCode || 'app_not_found',
+          errorMessage: res?.errorMessage || 'Slack 应用不存在或当前令牌无权管理',
+          refreshTokenSaved: Boolean(res?.refreshTokenSaved),
+        });
+        if (res?.refreshTokenSaved) {
+          showNotice(targetArea, 'Refresh Token 已更新成功');
+        }
+        return;
+      }
+      if (res?.mode === 'manifest_error') {
+        setOauthStatus(null);
+        setUpgradeFactoryReauth(null);
+        setInlineRefreshTokenInput('');
+        setInlineRefreshTokenError('');
+        setUpgradeManualApp(null);
+        setUpgradeAppMissing(null);
+        if (res?.refreshTokenSaved) {
+          showNotice(targetArea, 'Refresh Token 已更新成功');
+        }
+        setError(targetArea, res?.errorMessage || '自动补全权限失败');
+        return;
+      }
       if (res?.mode === 'oauth' && res?.oauthStatus) {
         setUpgradeFactoryReauth(null);
         setInlineRefreshTokenInput('');
+        setInlineRefreshTokenError('');
         setUpgradeManualApp(null);
+        setUpgradeAppMissing(null);
         setOauthStatus(res.oauthStatus);
         if (!res.browserOpened && res.oauthStatus.authorizeUrl && onOpenExternalUrl) {
           void onOpenExternalUrl(res.oauthStatus.authorizeUrl);
@@ -803,6 +880,9 @@ export function useSlackChannelController({
       } else {
         setUpgradeFactoryReauth(null);
         setInlineRefreshTokenInput('');
+        setInlineRefreshTokenError('');
+        setUpgradeManualApp(null);
+        setUpgradeAppMissing(null);
         setOauthStatus(null);
         setUpgradeManualApp({
           appId: res?.appId || selectedAccount.appId || '',
@@ -1144,6 +1224,7 @@ export function useSlackChannelController({
       effectiveScopeGap ||
       isScopeOauthWaiting ||
       upgradeFactoryReauth ||
+      upgradeAppMissing ||
       upgradeManualApp
     ) {
       return { kind: 'scope', gap: effectiveScopeGap };
@@ -1158,6 +1239,7 @@ export function useSlackChannelController({
     editing,
     view,
     upgradeFactoryReauth,
+    upgradeAppMissing,
     upgradeManualApp,
   ]);
 
@@ -1212,8 +1294,12 @@ export function useSlackChannelController({
     setUpgradeManualApp,
     upgradeFactoryReauth,
     setUpgradeFactoryReauth,
+    upgradeAppMissing,
+    setUpgradeAppMissing,
     inlineRefreshTokenInput,
     setInlineRefreshTokenInput,
+    inlineRefreshTokenError,
+    setInlineRefreshTokenError,
     upgradeBotTokenInput,
     setUpgradeBotTokenInput,
     joiningChannel,
@@ -1280,6 +1366,7 @@ export function useSlackChannelController({
     handleCreateSlackBotApp,
     copyAuthLink,
     handleCancelOAuth,
+    handleSaveInlineRefreshToken,
     handleUpgradeScopes,
     handleJoinChannel,
     handleCreatePrivateChannel,

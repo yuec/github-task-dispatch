@@ -2028,6 +2028,7 @@ registerUiAction(
 
     const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
     const incomingRefreshToken = String(args.configRefreshToken || '').trim();
+    let refreshTokenSaved = false;
     if (incomingRefreshToken) {
       try {
         await saveSlackAppFactory({
@@ -2035,6 +2036,7 @@ registerUiAction(
           cfg,
           configRefreshToken: incomingRefreshToken,
         });
+        refreshTokenSaved = true;
       } catch (err) {
         if (isTerminalSlackRefreshError(err)) {
           const gap = computeSlackScopeGap(acct.scopes);
@@ -2109,6 +2111,50 @@ registerUiAction(
             installPageUrl,
             browserOpened: false,
           },
+        });
+      }
+      const errCode = String(err?.slackError || '').trim();
+      const errMsg = String(err?.message || '自动补全权限失败');
+      const isAppNotFound =
+        errCode === 'app_not_found' ||
+        errCode === 'invalid_app_id' ||
+        /\b(app_not_found|invalid_app_id)\b/i.test(errMsg);
+      if (isAppNotFound) {
+        const gap = computeSlackScopeGap(acct.scopes);
+        const workspaceContext = await detectWorkspaceContext(db, { extra });
+        return jsonToolResponse({
+          mode: 'app_not_found',
+          updated: false,
+          refreshTokenSaved,
+          appId,
+          installPageUrl,
+          addedScopes: gap?.missing || [],
+          browserOpened: false,
+          errorCode: errCode || 'app_not_found',
+          errorMessage: errMsg,
+          state: buildUiState(db, cfg, {
+            currentConversationId: extractCallConversationId(extra),
+            workspaceContext,
+          }),
+        });
+      }
+      if (refreshTokenSaved) {
+        const gap = computeSlackScopeGap(acct.scopes);
+        const workspaceContext = await detectWorkspaceContext(db, { extra });
+        return jsonToolResponse({
+          mode: 'manifest_error',
+          updated: false,
+          refreshTokenSaved: true,
+          appId,
+          installPageUrl,
+          addedScopes: gap?.missing || [],
+          browserOpened: false,
+          errorCode: errCode || 'manifest_error',
+          errorMessage: errMsg,
+          state: buildUiState(db, cfg, {
+            currentConversationId: extractCallConversationId(extra),
+            workspaceContext,
+          }),
         });
       }
       throw err;

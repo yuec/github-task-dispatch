@@ -1238,3 +1238,202 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
     mcpEnv.cleanup();
   }
 });
+
+test('Factory 10: ui_channel_upgrade_slack_scopes preserves saved refresh token on app_not_found / manifest_error and UI decouples recovery cards', async () => {
+  const mcpEnv = makeTempEnv('gtd-mcp-app-missing-');
+  const preloadPath = path.join(mcpEnv.dir, 'mock-app-missing-fetch.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    `
+    globalThis.fetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr.endsWith('/tooling.tokens.rotate')) {
+        const body = String(init?.body || '');
+        if (body.includes('xoxe-1-fresh-recovery')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              token: 'xoxe-mock-fresh-cfg',
+              refresh_token: 'xoxe-1-next-rotated',
+              team_id: 'T_MISS',
+              user_id: 'U_MISS',
+              exp: Math.floor((Date.now() + 3600_000) / 1000),
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, error: 'invalid_refresh_token' }),
+        };
+      }
+      if (urlStr.endsWith('/apps.manifest.export')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        if (body.app_id === 'A_MISSING_01') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: false, error: 'app_not_found' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: false, error: 'access_denied' }),
+        };
+      }
+      throw new Error('Unexpected fetch in Factory 10: ' + urlStr);
+    };
+    `
+  );
+
+  let cfg = normalizeConfig(createDefaultConfig());
+  cfg = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:missing1',
+    provider: 'slack',
+    accountId: 'U_BOT_M1',
+    botId: 'B_BOT_M1',
+    appId: 'A_MISSING_01',
+    scopes: ['channels:read', 'chat:write'],
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:denied1',
+    provider: 'slack',
+    accountId: 'U_BOT_D1',
+    botId: 'B_BOT_D1',
+    appId: 'A_DENIED_01',
+    scopes: ['channels:read', 'chat:write'],
+  }).config;
+  saveConfig(cfg, mcpEnv.cfgPath);
+  setChannelSecret(
+    'chacct:slack:missing1',
+    { botToken: 'xoxb-mock-miss-1', appId: 'A_MISSING_01' },
+    mcpEnv.secretsPath
+  );
+  setChannelSecret(
+    'chacct:slack:denied1',
+    { botToken: 'xoxb-mock-denied-1', appId: 'A_DENIED_01' },
+    mcpEnv.secretsPath
+  );
+
+  const seedExpiredFactory = () => {
+    const db = new DispatchDb(mcpEnv.dbPath);
+    db.setKv(
+      SLACK_APP_FACTORY_ERROR_KV,
+      { code: 'invalid_refresh_token', message: 'Expired token', updatedAt: Date.now() },
+      Date.now()
+    );
+    db.close();
+    setChannelSecret(
+      SLACK_APP_FACTORY_SECRET_KEY,
+      {
+        configToken: 'xoxe-expired-cfg',
+        configRefreshToken: 'xoxe-1-dead-recovery',
+        expiresAt: Date.now() - 10_000,
+        teamId: 'T_MISS',
+      },
+      mcpEnv.secretsPath
+    );
+  };
+
+  seedExpiredFactory();
+  const client = startMcpStdioClient({ dataDir: mcpEnv.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Standalone Refresh Token update succeeds and clears authError even when old App is deleted.
+    const saveRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_app_factory',
+        params: { provider: 'slack', configRefreshToken: 'xoxe-1-fresh-recovery' },
+      },
+    });
+    assert.equal(saveRes.result?.isError, undefined);
+    assert.equal(saveRes.result?.structuredContent?.appFactory?.configured, true);
+    assert.equal(saveRes.result?.structuredContent?.state?.channelAppFactory?.slack?.authError, null);
+
+    // 2. Subsequent scope upgrade hitting app_not_found returns structured app_not_found payload.
+    const missingAfterSaveRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: { accountId: 'chacct:slack:missing1' },
+      },
+    });
+    assert.equal(missingAfterSaveRes.result?.isError, undefined);
+    const missingPayload = missingAfterSaveRes.result?.structuredContent;
+    assert.equal(missingPayload.mode, 'app_not_found');
+    assert.equal(missingPayload.errorCode, 'app_not_found');
+    assert.equal(missingPayload.appId, 'A_MISSING_01');
+    assert.equal(missingPayload.refreshTokenSaved, false);
+    assert.equal(missingPayload.state?.channelAppFactory?.slack?.authError, null);
+
+    // 3. Re-seed expired factory and pass fresh token inline -> returns app_not_found AND refreshTokenSaved=true + cleared authError.
+    seedExpiredFactory();
+    const inlineMissingRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'chacct:slack:missing1',
+          configRefreshToken: 'xoxe-1-fresh-recovery',
+        },
+      },
+    });
+    assert.equal(inlineMissingRes.result?.isError, undefined);
+    const inlineMissingPayload = inlineMissingRes.result?.structuredContent;
+    assert.equal(inlineMissingPayload.mode, 'app_not_found');
+    assert.equal(inlineMissingPayload.refreshTokenSaved, true);
+    assert.equal(inlineMissingPayload.state?.channelAppFactory?.slack?.authError, null);
+
+    // 4. Non-app_not_found manifest failure after inline token save returns manifest_error with fresh state preserved.
+    seedExpiredFactory();
+    const manifestErrRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_upgrade_slack_scopes',
+        params: {
+          accountId: 'chacct:slack:denied1',
+          configRefreshToken: 'xoxe-1-fresh-recovery',
+        },
+      },
+    });
+    assert.equal(manifestErrRes.result?.isError, undefined);
+    const manifestErrPayload = manifestErrRes.result?.structuredContent;
+    assert.equal(manifestErrPayload.mode, 'manifest_error');
+    assert.equal(manifestErrPayload.refreshTokenSaved, true);
+    assert.equal(manifestErrPayload.errorCode, 'access_denied');
+    assert.match(manifestErrPayload.errorMessage, /access_denied/);
+    assert.equal(manifestErrPayload.state?.channelAppFactory?.slack?.authError, null);
+  } finally {
+    await client.close();
+    mcpEnv.cleanup();
+  }
+
+  // Static UI assertions for decoupled Refresh Token card + app_not_found handling + zero U+00B7
+  const ctlSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src/ui/components/slack/useSlackChannelController.ts'),
+    'utf8'
+  );
+  const issueRowSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src/ui/components/slack/IssueRow.tsx'),
+    'utf8'
+  );
+  const permViewSrc = fs.readFileSync(
+    path.join(PROJECT_ROOT, 'src/ui/components/slack/PermissionsUpgradeView.tsx'),
+    'utf8'
+  );
+  assert.ok(ctlSrc.includes('handleSaveInlineRefreshToken'));
+  assert.ok(ctlSrc.includes("res?.mode === 'app_not_found'"));
+  assert.ok(ctlSrc.includes("res?.mode === 'manifest_error'"));
+  assert.ok(issueRowSrc.includes('export function RefreshTokenRecoveryCard'));
+  assert.ok(issueRowSrc.includes('验证并更新 Refresh Token'));
+  assert.ok(permViewSrc.includes('RefreshTokenRecoveryCard'));
+  assert.ok(permViewSrc.includes('needsRefreshTokenFix'));
+  for (const src of [ctlSrc, issueRowSrc, permViewSrc]) {
+    assert.equal(src.includes('\u00b7'), false);
+  }
+});

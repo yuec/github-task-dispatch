@@ -5,6 +5,94 @@ import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import type { SlackChannelController } from './useSlackChannelController';
 
+interface RefreshTokenRecoveryCardProps {
+  ctl: SlackChannelController;
+  area: 'issue' | 'channel';
+  title?: string;
+  onFallbackManual?: () => void;
+}
+
+export function RefreshTokenRecoveryCard({
+  ctl,
+  area,
+  title = '',
+  onFallbackManual,
+}: RefreshTokenRecoveryCardProps) {
+  const reauthErrorText =
+    ctl.inlineRefreshTokenError ||
+    ctl.upgradeFactoryReauth?.errorMessage ||
+    ctl.appFactory?.authError?.message ||
+    'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌';
+
+  return (
+    <div className="space-y-2 rounded-md border border-destructive/35 bg-destructive/5 p-2.5">
+      {title && <div className="text-xs font-medium text-foreground">{title}</div>}
+      <div className="flex items-start gap-2 text-xs font-medium text-destructive">
+        <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+        <span>{reauthErrorText}</span>
+      </div>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        在 api.slack.com/apps 页面底部 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
+      </p>
+      <a
+        href={ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
+        target="_blank"
+        rel="noreferrer"
+        onClick={(e) =>
+          ctl.openHref(e, ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+        }
+        className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+      >
+        <span>前往 api.slack.com/apps 页面底部 Generate Token</span>
+        <ExternalLink className="h-3 w-3" />
+      </a>
+      <Input
+        type="password"
+        value={ctl.inlineRefreshTokenInput}
+        onChange={(e) => {
+          ctl.setInlineRefreshTokenInput(e.target.value);
+          if (ctl.inlineRefreshTokenError) ctl.setInlineRefreshTokenError('');
+        }}
+        placeholder="粘贴新的 Refresh Token (xoxe-1-...)"
+        className="bg-background font-mono"
+      />
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        {onFallbackManual ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={ctl.savingFactory || ctl.upgradingScopes}
+            onClick={onFallbackManual}
+          >
+            <span>改用手动前往 App 后台补充</span>
+          </Button>
+        ) : (
+          <span />
+        )}
+        <Button
+          type="button"
+          size="xs"
+          disabled={ctl.savingFactory || !ctl.inlineRefreshTokenInput.trim()}
+          onClick={() => void ctl.handleSaveInlineRefreshToken(area)}
+        >
+          {ctl.savingFactory ? (
+            <>
+              <Spinner className="h-3 w-3" />
+              <span>验证并更新中...</span>
+            </>
+          ) : (
+            <>
+              <KeyRound className="h-3 w-3" />
+              <span>验证并更新 Refresh Token</span>
+            </>
+          )}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 interface ScopeFixControlsProps {
   ctl: SlackChannelController;
   area: 'issue' | 'channel';
@@ -25,9 +113,11 @@ export function ScopeFixControls({
     (!ctl.upgradeManualApp.appId ||
       ctl.upgradeManualApp.appId === selectedAccount.appId ||
       !selectedAccount.appId);
+  const showAppMissing = !showReauthWaiting && !showManualUpgrade && Boolean(ctl.upgradeAppMissing);
   const showFactoryReauth =
     !showReauthWaiting &&
     !showManualUpgrade &&
+    !showAppMissing &&
     (Boolean(ctl.upgradeFactoryReauth) ||
       (Boolean(ctl.effectiveScopeGap) && Boolean(ctl.appFactory?.authError)));
 
@@ -138,11 +228,60 @@ export function ScopeFixControls({
     );
   }
 
+  if (showAppMissing && ctl.upgradeAppMissing) {
+    const missing = ctl.upgradeAppMissing;
+    const appLabel = missing.appId || selectedAccount.appId || '未知';
+    return (
+      <div className="space-y-2 rounded-md border border-destructive/35 bg-destructive/5 p-2.5">
+        <div className="flex items-start gap-2 text-xs font-medium text-destructive">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            当前机器人关联的 Slack App（{appLabel}）在 Slack 后台已不存在或当前令牌无权访问，无法继续为其补齐权限。
+          </span>
+        </div>
+        {missing.errorMessage && (
+          <div className="font-mono text-[10px] text-muted-foreground">{missing.errorMessage}</div>
+        )}
+        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <Button
+            type="button"
+            size="xs"
+            onClick={() => {
+              ctl.setUpgradeAppMissing(null);
+              if (ctl.view === 'setup') {
+                ctl.setSetupStep(0);
+              } else {
+                ctl.setView('manage');
+                ctl.setEditing('bot');
+              }
+            }}
+          >
+            <span>更换或新建 Bot</span>
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            onClick={() => {
+              ctl.setUpgradeAppMissing(null);
+              ctl.setUpgradeManualApp({
+                appId: missing.appId,
+                installPageUrl: missing.installPageUrl || 'https://api.slack.com/apps',
+                factoryMissing: true,
+                manualReason: 'factory_expired',
+                addedScopes: missing.addedScopes,
+              });
+              ctl.setUpgradeBotTokenInput('');
+            }}
+          >
+            <span>手动粘贴新 Bot Token</span>
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   if (showFactoryReauth) {
-    const reauthErrorText =
-      ctl.upgradeFactoryReauth?.errorMessage ||
-      ctl.appFactory?.authError?.message ||
-      'Slack Refresh Token 无效或已被使用/吊销，请在 api.slack.com/apps 重新生成一对配置令牌';
     const fallbackAppId = ctl.upgradeFactoryReauth?.appId || selectedAccount.appId || '';
     const fallbackInstallUrl =
       ctl.upgradeFactoryReauth?.installPageUrl ||
@@ -152,82 +291,28 @@ export function ScopeFixControls({
       : ctl.effectiveScopeGap?.missing || [];
 
     return (
-      <div className="space-y-2 rounded-md border border-destructive/35 bg-destructive/5 p-2.5">
-        <div className="flex items-start gap-2 text-xs font-medium text-destructive">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{reauthErrorText}</span>
-        </div>
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          在 api.slack.com/apps 页面底部 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
-        </p>
-        <a
-          href={ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
-          target="_blank"
-          rel="noreferrer"
-          onClick={(e) =>
-            ctl.openHref(e, ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+      <RefreshTokenRecoveryCard
+        ctl={ctl}
+        area={area}
+        onFallbackManual={() => {
+          ctl.setUpgradeFactoryReauth(null);
+          ctl.setInlineRefreshTokenError('');
+          ctl.setUpgradeManualApp({
+            appId: fallbackAppId,
+            installPageUrl:
+              fallbackInstallUrl ||
+              ctl.onboarding?.configTokensUrl ||
+              'https://api.slack.com/apps',
+            factoryMissing: true,
+            manualReason: 'factory_expired',
+            addedScopes: fallbackScopes,
+          });
+          ctl.setUpgradeBotTokenInput('');
+          if (fallbackInstallUrl) {
+            ctl.openExternalUrl(fallbackInstallUrl);
           }
-          className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-        >
-          <span>前往 api.slack.com/apps 页面底部 Generate Token</span>
-          <ExternalLink className="h-3 w-3" />
-        </a>
-        <Input
-          type="password"
-          value={ctl.inlineRefreshTokenInput}
-          onChange={(e) => ctl.setInlineRefreshTokenInput(e.target.value)}
-          placeholder="粘贴新的 Refresh Token (xoxe-1-...)"
-          className="bg-background font-mono"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={ctl.upgradingScopes}
-            onClick={() => {
-              ctl.setUpgradeFactoryReauth(null);
-              ctl.setUpgradeManualApp({
-                appId: fallbackAppId,
-                installPageUrl:
-                  fallbackInstallUrl ||
-                  ctl.onboarding?.configTokensUrl ||
-                  'https://api.slack.com/apps',
-                factoryMissing: true,
-                manualReason: 'factory_expired',
-                addedScopes: fallbackScopes,
-              });
-              ctl.setUpgradeBotTokenInput('');
-              if (fallbackInstallUrl) {
-                ctl.openExternalUrl(fallbackInstallUrl);
-              }
-            }}
-          >
-            <span>改用手动前往 App 后台补充</span>
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            disabled={ctl.upgradingScopes || !ctl.inlineRefreshTokenInput.trim()}
-            onClick={() => void ctl.handleUpgradeScopes(ctl.inlineRefreshTokenInput)}
-          >
-            {ctl.upgradingScopes ? (
-              <>
-                <Spinner className="h-3 w-3" />
-                <span>正在验证并补全...</span>
-              </>
-            ) : (
-              <>
-                <KeyRound className="h-3 w-3" />
-                <span>保存并补全权限</span>
-              </>
-            )}
-          </Button>
-        </div>
-        {ctl.notice?.area === area && (
-          <p className="text-[11px] text-emerald-600 dark:text-emerald-400">{ctl.notice.text}</p>
-        )}
-      </div>
+        }}
+      />
     );
   }
 
