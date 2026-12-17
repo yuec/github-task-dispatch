@@ -259,10 +259,12 @@ test('normalizeSlackUser extracts avatar_url and DispatchDb migrates legacy chan
     try {
       const cols = db.conn.prepare('PRAGMA table_info(channel_users)').all().map((c) => c.name);
       assert.ok(cols.includes('avatar_url'));
+      assert.ok(cols.includes('bot_id'));
 
       const legacyRow = db.getChannelUser('acct-1', 'U_LEGACY');
       assert.equal(legacyRow.user_id, 'U_LEGACY');
       assert.equal(legacyRow.avatar_url, '');
+      assert.equal(legacyRow.bot_id, '');
 
       const alice = normalizeSlackUser({
         id: 'U_ALICE',
@@ -275,21 +277,41 @@ test('normalizeSlackUser extracts avatar_url and DispatchDb migrates legacy chan
         is_bot: false,
       });
       assert.equal(alice.avatar_url, 'https://avatars.slack-edge.com/2026/alice_72.png');
+      assert.equal(alice.bot_id, '');
 
-      db.upsertChannelUsers('acct-1', [alice], 2000);
+      const helperBot = normalizeSlackUser({
+        id: 'U_HELPER_BOT',
+        name: 'helper',
+        profile: {
+          display_name: 'Helper',
+          bot_id: 'B_HELPER_99',
+          image_72: 'https://avatars.slack-edge.com/2026/helper_72.png',
+        },
+        is_bot: true,
+      });
+      assert.equal(helperBot.bot_id, 'B_HELPER_99');
+
+      db.upsertChannelUsers('acct-1', [alice, helperBot], 2000);
       assert.equal(db.getChannelUser('acct-1', 'U_ALICE').avatar_url, 'https://avatars.slack-edge.com/2026/alice_72.png');
+      assert.equal(db.getChannelUser('acct-1', 'U_HELPER_BOT').bot_id, 'B_HELPER_99');
 
       const listed = db.listChannelUsers('acct-1', { includeBots: true });
       const foundAlice = listed.find((u) => u.user_id === 'U_ALICE');
+      const foundBot = listed.find((u) => u.user_id === 'U_HELPER_BOT');
       assert.equal(foundAlice?.avatar_url, 'https://avatars.slack-edge.com/2026/alice_72.png');
+      assert.equal(foundBot?.bot_id, 'B_HELPER_99');
 
-      // Re-upserting with empty avatar_url must preserve stored URL.
+      // Re-upserting with empty avatar_url/bot_id must preserve stored values.
       db.upsertChannelUsers(
         'acct-1',
-        [{ id: 'U_ALICE', name: 'alice', display_name: 'Alice Chen', real_name: 'Alice', avatar_url: '', is_bot: false }],
+        [
+          { id: 'U_ALICE', name: 'alice', display_name: 'Alice Chen', real_name: 'Alice', avatar_url: '', is_bot: false },
+          { id: 'U_HELPER_BOT', name: 'helper', display_name: 'Helper', bot_id: '', is_bot: true },
+        ],
         3000
       );
       assert.equal(db.getChannelUser('acct-1', 'U_ALICE').avatar_url, 'https://avatars.slack-edge.com/2026/alice_72.png');
+      assert.equal(db.getChannelUser('acct-1', 'U_HELPER_BOT').bot_id, 'B_HELPER_99');
     } finally {
       db.close();
     }
@@ -442,6 +464,14 @@ test('MCP ui_get_state auto-heals connected Bot avatar and ui_channel_list_messa
             avatar_url: 'https://avatars.slack-edge.com/2026/alice_72.png',
             is_bot: false,
           },
+          {
+            id: 'U_OTHER_BOT',
+            name: 'control_alt',
+            display_name: 'control-bot',
+            real_name: 'Other Control Bot',
+            bot_id: 'B_OTHER_02',
+            is_bot: true,
+          },
         ],
         Date.now()
       );
@@ -528,17 +558,38 @@ globalThis.fetch = async (input) => {
 
     const aliceKnown = (listData.knownUsers || []).find((u) => u.id === 'U_ALICE');
     assert.match(aliceKnown?.avatarDataUrl || '', /^data:image\/png;base64,/);
+
+    // Self-bot must be backfilled with botId, isSelfBot=true, and its cached avatar.
+    const selfKnown = (listData.knownUsers || []).find((u) => u.id === 'U_BOT');
+    assert.equal(selfKnown?.botId, 'B_CTRL_01');
+    assert.equal(selfKnown?.isSelfBot, true);
+    assert.equal(selfKnown?.isBot, true);
+    assert.match(selfKnown?.avatarDataUrl || '', /^data:image\/png;base64,/);
+
+    // Other bots preserve their own bot_id and stay marked isSelfBot=false.
+    const otherKnown = (listData.knownUsers || []).find((u) => u.id === 'U_OTHER_BOT');
+    assert.equal(otherKnown?.botId, 'B_OTHER_02');
+    assert.equal(otherKnown?.isSelfBot, false);
+    assert.equal(otherKnown?.isBot, true);
   } finally {
     if (client) await client.close();
     env.cleanup();
   }
 });
 
-test('UI renders Slack avatar support and Bot ID markers cleanly without middle dot', () => {
+test('UI renders Slack avatar support, Bot ID markers, mention disambiguation, and focused permissions dialog without middle dot', () => {
   const checks = [
     ['src/ui/components/RoleAvatar.tsx', 'imageUrl'],
     ['src/ui/components/slack/SlackChannelDialog.tsx', 'Bot ID'],
+    ['src/ui/components/slack/SlackChannelDialog.tsx', '补齐 Slack Bot 权限'],
+    ['src/ui/components/slack/SlackChannelDialog.tsx', 'PermissionsUpgradeView'],
+    ['src/ui/components/slack/PermissionsUpgradeView.tsx', '当前缺少以下 Slack 权限'],
+    ['src/ui/components/slack/PermissionsUpgradeView.tsx', '处理步骤'],
+    ['src/ui/components/slack/useSlackChannelController.ts', "initialFocus === 'permissions'"],
+    ['src/ui/components/slack/IssueRow.tsx', '补齐缺失权限'],
     ['src/ui/components/slack/BotConnectStep.tsx', 'Bot ID'],
+    ['src/ui/components/ChannelMessageShared.tsx', 'botSuffix'],
+    ['src/ui/components/ChannelMessageShared.tsx', '本插件'],
     ['src/ui/components/ChannelMessagesView.tsx', 'Bot:'],
     ['src/ui/components/RoleDetailSheet.tsx', 'Bot ID'],
     ['src/ui/components/IdentityBar.tsx', 'resolveRoleBotAvatar'],

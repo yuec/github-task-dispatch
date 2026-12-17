@@ -531,31 +531,82 @@ export function ChannelComposer({
 
   const mentionCandidates = React.useMemo(() => {
     const q = mentionQuery.trim().toLowerCase();
+    const labelCounts = new Map<string, number>();
+    for (const u of knownUsers) {
+      const label = (u.displayName || u.name || u.id || '').trim().toLowerCase();
+      if (label) {
+        labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
+      }
+    }
+    const orderedUsers = [
+      ...knownUsers.filter((u) => u.isSelfBot),
+      ...knownUsers.filter((u) => !u.isSelfBot),
+    ];
     const base: Array<{
       key: string;
       label: string;
+      handle: string;
+      botTag: string;
+      botSuffix: string;
+      isSelfBot: boolean;
+      isBot: boolean;
       sub: string;
       insert: string;
       avatarDataUrl?: string;
     }> = [
-      ...knownUsers.map((u) => {
+      ...orderedUsers.map((u) => {
         const label = u.displayName || u.name || u.id;
+        const handle =
+          u.name && u.name.toLowerCase() !== label.toLowerCase() ? `@${u.name}` : '';
+        const isBot = Boolean(u.isBot);
+        const isSelfBot = Boolean(u.isSelfBot);
+        const botTag = isSelfBot ? '本插件 Bot' : isBot ? 'Bot' : '';
+        const botSuffix = isBot ? u.botId || u.id : '';
+        const hasDuplicateLabel = (labelCounts.get(label.trim().toLowerCase()) || 0) > 1;
         return {
           key: u.id,
           label,
-          sub: u.isBot ? 'Bot' : u.name && u.name !== label ? `@${u.name}` : '',
-          insert: label,
+          handle,
+          botTag,
+          botSuffix,
+          isSelfBot,
+          isBot,
+          sub: isBot ? [handle, botTag, botSuffix].filter(Boolean).join(' ') : handle,
+          insert: hasDuplicateLabel && u.name ? u.name : label,
           avatarDataUrl: u.avatarDataUrl || '',
         };
       }),
-      { key: '__here__', label: 'here', sub: '频道在线成员', insert: 'here' },
-      { key: '__channel__', label: 'channel', sub: '频道全体成员', insert: 'channel' },
+      {
+        key: '__here__',
+        label: 'here',
+        handle: '',
+        botTag: '',
+        botSuffix: '',
+        isSelfBot: false,
+        isBot: false,
+        sub: '频道在线成员',
+        insert: 'here',
+      },
+      {
+        key: '__channel__',
+        label: 'channel',
+        handle: '',
+        botTag: '',
+        botSuffix: '',
+        isSelfBot: false,
+        isBot: false,
+        sub: '频道全体成员',
+        insert: 'channel',
+      },
     ];
     return base
       .filter(
         (c) =>
           !q ||
           c.label.toLowerCase().includes(q) ||
+          c.handle.toLowerCase().includes(q) ||
+          c.botSuffix.toLowerCase().includes(q) ||
+          c.botTag.toLowerCase().includes(q) ||
           c.sub.toLowerCase().includes(q)
       )
       .slice(0, 8);
@@ -1015,7 +1066,7 @@ export function ChannelComposer({
           align="start"
           sideOffset={6}
           onOpenAutoFocus={(e) => e.preventDefault()}
-          className="w-60 p-1"
+          className="w-72 p-1"
         >
           <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
             选择要 @提及的对象
@@ -1025,6 +1076,13 @@ export function ChannelComposer({
               <button
                 key={c.key}
                 type="button"
+                title={
+                  c.isBot
+                    ? [`@${c.label}`, c.handle, c.botSuffix ? `Bot ID: ${c.botSuffix}` : '']
+                        .filter(Boolean)
+                        .join(' | ')
+                    : [`@${c.label}`, c.sub].filter(Boolean).join(' | ')
+                }
                 onMouseDown={(e) => {
                   e.preventDefault();
                   applyMentionChoice(c.insert);
@@ -1043,9 +1101,32 @@ export function ChannelComposer({
                     />
                   )}
                   <span className="truncate font-medium">@{c.label}</span>
+                  {c.isBot && c.handle && (
+                    <span className="truncate text-[10px] text-muted-foreground">{c.handle}</span>
+                  )}
                 </span>
-                {c.sub && (
-                  <span className="shrink-0 text-[10px] text-muted-foreground">{c.sub}</span>
+                {c.isBot ? (
+                  <span className="flex shrink-0 items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'rounded px-1 py-0.5 text-[9px] font-medium leading-none',
+                        c.isSelfBot
+                          ? 'bg-primary/12 text-primary'
+                          : 'bg-muted text-muted-foreground'
+                      )}
+                    >
+                      {c.isSelfBot ? '本插件' : 'Bot'}
+                    </span>
+                    {c.botSuffix && (
+                      <span className="font-mono text-[10px] text-muted-foreground">
+                        {c.botSuffix}
+                      </span>
+                    )}
+                  </span>
+                ) : (
+                  c.sub && (
+                    <span className="shrink-0 text-[10px] text-muted-foreground">{c.sub}</span>
+                  )
                 )}
               </button>
             ))}

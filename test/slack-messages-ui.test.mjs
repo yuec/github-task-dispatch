@@ -846,7 +846,11 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     assert.equal(parentMsg.inboxStatus, 'pending');
     assert.equal(parentMsg.attachments.length, 1);
     assert.equal(parentMsg.attachments[0].downloadUrl, undefined);
-    assert.equal(listPayload.knownUsers.length, 1);
+    assert.equal(listPayload.knownUsers.length, 2);
+    assert.ok(listPayload.knownUsers.some((u) => u.id === 'U_ALICE'));
+    assert.ok(
+      listPayload.knownUsers.some((u) => u.id === 'U_BOT' && u.isSelfBot && u.botId === 'B_BOT')
+    );
     assert.ok(listPayload.scopeGap?.missing?.includes('files:write'));
 
     // ui_channel_read_attachment downloads & returns dataUrl + localPath

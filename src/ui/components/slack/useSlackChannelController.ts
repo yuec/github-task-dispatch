@@ -85,7 +85,7 @@ export function useSlackChannelController({
   onClose,
   onSaved,
 }: SlackChannelDialogProps) {
-  const [view, setView] = React.useState<'setup' | 'manage'>('setup');
+  const [view, setView] = React.useState<'setup' | 'manage' | 'permissions'>('setup');
   const [setupStep, setSetupStep] = React.useState<0 | 1>(0);
   const [editing, setEditing] = React.useState<SlackSettingsRow | null>(null);
   const [botMode, setBotMode] = React.useState<'auto' | 'manual'>('auto');
@@ -221,7 +221,13 @@ export function useSlackChannelController({
     const initialMode = initialAcct?.transportMode === 'socket' ? 'socket' : 'polling';
     const initialFocus = latestFocusRef.current;
 
-    setView(isConfigured ? 'manage' : 'setup');
+    setView(
+      isConfigured
+        ? initialFocus === 'permissions'
+          ? 'permissions'
+          : 'manage'
+        : 'setup'
+    );
     setSetupStep(0);
     setEditing(
       isConfigured
@@ -576,14 +582,17 @@ export function useSlackChannelController({
         setAppToken('');
         setCreateTargetScopeMissing('');
         setNeedsInviteSelection(false);
+        const noticeArea: SlackErrorArea =
+          upgradeManualApp || viewRef.current === 'permissions' ? 'issue' : 'bot';
         showNotice(
-          'bot',
+          noticeArea,
           `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`
         );
       }
       return newAcctId;
     } catch (err: any) {
-      const area: SlackErrorArea = upgradeManualApp ? 'issue' : 'bot';
+      const area: SlackErrorArea =
+        upgradeManualApp || viewRef.current === 'permissions' ? 'issue' : 'bot';
       setError(area, err?.message || '凭证校验失败');
       return '';
     } finally {
@@ -1129,7 +1138,8 @@ export function useSlackChannelController({
     if (!showManualChannel && selectedTargetObj && !selectedTargetObj.isMember) {
       return { kind: 'not_member', target: selectedTargetObj };
     }
-    const isScopeOauthWaiting = oauthWaiting && editing !== 'bot' && view === 'manage';
+    const isScopeOauthWaiting =
+      oauthWaiting && editing !== 'bot' && (view === 'manage' || view === 'permissions');
     if (
       effectiveScopeGap ||
       isScopeOauthWaiting ||

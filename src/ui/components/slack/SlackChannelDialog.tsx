@@ -31,6 +31,7 @@ import { AdvancedSettings } from './AdvancedSettings';
 import { BotConnectStep } from './BotConnectStep';
 import { ChannelPickStep } from './ChannelPickStep';
 import { IssueRow } from './IssueRow';
+import { PermissionsUpgradeView } from './PermissionsUpgradeView';
 import { RulesFields } from './RulesFields';
 import type { SlackChannelDialogProps, SlackSettingsRow } from './types';
 import { useSlackChannelController } from './useSlackChannelController';
@@ -79,20 +80,33 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
     }
   };
 
+  const missingScopesCount = ctl.effectiveScopeGap?.missing?.length || 0;
+
   return (
     <Dialog open={Boolean(ctl.subscription)} onOpenChange={(open) => !open && props.onClose()}>
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <div className="flex items-center gap-2 pr-6">
-            <DialogTitle>Slack 沟通渠道</DialogTitle>
-            {ctl.view === 'manage' && ctl.liveHealth?.enabled && (
-              <Badge variant={manageStatusBadgeVariant}>{ctl.liveHealth.statusLabel}</Badge>
+            <DialogTitle>
+              {ctl.view === 'permissions' ? '补齐 Slack Bot 权限' : 'Slack 沟通渠道'}
+            </DialogTitle>
+            {ctl.view === 'permissions' ? (
+              <Badge variant={missingScopesCount > 0 ? 'warning' : 'success'}>
+                {missingScopesCount > 0 ? `缺少 ${missingScopesCount} 项权限` : '权限已齐全'}
+              </Badge>
+            ) : (
+              ctl.view === 'manage' &&
+              ctl.liveHealth?.enabled && (
+                <Badge variant={manageStatusBadgeVariant}>{ctl.liveHealth.statusLabel}</Badge>
+              )
             )}
           </div>
           <DialogDescription>
-            {ctl.view === 'manage'
-              ? 'Control 通过 Slack 与你沟通的方式'
-              : `为「${ctl.subscription?.name}」连接 Slack，在手机上也能与 Control 沟通`}
+            {ctl.view === 'permissions'
+              ? '查看缺失的权限并按指引完成补齐与重新授权'
+              : ctl.view === 'manage'
+                ? 'Control 通过 Slack 与你沟通的方式'
+                : `为「${ctl.subscription?.name}」连接 Slack，在手机上也能与 Control 沟通`}
           </DialogDescription>
         </DialogHeader>
 
@@ -135,6 +149,14 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                 <RulesFields ctl={ctl} showEscalation />
               </div>
             )
+          ) : ctl.view === 'permissions' ? (
+            <PermissionsUpgradeView
+              ctl={ctl}
+              onSwitchToManage={(editRow) => {
+                ctl.setView('manage');
+                ctl.setEditing(editRow || null);
+              }}
+            />
           ) : (
             <div className="space-y-3.5">
               {/* Top Status Summary Card */}
@@ -295,6 +317,20 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
         <DialogFooter className="justify-between">
           <div>
+            {ctl.view === 'permissions' && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  ctl.setView('manage');
+                  ctl.setEditing(null);
+                }}
+              >
+                查看完整渠道设置
+              </Button>
+            )}
+
             {ctl.view === 'manage' && (
               <AlertDialog>
                 <AlertDialogTrigger asChild>
@@ -344,7 +380,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
           </div>
 
           <div className="flex items-center gap-2">
-            {ctl.view === 'manage' ? (
+            {ctl.view === 'manage' || ctl.view === 'permissions' ? (
               <Button type="button" onClick={props.onClose}>
                 完成
               </Button>

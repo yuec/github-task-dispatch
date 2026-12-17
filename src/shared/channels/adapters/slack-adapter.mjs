@@ -258,6 +258,7 @@ export function normalizeSlackUser(u) {
     display_name: displayName,
     real_name: String(u?.real_name || '').trim(),
     avatar_url: avatarUrl,
+    bot_id: String(profile.bot_id || u?.bot_id || '').trim(),
     is_bot: Boolean(u?.is_bot || u?.is_app_user),
   };
 }

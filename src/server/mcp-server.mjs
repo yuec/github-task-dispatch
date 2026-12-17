@@ -2289,16 +2289,46 @@ registerUiAction(
     });
 
     const knownUsers = channelUsers.map((u) => {
-      const rawAvatar = String(u.avatar_url || '').trim();
+      const uid = String(u.user_id || '').trim();
+      const rawBotId = String(u.bot_id || '').trim();
+      const isSelfBot = Boolean(
+        (account?.accountId && uid === account.accountId) ||
+          (account?.botId && rawBotId && rawBotId === account.botId)
+      );
+      const resolvedBotId = rawBotId || (isSelfBot ? String(account?.botId || '').trim() : '');
+      const rawAvatar =
+        String(u.avatar_url || '').trim() ||
+        (isSelfBot ? String(account?.avatarUrl || '').trim() : '');
       return {
-        id: String(u.user_id || '').trim(),
+        id: uid,
         name: String(u.name || '').trim(),
-        displayName: String(u.display_name || u.real_name || u.name || u.user_id || '').trim(),
+        displayName: String(u.display_name || u.real_name || u.name || uid || '').trim(),
         realName: String(u.real_name || '').trim(),
-        avatarDataUrl: (rawAvatar && (avatarDataByUrl.get(rawAvatar) || readCachedAvatarDataUrl(rawAvatar))) || '',
-        isBot: Boolean(u.is_bot),
+        botId: resolvedBotId,
+        isSelfBot,
+        avatarDataUrl:
+          (rawAvatar && (avatarDataByUrl.get(rawAvatar) || readCachedAvatarDataUrl(rawAvatar))) || '',
+        isBot: Boolean(u.is_bot || isSelfBot),
       };
     });
+
+    if (account?.accountId && !knownUsers.some((u) => u.id === account.accountId || u.isSelfBot)) {
+      const selfAvatarUrl = String(account.avatarUrl || '').trim();
+      const selfAvatarDataUrl =
+        (selfAvatarUrl &&
+          (avatarDataByUrl.get(selfAvatarUrl) || readCachedAvatarDataUrl(selfAvatarUrl))) ||
+        '';
+      knownUsers.unshift({
+        id: String(account.accountId).trim(),
+        name: String(account.accountName || 'control').trim(),
+        displayName: String(account.accountName || 'Control').trim(),
+        realName: String(account.accountName || 'Control').trim(),
+        botId: String(account.botId || '').trim(),
+        isSelfBot: true,
+        avatarDataUrl: selfAvatarDataUrl,
+        isBot: true,
+      });
+    }
 
     return jsonToolResponse({
       subscriptionId: sub.id,

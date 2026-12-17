@@ -77,16 +77,28 @@ export function ScopeFixControls({
       <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-2.5">
         <div className="text-[11px] font-medium text-foreground">
           {manual.manualReason === 'factory_expired'
-            ? '请在 Slack App 后台手动添加缺失权限并点击 Reinstall to Workspace，然后粘贴新 Bot Token：'
+            ? 'Config Refresh Token 已失效，请按以下步骤手动完成权限补齐：'
             : manual.factoryMissing
-              ? '尚未配置 App Factory Refresh Token，请手动补充权限后重装：'
-              : 'Manifest 权限已更新，请前往 Slack 重新安装并更新 Bot Token：'}
+              ? '尚未配置 App Factory Refresh Token，请按以下步骤手动完成权限补齐：'
+              : 'Manifest 权限已自动更新，请按以下步骤完成重装并更新 Token：'}
         </div>
-        {manual.factoryMissing && manual.addedScopes.length > 0 && (
-          <div className="font-mono text-[10px] text-muted-foreground">
-            请补充 Bot Token Scopes: {manual.addedScopes.join(', ')}
+        <div className="space-y-0.5 text-[11px] leading-relaxed text-muted-foreground">
+          <div>
+            1. 打开 Slack App 后台
+            {manual.addedScopes.length > 0 && (
+              <span className="ml-1 font-mono text-[10px]">
+                (Bot Token Scopes: {manual.addedScopes.join(', ')})
+              </span>
+            )}
           </div>
-        )}
+          <div>
+            2.{' '}
+            {manual.factoryMissing || manual.manualReason === 'factory_expired'
+              ? '在 OAuth & Permissions 添加上述缺失 Scopes 并点击 Reinstall to Workspace'
+              : '在打开的页面点击 Reinstall to Workspace 确认新权限'}
+          </div>
+          <div>3. 粘贴重新安装后生成的新 Bot Token 并点击右侧「更新」验证</div>
+        </div>
         {manual.installPageUrl && (
           <a
             href={manual.installPageUrl}
@@ -96,7 +108,7 @@ export function ScopeFixControls({
             className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            <span>前往 Slack 点击 Reinstall to Workspace</span>
+            <span>前往 Slack App 后台并点击 Reinstall to Workspace</span>
           </a>
         )}
         <div className="flex items-center gap-1.5">
@@ -283,15 +295,27 @@ export function IssueRow({ ctl }: IssueRowProps) {
           <AlertCircle />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span className="min-w-0 flex-1">{issue.text}</span>
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={!ctl.effectiveChannelId || ctl.testing || ctl.saving}
-              onClick={() => void ctl.handleTestSend()}
-            >
-              {ctl.testing ? '测试中...' : '重新测试'}
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {ctl.effectiveScopeGap && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => ctl.setView('permissions')}
+                >
+                  补齐缺失权限
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={!ctl.effectiveChannelId || ctl.testing || ctl.saving}
+                onClick={() => void ctl.handleTestSend()}
+              >
+                {ctl.testing ? '测试中...' : '重新测试'}
+              </Button>
+            </div>
           </AlertDescription>
         </Alert>
         {ctl.errors.issue && ctl.errors.issue !== issue.text && (

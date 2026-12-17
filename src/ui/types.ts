@@ -399,6 +399,8 @@ export interface ChannelUserItem {
   name: string;
   displayName: string;
   realName: string;
+  botId?: string;
+  isSelfBot?: boolean;
   avatarDataUrl?: string;
   isBot: boolean;
 }
