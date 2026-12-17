@@ -205,13 +205,14 @@ test('buildDispatchPrompt omits Instructions for Worker and Control while preser
   assert.match(customPrompt, /ref: repo=acme\/app number=19 kind=issue sub=sub:custom/);
 });
 
-test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 4 protocol headers', () => {
+test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 4 protocol headers', () => {
   assert.equal(fs.existsSync(path.join(ROOT, 'skills', 'github-task-dispatch')), false);
 
   const expectedSkills = [
     'dispatch-channel',
     'dispatch-tasks',
     'dispatch-setup',
+    'dispatch-roles',
     'dispatch-diagnostics',
   ];
   const actualDirs = fs
@@ -261,6 +262,17 @@ test('plugin splits into 4 valid scenario skills and rules/AGENTS.md covers all 
         `Skill ${skillName} must not expose UI-only tool ${uiOnlyTool}`
       );
     }
+  }
+
+  const setupSkill = skillContents.find((s) => s.skillName === 'dispatch-setup')?.content || '';
+  const rolesSkill = skillContents.find((s) => s.skillName === 'dispatch-roles')?.content || '';
+  for (const needle of ['`open_task_dispatch`', '`repo connect`', '`factory init`']) {
+    assert.equal(setupSkill.includes(needle), true, `dispatch-setup missing ${needle}`);
+    assert.equal(rolesSkill.includes(needle), false, `dispatch-roles should not duplicate ${needle}`);
+  }
+  for (const needle of ['`role upsert`', '`window bind`', '`config update`']) {
+    assert.equal(rolesSkill.includes(needle), true, `dispatch-roles missing ${needle}`);
+    assert.equal(setupSkill.includes(needle), false, `dispatch-setup should not duplicate ${needle}`);
   }
 
   for (const toolName of registeredTools) {
