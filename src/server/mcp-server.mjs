@@ -18,14 +18,18 @@ import {
   deleteChannelSecret,
   discoverSlackBotAppId,
   drainChannelInbox,
+  fetchSlackAvatarDataUrl,
+  fetchSlackBotAvatarUrl,
   findDuplicateSlackAccount,
   getChannelProvider,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  isAllowedSlackAvatarUrl,
   isTerminalSlackRefreshError,
   lacksFileWriteScope,
   listChannelProviders,
   maskSecret,
+  readCachedAvatarDataUrl,
   readControlChannelAttachment,
   readControlChannelHistory,
   resolveEffectiveOAuthRedirectUri,
@@ -128,7 +132,7 @@ const slackOAuthManager = createSlackOAuthSessionManager({
     }
 
     const effectiveAppToken = String(nextSecret.appToken || '').trim();
-    const { config: nextCfg } = upsertChannelAccount(cfg, {
+    const { config: nextCfg, account: savedAccount } = upsertChannelAccount(cfg, {
       id: recordId,
       provider: 'slack',
       label:
@@ -155,16 +159,22 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       hasAppToken: Boolean(effectiveAppToken),
       appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
     });
-    saveConfig(nextCfg);
+    const savedCfg = saveConfig(nextCfg);
 
     try {
       const db = getSharedDb();
-      const syncedUsers = await syncSlackWorkspaceUsers({ botToken: accessToken });
-      if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
-        db.upsertChannelUsers(recordId, syncedUsers);
+      let syncedUsers = [];
+      try {
+        syncedUsers = await syncSlackWorkspaceUsers({ botToken: accessToken });
+        if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
+          db.upsertChannelUsers(recordId, syncedUsers);
+        }
+      } catch {
+        // non-fatal; daemon or message polling retries user sync
       }
+      await syncSlackAccountAvatar(db, savedCfg, savedAccount, accessToken, { syncedUsers });
     } catch {
-      // non-fatal; daemon or message polling retries user sync
+      // non-fatal
     }
 
     return {
@@ -289,6 +299,83 @@ async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
   }
 }
 
+const AVATAR_WARM_TTL_MS = 5 * 60_000;
+const avatarWarmAttemptAt = new Map();
+
+async function syncSlackAccountAvatar(
+  db,
+  cfg,
+  account,
+  botToken,
+  { syncedUsers = [] } = {}
+) {
+  let nextCfg = cfg;
+  let nextAcct = account;
+  if (!account || account.provider !== 'slack') {
+    return { cfg: nextCfg, account: nextAcct, avatarUrl: '' };
+  }
+
+  let candidateUrl = '';
+  if (Array.isArray(syncedUsers) && syncedUsers.length > 0 && account.accountId) {
+    candidateUrl = String(
+      syncedUsers.find((u) => u?.id === account.accountId)?.avatar_url || ''
+    ).trim();
+  }
+  if (!candidateUrl && account.accountId && typeof db?.getChannelUser === 'function') {
+    candidateUrl = String(db.getChannelUser(account.id, account.accountId)?.avatar_url || '').trim();
+  }
+  if (!candidateUrl && botToken) {
+    candidateUrl = await fetchSlackBotAvatarUrl({
+      botToken,
+      botId: account.botId,
+      userId: account.accountId,
+    }).catch(() => '');
+  }
+  if (!candidateUrl && account.avatarUrl && isAllowedSlackAvatarUrl(account.avatarUrl)) {
+    candidateUrl = account.avatarUrl;
+  }
+
+  if (candidateUrl && isAllowedSlackAvatarUrl(candidateUrl)) {
+    if (candidateUrl !== account.avatarUrl) {
+      const latestCfg = loadConfig();
+      const latestAcct =
+        (latestCfg.channelAccounts || []).find((a) => a.id === account.id) || account;
+      const upserted = upsertChannelAccount(latestCfg, {
+        ...latestAcct,
+        avatarUrl: candidateUrl,
+      });
+      nextCfg = saveConfig(upserted.config);
+      nextAcct = upserted.account;
+    }
+    await fetchSlackAvatarDataUrl(candidateUrl).catch(() => '');
+  }
+
+  return { cfg: nextCfg, account: nextAcct, avatarUrl: candidateUrl || nextAcct?.avatarUrl || '' };
+}
+
+async function ensureSlackAccountAvatarsWarm(db, cfg) {
+  let nextCfg = cfg;
+  const nowMs = Date.now();
+  const accounts = (cfg?.channelAccounts || []).filter((a) => a?.provider === 'slack');
+  for (const acct of accounts) {
+    const hasCached = acct.avatarUrl && Boolean(readCachedAvatarDataUrl(acct.avatarUrl));
+    if (hasCached) continue;
+    const lastAttempt = avatarWarmAttemptAt.get(acct.id) || 0;
+    if (nowMs - lastAttempt < AVATAR_WARM_TTL_MS) continue;
+    avatarWarmAttemptAt.set(acct.id, nowMs);
+
+    const secret = getChannelSecret(acct.id);
+    if (!secret?.botToken) continue;
+    try {
+      const res = await syncSlackAccountAvatar(db, nextCfg, acct, secret.botToken);
+      nextCfg = res.cfg;
+    } catch {
+      // non-fatal best-effort warmup
+    }
+  }
+  return nextCfg;
+}
+
 function buildUiState(
   db,
   cfg,
@@ -318,11 +405,19 @@ function buildUiState(
     buildChannelRuntimeSnapshot(db, cfg);
 
   const channelScopeGaps = {};
+  const channelAccountAvatars = {};
   for (const acct of cfg.channelAccounts || []) {
-    if (acct.provider !== 'slack') continue;
-    const gap = computeSlackScopeGap(acct.scopes);
-    if (gap) {
-      channelScopeGaps[acct.id] = gap;
+    if (acct.provider === 'slack') {
+      const gap = computeSlackScopeGap(acct.scopes);
+      if (gap) {
+        channelScopeGaps[acct.id] = gap;
+      }
+    }
+    if (acct.avatarUrl) {
+      const dataUrl = readCachedAvatarDataUrl(acct.avatarUrl);
+      if (dataUrl) {
+        channelAccountAvatars[acct.id] = dataUrl;
+      }
     }
   }
 
@@ -350,6 +445,7 @@ function buildUiState(
     lastBindEvent: db.getKv('last_bind_event', null),
     identifiedWindow: db.getKv('identified_window', null),
     channelProviders: listChannelProviders(),
+    channelAccountAvatars,
     channelCursors,
     channelRuntimeStatus,
     channelInboxSummary,
@@ -429,7 +525,8 @@ server.registerTool(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
+    let cfg = loadConfig();
+    cfg = await ensureSlackAccountAvatarsWarm(db, cfg).catch(() => cfg);
     const workspaceContext = await detectWorkspaceContext(db, {
       workspacePath: args?.workspacePath || '',
       extra,
@@ -483,7 +580,8 @@ server.registerTool(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const cfg = loadConfig();
+    let cfg = loadConfig();
+    cfg = await ensureSlackAccountAvatarsWarm(db, cfg).catch(() => cfg);
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     const convId =
       extractCallConversationId(extra, args?.conversationId) ||
@@ -1182,20 +1280,35 @@ registerUiAction(
       hasAppToken: Boolean(effectiveAppToken),
       appTokenMask: effectiveAppToken ? maskSecret(effectiveAppToken) : '',
     });
-    const saved = saveConfig(nextCfg);
+    let saved = saveConfig(nextCfg);
+    let savedAccount = account;
     if (provider.id === 'slack' && effectiveBotToken) {
+      let syncedUsers = [];
       try {
-        const syncedUsers = await syncSlackWorkspaceUsers({ botToken: effectiveBotToken });
+        syncedUsers = await syncSlackWorkspaceUsers({ botToken: effectiveBotToken });
         if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
           db.upsertChannelUsers(recordId, syncedUsers);
         }
       } catch {
         // non-fatal
       }
+      try {
+        const avatarRes = await syncSlackAccountAvatar(
+          db,
+          saved,
+          savedAccount,
+          effectiveBotToken,
+          { syncedUsers }
+        );
+        saved = avatarRes.cfg;
+        savedAccount = avatarRes.account;
+      } catch {
+        // non-fatal
+      }
     }
     const workspaceContext = await detectWorkspaceContext(db, { extra });
     return jsonToolResponse({
-      account,
+      account: savedAccount,
       verifyResult: {
         accountName: verified.accountName,
         workspaceName: verified.workspaceName,
@@ -1312,6 +1425,11 @@ registerUiAction(
           if (Array.isArray(syncedUsers) && syncedUsers.length > 0) {
             db.upsertChannelUsers(account.id, syncedUsers);
             nonBotUsers = db.listChannelUsers(account.id, { includeBots: false });
+          }
+          if (!account.avatarUrl) {
+            await syncSlackAccountAvatar(db, cfg, account, secret.botToken, { syncedUsers }).catch(
+              () => {}
+            );
           }
         } catch {
           // Catch missing_scope (e.g. users:read) or transient sync errors without crashing
@@ -2058,6 +2176,59 @@ registerUiAction(
       return repoItemCache.get(key);
     };
 
+    const channelUsers = db.listChannelUsers(ch.accountId, { includeBots: true });
+    const userAvatarUrlMap = new Map();
+    for (const u of channelUsers) {
+      const uid = String(u.user_id || '').trim();
+      const rawUrl = String(u.avatar_url || '').trim();
+      if (uid && rawUrl) {
+        userAvatarUrlMap.set(uid, rawUrl);
+      }
+    }
+
+    const rowSelfFlag = (row) =>
+      Boolean(
+        row.direction === 'outbound' ||
+          (account?.accountId && row.sender_id === account.accountId) ||
+          (account?.botId && row.bot_id === account.botId)
+      );
+
+    const resolveSenderRawAvatarUrl = (row, isSelfBot) => {
+      if (isSelfBot) {
+        return (
+          account?.avatarUrl ||
+          (account?.accountId ? userAvatarUrlMap.get(account.accountId) : '') ||
+          (row.sender_id ? userAvatarUrlMap.get(row.sender_id) : '') ||
+          ''
+        );
+      }
+      return row.sender_id ? userAvatarUrlMap.get(row.sender_id) || '' : '';
+    };
+
+    const candidateAvatarUrls = new Set();
+    if (account?.avatarUrl && isAllowedSlackAvatarUrl(account.avatarUrl)) {
+      candidateAvatarUrls.add(account.avatarUrl);
+    }
+    for (const row of rows) {
+      const rawUrl = resolveSenderRawAvatarUrl(row, rowSelfFlag(row));
+      if (rawUrl && isAllowedSlackAvatarUrl(rawUrl)) {
+        candidateAvatarUrls.add(rawUrl);
+      }
+    }
+
+    const avatarDataByUrl = new Map();
+    await Promise.all(
+      Array.from(candidateAvatarUrls)
+        .slice(0, 20)
+        .map(async (u) => {
+          const dataUrl =
+            readCachedAvatarDataUrl(u) || (await fetchSlackAvatarDataUrl(u).catch(() => ''));
+          if (dataUrl) {
+            avatarDataByUrl.set(u, dataUrl);
+          }
+        })
+    );
+
     const messages = rows.map((row) => {
       const effectiveThreadKey = row.thread_id || row.message_id;
       const replyMeta = !row.thread_id ? replyCounts[row.message_id] || null : null;
@@ -2088,11 +2259,9 @@ registerUiAction(
             .filter((a) => a.id)
         : [];
 
-      const isSelfBot = Boolean(
-        row.direction === 'outbound' ||
-          (account?.accountId && row.sender_id === account.accountId) ||
-          (account?.botId && row.bot_id === account.botId)
-      );
+      const isSelfBot = rowSelfFlag(row);
+      const rawAvatar = resolveSenderRawAvatarUrl(row, isSelfBot);
+      const senderAvatarDataUrl = (rawAvatar && avatarDataByUrl.get(rawAvatar)) || '';
 
       return {
         subscription_id: row.subscription_id,
@@ -2102,6 +2271,7 @@ registerUiAction(
         thread_id: row.thread_id || '',
         sender_id: row.sender_id || '',
         sender_name: row.sender_name || row.sender_id || 'unknown',
+        senderAvatarDataUrl,
         bot_id: row.bot_id || '',
         is_bot: Boolean(row.is_bot),
         isSelfBot,
@@ -2118,13 +2288,17 @@ registerUiAction(
       };
     });
 
-    const knownUsers = db.listChannelUsers(ch.accountId, { includeBots: true }).map((u) => ({
-      id: String(u.user_id || '').trim(),
-      name: String(u.name || '').trim(),
-      displayName: String(u.display_name || u.real_name || u.name || u.user_id || '').trim(),
-      realName: String(u.real_name || '').trim(),
-      isBot: Boolean(u.is_bot),
-    }));
+    const knownUsers = channelUsers.map((u) => {
+      const rawAvatar = String(u.avatar_url || '').trim();
+      return {
+        id: String(u.user_id || '').trim(),
+        name: String(u.name || '').trim(),
+        displayName: String(u.display_name || u.real_name || u.name || u.user_id || '').trim(),
+        realName: String(u.real_name || '').trim(),
+        avatarDataUrl: (rawAvatar && (avatarDataByUrl.get(rawAvatar) || readCachedAvatarDataUrl(rawAvatar))) || '',
+        isBot: Boolean(u.is_bot),
+      };
+    });
 
     return jsonToolResponse({
       subscriptionId: sub.id,

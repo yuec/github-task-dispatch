@@ -15,6 +15,8 @@ import {
   findWindowAssignments,
   getControlChannelHealth,
   getRoleReadiness,
+  resolveRoleBotAccount,
+  resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { cn, formatTimeAgo, ROLE_DESC_FALLBACK } from '@/lib/utils';
@@ -52,6 +54,7 @@ interface IdentityBarProps {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccounts?: ChannelAccountConfig[];
+  channelAccountAvatars?: Record<string, string>;
   onIdentify: () => void;
   onSwitchRole: (from: BindWindowTarget | null, to: BindWindowTarget) => Promise<void> | void;
   onUnbind: (target: BindWindowTarget) => Promise<void> | void;
@@ -85,6 +88,7 @@ export function IdentityBar({
   channelCursors = [],
   channelRuntimeStatus = {},
   channelAccounts = [],
+  channelAccountAvatars = {},
   onIdentify,
   onSwitchRole,
   onUnbind,
@@ -137,6 +141,10 @@ export function IdentityBar({
         : null,
     [primary, channelCursors, channelRuntimeStatus, channelAccounts]
   );
+
+  const primaryBotAccount = primary ? resolveRoleBotAccount(primary.sub, channelAccounts) : null;
+  const primaryBotAvatar = primary ? resolveRoleBotAvatar(primary.sub, channelAccountAvatars) : '';
+  const primaryBotIdText = primaryBotAccount?.botId || primaryBotAccount?.accountId || '';
 
   // Expand team members (excluding current window's own assignment)
   const { readyMembers, pendingCount } = React.useMemo(() => {
@@ -328,6 +336,7 @@ export function IdentityBar({
                         role={primary.sub.role}
                         size="lg"
                         status={primaryAvatarStatus}
+                        imageUrl={primaryBotAvatar}
                         label={primary.label}
                       />
                       <div className="min-w-0 flex-1">
@@ -351,7 +360,7 @@ export function IdentityBar({
                                     ? 'text-destructive'
                                     : 'text-foreground/80'
                                 )}
-                                title={`${primaryChannelHealth.providerLabel} ${primaryChannelHealth.channelDisplay} (${primaryChannelHealth.statusLabel})${primaryChannelHealth.errorText ? `: ${primaryChannelHealth.errorText}` : ''}`}
+                                title={`${primaryChannelHealth.providerLabel} ${primaryChannelHealth.channelDisplay} (${primaryChannelHealth.statusLabel})${primaryBotIdText ? ` | Bot ID: ${primaryBotIdText}` : ''}${primaryChannelHealth.errorText ? `: ${primaryChannelHealth.errorText}` : ''}`}
                               >
                                 <span
                                   className={cn(
@@ -528,6 +537,8 @@ export function IdentityBar({
                           ? '当前侧栏认领'
                           : '仅桌面通知';
 
+                    const itemBotAvatar = resolveRoleBotAvatar(item.sub, channelAccountAvatars);
+
                     return (
                       <Popover
                         key={item.key}
@@ -544,6 +555,7 @@ export function IdentityBar({
                               role={item.sub.role}
                               size="md"
                               status="none"
+                              imageUrl={itemBotAvatar}
                               label={item.label}
                             />
                           </button>
@@ -559,6 +571,7 @@ export function IdentityBar({
                               <RoleAvatar
                                 role={item.sub.role}
                                 size="sm"
+                                imageUrl={itemBotAvatar}
                                 label={item.label}
                               />
                               <span className="truncate font-semibold">{item.label}</span>
@@ -580,39 +593,51 @@ export function IdentityBar({
                               channelRuntimeStatus,
                               channelAccounts
                             );
+                            const itemBotId =
+                              itemChHealth.account?.botId ||
+                              itemChHealth.account?.accountId ||
+                              '';
                             return (
-                              <div className="flex items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2 py-1 text-[11px]">
-                                <span className="flex items-center gap-1 text-muted-foreground">
-                                  <MessageCircle className="h-3 w-3 shrink-0" />
-                                  <span>外部渠道</span>
-                                </span>
-                                {itemChHealth.enabled ? (
-                                  <span
-                                    className={cn(
-                                      'flex min-w-0 items-center gap-1 font-medium',
-                                      itemChHealth.healthState === 'error'
-                                        ? 'text-destructive'
-                                        : 'text-foreground'
-                                    )}
-                                  >
+                              <div className="space-y-1">
+                                <div className="flex items-center justify-between gap-2 rounded border border-border bg-muted/30 px-2 py-1 text-[11px]">
+                                  <span className="flex items-center gap-1 text-muted-foreground">
+                                    <MessageCircle className="h-3 w-3 shrink-0" />
+                                    <span>外部渠道</span>
+                                  </span>
+                                  {itemChHealth.enabled ? (
                                     <span
                                       className={cn(
-                                        'h-1.5 w-1.5 shrink-0 rounded-full',
+                                        'flex min-w-0 items-center gap-1 font-medium',
                                         itemChHealth.healthState === 'error'
-                                          ? 'bg-destructive'
-                                          : itemChHealth.healthState === 'reconnecting'
-                                            ? 'bg-amber-500'
-                                            : 'bg-emerald-500'
+                                          ? 'text-destructive'
+                                          : 'text-foreground'
                                       )}
-                                    />
-                                    <span className="truncate font-mono">
-                                      {itemChHealth.healthState === 'error'
-                                        ? '连接异常'
-                                        : itemChHealth.channelDisplay}
+                                    >
+                                      <span
+                                        className={cn(
+                                          'h-1.5 w-1.5 shrink-0 rounded-full',
+                                          itemChHealth.healthState === 'error'
+                                            ? 'bg-destructive'
+                                            : itemChHealth.healthState === 'reconnecting'
+                                              ? 'bg-amber-500'
+                                              : 'bg-emerald-500'
+                                        )}
+                                      />
+                                      <span className="truncate font-mono">
+                                        {itemChHealth.healthState === 'error'
+                                          ? '连接异常'
+                                          : itemChHealth.channelDisplay}
+                                      </span>
                                     </span>
-                                  </span>
-                                ) : (
-                                  <span className="text-muted-foreground">未配置</span>
+                                  ) : (
+                                    <span className="text-muted-foreground">未配置</span>
+                                  )}
+                                </div>
+                                {itemChHealth.enabled && itemChHealth.account && (
+                                  <div className="truncate px-0.5 font-mono text-[10px] text-muted-foreground">
+                                    Slack Bot: @{itemChHealth.account.accountName || itemChHealth.account.label}
+                                    {itemBotId ? ` | ID: ${itemBotId}` : ''}
+                                  </div>
                                 )}
                               </div>
                             );

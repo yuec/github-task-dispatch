@@ -22,6 +22,7 @@ import type {
   TaskItem,
 } from '@/types';
 import { cn } from '@/lib/utils';
+import { RoleAvatar } from '@/components/RoleAvatar';
 import {
   ChannelComposer,
   ChannelMessageRow,
@@ -81,6 +82,7 @@ interface ChannelMessagesViewProps {
   subscriptions: SubscriptionConfig[];
   controlSubscriptionId?: string;
   channelAccounts: ChannelAccountConfig[];
+  channelAccountAvatars?: Record<string, string>;
   channelScopeGaps: Record<string, SlackScopeGap>;
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
@@ -98,6 +100,7 @@ export function ChannelMessagesView({
   subscriptions,
   controlSubscriptionId = '',
   channelAccounts,
+  channelAccountAvatars = {},
   channelScopeGaps,
   inboxItems,
   tasks,
@@ -188,6 +191,11 @@ export function ChannelMessagesView({
     const acctId = selectedSub?.humanChannel?.accountId || '';
     return channelAccounts.find((a) => a.id === acctId) || null;
   }, [channelAccounts, selectedSub]);
+
+  const selfBotAvatarUrl = selectedAccount
+    ? channelAccountAvatars[selectedAccount.id] || ''
+    : '';
+  const selectedBotId = selectedAccount?.botId || selectedAccount?.accountId || '';
 
   const effectiveChannelId =
     channelMeta.channelId || selectedSub?.humanChannel?.channelId || '';
@@ -495,11 +503,31 @@ export function ChannelMessagesView({
             </SelectContent>
           </Select>
         ) : (
-          <Badge variant="outline" className="h-7 gap-1 px-2 text-xs font-medium">
-            <MessageSquare className="h-3 w-3 text-primary" />
+          <Badge variant="outline" className="h-7 gap-1.5 px-2 text-xs font-medium">
+            {selfBotAvatarUrl ? (
+              <RoleAvatar
+                role="control"
+                size="sm"
+                className="h-4 w-4 [&_span]:h-4 [&_span]:w-4"
+                imageUrl={selfBotAvatarUrl}
+                label={selectedAccount?.accountName || 'Bot'}
+              />
+            ) : (
+              <MessageSquare className="h-3 w-3 text-primary" />
+            )}
             <span className="max-w-[140px] truncate">
               #{effectiveChannelName || '未选频道'}
             </span>
+          </Badge>
+        )}
+
+        {selectedBotId && (
+          <Badge
+            variant="outline"
+            className="h-7 max-w-[130px] gap-1 px-2 font-mono text-[10px] font-normal text-muted-foreground"
+            title={`@${selectedAccount?.accountName || 'Bot'} | Bot ID: ${selectedBotId}${effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
+          >
+            <span className="truncate">Bot: {selectedBotId}</span>
           </Badge>
         )}
 
@@ -627,6 +655,7 @@ export function ChannelMessagesView({
                     <ChannelMessageRow
                       key={`${msg.channel_id}::${msg.message_id}`}
                       message={msg}
+                      selfBotAvatarUrl={selfBotAvatarUrl}
                       previews={previews}
                       onLoadAttachment={handleLoadAttachment}
                       onPreviewImage={(att, m) => setLightbox({ att, message: m })}
@@ -677,6 +706,7 @@ export function ChannelMessagesView({
         channelName={activeThread?.channelName || effectiveChannelName}
         threadId={activeThread?.threadId || ''}
         repo={repo}
+        selfBotAvatarUrl={selfBotAvatarUrl}
         knownUsers={knownUsers}
         scopeGap={effectiveScopeGap}
         previews={previews}

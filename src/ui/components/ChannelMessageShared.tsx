@@ -115,6 +115,7 @@ function readFileAsBase64(file: File): Promise<string> {
 
 interface ChannelMessageRowProps {
   message: ChannelMessageItem;
+  selfBotAvatarUrl?: string;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -127,6 +128,7 @@ interface ChannelMessageRowProps {
 
 export function ChannelMessageRow({
   message,
+  selfBotAvatarUrl = '',
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -138,6 +140,15 @@ export function ChannelMessageRow({
 }: ChannelMessageRowProps) {
   const { toast } = useToast();
   const [copiedFileId, setCopiedFileId] = React.useState<string>('');
+  const [avatarImgError, setAvatarImgError] = React.useState(false);
+  const effectiveAvatarUrl = message.isSelfBot
+    ? message.senderAvatarDataUrl || selfBotAvatarUrl
+    : message.senderAvatarDataUrl || '';
+
+  React.useEffect(() => {
+    setAvatarImgError(false);
+  }, [effectiveAvatarUrl]);
+
   const inboxMeta = getInboxBadgeMeta(message.inboxStatus);
   const avatarInitial = (message.sender_name || message.sender_id || '?')
     .replace(/^@+/, '')
@@ -164,7 +175,20 @@ export function ChannelMessageRow({
       )}
     >
       {message.isSelfBot ? (
-        <RoleAvatar role="control" size="sm" className="mt-0.5" label={message.sender_name} />
+        <RoleAvatar
+          role="control"
+          size="sm"
+          className="mt-0.5"
+          imageUrl={effectiveAvatarUrl}
+          label={message.sender_name}
+        />
+      ) : effectiveAvatarUrl && !avatarImgError ? (
+        <img
+          src={effectiveAvatarUrl}
+          alt={message.sender_name}
+          onError={() => setAvatarImgError(true)}
+          className="mt-0.5 h-6 w-6 shrink-0 rounded-full bg-muted object-cover"
+        />
       ) : (
         <span
           className={cn(
@@ -507,7 +531,13 @@ export function ChannelComposer({
 
   const mentionCandidates = React.useMemo(() => {
     const q = mentionQuery.trim().toLowerCase();
-    const base: Array<{ key: string; label: string; sub: string; insert: string }> = [
+    const base: Array<{
+      key: string;
+      label: string;
+      sub: string;
+      insert: string;
+      avatarDataUrl?: string;
+    }> = [
       ...knownUsers.map((u) => {
         const label = u.displayName || u.name || u.id;
         return {
@@ -515,6 +545,7 @@ export function ChannelComposer({
           label,
           sub: u.isBot ? 'Bot' : u.name && u.name !== label ? `@${u.name}` : '',
           insert: label,
+          avatarDataUrl: u.avatarDataUrl || '',
         };
       }),
       { key: '__here__', label: 'here', sub: '频道在线成员', insert: 'here' },
@@ -1003,7 +1034,16 @@ export function ChannelComposer({
                   idx === mentionIdx ? 'bg-accent text-accent-foreground' : 'hover:bg-muted'
                 )}
               >
-                <span className="min-w-0 truncate font-medium">@{c.label}</span>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  {c.avatarDataUrl && (
+                    <img
+                      src={c.avatarDataUrl}
+                      alt=""
+                      className="h-4 w-4 shrink-0 rounded-full object-cover"
+                    />
+                  )}
+                  <span className="truncate font-medium">@{c.label}</span>
+                </span>
                 {c.sub && (
                   <span className="shrink-0 text-[10px] text-muted-foreground">{c.sub}</span>
                 )}
@@ -1024,6 +1064,7 @@ interface ChannelThreadSheetProps {
   channelName: string;
   threadId: string;
   repo: string;
+  selfBotAvatarUrl?: string;
   knownUsers: ChannelUserItem[];
   scopeGap?: SlackScopeGap | null;
   previews: Record<string, ChannelAttachmentPreview>;
@@ -1044,6 +1085,7 @@ export function ChannelThreadSheet({
   channelName,
   threadId,
   repo,
+  selfBotAvatarUrl = '',
   knownUsers: fallbackUsers,
   scopeGap = null,
   previews,
@@ -1190,6 +1232,7 @@ export function ChannelThreadSheet({
                 <ChannelMessageRow
                   key={`${msg.channel_id}::${msg.message_id}`}
                   message={msg}
+                  selfBotAvatarUrl={selfBotAvatarUrl}
                   previews={previews}
                   onLoadAttachment={onLoadAttachment}
                   onPreviewImage={onPreviewImage}

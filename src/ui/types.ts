@@ -62,6 +62,7 @@ export interface ChannelAccountConfig {
   accountName: string;
   installerUserId?: string;
   scopes: string[];
+  avatarUrl?: string;
   tokenMask: string;
   transportMode?: 'polling' | 'socket';
   hasAppToken?: boolean;
@@ -377,6 +378,7 @@ export interface ChannelMessageItem {
   thread_id: string;
   sender_id: string;
   sender_name: string;
+  senderAvatarDataUrl?: string;
   bot_id: string;
   is_bot: boolean;
   isSelfBot: boolean;
@@ -397,6 +399,7 @@ export interface ChannelUserItem {
   name: string;
   displayName: string;
   realName: string;
+  avatarDataUrl?: string;
   isBot: boolean;
 }
 
@@ -471,6 +474,7 @@ export interface AppState {
   lastBindEvent?: BindEventRecord | null;
   identifiedWindow?: { conversationId: string; identifiedAt: number } | null;
   channelProviders?: ChannelProviderMeta[];
+  channelAccountAvatars?: Record<string, string>;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;

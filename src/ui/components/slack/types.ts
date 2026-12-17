@@ -58,6 +58,7 @@ export interface SlackChannelDialogProps {
   subscription: SubscriptionConfig | null;
   providers: ChannelProviderMeta[];
   accounts: ChannelAccountConfig[];
+  accountAvatars?: Record<string, string>;
   appFactory?: SlackAppFactorySummary | null;
   channelScopeGaps?: Record<string, SlackScopeGap>;
   initialOAuthStatus?: SlackOAuthStatus | null;

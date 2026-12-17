@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { Bot, Code2, Compass, ListTree, Plus, Radar, Scale } from 'lucide-react';
 import type { RoleKind } from '@/types';
 import { cn } from '@/lib/utils';
@@ -10,6 +11,7 @@ interface RoleAvatarProps {
   status?: AvatarStatus;
   dashed?: boolean;
   dashedIcon?: 'radar' | 'plus';
+  imageUrl?: string;
   label?: string;
   className?: string;
 }
@@ -65,10 +67,19 @@ export function RoleAvatar({
   status = 'none',
   dashed = false,
   dashedIcon = 'plus',
+  imageUrl = '',
   label,
   className,
 }: RoleAvatarProps) {
   const dims = SIZE_CLASSES[size];
+  const [imgError, setImgError] = React.useState(false);
+
+  React.useEffect(() => {
+    setImgError(false);
+  }, [imageUrl]);
+
+  const showImage = Boolean(imageUrl && !imgError && !dashed);
+
   return (
     <span
       className={cn('relative inline-flex shrink-0 select-none', className)}
@@ -76,14 +87,25 @@ export function RoleAvatar({
     >
       <span
         className={cn(
-          'inline-flex items-center justify-center rounded-full leading-none',
+          'inline-flex items-center justify-center overflow-hidden rounded-full leading-none',
           dims.box,
           dashed
             ? 'border border-dashed border-muted-foreground/50 bg-transparent text-muted-foreground'
-            : ROLE_COLOR_CLASSES[role] || ROLE_COLOR_CLASSES.custom
+            : showImage
+              ? 'bg-muted'
+              : ROLE_COLOR_CLASSES[role] || ROLE_COLOR_CLASSES.custom
         )}
       >
-        {renderRoleIcon(role, dims.icon, dashed, dashedIcon)}
+        {showImage ? (
+          <img
+            src={imageUrl}
+            alt={label || ''}
+            onError={() => setImgError(true)}
+            className="h-full w-full object-cover"
+          />
+        ) : (
+          renderRoleIcon(role, dims.icon, dashed, dashedIcon)
+        )}
       </span>
       {status !== 'none' && (
         <span

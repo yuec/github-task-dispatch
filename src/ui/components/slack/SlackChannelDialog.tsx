@@ -1,4 +1,6 @@
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Unlink } from 'lucide-react';
+import * as React from 'react';
+import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Unlink } from 'lucide-react';
+import { RoleAvatar } from '@/components/RoleAvatar';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -41,6 +43,7 @@ const TRIGGER_LABELS: Record<'all' | 'mention' | 'keyword', string> = {
 
 export function SlackChannelDialog(props: SlackChannelDialogProps) {
   const ctl = useSlackChannelController(props);
+  const [copiedBotId, setCopiedBotId] = React.useState(false);
 
   const manageStatusBadgeVariant =
     ctl.liveHealth?.healthState === 'error'
@@ -51,6 +54,8 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
   const botNameDisplay =
     ctl.selectedAccount?.accountName || ctl.selectedAccount?.label || ctl.accountId || '未选择';
+  const botIdDisplay = ctl.selectedAccount?.botId || ctl.selectedAccount?.accountId || '';
+  const selectedAvatar = ctl.selectedAccount ? ctl.accountAvatars[ctl.selectedAccount.id] || '' : '';
   const workspaceDisplay = ctl.selectedAccount?.workspaceName || 'Slack';
   const channelDisplay =
     ctl.selectedTargetObj?.kind === 'im'
@@ -61,6 +66,17 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
   const toggleRow = (row: SlackSettingsRow) => {
     ctl.setEditing((prev) => (prev === row ? null : row));
+  };
+
+  const handleCopyBotId = async () => {
+    if (!botIdDisplay) return;
+    try {
+      await navigator.clipboard?.writeText(botIdDisplay);
+      setCopiedBotId(true);
+      setTimeout(() => setCopiedBotId(false), 1600);
+    } catch {
+      // ignore clipboard errors
+    }
   };
 
   return (
@@ -122,8 +138,43 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
           ) : (
             <div className="space-y-3.5">
               {/* Top Status Summary Card */}
-              <div className="rounded-lg border border-border bg-muted/25 px-3 py-2.5 text-xs font-medium text-foreground">
-                @{botNameDisplay}（{workspaceDisplay}） → {channelDisplay}
+              <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2.5 text-xs">
+                <RoleAvatar
+                  role="control"
+                  size="md"
+                  imageUrl={selectedAvatar}
+                  label={botNameDisplay}
+                />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="truncate font-medium text-foreground">
+                    @{botNameDisplay}（{workspaceDisplay}） → {channelDisplay}
+                  </div>
+                  {(botIdDisplay || ctl.selectedAccount?.appId) && (
+                    <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
+                      <span className="truncate">
+                        {botIdDisplay ? `Bot ID: ${botIdDisplay}` : ''}
+                        {ctl.selectedAccount?.appId
+                          ? `${botIdDisplay ? ' | ' : ''}App ID: ${ctl.selectedAccount.appId}`
+                          : ''}
+                      </span>
+                      {botIdDisplay && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyBotId()}
+                          aria-label="复制 Bot ID"
+                          title="复制 Bot ID"
+                          className="inline-flex cursor-pointer items-center rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                        >
+                          {copiedBotId ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Single Top Issue or Healthy Test Row */}
@@ -137,6 +188,11 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                     <span className="font-medium text-foreground">机器人</span>
                     <span className="ml-auto truncate text-[11px] text-muted-foreground">
                       @{botNameDisplay}
+                      {ctl.selectedAccount?.botId ? (
+                        <span className="ml-1 font-mono text-[10px]">
+                          ({ctl.selectedAccount.botId})
+                        </span>
+                      ) : null}
                     </span>
                     {ctl.editing === 'bot' ? (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

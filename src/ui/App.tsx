@@ -1247,6 +1247,7 @@ export function App() {
                 subscriptions={activeChannelSubs}
                 controlSubscriptionId={activeControlSubId}
                 channelAccounts={state.config.channelAccounts || []}
+                channelAccountAvatars={state.channelAccountAvatars || {}}
                 channelScopeGaps={state.channelScopeGaps || {}}
                 inboxItems={activeInboxItems}
                 tasks={activeTasks}
@@ -1283,6 +1284,7 @@ export function App() {
           channelCursors={state.channelCursors || []}
           channelRuntimeStatus={state.channelRuntimeStatus || {}}
           channelAccounts={state.config.channelAccounts || []}
+          channelAccountAvatars={state.channelAccountAvatars || {}}
           onIdentify={() => void startIdentifyWindow()}
           onSwitchRole={handleSwitchThisWindowRole}
           onUnbind={handleUnbind}
@@ -1352,6 +1354,7 @@ export function App() {
         subscription={humanChannelSub}
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
+        accountAvatars={state.channelAccountAvatars || {}}
         appFactory={state.channelAppFactory?.slack || null}
         channelScopeGaps={state.channelScopeGaps || {}}
         initialOAuthStatus={state.channelOAuthStatus || null}
@@ -1407,6 +1410,7 @@ export function App() {
         channelCursors={state.channelCursors || []}
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
         channelAccounts={state.config.channelAccounts || []}
+        channelAccountAvatars={state.channelAccountAvatars || {}}
         onBindThisWindow={(to) =>
           thisWindow.convId
             ? handleSwitchWindowMode(to, 'bound', thisWindow.convId)
@@ -1429,6 +1433,8 @@ export function App() {
         conversationTitles={state.conversationTitles || {}}
         bindingWait={bindingWait}
         thisWindowConvId={thisWindow.convId}
+        channelAccounts={state.config.channelAccounts || []}
+        channelAccountAvatars={state.channelAccountAvatars || {}}
         activeTab={detailTab}
         onTabChange={setDetailTab}
         onClose={() => {

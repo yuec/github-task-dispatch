@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isAllowedSlackAvatarUrl } from '../avatar-cache.mjs';
 
 const SLACK_API_BASE = 'https://slack.com/api';
 
@@ -247,14 +248,67 @@ export function normalizeSlackUser(u) {
   const id = String(u?.id || u?.user_id || '').trim();
   const name = String(u?.name || id).trim();
   const displayName = String(profile.display_name || u?.real_name || name || id).trim();
+  const avatarUrl = String(
+    profile.image_72 || profile.image_48 || profile.image_32 || profile.image_192 || ''
+  ).trim();
   return {
     id,
     user_id: id,
     name,
     display_name: displayName,
     real_name: String(u?.real_name || '').trim(),
+    avatar_url: avatarUrl,
     is_bot: Boolean(u?.is_bot || u?.is_app_user),
   };
+}
+
+export async function fetchSlackBotAvatarUrl({
+  botToken,
+  botId = '',
+  userId = '',
+  fetchFn,
+  sleepFn,
+} = {}) {
+  const token = String(botToken || '').trim();
+  const cleanBotId = String(botId || '').trim();
+  const cleanUserId = String(userId || '').trim();
+  if (!token) return '';
+
+  if (cleanBotId) {
+    try {
+      const botRes = await slackApiCall(
+        'bots.info',
+        token,
+        { bot: cleanBotId },
+        { httpMethod: 'GET', retries: 0, timeoutMs: 2500, fetchFn, sleepFn }
+      );
+      const icons = botRes?.bot?.icons || {};
+      const candidate = String(icons.image_72 || icons.image_48 || icons.image_36 || '').trim();
+      if (isAllowedSlackAvatarUrl(candidate)) return candidate;
+    } catch {
+      // Fall back to users.info
+    }
+  }
+
+  if (cleanUserId) {
+    try {
+      const userRes = await slackApiCall(
+        'users.info',
+        token,
+        { user: cleanUserId },
+        { httpMethod: 'GET', retries: 0, timeoutMs: 2500, fetchFn, sleepFn }
+      );
+      const profile = userRes?.user?.profile || {};
+      const candidate = String(
+        profile.image_72 || profile.image_48 || profile.image_32 || profile.image_192 || ''
+      ).trim();
+      if (isAllowedSlackAvatarUrl(candidate)) return candidate;
+    } catch {
+      // Best-effort only
+    }
+  }
+
+  return '';
 }
 
 export function extractSlackMentionUserIds(rawMessages = []) {

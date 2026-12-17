@@ -11,6 +11,7 @@ import {
   buildRoleBindTarget,
   getControlChannelHealth,
   getRoleReadiness,
+  resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { cn } from '@/lib/utils';
@@ -49,6 +50,7 @@ interface TeamSheetProps {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccounts?: ChannelAccountConfig[];
+  channelAccountAvatars?: Record<string, string>;
   onBindThisWindow: (to: BindWindowTarget) => Promise<void> | void;
   onOpenRoleDetail: (sub: SubscriptionConfig) => void;
   onOpenHumanChannel?: (sub: SubscriptionConfig) => void;
@@ -73,6 +75,7 @@ export function TeamSheet({
   channelCursors = [],
   channelRuntimeStatus = {},
   channelAccounts = [],
+  channelAccountAvatars = {},
   onBindThisWindow,
   onOpenRoleDetail,
   onOpenHumanChannel,
@@ -150,6 +153,7 @@ export function TeamSheet({
                         role={sub.role}
                         size="sm"
                         status={toAvatarStatus(readiness.state)}
+                        imageUrl={resolveRoleBotAvatar(sub, channelAccountAvatars)}
                       />
                     </ItemMedia>
 

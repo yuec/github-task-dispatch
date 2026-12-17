@@ -71,6 +71,7 @@ export function useSlackChannelController({
   subscription,
   providers,
   accounts,
+  accountAvatars = {},
   appFactory = null,
   channelScopeGaps = {},
   initialOAuthStatus = null,
@@ -1244,6 +1245,8 @@ export function useSlackChannelController({
     setKeywordsCsv,
     notifyOnEscalation,
     setNotifyOnEscalation,
+
+    accountAvatars,
 
     saving,
     testing,

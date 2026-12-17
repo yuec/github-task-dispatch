@@ -392,3 +392,23 @@ export function getControlChannelHealth(
     account,
   };
 }
+
+export function resolveRoleBotAccount(
+  sub: SubscriptionConfig | null | undefined,
+  accounts: ChannelAccountConfig[] = []
+): ChannelAccountConfig | null {
+  if (!sub || sub.role !== 'control') return null;
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.accountId) return null;
+  return accounts.find((a) => a.id === ch.accountId) || null;
+}
+
+export function resolveRoleBotAvatar(
+  sub: SubscriptionConfig | null | undefined,
+  accountAvatars: Record<string, string> = {}
+): string {
+  if (!sub || sub.role !== 'control') return '';
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.accountId) return '';
+  return accountAvatars?.[ch.accountId] || '';
+}

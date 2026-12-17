@@ -118,6 +118,7 @@ export function normalizeChannelAccountConfig(raw = {}) {
     accountName: String(raw?.accountName || '').trim(),
     installerUserId: String(raw?.installerUserId || '').trim(),
     scopes: normalizeStringArray(raw?.scopes),
+    avatarUrl: String(raw?.avatarUrl || '').trim(),
     tokenMask: String(raw?.tokenMask || '').trim(),
     transportMode,
     hasAppToken: Boolean(raw?.hasAppToken),

@@ -1,4 +1,5 @@
 import { Check, Copy, ExternalLink, KeyRound, Sparkles, Trash2 } from 'lucide-react';
+import { RoleAvatar } from '@/components/RoleAvatar';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -57,12 +58,25 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                   onClick={() => onConnected(a.id)}
                   className={isSelected ? 'bg-primary/5' : ''}
                 >
+                  <RoleAvatar
+                    role="control"
+                    size="sm"
+                    imageUrl={ctl.accountAvatars[a.id]}
+                    label={a.label || a.accountName || a.id}
+                  />
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="truncate font-medium text-foreground">
                       {a.label || a.accountName || a.id}
                     </div>
                     <div className="truncate font-mono text-[11px] text-muted-foreground">
-                      {a.workspaceName || 'Slack'} | {a.tokenMask || a.accountName}
+                      {a.workspaceName || 'Slack'}
+                      {a.botId
+                        ? ` | Bot ID: ${a.botId}`
+                        : a.accountId
+                          ? ` | User ID: ${a.accountId}`
+                          : ''}
+                      {a.appId ? ` | App: ${a.appId}` : ''}
+                      {a.tokenMask ? ` | ${a.tokenMask}` : ''}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">

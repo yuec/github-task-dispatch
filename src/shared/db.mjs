@@ -271,6 +271,7 @@ export class DispatchDb {
         name TEXT DEFAULT '',
         display_name TEXT DEFAULT '',
         real_name TEXT DEFAULT '',
+        avatar_url TEXT DEFAULT '',
         is_bot INTEGER DEFAULT 0,
         updated_at INTEGER DEFAULT 0,
         PRIMARY KEY (account_id, user_id)
@@ -322,6 +323,11 @@ export class DispatchDb {
     }
     if (!ccCols.some((c) => c.name === 'thread_watermarks_json')) {
       this.conn.exec(`ALTER TABLE channel_cursors ADD COLUMN thread_watermarks_json TEXT DEFAULT '{}'`);
+    }
+
+    const cuCols = this.conn.prepare('PRAGMA table_info(channel_users)').all();
+    if (!cuCols.some((c) => c.name === 'avatar_url')) {
+      this.conn.exec(`ALTER TABLE channel_users ADD COLUMN avatar_url TEXT DEFAULT ''`);
     }
   }
 
@@ -1929,12 +1935,13 @@ export class DispatchDb {
     const cleanAcct = String(accountId || '').trim();
     if (!cleanAcct || !Array.isArray(users) || users.length === 0) return 0;
     const stmt = this.conn.prepare(
-      `INSERT INTO channel_users (account_id, user_id, name, display_name, real_name, is_bot, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO channel_users (account_id, user_id, name, display_name, real_name, avatar_url, is_bot, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(account_id, user_id) DO UPDATE SET
          name = excluded.name,
          display_name = excluded.display_name,
          real_name = excluded.real_name,
+         avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE channel_users.avatar_url END,
          is_bot = excluded.is_bot,
          updated_at = excluded.updated_at`
     );
@@ -1950,6 +1957,7 @@ export class DispatchDb {
           String(u?.name || '').trim(),
           String(u?.displayName || u?.display_name || '').trim(),
           String(u?.realName || u?.real_name || '').trim(),
+          String(u?.avatarUrl || u?.avatar_url || '').trim(),
           u?.isBot || u?.is_bot ? 1 : 0,
           Number(nowMs)
         );
@@ -1978,6 +1986,7 @@ export class DispatchDb {
         name: r.name || '',
         display_name: r.display_name || '',
         real_name: r.real_name || '',
+        avatar_url: r.avatar_url || '',
         is_bot: Boolean(r.is_bot),
         updated_at: Number(r.updated_at || 0),
       }));
@@ -1997,6 +2006,7 @@ export class DispatchDb {
       name: r.name || '',
       display_name: r.display_name || '',
       real_name: r.real_name || '',
+      avatar_url: r.avatar_url || '',
       is_bot: Boolean(r.is_bot),
       updated_at: Number(r.updated_at || 0),
     };

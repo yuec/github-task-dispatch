@@ -8,11 +8,14 @@ import {
   TERMINAL_REFRESH_ERRORS,
   createChannelDispatchCoordinator,
   ensureFreshSlackConfigToken,
+  fetchSlackAvatarDataUrl,
+  fetchSlackBotAvatarUrl,
   getChannelSecret,
+  isAllowedSlackAvatarUrl,
   pollControlChannels,
   syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
-import { loadConfig } from '../shared/config.mjs';
+import { loadConfig, saveConfig, upsertChannelAccount } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
@@ -223,6 +226,7 @@ export function createSidecarRunner({
   sleepDriftThresholdMs = 15_000,
   factoryRefreshIntervalMs = 60_000,
   userSyncIntervalMs = 60_000,
+  saveConfigFn = null,
   ensureFreshConfigTokenFn = ensureFreshSlackConfigToken,
   syncWorkspaceUsersFn = syncSlackWorkspaceUsers,
   getChannelSecretFn = getChannelSecret,
@@ -454,6 +458,43 @@ export function createSidecarRunner({
                 db.upsertChannelUsers(acctId, users, nowMs);
               } catch {
                 // ignore DB user cache failure
+              }
+            }
+            const latestCfg = loadConfigFn();
+            const slackAcct = (latestCfg?.channelAccounts || []).find((a) => a.id === acctId);
+            if (slackAcct && slackAcct.provider === 'slack') {
+              const fromUsers = Array.isArray(users)
+                ? users.find((u) => u.id === slackAcct.accountId)?.avatar_url || ''
+                : '';
+              const botAvatarUrl =
+                (isAllowedSlackAvatarUrl(fromUsers) ? fromUsers : '') ||
+                (await fetchSlackBotAvatarUrl({
+                  botToken: secret.botToken,
+                  botId: slackAcct.botId,
+                  userId: slackAcct.accountId,
+                  fetchFn,
+                }).catch(() => ''));
+              if (botAvatarUrl && isAllowedSlackAvatarUrl(botAvatarUrl)) {
+                const canPersist =
+                  typeof saveConfigFn === 'function' ||
+                  loadConfigFn === loadConfig ||
+                  configPath !== getConfigPath();
+                if (botAvatarUrl !== slackAcct.avatarUrl && canPersist) {
+                  try {
+                    const { config: nextCfg } = upsertChannelAccount(latestCfg, {
+                      ...slackAcct,
+                      avatarUrl: botAvatarUrl,
+                    });
+                    if (typeof saveConfigFn === 'function') {
+                      saveConfigFn(nextCfg);
+                    } else {
+                      saveConfig(nextCfg, configPath);
+                    }
+                  } catch {
+                    // non-fatal config avatar save failure
+                  }
+                }
+                await fetchSlackAvatarDataUrl(botAvatarUrl, { fetchFn }).catch(() => '');
               }
             }
           }

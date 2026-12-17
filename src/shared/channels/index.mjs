@@ -59,6 +59,16 @@ export {
 } from './slack-socket.mjs';
 
 export {
+  AVATAR_ALLOWED_MIME,
+  AVATAR_CACHE_MAX_ENTRIES,
+  AVATAR_MAX_BYTES,
+  fetchSlackAvatarDataUrl,
+  getAvatarCacheDir,
+  isAllowedSlackAvatarUrl,
+  readCachedAvatarDataUrl,
+} from './avatar-cache.mjs';
+
+export {
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
   SLACK_APP_LEVEL_SCOPES,
@@ -68,6 +78,7 @@ export {
   compareSlackTs,
   decodeSlackEntities,
   extractSlackMentionUserIds,
+  fetchSlackBotAvatarUrl,
   formatSlackOutgoingMentions,
   normalizeSlackControlChannelName,
   normalizeSlackMsg,

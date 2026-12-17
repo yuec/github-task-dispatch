@@ -3,6 +3,7 @@ import { Cpu, MessageCircle, Monitor } from 'lucide-react';
 import type {
   BindingWaitState,
   BindWindowTarget,
+  ChannelAccountConfig,
   OccupancyItem,
   SubscriptionConfig,
 } from '@/types';
@@ -10,8 +11,11 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   getRoleReadiness,
+  resolveRoleBotAccount,
+  resolveRoleBotAvatar,
 } from '@/lib/status';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
+import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
 import {
   AlertDialog,
@@ -52,6 +56,8 @@ interface RoleDetailSheetProps {
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
   thisWindowConvId?: string;
+  channelAccounts?: ChannelAccountConfig[];
+  channelAccountAvatars?: Record<string, string>;
   activeTab: 'overview' | 'settings';
   onTabChange: (tab: 'overview' | 'settings') => void;
   onClose: () => void;
@@ -69,6 +75,8 @@ export function RoleDetailSheet({
   conversationTitles,
   bindingWait,
   thisWindowConvId = '',
+  channelAccounts = [],
+  channelAccountAvatars = {},
   activeTab,
   onTabChange,
   onClose,
@@ -307,6 +315,9 @@ export function RoleDetailSheet({
                 {sub.role === 'control' && (() => {
                   const ch = sub.humanChannel;
                   const chEnabled = Boolean(ch?.enabled && ch?.provider && ch?.channelId);
+                  const botAccount = resolveRoleBotAccount(sub, channelAccounts);
+                  const botAvatar = resolveRoleBotAvatar(sub, channelAccountAvatars);
+                  const botIdText = botAccount?.botId || botAccount?.accountId || '';
                   const triggerLabel =
                     ch?.triggerMode === 'all'
                       ? '全部消息'
@@ -320,7 +331,16 @@ export function RoleDetailSheet({
                       <ItemGroup>
                         <Item>
                           <ItemMedia>
-                            <MessageCircle className="h-3.5 w-3.5" />
+                            {chEnabled ? (
+                              <RoleAvatar
+                                role="control"
+                                size="sm"
+                                imageUrl={botAvatar}
+                                label={botAccount?.accountName || 'Slack Bot'}
+                              />
+                            ) : (
+                              <MessageCircle className="h-3.5 w-3.5" />
+                            )}
                           </ItemMedia>
                           <ItemContent>
                             {chEnabled && ch ? (
@@ -333,7 +353,15 @@ export function RoleDetailSheet({
                                     {ch.channelName ? `#${ch.channelName}` : ch.channelId}
                                   </span>
                                 </ItemTitle>
-                                <ItemDescription>唤醒方式: {triggerLabel}</ItemDescription>
+                                <ItemDescription>
+                                  <span>唤醒方式: {triggerLabel}</span>
+                                  {botAccount && (
+                                    <span className="block truncate font-mono text-[11px]">
+                                      Bot: @{botAccount.accountName || botAccount.label}
+                                      {botIdText ? ` | Bot ID: ${botIdText}` : ''}
+                                    </span>
+                                  )}
+                                </ItemDescription>
                               </>
                             ) : (
                               <>
