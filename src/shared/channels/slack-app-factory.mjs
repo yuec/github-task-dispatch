@@ -31,6 +31,7 @@ export const SLACK_SCOPE_USES = [
   ['识别工作区成员名字', ['users:read']],
   ['读取消息图片与附件', ['files:read']],
   ['发送图片和文件', ['files:write']],
+  ['显示轻量思考与处理状态', ['assistant:write']],
 ];
 
 export const TERMINAL_REFRESH_ERRORS = new Set([
@@ -906,6 +907,20 @@ export async function addMissingSlackBotScopes({
   }
   if (missing.length > 0) {
     manifest.oauth_config.scopes.bot = [...have, ...missing];
+  }
+  const finalScopes = manifest.oauth_config.scopes.bot;
+  if (finalScopes.includes('assistant:write')) {
+    const existingFeatures =
+      manifest.features && typeof manifest.features === 'object' ? { ...manifest.features } : {};
+    // Slack Manifest strictly forbids setting both agent_view and assistant_view
+    if (!existingFeatures.assistant_view && !existingFeatures.agent_view) {
+      existingFeatures.agent_view = {
+        agent_description:
+          String(manifest?.display_information?.description || '').trim() ||
+          'GitHub Task Dispatch Control channel bridge',
+      };
+    }
+    manifest.features = existingFeatures;
   }
   if (needsRedirect) {
     manifest.oauth_config.redirect_urls = [...existingUrls, cleanRedirect];
