@@ -9,16 +9,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 
 interface AppHeaderProps {
   state: AppState;
-  hasRepos: boolean;
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
   busyMsg: string;
   dispatchToggling?: boolean;
   highlightDispatch?: boolean;
   alertCount: number;
-  onSelectRepo: (repo: string) => void;
-  onOpenConnect: () => void;
   onOpenRepoSettings: () => void;
+  onChangeRepo?: () => void;
   onToggleDispatch: (nextVal: boolean) => void;
   onSyncNow: () => void;
   onOpenActivity: () => void;
@@ -26,31 +24,29 @@ interface AppHeaderProps {
 
 export function AppHeader({
   state,
-  hasRepos,
   activeRepo,
   activeSubs,
   busyMsg,
   dispatchToggling = false,
   highlightDispatch = false,
   alertCount,
-  onSelectRepo,
-  onOpenConnect,
   onOpenRepoSettings,
+  onChangeRepo,
   onToggleDispatch,
   onSyncNow,
   onOpenActivity,
 }: AppHeaderProps) {
+  const hasActiveRepo = Boolean(activeRepo);
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3">
-      {hasRepos ? (
+      {hasActiveRepo ? (
         <RepoSwitcher
           state={state}
           activeRepo={activeRepo}
           activeSubs={activeSubs}
           busy={Boolean(busyMsg)}
-          onSelectRepo={onSelectRepo}
-          onOpenConnect={onOpenConnect}
           onOpenRepoSettings={onOpenRepoSettings}
+          onChangeRepo={onChangeRepo}
           onSyncNow={onSyncNow}
         />
       ) : (
@@ -63,7 +59,7 @@ export function AppHeader({
         </div>
       )}
 
-      {hasRepos && (
+      {hasActiveRepo && (
         <div className="flex shrink-0 items-center gap-1">
           {busyMsg && (
             <Tooltip>

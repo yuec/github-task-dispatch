@@ -5,6 +5,7 @@ import {
   applyDocumentTheme,
   applyHostFonts,
   applyHostStyleVariables,
+  type McpUiHostCapabilities,
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import type {
@@ -39,6 +40,7 @@ import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
 import { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
 import { RoleDetailSheet } from '@/components/RoleDetailSheet';
+import { SessionGateView } from '@/components/SessionGateView';
 import { TaskSheet } from '@/components/TaskSheet';
 import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
@@ -46,13 +48,6 @@ import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
@@ -60,7 +55,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 
 declare const __GTD_VERSION__: string;
 
-const ACTIVE_REPO_STORAGE_KEY = 'gtd.activeRepo';
+function generatePaneNonce(): string {
+  return `pane_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export function App() {
   const { toast } = useToast();
@@ -84,7 +81,7 @@ export function App() {
   const busyMsg = busyOps.length > 0 ? busyOps[busyOps.length - 1].label : '';
 
   // Connect & Repo dialogs
-  const [connectDialogOpen, setConnectDialogOpen] = React.useState<boolean>(false);
+  const [changingRepo, setChangingRepo] = React.useState<boolean>(false);
   const [repoSettingsOpen, setRepoSettingsOpen] = React.useState<boolean>(false);
   const [ghRepos, setGhRepos] = React.useState<GithubRepoSummary[]>([]);
   const [ghReposStatus, setGhReposStatus] = React.useState<'idle' | 'loading' | 'done' | 'error'>('idle');
@@ -107,8 +104,15 @@ export function App() {
   const [bindTarget, setBindTarget] = React.useState<BindWindowTarget | null>(null);
   const [bindPaneUnavailable, setBindPaneUnavailable] = React.useState<boolean>(false);
   const [bindingWait, setBindingWait] = React.useState<BindingWaitState | null>(null);
-  const [identifyWait, setIdentifyWait] = React.useState<{ startedAt: number } | null>(null);
+  const [identifyWait, setIdentifyWait] = React.useState<{ startedAt: number; nonce: string } | null>(null);
+  const [paneIdentifiedConv, setPaneIdentifiedConv] = React.useState<{
+    convId: string;
+    identifiedAt: number;
+  } | null>(null);
   const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
+  const [hostCapabilities, setHostCapabilities] = React.useState<McpUiHostCapabilities | undefined>(
+    undefined
+  );
   const [humanChannelSubId, setHumanChannelSubId] = React.useState<string>('');
   const [humanChannelFocus, setHumanChannelFocus] = React.useState<SlackDialogFocus>('');
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
@@ -141,9 +145,20 @@ export function App() {
   const [dispatchError, setDispatchError] = React.useState<string>('');
 
   const appRef = React.useRef<McpExtApp | null>(null);
+  const stateRef = React.useRef<AppState | null>(null);
+  stateRef.current = state;
   const activeRepoRef = React.useRef<string>('');
   activeRepoRef.current = activeRepo;
-  const applyNextStateRef = React.useRef<(next: AppState) => void>(() => {});
+  const paneNonceRef = React.useRef<string>(generatePaneNonce());
+  const paneIdentifiedConvRef = React.useRef<{ convId: string; identifiedAt: number } | null>(null);
+  paneIdentifiedConvRef.current = paneIdentifiedConv;
+  const verifiedConvIdRef = React.useRef<string>('');
+  const applyNextStateRef = React.useRef<
+    (
+      next: AppState,
+      opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean }
+    ) => void
+  >(() => {});
   const taskReadReqIdRef = React.useRef(0);
   const inspectedTaskKeyRef = React.useRef<{ repo: string; number: number } | null>(null);
   inspectedTaskKeyRef.current = inspectedTaskKey;
@@ -151,17 +166,36 @@ export function App() {
   const callUiTool = React.useCallback(async (name: string, args: Record<string, any> = {}) => {
     const app = appRef.current;
     if (!app) throw new Error('MCP App bridge not connected');
+    const convId = verifiedConvIdRef.current;
+    const identifyNonce = paneNonceRef.current;
     const res =
       name === 'ui_get_state'
-        ? await app.callServerTool({ name: 'ui_get_state', arguments: args })
+        ? await app.callServerTool({
+            name: 'ui_get_state',
+            arguments: {
+              ...args,
+              ...(convId && !args.conversationId ? { conversationId: convId } : {}),
+              ...(identifyNonce && !args.identifyNonce ? { identifyNonce } : {}),
+            },
+          })
         : name.startsWith('ui_channel_')
           ? await app.callServerTool({
               name: 'ui_channel_action',
-              arguments: { action: name, params: args },
+              arguments: {
+                action: name,
+                params: args,
+                ...(convId ? { conversationId: convId } : {}),
+                ...(identifyNonce ? { identifyNonce } : {}),
+              },
             })
           : await app.callServerTool({
               name: 'ui_action',
-              arguments: { action: name, params: args },
+              arguments: {
+                action: name,
+                params: args,
+                ...(convId ? { conversationId: convId } : {}),
+                ...(identifyNonce ? { identifyNonce } : {}),
+              },
             });
     if (res?.isError) {
       const first = res?.content?.[0];
@@ -225,49 +259,87 @@ export function App() {
   }, []);
 
   const applyNextState = React.useCallback(
-    (next: AppState, { allowClearConversationId = false }: { allowClearConversationId?: boolean } = {}) => {
-      setState((prev) => {
-        if (!next) return prev;
-        const resolvedConvId = allowClearConversationId
-          ? next.currentConversationId || ''
-          : next.currentConversationId || prev?.currentConversationId || '';
-        return {
-          ...next,
-          currentConversationId: resolvedConvId,
-        };
-      });
-      let saved = '';
-    try {
-      saved = window.localStorage.getItem(ACTIVE_REPO_STORAGE_KEY) || '';
-    } catch {
-      saved = '';
-    }
-    const resolvedRepo = resolveActiveRepo(next, activeRepoRef.current, saved);
-
-    setActiveRepo(resolvedRepo);
-    if (resolvedRepo) {
-      try {
-        window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, resolvedRepo);
-      } catch {
-        // Ignore storage errors
+    (
+      next: AppState,
+      {
+        allowClearConversationId = false,
+        resetActiveRepo = false,
+      }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean } = {}
+    ) => {
+      if (!next) return;
+      const paneIdentified =
+        next.identifiedSession?.nonce &&
+        next.identifiedSession.nonce === paneNonceRef.current &&
+        next.identifiedSession.conversationId
+          ? {
+              convId: next.identifiedSession.conversationId,
+              identifiedAt: Number(next.identifiedSession.identifiedAt || Date.now()),
+            }
+          : null;
+      if (paneIdentified) {
+        paneIdentifiedConvRef.current = paneIdentified;
+        verifiedConvIdRef.current = paneIdentified.convId;
+        setPaneIdentifiedConv(paneIdentified);
       }
-    }
 
-    if (next.initialFocus?.view === 'logs' || next.initialFocus?.view === 'activity') {
-      setActivitySheetOpen(true);
-    }
+      const prevSnapshot = stateRef.current;
+      const resolvedConvId = allowClearConversationId
+        ? next.currentConversationId || ''
+        : next.currentConversationId ||
+          prevSnapshot?.currentConversationId ||
+          paneIdentified?.convId ||
+          paneIdentifiedConvRef.current?.convId ||
+          '';
 
-    if (next.initialFocus?.subscriptionId) {
-      const targetSub = (next.config.subscriptions || []).find(
-        (s) => s.id === next.initialFocus?.subscriptionId
+      const shouldPreservePrevContext =
+        !next.currentConversationId &&
+        !allowClearConversationId &&
+        Boolean(prevSnapshot?.currentConversationId);
+
+      const mergedNext: AppState = {
+        ...next,
+        currentConversationId: resolvedConvId,
+        workspaceContext:
+          shouldPreservePrevContext && !next.workspaceContext
+            ? prevSnapshot?.workspaceContext || null
+            : next.workspaceContext ?? null,
+        sessionRepo:
+          shouldPreservePrevContext && !next.sessionRepo
+            ? prevSnapshot?.sessionRepo || ''
+            : next.sessionRepo || '',
+      };
+
+      if (resolvedConvId && !verifiedConvIdRef.current) {
+        verifiedConvIdRef.current = resolvedConvId;
+      }
+
+      stateRef.current = mergedNext;
+      setState(mergedNext);
+
+      const resolvedRepo = resolveActiveRepo(
+        mergedNext,
+        resetActiveRepo ? '' : activeRepoRef.current
       );
-      if (targetSub) {
-        setNewRoleDraft(null);
-        setDetailSubId(targetSub.id);
-        setDetailTab('overview');
+      activeRepoRef.current = resolvedRepo;
+      setActiveRepo(resolvedRepo);
+
+      if (mergedNext.initialFocus?.view === 'logs' || mergedNext.initialFocus?.view === 'activity') {
+        setActivitySheetOpen(true);
       }
-    }
-  }, []);
+
+      if (mergedNext.initialFocus?.subscriptionId) {
+        const targetSub = (mergedNext.config.subscriptions || []).find(
+          (s) => s.id === mergedNext.initialFocus?.subscriptionId
+        );
+        if (targetSub) {
+          setNewRoleDraft(null);
+          setDetailSubId(targetSub.id);
+          setDetailTab('overview');
+        }
+      }
+    },
+    []
+  );
 
   applyNextStateRef.current = applyNextState;
 
@@ -303,7 +375,18 @@ export function App() {
         const ctx = app.getHostContext();
         setHostContext(ctx);
         applyHostTheme(ctx);
-        const snapshot = await app.callServerTool({ name: 'ui_get_state', arguments: {} });
+        const caps =
+          typeof app.getHostCapabilities === 'function'
+            ? app.getHostCapabilities()
+            : undefined;
+        setHostCapabilities(caps);
+        const snapshot = await app.callServerTool({
+          name: 'ui_get_state',
+          arguments: {
+            ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
+            ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
+          },
+        });
         const parsed = parseToolResponse<AppState>(snapshot);
         if (parsed?.config) {
           applyNextStateRef.current(parsed);
@@ -326,9 +409,10 @@ export function App() {
   React.useEffect(() => {
     if (!bindingWait) return;
     let cancelled = false;
+    let inFlight = false;
 
     const checkOnce = async () => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
       if (Date.now() - bindingWait.startedAt >= 45_000) {
         setBindingWait(null);
         toast({
@@ -338,10 +422,10 @@ export function App() {
         });
         return;
       }
+      inFlight = true;
       try {
         const next = (await callUiTool('ui_get_state')) as AppState | null;
         if (cancelled || !next?.config) return;
-        applyNextState(next);
 
         const targetSub = next.config.subscriptions.find(
           (s) => s.id === bindingWait.subscriptionId
@@ -360,15 +444,43 @@ export function App() {
 
         if ((currentConvId && currentConvId !== bindingWait.prevConvId) || matchedBindEvent) {
           const finalId = currentConvId || next.lastBindEvent?.conversationId || '';
-          const title = next.conversationTitles?.[finalId] || finalId.slice(0, 8);
+          let finalState = next;
+          if (finalId && !verifiedConvIdRef.current) {
+            const nextIdentified = {
+              convId: finalId,
+              identifiedAt: Number(next.lastBindEvent?.boundAt || Date.now()),
+            };
+            paneIdentifiedConvRef.current = nextIdentified;
+            verifiedConvIdRef.current = finalId;
+            setPaneIdentifiedConv(nextIdentified);
+            try {
+              const fresh = (await callUiTool('ui_get_state', {
+                conversationId: finalId,
+                identifyNonce: paneNonceRef.current,
+              })) as AppState | null;
+              if (!cancelled && fresh?.config) {
+                finalState = fresh;
+              }
+            } catch {
+              // Fall back to already fetched snapshot
+            }
+            if (cancelled) return;
+          }
+          applyNextState(finalState);
+          const title = finalState.conversationTitles?.[finalId] || finalId.slice(0, 8);
           setBindingWait(null);
           toast({
             title: '窗口绑定成功',
             description: `${bindingWait.unitLabel} 已绑定到窗口「${title}」`,
           });
+          return;
         }
+
+        applyNextState(next);
       } catch {
         // ignore transient poll errors while handshake completes
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -385,9 +497,10 @@ export function App() {
   React.useEffect(() => {
     if (!identifyWait) return;
     let cancelled = false;
+    let inFlight = false;
 
     const checkIdentifyOnce = async () => {
-      if (cancelled) return;
+      if (cancelled || inFlight) return;
       if (Date.now() - identifyWait.startedAt >= 45_000) {
         setIdentifyWait(null);
         toast({
@@ -397,23 +510,70 @@ export function App() {
         });
         return;
       }
+      inFlight = true;
       try {
-        const next = (await callUiTool('ui_get_state')) as AppState | null;
+        const next = (await callUiTool('ui_get_state', {
+          identifyNonce: identifyWait.nonce,
+        })) as AppState | null;
         if (cancelled || !next?.config) return;
-        applyNextState(next);
 
+        const ns = next.identifiedSession;
         const iw = next.identifiedWindow;
-        if (iw?.conversationId && Number(iw.identifiedAt || 0) >= identifyWait.startedAt) {
-          const title =
-            next.conversationTitles?.[iw.conversationId] || iw.conversationId.slice(0, 8);
+        const nonceMatch =
+          ns && ns.nonce === identifyWait.nonce && ns.conversationId
+            ? ns.conversationId
+            : '';
+        const legacyMatch =
+          !nonceMatch &&
+          iw?.conversationId &&
+          (!iw.nonce || iw.nonce === identifyWait.nonce) &&
+          Number(iw.identifiedAt || 0) >= identifyWait.startedAt
+            ? iw.conversationId
+            : '';
+        const matchedConvId = nonceMatch || legacyMatch;
+
+        if (matchedConvId) {
+          let finalState = next;
+          try {
+            const fresh = (await callUiTool('ui_get_state', {
+              conversationId: matchedConvId,
+              identifyNonce: identifyWait.nonce,
+            })) as AppState | null;
+            if (!cancelled && fresh?.config) {
+              finalState = fresh;
+            }
+          } catch {
+            // Fall back to already fetched snapshot
+          }
+          if (cancelled) return;
+
+          const nextIdentified = {
+            convId: matchedConvId,
+            identifiedAt: Number((nonceMatch ? ns?.identifiedAt : iw?.identifiedAt) || Date.now()),
+          };
+          paneIdentifiedConvRef.current = nextIdentified;
+          verifiedConvIdRef.current = matchedConvId;
+          setPaneIdentifiedConv(nextIdentified);
+          setChangingRepo(false);
           setIdentifyWait(null);
+          applyNextState(finalState, {
+            allowClearConversationId: true,
+            resetActiveRepo: true,
+          });
+          const title =
+            finalState.conversationTitles?.[matchedConvId] || matchedConvId.slice(0, 8);
           toast({
             title: '已识别本窗口',
             description: `当前对话: ${title}`,
           });
+          return;
         }
+
+        applyNextState(next);
       } catch {
         // ignore transient poll errors while identify completes
+      } finally {
+        inFlight = false;
       }
     };
 
@@ -444,26 +604,75 @@ export function App() {
 
   const repos = state?.config.repos || [];
   const hasRepos = repos.length > 0;
+  const canMessageConversation =
+    hostCapabilities === undefined ? true : Boolean(hostCapabilities?.message);
 
-  const prevConnectOpenRef = React.useRef(false);
-  React.useEffect(() => {
-    const wasOpen = prevConnectOpenRef.current;
-    prevConnectOpenRef.current = connectDialogOpen;
-    if (connectDialogOpen && !wasOpen) {
-      setConnectError('');
-      setGhReposError('');
-      if (ghReposStatus !== 'loading') {
-        setGhReposStatus('idle');
-      }
+  const thisWindow = React.useMemo<ThisWindowInfo>(() => {
+    if (state?.currentConversationId) {
+      return {
+        convId: state.currentConversationId,
+        source:
+          paneIdentifiedConv?.convId === state.currentConversationId ? 'identified' : 'host',
+        identifiedAt:
+          paneIdentifiedConv?.convId === state.currentConversationId
+            ? paneIdentifiedConv.identifiedAt
+            : 0,
+      };
     }
-  }, [connectDialogOpen, ghReposStatus]);
+    const hc = (hostContext || appRef.current?.getHostContext()) as
+      | Record<string, unknown>
+      | undefined;
+    const rawHc = hc?.conversationId ?? hc?.['com.google.antigravity/conversationId'];
+    const fromHostCtx = typeof rawHc === 'string' ? rawHc.trim() : '';
+    if (fromHostCtx) {
+      return { convId: fromHostCtx, source: 'host', identifiedAt: 0 };
+    }
+    if (paneIdentifiedConv?.convId) {
+      return {
+        convId: paneIdentifiedConv.convId,
+        source: 'identified',
+        identifiedAt: paneIdentifiedConv.identifiedAt,
+      };
+    }
+    return { convId: '', source: '', identifiedAt: 0 };
+  }, [state?.currentConversationId, paneIdentifiedConv, hostContext]);
 
+  verifiedConvIdRef.current = thisWindow.convId;
+
+  const showConnectView = Boolean(thisWindow.convId) && (!activeRepo || changingRepo);
+  const showRepoWorkspace = Boolean(activeRepo) && !changingRepo;
+
+  const prevShowConnectRef = React.useRef<boolean>(false);
   React.useEffect(() => {
     if (!state) return;
-    if ((!hasRepos || connectDialogOpen) && ghReposStatus === 'idle') {
+    const entering = showConnectView && !prevShowConnectRef.current;
+    prevShowConnectRef.current = showConnectView;
+    if (showConnectView && (ghReposStatus === 'idle' || (entering && ghReposStatus === 'error'))) {
       void refreshGithubRepos();
     }
-  }, [state, hasRepos, connectDialogOpen, ghReposStatus, refreshGithubRepos]);
+  }, [state, showConnectView, ghReposStatus, refreshGithubRepos]);
+
+  const prevActiveRepoRef = React.useRef<string>('');
+  React.useEffect(() => {
+    const prev = prevActiveRepoRef.current;
+    prevActiveRepoRef.current = activeRepo;
+    if (prev && prev !== activeRepo) {
+      setDetailSubId('');
+      setNewRoleDraft(null);
+      setHumanChannelSubId('');
+      setHumanChannelFocus('');
+      setInspectedTaskKey(null);
+      setFallbackTask(null);
+      setTeamSheetOpen(false);
+      setActivitySheetOpen(false);
+      setRepoSettingsOpen(false);
+      setBindTarget(null);
+      setBindPaneUnavailable(false);
+      setRequestedThread(null);
+      setFactoryInitRepo('');
+      setMainTab('tasks');
+    }
+  }, [activeRepo]);
 
   const activeRepoConfig = React.useMemo(
     () => repos.find((r) => r.repo === activeRepo) || null,
@@ -524,22 +733,22 @@ export function App() {
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
     if (!detailSubId) return null;
-    return (state?.config.subscriptions || []).find((s) => s.id === detailSubId) || null;
-  }, [newRoleDraft, detailSubId, state]);
+    return activeSubs.find((s) => s.id === detailSubId) || null;
+  }, [newRoleDraft, detailSubId, activeSubs]);
 
   const humanChannelSub = React.useMemo(() => {
     if (!humanChannelSubId) return null;
-    return (state?.config.subscriptions || []).find((s) => s.id === humanChannelSubId) || null;
-  }, [humanChannelSubId, state]);
+    return activeSubs.find((s) => s.id === humanChannelSubId) || null;
+  }, [humanChannelSubId, activeSubs]);
 
   const inspectedTask = React.useMemo(() => {
-    if (!inspectedTaskKey) return null;
+    if (!inspectedTaskKey || inspectedTaskKey.repo !== activeRepo) return null;
     return (
-      (state?.tasks || []).find(
+      activeTasks.find(
         (t) => t.repo === inspectedTaskKey.repo && t.number === inspectedTaskKey.number
       ) || fallbackTask
     );
-  }, [inspectedTaskKey, state, fallbackTask]);
+  }, [inspectedTaskKey, activeRepo, activeTasks, fallbackTask]);
 
   const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
     if (!inspectedTask) return null;
@@ -557,20 +766,118 @@ export function App() {
     return activeReadyChannelSubs.length === 0 ? matches[0] || null : null;
   }, [inspectedTask, state?.taskChannelThreads, activeReadyChannelSubs]);
 
-  const handleSelectRepo = React.useCallback(
-    (repo: string) => {
-      setActiveRepo(repo);
+  const handleConnectRepo = React.useCallback(
+    async (repo: string, localPath?: string) => {
+      setErrorMsg('');
+      setConnectError('');
+      setConnectingRepo(repo);
       try {
-        window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
-      } catch {
-        // Ignore
-      }
-      if (repo) {
-        void callUiTool('ui_set_active_repo', { repo }).catch(() => {});
+        const res = await callUiTool('ui_connect_repo', {
+          repo,
+          ...(localPath ? { localPath } : {}),
+        });
+        const targetRepo = res?.connectResult?.repo?.repo || res?.state?.sessionRepo || repo;
+        if (res?.state) {
+          applyNextState(res.state as AppState);
+        } else {
+          await refreshState();
+        }
+        activeRepoRef.current = targetRepo;
+        setActiveRepo(targetRepo);
+        setChangingRepo(false);
+        toast({ title: '仓库已接入', description: targetRepo });
+      } catch (err: any) {
+        const msg = err?.message || '接入仓库失败';
+        setConnectError(msg);
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '接入失败', description: msg });
+      } finally {
+        setConnectingRepo('');
       }
     },
-    [callUiTool]
+    [callUiTool, applyNextState, refreshState, toast]
   );
+
+  const handleLinkExistingRepo = React.useCallback(
+    async (repo: string) => {
+      setErrorMsg('');
+      setConnectError('');
+      setConnectingRepo(repo);
+      try {
+        const res = await callUiTool('ui_bind_conversation_repo', { repo });
+        const targetRepo = res?.sessionRepo || res?.state?.sessionRepo || repo;
+        if (res?.state) {
+          applyNextState(res.state as AppState);
+        } else {
+          await refreshState();
+        }
+        activeRepoRef.current = targetRepo;
+        setActiveRepo(targetRepo);
+        setChangingRepo(false);
+        toast({ title: '已关联到当前对话', description: targetRepo });
+      } catch (err: any) {
+        const msg = err?.message || '关联仓库失败';
+        setConnectError(msg);
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '关联失败', description: msg });
+      } finally {
+        setConnectingRepo('');
+      }
+    },
+    [callUiTool, applyNextState, refreshState, toast]
+  );
+
+  const handleChangeConversationRepo = React.useCallback(async () => {
+    if (!thisWindow.convId) return;
+    setErrorMsg('');
+    setConnectError('');
+    const opId = beginBusy('切换仓库...');
+    try {
+      const res = await callUiTool('ui_unbind_conversation_repo', {});
+      setDetailSubId('');
+      setNewRoleDraft(null);
+      setHumanChannelSubId('');
+      setHumanChannelFocus('');
+      setInspectedTaskKey(null);
+      setFallbackTask(null);
+      setTeamSheetOpen(false);
+      setActivitySheetOpen(false);
+      setRepoSettingsOpen(false);
+      setBindTarget(null);
+      setBindPaneUnavailable(false);
+      setRequestedThread(null);
+      setFactoryInitRepo('');
+      if (res?.state) {
+        applyNextState(res.state as AppState, { resetActiveRepo: true });
+      } else {
+        await refreshState();
+      }
+      setChangingRepo(true);
+    } catch (err: any) {
+      const msg = err?.message || '解除当前对话仓库关联失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '操作失败', description: msg });
+    } finally {
+      endBusy(opId);
+    }
+  }, [thisWindow.convId, beginBusy, endBusy, callUiTool, applyNextState, refreshState, toast]);
+
+  const handleApplySimplePreset = React.useCallback(async () => {
+    if (!activeRepo) return;
+    setErrorMsg('');
+    const opId = beginBusy('套用模板中...');
+    try {
+      const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
+      if (res?.state) applyNextState(res.state as AppState);
+      toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
+    } catch (err: any) {
+      const msg = err?.message || '应用极简模式失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '应用失败', description: msg });
+    } finally {
+      endBusy(opId);
+    }
+  }, [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]);
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
@@ -625,81 +932,6 @@ export function App() {
       endBusy(opId);
     }
   }, [beginBusy, endBusy, callUiTool, activeRepo, applyNextState, toast]);
-
-  const handleConnectRepo = React.useCallback(
-    async (repo: string, localPath?: string) => {
-      setErrorMsg('');
-      setConnectError('');
-      setConnectingRepo(repo);
-      try {
-        const res = await callUiTool('ui_connect_repo', {
-          repo,
-          ...(localPath ? { localPath } : {}),
-        });
-        if (res?.state) {
-          applyNextState(res.state as AppState);
-        } else {
-          await refreshState();
-        }
-        setActiveRepo(repo);
-        try {
-          window.localStorage.setItem(ACTIVE_REPO_STORAGE_KEY, repo);
-        } catch {
-          // Ignore
-        }
-        setConnectDialogOpen(false);
-        toast({ title: '仓库已接入', description: repo });
-      } catch (err: any) {
-        const msg = err?.message || '接入仓库失败';
-        setConnectError(msg);
-        setErrorMsg(msg);
-        toast({ variant: 'destructive', title: '接入失败', description: msg });
-      } finally {
-        setConnectingRepo('');
-      }
-    },
-    [callUiTool, applyNextState, refreshState, toast]
-  );
-
-  const handleApplySimplePreset = React.useCallback(async () => {
-    if (!activeRepo) return;
-    setErrorMsg('');
-    const opId = beginBusy('套用模板中...');
-    try {
-      const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
-      if (res?.state) applyNextState(res.state as AppState);
-      toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
-    } catch (err: any) {
-      const msg = err?.message || '应用极简模式失败';
-      setErrorMsg(msg);
-      toast({ variant: 'destructive', title: '应用失败', description: msg });
-    } finally {
-      endBusy(opId);
-    }
-  }, [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]);
-
-  const thisWindow = React.useMemo<ThisWindowInfo>(() => {
-    if (state?.currentConversationId) {
-      return { convId: state.currentConversationId, source: 'host', identifiedAt: 0 };
-    }
-    const hc = (hostContext || appRef.current?.getHostContext()) as
-      | Record<string, unknown>
-      | undefined;
-    const rawHc = hc?.conversationId ?? hc?.['com.google.antigravity/conversationId'];
-    const fromHostCtx = typeof rawHc === 'string' ? rawHc.trim() : '';
-    if (fromHostCtx) {
-      return { convId: fromHostCtx, source: 'host', identifiedAt: 0 };
-    }
-    const iw = state?.identifiedWindow;
-    if (iw?.conversationId) {
-      return {
-        convId: iw.conversationId,
-        source: 'identified',
-        identifiedAt: Number(iw.identifiedAt || 0),
-      };
-    }
-    return { convId: '', source: '', identifiedAt: 0 };
-  }, [state?.currentConversationId, state?.identifiedWindow, hostContext]);
 
   const thisWindowHasRole = React.useMemo(
     () => findWindowAssignments(state?.config.subscriptions || [], thisWindow.convId).length > 0,
@@ -841,16 +1073,18 @@ export function App() {
       return;
     }
     try {
+      const nonce = generatePaneNonce();
+      paneNonceRef.current = nonce;
       const identifyText = [
         '[GitHub Task Dispatch Identify] 请识别当前 Antigravity 对话窗口。',
-        '请立即执行：`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window identify`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已识别即可（不要发评论到 GitHub）。',
+        `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window identify --nonce ${JSON.stringify(nonce)}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已识别即可（不要发评论到 GitHub）。`,
       ].join('\n');
       const sendRes = await app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text: identifyText }],
       });
       if (!sendRes?.isError) {
-        setIdentifyWait({ startedAt: Date.now() });
+        setIdentifyWait({ startedAt: Date.now(), nonce });
         toast({
           title: '已向当前对话发送识别指令',
           description: '等待当前对话自动上报身份...',
@@ -870,7 +1104,7 @@ export function App() {
   const startBindCurrentHandshake = React.useCallback(
     async (target: BindWindowTarget) => {
       setErrorMsg('');
-      if (thisWindow.source === 'host' && thisWindow.convId) {
+      if ((thisWindow.source === 'host' || thisWindow.source === 'identified') && thisWindow.convId) {
         await handleSwitchWindowMode(target, 'bound', thisWindow.convId);
         return;
       }
@@ -878,9 +1112,10 @@ export function App() {
       const app = appRef.current;
       if (app) {
         try {
+          const nonce = paneNonceRef.current;
           const handshakeText = [
             `[GitHub Task Dispatch Bind] 请将当前 Antigravity 对话绑定为 ${target.label} 的接收窗口。`,
-            `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window bind --sub ${JSON.stringify(target.subscriptionId)}${target.memberId ? ` --member ${JSON.stringify(target.memberId)}` : ''}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
+            `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window bind --sub ${JSON.stringify(target.subscriptionId)}${target.memberId ? ` --member ${JSON.stringify(target.memberId)}` : ''} --nonce ${JSON.stringify(nonce)}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
           ].join('\n');
           const sendRes = await app.sendMessage({
             role: 'user',
@@ -1301,6 +1536,7 @@ export function App() {
       try {
         const res = await callUiTool('ui_delete_repo', { repo });
         if (res?.state) applyNextState(res.state as AppState);
+        setChangingRepo(false);
         setRepoSettingsOpen(false);
         toast({ title: '已移除仓库接入', description: repo });
       } catch (err: any) {
@@ -1497,18 +1733,16 @@ export function App() {
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <AppHeader
         state={state}
-        hasRepos={hasRepos}
-        activeRepo={activeRepo}
+        activeRepo={showRepoWorkspace ? activeRepo : ''}
         activeSubs={activeSubs}
         busyMsg={busyMsg}
         dispatchToggling={dispatchToggling}
         highlightDispatch={
-          hasRepos && activeSubs.length > 0 && setupProgress.nextAction?.kind === 'enable_dispatch'
+          showRepoWorkspace && activeSubs.length > 0 && setupProgress.nextAction?.kind === 'enable_dispatch'
         }
         alertCount={alertCount}
-        onSelectRepo={handleSelectRepo}
-        onOpenConnect={() => setConnectDialogOpen(true)}
         onOpenRepoSettings={() => setRepoSettingsOpen(true)}
+        onChangeRepo={thisWindow.convId ? () => void handleChangeConversationRepo() : undefined}
         onToggleDispatch={handleToggleDispatch}
         onSyncNow={handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
@@ -1534,7 +1768,7 @@ export function App() {
         </div>
       )}
 
-      {errorMsg && (
+      {errorMsg && showRepoWorkspace && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
@@ -1551,7 +1785,7 @@ export function App() {
         </div>
       )}
 
-      {hasRepos && activeRepo && state.factoryConfigDrift?.[activeRepo]?.hasUpdate && (
+      {showRepoWorkspace && state.factoryConfigDrift?.[activeRepo]?.hasUpdate && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
           <span className="min-w-0 flex-1 truncate">
             检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签
@@ -1583,7 +1817,7 @@ export function App() {
         </div>
       )}
 
-      {hasRepos && activeSubs.length > 0 && (
+      {showRepoWorkspace && activeSubs.length > 0 && (
         <NextStepCard
           subscriptions={activeSubs}
           dispatchEnabled={state.config.dispatchEnabled}
@@ -1602,22 +1836,78 @@ export function App() {
       )}
 
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!hasRepos ? (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <div className="mx-auto w-full max-w-lg p-3">
-              <ConnectRepoView
-                repos={repos}
-                workspaceContext={state.workspaceContext}
-                ghRepos={ghRepos}
-                ghReposLoading={ghReposLoading}
-                connectingRepo={connectingRepo}
-                errorMsg={connectError || ghReposError}
-                onRefreshGithubRepos={refreshGithubRepos}
-                onConnectRepo={handleConnectRepo}
-                isFirstRun
-              />
+        {!showRepoWorkspace && !thisWindow.convId ? (
+          <SessionGateView
+            mode={canMessageConversation ? 'needs_identify' : 'global_isolated'}
+            identifying={Boolean(identifyWait)}
+            errorMsg={errorMsg}
+            onIdentify={() => void startIdentifyWindow()}
+            onCancelIdentify={() => setIdentifyWait(null)}
+          />
+        ) : showConnectView ? (
+          <>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="mx-auto w-full max-w-lg p-3">
+                <ConnectRepoView
+                  repos={repos}
+                  workspaceContext={state.workspaceContext}
+                  ghRepos={ghRepos}
+                  ghReposLoading={ghReposLoading}
+                  connectingRepo={connectingRepo}
+                  errorMsg={connectError || ghReposError || errorMsg}
+                  onRefreshGithubRepos={refreshGithubRepos}
+                  onConnectRepo={handleConnectRepo}
+                  onLinkExistingRepo={(repo) => void handleLinkExistingRepo(repo)}
+                  sessionIsolated
+                  isFirstRun={!hasRepos}
+                />
+              </div>
             </div>
-          </div>
+            <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-muted/25 px-3 py-2 text-[11px]">
+              <span className="min-w-0 truncate text-muted-foreground">
+                当前对话: {state.conversationTitles?.[thisWindow.convId] || thisWindow.convId.slice(0, 8)}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                {changingRepo && activeRepo && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setChangingRepo(false)}
+                    className="shrink-0"
+                  >
+                    返回 {activeRepo}
+                  </Button>
+                )}
+                {identifyWait ? (
+                  <>
+                    <Button type="button" size="xs" variant="ghost" disabled className="shrink-0">
+                      识别中...
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setIdentifyWait(null)}
+                      className="shrink-0"
+                    >
+                      取消
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => void startIdentifyWindow()}
+                    className="shrink-0"
+                  >
+                    重新识别
+                  </Button>
+                )}
+              </div>
+            </footer>
+          </>
         ) : activeSubs.length === 0 ? (
           <div className="min-h-0 flex-1 overflow-y-auto">
             <div className="mx-auto w-full max-w-lg p-3">
@@ -1737,7 +2027,7 @@ export function App() {
         )}
       </main>
 
-      {hasRepos && activeSubs.length > 0 && (
+      {showRepoWorkspace && activeSubs.length > 0 && (
         <IdentityBar
           thisWindow={thisWindow}
           subscriptions={activeSubs}
@@ -1760,31 +2050,6 @@ export function App() {
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
-
-      {/* Connect New Repo Dialog */}
-      <Dialog open={connectDialogOpen} onOpenChange={setConnectDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>接入新仓库</DialogTitle>
-            <DialogDescription>
-              搜索 GitHub 仓库或直接输入 owner/repo 建立监听。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex-1 overflow-y-auto p-4">
-            <ConnectRepoView
-              repos={repos}
-              workspaceContext={state.workspaceContext}
-              ghRepos={ghRepos}
-              ghReposLoading={ghReposLoading}
-              connectingRepo={connectingRepo}
-              errorMsg={connectError || ghReposError}
-              onRefreshGithubRepos={refreshGithubRepos}
-              onConnectRepo={handleConnectRepo}
-              isFirstRun={false}
-            />
-          </div>
-        </DialogContent>
-      </Dialog>
 
       {/* Repo Settings Dialog */}
       <RepoSettingsDialog
@@ -1912,7 +2177,7 @@ export function App() {
       {/* Role Detail & Settings Sheet */}
       <RoleDetailSheet
         sub={detailSub}
-        repos={repos.map((r) => r.repo)}
+        repos={activeRepo ? [activeRepo] : []}
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={bindingWait}

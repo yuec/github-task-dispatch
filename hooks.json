@@ -14,6 +14,18 @@
         "command": "node ./scripts/workspace-hook.mjs",
         "timeout": 5
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*open_task_dispatch|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/workspace-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

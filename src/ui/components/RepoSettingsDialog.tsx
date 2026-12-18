@@ -317,68 +317,6 @@ export function RepoSettingsDialog({
                 </Button>
               </div>
             </div>
-
-            <div className="space-y-2 rounded-lg border border-border p-3">
-              <div className="space-y-0.5">
-                <div className="font-medium">标签与流程同步</div>
-                <div className="text-[11px] text-muted-foreground">
-                  只增不删地补齐工作流与自定义角色所需标签，不覆盖仓库现有标签配色
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  disabled={syncingLabels || importingFactory}
-                  onClick={() => void handleSyncLabels()}
-                >
-                  <Tag className="h-3 w-3" />
-                  <span>{syncingLabels ? '同步中...' : '同步缺失标签'}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  disabled={importingFactory || syncingLabels}
-                  onClick={() => void handleImportFactoryNow()}
-                >
-                  <RefreshCw className={`h-3 w-3 ${importingFactory ? 'animate-spin' : ''}`} />
-                  <span>{importingFactory ? '导入中...' : '同步 Factory 配置'}</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={loadingWorkflow}
-                  onClick={() => void handleToggleWorkflowTemplate()}
-                >
-                  <FileCode2 className="h-3 w-3" />
-                  <span>{workflowTemplate ? '收起 CI 模板' : '导出 CI 同步模板'}</span>
-                </Button>
-              </div>
-              {workflowTemplate && (
-                <div className="space-y-1.5 rounded border border-border bg-muted/30 p-2">
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="truncate font-mono text-muted-foreground">
-                      {workflowTemplate.path}
-                    </span>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => void handleCopyWorkflow()}
-                    >
-                      {copiedWorkflow ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                      <span>{copiedWorkflow ? '已复制' : '复制 YAML'}</span>
-                    </Button>
-                  </div>
-                  <pre className="max-h-36 overflow-auto rounded bg-background p-2 font-mono text-[10px] leading-relaxed text-foreground">
-                    {workflowTemplate.yaml}
-                  </pre>
-                </div>
-              )}
-            </div>
           </div>
 
           <div className="space-y-2">

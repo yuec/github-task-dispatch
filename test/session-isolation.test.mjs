@@ -1,0 +1,1778 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import {
+  getIdentifyNonceResult,
+  getConversationRepoBinding,
+  getConversationWorkspace,
+  recordConversationWorkspace,
+  recordIdentifyNonce,
+} from '../src/shared/operations.mjs';
+import { executeWorkspaceHook, extractHookPayload } from '../scripts/workspace-hook.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function makeTempEnv(prefix = 'gtd-session-iso-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const cfgPath = path.join(dir, 'config.json');
+  const dbPath = path.join(dir, 'dispatch.db');
+  return {
+    dir,
+    cfgPath,
+    dbPath,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function makeFakeGitRepo(repoDir, remoteUrl, { withFactory = false } = {}) {
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, '.git', 'config'),
+    `[remote "origin"]\n\turl = ${remoteUrl}\n`,
+    'utf8'
+  );
+  if (withFactory) {
+    fs.mkdirSync(path.join(repoDir, 'factory'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'factory', 'config.json'), '{}', 'utf8');
+  }
+}
+
+function makeSub(repo, unit, role, overrides = {}) {
+  const slug = repo.replace('/', '__');
+  return {
+    id: overrides.id || `sub:${slug}:${unit.toLowerCase()}`,
+    repo,
+    name: overrides.name || unit,
+    description: overrides.description || `${unit} role`,
+    unit,
+    role,
+    enabled: overrides.enabled !== false,
+    routeMode: overrides.routeMode || 'per-role',
+    conversationId: overrides.conversationId ?? '',
+    maxConcurrent: overrides.maxConcurrent ?? 1,
+    model: 'inherit',
+    fallbackModels: ['flash'],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      matchAllOpen: false,
+      allLabels: [],
+      anyLabels: [],
+      excludeLabels: [],
+      wakeAgentIds: [],
+      watchMentions: [],
+      allowSelfWakeMarkers: true,
+      respectLeases: false,
+      bestOf2Enabled: false,
+      bestOf2Slots: [],
+      ...(overrides.rules || {}),
+    },
+    poolMembers: overrides.poolMembers || [],
+  };
+}
+
+function startMcpStdioClient({ dataDir, extraEnv = {}, capabilities = {}, onServerRequest = null }) {
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const env = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+    GTD_NO_SIDECAR_AUTOSTART: '1',
+    ...extraEnv,
+  };
+  if (!Object.prototype.hasOwnProperty.call(extraEnv, 'ANTIGRAVITY_CONVERSATION_ID')) {
+    delete env.ANTIGRAVITY_CONVERSATION_ID;
+  }
+  const child = spawn(process.execPath, [serverPath], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.id !== undefined && msg.method && typeof onServerRequest === 'function') {
+        Promise.resolve(onServerRequest(msg))
+          .then((result) => {
+            child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`);
+          })
+          .catch((err) => {
+            child.stdin.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                error: { code: -32000, message: err?.message || 'Error' },
+              })}\n`
+            );
+          });
+        continue;
+      }
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(t);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  return {
+    async init() {
+      await rpc(1, 'initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities,
+        clientInfo: { name: 'session-isolation-test', version: '1.0.0' },
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    },
+    rpc,
+    async close() {
+      child.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 40));
+    },
+  };
+}
+
+function createRadixInlineStubPlugin() {
+  const inlineStubModule = `
+import * as React from 'react';
+
+function renderSlotOrTag(Tag, { asChild, children, ...props }, ref) {
+  if (asChild && React.isValidElement(children)) {
+    return React.cloneElement(children, { ...props, ref });
+  }
+  return React.createElement(Tag, { ...props, ref }, children);
+}
+
+const makeEl = (Tag, extraProps = {}) =>
+  React.forwardRef((props, ref) => renderSlotOrTag(Tag, { ...extraProps, ...props }, ref));
+
+const DialogValueCtx = React.createContext({ onOpenChange: () => {}, open: true });
+
+const BaseRoot = ({ open, onOpenChange, value, defaultValue, onValueChange, checked, onCheckedChange, disabled, decorative: _dec, children, ...rest }) => {
+  if (open === false) return null;
+  if (checked !== undefined || onCheckedChange !== undefined) {
+    return React.createElement('button', {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': Boolean(checked),
+      disabled: Boolean(disabled),
+      onClick: () => !disabled && onCheckedChange?.(!checked),
+      ...rest,
+    }, children);
+  }
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    DialogValueCtx.Provider,
+    { value: { onOpenChange: onOpenChange || (() => {}), open: open !== false, value: value ?? defaultValue, onValueChange } },
+    React.createElement('div', { 'data-stub-root': '1', ...(value !== undefined ? { 'data-value': value } : {}), ...rest }, content)
+  );
+};
+export const Provider = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Portal = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Overlay = makeEl('div');
+export const Content = React.forwardRef(({ children, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onPointerDownOutside, onInteractOutside, sideOffset, align, side, position, ...props }, ref) =>
+  React.createElement('div', { 'data-stub-content': '1', ...props, ref }, children)
+);
+export const Trigger = makeEl('button', { type: 'button', 'data-stub-trigger': '1' });
+export const Close = makeEl('button', { type: 'button' });
+export const CollapsibleTrigger = Trigger;
+export const CollapsibleContent = Content;
+export const Title = makeEl('h2');
+export const Description = makeEl('p');
+export const Header = makeEl('div');
+export const Footer = makeEl('div');
+export const Action = makeEl('button', { type: 'button' });
+export const Cancel = makeEl('button', { type: 'button' });
+export const Anchor = makeEl('div');
+export const List = makeEl('div', { role: 'tablist' });
+export const Group = makeEl('div');
+export const Label = makeEl('div');
+export const Separator = React.forwardRef(({ decorative, ...props }, ref) =>
+  React.createElement('hr', { ...props, ref })
+);
+export const Icon = makeEl('span');
+export const Viewport = makeEl('div');
+export const Value = ({ placeholder, children }) => React.createElement('span', null, children ?? placeholder ?? '');
+export const ItemText = makeEl('span');
+export const ItemIndicator = makeEl('span');
+export const Indicator = makeEl('span');
+export const Thumb = makeEl('span');
+export const Slot = makeEl('span');
+export const Item = React.forwardRef(({ value, disabled, onSelect, onClick, children, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const handleClick = (e) => {
+    onClick?.(e);
+    onSelect?.(e);
+    if (value !== undefined) ctx.onValueChange?.(value);
+  };
+  return React.createElement(
+    'button',
+    { type: 'button', disabled, 'data-value': value, onClick: handleClick, ...props, ref },
+    children
+  );
+});
+`;
+
+  const radixPackages = new Set([
+    '@radix-ui/react-alert-dialog',
+    '@radix-ui/react-collapsible',
+    '@radix-ui/react-dialog',
+    '@radix-ui/react-dropdown-menu',
+    '@radix-ui/react-popover',
+    '@radix-ui/react-radio-group',
+    '@radix-ui/react-select',
+    '@radix-ui/react-separator',
+    '@radix-ui/react-slot',
+    '@radix-ui/react-switch',
+    '@radix-ui/react-tabs',
+    '@radix-ui/react-tooltip',
+  ]);
+
+  return {
+    name: 'radix-inline-stub',
+    setup(build) {
+      build.onResolve({ filter: /^@radix-ui\/react-/ }, (args) =>
+        radixPackages.has(args.path) ? { path: args.path, namespace: 'radix-inline-stub' } : null
+      );
+      build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, () => ({
+        contents: `${inlineStubModule}\nexport { BaseRoot as Root };`,
+        loader: 'js',
+      }));
+    },
+  };
+}
+
+async function loadUiHarness(tempDir) {
+  const reactShimPath = path.join(tempDir, 'react-shim.mjs');
+  const entryPath = path.join(tempDir, 'entry.ts');
+  const outPath = path.join(tempDir, 'bundle.mjs');
+
+  fs.writeFileSync(
+    reactShimPath,
+    `
+export const Fragment = Symbol.for('react.fragment');
+const ELEMENT_TYPE = Symbol.for('react.transitional.element');
+let currentCtx = null;
+let rootState = null;
+
+function areDepsEqual(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+export function createElement(type, props, ...children) {
+  const finalProps = { ...(props || {}) };
+  if (children.length === 1) finalProps.children = children[0];
+  else if (children.length > 1) finalProps.children = children;
+  return { $$typeof: ELEMENT_TYPE, type, props: finalProps, key: finalProps.key ?? null };
+}
+
+export function isValidElement(node) {
+  return Boolean(node && typeof node === 'object' && node.$$typeof === ELEMENT_TYPE);
+}
+
+export function cloneElement(el, extraProps = {}, ...children) {
+  if (!isValidElement(el)) return el;
+  const merged = { ...el.props, ...extraProps };
+  if (children.length === 1) merged.children = children[0];
+  else if (children.length > 1) merged.children = children;
+  return { ...el, props: merged };
+}
+
+export function forwardRef(renderFn) {
+  const comp = (props) => renderFn(props, props?.ref ?? null);
+  comp.__isForwardRef = true;
+  return comp;
+}
+
+export function memo(Comp) { return Comp; }
+
+export function createContext(defaultValue) {
+  const ctx = { _currentValue: defaultValue };
+  ctx.Provider = ({ value, children }) => ({
+    $$typeof: ELEMENT_TYPE,
+    type: '__CONTEXT_PROVIDER__',
+    props: { ctx, value, children },
+    key: null,
+  });
+  return ctx;
+}
+
+export function useContext(ctx) { return ctx?._currentValue; }
+
+export function useState(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = typeof initial === 'function' ? initial() : initial;
+  }
+  const setState = (updater) => {
+    const prev = c.hooks[idx];
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (!Object.is(prev, next)) {
+      c.hooks[idx] = next;
+      if (rootState) rootState.dirty = true;
+    }
+  };
+  return [c.hooks[idx], setState];
+}
+
+export function useRef(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = { current: initial };
+  }
+  return c.hooks[idx];
+}
+
+export function useMemo(factory, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (prev && areDepsEqual(prev.deps, deps)) return prev.value;
+  const value = factory();
+  c.hooks[idx] = { deps, value };
+  return value;
+}
+
+export function useCallback(fn, deps) { return useMemo(() => fn, deps); }
+
+export function useEffect(effect, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (!prev || !deps || !areDepsEqual(prev.deps, deps)) {
+    const rec = { deps, cleanup: prev?.cleanup || null, effect };
+    c.hooks[idx] = rec;
+    if (rootState) rootState.pendingEffects.push(rec);
+  }
+}
+
+export function useId() {
+  const ref = useRef(null);
+  if (!ref.current) ref.current = 'id-' + Math.random().toString(36).slice(2, 8);
+  return ref.current;
+}
+
+export function __mount(Component, initialProps = {}) {
+  const instances = new Map();
+  let currentProps = initialProps;
+  const state = { dirty: false, pendingEffects: [] };
+
+  function renderNode(node, pathKey, parentDom = null) {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((child, i) => renderNode(child, pathKey + '.' + i, parentDom));
+    if (!isValidElement(node)) return null;
+
+    if (node.type === Fragment) return renderNode(node.props?.children, pathKey + '.frag', parentDom);
+
+    if (node.type === '__CONTEXT_PROVIDER__') {
+      const { ctx, value, children } = node.props;
+      const prevVal = ctx._currentValue;
+      ctx._currentValue = value;
+      try {
+        return renderNode(children, pathKey + '.ctx', parentDom);
+      } finally {
+        ctx._currentValue = prevVal;
+      }
+    }
+
+    if (typeof node.type === 'function') {
+      const key = node.key !== null ? pathKey + ':' + String(node.key) : pathKey;
+      let inst = instances.get(key);
+      if (!inst || inst.type !== node.type) {
+        inst = { type: node.type, hooks: [] };
+        instances.set(key, inst);
+      }
+      inst.hookIdx = 0;
+      const prevCtx = currentCtx;
+      currentCtx = inst;
+      let rendered;
+      try {
+        rendered = node.type(node.props || {});
+      } finally {
+        currentCtx = prevCtx;
+      }
+      return renderNode(rendered, key + '.f', parentDom);
+    }
+
+    if (typeof node.type === 'string') {
+      const el = { tag: node.type, props: { ...(node.props || {}) }, children: [] };
+      const childTree = renderNode(node.props?.children, pathKey + '.' + node.type, el);
+      const flat = Array.isArray(childTree) ? childTree.flat(Infinity) : [childTree];
+      el.children = flat.filter((x) => x !== null && x !== undefined);
+      return el;
+    }
+    return null;
+  }
+
+  let tree = null;
+  function flush() {
+    rootState = state;
+    for (let pass = 0; pass < 12; pass++) {
+      state.dirty = false;
+      state.pendingEffects = [];
+      tree = renderNode(createElement(Component, currentProps), 'root');
+      const effects = state.pendingEffects.splice(0);
+      for (const rec of effects) {
+        if (typeof rec.cleanup === 'function') {
+          try { rec.cleanup(); } catch {}
+        }
+        const cleanup = rec.effect();
+        rec.cleanup = typeof cleanup === 'function' ? cleanup : null;
+      }
+      if (!state.dirty) break;
+    }
+  }
+
+  function findAll(pred, node = tree, out = []) {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const n of node) findAll(pred, n, out);
+      return out;
+    }
+    if (typeof node === 'object') {
+      if (pred(node)) out.push(node);
+      findAll(pred, node.children, out);
+    }
+    return out;
+  }
+
+  function textOf(node = tree) {
+    if (node === null || node === undefined) return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((n) => textOf(n)).join(' ');
+    if (typeof node === 'object') return textOf(node.children);
+    return '';
+  }
+
+  flush();
+  return {
+    get tree() { return tree; },
+    findAll,
+    textOf,
+    settle() { flush(); },
+    clickElement(el) {
+      el?.props?.onClick?.({ preventDefault() {}, stopPropagation() {} });
+      flush();
+    },
+    changeValue(el, value) {
+      el?.props?.onChange?.({ target: { value }, currentTarget: { value } });
+      flush();
+    },
+    unmount() {
+      for (const inst of instances.values()) {
+        for (const h of inst.hooks) {
+          if (h && typeof h.cleanup === 'function') {
+            try { h.cleanup(); } catch {}
+          }
+        }
+      }
+      instances.clear();
+    },
+  };
+}
+`,
+    'utf8'
+  );
+
+  const jsxRuntimeSrc = `
+import { Fragment, createElement } from 'react';
+export { Fragment };
+export function jsx(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export const jsxs = jsx;
+export const jsxDEV = jsx;
+`;
+
+  const extAppsSrc = `
+export const __mockAppControl = {
+  toolHandler: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+  sendMessageHandler: async () => ({ isError: false }),
+  hostContext: undefined,
+  hostCapabilities: { message: {} },
+};
+export class App {
+  constructor() {
+    this.ontoolresult = null;
+    this.onhostcontextchanged = null;
+    this.onerror = null;
+  }
+  async connect() {}
+  getHostContext() { return __mockAppControl.hostContext; }
+  getHostCapabilities() { return __mockAppControl.hostCapabilities; }
+  async callServerTool(req) { return __mockAppControl.toolHandler(req); }
+  async sendMessage(msg) { return __mockAppControl.sendMessageHandler(msg); }
+  async openLink() { return { isError: false }; }
+}
+export function applyDocumentTheme() {}
+export function applyHostFonts() {}
+export function applyHostStyleVariables() {}
+`;
+
+  fs.writeFileSync(
+    entryPath,
+    `
+export { __mount, createElement } from 'react';
+export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
+export { ToastProvider, useToast } from '@/components/ui/toaster';
+export { TooltipProvider } from '@/components/ui/tooltip';
+export { App } from '@/App';
+export { ConnectRepoView } from '@/components/ConnectRepoView';
+export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { RepoSwitcher } from '@/components/RepoSwitcher';
+export { SessionGateView } from '@/components/SessionGateView';
+`,
+    'utf8'
+  );
+
+  const reactShimSrc = fs.readFileSync(reactShimPath, 'utf8');
+  const shimAliasPlugin = {
+    name: 'react-and-ext-apps-shim',
+    setup(build) {
+      build.onResolve({ filter: /^react$/ }, () => ({
+        path: 'react-shim',
+        namespace: 'test-react-shim',
+      }));
+      build.onResolve({ filter: /^react\/jsx-runtime$|^react\/jsx-dev-runtime$/ }, () => ({
+        path: 'jsx-runtime-shim',
+        namespace: 'test-jsx-runtime',
+      }));
+      build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
+        path: 'ext-apps-shim',
+        namespace: 'test-ext-apps',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-react-shim' }, () => ({
+        contents: reactShimSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-jsx-runtime' }, () => ({
+        contents: jsxRuntimeSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-ext-apps' }, () => ({
+        contents: extAppsSrc,
+        loader: 'js',
+      }));
+    },
+  };
+
+  await esbuild.build({
+    entryPoints: [entryPath],
+    outfile: outPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node22'],
+    jsx: 'automatic',
+    tsconfig: path.join(PROJECT_ROOT, 'tsconfig.json'),
+    alias: { '@': path.join(PROJECT_ROOT, 'src', 'ui') },
+    plugins: [shimAliasPlugin, createRadixInlineStubPlugin()],
+    define: { __GTD_VERSION__: '"1.0.0"' },
+  });
+
+  return import(pathToFileURL(outPath).href);
+}
+
+function makeBaseAppState(overrides = {}) {
+  return {
+    version: '1.0.0',
+    config: {
+      version: 1,
+      dispatchEnabled: false,
+      pollIntervalSec: 30,
+      channelPollIntervalSec: 3,
+      defaultModel: 'inherit',
+      defaultFallbackModels: [],
+      notifyDesktop: false,
+      defaultOccupancyTtlMin: 45,
+      repos: [],
+      subscriptions: [],
+      channelAccounts: [],
+      ...(overrides.config || {}),
+    },
+    currentConversationId: overrides.currentConversationId ?? '',
+    workspaceContext: overrides.workspaceContext ?? null,
+    sessionRepo: overrides.sessionRepo ?? '',
+    identifiedSession: overrides.identifiedSession ?? null,
+    lastActiveRepo: overrides.lastActiveRepo ?? '',
+    conversationTitles: overrides.conversationTitles ?? {},
+    lastBindEvent: null,
+    identifiedWindow: overrides.identifiedWindow ?? null,
+    channelProviders: [],
+    channelCursors: [],
+    channelRuntimeStatus: {},
+    channelAppFactory: {},
+    channelScopeGaps: {},
+    channelAccountAvatars: {},
+    channelOAuthStatus: null,
+    channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 0, items: [] },
+    sidecar: { running: true, status: 'running', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false },
+    auth: { ok: true, login: 'octocat', error: '' },
+    toolchain: {
+      gh: { bin: 'gh', found: true },
+      git: { bin: 'git', found: true },
+      agentapi: { bin: 'agentapi', found: true },
+    },
+    syncStates: {},
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+    ...overrides,
+  };
+}
+
+function toolJson(obj) {
+  return { content: [{ type: 'text', text: JSON.stringify(obj) }] };
+}
+
+test('Session isolation 1: workspace-hook isolates conversation_workspaces, ignores plugin cwd when payload has paths, and injects PreToolUse overwrite', async () => {
+  const env = makeTempEnv('gtd-hook-iso-');
+  const repoADir = path.join(env.dir, 'repo-a');
+  const nonGitDir = path.join(env.dir, 'non-github-workspace');
+  makeFakeGitRepo(repoADir, 'git@github.com:acme/repo-a.git', { withFactory: true });
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  const db = new DispatchDb(env.dbPath);
+  try {
+    // 1. SessionStart in GitHub repo
+    const resA = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'SessionStart',
+        conversationId: 'conv-hook-a',
+        workspacePaths: [repoADir],
+      }),
+      fallbackCwd: nonGitDir,
+      db,
+    });
+    assert.equal(resA.primaryInfo?.repo, 'acme/repo-a');
+    assert.equal(resA.hookOutput, null);
+    assert.equal(getConversationWorkspace(db, 'conv-hook-a')?.repo, 'acme/repo-a');
+
+    // 2. Non-GitHub conversation MUST NOT inherit fallbackCwd (plugin/repo-a) when payload specifies workspacePaths
+    const extracted = extractHookPayload(
+      JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-hook-nongit',
+        cwd: nonGitDir,
+      }),
+      repoADir
+    );
+    assert.deepEqual(extracted.candidatePaths, [nonGitDir]);
+
+    const resNonGit = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreInvocation',
+        conversationId: 'conv-hook-nongit',
+        workspacePaths: [nonGitDir],
+      }),
+      fallbackCwd: repoADir,
+      db,
+    });
+    assert.equal(resNonGit.primaryInfo, null);
+    const wsNonGit = getConversationWorkspace(db, 'conv-hook-nongit');
+    assert.equal(wsNonGit?.localPath, nonGitDir);
+    assert.equal(wsNonGit?.repo, '');
+    assert.equal(getConversationWorkspace(db, 'conv-hook-a')?.repo, 'acme/repo-a');
+
+    // 3. PreToolUse injects conversationId + workspacePath when omitted
+    const resPreTool = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-hook-a',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'mcp_github-task-dispatch_dispatch_open_task_dispatch',
+          args: {},
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db,
+    });
+    assert.deepEqual(resPreTool.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        conversationId: 'conv-hook-a',
+        workspacePath: repoADir,
+      },
+    });
+
+    // 4. PreToolUse preserves explicit toolCall args
+    const resPreToolExplicit = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-hook-a',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'mcp_github-task-dispatch_dispatch_open_task_dispatch',
+          args: {
+            conversationId: 'conv-explicit',
+            workspacePath: '/custom/ws',
+          },
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db,
+    });
+    assert.deepEqual(resPreToolExplicit.hookOutput, { decision: 'allow' });
+  } finally {
+    db.close();
+    env.cleanup();
+  }
+});
+
+test('Session isolation 2: CLI window identify/bind record identify_nonces, conversation_workspaces, and conversation_repo_bindings', async () => {
+  const env = makeTempEnv('gtd-cli-iso-');
+  const repoADir = path.join(env.dir, 'repo-a');
+  const repoBDir = path.join(env.dir, 'repo-b');
+  const nonGitDir = path.join(env.dir, 'plain-dir');
+  makeFakeGitRepo(repoADir, 'https://github.com/acme/repo-a.git');
+  makeFakeGitRepo(repoBDir, 'https://github.com/acme/repo-b.git');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  const subB = makeSub('acme/repo-b', 'Control-B', 'control');
+  saveConfig(
+    normalizeConfig({
+      repos: [
+        { repo: 'acme/repo-a', alias: 'a', localPath: repoADir, enabled: true },
+        { repo: 'acme/repo-b', alias: 'b', localPath: repoBDir, enabled: true },
+      ],
+      subscriptions: [subB],
+    }),
+    env.cfgPath
+  );
+
+  const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+  const runBin = (args, { cwd, convId }) =>
+    JSON.parse(
+      execFileSync(process.execPath, [binPath, ...args], {
+        cwd,
+        env: {
+          ...process.env,
+          GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+          ANTIGRAVITY_CONVERSATION_ID: convId,
+        },
+        encoding: 'utf8',
+      })
+    );
+
+  try {
+    const resIdA = runBin(
+      ['window', 'identify', '--nonce', 'pane_test_a_1', '--workspace', repoADir],
+      { cwd: repoADir, convId: 'conv-cli-a' }
+    );
+    assert.equal(resIdA.conversationId, 'conv-cli-a');
+    assert.equal(resIdA.nonce, 'pane_test_a_1');
+    assert.equal(resIdA.repo, 'acme/repo-a');
+
+    const resIdNonGit = runBin(
+      ['window', 'identify', '--nonce', 'pane_test_ng_1', '--workspace', nonGitDir],
+      { cwd: nonGitDir, convId: 'conv-cli-nongit' }
+    );
+    assert.equal(resIdNonGit.conversationId, 'conv-cli-nongit');
+    assert.equal(resIdNonGit.repo, undefined);
+
+    const resBindB = runBin(
+      ['window', 'bind', '--sub', subB.id, '--nonce', 'pane_test_b_1', '--workspace', repoBDir],
+      { cwd: repoBDir, convId: 'conv-cli-b' }
+    );
+    assert.equal(resBindB.conversationId, 'conv-cli-b');
+
+    const db = new DispatchDb(env.dbPath);
+    try {
+      const nA = getIdentifyNonceResult(db, 'pane_test_a_1');
+      assert.equal(nA?.conversationId, 'conv-cli-a');
+      assert.equal(nA?.repo, 'acme/repo-a');
+      assert.equal(nA?.localPath, repoADir);
+
+      const nNg = getIdentifyNonceResult(db, 'pane_test_ng_1');
+      assert.equal(nNg?.conversationId, 'conv-cli-nongit');
+      assert.equal(nNg?.repo, '');
+      assert.equal(getConversationWorkspace(db, 'conv-cli-nongit')?.repo, '');
+
+      const nB = getIdentifyNonceResult(db, 'pane_test_b_1');
+      assert.equal(nB?.conversationId, 'conv-cli-b');
+      assert.equal(nB?.repo, 'acme/repo-b');
+      assert.equal(getConversationRepoBinding(db, 'conv-cli-b'), 'acme/repo-b');
+    } finally {
+      db.close();
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Session isolation 3: MCP server isolates ui_get_state, identifyNonce panes, open_task_dispatch, ui_bind_conversation_repo, and ui_delete_repo', async () => {
+  const env = makeTempEnv('gtd-mcp-iso-');
+  const repoADir = path.join(env.dir, 'repo-a');
+  const repoBDir = path.join(env.dir, 'repo-b');
+  const nonGitDir = path.join(env.dir, 'non-git');
+  makeFakeGitRepo(repoADir, 'https://github.com/acme/repo-a.git');
+  makeFakeGitRepo(repoBDir, 'https://github.com/acme/repo-b.git');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: 'conv-a' });
+  const subB = makeSub('acme/repo-b', 'Control-B', 'control', { conversationId: 'conv-b' });
+  saveConfig(
+    normalizeConfig({
+      repos: [
+        { repo: 'acme/repo-a', alias: 'a', localPath: repoADir, enabled: true },
+        { repo: 'acme/repo-b', alias: 'b', localPath: repoBDir, enabled: true },
+      ],
+      subscriptions: [subA, subB],
+    }),
+    env.cfgPath
+  );
+
+  const db = new DispatchDb(env.dbPath);
+  const now = Date.now();
+  // Seed global legacy KV state that previously leaked across sessions
+  db.setKv('workspace_context', { localPath: repoADir, repo: 'acme/repo-a', conversationId: 'conv-a' }, now);
+  db.setKv('identified_window', { conversationId: 'conv-a', identifiedAt: now }, now);
+  db.setKv('ui_last_active_repo', 'acme/repo-a', now);
+  // Seed isolated per-conversation records & nonces
+  recordConversationWorkspace(db, 'conv-a', { localPath: repoADir, repo: 'acme/repo-a', hasFactoryConfig: false });
+  recordConversationWorkspace(db, 'conv-b', { localPath: repoBDir, repo: 'acme/repo-b', hasFactoryConfig: false });
+  recordConversationWorkspace(db, 'conv-nongit', { localPath: nonGitDir, repo: '', hasFactoryConfig: false });
+  recordIdentifyNonce(db, 'pane_nonce_a', { conversationId: 'conv-a', repo: 'acme/repo-a', localPath: repoADir }, { nowMs: now });
+  recordIdentifyNonce(db, 'pane_nonce_b', { conversationId: 'conv-b', repo: 'acme/repo-b', localPath: repoBDir }, { nowMs: now });
+  db.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir });
+  try {
+    await client.init();
+
+    // 1. Bare ui_get_state({}) must NOT leak global identified_window, workspace_context, or ui_last_active_repo
+    const bare = await client.rpc(2, 'tools/call', { name: 'ui_get_state', arguments: {} });
+    const bareState = bare.result?.structuredContent;
+    assert.equal(bareState.currentConversationId, '');
+    assert.equal(bareState.sessionRepo, '');
+    assert.equal(bareState.workspaceContext, null);
+    assert.equal(bareState.identifiedSession, null);
+
+    // 2. Pane A vs Pane B nonce isolation
+    const paneA = await client.rpc(3, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce: 'pane_nonce_a' },
+    });
+    assert.equal(paneA.result?.structuredContent?.currentConversationId, 'conv-a');
+    assert.equal(paneA.result?.structuredContent?.sessionRepo, 'acme/repo-a');
+    assert.equal(paneA.result?.structuredContent?.workspaceContext?.repo, 'acme/repo-a');
+    assert.equal(paneA.result?.structuredContent?.identifiedSession?.nonce, 'pane_nonce_a');
+
+    const paneB = await client.rpc(4, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce: 'pane_nonce_b' },
+    });
+    assert.equal(paneB.result?.structuredContent?.currentConversationId, 'conv-b');
+    assert.equal(paneB.result?.structuredContent?.sessionRepo, 'acme/repo-b');
+    assert.equal(paneB.result?.structuredContent?.workspaceContext?.repo, 'acme/repo-b');
+    assert.equal(paneB.result?.structuredContent?.identifiedSession?.nonce, 'pane_nonce_b');
+
+    // 3. open_task_dispatch scoped strictly to arguments (no leakage between B and non-Git)
+    const openB = await client.rpc(5, 'tools/call', {
+      name: 'open_task_dispatch',
+      arguments: { conversationId: 'conv-b', workspacePath: repoBDir },
+    });
+    assert.equal(openB.result?.structuredContent?.currentConversationId, 'conv-b');
+    assert.equal(openB.result?.structuredContent?.sessionRepo, 'acme/repo-b');
+    assert.equal(openB.result?.structuredContent?.workspaceContext?.repo, 'acme/repo-b');
+
+    const openNonGit = await client.rpc(6, 'tools/call', {
+      name: 'open_task_dispatch',
+      arguments: { conversationId: 'conv-nongit', workspacePath: nonGitDir },
+    });
+    assert.equal(openNonGit.result?.structuredContent?.currentConversationId, 'conv-nongit');
+    assert.equal(openNonGit.result?.structuredContent?.sessionRepo, '');
+    assert.equal(openNonGit.result?.structuredContent?.workspaceContext?.repo, '');
+
+    // 4. ui_bind_conversation_repo binds acme/repo-a to conv-nongit without changing conv-b
+    const bindRepoRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation_repo',
+        conversationId: 'conv-nongit',
+        params: { repo: 'acme/repo-a' },
+      },
+    });
+    assert.equal(bindRepoRes.result?.structuredContent?.sessionRepo, 'acme/repo-a');
+    assert.equal(bindRepoRes.result?.structuredContent?.state?.sessionRepo, 'acme/repo-a');
+
+    const stateNonGitAfterBind = await client.rpc(8, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-nongit' },
+    });
+    assert.equal(stateNonGitAfterBind.result?.structuredContent?.sessionRepo, 'acme/repo-a');
+
+    const stateBAfterBind = await client.rpc(9, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-b' },
+    });
+    assert.equal(stateBAfterBind.result?.structuredContent?.sessionRepo, 'acme/repo-b');
+
+    // 5. ui_delete_repo clears conversation_repo_bindings for removed repo so conv-nongit stays empty ('')
+    const delRes = await client.rpc(10, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_delete_repo',
+        conversationId: 'conv-nongit',
+        params: { repo: 'acme/repo-a' },
+      },
+    });
+    assert.equal(delRes.result?.structuredContent?.state?.sessionRepo, '');
+
+    const checkDb = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(getConversationRepoBinding(checkDb, 'conv-nongit'), '');
+    } finally {
+      checkDb.close();
+    }
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, resolves nonce handshake, hides multi-repo list, and isolates global view', async () => {
+  const env = makeTempEnv('gtd-ui-iso-');
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    open: () => null,
+    localStorage: {
+      getItem: () => 'acme/repo-a',
+      setItem: () => {},
+    },
+  };
+
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: 'conv-other' });
+    const subBReady = makeSub('acme/repo-b', 'Control-B', 'control', { conversationId: 'conv-b-ctrl' });
+    const repos = [
+      { id: 'repo:acme/repo-a', repo: 'acme/repo-a', alias: 'a', localPath: '/tmp/a', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      { id: 'repo:acme/repo-b', repo: 'acme/repo-b', alias: 'b', localPath: '/tmp/b', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+    ];
+
+    // --- Case U1 & U2: Fresh aux_pane -> SessionGateView -> Nonce handshake -> Single-repo locked view ---
+    let sentMessages = [];
+    let pollPhase = 'initial';
+    let capturedNonce = '';
+
+    ui.__mockAppControl.hostCapabilities = { message: {} };
+    ui.__mockAppControl.hostContext = undefined;
+    ui.__mockAppControl.sendMessageHandler = async (msg) => {
+      sentMessages.push(msg);
+      const text = msg?.content?.[0]?.text || '';
+      const m = text.match(/--nonce\s+"([^"]+)"/);
+      if (m) capturedNonce = m[1];
+      return { isError: false };
+    };
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        if (pollPhase === 'initial' || pollPhase === 'historical_poll' || pollPhase === 'foreign_nonce_poll') {
+          return toolJson(
+            makeBaseAppState({
+              config: { repos, subscriptions: [subA, subBReady] },
+              currentConversationId: '',
+              sessionRepo: '',
+              lastActiveRepo: 'acme/repo-a',
+              conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win' },
+              identifiedWindow:
+                pollPhase === 'foreign_nonce_poll'
+                  ? {
+                      conversationId: 'conv-other',
+                      identifiedAt: Date.now() + 100,
+                      nonce: 'pane_other_999',
+                    }
+                  : {
+                      conversationId: 'conv-other',
+                      identifiedAt: Date.now() - 60_000,
+                    },
+            })
+          );
+        }
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA, subBReady] },
+            currentConversationId: 'conv-b-new',
+            sessionRepo: 'acme/repo-b',
+            workspaceContext: { localPath: '/tmp/b', repo: 'acme/repo-b', hasFactoryConfig: false, factoryConfigPath: '' },
+            conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win', 'conv-b-new': 'My B Chat' },
+            identifiedSession: {
+              nonce: capturedNonce || args?.identifyNonce || '',
+              conversationId: 'conv-b-new',
+              repo: 'acme/repo-b',
+              localPath: '/tmp/b',
+              identifiedAt: Date.now(),
+            },
+          })
+        );
+      }
+      return toolJson({});
+    };
+
+    const auxMounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    auxMounted.settle();
+
+    // U1: Shows clean isolation gate, zero repos/sessions leaked
+    const initialText = auxMounted.textOf();
+    assert.ok(initialText.includes('未关联当前对话'));
+    assert.ok(initialText.includes('识别当前对话'));
+    assert.equal(initialText.includes('acme/repo-a'), false);
+    assert.equal(initialText.includes('acme/repo-b'), false);
+    assert.equal(initialText.includes('Control-A'), false);
+    assert.equal(initialText.includes('conv-other'), false);
+    assert.equal(sentMessages.length, 0, 'Opening aux_pane must NOT auto-send messages');
+
+    // U2: Click 识别当前对话 -> sends identify command with --nonce
+    const identifyBtn = auxMounted.findAll(
+      (el) => el.tag === 'button' && auxMounted.textOf(el).includes('识别当前对话')
+    )[0];
+    assert.ok(identifyBtn);
+    auxMounted.clickElement(identifyBtn);
+    await new Promise((r) => setTimeout(r, 20));
+    auxMounted.settle();
+    assert.equal(sentMessages.length, 1);
+    assert.ok(sentMessages[0].content[0].text.includes('[GitHub Task Dispatch Identify]'));
+    assert.ok(capturedNonce.startsWith('pane_'));
+
+    // First poll returns historical identifiedWindow (before startedAt) -> must remain on gate!
+    pollPhase = 'historical_poll';
+    await new Promise((r) => setTimeout(r, 1300));
+    auxMounted.settle();
+    assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore historical identifiedWindow from other session');
+
+    // Second poll returns a concurrent foreign nonce handshake -> must ALSO remain on gate!
+    pollPhase = 'foreign_nonce_poll';
+    await new Promise((r) => setTimeout(r, 2100));
+    auxMounted.settle();
+    assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore concurrent identifiedWindow with foreign nonce');
+
+    // Next poll returns matching nonce for conv-b-new -> unlocks ONLY acme/repo-b!
+    pollPhase = 'matched_b';
+    await new Promise((r) => setTimeout(r, 2100));
+    auxMounted.settle();
+
+    const lockedText = auxMounted.textOf();
+    assert.ok(lockedText.includes('acme/repo-b'));
+    assert.equal(lockedText.includes('acme/repo-a'), false, 'RepoSwitcher must not show other configured repos');
+    assert.equal(lockedText.includes('切换工作仓库'), false);
+    assert.equal(lockedText.includes('接入新仓库'), false);
+    assert.ok(lockedText.includes('本窗口未承担角色'), 'IdentityBar left must show unbound state for conv-b-new, not Control-A or Control-B');
+    auxMounted.unmount();
+
+    // --- Case U3: Unconnected workspace repo after identify + existing repo link button ---
+    let bindRepoCalls = [];
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: 'conv-new-repo',
+            sessionRepo: '',
+            workspaceContext: {
+              localPath: '/tmp/unconnected',
+              repo: 'acme/unconnected',
+              hasFactoryConfig: true,
+              factoryConfigPath: '/tmp/unconnected/factory/config.json',
+            },
+            conversationTitles: { 'conv-new-repo': 'Unconnected Session' },
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_list_github_repos') {
+        return toolJson({
+          repos: [
+            { nameWithOwner: 'acme/repo-a', description: 'Configured repo', isPrivate: false, updatedAt: '' },
+          ],
+        });
+      }
+      if (name === 'ui_action' && args?.action === 'ui_bind_conversation_repo') {
+        bindRepoCalls.push(args.params);
+        return toolJson({
+          sessionRepo: args.params.repo,
+          state: makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: 'conv-new-repo',
+            sessionRepo: args.params.repo,
+            workspaceContext: { localPath: '/tmp/a', repo: args.params.repo, hasFactoryConfig: false, factoryConfigPath: '' },
+          }),
+        });
+      }
+      return toolJson({});
+    };
+
+    const connectMounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    connectMounted.settle();
+
+    // Workspace repo row must appear immediately even while ghRepos are still loading
+    const loadingText = connectMounted.textOf();
+    assert.ok(loadingText.includes('接入当前对话仓库'));
+    assert.ok(loadingText.includes('当前对话工作区'));
+    assert.ok(loadingText.includes('acme/unconnected'));
+
+    await new Promise((r) => setTimeout(r, 40));
+    connectMounted.settle();
+
+    const connectText = connectMounted.textOf();
+    assert.ok(connectText.includes('重新识别'));
+    assert.ok(connectText.includes('Unconnected Session'));
+
+    const linkExistingBtn = connectMounted.findAll(
+      (el) => el.tag === 'button' && connectMounted.textOf(el).trim() === '关联本对话'
+    )[0];
+    assert.ok(linkExistingBtn, 'Existing configured repo must offer 关联本对话 button');
+    connectMounted.clickElement(linkExistingBtn);
+    await new Promise((r) => setTimeout(r, 30));
+    connectMounted.settle();
+    assert.deepEqual(bindRepoCalls, [{ repo: 'acme/repo-a' }]);
+    assert.ok(connectMounted.textOf().includes('acme/repo-a'));
+    connectMounted.unmount();
+
+    // --- Case U4: Global sidebar entrypoint (no message capability) shows strict isolation screen ---
+    ui.__mockAppControl.hostCapabilities = { serverTools: {} };
+    ui.__mockAppControl.toolHandler = async ({ name }) => {
+      if (name === 'ui_get_state') {
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA, subBReady] },
+            currentConversationId: '',
+            sessionRepo: '',
+          })
+        );
+      }
+      return toolJson({});
+    };
+
+    const globalMounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    globalMounted.settle();
+
+    const globalText = globalMounted.textOf();
+    assert.ok(globalText.includes('会话隔离模式'));
+    assert.equal(globalText.includes('识别当前对话'), false);
+    assert.equal(globalText.includes('acme/repo-a'), false);
+    assert.equal(globalText.includes('acme/repo-b'), false);
+    assert.equal(globalText.includes('Control-A'), false);
+    globalMounted.unmount();
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    env.cleanup();
+  }
+});
+
+test('Session isolation 5: P0/P1 backend + hook fixes prevent roots/list overwrite, support Lazy MCP hook injection, case-insensitive bind, and per-session unbind', async () => {
+  const env = makeTempEnv('gtd-walkthrough-fix-');
+  const repoADir = path.join(env.dir, 'repo-alpha');
+  const repoBDir = path.join(env.dir, 'repo-beta');
+  const nonGitDir = path.join(env.dir, 'non-git');
+  makeFakeGitRepo(repoADir, 'https://github.com/acme/repo-a.git');
+  makeFakeGitRepo(repoBDir, 'https://github.com/acme/repo-b.git');
+  fs.mkdirSync(nonGitDir, { recursive: true });
+
+  const subA = makeSub('acme/repo-a', 'Control-A', 'control');
+  const subB = makeSub('acme/repo-b', 'Control-B', 'control');
+  saveConfig(
+    normalizeConfig({
+      repos: [
+        { repo: 'acme/repo-a', alias: 'a', localPath: repoADir, enabled: true },
+        { repo: 'acme/repo-b', alias: 'b', localPath: repoBDir, enabled: true },
+      ],
+      subscriptions: [subA, subB],
+    }),
+    env.cfgPath
+  );
+
+  // P1-1: hooks.json matcher covers call_mcp_tool and executeWorkspaceHook rewrites Lazy MCP Arguments
+  const hooksJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'hooks.json'), 'utf8'));
+  const matcherRe = new RegExp(hooksJson['workspace-factory-sync'].PreToolUse[0].matcher);
+  assert.ok(matcherRe.test('call_mcp_tool'));
+  assert.ok(matcherRe.test('mcp_github-task-dispatch_dispatch_open_task_dispatch'));
+
+  const db = new DispatchDb(env.dbPath);
+  const now = Date.now();
+  recordConversationWorkspace(db, 'conv-alpha', {
+    localPath: repoADir,
+    repo: 'acme/repo-a',
+    hasFactoryConfig: false,
+  });
+  recordConversationWorkspace(db, 'conv-blank', {
+    localPath: nonGitDir,
+    repo: '',
+    hasFactoryConfig: false,
+  });
+  db.close();
+
+  const hookDb = new DispatchDb(env.dbPath);
+  try {
+    const lazyRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-alpha',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'github-task-dispatch_dispatch',
+            ToolName: 'open_task_dispatch',
+            Arguments: { view: 'board' },
+          },
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db: hookDb,
+    });
+    assert.deepEqual(lazyRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        Arguments: {
+          view: 'board',
+          conversationId: 'conv-alpha',
+          workspacePath: repoADir,
+        },
+      },
+    });
+
+    const otherLazyRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-alpha',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'slack-sidebar_slack-sidebar',
+            ToolName: 'slack_read_messages',
+            Arguments: { channelId: 'C1' },
+          },
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db: hookDb,
+    });
+    assert.deepEqual(otherLazyRes.hookOutput, { decision: 'allow' });
+  } finally {
+    hookDb.close();
+  }
+
+  // P0-1: roots/list capability advertised by host MUST NOT overwrite per-conversation workspace
+  let rootsListCalls = 0;
+  const client = startMcpStdioClient({
+    dataDir: env.dir,
+    capabilities: { roots: {} },
+    onServerRequest: (msg) => {
+      if (msg.method === 'roots/list') {
+        rootsListCalls += 1;
+        return { roots: [{ uri: pathToFileURL(repoBDir).href, name: 'repo-beta' }] };
+      }
+      return {};
+    },
+  });
+  try {
+    await client.init();
+
+    const alphaStateRes = await client.rpc(20, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-alpha' },
+    });
+    const alphaState = alphaStateRes.result?.structuredContent;
+    assert.equal(alphaState.workspaceContext?.repo, 'acme/repo-a');
+    assert.equal(alphaState.sessionRepo, 'acme/repo-a');
+    assert.equal(rootsListCalls, 0, 'ui_get_state with conversationId must not call global listRoots()');
+
+    // P1-2: Case-insensitive ui_bind_conversation_repo resolves canonical configured slug
+    const bindCaseRes = await client.rpc(21, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation_repo',
+        conversationId: 'conv-blank',
+        params: { repo: 'ACME/REPO-A' },
+      },
+    });
+    assert.equal(bindCaseRes.result?.structuredContent?.sessionRepo, 'acme/repo-a');
+    assert.equal(bindCaseRes.result?.structuredContent?.state?.sessionRepo, 'acme/repo-a');
+
+    await client.rpc(22, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_bind_conversation_repo',
+        conversationId: 'conv-other-session',
+        params: { repo: 'acme/repo-a' },
+      },
+    });
+
+    // P0-2: ui_unbind_conversation_repo clears only this conversation's binding without deleting repo or other sessions
+    const unbindRes = await client.rpc(23, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_unbind_conversation_repo',
+        conversationId: 'conv-blank',
+        params: {},
+      },
+    });
+    assert.equal(unbindRes.result?.structuredContent?.cleared, true);
+    assert.equal(unbindRes.result?.structuredContent?.state?.sessionRepo, '');
+    assert.ok(
+      (unbindRes.result?.structuredContent?.state?.config?.repos || []).some((r) => r.repo === 'acme/repo-a'),
+      'ui_unbind_conversation_repo must keep acme/repo-a in global config'
+    );
+
+    const otherAfterUnbind = await client.rpc(24, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-other-session' },
+    });
+    assert.equal(
+      otherAfterUnbind.result?.structuredContent?.sessionRepo,
+      'acme/repo-a',
+      'Other sessions bound to acme/repo-a must remain untouched'
+    );
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv sync, stale sheet reset, RepoSettingsDialog dedupe, SessionGate cancel & error dedupe', async () => {
+  const env = makeTempEnv('gtd-ui-walkthrough-fix-');
+  const prevWin = globalThis.window;
+  globalThis.window = {
+    open: () => null,
+    localStorage: { getItem: () => '', setItem: () => {} },
+  };
+
+  const mounts = [];
+  const track = (m) => {
+    mounts.push(m);
+    return m;
+  };
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: 'conv-a' });
+    const subB = makeSub('acme/repo-b', 'Control-B', 'control', { conversationId: 'conv-b' });
+    const repos = [
+      { id: 'repo:acme/repo-a', repo: 'acme/repo-a', alias: 'a', localPath: '/tmp/a', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      { id: 'repo:acme/repo-b', repo: 'acme/repo-b', alias: 'b', localPath: '/tmp/b', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+    ];
+
+    // 1. P2-1: RepoSettingsDialog renders 标签与流程同步 strictly once
+    const settingsMounted = track(ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(
+            ui.TooltipProvider,
+            null,
+            ui.createElement(ui.RepoSettingsDialog, {
+              open: true,
+              repoConfig: repos[0],
+              subscriptions: [subA],
+              workspaceLocalPath: '/tmp/a',
+              callUiTool: async () => ({}),
+              onStateUpdated: () => {},
+              onClose: () => {},
+              onOpenFactoryInit: () => {},
+              onDeleteRepo: async () => {},
+            })
+          )
+        ),
+      {}
+    ));
+    await new Promise((r) => setTimeout(r, 20));
+    settingsMounted.settle();
+    const syncMatches = settingsMounted.textOf().match(/标签与流程同步/g) || [];
+    assert.equal(syncMatches.length, 1, '标签与流程同步 card must render strictly once');
+    settingsMounted.unmount();
+
+    // 2. P2-2: SessionGateView renders 取消 during identifying and invokes onCancelIdentify
+    let cancelCalls = 0;
+    const gateMounted = track(ui.__mount(
+      () =>
+        ui.createElement(ui.SessionGateView, {
+          mode: 'needs_identify',
+          identifying: true,
+          onIdentify: () => {},
+          onCancelIdentify: () => {
+            cancelCalls += 1;
+          },
+        }),
+      {}
+    ));
+    gateMounted.settle();
+    const cancelBtn = gateMounted.findAll(
+      (el) => el.tag === 'button' && gateMounted.textOf(el).trim() === '取消'
+    )[0];
+    assert.ok(cancelBtn, 'SessionGateView must render 取消 button while identifying');
+    gateMounted.clickElement(cancelBtn);
+    assert.equal(cancelCalls, 1);
+    gateMounted.unmount();
+
+    // 3. P2-2: App on ConnectRepoView shows single inline error Alert without duplicate top banner when ghRepos fails
+    ui.__mockAppControl.hostCapabilities = { message: {} };
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: 'conv-err-connect',
+            sessionRepo: '',
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_list_github_repos') {
+        throw new Error('UNIQUE_GH_LIST_ERR_77');
+      }
+      return toolJson({});
+    };
+    const errConnectMounted = track(ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    ));
+    await new Promise((r) => setTimeout(r, 30));
+    errConnectMounted.settle();
+    await new Promise((r) => setTimeout(r, 30));
+    errConnectMounted.settle();
+    const closeBannerBtns = errConnectMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭错误提示'
+    );
+    assert.equal(closeBannerBtns.length, 0, 'Duplicate top error banner must be suppressed on ConnectRepoView');
+    assert.ok(errConnectMounted.textOf().includes('UNIQUE_GH_LIST_ERR_77'));
+    errConnectMounted.unmount();
+
+    // Check ConnectRepoView case-insensitive manual slug direct link
+    let linkedManual = '';
+    const connectCaseMounted = track(ui.__mount(
+      () =>
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.ConnectRepoView, {
+            repos,
+            workspaceContext: null,
+            ghRepos: [],
+            ghReposLoading: false,
+            connectingRepo: '',
+            onRefreshGithubRepos: () => {},
+            onConnectRepo: () => {},
+            onLinkExistingRepo: (repo) => {
+              linkedManual = repo;
+            },
+            sessionIsolated: true,
+          })
+        ),
+      {}
+    ));
+    connectCaseMounted.settle();
+    const searchInput = connectCaseMounted.findAll((el) => el.tag === 'input')[0];
+    connectCaseMounted.changeValue(searchInput, 'ACME/REPO-A');
+    connectCaseMounted.settle();
+    const assocBtn = connectCaseMounted.findAll(
+      (el) => el.tag === 'button' && connectCaseMounted.textOf(el).includes('关联 acme/repo-a')
+    )[0];
+    assert.ok(assocBtn, 'ConnectRepoView manual input ACME/REPO-A should show canonical 关联 acme/repo-a button');
+    connectCaseMounted.clickElement(assocBtn);
+    assert.equal(linkedManual, 'acme/repo-a');
+    connectCaseMounted.unmount();
+
+    // 4. P0-2 + P1-4: Change repo from RepoSwitcher unbinds conversation without deleting global repo & closes stale sheets
+    let unbindCalls = 0;
+    let reidentifyPhase = false;
+    ui.__mockAppControl.hostCapabilities = { message: {} };
+    ui.__mockAppControl.sendMessageHandler = async (msg) => {
+      const text = msg?.content?.[0]?.text || '';
+      if (text.includes('[GitHub Task Dispatch Identify]')) {
+        reidentifyPhase = true;
+      }
+      return { isError: false };
+    };
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        if (reidentifyPhase) {
+          return toolJson(
+            makeBaseAppState({
+              config: { repos, subscriptions: [subA, subB] },
+              currentConversationId: 'conv-b',
+              sessionRepo: 'acme/repo-b',
+              identifiedSession: {
+                nonce: args?.identifyNonce || '',
+                conversationId: 'conv-b',
+                repo: 'acme/repo-b',
+                identifiedAt: Date.now(),
+              },
+            })
+          );
+        }
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA, subB] },
+            currentConversationId: 'conv-a',
+            sessionRepo: 'acme/repo-a',
+            initialFocus: { repo: 'acme/repo-a', subscriptionId: subA.id },
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_unbind_conversation_repo') {
+        unbindCalls += 1;
+        return toolJson({
+          cleared: true,
+          state: makeBaseAppState({
+            config: { repos, subscriptions: [subA, subB] },
+            currentConversationId: 'conv-a',
+            sessionRepo: '',
+          }),
+        });
+      }
+      if (name === 'ui_action' && args?.action === 'ui_list_github_repos') {
+        return toolJson({
+          repos: [
+            { nameWithOwner: 'acme/repo-a', description: '', isPrivate: false, updatedAt: '' },
+            { nameWithOwner: 'acme/repo-b', description: '', isPrivate: false, updatedAt: '' },
+          ],
+        });
+      }
+      return toolJson({});
+    };
+
+    const appMounted = track(ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    ));
+    await new Promise((r) => setTimeout(r, 40));
+    appMounted.settle();
+    // Stale RoleDetailSheet opened via initialFocus.subscriptionId for Control-A
+    assert.ok(appMounted.textOf().includes('acme/repo-a'));
+    assert.ok(appMounted.textOf().includes('Control-A'));
+
+    // Click 更换当前对话仓库 in RepoSwitcher -> calls ui_unbind_conversation_repo, resets Control-A sheet, opens ConnectRepoView
+    const changeBtn = appMounted.findAll(
+      (el) => el.tag === 'button' && appMounted.textOf(el).includes('更换当前对话仓库')
+    )[0];
+    assert.ok(changeBtn, 'RepoSwitcher must expose 更换当前对话仓库 menu item');
+    appMounted.clickElement(changeBtn);
+    await new Promise((r) => setTimeout(r, 40));
+    appMounted.settle();
+    assert.equal(unbindCalls, 1);
+    assert.ok(appMounted.textOf().includes('为当前对话关联 GitHub 仓库'));
+
+    // Re-identify into conv-b -> moves to acme/repo-b without leaking Control-A sheet
+    const reIdBtn = appMounted.findAll(
+      (el) => el.tag === 'button' && appMounted.textOf(el).includes('重新识别')
+    )[0];
+    assert.ok(reIdBtn);
+    appMounted.clickElement(reIdBtn);
+    await new Promise((r) => setTimeout(r, 30));
+    appMounted.settle();
+    await new Promise((r) => setTimeout(r, 1400));
+    appMounted.settle();
+    assert.ok(appMounted.textOf().includes('acme/repo-b'));
+    assert.equal(appMounted.textOf().includes('Control-A'), false, 'Old repo detail sheet must not leak into acme/repo-b');
+    appMounted.unmount();
+
+    // 5. P1-3: bindingWait without --nonce updates verified convId & IdentityBar out of 尚未识别本窗口
+    let bindCompleted = false;
+    const unboundSubA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
+    ui.__mockAppControl.hostCapabilities = { message: {} };
+    ui.__mockAppControl.sendMessageHandler = async (msg) => {
+      const text = msg?.content?.[0]?.text || '';
+      if (text.includes('[GitHub Task Dispatch Bind]')) {
+        bindCompleted = true;
+      }
+      return { isError: false };
+    };
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        const boundSub = { ...unboundSubA, conversationId: 'conv-bound-win' };
+        return toolJson(
+          makeBaseAppState({
+            config: {
+              repos: [repos[0]],
+              subscriptions: [bindCompleted ? boundSub : unboundSubA],
+            },
+            currentConversationId: args?.conversationId || '',
+            sessionRepo: 'acme/repo-a',
+            initialFocus: { repo: 'acme/repo-a' },
+            conversationTitles: { 'conv-bound-win': 'Bound Control Window' },
+            lastBindEvent: bindCompleted
+              ? {
+                  subscriptionId: unboundSubA.id,
+                  memberId: '',
+                  conversationId: 'conv-bound-win',
+                  boundAt: Date.now() + 10,
+                }
+              : null,
+          })
+        );
+      }
+      return toolJson({});
+    };
+
+    const bindSyncMounted = track(ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+        ),
+      {}
+    ));
+    await new Promise((r) => setTimeout(r, 30));
+    bindSyncMounted.settle();
+    assert.ok(bindSyncMounted.textOf().includes('尚未识别本窗口'));
+
+    const bindStepBtn = bindSyncMounted.findAll(
+      (el) => el.tag === 'button' && bindSyncMounted.textOf(el).includes('绑定本窗口')
+    )[0];
+    assert.ok(bindStepBtn);
+    bindSyncMounted.clickElement(bindStepBtn);
+    await new Promise((r) => setTimeout(r, 30));
+    bindSyncMounted.settle();
+    await new Promise((r) => setTimeout(r, 1400));
+    bindSyncMounted.settle();
+    assert.equal(
+      bindSyncMounted.textOf().includes('尚未识别本窗口'),
+      false,
+      'bindingWait completion must sync verified convId into IdentityBar'
+    );
+    assert.ok(bindSyncMounted.textOf().includes('Bound Control Window') || bindSyncMounted.textOf().includes('当前窗口'));
+    bindSyncMounted.unmount();
+  } finally {
+    for (const m of mounts) {
+      try { m?.unmount(); } catch {}
+    }
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    env.cleanup();
+  }
+});
+
+test('Session isolation 7: Toaster lifts above IdentityBar (bottom-16) and caps stack at 1 toast', async () => {
+  const env = makeTempEnv('gtd-toast-pos-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    function ToastTrigger() {
+      const { toast } = ui.useToast();
+      return ui.createElement(
+        'button',
+        {
+          type: 'button',
+          onClick: () => {
+            toast('Toast 1');
+            toast('Toast 2');
+            toast('Toast 3');
+          },
+        },
+        'fire-toasts'
+      );
+    }
+
+    const mounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.ToastProvider,
+          null,
+          ui.createElement(ToastTrigger, null)
+        ),
+      {}
+    );
+    try {
+      const btn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el) === 'fire-toasts')[0];
+      assert.ok(btn);
+      mounted.clickElement(btn);
+      mounted.settle();
+
+      const text = mounted.textOf();
+      assert.ok(text.includes('Toast 3'), 'Latest toast must remain visible');
+      assert.equal(text.includes('Toast 1'), false, 'Oldest toast must be evicted when cap is 1');
+      assert.equal(text.includes('Toast 2'), false, 'Superseded toast must be evicted when cap is 1');
+
+      const region = mounted.findAll((el) => el.props?.['aria-live'] === 'polite')[0];
+      assert.ok(region, 'Toaster region must be rendered');
+      const cls = String(region.props?.className || '');
+      assert.ok(cls.includes('bottom-16'), `Expected bottom-16 to clear footer, got: ${cls}`);
+      assert.equal(/\bbottom-3\b/.test(cls), false, 'Must not retain bottom-3 overlapping IdentityBar');
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Static hygiene: test/session-isolation.test.mjs contains zero U+00B7 middle-dot', () => {
+  const src = fs.readFileSync(path.join(PROJECT_ROOT, 'test', 'session-isolation.test.mjs'), 'utf8');
+  assert.equal(src.includes('\u00b7'), false);
+});

@@ -10,17 +10,44 @@ import type {
 } from '@/types';
 
 export function resolveActiveRepo(
-  next: Pick<AppState, 'config' | 'initialFocus' | 'workspaceContext' | 'lastActiveRepo'>,
+  next: Pick<
+    AppState,
+    'config' | 'initialFocus' | 'workspaceContext' | 'lastActiveRepo' | 'sessionRepo' | 'currentConversationId'
+  >,
   currentActiveRepo = '',
-  localStorageSaved = ''
+  _localStorageSaved = ''
 ): string {
   const configured = new Set((next?.config?.repos || []).map((r) => r.repo).filter(Boolean));
+  if (configured.size === 0) return '';
+
+  const convId = String(next?.currentConversationId || '').trim();
+  const subRepos: string[] = [];
+  if (convId) {
+    for (const sub of next?.config?.subscriptions || []) {
+      if (!sub?.repo || !configured.has(sub.repo)) continue;
+      const matchedDirect = sub.conversationId === convId;
+      const matchedPool =
+        sub.routeMode === 'pool' &&
+        Array.isArray(sub.poolMembers) &&
+        sub.poolMembers.some((m) => m?.conversationId === convId);
+      if ((matchedDirect || matchedPool) && !subRepos.includes(sub.repo)) {
+        subRepos.push(sub.repo);
+      }
+    }
+  }
+  const boundSubRepo =
+    subRepos.length > 0
+      ? next?.workspaceContext?.repo && subRepos.includes(next.workspaceContext.repo)
+        ? next.workspaceContext.repo
+        : subRepos[0]
+      : '';
+
   const candidates = [
     next?.initialFocus?.repo,
     currentActiveRepo,
-    next?.workspaceContext?.repo,
-    next?.lastActiveRepo,
-    localStorageSaved,
+    next?.sessionRepo,
+    boundSubRepo,
+    convId ? next?.workspaceContext?.repo : '',
   ];
   for (const candidate of candidates) {
     const slug = String(candidate || '').trim();
@@ -28,7 +55,7 @@ export function resolveActiveRepo(
       return slug;
     }
   }
-  return next?.config?.repos?.[0]?.repo || '';
+  return '';
 }
 
 export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'warning' | 'info' | 'destructive';

@@ -7,7 +7,7 @@ description: Open the GitHub Task Dispatch Kanban sidebar, connect or manage rep
 
 Use `open_task_dispatch` (MCP UI entrypoint) to open or focus the Kanban pane, and run `node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs` (`GTD`) for repository connection and Factory v3 initialization:
 
-- `open_task_dispatch(repo?, subscriptionId?, view?)` - MCP UI tool to open the GitHub Task Dispatch Kanban sidebar/pane (call with `{}` by default).
+- `open_task_dispatch(repo?, subscriptionId?, view?)` - MCP UI tool to open the GitHub Task Dispatch Kanban sidebar/pane (call with `{}` by default; hooks auto-fill the current conversation ID and workspace directory so the board stays strictly isolated to this conversation's repository).
 - `repo list` (`$GTD repo list [--workspace <path>]`) - Inspect connected repositories, current role subscriptions, and workspace detection context.
 - `repo connect` (`$GTD repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]`) - Smart-connect a repository (`owner/name`) and auto-import `factory/config.json` when present.
 - `repo upsert` (`$GTD repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>]`) & `repo remove` (`$GTD repo remove --repo <owner/repo|id>`) - Add, update, or remove custom repository entries.

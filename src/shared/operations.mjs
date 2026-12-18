@@ -177,12 +177,313 @@ export function getSidecarHealth(db, { cfg = null } = {}) {
   };
 }
 
-export async function detectWorkspaceContext(db, { workspacePath = '', hostPaths = [] } = {}) {
+export function normalizeIdentifyNonce(raw) {
+  const val = String(raw || '').trim();
+  if (!val || val.length < 6 || val.length > 80 || !/^[a-zA-Z0-9._:-]+$/.test(val)) return '';
+  return val;
+}
+
+const MAX_CONVERSATION_CACHE_ENTRIES = 200;
+const IDENTIFY_NONCE_TTL_MS = 30 * 60_000;
+const MAX_IDENTIFY_NONCE_ENTRIES = 50;
+
+function trimKvMapByUpdatedAt(entriesMap, maxEntries, tsKey = 'updatedAt') {
+  const sorted = Object.entries(entriesMap || {})
+    .filter(([, val]) => val && typeof val === 'object')
+    .sort((a, b) => Number(b[1]?.[tsKey] || 0) - Number(a[1]?.[tsKey] || 0))
+    .slice(0, maxEntries);
+  return Object.fromEntries(sorted);
+}
+
+export function recordConversationWorkspace(
+  db,
+  conversationId,
+  info = {},
+  { nowMs = Date.now() } = {}
+) {
+  const convId = normalizeConversationId(conversationId);
+  if (!db || !convId) return null;
+  const entry = {
+    conversationId: convId,
+    localPath: String(info?.localPath || '').trim(),
+    repo: normalizeRepoSlug(info?.repo || ''),
+    hasFactoryConfig: Boolean(info?.hasFactoryConfig),
+    factoryConfigPath: String(info?.factoryConfigPath || '').trim(),
+    detectedAt: Number(info?.detectedAt || nowMs),
+    updatedAt: nowMs,
+  };
+  try {
+    const prev = db.getKv('conversation_workspaces', {});
+    const map = prev && typeof prev === 'object' ? { ...prev } : {};
+    map[convId] = entry;
+    db.setKv(
+      'conversation_workspaces',
+      trimKvMapByUpdatedAt(map, MAX_CONVERSATION_CACHE_ENTRIES, 'updatedAt'),
+      nowMs
+    );
+  } catch {
+    // non-fatal
+  }
+  return entry;
+}
+
+export function getConversationWorkspace(db, conversationId) {
+  const convId = normalizeConversationId(conversationId);
+  if (!db || !convId) return null;
+  try {
+    const map = db.getKv('conversation_workspaces', {});
+    const entry = map && typeof map === 'object' ? map[convId] : null;
+    return entry && typeof entry === 'object' ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setConversationRepoBinding(
+  db,
+  conversationId,
+  repo,
+  { nowMs = Date.now() } = {}
+) {
+  const convId = normalizeConversationId(conversationId);
+  const slug = normalizeRepoSlug(repo);
+  if (!db || !convId || !slug) return '';
+  try {
+    const prev = db.getKv('conversation_repo_bindings', {});
+    const map = prev && typeof prev === 'object' ? { ...prev } : {};
+    map[convId] = { repo: slug, updatedAt: nowMs };
+    db.setKv(
+      'conversation_repo_bindings',
+      trimKvMapByUpdatedAt(map, MAX_CONVERSATION_CACHE_ENTRIES, 'updatedAt'),
+      nowMs
+    );
+  } catch {
+    // non-fatal
+  }
+  return slug;
+}
+
+export function getConversationRepoBinding(db, conversationId) {
+  const convId = normalizeConversationId(conversationId);
+  if (!db || !convId) return '';
+  try {
+    const map = db.getKv('conversation_repo_bindings', {});
+    const entry = map && typeof map === 'object' ? map[convId] : null;
+    return normalizeRepoSlug(entry?.repo || '');
+  } catch {
+    return '';
+  }
+}
+
+export function clearConversationRepoBinding(db, conversationId) {
+  const convId = normalizeConversationId(conversationId);
+  if (!db || !convId) return false;
+  try {
+    const prev = db.getKv('conversation_repo_bindings', {});
+    if (!prev || typeof prev !== 'object' || !Object.prototype.hasOwnProperty.call(prev, convId)) {
+      return false;
+    }
+    const next = { ...prev };
+    delete next[convId];
+    db.setKv('conversation_repo_bindings', next, Date.now());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function clearConversationRepoBindingsForRepo(db, repo) {
+  const slug = normalizeRepoSlug(repo);
+  if (!db || !slug) return 0;
+  const slugLower = slug.toLowerCase();
+  try {
+    const prev = db.getKv('conversation_repo_bindings', {});
+    if (!prev || typeof prev !== 'object') return 0;
+    const next = {};
+    let removed = 0;
+    for (const [convId, entry] of Object.entries(prev)) {
+      const entrySlug = normalizeRepoSlug(entry?.repo || '');
+      if (entrySlug && entrySlug.toLowerCase() === slugLower) {
+        removed += 1;
+      } else if (entry && typeof entry === 'object') {
+        next[convId] = entry;
+      }
+    }
+    if (removed > 0) {
+      db.setKv('conversation_repo_bindings', next, Date.now());
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+export function recordIdentifyNonce(
+  db,
+  nonce,
+  payload = {},
+  { nowMs = Date.now() } = {}
+) {
+  const cleanNonce = normalizeIdentifyNonce(nonce);
+  const convId = normalizeConversationId(payload?.conversationId || '');
+  if (!db || !cleanNonce || !convId) return null;
+  const entry = {
+    nonce: cleanNonce,
+    conversationId: convId,
+    repo: normalizeRepoSlug(payload?.repo || ''),
+    localPath: String(payload?.localPath || '').trim(),
+    hasFactoryConfig: Boolean(payload?.hasFactoryConfig),
+    factoryConfigPath: String(payload?.factoryConfigPath || '').trim(),
+    identifiedAt: nowMs,
+  };
+  try {
+    const prev = db.getKv('identify_nonces', {});
+    const map = {};
+    if (prev && typeof prev === 'object') {
+      for (const [k, v] of Object.entries(prev)) {
+        if (
+          v &&
+          typeof v === 'object' &&
+          nowMs - Number(v.identifiedAt || 0) <= IDENTIFY_NONCE_TTL_MS
+        ) {
+          map[k] = v;
+        }
+      }
+    }
+    map[cleanNonce] = entry;
+    db.setKv(
+      'identify_nonces',
+      trimKvMapByUpdatedAt(map, MAX_IDENTIFY_NONCE_ENTRIES, 'identifiedAt'),
+      nowMs
+    );
+  } catch {
+    // non-fatal
+  }
+  return entry;
+}
+
+export function getIdentifyNonceResult(db, nonce, { nowMs = Date.now() } = {}) {
+  const cleanNonce = normalizeIdentifyNonce(nonce);
+  if (!db || !cleanNonce) return null;
+  try {
+    const map = db.getKv('identify_nonces', {});
+    const entry = map && typeof map === 'object' ? map[cleanNonce] : null;
+    if (!entry || typeof entry !== 'object') return null;
+    if (nowMs - Number(entry.identifiedAt || 0) > IDENTIFY_NONCE_TTL_MS) {
+      return null;
+    }
+    return normalizeConversationId(entry.conversationId) ? entry : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveConversationRepo(db, cfg, conversationId, { workspaceContext = null } = {}) {
+  const convId = normalizeConversationId(conversationId);
+  if (!convId) return '';
+  const configured = new Set((cfg?.repos || []).map((r) => r.repo).filter(Boolean));
+  if (configured.size === 0) return '';
+  const configuredLower = new Map(
+    (cfg?.repos || [])
+      .filter((r) => r?.repo)
+      .map((r) => [String(r.repo).toLowerCase(), r.repo])
+  );
+
+  const boundRepo = getConversationRepoBinding(db, convId);
+  const canonicalBound = boundRepo ? configuredLower.get(boundRepo.toLowerCase()) || '' : '';
+  if (canonicalBound) {
+    return canonicalBound;
+  }
+
+  const subRepos = [];
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub?.repo) continue;
+    const canonicalSubRepo = configuredLower.get(String(sub.repo).toLowerCase()) || '';
+    if (!canonicalSubRepo) continue;
+    const matchedDirect = sub.conversationId === convId;
+    const matchedPool =
+      sub.routeMode === 'pool' &&
+      Array.isArray(sub.poolMembers) &&
+      sub.poolMembers.some((m) => m?.conversationId === convId);
+    if ((matchedDirect || matchedPool) && !subRepos.includes(canonicalSubRepo)) {
+      subRepos.push(canonicalSubRepo);
+    }
+  }
+  const wsSlug = normalizeRepoSlug(workspaceContext?.repo || '');
+  const canonicalWsRepo = wsSlug ? configuredLower.get(wsSlug.toLowerCase()) || '' : '';
+  if (subRepos.length > 0) {
+    if (canonicalWsRepo && subRepos.includes(canonicalWsRepo)) {
+      return canonicalWsRepo;
+    }
+    return subRepos[0];
+  }
+
+  if (canonicalWsRepo) {
+    return canonicalWsRepo;
+  }
+  return '';
+}
+
+export async function detectWorkspaceContext(
+  db,
+  { workspacePath = '', hostPaths = [], conversationId = '', allowGlobalFallback = true } = {}
+) {
+  const convId = normalizeConversationId(conversationId);
+  const explicitCandidates = Array.from(
+    new Set(
+      [
+        ...(workspacePath && String(workspacePath).trim() ? [String(workspacePath).trim()] : []),
+        ...(Array.isArray(hostPaths) ? hostPaths : []),
+      ]
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  if (convId || !allowGlobalFallback) {
+    for (const p of explicitCandidates) {
+      const info = await detectWorkspaceRepo(p);
+      if (!info) continue;
+      if (db) rememberRepoLocalPath(db, info.repo, info.localPath);
+      if (convId && db) {
+        recordConversationWorkspace(db, convId, info);
+      }
+      return info;
+    }
+    if (explicitCandidates.length > 0) {
+      const emptyInfo = {
+        localPath: explicitCandidates[0],
+        repo: '',
+        hasFactoryConfig: false,
+        factoryConfigPath: '',
+        detectedAt: Date.now(),
+      };
+      if (convId && db) {
+        recordConversationWorkspace(db, convId, emptyInfo);
+        return emptyInfo;
+      }
+      return null;
+    }
+    if (convId && db) {
+      const convSaved = getConversationWorkspace(db, convId);
+      if (convSaved) {
+        if (convSaved.repo && convSaved.localPath) {
+          const fresh = await detectWorkspaceRepo(convSaved.localPath);
+          if (fresh) {
+            recordConversationWorkspace(db, convId, fresh);
+            return fresh;
+          }
+        }
+        return convSaved;
+      }
+    }
+    return null;
+  }
+
   const saved = db.getKv('workspace_context', null);
   const candidates = Array.from(
     new Set([
-      ...(workspacePath && String(workspacePath).trim() ? [String(workspacePath).trim()] : []),
-      ...(Array.isArray(hostPaths) ? hostPaths : []),
+      ...explicitCandidates,
       ...(saved?.localPath ? [saved.localPath] : []),
       process.cwd(),
     ].map((p) => String(p || '').trim()).filter(Boolean))
@@ -437,6 +738,7 @@ export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
   );
   if (removed && removedRepo) {
     db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+    clearConversationRepoBindingsForRepo(db, removedRepo);
     const rawLast = db.getKv('ui_last_active_repo', '');
     const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
     if (prevLast === removedRepo) {
@@ -875,6 +1177,9 @@ export async function opBindConversation(
     windowMode = '',
     model,
     fallbackModels,
+    nonce = '',
+    workspacePath = '',
+    hostPaths = [],
     configPath = '',
   }
 ) {
@@ -916,6 +1221,43 @@ export async function opBindConversation(
   );
   if (mode !== 'ephemeral' && convId) {
     db.setKv('identified_window', { conversationId: convId, identifiedAt: nowMs }, nowMs);
+    setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs });
+
+    const candidatePaths = Array.from(
+      new Set(
+        [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
+          .map((p) => String(p || '').trim())
+          .filter(Boolean)
+      )
+    );
+    let detected = null;
+    for (const p of candidatePaths) {
+      const info = await detectWorkspaceRepo(p);
+      if (info) {
+        detected = info;
+        rememberRepoLocalPath(db, info.repo, info.localPath);
+        recordConversationWorkspace(db, convId, info, { nowMs });
+        break;
+      }
+    }
+    if (!detected) {
+      detected = getConversationWorkspace(db, convId);
+    }
+    const cleanNonce = normalizeIdentifyNonce(nonce);
+    if (cleanNonce) {
+      recordIdentifyNonce(
+        db,
+        cleanNonce,
+        {
+          conversationId: convId,
+          repo: res.subscription.repo,
+          localPath: detected?.localPath || '',
+          hasFactoryConfig: Boolean(detected?.hasFactoryConfig),
+          factoryConfigPath: detected?.factoryConfigPath || '',
+        },
+        { nowMs }
+      );
+    }
   }
   if (
     res.config.dispatchEnabled === true &&
@@ -934,7 +1276,10 @@ export async function opBindConversation(
   };
 }
 
-export function opIdentifyWindow(db, { conversationId = '' }) {
+export async function opIdentifyWindow(
+  db,
+  { conversationId = '', nonce = '', workspacePath = '', hostPaths = [] } = {}
+) {
   const convId = normalizeConversationId(conversationId || '');
   if (!convId) {
     throw new Error(
@@ -942,8 +1287,66 @@ export function opIdentifyWindow(db, { conversationId = '' }) {
     );
   }
   const now = Date.now();
-  db.setKv('identified_window', { conversationId: convId, identifiedAt: now }, now);
-  return { conversationId: convId };
+  const candidatePaths = Array.from(
+    new Set(
+      [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+    )
+  );
+  let info = null;
+  for (const p of candidatePaths) {
+    const detected = await detectWorkspaceRepo(p);
+    if (detected) {
+      info = detected;
+      rememberRepoLocalPath(db, detected.repo, detected.localPath);
+      recordConversationWorkspace(db, convId, detected, { nowMs: now });
+      break;
+    }
+  }
+  if (!info && candidatePaths.length > 0) {
+    recordConversationWorkspace(
+      db,
+      convId,
+      {
+        localPath: candidatePaths[0],
+        repo: '',
+        hasFactoryConfig: false,
+        factoryConfigPath: '',
+      },
+      { nowMs: now }
+    );
+  }
+  const cleanNonce = normalizeIdentifyNonce(nonce);
+  db.setKv(
+    'identified_window',
+    {
+      conversationId: convId,
+      identifiedAt: now,
+      ...(cleanNonce ? { nonce: cleanNonce } : {}),
+    },
+    now
+  );
+  const effectiveWs = info || getConversationWorkspace(db, convId);
+  if (cleanNonce) {
+    recordIdentifyNonce(
+      db,
+      cleanNonce,
+      {
+        conversationId: convId,
+        repo: effectiveWs?.repo || '',
+        localPath: effectiveWs?.localPath || candidatePaths[0] || '',
+        hasFactoryConfig: Boolean(effectiveWs?.hasFactoryConfig),
+        factoryConfigPath: effectiveWs?.factoryConfigPath || '',
+      },
+      { nowMs: now }
+    );
+  }
+  return {
+    conversationId: convId,
+    ...(cleanNonce ? { nonce: cleanNonce } : {}),
+    ...(effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
+  };
 }
 
 export function opListTasks(

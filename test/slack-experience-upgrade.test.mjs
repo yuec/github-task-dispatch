@@ -1764,13 +1764,34 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
   const modUrl = `data:text/javascript;base64,${Buffer.from(transformed.code, 'utf8').toString('base64')}`;
   const { resolveActiveRepo } = await import(modUrl);
 
-  const repos = [{ repo: 'acme/first' }, { repo: 'acme/second' }, { repo: 'acme/third' }, { repo: 'acme/fourth' }, { repo: 'acme/fifth' }];
-  const base = { config: { repos } };
+  const repos = [
+    { repo: 'acme/first' },
+    { repo: 'acme/second' },
+    { repo: 'acme/third' },
+    { repo: 'acme/fourth' },
+    { repo: 'acme/fifth' },
+  ];
+  const base = {
+    config: {
+      repos,
+      subscriptions: [
+        { repo: 'acme/fourth', routeMode: 'per-role', conversationId: 'conv-4' },
+      ],
+    },
+  };
 
-  // Priority: initialFocus > currentActiveRepo > workspaceContext > lastActiveRepo > localStorage > repos[0]
+  // Priority (strict session isolation): initialFocus > currentActiveRepo > sessionRepo > boundSubRepo > (convId ? workspaceContext : '')
+  // Never falls back to global lastActiveRepo, localStorageSaved, or repos[0].
   assert.equal(
     resolveActiveRepo(
-      { ...base, initialFocus: { repo: 'acme/second' }, workspaceContext: { repo: 'acme/fourth' }, lastActiveRepo: 'acme/fifth' },
+      {
+        ...base,
+        currentConversationId: 'conv-4',
+        sessionRepo: 'acme/fifth',
+        initialFocus: { repo: 'acme/second' },
+        workspaceContext: { repo: 'acme/first' },
+        lastActiveRepo: 'acme/third',
+      },
       'acme/third',
       'acme/first'
     ),
@@ -1778,7 +1799,14 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
   );
   assert.equal(
     resolveActiveRepo(
-      { ...base, initialFocus: { repo: 'acme/missing' }, workspaceContext: { repo: 'acme/fourth' }, lastActiveRepo: 'acme/fifth' },
+      {
+        ...base,
+        currentConversationId: 'conv-4',
+        sessionRepo: 'acme/fifth',
+        initialFocus: { repo: 'acme/missing' },
+        workspaceContext: { repo: 'acme/first' },
+        lastActiveRepo: 'acme/fifth',
+      },
       'acme/third',
       'acme/first'
     ),
@@ -1786,27 +1814,60 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
   );
   assert.equal(
     resolveActiveRepo(
-      { ...base, initialFocus: { repo: '' }, workspaceContext: { repo: 'acme/fourth' }, lastActiveRepo: 'acme/fifth' },
+      {
+        ...base,
+        currentConversationId: 'conv-4',
+        sessionRepo: 'acme/fifth',
+        initialFocus: { repo: '' },
+        workspaceContext: { repo: 'acme/first' },
+        lastActiveRepo: 'acme/third',
+      },
       'acme/deleted',
-      'acme/first'
-    ),
-    'acme/fourth'
-  );
-  assert.equal(
-    resolveActiveRepo(
-      { ...base, initialFocus: { repo: '' }, workspaceContext: null, lastActiveRepo: 'acme/fifth' },
-      '',
       'acme/first'
     ),
     'acme/fifth'
   );
   assert.equal(
-    resolveActiveRepo({ ...base, lastActiveRepo: '' }, '', 'acme/third'),
-    'acme/third'
+    resolveActiveRepo(
+      {
+        ...base,
+        currentConversationId: 'conv-4',
+        sessionRepo: '',
+        initialFocus: { repo: '' },
+        workspaceContext: { repo: 'acme/first' },
+      },
+      '',
+      'acme/third'
+    ),
+    'acme/fourth'
   );
   assert.equal(
-    resolveActiveRepo({ ...base, lastActiveRepo: '' }, '', 'acme/missing'),
+    resolveActiveRepo(
+      {
+        ...base,
+        currentConversationId: 'conv-unbound',
+        sessionRepo: '',
+        workspaceContext: { repo: 'acme/first' },
+      },
+      '',
+      'acme/third'
+    ),
     'acme/first'
+  );
+  // Without currentConversationId (and no initialFocus/currentActiveRepo), must stay isolated ('') even when workspaceContext/lastActiveRepo/localStorage exist
+  assert.equal(
+    resolveActiveRepo(
+      {
+        ...base,
+        currentConversationId: '',
+        sessionRepo: '',
+        workspaceContext: { repo: 'acme/fourth' },
+        lastActiveRepo: 'acme/fifth',
+      },
+      '',
+      'acme/third'
+    ),
+    ''
   );
 });
 

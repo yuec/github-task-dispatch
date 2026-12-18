@@ -34,6 +34,8 @@ interface ConnectRepoViewProps {
   errorMsg?: string;
   onRefreshGithubRepos: () => void;
   onConnectRepo: (repo: string, localPath?: string) => void;
+  onLinkExistingRepo?: (repo: string) => void;
+  sessionIsolated?: boolean;
   isFirstRun?: boolean;
 }
 
@@ -46,6 +48,8 @@ export function ConnectRepoView({
   errorMsg = '',
   onRefreshGithubRepos,
   onConnectRepo,
+  onLinkExistingRepo,
+  sessionIsolated = false,
   isFirstRun = false,
 }: ConnectRepoViewProps) {
   const [query, setQuery] = React.useState('');
@@ -58,12 +62,14 @@ export function ConnectRepoView({
 
   const trimmedQuery = query.trim();
   const isManualSlug = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(trimmedQuery);
-  const manualAlready =
-    isManualSlug && repos.some((r) => r.repo.toLowerCase() === trimmedQuery.toLowerCase());
+  const manualMatched = isManualSlug
+    ? repos.find((r) => r.repo.toLowerCase() === trimmedQuery.toLowerCase()) || null
+    : null;
+  const manualAlready = Boolean(manualMatched);
   const manualInList =
     isManualSlug &&
     ghRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase());
-  const showManualRow = isManualSlug && !manualAlready && !manualInList;
+  const showManualRow = isManualSlug && !manualInList && (!manualAlready || Boolean(onLinkExistingRepo));
 
   const filtered = React.useMemo(() => {
     const q = trimmedQuery.toLowerCase();
@@ -74,21 +80,41 @@ export function ConnectRepoView({
   }, [ghRepos, trimmedQuery]);
 
   const workspaceSlug = workspaceContext?.repo || '';
-  const workspaceItem = workspaceSlug
-    ? filtered.find((r) => r.nameWithOwner === workspaceSlug) || null
+  const workspaceSlugLower = workspaceSlug.toLowerCase();
+  const synthesizedWorkspaceItem: GithubRepoSummary | null = workspaceSlug
+    ? ghRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
+        nameWithOwner: workspaceSlug,
+        description: workspaceContext?.localPath || '',
+        isPrivate: false,
+        updatedAt: '',
+      }
     : null;
-  const otherItems = workspaceItem
-    ? filtered.filter((r) => r.nameWithOwner !== workspaceSlug)
+  const workspaceMatchesQuery =
+    !trimmedQuery ||
+    `${synthesizedWorkspaceItem?.nameWithOwner || ''} ${synthesizedWorkspaceItem?.description || ''}`
+      .toLowerCase()
+      .includes(trimmedQuery.toLowerCase());
+  const workspaceItem =
+    synthesizedWorkspaceItem && workspaceMatchesQuery ? synthesizedWorkspaceItem : null;
+  const otherItems = workspaceSlug
+    ? filtered.filter((r) => r.nameWithOwner.toLowerCase() !== workspaceSlugLower)
     : filtered;
 
   const renderRepoRow = (r: GithubRepoSummary, isPrimary = false) => {
-    const already = repos.some((cr) => cr.repo === r.nameWithOwner);
+    const matchedConfigured =
+      repos.find((cr) => cr.repo.toLowerCase() === r.nameWithOwner.toLowerCase()) || null;
+    const already = Boolean(matchedConfigured);
+    const linkSlug = matchedConfigured?.repo || r.nameWithOwner;
     const isWorkspaceFactory = Boolean(
-      workspaceContext?.hasFactoryConfig && r.nameWithOwner === workspaceContext.repo
+      workspaceContext?.hasFactoryConfig &&
+        r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase()
     );
-    const isBusyThis = connectingRepo === r.nameWithOwner;
+    const isBusyThis =
+      connectingRepo.toLowerCase() === linkSlug.toLowerCase() ||
+      connectingRepo.toLowerCase() === r.nameWithOwner.toLowerCase();
     const localHint =
-      workspaceContext && workspaceContext.repo === r.nameWithOwner
+      workspaceContext &&
+      String(workspaceContext.repo || '').toLowerCase() === r.nameWithOwner.toLowerCase()
         ? workspaceContext.localPath
         : '';
 
@@ -107,7 +133,18 @@ export function ConnectRepoView({
         </ItemContent>
         <ItemActions>
           {already ? (
-            <Badge variant="secondary">已接入</Badge>
+            onLinkExistingRepo ? (
+              <Button
+                size="sm"
+                variant={isPrimary ? 'default' : 'outline'}
+                disabled={Boolean(connectingRepo)}
+                onClick={() => onLinkExistingRepo(linkSlug)}
+              >
+                {isBusyThis ? '关联中...' : '关联本对话'}
+              </Button>
+            ) : (
+              <Badge variant="secondary">已接入</Badge>
+            )
           ) : (
             <Button
               size="sm"
@@ -126,16 +163,26 @@ export function ConnectRepoView({
   return (
     <div
       className={
-        isFirstRun
+        isFirstRun || sessionIsolated
           ? 'mx-auto flex w-full max-w-lg flex-col gap-3 py-4'
           : 'flex flex-col gap-3'
       }
     >
-      {isFirstRun && (
+      {(isFirstRun || sessionIsolated) && (
         <div className="space-y-1">
-          <h2 className="text-sm font-semibold tracking-tight">接入第一个 GitHub 仓库</h2>
+          <h2 className="text-sm font-semibold tracking-tight">
+            {sessionIsolated
+              ? workspaceSlug
+                ? '接入当前对话仓库'
+                : '为当前对话关联 GitHub 仓库'
+              : '接入第一个 GitHub 仓库'}
+          </h2>
           <p className="text-xs text-muted-foreground">
-            选择要协作的仓库；已有 factory/config.json 将自动导入角色，普通仓库可在下一步选择模式。
+            {sessionIsolated
+              ? workspaceSlug
+                ? '已开启会话隔离，确认后当前对话将仅展示此仓库的看板与角色；已有 factory/config.json 将自动导入。'
+                : '当前对话工作区未检测到 GitHub 仓库，可选择已有或新的仓库关联到本对话，或先切换包含 git remote 的项目目录后重新识别。'
+              : '选择要协作的仓库；已有 factory/config.json 将自动导入角色，普通仓库可在下一步选择模式。'}
           </p>
         </div>
       )}
@@ -186,19 +233,41 @@ export function ConnectRepoView({
                 <ItemTitle>
                   <span className="font-mono">{trimmedQuery}</span>
                 </ItemTitle>
-                <ItemDescription>手动输入仓库地址</ItemDescription>
+                <ItemDescription>
+                  {manualAlready ? '已接入仓库，关联到当前对话' : '手动输入仓库地址'}
+                </ItemDescription>
               </ItemContent>
               <ItemActions>
-                <Button
-                  size="sm"
-                  disabled={Boolean(connectingRepo)}
-                  onClick={() => onConnectRepo(trimmedQuery)}
-                >
-                  {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
-                </Button>
+                {manualAlready && onLinkExistingRepo ? (
+                  <Button
+                    size="sm"
+                    disabled={Boolean(connectingRepo)}
+                    onClick={() => onLinkExistingRepo(manualMatched?.repo || trimmedQuery)}
+                  >
+                    {connectingRepo.toLowerCase() ===
+                    (manualMatched?.repo || trimmedQuery).toLowerCase()
+                      ? '关联中...'
+                      : `关联 ${manualMatched?.repo || trimmedQuery}`}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    disabled={Boolean(connectingRepo)}
+                    onClick={() => onConnectRepo(trimmedQuery)}
+                  >
+                    {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
+                  </Button>
+                )}
               </ItemActions>
             </Item>
           </ItemGroup>
+        )}
+
+        {workspaceItem && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-muted-foreground">当前对话工作区</div>
+            <ItemGroup>{renderRepoRow(workspaceItem, !showManualRow)}</ItemGroup>
+          </div>
         )}
 
         {ghReposLoading ? (
@@ -216,13 +285,6 @@ export function ConnectRepoView({
           </ItemGroup>
         ) : (
           <>
-            {workspaceItem && (
-              <div className="space-y-1.5">
-                <div className="text-xs font-medium text-muted-foreground">当前工作区</div>
-                <ItemGroup>{renderRepoRow(workspaceItem, !showManualRow)}</ItemGroup>
-              </div>
-            )}
-
             {otherItems.length > 0 ? (
               <div className="space-y-1.5">
                 {workspaceItem && (

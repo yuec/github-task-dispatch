@@ -1281,6 +1281,7 @@ test('UI components support missing label preview, chip insert, RepoSettingsDial
       }),
       currentConversationId: 'conv-1',
       workspaceContext: null,
+      sessionRepo: 'acme/hybrid',
       lastActiveRepo: 'acme/hybrid',
       factoryConfigDrift: {
         'acme/hybrid': {

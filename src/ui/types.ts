@@ -498,16 +498,28 @@ export interface FactoryConfigDriftInfo {
   lastCheckedAt?: number;
 }
 
+export interface IdentifiedSessionInfo {
+  nonce: string;
+  conversationId: string;
+  repo?: string;
+  localPath?: string;
+  hasFactoryConfig?: boolean;
+  factoryConfigPath?: string;
+  identifiedAt: number;
+}
+
 export interface AppState {
   version: string;
   config: DispatcherConfig;
   currentConversationId: string;
   workspaceContext: WorkspaceContext | null;
+  sessionRepo?: string;
+  identifiedSession?: IdentifiedSessionInfo | null;
   lastActiveRepo?: string;
   factoryConfigDrift?: Record<string, FactoryConfigDriftInfo>;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
-  identifiedWindow?: { conversationId: string; identifiedAt: number } | null;
+  identifiedWindow?: { conversationId: string; identifiedAt: number; nonce?: string } | null;
   channelProviders?: ChannelProviderMeta[];
   channelAccountAvatars?: Record<string, string>;
   channelCursors?: ChannelCursorInfo[];

@@ -709,7 +709,10 @@ test('P0-1: App fetches ui_list_github_repos once on gh error or empty [] withou
     const ui = await loadM4UiHarness(env.dir);
 
     let listCalls = 0;
-    const emptyState = makeAppState({ config: { repos: [], subscriptions: [] } });
+    const emptyState = makeAppState({
+      currentConversationId: 'conv-first-run',
+      config: { repos: [], subscriptions: [] },
+    });
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
       if (name === 'ui_get_state') return toolJson(emptyState);
       if (name === 'ui_action' && args?.action === 'ui_list_github_repos') {
@@ -1135,6 +1138,8 @@ test('P1-15, P1-18 & P2-4: TaskSheet clears stale logs/events, guards out-of-ord
     const task20 = { ...task10, number: 20, title: 'Task Twenty', body: 'Body 20' };
 
     const appState = makeAppState({
+      currentConversationId: 'conv-task-test',
+      sessionRepo: 'acme/alpha',
       config: {
         repos: [{ id: 'repo:acme/alpha', repo: 'acme/alpha', alias: 'alpha', localPath: '', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true }],
         subscriptions: [sub],
@@ -1306,6 +1311,8 @@ test('P1-16 & P2-4: WindowBindDialog and RepoSettingsDialog stay open with inlin
     const ui = await loadM4UiHarness(env.dir);
     const sub = makeSub('acme/alpha', 'Planner', 'planner', { id: 'sub-p', conversationId: '' });
     const appState = makeAppState({
+      currentConversationId: 'conv-dialog-test',
+      sessionRepo: 'acme/alpha',
       config: {
         repos: [{ id: 'repo:acme/alpha', repo: 'acme/alpha', alias: 'alpha', localPath: '', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true }],
         subscriptions: [sub],
@@ -1404,7 +1411,7 @@ test('P1-17: thisWindowHasRole checks all repos so cross-repo occupied windows r
 
     const appState = makeAppState({
       currentConversationId: 'conv-shared',
-      lastActiveRepo: 'acme/beta',
+      initialFocus: { repo: 'acme/beta' },
       config: {
         repos: [
           { id: 'repo:acme/alpha', repo: 'acme/alpha', alias: 'alpha', localPath: '', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
@@ -1657,7 +1664,9 @@ test('Static hygiene: zero U+00B7 middle-dot in all M4 owned files and test file
     'src/ui/components/FactoryInitDialog.tsx',
     'src/ui/components/NextStepCard.tsx',
     'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/RepoSwitcher.tsx',
     'src/ui/components/RoleSettingsForm.tsx',
+    'src/ui/components/SessionGateView.tsx',
     'src/ui/components/TaskSheet.tsx',
     'src/ui/components/TeamSheet.tsx',
     'src/ui/components/WindowBindDialog.tsx',

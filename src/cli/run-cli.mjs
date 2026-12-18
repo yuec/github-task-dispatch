@@ -137,8 +137,8 @@ const COMMAND_HELP = {
   ].join('\n'),
   'window': [
     'window commands:',
-    '  window identify [--conversation <id>]',
-    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>]',
+    '  window identify [--conversation <id>] [--nonce <token>] [--workspace <path>]',
+    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>] [--nonce <token>] [--workspace <path>]',
   ].join('\n'),
   'repo': [
     'repo commands:',
@@ -437,7 +437,12 @@ export async function runCli(
       } else {
         convId = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
       }
-      data = opIdentifyWindow(db, { conversationId: convId });
+      data = await opIdentifyWindow(db, {
+        conversationId: convId,
+        nonce: getStrFlag(flags, 'nonce') || '',
+        workspacePath: getStrFlag(flags, 'workspace') || '',
+        hostPaths: [cwd],
+      });
       break;
     }
 
@@ -466,6 +471,9 @@ export async function runCli(
         windowMode,
         model: getStrFlag(flags, 'model'),
         fallbackModels: getCsvArray(flags, 'fallback-models'),
+        nonce: getStrFlag(flags, 'nonce') || '',
+        workspacePath: getStrFlag(flags, 'workspace') || '',
+        hostPaths: [cwd],
       });
       break;
     }

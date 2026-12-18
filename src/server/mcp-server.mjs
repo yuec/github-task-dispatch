@@ -68,14 +68,20 @@ import {
 } from '../shared/github-sync.mjs';
 import {
   buildChannelRuntimeSnapshot,
+  clearConversationRepoBinding,
+  clearConversationRepoBindingsForRepo,
   detectWorkspaceContext as detectWorkspaceContextShared,
   ensureSubscriptionLabelsSynced,
+  getIdentifyNonceResult,
   getPluginVersion,
   getSidecarHealth,
+  normalizeIdentifyNonce,
   opFactoryLabelWorkflowTemplate,
   opSyncLabels,
   performManualTrigger,
+  resolveConversationRepo,
   resolveLocalPathForRepo as resolveLocalPathForRepoShared,
+  setConversationRepoBinding,
 } from '../shared/operations.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
@@ -278,6 +284,35 @@ function extractCallConversationId(extra, argConvId = '') {
   return normalizeConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID || '');
 }
 
+function buildScopedExtra(extra, args) {
+  const argConvId = normalizeConversationId(args?.conversationId || '');
+  const existingConvId = extractCallConversationId(extra);
+  const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || '');
+  if (!argConvId && !identifyNonce) {
+    return extra;
+  }
+  const baseObj = extra && typeof extra === 'object' ? extra : {};
+  const cloned = Object.assign(Object.create(Object.getPrototypeOf(baseObj)), baseObj);
+  const nextMeta =
+    baseObj._meta && typeof baseObj._meta === 'object' ? { ...baseObj._meta } : {};
+  if (argConvId && !existingConvId) {
+    nextMeta.conversationId = argConvId;
+  }
+  cloned._meta = nextMeta;
+  if (identifyNonce) {
+    cloned._gtdIdentifyNonce = identifyNonce;
+  }
+  return cloned;
+}
+
+function resolveCallConversationIdentity(db, extra, argConvId = '') {
+  const explicit = extractCallConversationId(extra, argConvId);
+  const identifyNonce = normalizeIdentifyNonce(extra?._gtdIdentifyNonce || '');
+  const identifiedSession = identifyNonce ? getIdentifyNonceResult(db, identifyNonce) : null;
+  const convId = explicit || normalizeConversationId(identifiedSession?.conversationId || '');
+  return { convId, identifyNonce, identifiedSession };
+}
+
 async function collectCallWorkspacePaths({ workspacePath = '', extra = null } = {}) {
   const candidatePaths = [];
   if (workspacePath && String(workspacePath).trim()) {
@@ -314,9 +349,31 @@ async function collectCallWorkspacePaths({ workspacePath = '', extra = null } = 
   return Array.from(new Set(candidatePaths.map((p) => String(p || '').trim()).filter(Boolean)));
 }
 
-async function detectWorkspaceContext(db, { workspacePath = '', extra = null } = {}) {
-  const hostPaths = await collectCallWorkspacePaths({ workspacePath, extra });
-  return detectWorkspaceContextShared(db, { workspacePath, hostPaths });
+function findConfiguredRepoSlug(cfg, rawRepo) {
+  const slug = normalizeRepoSlug(rawRepo);
+  if (!slug) return '';
+  const lower = slug.toLowerCase();
+  return (cfg?.repos || []).find((r) => String(r?.repo || '').toLowerCase() === lower)?.repo || '';
+}
+
+async function detectWorkspaceContext(
+  db,
+  { workspacePath = '', extra = null, conversationId = '', allowGlobalFallback = false } = {}
+) {
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+  const hasExplicitPaths = Boolean(
+    (workspacePath && String(workspacePath).trim()) ||
+      (Array.isArray(meta?.workspacePaths) && meta.workspacePaths.length > 0) ||
+      (typeof meta?.workspacePath === 'string' && meta.workspacePath.trim())
+  );
+  const convId = normalizeConversationId(conversationId || extractCallConversationId(extra));
+  const hostPaths = hasExplicitPaths ? await collectCallWorkspacePaths({ workspacePath, extra }) : [];
+  return detectWorkspaceContextShared(db, {
+    workspacePath,
+    hostPaths,
+    conversationId: convId,
+    allowGlobalFallback,
+  });
 }
 
 async function resolveLocalPathForRepo(
@@ -453,7 +510,13 @@ async function ensureSlackAccountAvatarsWarm(db, cfg) {
 function buildUiState(
   db,
   cfg,
-  { currentConversationId = '', workspaceContext = null, conversationTitles = null } = {}
+  {
+    currentConversationId = '',
+    workspaceContext = null,
+    conversationTitles = null,
+    sessionRepo = '',
+    identifiedSession = null,
+  } = {}
 ) {
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
@@ -524,6 +587,8 @@ function buildUiState(
     config: cfg,
     currentConversationId,
     workspaceContext,
+    sessionRepo,
+    identifiedSession,
     lastActiveRepo,
     factoryConfigDrift,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
@@ -643,18 +708,50 @@ async function refreshSlackAccountScopes(cfg, accountId, provider, secret) {
 }
 
 async function buildStateForCall(db, cfg, extra, overrides = {}) {
-  const workspaceContext =
-    overrides.workspaceContext !== undefined
-      ? overrides.workspaceContext
-      : await detectWorkspaceContext(db, { extra });
+  const identifyNonce =
+    overrides.identifyNonce !== undefined
+      ? normalizeIdentifyNonce(overrides.identifyNonce)
+      : normalizeIdentifyNonce(extra?._gtdIdentifyNonce || '');
+  const identifiedSession =
+    overrides.identifiedSession !== undefined
+      ? overrides.identifiedSession
+      : identifyNonce
+        ? getIdentifyNonceResult(db, identifyNonce)
+        : null;
   const currentConversationId =
     overrides.currentConversationId !== undefined
-      ? overrides.currentConversationId
-      : extractCallConversationId(extra);
+      ? normalizeConversationId(overrides.currentConversationId)
+      : extractCallConversationId(extra) ||
+        normalizeConversationId(identifiedSession?.conversationId || '');
+  let workspaceContext =
+    overrides.workspaceContext !== undefined
+      ? overrides.workspaceContext
+      : await detectWorkspaceContext(db, {
+          extra,
+          conversationId: currentConversationId,
+          allowGlobalFallback: false,
+        });
+  if (!workspaceContext && identifiedSession?.localPath) {
+    workspaceContext = {
+      localPath: identifiedSession.localPath,
+      repo: identifiedSession.repo || '',
+      hasFactoryConfig: Boolean(identifiedSession.hasFactoryConfig),
+      factoryConfigPath: identifiedSession.factoryConfigPath || '',
+      detectedAt: Number(identifiedSession.identifiedAt || Date.now()),
+    };
+  }
+  const sessionRepo =
+    overrides.sessionRepo !== undefined
+      ? overrides.sessionRepo
+      : currentConversationId
+        ? resolveConversationRepo(db, cfg, currentConversationId, { workspaceContext })
+        : '';
   return buildUiState(db, cfg, {
     ...overrides,
     workspaceContext,
     currentConversationId,
+    sessionRepo,
+    identifiedSession,
   });
 }
 
@@ -735,13 +832,18 @@ server.registerTool(
     const db = getSharedDb();
     let cfg = loadConfig();
     cfg = await ensureSlackAccountAvatarsWarm(db, cfg).catch(() => cfg);
+    const convId = extractCallConversationId(extra, args?.conversationId);
     const workspaceContext = await detectWorkspaceContext(db, {
       workspacePath: args?.workspacePath || '',
       extra,
+      conversationId: convId,
+      allowGlobalFallback: false,
     });
-    const convId =
-      extractCallConversationId(extra, args?.conversationId) ||
-      normalizeConversationId(workspaceContext?.conversationId || '');
+
+    const matchedArgRepo = args?.repo ? findConfiguredRepoSlug(cfg, args.repo) : '';
+    if (matchedArgRepo && convId) {
+      setConversationRepoBinding(db, convId, matchedArgRepo);
+    }
 
     if (workspaceContext?.repo) {
       db.registerActivePaneOwner(workspaceContext.repo, extra?.sessionId || 'ui', {
@@ -749,10 +851,14 @@ server.registerTool(
       });
     }
 
+    const sessionRepo = convId
+      ? resolveConversationRepo(db, cfg, convId, { workspaceContext })
+      : '';
     const conversationTitles = await resolveConversationTitles(db);
     const state = await buildStateForCall(db, cfg, extra, {
       currentConversationId: convId,
       workspaceContext,
+      sessionRepo,
       conversationTitles,
     });
     return jsonToolResponse(
@@ -783,23 +889,36 @@ server.registerTool(
   {
     title: 'UI Get State',
     description: 'App-only snapshot loader.',
-    inputSchema: { conversationId: z.string().optional() },
+    inputSchema: {
+      conversationId: z.string().optional(),
+      identifyNonce: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
     const db = getSharedDb();
     let cfg = loadConfig();
     cfg = await ensureSlackAccountAvatarsWarm(db, cfg).catch(() => cfg);
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const identifyNonce = normalizeIdentifyNonce(
+      args?.identifyNonce || extra?._gtdIdentifyNonce || ''
+    );
+    const identifiedSession = identifyNonce ? getIdentifyNonceResult(db, identifyNonce) : null;
     const convId =
       extractCallConversationId(extra, args?.conversationId) ||
-      normalizeConversationId(workspaceContext?.conversationId || '');
+      normalizeConversationId(identifiedSession?.conversationId || '');
+    const workspaceContext = await detectWorkspaceContext(db, {
+      extra,
+      conversationId: convId,
+      allowGlobalFallback: false,
+    });
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse(
       await buildStateForCall(db, cfg, extra, {
         currentConversationId: convId,
         workspaceContext,
         conversationTitles,
+        identifyNonce,
+        identifiedSession,
       })
     );
   }
@@ -909,6 +1028,10 @@ registerUiAction(
     );
     if (res?.repo?.repo) {
       db.setKv('ui_last_active_repo', res.repo.repo, Date.now());
+      const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
+      if (callerConvId) {
+        setConversationRepoBinding(db, callerConvId, res.repo.repo);
+      }
     }
     const latestCfg = loadConfig();
     return jsonToolResponse({
@@ -1064,6 +1187,7 @@ registerUiAction(
     });
     if (removed && removedRepo) {
       db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+      clearConversationRepoBindingsForRepo(db, removedRepo);
       const rawLast = db.getKv('ui_last_active_repo', '');
       const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
       if (prevLast === removedRepo) {
@@ -1091,15 +1215,93 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    const slug = normalizeRepoSlug(args.repo);
-    const configured = Boolean(slug && (cfg.repos || []).some((r) => r.repo === slug));
-    if (!configured) {
+    const canonicalSlug = findConfiguredRepoSlug(cfg, args.repo);
+    if (!canonicalSlug) {
       throw new Error(`Repository not configured: ${args.repo}`);
     }
-    db.setKv('ui_last_active_repo', slug, Date.now());
+    db.setKv('ui_last_active_repo', canonicalSlug, Date.now());
+    const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
+    if (callerConvId) {
+      setConversationRepoBinding(db, callerConvId, canonicalSlug);
+    }
     return jsonToolResponse({
-      lastActiveRepo: slug,
+      lastActiveRepo: canonicalSlug,
       state: await buildStateForCall(db, cfg, extra),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_bind_conversation_repo',
+  {
+    title: 'UI Bind Conversation Repository',
+    description:
+      'App-only helper to associate the active conversation with an already-configured repository.',
+    inputSchema: {
+      repo: z.string(),
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const canonicalSlug = findConfiguredRepoSlug(cfg, args.repo);
+    if (!canonicalSlug) {
+      throw new Error(`Repository not configured: ${args.repo}`);
+    }
+    const { convId, identifyNonce, identifiedSession } = resolveCallConversationIdentity(
+      db,
+      extra,
+      args.conversationId
+    );
+    if (!convId) {
+      throw new Error('No conversationId available to bind repository');
+    }
+    setConversationRepoBinding(db, convId, canonicalSlug);
+    return jsonToolResponse({
+      sessionRepo: canonicalSlug,
+      state: await buildStateForCall(db, cfg, extra, {
+        currentConversationId: convId,
+        sessionRepo: canonicalSlug,
+        identifyNonce,
+        identifiedSession,
+      }),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_unbind_conversation_repo',
+  {
+    title: 'UI Unbind Conversation Repository',
+    description:
+      'App-only helper to clear the active conversation repository association without deleting global repo config.',
+    inputSchema: {
+      conversationId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const { convId, identifyNonce, identifiedSession } = resolveCallConversationIdentity(
+      db,
+      extra,
+      args.conversationId
+    );
+    if (!convId) {
+      throw new Error('No conversationId available to unbind repository');
+    }
+    const cleared = clearConversationRepoBinding(db, convId);
+    return jsonToolResponse({
+      cleared,
+      state: await buildStateForCall(db, cfg, extra, {
+        currentConversationId: convId,
+        sessionRepo: '',
+        identifyNonce,
+        identifiedSession,
+      }),
     });
   }
 );
@@ -1173,7 +1375,12 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
-    let workspaceContext = await detectWorkspaceContext(db, { extra });
+    const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
+    let workspaceContext = await detectWorkspaceContext(db, {
+      extra,
+      conversationId: callerConvId,
+      allowGlobalFallback: false,
+    });
     const slug = normalizeRepoSlug(args.repo);
     const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
       db,
@@ -1240,7 +1447,12 @@ registerUiAction(
         }
       }
       if (workspaceContext?.repo === res.repo) {
-        workspaceContext = await detectWorkspaceContext(db, { workspacePath: res.localPath, extra });
+        workspaceContext = await detectWorkspaceContext(db, {
+          workspacePath: res.localPath,
+          extra,
+          conversationId: callerConvId,
+          allowGlobalFallback: false,
+        });
       }
     }
 
@@ -1476,14 +1688,18 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
-    const callerConvId = extractCallConversationId(extra);
+    const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
+    const workspaceContext = await detectWorkspaceContext(db, {
+      extra,
+      conversationId: callerConvId,
+      allowGlobalFallback: false,
+    });
     const windowMode = args?.windowMode || '';
     const convId =
       windowMode === 'ephemeral'
         ? ''
         : extractCallConversationId(extra, args.conversationId) ||
-          normalizeConversationId(workspaceContext?.conversationId || '');
+          (!args?.conversationId ? callerConvId : '');
     if (windowMode !== 'ephemeral' && !convId) {
       throw new Error('No conversationId available to bind');
     }
@@ -1510,8 +1726,11 @@ registerUiAction(
       },
       boundAt
     );
-    if (windowMode !== 'ephemeral' && convId && !args?.conversationId) {
-      db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
+    if (windowMode !== 'ephemeral' && convId) {
+      setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs: boundAt });
+      if (!args?.conversationId) {
+        db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
+      }
     }
     if (saved.dispatchEnabled === true && res.subscription.role === 'control' && (windowMode === 'ephemeral' || Boolean(convId))) {
       await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
@@ -3397,7 +3616,12 @@ registerUiAction(
     const db = getSharedDb();
     const cfg = loadConfig();
     const files = decodePanelFiles(args.files);
-    const workspaceContext = await detectWorkspaceContext(db, { extra });
+    const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
+    const workspaceContext = await detectWorkspaceContext(db, {
+      extra,
+      conversationId: callerConvId,
+      allowGlobalFallback: false,
+    });
     let res;
     try {
       res = await sendControlChannelMessage(db, cfg, {
@@ -3497,6 +3721,8 @@ server.registerTool(
     inputSchema: {
       action: z.string().min(1),
       params: z.record(z.string(), z.any()).optional(),
+      conversationId: z.string().optional(),
+      identifyNonce: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -3508,7 +3734,8 @@ server.registerTool(
     }
     const rawParams = args?.params && typeof args.params === 'object' ? args.params : {};
     const parsed = entry.schema.parse(rawParams);
-    return entry.handler(parsed, extra);
+    const scopedExtra = buildScopedExtra(extra, args);
+    return entry.handler(parsed, scopedExtra);
   }
 );
 
@@ -3521,6 +3748,8 @@ server.registerTool(
     inputSchema: {
       action: z.string().min(1),
       params: z.record(z.string(), z.any()).optional(),
+      conversationId: z.string().optional(),
+      identifyNonce: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -3532,7 +3761,8 @@ server.registerTool(
     }
     const rawParams = args?.params && typeof args.params === 'object' ? args.params : {};
     const parsed = entry.schema.parse(rawParams);
-    return entry.handler(parsed, extra);
+    const scopedExtra = buildScopedExtra(extra, args);
+    return entry.handler(parsed, scopedExtra);
   }
 );
 

@@ -2,6 +2,8 @@ import * as React from 'react';
 import { AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
+const MAX_VISIBLE_TOASTS = 1;
+
 export interface ToastInput {
   title: string;
   description?: string;
@@ -39,7 +41,21 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       const normalized: ToastInput =
         typeof input === 'string' ? { title: input, variant: 'default' } : input;
       const id = nextIdRef.current++;
-      setToasts((prev) => [...prev.slice(-2), { ...normalized, id }]);
+      setToasts((prev) => {
+        const next = [...prev, { ...normalized, id }];
+        const kept = next.slice(-MAX_VISIBLE_TOASTS);
+        const keptIds = new Set(kept.map((item) => item.id));
+        for (const item of prev) {
+          if (!keptIds.has(item.id)) {
+            const t = timersRef.current.get(item.id);
+            if (t) {
+              clearTimeout(t);
+              timersRef.current.delete(item.id);
+            }
+          }
+        }
+        return kept;
+      });
       const timer = setTimeout(() => {
         timersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -82,7 +98,7 @@ export function Toaster() {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-3 bottom-3 z-[70] flex w-[calc(100%-1.5rem)] max-w-[340px] flex-col gap-1.5"
+      className="pointer-events-none fixed right-3 bottom-16 z-[70] flex w-[calc(100%-1.5rem)] max-w-[340px] flex-col gap-1.5"
     >
       {ctx.toasts.map((t) => (
         <div
