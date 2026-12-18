@@ -23,6 +23,8 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   computeSetupProgress,
+  extractRepoAgentStates,
+  extractRepoSyncSummary,
   findWindowAssignments,
   resolveActiveRepo,
   type ThisWindowInfo,
@@ -70,6 +72,11 @@ export function App() {
 
   const nextBusyIdRef = React.useRef(1);
   const dispatchTogglingRef = React.useRef(false);
+  const busyOpsCountRef = React.useRef(0);
+  busyOpsCountRef.current = busyOps.length;
+  const stateEpochRef = React.useRef(0);
+  const pollInFlightRef = React.useRef(false);
+  const consumedInitialFocusRef = React.useRef('');
   const beginBusy = React.useCallback((label: string) => {
     const id = nextBusyIdRef.current++;
     setBusyOps((prev) => [...prev, { id, label }]);
@@ -156,7 +163,7 @@ export function App() {
   const applyNextStateRef = React.useRef<
     (
       next: AppState,
-      opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean }
+      opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean }
     ) => void
   >(() => {});
   const taskReadReqIdRef = React.useRef(0);
@@ -264,9 +271,13 @@ export function App() {
       {
         allowClearConversationId = false,
         resetActiveRepo = false,
-      }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean } = {}
+        fromPoll = false,
+      }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean } = {}
     ) => {
       if (!next) return;
+      if (!fromPoll) {
+        stateEpochRef.current += 1;
+      }
       const paneIdentified =
         next.identifiedSession?.nonce &&
         next.identifiedSession.nonce === paneNonceRef.current &&
@@ -323,19 +334,36 @@ export function App() {
       activeRepoRef.current = resolvedRepo;
       setActiveRepo(resolvedRepo);
 
-      if (mergedNext.initialFocus?.view === 'logs' || mergedNext.initialFocus?.view === 'activity') {
-        setActivitySheetOpen(true);
+      const focus = mergedNext.initialFocus;
+      if (!focus || (!focus.view && !focus.subscriptionId)) {
+        consumedInitialFocusRef.current = '';
+        return;
+      }
+      const focusKey = `${focus.repo || ''}|${focus.view || ''}|${focus.subscriptionId || ''}`;
+      if (focusKey === consumedInitialFocusRef.current) {
+        return;
       }
 
-      if (mergedNext.initialFocus?.subscriptionId) {
+      let consumed = false;
+      if (focus.view === 'logs' || focus.view === 'activity') {
+        setActivitySheetOpen(true);
+        consumed = true;
+      }
+
+      if (focus.subscriptionId) {
         const targetSub = (mergedNext.config.subscriptions || []).find(
-          (s) => s.id === mergedNext.initialFocus?.subscriptionId
+          (s) => s.id === focus.subscriptionId
         );
         if (targetSub) {
           setNewRoleDraft(null);
           setDetailSubId(targetSub.id);
           setDetailTab('overview');
+          consumed = true;
         }
+      }
+
+      if (consumed) {
+        consumedInitialFocusRef.current = focusKey;
       }
     },
     []
@@ -697,6 +725,55 @@ export function App() {
 
   const showConnectView = Boolean(thisWindow.convId) && (!activeRepo || changingRepo);
   const showRepoWorkspace = Boolean(activeRepo) && !changingRepo;
+  const shouldLivePoll = Boolean(state) && showRepoWorkspace && !bindingWait && !identifyWait;
+
+  // Lightweight 4s workspace polling (pauses when page is hidden, refreshes immediately on visible)
+  React.useEffect(() => {
+    if (!shouldLivePoll) return;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (busyOpsCountRef.current > 0 || dispatchTogglingRef.current) return;
+
+      pollInFlightRef.current = true;
+      const pollEpoch = stateEpochRef.current;
+      try {
+        const next = (await callUiTool('ui_get_state')) as AppState | null;
+        if (cancelled || pollEpoch !== stateEpochRef.current) return;
+        if (next?.config) {
+          applyNextState(next, { fromPoll: true });
+        }
+      } catch {
+        // Silently ignore transient background poll errors
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    const interval = setInterval(() => {
+      void pollOnce();
+    }, 4000);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [shouldLivePoll, callUiTool, applyNextState]);
 
   const prevShowConnectRef = React.useRef<boolean>(false);
   React.useEffect(() => {
@@ -939,6 +1016,7 @@ export function App() {
     async (nextVal: boolean) => {
       if (dispatchTogglingRef.current) return;
       dispatchTogglingRef.current = true;
+      stateEpochRef.current += 1;
       setDispatchToggling(true);
       setErrorMsg('');
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
@@ -2047,7 +2125,18 @@ export function App() {
                 repo={activeRepo}
                 tasks={activeTasks}
                 subscriptions={activeSubs}
+                occupancies={activeOccupancies}
+                dispatchLogs={activeDispatchLogs}
+                inboxItems={activeInboxItems}
+                syncStates={state.syncStates}
+                sidecar={state.sidecar}
+                channelCursors={state.channelCursors}
+                channelRuntimeStatus={state.channelRuntimeStatus}
+                agentStates={extractRepoAgentStates(state, activeRepo)}
+                syncSummary={extractRepoSyncSummary(state, activeRepo)}
                 onInspectTask={(t) => void loadTaskDetails(t, false)}
+                onOpenTaskByNumber={openTaskByRepoAndNumber}
+                onOpenExternalUrl={openExternalUrl}
                 onSyncNow={() => void handleSyncNow()}
               />
             </TabsContent>
@@ -2086,7 +2175,18 @@ export function App() {
               repo={activeRepo}
               tasks={activeTasks}
               subscriptions={activeSubs}
+              occupancies={activeOccupancies}
+              dispatchLogs={activeDispatchLogs}
+              inboxItems={activeInboxItems}
+              syncStates={state.syncStates}
+              sidecar={state.sidecar}
+              channelCursors={state.channelCursors}
+              channelRuntimeStatus={state.channelRuntimeStatus}
+              agentStates={extractRepoAgentStates(state, activeRepo)}
+              syncSummary={extractRepoSyncSummary(state, activeRepo)}
               onInspectTask={(t) => void loadTaskDetails(t, false)}
+              onOpenTaskByNumber={openTaskByRepoAndNumber}
+              onOpenExternalUrl={openExternalUrl}
               onSyncNow={() => void handleSyncNow()}
             />
           </div>

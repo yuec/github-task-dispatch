@@ -15,6 +15,7 @@ export const STAGE_META: Array<{ key: string; label: string; tone: string }> = [
   { key: 'stage:human-gate', label: '人工门禁', tone: 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300' },
   { key: 'stage:merge-queue', label: '待合并', tone: 'border-teal-500/40 bg-teal-500/10 text-teal-700 dark:text-teal-300' },
   { key: 'stage:blocked', label: '阻塞', tone: 'border-red-500/50 bg-red-500/15 text-red-700 dark:text-red-300' },
+  { key: 'stage:done', label: '已完成', tone: 'border-emerald-600/40 bg-emerald-600/10 text-emerald-700 dark:text-emerald-300' },
 ];
 
 export const PRIORITY_BADGE: Record<string, string> = {
@@ -54,6 +55,15 @@ export function formatCompactTimeAgo(ms: number): string {
   if (!ms) return '';
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   if (diffSec < 60) return '刚刚';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
+export function formatElapsedDuration(acquiredAt: number, nowMs = Date.now()): string {
+  if (!acquiredAt || acquiredAt <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - acquiredAt) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
   return `${Math.floor(diffSec / 86400)}d`;

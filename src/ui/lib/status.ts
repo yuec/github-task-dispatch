@@ -1,12 +1,26 @@
 import type {
+  AgentActiveTask,
+  AgentPendingTask,
+  AgentRoleState,
   AppState,
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
   ChannelCursorInfo,
+  ChannelInboxItem,
   ChannelRuntimeStatus,
+  DispatchLogItem,
+  OccupancyItem,
+  PipelineStepState,
   PoolMemberConfig,
+  PoolMemberRuntimeState,
+  RepoSyncSummary,
+  SidecarHealth,
   SubscriptionConfig,
+  SubscriptionRulesConfig,
+  TaskItem,
+  TaskPipelineProgress,
+  TaskPipelineStep,
 } from '@/types';
 
 export function resolveActiveRepo(
@@ -476,4 +490,665 @@ export function resolveRoleBotAvatar(
   const ch = sub.humanChannel;
   if (!ch?.enabled || !ch.accountId) return '';
   return accountAvatars?.[ch.accountId] || '';
+}
+
+const PRIORITY_ORDER: Record<string, number> = {
+  P0: 0,
+  P1: 1,
+  P2: 2,
+  P3: 3,
+};
+
+const KNOWN_STAGE_LABELS = [
+  'stage:spec',
+  'stage:plan',
+  'stage:sensor',
+  'stage:work',
+  'stage:judge',
+  'stage:human-gate',
+  'stage:merge-queue',
+  'stage:blocked',
+  'stage:done',
+];
+
+const STAGE_LABEL_TEXT: Record<string, string> = {
+  'stage:spec': '澄清',
+  'stage:plan': '规划',
+  'stage:sensor': '造测',
+  'stage:work': '实施',
+  'stage:judge': '验收',
+  'stage:human-gate': '人工门禁',
+  'stage:merge-queue': '待合并',
+  'stage:blocked': '阻塞',
+  'stage:done': '已完成',
+};
+
+const FAST_PIPELINE_STAGES = [
+  'stage:work',
+  'stage:judge',
+  'stage:merge-queue',
+  'stage:done',
+];
+
+const FULL_PIPELINE_STAGES = [
+  'stage:spec',
+  'stage:plan',
+  'stage:sensor',
+  'stage:work',
+  'stage:judge',
+  'stage:merge-queue',
+];
+
+const DOWNSTREAM_ROLES = new Set(['planner', 'sensor', 'worker', 'judge']);
+
+function normalizeItemLabels(raw: unknown): string[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  return list
+    .map((l) => (typeof l === 'string' ? l : (l as { name?: string })?.name || ''))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function getPipelineStageLabel(stageKey = ''): string {
+  const clean = String(stageKey || '').trim();
+  if (!clean) return '未贴阶段';
+  if (STAGE_LABEL_TEXT[clean]) return STAGE_LABEL_TEXT[clean];
+  return clean.replace(/^stage:/i, '') || clean;
+}
+
+function resolveTaskStage(item: Partial<TaskItem> | null | undefined, labels: string[]): string {
+  const explicit = String(item?.stage || '').trim();
+  if (explicit) return explicit;
+  return (
+    labels.find((l) => KNOWN_STAGE_LABELS.includes(l)) ||
+    labels.find((l) => l.startsWith('stage:')) ||
+    ''
+  );
+}
+
+function resolveTaskPriority(item: Partial<TaskItem> | null | undefined, labels: string[]): string {
+  const explicit = String(item?.priority || '').trim();
+  if (explicit) return explicit;
+  return labels.find((l) => Object.prototype.hasOwnProperty.call(PRIORITY_ORDER, l)) || '';
+}
+
+function resolveTaskPriorityRank(item: Partial<TaskItem> | null | undefined, priority: string): number {
+  const rank = Number(item?.priority_rank);
+  if (Number.isFinite(rank) && rank >= 0 && rank <= 99) return rank;
+  if (priority && Object.prototype.hasOwnProperty.call(PRIORITY_ORDER, priority)) {
+    return PRIORITY_ORDER[priority];
+  }
+  return 99;
+}
+
+function resolveTaskTrack(item: Partial<TaskItem> | null | undefined, labels: string[]): string {
+  const explicit = String(item?.track || '').trim();
+  if (explicit) return explicit;
+  return labels.find((l) => l.startsWith('track:')) || '';
+}
+
+function insertStageBeforeOrAppend(list: string[], key: string, beforeKey: string): string[] {
+  if (list.includes(key)) return list;
+  const idx = beforeKey ? list.indexOf(beforeKey) : -1;
+  if (idx >= 0) {
+    return [...list.slice(0, idx), key, ...list.slice(idx)];
+  }
+  return [...list, key];
+}
+
+export function computeTaskPipelineProgress(
+  item: (Partial<TaskItem> & { labels_json?: unknown }) | null | undefined
+): TaskPipelineProgress {
+  const labels = normalizeItemLabels(item?.labels ?? item?.labels_json);
+  const rawStage = resolveTaskStage(item, labels);
+  const track = resolveTaskTrack(item, labels);
+  const hasPauseLabel = labels.includes('叫停');
+  const hasBlockedLabel = rawStage === 'stage:blocked' || labels.includes('stage:blocked');
+  const isBlocked = hasBlockedLabel || hasPauseLabel;
+
+  let currentStage = rawStage;
+  if (!currentStage && item?.is_merged) {
+    currentStage = 'stage:done';
+  }
+  if (hasBlockedLabel && currentStage !== 'stage:blocked') {
+    currentStage = 'stage:blocked';
+  }
+
+  const isFast = track === 'track:fast';
+  let pipelineKeys = isFast ? [...FAST_PIPELINE_STAGES] : [...FULL_PIPELINE_STAGES];
+
+  const underlyingStage =
+    currentStage === 'stage:blocked'
+      ? labels.find(
+          (l) =>
+            l.startsWith('stage:') &&
+            l !== 'stage:blocked' &&
+            (KNOWN_STAGE_LABELS.includes(l) || pipelineKeys.includes(l))
+        ) || ''
+      : currentStage;
+
+  if (isFast && underlyingStage === 'stage:spec') {
+    pipelineKeys = ['stage:spec', ...pipelineKeys];
+  }
+  if (underlyingStage === 'stage:human-gate') {
+    pipelineKeys = insertStageBeforeOrAppend(pipelineKeys, 'stage:human-gate', 'stage:merge-queue');
+  } else if (
+    underlyingStage &&
+    underlyingStage !== 'stage:blocked' &&
+    underlyingStage !== 'stage:done' &&
+    !pipelineKeys.includes(underlyingStage)
+  ) {
+    pipelineKeys = insertStageBeforeOrAppend(pipelineKeys, underlyingStage, 'stage:merge-queue');
+  }
+
+  let steps: TaskPipelineStep[] = [];
+  let stepIndex = 0;
+
+  if (underlyingStage === 'stage:done') {
+    steps = pipelineKeys.map((key, idx) => ({
+      key,
+      label: getPipelineStageLabel(key),
+      state: (isBlocked && idx === pipelineKeys.length - 1 ? 'blocked' : 'done') as PipelineStepState,
+    }));
+    stepIndex = pipelineKeys.length;
+  } else if (underlyingStage && pipelineKeys.includes(underlyingStage)) {
+    const activeIdx = pipelineKeys.indexOf(underlyingStage);
+    steps = pipelineKeys.map((key, idx) => {
+      if (idx < activeIdx) {
+        return { key, label: getPipelineStageLabel(key), state: 'done' };
+      }
+      if (idx === activeIdx) {
+        return {
+          key,
+          label: getPipelineStageLabel(key),
+          state: isBlocked ? 'blocked' : 'active',
+        };
+      }
+      return { key, label: getPipelineStageLabel(key), state: 'pending' };
+    });
+    stepIndex = activeIdx + 1;
+  } else {
+    steps = pipelineKeys.map((key) => ({
+      key,
+      label: getPipelineStageLabel(key),
+      state: 'pending' as PipelineStepState,
+    }));
+    if (isBlocked) {
+      steps.push({
+        key: 'stage:blocked',
+        label: getPipelineStageLabel('stage:blocked'),
+        state: 'blocked',
+      });
+    }
+    stepIndex = 0;
+  }
+
+  let stageLabel = '未贴阶段';
+  if (currentStage) {
+    const baseLabel = getPipelineStageLabel(currentStage);
+    stageLabel =
+      hasPauseLabel && currentStage !== 'stage:blocked' ? `${baseLabel} (叫停)` : baseLabel;
+  } else if (hasPauseLabel) {
+    stageLabel = '已叫停';
+  }
+
+  return {
+    stepIndex,
+    totalSteps: steps.length,
+    currentStage,
+    stageLabel,
+    isBlocked,
+    steps,
+  };
+}
+
+export function buildTaskGithubUrl(
+  repo: string,
+  number: number,
+  kind: 'issue' | 'pr' | string = 'issue',
+  htmlUrl = ''
+): string {
+  const cleanUrl = String(htmlUrl || '').trim();
+  if (/^https?:\/\//i.test(cleanUrl)) {
+    return cleanUrl;
+  }
+  const cleanRepo = String(repo || '').trim();
+  const num = Number(number);
+  if (cleanRepo && Number.isFinite(num) && num > 0) {
+    return `https://github.com/${cleanRepo}/${kind === 'pr' ? 'pull' : 'issues'}/${num}`;
+  }
+  return '';
+}
+
+function matchesLabelCompoundRuleFrontend(
+  item: Partial<TaskItem> | null | undefined,
+  rules: Partial<SubscriptionRulesConfig> = {}
+): boolean {
+  if (!item || item.state !== 'open') return false;
+
+  const itemKinds =
+    Array.isArray(rules.itemKinds) && rules.itemKinds.length > 0 ? rules.itemKinds : ['issue'];
+  const kind = item.kind === 'pr' ? 'pr' : 'issue';
+  if (!itemKinds.includes(kind)) return false;
+
+  const labels = normalizeItemLabels(item.labels);
+  const labelSet = new Set(labels);
+
+  const excludeLabels = Array.isArray(rules.excludeLabels) ? rules.excludeLabels : [];
+  for (const ex of excludeLabels) {
+    if (labelSet.has(ex)) return false;
+  }
+
+  const allLabels = Array.isArray(rules.allLabels) ? rules.allLabels : [];
+  const anyLabels = Array.isArray(rules.anyLabels) ? rules.anyLabels : [];
+
+  if (allLabels.length === 0 && anyLabels.length === 0) {
+    return Boolean(rules.matchAllOpen);
+  }
+
+  for (const req of allLabels) {
+    if (!labelSet.has(req)) return false;
+  }
+
+  if (anyLabels.length > 0 && !anyLabels.some((opt) => labelSet.has(opt))) {
+    return false;
+  }
+
+  return true;
+}
+
+function buildEffectiveRulesFrontend(sub: SubscriptionConfig): Partial<SubscriptionRulesConfig> {
+  const rules = sub?.rules || ({} as SubscriptionRulesConfig);
+  const role = String(sub?.role || 'custom').trim().toLowerCase();
+  if (!DOWNSTREAM_ROLES.has(role)) return rules;
+
+  const allLabels = Array.isArray(rules.allLabels) ? rules.allLabels : [];
+  const anyLabels = Array.isArray(rules.anyLabels) ? rules.anyLabels : [];
+  const explicitSet = new Set([...allLabels, ...anyLabels]);
+  const excludeSet = new Set(Array.isArray(rules.excludeLabels) ? rules.excludeLabels : []);
+  if (!explicitSet.has('stage:blocked')) excludeSet.add('stage:blocked');
+  if (!explicitSet.has('叫停')) excludeSet.add('叫停');
+
+  return {
+    ...rules,
+    excludeLabels: Array.from(excludeSet),
+  };
+}
+
+function matchesItemForAgentFrontend(
+  item: TaskItem,
+  sub: SubscriptionConfig,
+  effectiveRules: Partial<SubscriptionRulesConfig>
+): boolean {
+  const role = String(sub?.role || 'custom').trim().toLowerCase();
+  if (DOWNSTREAM_ROLES.has(role)) {
+    const labels = normalizeItemLabels(item.labels);
+    const stage = resolveTaskStage(item, labels);
+    const explicitlyTargetsBlocked =
+      (effectiveRules.allLabels || []).includes('stage:blocked') ||
+      (effectiveRules.anyLabels || []).includes('stage:blocked');
+    if (!explicitlyTargetsBlocked && stage === 'stage:blocked') {
+      return false;
+    }
+  }
+  return matchesLabelCompoundRuleFrontend(item, effectiveRules);
+}
+
+export function extractRepoAgentStates(
+  state: AppState | null | undefined,
+  repo: string
+): AgentRoleState[] | undefined {
+  if (!state || !repo) return undefined;
+  const map = (state as { agentStates?: Record<string, AgentRoleState[]> })?.agentStates;
+  if (!map || typeof map !== 'object') return undefined;
+  const list = map[repo];
+  return Array.isArray(list) ? list : undefined;
+}
+
+export function extractRepoSyncSummary(
+  state: AppState | null | undefined,
+  repo: string
+): RepoSyncSummary | undefined {
+  if (!state || !repo) return undefined;
+  const map = (state as { syncSummary?: Record<string, RepoSyncSummary> })?.syncSummary;
+  if (!map || typeof map !== 'object') return undefined;
+  const entry = map[repo];
+  return entry && typeof entry === 'object' ? entry : undefined;
+}
+
+export interface ResolveAgentStatesInput {
+  repo: string;
+  subscriptions: SubscriptionConfig[];
+  tasks: TaskItem[];
+  occupancies?: OccupancyItem[];
+  dispatchLogs?: DispatchLogItem[];
+  inboxItems?: ChannelInboxItem[];
+  agentStates?: AgentRoleState[];
+  nowMs?: number;
+}
+
+export function resolveRepoAgentStates({
+  repo,
+  subscriptions,
+  tasks,
+  occupancies = [],
+  dispatchLogs = [],
+  inboxItems = [],
+  agentStates,
+  nowMs = Date.now(),
+}: ResolveAgentStatesInput): AgentRoleState[] {
+  if (Array.isArray(agentStates)) {
+    return agentStates;
+  }
+
+  const repoLower = String(repo || '').trim().toLowerCase();
+  if (!repoLower) return [];
+
+  const repoSubs = (subscriptions || []).filter(
+    (s) => s && String(s.repo || '').trim().toLowerCase() === repoLower
+  );
+  const repoTasks = (tasks || []).filter(
+    (t) => t && String(t.repo || '').trim().toLowerCase() === repoLower
+  );
+  const openTasks = repoTasks.filter((t) => t.state === 'open');
+  const taskByNumber = new Map(repoTasks.map((t) => [Number(t.number), t]));
+
+  const activeOccupancies = (occupancies || []).filter((occ) => {
+    if (!occ) return false;
+    if (String(occ.repo || '').trim().toLowerCase() !== repoLower) return false;
+    if (occ.status && occ.status !== 'busy') return false;
+    if (occ.expires_at !== undefined && occ.expires_at !== null) {
+      const exp = Number(occ.expires_at);
+      if (Number.isFinite(exp) && exp > 0 && exp <= nowMs) return false;
+    }
+    return true;
+  });
+
+  const buildActiveEntry = (occ: OccupancyItem): AgentActiveTask => {
+    const num = Number(occ.number);
+    const item = taskByNumber.get(num);
+    const labels = item ? normalizeItemLabels(item.labels) : [];
+    const stage = item ? resolveTaskStage(item, labels) : '';
+    const priority = item ? resolveTaskPriority(item, labels) : '';
+    return {
+      number: num,
+      kind: item?.kind === 'pr' ? 'pr' : 'issue',
+      title: item?.title || `#${num}`,
+      htmlUrl: item?.html_url || '',
+      stage,
+      priority,
+      slot: String(occ.slot || 'default'),
+      unit: String(occ.unit || ''),
+      memberId: String(occ.member_id || ''),
+      conversationId: String(occ.conversation_id || ''),
+      acquiredAt: Number(occ.acquired_at || 0),
+      expiresAt: Number(occ.expires_at || 0),
+      progress: computeTaskPipelineProgress(item || { number: num, labels: [] }),
+    };
+  };
+
+  return repoSubs.map((sub): AgentRoleState => {
+    const routeMode = sub.routeMode || 'per-role';
+    const role = sub.role || 'custom';
+    const enabled = sub.enabled !== false;
+
+    const subOccs = activeOccupancies
+      .filter((o) => o.subscription_id === sub.id)
+      .sort((a, b) => Number(a.acquired_at || 0) - Number(b.acquired_at || 0));
+
+    const activeTasks = enabled ? subOccs.map(buildActiveEntry) : [];
+    const activeNumSet = new Set(activeTasks.map((t) => t.number));
+
+    const subInbox = (inboxItems || []).filter((i) => i && i.subscription_id === sub.id);
+    const claimedInboxCount = enabled ? subInbox.filter((i) => i.status === 'claimed').length : 0;
+    const pendingInboxCount =
+      enabled && role === 'control'
+        ? subInbox.filter((i) => i.status === 'pending' || i.status === 'waiting_target').length
+        : 0;
+
+    let memberStates: PoolMemberRuntimeState[] = [];
+    let status: AgentRoleState['status'] = 'idle';
+    let busyCount = 0;
+    let idleCount = 0;
+    let readyCount = 0;
+    let totalMembers = 0;
+
+    if (!enabled) {
+      status = 'disabled';
+      if (routeMode === 'pool') {
+        memberStates = (sub.poolMembers || []).map((m) => ({
+          memberId: m.memberId,
+          unit: m.unit,
+          windowMode: m.windowMode || 'bound',
+          conversationId: m.conversationId || '',
+          model: m.model || sub.model || 'inherit',
+          modelFamily: m.modelFamily || '',
+          capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
+          maxConcurrent: Number(m.maxConcurrent || 1),
+          enabled: false,
+          status: 'disabled',
+          activeTasks: [],
+        }));
+        totalMembers = memberStates.length;
+      }
+    } else if (routeMode === 'pool') {
+      memberStates = (sub.poolMembers || []).map((m): PoolMemberRuntimeState => {
+        const memEnabled = m.enabled !== false;
+        const memUnitLower = String(m.unit || '').trim().toLowerCase();
+        const memOccs = subOccs.filter((o) => {
+          if (o.member_id) return o.member_id === m.memberId;
+          return memUnitLower && String(o.unit || '').trim().toLowerCase() === memUnitLower;
+        });
+        const memActiveTasks = memEnabled ? memOccs.map(buildActiveEntry) : [];
+        const memConvId = String(m.conversationId || '').trim();
+        const memConfigured = m.windowMode === 'ephemeral' || Boolean(memConvId);
+
+        let memStatus: PoolMemberRuntimeState['status'] = 'idle';
+        if (!memEnabled) {
+          memStatus = 'disabled';
+        } else if (memOccs.length > 0) {
+          memStatus = 'busy';
+        } else if (!memConfigured) {
+          memStatus = 'unbound';
+        }
+
+        return {
+          memberId: m.memberId,
+          unit: m.unit,
+          windowMode: m.windowMode || 'bound',
+          conversationId: memConvId,
+          model: m.model || sub.model || 'inherit',
+          modelFamily: m.modelFamily || '',
+          capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
+          maxConcurrent: Number(m.maxConcurrent || 1),
+          enabled: memEnabled,
+          status: memStatus,
+          activeTasks: memActiveTasks,
+        };
+      });
+
+      const enabledMembers = memberStates.filter((m) => m.enabled);
+      totalMembers = enabledMembers.length;
+      busyCount = enabledMembers.filter((m) => m.status === 'busy').length;
+      idleCount = enabledMembers.filter((m) => m.status === 'idle').length;
+      readyCount = enabledMembers.filter((m) => m.status !== 'unbound').length;
+
+      if (busyCount > 0 || subOccs.length > 0) status = 'busy';
+      else if (readyCount === 0) status = 'unbound';
+      else status = 'idle';
+    } else {
+      const convId = String(sub.conversationId || '').trim();
+      const needsBind = routeMode === 'per-role' && !convId;
+      const isBusy = subOccs.length > 0 || claimedInboxCount > 0;
+      if (isBusy) status = 'busy';
+      else if (needsBind) status = 'unbound';
+      else status = 'idle';
+
+      busyCount = status === 'busy' ? 1 : 0;
+      idleCount = status === 'idle' ? 1 : 0;
+      readyCount = status === 'unbound' ? 0 : 1;
+      totalMembers = 1;
+    }
+
+    let pendingTasks: AgentPendingTask[] = [];
+    if (enabled) {
+      const effectiveRules = buildEffectiveRulesFrontend(sub);
+      const matched = openTasks
+        .filter((item) => !activeNumSet.has(Number(item.number)) && matchesItemForAgentFrontend(item, sub, effectiveRules))
+        .sort((a, b) => {
+          const pa = resolveTaskPriorityRank(a, resolveTaskPriority(a, normalizeItemLabels(a.labels)));
+          const pb = resolveTaskPriorityRank(b, resolveTaskPriority(b, normalizeItemLabels(b.labels)));
+          if (pa !== pb) return pa - pb;
+          const ua = Number(a.updated_at_ms || 0);
+          const ub = Number(b.updated_at_ms || 0);
+          if (ua !== ub) return ua - ub;
+          return Number(a.number || 0) - Number(b.number || 0);
+        });
+
+      const latestByNum = new Map<number, { status: string; ts: number; id: number }>();
+      for (const log of dispatchLogs || []) {
+        if (!log || log.subscription_id !== sub.id) continue;
+        if (String(log.repo || '').trim().toLowerCase() !== repoLower) continue;
+        const num = Number(log.number);
+        if (!Number.isFinite(num) || num <= 0) continue;
+        const ts = Number(log.updated_at || log.created_at || 0);
+        const id = Number(log.id || 0);
+        const prev = latestByNum.get(num);
+        if (!prev || ts > prev.ts || (ts === prev.ts && id > prev.id)) {
+          latestByNum.set(num, { status: log.status, ts, id });
+        }
+      }
+
+      pendingTasks = matched.map((item) => {
+        const labels = normalizeItemLabels(item.labels);
+        const stage = resolveTaskStage(item, labels);
+        const priority = resolveTaskPriority(item, labels);
+        const priorityRank = resolveTaskPriorityRank(item, priority);
+        const queuedBusy = latestByNum.get(Number(item.number))?.status === 'queued_busy';
+        return {
+          number: Number(item.number),
+          kind: item.kind === 'pr' ? 'pr' : 'issue',
+          title: String(item.title || ''),
+          htmlUrl: String(item.html_url || ''),
+          stage,
+          priority,
+          priorityRank,
+          queuedBusy,
+          updatedAtMs: Number(item.updated_at_ms || 0),
+          progress: computeTaskPipelineProgress(item),
+        };
+      });
+    }
+
+    return {
+      subscriptionId: sub.id,
+      repo: sub.repo,
+      unit: sub.unit,
+      name: sub.name || sub.unit,
+      role,
+      routeMode,
+      enabled,
+      model: sub.model || 'inherit',
+      conversationId: sub.conversationId || '',
+      maxConcurrent: Number(sub.maxConcurrent || 1),
+      status,
+      claimedInboxCount,
+      busyCount,
+      idleCount,
+      readyCount,
+      totalMembers,
+      memberStates,
+      activeTasks,
+      pendingTasks,
+      pendingInboxCount,
+      pendingCount: pendingTasks.length + pendingInboxCount,
+    };
+  });
+}
+
+export function resolveUnmatchedOpenTasks(
+  tasks: TaskItem[],
+  agentStates: AgentRoleState[]
+): TaskItem[] {
+  const coveredNumbers = new Set<number>();
+  for (const agent of agentStates || []) {
+    for (const t of agent.activeTasks || []) coveredNumbers.add(Number(t.number));
+    for (const m of agent.memberStates || []) {
+      for (const t of m.activeTasks || []) coveredNumbers.add(Number(t.number));
+    }
+    for (const t of agent.pendingTasks || []) coveredNumbers.add(Number(t.number));
+  }
+  return (tasks || []).filter(
+    (t) => t.state === 'open' && !coveredNumbers.has(Number(t.number))
+  );
+}
+
+export interface ResolveSyncSummaryInput {
+  repo: string;
+  agentStates: AgentRoleState[];
+  subscriptions: SubscriptionConfig[];
+  syncStates?: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
+  sidecar?: SidecarHealth | null;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  syncSummary?: RepoSyncSummary;
+}
+
+export function resolveRepoSyncSummary({
+  repo,
+  agentStates,
+  subscriptions,
+  syncStates,
+  sidecar,
+  channelCursors = [],
+  channelRuntimeStatus = {},
+  syncSummary,
+}: ResolveSyncSummaryInput): RepoSyncSummary {
+  if (syncSummary) {
+    return syncSummary;
+  }
+
+  const repoSubs = (subscriptions || []).filter(
+    (s) => s && s.repo === repo && s.enabled !== false
+  );
+  const subIds = new Set(repoSubs.map((s) => s.id));
+  const accountIds = new Set(
+    repoSubs.map((s) => String(s.humanChannel?.accountId || '').trim()).filter(Boolean)
+  );
+
+  let channelLastPollAt = 0;
+  for (const c of channelCursors || []) {
+    if (c && subIds.has(c.subscription_id)) {
+      channelLastPollAt = Math.max(channelLastPollAt, Number(c.last_poll_at || 0));
+    }
+  }
+  for (const [accId, rt] of Object.entries(channelRuntimeStatus || {})) {
+    if (!rt) continue;
+    const matchAcc = accountIds.has(accId);
+    const matchSub = Array.isArray(rt.subscriptionIds) && rt.subscriptionIds.some((id) => subIds.has(id));
+    if (matchAcc || matchSub) {
+      channelLastPollAt = Math.max(channelLastPollAt, Number(rt.lastEventAt || 0));
+    }
+  }
+
+  const enabledAgents = (agentStates || []).filter((a) => a.enabled !== false && a.status !== 'disabled');
+
+  return {
+    githubLastPollAt: Number(syncStates?.[repo]?.last_poll_at || 0),
+    sidecarLastTickAt: Number(sidecar?.lastTickAt || 0),
+    sidecarRunning: Boolean(sidecar?.running),
+    channelLastPollAt,
+    activeAgentCount: enabledAgents.filter((a) => a.status === 'busy').length,
+    totalAgentCount: enabledAgents.length,
+  };
 }
