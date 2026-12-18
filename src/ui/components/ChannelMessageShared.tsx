@@ -19,13 +19,17 @@ import type {
   AppState,
   ChannelAttachmentItem,
   ChannelAttachmentPreview,
+  ChannelCursorInfo,
   ChannelMessageItem,
+  ChannelRuntimeStatus,
   ChannelUserItem,
   PendingOutgoingFile,
   SlackScopeGap,
   TaskItem,
 } from '@/types';
+import { getConnectionRecoveryAction } from '@/lib/status';
 import { cn } from '@/lib/utils';
+import type { SlackDialogFocus } from '@/components/slack/types';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -539,7 +543,8 @@ interface ChannelComposerProps {
   autoFocus?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
-  onOpenChannelSettings?: () => void;
+  onStateUpdated?: (next: AppState) => void;
+  onOpenChannelSettings?: (focus?: SlackDialogFocus) => void;
 }
 
 export function ChannelComposer({
@@ -554,6 +559,7 @@ export function ChannelComposer({
   autoFocus = false,
   callUiTool,
   onSent,
+  onStateUpdated,
   onOpenChannelSettings,
 }: ChannelComposerProps) {
   const { toast } = useToast();
@@ -563,6 +569,7 @@ export function ChannelComposer({
   const [linkedIssue, setLinkedIssue] = React.useState<TaskItem | null>(null);
   const [issuePickerOpen, setIssuePickerOpen] = React.useState(false);
   const [missingScopeError, setMissingScopeError] = React.useState('');
+  const [sendError, setSendError] = React.useState('');
   const [dragOver, setDragOver] = React.useState(false);
 
   const [mentionQuery, setMentionQuery] = React.useState('');
@@ -790,6 +797,7 @@ export function ChannelComposer({
     if ((!cleanText && pendingFiles.length === 0) || sending) return;
     setSending(true);
     setMissingScopeError('');
+    setSendError('');
     try {
       const payload: Record<string, any> = {
         subscriptionId,
@@ -807,9 +815,25 @@ export function ChannelComposer({
       }
       const res = await callUiTool('ui_channel_send_message', payload);
       if (res?.missingScope) {
+        if (res?.state && onStateUpdated) {
+          onStateUpdated(res.state as AppState);
+        }
         setMissingScopeError(
           res.error || '当前 Bot 缺少 files:write 权限，附件和文字未发出。'
         );
+        return;
+      }
+      if (res?.ok === false) {
+        if (res?.state && onStateUpdated) {
+          onStateUpdated(res.state as AppState);
+        }
+        const errText = String(res.error || 'Slack 消息发送失败');
+        setSendError(errText);
+        toast({
+          variant: 'destructive',
+          title: '发送失败',
+          description: errText,
+        });
         return;
       }
       for (const f of pendingFiles) {
@@ -870,10 +894,38 @@ export function ChannelComposer({
                 '当前 Bot 尚未授予 files:write 权限，发送图片/文件需先补齐权限'}
             </span>
             {onOpenChannelSettings && (
-              <Button type="button" size="xs" variant="outline" onClick={onOpenChannelSettings}>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => onOpenChannelSettings('permissions')}
+              >
                 去补齐权限
               </Button>
             )}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {sendError && (
+        <Alert variant="destructive" className="mb-2 py-2">
+          <AlertCircle />
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1">{sendError}</span>
+            {onOpenChannelSettings &&
+              (() => {
+                const action = getConnectionRecoveryAction(sendError);
+                return action.isRecoverable ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => onOpenChannelSettings(action.focus)}
+                  >
+                    {action.label}
+                  </Button>
+                ) : null;
+              })()}
           </AlertDescription>
         </Alert>
       )}
@@ -1216,10 +1268,18 @@ interface ChannelThreadSheetProps {
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
   onEnsurePreviews: (msgs: ChannelMessageItem[]) => void;
   onOpenTask?: (repo: string, number: number) => void;
-  onOpenChannelSettings?: () => void;
+  onOpenChannelSettings?: (focus?: SlackDialogFocus) => void;
   onOpenActivity?: () => void;
   onBindSubscription?: (subscriptionId: string) => void;
   onStateUpdated?: (next: AppState) => void;
+  onChannelHealthSync?: (patch: {
+    subscriptionId: string;
+    provider: string;
+    channelId: string;
+    channelCursor?: ChannelCursorInfo | null;
+    accountId?: string;
+    accountRuntime?: ChannelRuntimeStatus | null;
+  }) => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
 }
 
@@ -1243,6 +1303,7 @@ export function ChannelThreadSheet({
   onOpenActivity,
   onBindSubscription,
   onStateUpdated,
+  onChannelHealthSync,
   callUiTool,
 }: ChannelThreadSheetProps) {
   const [messages, setMessages] = React.useState<ChannelMessageItem[]>([]);
@@ -1258,6 +1319,8 @@ export function ChannelThreadSheet({
   fallbackUsersRef.current = fallbackUsers;
   const ensurePreviewsRef = React.useRef(onEnsurePreviews);
   ensurePreviewsRef.current = onEnsurePreviews;
+  const onChannelHealthSyncRef = React.useRef(onChannelHealthSync);
+  onChannelHealthSyncRef.current = onChannelHealthSync;
 
   const fetchThread = React.useCallback(
     async (refresh: boolean) => {
@@ -1282,6 +1345,16 @@ export function ChannelThreadSheet({
           setErrorMsg(res?.syncWarning || '');
         } else if (res?.syncWarning) {
           setErrorMsg(res.syncWarning);
+        }
+        if (res?.channelCursor !== undefined || res?.accountRuntime !== undefined) {
+          onChannelHealthSyncRef.current?.({
+            subscriptionId,
+            provider: String(res?.provider || 'slack'),
+            channelId: String(res?.channelId || channelId || ''),
+            channelCursor: (res?.channelCursor as ChannelCursorInfo | null) ?? undefined,
+            accountId: res?.accountRuntime?.accountId ? String(res.accountRuntime.accountId) : '',
+            accountRuntime: (res?.accountRuntime as ChannelRuntimeStatus | null) ?? undefined,
+          });
         }
         ensurePreviewsRef.current(list);
         return list;
@@ -1395,7 +1468,23 @@ export function ChannelThreadSheet({
           {errorMsg && (
             <Alert variant="warning" className="mb-2.5">
               <AlertCircle />
-              <AlertDescription>{errorMsg}</AlertDescription>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 flex-1">{errorMsg}</span>
+                {onOpenChannelSettings &&
+                  (() => {
+                    const action = getConnectionRecoveryAction(errorMsg);
+                    return action.isRecoverable ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onOpenChannelSettings(action.focus)}
+                      >
+                        {action.label}
+                      </Button>
+                    ) : null;
+                  })()}
+              </AlertDescription>
             </Alert>
           )}
 
@@ -1421,7 +1510,11 @@ export function ChannelThreadSheet({
                   onLoadAttachment={onLoadAttachment}
                   onPreviewImage={onPreviewImage}
                   onOpenTask={onOpenTask}
-                  onOpenChannelSettings={onOpenChannelSettings}
+                  onOpenChannelSettings={
+                    onOpenChannelSettings
+                      ? () => onOpenChannelSettings('permissions')
+                      : undefined
+                  }
                   onOpenActivity={handleOpenActivityFromThread}
                   onBindSubscription={handleBindSubscriptionFromThread}
                   isThreadHeader={idx === 0}
@@ -1444,6 +1537,7 @@ export function ChannelThreadSheet({
             openTasks={[]}
             scopeGap={scopeGap}
             callUiTool={callUiTool}
+            onStateUpdated={onStateUpdated}
             onOpenChannelSettings={onOpenChannelSettings}
             onSent={(res) => {
               if (res?.state && onStateUpdated) onStateUpdated(res.state as AppState);

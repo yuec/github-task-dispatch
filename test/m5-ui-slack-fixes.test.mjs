@@ -4562,3 +4562,222 @@ test('M5.22: Shared-Bot UI lists bound repos in BotConnectStep delete warning, s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('M5.23: ChannelComposer & ChannelMessagesView surface live Slack send/refresh errors, preserve drafts, sync cursor/runtime health, and open targeted recovery', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const subA = makeSub('sub:acme__live:control', {
+      repo: 'acme/live',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-live',
+        channelId: 'C_LIVE',
+        channelName: 'ctrl-live',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const acct = makeAccount('acct-live', { accountName: 'LiveBot' });
+
+    // 1. ChannelComposer receives { ok: false, error: 'is_archived', state } -> preserves draft, calls onStateUpdated, renders recovery button -> focus='channel'
+    let receivedStateCount = 0;
+    const composerFocusCalls = [];
+    const compMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelComposer, props)),
+      {
+        subscriptionId: subA.id,
+        channelId: 'C_LIVE',
+        repo: 'acme/live',
+        knownUsers: [],
+        openTasks: [],
+        callUiTool: async (name) => {
+          if (name === 'ui_channel_send_message') {
+            return {
+              ok: false,
+              slackError: 'is_archived',
+              errorScope: 'channel',
+              error: '目标 Slack 频道已归档，无法发送消息 (is_archived)',
+              state: {
+                config: { repos: [], subscriptions: [subA], channelAccounts: [acct] },
+                channelCursors: [
+                  {
+                    subscription_id: subA.id,
+                    provider: 'slack',
+                    channel_id: 'C_LIVE',
+                    last_error: '目标 Slack 频道已归档，无法发送消息 (is_archived)',
+                  },
+                ],
+                channelRuntimeStatus: {},
+              },
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {
+          receivedStateCount += 1;
+        },
+        onOpenChannelSettings: (focus) => {
+          composerFocusCalls.push(focus);
+        },
+        onSent: () => {
+          throw new Error('onSent should not be called on failed send');
+        },
+      }
+    );
+    await compMounted.settle(10);
+
+    const textarea = compMounted.findAll((el) => el.tag === 'textarea')[0];
+    compMounted.changeValue(textarea, 'important unsent draft');
+    const sendBtn = compMounted.findAll(
+      (el) => el.tag === 'button' && compMounted.textOf(el).includes('发送')
+    )[0];
+    assert.ok(sendBtn, 'Expected Send button');
+    compMounted.clickElement(sendBtn);
+    await compMounted.settle(20);
+
+    assert.equal(receivedStateCount, 1);
+    const textareaAfter = compMounted.findAll((el) => el.tag === 'textarea')[0];
+    assert.equal(textareaAfter.props.value, 'important unsent draft');
+    assert.match(compMounted.textOf(), /目标 Slack 频道已归档/);
+    const switchChanBtn = compMounted.findAll(
+      (el) => el.tag === 'button' && compMounted.textOf(el).includes('切换 / 新建频道')
+    )[0];
+    assert.ok(switchChanBtn, 'Expected inline 切换 / 新建频道 recovery CTA');
+    compMounted.clickElement(switchChanBtn);
+    assert.deepEqual(composerFocusCalls, ['channel']);
+    compMounted.unmount();
+
+    // 2. ChannelMessagesView syncs channelCursor / accountRuntime on poll and attaches recovery CTA on syncWarning (deduped)
+    const seedMsg = {
+      subscription_id: subA.id,
+      provider: 'slack',
+      channel_id: 'C_LIVE',
+      message_id: '1700.0',
+      thread_id: '',
+      sender_id: 'U_LIVE',
+      sender_name: 'Alice',
+      senderAvatarDataUrl: '',
+      bot_id: '',
+      is_bot: false,
+      isSelfBot: false,
+      direction: 'inbound',
+      text: 'seed message',
+      created_at_ms: 1700000000,
+      replyCount: 0,
+      latestReplyAtMs: 0,
+      linkedTask: null,
+      inboxStatus: '',
+      inboxId: null,
+      inboxError: '',
+      attachments: [],
+    };
+    const syncPatches = [];
+    const viewFocusCalls = [];
+    let pollStep = 0;
+    const msgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessagesView, props)),
+      {
+        repo: 'acme/live',
+        subscriptions: [subA],
+        controlSubscriptionId: subA.id,
+        channelAccounts: [acct],
+        channelScopeGaps: {},
+        channelCursors: [],
+        channelRuntimeStatus: {},
+        inboxItems: [],
+        tasks: [],
+        active: true,
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_messages') {
+            pollStep += 1;
+            if (args?.refresh) {
+              return {
+                subscriptionId: subA.id,
+                provider: 'slack',
+                channelId: 'C_LIVE',
+                channelName: 'ctrl-live',
+                messages: [seedMsg],
+                knownUsers: [],
+                channelCursor: {
+                  subscription_id: subA.id,
+                  provider: 'slack',
+                  channel_id: 'C_LIVE',
+                  cursor: '1700.1',
+                  last_error: '对应的 Slack Bot 账号未激活 (account_inactive)',
+                },
+                accountRuntime: {
+                  accountId: 'acct-live',
+                  provider: 'slack',
+                  transportMode: 'polling',
+                  status: 'error',
+                  lastError: '对应的 Slack Bot 账号未激活 (account_inactive)',
+                },
+                syncWarning: '对应的 Slack Bot 账号未激活 (account_inactive)',
+              };
+            }
+            return {
+              subscriptionId: subA.id,
+              provider: 'slack',
+              channelId: 'C_LIVE',
+              channelName: 'ctrl-live',
+              messages: [seedMsg],
+              knownUsers: [],
+              channelCursor:
+                pollStep >= 2
+                  ? {
+                      subscription_id: subA.id,
+                      provider: 'slack',
+                      channel_id: 'C_LIVE',
+                      cursor: '1700.1',
+                      last_error: '未找到目标 Slack 频道 (channel_not_found)',
+                    }
+                  : null,
+              accountRuntime: null,
+              syncWarning: '',
+            };
+          }
+          return {};
+        },
+        onOpenTask: () => {},
+        onOpenChannelSettings: (_subId, focus) => {
+          viewFocusCalls.push(focus);
+        },
+        onStateUpdated: () => {},
+        onChannelHealthSync: (patch) => {
+          syncPatches.push(patch);
+        },
+      }
+    );
+
+    // Wait >3.2s so initial + first 3s poll run
+    await msgMounted.settle(3250);
+    assert.ok(syncPatches.some((p) => p.channelCursor?.last_error?.includes('channel_not_found')));
+    const switchChanBannerBtn = msgMounted.findAll(
+      (el) => el.tag === 'button' && msgMounted.textOf(el).includes('切换 / 新建频道')
+    )[0];
+    assert.ok(switchChanBannerBtn, 'Expected live-synced connection banner recovery button');
+
+    // Click 刷新 encountering account_inactive -> updates to Bot recovery CTA and dedupes identical syncWarning
+    const refreshBtn = msgMounted.findAll(
+      (el) => el.tag === 'button' && msgMounted.textOf(el).includes('刷新')
+    )[0];
+    msgMounted.clickElement(refreshBtn);
+    await msgMounted.settle(20);
+
+    const botBannerBtns = msgMounted.findAll(
+      (el) => el.tag === 'button' && msgMounted.textOf(el).includes('更换或新建 Bot')
+    );
+    assert.equal(botBannerBtns.length, 1, 'Identical syncWarning & connectionErrorText should be deduped');
+    msgMounted.clickElement(botBannerBtns[0]);
+    assert.deepEqual(viewFocusCalls, ['bot']);
+    msgMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

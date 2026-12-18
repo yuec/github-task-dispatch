@@ -339,6 +339,29 @@ export function isChannelScopedErrorText(text = ''): boolean {
   return CHANNEL_SCOPED_ERR_TEXT_RE.test(msg);
 }
 
+export interface ConnectionRecoveryAction {
+  label: string;
+  focus: '' | 'permissions' | 'bot' | 'channel' | 'advanced';
+  isRecoverable: boolean;
+}
+
+export function getConnectionRecoveryAction(errorText = ''): ConnectionRecoveryAction {
+  if (/account_inactive|token_revoked|invalid_auth|not_authed/i.test(errorText)) {
+    return { label: '更换或新建 Bot', focus: 'bot', isRecoverable: true };
+  }
+  if (/missing_scope/i.test(errorText)) {
+    return { label: '补齐权限', focus: 'permissions', isRecoverable: true };
+  }
+  if (
+    /channel_not_found|not_in_channel|is_archived|未找到目标 Slack 频道|尚未加入目标频道|目标 Slack 频道已归档/i.test(
+      errorText
+    )
+  ) {
+    return { label: '切换 / 新建频道', focus: 'channel', isRecoverable: true };
+  }
+  return { label: '查看渠道设置', focus: '', isRecoverable: false };
+}
+
 export function getControlChannelHealth(
   sub: SubscriptionConfig | null | undefined,
   channelCursors: ChannelCursorInfo[] = [],

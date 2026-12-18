@@ -25,6 +25,7 @@ import {
   getChannelSecret,
   getSafeSlackAppFactorySummary,
   isAllowedSlackAvatarUrl,
+  isChannelScopedSlackError,
   isSlackAccountUnhealthy,
   isTerminalSlackRefreshError,
   lacksFileWriteScope,
@@ -620,6 +621,64 @@ function clearAccountRuntimeErrors(db, cfg, accountId, { channelId = '', keepRun
       db.setKv('channel_runtime_status', nextRt, Date.now());
     }
   }
+}
+
+const ACCOUNT_LIVE_FATAL_ERR_RE =
+  /account_inactive|token_revoked|invalid_auth|not_authed|missing_scope/i;
+
+function recordLiveSlackError(db, cfg, { sub = null, channelId = '', err = null } = {}) {
+  const errMsg = String(err?.message || err || '').trim();
+  const slackError = String(err?.slackError || '').trim();
+  if (!db || !sub || !errMsg) {
+    return { recorded: false, errorScope: '', slackError, errMsg };
+  }
+  const providerId = sub.humanChannel?.provider || 'slack';
+  const targetChannel = String(channelId || sub.humanChannel?.channelId || '').trim();
+  const accountId = String(sub.humanChannel?.accountId || '').trim();
+  const nowMs = Date.now();
+  const isChannelErr = isChannelScopedSlackError(errMsg, slackError);
+  const isAccountFatal = ACCOUNT_LIVE_FATAL_ERR_RE.test(`${slackError} ${errMsg}`);
+
+  if (isChannelErr) {
+    if (targetChannel) {
+      db.upsertChannelCursor(sub.id, providerId, targetChannel, {
+        lastPollAt: nowMs,
+        lastError: errMsg,
+        nowMs,
+      });
+    }
+    return { recorded: true, errorScope: 'channel', slackError, errMsg };
+  }
+
+  if (isAccountFatal) {
+    if (targetChannel) {
+      db.upsertChannelCursor(sub.id, providerId, targetChannel, {
+        lastPollAt: nowMs,
+        lastError: errMsg,
+        nowMs,
+      });
+    }
+    if (accountId) {
+      const rt = db.getKv('channel_runtime_status', {}) || {};
+      const prevEntry = rt[accountId] && typeof rt[accountId] === 'object' ? rt[accountId] : null;
+      const acct = (cfg?.channelAccounts || []).find((a) => a.id === accountId) || null;
+      const nextEntry = {
+        ...(prevEntry || {}),
+        accountId,
+        provider: prevEntry?.provider || providerId,
+        transportMode:
+          prevEntry?.transportMode ||
+          (acct?.transportMode === 'socket' ? 'socket' : 'polling'),
+        status: 'error',
+        lastError: errMsg,
+        updatedAt: nowMs,
+      };
+      db.setKv('channel_runtime_status', { ...rt, [accountId]: nextEntry }, nowMs);
+    }
+    return { recorded: true, errorScope: 'account', slackError, errMsg };
+  }
+
+  return { recorded: false, errorScope: '', slackError, errMsg };
 }
 
 async function refreshSlackAccountScopes(cfg, accountId, provider, secret) {
@@ -2602,11 +2661,21 @@ registerUiAction(
     const cfg = loadConfig();
     const sub = cfg.subscriptions.find((s) => s.id === args.subscriptionId);
     const defaultText = `[GitHub Task Dispatch] 联通测试成功 (${sub?.repo || ''} Control 已连接)`;
-    const res = await sendControlChannelMessage(db, cfg, {
-      subscriptionId: args.subscriptionId,
-      channelId: args.channelId || '',
-      text: String(args.text || '').trim() || defaultText,
-    });
+    let res;
+    try {
+      res = await sendControlChannelMessage(db, cfg, {
+        subscriptionId: args.subscriptionId,
+        channelId: args.channelId || '',
+        text: String(args.text || '').trim() || defaultText,
+      });
+    } catch (err) {
+      recordLiveSlackError(db, cfg, {
+        sub,
+        channelId: args.channelId || sub?.humanChannel?.channelId || '',
+        err,
+      });
+      throw err;
+    }
     const acctId = sub?.humanChannel?.accountId || '';
     if (acctId) {
       clearAccountRuntimeErrors(db, cfg, acctId, {
@@ -3342,8 +3411,16 @@ registerUiAction(
           limit,
           refresh: true,
         });
+        const prevCursor = db.getChannelCursor(sub.id, ch.provider, targetChannel);
+        if (
+          prevCursor?.last_error &&
+          !/is_archived|目标 Slack 频道已归档/i.test(prevCursor.last_error)
+        ) {
+          db.clearChannelCursorError?.(sub.id);
+        }
       } catch (err) {
         syncWarning = err?.message || String(err);
+        recordLiveSlackError(db, cfg, { sub, channelId: targetChannel, err });
       }
       const provider = getChannelProvider(ch.provider);
       const secret = getChannelSecret(ch.accountId);
@@ -3552,6 +3629,13 @@ registerUiAction(
       });
     }
 
+    const channelCursor = targetChannel
+      ? db.getChannelCursor(sub.id, ch.provider, targetChannel) || null
+      : null;
+    const rtMap = db.getKv('channel_runtime_status', {}) || {};
+    const accountRuntime =
+      ch.accountId && rtMap && typeof rtMap === 'object' ? rtMap[ch.accountId] || null : null;
+
     return jsonToolResponse({
       subscriptionId: sub.id,
       provider: ch.provider,
@@ -3561,6 +3645,8 @@ registerUiAction(
       messages,
       knownUsers,
       scopeGap: ch.provider === 'slack' ? computeSlackScopeGap(account?.scopes || []) : null,
+      channelCursor,
+      accountRuntime,
       syncWarning,
     });
   }
@@ -3589,6 +3675,7 @@ registerUiAction(
   async (args, extra) => {
     const db = getSharedDb();
     const cfg = loadConfig();
+    const sub = (cfg.subscriptions || []).find((s) => s.id === args.subscriptionId) || null;
     const files = decodePanelFiles(args.files);
     const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
     const workspaceContext = await detectWorkspaceContext(db, {
@@ -3609,15 +3696,46 @@ registerUiAction(
         source: 'ui_sent',
       });
     } catch (err) {
-      if (!lacksFileWriteScope(files, err)) throw err;
-      const latestCfg = loadConfig();
-      return jsonToolResponse({
-        ok: false,
-        missingScope: true,
-        neededScope: 'files:write',
-        error: '当前 Bot 缺少 files:write 权限，附件和文字未发出。请前往渠道设置一键补齐权限。',
-        state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+      if (lacksFileWriteScope(files, err)) {
+        const latestCfg = loadConfig();
+        return jsonToolResponse({
+          ok: false,
+          missingScope: true,
+          neededScope: 'files:write',
+          error: '当前 Bot 缺少 files:write 权限，附件和文字未发出。请前往渠道设置一键补齐权限。',
+          state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+        });
+      }
+      const rec = recordLiveSlackError(db, cfg, {
+        sub,
+        channelId: args.channelId || sub?.humanChannel?.channelId || '',
+        err,
       });
+      if (rec.recorded) {
+        const latestCfg = loadConfig();
+        return jsonToolResponse({
+          ok: false,
+          slackError: rec.slackError,
+          errorScope: rec.errorScope,
+          error: rec.errMsg,
+          state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+        });
+      }
+      throw err;
+    }
+
+    const acctId = sub?.humanChannel?.accountId || '';
+    if (acctId) {
+      const rt = db.getKv('channel_runtime_status', {});
+      const chId = res?.channelId || args.channelId || sub?.humanChannel?.channelId || '';
+      if (!isSlackAccountUnhealthy(acctId, rt)) {
+        clearAccountRuntimeErrors(db, cfg, acctId, {
+          channelId: chId,
+          keepRuntimeEntry: true,
+        });
+      } else if (sub) {
+        db.clearChannelCursorError?.(sub.id);
+      }
     }
 
     const latestCfg = loadConfig();

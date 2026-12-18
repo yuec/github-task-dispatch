@@ -2604,3 +2604,243 @@ test('MCP enforces single Control and single channel per repo, blocks shared 1v1
     env.cleanup();
   }
 });
+
+test('ui_channel_send_message and ui_channel_list_messages record live Slack errors, preserve is_archived across history reads, and return cursor/runtime health', async () => {
+  const env = makeTempEnv('gtd-m3-live-err-sync-');
+  const preloadPath = path.join(env.dir, 'preload-live-err.mjs');
+  const modeFile = path.join(env.dir, 'live-mode.txt');
+  fs.writeFileSync(modeFile, 'archived_post');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const modeFile = ${JSON.stringify(modeFile)};
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const mode = fs.existsSync(modeFile) ? fs.readFileSync(modeFile, 'utf8').trim() : 'ok';
+      if (u.includes('/chat.postMessage')) {
+        if (mode === 'archived_post') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'is_archived' }) };
+        }
+        if (mode === 'dead_bot') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'account_inactive' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, channel: 'C_LIVE_A', ts: '1700000099.000100' }),
+        };
+      }
+      if (u.includes('/conversations.history')) {
+        if (mode === 'dead_bot') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'account_inactive' }) };
+        }
+        if (mode === 'channel_gone') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'channel_not_found' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, messages: [] }) };
+      }
+      if (u.includes('/auth.test')) {
+        if (mode === 'dead_bot') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'account_inactive' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['x-oauth-scopes', 'channels:read,channels:history,chat:write,users:read']]),
+          json: async () => ({
+            ok: true,
+            user_id: 'U_LIVE',
+            bot_id: 'B_LIVE',
+            user: 'livebot',
+            team_id: 'T_LIVE',
+            team: 'Live Team',
+          }),
+        };
+      }
+      if (u.includes('/bots.info')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bot: { id: 'B_LIVE', icons: {} } }) };
+      }
+      if (u.includes('/users.info')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, user: { id: 'U_LIVE', profile: {} } }) };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push(
+    { repo: 'acme/live-a', alias: 'live-a', enabled: true },
+    { repo: 'acme/live-b', alias: 'live-b', enabled: true }
+  );
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-live',
+    provider: 'slack',
+    workspaceId: 'T_LIVE',
+    accountId: 'U_LIVE',
+    botId: 'B_LIVE',
+    accountName: 'LiveBot',
+    scopes: ['channels:read', 'channels:history', 'chat:write', 'users:read'],
+    transportMode: 'polling',
+  }).config;
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__live-a:control',
+      repo: 'acme/live-a',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-live',
+        channelId: 'C_LIVE_A',
+        channelName: 'ctrl-live-a',
+      },
+    },
+    {
+      id: 'sub:acme__live-b:control',
+      repo: 'acme/live-b',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-live',
+        channelId: 'C_LIVE_B',
+        channelName: 'ctrl-live-b',
+      },
+    }
+  );
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-live', { botToken: 'xoxb-mock-live-1' }, env.secretsPath);
+
+  const initDb = new DispatchDb(env.dbPath);
+  initDb.setKv('channel_runtime_status', {
+    'acct-live': {
+      accountId: 'acct-live',
+      provider: 'slack',
+      transportMode: 'polling',
+      status: 'polling',
+      lastError: '',
+      subscriptionIds: ['sub:acme__live-a:control', 'sub:acme__live-b:control'],
+    },
+  });
+  initDb.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Send hitting is_archived returns structured ok:false + state, writes cursor error ONLY on subA (does NOT pollute shared runtime!)
+    const archivedSend = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__live-a:control',
+          channelId: 'C_LIVE_A',
+          text: 'test archived',
+        },
+      },
+    });
+    assert.equal(archivedSend.result?.isError, undefined);
+    const archivedPayload = archivedSend.result?.structuredContent;
+    assert.equal(archivedPayload?.ok, false);
+    assert.equal(archivedPayload?.slackError, 'is_archived');
+    assert.equal(archivedPayload?.errorScope, 'channel');
+    assert.match(archivedPayload?.error || '', /is_archived/);
+    assert.equal(archivedPayload?.state?.channelRuntimeStatus['acct-live']?.lastError, '');
+    assert.match(
+      archivedPayload?.state?.channelCursors.find(
+        (c) => c.subscription_id === 'sub:acme__live-a:control'
+      )?.last_error || '',
+      /is_archived/
+    );
+
+    // 2. Manual refresh reading archived history does NOT clear is_archived cursor error, and returns channelCursor + accountRuntime
+    const refreshArchived = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_messages',
+        params: { subscriptionId: 'sub:acme__live-a:control', refresh: true },
+      },
+    });
+    assert.equal(refreshArchived.result?.isError, undefined);
+    assert.match(
+      refreshArchived.result?.structuredContent?.channelCursor?.last_error || '',
+      /is_archived/
+    );
+    assert.equal(
+      refreshArchived.result?.structuredContent?.accountRuntime?.status,
+      'polling'
+    );
+
+    // 3. Successful send on unarchived channel clears stale cursor error
+    fs.writeFileSync(modeFile, 'ok');
+    const okSend = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__live-a:control',
+          channelId: 'C_LIVE_A',
+          text: 'unarchived send ok',
+        },
+      },
+    });
+    assert.equal(okSend.result?.structuredContent?.ok, true);
+    assert.equal(
+      okSend.result?.structuredContent?.state?.channelCursors.find(
+        (c) => c.subscription_id === 'sub:acme__live-a:control'
+      )?.last_error,
+      ''
+    );
+
+    // 4. Refresh failing with channel_not_found persists cursor error + syncWarning
+    fs.writeFileSync(modeFile, 'channel_gone');
+    const goneRefresh = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_messages',
+        params: { subscriptionId: 'sub:acme__live-a:control', refresh: true },
+      },
+    });
+    assert.match(goneRefresh.result?.structuredContent?.syncWarning || '', /channel_not_found/);
+    assert.match(
+      goneRefresh.result?.structuredContent?.channelCursor?.last_error || '',
+      /channel_not_found/
+    );
+
+    // 5. Send hitting account_inactive returns structured ok:false + marks shared channelRuntimeStatus error
+    fs.writeFileSync(modeFile, 'dead_bot');
+    const deadSend = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        params: {
+          subscriptionId: 'sub:acme__live-a:control',
+          channelId: 'C_LIVE_A',
+          text: 'send on dead bot',
+        },
+      },
+    });
+    const deadPayload = deadSend.result?.structuredContent;
+    assert.equal(deadPayload?.ok, false);
+    assert.equal(deadPayload?.slackError, 'account_inactive');
+    assert.equal(deadPayload?.errorScope, 'account');
+    assert.equal(deadPayload?.state?.channelRuntimeStatus['acct-live']?.status, 'error');
+    assert.match(
+      deadPayload?.state?.channelRuntimeStatus['acct-live']?.lastError || '',
+      /account_inactive/
+    );
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});

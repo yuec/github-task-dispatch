@@ -30,7 +30,7 @@ import {
 import { parseToolResponse } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
-import { ChannelMessagesView } from '@/components/ChannelMessagesView';
+import { ChannelMessagesView, type ChannelHealthSyncPatch } from '@/components/ChannelMessagesView';
 import { ConnectRepoView, type GithubRepoSummary } from '@/components/ConnectRepoView';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
@@ -342,6 +342,56 @@ export function App() {
   );
 
   applyNextStateRef.current = applyNextState;
+
+  const handleChannelHealthSync = React.useCallback((patch: ChannelHealthSyncPatch) => {
+    setState((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      let nextCursors = prev.channelCursors || [];
+      if (patch.channelCursor && patch.channelId) {
+        const curList = prev.channelCursors || [];
+        const matchIdx = curList.findIndex(
+          (c) =>
+            c.subscription_id === patch.subscriptionId &&
+            c.provider === patch.provider &&
+            c.channel_id === patch.channelId
+        );
+        const cur = matchIdx >= 0 ? curList[matchIdx] : undefined;
+        const incoming = patch.channelCursor;
+        if (
+          !cur ||
+          (cur.last_error || '') !== (incoming.last_error || '') ||
+          (cur.cursor || '') !== (incoming.cursor || '')
+        ) {
+          changed = true;
+          nextCursors =
+            matchIdx >= 0
+              ? curList.map((c, i) => (i === matchIdx ? incoming : c))
+              : [...curList, incoming];
+        }
+      }
+      let nextRuntime = prev.channelRuntimeStatus || {};
+      if (patch.accountRuntime && patch.accountId) {
+        const prevRt = nextRuntime[patch.accountId];
+        const incRt = patch.accountRuntime;
+        if (
+          !prevRt ||
+          prevRt.status !== incRt.status ||
+          (prevRt.lastError || '') !== (incRt.lastError || '') ||
+          prevRt.transportMode !== incRt.transportMode
+        ) {
+          changed = true;
+          nextRuntime = { ...nextRuntime, [patch.accountId]: incRt };
+        }
+      }
+      if (!changed) return prev;
+      return {
+        ...prev,
+        channelCursors: nextCursors,
+        channelRuntimeStatus: nextRuntime,
+      };
+    });
+  }, []);
 
   React.useEffect(() => {
     const app = new McpExtApp(
@@ -2013,6 +2063,7 @@ export function App() {
                 onOpenActivity={() => setActivitySheetOpen(true)}
                 onBindSubscription={openBindForSubscription}
                 onStateUpdated={applyNextState}
+                onChannelHealthSync={handleChannelHealthSync}
               />
             </TabsContent>
           </Tabs>

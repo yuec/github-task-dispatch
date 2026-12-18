@@ -23,7 +23,7 @@ import type {
   SubscriptionConfig,
   TaskItem,
 } from '@/types';
-import { getControlChannelHealth } from '@/lib/status';
+import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import {
@@ -80,17 +80,13 @@ function formatDateGroupLabel(ms: number): string {
   return `${y}-${m}-${d}`;
 }
 
-function getConnectionRecoveryAction(errorText: string): {
-  label: string;
-  focus: SlackDialogFocus;
-} {
-  if (/account_inactive|token_revoked|invalid_auth/i.test(errorText)) {
-    return { label: '更换或新建 Bot', focus: 'bot' };
-  }
-  if (/channel_not_found|not_in_channel|is_archived/i.test(errorText)) {
-    return { label: '切换 / 新建频道', focus: 'channel' };
-  }
-  return { label: '查看渠道设置', focus: '' };
+export interface ChannelHealthSyncPatch {
+  subscriptionId: string;
+  provider: string;
+  channelId: string;
+  channelCursor?: ChannelCursorInfo | null;
+  accountId?: string;
+  accountRuntime?: ChannelRuntimeStatus | null;
 }
 
 interface ChannelMessagesViewProps {
@@ -113,6 +109,7 @@ interface ChannelMessagesViewProps {
   onOpenActivity?: () => void;
   onBindSubscription?: (subscriptionId: string) => void;
   onStateUpdated: (next: AppState) => void;
+  onChannelHealthSync?: (patch: ChannelHealthSyncPatch) => void;
 }
 
 export function ChannelMessagesView({
@@ -135,6 +132,7 @@ export function ChannelMessagesView({
   onOpenActivity,
   onBindSubscription,
   onStateUpdated,
+  onChannelHealthSync,
 }: ChannelMessagesViewProps) {
   const { toast } = useToast();
   const [selectedSubId, setSelectedSubId] = React.useState<string>('');
@@ -221,12 +219,55 @@ export function ChannelMessagesView({
     return channelAccounts.find((a) => a.id === acctId) || null;
   }, [channelAccounts, selectedSub]);
 
+  const [syncedCursorMap, setSyncedCursorMap] = React.useState<Record<string, ChannelCursorInfo>>({});
+  const [syncedRuntimeMap, setSyncedRuntimeMap] = React.useState<
+    Record<string, ChannelRuntimeStatus>
+  >({});
+
+  React.useEffect(() => {
+    setSyncedCursorMap({});
+  }, [channelCursors]);
+
+  React.useEffect(() => {
+    setSyncedRuntimeMap({});
+  }, [channelRuntimeStatus]);
+
+  const effectiveChannelCursors = React.useMemo(() => {
+    const keys = Object.keys(syncedCursorMap);
+    if (keys.length === 0) return channelCursors;
+    const merged = new Map<string, ChannelCursorInfo>();
+    for (const c of channelCursors) {
+      merged.set(`${c.subscription_id}::${c.provider}::${c.channel_id}`, c);
+    }
+    for (const [k, c] of Object.entries(syncedCursorMap)) {
+      merged.set(k, c);
+    }
+    return Array.from(merged.values());
+  }, [channelCursors, syncedCursorMap]);
+
+  const effectiveRuntimeStatus = React.useMemo(() => {
+    if (Object.keys(syncedRuntimeMap).length === 0) return channelRuntimeStatus;
+    return { ...channelRuntimeStatus, ...syncedRuntimeMap };
+  }, [channelRuntimeStatus, syncedRuntimeMap]);
+
+  const effectiveCursorsRef = React.useRef(effectiveChannelCursors);
+  effectiveCursorsRef.current = effectiveChannelCursors;
+  const effectiveRuntimeRef = React.useRef(effectiveRuntimeStatus);
+  effectiveRuntimeRef.current = effectiveRuntimeStatus;
+  const onChannelHealthSyncRef = React.useRef(onChannelHealthSync);
+  onChannelHealthSyncRef.current = onChannelHealthSync;
+
   const channelHealth = React.useMemo(
     () =>
       selectedSub
-        ? getControlChannelHealth(selectedSub, channelCursors, channelRuntimeStatus, channelAccounts)
+        ? getControlChannelHealth(
+            selectedSub,
+            effectiveChannelCursors,
+            effectiveRuntimeStatus,
+            channelAccounts
+          )
         : null,
-    [selectedSub, channelCursors, channelRuntimeStatus, channelAccounts]
+    [selectedSub, effectiveChannelCursors, effectiveRuntimeStatus, channelAccounts]
   );
   const connectionErrorText =
     channelHealth?.healthState === 'error' ? channelHealth.errorText || '连接异常' : '';
@@ -496,6 +537,59 @@ export function ChannelMessagesView({
         } else if (res?.syncWarning) {
           setSyncWarning(String(res.syncWarning));
         }
+
+        const nextCursor = (res?.channelCursor as ChannelCursorInfo | null | undefined) ?? undefined;
+        const nextRuntime = (res?.accountRuntime as ChannelRuntimeStatus | null | undefined) ?? undefined;
+        const respProvider = String(res?.provider || selectedSub.humanChannel?.provider || 'slack');
+        const respChannelId = String(res?.channelId || selectedSub.humanChannel?.channelId || '');
+        const respAccountId = String(
+          nextRuntime?.accountId || selectedSub.humanChannel?.accountId || ''
+        );
+
+        let cursorChanged = false;
+        if (nextCursor && respChannelId) {
+          const cKey = `${reqSubId}::${respProvider}::${respChannelId}`;
+          const prevCursor = effectiveCursorsRef.current.find(
+            (c) =>
+              c.subscription_id === reqSubId &&
+              c.provider === respProvider &&
+              c.channel_id === respChannelId
+          );
+          if (
+            !prevCursor ||
+            (prevCursor.last_error || '') !== (nextCursor.last_error || '') ||
+            (prevCursor.cursor || '') !== (nextCursor.cursor || '')
+          ) {
+            cursorChanged = true;
+            setSyncedCursorMap((prev) => ({ ...prev, [cKey]: nextCursor }));
+          }
+        }
+
+        let runtimeChanged = false;
+        if (nextRuntime && respAccountId) {
+          const prevRuntime = effectiveRuntimeRef.current?.[respAccountId];
+          if (
+            !prevRuntime ||
+            prevRuntime.status !== nextRuntime.status ||
+            (prevRuntime.lastError || '') !== (nextRuntime.lastError || '') ||
+            prevRuntime.transportMode !== nextRuntime.transportMode
+          ) {
+            runtimeChanged = true;
+            setSyncedRuntimeMap((prev) => ({ ...prev, [respAccountId]: nextRuntime }));
+          }
+        }
+
+        if (cursorChanged || runtimeChanged) {
+          onChannelHealthSyncRef.current?.({
+            subscriptionId: reqSubId,
+            provider: respProvider,
+            channelId: respChannelId,
+            ...(nextCursor ? { channelCursor: nextCursor } : {}),
+            ...(respAccountId ? { accountId: respAccountId } : {}),
+            ...(nextRuntime ? { accountRuntime: nextRuntime } : {}),
+          });
+        }
+
         ensurePreviews(list);
         return list;
       } catch (err: any) {
@@ -737,7 +831,7 @@ export function ChannelMessagesView({
 
       {/* Conditional warning banners */}
       {(Boolean(connectionErrorText) ||
-        syncWarning ||
+        (Boolean(syncWarning) && syncWarning !== connectionErrorText) ||
         failedInboxCount > 0 ||
         waitingTargetInboxCount > 0 ||
         missingFileScopes.length > 0) && (
@@ -822,10 +916,26 @@ export function ChannelMessagesView({
               </AlertDescription>
             </Alert>
           )}
-          {syncWarning && (
+          {syncWarning && syncWarning !== connectionErrorText && (
             <Alert variant="warning" className="py-2">
               <AlertCircle />
-              <AlertDescription>{syncWarning}</AlertDescription>
+              <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 flex-1">{syncWarning}</span>
+                {selectedSub &&
+                  (() => {
+                    const syncAction = getConnectionRecoveryAction(syncWarning);
+                    return syncAction.isRecoverable ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => onOpenChannelSettings(selectedSub.id, syncAction.focus)}
+                      >
+                        {syncAction.label}
+                      </Button>
+                    ) : null;
+                  })()}
+              </AlertDescription>
             </Alert>
           )}
         </div>
@@ -933,7 +1043,10 @@ export function ChannelMessagesView({
           openTasks={openTasks}
           scopeGap={effectiveScopeGap}
           callUiTool={callUiTool}
-          onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
+          onStateUpdated={onStateUpdated}
+          onOpenChannelSettings={(focus) =>
+            onOpenChannelSettings(selectedSub.id, focus ?? 'permissions')
+          }
           onSent={(res) => {
             if (res?.state) onStateUpdated(res.state as AppState);
             wasNearBottomRef.current = true;
@@ -962,10 +1075,13 @@ export function ChannelMessagesView({
           setActiveThread(null);
           onOpenTask(r, num);
         }}
-        onOpenChannelSettings={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
+        onOpenChannelSettings={(focus) =>
+          onOpenChannelSettings(selectedSub.id, focus ?? 'permissions')
+        }
         onOpenActivity={onOpenActivity}
         onBindSubscription={onBindSubscription}
         onStateUpdated={onStateUpdated}
+        onChannelHealthSync={onChannelHealthSync}
         callUiTool={callUiTool}
       />
 
