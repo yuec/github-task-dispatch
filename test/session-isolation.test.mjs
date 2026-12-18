@@ -1981,6 +1981,15 @@ test('Session isolation 8: UI primitives consolidate native checkboxes, TasksVie
     );
     const tablist = tvMounted.findAll((el) => el.props?.role === 'tablist')[0];
     assert.ok(tablist, 'TasksView segmented filter must render shadcn TabsList (role="tablist")');
+    const coderToggle = tvMounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        tvMounted.textOf(el).includes('Coder')
+    )[0];
+    assert.ok(coderToggle, 'Coder role toggle button must exist');
+    assert.equal(coderToggle.props['aria-expanded'], false);
+    tvMounted.clickElement(coderToggle);
     assert.ok(tvMounted.textOf().includes('Active stage issue'));
     const blockedTab = tvMounted.findAll(
       (el) => el.tag === 'button' && tvMounted.textOf(el).includes('阻塞 0')

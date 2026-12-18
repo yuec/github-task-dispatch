@@ -146,7 +146,7 @@ function ActiveWorkstationCard({
   return (
     <div
       className={cn(
-        'flex min-w-0 items-center gap-2.5 rounded-md border p-2 transition-colors',
+        'flex min-w-0 items-center gap-2 rounded-md border px-2 py-1.5 transition-colors',
         busy
           ? 'border-primary/30 bg-primary/5'
           : 'border-border/60 bg-muted/25'
@@ -215,8 +215,8 @@ function ActiveWorkstationCard({
             />
           </div>
         ) : (
-          <div className="text-[11px] text-muted-foreground">
-            {busy ? '运行中' : '当前空闲，等待任务触发'}
+          <div className="truncate text-[11px] font-medium text-foreground">
+            运行中
           </div>
         )}
       </div>
@@ -403,61 +403,29 @@ export function RoleStationsView({
     const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
     const visibleActive = member.activeTasks.filter(filterTaskCandidate);
     const isMemberBusy = member.enabled && agent.enabled && (member.status === 'busy' || visibleActive.length > 0);
-    const hasBlocked = visibleActive.some((t) => t.progress?.isBlocked);
-    const autoExpand = isMemberBusy || hasBlocked;
     const expanded =
-      manualExpanded[memberKey] !== undefined ? manualExpanded[memberKey] : autoExpand;
+      manualExpanded[memberKey] !== undefined ? manualExpanded[memberKey] : false;
+    const showMemberActiveStrip = visibleActive.length > 0 || (isMemberBusy && !hasActiveFilter);
     const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
-
-    if (!expanded) {
-      return (
-        <button
-          key={memberKey}
-          type="button"
-          aria-expanded={false}
-          onClick={() => toggleExpand(memberKey, expanded)}
-          className="flex min-h-[42px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <RoleAvatar
-              role={agent.role}
-              size="sm"
-              status={
-                !member.enabled
-                  ? 'none'
-                  : member.status === 'unbound'
-                    ? 'needs_bind'
-                    : 'ready'
-              }
-              label={member.unit}
-            />
-            <span className="min-w-0 truncate text-[12px] font-medium text-foreground">
-              {member.unit}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-          </div>
-        </button>
-      );
-    }
 
     return (
       <div
         key={memberKey}
         className={cn(
-          'min-w-0 rounded-md border p-2',
+          'min-w-0 overflow-hidden rounded-md border transition-colors',
           isMemberBusy
             ? 'border-primary/35 bg-primary/5'
-            : 'border-border/60 bg-muted/15'
+            : 'border-border/60 bg-muted/20'
         )}
       >
         <button
           type="button"
-          aria-expanded={true}
+          aria-expanded={expanded}
           onClick={() => toggleExpand(memberKey, expanded)}
-          className="mb-1.5 flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className={cn(
+            'flex min-h-[38px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+            expanded && !showMemberActiveStrip && 'border-b border-border/50 bg-muted/25'
+          )}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <RoleAvatar
@@ -478,33 +446,50 @@ export function RoleStationsView({
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+            {expanded ? (
+              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+            )}
           </div>
         </button>
 
-        {visibleActive.length > 0 ? (
-          <div className="space-y-1.5">
-            {visibleActive.map((at) => (
+        {showMemberActiveStrip && (
+          <div
+            className={cn(
+              'min-w-0 space-y-1.5 px-2 pb-2 pt-0.5',
+              expanded && 'border-b border-border/50'
+            )}
+          >
+            {visibleActive.length > 0 ? (
+              visibleActive.map((at) => (
+                <ActiveWorkstationCard
+                  key={`${memberKey}:active:${at.number}`}
+                  repo={repo}
+                  role={agent.role}
+                  model={member.model}
+                  activeTask={at}
+                  matchedTask={taskByNumber.get(Number(at.number))}
+                  busy={isMemberBusy}
+                  onInspect={() => inspectByNumber(at.number)}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                />
+              ))
+            ) : (
               <ActiveWorkstationCard
-                key={`${memberKey}:active:${at.number}`}
                 repo={repo}
                 role={agent.role}
                 model={member.model}
-                activeTask={at}
-                matchedTask={taskByNumber.get(Number(at.number))}
                 busy={isMemberBusy}
-                onInspect={() => inspectByNumber(at.number)}
-                onOpenExternalUrl={onOpenExternalUrl}
               />
-            ))}
+            )}
           </div>
-        ) : (
-          <ActiveWorkstationCard
-            repo={repo}
-            role={agent.role}
-            model={member.model}
-            busy={isMemberBusy}
-          />
+        )}
+
+        {expanded && (
+          <div className="min-w-0 px-2.5 py-2 text-[11px] text-muted-foreground">
+            暂无待处理任务
+          </div>
         )}
       </div>
     );
@@ -533,12 +518,24 @@ export function RoleStationsView({
         }
 
         const roleKey = agent.subscriptionId;
-        const defaultExpanded = isPool ? true : hasWork;
+        const defaultExpanded = isPool
+          ? true
+          : hasActiveFilter &&
+            (visiblePending.length > 0 ||
+              (agent.role === 'control' && agent.pendingInboxCount > 0));
         const expanded =
           manualExpanded[roleKey] !== undefined ? manualExpanded[roleKey] : defaultExpanded;
         const statusInfo =
           STATUS_BADGE_MAP[agent.enabled ? agent.status : 'disabled'] || STATUS_BADGE_MAP.idle;
         const botAvatar = resolveRoleBotAvatar(sub);
+        const showControlBusyStrip =
+          !isPool && agent.role === 'control' && isBusy && visibleActive.length === 0 && !hasActiveFilter;
+        const showRoleActiveStrip =
+          !isPool && (visibleActive.length > 0 || showControlBusyStrip || (isBusy && !hasActiveFilter));
+        const showControlInboxNotice =
+          agent.role === 'control' &&
+          (!isBusy || visibleActive.length > 0) &&
+          agent.pendingInboxCount > 0;
 
         return (
           <Card key={roleKey} className="min-w-0 overflow-hidden shadow-none">
@@ -547,8 +544,9 @@ export function RoleStationsView({
               aria-expanded={expanded}
               onClick={() => toggleExpand(roleKey, expanded)}
               className={cn(
-                'flex min-h-[42px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-                expanded && 'border-b border-border/50 bg-muted/20'
+                'flex min-h-[40px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+                expanded && !showRoleActiveStrip && 'border-b border-border/50',
+                expanded && 'bg-muted/20'
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -584,14 +582,15 @@ export function RoleStationsView({
               </div>
             </button>
 
-            {expanded && (
-              <div className="min-w-0 space-y-2 p-2.5">
-                {isPool ? (
-                  <div className="space-y-1.5">
-                    {agent.memberStates.map((m) => renderPoolMember(agent, m))}
-                  </div>
-                ) : agent.role === 'control' && isBusy && visibleActive.length === 0 ? (
-                  <div className="flex min-w-0 items-center gap-2.5 rounded-md border border-primary/30 bg-primary/5 p-2">
+            {showRoleActiveStrip && (
+              <div
+                className={cn(
+                  'min-w-0 space-y-1.5 px-2.5 pb-2 pt-0.5',
+                  expanded && 'border-b border-border/50 bg-muted/10 pt-1.5'
+                )}
+              >
+                {showControlBusyStrip ? (
+                  <div className="flex min-w-0 items-center gap-2 rounded-md border border-primary/30 bg-primary/5 px-2 py-1.5">
                     <RoleWorkstationSvg role={agent.role} busy={true} />
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="truncate text-[12px] font-medium text-foreground">
@@ -608,21 +607,19 @@ export function RoleStationsView({
                     </div>
                   </div>
                 ) : visibleActive.length > 0 ? (
-                  <div className="space-y-1.5">
-                    {visibleActive.map((at) => (
-                      <ActiveWorkstationCard
-                        key={`${roleKey}:active:${at.number}`}
-                        repo={repo}
-                        role={agent.role}
-                        model={agent.model}
-                        activeTask={at}
-                        matchedTask={taskByNumber.get(Number(at.number))}
-                        busy={isBusy}
-                        onInspect={() => inspectByNumber(at.number)}
-                        onOpenExternalUrl={onOpenExternalUrl}
-                      />
-                    ))}
-                  </div>
+                  visibleActive.map((at) => (
+                    <ActiveWorkstationCard
+                      key={`${roleKey}:active:${at.number}`}
+                      repo={repo}
+                      role={agent.role}
+                      model={agent.model}
+                      activeTask={at}
+                      matchedTask={taskByNumber.get(Number(at.number))}
+                      busy={isBusy}
+                      onInspect={() => inspectByNumber(at.number)}
+                      onOpenExternalUrl={onOpenExternalUrl}
+                    />
+                  ))
                 ) : (
                   <ActiveWorkstationCard
                     repo={repo}
@@ -631,17 +628,36 @@ export function RoleStationsView({
                     busy={isBusy}
                   />
                 )}
+              </div>
+            )}
 
-                {agent.role === 'control' &&
-                  (!isBusy || visibleActive.length > 0) &&
-                  agent.pendingInboxCount > 0 && (
-                    <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
-                      <Inbox className="h-3 w-3 shrink-0" />
-                      <span>{agent.pendingInboxCount} 条渠道消息待处理</span>
+            {expanded && (
+              <div className="min-w-0 space-y-2 p-2.5">
+                {isPool ? (
+                  <>
+                    <div className="space-y-1.5">
+                      {agent.memberStates.map((m) => renderPoolMember(agent, m))}
                     </div>
-                  )}
+                    {renderPendingTasks(roleKey, agent.subscriptionId, visiblePending)}
+                  </>
+                ) : (
+                  <>
+                    {showControlInboxNotice && (
+                      <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                        <Inbox className="h-3 w-3 shrink-0" />
+                        <span>{agent.pendingInboxCount} 条渠道消息待处理</span>
+                      </div>
+                    )}
 
-                {renderPendingTasks(roleKey, agent.subscriptionId, visiblePending)}
+                    {visiblePending.length > 0
+                      ? renderPendingTasks(roleKey, agent.subscriptionId, visiblePending)
+                      : !showControlInboxNotice && (
+                          <div className="px-1 py-0.5 text-[11px] text-muted-foreground">
+                            暂无待处理任务
+                          </div>
+                        )}
+                  </>
+                )}
               </div>
             )}
           </Card>
