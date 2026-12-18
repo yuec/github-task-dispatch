@@ -13,3 +13,7 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
 - `task reply` (`$GTD task reply --repo <owner/repo> --number <n> (--body "..." | --body-file <path> | --stdin) [--dry-run]`) - Post a comment on an Issue or PR. Preview first with `--dry-run`; never post autonomously unless the role SOP explicitly authorizes it or the user confirms.
 - `task release-slot` (`$GTD task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]`) - Release stale local Worker occupancy slots when a Worker finishes early, aborts, or gets stuck.
 - `sync` (`$GTD sync [--repo <owner/repo>] [--force-full] [--evaluate-only]`) - Pull fresh GitHub state immediately for one or all repositories and optionally evaluate dispatch rules.
+
+## Single-Repo Context Boundary
+
+- When acting inside a dispatched task or Control channel (`ref: repo=<owner/repo>`), always pass `--repo <owner/repo>` to `task list`, `status`, `repo list`, `channel list`, and `sync`, and never reference or leak tasks, role states, or logs from other configured repositories in GitHub comments or channel replies.
