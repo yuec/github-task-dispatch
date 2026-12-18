@@ -508,6 +508,104 @@ export interface IdentifiedSessionInfo {
   identifiedAt: number;
 }
 
+export type PipelineStepState = 'done' | 'active' | 'pending' | 'blocked';
+
+export interface TaskPipelineStep {
+  key: string;
+  label: string;
+  state: PipelineStepState;
+}
+
+export interface TaskPipelineProgress {
+  stepIndex: number;
+  totalSteps: number;
+  currentStage: string;
+  stageLabel: string;
+  isBlocked: boolean;
+  steps: TaskPipelineStep[];
+}
+
+export type AgentRuntimeStatus = 'busy' | 'idle' | 'unbound' | 'disabled';
+
+export interface AgentActiveTask {
+  number: number;
+  kind: 'issue' | 'pr';
+  title: string;
+  htmlUrl: string;
+  stage: string;
+  priority: string;
+  slot: string;
+  unit?: string;
+  memberId?: string;
+  conversationId?: string;
+  acquiredAt: number;
+  expiresAt: number;
+  progress: TaskPipelineProgress;
+}
+
+export interface AgentPendingTask {
+  number: number;
+  kind: 'issue' | 'pr';
+  title: string;
+  htmlUrl: string;
+  stage: string;
+  priority: string;
+  priorityRank: number;
+  queuedBusy: boolean;
+  updatedAtMs: number;
+  progress: TaskPipelineProgress;
+}
+
+export interface PoolMemberRuntimeState {
+  memberId: string;
+  unit: string;
+  windowMode: 'ephemeral' | 'bound';
+  conversationId: string;
+  model: string;
+  modelFamily: string;
+  capabilities: string[];
+  maxConcurrent: number;
+  enabled: boolean;
+  status: AgentRuntimeStatus;
+  conversationRunState?: string;
+  activeTasks: AgentActiveTask[];
+}
+
+export interface AgentRoleState {
+  subscriptionId: string;
+  repo: string;
+  unit: string;
+  name: string;
+  role: RoleKind;
+  routeMode: RouteMode;
+  enabled: boolean;
+  model: string;
+  conversationId: string;
+  maxConcurrent: number;
+  status: AgentRuntimeStatus;
+  conversationRunState?: string;
+  isConversationActive?: boolean;
+  claimedInboxCount?: number;
+  busyCount: number;
+  idleCount: number;
+  readyCount: number;
+  totalMembers: number;
+  memberStates: PoolMemberRuntimeState[];
+  activeTasks: AgentActiveTask[];
+  pendingTasks: AgentPendingTask[];
+  pendingInboxCount: number;
+  pendingCount: number;
+}
+
+export interface RepoSyncSummary {
+  githubLastPollAt: number;
+  sidecarLastTickAt: number;
+  sidecarRunning: boolean;
+  channelLastPollAt: number;
+  activeAgentCount: number;
+  totalAgentCount: number;
+}
+
 export interface AppState {
   version: string;
   config: DispatcherConfig;
@@ -542,5 +640,7 @@ export interface AppState {
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
   pendingPaneCount?: number;
+  agentStates?: Record<string, AgentRoleState[]>;
+  syncSummary?: Record<string, RepoSyncSummary>;
   initialFocus?: { repo?: string; subscriptionId?: string; view?: string };
 }

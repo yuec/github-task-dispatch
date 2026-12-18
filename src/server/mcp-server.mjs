@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
 import { listLocalConversations, openInSystemBrowser } from '../shared/antigravity.mjs';
 import {
   MAX_OUTGOING_FILES,
@@ -508,6 +509,7 @@ function buildUiState(
     conversationTitles = null,
     sessionRepo = '',
     identifiedSession = null,
+    localConversations = null,
   } = {}
 ) {
   const nowMs = Date.now();
@@ -564,6 +566,39 @@ function buildUiState(
     }
   }
 
+  const queuedBusyLogs = configuredRepos.size
+    ? db.listQueuedBusyDispatches('', 200).filter((l) => configuredRepos.has(l.repo))
+    : [];
+  const inboxItemsForAgents = subIds.size
+    ? db
+        .listChannelInboxItems({
+          statuses: ['pending', 'waiting_target', 'claimed'],
+          limit: 200,
+        })
+        .filter((i) => subIds.has(i.subscription_id))
+    : [];
+  const agentStates = {};
+  const syncSummary = {};
+  for (const r of cfg.repos || []) {
+    const res = buildAgentStatesForRepo({
+      repo: r.repo,
+      subscriptions: cfg.subscriptions || [],
+      tasks,
+      occupancies,
+      dispatchLogs,
+      queuedBusyLogs,
+      channelInboxItems: inboxItemsForAgents,
+      channelCursors,
+      channelRuntimeStatus,
+      syncState: syncStates[r.repo],
+      sidecar,
+      localConversations: Array.isArray(localConversations) ? localConversations : [],
+      nowMs,
+    });
+    agentStates[r.repo] = res.agents;
+    syncSummary[r.repo] = res.syncSummary;
+  }
+
   return {
     version: getPluginVersion(),
     config: cfg,
@@ -594,6 +629,8 @@ function buildUiState(
     occupancies,
     dispatchLogs,
     pendingPaneCount,
+    agentStates,
+    syncSummary,
   };
 }
 
