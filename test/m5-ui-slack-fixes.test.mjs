@@ -3593,7 +3593,6 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
       currentConversationId: 'conv-1',
       workspaceContext: null,
       sessionRepo: 'acme/app',
-      lastActiveRepo: 'acme/app',
       conversationTitles: { 'conv-1': 'Control Window' },
       channelProviders: [SLACK_PROVIDER_META],
       channelAccountAvatars: {},

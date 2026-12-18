@@ -573,6 +573,7 @@ export { ToastProvider, useToast } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { App } from '@/App';
 export { Checkbox } from '@/components/ui/checkbox';
+export { BotIdentityCard } from '@/components/slack/BotIdentityCard';
 export { ConnectRepoView } from '@/components/ConnectRepoView';
 export { NextStepCard } from '@/components/NextStepCard';
 export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
@@ -652,7 +653,6 @@ function makeBaseAppState(overrides = {}) {
     workspaceContext: overrides.workspaceContext ?? null,
     sessionRepo: overrides.sessionRepo ?? '',
     identifiedSession: overrides.identifiedSession ?? null,
-    lastActiveRepo: overrides.lastActiveRepo ?? '',
     conversationTitles: overrides.conversationTitles ?? {},
     lastBindEvent: null,
     identifiedWindow: overrides.identifiedWindow ?? null,
@@ -906,6 +906,7 @@ test('Session isolation 3: MCP server isolates ui_get_state, identifyNonce panes
     assert.equal(bareState.sessionRepo, '');
     assert.equal(bareState.workspaceContext, null);
     assert.equal(bareState.identifiedSession, null);
+    assert.equal(bareState.lastActiveRepo, undefined);
 
     // 2. Pane A vs Pane B nonce isolation
     const paneA = await client.rpc(3, 'tools/call', {
@@ -1032,7 +1033,6 @@ test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, reso
               config: { repos, subscriptions: [subA, subBReady] },
               currentConversationId: '',
               sessionRepo: '',
-              lastActiveRepo: 'acme/repo-a',
               conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win' },
               identifiedWindow:
                 pollPhase === 'foreign_nonce_poll'
@@ -1960,6 +1960,45 @@ test('Session isolation 8: UI primitives consolidate native checkboxes, TasksVie
     assert.ok(settingsBtn);
     nsDialogMounted.clickElement(settingsBtn);
     assert.equal(openedTargetSubId, subUnbound.id);
+
+    // 5. BotIdentityCard shared component renders identity, channel, IDs, copy button, and src/ has zero legacy repo refs
+    const botCardMounted = track(
+      ui.__mount(
+        () =>
+          ui.createElement(ui.BotIdentityCard, {
+            botName: 'ControlBot',
+            workspaceName: 'AcmeWS',
+            channelDisplay: '#ctrl-alpha',
+            botId: 'B12345',
+            appId: 'A67890',
+          }),
+        {}
+      )
+    );
+    const cardText = botCardMounted.textOf();
+    assert.ok(cardText.includes('ControlBot'));
+    assert.ok(cardText.includes('AcmeWS'));
+    assert.ok(cardText.includes('#ctrl-alpha'));
+    assert.ok(cardText.includes('Bot ID: B12345'));
+    assert.ok(cardText.includes('App ID: A67890'));
+    assert.ok(
+      botCardMounted.findAll((el) => el.props?.['aria-label'] === '复制 Bot ID').length === 1
+    );
+
+    const srcRoot = path.join(PROJECT_ROOT, 'src');
+    const scanSrc = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) scanSrc(p);
+        else if (/\.(m?js|tsx?)$/.test(ent.name)) {
+          const s = fs.readFileSync(p, 'utf8');
+          assert.equal(s.includes('ui_set_active_repo'), false, `Legacy ui_set_active_repo found in ${p}`);
+          assert.equal(s.includes('lastActiveRepo'), false, `Legacy lastActiveRepo found in ${p}`);
+          assert.equal(s.includes('_localStorageSaved'), false, `Legacy _localStorageSaved found in ${p}`);
+        }
+      }
+    };
+    scanSrc(srcRoot);
   } finally {
     for (const m of mounts) {
       try { m?.unmount(); } catch {}

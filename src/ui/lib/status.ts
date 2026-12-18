@@ -12,10 +12,9 @@ import type {
 export function resolveActiveRepo(
   next: Pick<
     AppState,
-    'config' | 'initialFocus' | 'workspaceContext' | 'lastActiveRepo' | 'sessionRepo' | 'currentConversationId'
+    'config' | 'initialFocus' | 'workspaceContext' | 'sessionRepo' | 'currentConversationId'
   >,
-  currentActiveRepo = '',
-  _localStorageSaved = ''
+  currentActiveRepo = ''
 ): string {
   const configured = new Set((next?.config?.repos || []).map((r) => r.repo).filter(Boolean));
   if (configured.size === 0) return '';

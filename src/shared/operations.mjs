@@ -739,11 +739,6 @@ export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
   if (removed && removedRepo) {
     db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
     clearConversationRepoBindingsForRepo(db, removedRepo);
-    const rawLast = db.getKv('ui_last_active_repo', '');
-    const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
-    if (prevLast === removedRepo) {
-      db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
-    }
     const syncStore = db.getKv('factory_config_sync', {});
     if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
       const nextStore = { ...syncStore };

@@ -1,9 +1,9 @@
 import * as React from 'react';
-import { AlertCircle, Check, CheckCircle2, Copy, ShieldAlert } from 'lucide-react';
-import { RoleAvatar } from '@/components/RoleAvatar';
+import { AlertCircle, CheckCircle2, ShieldAlert } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { BotIdentityCard } from './BotIdentityCard';
 import { RefreshTokenRecoveryCard, ScopeFixControls } from './IssueRow';
 import type { SlackSettingsRow } from './types';
 import type { SlackChannelController } from './useSlackChannelController';
@@ -17,8 +17,6 @@ export function PermissionsUpgradeView({
   ctl,
   onSwitchToManage,
 }: PermissionsUpgradeViewProps) {
-  const [copiedBotId, setCopiedBotId] = React.useState(false);
-
   const account = ctl.selectedAccount;
   const botName = account?.accountName || account?.label || ctl.accountId || '未选择';
   const botIdDisplay = account?.botId || account?.accountId || '';
@@ -85,60 +83,23 @@ export function PermissionsUpgradeView({
     !ctl.oauthWaiting &&
     !ctl.upgradeManualApp;
 
-  const handleCopyBotId = async () => {
-    if (!botIdDisplay) return;
-    try {
-      await navigator.clipboard?.writeText(botIdDisplay);
-      setCopiedBotId(true);
-      setTimeout(() => setCopiedBotId(false), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
-
   return (
     <div className="space-y-3.5 text-xs">
       {/* 1. Target Bot Identity Strip */}
-      <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2.5">
-        <RoleAvatar role="control" size="md" imageUrl={selectedAvatar} label={botName} />
-        <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="truncate font-medium text-foreground">
-            @{botName}（{workspaceDisplay}）
-          </div>
-          {(botIdDisplay || appIdDisplay) && (
-            <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-              <span className="truncate">
-                {botIdDisplay ? `Bot ID: ${botIdDisplay}` : ''}
-                {appIdDisplay ? `${botIdDisplay ? ' | ' : ''}App ID: ${appIdDisplay}` : ''}
-              </span>
-              {botIdDisplay && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  onClick={() => void handleCopyBotId()}
-                  aria-label="复制 Bot ID"
-                  title="复制 Bot ID"
-                  className="text-muted-foreground hover:text-foreground"
-                >
-                  {copiedBotId ? (
-                    <Check className="h-3 w-3 text-emerald-600" />
-                  ) : (
-                    <Copy className="h-3 w-3" />
-                  )}
-                </Button>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+      <BotIdentityCard
+        botName={botName}
+        workspaceName={workspaceDisplay}
+        avatarUrl={selectedAvatar}
+        botId={botIdDisplay}
+        appId={appIdDisplay}
+      />
 
       {/* 2. Top-level Confirmation Banner (persists cleanly after an issue card disappears) */}
       {ctl.notice?.area === 'issue' && (
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/5 px-3 py-2 text-emerald-700 dark:text-emerald-300">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span className="font-medium">{ctl.notice.text}</span>
-        </div>
+        <Alert variant="success">
+          <CheckCircle2 />
+          <AlertDescription className="font-medium opacity-100">{ctl.notice.text}</AlertDescription>
+        </Alert>
       )}
 
       {/* 3. Independent Issue Card 1: Refresh Token Recovery (disappears immediately once updated) */}
@@ -297,10 +258,12 @@ export function PermissionsUpgradeView({
 
       {/* 6. All-Clear State */}
       {isAllClear && (
-        <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/5 p-3 text-emerald-700 dark:text-emerald-300">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>当前 Bot 状态正常且所需权限已全部齐全，可以关闭此窗口继续使用。</span>
-        </div>
+        <Alert variant="success">
+          <CheckCircle2 />
+          <AlertDescription className="opacity-100">
+            当前 Bot 状态正常且所需权限已全部齐全，可以关闭此窗口继续使用。
+          </AlertDescription>
+        </Alert>
       )}
     </div>
   );

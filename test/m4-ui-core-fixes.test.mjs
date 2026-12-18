@@ -655,7 +655,6 @@ function makeAppState(overrides = {}) {
     },
     currentConversationId: overrides.currentConversationId ?? '',
     workspaceContext: overrides.workspaceContext ?? null,
-    lastActiveRepo: overrides.lastActiveRepo ?? '',
     conversationTitles: overrides.conversationTitles ?? {},
     lastBindEvent: null,
     identifiedWindow: null,

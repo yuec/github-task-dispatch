@@ -286,7 +286,11 @@ function extractCallConversationId(extra, argConvId = '') {
 
 function buildScopedExtra(extra, args) {
   const argConvId = normalizeConversationId(args?.conversationId || '');
-  const existingConvId = extractCallConversationId(extra);
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+  const metaConvId =
+    normalizeConversationId(meta?.conversationId) ||
+    normalizeConversationId(meta?.['com.google.antigravity/conversationId']) ||
+    normalizeConversationId(meta?.['com.google.antigravity/message']?.conversationId);
   const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || '');
   if (!argConvId && !identifyNonce) {
     return extra;
@@ -295,7 +299,7 @@ function buildScopedExtra(extra, args) {
   const cloned = Object.assign(Object.create(Object.getPrototypeOf(baseObj)), baseObj);
   const nextMeta =
     baseObj._meta && typeof baseObj._meta === 'object' ? { ...baseObj._meta } : {};
-  if (argConvId && !existingConvId) {
+  if (argConvId && !metaConvId) {
     nextMeta.conversationId = argConvId;
   }
   cloned._meta = nextMeta;
@@ -558,16 +562,6 @@ function buildUiState(
     }
   }
 
-  const rawLastActive = db.getKv('ui_last_active_repo', '');
-  const rawLastSlug =
-    typeof rawLastActive === 'string'
-      ? rawLastActive
-      : typeof rawLastActive?.repo === 'string'
-        ? rawLastActive.repo
-        : '';
-  const normLastSlug = normalizeRepoSlug(rawLastSlug) || String(rawLastSlug || '').trim();
-  const lastActiveRepo = configuredRepos.has(normLastSlug) ? normLastSlug : '';
-
   const taskChannelThreads = subIds.size
     ? db.listTaskChannelThreads({ limit: 500 }).filter((t) => subIds.has(t.subscription_id))
     : [];
@@ -589,7 +583,6 @@ function buildUiState(
     workspaceContext,
     sessionRepo,
     identifiedSession,
-    lastActiveRepo,
     factoryConfigDrift,
     conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
     lastBindEvent: db.getKv('last_bind_event', null),
@@ -1027,7 +1020,6 @@ registerUiAction(
       { timeoutMs: 15_000 }
     );
     if (res?.repo?.repo) {
-      db.setKv('ui_last_active_repo', res.repo.repo, Date.now());
       const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
       if (callerConvId) {
         setConversationRepoBinding(db, callerConvId, res.repo.repo);
@@ -1188,11 +1180,6 @@ registerUiAction(
     if (removed && removedRepo) {
       db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
       clearConversationRepoBindingsForRepo(db, removedRepo);
-      const rawLast = db.getKv('ui_last_active_repo', '');
-      const prevLast = typeof rawLast === 'string' ? rawLast : rawLast?.repo || '';
-      if (prevLast === removedRepo) {
-        db.setKv('ui_last_active_repo', saved.repos[0]?.repo || '', Date.now());
-      }
       const syncStore = db.getKv('factory_config_sync', {});
       if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
         const nextStore = { ...syncStore };
@@ -1201,33 +1188,6 @@ registerUiAction(
       }
     }
     return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
-  }
-);
-
-registerUiAction(
-  'ui_set_active_repo',
-  {
-    title: 'UI Set Active Repository',
-    description: 'App-only active repository persistence helper.',
-    inputSchema: { repo: z.string() },
-    _meta: APP_ONLY_META,
-  },
-  async (args, extra) => {
-    const db = getSharedDb();
-    const cfg = loadConfig();
-    const canonicalSlug = findConfiguredRepoSlug(cfg, args.repo);
-    if (!canonicalSlug) {
-      throw new Error(`Repository not configured: ${args.repo}`);
-    }
-    db.setKv('ui_last_active_repo', canonicalSlug, Date.now());
-    const { convId: callerConvId } = resolveCallConversationIdentity(db, extra);
-    if (callerConvId) {
-      setConversationRepoBinding(db, callerConvId, canonicalSlug);
-    }
-    return jsonToolResponse({
-      lastActiveRepo: canonicalSlug,
-      state: await buildStateForCall(db, cfg, extra),
-    });
   }
 );
 

@@ -2334,7 +2334,6 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
       currentConversationId: 'conv-ctrl',
       conversationTitles: { 'conv-ctrl': 'Control' },
       workspaceContext: { localPath: '', repo: 'acme/alpha', hasFactoryConfig: false, factoryConfigPath: '' },
-      lastActiveRepo: 'acme/alpha',
       tasks: [],
       occupancies: [],
       dispatchLogs: [

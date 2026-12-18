@@ -153,13 +153,17 @@ function startMcpStdioClient({ dataDir, preloadPath = '', extraEnv = {} }) {
   const nodeArgs = preloadPath
     ? ['--import', pathToFileURL(preloadPath).href, serverPath]
     : [serverPath];
+  const childEnv = {
+    ...process.env,
+    GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+    GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+    ...extraEnv,
+  };
+  if (!Object.prototype.hasOwnProperty.call(extraEnv, 'ANTIGRAVITY_CONVERSATION_ID')) {
+    delete childEnv.ANTIGRAVITY_CONVERSATION_ID;
+  }
   const child = spawn(process.execPath, nodeArgs, {
-    env: {
-      ...process.env,
-      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
-      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
-      ...extraEnv,
-    },
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -1781,7 +1785,7 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
   };
 
   // Priority (strict session isolation): initialFocus > currentActiveRepo > sessionRepo > boundSubRepo > (convId ? workspaceContext : '')
-  // Never falls back to global lastActiveRepo, localStorageSaved, or repos[0].
+  // Never falls back to global state or repos[0].
   assert.equal(
     resolveActiveRepo(
       {
@@ -1790,10 +1794,8 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         sessionRepo: 'acme/fifth',
         initialFocus: { repo: 'acme/second' },
         workspaceContext: { repo: 'acme/first' },
-        lastActiveRepo: 'acme/third',
       },
-      'acme/third',
-      'acme/first'
+      'acme/third'
     ),
     'acme/second'
   );
@@ -1805,10 +1807,8 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         sessionRepo: 'acme/fifth',
         initialFocus: { repo: 'acme/missing' },
         workspaceContext: { repo: 'acme/first' },
-        lastActiveRepo: 'acme/fifth',
       },
-      'acme/third',
-      'acme/first'
+      'acme/third'
     ),
     'acme/third'
   );
@@ -1820,10 +1820,8 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         sessionRepo: 'acme/fifth',
         initialFocus: { repo: '' },
         workspaceContext: { repo: 'acme/first' },
-        lastActiveRepo: 'acme/third',
       },
-      'acme/deleted',
-      'acme/first'
+      'acme/deleted'
     ),
     'acme/fifth'
   );
@@ -1836,8 +1834,7 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         initialFocus: { repo: '' },
         workspaceContext: { repo: 'acme/first' },
       },
-      '',
-      'acme/third'
+      ''
     ),
     'acme/fourth'
   );
@@ -1849,12 +1846,11 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         sessionRepo: '',
         workspaceContext: { repo: 'acme/first' },
       },
-      '',
-      'acme/third'
+      ''
     ),
     'acme/first'
   );
-  // Without currentConversationId (and no initialFocus/currentActiveRepo), must stay isolated ('') even when workspaceContext/lastActiveRepo/localStorage exist
+  // Without currentConversationId (and no initialFocus/currentActiveRepo), must stay isolated ('') even when workspaceContext exists
   assert.equal(
     resolveActiveRepo(
       {
@@ -1862,16 +1858,14 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
         currentConversationId: '',
         sessionRepo: '',
         workspaceContext: { repo: 'acme/fourth' },
-        lastActiveRepo: 'acme/fifth',
       },
-      '',
-      'acme/third'
+      ''
     ),
     ''
   );
 });
 
-test('R5.2 & R5.3: stdio MCP ui_set_active_repo / ui_delete_repo persist lastActiveRepo, and conversationId switch preserves Slack config/cursors/inbox/anchors & drains waiting_target', async () => {
+test('R5.2 & R5.3: stdio MCP ui_bind_conversation_repo / ui_delete_repo isolate sessionRepo, and conversationId switch preserves Slack config/cursors/inbox/anchors & drains waiting_target', async () => {
   const env = makeTempEnv('gtd-r5-mcp-');
   const agentLogPath = path.join(env.dir, 'agentapi.jsonl');
   const fakeAgentBin = path.join(env.dir, 'fake-agentapi.mjs');
@@ -1934,32 +1928,41 @@ process.stdout.write(JSON.stringify({ ok: true }));
   try {
     await client.init();
 
-    // 1. ui_set_active_repo persists acme/beta & ui_get_state returns it
-    const setRes = await client.rpc(2, 'tools/call', {
+    // 1. ui_bind_conversation_repo binds conv-r5 to acme/beta while bare ui_get_state remains isolated & omits legacy lastActiveRepo
+    const bindRes = await client.rpc(2, 'tools/call', {
       name: 'ui_action',
       arguments: {
-        action: 'ui_set_active_repo',
+        action: 'ui_bind_conversation_repo',
+        conversationId: 'conv-r5',
         params: { repo: 'acme/beta' },
       },
     });
-    assert.equal(setRes.result?.structuredContent?.lastActiveRepo, 'acme/beta');
-    assert.equal(setRes.result?.structuredContent?.state?.lastActiveRepo, 'acme/beta');
+    assert.equal(bindRes.result?.structuredContent?.sessionRepo, 'acme/beta');
+    assert.equal(bindRes.result?.structuredContent?.state?.sessionRepo, 'acme/beta');
 
-    const getRes = await client.rpc(3, 'tools/call', {
+    const bareRes = await client.rpc(3, 'tools/call', {
       name: 'ui_get_state',
       arguments: {},
     });
-    assert.equal(getRes.result?.structuredContent?.lastActiveRepo, 'acme/beta');
+    assert.equal(bareRes.result?.structuredContent?.sessionRepo, '');
+    assert.equal(bareRes.result?.structuredContent?.lastActiveRepo, undefined);
 
-    // 2. ui_delete_repo on active acme/beta resets lastActiveRepo to remaining acme/alpha
-    const delRes = await client.rpc(4, 'tools/call', {
+    const convRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-r5' },
+    });
+    assert.equal(convRes.result?.structuredContent?.sessionRepo, 'acme/beta');
+
+    // 2. ui_delete_repo on acme/beta clears conv-r5 binding without disturbing acme/alpha
+    const delRes = await client.rpc(5, 'tools/call', {
       name: 'ui_action',
       arguments: {
         action: 'ui_delete_repo',
+        conversationId: 'conv-r5',
         params: { repo: 'acme/beta' },
       },
     });
-    assert.equal(delRes.result?.structuredContent?.state?.lastActiveRepo, 'acme/alpha');
+    assert.equal(delRes.result?.structuredContent?.state?.sessionRepo, '');
 
     // 3. Switch Control conversationId via CLI window bind -> preserves everything & drains waiting_target
     const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');

@@ -515,7 +515,6 @@ export interface AppState {
   workspaceContext: WorkspaceContext | null;
   sessionRepo?: string;
   identifiedSession?: IdentifiedSessionInfo | null;
-  lastActiveRepo?: string;
   factoryConfigDrift?: Record<string, FactoryConfigDriftInfo>;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;

@@ -1,6 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, Unlink } from 'lucide-react';
-import { RoleAvatar } from '@/components/RoleAvatar';
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Unlink } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -29,6 +28,7 @@ import { Stepper } from '@/components/ui/stepper';
 import { Switch } from '@/components/ui/switch';
 import { AdvancedSettings } from './AdvancedSettings';
 import { BotConnectStep } from './BotConnectStep';
+import { BotIdentityCard } from './BotIdentityCard';
 import { ChannelPickStep } from './ChannelPickStep';
 import { IssueRow } from './IssueRow';
 import { PermissionsUpgradeView } from './PermissionsUpgradeView';
@@ -44,7 +44,6 @@ const TRIGGER_LABELS: Record<'all' | 'mention' | 'keyword', string> = {
 
 export function SlackChannelDialog(props: SlackChannelDialogProps) {
   const ctl = useSlackChannelController(props);
-  const [copiedBotId, setCopiedBotId] = React.useState(false);
 
   const manageStatusBadgeVariant =
     ctl.liveHealth?.healthState === 'error'
@@ -67,17 +66,6 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
   const toggleRow = (row: SlackSettingsRow) => {
     ctl.setEditing((prev) => (prev === row ? null : row));
-  };
-
-  const handleCopyBotId = async () => {
-    if (!botIdDisplay) return;
-    try {
-      await navigator.clipboard?.writeText(botIdDisplay);
-      setCopiedBotId(true);
-      setTimeout(() => setCopiedBotId(false), 1600);
-    } catch {
-      // ignore clipboard errors
-    }
   };
 
   const missingScopesCount = ctl.effectiveScopeGap?.missing?.length || 0;
@@ -195,53 +183,21 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
           ) : (
             <div className="space-y-3.5">
               {/* Top Status Summary Card */}
-              <div className="flex items-center gap-2.5 rounded-lg border border-border bg-muted/25 px-3 py-2.5 text-xs">
-                <RoleAvatar
-                  role="control"
-                  size="md"
-                  imageUrl={selectedAvatar}
-                  label={botNameDisplay}
-                />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0 truncate font-medium text-foreground">
-                      @{botNameDisplay}（{workspaceDisplay}） → {channelDisplay}
-                    </div>
-                    {ctl.stagedAccountId && (
-                      <Badge variant="warning" className="shrink-0 text-[10px]">
-                        待选频道（未生效）
-                      </Badge>
-                    )}
-                  </div>
-                  {(botIdDisplay || ctl.selectedAccount?.appId) && (
-                    <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
-                      <span className="truncate">
-                        {botIdDisplay ? `Bot ID: ${botIdDisplay}` : ''}
-                        {ctl.selectedAccount?.appId
-                          ? `${botIdDisplay ? ' | ' : ''}App ID: ${ctl.selectedAccount.appId}`
-                          : ''}
-                      </span>
-                      {botIdDisplay && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          onClick={() => void handleCopyBotId()}
-                          aria-label="复制 Bot ID"
-                          title="复制 Bot ID"
-                          className="text-muted-foreground hover:text-foreground"
-                        >
-                          {copiedBotId ? (
-                            <Check className="h-3 w-3 text-emerald-600" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
+              <BotIdentityCard
+                botName={botNameDisplay}
+                workspaceName={workspaceDisplay}
+                avatarUrl={selectedAvatar}
+                channelDisplay={channelDisplay}
+                botId={botIdDisplay}
+                appId={ctl.selectedAccount?.appId || ''}
+                badge={
+                  ctl.stagedAccountId ? (
+                    <Badge variant="warning" className="shrink-0 text-[10px]">
+                      待选频道（未生效）
+                    </Badge>
+                  ) : null
+                }
+              />
 
               {ctl.stagedAccountId && (
                 <Alert variant="warning">
