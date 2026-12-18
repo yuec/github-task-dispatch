@@ -1807,6 +1807,101 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
     for (const label of ['Control', 'Planner', 'Sensor', 'Worker-A', 'Worker-B', 'Judge', 'SecurityBot']) {
       assert.ok(text.includes(label), `RoleStationsView must render role/member ${label}`);
     }
+    assert.equal(
+      text.includes('当前空闲，等待任务触发'),
+      false,
+      'Idle role/member Tabs must remain compact without placeholder card'
+    );
+
+    // Compact SVG size check (default sm -> h-6 w-10, no h-10 w-16)
+    const initialSvgs = mounted.findAll(isWorkstationSvg);
+    assert.ok(initialSvgs.length >= 4, 'Busy role/member Tabs must render workstation SVGs while collapsed');
+    for (const svg of initialSvgs) {
+      const cls = String(svg.props?.className || '');
+      assert.ok(cls.includes('h-6') && cls.includes('w-10'), `Expected compact h-6 w-10 SVG, got: ${cls}`);
+      assert.equal(cls.includes('h-10 w-16'), false, `RoleWorkstationSvg must not use oversized h-10 w-16: ${cls}`);
+    }
+
+    // Active roles & Pool members start collapsed yet display active task, progress, elapsed time & external link on Tab
+    for (const [roleLabel, taskTitle] of [
+      ['Planner', 'Plan Architecture'],
+      ['Worker-A', 'Implement Station UI'],
+      ['Judge', 'Verify Station PR'],
+      ['SecurityBot', 'Security Audit PR'],
+    ]) {
+      const toggle = mounted.findAll(
+        (el) =>
+          el.tag === 'button' &&
+          el.props?.['aria-expanded'] !== undefined &&
+          mounted.textOf(el).includes(roleLabel)
+      )[0];
+      assert.ok(toggle, `${roleLabel} toggle button must exist`);
+      assert.equal(toggle.props['aria-expanded'], false, `${roleLabel} must start collapsed`);
+      assert.ok(text.includes(taskTitle), `${roleLabel} active task "${taskTitle}" must be visible in Tab while collapsed`);
+    }
+    assert.ok(text.includes('4/6'), 'Worker-A active task must display real step progress 4/6 while collapsed');
+    assert.ok(text.includes('实施'));
+    assert.match(text, /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time while collapsed');
+    assert.ok(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '在 GitHub 打开 #401').length === 1,
+      'Collapsed Worker-A Tab must expose GitHub external link button for active task #401'
+    );
+
+    // Expanding Planner must NOT duplicate ActiveWorkstationCard / #201 inside expanded drawer
+    const plannerToggle = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Planner')
+    )[0];
+    mounted.clickElement(plannerToggle);
+    const plannerToggleAfter = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Planner')
+    )[0];
+    assert.equal(plannerToggleAfter.props['aria-expanded'], true);
+    const plannerCardEl = plannerToggleAfter?.parent;
+    assert.ok(plannerCardEl);
+    assert.equal(
+      findInSubtree(plannerCardEl, isWorkstationSvg).length,
+      1,
+      'Expanded Planner card must render ActiveWorkstationCard SVG only once (no duplicate in expanded drawer)'
+    );
+    assert.equal(
+      findInSubtree(
+        plannerCardEl,
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('Plan Architecture')
+      ).length,
+      1,
+      'Expanded Planner card must not duplicate active task in expanded drawer'
+    );
+    assert.ok(mounted.textOf(plannerCardEl).includes('暂无待处理任务'));
+
+    // Expanding Worker-A must NOT duplicate ActiveWorkstationCard / #401 inside expanded drawer
+    const workerAToggle = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Worker-A')
+    )[0];
+    mounted.clickElement(workerAToggle);
+    const workerAToggleAfter = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Worker-A')
+    )[0];
+    assert.equal(workerAToggleAfter.props['aria-expanded'], true);
+    const workerACardEl = workerAToggleAfter?.parent;
+    assert.ok(workerACardEl);
+    assert.equal(
+      findInSubtree(workerACardEl, isWorkstationSvg).length,
+      1,
+      'Expanded Worker-A card must not duplicate ActiveWorkstationCard SVG'
+    );
+    assert.ok(mounted.textOf(workerACardEl).includes('暂无待处理任务'));
 
     const ctrlToggle = mounted.findAll(
       (el) =>
@@ -1833,6 +1928,7 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       return ctrlToggleAfter?.parent;
     })();
     if (ctrlCardEl) {
+      assert.ok(mounted.textOf(ctrlCardEl).includes('暂无待处理任务'));
       const idleSvgs = findInSubtree(ctrlCardEl, isWorkstationSvg);
       assert.equal(
         idleSvgs.some((svg) => hasAnimationInSubtree(svg, cssAnimClasses)),
@@ -1841,10 +1937,24 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       );
     }
 
-    assert.ok(text.includes('Sensor Spec 1'));
-    assert.ok(text.includes('Sensor Spec 3'));
-    assert.equal(text.includes('Sensor Spec 4'), false, '>3 tasks must fold 4th+ tasks by default');
-    assert.ok(text.includes('排队中'), 'queuedBusy pending task must render 排队中 badge');
+    // Sensor starts collapsed (pendingTasks hidden until expanded)
+    const sensorToggle = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Sensor')
+    )[0];
+    assert.ok(sensorToggle);
+    assert.equal(sensorToggle.props['aria-expanded'], false, 'Sensor pending list must start collapsed');
+    assert.ok(mounted.textOf(sensorToggle).includes('5 待办'));
+    assert.equal(text.includes('Sensor Spec 1'), false, 'Sensor pending tasks must stay hidden while collapsed');
+
+    mounted.clickElement(sensorToggle);
+    const sensorExpandedText = mounted.textOf();
+    assert.ok(sensorExpandedText.includes('Sensor Spec 1'));
+    assert.ok(sensorExpandedText.includes('Sensor Spec 3'));
+    assert.equal(sensorExpandedText.includes('Sensor Spec 4'), false, '>3 tasks must fold 4th+ tasks by default');
+    assert.ok(sensorExpandedText.includes('排队中'), 'queuedBusy pending task must render 排队中 badge');
     const expandMoreBtn = mounted.findAll(
       (el) => el.tag === 'button' && /展开其余\s*2\s*条/.test(mounted.textOf(el))
     )[0];
@@ -1852,10 +1962,6 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
     mounted.clickElement(expandMoreBtn);
     assert.ok(mounted.textOf().includes('Sensor Spec 4'));
     assert.ok(mounted.textOf().includes('Sensor Spec 5'));
-
-    assert.ok(mounted.textOf().includes('4/6'), 'Worker-A active task must display real step progress 4/6');
-    assert.ok(mounted.textOf().includes('实施'));
-    assert.match(mounted.textOf(), /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time');
 
     mounted.update({
       repo: 'acme/app',
@@ -2068,6 +2174,57 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     );
     assert.equal(nestedButtons.length, 0, 'Must never nest <button> inside <button>');
 
+    // 0. Worker-A active task #401 dual entry on collapsed Tab does NOT trigger expand
+    const workerAToggleBefore = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Worker-A')
+    )[0];
+    assert.ok(workerAToggleBefore);
+    assert.equal(workerAToggleBefore.props['aria-expanded'], false);
+
+    const workerTaskBtn = mounted.findAll(
+      (el) =>
+        (el.tag === 'button' || el.props?.role === 'button') &&
+        typeof el.props?.onClick === 'function' &&
+        el.props?.['aria-expanded'] === undefined &&
+        mounted.textOf(el).includes('Active Worker Issue')
+    )[0];
+    assert.ok(workerTaskBtn, 'Busy workstation card task #401 must be clickable on collapsed Tab');
+    const extBtn401 = findSiblingExternalBtn(workerTaskBtn);
+    assert.ok(extBtn401, 'Busy workstation active task #401 must render ExternalLink button');
+    const res401Ext = mounted.clickElement(extBtn401);
+    assert.equal(res401Ext.stopped, true);
+    assert.deepEqual(externalUrls, [task401.html_url]);
+    assert.equal(inspected.length, 0);
+
+    mounted.clickElement(workerTaskBtn);
+    assert.equal(inspected.length, 1);
+    assert.equal(inspected[0].number, 401);
+    const workerAToggleAfter = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Worker-A')
+    )[0];
+    assert.equal(
+      workerAToggleAfter.props['aria-expanded'],
+      false,
+      'Clicking #401 or ExternalLink on Tab must NOT toggle Worker-A expand state'
+    );
+
+    // Expand Sensor to inspect pending TaskRows (#301, #999, #998)
+    const sensorToggle = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        mounted.textOf(el).includes('Sensor')
+    )[0];
+    assert.ok(sensorToggle);
+    assert.equal(sensorToggle.props['aria-expanded'], false);
+    mounted.clickElement(sensorToggle);
+
     // 1. Distinct icons on TaskRow for Issue (#998) vs PR (#301)
     const prRowBtn = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Pending Sensor PR')
@@ -2092,39 +2249,20 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
 
     // 2. Click main button on #301 -> calls onInspectTask with full TaskItem
     mounted.clickElement(prRowBtn);
-    assert.equal(inspected.length, 1);
-    assert.equal(inspected[0].number, 301);
-    assert.equal(inspected[0].body, task301.body);
-    assert.equal(externalUrls.length, 0);
+    assert.equal(inspected.length, 2);
+    assert.equal(inspected[1].number, 301);
+    assert.equal(inspected[1].body, task301.body);
+    assert.deepEqual(externalUrls, [task401.html_url]);
 
     // 3. Click ExternalLink button on #301 -> calls onOpenExternalUrl ONLY (stopPropagation)
     const extBtn301 = findSiblingExternalBtn(prRowBtn);
     assert.ok(extBtn301, 'TaskRow for #301 must render sibling ExternalLink button');
     const res301 = mounted.clickElement(extBtn301);
     assert.equal(res301.stopped, true, 'ExternalLink click must call stopPropagation()');
-    assert.deepEqual(externalUrls, [task301.html_url]);
-    assert.equal(inspected.length, 1, 'ExternalLink click must NOT trigger onInspectTask');
+    assert.deepEqual(externalUrls, [task401.html_url, task301.html_url]);
+    assert.equal(inspected.length, 2, 'ExternalLink click must NOT trigger onInspectTask');
 
-    // 4. Worker-A busy workstation active task #401 dual entry
-    const workerTaskBtn = mounted.findAll(
-      (el) =>
-        (el.tag === 'button' || el.props?.role === 'button') &&
-        typeof el.props?.onClick === 'function' &&
-        el.props?.['aria-expanded'] === undefined &&
-        mounted.textOf(el).includes('Active Worker Issue')
-    )[0];
-    assert.ok(workerTaskBtn, 'Busy workstation card task #401 must be clickable');
-    const extBtn401 = findSiblingExternalBtn(workerTaskBtn);
-    assert.ok(extBtn401, 'Busy workstation active task #401 must render ExternalLink button');
-    mounted.clickElement(extBtn401);
-    assert.deepEqual(externalUrls, [task301.html_url, task401.html_url]);
-    assert.equal(inspected.length, 1);
-
-    mounted.clickElement(workerTaskBtn);
-    assert.equal(inspected.length, 2);
-    assert.equal(inspected[1].number, 401);
-
-    // 5. Detached task #999 (not in tasks, htmlUrl='') -> main click triggers onOpenTaskByNumber, ext click builds /pull/999
+    // 4. Detached task #999 (not in tasks, htmlUrl='') -> main click triggers onOpenTaskByNumber, ext click builds /pull/999
     const row999Btn = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Detached PR Not In Tasks')
     )[0];
@@ -2143,7 +2281,7 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     mounted.clickElement(extBtn998);
     assert.equal(externalUrls[externalUrls.length - 1], 'https://github.com/acme/app/issues/998');
 
-    // 6. Stage List mode shares TaskRow with ExternalLink button
+    // 5. Stage List mode shares TaskRow with ExternalLink button
     const modeGroup = mounted.findAll(
       (el) =>
         el.props?.role === 'group' &&
@@ -2308,6 +2446,24 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
         onSyncNow: () => {},
       }
     );
+    const coderToggle = simpleMounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        simpleMounted.textOf(el).includes('Coder')
+    )[0];
+    const reviewerToggle = simpleMounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        el.props?.['aria-expanded'] !== undefined &&
+        simpleMounted.textOf(el).includes('Reviewer')
+    )[0];
+    assert.ok(coderToggle && reviewerToggle);
+    assert.equal(coderToggle.props['aria-expanded'], false);
+    assert.equal(reviewerToggle.props['aria-expanded'], false);
+    simpleMounted.clickElement(coderToggle);
+    simpleMounted.clickElement(reviewerToggle);
+
     const sharedOccurrences = simpleMounted.findAll(
       (el) => el.tag === 'button' && simpleMounted.textOf(el).includes('Shared Open Issue')
     );

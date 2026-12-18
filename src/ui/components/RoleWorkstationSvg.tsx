@@ -5,19 +5,28 @@ import { cn } from '@/lib/utils';
 interface RoleWorkstationSvgProps {
   role: RoleKind;
   busy?: boolean;
+  size?: 'sm' | 'md';
   className?: string;
 }
+
+const SIZE_CLASSES: Record<'sm' | 'md', string> = {
+  sm: 'h-6 w-10',
+  md: 'h-10 w-16',
+};
 
 export function RoleWorkstationSvg({
   role,
   busy = false,
+  size = 'sm',
   className,
 }: RoleWorkstationSvgProps) {
+  const sizeClass = SIZE_CLASSES[size];
+
   if (role === 'control') {
     return (
       <svg
         viewBox="0 0 64 40"
-        className={cn('h-10 w-16 shrink-0 text-indigo-600 dark:text-indigo-400', className)}
+        className={cn(sizeClass, 'shrink-0 text-indigo-600 dark:text-indigo-400', className)}
         aria-hidden="true"
       >
         {/* Desk / console */}
@@ -82,7 +91,7 @@ export function RoleWorkstationSvg({
     return (
       <svg
         viewBox="0 0 64 40"
-        className={cn('h-10 w-16 shrink-0 text-sky-600 dark:text-sky-400', className)}
+        className={cn(sizeClass, 'shrink-0 text-sky-600 dark:text-sky-400', className)}
         aria-hidden="true"
       >
         {/* Blueprint board */}
@@ -152,7 +161,7 @@ export function RoleWorkstationSvg({
     return (
       <svg
         viewBox="0 0 64 40"
-        className={cn('h-10 w-16 shrink-0 text-amber-600 dark:text-amber-400', className)}
+        className={cn(sizeClass, 'shrink-0 text-amber-600 dark:text-amber-400', className)}
         aria-hidden="true"
       >
         {/* Radar base */}
@@ -171,7 +180,7 @@ export function RoleWorkstationSvg({
           stroke="currentColor"
           strokeWidth="1.3"
         />
-        <circle cx="22" cy="18" r="5" fill="none" stroke="currentColor" strokeWidth="1" opacity="0.45" />
+        <circle cx="22" cy="18" r="5" fill="none" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
         {/* Sweep beam */}
         <line
           x1="22"
@@ -211,7 +220,7 @@ export function RoleWorkstationSvg({
     return (
       <svg
         viewBox="0 0 64 40"
-        className={cn('h-10 w-16 shrink-0 text-emerald-600 dark:text-emerald-400', className)}
+        className={cn(sizeClass, 'shrink-0 text-emerald-600 dark:text-emerald-400', className)}
         aria-hidden="true"
       >
         {/* Desk */}
@@ -276,7 +285,7 @@ export function RoleWorkstationSvg({
     return (
       <svg
         viewBox="0 0 64 40"
-        className={cn('h-10 w-16 shrink-0 text-purple-600 dark:text-purple-400', className)}
+        className={cn(sizeClass, 'shrink-0 text-purple-600 dark:text-purple-400', className)}
         aria-hidden="true"
       >
         {/* Scale pillar */}
@@ -285,8 +294,8 @@ export function RoleWorkstationSvg({
         {/* Tilting beam */}
         <g className={busy ? 'gtd-ws-tilt' : undefined}>
           <line x1="11" y1="14" x2="35" y2="14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          <path d="M11 14 L8 22 L14 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.1" />
-          <path d="M35 14 L32 22 L38 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.1" />
+          <path d="M11 14 L8 22 L14 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.25" />
+          <path d="M35 14 L32 22 L38 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.25" />
         </g>
         {/* Judge character */}
         <g className={busy ? 'gtd-ws-bob' : undefined}>
@@ -318,7 +327,7 @@ export function RoleWorkstationSvg({
   return (
     <svg
       viewBox="0 0 64 40"
-      className={cn('h-10 w-16 shrink-0 text-slate-600 dark:text-slate-400', className)}
+      className={cn(sizeClass, 'shrink-0 text-slate-600 dark:text-slate-400', className)}
       aria-hidden="true"
     >
       <rect x="8" y="31" width="48" height="3" rx="1.5" fill="currentColor" opacity="0.22" />
