@@ -2134,6 +2134,7 @@ export function App() {
                 channelRuntimeStatus={state.channelRuntimeStatus}
                 agentStates={extractRepoAgentStates(state, activeRepo)}
                 syncSummary={extractRepoSyncSummary(state, activeRepo)}
+                taskSheetOpen={Boolean(inspectedTask)}
                 onInspectTask={(t) => void loadTaskDetails(t, false)}
                 onOpenTaskByNumber={openTaskByRepoAndNumber}
                 onOpenExternalUrl={openExternalUrl}
@@ -2184,6 +2185,7 @@ export function App() {
               channelRuntimeStatus={state.channelRuntimeStatus}
               agentStates={extractRepoAgentStates(state, activeRepo)}
               syncSummary={extractRepoSyncSummary(state, activeRepo)}
+              taskSheetOpen={Boolean(inspectedTask)}
               onInspectTask={(t) => void loadTaskDetails(t, false)}
               onOpenTaskByNumber={openTaskByRepoAndNumber}
               onOpenExternalUrl={openExternalUrl}
