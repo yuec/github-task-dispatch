@@ -1,5 +1,15 @@
 import * as React from 'react';
-import { AlertCircle, ExternalLink, Lock, MessageSquare, RefreshCw, Send, ShieldAlert } from 'lucide-react';
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Lock,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  ShieldAlert,
+} from 'lucide-react';
 import type {
   DispatchLogItem,
   SubscriptionConfig,
@@ -24,6 +34,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { EmptyState } from '@/components/ui/empty';
 import { Textarea } from '@/components/ui/input';
 import { Item, ItemContent, ItemGroup } from '@/components/ui/item';
@@ -88,12 +99,14 @@ export function TaskSheet({
   const [replyText, setReplyText] = React.useState('');
   const [dispatchOpen, setDispatchOpen] = React.useState(false);
   const [localError, setLocalError] = React.useState('');
+  const [expandedLogId, setExpandedLogId] = React.useState<number | null>(null);
 
   React.useEffect(() => {
     setInnerTab('details');
     setReplyText('');
     setDispatchOpen(false);
     setLocalError('');
+    setExpandedLogId(null);
   }, [task?.repo, task?.number]);
 
   const leaseEntries = Object.entries(task?.active_leases || {});
@@ -120,9 +133,9 @@ export function TaskSheet({
           <SheetHeader>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1 space-y-1">
-                <SheetTitle className="flex items-center gap-1.5 leading-snug">
-                  <span className="font-mono text-muted-foreground">#{task?.number}</span>
-                  <span className="truncate">{task?.title}</span>
+                <SheetTitle className="flex min-w-0 items-center gap-1.5 leading-snug">
+                  <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
+                  <span className="min-w-0 truncate">{task?.title}</span>
                 </SheetTitle>
                 <SheetDescription>
                   {task?.repo} | {task?.stage || '无阶段标签'} | {task?.priority || '未分级'}
@@ -269,12 +282,12 @@ export function TaskSheet({
                           {events.map((ev) => (
                             <Item key={ev.event_uid} className="items-start">
                               <ItemContent className="space-y-1">
-                                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                                  <span className="font-medium text-foreground">
+                                <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                                  <span className="min-w-0 truncate font-medium text-foreground">
                                     @{ev.author_login} ({ev.event_type}
                                     {ev.review_state ? `/${ev.review_state}` : ''})
                                   </span>
-                                  <span>{ev.created_at_iso}</span>
+                                  <span className="shrink-0">{ev.created_at_iso}</span>
                                 </div>
                                 <pre className="whitespace-pre-wrap text-xs leading-relaxed">
                                   {ev.body}
@@ -295,28 +308,75 @@ export function TaskSheet({
                         <ItemGroup>
                           {taskLogs.map((log) => {
                             const st = getDispatchStatusMeta(log.status);
+                            const hasDetail = Boolean(log.detail || log.prompt_preview);
+                            const isOpen = expandedLogId === log.id;
+                            const headerRow = (
+                              <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <Badge variant={st.variant} className="shrink-0">
+                                    {st.label}
+                                  </Badge>
+                                  <span className="min-w-0 truncate font-medium">
+                                    {log.unit || log.subscription_id} ({log.slot})
+                                  </span>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                                  <span>
+                                    {log.model_used || log.model_requested} |{' '}
+                                    {formatTimeAgo(log.updated_at)}
+                                  </span>
+                                  {hasDetail &&
+                                    (isOpen ? (
+                                      <ChevronDown className="h-3.5 w-3.5" />
+                                    ) : (
+                                      <ChevronRight className="h-3.5 w-3.5" />
+                                    ))}
+                                </div>
+                              </div>
+                            );
+
+                            if (!hasDetail) {
+                              return (
+                                <Item key={log.id} className="items-start">
+                                  <ItemContent>{headerRow}</ItemContent>
+                                </Item>
+                              );
+                            }
+
                             return (
-                              <Item key={log.id} className="items-start">
-                                <ItemContent className="space-y-1">
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-1.5">
-                                      <Badge variant={st.variant}>{st.label}</Badge>
-                                      <span className="font-medium">
-                                        {log.unit || log.subscription_id} ({log.slot})
-                                      </span>
-                                    </div>
-                                    <span className="text-[11px] text-muted-foreground">
-                                      {log.model_used || log.model_requested} |{' '}
-                                      {formatTimeAgo(log.updated_at)}
-                                    </span>
-                                  </div>
+                              <Collapsible
+                                key={log.id}
+                                open={isOpen}
+                                onOpenChange={(nextOpen) =>
+                                  setExpandedLogId(nextOpen ? log.id : null)
+                                }
+                              >
+                                <CollapsibleTrigger asChild>
+                                  <button
+                                    type="button"
+                                    className="flex w-full min-w-0 cursor-pointer flex-col gap-1 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                                  >
+                                    {headerRow}
+                                    {!isOpen && log.detail && (
+                                      <div className="w-full truncate text-[11px] text-muted-foreground">
+                                        {log.detail}
+                                      </div>
+                                    )}
+                                  </button>
+                                </CollapsibleTrigger>
+                                <CollapsibleContent className="space-y-1.5 border-t border-border bg-muted/30 px-3 py-2 text-[11px]">
                                   {log.detail && (
-                                    <div className="truncate text-[11px] text-muted-foreground">
+                                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded border border-border bg-card p-2 font-mono text-[11px] text-muted-foreground">
                                       {log.detail}
-                                    </div>
+                                    </pre>
                                   )}
-                                </ItemContent>
-                              </Item>
+                                  {log.prompt_preview && (
+                                    <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono text-[11px]">
+                                      {log.prompt_preview}
+                                    </pre>
+                                  )}
+                                </CollapsibleContent>
+                              </Collapsible>
                             );
                           })}
                         </ItemGroup>

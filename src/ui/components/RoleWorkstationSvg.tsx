@@ -10,9 +10,20 @@ interface RoleWorkstationSvgProps {
 }
 
 const SIZE_CLASSES: Record<'sm' | 'md', string> = {
-  sm: 'h-6 w-10',
-  md: 'h-10 w-16',
+  sm: 'h-10 w-16',
+  md: 'h-11 aspect-[32/20]',
 };
+
+function PixelViewportFrame({ accent }: { accent: string }) {
+  return (
+    <>
+      <rect x="0" y="0" width="32" height="20" fill="#0f172a" />
+      <rect x="1" y="1" width="30" height="16" fill="#131d33" />
+      <rect x="0" y="17" width="32" height="3" fill="#1e293b" />
+      <rect x="1" y="1" width="30" height="1" fill={accent} opacity="0.22" />
+    </>
+  );
+}
 
 export function RoleWorkstationSvg({
   role,
@@ -21,68 +32,90 @@ export function RoleWorkstationSvg({
   className,
 }: RoleWorkstationSvgProps) {
   const sizeClass = SIZE_CLASSES[size];
+  const frameClass = cn(
+    sizeClass,
+    'shrink-0 overflow-hidden rounded-md border border-slate-700/80 bg-slate-950 shadow-xs dark:border-slate-600/80',
+    className
+  );
 
   if (role === 'control') {
     return (
       <svg
-        viewBox="0 0 64 40"
-        className={cn(sizeClass, 'shrink-0 text-indigo-600 dark:text-indigo-400', className)}
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
         aria-hidden="true"
       >
-        {/* Desk / console */}
-        <rect x="6" y="30" width="52" height="3" rx="1.5" fill="currentColor" opacity="0.22" />
-        {/* Control console screen */}
+        <PixelViewportFrame accent="#818cf8" />
+        {/* Signal tower */}
+        <rect x="5" y="7" width="2" height="10" fill="#64748b" />
+        <rect x="3" y="15" width="6" height="2" fill="#475569" />
+        <rect
+          x="5"
+          y="5"
+          width="2"
+          height="2"
+          fill={busy ? '#818cf8' : '#4f46e5'}
+          className={busy ? 'gtd-px-node-1' : undefined}
+        />
+        {/* Expanding pixel radio waves */}
+        <g className={busy ? 'gtd-px-wave-1' : undefined} opacity={busy ? 1 : 0.25}>
+          <rect x="3" y="4" width="1" height="2" fill="#a5b4fc" />
+          <rect x="8" y="4" width="1" height="2" fill="#a5b4fc" />
+          <rect x="4" y="3" width="4" height="1" fill="#a5b4fc" />
+        </g>
+        {busy && (
+          <g className="gtd-px-wave-2">
+            <rect x="1" y="3" width="1" height="3" fill="#6366f1" />
+            <rect x="10" y="3" width="1" height="3" fill="#6366f1" />
+            <rect x="3" y="1" width="6" height="1" fill="#6366f1" />
+          </g>
+        )}
+        {/* Control console & indicator LEDs */}
+        <rect x="10" y="11" width="10" height="6" fill="#334155" />
+        <rect x="11" y="12" width="6" height="3" fill="#1e1b4b" />
+        <rect
+          x="12"
+          y="13"
+          width="1"
+          height="1"
+          fill="#38bdf8"
+          className={busy ? 'gtd-px-node-1' : undefined}
+        />
         <rect
           x="14"
-          y="16"
-          width="20"
-          height="13"
-          rx="2"
-          fill="currentColor"
-          fillOpacity="0.12"
-          stroke="currentColor"
-          strokeWidth="1.4"
+          y="13"
+          width="1"
+          height="1"
+          fill="#4ade80"
+          className={busy ? 'gtd-px-node-2' : undefined}
         />
-        <line x1="18" y1="21" x2="26" y2="21" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        <line x1="18" y1="25" x2="30" y2="25" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" opacity="0.65" />
-        {/* Operator character */}
-        <g className={busy ? 'gtd-ws-bob' : undefined}>
-          <circle cx="44" cy="14" r="4.2" fill="currentColor" fillOpacity="0.85" />
-          <path
-            d="M37 29 C37 23 51 23 51 29"
-            fill="currentColor"
-            fillOpacity="0.28"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-          />
-          <circle
-            cx="38"
-            cy="24"
-            r="1.6"
-            fill="currentColor"
-            className={busy ? 'gtd-ws-type-l' : undefined}
+        <rect
+          x="18"
+          y="12"
+          width="1"
+          height="1"
+          fill={busy ? '#f43f5e' : '#64748b'}
+          className={busy ? 'gtd-px-cursor' : undefined}
+        />
+        {/* Pixel commander with headset */}
+        <g className={busy ? 'gtd-px-bob' : undefined}>
+          <rect x="22" y="4" width="5" height="1" fill="#818cf8" />
+          <rect x="26" y="6" width="2" height="3" fill="#6366f1" />
+          <rect x="20" y="8" width="2" height="1" fill="#c7d2fe" />
+          <rect x="22" y="5" width="4" height="4" fill="#fde68a" />
+          <rect x="23" y="6" width="1" height="1" fill="#0f172a" />
+          <rect x="21" y="9" width="6" height="6" fill="#4338ca" />
+          <rect x="22" y="11" width="1" height="1" fill="#fde047" />
+          <rect
+            x="19"
+            y="11"
+            width="2"
+            height="1"
+            fill="#fde68a"
+            className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
-        {/* Signal beacon */}
-        <circle
-          cx="24"
-          cy="10"
-          r="2.2"
-          fill="currentColor"
-          className={busy ? 'gtd-ws-pulse' : undefined}
-          opacity={busy ? 1 : 0.35}
-        />
-        {busy && (
-          <path
-            d="M17 11 C19 7 29 7 31 11"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.3"
-            strokeLinecap="round"
-            className="gtd-ws-pulse"
-          />
-        )}
       </svg>
     );
   }
@@ -90,67 +123,72 @@ export function RoleWorkstationSvg({
   if (role === 'planner') {
     return (
       <svg
-        viewBox="0 0 64 40"
-        className={cn(sizeClass, 'shrink-0 text-sky-600 dark:text-sky-400', className)}
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
         aria-hidden="true"
       >
-        {/* Blueprint board */}
+        <PixelViewportFrame accent="#38bdf8" />
+        {/* Blueprint / Kanban board */}
+        <rect x="2" y="2" width="16" height="12" fill="#0c4a6e" />
+        <rect x="2" y="2" width="16" height="1" fill="#38bdf8" />
+        <rect x="2" y="13" width="16" height="1" fill="#0284c7" />
+        <rect x="4" y="14" width="1" height="3" fill="#475569" />
+        <rect x="15" y="14" width="1" height="3" fill="#475569" />
+        {/* Blueprint grid */}
+        <rect x="7" y="4" width="1" height="8" fill="#0369a1" />
+        <rect x="12" y="4" width="1" height="8" fill="#0369a1" />
+        <rect x="4" y="7" width="12" height="1" fill="#0369a1" />
+        {/* Sequentially lit nodes + links */}
         <rect
-          x="8"
-          y="7"
-          width="32"
-          height="22"
-          rx="2.5"
-          fill="currentColor"
-          fillOpacity="0.1"
-          stroke="currentColor"
-          strokeWidth="1.3"
+          x="4"
+          y="4"
+          width="2"
+          height="2"
+          fill="#38bdf8"
+          className={busy ? 'gtd-px-node-1' : undefined}
         />
-        {/* Graph nodes + connecting path */}
-        <path
-          d="M15 14 L24 14 L24 22 L33 22"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className={busy ? 'gtd-ws-flow' : undefined}
+        <rect x="6" y="5" width="3" height="1" fill="#7dd3fc" />
+        <rect
+          x="9"
+          y="5"
+          width="2"
+          height="2"
+          fill="#bae6fd"
+          className={busy ? 'gtd-px-node-2' : undefined}
         />
-        <circle
-          cx="15"
-          cy="14"
-          r="2.3"
-          fill="currentColor"
-          className={busy ? 'gtd-ws-pulse' : undefined}
+        <rect x="11" y="8" width="2" height="1" fill="#7dd3fc" />
+        <rect
+          x="13"
+          y="9"
+          width="2"
+          height="2"
+          fill="#38bdf8"
+          className={busy ? 'gtd-px-node-1' : undefined}
         />
-        <circle cx="24" cy="14" r="2" fill="currentColor" opacity="0.7" />
-        <circle
-          cx="33"
-          cy="22"
-          r="2.3"
-          fill="currentColor"
-          className={busy ? 'gtd-ws-pulse' : undefined}
+        {/* Moving pixel pointer */}
+        <rect
+          x="6"
+          y="8"
+          width="2"
+          height="2"
+          fill={busy ? '#fde047' : '#7dd3fc'}
+          className={busy ? 'gtd-px-pointer' : undefined}
         />
-        {/* Planner character */}
-        <g className={busy ? 'gtd-ws-bob' : undefined}>
-          <circle cx="50" cy="15" r="4.2" fill="currentColor" fillOpacity="0.85" />
-          <path
-            d="M43 32 C43 24 57 24 57 32"
-            fill="currentColor"
-            fillOpacity="0.28"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-          />
-          <line
-            x1="45"
-            y1="25"
-            x2="38"
-            y2="21"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-            className={busy ? 'gtd-ws-type-l' : undefined}
+        {/* Pixel planner */}
+        <g className={busy ? 'gtd-px-bob' : undefined}>
+          <rect x="22" y="4" width="5" height="2" fill="#0284c7" />
+          <rect x="22" y="6" width="4" height="3" fill="#fde68a" />
+          <rect x="23" y="7" width="1" height="1" fill="#0f172a" />
+          <rect x="21" y="9" width="6" height="6" fill="#0369a1" />
+          <rect x="23" y="9" width="2" height="1" fill="#e0f2fe" />
+          <rect
+            x="18"
+            y="10"
+            width="3"
+            height="1"
+            fill="#fde68a"
+            className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
       </svg>
@@ -160,56 +198,56 @@ export function RoleWorkstationSvg({
   if (role === 'sensor') {
     return (
       <svg
-        viewBox="0 0 64 40"
-        className={cn(sizeClass, 'shrink-0 text-amber-600 dark:text-amber-400', className)}
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
         aria-hidden="true"
       >
-        {/* Radar base */}
-        <path
-          d="M12 31 L24 31 M18 31 L18 25"
-          stroke="currentColor"
-          strokeWidth="1.5"
-          strokeLinecap="round"
+        <PixelViewportFrame accent="#f59e0b" />
+        {/* Radar monitor */}
+        <rect x="2" y="3" width="15" height="12" fill="#1e293b" />
+        <rect x="7" y="15" width="5" height="2" fill="#475569" />
+        <rect x="3" y="4" width="13" height="10" fill="#052e16" />
+        {/* Radar crosshair */}
+        <rect x="9" y="4" width="1" height="10" fill="#14532d" />
+        <rect x="3" y="9" width="13" height="1" fill="#14532d" />
+        {/* Sweeping sector beam */}
+        <g className={busy ? 'gtd-px-radar' : undefined}>
+          <rect x="9" y="5" width="1" height="4" fill="#4ade80" />
+          <rect x="10" y="6" width="2" height="2" fill="#22c55e" opacity="0.7" />
+        </g>
+        {/* Blinking target blips */}
+        <rect
+          x="12"
+          y="6"
+          width="2"
+          height="2"
+          fill="#fbbf24"
+          className={busy ? 'gtd-px-blip' : undefined}
         />
-        <circle
-          cx="22"
-          cy="18"
-          r="10"
-          fill="currentColor"
-          fillOpacity="0.08"
-          stroke="currentColor"
-          strokeWidth="1.3"
+        <rect
+          x="5"
+          y="11"
+          width="1"
+          height="1"
+          fill="#f59e0b"
+          className={busy ? 'gtd-px-node-2' : undefined}
         />
-        <circle cx="22" cy="18" r="5" fill="none" stroke="currentColor" strokeWidth="1.2" opacity="0.45" />
-        {/* Sweep beam */}
-        <line
-          x1="22"
-          y1="18"
-          x2="29"
-          y2="12"
-          stroke="currentColor"
-          strokeWidth="1.6"
-          strokeLinecap="round"
-          className={busy ? 'gtd-ws-sweep' : undefined}
-        />
-        <circle
-          cx="26"
-          cy="14"
-          r="1.6"
-          fill="currentColor"
-          className={busy ? 'gtd-ws-pulse' : undefined}
-          opacity={busy ? 1 : 0.4}
-        />
-        {/* Sensor operator */}
-        <g className={busy ? 'gtd-ws-bob' : undefined}>
-          <circle cx="48" cy="15" r="4.2" fill="currentColor" fillOpacity="0.85" />
-          <path
-            d="M41 32 C41 24 55 24 55 32"
-            fill="currentColor"
-            fillOpacity="0.28"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
+        {/* Pixel scout */}
+        <g className={busy ? 'gtd-px-bob' : undefined}>
+          <rect x="21" y="4" width="6" height="2" fill="#d97706" />
+          <rect x="20" y="6" width="3" height="1" fill="#fde047" />
+          <rect x="21" y="6" width="5" height="3" fill="#fde68a" />
+          <rect x="22" y="7" width="1" height="1" fill="#0f172a" />
+          <rect x="20" y="9" width="6" height="6" fill="#b45309" />
+          <rect x="22" y="9" width="2" height="6" fill="#f59e0b" />
+          <rect
+            x="18"
+            y="11"
+            width="2"
+            height="1"
+            fill="#fde68a"
+            className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
       </svg>
@@ -219,62 +257,78 @@ export function RoleWorkstationSvg({
   if (role === 'worker') {
     return (
       <svg
-        viewBox="0 0 64 40"
-        className={cn(sizeClass, 'shrink-0 text-emerald-600 dark:text-emerald-400', className)}
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
         aria-hidden="true"
       >
+        <PixelViewportFrame accent="#10b981" />
         {/* Desk */}
-        <rect x="6" y="31" width="52" height="3" rx="1.5" fill="currentColor" opacity="0.22" />
-        {/* Monitor */}
+        <rect x="2" y="14" width="28" height="2" fill="#475569" />
+        <rect x="3" y="16" width="2" height="2" fill="#334155" />
+        <rect x="27" y="16" width="2" height="2" fill="#334155" />
+        {/* Glowing monitor */}
+        <rect x="3" y="4" width="13" height="9" fill="#334155" />
+        <rect x="8" y="13" width="3" height="1" fill="#64748b" />
+        <rect x="4" y="5" width="11" height="7" fill="#06281e" />
+        {/* Code lines & blinking cursor */}
+        <rect
+          x="5"
+          y="6"
+          width="6"
+          height="1"
+          fill="#34d399"
+          className={busy ? 'gtd-px-node-1' : undefined}
+        />
+        <rect
+          x="5"
+          y="8"
+          width="8"
+          height="1"
+          fill="#6ee7b7"
+          className={busy ? 'gtd-px-node-2' : undefined}
+        />
+        <rect x="5" y="10" width="4" height="1" fill="#10b981" />
         <rect
           x="10"
           y="10"
-          width="22"
-          height="15"
-          rx="2"
-          fill="currentColor"
-          fillOpacity="0.12"
-          stroke="currentColor"
-          strokeWidth="1.4"
+          width="1"
+          height="1"
+          fill="#a7f3d0"
+          className={busy ? 'gtd-px-cursor' : undefined}
         />
-        <line x1="21" y1="25" x2="21" y2="30" stroke="currentColor" strokeWidth="1.5" />
-        {/* Code lines on monitor */}
-        <line
-          x1="14"
-          y1="15"
-          x2="24"
-          y2="15"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-          className={busy ? 'gtd-ws-flow' : undefined}
-        />
-        <line x1="14" y1="19" x2="28" y2="19" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.7" />
-        {/* Developer character */}
-        <g className={busy ? 'gtd-ws-bob' : undefined}>
-          <circle cx="45" cy="14" r="4.2" fill="currentColor" fillOpacity="0.85" />
-          <path
-            d="M38 30 C38 23 52 23 52 30"
-            fill="currentColor"
-            fillOpacity="0.28"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
+        {/* Keyboard */}
+        <rect x="12" y="13" width="6" height="1" fill="#94a3b8" />
+        {/* Busy spark pixels */}
+        {busy && (
+          <>
+            <rect x="15" y="3" width="1" height="1" fill="#fde047" className="gtd-px-spark" />
+            <rect x="17" y="4" width="1" height="1" fill="#34d399" className="gtd-px-spark" />
+          </>
+        )}
+        {/* Pixel developer */}
+        <g className={busy ? 'gtd-px-bob' : undefined}>
+          <rect x="21" y="4" width="5" height="2" fill="#10b981" />
+          <rect x="20" y="5" width="1" height="2" fill="#059669" />
+          <rect x="21" y="6" width="5" height="3" fill="#fde68a" />
+          <rect x="22" y="7" width="1" height="1" fill="#0f172a" />
+          <rect x="20" y="9" width="6" height="5" fill="#059669" />
+          <rect x="21" y="10" width="4" height="3" fill="#10b981" />
+          <rect
+            x="17"
+            y="12"
+            width="2"
+            height="1"
+            fill="#fde68a"
+            className={busy ? 'gtd-px-hand-l' : undefined}
           />
-          {/* Typing hands */}
-          <circle
-            cx="37"
-            cy="28"
-            r="1.7"
-            fill="currentColor"
-            className={busy ? 'gtd-ws-type-l' : undefined}
-          />
-          <circle
-            cx="42"
-            cy="28"
-            r="1.7"
-            fill="currentColor"
-            className={busy ? 'gtd-ws-type-r' : undefined}
+          <rect
+            x="19"
+            y="13"
+            width="2"
+            height="1"
+            fill="#fcd34d"
+            className={busy ? 'gtd-px-hand-r' : undefined}
           />
         </g>
       </svg>
@@ -284,75 +338,95 @@ export function RoleWorkstationSvg({
   if (role === 'judge') {
     return (
       <svg
-        viewBox="0 0 64 40"
-        className={cn(sizeClass, 'shrink-0 text-purple-600 dark:text-purple-400', className)}
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
         aria-hidden="true"
       >
-        {/* Scale pillar */}
-        <line x1="23" y1="10" x2="23" y2="32" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-        <line x1="15" y1="32" x2="31" y2="32" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-        {/* Tilting beam */}
-        <g className={busy ? 'gtd-ws-tilt' : undefined}>
-          <line x1="11" y1="14" x2="35" y2="14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-          <path d="M11 14 L8 22 L14 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.25" />
-          <path d="M35 14 L32 22 L38 22 Z" fill="currentColor" fillOpacity="0.25" stroke="currentColor" strokeWidth="1.25" />
+        <PixelViewportFrame accent="#f43f5e" />
+        {/* Scale pillar & base */}
+        <rect x="9" y="5" width="2" height="11" fill="#94a3b8" />
+        <rect x="6" y="15" width="8" height="2" fill="#64748b" />
+        {/* Tilting pixel balance scale */}
+        <g className={busy ? 'gtd-px-scale' : undefined}>
+          <rect x="4" y="6" width="12" height="1" fill="#e2e8f0" />
+          <rect x="4" y="7" width="1" height="3" fill="#94a3b8" />
+          <rect x="2" y="10" width="5" height="2" fill="#fb7185" />
+          <rect x="15" y="7" width="1" height="3" fill="#94a3b8" />
+          <rect x="13" y="10" width="5" height="2" fill="#c084fc" />
         </g>
-        {/* Judge character */}
-        <g className={busy ? 'gtd-ws-bob' : undefined}>
-          <circle cx="49" cy="14" r="4.2" fill="currentColor" fillOpacity="0.85" />
-          <path
-            d="M42 32 C42 24 56 24 56 32"
-            fill="currentColor"
-            fillOpacity="0.28"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
+        {/* Verification checkmark */}
+        <g className={busy ? 'gtd-px-node-1' : undefined} opacity={busy ? 1 : 0.4}>
+          <rect x="17" y="6" width="1" height="1" fill="#4ade80" />
+          <rect x="18" y="7" width="1" height="1" fill="#4ade80" />
+          <rect x="19" y="6" width="1" height="1" fill="#4ade80" />
+          <rect x="20" y="5" width="1" height="1" fill="#4ade80" />
+        </g>
+        {/* Pixel judge */}
+        <g className={busy ? 'gtd-px-bob' : undefined}>
+          <rect x="23" y="3" width="5" height="2" fill="#e11d48" />
+          <rect x="23" y="5" width="4" height="3" fill="#fde68a" />
+          <rect x="24" y="6" width="1" height="1" fill="#0f172a" />
+          <rect x="22" y="8" width="6" height="7" fill="#9f1239" />
+          <rect x="24" y="8" width="2" height="2" fill="#ffe4e6" />
+          <rect
+            x="19"
+            y="10"
+            width="3"
+            height="1"
+            fill="#fde68a"
+            className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
-        {/* Verification check */}
-        <path
-          d="M47 26 L49 28 L53 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.4"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className={busy ? 'gtd-ws-pulse' : undefined}
-        />
       </svg>
     );
   }
 
-  // Custom role workstation
+  // Custom role: Pixel robot + jittering antenna + blinking visor
   return (
     <svg
-      viewBox="0 0 64 40"
-      className={cn(sizeClass, 'shrink-0 text-slate-600 dark:text-slate-400', className)}
+      viewBox="0 0 32 20"
+      shapeRendering="crispEdges"
+      className={frameClass}
       aria-hidden="true"
     >
-      <rect x="8" y="31" width="48" height="3" rx="1.5" fill="currentColor" opacity="0.22" />
+      <PixelViewportFrame accent="#22d3ee" />
+      <rect x="4" y="15" width="24" height="2" fill="#334155" />
+      <g className={busy ? 'gtd-px-antenna' : undefined}>
+        <rect x="15" y="3" width="2" height="2" fill="#94a3b8" />
+        <rect x="15" y="1" width="2" height="2" fill={busy ? '#22d3ee' : '#475569'} />
+      </g>
+      <rect x="10" y="5" width="12" height="6" fill="#475569" />
+      <rect x="11" y="6" width="10" height="4" fill="#0f172a" />
+      <g className={busy ? 'gtd-px-eye' : undefined}>
+        <rect x="13" y="7" width="2" height="2" fill="#38bdf8" />
+        <rect x="17" y="7" width="2" height="2" fill="#38bdf8" />
+      </g>
+      <rect x="11" y="11" width="10" height="4" fill="#64748b" />
       <rect
-        x="20"
-        y="13"
-        width="24"
-        height="16"
-        rx="4"
-        fill="currentColor"
-        fillOpacity="0.14"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        className={busy ? 'gtd-ws-bob' : undefined}
+        x="14"
+        y="12"
+        width="4"
+        height="2"
+        fill={busy ? '#22d3ee' : '#334155'}
+        className={busy ? 'gtd-px-node-1' : undefined}
       />
-      <line x1="32" y1="8" x2="32" y2="13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-      <circle
-        cx="32"
-        cy="7"
-        r="2"
-        fill="currentColor"
-        className={busy ? 'gtd-ws-pulse' : undefined}
+      <rect
+        x="8"
+        y="11"
+        width="2"
+        height="3"
+        fill="#94a3b8"
+        className={busy ? 'gtd-px-hand-l' : undefined}
       />
-      <circle cx="27" cy="21" r="1.7" fill="currentColor" />
-      <circle cx="37" cy="21" r="1.7" fill="currentColor" />
+      <rect
+        x="22"
+        y="11"
+        width="2"
+        height="3"
+        fill="#94a3b8"
+        className={busy ? 'gtd-px-hand-r' : undefined}
+      />
     </svg>
   );
 }

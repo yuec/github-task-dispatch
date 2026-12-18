@@ -74,9 +74,11 @@ html[data-theme="dark"] {
   --radius-lg: var(--radius);
 }
 
-* {
-  box-sizing: border-box;
-  border-color: var(--border);
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
 }
 
 html,
@@ -99,117 +101,233 @@ pre,
   font-family: var(--gtd-font-mono);
 }
 
-@keyframes gtd-workstation-bob {
+@keyframes gtd-px-bob {
   0%, 100% {
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-1.5px);
+    transform: translateY(-1px);
   }
 }
 
-@keyframes gtd-workstation-type-left {
+@keyframes gtd-px-hand-l {
   0%, 100% {
     transform: translateY(0px);
   }
   50% {
-    transform: translateY(-2px);
+    transform: translateY(-1px);
   }
 }
 
-@keyframes gtd-workstation-type-right {
+@keyframes gtd-px-hand-r {
   0%, 100% {
-    transform: translateY(-2px);
+    transform: translateY(-1px);
   }
   50% {
     transform: translateY(0px);
   }
 }
 
-@keyframes gtd-workstation-pulse {
+@keyframes gtd-px-blink {
   0%, 100% {
-    opacity: 0.45;
-    transform: scale(0.95);
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+@keyframes gtd-px-spark {
+  0%, 100% {
+    opacity: 1;
+    transform: translateY(0px);
+  }
+  50% {
+    opacity: 0.15;
+    transform: translateY(-1px);
+  }
+}
+
+@keyframes gtd-px-wave {
+  0% {
+    opacity: 0.2;
   }
   50% {
     opacity: 1;
-    transform: scale(1.06);
-  }
-}
-
-@keyframes gtd-workstation-sweep {
-  0% {
-    transform: rotate(-18deg);
-  }
-  50% {
-    transform: rotate(18deg);
   }
   100% {
-    transform: rotate(-18deg);
+    opacity: 0.2;
   }
 }
 
-@keyframes gtd-workstation-tilt {
+@keyframes gtd-px-node {
   0%, 100% {
-    transform: rotate(-6deg);
+    opacity: 0.4;
   }
   50% {
-    transform: rotate(6deg);
+    opacity: 1;
   }
 }
 
-@keyframes gtd-workstation-flow {
+@keyframes gtd-px-pointer {
   0% {
-    stroke-dashoffset: 16;
+    transform: translate(0px, 0px);
+  }
+  25% {
+    transform: translate(3px, 0px);
+  }
+  50% {
+    transform: translate(3px, 2px);
+  }
+  75% {
+    transform: translate(7px, 2px);
   }
   100% {
-    stroke-dashoffset: 0;
+    transform: translate(0px, 0px);
   }
 }
 
-.gtd-ws-bob {
-  animation: gtd-workstation-bob 1.8s ease-in-out infinite;
+@keyframes gtd-px-radar {
+  0% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(90deg);
+  }
+  50% {
+    transform: rotate(180deg);
+  }
+  75% {
+    transform: rotate(270deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
 }
 
-.gtd-ws-type-l {
-  animation: gtd-workstation-type-left 0.45s ease-in-out infinite;
+@keyframes gtd-px-scale {
+  0%, 100% {
+    transform: rotate(-7deg);
+  }
+  50% {
+    transform: rotate(7deg);
+  }
 }
 
-.gtd-ws-type-r {
-  animation: gtd-workstation-type-right 0.45s ease-in-out infinite;
+@keyframes gtd-px-jitter {
+  0%, 100% {
+    transform: translateX(0px);
+  }
+  50% {
+    transform: translateX(1px);
+  }
 }
 
-.gtd-ws-pulse {
+@keyframes gtd-px-eye-blink {
+  0%, 82%, 100% {
+    transform: scaleY(1);
+  }
+  90% {
+    transform: scaleY(0.25);
+  }
+}
+
+@keyframes gtd-pipe-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.gtd-px-bob {
+  animation: gtd-px-bob 0.8s steps(2, end) infinite;
+}
+
+.gtd-px-hand-l {
+  animation: gtd-px-hand-l 0.36s steps(2, end) infinite;
+}
+
+.gtd-px-hand-r {
+  animation: gtd-px-hand-r 0.36s steps(2, end) infinite;
+}
+
+.gtd-px-cursor {
+  animation: gtd-px-blink 0.6s steps(2, end) infinite;
+}
+
+.gtd-px-spark {
+  animation: gtd-px-spark 0.7s steps(2, end) infinite;
+}
+
+.gtd-px-wave-1 {
+  animation: gtd-px-wave 1.2s steps(3, end) infinite;
+}
+
+.gtd-px-wave-2 {
+  animation: gtd-px-wave 1.2s steps(3, end) 0.4s infinite;
+}
+
+.gtd-px-node-1 {
+  animation: gtd-px-node 1.2s steps(2, end) infinite;
+}
+
+.gtd-px-node-2 {
+  animation: gtd-px-node 1.2s steps(2, end) 0.6s infinite;
+}
+
+.gtd-px-pointer {
+  animation: gtd-px-pointer 1.6s steps(4, end) infinite;
+}
+
+.gtd-px-radar {
+  transform-box: fill-box;
+  transform-origin: 0px 4px;
+  animation: gtd-px-radar 1.6s steps(4, end) infinite;
+}
+
+.gtd-px-blip {
+  animation: gtd-px-blink 0.8s steps(2, end) infinite;
+}
+
+.gtd-px-scale {
+  transform-box: fill-box;
+  transform-origin: center top;
+  animation: gtd-px-scale 1.2s steps(2, end) infinite;
+}
+
+.gtd-px-antenna {
+  animation: gtd-px-jitter 0.6s steps(2, end) infinite;
+}
+
+.gtd-px-eye {
   transform-box: fill-box;
   transform-origin: center;
-  animation: gtd-workstation-pulse 1.6s ease-in-out infinite;
+  animation: gtd-px-eye-blink 2.4s steps(2, end) infinite;
 }
 
-.gtd-ws-sweep {
-  transform-box: fill-box;
-  transform-origin: bottom center;
-  animation: gtd-workstation-sweep 2.2s ease-in-out infinite;
-}
-
-.gtd-ws-tilt {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: gtd-workstation-tilt 2s ease-in-out infinite;
-}
-
-.gtd-ws-flow {
-  stroke-dasharray: 4 4;
-  animation: gtd-workstation-flow 1.4s linear infinite;
+.gtd-pipe-shimmer {
+  animation: gtd-pipe-shimmer 1.8s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .gtd-ws-bob,
-  .gtd-ws-type-l,
-  .gtd-ws-type-r,
-  .gtd-ws-pulse,
-  .gtd-ws-sweep,
-  .gtd-ws-tilt,
-  .gtd-ws-flow {
+  .gtd-px-bob,
+  .gtd-px-hand-l,
+  .gtd-px-hand-r,
+  .gtd-px-cursor,
+  .gtd-px-spark,
+  .gtd-px-wave-1,
+  .gtd-px-wave-2,
+  .gtd-px-node-1,
+  .gtd-px-node-2,
+  .gtd-px-pointer,
+  .gtd-px-radar,
+  .gtd-px-blip,
+  .gtd-px-scale,
+  .gtd-px-antenna,
+  .gtd-px-eye,
+  .gtd-pipe-shimmer {
     animation: none;
   }
 }

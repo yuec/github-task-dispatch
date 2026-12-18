@@ -76,6 +76,17 @@ export function DispatchTaskDialog({
   }, [open]);
 
   const effectiveError = localError || errorMsg;
+  const selectedSub = React.useMemo(
+    () => subscriptions.find((s) => s.id === triggerSubId) || null,
+    [subscriptions, triggerSubId]
+  );
+  const poolSlotSuggestions = React.useMemo(() => {
+    if (!selectedSub || selectedSub.routeMode !== 'pool') return [];
+    const customSlots = selectedSub.rules?.bestOf2Slots?.length
+      ? selectedSub.rules.bestOf2Slots
+      : ['candidate-a', 'candidate-b'];
+    return Array.from(new Set(['default', ...customSlots]));
+  }, [selectedSub]);
 
   const handleAction = async (dryRun: boolean) => {
     setLocalError('');
@@ -117,11 +128,29 @@ export function DispatchTaskDialog({
               <SelectContent>
                 {subscriptions.map((s) => (
                   <SelectItem key={s.id} value={s.id}>
-                    {s.name} ({s.routeMode})
+                    {s.name} ({s.routeMode}){s.enabled === false ? ' (已停用)' : ''}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+            {selectedSub?.enabled === false && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                当前角色已停用，仍可手动预览或触发派发。
+              </p>
+            )}
+            {selectedSub?.routeMode === 'pool' && (
+              <div className="space-y-1 text-[11px] text-muted-foreground">
+                <div>
+                  池成员:{' '}
+                  {selectedSub.poolMembers?.length
+                    ? selectedSub.poolMembers
+                        .map((m) => `${m.unit}${m.enabled === false ? '(已停用)' : ''}`)
+                        .join(', ')
+                    : '未配置成员'}
+                </div>
+                <div>可选 Slot: {poolSlotSuggestions.join(' / ')}</div>
+              </div>
+            )}
           </div>
 
           <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
@@ -141,7 +170,7 @@ export function DispatchTaskDialog({
               </Button>
             </CollapsibleTrigger>
             <CollapsibleContent className="pt-2">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <Label>Slot 槽位名称 (可选)</Label>
                 <Input
                   value={triggerSlot}
@@ -149,6 +178,22 @@ export function DispatchTaskDialog({
                   placeholder="如 default / candidate-a"
                   className="font-mono"
                 />
+                {poolSlotSuggestions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    {poolSlotSuggestions.map((slotName) => (
+                      <Button
+                        key={slotName}
+                        type="button"
+                        variant={triggerSlot === slotName ? 'secondary' : 'outline'}
+                        size="xs"
+                        className="h-5 px-1.5 font-mono text-[10px]"
+                        onClick={() => onChangeTriggerSlot(slotName)}
+                      >
+                        {slotName}
+                      </Button>
+                    ))}
+                  </div>
+                )}
               </div>
             </CollapsibleContent>
           </Collapsible>

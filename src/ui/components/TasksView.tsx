@@ -41,12 +41,15 @@ interface TasksViewProps {
   sidecar?: SidecarHealth | null;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  channelAccountAvatars?: Record<string, string>;
   agentStates?: AgentRoleState[];
   syncSummary?: RepoSyncSummary;
   taskSheetOpen?: boolean;
   onInspectTask: (task: TaskItem) => void;
   onOpenTaskByNumber?: (repo: string, number: number) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
+  onOpenMessages?: () => void;
+  onOpenActivity?: () => void;
   onSyncNow: () => void;
 }
 
@@ -65,12 +68,15 @@ export function TasksView({
   sidecar,
   channelCursors = [],
   channelRuntimeStatus = {},
+  channelAccountAvatars = {},
   agentStates,
   syncSummary,
   taskSheetOpen = false,
   onInspectTask,
   onOpenTaskByNumber,
   onOpenExternalUrl,
+  onOpenMessages,
+  onOpenActivity,
   onSyncNow,
 }: TasksViewProps) {
   const [viewMode, setViewMode] = React.useState<TasksViewMode>('stations');
@@ -133,6 +139,11 @@ export function TasksView({
     [isBlockedCandidate]
   );
 
+  const taskByNumber = React.useMemo(
+    () => new Map(tasks.map((t) => [Number(t.number), t])),
+    [tasks]
+  );
+
   const isActiveTask = React.useCallback(
     (t: TaskItem) =>
       !isBlockedTask(t) && (Boolean(t.stage) || Object.keys(t.active_leases || {}).length > 0),
@@ -149,10 +160,17 @@ export function TasksView({
       labels?: string[];
       hasHumanOverride?: boolean;
       isBlocked?: boolean;
+      hasLeases?: boolean;
     }) => {
+      const hasLeases =
+        c.hasLeases !== undefined
+          ? Boolean(c.hasLeases)
+          : Object.keys(taskByNumber.get(Number(c.number))?.active_leases || {}).length > 0;
       if (isStageMode) {
         if (stageSeg === 'blocked' && !isBlockedCandidate(c)) return false;
-        if (stageSeg === 'active' && isBlockedCandidate(c)) return false;
+        if (stageSeg === 'active' && (isBlockedCandidate(c) || (!Boolean(c.stage) && !hasLeases))) {
+          return false;
+        }
       } else {
         if (simpleSeg !== 'all' && c.kind !== simpleSeg) return false;
       }
@@ -164,7 +182,7 @@ export function TasksView({
       }
       return true;
     },
-    [isStageMode, stageSeg, simpleSeg, query, isBlockedCandidate]
+    [isStageMode, stageSeg, simpleSeg, query, isBlockedCandidate, taskByNumber]
   );
 
   const activeCount = React.useMemo(() => tasks.filter(isActiveTask).length, [tasks, isActiveTask]);
@@ -287,17 +305,17 @@ export function TasksView({
         <div
           role="group"
           aria-label="任务视图切换"
-          className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-muted/80 p-0.5"
+          className="inline-flex h-auto w-auto shrink-0 items-center gap-0.5 rounded-md border-0 bg-muted/80 p-0.5 text-[11px]"
         >
           <button
             type="button"
             aria-pressed={viewMode === 'stations'}
             onClick={() => setViewMode('stations')}
             className={cn(
-              'cursor-pointer rounded-sm px-2 py-0.5 text-[11px] leading-none transition-colors',
+              'inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-sm border-b-0 px-2 py-1 text-[11px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               viewMode === 'stations'
                 ? 'bg-background font-medium text-foreground shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
+                : 'font-normal text-muted-foreground hover:text-foreground'
             )}
           >
             角色工位
@@ -307,10 +325,10 @@ export function TasksView({
             aria-pressed={viewMode === 'stages'}
             onClick={() => setViewMode('stages')}
             className={cn(
-              'cursor-pointer rounded-sm px-2 py-0.5 text-[11px] leading-none transition-colors',
+              'inline-flex cursor-pointer items-center justify-center whitespace-nowrap rounded-sm border-b-0 px-2 py-1 text-[11px] leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               viewMode === 'stages'
                 ? 'bg-background font-medium text-foreground shadow-xs'
-                : 'text-muted-foreground hover:text-foreground'
+                : 'font-normal text-muted-foreground hover:text-foreground'
             )}
           >
             阶段列表
@@ -402,12 +420,15 @@ export function TasksView({
           tasks={tasks}
           subscriptions={subscriptions}
           agentStates={resolvedAgentStates}
+          channelAccountAvatars={channelAccountAvatars}
           hasActiveFilter={hasActiveFilter}
           matchesFilter={matchesFilterCandidate}
           taskSheetOpen={taskSheetOpen}
           onInspectTask={onInspectTask}
           onOpenTaskByNumber={onOpenTaskByNumber}
           onOpenExternalUrl={onOpenExternalUrl}
+          onOpenMessages={onOpenMessages}
+          onOpenActivity={onOpenActivity}
           onSyncNow={onSyncNow}
         />
       ) : filteredTasks.length === 0 ? (

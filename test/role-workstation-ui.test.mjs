@@ -33,6 +33,22 @@ const makeEl = (Tag, extraProps = {}) =>
   React.forwardRef((props, ref) => renderSlotOrTag(Tag, { ...extraProps, ...props }, ref));
 
 const DialogValueCtx = React.createContext({ onOpenChange: () => {}, open: true });
+const CollapsibleCtx = React.createContext({ onOpenChange: () => {}, open: false });
+
+const CollapsibleRoot = ({ open, defaultOpen, onOpenChange, children, ...rest }) => {
+  const [internalOpen, setInternalOpen] = React.useState(Boolean(defaultOpen));
+  const isOpen = open !== undefined ? Boolean(open) : internalOpen;
+  const handleChange = (next) => {
+    if (open === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    CollapsibleCtx.Provider,
+    { value: { onOpenChange: handleChange, open: isOpen } },
+    React.createElement('div', { 'data-stub-collapsible': '1', ...rest }, content)
+  );
+};
 
 const BaseRoot = ({ open, onOpenChange, value, defaultValue, onValueChange, checked, onCheckedChange, disabled, decorative: _dec, children, ...rest }) => {
   if (open === false) return null;
@@ -93,8 +109,27 @@ export const Close = React.forwardRef(({ onClick, ...props }, ref) => {
     ref
   );
 });
-export const CollapsibleTrigger = Trigger;
-export const CollapsibleContent = Content;
+export const CollapsibleTrigger = React.forwardRef(({ onClick, ...props }, ref) => {
+  const ctx = React.useContext(CollapsibleCtx);
+  return renderSlotOrTag(
+    'button',
+    {
+      type: 'button',
+      'data-stub-trigger': '1',
+      ...props,
+      onClick: (e) => {
+        onClick?.(e);
+        ctx.onOpenChange?.(!ctx.open);
+      },
+    },
+    ref
+  );
+});
+export const CollapsibleContent = React.forwardRef(({ children, ...props }, ref) => {
+  const ctx = React.useContext(CollapsibleCtx);
+  if (!ctx.open) return null;
+  return React.createElement('div', { 'data-stub-collapsible-content': '1', ...props, ref }, children);
+});
 export const Title = makeEl('h2');
 export const Description = makeEl('p');
 export const Header = makeEl('div');
@@ -156,8 +191,11 @@ export const Item = React.forwardRef(({ value, disabled, onSelect, onClick, chil
         }
         return null;
       });
-      build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, () => ({
-        contents: `${inlineStubModule}\nexport { BaseRoot as Root };`,
+      build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, (args) => ({
+        contents:
+          args.path === '@radix-ui/react-collapsible'
+            ? `${inlineStubModule}\nexport { CollapsibleRoot as Root };`
+            : `${inlineStubModule}\nexport { BaseRoot as Root };`,
         loader: 'js',
       }));
     },
@@ -545,6 +583,10 @@ export { ToastProvider, useToast } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { App } from '@/App';
 export { TasksView } from '@/components/TasksView';
+export { RoleStationsView } from '@/components/RoleStationsView';
+export { TaskSheet } from '@/components/TaskSheet';
+export { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
+export { RoleWorkstationSvg } from '@/components/RoleWorkstationSvg';
 export * as StatusLib from '@/lib/status';
 export * as UtilsLib from '@/lib/utils';
 `,
@@ -1847,20 +1889,21 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       'Idle role/member Tabs must remain compact without placeholder card'
     );
 
-    // Compact SVG size check (default sm -> h-6 w-10, no h-10 w-16)
+    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-10 w-16 dark viewport)
     const initialSvgs = mounted.findAll(isWorkstationSvg);
     assert.ok(initialSvgs.length >= 4, 'Busy role/member Tabs must render workstation SVGs while collapsed');
     for (const svg of initialSvgs) {
       const cls = String(svg.props?.className || '');
-      assert.ok(cls.includes('h-6') && cls.includes('w-10'), `Expected compact h-6 w-10 SVG, got: ${cls}`);
-      assert.equal(cls.includes('h-10 w-16'), false, `RoleWorkstationSvg must not use oversized h-10 w-16: ${cls}`);
+      assert.equal(svg.props?.viewBox, '0 0 32 20', 'Pixel workstation SVG must use 32x20 grid');
+      assert.equal(svg.props?.shapeRendering, 'crispEdges', 'Pixel workstation SVG must use crispEdges');
+      assert.ok(cls.includes('h-10') && cls.includes('w-16'), `Expected h-10 w-16 pixel SVG, got: ${cls}`);
+      assert.ok(cls.includes('bg-slate-950'), `Expected high-contrast dark viewport backdrop, got: ${cls}`);
     }
 
     // Active roles & Pool members display active task, progress, elapsed time & external link directly on Tab
-    // Zero-pending role & member Tabs must be disabled and hide ChevronRight
+    // Zero-pending top-level role Tabs must be disabled and hide ChevronRight; Pool member headers use semantic <div>
     for (const [roleLabel, taskTitle] of [
       ['Planner', 'Plan Architecture'],
-      ['Worker-A', 'Implement Station UI'],
       ['Judge', 'Verify Station PR'],
       ['SecurityBot', 'Security Audit PR'],
     ]) {
@@ -1879,6 +1922,14 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       );
       assert.ok(text.includes(taskTitle), `${roleLabel} active task "${taskTitle}" must be visible in Tab`);
     }
+    assert.ok(text.includes('Implement Station UI'), 'Worker-A active task must be visible in Tab');
+    assert.equal(
+      mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes('Worker-A')
+      ).length,
+      0,
+      'Non-interactive Pool member header must use semantic <div> instead of <button disabled>'
+    );
     assert.ok(text.includes('4/6'), 'Worker-A active task must display real step progress 4/6');
     assert.ok(text.includes('实施'));
     assert.match(text, /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time');
@@ -1887,8 +1938,8 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       'Worker-A Tab must expose GitHub external link button for active task #401'
     );
 
-    // Clicking disabled 0-pending Planner, Worker-A, Control must NOT open any drawer or render 暂无待处理任务
-    for (const emptyLabel of ['Planner', 'Worker-A', 'Control', 'Worker Pool']) {
+    // Clicking disabled 0-pending Planner, Control, Worker Pool must NOT open any drawer or render 暂无待处理任务
+    for (const emptyLabel of ['Planner', 'Control', 'Worker Pool']) {
       const emptyBtn = mounted.findAll(
         (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes(emptyLabel)
       )[0];
@@ -2182,14 +2233,20 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     );
     assert.equal(nestedButtons.length, 0, 'Must never nest <button> inside <button>');
 
-    // 0. Worker-A active task #401 dual entry on Tab does NOT open any drawer
-    const workerABtnBefore = mounted.findAll(
+    // 0. Worker-A active task #401 dual entry on Tab does NOT open any drawer, and member header is semantic <div>
+    const workerAHeaderDiv = mounted.findAll(
       (el) =>
-        el.tag === 'button' &&
-        el.props?.disabled === true &&
+        el.tag === 'div' &&
+        String(el.props?.className || '').includes('min-h-[36px]') &&
         mounted.textOf(el).includes('Worker-A')
     )[0];
-    assert.ok(workerABtnBefore);
+    assert.ok(workerAHeaderDiv, 'Worker-A pool member header must be a semantic <div>');
+    assert.equal(
+      mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes('Worker-A')
+      ).length,
+      0
+    );
 
     const workerTaskBtn = mounted.findAll(
       (el) =>
@@ -2993,6 +3050,8 @@ test('Workstation 8: narrow 360px viewport classes, no Card onClick, and zero U+
     'src/ui/components/RoleWorkstationSvg.tsx',
     'src/ui/components/RoleStationsView.tsx',
     'src/ui/components/TaskRow.tsx',
+    'src/ui/components/TaskSheet.tsx',
+    'src/ui/components/DispatchTaskDialog.tsx',
     'test/role-workstation-ui.test.mjs',
   ];
 
@@ -3291,6 +3350,535 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
     );
 
     mounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
+
+// =====================================================================
+// 10. Slice A: Pixel-Art Stepped Animations, Flat Hierarchy, P1-1, P2-1, P2-2, P2-3, P3
+// =====================================================================
+
+test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAvatar status, P1-1 filter, P2-1 Control actions, P2-2 active parity, and P2-3 avatars', async () => {
+  const env = makeTempEnv('gtd-ws-slice-a-');
+  try {
+    const css = fs.readFileSync(path.join(PROJECT_ROOT, 'src/ui/globals.css'), 'utf8');
+    assert.match(css, /steps\(/, 'globals.css must use CSS steps(...) for pixel-art animations');
+    assert.match(css, /\.gtd-pipe-shimmer/, 'globals.css must define .gtd-pipe-shimmer');
+    assert.match(
+      css,
+      /@layer\s+base\s*\{\s*\*\s*\{[^}]*border-color:\s*var\(--border\)/s,
+      'globals.css must wrap wildcard border-color reset inside @layer base so Tailwind border-* utilities work'
+    );
+    const reducedSection = css.split('@media (prefers-reduced-motion: reduce)')[1] || '';
+    for (const cls of ['.gtd-px-bob', '.gtd-px-hand-l', '.gtd-px-radar', '.gtd-px-scale', '.gtd-pipe-shimmer']) {
+      assert.ok(reducedSection.includes(cls), `prefers-reduced-motion must disable ${cls}`);
+    }
+
+    const ui = await loadUiHarness(env.dir);
+    const subs = makeFactorySubs('acme/app');
+    subs[0].humanChannel = {
+      enabled: true,
+      provider: 'slack',
+      accountId: 'chacct:slack:bot1',
+      channelId: 'C123',
+      channelName: 'ctrl-app',
+      triggerMode: 'all',
+      triggerKeywords: [],
+      notifyOnEscalation: true,
+      maxAutomatedHops: 8,
+    };
+
+    const now = Date.now();
+    const blockedSensorTask = makeTask('acme/app', 301, {
+      title: 'Blocked Sensor Spec',
+      stage: 'stage:sensor',
+      labels: ['stage:sensor', 'stage:blocked'],
+    });
+    const busyWorkTask = makeTask('acme/app', 401, {
+      title: 'Active Coding Work',
+      stage: 'stage:work',
+    });
+    const stagelessOpenTask = makeTask('acme/app', 701, {
+      title: 'Unstaged Open Issue',
+      stage: '',
+      labels: [],
+    });
+
+    const agentStates = [
+      {
+        subscriptionId: subs[0].id,
+        repo: 'acme/app',
+        unit: 'Control',
+        name: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        enabled: true,
+        model: 'inherit',
+        conversationId: 'conv-ctrl',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 4,
+        pendingCount: 4,
+      },
+      {
+        subscriptionId: subs[1].id,
+        repo: 'acme/app',
+        unit: 'Planner',
+        name: 'Planner',
+        role: 'planner',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[2].id,
+        repo: 'acme/app',
+        unit: 'Sensor',
+        name: 'Sensor',
+        role: 'sensor',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [
+          {
+            number: 301,
+            kind: 'issue',
+            title: blockedSensorTask.title,
+            htmlUrl: blockedSensorTask.html_url,
+            stage: 'stage:sensor',
+            priority: 'P1',
+            priorityRank: 1,
+            queuedBusy: false,
+            updatedAtMs: blockedSensorTask.updated_at_ms,
+            progress: makeStepList('stage:sensor', 'track:full', true),
+          },
+        ],
+        pendingInboxCount: 0,
+        pendingCount: 1,
+      },
+      {
+        subscriptionId: subs[3].id,
+        repo: 'acme/app',
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'busy',
+        busyCount: 1,
+        idleCount: 1,
+        readyCount: 2,
+        totalMembers: 2,
+        memberStates: [
+          {
+            memberId: 'worker-a',
+            unit: 'Worker-A',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'gemini',
+            capabilities: [],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'busy',
+            activeTasks: [
+              {
+                number: 401,
+                kind: 'issue',
+                title: busyWorkTask.title,
+                htmlUrl: busyWorkTask.html_url,
+                stage: 'stage:work',
+                priority: 'P1',
+                slot: 'default',
+                unit: 'Worker-A',
+                memberId: 'worker-a',
+                acquiredAt: now - 120_000,
+                expiresAt: now + 600_000,
+                progress: makeStepList('stage:work', 'track:full', false),
+              },
+            ],
+          },
+          {
+            memberId: 'worker-b',
+            unit: 'Worker-B',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'claude-or-codex',
+            capabilities: [],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+        ],
+        activeTasks: [
+          {
+            number: 401,
+            kind: 'issue',
+            title: busyWorkTask.title,
+            htmlUrl: busyWorkTask.html_url,
+            stage: 'stage:work',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Worker-A',
+            memberId: 'worker-a',
+            acquiredAt: now - 120_000,
+            expiresAt: now + 600_000,
+            progress: makeStepList('stage:work', 'track:full', false),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[4].id,
+        repo: 'acme/app',
+        unit: 'Judge',
+        name: 'Judge',
+        role: 'judge',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'busy',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 501,
+            kind: 'pr',
+            title: 'Judge Busy Task',
+            htmlUrl: 'https://github.com/acme/app/pull/501',
+            stage: 'stage:judge',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Judge',
+            acquiredAt: now - 60_000,
+            expiresAt: now + 600_000,
+            progress: makeStepList('stage:judge', 'track:full', false),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    let msgClicks = 0;
+    let actClicks = 0;
+    const mounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, props)),
+      {
+        repo: 'acme/app',
+        tasks: [blockedSensorTask, busyWorkTask, stagelessOpenTask],
+        subscriptions: subs,
+        agentStates,
+        channelAccountAvatars: { 'chacct:slack:bot1': 'https://avatars.example.test/bot1.png' },
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+        onOpenMessages: () => { msgClicks++; },
+        onOpenActivity: () => { actClicks++; },
+      }
+    );
+
+    // 1. P2-3: Control Bot avatar rendered from channelAccountAvatars
+    const botImgs = mounted.findAll(
+      (el) => el.tag === 'img' && el.props?.src === 'https://avatars.example.test/bot1.png'
+    );
+    assert.equal(botImgs.length, 1, 'Control role row must render channelAccountAvatars image');
+
+    // 2. RoleAvatar status="none" removes redundant green dot (no bg-emerald-500 dot inside avatar spans)
+    const greenDots = mounted.findAll(
+      (el) =>
+        el.tag === 'span' &&
+        String(el.props?.className || '').includes('rounded-full ring-2 ring-background') &&
+        String(el.props?.className || '').includes('bg-emerald-500')
+    );
+    assert.equal(greenDots.length, 0, 'RoleStationsView must pass status="none" to remove redundant green dots');
+
+    // 3. Flat hierarchy: busy Judge card has left accent bar
+    const judgeBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('Judge')
+    )[0];
+    assert.ok(judgeBtn);
+    assert.ok(
+      String(judgeBtn.parent?.props?.className || '').includes('border-l-[3px]'),
+      'Busy role card must have left accent indicator bar'
+    );
+
+    // 4. PipelineProgressBar keyboard focusable steps + shimmer class on active step
+    const stepSpans = mounted.findAll(
+      (el) => el.tag === 'span' && el.props?.tabIndex === 0 && Boolean(el.props?.['aria-label'])
+    );
+    assert.ok(stepSpans.length >= 6, 'PipelineProgressBar segments must be keyboard-focusable (tabIndex=0)');
+    assert.ok(
+      mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('gtd-pipe-shimmer')).length >= 1,
+      'Active pipeline segment must render shimmer animation class'
+    );
+
+    // 5. P2-1: Control drawer header shows "4 消息" (not "0 待办") + clickable quick buttons
+    const ctrlBtn = mounted.findAll(
+      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
+    )[0];
+    assert.ok(ctrlBtn);
+    mounted.clickElement(ctrlBtn);
+    const ctrlSheet = mounted.findAll(isSheetContent)[0];
+    assert.ok(ctrlSheet);
+    const ctrlSheetText = mounted.textOf(ctrlSheet);
+    assert.ok(ctrlSheetText.includes('4 消息'), 'Control drawer header must show "4 消息"');
+    assert.equal(ctrlSheetText.includes('0 待办'), false, 'Control drawer header must NOT show "0 待办"');
+    assert.equal(
+      findInSubtree(ctrlSheet, (el) => el.tag === 'img' && el.props?.src === 'https://avatars.example.test/bot1.png').length,
+      1,
+      'Control drawer header must render Bot avatar'
+    );
+    const goMsgBtn = findInSubtree(ctrlSheet, (el) => el.tag === 'button' && mounted.textOf(el).includes('前往消息'))[0];
+    const goActBtn = findInSubtree(ctrlSheet, (el) => el.tag === 'button' && mounted.textOf(el).includes('查看活动'))[0];
+    assert.ok(goMsgBtn && goActBtn, 'Control inbox banner must render quick navigation buttons');
+    mounted.clickElement(goActBtn);
+    assert.equal(actClicks, 1);
+    assert.equal(mounted.findAll(isSheetContent).length, 0, 'Quick navigation must close drawer');
+
+    mounted.clickElement(
+      mounted.findAll((el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control'))[0]
+    );
+    const goMsgBtn2 = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('前往消息'))[0];
+    mounted.clickElement(goMsgBtn2);
+    assert.equal(msgClicks, 1);
+
+    // 6. P1-1: Switching to "阻塞" filter hides empty Worker Pool, busy Judge without match, and Control inbox
+    const blockedTab = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞 1')
+    )[0];
+    assert.ok(blockedTab);
+    mounted.clickElement(blockedTab);
+    const blockedText = mounted.textOf();
+    assert.ok(blockedText.includes('Sensor'), 'Sensor with matching blocked task stays visible');
+    assert.equal(blockedText.includes('Worker Pool'), false, 'P1-1: empty Worker Pool must be hidden when filter has no matches');
+    assert.equal(blockedText.includes('Judge'), false, 'P1-1: busy Judge without matching task must be hidden');
+    assert.equal(blockedText.includes('Control'), false, 'P1-1: Control without matching task must be hidden when filtered');
+
+    // 7. P2-2: "进行中" filter excludes stageless open issue (#701) in RoleStationsView too
+    const activeTab = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('进行中 1')
+    )[0];
+    assert.ok(activeTab, 'Active count must be 1 (excluding blocked #301 and unstaged #701)');
+    mounted.clickElement(activeTab);
+    const activeText = mounted.textOf();
+    assert.ok(activeText.includes('Active Coding Work'));
+    assert.equal(activeText.includes('Unstaged Open Issue'), false, 'P2-2: unstaged issue #701 must be excluded under 进行中 filter in stations view');
+
+    mounted.unmount();
+
+    // 8. Regression: RoleStationsView filter-aware poolHasVisibleWork hides left accent bar when Pool only matches pending task under active filter
+    const poolPendingOnlyState = {
+      ...agentStates[3],
+      pendingTasks: [
+        {
+          number: 402,
+          kind: 'issue',
+          title: 'Filtered Pending Work',
+          htmlUrl: 'https://github.com/acme/app/issues/402',
+          stage: 'stage:work',
+          priority: 'P1',
+          priorityRank: 1,
+          queuedBusy: false,
+          updatedAtMs: now - 10_000,
+          progress: makeStepList('stage:work', 'track:full', true),
+        },
+      ],
+      pendingCount: 1,
+    };
+    const poolFilteredMounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
+      {
+        repo: 'acme/app',
+        tasks: [busyWorkTask, makeTask('acme/app', 402, { title: 'Filtered Pending Work', stage: 'stage:work' })],
+        subscriptions: subs,
+        agentStates: [poolPendingOnlyState],
+        hasActiveFilter: true,
+        matchesFilter: (c) => c.number === 402,
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+      }
+    );
+    const poolBtn = poolFilteredMounted.findAll(
+      (el) => el.tag === 'button' && poolFilteredMounted.textOf(el).includes('Worker Pool')
+    )[0];
+    assert.ok(poolBtn, 'Worker Pool with matching pending task must stay visible under filter');
+    assert.equal(
+      String(poolBtn.parent?.props?.className || '').includes('border-l-[3px]'),
+      false,
+      'Filtered Worker Pool with only pending match and no visible active task must NOT show busy left accent bar'
+    );
+    poolFilteredMounted.unmount();
+
+    // 9. Regression: RoleWorkstationSvg md size keeps 32:20 aspect lock across all 6 roles without fixed px mismatch
+    for (const role of ['control', 'planner', 'sensor', 'worker', 'judge', 'custom']) {
+      const svgMounted = ui.__mount(
+        (props) => ui.createElement(ui.RoleWorkstationSvg, props),
+        { role, busy: true, size: 'md' }
+      );
+      const svgEl = svgMounted.findAll(isWorkstationSvg)[0];
+      assert.ok(svgEl, `RoleWorkstationSvg md must render for ${role}`);
+      const cls = String(svgEl.props?.className || '');
+      assert.ok(cls.includes('aspect-[32/20]'), `RoleWorkstationSvg md must lock 32:20 aspect ratio, got: ${cls}`);
+      assert.equal(cls.includes('w-[70px]'), false, 'RoleWorkstationSvg md must not mix rem height with fixed w-[70px]');
+      svgMounted.unmount();
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Workstation 11: Slice A TaskSheet Collapsible dispatch logs & narrow title, and DispatchTaskDialog disabled/pool hints', async () => {
+  const env = makeTempEnv('gtd-ws-tasksheet-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subs = makeFactorySubs('acme/app');
+    subs[1].enabled = false; // Disabled Planner
+    const task = makeTask('acme/app', 42, { title: 'Very Long Task Title For Narrow Sidebar Checking', stage: 'stage:work' });
+    const logs = [
+      {
+        id: 1,
+        event_key: 'ev-1',
+        subscription_id: subs[3].id,
+        repo: 'acme/app',
+        number: 42,
+        unit: 'Worker-A',
+        slot: 'default',
+        route_mode: 'pool',
+        target_conversation_id: 'conv-wa',
+        model_requested: 'inherit',
+        model_used: 'pro',
+        rule_reason: 'stage_enter',
+        status: 'sent',
+        detail: 'FULL_DISPATCH_DETAIL_PAYLOAD_XYZ',
+        prompt_preview: 'FULL_PROMPT_PREVIEW_ABC',
+        retry_count: 0,
+        next_retry_at: 0,
+        created_at: Date.now() - 30_000,
+        updated_at: Date.now() - 30_000,
+      },
+    ];
+
+    const sheetMounted = ui.__mount(
+      (props) =>
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.TaskSheet, props)
+        ),
+      {
+        task,
+        events: [],
+        taskLogs: logs,
+        subscriptions: subs,
+        triggerSubId: subs[3].id,
+        triggerSlot: '',
+        dryRunResult: null,
+        busy: false,
+        onChangeTriggerSubId: () => {},
+        onChangeTriggerSlot: () => {},
+        onClose: () => {},
+        onRefreshTask: () => {},
+        onTriggerDispatch: async () => false,
+        onPostComment: async () => true,
+      }
+    );
+
+    const titleEl = sheetMounted.findAll((el) => el.tag === 'h2')[0];
+    assert.ok(String(titleEl?.props?.className || '').includes('min-w-0'));
+
+    const timelineTab = sheetMounted.findAll(
+      (el) => el.tag === 'button' && sheetMounted.textOf(el).includes('动态')
+    )[0];
+    assert.ok(timelineTab);
+    sheetMounted.clickElement(timelineTab);
+
+    const logBtn = sheetMounted.findAll(
+      (el) => el.tag === 'button' && sheetMounted.textOf(el).includes('Worker-A')
+    )[0];
+    assert.ok(logBtn, 'Dispatch log with detail/prompt_preview must render expandable Collapsible trigger');
+    assert.equal(sheetMounted.textOf().includes('FULL_PROMPT_PREVIEW_ABC'), false, 'Prompt preview hidden before expand');
+
+    sheetMounted.clickElement(logBtn);
+    assert.ok(sheetMounted.textOf().includes('FULL_DISPATCH_DETAIL_PAYLOAD_XYZ'), 'Expanded log shows full detail');
+    assert.ok(sheetMounted.textOf().includes('FULL_PROMPT_PREVIEW_ABC'), 'Expanded log shows prompt_preview');
+    sheetMounted.unmount();
+
+    let currentSlot = '';
+    const dlgMounted = ui.__mount(
+      (props) => ui.createElement(ui.DispatchTaskDialog, props),
+      {
+        open: true,
+        task,
+        subscriptions: subs,
+        triggerSubId: subs[3].id,
+        triggerSlot: currentSlot,
+        dryRunResult: null,
+        busy: false,
+        onChangeTriggerSubId: () => {},
+        onChangeTriggerSlot: (s) => { currentSlot = s; },
+        onClose: () => {},
+        onTriggerDispatch: async () => false,
+      }
+    );
+
+    const dlgText = dlgMounted.textOf();
+    assert.ok(dlgText.includes('(已停用)'), 'DispatchTaskDialog must label disabled subscriptions with (已停用)');
+    assert.ok(dlgText.includes('Worker-A') && dlgText.includes('Worker-B'), 'DispatchTaskDialog must list pool members');
+    assert.ok(dlgText.includes('candidate-a'), 'DispatchTaskDialog must hint pool slot options');
+
+    const advBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('高级选项')
+    )[0];
+    dlgMounted.clickElement(advBtn);
+    const candBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el) === 'candidate-b'
+    )[0];
+    assert.ok(candBtn, 'Expanded advanced options must expose clickable slot quick-fill buttons');
+    dlgMounted.clickElement(candBtn);
+    assert.equal(currentSlot, 'candidate-b');
+    dlgMounted.unmount();
   } finally {
     env.cleanup();
   }
