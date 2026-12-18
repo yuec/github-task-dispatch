@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { CLI_COMMANDS, runCli } from '../src/cli/run-cli.mjs';
 import { setChannelSecret } from '../src/shared/channels/index.mjs';
 import { createDefaultConfig, loadConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
-import { DispatchDb } from '../src/shared/db.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { getDataDir } from '../src/shared/paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -385,6 +385,385 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     assert.equal(CLI_COMMANDS.length, 25);
     assert.equal(CLI_COMMANDS.includes('factory sync-labels'), true);
     assert.equal(CLI_COMMANDS.includes('factory label-workflow-template'), true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI status, repo list, and channel list enforce --repo isolation while keeping unscoped compatibility', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-iso-'));
+  try {
+    const nowMs = Date.now();
+    const cfgPath = path.join(dataDir, 'config.json');
+    let cfg = createDefaultConfig();
+    cfg.dispatchEnabled = true;
+    cfg.repos = [
+      {
+        id: 'repo:owner/repo-a',
+        repo: 'owner/repo-a',
+        alias: 'repo-a',
+        localPath: '',
+        enabled: true,
+        factoryConfigPath: 'factory/config.json',
+        allowSelfWakeMarkers: true,
+      },
+      {
+        id: 'repo:owner/repo-b',
+        repo: 'owner/repo-b',
+        alias: 'repo-b',
+        localPath: '',
+        enabled: true,
+        factoryConfigPath: 'factory/config.json',
+        allowSelfWakeMarkers: true,
+      },
+    ];
+    cfg = upsertChannelAccount(cfg, {
+      id: 'acct-a',
+      provider: 'slack',
+      accountId: 'U_BOT_A',
+      botId: 'B_BOT_A',
+      accountName: 'bot-a',
+      scopes: ['channels:read', 'chat:write'],
+    }).config;
+    cfg = upsertChannelAccount(cfg, {
+      id: 'acct-b',
+      provider: 'slack',
+      accountId: 'U_BOT_B',
+      botId: 'B_BOT_B',
+      accountName: 'bot-b',
+      scopes: ['channels:read', 'chat:write'],
+    }).config;
+    cfg.subscriptions = [
+      {
+        id: 'sub:owner__repo-a:control',
+        repo: 'owner/repo-a',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-ctrl-a',
+        rules: { itemKinds: ['issue'], anyLabels: ['stage:human-gate'] },
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId: 'acct-a',
+          channelId: 'C_REPO_A',
+          channelName: 'ctrl-repo-a',
+        },
+      },
+      {
+        id: 'sub:owner__repo-a:worker',
+        repo: 'owner/repo-a',
+        name: 'Worker',
+        unit: 'Worker-A',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'ephemeral',
+        rules: { itemKinds: ['issue'], anyLabels: ['stage:work'] },
+      },
+      {
+        id: 'sub:owner__repo-b:control',
+        repo: 'owner/repo-b',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-ctrl-b',
+        rules: { itemKinds: ['issue'], anyLabels: ['stage:human-gate'] },
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId: 'acct-b',
+          channelId: 'C_REPO_B',
+          channelName: 'ctrl-repo-b',
+        },
+      },
+      {
+        id: 'sub:owner__repo-b:worker',
+        repo: 'owner/repo-b',
+        name: 'Worker',
+        unit: 'Worker-B',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'ephemeral',
+        rules: { itemKinds: ['issue'], anyLabels: ['stage:work'] },
+      },
+    ];
+    saveConfig(cfg, cfgPath);
+
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    db.upsertRepoSyncState('owner/repo-a', { last_poll_at: nowMs - 5_000 }, nowMs);
+    db.upsertRepoSyncState('owner/repo-b', { last_poll_at: nowMs - 1_000, last_error: 'secret-b-err' }, nowMs);
+
+    db.upsertRepoItem({
+      repo: 'owner/repo-a',
+      number: 11,
+      kind: 'issue',
+      state: 'open',
+      title: 'Repo A task',
+      html_url: 'https://github.com/owner/repo-a/issues/11',
+      labels: ['stage:work', 'P1'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: nowMs - 2_000,
+    });
+    db.upsertRepoItem({
+      repo: 'owner/repo-b',
+      number: 22,
+      kind: 'issue',
+      state: 'open',
+      title: 'Repo B secret task',
+      html_url: 'https://github.com/owner/repo-b/issues/22',
+      labels: ['stage:work', 'P0'],
+      stage: 'stage:work',
+      priority: 'P0',
+      priority_rank: 0,
+      updated_at_ms: nowMs - 1_000,
+    });
+
+    db.acquireOccupancy({
+      memberId: 'worker-a',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      repo: 'owner/repo-a',
+      number: 11,
+      slot: 'default',
+      unit: 'Worker-A',
+      ttlMs: 120_000,
+      nowMs,
+    });
+    db.acquireOccupancy({
+      memberId: 'worker-b',
+      subscriptionId: 'sub:owner__repo-b:worker',
+      repo: 'owner/repo-b',
+      number: 22,
+      slot: 'default',
+      unit: 'Worker-B',
+      ttlMs: 120_000,
+      nowMs,
+    });
+
+    db.claimDispatchEvent({
+      eventKey: 'evt-repo-a-11',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      repo: 'owner/repo-a',
+      number: 11,
+      unit: 'Worker-A',
+      nowMs: nowMs - 2_000,
+    });
+    db.updateDispatchStatus('evt-repo-a-11', 'sent', {}, nowMs - 2_000);
+    db.claimDispatchEvent({
+      eventKey: 'evt-repo-b-22',
+      subscriptionId: 'sub:owner__repo-b:worker',
+      repo: 'owner/repo-b',
+      number: 22,
+      unit: 'Worker-B',
+      nowMs: nowMs - 1_000,
+    });
+    db.updateDispatchStatus('evt-repo-b-22', 'sent', {}, nowMs - 1_000);
+
+    db.upsertChannelCursor('sub:owner__repo-a:control', 'slack', 'C_REPO_A', {
+      cursor: '1700000100.000100',
+      lastPollAt: nowMs - 3_000,
+      nowMs,
+    });
+    db.upsertChannelCursor('sub:owner__repo-b:control', 'slack', 'C_REPO_B', {
+      cursor: '1700000200.000200',
+      lastPollAt: nowMs - 1_000,
+      nowMs,
+    });
+
+    db.enqueueChannelInbox(
+      {
+        eventKey: 'inbox-a-1',
+        subscriptionId: 'sub:owner__repo-a:control',
+        provider: 'slack',
+        channelId: 'C_REPO_A',
+        messageId: '1700000101.000100',
+        senderName: 'Alice',
+        textPreview: 'Repo A inquiry',
+        prompt: 'prompt-a',
+        status: 'pending',
+      },
+      nowMs - 2_000
+    );
+    db.enqueueChannelInbox(
+      {
+        eventKey: 'inbox-b-1',
+        subscriptionId: 'sub:owner__repo-b:control',
+        provider: 'slack',
+        channelId: 'C_REPO_B',
+        messageId: '1700000201.000200',
+        senderName: 'Bob',
+        textPreview: 'Repo B confidential inquiry',
+        prompt: 'prompt-b',
+        status: 'failed',
+      },
+      nowMs - 1_000
+    );
+
+    db.setKv(
+      'channel_runtime_status',
+      {
+        'acct-a': {
+          accountId: 'acct-a',
+          provider: 'slack',
+          transportMode: 'polling',
+          status: 'polling',
+          lastPollAt: nowMs - 3_000,
+          subscriptionIds: ['sub:owner__repo-a:control', 'sub:owner__repo-b:control'],
+        },
+        'acct-b': {
+          accountId: 'acct-b',
+          provider: 'slack',
+          transportMode: 'socket',
+          status: 'connected',
+          lastPollAt: nowMs - 1_000,
+          subscriptionIds: ['sub:owner__repo-b:control'],
+        },
+      },
+      nowMs
+    );
+    db.setKv(
+      'sidecar_heartbeat',
+      {
+        pid: process.pid,
+        running: true,
+        status: 'ok',
+        lastTickAt: nowMs - 1_000,
+        syncedRepos: ['owner/repo-a', 'owner/repo-b'],
+        activeOccupancies: 2,
+        updatedAt: nowMs,
+      },
+      nowMs
+    );
+    db.setKv(
+      'workspace_context',
+      {
+        localPath: '/tmp/repo-b',
+        repo: 'owner/repo-b',
+        hasFactoryConfig: false,
+        factoryConfigPath: '',
+      },
+      nowMs
+    );
+    db.close();
+
+    // 1. Scoped status --repo owner/repo-a (even when saved workspace_context points to owner/repo-b)
+    const scopedStatusRaw = runBin(['status', '--repo', 'owner/repo-a'], {
+      dataDir,
+      cwd: os.tmpdir(),
+    });
+    assert.equal(scopedStatusRaw.includes('owner/repo-b'), false, 'Scoped status leaked owner/repo-b');
+    assert.equal(scopedStatusRaw.includes('C_REPO_B'), false, 'Scoped status leaked C_REPO_B');
+    assert.equal(scopedStatusRaw.includes('acct-b'), false, 'Scoped status leaked acct-b');
+    assert.equal(scopedStatusRaw.includes('inbox-b-1'), false, 'Scoped status leaked repo-b inbox');
+    assert.equal(scopedStatusRaw.includes('evt-repo-b-22'), false, 'Scoped status leaked repo-b dispatch');
+
+    const scopedStatus = JSON.parse(scopedStatusRaw);
+    assert.equal(scopedStatus.repo, 'owner/repo-a');
+    assert.equal(scopedStatus.reposCount, 1);
+    assert.equal(scopedStatus.subscriptionsCount, 2);
+    assert.equal(scopedStatus.activeOccupancies.length, 1);
+    assert.equal(scopedStatus.activeOccupancies[0].repo, 'owner/repo-a');
+    assert.equal(scopedStatus.recentDispatches.length, 1);
+    assert.equal(scopedStatus.recentDispatches[0].repo, 'owner/repo-a');
+    assert.deepEqual(Object.keys(scopedStatus.channelRuntimeStatus), ['acct-a']);
+    assert.deepEqual(scopedStatus.channelRuntimeStatus['acct-a'].subscriptionIds, [
+      'sub:owner__repo-a:control',
+    ]);
+    assert.equal(scopedStatus.channelInboxSummary.pendingCount, 1);
+    assert.equal(scopedStatus.channelInboxSummary.failedCount, 0);
+    assert.equal(scopedStatus.channelInboxSummary.items.length, 1);
+    assert.equal(scopedStatus.channelInboxSummary.items[0].subscription_id, 'sub:owner__repo-a:control');
+    assert.deepEqual(scopedStatus.sidecar.syncedRepos, ['owner/repo-a']);
+    assert.equal(scopedStatus.sidecar.activeOccupancies, 1);
+    assert.equal(scopedStatus.syncState.repo, 'owner/repo-a');
+    assert.equal(Array.isArray(scopedStatus.agentStates), true);
+    assert.equal(scopedStatus.agentStates.length, 2);
+    assert.equal(scopedStatus.agentStates.every((a) => a.repo === 'owner/repo-a'), true);
+    assert.equal(scopedStatus.syncSummary.totalAgentCount, 2);
+    assert.equal(scopedStatus.syncSummary.activeAgentCount, 1);
+
+    // 2. Scoped repo list --repo owner/repo-a (retains workspaceContext)
+    const scopedRepos = JSON.parse(
+      runBin(['repo', 'list', '--repo', 'owner/repo-a'], { dataDir, cwd: os.tmpdir() })
+    );
+    assert.equal(scopedRepos.workspaceContext?.repo, 'owner/repo-b');
+    assert.equal(scopedRepos.repos.length, 1);
+    assert.equal(scopedRepos.repos[0].repo, 'owner/repo-a');
+    assert.equal(scopedRepos.subscriptions.length, 2);
+    assert.equal(scopedRepos.subscriptions.every((s) => s.repo === 'owner/repo-a'), true);
+
+    // 3. Scoped channel list --repo owner/repo-a
+    const scopedChannelsRaw = runBin(['channel', 'list', '--repo', 'owner/repo-a'], { dataDir });
+    assert.equal(scopedChannelsRaw.includes('owner/repo-b'), false);
+    assert.equal(scopedChannelsRaw.includes('acct-b'), false);
+    assert.equal(scopedChannelsRaw.includes('C_REPO_B'), false);
+    const scopedChannels = JSON.parse(scopedChannelsRaw);
+    assert.equal(scopedChannels.accounts.length, 1);
+    assert.equal(scopedChannels.accounts[0].id, 'acct-a');
+    assert.equal(scopedChannels.controlBindings.length, 1);
+    assert.equal(scopedChannels.controlBindings[0].repo, 'owner/repo-a');
+    assert.equal(scopedChannels.cursors.length, 1);
+    assert.equal(scopedChannels.cursors[0].subscription_id, 'sub:owner__repo-a:control');
+
+    // 4. Unscoped backward compatibility
+    const fullStatus = JSON.parse(runBin(['status'], { dataDir }));
+    assert.equal(fullStatus.reposCount, 2);
+    assert.equal(fullStatus.subscriptionsCount, 4);
+    assert.equal(fullStatus.activeOccupancies.length, 2);
+    assert.equal(fullStatus.recentDispatches.length, 2);
+    assert.equal(Object.keys(fullStatus.channelRuntimeStatus).length, 2);
+    assert.equal(fullStatus.channelInboxSummary.pendingCount, 1);
+    assert.equal(fullStatus.channelInboxSummary.failedCount, 1);
+    assert.equal('agentStates' in fullStatus, false);
+    assert.equal('syncSummary' in fullStatus, false);
+    assert.equal('syncState' in fullStatus, false);
+
+    const fullRepos = JSON.parse(runBin(['repo', 'list'], { dataDir }));
+    assert.equal(fullRepos.repos.length, 2);
+    assert.equal(fullRepos.subscriptions.length, 4);
+
+    const fullChannels = JSON.parse(runBin(['channel', 'list'], { dataDir }));
+    assert.equal(fullChannels.accounts.length, 2);
+    assert.equal(fullChannels.controlBindings.length, 2);
+    assert.equal(fullChannels.cursors.length, 2);
+
+    // 5. Invalid --repo throws clear error
+    for (const badArgs of [
+      ['status', '--repo', 'invalid-slug'],
+      ['status', '--repo', ''],
+      ['repo', 'list', '--repo', 'onlyowner'],
+      ['channel', 'list', '--repo', 'bad'],
+    ]) {
+      assert.throws(() => runBin(badArgs, { dataDir }), /Invalid repository slug|status 1/i);
+    }
+
+    // Also verify runCli rejects invalid --repo with explicit error message
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+    try {
+      await assert.rejects(() => runCli(['status', '--repo', 'not-a-repo']), /Invalid repository slug/);
+      await assert.rejects(() => runCli(['repo', 'list', '--repo', 'bad']), /Invalid repository slug/);
+      await assert.rejects(() => runCli(['channel', 'list', '--repo', 'bad']), /Invalid repository slug/);
+    } finally {
+      closeSharedDb();
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    }
+
+    // 6. Help output includes [--repo <owner/repo>]
+    const rootHelp = await runCli([]);
+    assert.match(rootHelp.text, /status \[--repo <owner\/repo>\]/);
+    assert.match(rootHelp.text, /repo list \[--repo <owner\/repo>\]/);
+    assert.match(rootHelp.text, /channel list \[--repo <owner\/repo>\]/);
+    const repoHelp = await runCli(['repo', '--help']);
+    assert.match(repoHelp.text, /repo list \[--repo <owner\/repo>\]/);
+    const channelHelp = await runCli(['channel', '--help']);
+    assert.match(channelHelp.text, /channel list \[--repo <owner\/repo>\]/);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

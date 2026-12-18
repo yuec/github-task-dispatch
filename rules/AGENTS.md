@@ -16,6 +16,7 @@ Messages ending with `ref: repo=<owner/repo> number=<N> kind=<issue|pr> sub=<sub
 3. For Worker roles, claim the CAS lease (`Lease:` command or `--issue <N> --unit <Unit> --slot <slot>`) inside an isolated git worktree (`Branch:`) before editing code.
 4. When Control needs human input and `Channel:` is listed, send a concise decision card via `$GTD channel send --sub <subscriptionId> --repo <owner/repo> --issue <N> --text "..."` (auto-anchors a 1:1 thread).
 5. Never post GitHub comments autonomously unless role SOP explicitly authorizes it or the user confirms; preview first with `$GTD task reply --repo <owner/repo> --number <N> --body "..." --dry-run`.
+6. **Single-Repo Context Isolation**: Always pass `--repo <owner/repo>` matching the current `ref: repo=...` when querying state or tasks (`$GTD status --repo <owner/repo>`, `$GTD task list --repo <owner/repo>`, `$GTD repo list --repo <owner/repo>`, `$GTD channel list --repo <owner/repo>`, `$GTD sync --repo <owner/repo>`). Strictly forbid mixing, referencing, or leaking other configured repositories' role states, tasks, channels, or logs in GitHub comments or channel decision cards.
 
 ## 3. Control Human Channel Messages (`[GitHub Task Dispatch Channel -> <Unit>]`)
 
@@ -25,3 +26,4 @@ Messages ending with `ref: provider=<provider> sub=<subscriptionId> repo=<owner/
 2. Run `$GTD channel read --sub <sub> --channel <ch> --thread <thId>` whenever prior channel or thread context is needed.
 3. When `Attachments:` lists `file_id=<id>`, run `$GTD channel read-file --sub <sub> --file-id <id> [--channel <ch>] [--message <msg>]`, then call `read_file` on the returned `localPath` (`0o600`) to inspect images or files before triaging GitHub Issues/PRs.
 4. Reply into the same thread with `$GTD channel send --sub <sub> --channel <ch> --thread <thId> --text "..." [--file <absPath>]`. Confirm with the user before irreversible or broad channel announcements; never send credential/secret files or leak tokens.
+5. **Single-Repo Context Isolation**: This channel belongs strictly to `ref: repo=<owner/repo>`. Always pass `--repo <owner/repo>` when running `$GTD status --repo <owner/repo>`, `$GTD task list --repo <owner/repo>`, `$GTD repo list --repo <owner/repo>`, `$GTD channel list --repo <owner/repo>`, or `$GTD sync --repo <owner/repo>`. Never mix, reference, or leak other configured repositories' role states, tasks, channels, or logs in channel replies, decision cards, or GitHub comments.

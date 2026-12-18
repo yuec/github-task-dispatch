@@ -1554,12 +1554,20 @@ export class DispatchDb {
       .map((r) => this.#hydrateChannelInbox(r));
   }
 
-  listChannelInboxItems({ subscriptionId = '', statuses = [], limit = 50 } = {}) {
+  listChannelInboxItems({ subscriptionId = '', subscriptionIds = null, statuses = [], limit = 50 } = {}) {
     const where = [];
     const params = [];
     if (subscriptionId) {
       where.push('subscription_id = ?');
       params.push(String(subscriptionId).trim());
+    }
+    if (Array.isArray(subscriptionIds)) {
+      const cleanSubIds = Array.from(
+        new Set(subscriptionIds.map((s) => String(s || '').trim()).filter(Boolean))
+      );
+      if (cleanSubIds.length === 0) return [];
+      where.push(`subscription_id IN (${cleanSubIds.map(() => '?').join(', ')})`);
+      params.push(...cleanSubIds);
     }
     const cleanStatuses = Array.isArray(statuses)
       ? statuses.map((s) => String(s || '').trim()).filter(Boolean)

@@ -316,4 +316,14 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
   ]) {
     assert.equal(rulesContent.includes(header), true, `rules/AGENTS.md missing ${header}`);
   }
+  assert.equal(rulesContent.includes('$GTD status --repo <owner/repo>'), true);
+  assert.equal(rulesContent.includes('$GTD repo list --repo <owner/repo>'), true);
+  assert.equal(rulesContent.includes('$GTD channel list --repo <owner/repo>'), true);
+
+  const diagSkill = skillContents.find((s) => s.skillName === 'dispatch-diagnostics')?.content || '';
+  const channelSkill = skillContents.find((s) => s.skillName === 'dispatch-channel')?.content || '';
+  const tasksSkill = skillContents.find((s) => s.skillName === 'dispatch-tasks')?.content || '';
+  assert.equal(diagSkill.includes('--repo <owner/repo>'), true);
+  assert.equal(channelSkill.includes('--repo <owner/repo>'), true);
+  assert.equal(tasksSkill.includes('--repo <owner/repo>'), true);
 });

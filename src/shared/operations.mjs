@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { buildAgentStatesForRepo } from './agent-state.mjs';
 import {
   MAX_OUTGOING_FILES,
   drainChannelInbox,
@@ -573,6 +574,7 @@ export function buildChannelInboxSummary(db, subIds) {
   const channelInboxRows = subIds?.size
     ? db
         .listChannelInboxItems({
+          subscriptionIds: [...subIds],
           statuses: ['pending', 'waiting_target', 'claimed', 'failed', 'blocked_hop_limit'],
           limit: 50,
         })
@@ -586,6 +588,36 @@ export function buildChannelInboxSummary(db, subIds) {
     blockedHopCount: channelInboxRows.filter((i) => i.status === 'blocked_hop_limit').length,
     items: channelInboxRows.slice(0, 20),
   };
+}
+
+function resolveOptionalRepoSlug(repo) {
+  if (repo === undefined || repo === null || repo === '') return '';
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
+  return slug;
+}
+
+function filterChannelRuntimeStatusForSubs(rawStatus, subs = [], subIds = new Set()) {
+  const boundAccountIds = new Set(
+    (subs || [])
+      .map((s) => String(s?.humanChannel?.accountId || '').trim())
+      .filter(Boolean)
+  );
+  const filtered = {};
+  for (const [accountId, entry] of Object.entries(rawStatus || {})) {
+    if (!boundAccountIds.has(accountId)) continue;
+    if (entry && typeof entry === 'object' && Array.isArray(entry.subscriptionIds)) {
+      filtered[accountId] = {
+        ...entry,
+        subscriptionIds: entry.subscriptionIds.filter((id) => subIds.has(id)),
+      };
+    } else {
+      filtered[accountId] = entry;
+    }
+  }
+  return filtered;
 }
 
 export function buildChannelRuntimeSnapshot(db, cfg) {
@@ -660,47 +692,186 @@ export async function performManualTrigger(
 export async function opStatus(
   db,
   cfg,
-  { currentConversationId = '', workspacePath = '', hostPaths = [] } = {}
+  { currentConversationId = '', workspacePath = '', hostPaths = [], repo = '' } = {}
 ) {
+  const scopedSlug = resolveOptionalRepoSlug(repo);
   const auth = await checkGhAuth();
   db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
   const workspaceContext = await detectWorkspaceContext(db, { workspacePath, hostPaths });
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
-  const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+
+  if (!scopedSlug) {
+    const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+    const activeOccupancies = configuredRepos.size
+      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+      : [];
+    const recentDispatches = configuredRepos.size
+      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo)).slice(0, 15)
+      : [];
+    const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
+
+    return {
+      version: getPluginVersion(),
+      dispatchEnabled: cfg.dispatchEnabled,
+      pollIntervalSec: cfg.pollIntervalSec,
+      channelPollIntervalSec: cfg.channelPollIntervalSec,
+      channelRuntimeStatus,
+      channelInboxSummary,
+      currentConversationId: normalizeConversationId(currentConversationId),
+      workspaceContext,
+      sidecar: getSidecarHealth(db, { cfg }),
+      auth,
+      toolchain: getToolchainStatus(),
+      reposCount: cfg.repos.length,
+      subscriptionsCount: cfg.subscriptions.length,
+      activeOccupancies,
+      recentDispatches,
+    };
+  }
+
+  const slugLower = scopedSlug.toLowerCase();
+  const matchedRepos = (cfg.repos || []).filter(
+    (r) => normalizeRepoSlug(r.repo).toLowerCase() === slugLower
+  );
+  const matchedSubs = (cfg.subscriptions || []).filter(
+    (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
+  );
+  const canonicalRepo = matchedRepos[0]?.repo || matchedSubs[0]?.repo || scopedSlug;
+  const scopedCfg = {
+    ...cfg,
+    repos: matchedRepos,
+    subscriptions: matchedSubs,
+  };
+  const configuredRepos = new Set(matchedRepos.map((r) => r.repo));
   const activeOccupancies = configuredRepos.size
-    ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+    ? db
+        .listActiveOccupancy({ repo: canonicalRepo, nowMs })
+        .filter((o) => configuredRepos.has(o.repo))
     : [];
   const recentDispatches = configuredRepos.size
-    ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo)).slice(0, 15)
+    ? db
+        .listDispatchLogs({ repo: canonicalRepo, limit: 80 })
+        .filter((l) => configuredRepos.has(l.repo))
+        .slice(0, 15)
     : [];
-  const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
+  const {
+    subIds,
+    channelCursors,
+    channelRuntimeStatus: rawChannelRuntimeStatus,
+    channelInboxSummary,
+  } = buildChannelRuntimeSnapshot(db, scopedCfg);
+  const channelRuntimeStatus = filterChannelRuntimeStatusForSubs(
+    rawChannelRuntimeStatus,
+    matchedSubs,
+    subIds
+  );
+
+  const rawSidecar = getSidecarHealth(db, { cfg: scopedCfg });
+  const sidecar = {
+    ...rawSidecar,
+    ...(Array.isArray(rawSidecar.syncedRepos)
+      ? {
+          syncedRepos: rawSidecar.syncedRepos.filter(
+            (r) => normalizeRepoSlug(r).toLowerCase() === slugLower
+          ),
+        }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(rawSidecar, 'activeOccupancies')
+      ? { activeOccupancies: activeOccupancies.length }
+      : {}),
+  };
+
+  const scopedWorkspaceContext =
+    workspaceContext &&
+    workspaceContext.repo &&
+    normalizeRepoSlug(workspaceContext.repo).toLowerCase() !== slugLower
+      ? null
+      : workspaceContext;
+
+  const syncState = db.getRepoSyncState(canonicalRepo);
+  const tasks = configuredRepos.size
+    ? db.listRepoItems({ repo: canonicalRepo, limit: 250 })
+    : [];
+  const dispatchLogsForAgents = configuredRepos.size
+    ? db.listDispatchLogs({ repo: canonicalRepo, limit: 120 })
+    : [];
+  const queuedBusyLogs =
+    configuredRepos.size && typeof db.listQueuedBusyDispatches === 'function'
+      ? db
+          .listQueuedBusyDispatches('', 200)
+          .filter((l) => normalizeRepoSlug(l.repo).toLowerCase() === slugLower)
+      : [];
+  const inboxItemsForAgents = subIds.size
+    ? db
+        .listChannelInboxItems({
+          subscriptionIds: [...subIds],
+          statuses: ['pending', 'waiting_target', 'claimed'],
+          limit: 200,
+        })
+        .filter((i) => subIds.has(i.subscription_id))
+    : [];
+  const agentStateRes = buildAgentStatesForRepo({
+    repo: canonicalRepo,
+    subscriptions: matchedSubs,
+    tasks,
+    occupancies: activeOccupancies,
+    dispatchLogs: dispatchLogsForAgents,
+    queuedBusyLogs,
+    channelInboxItems: inboxItemsForAgents,
+    channelCursors,
+    channelRuntimeStatus,
+    syncState,
+    sidecar,
+    nowMs,
+  });
 
   return {
     version: getPluginVersion(),
+    repo: canonicalRepo,
     dispatchEnabled: cfg.dispatchEnabled,
     pollIntervalSec: cfg.pollIntervalSec,
     channelPollIntervalSec: cfg.channelPollIntervalSec,
     channelRuntimeStatus,
     channelInboxSummary,
     currentConversationId: normalizeConversationId(currentConversationId),
-    workspaceContext,
-    sidecar: getSidecarHealth(db, { cfg }),
+    workspaceContext: scopedWorkspaceContext,
+    sidecar,
     auth,
     toolchain: getToolchainStatus(),
-    reposCount: cfg.repos.length,
-    subscriptionsCount: cfg.subscriptions.length,
+    reposCount: matchedRepos.length,
+    subscriptionsCount: matchedSubs.length,
     activeOccupancies,
     recentDispatches,
+    syncState,
+    agentStates: agentStateRes.agents,
+    syncSummary: agentStateRes.syncSummary,
   };
 }
 
-export async function opListRepos(db, cfg, { workspacePath = '', hostPaths = [] } = {}) {
+export async function opListRepos(
+  db,
+  cfg,
+  { workspacePath = '', hostPaths = [], repo = '' } = {}
+) {
+  const scopedSlug = resolveOptionalRepoSlug(repo);
   const workspaceContext = await detectWorkspaceContext(db, { workspacePath, hostPaths });
+  if (!scopedSlug) {
+    return {
+      workspaceContext,
+      repos: cfg.repos,
+      subscriptions: cfg.subscriptions,
+    };
+  }
+  const slugLower = scopedSlug.toLowerCase();
   return {
     workspaceContext,
-    repos: cfg.repos,
-    subscriptions: cfg.subscriptions,
+    repos: (cfg.repos || []).filter(
+      (r) => normalizeRepoSlug(r.repo).toLowerCase() === slugLower
+    ),
+    subscriptions: (cfg.subscriptions || []).filter(
+      (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
+    ),
   };
 }
 
@@ -1553,8 +1724,36 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
   };
 }
 
-export function opChannelList(db, cfg) {
-  const controlBindings = cfg.subscriptions
+export function opChannelList(db, cfg, { repo = '' } = {}) {
+  const scopedSlug = resolveOptionalRepoSlug(repo);
+  if (!scopedSlug) {
+    const controlBindings = cfg.subscriptions
+      .filter((s) => s.role === 'control')
+      .map((s) => ({
+        subscriptionId: s.id,
+        repo: s.repo,
+        unit: s.unit,
+        humanChannel: s.humanChannel,
+      }));
+    return {
+      providers: listChannelProviders(),
+      accounts: cfg.channelAccounts || [],
+      controlBindings,
+      cursors: db.listChannelCursors(),
+    };
+  }
+
+  const slugLower = scopedSlug.toLowerCase();
+  const scopedSubs = (cfg.subscriptions || []).filter(
+    (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
+  );
+  const scopedSubIds = new Set(scopedSubs.map((s) => s.id));
+  const referencedAccountIds = new Set(
+    scopedSubs
+      .map((s) => String(s?.humanChannel?.accountId || '').trim())
+      .filter(Boolean)
+  );
+  const controlBindings = scopedSubs
     .filter((s) => s.role === 'control')
     .map((s) => ({
       subscriptionId: s.id,
@@ -1562,11 +1761,17 @@ export function opChannelList(db, cfg) {
       unit: s.unit,
       humanChannel: s.humanChannel,
     }));
+  const accounts = (cfg.channelAccounts || []).filter((a) =>
+    referencedAccountIds.has(a.id)
+  );
+  const cursors = scopedSubIds.size
+    ? db.listChannelCursors().filter((c) => scopedSubIds.has(c.subscription_id))
+    : [];
   return {
     providers: listChannelProviders(),
-    accounts: cfg.channelAccounts || [],
+    accounts,
     controlBindings,
-    cursors: db.listChannelCursors(),
+    cursors,
   };
 }
 

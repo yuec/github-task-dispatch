@@ -7,7 +7,7 @@ description: Read and reply in Control's Slack channel, inspect incoming screens
 
 Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` when managing Control's external human communication channel (currently Slack, extensible via the provider registry):
 
-- `channel list` (`$GTD channel list`) - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors.
+- `channel list` (`$GTD channel list [--repo <owner/repo>]`) - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors (scoped to one repository when `--repo` is passed).
 - `channel read` (`$GTD channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]`) - Read recent channel or thread history (refreshes live from provider by default).
 - `channel send` (`$GTD channel send --sub <subscriptionId> [--text "..." | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--dry-run]`) - Send a reply, decision card, or local file attachments.
 - `channel read-file` (`$GTD channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]`) - Download or read cached incoming attachments and return `localPath` (`0o600`), size, MIME type, and `sha256`; call `read_file` on `localPath` to inspect images or documents visually.
@@ -22,3 +22,4 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
    - If the command refuses a file because it may hold secrets or credentials, inform the user and never copy, rename, or move it to bypass the check.
    - If `files:write` is missing, instruct the user to click upgrade/authorize scopes in the sidebar Control channel settings dialog.
 4. **Preview & confirmation**: Use `--dry-run` to preview uncertain outbound posts and confirm with the user before irreversible or broad channel announcements.
+5. **Single-Repo Context Boundary**: Each Control channel belongs strictly to one repository (`ref: repo=<owner/repo>`). Always pass `--repo <owner/repo>` when querying `channel list`, `status`, `repo list`, `task list`, or `sync`, and never reference, mix, or leak other configured repositories' tasks, role states, channels, or logs in Slack replies or decision cards.

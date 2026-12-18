@@ -104,12 +104,12 @@ const COMMAND_HELP = {
     '  dispatch <command> [subcommand] [flags]',
     '',
     'Commands:',
-    '  status                                       Check Sidecar, gh auth, occupancies, and channel runtime',
+    '  status [--repo <owner/repo>]                 Check Sidecar, gh auth, occupancies, and channel runtime',
     '  sync [--repo <owner/repo>] [--force-full]    Pull GitHub issues/PRs and evaluate dispatch rules',
     '  config update [flags]                        Update dispatchEnabled, polling intervals, and default models',
     '  window identify [--conversation <id>]        Register current chat window (auto-reads host env)',
     '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
-    '  repo list                                    List configured repositories and subscriptions',
+    '  repo list [--repo <owner/repo>]              List configured repositories and subscriptions',
     '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
     '  repo upsert --repo <owner/repo>              Add or update repository entry',
     '  repo remove --repo <owner/repo|id>           Remove repository and cached data',
@@ -125,7 +125,7 @@ const COMMAND_HELP = {
     '  task trigger --repo <r> --number <n>         Manually trigger or --dry-run task dispatch',
     '  task reply --repo <r> --number <n> --body    Post issue/PR comment (supports --dry-run)',
     '  task release-slot [flags]                    Release local Worker occupancy slots',
-    '  channel list                                 List registered channel providers, accounts, and bindings',
+    '  channel list [--repo <owner/repo>]           List registered channel providers, accounts, and bindings',
     '  channel read --sub <id> [flags]              Read channel or thread messages',
     '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
     '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
@@ -143,7 +143,7 @@ const COMMAND_HELP = {
   ].join('\n'),
   'repo': [
     'repo commands:',
-    '  repo list [--workspace <path>]',
+    '  repo list [--repo <owner/repo>] [--workspace <path>]',
     '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
     '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false]',
     '  repo remove --repo <owner/repo|id>',
@@ -171,7 +171,7 @@ const COMMAND_HELP = {
   ].join('\n'),
   'channel': [
     'channel commands:',
-    '  channel list',
+    '  channel list [--repo <owner/repo>]',
     '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
     '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--dry-run]',
     '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
@@ -300,6 +300,15 @@ function getStrFlag(flags, ...keys) {
   return undefined;
 }
 
+function getOptionalRepoFlag(flags) {
+  if (flags.repo === undefined) return '';
+  const raw = String(flags.repo).trim();
+  if (!raw) {
+    throw new Error('Invalid repository slug: (empty)');
+  }
+  return raw;
+}
+
 function readStdinText(providedStdin) {
   if (providedStdin !== null && providedStdin !== undefined) {
     return String(providedStdin);
@@ -375,6 +384,7 @@ export async function runCli(
           '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
+        repo: getOptionalRepoFlag(flags),
       });
       break;
     }
@@ -489,6 +499,7 @@ export async function runCli(
       data = await opListRepos(db, cfg, {
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
+        repo: getOptionalRepoFlag(flags),
       });
       break;
     }
@@ -762,7 +773,9 @@ export async function runCli(
     }
 
     case 'channel list': {
-      data = opChannelList(db, cfg);
+      data = opChannelList(db, cfg, {
+        repo: getOptionalRepoFlag(flags),
+      });
       break;
     }
 
