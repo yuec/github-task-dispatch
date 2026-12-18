@@ -597,7 +597,8 @@ export function RoleStationsView({
           showRoleActiveStrip,
         } = item;
         const roleKey = agent.subscriptionId;
-        const poolHasVisibleWork = isPool && (isBusy || visibleActive.length > 0);
+        const poolHasVisibleWork =
+          isPool && (visibleActive.length > 0 || (isBusy && !hasActiveFilter));
         const accentClass =
           (!isPool && showRoleActiveStrip) || poolHasVisibleWork
             ? ROLE_BUSY_ACCENT_CLASSES[agent.role] || ROLE_BUSY_ACCENT_CLASSES.custom

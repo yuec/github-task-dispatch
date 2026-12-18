@@ -583,8 +583,10 @@ export { ToastProvider, useToast } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { App } from '@/App';
 export { TasksView } from '@/components/TasksView';
+export { RoleStationsView } from '@/components/RoleStationsView';
 export { TaskSheet } from '@/components/TaskSheet';
 export { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
+export { RoleWorkstationSvg } from '@/components/RoleWorkstationSvg';
 export * as StatusLib from '@/lib/status';
 export * as UtilsLib from '@/lib/utils';
 `,
@@ -3363,6 +3365,11 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     const css = fs.readFileSync(path.join(PROJECT_ROOT, 'src/ui/globals.css'), 'utf8');
     assert.match(css, /steps\(/, 'globals.css must use CSS steps(...) for pixel-art animations');
     assert.match(css, /\.gtd-pipe-shimmer/, 'globals.css must define .gtd-pipe-shimmer');
+    assert.match(
+      css,
+      /@layer\s+base\s*\{\s*\*\s*\{[^}]*border-color:\s*var\(--border\)/s,
+      'globals.css must wrap wildcard border-color reset inside @layer base so Tailwind border-* utilities work'
+    );
     const reducedSection = css.split('@media (prefers-reduced-motion: reduce)')[1] || '';
     for (const cls of ['.gtd-px-bob', '.gtd-px-hand-l', '.gtd-px-radar', '.gtd-px-scale', '.gtd-pipe-shimmer']) {
       assert.ok(reducedSection.includes(cls), `prefers-reduced-motion must disable ${cls}`);
@@ -3700,6 +3707,63 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     assert.equal(activeText.includes('Unstaged Open Issue'), false, 'P2-2: unstaged issue #701 must be excluded under 进行中 filter in stations view');
 
     mounted.unmount();
+
+    // 8. Regression: RoleStationsView filter-aware poolHasVisibleWork hides left accent bar when Pool only matches pending task under active filter
+    const poolPendingOnlyState = {
+      ...agentStates[3],
+      pendingTasks: [
+        {
+          number: 402,
+          kind: 'issue',
+          title: 'Filtered Pending Work',
+          htmlUrl: 'https://github.com/acme/app/issues/402',
+          stage: 'stage:work',
+          priority: 'P1',
+          priorityRank: 1,
+          queuedBusy: false,
+          updatedAtMs: now - 10_000,
+          progress: makeStepList('stage:work', 'track:full', true),
+        },
+      ],
+      pendingCount: 1,
+    };
+    const poolFilteredMounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
+      {
+        repo: 'acme/app',
+        tasks: [busyWorkTask, makeTask('acme/app', 402, { title: 'Filtered Pending Work', stage: 'stage:work' })],
+        subscriptions: subs,
+        agentStates: [poolPendingOnlyState],
+        hasActiveFilter: true,
+        matchesFilter: (c) => c.number === 402,
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+      }
+    );
+    const poolBtn = poolFilteredMounted.findAll(
+      (el) => el.tag === 'button' && poolFilteredMounted.textOf(el).includes('Worker Pool')
+    )[0];
+    assert.ok(poolBtn, 'Worker Pool with matching pending task must stay visible under filter');
+    assert.equal(
+      String(poolBtn.parent?.props?.className || '').includes('border-l-[3px]'),
+      false,
+      'Filtered Worker Pool with only pending match and no visible active task must NOT show busy left accent bar'
+    );
+    poolFilteredMounted.unmount();
+
+    // 9. Regression: RoleWorkstationSvg md size keeps 32:20 aspect lock across all 6 roles without fixed px mismatch
+    for (const role of ['control', 'planner', 'sensor', 'worker', 'judge', 'custom']) {
+      const svgMounted = ui.__mount(
+        (props) => ui.createElement(ui.RoleWorkstationSvg, props),
+        { role, busy: true, size: 'md' }
+      );
+      const svgEl = svgMounted.findAll(isWorkstationSvg)[0];
+      assert.ok(svgEl, `RoleWorkstationSvg md must render for ${role}`);
+      const cls = String(svgEl.props?.className || '');
+      assert.ok(cls.includes('aspect-[32/20]'), `RoleWorkstationSvg md must lock 32:20 aspect ratio, got: ${cls}`);
+      assert.equal(cls.includes('w-[70px]'), false, 'RoleWorkstationSvg md must not mix rem height with fixed w-[70px]');
+      svgMounted.unmount();
+    }
   } finally {
     env.cleanup();
   }

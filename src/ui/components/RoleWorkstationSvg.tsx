@@ -11,7 +11,7 @@ interface RoleWorkstationSvgProps {
 
 const SIZE_CLASSES: Record<'sm' | 'md', string> = {
   sm: 'h-10 w-16',
-  md: 'h-11 w-[70px]',
+  md: 'h-11 aspect-[32/20]',
 };
 
 function PixelViewportFrame({ accent }: { accent: string }) {

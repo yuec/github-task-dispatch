@@ -74,9 +74,11 @@ html[data-theme="dark"] {
   --radius-lg: var(--radius);
 }
 
-* {
-  box-sizing: border-box;
-  border-color: var(--border);
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
 }
 
 html,
