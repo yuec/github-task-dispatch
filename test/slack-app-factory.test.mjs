@@ -681,7 +681,7 @@ test('Factory 7: MCP stdio exposes App Factory UI tools, OAuth/duplicate/join/sc
     const names = (listRes.result?.tools || []).map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
-      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
 
     const saveFactoryRes = await client.rpc(3, 'tools/call', {

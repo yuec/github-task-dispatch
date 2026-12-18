@@ -672,7 +672,13 @@ export function App() {
     const hc = (hostContext || appRef.current?.getHostContext()) as
       | Record<string, unknown>
       | undefined;
-    const rawHc = hc?.conversationId ?? hc?.['com.google.antigravity/conversationId'];
+    const rawHc =
+      hc?.conversationId ??
+      hc?.['com.google.antigravity/conversationId'] ??
+      hc?.threadId ??
+      hc?.['com.anthropic.claude/conversationId'] ??
+      hc?.['openai/conversationId'] ??
+      hc?.['openai/threadId'];
     const fromHostCtx = typeof rawHc === 'string' ? rawHc.trim() : '';
     if (fromHostCtx) {
       return { convId: fromHostCtx, source: 'host', identifiedAt: 0 };
@@ -1126,8 +1132,8 @@ export function App() {
       const nonce = generatePaneNonce();
       paneNonceRef.current = nonce;
       const identifyText = [
-        '[GitHub Task Dispatch Identify] 请识别当前 Antigravity 对话窗口。',
-        `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window identify --nonce ${JSON.stringify(nonce)}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已识别即可（不要发评论到 GitHub）。`,
+        '[GitHub Task Dispatch Identify] 请识别当前对话窗口。',
+        `请立即调用 MCP 工具 \`window_handshake\`（\`action="identify"\`, \`nonce=${JSON.stringify(nonce)}\`）完成当前对话初始化，完成后简短回复已识别即可（不要发评论到 GitHub）。`,
       ].join('\n');
       const sendRes = await app.sendMessage({
         role: 'user',
@@ -1162,10 +1168,17 @@ export function App() {
       const app = appRef.current;
       if (app) {
         try {
-          const nonce = paneNonceRef.current;
+          const nonce = paneNonceRef.current || generatePaneNonce();
+          paneNonceRef.current = nonce;
+          const bindParams = [
+            '`action="bind"`',
+            `\`subscriptionId=${JSON.stringify(target.subscriptionId)}\``,
+            ...(target.memberId ? [`\`memberId=${JSON.stringify(target.memberId)}\``] : []),
+            `\`nonce=${JSON.stringify(nonce)}\``,
+          ].join(', ');
           const handshakeText = [
-            `[GitHub Task Dispatch Bind] 请将当前 Antigravity 对话绑定为 ${target.label} 的接收窗口。`,
-            `请立即执行：\`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs window bind --sub ${JSON.stringify(target.subscriptionId)}${target.memberId ? ` --member ${JSON.stringify(target.memberId)}` : ''} --nonce ${JSON.stringify(nonce)}\`（自动读取环境变量 ANTIGRAVITY_CONVERSATION_ID），完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
+            `[GitHub Task Dispatch Bind] 请将当前对话绑定为 ${target.label} 的接收窗口。`,
+            `请立即调用 MCP 工具 \`window_handshake\`（${bindParams}）完成绑定，完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
           ].join('\n');
           const sendRes = await app.sendMessage({
             role: 'user',

@@ -590,6 +590,7 @@ process.stdout.write('{}');
       'ui_action',
       'ui_channel_action',
       'ui_get_state',
+      'window_handshake',
     ]);
 
     // 1. Healthy gh check

@@ -532,12 +532,12 @@ console.log('[]');
   try {
     await client.init();
 
-    // 1. tools/list strictly 4 tools <= 30 chars
+    // 1. tools/list strictly 5 tools <= 30 chars
     const toolsRes = await client.rpc(2, 'tools/list', {});
     const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
     assert.deepEqual(
       [...toolNames].sort(),
-      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
     for (const n of toolNames) {
       assert.ok(n.length <= 30, `Tool name too long: ${n}`);

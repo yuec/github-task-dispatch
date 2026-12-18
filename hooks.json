@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*open_task_dispatch|call_mcp_tool",
+        "matcher": ".*(open_task_dispatch|window_handshake)|call_mcp_tool",
         "hooks": [
           {
             "type": "command",

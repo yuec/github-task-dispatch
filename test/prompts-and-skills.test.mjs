@@ -225,7 +225,7 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
   const registeredTools = collectRegisteredToolNames();
   assert.deepEqual(
     [...registeredTools].sort(),
-    ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+    ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
   );
 
   const skillContents = [];
@@ -246,7 +246,7 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
     assert.equal(meta.name, skillName);
     assert.ok(meta.description && meta.description.length > 20, `Missing description in ${skillName}`);
 
-    for (const match of content.matchAll(/`(open_task_dispatch|ui_[a-z0-9_]+)`/g)) {
+    for (const match of content.matchAll(/`(open_task_dispatch|window_handshake|ui_[a-z0-9_]+)`/g)) {
       const toolName = match[1];
       assert.equal(
         registeredTools.has(toolName),

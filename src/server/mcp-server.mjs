@@ -74,13 +74,17 @@ import {
   buildChannelRuntimeSnapshot,
   clearConversationRepoBinding,
   clearConversationRepoBindingsForRepo,
+  detectHostConversationFromEnv,
   detectWorkspaceContext as detectWorkspaceContextShared,
   ensureSubscriptionLabelsSynced,
   getIdentifyNonceResult,
   getPluginVersion,
   getSidecarHealth,
+  normalizeHostAdapter,
   normalizeIdentifyNonce,
+  opBindConversation,
   opFactoryLabelWorkflowTemplate,
+  opIdentifyWindow,
   opSyncLabels,
   performManualTrigger,
   resolveConversationRepo,
@@ -242,25 +246,39 @@ function readBuiltAppHtml() {
   return `<!doctype html><html><body style="font-family:system-ui;padding:16px"><h3>GitHub Task Dispatch UI not built yet</h3><p>Run <code>npm run build</code> in <code>${PLUGIN_ROOT}</code>.</p></body></html>`;
 }
 
+function extractMetaConversationId(extra) {
+  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+  if (!meta) return '';
+  const candidates = [
+    meta.conversationId,
+    meta['com.google.antigravity/conversationId'],
+    meta['com.google.antigravity/message']?.conversationId,
+    meta.threadId,
+    meta.chatId,
+    meta.sessionId,
+    meta['com.anthropic.claude/conversationId'],
+    meta['claude/sessionId'],
+    meta['openai/conversationId'],
+    meta['openai/threadId'],
+  ];
+  for (const raw of candidates) {
+    const convId = normalizeConversationId(raw || '');
+    if (convId) return convId;
+  }
+  return '';
+}
+
 function extractCallConversationId(extra, argConvId = '') {
   const explicit = normalizeConversationId(argConvId);
   if (explicit) return explicit;
-  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
-  const fromMeta =
-    normalizeConversationId(meta?.conversationId) ||
-    normalizeConversationId(meta?.['com.google.antigravity/conversationId']) ||
-    normalizeConversationId(meta?.['com.google.antigravity/message']?.conversationId);
+  const fromMeta = extractMetaConversationId(extra);
   if (fromMeta) return fromMeta;
-  return normalizeConversationId(process.env.ANTIGRAVITY_CONVERSATION_ID || '');
+  return detectHostConversationFromEnv(process.env).conversationId;
 }
 
 function buildScopedExtra(extra, args) {
   const argConvId = normalizeConversationId(args?.conversationId || '');
-  const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
-  const metaConvId =
-    normalizeConversationId(meta?.conversationId) ||
-    normalizeConversationId(meta?.['com.google.antigravity/conversationId']) ||
-    normalizeConversationId(meta?.['com.google.antigravity/message']?.conversationId);
+  const metaConvId = extractMetaConversationId(extra);
   const identifyNonce = normalizeIdentifyNonce(args?.identifyNonce || '');
   if (!argConvId && !identifyNonce) {
     return extra;
@@ -792,10 +810,22 @@ async function resolveAuthLogin(db) {
   return authLogin;
 }
 
-const server = new McpServer({
-  name: 'github-task-dispatch',
-  version: getPluginVersion(),
-});
+const MCP_SERVER_INSTRUCTIONS = [
+  'GitHub Task Dispatch orchestrates Factory v3 role subscriptions, worker pools, and Slack control channels.',
+  'When a prompt starts with `[GitHub Task Dispatch Identify]`, call MCP tool `window_handshake({ action: "identify", nonce })` preserving any provided `nonce`, reply briefly confirming identification, and never post to GitHub.',
+  'When a prompt starts with `[GitHub Task Dispatch Bind]`, call MCP tool `window_handshake({ action: "bind", subscriptionId, memberId, nonce })` preserving provided parameters, reply briefly confirming binding, and never post to GitHub.',
+  'Only fall back to the local `dispatch-roles` CLI (`window identify` / `window bind`) if `window_handshake` returns `needsCliFallback: true`.',
+].join(' ');
+
+const server = new McpServer(
+  {
+    name: 'github-task-dispatch',
+    version: getPluginVersion(),
+  },
+  {
+    instructions: MCP_SERVER_INSTRUCTIONS,
+  }
+);
 
 // Register Single-File HTML MCP App Resource
 server.registerResource(
@@ -824,20 +854,20 @@ server.registerResource(
 
 const READ_ONLY_TOOL = Object.freeze({ readOnlyHint: true, openWorldHint: true });
 
-// Main Antigravity UI Entrypoint Tool
+// Main MCP UI Entrypoint Tool
 server.registerTool(
   'open_task_dispatch',
   {
     title: 'GitHub Task Dispatch',
     annotations: READ_ONLY_TOOL,
     description:
-      'Open or focus the GitHub Task Dispatch Factory v3 kanban, worker pool manager, and task inspector UI in Antigravity.',
+      'Open or focus the GitHub Task Dispatch Factory v3 kanban, worker pool manager, and task inspector UI.',
     inputSchema: {
       repo: z.string().optional().describe('Optional owner/repo filter to focus.'),
       subscriptionId: z.string().optional().describe('Optional subscription ID to focus.'),
       view: z.enum(['board', 'roles', 'logs']).optional().describe('Optional initial UI view tab.'),
       workspacePath: z.string().optional().describe('Optional workspace directory path for auto-detecting factory/config.json.'),
-      conversationId: z.string().optional().describe('Optional current Antigravity conversationId.'),
+      conversationId: z.string().optional().describe('Optional current host conversation/thread ID.'),
     },
     _meta: {
       ui: { resourceUri: APP_URI },
@@ -885,6 +915,162 @@ server.registerTool(
     return jsonToolResponse(
       { ...state, initialFocus: { repo: args?.repo || '', subscriptionId: args?.subscriptionId || '', view: args?.view || '' } },
       `GitHub Task Dispatch ready: ${cfg.repos.length} repos, ${cfg.subscriptions.length} subscriptions, autoDispatch=${cfg.dispatchEnabled}`
+    );
+  }
+);
+
+server.registerTool(
+  'window_handshake',
+  {
+    title: 'Window Handshake',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    description:
+      'Identify the current chat window for the GitHub Task Dispatch sidebar or bind it to a role subscription across Antigravity, Claude, ChatGPT/Codex, and generic MCP hosts.',
+    inputSchema: {
+      action: z
+        .enum(['identify', 'bind'])
+        .default('identify')
+        .describe('Handshake action: identify current chat window or bind it to a subscription.'),
+      nonce: z.string().optional().describe('Optional pane handshake nonce supplied by the sidebar.'),
+      subscriptionId: z.string().optional().describe('Subscription ID required when action="bind".'),
+      memberId: z.string().optional().describe('Optional worker pool member ID when action="bind".'),
+      conversationId: z.string().optional().describe('Optional explicit host conversation/thread ID.'),
+      workspacePath: z.string().optional().describe('Optional local workspace directory path.'),
+      host: z
+        .string()
+        .optional()
+        .describe('Optional host adapter identifier (e.g. antigravity, claude, chatgpt, codex, mcp).'),
+    },
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const action = args?.action === 'bind' ? 'bind' : 'identify';
+    const cleanNonce = normalizeIdentifyNonce(args?.nonce || '');
+    const explicitConv = normalizeConversationId(args?.conversationId || '');
+    const metaConv = extractMetaConversationId(extra);
+    const detectedEnv = detectHostConversationFromEnv(process.env);
+    const isAntigravityHost = Boolean(
+      String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim() &&
+        String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim()
+    );
+
+    let convId = '';
+    let identitySource = '';
+    if (explicitConv) {
+      convId = explicitConv;
+      identitySource = 'explicit';
+    } else if (metaConv) {
+      convId = metaConv;
+      identitySource = 'meta';
+    } else if (detectedEnv.conversationId) {
+      convId = detectedEnv.conversationId;
+      identitySource = 'env';
+    } else if (action === 'bind' && cleanNonce) {
+      const lookedUp = normalizeConversationId(getIdentifyNonceResult(db, cleanNonce)?.conversationId || '');
+      if (lookedUp) {
+        convId = lookedUp;
+        identitySource = 'nonce_lookup';
+      }
+    }
+
+    if (!convId && !isAntigravityHost) {
+      const mcpSess = normalizeConversationId(extra?.sessionId || '');
+      if (mcpSess) {
+        convId = normalizeConversationId(`mcp:${mcpSess}`);
+        identitySource = 'mcp_session';
+      } else if (cleanNonce) {
+        convId = normalizeConversationId(`session:${cleanNonce}`);
+        identitySource = 'nonce_session';
+      }
+    }
+
+    if (!convId) {
+      const subStr = String(args?.subscriptionId || '').trim();
+      const memStr = String(args?.memberId || '').trim();
+      return jsonToolResponse(
+        {
+          ok: false,
+          action,
+          needsCliFallback: true,
+          ...(cleanNonce ? { nonce: cleanNonce } : {}),
+          ...(subStr ? { subscriptionId: subStr } : {}),
+          ...(memStr ? { memberId: memStr } : {}),
+          error: isAntigravityHost
+            ? 'Antigravity conversationId was not injected by PreToolUse hook; fall back to local dispatch-roles CLI (`window identify` / `window bind`) to read $ANTIGRAVITY_CONVERSATION_ID.'
+            : 'Could not determine conversationId; pass conversationId or nonce.',
+        },
+        isAntigravityHost
+          ? 'needsCliFallback=true: Antigravity conversationId missing; run local dispatch-roles CLI (`window identify` / `window bind`).'
+          : 'Could not determine conversationId; pass conversationId or nonce.'
+      );
+    }
+
+    const detectedHost =
+      normalizeHostAdapter(args?.host || '') ||
+      (isAntigravityHost ? 'antigravity' : '') ||
+      detectedEnv.host ||
+      (extra?._meta?.['com.google.antigravity/conversationId'] ? 'antigravity' : '') ||
+      'mcp';
+
+    const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+    const hasExplicitWs = Boolean(
+      (args?.workspacePath && String(args.workspacePath).trim()) ||
+        (Array.isArray(meta?.workspacePaths) && meta.workspacePaths.length > 0) ||
+        (typeof meta?.workspacePath === 'string' && meta.workspacePath.trim())
+    );
+    const hostPaths =
+      hasExplicitWs || !isAntigravityHost
+        ? await collectCallWorkspacePaths({ workspacePath: args?.workspacePath || '', extra })
+        : [];
+
+    if (action === 'bind') {
+      const subscriptionId = String(args?.subscriptionId || '').trim();
+      if (!subscriptionId) {
+        throw new Error('subscriptionId is required when action="bind"');
+      }
+      const cfg = loadConfig();
+      const res = await opBindConversation(db, cfg, {
+        subscriptionId,
+        memberId: String(args?.memberId || '').trim(),
+        conversationId: convId,
+        nonce: cleanNonce,
+        workspacePath: args?.workspacePath || '',
+        hostPaths,
+        host: detectedHost,
+      });
+      return jsonToolResponse(
+        {
+          ok: true,
+          action: 'bind',
+          ...res,
+          host: detectedHost,
+          identitySource,
+        },
+        `Window bound to ${res.unit || subscriptionId} (${res.conversationId}) via ${detectedHost}. Reply briefly and do not post to GitHub.`
+      );
+    }
+
+    const res = await opIdentifyWindow(db, {
+      conversationId: convId,
+      nonce: cleanNonce,
+      workspacePath: args?.workspacePath || '',
+      hostPaths,
+      host: detectedHost,
+    });
+    return jsonToolResponse(
+      {
+        ok: true,
+        action: 'identify',
+        ...res,
+        host: detectedHost,
+        identitySource,
+      },
+      `Window identified (${res.conversationId}) via ${detectedHost}${res.repo ? ` for ${res.repo}` : ''}. Reply briefly and do not post to GitHub.`
     );
   }
 );

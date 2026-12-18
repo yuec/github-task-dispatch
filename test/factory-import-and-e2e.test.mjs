@@ -275,7 +275,7 @@ test('MCP server stdio JSON-RPC handshake serves strictly 4 tools and CLI writes
     const toolNames = toolsRes.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...toolNames].sort(),
-      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
 
     const openTool = toolsRes.result.tools.find((t) => t.name === 'open_task_dispatch');

@@ -4,8 +4,8 @@ Plugin CLI binary: `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/
 
 ## 1. Window Handshakes (`[GitHub Task Dispatch Bind]` / `[GitHub Task Dispatch Identify]`)
 
-- **`[GitHub Task Dispatch Bind]`**: Run `$GTD window bind --sub <subscriptionId> [--member <memberId>] [--nonce <nonce>]` (preserving `--nonce` when provided in the prompt, and auto-reading `$ANTIGRAVITY_CONVERSATION_ID`) and reply briefly confirming the binding. Never post to GitHub.
-- **`[GitHub Task Dispatch Identify]`**: Run `$GTD window identify [--nonce <nonce>]` (preserving `--nonce` when provided in the prompt, and auto-reading `$ANTIGRAVITY_CONVERSATION_ID`) and reply briefly confirming window identification. Never post to GitHub.
+- **`[GitHub Task Dispatch Bind]`**: Call MCP tool `window_handshake` with `action: "bind"`, preserving `subscriptionId`, `memberId` (when present), and `nonce` (when provided). Only if `window_handshake` returns `needsCliFallback: true`, run `$GTD window bind --sub <subscriptionId> [--member <memberId>] [--nonce <nonce>]` (auto-reads `$ANTIGRAVITY_CONVERSATION_ID` / `$CLAUDE_CODE_SESSION_ID` / `$CODEX_THREAD_ID`). Reply briefly confirming the binding; never post to GitHub.
+- **`[GitHub Task Dispatch Identify]`**: Call MCP tool `window_handshake` with `action: "identify"`, preserving `nonce` (when provided). Only if `window_handshake` returns `needsCliFallback: true`, run `$GTD window identify [--nonce <nonce>]` (auto-reads `$ANTIGRAVITY_CONVERSATION_ID` / `$CLAUDE_CODE_SESSION_ID` / `$CODEX_THREAD_ID`). Reply briefly confirming window identification; never post to GitHub.
 
 ## 2. Dispatched GitHub Tasks (`[GitHub Task Dispatch -> <Unit>]`)
 

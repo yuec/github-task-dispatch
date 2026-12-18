@@ -78,12 +78,13 @@ export async function executeWorkspaceHook({ rawStdin = '', fallbackCwd = proces
     const toolName = String(toolCall?.name || toolCall?.toolName || '').trim();
     const toolArgs = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args : {};
     const effectiveWorkspacePath = primaryInfo?.localPath || candidatePaths[0] || '';
+    const TARGET_MCP_TOOLS = new Set(['open_task_dispatch', 'window_handshake']);
 
     if (toolName === 'call_mcp_tool') {
       const lazyTool = String(toolArgs.ToolName || '').trim();
       const lazyServer = String(toolArgs.ServerName || '').trim();
       const isTargetLazy =
-        lazyTool === 'open_task_dispatch' &&
+        TARGET_MCP_TOOLS.has(lazyTool) &&
         (!lazyServer || lazyServer.includes('github-task-dispatch'));
       if (isTargetLazy) {
         const inner =
@@ -104,7 +105,11 @@ export async function executeWorkspaceHook({ rawStdin = '', fallbackCwd = proces
       } else {
         hookOutput = { decision: 'allow' };
       }
-    } else if (!toolName || toolName.endsWith('open_task_dispatch')) {
+    } else if (
+      !toolName ||
+      toolName.endsWith('open_task_dispatch') ||
+      toolName.endsWith('window_handshake')
+    ) {
       const overwrite = {};
       if (!String(toolArgs.conversationId || '').trim() && conversationId) {
         overwrite.conversationId = conversationId;

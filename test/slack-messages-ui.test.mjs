@@ -813,11 +813,15 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     const names = tools.map((t) => t.name);
     assert.deepEqual(
       [...names].sort(),
-      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
 
     const openDef = tools.find((t) => t.name === 'open_task_dispatch');
     assert.equal(openDef?.annotations?.readOnlyHint, true, 'open_task_dispatch should expose readOnlyHint: true');
+    const handshakeDef = tools.find((t) => t.name === 'window_handshake');
+    assert.equal(handshakeDef?.annotations?.idempotentHint, true, 'window_handshake should expose idempotentHint: true');
+    assert.equal(handshakeDef?.annotations?.readOnlyHint, false, 'window_handshake should expose readOnlyHint: false');
+    assert.equal(handshakeDef?.annotations?.destructiveHint, false, 'window_handshake should expose destructiveHint: false');
     for (const uiTool of ['ui_get_state', 'ui_action', 'ui_channel_action']) {
       const def = tools.find((t) => t.name === uiTool);
       assert.equal(def?._meta?.ui?.visibility?.includes('app'), true, `${uiTool} must be app-only`);

@@ -177,6 +177,31 @@ export function getSidecarHealth(db, { cfg = null } = {}) {
   };
 }
 
+export function normalizeHostAdapter(raw) {
+  const val = String(raw || '').trim().toLowerCase();
+  if (!val || !/^[a-z0-9._-]{1,32}$/.test(val)) return '';
+  return val;
+}
+
+export function detectHostConversationFromEnv(env = process.env) {
+  const source = env && typeof env === 'object' ? env : {};
+  const fallbackHost = normalizeHostAdapter(source.GTD_HOST || '') || 'mcp';
+  const candidates = [
+    ['ANTIGRAVITY_CONVERSATION_ID', 'antigravity'],
+    ['CLAUDE_CODE_SESSION_ID', 'claude-code'],
+    ['CODEX_THREAD_ID', 'codex'],
+    ['GTD_CONVERSATION_ID', fallbackHost],
+    ['MCP_CONVERSATION_ID', fallbackHost],
+  ];
+  for (const [envVar, host] of candidates) {
+    const conversationId = normalizeConversationId(source[envVar] || '');
+    if (conversationId) {
+      return { conversationId, host, envVar };
+    }
+  }
+  return { conversationId: '', host: '', envVar: '' };
+}
+
 export function normalizeIdentifyNonce(raw) {
   const val = String(raw || '').trim();
   if (!val || val.length < 6 || val.length > 80 || !/^[a-zA-Z0-9._:-]+$/.test(val)) return '';
@@ -327,6 +352,7 @@ export function recordIdentifyNonce(
   const cleanNonce = normalizeIdentifyNonce(nonce);
   const convId = normalizeConversationId(payload?.conversationId || '');
   if (!db || !cleanNonce || !convId) return null;
+  const cleanHost = normalizeHostAdapter(payload?.host || '');
   const entry = {
     nonce: cleanNonce,
     conversationId: convId,
@@ -334,6 +360,7 @@ export function recordIdentifyNonce(
     localPath: String(payload?.localPath || '').trim(),
     hasFactoryConfig: Boolean(payload?.hasFactoryConfig),
     factoryConfigPath: String(payload?.factoryConfigPath || '').trim(),
+    ...(cleanHost ? { host: cleanHost } : {}),
     identifiedAt: nowMs,
   };
   try {
@@ -1175,14 +1202,16 @@ export async function opBindConversation(
     nonce = '',
     workspacePath = '',
     hostPaths = [],
+    host = '',
     configPath = '',
   }
 ) {
   const mode = windowMode || '';
+  const cleanHost = normalizeHostAdapter(host);
   const convId = mode === 'ephemeral' ? '' : normalizeConversationId(conversationId || '');
   if (mode !== 'ephemeral' && !convId) {
     throw new Error(
-      'Could not detect conversationId from ANTIGRAVITY_CONVERSATION_ID; pass --conversation explicitly or use --mode ephemeral.'
+      'Could not detect conversationId from host environment (ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / GTD_CONVERSATION_ID); pass --conversation explicitly or use --mode ephemeral.'
     );
   }
   const targetConfigPath = configPath || getConfigPath();
@@ -1210,12 +1239,21 @@ export async function opBindConversation(
       memberId: res.member?.memberId || '',
       conversationId: convId,
       windowMode: mode || res.member?.windowMode || res.subscription.routeMode,
+      ...(cleanHost ? { host: cleanHost } : {}),
       boundAt: nowMs,
     },
     nowMs
   );
   if (mode !== 'ephemeral' && convId) {
-    db.setKv('identified_window', { conversationId: convId, identifiedAt: nowMs }, nowMs);
+    db.setKv(
+      'identified_window',
+      {
+        conversationId: convId,
+        ...(cleanHost ? { host: cleanHost } : {}),
+        identifiedAt: nowMs,
+      },
+      nowMs
+    );
     setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs });
 
     const candidatePaths = Array.from(
@@ -1249,6 +1287,7 @@ export async function opBindConversation(
           localPath: detected?.localPath || '',
           hasFactoryConfig: Boolean(detected?.hasFactoryConfig),
           factoryConfigPath: detected?.factoryConfigPath || '',
+          ...(cleanHost ? { host: cleanHost } : {}),
         },
         { nowMs }
       );
@@ -1267,18 +1306,20 @@ export async function opBindConversation(
     unit: res.member?.unit || res.subscription.unit,
     windowMode: mode || res.member?.windowMode || res.subscription.routeMode,
     conversationId: convId,
+    ...(cleanHost ? { host: cleanHost } : {}),
     displaced: res.displaced || [],
   };
 }
 
 export async function opIdentifyWindow(
   db,
-  { conversationId = '', nonce = '', workspacePath = '', hostPaths = [] } = {}
+  { conversationId = '', nonce = '', workspacePath = '', hostPaths = [], host = '' } = {}
 ) {
+  const cleanHost = normalizeHostAdapter(host);
   const convId = normalizeConversationId(conversationId || '');
   if (!convId) {
     throw new Error(
-      'Could not detect conversationId from ANTIGRAVITY_CONVERSATION_ID; pass --conversation explicitly.'
+      'Could not detect conversationId from host environment (ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / GTD_CONVERSATION_ID); pass --conversation explicitly.'
     );
   }
   const now = Date.now();
@@ -1319,6 +1360,7 @@ export async function opIdentifyWindow(
       conversationId: convId,
       identifiedAt: now,
       ...(cleanNonce ? { nonce: cleanNonce } : {}),
+      ...(cleanHost ? { host: cleanHost } : {}),
     },
     now
   );
@@ -1333,6 +1375,7 @@ export async function opIdentifyWindow(
         localPath: effectiveWs?.localPath || candidatePaths[0] || '',
         hasFactoryConfig: Boolean(effectiveWs?.hasFactoryConfig),
         factoryConfigPath: effectiveWs?.factoryConfigPath || '',
+        ...(cleanHost ? { host: cleanHost } : {}),
       },
       { nowMs: now }
     );
@@ -1340,6 +1383,7 @@ export async function opIdentifyWindow(
   return {
     conversationId: convId,
     ...(cleanNonce ? { nonce: cleanNonce } : {}),
+    ...(cleanHost ? { host: cleanHost } : {}),
     ...(effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
   };
 }

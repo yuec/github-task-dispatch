@@ -17,10 +17,23 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const BIN_PATH = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
 
 function runBin(args, { dataDir, env = {}, cwd = PROJECT_ROOT } = {}) {
+  const cleanEnv = { ...process.env };
+  for (const key of [
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'GTD_CONVERSATION_ID',
+    'MCP_CONVERSATION_ID',
+    'GTD_HOST',
+  ]) {
+    if (!Object.prototype.hasOwnProperty.call(env, key)) {
+      delete cleanEnv[key];
+    }
+  }
   const stdout = execFileSync(process.execPath, [BIN_PATH, ...args], {
     cwd,
     env: {
-      ...process.env,
+      ...cleanEnv,
       ...(dataDir ? { GITHUB_TASK_DISPATCH_DATA_DIR: dataDir } : {}),
       GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh',
       ...env,
@@ -187,7 +200,7 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     assert.equal(upsertRoleRes.subscription.id, 'sub:acme__cli-repo:triage');
     assert.equal(upsertRoleRes.subscription.model, 'flash');
 
-    // 4. window identify & window bind using ANTIGRAVITY_CONVERSATION_ID and --mode ephemeral
+    // 4. window identify & window bind using multi-host env vars and --mode ephemeral
     const identifyRes = JSON.parse(
       runBin(['window', 'identify'], {
         dataDir,
@@ -195,6 +208,16 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
       })
     );
     assert.equal(identifyRes.conversationId, 'conv-cli-auto-1');
+    assert.equal(identifyRes.host, 'antigravity');
+
+    const claudeIdentifyRes = JSON.parse(
+      runBin(['window', 'identify'], {
+        dataDir,
+        env: { CLAUDE_CODE_SESSION_ID: 'claude-sess-cli-1' },
+      })
+    );
+    assert.equal(claudeIdentifyRes.conversationId, 'claude-sess-cli-1');
+    assert.equal(claudeIdentifyRes.host, 'claude-code');
 
     const bindRes = JSON.parse(
       runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
@@ -203,7 +226,18 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
       })
     );
     assert.equal(bindRes.conversationId, 'conv-cli-auto-1');
+    assert.equal(bindRes.host, 'antigravity');
     assert.equal(bindRes.windowMode, 'per-role');
+
+    const codexBindRes = JSON.parse(
+      runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder'], {
+        dataDir,
+        env: { CODEX_THREAD_ID: 'codex-thread-cli-2' },
+      })
+    );
+    assert.equal(codexBindRes.conversationId, 'codex-thread-cli-2');
+    assert.equal(codexBindRes.host, 'codex');
+    assert.equal(codexBindRes.windowMode, 'per-role');
 
     const ephRes = JSON.parse(
       runBin(['window', 'bind', '--sub', 'sub:acme__cli-repo:coder', '--mode', 'ephemeral'], {

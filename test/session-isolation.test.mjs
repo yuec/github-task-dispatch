@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
-import { normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import { loadConfig, normalizeConfig, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import {
   getIdentifyNonceResult,
@@ -94,11 +94,20 @@ function startMcpStdioClient({ dataDir, extraEnv = {}, capabilities = {}, onServ
   } else if (!Object.prototype.hasOwnProperty.call(extraEnv, 'GITHUB_TASK_DISPATCH_DATA_DIR')) {
     delete env.GITHUB_TASK_DISPATCH_DATA_DIR;
   }
-  if (!Object.prototype.hasOwnProperty.call(extraEnv, 'PLUGIN_DATA')) {
-    delete env.PLUGIN_DATA;
-  }
-  if (!Object.prototype.hasOwnProperty.call(extraEnv, 'ANTIGRAVITY_CONVERSATION_ID')) {
-    delete env.ANTIGRAVITY_CONVERSATION_ID;
+  for (const key of [
+    'PLUGIN_DATA',
+    'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_LS_ADDRESS',
+    'ANTIGRAVITY_CSRF_TOKEN',
+    'CLAUDE_CODE_SESSION_ID',
+    'CODEX_THREAD_ID',
+    'GTD_CONVERSATION_ID',
+    'MCP_CONVERSATION_ID',
+    'GTD_HOST',
+  ]) {
+    if (!Object.prototype.hasOwnProperty.call(extraEnv, key)) {
+      delete env[key];
+    }
   }
   const child = spawn(process.execPath, [serverPath], {
     env,
@@ -155,12 +164,13 @@ function startMcpStdioClient({ dataDir, extraEnv = {}, capabilities = {}, onServ
 
   return {
     async init() {
-      await rpc(1, 'initialize', {
+      const initRes = await rpc(1, 'initialize', {
         protocolVersion: '2024-11-05',
         capabilities,
         clientInfo: { name: 'session-isolation-test', version: '1.0.0' },
       });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+      return initRes;
     },
     rpc,
     async close() {
@@ -1028,7 +1038,7 @@ test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, reso
     ui.__mockAppControl.sendMessageHandler = async (msg) => {
       sentMessages.push(msg);
       const text = msg?.content?.[0]?.text || '';
-      const m = text.match(/--nonce\s+"([^"]+)"/);
+      const m = text.match(/(?:--nonce\s+|nonce=)"([^"]+)"/);
       if (m) capturedNonce = m[1];
       return { isError: false };
     };
@@ -1097,7 +1107,7 @@ test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, reso
     assert.equal(initialText.includes('conv-other'), false);
     assert.equal(sentMessages.length, 0, 'Opening aux_pane must NOT auto-send messages');
 
-    // U2: Click 识别当前对话 -> sends identify command with --nonce
+    // U2: Click 识别当前对话 -> sends host-agnostic window_handshake command with nonce
     const identifyBtn = auxMounted.findAll(
       (el) => el.tag === 'button' && auxMounted.textOf(el).includes('识别当前对话')
     )[0];
@@ -1106,7 +1116,13 @@ test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, reso
     await new Promise((r) => setTimeout(r, 20));
     auxMounted.settle();
     assert.equal(sentMessages.length, 1);
-    assert.ok(sentMessages[0].content[0].text.includes('[GitHub Task Dispatch Identify]'));
+    const identifyPrompt = sentMessages[0].content[0].text;
+    assert.ok(identifyPrompt.includes('[GitHub Task Dispatch Identify]'));
+    assert.ok(identifyPrompt.includes('window_handshake'));
+    assert.ok(identifyPrompt.includes('action="identify"'));
+    assert.equal(identifyPrompt.includes('Antigravity'), false);
+    assert.equal(identifyPrompt.includes('~/.gemini/'), false);
+    assert.equal(identifyPrompt.includes('ANTIGRAVITY_CONVERSATION_ID'), false);
     assert.ok(capturedNonce.startsWith('pane_'));
 
     // First poll returns historical identifiedWindow (before startedAt) -> must remain on gate!
@@ -1274,11 +1290,12 @@ test('Session isolation 5: P0/P1 backend + hook fixes prevent roots/list overwri
     env.cfgPath
   );
 
-  // P1-1: hooks.json matcher covers call_mcp_tool and executeWorkspaceHook rewrites Lazy MCP Arguments
+  // P1-1: hooks.json matcher covers open_task_dispatch, window_handshake, and call_mcp_tool
   const hooksJson = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'hooks.json'), 'utf8'));
   const matcherRe = new RegExp(hooksJson['workspace-factory-sync'].PreToolUse[0].matcher);
   assert.ok(matcherRe.test('call_mcp_tool'));
   assert.ok(matcherRe.test('mcp_github-task-dispatch_dispatch_open_task_dispatch'));
+  assert.ok(matcherRe.test('mcp_github-task-dispatch_dispatch_window_handshake'));
 
   const db = new DispatchDb(env.dbPath);
   const now = Date.now();
@@ -1342,6 +1359,64 @@ test('Session isolation 5: P0/P1 backend + hook fixes prevent roots/list overwri
       db: hookDb,
     });
     assert.deepEqual(otherLazyRes.hookOutput, { decision: 'allow' });
+
+    const directHandshakeRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-alpha',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'mcp_github-task-dispatch_dispatch_window_handshake',
+          args: {
+            action: 'identify',
+            nonce: 'pane_hook_direct_1',
+          },
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db: hookDb,
+    });
+    assert.deepEqual(directHandshakeRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        conversationId: 'conv-alpha',
+        workspacePath: repoADir,
+      },
+    });
+
+    const lazyHandshakeRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-alpha',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'github-task-dispatch_dispatch',
+            ToolName: 'window_handshake',
+            Arguments: {
+              action: 'bind',
+              subscriptionId: subA.id,
+              nonce: 'pane_hook_lazy_1',
+            },
+          },
+        },
+      }),
+      fallbackCwd: nonGitDir,
+      db: hookDb,
+    });
+    assert.deepEqual(lazyHandshakeRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        Arguments: {
+          action: 'bind',
+          subscriptionId: subA.id,
+          nonce: 'pane_hook_lazy_1',
+          conversationId: 'conv-alpha',
+          workspacePath: repoADir,
+        },
+      },
+    });
   } finally {
     hookDb.close();
   }
@@ -2086,6 +2161,125 @@ test('Session isolation 9: CLI ignores foreign agent-shell PLUGIN_DATA and write
     assert.equal(sc?.workspaceContext?.repo, 'acme/repo-a');
   } finally {
     await client.close();
+    env.cleanup();
+  }
+});
+
+test('Session isolation 10: cross-host window_handshake MCP tool and initialize instructions support Antigravity hooks, shell-less desktop hosts, and Antigravity fallback', async () => {
+  const env = makeTempEnv('gtd-handshake-');
+  const repoADir = path.join(env.dir, 'repo-a');
+  makeFakeGitRepo(repoADir, 'https://github.com/acme/repo-a.git');
+  const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
+  saveConfig(
+    normalizeConfig({
+      repos: [{ repo: 'acme/repo-a', alias: 'a', localPath: repoADir, enabled: true }],
+      subscriptions: [subA],
+    }),
+    env.cfgPath
+  );
+
+  // 1. Hook-injected / explicit window_handshake identify + generic shell-less desktop host flow
+  const desktopClient = startMcpStdioClient({ dataDir: env.dir });
+  try {
+    const initRes = await desktopClient.init();
+    const instructions = String(initRes?.result?.instructions || '');
+    assert.ok(instructions.includes('window_handshake'), 'initialize instructions must mention window_handshake');
+    assert.ok(instructions.includes('[GitHub Task Dispatch Identify]'));
+    assert.ok(instructions.includes('[GitHub Task Dispatch Bind]'));
+
+    // 1a. Hook-injected conversationId + workspacePath unlocks ui_get_state to acme/repo-a
+    const hookIdRes = await desktopClient.rpc(2, 'tools/call', {
+      name: 'window_handshake',
+      arguments: {
+        action: 'identify',
+        nonce: 'pane_hook_1',
+        conversationId: 'conv-hook-a',
+        workspacePath: repoADir,
+      },
+    });
+    const hookIdPayload = hookIdRes.result?.structuredContent;
+    assert.equal(hookIdPayload?.ok, true);
+    assert.equal(hookIdPayload?.action, 'identify');
+    assert.equal(hookIdPayload?.conversationId, 'conv-hook-a');
+    assert.equal(hookIdPayload?.repo, 'acme/repo-a');
+    assert.equal(hookIdPayload?.identitySource, 'explicit');
+
+    const hookStateRes = await desktopClient.rpc(3, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce: 'pane_hook_1' },
+    });
+    const hookState = hookStateRes.result?.structuredContent;
+    assert.equal(hookState?.currentConversationId, 'conv-hook-a');
+    assert.equal(hookState?.sessionRepo, 'acme/repo-a');
+    assert.equal(hookState?.identifiedSession?.nonce, 'pane_hook_1');
+
+    // 1b. Generic shell-less MCP desktop client (no conversationId, no Antigravity LS env):
+    //     identify synthesizes session:<nonce> and unlocks ui_get_state; bind reuses it!
+    const desktopIdRes = await desktopClient.rpc(4, 'tools/call', {
+      name: 'window_handshake',
+      arguments: {
+        action: 'identify',
+        nonce: 'pane_desktop_1',
+      },
+    });
+    const desktopIdPayload = desktopIdRes.result?.structuredContent;
+    assert.equal(desktopIdPayload?.ok, true);
+    assert.equal(desktopIdPayload?.conversationId, 'session:pane_desktop_1');
+    assert.equal(desktopIdPayload?.identitySource, 'nonce_session');
+    assert.equal(desktopIdPayload?.host, 'mcp');
+
+    const desktopStateRes = await desktopClient.rpc(5, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce: 'pane_desktop_1' },
+    });
+    assert.equal(desktopStateRes.result?.structuredContent?.currentConversationId, 'session:pane_desktop_1');
+
+    const desktopBindRes = await desktopClient.rpc(6, 'tools/call', {
+      name: 'window_handshake',
+      arguments: {
+        action: 'bind',
+        subscriptionId: subA.id,
+        nonce: 'pane_desktop_1',
+      },
+    });
+    const desktopBindPayload = desktopBindRes.result?.structuredContent;
+    assert.equal(desktopBindPayload?.ok, true);
+    assert.equal(desktopBindPayload?.action, 'bind');
+    assert.equal(desktopBindPayload?.conversationId, 'session:pane_desktop_1');
+    assert.equal(desktopBindPayload?.identitySource, 'nonce_lookup');
+
+    const cfgAfter = loadConfig(env.cfgPath);
+    const subAfter = cfgAfter.subscriptions.find((s) => s.id === subA.id);
+    assert.equal(subAfter?.conversationId, 'session:pane_desktop_1');
+  } finally {
+    await desktopClient.close();
+  }
+
+  // 2. Antigravity LS env present WITHOUT hook injection must return needsCliFallback: true
+  const agyMissClient = startMcpStdioClient({
+    dataDir: env.dir,
+    extraEnv: {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41999',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok-1',
+    },
+  });
+  try {
+    await agyMissClient.init();
+    const missRes = await agyMissClient.rpc(2, 'tools/call', {
+      name: 'window_handshake',
+      arguments: {
+        action: 'identify',
+        nonce: 'pane_agy_miss_1',
+      },
+    });
+    const missPayload = missRes.result?.structuredContent;
+    assert.equal(missPayload?.ok, false);
+    assert.equal(missPayload?.action, 'identify');
+    assert.equal(missPayload?.needsCliFallback, true);
+    assert.equal(missPayload?.nonce, 'pane_agy_miss_1');
+    assert.equal(Boolean(missPayload?.conversationId), false);
+  } finally {
+    await agyMissClient.close();
     env.cleanup();
   }
 });

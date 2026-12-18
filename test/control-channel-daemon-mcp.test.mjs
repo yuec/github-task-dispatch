@@ -518,12 +518,12 @@ test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, cha
 
     await client1.init();
 
-    // 1. tools/list exposes strictly the 4 minimalist MCP tools
+    // 1. tools/list exposes strictly the 5 minimalist MCP tools
     const toolsRes = await client1.rpc(2, 'tools/list', {});
     const toolNames = toolsRes.result.tools.map((t) => t.name);
     assert.deepEqual(
       [...toolNames].sort(),
-      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state']
+      ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
 
     // 2. ui_toggle_dispatch persists & clamps channelPollIntervalSec

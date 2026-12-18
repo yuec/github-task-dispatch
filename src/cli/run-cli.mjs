@@ -4,6 +4,7 @@ import { normalizeConversationId } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
 import { loadConfig } from '../shared/config.mjs';
 import {
+  detectHostConversationFromEnv,
   ensureSubscriptionLabelsSynced,
   opApplyPreset,
   opBindConversation,
@@ -106,7 +107,7 @@ const COMMAND_HELP = {
     '  status                                       Check Sidecar, gh auth, occupancies, and channel runtime',
     '  sync [--repo <owner/repo>] [--force-full]    Pull GitHub issues/PRs and evaluate dispatch rules',
     '  config update [flags]                        Update dispatchEnabled, polling intervals, and default models',
-    '  window identify [--conversation <id>]        Register current Antigravity window (auto-reads env)',
+    '  window identify [--conversation <id>]        Register current chat window (auto-reads host env)',
     '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
     '  repo list                                    List configured repositories and subscriptions',
     '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
@@ -137,8 +138,8 @@ const COMMAND_HELP = {
   ].join('\n'),
   'window': [
     'window commands:',
-    '  window identify [--conversation <id>] [--nonce <token>] [--workspace <path>]',
-    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>] [--nonce <token>] [--workspace <path>]',
+    '  window identify [--conversation <id>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
+    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
   ].join('\n'),
   'repo': [
     'repo commands:',
@@ -369,7 +370,9 @@ export async function runCli(
     case 'status': {
       data = await opStatus(db, cfg, {
         currentConversationId:
-          getStrFlag(flags, 'conversation', 'conversation-id') || env.ANTIGRAVITY_CONVERSATION_ID || '',
+          getStrFlag(flags, 'conversation', 'conversation-id') ||
+          detectHostConversationFromEnv(env).conversationId ||
+          '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
       });
@@ -428,6 +431,7 @@ export async function runCli(
 
     case 'window identify': {
       const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
+      const detectedEnv = detectHostConversationFromEnv(env);
       let convId = '';
       if (explicitConv !== undefined) {
         convId = normalizeConversationId(explicitConv);
@@ -435,13 +439,14 @@ export async function runCli(
           throw new Error(`Invalid conversationId: ${explicitConv}`);
         }
       } else {
-        convId = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+        convId = detectedEnv.conversationId;
       }
       data = await opIdentifyWindow(db, {
         conversationId: convId,
         nonce: getStrFlag(flags, 'nonce') || '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
+        host: getStrFlag(flags, 'host') || detectedEnv.host,
       });
       break;
     }
@@ -453,6 +458,7 @@ export async function runCli(
       }
       const windowMode = getStrFlag(flags, 'mode', 'window-mode') || '';
       const explicitConv = getStrFlag(flags, 'conversation', 'conversation-id');
+      const detectedEnv = detectHostConversationFromEnv(env);
       let convId = '';
       if (windowMode !== 'ephemeral') {
         if (explicitConv !== undefined) {
@@ -461,7 +467,7 @@ export async function runCli(
             throw new Error(`Invalid conversationId: ${explicitConv}`);
           }
         } else {
-          convId = normalizeConversationId(env.ANTIGRAVITY_CONVERSATION_ID || '');
+          convId = detectedEnv.conversationId;
         }
       }
       data = await opBindConversation(db, cfg, {
@@ -474,6 +480,7 @@ export async function runCli(
         nonce: getStrFlag(flags, 'nonce') || '',
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
+        host: getStrFlag(flags, 'host') || detectedEnv.host,
       });
       break;
     }
