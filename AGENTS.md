@@ -8,7 +8,7 @@
    - 同一界面避免并排堆砌过多等效入口或冗余状态标签；进行中的阻塞动作只保留一个明确主操作或等待反馈。
 
 2. **组件复用与 shadcn/ui 一致性**
-   - UI 严格复用 `src/ui/components/ui/*` 下已封装的 shadcn/ui 原语组件（`Alert`、`Badge`、`Button`、`Card`、`Dialog`、`EmptyState`、`Input`、`Item`、`Popover`、`Select`、`Separator`、`Sheet`、`Skeleton`、`Spinner`、`Tabs`、`Textarea`、`Tooltip`），禁止在业务组件中重复造轮子或手写另一套浮层/表单/列表原语。
+   - UI 严格复用 `src/ui/components/ui/*` 下已封装的 shadcn/ui 原语组件（`Alert`、`Badge`、`Button`、`Card`、`Checkbox`、`Dialog`、`EmptyState`、`Input`、`Item`、`Popover`、`Select`、`Separator`、`Sheet`、`Skeleton`、`Spinner`、`Tabs`、`Textarea`、`Tooltip`），禁止在业务组件中重复造轮子或手写另一套浮层/表单/列表原语。
    - 列表行、输入框、线程抽屉等跨视图复用的交互单元应提取为共享组件（如 `ChannelMessageShared.tsx`）。
 
 ## 2. 技术与安全边界

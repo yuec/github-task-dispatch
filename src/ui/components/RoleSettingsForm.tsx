@@ -16,6 +16,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -477,12 +478,11 @@ export function RoleSettingsForm({
 
         <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={form.rules.itemKinds.includes('issue')}
-              onChange={(e) => {
+              onCheckedChange={(checked) => {
                 const hasPr = form.rules.itemKinds.includes('pr');
-                const nextKinds: Array<'issue' | 'pr'> = e.target.checked
+                const nextKinds: Array<'issue' | 'pr'> = checked
                   ? hasPr
                     ? ['issue', 'pr']
                     : ['issue']
@@ -494,12 +494,11 @@ export function RoleSettingsForm({
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={form.rules.itemKinds.includes('pr')}
-              onChange={(e) => {
+              onCheckedChange={(checked) => {
                 const hasIssue = form.rules.itemKinds.includes('issue');
-                const nextKinds: Array<'issue' | 'pr'> = e.target.checked
+                const nextKinds: Array<'issue' | 'pr'> = checked
                   ? hasIssue
                     ? ['issue', 'pr']
                     : ['pr']
@@ -511,24 +510,22 @@ export function RoleSettingsForm({
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={Boolean(form.rules.matchAllOpen)}
-              onChange={(e) =>
-                setForm({ ...form, rules: { ...form.rules, matchAllOpen: e.target.checked } })
+              onCheckedChange={(checked) =>
+                setForm({ ...form, rules: { ...form.rules, matchAllOpen: checked } })
               }
             />
             <span>无标签全量匹配</span>
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={form.rules.allowSelfWakeMarkers}
-              onChange={(e) =>
+              onCheckedChange={(checked) =>
                 setForm({
                   ...form,
-                  rules: { ...form.rules, allowSelfWakeMarkers: e.target.checked },
+                  rules: { ...form.rules, allowSelfWakeMarkers: checked },
                 })
               }
             />
@@ -536,22 +533,20 @@ export function RoleSettingsForm({
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={form.rules.respectLeases}
-              onChange={(e) =>
-                setForm({ ...form, rules: { ...form.rules, respectLeases: e.target.checked } })
+              onCheckedChange={(checked) =>
+                setForm({ ...form, rules: { ...form.rules, respectLeases: checked } })
               }
             />
             <span>识别 factory:lease</span>
           </label>
 
           <label className="inline-flex cursor-pointer items-center gap-1.5">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={form.rules.bestOf2Enabled}
-              onChange={(e) =>
-                setForm({ ...form, rules: { ...form.rules, bestOf2Enabled: e.target.checked } })
+              onCheckedChange={(checked) =>
+                setForm({ ...form, rules: { ...form.rules, bestOf2Enabled: checked } })
               }
             />
             <span>Best-of-2 双槽调度</span>

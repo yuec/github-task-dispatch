@@ -10,6 +10,7 @@ import {
   buildRoleBindTarget,
   computeSetupProgress,
 } from '@/lib/status';
+import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 
 interface NextStepCardProps {
@@ -66,8 +67,10 @@ export function NextStepCard({
           <span>绑定中</span>
         </span>
       ) : thisWindowHasRole ? (
-        <button
+        <Button
           type="button"
+          variant="link"
+          size="inline"
           disabled={busy}
           onClick={() =>
             onOpenBindDialog(
@@ -76,13 +79,15 @@ export function NextStepCard({
                 : buildMemberBindTarget(action.sub, action.member)
             )
           }
-          className="shrink-0 cursor-pointer font-medium text-primary hover:underline disabled:opacity-50"
+          className="shrink-0"
         >
           去设置 &gt;
-        </button>
+        </Button>
       ) : (
-        <button
+        <Button
           type="button"
+          variant="link"
+          size="inline"
           disabled={busy}
           onClick={() => {
             if (action.kind === 'bind_role') {
@@ -91,10 +96,10 @@ export function NextStepCard({
               onBindMember(action.sub, action.member);
             }
           }}
-          className="shrink-0 cursor-pointer font-medium text-primary hover:underline disabled:opacity-50"
+          className="shrink-0"
         >
           绑定本窗口 &gt;
-        </button>
+        </Button>
       )}
     </div>
   );

@@ -13,6 +13,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 interface TasksViewProps {
@@ -327,57 +328,33 @@ export function TasksView({
           </div>
         ) : (
           <>
-            <div className="inline-flex items-center rounded-md bg-muted/80 p-0.5 text-[11px]">
-              {isStageMode ? (
-                <>
-                  {(
-                    [
+            <Tabs
+              value={isStageMode ? stageSeg : simpleSeg}
+              onValueChange={(v) =>
+                isStageMode
+                  ? setStageSeg(v as StageSegment)
+                  : setSimpleSeg(v as SimpleSegment)
+              }
+            >
+              <TabsList variant="pill">
+                {(isStageMode
+                  ? [
                       { key: 'all', label: `全部 ${tasks.length}` },
                       { key: 'active', label: `进行中 ${activeCount}` },
                       { key: 'blocked', label: `阻塞 ${blockedCount}` },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => setStageSeg(item.key)}
-                      className={cn(
-                        'cursor-pointer rounded-sm px-2 py-1 leading-none transition-colors',
-                        stageSeg === item.key
-                          ? 'bg-background font-medium text-foreground shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </>
-              ) : (
-                <>
-                  {(
-                    [
+                    ]
+                  : [
                       { key: 'all', label: `全部 ${tasks.length}` },
                       { key: 'issue', label: `Issue ${issueCount}` },
                       { key: 'pr', label: `PR ${prCount}` },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => setSimpleSeg(item.key)}
-                      className={cn(
-                        'cursor-pointer rounded-sm px-2 py-1 leading-none transition-colors',
-                        simpleSeg === item.key
-                          ? 'bg-background font-medium text-foreground shadow-xs'
-                          : 'text-muted-foreground hover:text-foreground'
-                      )}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </>
-              )}
-            </div>
+                    ]
+                ).map((item) => (
+                  <TabsTrigger key={item.key} value={item.key} variant="pill">
+                    {item.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+            </Tabs>
 
             <Tooltip>
               <TooltipTrigger asChild>

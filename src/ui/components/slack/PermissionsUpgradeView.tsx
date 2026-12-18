@@ -112,19 +112,21 @@ export function PermissionsUpgradeView({
                 {appIdDisplay ? `${botIdDisplay ? ' | ' : ''}App ID: ${appIdDisplay}` : ''}
               </span>
               {botIdDisplay && (
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  size="icon-xs"
                   onClick={() => void handleCopyBotId()}
                   aria-label="复制 Bot ID"
                   title="复制 Bot ID"
-                  className="inline-flex cursor-pointer items-center rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="text-muted-foreground hover:text-foreground"
                 >
                   {copiedBotId ? (
                     <Check className="h-3 w-3 text-emerald-600" />
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
-                </button>
+                </Button>
               )}
             </div>
           )}

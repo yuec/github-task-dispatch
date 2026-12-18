@@ -4,6 +4,7 @@ import type { AppState } from '@/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
   DialogContent,
@@ -287,11 +288,7 @@ export function FactoryInitDialog({
                     )}
 
                     <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <input
-                        type="checkbox"
-                        checked={overwrite}
-                        onChange={(e) => setOverwrite(e.target.checked)}
-                      />
+                      <Checkbox checked={overwrite} onCheckedChange={setOverwrite} />
                       <span>覆盖已有同名文件（默认跳过不覆盖）</span>
                     </label>
                   </div>

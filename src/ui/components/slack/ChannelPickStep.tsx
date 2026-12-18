@@ -4,6 +4,7 @@ import { splitCsv } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -268,18 +269,16 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                     key={uid}
                     className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-muted/50"
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={checked}
-                      onChange={(e) => {
-                        const nextChecked = e.target.checked;
+                      onCheckedChange={(nextChecked) => {
                         ctl.setSelectedInviteUserIds((prev) =>
                           nextChecked
                             ? Array.from(new Set([...prev, uid]))
                             : prev.filter((id) => id !== uid)
                         );
                       }}
-                      className="h-3.5 w-3.5 accent-primary"
+                      className="h-3.5 w-3.5"
                     />
                     <span className="truncate font-medium text-foreground">{label}</span>
                     <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">

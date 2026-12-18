@@ -204,7 +204,24 @@ export const Overlay = makeEl('div');
 export const Content = React.forwardRef(({ children, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onPointerDownOutside, onInteractOutside, sideOffset, align, side, position, ...props }, ref) =>
   React.createElement('div', { 'data-stub-content': '1', ...props, ref }, children)
 );
-export const Trigger = makeEl('button', { type: 'button', 'data-stub-trigger': '1' });
+export const Trigger = React.forwardRef((props, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const extraProps =
+    !props.asChild && props.value !== undefined
+      ? {
+          'data-value': props.value,
+          onClick: (e) => {
+            props.onClick?.(e);
+            ctx.onValueChange?.(props.value);
+          },
+        }
+      : {};
+  return renderSlotOrTag(
+    'button',
+    { type: 'button', 'data-stub-trigger': '1', ...props, ...extraProps },
+    ref
+  );
+});
 export const Close = makeEl('button', { type: 'button' });
 export const CollapsibleTrigger = Trigger;
 export const CollapsibleContent = Content;
@@ -550,15 +567,18 @@ export function applyHostStyleVariables() {}
   fs.writeFileSync(
     entryPath,
     `
-export { __mount, createElement } from 'react';
+export { __mount, createElement, useState } from 'react';
 export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
 export { ToastProvider, useToast } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { App } from '@/App';
+export { Checkbox } from '@/components/ui/checkbox';
 export { ConnectRepoView } from '@/components/ConnectRepoView';
+export { NextStepCard } from '@/components/NextStepCard';
 export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
 export { RepoSwitcher } from '@/components/RepoSwitcher';
 export { SessionGateView } from '@/components/SessionGateView';
+export { TasksView } from '@/components/TasksView';
 `,
     'utf8'
   );
@@ -1768,6 +1788,182 @@ test('Session isolation 7: Toaster lifts above IdentityBar (bottom-16) and caps 
       mounted.unmount();
     }
   } finally {
+    env.cleanup();
+  }
+});
+
+test('Session isolation 8: UI primitives consolidate native checkboxes, TasksView pill Tabs, and NextStepCard Button actions', async () => {
+  const env = makeTempEnv('gtd-ui-shadcn-');
+  const mounts = [];
+  const track = (m) => {
+    mounts.push(m);
+    return m;
+  };
+  try {
+    // 1. Verify zero native <input type="checkbox"> remain anywhere under src/ui
+    const uiRoot = path.join(PROJECT_ROOT, 'src', 'ui');
+    const scanTsx = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) scanTsx(p);
+        else if (ent.name.endsWith('.tsx')) {
+          const src = fs.readFileSync(p, 'utf8');
+          assert.equal(/<input[^>]*type=["']checkbox["']/.test(src), false, `Found native checkbox in ${p}`);
+        }
+      }
+    };
+    scanTsx(uiRoot);
+
+    const ui = await loadUiHarness(env.dir);
+
+    // 2. Checkbox primitive accessibility, toggle, and disabled guard
+    let disabledChanges = 0;
+    function CheckboxHarness() {
+      const [checked, setChecked] = ui.useState(false);
+      return ui.createElement(
+        'div',
+        null,
+        ui.createElement(ui.Checkbox, {
+          'aria-label': 'active-cb',
+          checked,
+          onCheckedChange: setChecked,
+        }),
+        ui.createElement(ui.Checkbox, {
+          'aria-label': 'disabled-cb',
+          checked: true,
+          disabled: true,
+          onCheckedChange: () => {
+            disabledChanges += 1;
+          },
+        })
+      );
+    }
+    const cbMounted = track(ui.__mount(CheckboxHarness, {}));
+    const activeCb = cbMounted.findAll((el) => el.props?.['aria-label'] === 'active-cb')[0];
+    const disabledCb = cbMounted.findAll((el) => el.props?.['aria-label'] === 'disabled-cb')[0];
+    assert.equal(activeCb?.props?.role, 'checkbox');
+    assert.equal(activeCb?.props?.['aria-checked'], false);
+    assert.equal(disabledCb?.props?.['aria-checked'], true);
+    cbMounted.clickElement(activeCb);
+    const activeCbAfter = cbMounted.findAll((el) => el.props?.['aria-label'] === 'active-cb')[0];
+    assert.equal(activeCbAfter?.props?.['aria-checked'], true);
+    cbMounted.clickElement(disabledCb);
+    assert.equal(disabledChanges, 0, 'Disabled Checkbox must ignore clicks');
+
+    // 3. TasksView uses shadcn Tabs (role="tablist") for pill filter switching
+    const subs = [
+      makeSub('acme/repo-a', 'Control', 'control'),
+      makeSub('acme/repo-a', 'Coder', 'worker', { rules: { allLabels: ['stage:work'] } }),
+    ];
+    const tasks = [
+      {
+        repo: 'acme/repo-a',
+        number: 101,
+        kind: 'issue',
+        title: 'Active stage issue',
+        body: '',
+        state: 'open',
+        is_draft: false,
+        is_merged: false,
+        author_login: 'octocat',
+        html_url: 'https://github.com/acme/repo-a/issues/101',
+        labels: ['stage:work'],
+        stage: 'stage:work',
+        priority: 'P1',
+        priority_rank: 1,
+        track: '',
+        is_best_of_2: false,
+        has_winner: false,
+        has_human_override: false,
+        active_leases: {},
+        updated_at_iso: new Date().toISOString(),
+        updated_at_ms: Date.now(),
+      },
+    ];
+    const tvMounted = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.TooltipProvider,
+            null,
+            ui.createElement(ui.TasksView, {
+              repo: 'acme/repo-a',
+              tasks,
+              subscriptions: subs,
+              onInspectTask: () => {},
+              onSyncNow: () => {},
+            })
+          ),
+        {}
+      )
+    );
+    const tablist = tvMounted.findAll((el) => el.props?.role === 'tablist')[0];
+    assert.ok(tablist, 'TasksView segmented filter must render shadcn TabsList (role="tablist")');
+    assert.ok(tvMounted.textOf().includes('Active stage issue'));
+    const blockedTab = tvMounted.findAll(
+      (el) => el.tag === 'button' && tvMounted.textOf(el).includes('阻塞 0')
+    )[0];
+    assert.ok(blockedTab, 'TasksView must render pill trigger 阻塞 0');
+    tvMounted.clickElement(blockedTab);
+    assert.equal(tvMounted.textOf().includes('Active stage issue'), false, 'Clicking pill TabsTrigger must filter list');
+
+    // 4. NextStepCard renders inline Button CTAs and triggers callbacks cleanly
+    let boundRoleId = '';
+    let openedTargetSubId = '';
+    const subUnbound = makeSub('acme/repo-a', 'Control', 'control', { conversationId: '' });
+    const nsBindMounted = track(
+      ui.__mount(
+        () =>
+          ui.createElement(ui.NextStepCard, {
+            subscriptions: [subUnbound],
+            dispatchEnabled: false,
+            bindingWait: null,
+            thisWindowHasRole: false,
+            onBindRole: (s) => {
+              boundRoleId = s.id;
+            },
+            onBindMember: () => {},
+            onOpenBindDialog: (t) => {
+              openedTargetSubId = t.subscriptionId;
+            },
+          }),
+        {}
+      )
+    );
+    const bindBtn = nsBindMounted.findAll(
+      (el) => el.tag === 'button' && nsBindMounted.textOf(el).includes('绑定本窗口')
+    )[0];
+    assert.ok(bindBtn);
+    nsBindMounted.clickElement(bindBtn);
+    assert.equal(boundRoleId, subUnbound.id);
+
+    const nsDialogMounted = track(
+      ui.__mount(
+        () =>
+          ui.createElement(ui.NextStepCard, {
+            subscriptions: [subUnbound],
+            dispatchEnabled: false,
+            bindingWait: null,
+            thisWindowHasRole: true,
+            onBindRole: () => {},
+            onBindMember: () => {},
+            onOpenBindDialog: (t) => {
+              openedTargetSubId = t.subscriptionId;
+            },
+          }),
+        {}
+      )
+    );
+    const settingsBtn = nsDialogMounted.findAll(
+      (el) => el.tag === 'button' && nsDialogMounted.textOf(el).includes('去设置')
+    )[0];
+    assert.ok(settingsBtn);
+    nsDialogMounted.clickElement(settingsBtn);
+    assert.equal(openedTargetSubId, subUnbound.id);
+  } finally {
+    for (const m of mounts) {
+      try { m?.unmount(); } catch {}
+    }
     env.cleanup();
   }
 });

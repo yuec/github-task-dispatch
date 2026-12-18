@@ -230,27 +230,31 @@ export function ChannelMessageRow({
               </Tooltip>
               {message.inboxStatus === 'waiting_target' &&
                 (onBindSubscription || onOpenActivity) && (
-                  <button
+                  <Button
                     type="button"
+                    variant="link"
+                    size="inline"
                     onClick={() =>
                       onBindSubscription
                         ? onBindSubscription(message.subscription_id)
                         : onOpenActivity?.()
                     }
-                    className="cursor-pointer text-[10px] font-medium text-primary hover:underline"
+                    className="text-[10px]"
                   >
                     去绑定窗口
-                  </button>
+                  </Button>
                 )}
               {(message.inboxStatus === 'failed' || message.inboxStatus === 'blocked_hop_limit') &&
                 onOpenActivity && (
-                  <button
+                  <Button
                     type="button"
+                    variant="link"
+                    size="inline"
                     onClick={() => onOpenActivity()}
-                    className="cursor-pointer text-[10px] font-medium text-primary hover:underline"
+                    className="text-[10px]"
                   >
                     去处理
-                  </button>
+                  </Button>
                 )}
             </>
           )}
@@ -492,13 +496,15 @@ export function ChannelMessageRow({
 
         {!hideThreadAction && onOpenThread && (
           <div className="flex items-center gap-2 pt-0.5">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="xs"
               onClick={() => onOpenThread(message)}
               className={cn(
-                'inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition-colors',
+                'h-auto gap-1 px-1.5 py-0.5 text-[11px] font-normal',
                 message.replyCount > 0
-                  ? 'bg-primary/8 font-medium text-primary hover:bg-primary/15'
+                  ? 'bg-primary/8 font-medium text-primary hover:bg-primary/15 hover:text-primary'
                   : 'text-muted-foreground hover:bg-muted hover:text-foreground'
               )}
             >
@@ -513,7 +519,7 @@ export function ChannelMessageRow({
               ) : (
                 <span>回复</span>
               )}
-            </button>
+            </Button>
           </div>
         )}
       </ItemContent>
@@ -894,14 +900,16 @@ export function ChannelComposer({
                   {formatFileSize(file.size)}
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="icon-xs"
                 onClick={() => removePendingFile(file.id)}
                 aria-label={`移除 ${file.name}`}
-                className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                className="text-muted-foreground hover:text-foreground"
               >
                 <X className="h-3 w-3" />
-              </button>
+              </Button>
             </div>
           ))}
         </div>
@@ -914,14 +922,16 @@ export function ChannelComposer({
             <span>
               关联任务 #{linkedIssue.number} {linkedIssue.title}
             </span>
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon-xs"
               onClick={() => setLinkedIssue(null)}
-              className="ml-0.5 cursor-pointer rounded hover:bg-primary/15"
+              className="ml-0.5 h-3.5 w-3.5 text-primary hover:bg-primary/15 hover:text-primary"
               aria-label="取消关联任务"
             >
               <X className="h-2.5 w-2.5" />
-            </button>
+            </Button>
           </Badge>
         </div>
       )}

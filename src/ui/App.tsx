@@ -1774,14 +1774,16 @@ export function App() {
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 truncate">{errorMsg}</span>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-xs"
             onClick={() => setErrorMsg('')}
             aria-label="关闭错误提示"
-            className="shrink-0 cursor-pointer rounded p-0.5 text-destructive/80 hover:bg-destructive/15"
+            className="shrink-0 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
           >
             <X className="h-3.5 w-3.5" />
-          </button>
+          </Button>
         </div>
       )}
 

@@ -21,6 +21,8 @@ export const buttonVariants = cva(
         xs: 'h-6 rounded px-2 text-[11px]',
         lg: 'h-9 rounded-md px-4',
         icon: 'h-7 w-7',
+        'icon-xs': 'h-5 w-5 rounded p-0',
+        inline: 'h-auto rounded-sm p-0 text-[11px]',
       },
     },
     defaultVariants: {
