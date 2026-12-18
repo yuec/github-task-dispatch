@@ -3770,3 +3770,645 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('M5.19: in-place Bot replacement verifies channel membership on botChanged and switchManageAccount -> applyConfig preserves Socket->Polling downgrade notice', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const socketAcct = {
+      ...makeAccount('acct-sock', {
+        appId: 'A_OLD_SOCK',
+        transportMode: 'socket',
+        accountName: 'OldSockBot',
+      }),
+      hasAppToken: true,
+      appTokenMask: 'xapp-***111',
+    };
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-sock',
+        channelId: 'C_PRIV_1',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    // 1. In-place Bot replacement (botChanged: true) calls loadTargets with subscriptionId and routes non-member to manage/channel
+    const listTargetCalls = [];
+    let channelsToReturn = [{ id: 'C_PRIV_1', name: 'ctrl-app', kind: 'private_channel', isMember: true }];
+    let ctlRef1 = null;
+
+    const mount1 = ui.__mount(
+      (props) => {
+        ctlRef1 = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [socketAcct],
+        focus: 'permissions',
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            listTargetCalls.push(args);
+            return { channels: channelsToReturn };
+          }
+          if (name === 'ui_channel_save_account') {
+            return {
+              account: {
+                ...socketAcct,
+                appId: args.appId,
+                botId: 'B_REPLACED_1',
+                accountName: 'ReplacedBot',
+                transportMode: 'polling',
+                hasAppToken: false,
+                appTokenMask: '',
+              },
+              verifyResult: { workspaceName: 'Acme', accountName: 'ReplacedBot' },
+              botChanged: true,
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await mount1.settle(20);
+    assert.equal(ctlRef1.view, 'permissions');
+    assert.equal(ctlRef1.editing, null);
+
+    channelsToReturn = [{ id: 'C_PRIV_1', name: 'ctrl-app', kind: 'public_channel', isMember: false }];
+    const priorCalls = listTargetCalls.length;
+    const savedId = await ctlRef1.handleSaveManualAccount({
+      accountRecordId: 'acct-sock',
+      appId: '',
+      botToken: 'xoxb-test-replace-bot',
+      appToken: '',
+      fromAppNotFound: true,
+    });
+    mount1.sync();
+
+    assert.equal(savedId, 'acct-sock');
+    const postSaveCalls = listTargetCalls.slice(priorCalls);
+    assert.equal(postSaveCalls.length, 1);
+    assert.equal(postSaveCalls[0].accountId, 'acct-sock');
+    assert.equal(postSaveCalls[0].subscriptionId, sub.id);
+    assert.equal(ctlRef1.view, 'manage');
+    assert.equal(ctlRef1.editing, 'channel');
+    assert.equal(ctlRef1.notice?.area, 'channel');
+    assert.match(ctlRef1.notice?.text || '', /尚未加入原频道/);
+    assert.match(ctlRef1.notice?.text || '', /已切换为 HTTP 轮询/);
+    mount1.unmount();
+
+    // 2. Socket->Polling downgrade sets pendingDowngradeNoticeRef so switchManageAccount -> applyConfig preserves downgrade notice
+    const configureCalls = [];
+    let ctlRef2 = null;
+    const mount2 = ui.__mount(
+      (props) => {
+        ctlRef2 = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [socketAcct],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels: [{ id: 'C_PRIV_1', name: 'ctrl-app', kind: 'private_channel', isMember: true }],
+            };
+          }
+          if (name === 'ui_channel_save_account') {
+            return {
+              account: {
+                ...makeAccount('acct-new-poll', {
+                  appId: 'A_NEW_POLL',
+                  transportMode: 'polling',
+                  accountName: 'NewPollBot',
+                }),
+                hasAppToken: false,
+              },
+              verifyResult: { workspaceName: 'Acme', accountName: 'NewPollBot' },
+            };
+          }
+          if (name === 'ui_channel_configure_control') {
+            configureCalls.push(args);
+            return {};
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await mount2.settle(20);
+    ctlRef2.setEditing('bot');
+    mount2.sync();
+
+    const newPollId = await ctlRef2.handleSaveManualAccount({
+      botToken: 'xoxb-test-new-poll-bot',
+    });
+    assert.equal(newPollId, 'acct-new-poll');
+
+    await ctlRef2.switchManageAccount(newPollId);
+    await mount2.settle(20);
+
+    assert.equal(configureCalls.length, 1);
+    assert.equal(configureCalls[0].humanChannel.accountId, 'acct-new-poll');
+    assert.equal(ctlRef2.editing, null);
+    assert.equal(ctlRef2.notice?.area, 'general');
+    assert.notEqual(ctlRef2.notice?.text, '已保存');
+    assert.match(ctlRef2.notice?.text || '', /已切换为 HTTP 轮询/);
+
+    // Subsequent applyConfig after pending notice consumption returns normal 已保存
+    await ctlRef2.applyConfig({ notifyOnEscalation: false });
+    mount2.sync();
+    assert.equal(ctlRef2.notice?.area, 'general');
+    assert.equal(ctlRef2.notice?.text, '已保存');
+
+    mount2.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.20: SlackChannelDialog setup Step 2 blocks 启用 for unjoined public channel, ignores occupied #ctrl-app in existingRepoPrivateTarget, labels occupied channels in Select, and forwards subscriptionId on create', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acct = makeAccount('acct-1', { accountName: 'Control' });
+    const sub = makeSub('sub:acme__app:control', {
+      repo: 'acme/app',
+      humanChannel: {
+        enabled: false,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: '',
+        channelName: '',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const createTargetCalls = [];
+
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acct],
+        focus: 'channel',
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels: [
+                {
+                  id: 'C_PRIV_OCCUPIED',
+                  name: 'ctrl-app',
+                  kind: 'private_channel',
+                  isMember: true,
+                  occupiedByRepo: 'orgA/app',
+                  occupiedBySubscriptionId: 'sub:orgA__app:control',
+                },
+                {
+                  id: 'C_PUB_UNJOINED',
+                  name: 'general',
+                  kind: 'public_channel',
+                  isMember: false,
+                },
+              ],
+            };
+          }
+          if (name === 'ui_channel_create_target') {
+            createTargetCalls.push(args);
+            return {
+              ok: true,
+              created: true,
+              reused: false,
+              channelId: 'G_NEW_CTRL_2',
+              channelName: 'ctrl-app-2',
+              kind: 'private_channel',
+              isMember: true,
+              fallbackFromName: 'ctrl-app',
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+
+    // 1. Select item labels occupied private channel with [已绑定 orgA/app], and existingRepoPrivateTarget ignores it
+    const occupiedItem = dlgMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-value'] === 'C_PRIV_OCCUPIED'
+    )[0];
+    assert.ok(occupiedItem, 'Expected SelectItem for occupied #ctrl-app');
+    assert.match(dlgMounted.textOf(occupiedItem), /#ctrl-app \(已进群\) \[已绑定 orgA\/app\]/);
+    assert.match(dlgMounted.textOf(), /旧私有频道（如 #ctrl-app）需在 Slack 执行/);
+
+    // 2. Selecting unjoined public channel populates channelId while keeping 启用 disabled (setupChannelBlocked === true)
+    const unjoinedItem = dlgMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-value'] === 'C_PUB_UNJOINED'
+    )[0];
+    assert.ok(unjoinedItem, 'Expected SelectItem for unjoined public channel');
+    dlgMounted.clickElement(unjoinedItem);
+    await dlgMounted.settle(20);
+
+    const populatedTrigger = dlgMounted.findAll(
+      (el) =>
+        el.props?.['data-stub-trigger'] === '1' &&
+        el.parent?.props?.['data-value'] === 'C_PUB_UNJOINED'
+    )[0];
+    assert.ok(populatedTrigger, 'Expected channelId populated to C_PUB_UNJOINED');
+    assert.match(dlgMounted.textOf(), /Bot 尚未加入公开频道 #general/);
+
+    const enableBtnBlocked = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.ok(enableBtnBlocked);
+    assert.equal(enableBtnBlocked.props.disabled, true);
+
+    // 3. Top card keeps offering create (not reusing occupied #ctrl-app) and handleCreatePrivateChannel forwards subscriptionId
+    const createPrivBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('启用 #ctrl-app')
+    )[0];
+    assert.ok(createPrivBtn);
+    dlgMounted.clickElement(createPrivBtn);
+    await dlgMounted.settle(20);
+
+    assert.equal(createTargetCalls.length, 1);
+    assert.equal(createTargetCalls[0].subscriptionId, sub.id);
+    assert.equal(createTargetCalls[0].accountId, 'acct-1');
+    assert.equal(createTargetCalls[0].repo, 'acme/app');
+
+    const enableBtnReady = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '启用'
+    )[0];
+    assert.equal(enableBtnReady.props.disabled, false);
+
+    dlgMounted.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.21: SlackChannelDialog Manage stagedAccountId guard blocks 完成 close, surfaces badge/warning, and 取消切换 restores saved account and clears editing state', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acctA = makeAccount('acct-a', { accountName: 'OldBot' });
+    const acctB = makeAccount('acct-b', { accountName: 'NewBot', appId: 'A_NEW_B' });
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-a',
+        channelId: 'C_OLD_PRIV',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    let closeCalls = 0;
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctA, acctB],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels:
+                args.accountId === 'acct-a'
+                  ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true }]
+                  : [{ id: 'C_OTHER', name: 'general', kind: 'public_channel', isMember: true }],
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {
+          closeCalls += 1;
+        },
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+
+    // Switch to acct-b (not in C_OLD_PRIV) -> stagedAccountId is set and editing='channel'
+    const botRowBtn = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('机器人') && typeof el.props?.onClick === 'function'
+    )[0];
+    assert.ok(botRowBtn);
+    dlgMounted.clickElement(botRowBtn);
+    const botBItem = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('NewBot') && typeof el.props?.onClick === 'function'
+    )[0];
+    assert.ok(botBItem);
+    dlgMounted.clickElement(botBItem);
+    await dlgMounted.settle(30);
+
+    const stagedText = dlgMounted.textOf();
+    assert.match(stagedText, /待选频道（未生效）/);
+    const stagedAlert = dlgMounted.findAll(
+      (el) => el.props?.role === 'alert' && dlgMounted.textOf(el).includes('取消切换')
+    )[0];
+    assert.ok(stagedAlert, 'Expected warning alert with 取消切换 button');
+    assert.match(dlgMounted.textOf(stagedAlert), /新机器人 @NewBot 尚未绑定可用频道/);
+    assert.match(stagedText, /或选择已有频道/);
+
+    // Collapse channel row first so clicking 完成 also verifies editing='channel' is re-opened/kept
+    const channelRowBtn = dlgMounted.findAll(
+      (el) =>
+        el.props?.role === 'button' &&
+        dlgMounted.textOf(el).startsWith('频道') &&
+        typeof el.props?.onClick === 'function'
+    )[0];
+    assert.ok(channelRowBtn);
+    dlgMounted.clickElement(channelRowBtn);
+    await dlgMounted.settle(10);
+    assert.equal(dlgMounted.textOf().includes('或选择已有频道'), false);
+
+    // Clicking 完成 while stagedAccountId is set does NOT close, sets errors.general, and keeps editing='channel'
+    const doneBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '完成'
+    )[0];
+    assert.ok(doneBtn);
+    dlgMounted.clickElement(doneBtn);
+    await dlgMounted.settle(20);
+
+    assert.equal(closeCalls, 0);
+    const generalAlert = dlgMounted.findAll(
+      (el) =>
+        el.props?.role === 'alert' &&
+        String(el.props?.className || '').includes('border-destructive') &&
+        dlgMounted.textOf(el).includes('新机器人尚未绑定可用频道')
+    )[0];
+    assert.ok(generalAlert, 'Expected errors.general destructive warning on 完成');
+    assert.match(dlgMounted.textOf(), /或选择已有频道/);
+
+    // Clicking 取消切换 restores OldBot (acct-a), clears stagedAccountId, clears errors.general, and closes editing row
+    const cancelSwitchBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '取消切换'
+    )[0];
+    assert.ok(cancelSwitchBtn);
+    dlgMounted.clickElement(cancelSwitchBtn);
+    await dlgMounted.settle(30);
+
+    const recoveredText = dlgMounted.textOf();
+    assert.match(recoveredText, /@OldBot（Acme）/);
+    assert.equal(recoveredText.includes('待选频道（未生效）'), false);
+    assert.equal(recoveredText.includes('取消切换'), false);
+    assert.equal(recoveredText.includes('新机器人尚未绑定可用频道'), false);
+    assert.equal(recoveredText.includes('或选择已有频道'), false);
+    assert.equal(recoveredText.includes('已连接的机器人'), false);
+
+    // Now clicking 完成 closes cleanly
+    const doneAfterCancel = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '完成'
+    )[0];
+    dlgMounted.clickElement(doneAfterCancel);
+    await dlgMounted.settle(10);
+    assert.equal(closeCalls, 1);
+    dlgMounted.unmount();
+
+    // Direct controller check for cancelStagedAccountSwitch field state
+    let ctlRef = null;
+    const ctlMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctA, acctB],
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels:
+                args.accountId === 'acct-a'
+                  ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true }]
+                  : [],
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await ctlMount.settle(20);
+    await ctlRef.switchManageAccount('acct-b');
+    ctlMount.sync();
+    assert.equal(ctlRef.stagedAccountId, 'acct-b');
+    assert.equal(ctlRef.accountId, 'acct-b');
+    assert.equal(ctlRef.editing, 'channel');
+
+    ctlRef.setError('general', '新机器人尚未绑定可用频道');
+    ctlMount.sync();
+    ctlRef.cancelStagedAccountSwitch();
+    await ctlMount.settle(20);
+
+    assert.equal(ctlRef.accountId, 'acct-a');
+    assert.equal(ctlRef.stagedAccountId, '');
+    assert.equal(ctlRef.errors.general, '');
+    assert.equal(ctlRef.editing, null);
+    ctlMount.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.22: handleDeleteAccount clears local channel state, stagedAccountId hides stale old-Bot IssueRow, and manual Bot switch rollback restores savedAcctId', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const acctDead = makeAccount('acct-a', { accountName: 'DeadOldBot', botId: 'B_DEAD', transportMode: 'socket' });
+    const acctNew = makeAccount('acct-b', { accountName: 'FreshBot', botId: 'B_NEW', transportMode: 'polling' });
+    const sub = makeSub('sub:acme__app:control', {
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-a',
+        channelId: 'C_OLD_PRIV',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    // 1. In Manage dialog with unhealthy DeadOldBot, staging acctNew hides IssueRow; 取消切换 restores it
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      {
+        subscription: sub,
+        providers: [SLACK_PROVIDER_META],
+        accounts: [acctDead, acctNew],
+        channelRuntimeStatus: {
+          'acct-a': {
+            accountId: 'acct-a',
+            provider: 'slack',
+            transportMode: 'socket',
+            status: 'error',
+            lastError: 'account_inactive',
+            connectedAt: 0,
+            lastEventAt: 0,
+            nextRetryAt: 0,
+            retryCount: 1,
+            subscriptionIds: [sub.id],
+            updatedAt: 1000,
+          },
+        },
+        callUiTool: async (name, args) => {
+          if (name === 'ui_channel_list_targets') {
+            return {
+              channels:
+                args.accountId === 'acct-a'
+                  ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true }]
+                  : [],
+            };
+          }
+          return {};
+        },
+        onStateUpdated: () => {},
+        onClose: () => {},
+        onSaved: () => {},
+      }
+    );
+    await dlgMounted.settle(20);
+    assert.match(dlgMounted.textOf(), /account_inactive/);
+
+    const botRowBtn = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('机器人') && typeof el.props?.onClick === 'function'
+    )[0];
+    dlgMounted.clickElement(botRowBtn);
+    const newBotItem = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('FreshBot') && typeof el.props?.onClick === 'function'
+    )[0];
+    dlgMounted.clickElement(newBotItem);
+    await dlgMounted.settle(30);
+
+    const stagedViewText = dlgMounted.textOf();
+    assert.match(stagedViewText, /待选频道（未生效）/);
+    assert.equal(stagedViewText.includes('account_inactive'), false);
+
+    const cancelBtn = dlgMounted.findAll(
+      (el) => el.tag === 'button' && dlgMounted.textOf(el).trim() === '取消切换'
+    )[0];
+    dlgMounted.clickElement(cancelBtn);
+    await dlgMounted.settle(30);
+    assert.match(dlgMounted.textOf(), /account_inactive/);
+    dlgMounted.unmount();
+
+    // 2. switchManageAccount rollback after handleSaveManualAccount restores savedAcctId, and handleDeleteAccount clears local channel state
+    let ctlRef = null;
+    let currentAccounts = [acctDead, acctNew];
+    let currentSub = sub;
+    const makeCtlProps = () => ({
+      subscription: currentSub,
+      providers: [SLACK_PROVIDER_META],
+      accounts: currentAccounts,
+      callUiTool: async (name, args) => {
+        if (name === 'ui_channel_save_account') {
+          return {
+            account: acctNew,
+            verifyResult: { workspaceName: 'Acme', accountName: 'FreshBot' },
+          };
+        }
+        if (name === 'ui_channel_list_targets') {
+          return {
+            channels:
+              args.accountId === 'acct-b'
+                ? [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true }]
+                : [{ id: 'C_OLD_PRIV', name: 'ctrl-app', kind: 'private_channel', isMember: true }],
+          };
+        }
+        if (name === 'ui_channel_configure_control') {
+          throw new Error('configure_failed_test');
+        }
+        if (name === 'ui_channel_delete_account') {
+          currentAccounts = currentAccounts.filter((a) => a.id !== args.accountId);
+          currentSub = {
+            ...currentSub,
+            humanChannel: { ...currentSub.humanChannel, enabled: false, accountId: '', channelId: '', channelName: '' },
+          };
+          return { removed: true, state: { config: { subscriptions: [currentSub], channelAccounts: currentAccounts } } };
+        }
+        return {};
+      },
+      onStateUpdated: () => {
+        ctlMount.update(makeCtlProps());
+      },
+      onClose: () => {},
+      onSaved: () => {},
+    });
+    const ctlMount = ui.__mount(
+      (props) => {
+        ctlRef = ui.useSlackChannelController(props);
+        return null;
+      },
+      makeCtlProps()
+    );
+    await ctlMount.settle(20);
+    assert.equal(ctlRef.accountId, 'acct-a');
+    assert.equal(ctlRef.transportMode, 'socket');
+
+    ctlRef.setCredValues({ botToken: 'xoxb-mock-manual-new' });
+    ctlMount.sync();
+    const savedNewId = await ctlRef.handleSaveManualAccount();
+    assert.equal(savedNewId, 'acct-b');
+    await ctlRef.switchManageAccount(savedNewId);
+    ctlMount.sync();
+    assert.equal(ctlRef.accountId, 'acct-a');
+    assert.equal(ctlRef.transportMode, 'socket');
+
+    // Delete acct-a (with acct-b still present -> auto-selects acct-b, clears stale channelId & returns to setup step 0)
+    await ctlRef.handleDeleteAccount('acct-a');
+    await ctlMount.settle(10);
+    assert.equal(ctlRef.channelId, '');
+    assert.equal(ctlRef.channelName, '');
+    assert.equal(ctlRef.manualChannelInput, '');
+    assert.equal(ctlRef.manualChannelConfirmed, false);
+    assert.equal(ctlRef.showManualChannel, false);
+    assert.equal(ctlRef.view, 'setup');
+    assert.equal(ctlRef.setupStep, 0);
+
+    // Delete remaining acct-b -> accountId also stays ''
+    await ctlRef.handleDeleteAccount('acct-b');
+    await ctlMount.settle(10);
+    assert.equal(ctlRef.accountId, '');
+    assert.equal(ctlRef.channelId, '');
+    ctlMount.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

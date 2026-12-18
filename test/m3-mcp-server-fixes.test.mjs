@@ -1767,3 +1767,670 @@ test('ui_channel_configure_control and ui_channel_create_slack_app distinguish c
     env.cleanup();
   }
 });
+
+test('ui_channel_save_account deduplicates by (workspaceId, botId) preserving secrets and returns botChanged on bot switch', async () => {
+  const env = makeTempEnv('gtd-m3-save-dedup-');
+  const preloadPath = path.join(env.dir, 'preload-save-dedup.mjs');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/auth.test')) {
+        const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+        const isOtherBot = auth.includes('xoxb-mock-other-bot');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['x-oauth-scopes', 'channels:read,chat:write,groups:write']]),
+          json: async () => ({
+            ok: true,
+            user_id: isOtherBot ? 'U_BOT_OTHER' : 'U_BOT_DEDUP',
+            bot_id: isOtherBot ? 'B_BOT_OTHER' : 'B_BOT_DEDUP',
+            user: isOtherBot ? 'other_bot' : 'dedup_bot',
+            team_id: 'T_DEDUP',
+            team: 'Dedup Team',
+          }),
+        };
+      }
+      if (u.includes('/bots.info')) {
+        const isOtherBot = u.includes('bot=B_BOT_OTHER');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            bot: {
+              id: isOtherBot ? 'B_BOT_OTHER' : 'B_BOT_DEDUP',
+              app_id: isOtherBot ? 'A_OTHER_2' : 'A_DEDUP_1',
+            },
+          }),
+        };
+      }
+      if (u.includes('/apps.connections.open')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, url: 'wss://wss.slack.com/dedup' }),
+        };
+      }
+      if (u.includes('/users.list')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, members: [], response_metadata: { next_cursor: '' } }),
+        };
+      }
+      if (u.includes('/users.info')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, user: { id: 'U_BOT_DEDUP', profile: {} } }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-dedup-orig',
+    provider: 'slack',
+    label: 'Dedup Team / dedup_bot',
+    appId: 'A_DEDUP_1',
+    workspaceId: 'T_DEDUP',
+    workspaceName: 'Dedup Team',
+    accountId: 'U_BOT_DEDUP',
+    botId: 'B_BOT_DEDUP',
+    accountName: 'dedup_bot',
+    installerUserId: 'U_INST_DEDUP',
+    scopes: ['channels:read', 'chat:write'],
+    transportMode: 'socket',
+    hasAppToken: true,
+    appTokenMask: 'xapp-***orig',
+    createdAt: 1700000005000,
+  }).config;
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret(
+    'acct-dedup-orig',
+    {
+      botToken: 'xoxb-mock-dedup-a',
+      appId: 'A_DEDUP_1',
+      appToken: 'xapp-mock-preserved-1',
+      clientId: 'CID_ORIG',
+      clientSecret: 'CSEC_ORIG',
+    },
+    env.secretsPath
+  );
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Save without accountRecordId for same (workspaceId, botId) deduplicates and preserves secrets & transportMode
+    const dedupRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          credentials: { botToken: 'xoxb-mock-dedup-b' },
+        },
+      },
+    });
+    assert.equal(dedupRes.result?.isError, undefined);
+    const dedupPayload = dedupRes.result?.structuredContent;
+    assert.equal(dedupPayload.deduplicated, true);
+    assert.equal(dedupPayload.botChanged, false);
+    assert.equal(dedupPayload.account.id, 'acct-dedup-orig');
+    assert.equal(dedupPayload.account.createdAt, 1700000005000);
+    assert.equal(dedupPayload.account.installerUserId, 'U_INST_DEDUP');
+    assert.equal(dedupPayload.account.transportMode, 'socket');
+    assert.equal(dedupPayload.account.hasAppToken, true);
+    assert.equal(dedupPayload.state.config.channelAccounts.length, 1);
+
+    const savedSecret = getChannelSecret('acct-dedup-orig', env.secretsPath);
+    assert.equal(savedSecret.botToken, 'xoxb-mock-dedup-b');
+    assert.equal(savedSecret.appToken, 'xapp-mock-preserved-1');
+    assert.equal(savedSecret.clientId, 'CID_ORIG');
+    assert.equal(savedSecret.clientSecret, 'CSEC_ORIG');
+
+    // 2. Updating an existing accountRecordId with a different botId returns botChanged: true
+    const switchedRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_account',
+        params: {
+          provider: 'slack',
+          accountRecordId: 'acct-dedup-orig',
+          credentials: { botToken: 'xoxb-mock-other-bot' },
+        },
+      },
+    });
+    assert.equal(switchedRes.result?.isError, undefined);
+    const switchedPayload = switchedRes.result?.structuredContent;
+    assert.equal(switchedPayload.botChanged, true);
+    assert.equal(switchedPayload.deduplicated, false);
+    assert.equal(switchedPayload.account.id, 'acct-dedup-orig');
+    assert.equal(switchedPayload.account.botId, 'B_BOT_OTHER');
+    assert.equal(switchedPayload.account.appId, 'A_OTHER_2');
+    assert.equal(switchedPayload.state.config.channelAccounts.length, 1);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('ui_channel_list_targets, ui_channel_create_target, and ui_channel_configure_control enforce occupancy, privateOnly, account check, and conflicts', async () => {
+  const env = makeTempEnv('gtd-m3-chan-isolation-');
+  const preloadPath = path.join(env.dir, 'preload-chan-isolation.mjs');
+  const createdNamesFile = path.join(env.dir, 'created-names.json');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const createdNamesFile = ${JSON.stringify(createdNamesFile)};
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('/conversations.list')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            channels: [
+              { id: 'C_ONE', name: 'ctrl-one', is_private: true, is_member: true },
+              { id: 'C_TWO', name: 'ctrl-two', is_private: true, is_member: true },
+              { id: 'C_FREE', name: 'ctrl-free', is_private: true, is_member: true },
+              { id: 'C_CTRL_APP', name: 'ctrl-app', is_private: true, is_member: true },
+              { id: 'C_PUB_JOINED', name: 'ctrl-public-test', is_private: false, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          }),
+        };
+      }
+      if (u.includes('/conversations.create')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        const prev = fs.existsSync(createdNamesFile)
+          ? JSON.parse(fs.readFileSync(createdNamesFile, 'utf8'))
+          : [];
+        prev.push(body.name);
+        fs.writeFileSync(createdNamesFile, JSON.stringify(prev));
+        if (body.name === 'ctrl-app' || body.name === 'ctrl-public-test') {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: 'name_taken' }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            channel: {
+              id: body.name === 'ctrl-app-2' ? 'G_APP_2' : 'G_PUB_2',
+              name: body.name,
+              is_private: true,
+            },
+          }),
+        };
+      }
+      if (u.includes('/conversations.invite')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (u.includes('/auth.test')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['x-oauth-scopes', 'channels:read,groups:read,groups:write,im:read,chat:write,users:read']]),
+          json: async () => ({
+            ok: true,
+            user_id: 'U_SHARED',
+            bot_id: 'B_SHARED',
+            user: 'shared_bot',
+            team_id: 'T_ISO',
+            team: 'Isolation Team',
+          }),
+        };
+      }
+      if (u.includes('/users.list')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            members: [{ id: 'U_OWNER', name: 'owner', profile: { display_name: 'Owner' } }],
+            response_metadata: { next_cursor: '' },
+          }),
+        };
+      }
+      if (u.includes('/bots.info')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, bot: { id: 'B_SHARED', icons: {} } }) };
+      }
+      if (u.includes('/users.info')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, user: { id: 'U_SHARED', profile: {} } }) };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push(
+    { repo: 'acme/one', alias: 'one', enabled: true },
+    { repo: 'acme/two', alias: 'two', enabled: true },
+    { repo: 'acme/legacy', alias: 'legacy', enabled: true },
+    { repo: 'acme/app', alias: 'app', enabled: true },
+    { repo: 'acme/public-test', alias: 'public-test', enabled: true }
+  );
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-shared',
+    provider: 'slack',
+    workspaceId: 'T_ISO',
+    workspaceName: 'Isolation Team',
+    accountId: 'U_SHARED',
+    botId: 'B_SHARED',
+    accountName: 'shared_bot',
+    installerUserId: 'U_OWNER',
+    scopes: SLACK_BOT_SCOPES,
+    transportMode: 'polling',
+  }).config;
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__one:control',
+      repo: 'acme/one',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared',
+        channelId: 'C_ONE',
+        channelName: 'ctrl-one',
+      },
+    },
+    {
+      id: 'sub:acme__two:control',
+      repo: 'acme/two',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared',
+        channelId: 'C_TWO',
+        channelName: 'ctrl-two',
+      },
+    },
+    {
+      id: 'sub:acme__legacy:control',
+      repo: 'acme/legacy',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared',
+        channelId: 'C_CTRL_APP',
+        channelName: 'ctrl-app',
+      },
+    },
+    {
+      id: 'sub:acme__app:control',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: { enabled: false },
+    },
+    {
+      id: 'sub:acme__public-test:control',
+      repo: 'acme/public-test',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: { enabled: false },
+    }
+  );
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-shared', { botToken: 'xoxb-mock-shared-1' }, env.secretsPath);
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. ui_channel_list_targets annotates other repos' channels while excluding own subscriptionId
+    const listRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_list_targets',
+        params: { accountId: 'acct-shared', subscriptionId: 'sub:acme__one:control' },
+      },
+    });
+    assert.equal(listRes.result?.isError, undefined);
+    const channels = listRes.result?.structuredContent?.channels || [];
+    const chOne = channels.find((c) => c.id === 'C_ONE');
+    const chTwo = channels.find((c) => c.id === 'C_TWO');
+    const chFree = channels.find((c) => c.id === 'C_FREE');
+    assert.equal(chOne.occupiedByRepo, undefined);
+    assert.equal(chOne.occupiedBySubscriptionId, undefined);
+    assert.equal(chTwo.occupiedByRepo, 'acme/two');
+    assert.equal(chTwo.occupiedBySubscriptionId, 'sub:acme__two:control');
+    assert.equal(chFree.occupiedByRepo, undefined);
+    assert.equal(chFree.occupiedBySubscriptionId, undefined);
+
+    // 2. ui_channel_create_target skips another repo's occupied #ctrl-app via excludeChannelIds + creates #ctrl-app-2
+    const createAppRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: {
+          accountId: 'acct-shared',
+          repo: 'acme/app',
+          subscriptionId: 'sub:acme__app:control',
+        },
+      },
+    });
+    assert.equal(createAppRes.result?.isError, undefined);
+    const createAppPayload = createAppRes.result?.structuredContent;
+    assert.equal(createAppPayload.ok, true);
+    assert.equal(createAppPayload.created, true);
+    assert.equal(createAppPayload.channelId, 'G_APP_2');
+    assert.equal(createAppPayload.channelName, 'ctrl-app-2');
+    assert.equal(createAppPayload.fallbackFromName, 'ctrl-app');
+
+    // 2b. ui_channel_create_target also passes privateOnly: true, skipping joined public #ctrl-public-test
+    const createPubRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: {
+          accountId: 'acct-shared',
+          repo: 'acme/public-test',
+          subscriptionId: 'sub:acme__public-test:control',
+        },
+      },
+    });
+    assert.equal(createPubRes.result?.isError, undefined);
+    const createPubPayload = createPubRes.result?.structuredContent;
+    assert.equal(createPubPayload.ok, true);
+    assert.equal(createPubPayload.created, true);
+    assert.equal(createPubPayload.channelId, 'G_PUB_2');
+    assert.equal(createPubPayload.channelName, 'ctrl-public-test-2');
+    assert.equal(createPubPayload.fallbackFromName, 'ctrl-public-test');
+
+    assert.deepEqual(JSON.parse(fs.readFileSync(createdNamesFile, 'utf8')), [
+      'ctrl-app',
+      'ctrl-app-2',
+      'ctrl-public-test',
+      'ctrl-public-test-2',
+    ]);
+
+    // 3. ui_channel_configure_control rejects unknown enabled Slack accountId
+    const missingAcctRes = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__app:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-does-not-exist',
+            channelId: 'C_FREE',
+          },
+        },
+      },
+    });
+    assert.equal(missingAcctRes.result?.isError, true);
+    assert.match(
+      String(missingAcctRes.result?.content?.[0]?.text || ''),
+      /未找到对应的 Slack Bot 账号/
+    );
+
+    // 4. ui_channel_configure_control returns channelConflict when binding a channel occupied by another repo
+    const conflictRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__app:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-shared',
+            channelId: 'C_TWO',
+            channelName: 'ctrl-two',
+          },
+        },
+      },
+    });
+    assert.equal(conflictRes.result?.isError, undefined);
+    const conflict = conflictRes.result?.structuredContent?.channelConflict;
+    assert.ok(conflict, 'Expected channelConflict metadata');
+    assert.equal(conflict.subscriptionId, 'sub:acme__two:control');
+    assert.equal(conflict.repo, 'acme/two');
+    assert.equal(conflict.accountId, 'acct-shared');
+    assert.equal(conflict.botId, 'B_SHARED');
+
+    // 5. Binding the dedicated #ctrl-app-2 channel succeeds without channelConflict
+    const cleanBindRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__app:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-shared',
+            channelId: 'G_APP_2',
+            channelName: 'ctrl-app-2',
+          },
+        },
+      },
+    });
+    assert.equal(cleanBindRes.result?.isError, undefined);
+    assert.equal(cleanBindRes.result?.structuredContent?.channelConflict, undefined);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and isolates teamId across workspaces', async () => {
+  const env = makeTempEnv('gtd-m3-create-cache-team-');
+  const preloadPath = path.join(env.dir, 'preload-create-cache-team.mjs');
+  const manifestCallsFile = path.join(env.dir, 'manifest-calls.json');
+
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const manifestCallsFile = ${JSON.stringify(manifestCallsFile)};
+    let seq = 0;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/apps.manifest.create')) {
+        seq += 1;
+        const body = JSON.parse(String(init?.body || '{}'));
+        const manifest = JSON.parse(String(body.manifest || '{}'));
+        const prev = fs.existsSync(manifestCallsFile)
+          ? JSON.parse(fs.readFileSync(manifestCallsFile, 'utf8'))
+          : [];
+        prev.push(manifest?.display_information?.name || '');
+        fs.writeFileSync(manifestCallsFile, JSON.stringify(prev));
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            app_id: 'A_FRESH_' + seq,
+            credentials: { client_id: 'CID_' + seq, client_secret: 'CSEC_' + seq },
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + u);
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-dead-team-a',
+    provider: 'slack',
+    workspaceId: 'T_TEAM_A',
+    accountId: 'U_DEAD_A',
+    botId: 'B_DEAD_A',
+    accountName: 'DeadCacheBot',
+    label: 'DeadCacheBot',
+    transportMode: 'polling',
+    scopes: SLACK_BOT_SCOPES,
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-healthy-team-b',
+    provider: 'slack',
+    workspaceId: 'T_TEAM_B',
+    accountId: 'U_HEALTHY_B',
+    botId: 'B_HEALTHY_B',
+    accountName: 'CrossTeamBot',
+    label: 'CrossTeamBot',
+    transportMode: 'socket',
+    hasAppToken: true,
+    scopes: SLACK_BOT_SCOPES,
+  }).config;
+  cfg.channelFactoryMeta = {
+    slack: { configured: true, teamId: 'T_TEAM_A', userId: 'U_ADMIN_A', updatedAt: Date.now() },
+  };
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-dead-team-a', { botToken: 'xoxb-mock-dead-ta' }, env.secretsPath);
+  setChannelSecret(
+    'acct-healthy-team-b',
+    { botToken: 'xoxb-mock-healthy-tb', appToken: 'xapp-mock-healthy-tb' },
+    env.secretsPath
+  );
+  setChannelSecret(
+    SLACK_APP_FACTORY_SECRET_KEY,
+    {
+      configToken: 'xoxe-1-mock-cfg-ta',
+      configRefreshToken: 'xoxe-1-mock-ref-ta',
+      expiresAt: Date.now() + 3600_000,
+      teamId: 'T_TEAM_A',
+      userId: 'U_ADMIN_A',
+    },
+    env.secretsPath
+  );
+  setChannelSecret(
+    `${SLACK_PENDING_BY_NAME_PREFIX}t_team_a:deadcachebot`,
+    {
+      appId: 'A_STALE_DEAD',
+      clientId: 'C_STALE',
+      clientSecret: 'S_STALE',
+      botName: 'DeadCacheBot',
+      teamId: 'T_TEAM_A',
+      socketMode: false,
+      redirectUri: '',
+      createdAt: Date.now(),
+    },
+    env.secretsPath
+  );
+  setChannelSecret(
+    `${SLACK_PENDING_BY_NAME_PREFIX}t_team_b:isolatedbot`,
+    {
+      appId: 'A_TEAM_B_PEND',
+      clientId: 'C_TB',
+      clientSecret: 'S_TB',
+      botName: 'IsolatedBot',
+      teamId: 'T_TEAM_B',
+      socketMode: false,
+      redirectUri: '',
+      createdAt: Date.now(),
+    },
+    env.secretsPath
+  );
+
+  const db = new DispatchDb(env.dbPath);
+  db.setKv('channel_runtime_status', {
+    'acct-dead-team-a': { status: 'error', lastError: 'account_inactive', transportMode: 'polling' },
+    'acct-healthy-team-b': { status: 'connected', lastError: '', transportMode: 'socket' },
+  });
+  db.close();
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Dead same-name Bot in T_TEAM_A bypasses stale pending cache A_STALE_DEAD
+    const deadBypassRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'DeadCacheBot', manualInstall: true },
+      },
+    });
+    assert.equal(deadBypassRes.result?.isError, undefined);
+    const deadBypassPayload = deadBypassRes.result?.structuredContent;
+    assert.equal(deadBypassPayload.duplicate, false);
+    assert.equal(deadBypassPayload.reusedPending, false);
+    assert.equal(deadBypassPayload.appId, 'A_FRESH_1');
+
+    // 2. Healthy same-name Bot in T_TEAM_B does NOT trigger duplicate in T_TEAM_A
+    const crossTeamRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'CrossTeamBot', manualInstall: true },
+      },
+    });
+    assert.equal(crossTeamRes.result?.isError, undefined);
+    const crossTeamPayload = crossTeamRes.result?.structuredContent;
+    assert.equal(crossTeamPayload.duplicate, false);
+    assert.equal(crossTeamPayload.reusedPending, false);
+    assert.equal(crossTeamPayload.appId, 'A_FRESH_2');
+
+    // 3. Pending cache from T_TEAM_B is isolated from T_TEAM_A, while T_TEAM_A caches its own new pending app
+    const isolated1 = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'IsolatedBot', manualInstall: true },
+      },
+    });
+    assert.equal(isolated1.result?.isError, undefined);
+    assert.equal(isolated1.result?.structuredContent?.duplicate, false);
+    assert.equal(isolated1.result?.structuredContent?.reusedPending, false);
+    assert.equal(isolated1.result?.structuredContent?.appId, 'A_FRESH_3');
+
+    const isolated2 = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_slack_app',
+        params: { botName: 'IsolatedBot', manualInstall: true },
+      },
+    });
+    assert.equal(isolated2.result?.isError, undefined);
+    assert.equal(isolated2.result?.structuredContent?.reusedPending, true);
+    assert.equal(isolated2.result?.structuredContent?.appId, 'A_FRESH_3');
+
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}t_team_b:isolatedbot`, env.secretsPath)?.appId,
+      'A_TEAM_B_PEND'
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(manifestCallsFile, 'utf8')), [
+      'DeadCacheBot',
+      'CrossTeamBot',
+      'IsolatedBot',
+    ]);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});

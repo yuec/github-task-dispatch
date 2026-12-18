@@ -93,10 +93,19 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
   const setupChannelBlocked = Boolean(
     !ctl.effectiveChannelId ||
       ctl.loadingTargets ||
-      (!ctl.manualChannelConfirmed && !ctl.selectedTargetObj)
+      (!ctl.manualChannelConfirmed &&
+        (!ctl.selectedTargetObj || !ctl.selectedTargetObj.isMember))
   );
 
   const handleClose = async () => {
+    if (ctl.view === 'manage' && ctl.stagedAccountId) {
+      ctl.setError(
+        'general',
+        '新机器人尚未绑定可用频道，请先在「频道」中完成绑定，或点击上方「取消切换」后再关闭。'
+      );
+      ctl.setEditing('channel');
+      return;
+    }
     if (ctl.view === 'manage' && ctl.keywordsDirty) {
       const ok = await ctl.flushPendingKeywords();
       if (!ok) return;
@@ -194,8 +203,15 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                   label={botNameDisplay}
                 />
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="truncate font-medium text-foreground">
-                    @{botNameDisplay}（{workspaceDisplay}） → {channelDisplay}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0 truncate font-medium text-foreground">
+                      @{botNameDisplay}（{workspaceDisplay}） → {channelDisplay}
+                    </div>
+                    {ctl.stagedAccountId && (
+                      <Badge variant="warning" className="shrink-0 text-[10px]">
+                        待选频道（未生效）
+                      </Badge>
+                    )}
                   </div>
                   {(botIdDisplay || ctl.selectedAccount?.appId) && (
                     <div className="flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
@@ -225,8 +241,27 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                 </div>
               </div>
 
-              {/* Single Top Issue or Healthy Test Row */}
-              <IssueRow ctl={ctl} />
+              {ctl.stagedAccountId && (
+                <Alert variant="warning">
+                  <AlertCircle />
+                  <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 flex-1">
+                      新机器人 @{botNameDisplay} 尚未绑定可用频道，当前仍保持旧配置生效。请在下方邀请进群、新建或选择频道。
+                    </span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => ctl.cancelStagedAccountSwitch()}
+                    >
+                      取消切换
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {/* Single Top Issue or Healthy Test Row (hidden while staging a new Bot) */}
+              {!ctl.stagedAccountId && <IssueRow ctl={ctl} />}
 
               {ctl.oauthWaiting &&
                 !ctl.oauthStatus?.existingAccountRecordId &&

@@ -48,6 +48,8 @@ export interface ChannelTarget {
   isMember: boolean;
   userId?: string;
   memberCount?: number;
+  occupiedByRepo?: string;
+  occupiedBySubscriptionId?: string;
 }
 
 export interface ChannelAccountConfig {

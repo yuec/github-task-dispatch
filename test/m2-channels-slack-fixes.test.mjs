@@ -9,6 +9,7 @@ import {
   SLACK_APP_FACTORY_LOCK_KEY,
   SLACK_APP_FACTORY_SECRET_KEY,
   SLACK_BOT_SCOPES,
+  SLACK_PENDING_BY_NAME_PREFIX,
   createChannelDispatchCoordinator,
   createSlackBotApp,
   createSlackOAuthSessionManager,
@@ -18,6 +19,7 @@ import {
   drainChannelInbox,
   ensureFreshSlackConfigToken,
   fetchSlackAvatarDataUrl,
+  findDuplicateSlackAccount,
   getAvatarCacheDir,
   getChannelSecret,
   loadChannelSecrets,
@@ -30,7 +32,12 @@ import {
   slackAdapter,
   slackApiCall,
 } from '../src/shared/channels/index.mjs';
-import { createDefaultConfig, upsertChannelAccount } from '../src/shared/config.mjs';
+import {
+  createDefaultConfig,
+  findMatchingChannelAccount,
+  removeChannelAccount,
+  upsertChannelAccount,
+} from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 
 const SAMPLE_PNG_BUFFER = Buffer.from(
@@ -1581,5 +1588,543 @@ test('slackAdapter.ensurePrivateChannel autoSuffixOnNameTaken resolves invisible
     assert.equal(res.slackError, 'name_taken');
     assert.equal(res.channelName, 'ctrl-app');
     assert.equal(res.suggestedChannelName, 'ctrl-app-4');
+  }
+});
+
+test('findMatchingChannelAccount & upsertChannelAccount deduplicate by (workspaceId, botId) or (workspaceId, appId) fallback while isolating workspaces', () => {
+  let cfg = createDefaultConfig();
+
+  const first = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:orig',
+    provider: 'slack',
+    label: 'Workspace A / CtrlBot',
+    workspaceId: 'T_WS_A',
+    workspaceName: 'Workspace A',
+    botId: 'B_BOT_1',
+    appId: 'A_APP_1',
+    accountId: 'U_BOT_1',
+    accountName: 'CtrlBot',
+    installerUserId: 'U_INST_1',
+    tokenMask: 'xoxb-***one',
+    createdAt: 1700000001000,
+    updatedAt: 1700000001000,
+  });
+  assert.equal(first.deduplicated, false);
+  cfg = first.config;
+
+  // Match by (workspaceId, botId) even when appId differs
+  assert.equal(
+    findMatchingChannelAccount(cfg, {
+      provider: 'slack',
+      workspaceId: 'T_WS_A',
+      botId: 'B_BOT_1',
+      appId: 'A_DIFFERENT',
+    })?.id,
+    'chacct:slack:orig'
+  );
+
+  // Fall back to (workspaceId, appId) only when botId is empty
+  assert.equal(
+    findMatchingChannelAccount(cfg, {
+      provider: 'slack',
+      workspaceId: 'T_WS_A',
+      botId: '',
+      appId: 'A_APP_1',
+    })?.id,
+    'chacct:slack:orig'
+  );
+  assert.equal(
+    findMatchingChannelAccount(cfg, {
+      provider: 'slack',
+      workspaceId: 'T_WS_A',
+      botId: 'B_DIFFERENT',
+      appId: 'A_APP_1',
+    }),
+    null
+  );
+
+  // Different workspaceId does NOT match or deduplicate
+  assert.equal(
+    findMatchingChannelAccount(cfg, {
+      provider: 'slack',
+      workspaceId: 'T_WS_B',
+      botId: 'B_BOT_1',
+      appId: 'A_APP_1',
+    }),
+    null
+  );
+
+  // Re-upserting with a new random id deduplicates by (workspaceId, botId) and preserves id, createdAt, installerUserId
+  const dedupByBot = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:dup_bot',
+    provider: 'slack',
+    label: 'Workspace A / CtrlBot Renamed',
+    workspaceId: 'T_WS_A',
+    workspaceName: 'Workspace A',
+    botId: 'B_BOT_1',
+    appId: 'A_APP_1',
+    accountId: 'U_BOT_1',
+    accountName: 'CtrlBotUpdated',
+    tokenMask: 'xoxb-***two',
+    createdAt: 1799999999000,
+  });
+  assert.equal(dedupByBot.deduplicated, true);
+  assert.equal(dedupByBot.account.id, 'chacct:slack:orig');
+  assert.equal(dedupByBot.account.createdAt, 1700000001000);
+  assert.equal(dedupByBot.account.installerUserId, 'U_INST_1');
+  assert.equal(dedupByBot.account.accountName, 'CtrlBotUpdated');
+  assert.equal(dedupByBot.config.channelAccounts.length, 1);
+  cfg = dedupByBot.config;
+
+  // Empty botId falls back to (workspaceId, appId) deduplication
+  const seedAppOnly = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:app_only',
+    provider: 'slack',
+    workspaceId: 'T_WS_A',
+    botId: '',
+    appId: 'A_APP_ONLY',
+    accountId: 'U_APP_ONLY',
+    accountName: 'AppOnlyBot',
+    installerUserId: 'U_INST_2',
+    createdAt: 1700000002000,
+  });
+  assert.equal(seedAppOnly.deduplicated, false);
+  cfg = seedAppOnly.config;
+
+  const dedupByApp = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:app_only_dup',
+    provider: 'slack',
+    workspaceId: 'T_WS_A',
+    botId: '',
+    appId: 'A_APP_ONLY',
+    accountId: 'U_APP_ONLY',
+    accountName: 'AppOnlyBotV2',
+    createdAt: 1799999999500,
+  });
+  assert.equal(dedupByApp.deduplicated, true);
+  assert.equal(dedupByApp.account.id, 'chacct:slack:app_only');
+  assert.equal(dedupByApp.account.createdAt, 1700000002000);
+  assert.equal(dedupByApp.account.installerUserId, 'U_INST_2');
+  assert.equal(dedupByApp.config.channelAccounts.length, 2);
+  cfg = dedupByApp.config;
+
+  // Same botId + appId in a different workspace creates a distinct account
+  const otherWs = upsertChannelAccount(cfg, {
+    id: 'chacct:slack:ws_b',
+    provider: 'slack',
+    workspaceId: 'T_WS_B',
+    botId: 'B_BOT_1',
+    appId: 'A_APP_1',
+    accountId: 'U_BOT_B',
+    accountName: 'CtrlBot',
+    installerUserId: 'U_INST_B',
+  });
+  assert.equal(otherWs.deduplicated, false);
+  assert.equal(otherWs.account.id, 'chacct:slack:ws_b');
+  assert.equal(otherWs.config.channelAccounts.length, 3);
+});
+
+test('removeChannelAccount disables humanChannel and clears accountId, channelId, and channelName on linked subscriptions', () => {
+  let cfg = createDefaultConfig();
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-remove-1',
+    provider: 'slack',
+    workspaceId: 'T_RM',
+    botId: 'B_RM_1',
+    accountName: 'RemoveBot',
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-keep-2',
+    provider: 'slack',
+    workspaceId: 'T_RM',
+    botId: 'B_RM_2',
+    accountName: 'KeepBot',
+  }).config;
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__rm1:control',
+      repo: 'acme/rm1',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-remove-1',
+        channelId: 'C_RM_1',
+        channelName: 'ctrl-rm1',
+        triggerMode: 'mention',
+      },
+    },
+    {
+      id: 'sub:acme__keep2:control',
+      repo: 'acme/keep2',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-keep-2',
+        channelId: 'C_KEEP_2',
+        channelName: 'ctrl-keep2',
+        triggerMode: 'all',
+      },
+    }
+  );
+
+  const { config: nextCfg, removed } = removeChannelAccount(cfg, 'acct-remove-1');
+  assert.equal(removed, true);
+  assert.deepEqual(
+    nextCfg.channelAccounts.map((a) => a.id),
+    ['acct-keep-2']
+  );
+
+  const clearedSub = nextCfg.subscriptions.find((s) => s.id === 'sub:acme__rm1:control');
+  assert.equal(clearedSub.humanChannel.enabled, false);
+  assert.equal(clearedSub.humanChannel.accountId, '');
+  assert.equal(clearedSub.humanChannel.channelId, '');
+  assert.equal(clearedSub.humanChannel.channelName, '');
+  assert.equal(clearedSub.humanChannel.provider, 'slack');
+  assert.equal(clearedSub.humanChannel.triggerMode, 'mention');
+
+  const untouchedSub = nextCfg.subscriptions.find((s) => s.id === 'sub:acme__keep2:control');
+  assert.equal(untouchedSub.humanChannel.enabled, true);
+  assert.equal(untouchedSub.humanChannel.accountId, 'acct-keep-2');
+  assert.equal(untouchedSub.humanChannel.channelId, 'C_KEEP_2');
+  assert.equal(untouchedSub.humanChannel.channelName, 'ctrl-keep2');
+});
+
+test('findDuplicateSlackAccount ignores other workspaces and createSlackBotApp scopes pending cache by teamId with bypassPendingCache', async () => {
+  let cfg = createDefaultConfig();
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-other-ws',
+    provider: 'slack',
+    workspaceId: 'T_OTHER_WS',
+    accountName: 'SameNamedBot',
+    label: 'Other / SameNamedBot',
+    botId: 'B_OTHER_WS',
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-mine-ws',
+    provider: 'slack',
+    workspaceId: 'T_MY_WS',
+    accountName: 'MineOnlyBot',
+    label: 'Mine / MineOnlyBot',
+    botId: 'B_MINE_WS',
+  }).config;
+
+  assert.equal(findDuplicateSlackAccount(cfg, 'SameNamedBot', { workspaceId: 'T_MY_WS' }), null);
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'SameNamedBot', { workspaceId: 'T_OTHER_WS' })?.id,
+    'acct-other-ws'
+  );
+  assert.equal(
+    findDuplicateSlackAccount(cfg, 'MineOnlyBot', { workspaceId: 'T_MY_WS' })?.id,
+    'acct-mine-ws'
+  );
+  assert.equal(findDuplicateSlackAccount(cfg, 'SameNamedBot')?.id, 'acct-other-ws');
+
+  const env = makeTempEnv('gtd-m2-pending-team-');
+  try {
+    setChannelSecret(
+      SLACK_APP_FACTORY_SECRET_KEY,
+      {
+        configToken: 'xoxe-1-mock-cfg-team',
+        configRefreshToken: 'xoxe-1-mock-ref-team',
+        expiresAt: Date.now() + 3600_000,
+      },
+      env.secretsPath
+    );
+
+    let seq = 0;
+    const mockFetch = async (url) => {
+      if (String(url).endsWith('/apps.manifest.create')) {
+        seq += 1;
+        return makeSlackResponse({
+          ok: true,
+          app_id: `A_SCOPED_${seq}`,
+          credentials: { client_id: `CID_${seq}`, client_secret: `CSEC_${seq}` },
+          oauth_authorize_url: `https://slack.com/oauth/v2/authorize?client_id=CID_${seq}`,
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const appA1 = await createSlackBotApp({
+      db: env.db,
+      botName: 'TeamScopeBot',
+      teamId: 'T_ALPHA',
+      secretsPath: env.secretsPath,
+      fetchFn: mockFetch,
+    });
+    assert.equal(appA1.reusedPending, false);
+    assert.equal(appA1.appId, 'A_SCOPED_1');
+    assert.equal(seq, 1);
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}t_alpha:teamscopebot`, env.secretsPath)?.appId,
+      'A_SCOPED_1'
+    );
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}teamscopebot`, env.secretsPath),
+      null
+    );
+
+    // Same teamId reuses cached pending app
+    const appA2 = await createSlackBotApp({
+      db: env.db,
+      botName: 'TeamScopeBot',
+      teamId: 'T_ALPHA',
+      secretsPath: env.secretsPath,
+      fetchFn: mockFetch,
+    });
+    assert.equal(appA2.reusedPending, true);
+    assert.equal(appA2.appId, 'A_SCOPED_1');
+    assert.equal(seq, 1);
+
+    // Different teamId is isolated and creates its own pending app
+    const appB1 = await createSlackBotApp({
+      db: env.db,
+      botName: 'TeamScopeBot',
+      teamId: 'T_BETA',
+      secretsPath: env.secretsPath,
+      fetchFn: mockFetch,
+    });
+    assert.equal(appB1.reusedPending, false);
+    assert.equal(appB1.appId, 'A_SCOPED_2');
+    assert.equal(seq, 2);
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}t_beta:teamscopebot`, env.secretsPath)?.appId,
+      'A_SCOPED_2'
+    );
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}t_alpha:teamscopebot`, env.secretsPath)?.appId,
+      'A_SCOPED_1'
+    );
+
+    // bypassPendingCache: true skips existing teamId cache and creates a fresh app
+    const appA3 = await createSlackBotApp({
+      db: env.db,
+      botName: 'TeamScopeBot',
+      teamId: 'T_ALPHA',
+      bypassPendingCache: true,
+      secretsPath: env.secretsPath,
+      fetchFn: mockFetch,
+    });
+    assert.equal(appA3.reusedPending, false);
+    assert.equal(appA3.appId, 'A_SCOPED_3');
+    assert.equal(seq, 3);
+    assert.equal(
+      getChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}t_alpha:teamscopebot`, env.secretsPath)?.appId,
+      'A_SCOPED_3'
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('slackAdapter.ensurePrivateChannel skips excludeChannelIds (exact & suffixed) and skips unjoined/joined public channels under privateOnly', async () => {
+  const creds = { botToken: 'xoxb-mock-privonly' };
+
+  // (a) Exact match ctrl-app in excludeChannelIds -> skips C_OCC_1 and creates ctrl-app-2
+  {
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      excludeChannelIds: ['C_OCC_1'],
+      privateOnly: true,
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'C_OCC_1', name: 'ctrl-app', is_private: true, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          if (body.name === 'ctrl-app') {
+            return makeSlackResponse({ ok: false, error: 'name_taken' });
+          }
+          return makeSlackResponse({
+            ok: true,
+            channel: { id: 'G_NEW_2', name: body.name, is_private: true },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-2']);
+    assert.equal(res.ok, true);
+    assert.equal(res.created, true);
+    assert.equal(res.reused, false);
+    assert.equal(res.channelId, 'G_NEW_2');
+    assert.equal(res.channelName, 'ctrl-app-2');
+    assert.equal(res.fallbackFromName, 'ctrl-app');
+  }
+
+  // (b) Both ctrl-app and suffixed ctrl-app-2 in excludeChannelIds -> skips both and creates ctrl-app-3 (or reuses unexcluded ctrl-app-3)
+  {
+    const createdNames = [];
+    const resCreate3 = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      excludeChannelIds: ['C_OCC_1', 'C_OCC_2'],
+      privateOnly: true,
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'C_OCC_1', name: 'ctrl-app', is_private: true, is_member: true },
+              { id: 'C_OCC_2', name: 'ctrl-app-2', is_private: true, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          if (body.name === 'ctrl-app') {
+            return makeSlackResponse({ ok: false, error: 'name_taken' });
+          }
+          return makeSlackResponse({
+            ok: true,
+            channel: { id: 'G_NEW_3', name: body.name, is_private: true },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-3']);
+    assert.equal(resCreate3.channelId, 'G_NEW_3');
+    assert.equal(resCreate3.channelName, 'ctrl-app-3');
+    assert.equal(resCreate3.fallbackFromName, 'ctrl-app');
+
+    // When unexcluded private ctrl-app-3 IS visible, reuse G_FREE_3 instead of reusing excluded ctrl-app-2
+    const createdOnReuse = [];
+    const resReuse3 = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      excludeChannelIds: ['C_OCC_1', 'C_OCC_2'],
+      privateOnly: true,
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'C_OCC_1', name: 'ctrl-app', is_private: true, is_member: true },
+              { id: 'C_OCC_2', name: 'ctrl-app-2', is_private: true, is_member: true },
+              { id: 'G_FREE_3', name: 'ctrl-app-3', is_private: true, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdOnReuse.push(body.name);
+          return makeSlackResponse({ ok: false, error: 'name_taken' });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdOnReuse, ['ctrl-app']);
+    assert.equal(resReuse3.reused, true);
+    assert.equal(resReuse3.created, false);
+    assert.equal(resReuse3.channelId, 'G_FREE_3');
+    assert.equal(resReuse3.channelName, 'ctrl-app-3');
+  }
+
+  // (c) Unjoined public channel skipped under privateOnly: true -> never joins, auto-suffixes to -2
+  {
+    let joinCalled = false;
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      privateOnly: true,
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'C_PUB_UNJOINED', name: 'ctrl-app', is_private: false, is_member: false },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.join')) {
+          joinCalled = true;
+          return makeSlackResponse({ ok: true, channel: { id: 'C_PUB_UNJOINED' } });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          if (body.name === 'ctrl-app') {
+            return makeSlackResponse({ ok: false, error: 'name_taken' });
+          }
+          return makeSlackResponse({
+            ok: true,
+            channel: { id: 'G_PRIV_FROM_UNJOINED', name: body.name, is_private: true },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.equal(joinCalled, false);
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-2']);
+    assert.equal(res.channelId, 'G_PRIV_FROM_UNJOINED');
+    assert.equal(res.channelName, 'ctrl-app-2');
+    assert.equal(res.kind, 'private_channel');
+    assert.equal(res.fallbackFromName, 'ctrl-app');
+  }
+
+  // (d) Joined public channel skipped under privateOnly: true -> auto-suffixes to -2 (and skips public -2 if present)
+  {
+    const createdNames = [];
+    const res = await slackAdapter.ensurePrivateChannel(creds, {
+      repo: 'acme/app',
+      privateOnly: true,
+      autoSuffixOnNameTaken: true,
+      fetchFn: async (url, init) => {
+        const u = new URL(String(url));
+        if (u.pathname.endsWith('/conversations.list')) {
+          return makeSlackResponse({
+            ok: true,
+            channels: [
+              { id: 'C_PUB_JOINED', name: 'ctrl-app', is_private: false, is_member: true },
+            ],
+            response_metadata: { next_cursor: '' },
+          });
+        }
+        if (u.pathname.endsWith('/conversations.create')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          createdNames.push(body.name);
+          if (body.name === 'ctrl-app') {
+            return makeSlackResponse({ ok: false, error: 'name_taken' });
+          }
+          return makeSlackResponse({
+            ok: true,
+            channel: { id: 'G_PRIV_FROM_JOINED', name: body.name, is_private: true },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(createdNames, ['ctrl-app', 'ctrl-app-2']);
+    assert.equal(res.channelId, 'G_PRIV_FROM_JOINED');
+    assert.equal(res.channelName, 'ctrl-app-2');
+    assert.equal(res.kind, 'private_channel');
+    assert.equal(res.fallbackFromName, 'ctrl-app');
   }
 });

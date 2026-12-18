@@ -234,6 +234,7 @@ export function useSlackChannelController({
   const targetsGenRef = React.useRef<number>(0);
   const applyQueueRef = React.useRef<Promise<any>>(Promise.resolve());
   const pendingApplyCountRef = React.useRef(0);
+  const pendingDowngradeNoticeRef = React.useRef<string>('');
 
   React.useEffect(() => {
     const sub = subscriptionRef.current;
@@ -270,6 +271,7 @@ export function useSlackChannelController({
       setManualInviteUserIdsInput('');
       setCreateTargetScopeMissing('');
       setJoinTargetScopeMissing('');
+      pendingDowngradeNoticeRef.current = '';
       setErrors(EMPTY_ERRORS);
       setNotice(null);
       return;
@@ -365,6 +367,7 @@ export function useSlackChannelController({
     setManualInviteUserIdsInput('');
     setCreateTargetScopeMissing('');
     setJoinTargetScopeMissing('');
+    pendingDowngradeNoticeRef.current = '';
     setErrors(EMPTY_ERRORS);
     setNotice(null);
   }, [subscriptionId]);
@@ -417,7 +420,10 @@ export function useSlackChannelController({
       targetsLoadedForAccountRef.current = '';
       const promise = (async () => {
         try {
-          const res = await callUiTool('ui_channel_list_targets', { accountId: acctId });
+          const res = await callUiTool('ui_channel_list_targets', {
+            accountId: acctId,
+            ...(subscriptionRef.current?.id ? { subscriptionId: subscriptionRef.current.id } : {}),
+          });
           if (res?.state) onStateUpdated(res.state);
           const list: ChannelTarget[] = Array.isArray(res?.channels) ? res.channels : [];
           if (reqGen === targetsGenRef.current && accountIdRef.current === acctId) {
@@ -620,7 +626,13 @@ export function useSlackChannelController({
           setStagedAccountId('');
           stagedAccountIdRef.current = '';
         }
-        showNotice('general', '已保存');
+        const downgradeMsg = pendingDowngradeNoticeRef.current;
+        if (downgradeMsg) {
+          pendingDowngradeNoticeRef.current = '';
+          showNotice('general', downgradeMsg);
+        } else {
+          showNotice('general', '已保存');
+        }
         return true;
       } catch (err: any) {
         if (overrides.accountId !== undefined) {
@@ -704,8 +716,14 @@ export function useSlackChannelController({
       return;
     }
 
-    const prevAccountId = accountIdRef.current;
-    const prevTransportMode = transportMode;
+    const prevAccountId =
+      savedAcctId && savedAcctId !== nextAcctId ? savedAcctId : accountIdRef.current;
+    const prevAccountObj = providerAccounts.find((a) => a.id === prevAccountId) || null;
+    const prevTransportMode: 'polling' | 'socket' = prevAccountObj
+      ? prevAccountObj.transportMode === 'socket'
+        ? 'socket'
+        : 'polling'
+      : transportMode;
     handleSelectExistingAccount(nextAcctId);
 
     const loaded = await loadTargets(nextAcctId, { force: true });
@@ -738,6 +756,17 @@ export function useSlackChannelController({
       stagedAccountIdRef.current = nextAcctId;
     }
     setEditing('channel');
+  };
+
+  const cancelStagedAccountSwitch = () => {
+    const savedAcctId = subscriptionRef.current?.humanChannel?.accountId || '';
+    setStagedAccountId('');
+    stagedAccountIdRef.current = '';
+    if (savedAcctId) {
+      handleSelectExistingAccount(savedAcctId);
+    }
+    setError('general', '');
+    setEditing(null);
   };
 
   const resolveActiveFeedbackArea = (): SlackErrorArea => {
@@ -929,11 +958,31 @@ export function useSlackChannelController({
         setPendingInviteChannelName('');
         setPendingInviteIsDefault(false);
         const baseNotice = `已连接: ${res?.verifyResult?.workspaceName || 'Slack'} (${res?.verifyResult?.accountName || ''})`;
-        const finalNotice =
-          wasSocketBefore && savedMode === 'polling'
-            ? `${baseNotice}；已切换为 HTTP 轮询（如需恢复 Socket Mode，请在「高级」填写新 App 的 xapp-...）`
-            : baseNotice;
-        showNotice(targetArea, finalNotice);
+        const downgradeSuffix =
+          '；已切换为 HTTP 轮询（如需恢复 Socket Mode，请在「高级」填写新 App 的 xapp-...）';
+        const isDowngraded = wasSocketBefore && savedMode === 'polling';
+        const finalNotice = isDowngraded ? `${baseNotice}${downgradeSuffix}` : baseNotice;
+        pendingDowngradeNoticeRef.current = isDowngraded ? finalNotice : '';
+
+        let handledBotChangedChannel = false;
+        if (overrides?.accountRecordId && res?.botChanged === true && channelIdRef.current.trim()) {
+          const curChId = channelIdRef.current.trim();
+          const loaded = await loadTargets(newAcctId, { force: true });
+          const matched = loaded.find((t) => t.id === curChId) || null;
+          if (!matched || !matched.isMember) {
+            setView('manage');
+            setEditing('channel');
+            const channelNotice =
+              `新 Bot 已接入，但尚未加入原频道 #${channelNameRef.current || curChId}，请邀请该 Bot 或切换/新建频道` +
+              (isDowngraded ? downgradeSuffix : '');
+            showNotice('channel', channelNotice);
+            pendingDowngradeNoticeRef.current = '';
+            handledBotChangedChannel = true;
+          }
+        }
+        if (!handledBotChangedChannel) {
+          showNotice(targetArea, finalNotice);
+        }
       }
       return newAcctId;
     } catch (err: any) {
@@ -949,7 +998,7 @@ export function useSlackChannelController({
     try {
       const res = await callUiTool('ui_channel_delete_account', { accountId: targetAcctId });
       if (res?.state) onStateUpdated(res.state);
-      if (accountId === targetAcctId) {
+      if (accountIdRef.current === targetAcctId) {
         setAccountId('');
         accountIdRef.current = '';
         setStagedAccountId('');
@@ -958,6 +1007,15 @@ export function useSlackChannelController({
         targetsRef.current = [];
         setTargetsLoadedForAccount('');
         targetsLoadedForAccountRef.current = '';
+        setChannelId('');
+        channelIdRef.current = '';
+        setChannelName('');
+        channelNameRef.current = '';
+        setManualChannelInput('');
+        manualChannelInputRef.current = '';
+        setManualChannelConfirmed(false);
+        setShowManualChannel(false);
+        showManualChannelRef.current = false;
         if (viewRef.current === 'manage') {
           setView('setup');
           setSetupStep(0);
@@ -1485,6 +1543,7 @@ export function useSlackChannelController({
       const res = await callUiTool('ui_channel_create_target', {
         accountId,
         repo: sub.repo,
+        ...(sub.id ? { subscriptionId: sub.id } : {}),
         ...(requestedName ? { channelName: requestedName } : {}),
         ...(opts.inviteUserIds ? { inviteUserIds: opts.inviteUserIds } : {}),
         ...(opts.skipInvite ? { skipInvite: true } : {}),
@@ -1985,6 +2044,7 @@ export function useSlackChannelController({
     handleCheckInvisibleChannel,
     handleSelectExistingAccount,
     switchManageAccount,
+    cancelStagedAccountSwitch,
     handleSaveManualAccount,
     handleDeleteAccount,
     handleSaveAppFactory,

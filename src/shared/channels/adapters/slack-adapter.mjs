@@ -1010,6 +1010,8 @@ export const slackAdapter = {
       botUserId = '',
       autoSuffixOnNameTaken = false,
       maxAutoSuffixAttempts = 10,
+      excludeChannelIds = [],
+      privateOnly = false,
       fetchFn,
       sleepFn,
     } = {}
@@ -1019,6 +1021,11 @@ export const slackAdapter = {
       throw new Error('Slack Bot Token 不能为空');
     }
 
+    const excludedIds = new Set(
+      (Array.isArray(excludeChannelIds) ? excludeChannelIds : [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    );
     const targetName = normalizeSlackControlChannelName(channelName || repo);
     const visibleChannelNames = new Set();
     const visibleChannelsByName = new Map();
@@ -1071,6 +1078,7 @@ export const slackAdapter = {
       let bestNum = Infinity;
       for (const [cname, c] of visibleChannelsByName.entries()) {
         if (!c?.is_private || !c?.is_member) continue;
+        if (excludedIds.has(String(c?.id || '').trim())) continue;
         const match = cname.match(re);
         if (!match) continue;
         const num = Number(match[1]);
@@ -1121,7 +1129,13 @@ export const slackAdapter = {
       }
     };
 
-    const isReusableVisibleChannel = (c) => Boolean(c && (!c.is_private || c.is_member));
+    const isReusableVisibleChannel = (c) =>
+      Boolean(
+        c &&
+          c.id &&
+          !excludedIds.has(String(c.id).trim()) &&
+          (privateOnly ? c.is_private && c.is_member : !c.is_private || c.is_member)
+      );
 
     let channelId = '';
     let resolvedName = targetName;

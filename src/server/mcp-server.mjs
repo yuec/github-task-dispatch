@@ -41,6 +41,7 @@ import {
 } from '../shared/channels/index.mjs';
 import {
   bindConversation,
+  findMatchingChannelAccount,
   loadConfig,
   normalizeConversationId,
   normalizeHumanChannelConfig,
@@ -93,6 +94,59 @@ const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://task-dispatch/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
+function collectOccupiedChannelBindings(cfg, { accountId = '', excludeSubscriptionId = '' } = {}) {
+  const cleanAccountId = String(accountId || '').trim();
+  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
+  const accounts = Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : [];
+  const targetAcct = cleanAccountId
+    ? accounts.find((a) => a.id === cleanAccountId) || null
+    : null;
+  const occupied = new Map();
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub || sub.id === cleanExcludeSubId) continue;
+    const ch = sub.humanChannel;
+    if (!ch?.enabled || ch.provider !== 'slack' || !ch.channelId) continue;
+    const otherAcct = ch.accountId ? accounts.find((a) => a.id === ch.accountId) || null : null;
+    const sameScope =
+      !targetAcct ||
+      ch.accountId === targetAcct.id ||
+      (targetAcct.botId && otherAcct?.botId && targetAcct.botId === otherAcct.botId) ||
+      (targetAcct.workspaceId &&
+        otherAcct?.workspaceId &&
+        targetAcct.workspaceId === otherAcct.workspaceId);
+    if (!sameScope) continue;
+    if (!occupied.has(ch.channelId)) {
+      occupied.set(ch.channelId, {
+        subscriptionId: sub.id,
+        repo: sub.repo,
+        name: sub.name,
+        accountId: ch.accountId || '',
+        botId: otherAcct?.botId || '',
+      });
+    }
+  }
+  return occupied;
+}
+
+function purgePendingSlackBotSecrets({ appId = '', botNames = [], teamId = '' } = {}) {
+  const cleanAppId = String(appId || '').trim();
+  if (cleanAppId) {
+    deleteChannelSecret(`${SLACK_PENDING_APP_PREFIX}${cleanAppId}`);
+  }
+  const cleanTeamId = String(teamId || '').trim().toLowerCase();
+  const nameKeys = new Set(
+    (Array.isArray(botNames) ? botNames : [])
+      .map((n) => String(n || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const nameKey of nameKeys) {
+    deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${nameKey}`);
+    if (cleanTeamId) {
+      deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${cleanTeamId}:${nameKey}`);
+    }
+  }
+}
+
 const slackOAuthManager = createSlackOAuthSessionManager({
   onAuthorized: async ({
     accessToken,
@@ -114,14 +168,20 @@ const slackOAuthManager = createSlackOAuthSessionManager({
     }
     const verified = await provider.verifyCredentials({ botToken: accessToken });
     const cleanExistingId = String(existingAccountRecordId || '').trim();
+    const cleanIncomingAppId = String(appId || '').trim();
     const { savedCfg, savedAccount, recordId } = await withConfigLock(async () => {
       const cfg = loadConfig();
-      const existingAccount = cleanExistingId
-        ? (cfg.channelAccounts || []).find((a) => a.id === cleanExistingId) || null
-        : null;
+      const existingAccount = findMatchingChannelAccount(cfg, {
+        provider: 'slack',
+        id: cleanExistingId,
+        workspaceId: verified.workspaceId || teamId || '',
+        botId: verified.botId || '',
+        appId: cleanIncomingAppId,
+      });
       const acctRecordId = existingAccount?.id || `chacct:slack:${randomUUID().slice(0, 8)}`;
       const existingSecret = existingAccount ? getChannelSecret(acctRecordId) || {} : {};
-      const cleanAppId = String(appId || existingAccount?.appId || existingSecret.appId || '').trim();
+      const cleanAppId =
+        cleanIncomingAppId || String(existingAccount?.appId || existingSecret.appId || '').trim();
 
       const nextSecret = {
         ...existingSecret,
@@ -132,17 +192,11 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       };
       setChannelSecret(acctRecordId, nextSecret);
 
-      if (cleanAppId) {
-        deleteChannelSecret(`${SLACK_PENDING_APP_PREFIX}${cleanAppId}`);
-      }
-      const pendingNameKeys = new Set(
-        [botName, existingAccount?.accountName, verified.accountName]
-          .map((n) => String(n || '').trim().toLowerCase())
-          .filter(Boolean)
-      );
-      for (const nameKey of pendingNameKeys) {
-        deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${nameKey}`);
-      }
+      purgePendingSlackBotSecrets({
+        appId: cleanAppId,
+        botNames: [botName, existingAccount?.accountName, verified.accountName],
+        teamId: verified.workspaceId || teamId || '',
+      });
 
       const effectiveAppToken = String(nextSecret.appToken || '').trim();
       const { config: nextCfg, account: upsertedAccount } = upsertChannelAccount(cfg, {
@@ -1691,7 +1745,7 @@ registerUiAction(
     const incomingCreds =
       args.credentials && typeof args.credentials === 'object' ? args.credentials : {};
 
-    const effectiveTransportMode =
+    let effectiveTransportMode =
       args.transportMode || existingAccount?.transportMode || 'polling';
 
     const mergedCreds = {};
@@ -1714,7 +1768,7 @@ registerUiAction(
     }
 
     const effectiveBotToken = String(mergedCreds.botToken || '').trim();
-    const effectiveAppToken = String(mergedCreds.appToken || '').trim();
+    let effectiveAppToken = String(mergedCreds.appToken || '').trim();
     const isSlackOrBotToken =
       provider.id === 'slack' ||
       Object.prototype.hasOwnProperty.call(incomingCreds, 'botToken') ||
@@ -1739,7 +1793,6 @@ registerUiAction(
     ) {
       await provider.openSocketConnection({ appToken: effectiveAppToken });
     }
-    const recordId = requestedId || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
     const explicitAppId = String(args.appId || '').trim();
     const incomingBotToken = String(incomingCreds.botToken || '').trim();
     const botTokenChanged =
@@ -1767,28 +1820,101 @@ registerUiAction(
     } else {
       delete mergedCreds.appId;
     }
+
+    const matchedByBot = !requestedId
+      ? findMatchingChannelAccount(cfg, {
+          provider: provider.id,
+          workspaceId: verified.workspaceId || '',
+          botId: verified.botId || '',
+          appId: cleanAppId,
+        })
+      : null;
+    const effectiveExisting = existingAccount || matchedByBot || null;
+    const deduplicated = Boolean(!requestedId && matchedByBot);
+    const recordId =
+      requestedId || matchedByBot?.id || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
+
+    const hasIncomingAppTokenKey = Object.prototype.hasOwnProperty.call(incomingCreds, 'appToken');
+    if (deduplicated) {
+      const dedupSecret = getChannelSecret(recordId) || {};
+      const preservedAppToken = String(dedupSecret.appToken || '').trim();
+      if (
+        !args.transportMode &&
+        matchedByBot?.transportMode === 'socket' &&
+        !hasIncomingAppTokenKey &&
+        preservedAppToken
+      ) {
+        effectiveTransportMode = 'socket';
+      }
+      for (const [k, v] of Object.entries(dedupSecret)) {
+        if (
+          k === 'updatedAt' ||
+          k === 'botToken' ||
+          k === 'appId' ||
+          v === undefined ||
+          v === null
+        ) {
+          continue;
+        }
+        if (k === 'appToken') {
+          if (
+            !hasIncomingAppTokenKey &&
+            effectiveTransportMode === 'socket' &&
+            preservedAppToken &&
+            !mergedCreds.appToken
+          ) {
+            mergedCreds.appToken = preservedAppToken;
+          }
+          continue;
+        }
+        const trimmed = String(v).trim();
+        if (trimmed && !mergedCreds[k]) {
+          mergedCreds[k] = trimmed;
+        }
+      }
+    }
+
+    const botChanged = Boolean(
+      existingAccount &&
+        ((verified.botId && existingAccount.botId !== verified.botId) ||
+          (verified.accountId && existingAccount.accountId !== verified.accountId))
+    );
+
     let pendingBotName = '';
     if (cleanAppId && provider.id === 'slack') {
       const pendingKey = `${SLACK_PENDING_APP_PREFIX}${cleanAppId}`;
       const pendingApp = getChannelSecret(pendingKey);
       if (pendingApp) {
         pendingBotName = String(pendingApp.botName || '').trim().toLowerCase();
-        if (!mergedCreds.clientId && pendingApp.clientId) mergedCreds.clientId = pendingApp.clientId;
-        if (!mergedCreds.clientSecret && pendingApp.clientSecret) {
-          mergedCreds.clientSecret = pendingApp.clientSecret;
+        if (!mergedCreds.clientId && pendingApp.clientId) {
+          mergedCreds.clientId = String(pendingApp.clientId).trim();
         }
-        deleteChannelSecret(pendingKey);
+        if (!mergedCreds.clientSecret && pendingApp.clientSecret) {
+          mergedCreds.clientSecret = String(pendingApp.clientSecret).trim();
+        }
       }
     }
-    if (provider.id === 'slack') {
-      const nameKeys = new Set(
-        [pendingBotName, verified.accountName, existingAccount?.accountName]
-          .map((n) => String(n || '').trim().toLowerCase())
-          .filter(Boolean)
-      );
-      for (const nameKey of nameKeys) {
-        deleteChannelSecret(`${SLACK_PENDING_BY_NAME_PREFIX}${nameKey}`);
+
+    for (const [k, v] of Object.entries(mergedCreds)) {
+      if (v === undefined || v === null) {
+        delete mergedCreds[k];
+        continue;
       }
+      const trimmed = String(v).trim();
+      if (trimmed) {
+        mergedCreds[k] = trimmed;
+      } else {
+        delete mergedCreds[k];
+      }
+    }
+    effectiveAppToken = String(mergedCreds.appToken || '').trim();
+
+    if (provider.id === 'slack') {
+      purgePendingSlackBotSecrets({
+        appId: cleanAppId,
+        botNames: [pendingBotName, verified.accountName, effectiveExisting?.accountName],
+        teamId: verified.workspaceId || '',
+      });
     }
 
     setChannelSecret(recordId, mergedCreds);
@@ -1802,9 +1928,8 @@ registerUiAction(
 
     const { saved: savedAfterUpsert, account: upsertedAccount } = await withConfigLock(async () => {
       const latestCfg = loadConfig();
-      const latestExisting = requestedId
-        ? (latestCfg.channelAccounts || []).find((a) => a.id === requestedId) || existingAccount
-        : null;
+      const latestExisting =
+        (latestCfg.channelAccounts || []).find((a) => a.id === recordId) || effectiveExisting;
       const { config: nextCfg, account } = upsertChannelAccount(latestCfg, {
         id: recordId,
         provider: provider.id,
@@ -1865,6 +1990,8 @@ registerUiAction(
     const latestCfg = loadConfig();
     return jsonToolResponse({
       account: savedAccount,
+      botChanged,
+      deduplicated,
       verifyResult: {
         accountName: verified.accountName,
         workspaceName: verified.workspaceName,
@@ -1884,20 +2011,33 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const { saved, removed, affectedSubIds } = await withConfigLock(async () => {
+    const { saved, removed, affectedSubIds, deletedAccount } = await withConfigLock(async () => {
       const cfg = loadConfig();
+      const targetAccount = (cfg.channelAccounts || []).find((a) => a.id === args.accountId) || null;
       const subIds = (cfg.subscriptions || [])
         .filter((s) => s.humanChannel?.accountId === args.accountId)
         .map((s) => s.id);
       const { config: nextCfg, removed: didRemove } = removeChannelAccount(cfg, args.accountId);
       const persisted = didRemove ? saveConfig(nextCfg) : cfg;
-      return { saved: persisted, removed: didRemove, affectedSubIds: subIds };
+      return {
+        saved: persisted,
+        removed: didRemove,
+        affectedSubIds: subIds,
+        deletedAccount: didRemove ? targetAccount : null,
+      };
     });
     for (const subId of affectedSubIds) {
       db.resetChannelCursor(subId);
       db.dismissChannelInboxForSubscription(subId);
     }
     deleteChannelSecret(args.accountId);
+    if (deletedAccount && (!deletedAccount.provider || deletedAccount.provider === 'slack')) {
+      purgePendingSlackBotSecrets({
+        appId: deletedAccount.appId,
+        botNames: [deletedAccount.accountName],
+        teamId: deletedAccount.workspaceId,
+      });
+    }
     db.deleteChannelUsers(args.accountId);
     clearAccountRuntimeErrors(db, saved, args.accountId);
     if (slackOAuthManager.getStatus()?.existingAccountRecordId === args.accountId) {
@@ -1915,7 +2055,10 @@ registerUiAction(
   {
     title: 'UI List Channel Conversations',
     description: 'App-only channel targets discovery.',
-    inputSchema: { accountId: z.string() },
+    inputSchema: {
+      accountId: z.string(),
+      subscriptionId: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
   async (args, extra) => {
@@ -1933,8 +2076,22 @@ registerUiAction(
     if (!secret) {
       throw new Error('渠道凭证已缺失，请重新验证保存 Token');
     }
-    const channels = await provider.listConversations(secret, { db, accountId: account.id });
+    const rawChannels = await provider.listConversations(secret, { db, accountId: account.id });
     const latestCfg = await refreshSlackAccountScopes(cfg, account.id, provider, secret);
+    const occupiedMap = collectOccupiedChannelBindings(latestCfg, {
+      accountId: account.id,
+      excludeSubscriptionId: String(args.subscriptionId || '').trim(),
+    });
+    const channels = (Array.isArray(rawChannels) ? rawChannels : []).map((c) => {
+      const occ = occupiedMap.get(c.id);
+      return occ
+        ? {
+            ...c,
+            occupiedByRepo: occ.repo,
+            occupiedBySubscriptionId: occ.subscriptionId,
+          }
+        : c;
+    });
     return jsonToolResponse({
       channels,
       state: await buildStateForCall(db, latestCfg, extra),
@@ -1951,6 +2108,7 @@ registerUiAction(
     inputSchema: {
       accountId: z.string().min(1),
       repo: z.string().min(1),
+      subscriptionId: z.string().optional(),
       channelName: z.string().optional(),
       inviteUserIds: z.array(z.string()).optional(),
       listUsersOnly: z.boolean().optional(),
@@ -2048,6 +2206,10 @@ registerUiAction(
     const autoSuffixOnNameTaken =
       args.autoSuffixOnNameTaken === true ||
       (!hasExplicitChannelName && args.autoSuffixOnNameTaken !== false);
+    const occupiedMap = collectOccupiedChannelBindings(cfg, {
+      accountId: account.id,
+      excludeSubscriptionId: String(args.subscriptionId || '').trim(),
+    });
 
     try {
       const result = await provider.ensurePrivateChannel(secret, {
@@ -2056,6 +2218,8 @@ registerUiAction(
         inviteUserIds,
         botUserId: account.accountId || '',
         autoSuffixOnNameTaken,
+        excludeChannelIds: Array.from(occupiedMap.keys()),
+        privateOnly: true,
       });
       if (result?.ok === false && result?.nameTaken) {
         return jsonToolResponse({
@@ -2169,6 +2333,14 @@ registerUiAction(
         throw new Error(`Subscription not found: ${args.subscriptionId}`);
       }
       const nextChannel = normalizeHumanChannelConfig(args.humanChannel);
+      if (
+        nextChannel.enabled &&
+        nextChannel.provider === 'slack' &&
+        nextChannel.accountId &&
+        !(cfg.channelAccounts || []).some((a) => a.id === nextChannel.accountId)
+      ) {
+        throw new Error('未找到对应的 Slack Bot 账号，请重新连接或选择可用 Bot');
+      }
       const prevCh = existing.humanChannel || {};
       const changed =
         !nextChannel.enabled ||
@@ -2205,7 +2377,16 @@ registerUiAction(
       }
     }
 
+    const channelConflict =
+      nextEnabled && nextAccountId && nextChannelId
+        ? collectOccupiedChannelBindings(saved, {
+            accountId: nextAccountId,
+            excludeSubscriptionId: subId,
+          }).get(nextChannelId) || null
+        : null;
+
     return jsonToolResponse({
+      ...(channelConflict ? { channelConflict } : {}),
       state: await buildStateForCall(db, saved, extra),
     });
   }
@@ -2471,23 +2652,34 @@ registerUiAction(
         throw err;
       }
     }
+    const latestCfg = loadConfig();
+    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg: latestCfg });
+    const factoryTeamId = String(factorySummary?.teamId || '').trim();
+    const runtimeStatus = db.getKv('channel_runtime_status', {});
     if (!args.allowDuplicate) {
-      const existingAccount = findDuplicateSlackAccount(cfg, args.botName, {
-        runtimeStatus: db.getKv('channel_runtime_status', {}),
+      const existingAccount = findDuplicateSlackAccount(latestCfg, args.botName, {
+        runtimeStatus,
         excludeInactive: true,
+        workspaceId: factoryTeamId,
       });
       if (existingAccount) {
         return jsonToolResponse({
           duplicate: true,
           refreshTokenSaved,
           existingAccount,
-          state: await buildStateForCall(db, loadConfig(), extra),
+          state: await buildStateForCall(db, latestCfg, extra),
         });
       }
     }
+    const rawSameName = findDuplicateSlackAccount(latestCfg, args.botName, {
+      workspaceId: factoryTeamId,
+    });
+    const hasDeadSameName = Boolean(
+      rawSameName && isSlackAccountUnhealthy(rawSameName.id, runtimeStatus)
+    );
 
     const redirectUri = resolveEffectiveOAuthRedirectUri({
-      cfg,
+      cfg: latestCfg,
       manualInstall: Boolean(args.manualInstall),
     });
     let created;
@@ -2498,6 +2690,8 @@ registerUiAction(
         displayName: args.displayName || args.botName,
         socketMode: Boolean(args.socketMode),
         redirectUri,
+        teamId: factoryTeamId,
+        bypassPendingCache: hasDeadSameName,
       });
     } catch (err) {
       if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {

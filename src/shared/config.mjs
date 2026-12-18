@@ -657,18 +657,70 @@ export function bindConversation(
   return { config: next, subscription: sub, member: null, displaced };
 }
 
+export function findMatchingChannelAccount(
+  cfg,
+  { provider = 'slack', id = '', workspaceId = '', botId = '', appId = '' } = {}
+) {
+  const cleanId = String(id || '').trim();
+  const cleanProvider = String(provider || '').trim().toLowerCase();
+  const cleanWorkspaceId = String(workspaceId || '').trim();
+  const cleanBotId = String(botId || '').trim();
+  const cleanAppId = String(appId || '').trim();
+  const accounts = Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : [];
+
+  if (cleanId) {
+    const byId = accounts.find((a) => a && a.id === cleanId);
+    if (byId) return byId;
+  }
+  if (cleanProvider && cleanWorkspaceId && cleanBotId) {
+    const byBot = accounts.find(
+      (a) =>
+        a &&
+        a.provider === cleanProvider &&
+        a.workspaceId === cleanWorkspaceId &&
+        a.botId === cleanBotId
+    );
+    if (byBot) return byBot;
+  }
+  if (cleanProvider && cleanWorkspaceId && !cleanBotId && cleanAppId) {
+    const byApp = accounts.find(
+      (a) =>
+        a &&
+        a.provider === cleanProvider &&
+        a.workspaceId === cleanWorkspaceId &&
+        a.appId === cleanAppId
+    );
+    if (byApp) return byApp;
+  }
+  return null;
+}
+
 export function upsertChannelAccount(cfg, accountInput) {
   const norm = normalizeChannelAccountConfig(accountInput);
   if (!norm) {
     throw new Error('Invalid channel account configuration (id and provider are required)');
   }
   const next = normalizeConfig(cfg);
-  const idx = next.channelAccounts.findIndex((a) => a.id === norm.id);
+  let idx = next.channelAccounts.findIndex((a) => a.id === norm.id);
+  let deduplicated = false;
+  if (idx < 0) {
+    const matched = findMatchingChannelAccount(next, {
+      provider: norm.provider,
+      workspaceId: norm.workspaceId,
+      botId: norm.botId,
+      appId: norm.appId,
+    });
+    if (matched) {
+      idx = next.channelAccounts.findIndex((a) => a.id === matched.id);
+      deduplicated = idx >= 0;
+    }
+  }
   if (idx >= 0) {
     const existing = next.channelAccounts[idx];
     next.channelAccounts[idx] = {
       ...existing,
       ...norm,
+      id: existing.id,
       installerUserId:
         accountInput?.installerUserId !== undefined
           ? norm.installerUserId
@@ -676,10 +728,10 @@ export function upsertChannelAccount(cfg, accountInput) {
       createdAt: existing.createdAt || norm.createdAt,
       updatedAt: Date.now(),
     };
-  } else {
-    next.channelAccounts.push(norm);
+    return { config: next, account: next.channelAccounts[idx], deduplicated };
   }
-  return { config: next, account: idx >= 0 ? next.channelAccounts[idx] : norm };
+  next.channelAccounts.push(norm);
+  return { config: next, account: norm, deduplicated: false };
 }
 
 export function removeChannelAccount(cfg, accountId) {
@@ -695,6 +747,8 @@ export function removeChannelAccount(cfg, accountId) {
           ...sub.humanChannel,
           enabled: false,
           accountId: '',
+          channelId: '',
+          channelName: '',
         };
       }
     }

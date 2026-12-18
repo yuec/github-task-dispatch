@@ -46,6 +46,7 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
       (t) =>
         t.kind === 'private_channel' &&
         t.isMember &&
+        !t.occupiedBySubscriptionId &&
         isRepoPrivateChannelName(t.name, recommendedChannelName)
     );
     if (candidates.length === 0) return null;
@@ -393,7 +394,7 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                 <SelectItem key={t.id} value={t.id}>
                   {t.kind === 'im'
                     ? `私聊 @${t.name} (1v1 DM)`
-                    : `#${t.name} ${t.isMember ? '(已进群)' : '(未邀进群)'}`}
+                    : `#${t.name} ${t.isMember ? '(已进群)' : '(未邀进群)'}${t.occupiedByRepo ? ` [已绑定 ${t.occupiedByRepo}]` : ''}`}
                 </SelectItem>
               ))}
             </SelectContent>

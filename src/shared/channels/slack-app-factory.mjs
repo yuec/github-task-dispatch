@@ -214,9 +214,17 @@ export function findDuplicateSlackAccount(cfg = null, botName = '', options = {}
     .replace(/^@+/, '')
     .toLowerCase();
   if (!targetKey) return null;
+  const filterWorkspaceId = String(options?.workspaceId || '').trim();
   for (const acct of Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : []) {
     if (!acct || acct.provider !== 'slack') continue;
     if (options?.excludeInactive && isSlackAccountUnhealthy(acct.id, options.runtimeStatus)) {
+      continue;
+    }
+    if (
+      filterWorkspaceId &&
+      acct.workspaceId &&
+      String(acct.workspaceId).trim() !== filterWorkspaceId
+    ) {
       continue;
     }
     const acctNameKey = String(acct.accountName || '')
@@ -689,6 +697,8 @@ export async function createSlackBotApp({
   socketMode = false,
   redirectUri = '',
   allowDuplicate = false,
+  teamId = '',
+  bypassPendingCache = false,
   secretsPath = '',
   fetchFn = globalThis.fetch,
   sleepFn = defaultSleep,
@@ -709,7 +719,11 @@ export async function createSlackBotApp({
   });
 
   const normalizedKey = nameCheck.name.toLowerCase();
-  const byNameSecretKey = `${SLACK_PENDING_BY_NAME_PREFIX}${normalizedKey}`;
+  const rawTeamId = String(teamId || '').trim();
+  const cleanTeamId = rawTeamId.toLowerCase();
+  const byNameSecretKey = cleanTeamId
+    ? `${SLACK_PENDING_BY_NAME_PREFIX}${cleanTeamId}:${normalizedKey}`
+    : `${SLACK_PENDING_BY_NAME_PREFIX}${normalizedKey}`;
   const lockKey = `slack_create_app:${normalizedKey}`;
   const hasLock = Boolean(
     db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function'
@@ -723,7 +737,7 @@ export async function createSlackBotApp({
   }
 
   try {
-    if (!allowDuplicate) {
+    if (!allowDuplicate && !bypassPendingCache) {
       const cached = getChannelSecret(byNameSecretKey, secretsPath);
       const ageMs = Date.now() - Number(cached?.createdAt || 0);
       if (
@@ -772,6 +786,7 @@ export async function createSlackBotApp({
       clientId,
       clientSecret,
       botName: nameCheck.name,
+      ...(rawTeamId ? { teamId: rawTeamId } : {}),
       socketMode: Boolean(socketMode),
       redirectUri: cleanRedirectUri,
       oauthAuthorizeUrl: String(data?.oauth_authorize_url || '').trim(),
