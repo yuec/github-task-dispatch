@@ -915,6 +915,13 @@ function extractCssAnimationClasses(cssText) {
   return animClasses;
 }
 
+function isSheetContent(el) {
+  return (
+    el?.props?.['data-stub-content'] === '1' &&
+    String(el?.props?.className || '').includes('fixed inset-y-0 right-0')
+  );
+}
+
 function isWorkstationSvg(el) {
   if (!el || el.tag !== 'svg') return false;
   const cls = String(el.props?.className || '');
@@ -1397,8 +1404,35 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
     mounted.clickElement(blockedTrigger);
     const blockedViewText = mounted.textOf();
     assert.equal(blockedViewText.includes('Work Active Task'), false, 'Blocked filter must hide non-blocked active task');
-    assert.ok(blockedViewText.includes('Blocked Task'));
-    assert.ok(blockedViewText.includes('Paused Task'));
+
+    // Roles with matching blocked/paused pending tasks stay visible with 1 待办 and open in Sheet drawer
+    const ctrlBlockedBtn = mounted.findAll(
+      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
+    )[0];
+    assert.ok(ctrlBlockedBtn);
+    assert.ok(mounted.textOf(ctrlBlockedBtn).includes('1 待办'));
+    mounted.clickElement(ctrlBlockedBtn);
+    assert.ok(mounted.textOf(mounted.findAll(isSheetContent)[0]).includes('Blocked Task'));
+    mounted.clickElement(
+      findInSubtree(
+        mounted.findAll(isSheetContent)[0],
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
+      )[0]
+    );
+
+    const poolBlockedBtn = mounted.findAll(
+      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Worker Pool')
+    )[0];
+    assert.ok(poolBlockedBtn);
+    assert.ok(mounted.textOf(poolBlockedBtn).includes('1 待办'));
+    mounted.clickElement(poolBlockedBtn);
+    assert.ok(mounted.textOf(mounted.findAll(isSheetContent)[0]).includes('Paused Task'));
+    mounted.clickElement(
+      findInSubtree(
+        mounted.findAll(isSheetContent)[0],
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
+      )[0]
+    );
 
     const allTrigger = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('全部 3')
@@ -1460,7 +1494,7 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
 // 4. Factory 5 Roles + Custom, SVG Animations, Pool Members, Collapse & Fold
 // =====================================================================
 
-test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs, Worker Pool members, idle collapse, and >3 task folding', async () => {
+test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs, Worker Pool members, disabled 0-pending tabs, and full-list right-side Sheet drawer', async () => {
   const env = makeTempEnv('gtd-ws-stations-');
   try {
     const ui = await loadUiHarness(env.dir);
@@ -1822,146 +1856,97 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       assert.equal(cls.includes('h-10 w-16'), false, `RoleWorkstationSvg must not use oversized h-10 w-16: ${cls}`);
     }
 
-    // Active roles & Pool members start collapsed yet display active task, progress, elapsed time & external link on Tab
+    // Active roles & Pool members display active task, progress, elapsed time & external link directly on Tab
+    // Zero-pending role & member Tabs must be disabled and hide ChevronRight
     for (const [roleLabel, taskTitle] of [
       ['Planner', 'Plan Architecture'],
       ['Worker-A', 'Implement Station UI'],
       ['Judge', 'Verify Station PR'],
       ['SecurityBot', 'Security Audit PR'],
     ]) {
-      const toggle = mounted.findAll(
+      const headerBtn = mounted.findAll(
         (el) =>
           el.tag === 'button' &&
-          el.props?.['aria-expanded'] !== undefined &&
+          el.props?.onClick === undefined &&
           mounted.textOf(el).includes(roleLabel)
       )[0];
-      assert.ok(toggle, `${roleLabel} toggle button must exist`);
-      assert.equal(toggle.props['aria-expanded'], false, `${roleLabel} must start collapsed`);
-      assert.ok(text.includes(taskTitle), `${roleLabel} active task "${taskTitle}" must be visible in Tab while collapsed`);
+      assert.ok(headerBtn, `${roleLabel} header button must exist`);
+      assert.equal(headerBtn.props.disabled, true, `${roleLabel} with 0 pending must be disabled`);
+      assert.equal(
+        hasClassInSubtree(headerBtn, 'lucide-chevron-right'),
+        false,
+        `${roleLabel} with 0 pending must hide ChevronRight`
+      );
+      assert.ok(text.includes(taskTitle), `${roleLabel} active task "${taskTitle}" must be visible in Tab`);
     }
-    assert.ok(text.includes('4/6'), 'Worker-A active task must display real step progress 4/6 while collapsed');
+    assert.ok(text.includes('4/6'), 'Worker-A active task must display real step progress 4/6');
     assert.ok(text.includes('实施'));
-    assert.match(text, /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time while collapsed');
+    assert.match(text, /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time');
     assert.ok(
       mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '在 GitHub 打开 #401').length === 1,
-      'Collapsed Worker-A Tab must expose GitHub external link button for active task #401'
+      'Worker-A Tab must expose GitHub external link button for active task #401'
     );
 
-    // Expanding Planner must NOT duplicate ActiveWorkstationCard / #201 inside expanded drawer
-    const plannerToggle = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Planner')
-    )[0];
-    mounted.clickElement(plannerToggle);
-    const plannerToggleAfter = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Planner')
-    )[0];
-    assert.equal(plannerToggleAfter.props['aria-expanded'], true);
-    const plannerCardEl = plannerToggleAfter?.parent;
-    assert.ok(plannerCardEl);
-    assert.equal(
-      findInSubtree(plannerCardEl, isWorkstationSvg).length,
-      1,
-      'Expanded Planner card must render ActiveWorkstationCard SVG only once (no duplicate in expanded drawer)'
-    );
-    assert.equal(
-      findInSubtree(
-        plannerCardEl,
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('Plan Architecture')
-      ).length,
-      1,
-      'Expanded Planner card must not duplicate active task in expanded drawer'
-    );
-    assert.ok(mounted.textOf(plannerCardEl).includes('暂无待处理任务'));
-
-    // Expanding Worker-A must NOT duplicate ActiveWorkstationCard / #401 inside expanded drawer
-    const workerAToggle = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Worker-A')
-    )[0];
-    mounted.clickElement(workerAToggle);
-    const workerAToggleAfter = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Worker-A')
-    )[0];
-    assert.equal(workerAToggleAfter.props['aria-expanded'], true);
-    const workerACardEl = workerAToggleAfter?.parent;
-    assert.ok(workerACardEl);
-    assert.equal(
-      findInSubtree(workerACardEl, isWorkstationSvg).length,
-      1,
-      'Expanded Worker-A card must not duplicate ActiveWorkstationCard SVG'
-    );
-    assert.ok(mounted.textOf(workerACardEl).includes('暂无待处理任务'));
-
-    const ctrlToggle = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Control')
-    )[0];
-    assert.ok(ctrlToggle, 'Idle 0-task Control must render collapsible header button');
-    assert.equal(ctrlToggle.props['aria-expanded'], false);
-
-    mounted.clickElement(ctrlToggle);
-    const ctrlToggleAfter = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Control')
-    )[0];
-    assert.equal(ctrlToggleAfter.props['aria-expanded'], true);
-    const ctrlCardEl = (() => {
-      let cur = ctrlToggleAfter?.parent;
-      while (cur && mounted.textOf(cur).includes('Planner')) {
-        cur = null;
-      }
-      return ctrlToggleAfter?.parent;
-    })();
-    if (ctrlCardEl) {
-      assert.ok(mounted.textOf(ctrlCardEl).includes('暂无待处理任务'));
-      const idleSvgs = findInSubtree(ctrlCardEl, isWorkstationSvg);
+    // Clicking disabled 0-pending Planner, Worker-A, Control must NOT open any drawer or render 暂无待处理任务
+    for (const emptyLabel of ['Planner', 'Worker-A', 'Control', 'Worker Pool']) {
+      const emptyBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes(emptyLabel)
+      )[0];
+      assert.ok(emptyBtn, `0-pending ${emptyLabel} button must be disabled`);
+      assert.equal(hasClassInSubtree(emptyBtn, 'lucide-chevron-right'), false);
+      mounted.clickElement(emptyBtn);
       assert.equal(
-        idleSvgs.some((svg) => hasAnimationInSubtree(svg, cssAnimClasses)),
-        false,
-        'Expanded idle Control workstation SVG must NOT play busy animation'
+        mounted.findAll(isSheetContent).length,
+        0,
+        `Clicking 0-pending ${emptyLabel} must NOT open a Sheet drawer`
       );
     }
+    assert.equal(
+      mounted.textOf().includes('暂无待处理任务'),
+      false,
+      'Main panel must never render inline 暂无待处理任务 accordion body'
+    );
 
-    // Sensor starts collapsed (pendingTasks hidden until expanded)
-    const sensorToggle = mounted.findAll(
+    // Sensor has 5 pending tasks: shows 5 待办 + ChevronRight, tasks hidden until Sheet drawer opens
+    const sensorBtn = mounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        !el.props?.disabled &&
         mounted.textOf(el).includes('Sensor')
     )[0];
-    assert.ok(sensorToggle);
-    assert.equal(sensorToggle.props['aria-expanded'], false, 'Sensor pending list must start collapsed');
-    assert.ok(mounted.textOf(sensorToggle).includes('5 待办'));
-    assert.equal(text.includes('Sensor Spec 1'), false, 'Sensor pending tasks must stay hidden while collapsed');
+    assert.ok(sensorBtn, 'Sensor with 5 pending tasks must be clickable');
+    assert.ok(mounted.textOf(sensorBtn).includes('5 待办'));
+    assert.equal(hasClassInSubtree(sensorBtn, 'lucide-chevron-right'), true, 'Sensor header must show ChevronRight');
+    assert.equal(text.includes('Sensor Spec 1'), false, 'Sensor pending tasks must stay hidden before drawer opens');
 
-    mounted.clickElement(sensorToggle);
-    const sensorExpandedText = mounted.textOf();
-    assert.ok(sensorExpandedText.includes('Sensor Spec 1'));
-    assert.ok(sensorExpandedText.includes('Sensor Spec 3'));
-    assert.equal(sensorExpandedText.includes('Sensor Spec 4'), false, '>3 tasks must fold 4th+ tasks by default');
-    assert.ok(sensorExpandedText.includes('排队中'), 'queuedBusy pending task must render 排队中 badge');
-    const expandMoreBtn = mounted.findAll(
-      (el) => el.tag === 'button' && /展开其余\s*2\s*条/.test(mounted.textOf(el))
+    mounted.clickElement(sensorBtn);
+    const sheetContents = mounted.findAll(isSheetContent);
+    assert.equal(sheetContents.length, 1, 'Clicking Sensor must open right-side Sheet drawer');
+    const drawerText = mounted.textOf(sheetContents[0]);
+    assert.ok(drawerText.includes('Sensor'));
+    assert.ok(drawerText.includes('5 待办'));
+    assert.ok(drawerText.includes('空闲'));
+    assert.ok(drawerText.includes('Sensor Spec 1'));
+    assert.ok(drawerText.includes('Sensor Spec 3'));
+    assert.ok(drawerText.includes('Sensor Spec 4'), 'Drawer must show full list without 3-item fold');
+    assert.ok(drawerText.includes('Sensor Spec 5'), 'Drawer must show 5th task directly');
+    assert.ok(drawerText.includes('排队中'), 'queuedBusy pending task must render 排队中 badge inside drawer');
+    assert.equal(/展开其余/.test(drawerText), false, 'Drawer must NOT render 展开其余 N 条 button');
+    assert.equal(
+      findInSubtree(sheetContents[0], isWorkstationSvg).length,
+      0,
+      'Drawer must NOT render ActiveWorkstationCard SVG'
+    );
+
+    // Close Sensor drawer
+    const closeSensorBtn = findInSubtree(
+      sheetContents[0],
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
     )[0];
-    assert.ok(expandMoreBtn, 'Must render 展开其余 2 条 button');
-    mounted.clickElement(expandMoreBtn);
-    assert.ok(mounted.textOf().includes('Sensor Spec 4'));
-    assert.ok(mounted.textOf().includes('Sensor Spec 5'));
+    assert.ok(closeSensorBtn);
+    mounted.clickElement(closeSensorBtn);
+    assert.equal(mounted.findAll(isSheetContent).length, 0);
+    assert.equal(mounted.textOf().includes('Sensor Spec 1'), false);
 
     mounted.update({
       repo: 'acme/app',
@@ -1972,6 +1957,29 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       onSyncNow: () => {},
       onOpenExternalUrl: () => {},
     });
+
+    // Busy Sensor with both active task #301 and 5 pending tasks: opening drawer must NOT duplicate ActiveWorkstationCard
+    const busySensorBtn = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        !el.props?.disabled &&
+        mounted.textOf(el).includes('Sensor')
+    )[0];
+    assert.ok(busySensorBtn);
+    mounted.clickElement(busySensorBtn);
+    const busySheet = mounted.findAll(isSheetContent)[0];
+    assert.ok(busySheet);
+    assert.equal(
+      findInSubtree(busySheet, isWorkstationSvg).length,
+      0,
+      'Busy role drawer must NOT duplicate ActiveWorkstationCard / RoleWorkstationSvg'
+    );
+    const closeBusySensorBtn = findInSubtree(
+      busySheet,
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
+    )[0];
+    mounted.clickElement(closeBusySensorBtn);
+
     const workstationSvgs = mounted.findAll(isWorkstationSvg);
     const animatedSvgs = workstationSvgs.filter(
       (svg) =>
@@ -2174,24 +2182,23 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     );
     assert.equal(nestedButtons.length, 0, 'Must never nest <button> inside <button>');
 
-    // 0. Worker-A active task #401 dual entry on collapsed Tab does NOT trigger expand
-    const workerAToggleBefore = mounted.findAll(
+    // 0. Worker-A active task #401 dual entry on Tab does NOT open any drawer
+    const workerABtnBefore = mounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        el.props?.disabled === true &&
         mounted.textOf(el).includes('Worker-A')
     )[0];
-    assert.ok(workerAToggleBefore);
-    assert.equal(workerAToggleBefore.props['aria-expanded'], false);
+    assert.ok(workerABtnBefore);
 
     const workerTaskBtn = mounted.findAll(
       (el) =>
         (el.tag === 'button' || el.props?.role === 'button') &&
         typeof el.props?.onClick === 'function' &&
-        el.props?.['aria-expanded'] === undefined &&
+        el.props?.['aria-haspopup'] === undefined &&
         mounted.textOf(el).includes('Active Worker Issue')
     )[0];
-    assert.ok(workerTaskBtn, 'Busy workstation card task #401 must be clickable on collapsed Tab');
+    assert.ok(workerTaskBtn, 'Busy workstation card task #401 must be clickable on Tab');
     const extBtn401 = findSiblingExternalBtn(workerTaskBtn);
     assert.ok(extBtn401, 'Busy workstation active task #401 must render ExternalLink button');
     const res401Ext = mounted.clickElement(extBtn401);
@@ -2202,30 +2209,24 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     mounted.clickElement(workerTaskBtn);
     assert.equal(inspected.length, 1);
     assert.equal(inspected[0].number, 401);
-    const workerAToggleAfter = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
-        mounted.textOf(el).includes('Worker-A')
-    )[0];
     assert.equal(
-      workerAToggleAfter.props['aria-expanded'],
-      false,
-      'Clicking #401 or ExternalLink on Tab must NOT toggle Worker-A expand state'
+      mounted.findAll(isSheetContent).length,
+      0,
+      'Clicking #401 or ExternalLink on Tab must NOT open any Sheet drawer'
     );
 
-    // Expand Sensor to inspect pending TaskRows (#301, #999, #998)
-    const sensorToggle = mounted.findAll(
+    // Open Sensor drawer to inspect pending TaskRows (#301, #999, #998)
+    const sensorBtn = mounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        !el.props?.disabled &&
         mounted.textOf(el).includes('Sensor')
     )[0];
-    assert.ok(sensorToggle);
-    assert.equal(sensorToggle.props['aria-expanded'], false);
-    mounted.clickElement(sensorToggle);
+    assert.ok(sensorBtn);
+    mounted.clickElement(sensorBtn);
+    assert.equal(mounted.findAll(isSheetContent).length, 1);
 
-    // 1. Distinct icons on TaskRow for Issue (#998) vs PR (#301)
+    // 1. Distinct icons on TaskRow for Issue (#998) vs PR (#301) inside drawer
     const prRowBtn = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Pending Sensor PR')
     )[0];
@@ -2254,13 +2255,18 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     assert.equal(inspected[1].body, task301.body);
     assert.deepEqual(externalUrls, [task401.html_url]);
 
-    // 3. Click ExternalLink button on #301 -> calls onOpenExternalUrl ONLY (stopPropagation)
+    // 3. Click ExternalLink button on #301 inside drawer -> calls onOpenExternalUrl ONLY (stopPropagation) and keeps drawer open
     const extBtn301 = findSiblingExternalBtn(prRowBtn);
     assert.ok(extBtn301, 'TaskRow for #301 must render sibling ExternalLink button');
     const res301 = mounted.clickElement(extBtn301);
     assert.equal(res301.stopped, true, 'ExternalLink click must call stopPropagation()');
     assert.deepEqual(externalUrls, [task401.html_url, task301.html_url]);
     assert.equal(inspected.length, 2, 'ExternalLink click must NOT trigger onInspectTask');
+    assert.equal(
+      mounted.findAll(isSheetContent).length,
+      1,
+      'Clicking ExternalLink inside drawer must NOT close the drawer'
+    );
 
     // 4. Detached task #999 (not in tasks, htmlUrl='') -> main click triggers onOpenTaskByNumber, ext click builds /pull/999
     const row999Btn = mounted.findAll(
@@ -2367,15 +2373,16 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
     const sensorHeaderBtn = fallbackMounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        el.props?.disabled !== undefined &&
         fallbackMounted.textOf(el).includes('Sensor')
     )[0];
     assert.ok(sensorHeaderBtn, 'Sensor role header button must exist');
     assert.equal(
-      sensorHeaderBtn.props['aria-expanded'],
-      false,
-      'Sensor with only stage:blocked / 叫停 tasks must have 0 pending tasks and stay collapsed'
+      sensorHeaderBtn.props.disabled,
+      true,
+      'Sensor with only stage:blocked / 叫停 tasks must have 0 pending tasks and stay disabled'
     );
+    assert.equal(hasClassInSubtree(sensorHeaderBtn, 'lucide-chevron-right'), false);
     fallbackMounted.unmount();
 
     // 6b. Control busy with 0 activeTasks (claimedInboxCount > 0 + pendingInboxCount > 0)
@@ -2446,32 +2453,43 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
         onSyncNow: () => {},
       }
     );
-    const coderToggle = simpleMounted.findAll(
+    const coderBtn = simpleMounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        !el.props?.disabled &&
         simpleMounted.textOf(el).includes('Coder')
     )[0];
-    const reviewerToggle = simpleMounted.findAll(
+    const reviewerBtn = simpleMounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        !el.props?.disabled &&
         simpleMounted.textOf(el).includes('Reviewer')
     )[0];
-    assert.ok(coderToggle && reviewerToggle);
-    assert.equal(coderToggle.props['aria-expanded'], false);
-    assert.equal(reviewerToggle.props['aria-expanded'], false);
-    simpleMounted.clickElement(coderToggle);
-    simpleMounted.clickElement(reviewerToggle);
+    assert.ok(coderBtn && reviewerBtn);
+    assert.ok(simpleMounted.textOf(coderBtn).includes('1 待办'));
+    assert.ok(simpleMounted.textOf(reviewerBtn).includes('1 待办'));
 
-    const sharedOccurrences = simpleMounted.findAll(
-      (el) => el.tag === 'button' && simpleMounted.textOf(el).includes('Shared Open Issue')
+    simpleMounted.clickElement(coderBtn);
+    const coderDrawer = simpleMounted.findAll(isSheetContent)[0];
+    assert.ok(coderDrawer);
+    assert.ok(simpleMounted.textOf(coderDrawer).includes('Coder'));
+    assert.ok(simpleMounted.textOf(coderDrawer).includes('Shared Open Issue'));
+    simpleMounted.clickElement(
+      findInSubtree(coderDrawer, (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')[0]
     );
-    assert.equal(
-      sharedOccurrences.length,
-      2,
-      'matchAllOpen task matching both Coder and Reviewer must render independently under both roles'
+
+    simpleMounted.clickElement(reviewerBtn);
+    const reviewerDrawer = simpleMounted.findAll(isSheetContent)[0];
+    assert.ok(reviewerDrawer);
+    assert.ok(simpleMounted.textOf(reviewerDrawer).includes('Reviewer'));
+    assert.ok(
+      simpleMounted.textOf(reviewerDrawer).includes('Shared Open Issue'),
+      'matchAllOpen task matching both Coder and Reviewer must render in each role drawer independently'
     );
+    simpleMounted.clickElement(
+      findInSubtree(reviewerDrawer, (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')[0]
+    );
+
     assert.equal(
       simpleMounted.findAll((el) => hasAnimationInSubtree(el, cssAnimClasses)).length,
       0,
@@ -2844,7 +2862,7 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
       (el) =>
         (el.tag === 'button' || el.props?.role === 'button') &&
         typeof el.props?.onClick === 'function' &&
-        el.props?.['aria-expanded'] === undefined &&
+        el.props?.['aria-haspopup'] === undefined &&
         mounted.textOf(el).includes('Station Active #777')
     )[0];
     assert.ok(station777Btn);
@@ -2863,13 +2881,25 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
     )[0];
     mounted.clickElement(closeTaskSheetBtn);
 
-    // 7. Click ExternalLink on #101 -> calls ui_open_external_url without opening TaskSheet
+    // 7. Open Worker Pool drawer -> ExternalLink on #101 calls ui_open_external_url without closing drawer;
+    //    clicking #101 opens TaskSheet (hiding Worker Pool drawer, zero double overlay), closing TaskSheet restores Worker Pool drawer
+    const workerPoolBtn = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
+        !el.props?.disabled &&
+        mounted.textOf(el).includes('Worker Pool')
+    )[0];
+    assert.ok(workerPoolBtn, 'Worker Pool with 1 pending task must be clickable');
+    assert.ok(mounted.textOf(workerPoolBtn).includes('1 待办'));
+    mounted.clickElement(workerPoolBtn);
+    assert.equal(mounted.findAll(isSheetContent).length, 1);
+
     const row101Btn = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Poll Visible Task')
     )[0];
     assert.ok(row101Btn);
     const ext101Btn = findSiblingExternalBtn(row101Btn);
-    assert.ok(ext101Btn, 'TaskRow for #101 inside App must render sibling ExternalLink button');
+    assert.ok(ext101Btn, 'TaskRow for #101 inside drawer must render sibling ExternalLink button');
     const readCallsBeforeExt = rpcLog.filter((c) => c.args?.action === 'ui_read_task').length;
     mounted.clickElement(ext101Btn);
     await flushMicrotasks();
@@ -2877,13 +2907,46 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
     assert.equal(
       rpcLog.filter((c) => c.args?.action === 'ui_read_task').length,
       readCallsBeforeExt,
-      'ExternalLink click inside App must NOT trigger ui_read_task / TaskSheet'
+      'ExternalLink click inside drawer must NOT trigger ui_read_task / TaskSheet'
     );
     assert.ok(
       rpcLog.some(
         (c) => c.args?.action === 'ui_open_external_url' && c.args?.params?.url === task101.html_url
       )
     );
+    assert.equal(
+      mounted.findAll(isSheetContent).length,
+      1,
+      'ExternalLink click inside Worker Pool drawer must keep drawer open'
+    );
+
+    // Click #101 inside Worker Pool drawer -> opens TaskSheet, temporarily hides RoleStationsView Sheet
+    mounted.clickElement(row101Btn);
+    await flushMicrotasks();
+    mounted.settle();
+    const openSheetsDuringInspect = mounted.findAll(isSheetContent);
+    assert.equal(
+      openSheetsDuringInspect.length,
+      1,
+      'Must only render 1 open Sheet (TaskSheet) without double Radix Dialog overlay/focus trap'
+    );
+    assert.ok(mounted.textOf(openSheetsDuringInspect[0]).includes('Poll Visible Task'));
+
+    // Close TaskSheet -> automatically returns to Worker Pool drawer
+    const closeTask101Btn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
+    )[0];
+    mounted.clickElement(closeTask101Btn);
+    const restoredSheets = mounted.findAll(isSheetContent);
+    assert.equal(restoredSheets.length, 1, 'Closing TaskSheet must automatically restore Worker Pool drawer');
+    assert.ok(mounted.textOf(restoredSheets[0]).includes('Worker Pool'));
+    assert.ok(mounted.textOf(restoredSheets[0]).includes('Poll Visible Task'));
+
+    const closeRestoredDrawerBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
+    )[0];
+    mounted.clickElement(closeRestoredDrawerBtn);
+    assert.equal(mounted.findAll(isSheetContent).length, 0);
 
     mounted.unmount();
     assert.equal(
@@ -2953,4 +3016,282 @@ test('Workstation 8: narrow 360px viewport classes, no Card onClick, and zero U+
   );
   assert.match(taskRowSrc, /min-w-0/, 'TaskRow must include min-w-0 for 360px truncation');
   assert.match(taskRowSrc, /truncate/, 'TaskRow must truncate long titles');
+});
+
+// =====================================================================
+// 9. Right-Side Sheet Drawer: Control Inbox, Filter Match, Return Stack & Repo Switch Reset
+// =====================================================================
+
+test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matched pending tabs, taskSheetOpen return stack, and repo switch reset', async () => {
+  const env = makeTempEnv('gtd-ws-drawer-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subs = makeFactorySubs('acme/alpha');
+    const task201 = makeTask('acme/alpha', 201, { title: 'Plan Active Item', stage: 'stage:plan' });
+    const task202 = makeTask('acme/alpha', 202, { title: 'Plan Urgent Needle', stage: 'stage:plan' });
+    const task203 = makeTask('acme/alpha', 203, { title: 'Plan Secondary Item', stage: 'stage:plan' });
+    const task401 = makeTask('acme/alpha', 401, { title: 'Pool Pending Item', stage: 'stage:work' });
+    const now = Date.now();
+
+    const makeAlphaAgentStates = () => [
+      {
+        subscriptionId: subs[0].id,
+        repo: 'acme/alpha',
+        unit: 'Control',
+        name: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        enabled: true,
+        model: 'inherit',
+        conversationId: 'conv-ctrl',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 3,
+        pendingCount: 3,
+      },
+      {
+        subscriptionId: subs[1].id,
+        repo: 'acme/alpha',
+        unit: 'Planner',
+        name: 'Planner',
+        role: 'planner',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'busy',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 201,
+            kind: 'issue',
+            title: task201.title,
+            htmlUrl: task201.html_url,
+            stage: 'stage:plan',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Planner',
+            acquiredAt: now - 60_000,
+            expiresAt: now + 600_000,
+            progress: makeStepList('stage:plan'),
+          },
+        ],
+        pendingTasks: [
+          {
+            number: 202,
+            kind: 'issue',
+            title: task202.title,
+            htmlUrl: task202.html_url,
+            stage: 'stage:plan',
+            priority: 'P1',
+            priorityRank: 1,
+            queuedBusy: false,
+            updatedAtMs: task202.updated_at_ms,
+            progress: makeStepList('stage:plan'),
+          },
+          {
+            number: 203,
+            kind: 'issue',
+            title: task203.title,
+            htmlUrl: task203.html_url,
+            stage: 'stage:plan',
+            priority: 'P2',
+            priorityRank: 2,
+            queuedBusy: false,
+            updatedAtMs: task203.updated_at_ms,
+            progress: makeStepList('stage:plan'),
+          },
+        ],
+        pendingInboxCount: 0,
+        pendingCount: 2,
+      },
+      {
+        subscriptionId: subs[3].id,
+        repo: 'acme/alpha',
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 2,
+        readyCount: 2,
+        totalMembers: 2,
+        memberStates: [
+          {
+            memberId: 'worker-a',
+            unit: 'Worker-A',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'gemini',
+            capabilities: [],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+          {
+            memberId: 'worker-b',
+            unit: 'Worker-B',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'claude-or-codex',
+            capabilities: [],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+        ],
+        activeTasks: [],
+        pendingTasks: [
+          {
+            number: 401,
+            kind: 'issue',
+            title: task401.title,
+            htmlUrl: task401.html_url,
+            stage: 'stage:work',
+            priority: 'P1',
+            priorityRank: 1,
+            queuedBusy: false,
+            updatedAtMs: task401.updated_at_ms,
+            progress: makeStepList('stage:work'),
+          },
+        ],
+        pendingInboxCount: 0,
+        pendingCount: 1,
+      },
+    ];
+
+    const mounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, props)),
+      {
+        repo: 'acme/alpha',
+        tasks: [task201, task202, task203, task401],
+        subscriptions: subs,
+        agentStates: makeAlphaAgentStates(),
+        taskSheetOpen: false,
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+        onOpenExternalUrl: () => {},
+      }
+    );
+
+    // 1. Control with 0 pending tasks + 3 pendingInboxCount: enabled with ChevronRight, opens drawer with inbox banner
+    const ctrlBtn = mounted.findAll(
+      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
+    )[0];
+    assert.ok(ctrlBtn, 'Control with pendingInboxCount > 0 must be clickable');
+    assert.equal(hasClassInSubtree(ctrlBtn, 'lucide-chevron-right'), true);
+    mounted.clickElement(ctrlBtn);
+    const ctrlSheet = mounted.findAll(isSheetContent)[0];
+    assert.ok(ctrlSheet);
+    assert.ok(mounted.textOf(ctrlSheet).includes('3 条渠道消息待处理'));
+    mounted.clickElement(
+      findInSubtree(ctrlSheet, (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')[0]
+    );
+
+    // 2. Filter matching ONLY Planner's pending task #202: Planner stays visible with updated "1 待办"
+    const searchBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务'
+    )[0];
+    mounted.clickElement(searchBtn);
+    const input = mounted.findAll((el) => el.tag === 'input')[0];
+    mounted.changeValue(input, 'Needle');
+
+    const plannerFilteredBtn = mounted.findAll(
+      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Planner')
+    )[0];
+    assert.ok(plannerFilteredBtn, 'Planner with matching pending task must stay visible during search');
+    assert.ok(mounted.textOf(plannerFilteredBtn).includes('1 待办'));
+    assert.equal(mounted.textOf().includes('Plan Active Item'), false);
+
+    mounted.clickElement(plannerFilteredBtn);
+    const filteredSheet = mounted.findAll(isSheetContent)[0];
+    assert.ok(filteredSheet);
+    assert.ok(mounted.textOf(filteredSheet).includes('Plan Urgent Needle'));
+    assert.equal(mounted.textOf(filteredSheet).includes('Plan Secondary Item'), false);
+
+    // 3. taskSheetOpen return stack: true hides Sheet while keeping target, false restores exact Sheet
+    mounted.update({
+      repo: 'acme/alpha',
+      tasks: [task201, task202, task203, task401],
+      subscriptions: subs,
+      agentStates: makeAlphaAgentStates(),
+      taskSheetOpen: true,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+      onOpenExternalUrl: () => {},
+    });
+    assert.equal(
+      mounted.findAll(isSheetContent).length,
+      0,
+      'Setting taskSheetOpen=true must temporarily hide role drawer'
+    );
+
+    mounted.update({
+      repo: 'acme/alpha',
+      tasks: [task201, task202, task203, task401],
+      subscriptions: subs,
+      agentStates: makeAlphaAgentStates(),
+      taskSheetOpen: false,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+      onOpenExternalUrl: () => {},
+    });
+    const restoredSheet = mounted.findAll(isSheetContent)[0];
+    assert.ok(restoredSheet, 'Setting taskSheetOpen=false must restore the original role drawer');
+    assert.ok(mounted.textOf(restoredSheet).includes('Planner'));
+    assert.ok(mounted.textOf(restoredSheet).includes('Plan Urgent Needle'));
+
+    // 4. Switching repo must reset drawerTarget to null (returning to alpha keeps drawer closed)
+    mounted.update({
+      repo: 'acme/beta',
+      tasks: [makeTask('acme/beta', 501, { title: 'Beta Task' })],
+      subscriptions: makeFactorySubs('acme/beta'),
+      taskSheetOpen: false,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+      onOpenExternalUrl: () => {},
+    });
+    assert.equal(mounted.findAll(isSheetContent).length, 0);
+
+    mounted.update({
+      repo: 'acme/alpha',
+      tasks: [task201, task202, task203, task401],
+      subscriptions: subs,
+      agentStates: makeAlphaAgentStates(),
+      taskSheetOpen: false,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+      onOpenExternalUrl: () => {},
+    });
+    assert.equal(
+      mounted.findAll(isSheetContent).length,
+      0,
+      'Switching back to previous repo must keep drawer closed (drawerTarget was reset)'
+    );
+
+    mounted.unmount();
+  } finally {
+    env.cleanup();
+  }
 });

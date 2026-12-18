@@ -43,6 +43,7 @@ interface TasksViewProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   agentStates?: AgentRoleState[];
   syncSummary?: RepoSyncSummary;
+  taskSheetOpen?: boolean;
   onInspectTask: (task: TaskItem) => void;
   onOpenTaskByNumber?: (repo: string, number: number) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
@@ -66,6 +67,7 @@ export function TasksView({
   channelRuntimeStatus = {},
   agentStates,
   syncSummary,
+  taskSheetOpen = false,
   onInspectTask,
   onOpenTaskByNumber,
   onOpenExternalUrl,
@@ -402,6 +404,7 @@ export function TasksView({
           agentStates={resolvedAgentStates}
           hasActiveFilter={hasActiveFilter}
           matchesFilter={matchesFilterCandidate}
+          taskSheetOpen={taskSheetOpen}
           onInspectTask={onInspectTask}
           onOpenTaskByNumber={onOpenTaskByNumber}
           onOpenExternalUrl={onOpenExternalUrl}

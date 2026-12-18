@@ -1,6 +1,5 @@
 import * as React from 'react';
 import {
-  ChevronDown,
   ChevronRight,
   CircleDot,
   Clock,
@@ -31,6 +30,14 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export interface RoleStationsViewProps {
@@ -49,6 +56,7 @@ export interface RoleStationsViewProps {
     hasHumanOverride?: boolean;
     isBlocked?: boolean;
   }) => boolean;
+  taskSheetOpen?: boolean;
   onInspectTask: (task: TaskItem) => void;
   onOpenTaskByNumber?: (repo: string, number: number) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
@@ -231,20 +239,19 @@ export function RoleStationsView({
   agentStates,
   hasActiveFilter = false,
   matchesFilter,
+  taskSheetOpen = false,
   onInspectTask,
   onOpenTaskByNumber,
   onOpenExternalUrl,
   onSyncNow,
 }: RoleStationsViewProps) {
-  const [manualExpanded, setManualExpanded] = React.useState<Record<string, boolean>>({});
-  const [expandedTaskLists, setExpandedTaskLists] = React.useState<Record<string, boolean>>({});
+  const [drawerTarget, setDrawerTarget] = React.useState<{ subscriptionId: string } | null>(null);
   const prevRepoRef = React.useRef(repo);
 
   React.useEffect(() => {
     if (prevRepoRef.current !== repo) {
       prevRepoRef.current = repo;
-      setManualExpanded({});
-      setExpandedTaskLists({});
+      setDrawerTarget(null);
     }
   }, [repo]);
 
@@ -320,6 +327,28 @@ export function RoleStationsView({
     return count;
   }, [agentStates, unmatchedOpenTasks, filterTaskCandidate]);
 
+  const drawerData = React.useMemo(() => {
+    if (!drawerTarget) return null;
+    const agent = agentStates.find((a) => a.subscriptionId === drawerTarget.subscriptionId);
+    if (!agent) return null;
+    const visiblePending = agent.pendingTasks.filter(filterTaskCandidate);
+    const hasControlInbox = agent.role === 'control' && agent.pendingInboxCount > 0;
+    const canOpen = visiblePending.length > 0 || hasControlInbox;
+    return {
+      agent,
+      sub: subById.get(agent.subscriptionId),
+      visiblePending,
+      hasControlInbox,
+      canOpen,
+    };
+  }, [drawerTarget, agentStates, filterTaskCandidate, subById]);
+
+  React.useEffect(() => {
+    if (drawerTarget && (!drawerData || !drawerData.canOpen)) {
+      setDrawerTarget(null);
+    }
+  }, [drawerTarget, drawerData]);
+
   if (
     (agentStates.length === 0 && unmatchedOpenTasks.length === 0) ||
     (hasActiveFilter && totalFilteredCount === 0)
@@ -340,71 +369,10 @@ export function RoleStationsView({
     );
   }
 
-  const toggleExpand = (key: string, current: boolean) => {
-    setManualExpanded((prev) => ({ ...prev, [key]: !current }));
-  };
-
-  const renderPendingTasks = (
-    roleKey: string,
-    subId: string,
-    pendingTasks: AgentPendingTask[]
-  ) => {
-    if (pendingTasks.length === 0) return null;
-    const showAll = Boolean(expandedTaskLists[roleKey]);
-    const visibleList = showAll ? pendingTasks : pendingTasks.slice(0, 3);
-    const hiddenCount = pendingTasks.length - visibleList.length;
-
-    return (
-      <div className="mt-2 divide-y divide-border/50 overflow-hidden rounded-md border border-border/60 bg-background">
-        {visibleList.map((pt) => {
-          const matched = taskByNumber.get(Number(pt.number));
-          return (
-            <TaskRow
-              key={`${subId}:${repo}#${pt.number}`}
-              repo={repo}
-              number={pt.number}
-              kind={pt.kind}
-              title={pt.title}
-              stage={matched?.stage ?? pt.stage}
-              priority={matched?.priority ?? pt.priority}
-              htmlUrl={pt.htmlUrl || matched?.html_url || ''}
-              updatedAtMs={matched?.updated_at_ms ?? pt.updatedAtMs}
-              hasHumanOverride={matched?.has_human_override}
-              activeLeases={matched?.active_leases}
-              isBestOf2={matched?.is_best_of_2}
-              hasWinner={matched?.has_winner}
-              queuedBusy={pt.queuedBusy}
-              compact
-              onInspect={() => inspectByNumber(pt.number)}
-              onOpenExternalUrl={onOpenExternalUrl}
-            />
-          );
-        })}
-        {hiddenCount > 0 && (
-          <div className="bg-muted/20 px-2.5 py-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              className="h-6 w-full justify-center text-[11px] text-muted-foreground"
-              onClick={() =>
-                setExpandedTaskLists((prev) => ({ ...prev, [roleKey]: true }))
-              }
-            >
-              展开其余 {hiddenCount} 条
-            </Button>
-          </div>
-        )}
-      </div>
-    );
-  };
-
   const renderPoolMember = (agent: AgentRoleState, member: PoolMemberRuntimeState) => {
     const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
     const visibleActive = member.activeTasks.filter(filterTaskCandidate);
     const isMemberBusy = member.enabled && agent.enabled && (member.status === 'busy' || visibleActive.length > 0);
-    const expanded =
-      manualExpanded[memberKey] !== undefined ? manualExpanded[memberKey] : false;
     const showMemberActiveStrip = visibleActive.length > 0 || (isMemberBusy && !hasActiveFilter);
     const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
 
@@ -420,12 +388,8 @@ export function RoleStationsView({
       >
         <button
           type="button"
-          aria-expanded={expanded}
-          onClick={() => toggleExpand(memberKey, expanded)}
-          className={cn(
-            'flex min-h-[38px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-            expanded && !showMemberActiveStrip && 'border-b border-border/50 bg-muted/25'
-          )}
+          disabled
+          className="flex min-h-[38px] w-full min-w-0 cursor-default items-center justify-between gap-2 px-2.5 py-1.5 text-left"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <RoleAvatar
@@ -446,21 +410,11 @@ export function RoleStationsView({
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
             <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-            {expanded ? (
-              <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-            ) : (
-              <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-            )}
           </div>
         </button>
 
         {showMemberActiveStrip && (
-          <div
-            className={cn(
-              'min-w-0 space-y-1.5 px-2 pb-2 pt-0.5',
-              expanded && 'border-b border-border/50'
-            )}
-          >
+          <div className="min-w-0 space-y-1.5 px-2 pb-2 pt-0.5">
             {visibleActive.length > 0 ? (
               visibleActive.map((at) => (
                 <ActiveWorkstationCard
@@ -485,12 +439,6 @@ export function RoleStationsView({
             )}
           </div>
         )}
-
-        {expanded && (
-          <div className="min-w-0 px-2.5 py-2 text-[11px] text-muted-foreground">
-            暂无待处理任务
-          </div>
-        )}
       </div>
     );
   };
@@ -506,6 +454,7 @@ export function RoleStationsView({
         const hasBlocked =
           visibleActive.some((t) => t.progress?.isBlocked) ||
           visiblePending.some((t) => t.progress?.isBlocked);
+        const hasControlInbox = agent.role === 'control' && agent.pendingInboxCount > 0;
         const hasWork =
           isBusy ||
           hasBlocked ||
@@ -518,13 +467,7 @@ export function RoleStationsView({
         }
 
         const roleKey = agent.subscriptionId;
-        const defaultExpanded = isPool
-          ? true
-          : hasActiveFilter &&
-            (visiblePending.length > 0 ||
-              (agent.role === 'control' && agent.pendingInboxCount > 0));
-        const expanded =
-          manualExpanded[roleKey] !== undefined ? manualExpanded[roleKey] : defaultExpanded;
+        const canOpenDrawer = visiblePending.length > 0 || hasControlInbox;
         const statusInfo =
           STATUS_BADGE_MAP[agent.enabled ? agent.status : 'disabled'] || STATUS_BADGE_MAP.idle;
         const botAvatar = resolveRoleBotAvatar(sub);
@@ -532,21 +475,22 @@ export function RoleStationsView({
           !isPool && agent.role === 'control' && isBusy && visibleActive.length === 0 && !hasActiveFilter;
         const showRoleActiveStrip =
           !isPool && (visibleActive.length > 0 || showControlBusyStrip || (isBusy && !hasActiveFilter));
-        const showControlInboxNotice =
-          agent.role === 'control' &&
-          (!isBusy || visibleActive.length > 0) &&
-          agent.pendingInboxCount > 0;
 
         return (
           <Card key={roleKey} className="min-w-0 overflow-hidden shadow-none">
             <button
               type="button"
-              aria-expanded={expanded}
-              onClick={() => toggleExpand(roleKey, expanded)}
+              disabled={!canOpenDrawer}
+              aria-haspopup={canOpenDrawer ? 'dialog' : undefined}
+              onClick={
+                canOpenDrawer
+                  ? () => setDrawerTarget({ subscriptionId: agent.subscriptionId })
+                  : undefined
+              }
               className={cn(
-                'flex min-h-[40px] w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-                expanded && !showRoleActiveStrip && 'border-b border-border/50',
-                expanded && 'bg-muted/20'
+                'flex min-h-[40px] w-full min-w-0 items-center justify-between gap-2 px-3 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+                canOpenDrawer ? 'cursor-pointer hover:bg-muted/40' : 'cursor-default',
+                isPool && 'border-b border-border/50 bg-muted/20'
               )}
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -568,27 +512,24 @@ export function RoleStationsView({
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                {visiblePending.length > 0 && (
+                {visiblePending.length > 0 ? (
                   <span className="tabular-nums text-[11px] text-muted-foreground">
                     {visiblePending.length} 待办
                   </span>
-                )}
+                ) : hasControlInbox ? (
+                  <span className="tabular-nums text-[11px] text-amber-700 dark:text-amber-300">
+                    {agent.pendingInboxCount} 消息
+                  </span>
+                ) : null}
                 <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-                {expanded ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                ) : (
+                {canOpenDrawer && (
                   <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                 )}
               </div>
             </button>
 
             {showRoleActiveStrip && (
-              <div
-                className={cn(
-                  'min-w-0 space-y-1.5 px-2.5 pb-2 pt-0.5',
-                  expanded && 'border-b border-border/50 bg-muted/10 pt-1.5'
-                )}
-              >
+              <div className="min-w-0 space-y-1.5 px-2.5 pb-2 pt-0.5">
                 {showControlBusyStrip ? (
                   <div className="flex min-w-0 items-center gap-2 rounded-md border border-primary/30 bg-primary/5 px-2 py-1.5">
                     <RoleWorkstationSvg role={agent.role} busy={true} />
@@ -631,33 +572,9 @@ export function RoleStationsView({
               </div>
             )}
 
-            {expanded && (
-              <div className="min-w-0 space-y-2 p-2.5">
-                {isPool ? (
-                  <>
-                    <div className="space-y-1.5">
-                      {agent.memberStates.map((m) => renderPoolMember(agent, m))}
-                    </div>
-                    {renderPendingTasks(roleKey, agent.subscriptionId, visiblePending)}
-                  </>
-                ) : (
-                  <>
-                    {showControlInboxNotice && (
-                      <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-700 dark:text-amber-300">
-                        <Inbox className="h-3 w-3 shrink-0" />
-                        <span>{agent.pendingInboxCount} 条渠道消息待处理</span>
-                      </div>
-                    )}
-
-                    {visiblePending.length > 0
-                      ? renderPendingTasks(roleKey, agent.subscriptionId, visiblePending)
-                      : !showControlInboxNotice && (
-                          <div className="px-1 py-0.5 text-[11px] text-muted-foreground">
-                            暂无待处理任务
-                          </div>
-                        )}
-                  </>
-                )}
+            {isPool && (
+              <div className="min-w-0 space-y-1.5 p-2.5">
+                {agent.memberStates.map((m) => renderPoolMember(agent, m))}
               </div>
             )}
           </Card>
@@ -698,6 +615,107 @@ export function RoleStationsView({
           </div>
         </Card>
       )}
+
+      <Sheet
+        open={Boolean(drawerData?.canOpen) && !taskSheetOpen}
+        onOpenChange={(open) => {
+          if (!open) setDrawerTarget(null);
+        }}
+      >
+        <SheetContent>
+          {drawerData && (
+            <>
+              <SheetHeader>
+                <div className="flex min-w-0 items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <RoleAvatar
+                      role={drawerData.agent.role}
+                      size="sm"
+                      imageUrl={resolveRoleBotAvatar(drawerData.sub)}
+                      status={
+                        !drawerData.agent.enabled
+                          ? 'none'
+                          : drawerData.agent.status === 'unbound'
+                            ? 'needs_bind'
+                            : 'ready'
+                      }
+                      label={drawerData.agent.name || drawerData.agent.unit}
+                    />
+                    <SheetTitle className="truncate">
+                      {drawerData.agent.name || drawerData.agent.unit}
+                    </SheetTitle>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <span className="tabular-nums text-[11px] text-muted-foreground">
+                      {drawerData.visiblePending.length} 待办
+                    </span>
+                    <Badge
+                      variant={
+                        (
+                          STATUS_BADGE_MAP[
+                            drawerData.agent.enabled ? drawerData.agent.status : 'disabled'
+                          ] || STATUS_BADGE_MAP.idle
+                        ).variant
+                      }
+                    >
+                      {
+                        (
+                          STATUS_BADGE_MAP[
+                            drawerData.agent.enabled ? drawerData.agent.status : 'disabled'
+                          ] || STATUS_BADGE_MAP.idle
+                        ).label
+                      }
+                    </Badge>
+                  </div>
+                </div>
+                <SheetDescription className="truncate">
+                  {repo} | 待处理任务列表
+                  {drawerData.hasControlInbox
+                    ? ` | ${drawerData.agent.pendingInboxCount} 条渠道消息待处理`
+                    : ''}
+                </SheetDescription>
+              </SheetHeader>
+
+              <SheetBody className="space-y-2.5">
+                {drawerData.hasControlInbox && (
+                  <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                    <Inbox className="h-3.5 w-3.5 shrink-0" />
+                    <span>{drawerData.agent.pendingInboxCount} 条渠道消息待处理</span>
+                  </div>
+                )}
+
+                {drawerData.visiblePending.length > 0 && (
+                  <div className="divide-y divide-border/50 overflow-hidden rounded-md border border-border/60 bg-background">
+                    {drawerData.visiblePending.map((pt) => {
+                      const matched = taskByNumber.get(Number(pt.number));
+                      return (
+                        <TaskRow
+                          key={`${drawerData.agent.subscriptionId}:${repo}#${pt.number}`}
+                          repo={repo}
+                          number={pt.number}
+                          kind={pt.kind}
+                          title={pt.title}
+                          stage={matched?.stage ?? pt.stage}
+                          priority={matched?.priority ?? pt.priority}
+                          htmlUrl={pt.htmlUrl || matched?.html_url || ''}
+                          updatedAtMs={matched?.updated_at_ms ?? pt.updatedAtMs}
+                          hasHumanOverride={matched?.has_human_override}
+                          activeLeases={matched?.active_leases}
+                          isBestOf2={matched?.is_best_of_2}
+                          hasWinner={matched?.has_winner}
+                          queuedBusy={pt.queuedBusy}
+                          onInspect={() => inspectByNumber(pt.number)}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+              </SheetBody>
+            </>
+          )}
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

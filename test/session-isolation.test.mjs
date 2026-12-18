@@ -1984,11 +1984,10 @@ test('Session isolation 8: UI primitives consolidate native checkboxes, TasksVie
     const coderToggle = tvMounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        el.props?.['aria-expanded'] !== undefined &&
+        !el.props?.disabled &&
         tvMounted.textOf(el).includes('Coder')
     )[0];
-    assert.ok(coderToggle, 'Coder role toggle button must exist');
-    assert.equal(coderToggle.props['aria-expanded'], false);
+    assert.ok(coderToggle, 'Coder role drawer button must exist and be enabled');
     tvMounted.clickElement(coderToggle);
     assert.ok(tvMounted.textOf().includes('Active stage issue'));
     const blockedTab = tvMounted.findAll(
