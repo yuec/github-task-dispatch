@@ -31,6 +31,20 @@ export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
   const explicitOverride = env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() || '';
   const pluginDataEnv = env.PLUGIN_DATA?.trim() || '';
   const override = explicitOverride || (isOwnPluginDataDir(pluginDataEnv) ? pluginDataEnv : '');
+  const testContext = Boolean(env.NODE_TEST_CONTEXT || process.env.NODE_TEST_CONTEXT);
+  if (!override && testContext) {
+    let realHome = '';
+    try {
+      realHome = os.userInfo().homedir || '';
+    } catch {
+      realHome = '';
+    }
+    if (!realHome || path.resolve(homeDir) === path.resolve(realHome)) {
+      throw new Error(
+        'Refusing to resolve live user plugin_data directory during node --test without GITHUB_TASK_DISPATCH_DATA_DIR or an isolated homeDir'
+      );
+    }
+  }
   const agyPluginDataParent = path.join(homeDir, '.gemini', 'antigravity', 'plugin_data');
   const agyDir = path.join(agyPluginDataParent, PLUGIN_DIR_NAME);
   const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', PLUGIN_DIR_NAME);

@@ -114,6 +114,30 @@ test('getDataDir prefers explicit env, then Antigravity plugin_data when present
   }
 });
 
+test('getDataDir refuses live user plugin_data during node --test unless isolated', () => {
+  const realHome = os.userInfo().homedir;
+  const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-guard-'));
+  try {
+    assert.throws(
+      () => getDataDir({ homeDir: realHome, env: { NODE_TEST_CONTEXT: 'child-v8' } }),
+      /Refusing to resolve live user plugin_data/
+    );
+    assert.throws(
+      () => getDataDir({ homeDir: realHome, env: {} }),
+      /Refusing to resolve live user plugin_data/
+    );
+    assert.equal(
+      getDataDir({
+        homeDir: realHome,
+        env: { NODE_TEST_CONTEXT: 'child-v8', GITHUB_TASK_DISPATCH_DATA_DIR: isoDir },
+      }),
+      isoDir
+    );
+  } finally {
+    fs.rmSync(isoDir, { recursive: true, force: true });
+  }
+});
+
 test('CLI help and error handling cover root, group, and invalid invocations', async () => {
   const rootHelp = await runCli([]);
   assert.equal(rootHelp.exitCode, 0);

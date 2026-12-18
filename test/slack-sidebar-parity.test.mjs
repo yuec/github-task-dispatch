@@ -863,6 +863,8 @@ test('Parity 5: drainChannelInbox prevents overlapping delivery to same conversa
 
     const drainPromise1 = drainChannelInbox(env.db, cfg, {
       claimHeartbeatMs: 25,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeExec('d1'),
     });
 
@@ -886,6 +888,8 @@ test('Parity 5: drainChannelInbox prevents overlapping delivery to same conversa
     );
     const drainPromise2 = drainChannelInbox(env.db, cfg, {
       claimHeartbeatMs: 25,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeExec('d2'),
     });
 
@@ -900,6 +904,8 @@ test('Parity 5: drainChannelInbox prevents overlapping delivery to same conversa
 
     // Drains cleanly on the next pass
     await drainChannelInbox(env.db, cfg, {
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeExec('d3'),
     });
     assert.equal(env.db.getChannelInboxByEventKey('ev-same-2').status, 'sent');
@@ -1049,6 +1055,8 @@ test('Parity 7: non-blocking drainChannelInbox returns immediately while backgro
       awaitCompletion: false,
       coordinator,
       claimHeartbeatMs: 25,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeSlowExec(),
       onCompleted: () => {
         completedEvents += 1;
@@ -1098,6 +1106,8 @@ test('Parity 7: non-blocking drainChannelInbox returns immediately while backgro
     const res2 = await drainChannelInbox(env.db, cfg, {
       awaitCompletion: false,
       coordinator,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeSlowExec(),
       onCompleted: () => {
         completedEvents += 1;
@@ -1119,6 +1129,8 @@ test('Parity 7: non-blocking drainChannelInbox returns immediately while backgro
     const res3 = await drainChannelInbox(env.db, cfg, {
       awaitCompletion: false,
       coordinator,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: makeSlowExec(),
       onCompleted: () => {
         completedEvents += 1;
@@ -1206,6 +1218,8 @@ test('Parity 8: default 3s channel interval and Sidecar stop() immediately relea
           subscriptionId: sub.id,
           awaitCompletion: opts.awaitInboxDrain,
           coordinator: opts.dispatchCoordinator,
+          secretsPath: opts.secretsPath || env.secretsPath,
+          fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
           execFn: hangingExec,
         });
         return [];

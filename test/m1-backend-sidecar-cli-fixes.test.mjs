@@ -185,6 +185,8 @@ test('P0-6: Sidecar stop() awaits in-flight dispatch within grace window, and re
           subscriptionId: sub.id,
           awaitCompletion: opts.awaitInboxDrain,
           coordinator: opts.dispatchCoordinator,
+          secretsPath: opts.secretsPath || envGrace.secretsPath,
+          fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
           execFn: async () => {
             started = true;
             await new Promise((r) => setTimeout(r, 60));
@@ -259,6 +261,8 @@ test('P0-6: Sidecar stop() awaits in-flight dispatch within grace window, and re
           subscriptionId: sub.id,
           awaitCompletion: opts.awaitInboxDrain,
           coordinator: opts.dispatchCoordinator,
+          secretsPath: opts.secretsPath || envHang.secretsPath,
+          fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
           execFn: () => {
             startedHang = true;
             return new Promise(() => {});
@@ -1305,6 +1309,8 @@ test('P2-12: createSidecarRunner wires onBusyReleased to immediately re-drain de
           subscriptionId: sub.id,
           awaitCompletion: opts.awaitInboxDrain,
           coordinator: opts.dispatchCoordinator,
+          secretsPath: opts.secretsPath || env.secretsPath,
+          fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
           execFn,
         });
         return [];
@@ -1411,6 +1417,8 @@ test('P0-6: stop() graceTimer keeps event loop alive to release claims and close
             subscriptionId: ${JSON.stringify(sub.id)},
             awaitCompletion: opts.awaitInboxDrain,
             coordinator: opts.dispatchCoordinator,
+            secretsPath: opts.secretsPath,
+            fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
             execFn: () => {
               started = true;
               return new Promise(() => {}); // zero active handles
