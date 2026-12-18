@@ -1,15 +1,29 @@
 import * as React from 'react';
-import { GitPullRequest, Kanban, Lock, Search, X } from 'lucide-react';
-import type { SubscriptionConfig, TaskItem } from '@/types';
+import { Kanban, Search, X } from 'lucide-react';
+import type {
+  AgentRoleState,
+  ChannelCursorInfo,
+  ChannelInboxItem,
+  ChannelRuntimeStatus,
+  DispatchLogItem,
+  OccupancyItem,
+  RepoSyncSummary,
+  SidecarHealth,
+  SubscriptionConfig,
+  TaskItem,
+} from '@/types';
+import {
+  resolveRepoAgentStates,
+  resolveRepoSyncSummary,
+} from '@/lib/status';
 import {
   cn,
   formatCompactTimeAgo,
-  formatLeaseRemaining,
-  getShortUnitCode,
   isFactoryConfiguredSubs,
   STAGE_META,
 } from '@/lib/utils';
-import { Badge } from '@/components/ui/badge';
+import { RoleStationsView } from '@/components/RoleStationsView';
+import { StageStatusIcon, TaskRow } from '@/components/TaskRow';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
@@ -20,123 +34,60 @@ interface TasksViewProps {
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
+  occupancies?: OccupancyItem[];
+  dispatchLogs?: DispatchLogItem[];
+  inboxItems?: ChannelInboxItem[];
+  syncStates?: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
+  sidecar?: SidecarHealth | null;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  agentStates?: AgentRoleState[];
+  syncSummary?: RepoSyncSummary;
   onInspectTask: (task: TaskItem) => void;
+  onOpenTaskByNumber?: (repo: string, number: number) => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onSyncNow: () => void;
 }
 
 type StageSegment = 'all' | 'active' | 'blocked';
 type SimpleSegment = 'all' | 'issue' | 'pr';
-
-function StageStatusIcon({ stage, className }: { stage: string; className?: string }) {
-  if (stage === 'stage:blocked' || stage === 'stage:human-gate') {
-    return (
-      <svg
-        viewBox="0 0 14 14"
-        className={cn('h-3.5 w-3.5 shrink-0 text-destructive', className)}
-        aria-hidden="true"
-      >
-        <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-        <line x1="7" y1="4.2" x2="7" y2="7.6" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        <circle cx="7" cy="9.8" r="0.8" fill="currentColor" />
-      </svg>
-    );
-  }
-
-  if (stage === 'stage:judge' || stage === 'stage:merge-queue') {
-    return (
-      <svg
-        viewBox="0 0 14 14"
-        className={cn('h-3.5 w-3.5 shrink-0 text-emerald-500', className)}
-        aria-hidden="true"
-      >
-        <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-        <path d="M7 7 L7 3 A4 4 0 1 1 3 7 Z" fill="currentColor" />
-      </svg>
-    );
-  }
-
-  if (stage === 'stage:sensor' || stage === 'stage:work') {
-    return (
-      <svg
-        viewBox="0 0 14 14"
-        className={cn('h-3.5 w-3.5 shrink-0 text-amber-500', className)}
-        aria-hidden="true"
-      >
-        <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
-        <path d="M7 3 A4 4 0 0 1 7 11 Z" fill="currentColor" />
-      </svg>
-    );
-  }
-
-  return (
-    <svg
-      viewBox="0 0 14 14"
-      className={cn('h-3.5 w-3.5 shrink-0 text-muted-foreground/75', className)}
-      aria-hidden="true"
-    >
-      <circle
-        cx="7"
-        cy="7"
-        r="5.5"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeDasharray={stage === 'stage:plan' ? undefined : '2.2 1.8'}
-      />
-      {stage === 'stage:plan' && <circle cx="7" cy="7" r="1.5" fill="currentColor" />}
-    </svg>
-  );
-}
-
-function PriorityBarsIcon({ priority }: { priority: string }) {
-  const level =
-    priority === 'P0' ? 4 : priority === 'P1' ? 3 : priority === 'P2' ? 2 : priority === 'P3' ? 1 : 0;
-  if (level === 0) return null;
-
-  const toneClass =
-    priority === 'P0'
-      ? 'text-destructive'
-      : priority === 'P1'
-        ? 'text-foreground/75'
-        : 'text-muted-foreground';
-
-  const bars = [
-    { x: 1, y: 8, h: 3 },
-    { x: 4, y: 6, h: 5 },
-    { x: 7, y: 4, h: 7 },
-    { x: 10, y: 2, h: 9 },
-  ];
-
-  return (
-    <svg viewBox="0 0 13 12" className={cn('h-3 w-3 shrink-0', toneClass)} aria-hidden="true">
-      {bars.map((b, idx) => (
-        <rect
-          key={b.x}
-          x={b.x}
-          y={b.y}
-          width="1.8"
-          height={b.h}
-          rx="0.6"
-          fill="currentColor"
-          opacity={idx < level ? 1 : 0.22}
-        />
-      ))}
-    </svg>
-  );
-}
+type TasksViewMode = 'stations' | 'stages';
 
 export function TasksView({
   repo,
   tasks,
   subscriptions,
+  occupancies = [],
+  dispatchLogs = [],
+  inboxItems = [],
+  syncStates,
+  sidecar,
+  channelCursors = [],
+  channelRuntimeStatus = {},
+  agentStates,
+  syncSummary,
   onInspectTask,
+  onOpenTaskByNumber,
+  onOpenExternalUrl,
   onSyncNow,
 }: TasksViewProps) {
+  const [viewMode, setViewMode] = React.useState<TasksViewMode>('stations');
   const [query, setQuery] = React.useState('');
   const [searchOpen, setSearchOpen] = React.useState(false);
   const [stageSeg, setStageSeg] = React.useState<StageSegment>('all');
   const [simpleSeg, setSimpleSeg] = React.useState<SimpleSegment>('all');
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
+  const prevRepoRef = React.useRef(repo);
+
+  React.useEffect(() => {
+    if (prevRepoRef.current !== repo) {
+      prevRepoRef.current = repo;
+      setQuery('');
+      setSearchOpen(false);
+      setStageSeg('all');
+      setSimpleSeg('all');
+    }
+  }, [repo]);
 
   React.useEffect(() => {
     if (searchOpen) {
@@ -150,20 +101,72 @@ export function TasksView({
     [subscriptions, tasks]
   );
 
-  const isBlockedTask = (t: TaskItem) =>
-    t.stage === 'stage:blocked' || t.stage === 'stage:human-gate' || t.has_human_override;
-
-  const isActiveTask = (t: TaskItem) =>
-    !isBlockedTask(t) && (Boolean(t.stage) || Object.keys(t.active_leases || {}).length > 0);
-
-  const activeCount = React.useMemo(
-    () => tasks.filter(isActiveTask).length,
-    [tasks]
+  const isBlockedCandidate = React.useCallback(
+    (c: {
+      stage?: string;
+      labels?: string[];
+      hasHumanOverride?: boolean;
+      isBlocked?: boolean;
+    }) => {
+      const labels = c.labels || [];
+      return (
+        c.stage === 'stage:blocked' ||
+        c.stage === 'stage:human-gate' ||
+        Boolean(c.hasHumanOverride) ||
+        labels.includes('stage:blocked') ||
+        labels.includes('叫停') ||
+        Boolean(c.isBlocked)
+      );
+    },
+    []
   );
-  const blockedCount = React.useMemo(
-    () => tasks.filter(isBlockedTask).length,
-    [tasks]
+
+  const isBlockedTask = React.useCallback(
+    (t: TaskItem) =>
+      isBlockedCandidate({
+        stage: t.stage,
+        labels: t.labels,
+        hasHumanOverride: t.has_human_override,
+      }),
+    [isBlockedCandidate]
   );
+
+  const isActiveTask = React.useCallback(
+    (t: TaskItem) =>
+      !isBlockedTask(t) && (Boolean(t.stage) || Object.keys(t.active_leases || {}).length > 0),
+    [isBlockedTask]
+  );
+
+  const matchesFilterCandidate = React.useCallback(
+    (c: {
+      number: number;
+      kind: 'issue' | 'pr';
+      title: string;
+      stage: string;
+      priority: string;
+      labels?: string[];
+      hasHumanOverride?: boolean;
+      isBlocked?: boolean;
+    }) => {
+      if (isStageMode) {
+        if (stageSeg === 'blocked' && !isBlockedCandidate(c)) return false;
+        if (stageSeg === 'active' && isBlockedCandidate(c)) return false;
+      } else {
+        if (simpleSeg !== 'all' && c.kind !== simpleSeg) return false;
+      }
+
+      const q = query.trim().toLowerCase();
+      if (q) {
+        const hay = `#${c.number} ${c.title} ${c.stage} ${c.priority} ${(c.labels || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    },
+    [isStageMode, stageSeg, simpleSeg, query, isBlockedCandidate]
+  );
+
+  const activeCount = React.useMemo(() => tasks.filter(isActiveTask).length, [tasks, isActiveTask]);
+  const blockedCount = React.useMemo(() => tasks.filter(isBlockedTask).length, [tasks, isBlockedTask]);
   const issueCount = React.useMemo(() => tasks.filter((t) => t.kind === 'issue').length, [tasks]);
   const prCount = React.useMemo(() => tasks.filter((t) => t.kind === 'pr').length, [tasks]);
 
@@ -182,7 +185,7 @@ export function TasksView({
       }
       return true;
     });
-  }, [tasks, isStageMode, stageSeg, simpleSeg, query]);
+  }, [tasks, isStageMode, stageSeg, simpleSeg, query, isActiveTask, isBlockedTask]);
 
   const tasksByStage = React.useMemo(() => {
     const map = new Map<string, TaskItem[]>();
@@ -195,113 +198,128 @@ export function TasksView({
     return map;
   }, [filteredTasks]);
 
-  const stageLabelMap = React.useMemo(() => {
-    const m = new Map<string, string>();
-    for (const s of STAGE_META) m.set(s.key, s.label);
-    return m;
-  }, []);
+  const resolvedAgentStates = React.useMemo(
+    () =>
+      resolveRepoAgentStates({
+        repo,
+        subscriptions,
+        tasks,
+        occupancies,
+        dispatchLogs,
+        inboxItems,
+        agentStates,
+      }),
+    [repo, subscriptions, tasks, occupancies, dispatchLogs, inboxItems, agentStates]
+  );
 
-  const renderTaskRow = (t: TaskItem) => {
-    const leaseEntries = Object.entries(t.active_leases || {});
-    const primaryLease = leaseEntries[0];
-    const leaseUnitShort = primaryLease
-      ? getShortUnitCode(primaryLease[1].unit || primaryLease[0])
-      : '';
-    const leaseSummary = leaseEntries
-      .map(([slot, l]) => `${l.unit || 'Locked'} (${slot} ${formatLeaseRemaining(l.expiresAt)})`)
-      .join(', ');
-    const stageName = stageLabelMap.get(t.stage) || '未贴阶段';
-    const compactTime = formatCompactTimeAgo(t.updated_at_ms);
+  const resolvedSyncSummary = React.useMemo(
+    () =>
+      resolveRepoSyncSummary({
+        repo,
+        agentStates: resolvedAgentStates,
+        subscriptions,
+        syncStates,
+        sidecar,
+        channelCursors,
+        channelRuntimeStatus,
+        syncSummary,
+      }),
+    [
+      repo,
+      resolvedAgentStates,
+      subscriptions,
+      syncStates,
+      sidecar,
+      channelCursors,
+      channelRuntimeStatus,
+      syncSummary,
+    ]
+  );
 
-    return (
-      <button
-        key={`${t.repo}#${t.number}`}
-        type="button"
-        onClick={() => onInspectTask(t)}
-        className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-      >
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="inline-flex shrink-0">
-              <StageStatusIcon stage={t.stage} />
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>
-            {stageName} | {t.kind === 'pr' ? 'PR' : 'Issue'}
-          </TooltipContent>
-        </Tooltip>
-
-        {t.priority && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="inline-flex shrink-0">
-                <PriorityBarsIcon priority={t.priority} />
-              </span>
-            </TooltipTrigger>
-            <TooltipContent>优先级 {t.priority}</TooltipContent>
-          </Tooltip>
-        )}
-
-        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground">
-          {t.kind === 'pr' && <GitPullRequest className="h-3 w-3 shrink-0" />}
-          <span>#{t.number}</span>
-        </span>
-
-        <span className="min-w-0 flex-1 truncate text-[12px] text-foreground">{t.title}</span>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          {t.has_human_override && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Badge variant="destructive" className="px-1.5 py-0 text-[11px]">
-                  人工
-                </Badge>
-              </TooltipTrigger>
-              <TooltipContent>已标记 Human Override 人工干预</TooltipContent>
-            </Tooltip>
-          )}
-
-          {leaseEntries.length > 0 ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground">
-                  <Lock className="h-3 w-3" />
-                  <span>
-                    {leaseUnitShort}
-                    {leaseEntries.length > 1 ? `+${leaseEntries.length - 1}` : ''}
-                  </span>
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>
-                {leaseSummary}
-                {t.is_best_of_2 && !t.has_winner ? ' | Best-of-2 并行' : ''}
-              </TooltipContent>
-            </Tooltip>
-          ) : t.is_best_of_2 && !t.has_winner ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="font-mono text-[11px] text-muted-foreground">2x</span>
-              </TooltipTrigger>
-              <TooltipContent>Best-of-2 双方案并行</TooltipContent>
-            </Tooltip>
-          ) : null}
-
-          {compactTime && (
-            <span className="tabular-nums text-[11px] text-muted-foreground/80">{compactTime}</span>
-          )}
-        </div>
-      </button>
-    );
-  };
+  const ghSyncText = resolvedSyncSummary.githubLastPollAt
+    ? formatCompactTimeAgo(resolvedSyncSummary.githubLastPollAt)
+    : '未同步';
+  const slackSyncText = resolvedSyncSummary.channelLastPollAt
+    ? formatCompactTimeAgo(resolvedSyncSummary.channelLastPollAt)
+    : '未同步';
 
   const showingSearch = searchOpen || query.length > 0;
+  const hasActiveFilter =
+    Boolean(query.trim()) ||
+    (isStageMode ? stageSeg !== 'all' : simpleSeg !== 'all');
+
+  const renderTaskRow = (t: TaskItem) => (
+    <TaskRow
+      key={`${t.repo}#${t.number}`}
+      repo={t.repo}
+      number={t.number}
+      kind={t.kind}
+      title={t.title}
+      stage={t.stage}
+      priority={t.priority}
+      htmlUrl={t.html_url}
+      updatedAtMs={t.updated_at_ms}
+      hasHumanOverride={t.has_human_override}
+      activeLeases={t.active_leases}
+      isBestOf2={t.is_best_of_2}
+      hasWinner={t.has_winner}
+      onInspect={() => onInspectTask(t)}
+      onOpenExternalUrl={onOpenExternalUrl}
+    />
+  );
 
   return (
-    <div className="flex flex-col">
-      {/* Toolbar: Segmented Filter + Expandable Search */}
-      <div className="flex h-10 items-center justify-between gap-2 border-b border-border/60 px-3">
+    <div className="flex min-w-0 flex-col">
+      {/* Row 1: Readonly Sync Summary Bar + View Mode Switcher */}
+      <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
+          <span className="truncate">GH {ghSyncText}</span>
+          <span aria-hidden="true">|</span>
+          <span className="truncate">Slack {slackSyncText}</span>
+          <span aria-hidden="true">|</span>
+          <span className="shrink-0 tabular-nums">
+            {resolvedSyncSummary.activeAgentCount}/{resolvedSyncSummary.totalAgentCount} 忙碌
+          </span>
+        </div>
+
+        <div
+          role="group"
+          aria-label="任务视图切换"
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-muted/80 p-0.5"
+        >
+          <button
+            type="button"
+            aria-pressed={viewMode === 'stations'}
+            onClick={() => setViewMode('stations')}
+            className={cn(
+              'cursor-pointer rounded-sm px-2 py-0.5 text-[11px] leading-none transition-colors',
+              viewMode === 'stations'
+                ? 'bg-background font-medium text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            角色工位
+          </button>
+          <button
+            type="button"
+            aria-pressed={viewMode === 'stages'}
+            onClick={() => setViewMode('stages')}
+            className={cn(
+              'cursor-pointer rounded-sm px-2 py-0.5 text-[11px] leading-none transition-colors',
+              viewMode === 'stages'
+                ? 'bg-background font-medium text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            )}
+          >
+            阶段列表
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Segmented Filter Tabs + Expandable Search */}
+      <div className="flex h-10 min-w-0 items-center justify-between gap-2 border-b border-border/60 px-3">
         {showingSearch ? (
-          <div className="flex w-full items-center gap-1.5">
+          <div className="flex w-full min-w-0 items-center gap-1.5">
             <div className="relative min-w-0 flex-1">
               <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -375,8 +393,21 @@ export function TasksView({
         )}
       </div>
 
-      {/* Borderless Divider Task List */}
-      {filteredTasks.length === 0 ? (
+      {/* Main Content */}
+      {viewMode === 'stations' ? (
+        <RoleStationsView
+          repo={repo}
+          tasks={tasks}
+          subscriptions={subscriptions}
+          agentStates={resolvedAgentStates}
+          hasActiveFilter={hasActiveFilter}
+          matchesFilter={matchesFilterCandidate}
+          onInspectTask={onInspectTask}
+          onOpenTaskByNumber={onOpenTaskByNumber}
+          onOpenExternalUrl={onOpenExternalUrl}
+          onSyncNow={onSyncNow}
+        />
+      ) : filteredTasks.length === 0 ? (
         <div className="p-4">
           <EmptyState
             icon={<Kanban className="h-7 w-7" />}

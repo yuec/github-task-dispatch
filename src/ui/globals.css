@@ -98,3 +98,118 @@ pre,
 .font-mono {
   font-family: var(--gtd-font-mono);
 }
+
+@keyframes gtd-workstation-bob {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-1.5px);
+  }
+}
+
+@keyframes gtd-workstation-type-left {
+  0%, 100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+
+@keyframes gtd-workstation-type-right {
+  0%, 100% {
+    transform: translateY(-2px);
+  }
+  50% {
+    transform: translateY(0px);
+  }
+}
+
+@keyframes gtd-workstation-pulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes gtd-workstation-sweep {
+  0% {
+    transform: rotate(-18deg);
+  }
+  50% {
+    transform: rotate(18deg);
+  }
+  100% {
+    transform: rotate(-18deg);
+  }
+}
+
+@keyframes gtd-workstation-tilt {
+  0%, 100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+
+@keyframes gtd-workstation-flow {
+  0% {
+    stroke-dashoffset: 16;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+.gtd-ws-bob {
+  animation: gtd-workstation-bob 1.8s ease-in-out infinite;
+}
+
+.gtd-ws-type-l {
+  animation: gtd-workstation-type-left 0.45s ease-in-out infinite;
+}
+
+.gtd-ws-type-r {
+  animation: gtd-workstation-type-right 0.45s ease-in-out infinite;
+}
+
+.gtd-ws-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gtd-workstation-pulse 1.6s ease-in-out infinite;
+}
+
+.gtd-ws-sweep {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: gtd-workstation-sweep 2.2s ease-in-out infinite;
+}
+
+.gtd-ws-tilt {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: gtd-workstation-tilt 2s ease-in-out infinite;
+}
+
+.gtd-ws-flow {
+  stroke-dasharray: 4 4;
+  animation: gtd-workstation-flow 1.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gtd-ws-bob,
+  .gtd-ws-type-l,
+  .gtd-ws-type-r,
+  .gtd-ws-pulse,
+  .gtd-ws-sweep,
+  .gtd-ws-tilt,
+  .gtd-ws-flow {
+    animation: none;
+  }
+}
