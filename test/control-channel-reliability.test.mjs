@@ -704,8 +704,15 @@ test('Reliability 4: inbox exponential backoff retries, stale claim recovery, de
       return { stdout: 'ok', stderr: '' };
     };
 
+    const noopFetch = async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) });
+
     // Attempt 1 fails -> retry_count=1, next_retry_at = now + 5000ms
-    const d1 = await drainChannelInbox(env.db, cfg, { nowMs: 1_000_000, execFn });
+    const d1 = await drainChannelInbox(env.db, cfg, {
+      nowMs: 1_000_000,
+      secretsPath: env.secretsPath,
+      fetchFn: noopFetch,
+      execFn,
+    });
     assert.equal(d1.retriedCount, 1);
     let row = env.db.getChannelInboxByEventKey('ch:slack:sub:acme__app:control:C_REL:1700000100.000100');
     assert.equal(row.status, 'pending');
@@ -713,14 +720,24 @@ test('Reliability 4: inbox exponential backoff retries, stale claim recovery, de
     assert.equal(row.next_retry_at, 1_000_000 + CHANNEL_INBOX_RETRY_DELAYS_MS[0]);
 
     // Before backoff expires -> skipped
-    const tooEarly = await drainChannelInbox(env.db, cfg, { nowMs: 1_002_000, execFn });
+    const tooEarly = await drainChannelInbox(env.db, cfg, {
+      nowMs: 1_002_000,
+      secretsPath: env.secretsPath,
+      fetchFn: noopFetch,
+      execFn,
+    });
     assert.equal(tooEarly.dispatchedCount, 0);
     assert.equal(attempts.length, 1);
 
     // Push through remaining retries until exhausted -> status becomes 'failed' (dead letter)
-    await drainChannelInbox(env.db, cfg, { nowMs: 1_006_000, execFn }); // retry 2 -> +15s (1_021_000)
-    await drainChannelInbox(env.db, cfg, { nowMs: 1_022_000, execFn }); // retry 3 -> +45s (1_067_000)
-    const d4 = await drainChannelInbox(env.db, cfg, { nowMs: 1_068_000, execFn }); // retry 4 > maxRetries(3)
+    await drainChannelInbox(env.db, cfg, { nowMs: 1_006_000, secretsPath: env.secretsPath, fetchFn: noopFetch, execFn }); // retry 2 -> +15s (1_021_000)
+    await drainChannelInbox(env.db, cfg, { nowMs: 1_022_000, secretsPath: env.secretsPath, fetchFn: noopFetch, execFn }); // retry 3 -> +45s (1_067_000)
+    const d4 = await drainChannelInbox(env.db, cfg, {
+      nowMs: 1_068_000,
+      secretsPath: env.secretsPath,
+      fetchFn: noopFetch,
+      execFn,
+    }); // retry 4 > maxRetries(3)
     assert.equal(d4.failedCount, 1);
     row = env.db.getChannelInboxByEventKey('ch:slack:sub:acme__app:control:C_REL:1700000100.000100');
     assert.equal(row.status, 'failed');
@@ -729,7 +746,12 @@ test('Reliability 4: inbox exponential backoff retries, stale claim recovery, de
     failMode = false;
     const resetCount = env.db.resetChannelInboxForRetry({ id: row.id }, 1_070_000);
     assert.equal(resetCount, 1);
-    const recovered = await drainChannelInbox(env.db, cfg, { nowMs: 1_070_100, execFn });
+    const recovered = await drainChannelInbox(env.db, cfg, {
+      nowMs: 1_070_100,
+      secretsPath: env.secretsPath,
+      fetchFn: noopFetch,
+      execFn,
+    });
     assert.equal(recovered.dispatchedCount, 1);
     assert.equal(
       env.db.getChannelInboxByEventKey('ch:slack:sub:acme__app:control:C_REL:1700000100.000100').status,
@@ -754,7 +776,12 @@ test('Reliability 4: inbox exponential backoff retries, stale claim recovery, de
       1_000_000
     );
     assert.equal(staleIns.inserted, true);
-    const crashRecovery = await drainChannelInbox(env.db, cfg, { nowMs: 1_070_000, execFn });
+    const crashRecovery = await drainChannelInbox(env.db, cfg, {
+      nowMs: 1_070_000,
+      secretsPath: env.secretsPath,
+      fetchFn: noopFetch,
+      execFn,
+    });
     assert.equal(crashRecovery.reclaimedCount, 1);
     assert.equal(crashRecovery.dispatchedCount, 1);
     assert.equal(

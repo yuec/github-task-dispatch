@@ -397,6 +397,8 @@ test('P0-6 & P0-8 & P2-12: coordinator tracks eventKeys, releaseAll calls releas
     const drainRes = await drainChannelInbox(env.db, cfg, {
       awaitCompletion: false,
       coordinator: coord,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: async () => {
         await slowExecPromise;
         return { stdout: 'ok', stderr: '' };
@@ -413,6 +415,8 @@ test('P0-6 & P0-8 & P2-12: coordinator tracks eventKeys, releaseAll calls releas
     await drainChannelInbox(env.db, cfg, {
       awaitCompletion: true,
       coordinator: coord,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: async () => ({ stdout: 'ok', stderr: '' }),
     });
     assert.equal(
@@ -460,6 +464,8 @@ test('P0-6 & P0-8 & P2-12: coordinator tracks eventKeys, releaseAll calls releas
     await drainChannelInbox(mockDbWrapper, cfg, {
       awaitCompletion: false,
       coordinator: coord2,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: async () => {
         await shutdownExecGate;
         return { stdout: 'finished late', stderr: '' };
@@ -497,6 +503,8 @@ test('P0-6 & P0-8 & P2-12: coordinator tracks eventKeys, releaseAll calls releas
     );
     await drainChannelInbox(env.db, cfg, {
       awaitCompletion: true,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => ({ ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) }),
       execFn: async () => {
         throw new Error('simulated transport failure');
       },

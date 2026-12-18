@@ -293,7 +293,7 @@ export function createSidecarRunner({
   runTickFn = runTickOnce,
   pollChannelsFn = pollControlChannels,
   drainChannelsFn = drainChannelInbox,
-  configPath = getConfigPath(),
+  configPath = '',
   secretsPath = '',
   configWatchIntervalMs = 3000,
   socketReconcileIntervalMs = 60_000,
@@ -318,6 +318,13 @@ export function createSidecarRunner({
   unrefTimers = false,
   stopGraceMs = 2000,
 } = {}) {
+  const hasExplicitConfigPath = Boolean(String(configPath || '').trim());
+  const effectiveConfigPath = hasExplicitConfigPath ? configPath : getConfigPath();
+  const effectiveSecretsPath =
+    secretsPath ||
+    (hasExplicitConfigPath
+      ? path.join(path.dirname(effectiveConfigPath), 'channel-secrets.json')
+      : '');
   let running = false;
   let stopping = false;
   let githubTimer = null;
@@ -345,13 +352,13 @@ export function createSidecarRunner({
           busyReleaseDrainQueued = false;
           if (stopping || !running) break;
           const db = getDbFn();
-          const cfg = loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+          const cfg = loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
           await drainChannelsFn(db, cfg, {
             nowMs: nowFn(),
             fetchFn,
             execFn,
             notifyFn,
-            secretsPath,
+            secretsPath: effectiveSecretsPath,
             coordinator: activeDispatchCoordinator,
             awaitInboxDrain,
           });
@@ -413,7 +420,7 @@ export function createSidecarRunner({
       activeSocketManager = socketManagerFactory({
         db,
         loadConfigFn,
-        secretsPath,
+        secretsPath: effectiveSecretsPath,
         WebSocketCtor,
         fetchFn,
         execFn,
@@ -426,7 +433,7 @@ export function createSidecarRunner({
       activeSocketManager = new SocketManagerClass({
         db,
         loadConfigFn,
-        secretsPath,
+        secretsPath: effectiveSecretsPath,
         WebSocketCtor,
         fetchFn,
         execFn,
@@ -563,13 +570,13 @@ export function createSidecarRunner({
             factoryAuthErr?.code && TERMINAL_REFRESH_ERRORS.has(factoryAuthErr.code)
           );
           const factorySecret = !hasTerminalFactoryErr
-            ? getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, secretsPath)
+            ? getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, effectiveSecretsPath)
             : null;
           if (factorySecret?.configRefreshToken) {
             await ensureFreshConfigTokenFn({
               db,
               bufferMs: 30 * 60 * 1000,
-              secretsPath,
+              secretsPath: effectiveSecretsPath,
               fetchFn,
             }).catch(() => {});
           }
@@ -587,7 +594,7 @@ export function createSidecarRunner({
             const prevSync = lastUserSyncAt.get(acctId) || 0;
             if (nowMs - prevSync < Number(userSyncIntervalMs)) continue;
             lastUserSyncAt.set(acctId, nowMs);
-            const secret = getChannelSecretFn(acctId, secretsPath);
+            const secret = getChannelSecretFn(acctId, effectiveSecretsPath);
             if (!secret?.botToken) continue;
             const users = await syncWorkspaceUsersFn(secret, { maxPages: 3, fetchFn }).catch(
               () => []
@@ -600,7 +607,7 @@ export function createSidecarRunner({
               }
             }
             const initialCfg =
-              loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+              loadConfigFn === loadConfig ? loadConfig(effectiveConfigPath) : loadConfigFn();
             const slackAcct = (initialCfg?.channelAccounts || []).find((a) => a.id === acctId);
             if (slackAcct && slackAcct.provider === 'slack') {
               const fromUsers = Array.isArray(users)
@@ -618,14 +625,16 @@ export function createSidecarRunner({
                 const canPersist =
                   typeof saveConfigFn === 'function' ||
                   loadConfigFn === loadConfig ||
-                  configPath !== getConfigPath();
+                  hasExplicitConfigPath;
                 if (canPersist) {
                   try {
-                    const lockCfgPath = configPath || getConfigPath();
+                    const lockCfgPath = effectiveConfigPath;
                     await withConfigLock(
                       () => {
                         const freshCfg =
-                          loadConfigFn === loadConfig ? loadConfig(configPath) : loadConfigFn();
+                          loadConfigFn === loadConfig
+                            ? loadConfig(effectiveConfigPath)
+                            : loadConfigFn();
                         const freshAcct = (freshCfg?.channelAccounts || []).find(
                           (a) => a.id === acctId
                         );
@@ -643,7 +652,7 @@ export function createSidecarRunner({
                         if (typeof saveConfigFn === 'function') {
                           saveConfigFn(nextCfg);
                         } else {
-                          saveConfig(nextCfg, configPath);
+                          saveConfig(nextCfg, effectiveConfigPath);
                         }
                       },
                       { configPath: lockCfgPath }
@@ -684,7 +693,7 @@ export function createSidecarRunner({
           fetchFn,
           execFn,
           notifyFn,
-          secretsPath,
+          secretsPath: effectiveSecretsPath,
           awaitInboxDrain,
           dispatchCoordinator: activeDispatchCoordinator,
           shouldSkipSubscriptionPoll: (sub, cursorRow) => {
@@ -831,7 +840,7 @@ export function createSidecarRunner({
         await runTickFn(db, cfg, {
           includeChannels: false,
           fetchFn,
-          secretsPath,
+          secretsPath: effectiveSecretsPath,
           execFn,
           notifyFn,
         });
@@ -877,7 +886,7 @@ export function createSidecarRunner({
 
   function checkConfigChange() {
     if (stopping || !running) return;
-    const mtimeMs = readMtimeMs(configPath);
+    const mtimeMs = readMtimeMs(effectiveConfigPath);
     if (mtimeMs !== lastConfigMtimeMs) {
       lastConfigMtimeMs = mtimeMs;
       try {
@@ -914,7 +923,7 @@ export function createSidecarRunner({
     if (running) return;
     stopping = false;
     running = true;
-    lastConfigMtimeMs = readMtimeMs(configPath);
+    lastConfigMtimeMs = readMtimeMs(effectiveConfigPath);
     lastSleepWatchAt = nowFn();
     ensureSocketManager();
 
@@ -922,7 +931,7 @@ export function createSidecarRunner({
     reconcileChannelServices(initialCfg);
     void runGithubTick();
 
-    if (configPath && Number(configWatchIntervalMs) > 0) {
+    if (effectiveConfigPath && Number(configWatchIntervalMs) > 0) {
       configWatchTimer = setInterval(checkConfigChange, Math.max(50, Number(configWatchIntervalMs)));
       if (unrefTimers) configWatchTimer.unref?.();
     }
