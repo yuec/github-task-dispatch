@@ -1892,7 +1892,7 @@ test('M3 R1-3: RoleDetailSheet renders 绑定 vs 更换 for per-role; TeamSheet 
     );
     assert.deepEqual(sheetOpenCalls, [false, false]);
 
-    // When thisWindowHasRole is false, per-role 绑定 calls onBindThisWindow directly
+    // When thisWindowHasRole is false, per-role 绑本窗口 calls onBindThisWindow directly
     bindDialogCalls.length = 0;
     teamMounted.update({
       open: true,
@@ -1908,8 +1908,9 @@ test('M3 R1-3: RoleDetailSheet renders 绑定 vs 更换 for per-role; TeamSheet 
       onOpenCreateCustom: () => {},
     });
     const perRoleBindBtn = teamMounted.findAll(
-      (el) => el.tag === 'button' && teamMounted.textOf(el).trim() === '绑定'
+      (el) => el.tag === 'button' && teamMounted.textOf(el).trim() === '绑本窗口'
     )[0];
+    assert.ok(perRoleBindBtn, 'Unbound per-role TeamSheet must display 绑本窗口 when thisWindowHasRole=false');
     teamMounted.clickElement(perRoleBindBtn);
     assert.equal(bindThisCalls.length, 1);
     assert.equal(bindThisCalls[0].subscriptionId, fx.unboundRole.id);

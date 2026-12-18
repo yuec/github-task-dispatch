@@ -45,6 +45,7 @@ export function WindowBindDialog({
 }: WindowBindDialogProps) {
   const [choice, setChoice] = React.useState<'current' | 'existing' | 'ephemeral'>('current');
   const [loading, setLoading] = React.useState(false);
+  const [listError, setListError] = React.useState('');
   const [available, setAvailable] = React.useState(false);
   const [convs, setConvs] = React.useState<LocalConvItem[]>([]);
   const [selectedConvId, setSelectedConvId] = React.useState('');
@@ -57,10 +58,37 @@ export function WindowBindDialog({
   latestOccupiedByRef.current = currentWindowOccupiedBy;
   const latestPaneUnavailableRef = React.useRef(currentPaneUnavailable);
   latestPaneUnavailableRef.current = currentPaneUnavailable;
+  const listReqSeqRef = React.useRef(0);
+
+  const loadConversations = React.useCallback(async () => {
+    const seq = ++listReqSeqRef.current;
+    setLoading(true);
+    setListError('');
+    try {
+      const res = await callUiTool('ui_list_conversations', {});
+      if (seq !== listReqSeqRef.current) return;
+      if (res?.isError || res?.ok === false) {
+        throw new Error(res?.error || res?.message || '读取对话列表失败');
+      }
+      setAvailable(Boolean(res?.available));
+      setConvs(Array.isArray(res?.conversations) ? res.conversations : []);
+    } catch (err: any) {
+      if (seq !== listReqSeqRef.current) return;
+      setAvailable(false);
+      setConvs([]);
+      setListError(err?.message || '读取对话列表失败');
+    } finally {
+      if (seq === listReqSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [callUiTool]);
 
   React.useEffect(() => {
-    if (!target) return;
-    let cancelled = false;
+    if (!target) {
+      listReqSeqRef.current += 1;
+      return;
+    }
     const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
     const occupied = Boolean(latestOccupiedByRef.current);
     const paneUnavailable = Boolean(latestPaneUnavailableRef.current);
@@ -71,29 +99,17 @@ export function WindowBindDialog({
     setShowManual(false);
     setManualId('');
     setErrorMsg('');
-    setLoading(true);
-    callUiTool('ui_list_conversations', {})
-      .then((res) => {
-        if (cancelled) return;
-        setAvailable(Boolean(res?.available));
-        setConvs(Array.isArray(res?.conversations) ? res.conversations : []);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setAvailable(false);
-        setConvs([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    void loadConversations();
     return () => {
-      cancelled = true;
+      listReqSeqRef.current += 1;
     };
-  }, [target, callUiTool]);
+  }, [target, loadConversations]);
 
   const effectiveExistingId = showManual && manualId.trim() ? manualId.trim() : selectedConvId;
   const canConfirm =
-    !busyAction && (choice !== 'existing' || Boolean(effectiveExistingId.trim()));
+    !busyAction &&
+    !(choice === 'current' && currentPaneUnavailable) &&
+    (choice !== 'existing' || Boolean(effectiveExistingId.trim()));
 
   const handleConfirm = async () => {
     if (!target || !canConfirm) return;
@@ -140,13 +156,14 @@ export function WindowBindDialog({
             <RadioGroup
               value={choice}
               onValueChange={(v) => {
+                if (v === 'current' && currentPaneUnavailable) return;
                 setChoice(v as 'current' | 'existing' | 'ephemeral');
                 if (errorMsg) setErrorMsg('');
               }}
               className="gap-2.5"
             >
               {/* Option 1: Current conversation */}
-              <RadioCard value="current">
+              <RadioCard value="current" disabled={currentPaneUnavailable}>
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
                     <span>当前对话</span>
@@ -193,6 +210,25 @@ export function WindowBindDialog({
                           <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                           <span>正在读取对话列表...</span>
                         </div>
+                      ) : listError ? (
+                        <Alert variant="destructive" className="flex items-center justify-between gap-2 py-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                            <AlertDescription className="min-w-0 truncate text-[11px]">
+                              {listError}
+                            </AlertDescription>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            className="shrink-0 bg-background"
+                            onClick={() => void loadConversations()}
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>重试</span>
+                          </Button>
+                        </Alert>
                       ) : available && convs.length > 0 ? (
                         <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
                           {convs.map((c) => {

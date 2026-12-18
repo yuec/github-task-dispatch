@@ -83,7 +83,7 @@ export function ActivityView({
       {/* 1. Undelivered Channel Messages */}
       {channelInboxItems.length > 0 && (
         <section className="space-y-1.5">
-          <Alert variant="warning" className="items-center justify-between py-2">
+          <Alert variant="warning" className="flex-wrap items-center justify-between gap-2 py-2">
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               <AlertTitle>未送达的渠道消息 ({channelInboxItems.length})</AlertTitle>
@@ -117,24 +117,29 @@ export function ActivityView({
             {channelInboxItems.map((item) => {
               const badge =
                 item.status === 'failed'
-                  ? { label: '投递失败', variant: 'destructive' as const }
+                  ? { label: '派发失败', variant: 'destructive' as const }
                   : item.status === 'waiting_target'
-                    ? { label: '等待绑定窗口', variant: 'warning' as const }
+                    ? { label: '待绑定窗口', variant: 'warning' as const }
                     : item.status === 'blocked_hop_limit'
-                      ? { label: '防循环拦截', variant: 'warning' as const }
+                      ? { label: '已拦截防循环', variant: 'warning' as const }
                       : {
                           label:
                             item.retry_count > 0
                               ? `重试中 (${item.retry_count}/${item.max_retries || 3})`
-                              : '待投递',
+                              : '处理中',
                           variant: 'info' as const,
                         };
 
               return (
-                <Item key={item.id} className="items-start">
+                <Item
+                  key={item.id}
+                  className="flex-col items-stretch gap-2 sm:flex-row sm:items-start sm:gap-3"
+                >
                   <ItemContent className="space-y-1">
-                    <ItemTitle>
-                      <Badge variant={badge.variant}>{badge.label}</Badge>
+                    <ItemTitle className="flex-wrap">
+                      <Badge variant={badge.variant} className="shrink-0">
+                        {badge.label}
+                      </Badge>
                       <span>{item.sender_name || item.sender_id || 'human'}</span>
                       <span className="font-mono text-[11px] text-muted-foreground">
                         {item.channel_id}
@@ -150,7 +155,7 @@ export function ActivityView({
                       </div>
                     )}
                   </ItemContent>
-                  <ItemActions>
+                  <ItemActions className="flex-wrap justify-end sm:shrink-0">
                     {item.status === 'waiting_target' && onBindSubscription && (
                       <Button
                         variant="default"
@@ -216,7 +221,10 @@ export function ActivityView({
                     </span>
                   </ItemTitle>
                   <ItemDescription>
-                    剩余 {Math.max(0, Math.round((occ.expires_at - Date.now()) / 60_000))}m
+                    {(() => {
+                      const diffMin = Math.round((occ.expires_at - Date.now()) / 60_000);
+                      return diffMin > 0 ? `剩余 ${diffMin}m` : '已过期';
+                    })()}
                   </ItemDescription>
                 </ItemContent>
                 <ItemActions>
@@ -269,6 +277,39 @@ export function ActivityView({
               const targetRef = log.number > 0 ? `#${log.number}` : '渠道消息';
               const hasDetail = Boolean(log.detail || log.prompt_preview);
 
+              const rowHeader = (
+                <>
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Badge variant={st.variant} className="shrink-0">
+                      {st.label}
+                    </Badge>
+                    <span className="truncate font-medium">
+                      {log.unit || log.subscription_id} {'->'} {targetRef}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span>{formatTimeAgo(log.updated_at)}</span>
+                    {hasDetail &&
+                      (isOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      ))}
+                  </div>
+                </>
+              );
+
+              if (!hasDetail) {
+                return (
+                  <div
+                    key={log.id}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs"
+                  >
+                    {rowHeader}
+                  </div>
+                );
+              }
+
               return (
                 <Collapsible
                   key={log.id}
@@ -280,37 +321,19 @@ export function ActivityView({
                       type="button"
                       className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-xs transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        <Badge variant={st.variant} className="shrink-0">
-                          {st.label}
-                        </Badge>
-                        <span className="truncate font-medium">
-                          {log.unit || log.subscription_id} {'->'} {targetRef}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-                        <span>{formatTimeAgo(log.updated_at)}</span>
-                        {hasDetail &&
-                          (isOpen ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          ))}
-                      </div>
+                      {rowHeader}
                     </button>
                   </CollapsibleTrigger>
-                  {hasDetail && (
-                    <CollapsibleContent className="space-y-1.5 border-t border-border bg-muted/30 px-3 py-2.5 text-[11px]">
-                      {log.detail && (
-                        <div className="text-muted-foreground">{log.detail}</div>
-                      )}
-                      {log.prompt_preview && (
-                        <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono">
-                          {log.prompt_preview}
-                        </pre>
-                      )}
-                    </CollapsibleContent>
-                  )}
+                  <CollapsibleContent className="space-y-1.5 border-t border-border bg-muted/30 px-3 py-2.5 text-[11px]">
+                    {log.detail && (
+                      <div className="text-muted-foreground">{log.detail}</div>
+                    )}
+                    {log.prompt_preview && (
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-border bg-card p-2 font-mono">
+                        {log.prompt_preview}
+                      </pre>
+                    )}
+                  </CollapsibleContent>
                 </Collapsible>
               );
             })}

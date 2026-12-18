@@ -208,10 +208,11 @@ export function IdentityBar({
     }> = [];
 
     for (const sub of subscriptions) {
+      if (!sub.enabled) continue;
       if (sub.routeMode === 'active-pane' || sub.routeMode === 'notify-only') continue;
       if (sub.routeMode === 'pool') {
         const members = (sub.poolMembers || [])
-          .filter((m) => m.conversationId !== convId)
+          .filter((m) => m.enabled !== false && m.conversationId !== convId)
           .map((m) => ({
             unit: m.unit,
             target: buildMemberBindTarget(sub, m),
@@ -231,9 +232,27 @@ export function IdentityBar({
     return groups;
   };
 
+  const [isNarrowWidth, setIsNarrowWidth] = React.useState(false);
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 440px)');
+    const update = () => setIsNarrowWidth(Boolean(mq.matches));
+    update();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', update);
+      return () => mq.removeEventListener('change', update);
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(update);
+      return () => mq.removeListener(update);
+    }
+  }, []);
+
   const menuGroups = convId ? buildMenuGroups() : [];
-  const visibleAvatars = readyMembers.slice(0, 4);
-  const overflowCount = Math.max(0, readyMembers.length - 4);
+  const maxVisibleAvatars =
+    isNarrowWidth || (primary && primaryChannelHealth?.enabled) ? 2 : 3;
+  const visibleAvatars = readyMembers.slice(0, maxVisibleAvatars);
+  const overflowCount = Math.max(0, readyMembers.length - maxVisibleAvatars);
 
   const handleSelectTarget = (to: BindWindowTarget) => {
     if (currentTarget) {
@@ -521,7 +540,7 @@ export function IdentityBar({
                           : 'bg-emerald-500'
                     )}
                   />
-                  <span className="max-w-[96px] truncate font-mono">
+                  <span className="max-w-[64px] truncate font-mono sm:max-w-[96px]">
                     {primaryChannelHealth.healthState === 'error'
                       ? 'Slack 异常'
                       : primaryChannelHealth.channelDisplay}
@@ -584,8 +603,20 @@ export function IdentityBar({
                               />
                               <span className="truncate font-semibold">{item.label}</span>
                             </div>
-                            <Badge variant="success" className="shrink-0">
-                              已就位
+                            <Badge
+                              variant={
+                                item.sub.routeMode === 'active-pane' ||
+                                item.sub.routeMode === 'notify-only'
+                                  ? 'secondary'
+                                  : 'success'
+                              }
+                              className="shrink-0"
+                            >
+                              {item.sub.routeMode === 'active-pane'
+                                ? '侧栏认领'
+                                : item.sub.routeMode === 'notify-only'
+                                  ? '仅通知'
+                                  : '已就位'}
                             </Badge>
                           </div>
                           <p className="line-clamp-3 text-[11px] leading-relaxed text-muted-foreground">
