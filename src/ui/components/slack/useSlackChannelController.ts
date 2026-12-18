@@ -9,6 +9,7 @@ import type {
 import { getControlChannelHealth } from '@/lib/status';
 import { splitCsv } from '@/lib/utils';
 import type {
+  AccountBindingEntry,
   CreatedManualApp,
   FallbackFromChannelState,
   NameTakenState,
@@ -85,6 +86,7 @@ const EMPTY_ERRORS: Record<SlackErrorArea, string> = {
 
 export function useSlackChannelController({
   subscription,
+  allSubscriptions = [],
   providers,
   accounts,
   accountAvatars = {},
@@ -389,6 +391,42 @@ export function useSlackChannelController({
     () => providerAccounts.find((a) => a.id === accountId) || null,
     [providerAccounts, accountId]
   );
+
+  const accountBindingsMap = React.useMemo(() => {
+    const map: Record<string, AccountBindingEntry[]> = {};
+    const sourceSubs =
+      allSubscriptions.length > 0 ? allSubscriptions : subscription ? [subscription] : [];
+    for (const s of sourceSubs) {
+      const ch = s?.humanChannel;
+      if (!s || !ch?.enabled || !ch.accountId) continue;
+      const list = map[ch.accountId] || [];
+      list.push({
+        repo: s.repo,
+        subscriptionId: s.id,
+        name: s.name,
+        channelId: String(ch.channelId || '').trim(),
+        channelName: String(ch.channelName || '').trim(),
+      });
+      map[ch.accountId] = list;
+    }
+    return map;
+  }, [allSubscriptions, subscription]);
+
+  const selectedAccountBindings = React.useMemo(
+    () => (accountId ? accountBindingsMap[accountId] || [] : []),
+    [accountBindingsMap, accountId]
+  );
+
+  const selectedAccountOtherRepos = React.useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const b of selectedAccountBindings) {
+      if (b.subscriptionId === subscriptionId || !b.repo || seen.has(b.repo)) continue;
+      seen.add(b.repo);
+      out.push(b.repo);
+    }
+    return out;
+  }, [selectedAccountBindings, subscriptionId]);
 
   React.useEffect(() => {
     if (!accountId && providerAccounts.length > 0) {
@@ -1375,6 +1413,12 @@ export function useSlackChannelController({
     const cleanId = String(target.id || '').trim();
     const cleanName = String(target.name || '').trim();
     const fromManual = Boolean(opts?.fromManual);
+    const occTarget = targetsRef.current.find((t) => t.id === cleanId);
+    if (occTarget?.occupiedBySubscriptionId) {
+      const occRepo = occTarget.occupiedByRepo || '其他仓库';
+      setError('channel', `频道已被仓库 ${occRepo} 绑定，请选择其他频道`);
+      return false;
+    }
     const nextTrigger: 'all' | 'mention' | 'keyword' = !triggerTouched
       ? target.kind === 'private_channel' || target.kind === 'im'
         ? 'all'
@@ -1919,6 +1963,9 @@ export function useSlackChannelController({
     providerMeta,
     providerAccounts,
     selectedAccount,
+    accountBindingsMap,
+    selectedAccountBindings,
+    selectedAccountOtherRepos,
     onboarding,
     onboardingUrl,
 

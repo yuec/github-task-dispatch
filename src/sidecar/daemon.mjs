@@ -13,10 +13,18 @@ import {
   fetchSlackBotAvatarUrl,
   getChannelSecret,
   isAllowedSlackAvatarUrl,
+  isChannelScopedSlackError,
+  isRateLimitSlackError,
   pollControlChannels,
   syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
-import { loadConfig, saveConfig, upsertChannelAccount, withConfigLock } from '../shared/config.mjs';
+import {
+  loadConfig,
+  saveConfig,
+  selectActiveControlChannelSubs,
+  upsertChannelAccount,
+  withConfigLock,
+} from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
@@ -167,15 +175,7 @@ export function releaseSidecarLock(lockHandle) {
 }
 
 export function hasActiveControlChannel(cfg) {
-  return (cfg?.subscriptions || []).some(
-    (s) =>
-      s?.enabled !== false &&
-      s?.role === 'control' &&
-      s?.humanChannel?.enabled === true &&
-      Boolean(String(s.humanChannel.provider || '').trim()) &&
-      Boolean(String(s.humanChannel.accountId || '').trim()) &&
-      Boolean(String(s.humanChannel.channelId || '').trim())
-  );
+  return selectActiveControlChannelSubs(cfg).length > 0;
 }
 
 function getGithubDelayMs(cfg) {
@@ -202,15 +202,7 @@ function readMtimeMs(filePath) {
 function updatePollingRuntimeStatus(db, cfg, results = [], nowMs = Date.now()) {
   if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
 
-  const activeSubs = (cfg?.subscriptions || []).filter(
-    (s) =>
-      s?.enabled !== false &&
-      s?.role === 'control' &&
-      s?.humanChannel?.enabled === true &&
-      s.humanChannel.provider &&
-      s.humanChannel.accountId &&
-      s.humanChannel.channelId
-  );
+  const activeSubs = selectActiveControlChannelSubs(cfg);
 
   const accountMap = new Map((cfg?.channelAccounts || []).map((a) => [a.id, a]));
   const resultBySub = new Map((Array.isArray(results) ? results : []).map((r) => [r.subscriptionId, r]));
@@ -226,14 +218,27 @@ function updatePollingRuntimeStatus(db, cfg, results = [], nowMs = Date.now()) {
         accountId: ch.accountId,
         provider: ch.provider,
         subscriptionIds: [],
-        lastError: '',
+        accountError: '',
+        polledAny: false,
+        resultsCount: 0,
       };
       activePollingAccounts.set(ch.accountId, entry);
     }
     entry.subscriptionIds.push(sub.id);
     const subRes = resultBySub.get(sub.id);
-    if (subRes?.error && !entry.lastError) {
-      entry.lastError = String(subRes.error);
+    if (subRes) {
+      entry.resultsCount += 1;
+      if (!subRes.skipped) {
+        entry.polledAny = true;
+      }
+      if (subRes.error) {
+        const isChannelErr =
+          subRes.errorScope === 'channel' ||
+          isChannelScopedSlackError(subRes.error, subRes.slackError);
+        if (!isChannelErr && !entry.accountError) {
+          entry.accountError = String(subRes.error);
+        }
+      }
     }
   }
 
@@ -250,15 +255,24 @@ function updatePollingRuntimeStatus(db, cfg, results = [], nowMs = Date.now()) {
 
   for (const [accountId, info] of activePollingAccounts.entries()) {
     const prev = cur[accountId] || {};
+    const allSkipped = info.resultsCount > 0 && !info.polledAny && !info.accountError;
     next[accountId] = {
       accountId,
       provider: info.provider,
       transportMode: 'polling',
-      status: info.lastError ? 'error' : 'polling',
-      lastError: info.lastError,
+      status: info.accountError
+        ? 'error'
+        : allSkipped
+          ? prev.status || 'polling'
+          : 'polling',
+      lastError: info.accountError
+        ? info.accountError
+        : allSkipped
+          ? String(prev.lastError || '')
+          : '',
       connectedAt: 0,
       lastEventAt: Number(prev.lastEventAt || 0),
-      lastPollAt: nowMs,
+      lastPollAt: allSkipped ? Number(prev.lastPollAt || 0) : nowMs,
       nextRetryAt: 0,
       retryCount: 0,
       subscriptionIds: info.subscriptionIds,
@@ -362,6 +376,8 @@ export function createSidecarRunner({
   let lastHeartbeatRefreshAt = 0;
   const lastUserSyncAt = new Map();
   const lastReconcilePollAt = new Map();
+  const lastPollingAccountPollAt = new Map();
+  const accountRateLimitUntil = new Map();
 
   function refreshSidecarHeartbeat(nowMs = Date.now(), { force = false } = {}) {
     if (stopping || !running) return;
@@ -501,7 +517,7 @@ export function createSidecarRunner({
     }
   }
 
-  async function runChannelTick() {
+  async function runChannelTick({ forcePoll = false } = {}) {
     if (stopping || !running) return;
     if (channelTickInFlight) {
       channelTickQueued = true;
@@ -562,14 +578,8 @@ export function createSidecarRunner({
         // Background Slack workspace user directory sync (powers @mention resolution)
         if (Number(userSyncIntervalMs) > 0 && typeof db?.upsertChannelUsers === 'function') {
           const activeSlackAcctIds = new Set();
-          for (const sub of cfg?.subscriptions || []) {
-            if (
-              sub?.enabled !== false &&
-              sub?.role === 'control' &&
-              sub?.humanChannel?.enabled &&
-              sub.humanChannel.provider === 'slack' &&
-              sub.humanChannel.accountId
-            ) {
+          for (const sub of selectActiveControlChannelSubs(cfg)) {
+            if (sub.humanChannel.provider === 'slack') {
               activeSlackAcctIds.add(sub.humanChannel.accountId);
             }
           }
@@ -658,6 +668,17 @@ export function createSidecarRunner({
           });
         }
 
+        const accountMap = new Map((cfg?.channelAccounts || []).map((a) => [a.id, a]));
+        const pollingAccountSubCounts = new Map();
+        const activeControlSubs = selectActiveControlChannelSubs(cfg);
+        const activeSubById = new Map(activeControlSubs.map((s) => [s.id, s]));
+        for (const sub of activeControlSubs) {
+          const acctId = sub.humanChannel.accountId;
+          const acct = accountMap.get(acctId);
+          if (acct?.transportMode === 'socket') continue;
+          pollingAccountSubCounts.set(acctId, (pollingAccountSubCounts.get(acctId) || 0) + 1);
+        }
+
         const results = await pollChannelsFn(db, cfg, {
           nowMs,
           fetchFn,
@@ -666,7 +687,23 @@ export function createSidecarRunner({
           secretsPath,
           awaitInboxDrain,
           dispatchCoordinator: activeDispatchCoordinator,
-          shouldSkipSubscriptionPoll: (sub, cursorRow) => isSocketActiveForSub(mgr, sub, cursorRow, nowMs),
+          shouldSkipSubscriptionPoll: (sub, cursorRow) => {
+            if (isSocketActiveForSub(mgr, sub, cursorRow, nowMs)) return true;
+            const acctId = sub?.humanChannel?.accountId;
+            if (!forcePoll && acctId) {
+              const rlUntil = accountRateLimitUntil.get(acctId) || 0;
+              if (rlUntil > nowMs) return true;
+              const subCount = pollingAccountSubCounts.get(acctId) || 0;
+              if (subCount > 1 && cursorRow?.cursor) {
+                const minIntervalMs = Math.max(nextDelayMs, subCount * 2000);
+                const lastAcctAt = lastPollingAccountPollAt.get(acctId) || 0;
+                if (lastAcctAt > 0 && nowMs >= lastAcctAt && nowMs - lastAcctAt < minIntervalMs) {
+                  return true;
+                }
+              }
+            }
+            return false;
+          },
           onSubscriptionPolled: (sub, result) => {
             if (!result || result.skipped || result.error) return;
             lastReconcilePollAt.set(sub.id, nowMs);
@@ -678,6 +715,22 @@ export function createSidecarRunner({
             }
           },
         });
+        for (const res of Array.isArray(results) ? results : []) {
+          const sub = activeSubById.get(res?.subscriptionId);
+          const acctId = sub?.humanChannel?.accountId;
+          if (!acctId) continue;
+          if (!res?.skipped) {
+            lastPollingAccountPollAt.set(acctId, nowMs);
+          }
+          if (res?.error && isRateLimitSlackError(res.error, res.slackError)) {
+            accountRateLimitUntil.set(
+              acctId,
+              nowMs + Math.max(15_000, Number(res.retryAfterMs || 0))
+            );
+          } else if (res && !res.skipped && !res.error) {
+            accountRateLimitUntil.delete(acctId);
+          }
+        }
         updatePollingRuntimeStatus(db, cfg, results, nowMs);
         refreshSidecarHeartbeat(Date.now());
       } catch (err) {
@@ -757,7 +810,7 @@ export function createSidecarRunner({
       clearTimeout(channelTimer);
       channelTimer = null;
     }
-    return runChannelTick();
+    return runChannelTick({ forcePoll: true });
   }
 
   async function runGithubTick() {

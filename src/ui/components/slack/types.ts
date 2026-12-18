@@ -77,8 +77,17 @@ export type SlackTopIssue =
   | { kind: 'scope'; gap: SlackScopeGap | null }
   | { kind: 'factory_reauth'; text: string };
 
+export interface AccountBindingEntry {
+  repo: string;
+  subscriptionId: string;
+  name: string;
+  channelId: string;
+  channelName: string;
+}
+
 export interface SlackChannelDialogProps {
   subscription: SubscriptionConfig | null;
+  allSubscriptions?: SubscriptionConfig[];
   providers: ChannelProviderMeta[];
   accounts: ChannelAccountConfig[];
   accountAvatars?: Record<string, string>;

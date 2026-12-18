@@ -328,6 +328,17 @@ export interface ControlChannelHealth {
   account: ChannelAccountConfig | null;
 }
 
+const ACCOUNT_FATAL_OR_SCOPE_ERR_RE =
+  /account_inactive|token_revoked|invalid_auth|not_authed|missing_scope/i;
+const CHANNEL_SCOPED_ERR_TEXT_RE =
+  /\b(channel_not_found|not_in_channel|is_archived|cant_invite|cant_invite_self|channel_not_in_workspace|restricted_action|missing_channel|thread_not_found)\b|未找到目标 Slack 频道|尚未加入目标频道|目标 Slack 频道已归档/i;
+
+export function isChannelScopedErrorText(text = ''): boolean {
+  const msg = String(text || '').trim();
+  if (!msg || ACCOUNT_FATAL_OR_SCOPE_ERR_RE.test(msg)) return false;
+  return CHANNEL_SCOPED_ERR_TEXT_RE.test(msg);
+}
+
 export function getControlChannelHealth(
   sub: SubscriptionConfig | null | undefined,
   channelCursors: ChannelCursorInfo[] = [],
@@ -362,9 +373,14 @@ export function getControlChannelHealth(
     runtime?.transportMode || (account?.transportMode === 'socket' ? 'socket' : 'polling');
   const providerLabel = ch.provider === 'slack' ? 'Slack' : ch.provider.toUpperCase();
   const channelDisplay = ch.channelName ? `#${ch.channelName}` : ch.channelId;
-  const errorText = String(runtime?.lastError || cursor?.last_error || '').trim();
+  const runtimeErrRaw = String(runtime?.lastError || '').trim();
+  const ignoreLeakedChannelErr =
+    (runtime?.subscriptionIds?.length || 0) > 1 && isChannelScopedErrorText(runtimeErrRaw);
+  const effectiveRuntimeErr = ignoreLeakedChannelErr ? '' : runtimeErrRaw;
+  const cursorErr = String(cursor?.last_error || '').trim();
+  const errorText = effectiveRuntimeErr || cursorErr;
 
-  if (runtime?.status === 'error' || errorText) {
+  if ((runtime?.status === 'error' && !ignoreLeakedChannelErr) || errorText) {
     return {
       enabled: true,
       provider: ch.provider,

@@ -41,7 +41,10 @@ import {
 } from '../shared/channels/index.mjs';
 import {
   bindConversation,
+  collectAccountBoundRepos,
+  collectOccupiedChannelBindings,
   findMatchingChannelAccount,
+  findSameRepoChannelBinding,
   loadConfig,
   normalizeConversationId,
   normalizeHumanChannelConfig,
@@ -99,40 +102,6 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
 const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://task-dispatch/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
-
-function collectOccupiedChannelBindings(cfg, { accountId = '', excludeSubscriptionId = '' } = {}) {
-  const cleanAccountId = String(accountId || '').trim();
-  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
-  const accounts = Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : [];
-  const targetAcct = cleanAccountId
-    ? accounts.find((a) => a.id === cleanAccountId) || null
-    : null;
-  const occupied = new Map();
-  for (const sub of cfg?.subscriptions || []) {
-    if (!sub || sub.id === cleanExcludeSubId) continue;
-    const ch = sub.humanChannel;
-    if (!ch?.enabled || ch.provider !== 'slack' || !ch.channelId) continue;
-    const otherAcct = ch.accountId ? accounts.find((a) => a.id === ch.accountId) || null : null;
-    const sameScope =
-      !targetAcct ||
-      ch.accountId === targetAcct.id ||
-      (targetAcct.botId && otherAcct?.botId && targetAcct.botId === otherAcct.botId) ||
-      (targetAcct.workspaceId &&
-        otherAcct?.workspaceId &&
-        targetAcct.workspaceId === otherAcct.workspaceId);
-    if (!sameScope) continue;
-    if (!occupied.has(ch.channelId)) {
-      occupied.set(ch.channelId, {
-        subscriptionId: sub.id,
-        repo: sub.repo,
-        name: sub.name,
-        accountId: ch.accountId || '',
-        botId: otherAcct?.botId || '',
-      });
-    }
-  }
-  return occupied;
-}
 
 function purgePendingSlackBotSecrets({ appId = '', botNames = [], teamId = '' } = {}) {
   const cleanAppId = String(appId || '').trim();
@@ -2190,18 +2159,26 @@ registerUiAction(
   },
   async (args, extra) => {
     const db = getSharedDb();
-    const { saved, removed, affectedSubIds, deletedAccount } = await withConfigLock(async () => {
+    const { saved, removed, affectedSubIds, affectedRepos, deletedAccount } = await withConfigLock(async () => {
       const cfg = loadConfig();
       const targetAccount = (cfg.channelAccounts || []).find((a) => a.id === args.accountId) || null;
       const subIds = (cfg.subscriptions || [])
         .filter((s) => s.humanChannel?.accountId === args.accountId)
         .map((s) => s.id);
+      const repos = Array.from(
+        new Set(
+          collectAccountBoundRepos(cfg, args.accountId)
+            .map((entry) => entry.repo)
+            .filter(Boolean)
+        )
+      );
       const { config: nextCfg, removed: didRemove } = removeChannelAccount(cfg, args.accountId);
       const persisted = didRemove ? saveConfig(nextCfg) : cfg;
       return {
         saved: persisted,
         removed: didRemove,
         affectedSubIds: subIds,
+        affectedRepos: didRemove ? repos : [],
         deletedAccount: didRemove ? targetAccount : null,
       };
     });
@@ -2224,6 +2201,7 @@ registerUiAction(
     }
     return jsonToolResponse({
       removed,
+      affectedRepos,
       state: await buildStateForCall(db, saved, extra),
     });
   }
@@ -2254,6 +2232,27 @@ registerUiAction(
     const secret = getChannelSecret(account.id);
     if (!secret) {
       throw new Error('渠道凭证已缺失，请重新验证保存 Token');
+    }
+
+    const cleanSubId = String(args.subscriptionId || '').trim();
+    if (cleanSubId) {
+      const existingSub = (cfg.subscriptions || []).find((s) => s.id === cleanSubId);
+      if (existingSub && existingSub.role !== 'control') {
+        throw new Error('仅 Control 角色支持绑定外部需求群');
+      }
+      if (existingSub) {
+        const otherRepoBinding = findSameRepoChannelBinding(cfg, {
+          repo: existingSub.repo,
+          excludeSubscriptionId: existingSub.id,
+        });
+        if (otherRepoBinding) {
+          const otherCh = otherRepoBinding.humanChannel || {};
+          const otherLabel = otherCh.channelName ? `#${otherCh.channelName}` : otherCh.channelId;
+          throw new Error(
+            `仓库 ${existingSub.repo} 已绑定需求群 ${otherLabel}，同一仓库仅支持绑定一个需求群`
+          );
+        }
+      }
     }
     const rawChannels = await provider.listConversations(secret, { db, accountId: account.id });
     const latestCfg = await refreshSlackAccountScopes(cfg, account.id, provider, secret);
@@ -2310,6 +2309,27 @@ registerUiAction(
     const secret = getChannelSecret(account.id);
     if (!secret) {
       throw new Error('渠道凭证已缺失，请重新验证保存 Token');
+    }
+
+    const cleanSubId = String(args.subscriptionId || '').trim();
+    if (cleanSubId) {
+      const existingSub = (cfg.subscriptions || []).find((s) => s.id === cleanSubId);
+      if (existingSub && existingSub.role !== 'control') {
+        throw new Error('仅 Control 角色支持绑定外部需求群');
+      }
+      if (existingSub) {
+        const otherRepoBinding = findSameRepoChannelBinding(cfg, {
+          repo: existingSub.repo,
+          excludeSubscriptionId: existingSub.id,
+        });
+        if (otherRepoBinding) {
+          const otherCh = otherRepoBinding.humanChannel || {};
+          const otherLabel = otherCh.channelName ? `#${otherCh.channelName}` : otherCh.channelId;
+          throw new Error(
+            `仓库 ${existingSub.repo} 已绑定需求群 ${otherLabel}，同一仓库仅支持绑定一个需求群`
+          );
+        }
+      }
     }
 
     const rawName = String(args.channelName || args.repo || '').trim();
@@ -2512,6 +2532,9 @@ registerUiAction(
         throw new Error(`Subscription not found: ${args.subscriptionId}`);
       }
       const nextChannel = normalizeHumanChannelConfig(args.humanChannel);
+      if (nextChannel.enabled && existing.role !== 'control') {
+        throw new Error('仅 Control 角色支持绑定外部需求群');
+      }
       if (
         nextChannel.enabled &&
         nextChannel.provider === 'slack' &&
@@ -2556,16 +2579,7 @@ registerUiAction(
       }
     }
 
-    const channelConflict =
-      nextEnabled && nextAccountId && nextChannelId
-        ? collectOccupiedChannelBindings(saved, {
-            accountId: nextAccountId,
-            excludeSubscriptionId: subId,
-          }).get(nextChannelId) || null
-        : null;
-
     return jsonToolResponse({
-      ...(channelConflict ? { channelConflict } : {}),
       state: await buildStateForCall(db, saved, extra),
     });
   }

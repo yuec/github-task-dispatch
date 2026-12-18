@@ -2093,6 +2093,7 @@ export function App() {
       {/* Control Human Channel Dialog */}
       <SlackChannelDialog
         subscription={humanChannelSub}
+        allSubscriptions={state.config.subscriptions || []}
         providers={state.channelProviders || []}
         accounts={state.config.channelAccounts || []}
         accountAvatars={state.channelAccountAvatars || {}}

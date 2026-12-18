@@ -443,8 +443,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 1. Control
   {
-    const id = `sub:${repoSlugKey}:control`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'control');
+    const canonicalId = `sub:${repoSlugKey}:control`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'control');
+    const id = prev?.id || canonicalId;
     built.push({
       id,
       repo: resolvedRepo,
@@ -511,7 +512,6 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: ['candidate-a', 'candidate-b'],
       },
       poolMembers: [],
-      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 
@@ -548,7 +548,6 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: ['candidate-a', 'candidate-b'],
       },
       poolMembers: [],
-      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 
@@ -706,7 +705,7 @@ export function parseFactoryConfigToSubscriptions(
     customRoleCount += 1;
 
     const roleCandidate = String(cr.role || 'custom').trim().toLowerCase();
-    const role = ROLES.includes(roleCandidate) ? roleCandidate : 'custom';
+    const role = roleCandidate !== 'control' && ROLES.includes(roleCandidate) ? roleCandidate : 'custom';
     const prev =
       existingForRepo.find((s) => s.id === id) ||
       existingForRepo.find(
@@ -803,7 +802,6 @@ export function parseFactoryConfigToSubscriptions(
           : ['candidate-a', 'candidate-b'],
       },
       poolMembers,
-      ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
 

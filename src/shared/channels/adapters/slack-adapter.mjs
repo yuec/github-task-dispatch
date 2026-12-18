@@ -217,7 +217,11 @@ export async function slackApiCall(
     if (!res.ok) {
       const err = new Error(`Slack HTTP ${res.status} on ${method}`);
       err.status = res.status;
-      if (res.status === 429) err.slackError = 'ratelimited';
+      if (res.status === 429) {
+        err.slackError = 'ratelimited';
+        const retrySec = Math.max(1, Math.min(60, Number(res.headers?.get?.('retry-after') || 15)));
+        err.retryAfterMs = retrySec * 1000;
+      }
       throw err;
     }
 
@@ -234,6 +238,10 @@ export async function slackApiCall(
       const err = new Error(msg);
       err.slackError = code;
       err.needed = data?.needed || '';
+      if (code === 'ratelimited') {
+        const retrySec = Math.max(1, Math.min(60, Number(res.headers?.get?.('retry-after') || 15)));
+        err.retryAfterMs = retrySec * 1000;
+      }
       throw err;
     }
 

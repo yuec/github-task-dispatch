@@ -101,6 +101,7 @@ export {
 } from './outgoing-files.mjs';
 
 export {
+  CHANNEL_SCOPED_SLACK_ERROR_CODES,
   DEFAULT_SLACK_OAUTH_REDIRECT_URI,
   SLACK_APP_FACTORY_ERROR_KV,
   SLACK_APP_FACTORY_LOCK_KEY,
@@ -120,6 +121,8 @@ export {
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,
   getSafeSlackAppFactorySummary,
+  isChannelScopedSlackError,
+  isRateLimitSlackError,
   isSlackAccountUnhealthy,
   isTerminalSlackRefreshError,
   resolveEffectiveOAuthRedirectUri,

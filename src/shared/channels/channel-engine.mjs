@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { normalizeRepoSlug } from '../config.mjs';
+import { normalizeRepoSlug, selectActiveControlChannelSubs } from '../config.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
 import { extractItemSignals } from '../factory-protocol.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
@@ -11,6 +11,7 @@ import {
 } from './attachment-cache.mjs';
 import { getChannelProvider } from './registry.mjs';
 import { getChannelSecret } from './secret-store.mjs';
+import { isChannelScopedSlackError, isRateLimitSlackError } from './slack-app-factory.mjs';
 import { readOutgoingFiles } from './outgoing-files.mjs';
 
 export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
@@ -1324,15 +1325,8 @@ export async function pollControlChannels(
   } = {}
 ) {
   const results = [];
-  const subs = (cfg?.subscriptions || []).filter(
-    (s) =>
-      s.enabled !== false &&
-      s.role === 'control' &&
-      s.humanChannel?.enabled &&
-      s.humanChannel.provider &&
-      s.humanChannel.accountId &&
-      s.humanChannel.channelId
-  );
+  const subs = selectActiveControlChannelSubs(cfg);
+  const rateLimitedAccounts = new Set();
 
   for (const sub of subs) {
     const ch = sub.humanChannel;
@@ -1364,6 +1358,30 @@ export async function pollControlChannels(
         channelId: ch.channelId,
         skipped: true,
         reason: 'socket_active',
+      });
+      continue;
+    }
+
+    if (rateLimitedAccounts.has(ch.accountId)) {
+      if (!skipInboxDrain) {
+        await drainChannelInbox(db, cfg, {
+          subscriptionId: sub.id,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          sleepFn,
+          secretsPath,
+          awaitCompletion: awaitInboxDrain,
+          coordinator: dispatchCoordinator,
+        });
+      }
+      results.push({
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: ch.channelId,
+        skipped: true,
+        reason: 'account_rate_limited',
       });
       continue;
     }
@@ -1722,6 +1740,12 @@ export async function pollControlChannels(
       }
     } catch (err) {
       const errMsg = String(err?.message || err || 'Channel poll failed').trim();
+      const slackError = String(err?.slackError || '').trim();
+      const errorScope = isChannelScopedSlackError(errMsg, slackError) ? 'channel' : 'account';
+      const retryAfterMs = Number(err?.retryAfterMs || 0);
+      if (isRateLimitSlackError(errMsg, slackError)) {
+        rateLimitedAccounts.add(ch.accountId);
+      }
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
         lastPollAt: nowMs,
         lastError: errMsg,
@@ -1732,6 +1756,9 @@ export async function pollControlChannels(
         provider: provider.id,
         channelId: ch.channelId,
         error: errMsg,
+        slackError,
+        errorScope,
+        ...(retryAfterMs > 0 ? { retryAfterMs } : {}),
       };
       results.push(errRes);
       if (typeof onSubscriptionPolled === 'function') {
@@ -2045,17 +2072,8 @@ export async function pushControlEscalationsForRepo(
   const repo = String(repoConfig?.repo || '').trim();
   if (!db || !repo) return [];
 
-  const controlSubs = (cfg?.subscriptions || []).filter(
-    (s) =>
-      s &&
-      s.enabled !== false &&
-      s.role === 'control' &&
-      s.repo === repo &&
-      s.humanChannel?.enabled === true &&
-      s.humanChannel?.notifyOnEscalation !== false &&
-      Boolean(s.humanChannel?.provider) &&
-      Boolean(s.humanChannel?.accountId) &&
-      Boolean(s.humanChannel?.channelId)
+  const controlSubs = selectActiveControlChannelSubs(cfg, { repo }).filter(
+    (s) => s.humanChannel?.notifyOnEscalation !== false
   );
   if (controlSubs.length === 0) {
     return [];

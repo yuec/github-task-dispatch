@@ -598,6 +598,7 @@ export { PermissionsUpgradeView } from '@/components/slack/PermissionsUpgradeVie
 export { useSlackChannelController } from '@/components/slack/useSlackChannelController';
 export { ChannelMessagesView } from '@/components/ChannelMessagesView';
 export { ChannelMessageRow, ChannelComposer, ChannelThreadSheet } from '@/components/ChannelMessageShared';
+export { getControlChannelHealth } from '@/lib/status';
 export { App } from '@/App';
 `,
     'utf8'
@@ -3984,6 +3985,14 @@ test('M5.20: SlackChannelDialog setup Step 2 blocks 启用 for unjoined public c
                   occupiedBySubscriptionId: 'sub:orgA__app:control',
                 },
                 {
+                  id: 'D_DM_OCCUPIED',
+                  name: 'owner',
+                  kind: 'im',
+                  isMember: true,
+                  occupiedByRepo: 'orgB/dm',
+                  occupiedBySubscriptionId: 'sub:orgB__dm:control',
+                },
+                {
                   id: 'C_PUB_UNJOINED',
                   name: 'general',
                   kind: 'public_channel',
@@ -4014,12 +4023,19 @@ test('M5.20: SlackChannelDialog setup Step 2 blocks 启用 for unjoined public c
     );
     await dlgMounted.settle(20);
 
-    // 1. Select item labels occupied private channel with [已绑定 orgA/app], and existingRepoPrivateTarget ignores it
+    // 1. Select item labels occupied private channel AND occupied 1v1 DM with [已绑定 ...] and disabled=true
     const occupiedItem = dlgMounted.findAll(
       (el) => el.tag === 'button' && el.props?.['data-value'] === 'C_PRIV_OCCUPIED'
     )[0];
     assert.ok(occupiedItem, 'Expected SelectItem for occupied #ctrl-app');
     assert.match(dlgMounted.textOf(occupiedItem), /#ctrl-app \(已进群\) \[已绑定 orgA\/app\]/);
+    assert.equal(occupiedItem.props.disabled, true);
+    const occupiedDmItem = dlgMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-value'] === 'D_DM_OCCUPIED'
+    )[0];
+    assert.ok(occupiedDmItem, 'Expected SelectItem for occupied 1v1 DM');
+    assert.match(dlgMounted.textOf(occupiedDmItem), /私聊 @owner \(1v1 DM\) \[已绑定 orgB\/dm\]/);
+    assert.equal(occupiedDmItem.props.disabled, true);
     assert.match(dlgMounted.textOf(), /旧私有频道（如 #ctrl-app）需在 Slack 执行/);
 
     // 2. Selecting unjoined public channel populates channelId while keeping 启用 disabled (setupChannelBlocked === true)
@@ -4407,6 +4423,140 @@ test('M5.22: handleDeleteAccount clears local channel state, stagedAccountId hid
     assert.equal(ctlRef.accountId, '');
     assert.equal(ctlRef.channelId, '');
     ctlMount.unmount();
+  } finally {
+    ui?.__unmountAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.22: Shared-Bot UI lists bound repos in BotConnectStep delete warning, shows Socket recommendation in AdvancedSettings, and isolates leaked channel errors in getControlChannelHealth', async () => {
+  const tmpDir = makeTempDir();
+  let ui = null;
+  try {
+    ui = await loadM5UiHarness(tmpDir);
+    const sharedAcct = makeAccount('acct-shared-ui', {
+      accountName: 'SharedBot',
+      transportMode: 'polling',
+      hasAppToken: false,
+    });
+    const subA = makeSub('sub:acme__app:control', {
+      repo: 'acme/app',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared-ui',
+        channelId: 'C_APP',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+    const subB = makeSub('sub:orgB__other:control', {
+      repo: 'orgB/other',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared-ui',
+        channelId: 'C_OTHER',
+        channelName: 'ctrl-other',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+    });
+
+    // 1. getControlChannelHealth ignores leaked channel error (is_archived) on shared runtime when subscriptionIds.length > 1
+    const sharedRuntime = {
+      'acct-shared-ui': {
+        accountId: 'acct-shared-ui',
+        provider: 'slack',
+        transportMode: 'polling',
+        status: 'error',
+        lastError: 'is_archived',
+        subscriptionIds: [subA.id, subB.id],
+      },
+    };
+    const cursors = [
+      { subscription_id: subA.id, provider: 'slack', channel_id: 'C_APP', last_error: '' },
+      { subscription_id: subB.id, provider: 'slack', channel_id: 'C_OTHER', last_error: 'is_archived' },
+    ];
+    const healthA = ui.getControlChannelHealth(subA, cursors, sharedRuntime, [sharedAcct]);
+    const healthB = ui.getControlChannelHealth(subB, cursors, sharedRuntime, [sharedAcct]);
+    assert.equal(healthA.healthState, 'polling');
+    assert.equal(healthA.errorText, '');
+    assert.equal(healthB.healthState, 'error');
+    assert.equal(healthB.errorText, 'is_archived');
+
+    // Account-wide fatal invalid_auth still surfaces on subA
+    const fatalHealthA = ui.getControlChannelHealth(
+      subA,
+      cursors,
+      {
+        'acct-shared-ui': { ...sharedRuntime['acct-shared-ui'], lastError: 'invalid_auth' },
+      },
+      [sharedAcct]
+    );
+    assert.equal(fatalHealthA.healthState, 'error');
+    assert.match(fatalHealthA.errorText, /invalid_auth/);
+
+    // 2. SlackChannelDialog Manage view -> expand Row 1 (BotConnectStep) and Row 5 (AdvancedSettings)
+    const makeDlgProps = (overrides = {}) => ({
+      subscription: subA,
+      allSubscriptions: [subA, subB],
+      providers: [SLACK_PROVIDER_META],
+      accounts: [sharedAcct],
+      focus: 'bot',
+      callUiTool: async () => ({
+        channels: [{ id: 'C_APP', name: 'ctrl-app', kind: 'private_channel', isMember: true }],
+      }),
+      onStateUpdated: () => {},
+      onClose: () => {},
+      onSaved: () => {},
+      ...overrides,
+    });
+    const dlgMounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      makeDlgProps()
+    );
+    await dlgMounted.settle(20);
+
+    const textWithBot = dlgMounted.textOf();
+    assert.match(textWithBot, /共用 2 仓库/);
+    assert.match(textWithBot, /已绑定 2 仓库 \(acme\/app, orgB\/other\)/);
+
+    // Simulate dead account to verify delete AlertDialog lists sibling orgB/other
+    dlgMounted.update(
+      makeDlgProps({
+        channelRuntimeStatus: {
+          'acct-shared-ui': {
+            accountId: 'acct-shared-ui',
+            provider: 'slack',
+            transportMode: 'polling',
+            status: 'error',
+            lastError: 'account_inactive',
+            subscriptionIds: [subA.id, subB.id],
+          },
+        },
+      })
+    );
+    await dlgMounted.settle(10);
+    assert.match(dlgMounted.textOf(), /该机器人正被以下其他仓库共用：orgB\/other/);
+
+    // Switch to Advanced row -> shared-bot info alert recommends Socket Mode while polling
+    const advRow = dlgMounted.findAll(
+      (el) => dlgMounted.textOf(el).includes('高级') && el.props?.onClick
+    )[0];
+    assert.ok(advRow, 'Expected Row 5 高级');
+    dlgMounted.clickElement(advRow);
+    await dlgMounted.settle(10);
+    const textWithAdv = dlgMounted.textOf();
+    assert.match(textWithAdv, /此 Bot 正被 2 个仓库共用/);
+    assert.match(textWithAdv, /建议开启 Socket Mode（填写 xapp-\.\.\.）/);
+
+    dlgMounted.unmount();
   } finally {
     ui?.__unmountAll();
     fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { selectActiveControlChannelSubs } from '../config.mjs';
 import {
   extractSlackMentionUserIds,
   normalizeSlackMsg,
@@ -588,14 +589,8 @@ export class ChannelSocketManager {
   }
 
   #findBoundSubsForAccount(cfg, accountId) {
-    return (cfg?.subscriptions || []).filter(
-      (s) =>
-        s.enabled !== false &&
-        s.role === 'control' &&
-        s.humanChannel?.enabled &&
-        s.humanChannel.provider === 'slack' &&
-        s.humanChannel.accountId === accountId &&
-        s.humanChannel.channelId
+    return selectActiveControlChannelSubs(cfg, { accountId }).filter(
+      (s) => s.humanChannel.provider === 'slack'
     );
   }
 

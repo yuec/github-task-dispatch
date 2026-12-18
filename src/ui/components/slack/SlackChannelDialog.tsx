@@ -81,6 +81,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
   const setupChannelBlocked = Boolean(
     !ctl.effectiveChannelId ||
       ctl.loadingTargets ||
+      ctl.selectedTargetObj?.occupiedBySubscriptionId ||
       (!ctl.manualChannelConfirmed &&
         (!ctl.selectedTargetObj || !ctl.selectedTargetObj.isMember))
   );
@@ -263,6 +264,11 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                           ({ctl.selectedAccount.botId})
                         </span>
                       ) : null}
+                      {(ctl.selectedAccountOtherRepos?.length || 0) > 0 && (
+                        <span className="ml-1 text-[10px]">
+                          | 共用 {(ctl.selectedAccountOtherRepos?.length || 0) + 1} 仓库
+                        </span>
+                      )}
                     </span>
                     {ctl.editing === 'bot' ? (
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />

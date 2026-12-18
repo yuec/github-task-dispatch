@@ -52,6 +52,11 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
           <ItemGroup>
             {ctl.providerAccounts.map((a) => {
               const isSelected = a.id === ctl.accountId;
+              const boundEntries = ctl.accountBindingsMap?.[a.id] || [];
+              const boundRepos = Array.from(
+                new Set(boundEntries.map((b) => b.repo).filter(Boolean))
+              );
+              const otherBoundRepos = boundRepos.filter((r) => r !== ctl.subscription?.repo);
               const runtimeErr = String(ctl.channelRuntimeStatus?.[a.id]?.lastError || '');
               const isDeadAccount =
                 /account_inactive|token_revoked|invalid_auth/i.test(runtimeErr) ||
@@ -76,7 +81,10 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                     <div className="truncate font-medium text-foreground">
                       {a.label || a.accountName || a.id}
                     </div>
-                    <div className="truncate font-mono text-[11px] text-muted-foreground">
+                    <div
+                      className="truncate font-mono text-[11px] text-muted-foreground"
+                      title={boundRepos.length > 0 ? `已绑定仓库: ${boundRepos.join(', ')}` : undefined}
+                    >
                       {a.workspaceName || 'Slack'}
                       {a.botId
                         ? ` | Bot ID: ${a.botId}`
@@ -85,6 +93,9 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                           : ''}
                       {a.appId ? ` | App: ${a.appId}` : ''}
                       {a.tokenMask ? ` | ${a.tokenMask}` : ''}
+                      {boundRepos.length > 0
+                        ? ` | 已绑定 ${boundRepos.length} 仓库 (${boundRepos.join(', ')})`
+                        : ''}
                     </div>
                   </div>
                   <div
@@ -110,9 +121,11 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                           <AlertDialogHeader>
                             <AlertDialogTitle>确认移除该渠道凭证？</AlertDialogTitle>
                             <AlertDialogDescription>
-                              {isSelected
-                                ? '该失效凭证当前正被绑定，移除后将断开当前渠道并回到重新连接步骤。'
-                                : '移除后当前账号绑定将失效，如需恢复需重新验证令牌。'}
+                              {otherBoundRepos.length > 0
+                                ? `该机器人正被以下其他仓库共用：${otherBoundRepos.join('、')}。移除后这些仓库的 Slack 渠道都将断开并清空消息游标，确定继续？`
+                                : isSelected
+                                  ? '该失效凭证当前正被绑定，移除后将断开当前渠道并回到重新连接步骤。'
+                                  : '移除后当前账号绑定将失效，如需恢复需重新验证令牌。'}
                             </AlertDialogDescription>
                           </AlertDialogHeader>
                           <AlertDialogFooter>

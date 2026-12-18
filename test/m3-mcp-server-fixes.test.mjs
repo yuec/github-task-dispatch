@@ -2196,7 +2196,7 @@ test('ui_channel_list_targets, ui_channel_create_target, and ui_channel_configur
       /未找到对应的 Slack Bot 账号/
     );
 
-    // 4. ui_channel_configure_control returns channelConflict when binding a channel occupied by another repo
+    // 4. ui_channel_configure_control hard-rejects binding a channel occupied by another repo
     const conflictRes = await client.rpc(6, 'tools/call', {
       name: 'ui_channel_action',
       arguments: {
@@ -2213,13 +2213,15 @@ test('ui_channel_list_targets, ui_channel_create_target, and ui_channel_configur
         },
       },
     });
-    assert.equal(conflictRes.result?.isError, undefined);
-    const conflict = conflictRes.result?.structuredContent?.channelConflict;
-    assert.ok(conflict, 'Expected channelConflict metadata');
-    assert.equal(conflict.subscriptionId, 'sub:acme__two:control');
-    assert.equal(conflict.repo, 'acme/two');
-    assert.equal(conflict.accountId, 'acct-shared');
-    assert.equal(conflict.botId, 'B_SHARED');
+    assert.equal(conflictRes.result?.isError, true);
+    const conflictText = String(conflictRes.result?.content?.[0]?.text || '');
+    assert.match(conflictText, /acme\/two/);
+    assert.match(conflictText, /每个需求群仅支持绑定一个仓库/);
+    const cfgAfterConflict = loadConfig(env.cfgPath);
+    const appSubAfterConflict = cfgAfterConflict.subscriptions.find(
+      (s) => s.id === 'sub:acme__app:control'
+    );
+    assert.equal(appSubAfterConflict?.humanChannel?.channelId || '', '');
 
     // 5. Binding the dedicated #ctrl-app-2 channel succeeds without channelConflict
     const cleanBindRes = await client.rpc(7, 'tools/call', {
@@ -2429,6 +2431,174 @@ test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and 
       'CrossTeamBot',
       'IsolatedBot',
     ]);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('MCP enforces single Control and single channel per repo, blocks shared 1v1 DM conflicts, and reports affectedRepos on delete', async () => {
+  const env = makeTempEnv('gtd-m3-single-repo-');
+  let cfg = createDefaultConfig();
+  cfg.repos.push(
+    { repo: 'acme/alpha', alias: 'alpha', enabled: true },
+    { repo: 'acme/beta', alias: 'beta', enabled: true }
+  );
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-shared-dm',
+    provider: 'slack',
+    workspaceId: 'T_DM',
+    workspaceName: 'DM Team',
+    accountId: 'U_BOT_DM',
+    botId: 'B_BOT_DM',
+    accountName: 'dm_bot',
+    scopes: SLACK_BOT_SCOPES,
+    transportMode: 'polling',
+  }).config;
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__alpha:control',
+      repo: 'acme/alpha',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-shared-dm',
+        channelId: 'D_SHARED_DM',
+        channelName: 'owner',
+      },
+    },
+    {
+      id: 'sub:acme__alpha:worker',
+      repo: 'acme/alpha',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      humanChannel: { enabled: false },
+    },
+    {
+      id: 'sub:acme__beta:control',
+      repo: 'acme/beta',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: { enabled: false },
+    }
+  );
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-shared-dm', { botToken: 'xoxb-mock-dm-1' }, env.secretsPath);
+
+  const client = startMcpStdioClient({ dataDir: env.dir });
+  try {
+    await client.init();
+
+    // 1. Reject creating a second Control subscription on acme/alpha
+    const dupCtrlRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_subscription',
+        params: {
+          syncMissingLabels: false,
+          subscription: {
+            repo: 'acme/alpha',
+            name: 'Control Two',
+            unit: 'Control2',
+            role: 'control',
+          },
+        },
+      },
+    });
+    assert.equal(dupCtrlRes.result?.isError, true);
+    assert.match(String(dupCtrlRes.result?.content?.[0]?.text || ''), /同一仓库仅支持一个 Control 角色/);
+
+    // 2. Reject enabling humanChannel on worker subscription
+    const nonCtrlConfigure = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__alpha:worker',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-shared-dm',
+            channelId: 'C_NEW_CHANNEL',
+          },
+        },
+      },
+    });
+    assert.equal(nonCtrlConfigure.result?.isError, true);
+    assert.match(String(nonCtrlConfigure.result?.content?.[0]?.text || ''), /仅 Control 角色支持绑定外部需求群/);
+
+    // 3. Reject ui_channel_create_target when called with a non-control subscriptionId
+    const nonCtrlCreate = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_create_target',
+        params: {
+          accountId: 'acct-shared-dm',
+          repo: 'acme/alpha',
+          subscriptionId: 'sub:acme__alpha:worker',
+        },
+      },
+    });
+    assert.equal(nonCtrlCreate.result?.isError, true);
+    assert.match(String(nonCtrlCreate.result?.content?.[0]?.text || ''), /仅 Control 角色支持绑定外部需求群/);
+
+    // 4. Reject cross-repo 1v1 DM conflict on acme/beta
+    const dmConflict = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__beta:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-shared-dm',
+            channelId: 'D_SHARED_DM',
+            channelName: 'owner',
+          },
+        },
+      },
+    });
+    assert.equal(dmConflict.result?.isError, true);
+    assert.match(String(dmConflict.result?.content?.[0]?.text || ''), /acme\/alpha/);
+
+    // 5. Bind distinct channel C_BETA on acme/beta, then delete shared account and assert affectedRepos
+    const bindBeta = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_configure_control',
+        params: {
+          subscriptionId: 'sub:acme__beta:control',
+          humanChannel: {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'acct-shared-dm',
+            channelId: 'C_BETA',
+            channelName: 'ctrl-beta',
+          },
+        },
+      },
+    });
+    assert.equal(bindBeta.result?.isError, undefined);
+
+    const delRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_delete_account',
+        params: { accountId: 'acct-shared-dm' },
+      },
+    });
+    assert.equal(delRes.result?.isError, undefined);
+    assert.equal(delRes.result?.structuredContent?.removed, true);
+    assert.deepEqual(delRes.result?.structuredContent?.affectedRepos, ['acme/alpha', 'acme/beta']);
   } finally {
     await client.close();
     env.cleanup();

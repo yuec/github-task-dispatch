@@ -389,13 +389,20 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                   {ctl.channelName ? `#${ctl.channelName} (${ctl.channelId})` : ctl.channelId}
                 </SelectItem>
               )}
-              {ctl.targets.map((t) => (
-                <SelectItem key={t.id} value={t.id}>
-                  {t.kind === 'im'
-                    ? `私聊 @${t.name} (1v1 DM)`
-                    : `#${t.name} ${t.isMember ? '(已进群)' : '(未邀进群)'}${t.occupiedByRepo ? ` [已绑定 ${t.occupiedByRepo}]` : ''}`}
-                </SelectItem>
-              ))}
+              {ctl.targets.map((t) => {
+                const occupiedSuffix = t.occupiedByRepo ? ` [已绑定 ${t.occupiedByRepo}]` : '';
+                return (
+                  <SelectItem
+                    key={t.id}
+                    value={t.id}
+                    disabled={Boolean(t.occupiedBySubscriptionId)}
+                  >
+                    {t.kind === 'im'
+                      ? `私聊 @${t.name} (1v1 DM)${occupiedSuffix}`
+                      : `#${t.name} ${t.isMember ? '(已进群)' : '(未邀进群)'}${occupiedSuffix}`}
+                  </SelectItem>
+                );
+              })}
             </SelectContent>
           </Select>
         ) : (

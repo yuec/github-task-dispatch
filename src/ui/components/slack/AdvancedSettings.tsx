@@ -1,4 +1,5 @@
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, Info } from 'lucide-react';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -85,6 +86,26 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
               在 Slack App Basic Information -&gt; App-Level Tokens 生成，勾选 connections:write。
             </p>
           </div>
+        )}
+
+        {(ctl.selectedAccountOtherRepos?.length || 0) > 0 && (
+          <Alert variant="info">
+            <Info />
+            <AlertDescription className="space-y-1 text-[11px] leading-relaxed">
+              <div>
+                此 Bot 正被 {(ctl.selectedAccountOtherRepos?.length || 0) + 1} 个仓库共用（
+                {[ctl.subscription?.repo, ...(ctl.selectedAccountOtherRepos || [])]
+                  .filter(Boolean)
+                  .join('、')}
+                ），接收方式、权限与轮询节奏会对共用仓库统一生效。
+              </div>
+              {ctl.selectedAccount?.transportMode !== 'socket' && (
+                <div>
+                  多仓库共享 Bot 时，HTTP 轮询会自动拉宽节拍以避免触发 Slack 429 限流；建议开启 Socket Mode（填写 xapp-...）获得全仓库零延迟实时监听。
+                </div>
+              )}
+            </AlertDescription>
+          </Alert>
         )}
       </div>
 

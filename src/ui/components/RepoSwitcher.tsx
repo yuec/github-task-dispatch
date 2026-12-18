@@ -1,6 +1,6 @@
 import { ArrowLeftRight, ChevronDown, FolderGit2, RefreshCw, Settings2 } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
-import { getChannelRuntimeBadge } from '@/lib/status';
+import { getChannelRuntimeBadge, getControlChannelHealth } from '@/lib/status';
 import { formatTimeAgo, getRepoModeBadge } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -111,14 +111,18 @@ export function RepoSwitcher({
               state.channelProviders?.find((p) => p.id === ch.provider)?.name || ch.provider;
             const account = (state.config.channelAccounts || []).find((a) => a.id === ch.accountId);
             const runtime = ch.accountId ? state.channelRuntimeStatus?.[ch.accountId] : undefined;
-            const cursor = (state.channelCursors || []).find(
-              (c) =>
-                c.subscription_id === sub.id &&
-                c.provider === ch.provider &&
-                c.channel_id === ch.channelId
+            const chHealth = getControlChannelHealth(
+              sub,
+              state.channelCursors,
+              state.channelRuntimeStatus,
+              state.config.channelAccounts
             );
-            const errText = runtime?.lastError || cursor?.last_error || '';
-            const chBadge = getChannelRuntimeBadge(account, runtime, errText);
+            const runtimeForBadge =
+              runtime && chHealth.healthState !== 'error' && runtime.status === 'error'
+                ? { ...runtime, status: 'polling', lastError: '' }
+                : runtime;
+            const errText = chHealth.errorText;
+            const chBadge = getChannelRuntimeBadge(account, runtimeForBadge, errText);
 
             return (
               <div key={sub.id} className="space-y-0.5 border-t border-border/60 pt-1.5">

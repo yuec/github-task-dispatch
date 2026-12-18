@@ -200,6 +200,53 @@ export function resolveEffectiveOAuthRedirectUri({
 
 const TERMINAL_BOT_AUTH_ERR_RE = /account_inactive|token_revoked|invalid_auth/i;
 
+export const CHANNEL_SCOPED_SLACK_ERROR_CODES = new Set([
+  'channel_not_found',
+  'not_in_channel',
+  'is_archived',
+  'cant_invite',
+  'cant_invite_self',
+  'channel_not_in_workspace',
+  'restricted_action',
+  'missing_channel',
+  'thread_not_found',
+]);
+
+const ACCOUNT_FATAL_OR_SCOPE_ERR_RE =
+  /account_inactive|token_revoked|invalid_auth|not_authed|missing_scope/i;
+const CHANNEL_SCOPED_ERR_MSG_RE =
+  /\b(channel_not_found|not_in_channel|is_archived|cant_invite|cant_invite_self|channel_not_in_workspace|restricted_action|missing_channel|thread_not_found)\b|未找到目标 Slack 频道|尚未加入目标频道|目标 Slack 频道已归档/i;
+const RATE_LIMIT_ERR_MSG_RE = /\bratelimited\b|HTTP 429|rate limit/i;
+
+export function isChannelScopedSlackError(errOrMsg = '', slackErrorCode = '') {
+  const code = String(slackErrorCode || errOrMsg?.slackError || '')
+    .trim()
+    .toLowerCase();
+  const msg = String(
+    typeof errOrMsg === 'string' ? errOrMsg : errOrMsg?.message || ''
+  ).trim();
+  if (ACCOUNT_FATAL_OR_SCOPE_ERR_RE.test(`${code} ${msg}`)) {
+    return false;
+  }
+  if (code && CHANNEL_SCOPED_SLACK_ERROR_CODES.has(code)) {
+    return true;
+  }
+  return CHANNEL_SCOPED_ERR_MSG_RE.test(msg);
+}
+
+export function isRateLimitSlackError(errOrMsg = '', slackErrorCode = '') {
+  const code = String(slackErrorCode || errOrMsg?.slackError || '')
+    .trim()
+    .toLowerCase();
+  if (code === 'ratelimited' || Number(errOrMsg?.status) === 429) {
+    return true;
+  }
+  const msg = String(
+    typeof errOrMsg === 'string' ? errOrMsg : errOrMsg?.message || ''
+  ).trim();
+  return RATE_LIMIT_ERR_MSG_RE.test(msg);
+}
+
 export function isSlackAccountUnhealthy(accountId = '', runtimeStatus = null) {
   const cleanId = String(accountId || '').trim();
   if (!cleanId || !runtimeStatus || typeof runtimeStatus !== 'object') return false;

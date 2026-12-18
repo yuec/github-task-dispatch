@@ -480,6 +480,173 @@ function pickDefinedFields(obj) {
   return out;
 }
 
+export function collectOccupiedChannelBindings(cfg, { accountId = '', excludeSubscriptionId = '' } = {}) {
+  const cleanAccountId = String(accountId || '').trim();
+  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
+  const accounts = Array.isArray(cfg?.channelAccounts) ? cfg.channelAccounts : [];
+  const targetAcct = cleanAccountId
+    ? accounts.find((a) => a.id === cleanAccountId) || null
+    : null;
+  const occupied = new Map();
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub || sub.id === cleanExcludeSubId) continue;
+    const ch = sub.humanChannel;
+    if (!ch?.enabled || ch.provider !== 'slack' || !ch.channelId) continue;
+    const otherAcct = ch.accountId ? accounts.find((a) => a.id === ch.accountId) || null : null;
+    const sameScope =
+      !targetAcct ||
+      ch.accountId === targetAcct.id ||
+      (targetAcct.botId && otherAcct?.botId && targetAcct.botId === otherAcct.botId) ||
+      (targetAcct.workspaceId &&
+        otherAcct?.workspaceId &&
+        targetAcct.workspaceId === otherAcct.workspaceId);
+    if (!sameScope) continue;
+    if (!occupied.has(ch.channelId)) {
+      occupied.set(ch.channelId, {
+        subscriptionId: sub.id,
+        repo: sub.repo,
+        name: sub.name,
+        accountId: ch.accountId || '',
+        botId: otherAcct?.botId || '',
+      });
+    }
+  }
+  return occupied;
+}
+
+export function findSameRepoControlSubscription(cfg, { repo = '', excludeSubscriptionId = '' } = {}) {
+  const repoKey = normalizeRepoSlug(repo).toLowerCase();
+  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
+  if (!repoKey) return null;
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub || sub.id === cleanExcludeSubId) continue;
+    if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) continue;
+    if (sub.role === 'control') {
+      return sub;
+    }
+  }
+  return null;
+}
+
+export function findSameRepoChannelBinding(cfg, { repo = '', excludeSubscriptionId = '' } = {}) {
+  const repoKey = normalizeRepoSlug(repo).toLowerCase();
+  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
+  if (!repoKey) return null;
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub || sub.id === cleanExcludeSubId) continue;
+    if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) continue;
+    if (sub.humanChannel?.enabled && String(sub.humanChannel?.channelId || '').trim()) {
+      return sub;
+    }
+  }
+  return null;
+}
+
+export function collectAccountBoundRepos(cfg, accountId = '') {
+  const cleanAccountId = String(accountId || '').trim();
+  if (!cleanAccountId) return [];
+  const entries = [];
+  for (const sub of cfg?.subscriptions || []) {
+    const ch = sub?.humanChannel;
+    if (!sub || !ch?.enabled || ch.accountId !== cleanAccountId) continue;
+    entries.push({
+      repo: sub.repo,
+      subscriptionId: sub.id,
+      name: sub.name,
+      channelId: String(ch.channelId || '').trim(),
+      channelName: String(ch.channelName || '').trim(),
+    });
+  }
+  return entries;
+}
+
+export function selectActiveControlChannelSubs(cfg, { accountId = '', repo = '' } = {}) {
+  const cleanAccountId = String(accountId || '').trim();
+  const repoFilterKey = repo ? normalizeRepoSlug(repo).toLowerCase() : '';
+  const seenRepos = new Set();
+  const out = [];
+  for (const sub of cfg?.subscriptions || []) {
+    if (
+      !sub ||
+      sub.enabled === false ||
+      sub.role !== 'control' ||
+      sub.humanChannel?.enabled !== true ||
+      !String(sub.humanChannel?.provider || '').trim() ||
+      !String(sub.humanChannel?.accountId || '').trim() ||
+      !String(sub.humanChannel?.channelId || '').trim()
+    ) {
+      continue;
+    }
+    const repoKey = normalizeRepoSlug(sub.repo).toLowerCase();
+    if (!repoKey || seenRepos.has(repoKey)) continue;
+    seenRepos.add(repoKey);
+    if (cleanAccountId && sub.humanChannel.accountId !== cleanAccountId) continue;
+    if (repoFilterKey && repoKey !== repoFilterKey) continue;
+    out.push(sub);
+  }
+  return out;
+}
+
+export function validateSubscriptionChannelConstraints(
+  cfg,
+  candidateSub,
+  { excludeSubscriptionId = '' } = {}
+) {
+  if (!candidateSub || typeof candidateSub !== 'object') return;
+  const excludeId = String(excludeSubscriptionId || candidateSub.id || '').trim();
+  const ch = candidateSub.humanChannel || {};
+  const chEnabled = Boolean(ch.enabled);
+  const channelId = String(ch.channelId || '').trim();
+  const chLabel = String(ch.channelName || '').trim()
+    ? `#${String(ch.channelName).trim()}`
+    : channelId;
+
+  if (chEnabled && candidateSub.role !== 'control') {
+    throw new Error('仅 Control 角色支持绑定外部需求群');
+  }
+
+  if (candidateSub.role === 'control') {
+    const otherControl = findSameRepoControlSubscription(cfg, {
+      repo: candidateSub.repo,
+      excludeSubscriptionId: excludeId,
+    });
+    if (otherControl) {
+      throw new Error(
+        `仓库 ${candidateSub.repo} 已存在 Control 角色「${otherControl.name}」，同一仓库仅支持一个 Control 角色和一个需求群`
+      );
+    }
+  }
+
+  if (chEnabled && channelId) {
+    const otherRepoBinding = findSameRepoChannelBinding(cfg, {
+      repo: candidateSub.repo,
+      excludeSubscriptionId: excludeId,
+    });
+    if (otherRepoBinding) {
+      const otherCh = otherRepoBinding.humanChannel || {};
+      const otherLabel = otherCh.channelName ? `#${otherCh.channelName}` : otherCh.channelId;
+      throw new Error(
+        `仓库 ${candidateSub.repo} 已绑定需求群 ${otherLabel}，同一仓库仅支持绑定一个需求群`
+      );
+    }
+
+    if (ch.provider === 'slack') {
+      const conflict = collectOccupiedChannelBindings(cfg, {
+        accountId: ch.accountId || '',
+        excludeSubscriptionId: excludeId,
+      }).get(channelId);
+      if (conflict) {
+        const err = new Error(
+          `频道 ${chLabel} 已被仓库 ${conflict.repo} (${conflict.name}) 绑定，每个需求群仅支持绑定一个仓库，请选择其他频道`
+        );
+        err.code = 'CHANNEL_CONFLICT';
+        err.channelConflict = conflict;
+        throw err;
+      }
+    }
+  }
+}
+
 export function upsertSubscription(
   cfg,
   subInput,
@@ -512,9 +679,6 @@ export function upsertSubscription(
   if (!norm) {
     throw new Error('Invalid subscription configuration (repo is required)');
   }
-  if (!next.repos.some((r) => r.repo === norm.repo)) {
-    next.repos.push(normalizeRepoConfig({ repo: norm.repo }));
-  }
 
   if (ensureUniqueId && !requestedId && next.subscriptions.some((s) => s.id === norm.id)) {
     const baseId = norm.id;
@@ -523,6 +687,12 @@ export function upsertSubscription(
       candidateId = `${baseId}-${crypto.randomUUID().slice(0, 6)}`;
     }
     norm = { ...norm, id: candidateId };
+  }
+
+  validateSubscriptionChannelConstraints(next, norm, { excludeSubscriptionId: norm.id });
+
+  if (!next.repos.some((r) => r.repo === norm.repo)) {
+    next.repos.push(normalizeRepoConfig({ repo: norm.repo }));
   }
 
   const idx = next.subscriptions.findIndex((s) => s.id === norm.id);
