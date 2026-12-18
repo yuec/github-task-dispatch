@@ -23,6 +23,7 @@ export const SLACK_BOT_SCOPES = [
   'users:read',
   'files:read',
   'files:write',
+  'assistant:write',
 ];
 
 export const SLACK_SOCKET_BOT_EVENTS = [
@@ -66,6 +67,9 @@ export function buildSlackAppManifest({
       bot_user: {
         display_name: cleanDisplayName,
         always_online: Boolean(socketMode),
+      },
+      agent_view: {
+        agent_description: cleanDesc,
       },
     },
     oauth_config: oauthConfig,
@@ -1689,6 +1693,7 @@ export const slackAdapter = {
       channelId,
       text = '',
       threadId = '',
+      blocks = null,
       knownUsers = [],
       files = [],
       pollDelaysMs = [0, 500, 1000, 1500, 2000, 3000],
@@ -1855,6 +1860,9 @@ export const slackAdapter = {
     if (cleanThread) {
       body.thread_ts = cleanThread;
     }
+    if (Array.isArray(blocks) && blocks.length > 0) {
+      body.blocks = blocks;
+    }
 
     const res = await slackApiCall('chat.postMessage', botToken, body, {
       httpMethod: 'POST',
@@ -1870,6 +1878,131 @@ export const slackAdapter = {
       threadId: String(body.thread_ts || res?.message?.thread_ts || ''),
       attachments: [],
     };
+  },
+
+  async updateMessage(
+    credentials = {},
+    {
+      channelId,
+      messageId,
+      text = '',
+      blocks = null,
+      knownUsers = [],
+      fetchFn = globalThis.fetch,
+      sleepFn = defaultSleep,
+    } = {}
+  ) {
+    const botToken = String(credentials.botToken || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanTs = String(messageId || '').trim();
+    const rawText = String(text || '').trim();
+
+    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+    if (!cleanTs) throw new Error('Slack messageId 不能为空');
+    if (!rawText && (!Array.isArray(blocks) || blocks.length === 0)) {
+      throw new Error('更新消息内容不能为空');
+    }
+
+    const { slackText } = rawText ? formatSlackOutgoingMentions(rawText, knownUsers) : { slackText: '' };
+    const body = {
+      channel: cleanChannel,
+      ts: cleanTs,
+      text: slackText || rawText || '任务进度更新',
+    };
+    if (Array.isArray(blocks) && blocks.length > 0) {
+      body.blocks = blocks;
+    }
+
+    const res = await slackApiCall('chat.update', botToken, body, {
+      httpMethod: 'POST',
+      retries: 1,
+      fetchFn,
+      sleepFn,
+    });
+
+    return {
+      ok: true,
+      channelId: String(res.channel || cleanChannel),
+      messageId: String(res.ts || cleanTs),
+    };
+  },
+
+  async setAssistantStatus(
+    credentials = {},
+    {
+      channelId,
+      threadId = '',
+      status = '',
+      title = '',
+      loadingMessages = [],
+      fetchFn = globalThis.fetch,
+      sleepFn = defaultSleep,
+    } = {}
+  ) {
+    const botToken = String(credentials.botToken || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanThread = String(threadId || '').trim();
+    const rawStatus = String(status || '').trim();
+    const cleanTitle = String(title || '').trim();
+    if (!botToken || !cleanChannel || !cleanThread || typeof fetchFn !== 'function') {
+      return { ok: false, skipped: true, reason: 'missing_params' };
+    }
+
+    const isClearing = !rawStatus || rawStatus === 'active' || rawStatus === 'closed';
+    const agentStatus = isClearing ? (rawStatus === 'closed' ? 'closed' : 'active') : 'processing';
+    const assistantStatus = isClearing
+      ? ''
+      : rawStatus === 'processing'
+        ? '正在思考并处理...'
+        : rawStatus;
+
+    const agentBody = {
+      channel_id: cleanChannel,
+      thread_ts: cleanThread,
+      status: agentStatus,
+      ...(!isClearing && cleanTitle ? { title: cleanTitle.slice(0, 200) } : {}),
+    };
+
+    try {
+      await slackApiCall('agents.sessions.setStatus', botToken, agentBody, {
+        httpMethod: 'POST',
+        retries: 0,
+        timeoutMs: 5_000,
+        fetchFn,
+        sleepFn,
+      });
+      return { ok: true, method: 'agents.sessions.setStatus', status: agentStatus };
+    } catch (agentErr) {
+      const code = String(agentErr?.slackError || '').trim();
+      const needed = String(agentErr?.needed || '').trim();
+      if (code === 'missing_scope' && needed.includes('assistant:write')) {
+        return { ok: false, skipped: true, reason: code };
+      }
+      const assistantBody = {
+        channel_id: cleanChannel,
+        thread_ts: cleanThread,
+        status: assistantStatus,
+        ...(!isClearing && Array.isArray(loadingMessages) && loadingMessages.length > 0
+          ? { loading_messages: loadingMessages }
+          : {}),
+      };
+      try {
+        await slackApiCall('assistant.threads.setStatus', botToken, assistantBody, {
+          httpMethod: 'POST',
+          retries: 0,
+          timeoutMs: 5_000,
+          fetchFn,
+          sleepFn,
+        });
+        return { ok: true, method: 'assistant.threads.setStatus', status: assistantStatus };
+      } catch (assistErr) {
+        return {
+          ok: false,
+          skipped: true,
+          reason: String(assistErr?.slackError || code || 'status_error'),
+        };
+      }
+    }
   },
 
   async addReaction(credentials = {}, { channelId, messageId, reaction = 'eyes', fetchFn, sleepFn } = {}) {
@@ -1900,6 +2033,39 @@ export const slackAdapter = {
     } catch (err) {
       if (err?.slackError === 'already_reacted') {
         return { ok: true, alreadyReacted: true };
+      }
+      throw err;
+    }
+  },
+
+  async removeReaction(credentials = {}, { channelId, messageId, reaction = 'eyes', fetchFn, sleepFn } = {}) {
+    const botToken = String(credentials.botToken || '').trim();
+    const cleanChannel = String(channelId || '').trim();
+    const cleanTs = String(messageId || '').trim();
+    const cleanName = String(reaction || 'eyes').trim() || 'eyes';
+    if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+    if (!cleanTs) throw new Error('Slack messageId 不能为空');
+
+    try {
+      await slackApiCall(
+        'reactions.remove',
+        botToken,
+        {
+          channel: cleanChannel,
+          timestamp: cleanTs,
+          name: cleanName,
+        },
+        {
+          httpMethod: 'POST',
+          retries: 0,
+          fetchFn,
+          sleepFn,
+        }
+      );
+      return { ok: true, notPresent: false };
+    } catch (err) {
+      if (err?.slackError === 'no_reaction') {
+        return { ok: true, notPresent: true };
       }
       throw err;
     }

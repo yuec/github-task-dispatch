@@ -1,3 +1,4 @@
+import { syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import { pollControlChannels, pushControlEscalationsForRepo } from './channels/index.mjs';
 import { executeDispatchTarget } from './dispatcher.mjs';
 import { extractItemSignals } from './factory-protocol.mjs';
@@ -30,7 +31,7 @@ export async function evaluateAndDispatchRepo(
   const repo = repoConfig.repo;
   const subs = (cfg.subscriptions || []).filter((s) => s.enabled !== false && s.repo === repo);
   if (subs.length === 0) {
-    return { repo, dispatched: [], skipped: [], escalations: [] };
+    return { repo, dispatched: [], skipped: [], escalations: [], progressUpdates: [] };
   }
 
   // Reap expired local occupancies first
@@ -215,7 +216,17 @@ export async function evaluateAndDispatchRepo(
     secretsPath,
   });
 
-  return { repo, dispatched, escalations };
+  const progressUpdates = await syncControlProgressCardsForRepo(db, cfg, repoConfig, {
+    allRepoItems,
+    eventsByNumber,
+    signalsByNumber,
+    escalations,
+    nowMs,
+    fetchFn,
+    secretsPath,
+  });
+
+  return { repo, dispatched, escalations, progressUpdates };
 }
 
 /**

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { normalizeRepoSlug, selectActiveControlChannelSubs } from '../config.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
@@ -17,6 +18,16 @@ import { readOutgoingFiles } from './outgoing-files.mjs';
 export const INLINE_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 export const CHANNEL_INBOX_RETRY_DELAYS_MS = [5_000, 15_000, 45_000];
 export const DEFAULT_INBOX_MAX_RETRIES = 3;
+export const SLACK_ACTIVE_ASSISTANT_THREADS_KV = 'slack_active_assistant_threads';
+export const PROGRESS_CARD_STAGES = new Set([
+  'stage:plan',
+  'stage:sensor',
+  'stage:work',
+  'stage:judge',
+  'stage:human-gate',
+  'stage:blocked',
+  'stage:done',
+]);
 
 export function createChannelDispatchCoordinator({ onBusyReleased = null } = {}) {
   const activeEntries = new Map();
@@ -551,6 +562,150 @@ async function tryAddAckReaction({
   return reactedIds;
 }
 
+function makeAssistantThreadKey({ subscriptionId, providerId, channelId, threadId }) {
+  return `${String(subscriptionId || '').trim()}::${String(providerId || '').trim()}::${String(channelId || '').trim()}::${String(threadId || '').trim()}`;
+}
+
+function markAssistantThreadActive(db, threadKey, nowMs = Date.now()) {
+  if (!threadKey || typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
+  try {
+    const raw = db.getKv(SLACK_ACTIVE_ASSISTANT_THREADS_KV, {});
+    const map = raw && typeof raw === 'object' && !Array.isArray(raw) ? { ...raw } : {};
+    map[threadKey] = Number(nowMs) || Date.now();
+    const entries = Object.entries(map)
+      .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
+      .slice(0, 200);
+    db.setKv(SLACK_ACTIVE_ASSISTANT_THREADS_KV, Object.fromEntries(entries), nowMs);
+  } catch {
+    // non-fatal KV tracking
+  }
+}
+
+function consumeAssistantThreadActive(db, threadKey, nowMs = Date.now()) {
+  if (!threadKey || typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') {
+    return false;
+  }
+  try {
+    const raw = db.getKv(SLACK_ACTIVE_ASSISTANT_THREADS_KV, {});
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    if (!Object.prototype.hasOwnProperty.call(raw, threadKey)) return false;
+    const next = { ...raw };
+    delete next[threadKey];
+    db.setKv(SLACK_ACTIVE_ASSISTANT_THREADS_KV, next, nowMs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function canAttemptAssistantWrite(account) {
+  const scopes = Array.isArray(account?.scopes) ? account.scopes : [];
+  return scopes.length === 0 || scopes.includes('assistant:write');
+}
+
+async function trySetAssistantStatus({
+  provider,
+  secret,
+  account,
+  channelId,
+  threadId = '',
+  status = '',
+  title = '',
+  loadingMessages = [],
+  fetchFn,
+  sleepFn,
+}) {
+  if (
+    typeof provider?.setAssistantStatus !== 'function' ||
+    !secret ||
+    !channelId ||
+    !threadId ||
+    !canAttemptAssistantWrite(account)
+  ) {
+    return { ok: false, skipped: true };
+  }
+  try {
+    return await provider.setAssistantStatus(secret, {
+      channelId,
+      threadId,
+      status,
+      title,
+      loadingMessages,
+      fetchFn,
+      sleepFn,
+    });
+  } catch {
+    return { ok: false, skipped: true };
+  }
+}
+
+async function trySetReactionState({
+  provider,
+  secret,
+  account,
+  subscription,
+  channelId,
+  messageIds = [],
+  addReaction = '',
+  removeReaction = '',
+  fetchFn,
+  sleepFn,
+}) {
+  if (subscription?.humanChannel?.ackReaction === false) return [];
+  if (!secret || !channelId || !Array.isArray(messageIds) || messageIds.length === 0) return [];
+  const scopes = Array.isArray(account?.scopes) ? account.scopes : [];
+  if (!scopes.includes('reactions:write')) return [];
+
+  const updated = [];
+  for (const mid of messageIds) {
+    if (!mid) continue;
+    if (removeReaction && typeof provider?.removeReaction === 'function') {
+      try {
+        await provider.removeReaction(secret, {
+          channelId,
+          messageId: mid,
+          reaction: removeReaction,
+          fetchFn,
+          sleepFn,
+        });
+      } catch {
+        // best-effort reaction removal must never fail delivery
+      }
+    }
+    if (addReaction && typeof provider?.addReaction === 'function') {
+      try {
+        await provider.addReaction(secret, {
+          channelId,
+          messageId: mid,
+          reaction: addReaction,
+          fetchFn,
+          sleepFn,
+        });
+        updated.push(mid);
+      } catch {
+        // best-effort reaction add must never fail delivery
+      }
+    }
+  }
+  return updated;
+}
+
+function resolveThreadHumanTargetMessageIds(db, { subscriptionId, providerId, channelId, threadId }) {
+  if (typeof db?.listChannelMessages !== 'function' || !subscriptionId || !channelId || !threadId) {
+    return [];
+  }
+  const msgs = db.listChannelMessages({
+    subscriptionId,
+    provider: providerId,
+    channelId,
+    threadId,
+    limit: 30,
+  });
+  const humanMsgs = msgs.filter((m) => !m.is_bot && m.direction !== 'outbound' && m.message_id);
+  if (humanMsgs.length === 0) return [];
+  return [String(humanMsgs[humanMsgs.length - 1].message_id)];
+}
+
 function countTrailingBotMessages(db, subscriptionId, providerId, channelId) {
   const recent = db.listChannelMessages({
     subscriptionId,
@@ -1026,6 +1181,37 @@ export async function drainChannelInbox(
     const taskPromise = (async () => {
       let dispatchResult = null;
       let execErr = '';
+      const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+      const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
+      const statusThreadId = String(primaryRow.thread_id || primaryRow.message_id || '').trim();
+      const statusThreadKey = makeAssistantThreadKey({
+        subscriptionId: sub.id,
+        providerId: provider.id,
+        channelId: first.channel_id,
+        threadId: statusThreadId,
+      });
+      let assistantStatusActivated = false;
+      const assistantStatusPromise =
+        statusThreadId && !entry.released
+          ? trySetAssistantStatus({
+              provider,
+              secret,
+              account,
+              channelId: first.channel_id,
+              threadId: statusThreadId,
+              status: 'processing',
+              title: `${sub.repo} | ${sub.unit || 'Control'}`,
+              loadingMessages: ['正在理解需求...', '正在准备派发任务...'],
+              fetchFn,
+              sleepFn,
+            }).then((res) => {
+              assistantStatusActivated = Boolean(res?.ok);
+              if (assistantStatusActivated && !entry.released) {
+                markAssistantThreadActive(db, statusThreadKey, nowMs);
+              }
+              return res;
+            })
+          : Promise.resolve({ ok: false, skipped: true });
 
       try {
         try {
@@ -1050,6 +1236,8 @@ export async function drainChannelInbox(
         } catch (err) {
           execErr = String(err?.message || err || 'Channel dispatch execution failed').trim();
         }
+
+        await assistantStatusPromise;
 
         if (entry.released) {
           return;
@@ -1097,8 +1285,6 @@ export async function drainChannelInbox(
             );
           }
 
-          const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
-          const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
           const toReactIds = claimedRows.filter((r) => !r.ack_reacted).map((r) => r.message_id);
           if (toReactIds.length > 0 && !entry.released) {
             const reacted = await tryAddAckReaction({
@@ -1145,6 +1331,19 @@ export async function drainChannelInbox(
           }
         } else if (dispatchResult?.status === 'unconfigured') {
           if (entry.released) return;
+          if (assistantStatusActivated && statusThreadId) {
+            consumeAssistantThreadActive(db, statusThreadKey, finishNowMs);
+            await trySetAssistantStatus({
+              provider,
+              secret,
+              account,
+              channelId: first.channel_id,
+              threadId: statusThreadId,
+              status: '',
+              fetchFn,
+              sleepFn,
+            });
+          }
           db.updateChannelInboxStatus(
             claimedIds,
             'waiting_target',
@@ -1154,6 +1353,19 @@ export async function drainChannelInbox(
           waitingTargetCount += claimedIds.length;
         } else {
           if (entry.released) return;
+          if (assistantStatusActivated && statusThreadId) {
+            consumeAssistantThreadActive(db, statusThreadKey, finishNowMs);
+            await trySetAssistantStatus({
+              provider,
+              secret,
+              account,
+              channelId: first.channel_id,
+              threadId: statusThreadId,
+              status: '',
+              fetchFn,
+              sleepFn,
+            });
+          }
           const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
           const nextRetry = maxPrevRetry + 1;
           const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
@@ -1976,6 +2188,49 @@ export async function sendControlChannelMessage(
     }
   }
 
+  const clearThreadId = String(resolvedThreadId || anchorThreadId || effectiveThreadId || '').trim();
+  const isAgentReply = String(source || 'agent_sent') === 'agent_sent';
+  if (clearThreadId && isAgentReply) {
+    const threadKey = makeAssistantThreadKey({
+      subscriptionId: sub.id,
+      providerId: provider.id,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+    });
+    if (consumeAssistantThreadActive(db, threadKey)) {
+      await trySetAssistantStatus({
+        provider,
+        secret,
+        account,
+        channelId: resolvedChannel,
+        threadId: clearThreadId,
+        status: '',
+        fetchFn,
+        sleepFn,
+      });
+    }
+    const humanTargets = resolveThreadHumanTargetMessageIds(db, {
+      subscriptionId: sub.id,
+      providerId: provider.id,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+    });
+    if (humanTargets.length > 0) {
+      await trySetReactionState({
+        provider,
+        secret,
+        account,
+        subscription: sub,
+        channelId: resolvedChannel,
+        messageIds: humanTargets,
+        removeReaction: 'eyes',
+        addReaction: 'white_check_mark',
+        fetchFn,
+        sleepFn,
+      });
+    }
+  }
+
   return {
     ok: true,
     pending: Boolean(sent?.pending),
@@ -2206,6 +2461,425 @@ export async function pushControlEscalationsForRepo(
           });
         }
       }
+    }
+  }
+
+  return results;
+}
+
+function isSlackBlockFallbackError(err) {
+  const code = String(err?.slackError || '').trim();
+  if (
+    code === 'invalid_blocks' ||
+    code === 'invalid_blocks_format' ||
+    code === 'unknown_block_type' ||
+    code === 'invalid_arguments'
+  ) {
+    return true;
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('invalid_blocks') || msg.includes('block');
+}
+
+function getLatestCleanEventExcerpt(events = []) {
+  if (!Array.isArray(events) || events.length === 0) return '';
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const cleaned = String(events[i]?.body || '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\u00b7/g, '|')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) {
+      return cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned;
+    }
+  }
+  return '';
+}
+
+export function buildTaskProgressCardPayload(item, signals = {}, events = []) {
+  const rawStage = String(signals?.stage || item?.stage || '').trim();
+  const stage = rawStage || (item?.state === 'closed' ? 'stage:done' : 'stage:plan');
+  const kindLabel = item?.kind === 'pr' ? 'PR' : 'Issue';
+  const repoSlug = String(item?.repo || '').trim();
+  const num = Number(item?.number || 0);
+  const rawTitle = String(item?.title || `#${num}`)
+    .replace(/\u00b7/g, '|')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortTitle = rawTitle.length > 120 ? `${rawTitle.slice(0, 117)}...` : rawTitle;
+
+  const activeLeases = signals?.activeLeases && typeof signals.activeLeases === 'object' ? signals.activeLeases : {};
+  const activeUnits = Object.values(activeLeases)
+    .map((l) => String(l?.unit || '').trim())
+    .filter(Boolean);
+  const unitSummary = Array.from(new Set(activeUnits)).join(', ');
+  const detailText = getLatestCleanEventExcerpt(events);
+
+  const steps = [
+    { id: 'plan', stage: 'stage:plan', label: '方案规划' },
+    ...(stage === 'stage:sensor' ? [{ id: 'sensor', stage: 'stage:sensor', label: '巡检分析' }] : []),
+    { id: 'work', stage: 'stage:work', label: '研发实现' },
+    { id: 'judge', stage: 'stage:judge', label: '审查验收' },
+    ...(stage === 'stage:human-gate' ? [{ id: 'human-gate', stage: 'stage:human-gate', label: '人工审批' }] : []),
+    ...(stage === 'stage:blocked' ? [{ id: 'blocked', stage: 'stage:blocked', label: '阻塞处理' }] : []),
+    { id: 'done', stage: 'stage:done', label: '任务完成' },
+  ];
+
+  const activeIndex = Math.max(
+    0,
+    steps.findIndex((s) => s.stage === stage)
+  );
+  const stepEntries = steps.map((step, idx) => {
+    let status = 'pending';
+    if (stage === 'stage:done') {
+      status = 'complete';
+    } else if (stage === 'stage:blocked') {
+      if (step.stage === 'stage:blocked') status = 'error';
+      else if (idx < activeIndex) status = 'complete';
+      else status = 'pending';
+    } else if (idx < activeIndex) {
+      status = 'complete';
+    } else if (idx === activeIndex) {
+      status = 'in_progress';
+    }
+    return { ...step, status };
+  });
+
+  const currentStep = stepEntries[activeIndex] || stepEntries[0];
+  const currentCardStatus =
+    stage === 'stage:done' ? 'complete' : stage === 'stage:blocked' ? 'error' : 'in_progress';
+
+  const fallbackText = `[任务进度] ${kindLabel} ${repoSlug} #${num} | ${currentStep.label} (${stage}) | ${shortTitle}`;
+
+  const primaryBlocks = [
+    {
+      type: 'plan',
+      title: `${kindLabel} ${repoSlug} #${num}: ${shortTitle}`,
+      tasks: stepEntries.map((s) => ({
+        task_id: s.id,
+        title: s.label,
+        status: s.status,
+      })),
+    },
+    {
+      type: 'task_card',
+      task_id: `current-${currentStep.id}`,
+      title: `${currentStep.label} (${stage})${unitSummary ? ` - ${unitSummary}` : ''}`,
+      status: currentCardStatus,
+      ...(detailText
+        ? {
+            details: {
+              type: 'rich_text',
+              elements: [
+                {
+                  type: 'rich_text_section',
+                  elements: [{ type: 'text', text: detailText }],
+                },
+              ],
+            },
+          }
+        : {}),
+    },
+  ];
+
+  const statusMarker = (status) => {
+    if (status === 'complete') return '[x]';
+    if (status === 'error') return '[!]';
+    if (status === 'in_progress') return '[>]';
+    return '[ ]';
+  };
+
+  const fallbackBlocks = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `*${kindLabel} ${repoSlug} #${num}* - ${shortTitle}\n${stepEntries
+          .map((s) => `${statusMarker(s.status)} ${s.label}`)
+          .join(' | ')}`,
+      },
+    },
+    {
+      type: 'context',
+      elements: [
+        {
+          type: 'mrkdwn',
+          text: [
+            `当前阶段: ${currentStep.label} (${stage})`,
+            unitSummary ? `执行者: ${unitSummary}` : '',
+            detailText ? `进展: ${detailText}` : '',
+          ]
+            .filter(Boolean)
+            .join(' | '),
+        },
+      ],
+    },
+  ];
+
+  const stateHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        repo: repoSlug,
+        number: num,
+        stage,
+        state: String(item?.state || ''),
+        isMerged: Boolean(item?.is_merged),
+        title: shortTitle,
+        unitSummary,
+        detailText,
+      })
+    )
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    stage,
+    fallbackText,
+    primaryBlocks,
+    fallbackBlocks,
+    stateHash,
+  };
+}
+
+export async function syncControlProgressCardsForRepo(
+  db,
+  cfg,
+  repoConfig,
+  {
+    allRepoItems = null,
+    eventsByNumber = null,
+    signalsByNumber = null,
+    escalations = [],
+    nowMs = Date.now(),
+    fetchFn,
+    secretsPath = '',
+  } = {}
+) {
+  const repo = String(repoConfig?.repo || '').trim();
+  if (!db || !repo) return [];
+
+  const controlSubs = selectActiveControlChannelSubs(cfg, { repo });
+  if (controlSubs.length === 0) return [];
+
+  const items = Array.isArray(allRepoItems) ? allRepoItems : db.listRepoItems({ repo, limit: 300 });
+  if (items.length === 0) return [];
+
+  const newlyEscalatedKeys = new Set(
+    (Array.isArray(escalations) ? escalations : [])
+      .filter((e) => e && e.status === 'sent')
+      .map((e) => `${e.subscriptionId}::${e.repo}#${e.number}`)
+  );
+
+  const results = [];
+  for (const sub of controlSubs) {
+    const ch = sub.humanChannel || {};
+    const provider = getChannelProvider(ch.provider);
+    const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
+    if (!provider || typeof provider.sendMessage !== 'function' || !secret) {
+      continue;
+    }
+    const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+    const knownUsers =
+      typeof db.listChannelUsers === 'function'
+        ? db.listChannelUsers(ch.accountId, { includeBots: true })
+        : [];
+
+    for (const item of items) {
+      const itemRepo = String(item.repo || repo).trim();
+      const num = Number(item.number || 0);
+      if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
+
+      const anchor =
+        typeof db.getTaskChannelThread === 'function'
+          ? db.getTaskChannelThread({
+              repo: itemRepo,
+              number: num,
+              subscriptionId: sub.id,
+              provider: provider.id,
+              channelId: ch.channelId,
+            })
+          : null;
+      if (!anchor || !anchor.thread_id) {
+        continue;
+      }
+
+      const events = eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+      const signals = signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
+      const rawStage = String(signals?.stage || item?.stage || '').trim();
+      const effectiveStage =
+        rawStage || (item.state === 'closed' && anchor.progress_message_id ? 'stage:done' : '');
+      if (!PROGRESS_CARD_STAGES.has(effectiveStage)) {
+        continue;
+      }
+
+      const existingMsgId = String(anchor.progress_message_id || '').trim();
+      const existingHash = String(anchor.progress_state_hash || '').trim();
+
+      if (!existingMsgId) {
+        if (newlyEscalatedKeys.has(`${sub.id}::${itemRepo}#${num}`)) {
+          continue;
+        }
+        if (typeof db.listChannelMessages === 'function') {
+          const threadMsgs = db.listChannelMessages({
+            subscriptionId: sub.id,
+            provider: provider.id,
+            channelId: anchor.channel_id,
+            threadId: anchor.thread_id,
+            limit: 20,
+          });
+          if (
+            threadMsgs.length > 0 &&
+            threadMsgs.every((m) => m.is_bot && m.raw?.source === 'escalation_push')
+          ) {
+            continue;
+          }
+        }
+      }
+
+      const card = buildTaskProgressCardPayload(
+        item,
+        { ...signals, stage: effectiveStage },
+        events
+      );
+      if (existingMsgId && existingHash === card.stateHash) {
+        continue;
+      }
+
+      if (existingMsgId && typeof provider.updateMessage !== 'function') {
+        continue;
+      }
+
+      const dispatchCard = async (blocks) => {
+        if (existingMsgId) {
+          return await provider.updateMessage(secret, {
+            channelId: anchor.channel_id,
+            messageId: existingMsgId,
+            text: card.fallbackText,
+            blocks,
+            knownUsers,
+            fetchFn,
+          });
+        }
+        return await provider.sendMessage(secret, {
+          channelId: anchor.channel_id,
+          threadId: anchor.thread_id,
+          text: card.fallbackText,
+          blocks,
+          knownUsers,
+          fetchFn,
+        });
+      };
+
+      let res = null;
+      let usedFallbackBlocks = false;
+      try {
+        try {
+          res = await dispatchCard(card.primaryBlocks);
+        } catch (primaryErr) {
+          if (isSlackBlockFallbackError(primaryErr)) {
+            usedFallbackBlocks = true;
+            res = await dispatchCard(card.fallbackBlocks);
+          } else {
+            throw primaryErr;
+          }
+        }
+      } catch (err) {
+        if (existingMsgId && err?.slackError === 'message_not_found') {
+          if (typeof db.clearTaskChannelThreadProgress === 'function') {
+            db.clearTaskChannelThreadProgress(
+              { repo: itemRepo, number: num, subscriptionId: sub.id },
+              nowMs
+            );
+          }
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: effectiveStage,
+            status: 'cleared_missing_message',
+          });
+          continue;
+        }
+        results.push({
+          subscriptionId: sub.id,
+          repo: itemRepo,
+          number: num,
+          stage: effectiveStage,
+          status: 'failed',
+          error: String(err?.message || err || 'Progress card sync failed').trim(),
+        });
+        continue;
+      }
+
+      const persistedMsgId = String(res?.messageId || existingMsgId || '').trim();
+      if (persistedMsgId && typeof db.updateTaskChannelThreadProgress === 'function') {
+        db.updateTaskChannelThreadProgress(
+          {
+            repo: itemRepo,
+            number: num,
+            subscriptionId: sub.id,
+            progressMessageId: persistedMsgId,
+            progressStateHash: card.stateHash,
+          },
+          nowMs
+        );
+      }
+
+      if (!existingMsgId && persistedMsgId && typeof db.upsertChannelMessages === 'function') {
+        db.upsertChannelMessages(sub.id, provider.id, anchor.channel_id, [
+          {
+            messageId: persistedMsgId,
+            threadId: anchor.thread_id,
+            channelId: anchor.channel_id,
+            senderId: account?.accountId || 'bot',
+            senderName: account?.accountName || sub.unit,
+            botId: account?.botId || '',
+            isBot: true,
+            direction: 'outbound',
+            text: card.fallbackText,
+            attachments: [],
+            createdAtMs: nowMs,
+            raw: { source: 'progress_card' },
+          },
+        ]);
+      }
+
+      if (effectiveStage === 'stage:done' || effectiveStage === 'stage:blocked') {
+        const targetEmoji = effectiveStage === 'stage:done' ? 'white_check_mark' : 'warning';
+        const humanTargets = resolveThreadHumanTargetMessageIds(db, {
+          subscriptionId: sub.id,
+          providerId: provider.id,
+          channelId: anchor.channel_id,
+          threadId: anchor.thread_id,
+        });
+        const reactionTargets =
+          humanTargets.length > 0 ? humanTargets : [anchor.thread_id];
+        await trySetReactionState({
+          provider,
+          secret,
+          account,
+          subscription: sub,
+          channelId: anchor.channel_id,
+          messageIds: reactionTargets,
+          removeReaction: 'eyes',
+          addReaction: targetEmoji,
+          fetchFn,
+        });
+      }
+
+      results.push({
+        subscriptionId: sub.id,
+        repo: itemRepo,
+        number: num,
+        stage: effectiveStage,
+        status: existingMsgId ? 'updated' : 'created',
+        channelId: anchor.channel_id,
+        threadId: anchor.thread_id,
+        messageId: persistedMsgId,
+        usedFallbackBlocks,
+        stateHash: card.stateHash,
+      });
     }
   }
 

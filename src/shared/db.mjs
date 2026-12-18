@@ -285,6 +285,8 @@ export class DispatchDb {
         provider TEXT NOT NULL,
         channel_id TEXT NOT NULL,
         thread_id TEXT NOT NULL,
+        progress_message_id TEXT DEFAULT '',
+        progress_state_hash TEXT DEFAULT '',
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (repo, number, subscription_id)
@@ -332,6 +334,14 @@ export class DispatchDb {
     }
     if (!cuCols.some((c) => c.name === 'bot_id')) {
       this.conn.exec(`ALTER TABLE channel_users ADD COLUMN bot_id TEXT DEFAULT ''`);
+    }
+
+    const tctCols = this.conn.prepare('PRAGMA table_info(task_channel_threads)').all();
+    if (!tctCols.some((c) => c.name === 'progress_message_id')) {
+      this.conn.exec(`ALTER TABLE task_channel_threads ADD COLUMN progress_message_id TEXT DEFAULT ''`);
+    }
+    if (!tctCols.some((c) => c.name === 'progress_state_hash')) {
+      this.conn.exec(`ALTER TABLE task_channel_threads ADD COLUMN progress_state_hash TEXT DEFAULT ''`);
     }
   }
 
@@ -2189,12 +2199,24 @@ export class DispatchDb {
     this.conn
       .prepare(
         `INSERT INTO task_channel_threads (
-           repo, number, subscription_id, provider, channel_id, thread_id, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           repo, number, subscription_id, provider, channel_id, thread_id, progress_message_id, progress_state_hash, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?)
          ON CONFLICT(repo, number, subscription_id) DO UPDATE SET
            provider = excluded.provider,
            channel_id = excluded.channel_id,
            thread_id = excluded.thread_id,
+           progress_message_id = CASE
+             WHEN task_channel_threads.channel_id = excluded.channel_id
+               AND task_channel_threads.thread_id = excluded.thread_id
+             THEN task_channel_threads.progress_message_id
+             ELSE ''
+           END,
+           progress_state_hash = CASE
+             WHEN task_channel_threads.channel_id = excluded.channel_id
+               AND task_channel_threads.thread_id = excluded.thread_id
+             THEN task_channel_threads.progress_state_hash
+             ELSE ''
+           END,
            updated_at = excluded.updated_at`
       )
       .run(cleanRepo, num, cleanSub, cleanProvider, cleanChannel, cleanThread, ts, ts);
@@ -2204,6 +2226,41 @@ export class DispatchDb {
       number: num,
       subscriptionId: cleanSub,
     });
+  }
+
+  updateTaskChannelThreadProgress(
+    { repo, number, subscriptionId, progressMessageId = '', progressStateHash = '' } = {},
+    nowMs = Date.now()
+  ) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanSub = String(subscriptionId || '').trim();
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
+      return null;
+    }
+    const ts = Number(nowMs) || Date.now();
+    this.conn
+      .prepare(
+        `UPDATE task_channel_threads
+         SET progress_message_id = ?, progress_state_hash = ?, updated_at = ?
+         WHERE repo = ? AND number = ? AND subscription_id = ?`
+      )
+      .run(
+        String(progressMessageId || '').trim(),
+        String(progressStateHash || '').trim(),
+        ts,
+        cleanRepo,
+        num,
+        cleanSub
+      );
+    return this.getTaskChannelThread({ repo: cleanRepo, number: num, subscriptionId: cleanSub });
+  }
+
+  clearTaskChannelThreadProgress({ repo, number, subscriptionId } = {}, nowMs = Date.now()) {
+    return this.updateTaskChannelThreadProgress(
+      { repo, number, subscriptionId, progressMessageId: '', progressStateHash: '' },
+      nowMs
+    );
   }
 
   getTaskChannelThread({ repo, number, subscriptionId = '', provider = '', channelId = '' } = {}) {
