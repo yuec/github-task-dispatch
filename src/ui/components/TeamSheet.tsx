@@ -161,12 +161,16 @@ export function TeamSheet({
                     </ItemMedia>
 
                     <ItemContent>
-                      <ItemTitle>
+                      <ItemTitle className="flex-wrap">
                         <span className="truncate font-semibold">{sub.name}</span>
-                        {isThisWindow && <Badge variant="info">本窗口</Badge>}
+                        {isThisWindow && (
+                          <Badge variant="info" className="shrink-0">
+                            本窗口
+                          </Badge>
+                        )}
                         <Badge
                           variant={readiness.variant}
-                          className={readiness.state === 'binding' ? 'animate-pulse' : ''}
+                          className={cn('shrink-0', readiness.state === 'binding' && 'animate-pulse')}
                         >
                           {readiness.state === 'binding' && <Spinner className="h-2.5 w-2.5" />}
                           <span>{readiness.label}</span>
@@ -221,34 +225,48 @@ export function TeamSheet({
                         </Button>
                       )}
                       {readiness.state === 'needs_bind' ? (
-                        <Button
-                          size="xs"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenChange(false);
-                            if (sub.routeMode === 'per-role' && !thisWindowHasRole) {
-                              void onBindThisWindow(buildRoleBindTarget(sub));
-                            } else if (sub.routeMode === 'per-role') {
-                              onOpenBindDialog(buildRoleBindTarget(sub));
-                            } else if (sub.routeMode === 'pool') {
-                              const pendingMember = (sub.poolMembers || []).find(
-                                (m) =>
-                                  m.enabled !== false &&
-                                  m.windowMode !== 'ephemeral' &&
-                                  !m.conversationId
-                              );
-                              if (pendingMember) {
-                                onOpenBindDialog(buildMemberBindTarget(sub, pendingMember));
-                              } else {
-                                onOpenRoleDetail(sub);
-                              }
-                            } else {
-                              onOpenRoleDetail(sub);
-                            }
-                          }}
-                        >
-                          绑定
-                        </Button>
+                        (() => {
+                          const isDirectBindThisWindow =
+                            sub.routeMode === 'per-role' && !thisWindowHasRole;
+                          const pendingMember =
+                            sub.routeMode === 'pool'
+                              ? (sub.poolMembers || []).find(
+                                  (m) =>
+                                    m.enabled !== false &&
+                                    m.windowMode !== 'ephemeral' &&
+                                    !m.conversationId
+                                )
+                              : undefined;
+                          const isDialogBind =
+                            (sub.routeMode === 'per-role' && thisWindowHasRole) ||
+                            (sub.routeMode === 'pool' && Boolean(pendingMember));
+                          const actionLabel = isDirectBindThisWindow
+                            ? '绑本窗口'
+                            : isDialogBind
+                              ? '绑定'
+                              : '去设置';
+
+                          return (
+                            <Button
+                              size="xs"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenChange(false);
+                                if (isDirectBindThisWindow) {
+                                  void onBindThisWindow(buildRoleBindTarget(sub));
+                                } else if (sub.routeMode === 'per-role') {
+                                  onOpenBindDialog(buildRoleBindTarget(sub));
+                                } else if (pendingMember) {
+                                  onOpenBindDialog(buildMemberBindTarget(sub, pendingMember));
+                                } else {
+                                  onOpenRoleDetail(sub);
+                                }
+                              }}
+                            >
+                              {actionLabel}
+                            </Button>
+                          );
+                        })()
                       ) : (
                         <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
                       )}

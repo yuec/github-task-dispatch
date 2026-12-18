@@ -108,10 +108,14 @@ export function RoleDetailSheet({
     <Sheet open={Boolean(sub)} onOpenChange={(open) => !open && onClose()}>
       <SheetContent>
         <SheetHeader>
-          <div className="flex items-center gap-2">
-            <SheetTitle>{isNewRole ? '新增自定义角色' : sub?.name}</SheetTitle>
+          <div className="flex min-w-0 items-center gap-2">
+            <SheetTitle className="min-w-0 truncate">
+              {isNewRole ? '新增自定义角色' : sub?.name}
+            </SheetTitle>
             {!isNewRole && readiness && (
-              <Badge variant={readiness.variant}>{readiness.label}</Badge>
+              <Badge variant={readiness.variant} className="shrink-0">
+                {readiness.label}
+              </Badge>
             )}
           </div>
           <SheetDescription>
@@ -165,20 +169,23 @@ export function RoleDetailSheet({
                           m.enabled !== false && !isEphemMember && !isBoundMember;
 
                         return (
-                          <Item key={m.memberId}>
+                          <Item key={m.memberId} className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
                             <ItemMedia>
                               <Cpu className="h-3.5 w-3.5" />
                             </ItemMedia>
                             <ItemContent>
-                              <ItemTitle>
-                                <span>{m.unit}</span>
+                              <ItemTitle className="flex-wrap">
+                                <span className="truncate">{m.unit}</span>
                                 {thisWindowConvId && m.conversationId === thisWindowConvId && (
-                                  <Badge variant="info">本窗口</Badge>
+                                  <Badge variant="info" className="shrink-0">
+                                    本窗口
+                                  </Badge>
                                 )}
                                 <Badge
                                   variant={
                                     busyOcc.length >= m.maxConcurrent ? 'warning' : 'success'
                                   }
+                                  className="shrink-0"
                                 >
                                   {busyOcc.length >= m.maxConcurrent
                                     ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
@@ -200,7 +207,7 @@ export function RoleDetailSheet({
                                 )}
                               </ItemDescription>
                             </ItemContent>
-                            <ItemActions>
+                            <ItemActions className="ml-auto shrink-0">
                               <div className="flex items-center gap-1">
                                 <Button
                                   size="xs"
@@ -237,12 +244,12 @@ export function RoleDetailSheet({
                     </ItemGroup>
                   ) : (
                     <ItemGroup>
-                      <Item>
+                      <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
                         <ItemMedia>
                           <Monitor className="h-3.5 w-3.5" />
                         </ItemMedia>
                         <ItemContent>
-                          <ItemTitle>
+                          <ItemTitle className="flex-wrap">
                             <span>
                               {sub.routeMode === 'ephemeral'
                                 ? '自动新开窗口（免绑定）'
@@ -255,7 +262,9 @@ export function RoleDetailSheet({
                                       : '待绑定接收窗口'}
                             </span>
                             {thisWindowConvId && sub.conversationId === thisWindowConvId && (
-                              <Badge variant="info">本窗口</Badge>
+                              <Badge variant="info" className="shrink-0">
+                                本窗口
+                              </Badge>
                             )}
                           </ItemTitle>
                           <ItemDescription>
@@ -274,7 +283,7 @@ export function RoleDetailSheet({
                           </ItemDescription>
                         </ItemContent>
                         {(sub.routeMode === 'per-role' || sub.routeMode === 'ephemeral') && (
-                          <ItemActions>
+                          <ItemActions className="ml-auto shrink-0">
                             <div className="flex items-center gap-1">
                               <Button
                                 size="xs"
@@ -318,8 +327,29 @@ export function RoleDetailSheet({
                 {/* Section 2: Trigger Summary */}
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">触发条件</div>
-                  <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-                    {formatTriggerSummary(sub)}
+                  <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+                    <div>{formatTriggerSummary(sub)}</div>
+                    {((sub.rules?.excludeLabels?.length ?? 0) > 0 ||
+                      sub.rules?.respectLeases ||
+                      sub.rules?.bestOf2Enabled) && (
+                      <div className="flex flex-wrap gap-1">
+                        {(sub.rules?.excludeLabels?.length ?? 0) > 0 && (
+                          <Badge variant="secondary" className="text-[10px] font-normal">
+                            排除: {sub.rules.excludeLabels.join(', ')}
+                          </Badge>
+                        )}
+                        {sub.rules?.respectLeases && (
+                          <Badge variant="secondary" className="text-[10px] font-normal">
+                            识别 factory:lease
+                          </Badge>
+                        )}
+                        {sub.rules?.bestOf2Enabled && (
+                          <Badge variant="secondary" className="text-[10px] font-normal">
+                            Best-of-2 双槽调度
+                          </Badge>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
 

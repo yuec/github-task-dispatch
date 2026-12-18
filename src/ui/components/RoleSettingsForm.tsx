@@ -49,6 +49,7 @@ export function RoleSettingsForm({
   onSave,
   onDelete,
 }: RoleSettingsFormProps) {
+  const formId = React.useId();
   const [form, setForm] = React.useState<SubscriptionConfig>(() => structuredClone(sub));
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
@@ -75,53 +76,207 @@ export function RoleSettingsForm({
   const [syncMissingLabels, setSyncMissingLabels] = React.useState(true);
   const [activeLabelField, setActiveLabelField] = React.useState<'all' | 'any' | 'exclude'>('all');
 
-  const syncFromSub = React.useCallback((source: SubscriptionConfig) => {
-    const cloned = structuredClone(source);
-    setForm(cloned);
-    setFallbackModelsDraft((cloned.fallbackModels || []).join(', '));
-    setAllLabelsDraft((cloned.rules?.allLabels || []).join(', '));
-    setAnyLabelsDraft((cloned.rules?.anyLabels || []).join(', '));
-    setExcludeLabelsDraft((cloned.rules?.excludeLabels || []).join(', '));
-    setWakeAgentIdsDraft((cloned.rules?.wakeAgentIds || []).join(', '));
-    setMemberCapsDrafts(
-      Object.fromEntries(
-        (cloned.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
-      )
-    );
-    setErrorMsg('');
+  const lastSyncedSubRef = React.useRef<SubscriptionConfig>(structuredClone(sub));
+  const dirtyBindingsRef = React.useRef<{
+    conversationId: boolean;
+    routeMode: boolean;
+    poolStructure: boolean;
+    memberIds: Set<string>;
+  }>({
+    conversationId: false,
+    routeMode: false,
+    poolStructure: false,
+    memberIds: new Set(),
+  });
+
+  const resetDirtyBindings = React.useCallback((source: SubscriptionConfig) => {
+    lastSyncedSubRef.current = structuredClone(source);
+    dirtyBindingsRef.current = {
+      conversationId: false,
+      routeMode: false,
+      poolStructure: false,
+      memberIds: new Set(),
+    };
   }, []);
+
+  const syncFromSub = React.useCallback(
+    (source: SubscriptionConfig) => {
+      const cloned = structuredClone(source);
+      setForm(cloned);
+      setFallbackModelsDraft((cloned.fallbackModels || []).join(', '));
+      setAllLabelsDraft((cloned.rules?.allLabels || []).join(', '));
+      setAnyLabelsDraft((cloned.rules?.anyLabels || []).join(', '));
+      setExcludeLabelsDraft((cloned.rules?.excludeLabels || []).join(', '));
+      setWakeAgentIdsDraft((cloned.rules?.wakeAgentIds || []).join(', '));
+      setMemberCapsDrafts(
+        Object.fromEntries(
+          (cloned.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
+        )
+      );
+      setErrorMsg('');
+      resetDirtyBindings(cloned);
+    },
+    [resetDirtyBindings]
+  );
 
   const prevSubIdRef = React.useRef(sub.id);
   React.useEffect(() => {
     if (prevSubIdRef.current !== sub.id) {
       prevSubIdRef.current = sub.id;
       syncFromSub(sub);
+      return;
     }
+
+    const prevSynced = lastSyncedSubRef.current;
+    const dirty = dirtyBindingsRef.current;
+    const convChanged = (sub.conversationId || '') !== (prevSynced.conversationId || '');
+    const modeChanged = sub.routeMode !== prevSynced.routeMode;
+
+    const prevMembersById = new Map(
+      (prevSynced.poolMembers || []).map((m) => [m.memberId, m])
+    );
+    const nextMembersById = new Map(
+      (sub.poolMembers || []).map((m) => [m.memberId, m])
+    );
+
+    const changedMemberBindings = new Map<
+      string,
+      { conversationId: string; windowMode?: 'ephemeral' | 'bound' }
+    >();
+    for (const nextM of sub.poolMembers || []) {
+      const prevM = prevMembersById.get(nextM.memberId);
+      const nextMode = nextM.windowMode || (nextM.conversationId ? 'bound' : 'ephemeral');
+      const prevMode = prevM
+        ? prevM.windowMode || (prevM.conversationId ? 'bound' : 'ephemeral')
+        : undefined;
+      if (
+        !prevM ||
+        (prevM.conversationId || '') !== (nextM.conversationId || '') ||
+        prevMode !== nextMode
+      ) {
+        if (!dirty.memberIds.has(nextM.memberId)) {
+          changedMemberBindings.set(nextM.memberId, {
+            conversationId: nextM.conversationId || '',
+            windowMode: nextM.windowMode,
+          });
+        }
+      }
+    }
+
+    const structureChangedExternally =
+      !dirty.poolStructure &&
+      ((sub.poolMembers || []).length !== (prevSynced.poolMembers || []).length ||
+        (sub.poolMembers || []).some((m, idx) => prevSynced.poolMembers?.[idx]?.memberId !== m.memberId));
+
+    if (
+      (convChanged && !dirty.conversationId) ||
+      (modeChanged && !dirty.routeMode) ||
+      changedMemberBindings.size > 0 ||
+      structureChangedExternally
+    ) {
+      setForm((prev) => {
+        let updated = prev;
+        if (convChanged && !dirty.conversationId) {
+          updated = { ...updated, conversationId: sub.conversationId || '' };
+        }
+        if (modeChanged && !dirty.routeMode) {
+          updated = { ...updated, routeMode: sub.routeMode };
+        }
+        if (structureChangedExternally) {
+          const prevFormById = new Map(prev.poolMembers.map((m) => [m.memberId, m]));
+          const nextPool = (sub.poolMembers || []).map((sm) => {
+            const existing = prevFormById.get(sm.memberId);
+            if (!existing) return structuredClone(sm);
+            if (dirty.memberIds.has(sm.memberId)) return existing;
+            return {
+              ...existing,
+              windowMode: sm.windowMode,
+              conversationId: sm.conversationId || '',
+            };
+          });
+          updated = { ...updated, poolMembers: nextPool };
+        } else if (changedMemberBindings.size > 0) {
+          updated = {
+            ...updated,
+            poolMembers: prev.poolMembers.map((m) => {
+              const patch = changedMemberBindings.get(m.memberId);
+              if (!patch || !nextMembersById.has(m.memberId)) return m;
+              return {
+                ...m,
+                windowMode: patch.windowMode,
+                conversationId: patch.conversationId,
+              };
+            }),
+          };
+        }
+        return updated;
+      });
+    }
+
+    lastSyncedSubRef.current = structuredClone(sub);
   }, [sub.id, sub, syncFromSub]);
 
   const updateMember = (idx: number, patch: Partial<PoolMemberConfig>) => {
     setForm((prev) => {
       const next = [...prev.poolMembers];
-      next[idx] = { ...next[idx], ...patch };
+      const current = next[idx];
+      if (!current) return prev;
+      if ('conversationId' in patch || 'windowMode' in patch) {
+        dirtyBindingsRef.current.memberIds.add(current.memberId);
+      }
+      next[idx] = { ...current, ...patch };
       return { ...prev, poolMembers: next };
     });
   };
 
-  const buildSubmitPayload = (): SubscriptionConfig => ({
-    ...form,
-    fallbackModels: splitCsv(fallbackModelsDraft),
-    rules: {
-      ...form.rules,
-      allLabels: splitCsv(allLabelsDraft),
-      anyLabels: splitCsv(anyLabelsDraft),
-      excludeLabels: splitCsv(excludeLabelsDraft),
-      wakeAgentIds: splitCsv(wakeAgentIdsDraft),
-    },
-    poolMembers: form.poolMembers.map((m) => ({
-      ...m,
-      capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),
-    })),
-  });
+  const buildSubmitPayload = (): SubscriptionConfig => {
+    const dirty = dirtyBindingsRef.current;
+    const latestMembersById = new Map(
+      (sub.poolMembers || []).map((m) => [m.memberId, m])
+    );
+    const prevSyncedMembersById = new Map(
+      (lastSyncedSubRef.current.poolMembers || []).map((m) => [m.memberId, m])
+    );
+    const convChangedExternally =
+      !dirty.conversationId &&
+      (sub.conversationId || '') !== (lastSyncedSubRef.current.conversationId || '');
+    const modeChangedExternally =
+      !dirty.routeMode && sub.routeMode !== lastSyncedSubRef.current.routeMode;
+
+    return {
+      ...form,
+      routeMode: modeChangedExternally ? sub.routeMode : form.routeMode,
+      conversationId: convChangedExternally ? sub.conversationId || '' : form.conversationId,
+      fallbackModels: splitCsv(fallbackModelsDraft),
+      rules: {
+        ...form.rules,
+        allLabels: splitCsv(allLabelsDraft),
+        anyLabels: splitCsv(anyLabelsDraft),
+        excludeLabels: splitCsv(excludeLabelsDraft),
+        wakeAgentIds: splitCsv(wakeAgentIdsDraft),
+      },
+      poolMembers: form.poolMembers.map((m) => {
+        const latestMember = latestMembersById.get(m.memberId);
+        const prevSyncedMember = prevSyncedMembersById.get(m.memberId);
+        const latestBindingChanged =
+          latestMember &&
+          !dirty.memberIds.has(m.memberId) &&
+          (!prevSyncedMember ||
+            (prevSyncedMember.conversationId || '') !== (latestMember.conversationId || '') ||
+            prevSyncedMember.windowMode !== latestMember.windowMode);
+        return {
+          ...m,
+          ...(latestBindingChanged
+            ? {
+                windowMode: latestMember.windowMode,
+                conversationId: latestMember.conversationId || '',
+              }
+            : {}),
+          capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),
+        };
+      }),
+    };
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -246,7 +401,10 @@ export function RoleSettingsForm({
             <Label>路由模式</Label>
             <Select
               value={form.routeMode}
-              onValueChange={(val) => setForm({ ...form, routeMode: val as RouteMode })}
+              onValueChange={(val) => {
+                dirtyBindingsRef.current.routeMode = true;
+                setForm({ ...form, routeMode: val as RouteMode });
+              }}
             >
               <SelectTrigger>
                 <SelectValue />
@@ -288,9 +446,13 @@ export function RoleSettingsForm({
           />
         </div>
 
-        <div className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-          <Label className="cursor-pointer">启用该角色订阅</Label>
+        <div className="flex items-center justify-between gap-2 rounded-md border border-border px-3 py-2">
+          <Label htmlFor={`${formId}-enabled`} className="cursor-pointer">
+            启用该角色订阅
+          </Label>
           <Switch
+            id={`${formId}-enabled`}
+            aria-label="启用该角色订阅"
             checked={form.enabled}
             onCheckedChange={(checked) => setForm({ ...form, enabled: checked })}
           />
@@ -298,10 +460,14 @@ export function RoleSettingsForm({
 
         {form.routeMode === 'per-role' && (
           <div className="space-y-1">
-            <Label>目标会话 UUID (Conversation ID)</Label>
+            <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
             <Input
+              id={`${formId}-conversation-id`}
               value={form.conversationId}
-              onChange={(e) => setForm({ ...form, conversationId: e.target.value })}
+              onChange={(e) => {
+                dirtyBindingsRef.current.conversationId = true;
+                setForm({ ...form, conversationId: e.target.value });
+              }}
               placeholder="UUID / conversation_id"
               className="font-mono"
             />
@@ -409,11 +575,14 @@ export function RoleSettingsForm({
 
         <div className="space-y-2 rounded-md border border-border bg-muted/20 p-2.5">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-foreground">
-              <Tag className="h-3 w-3 text-muted-foreground" />
+            <Label
+              htmlFor={`${formId}-sync-missing-labels`}
+              className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-foreground"
+            >
+              <Tag className="h-3 w-3 shrink-0 text-muted-foreground" />
               <span>保存时自动补齐缺失 GitHub 标签（只增不删）</span>
-            </div>
-            <div className="flex items-center gap-2">
+            </Label>
+            <div className="flex shrink-0 items-center gap-2">
               {onRefreshRepoLabels && (
                 <Button
                   type="button"
@@ -427,6 +596,7 @@ export function RoleSettingsForm({
                 </Button>
               )}
               <Switch
+                id={`${formId}-sync-missing-labels`}
                 checked={syncMissingLabels}
                 onCheckedChange={setSyncMissingLabels}
                 aria-label="保存时自动补齐缺失 GitHub 标签"
@@ -477,8 +647,13 @@ export function RoleSettingsForm({
         </div>
 
         <div className="flex flex-wrap gap-x-4 gap-y-2 pt-1">
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-kind-issue`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-kind-issue`}
+              aria-label="监听 Issue"
               checked={form.rules.itemKinds.includes('issue')}
               onCheckedChange={(checked) => {
                 const hasPr = form.rules.itemKinds.includes('pr');
@@ -491,10 +666,15 @@ export function RoleSettingsForm({
               }}
             />
             <span>监听 Issue</span>
-          </label>
+          </Label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-kind-pr`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-kind-pr`}
+              aria-label="监听 PR"
               checked={form.rules.itemKinds.includes('pr')}
               onCheckedChange={(checked) => {
                 const hasIssue = form.rules.itemKinds.includes('issue');
@@ -507,20 +687,30 @@ export function RoleSettingsForm({
               }}
             />
             <span>监听 PR</span>
-          </label>
+          </Label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-match-all-open`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-match-all-open`}
+              aria-label="无标签全量匹配"
               checked={Boolean(form.rules.matchAllOpen)}
               onCheckedChange={(checked) =>
                 setForm({ ...form, rules: { ...form.rules, matchAllOpen: checked } })
               }
             />
             <span>无标签全量匹配</span>
-          </label>
+          </Label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-self-wake`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-self-wake`}
+              aria-label="单账号跨角色唤醒"
               checked={form.rules.allowSelfWakeMarkers}
               onCheckedChange={(checked) =>
                 setForm({
@@ -530,37 +720,48 @@ export function RoleSettingsForm({
               }
             />
             <span>单账号跨角色唤醒</span>
-          </label>
+          </Label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-respect-leases`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-respect-leases`}
+              aria-label="识别 factory:lease"
               checked={form.rules.respectLeases}
               onCheckedChange={(checked) =>
                 setForm({ ...form, rules: { ...form.rules, respectLeases: checked } })
               }
             />
             <span>识别 factory:lease</span>
-          </label>
+          </Label>
 
-          <label className="inline-flex cursor-pointer items-center gap-1.5">
+          <Label
+            htmlFor={`${formId}-best-of-2`}
+            className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+          >
             <Checkbox
+              id={`${formId}-best-of-2`}
+              aria-label="Best-of-2 双槽调度"
               checked={form.rules.bestOf2Enabled}
               onCheckedChange={(checked) =>
                 setForm({ ...form, rules: { ...form.rules, bestOf2Enabled: checked } })
               }
             />
             <span>Best-of-2 双槽调度</span>
-          </label>
+          </Label>
         </div>
 
         {form.routeMode === 'pool' && (
           <div className="space-y-2 border-t border-border pt-3">
-            <div className="flex items-center justify-between font-semibold">
+            <div className="flex items-center justify-between gap-2 font-semibold">
               <span>Worker Pool 成员 ({form.poolMembers.length})</span>
               <Button
                 type="button"
                 variant="outline"
                 size="xs"
+                className="shrink-0"
                 onClick={() => {
                   const usedIds = new Set(form.poolMembers.map((m) => m.memberId));
                   const usedUnits = new Set(form.poolMembers.map((m) => m.unit.toLowerCase()));
@@ -570,6 +771,8 @@ export function RoleSettingsForm({
                   }
                   const newMemberId = `worker-${nextIdx}`;
                   const newUnit = `Worker-${nextIdx}`;
+                  dirtyBindingsRef.current.poolStructure = true;
+                  dirtyBindingsRef.current.memberIds.add(newMemberId);
                   setMemberCapsDrafts((prev) => ({ ...prev, [newMemberId]: '' }));
                   setForm({
                     ...form,
@@ -606,22 +809,22 @@ export function RoleSettingsForm({
                     value={m.unit}
                     onChange={(e) => updateMember(idx, { unit: e.target.value })}
                     placeholder="Unit (Worker-A)"
-                    className="h-7"
+                    className="h-7 min-w-0"
                   />
                   <Input
                     value={m.model}
                     onChange={(e) => updateMember(idx, { model: e.target.value })}
                     placeholder="Model"
-                    className="h-7 font-mono"
+                    className="h-7 min-w-0 font-mono"
                   />
                   <Input
                     value={m.modelFamily}
                     onChange={(e) => updateMember(idx, { modelFamily: e.target.value })}
                     placeholder="Family"
-                    className="h-7"
+                    className="h-7 min-w-0"
                   />
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <Select
                     value={m.windowMode || (m.conversationId ? 'bound' : 'ephemeral')}
                     onValueChange={(val) =>
@@ -631,7 +834,7 @@ export function RoleSettingsForm({
                       })
                     }
                   >
-                    <SelectTrigger className="h-7 w-24">
+                    <SelectTrigger className="h-7 w-24 shrink-0">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -651,7 +854,7 @@ export function RoleSettingsForm({
                       m.windowMode === 'ephemeral' ? '免绑定 (自动新开)' : 'Conversation ID'
                     }
                     disabled={m.windowMode === 'ephemeral'}
-                    className="h-7 flex-1 font-mono"
+                    className="h-7 min-w-0 flex-1 basis-28 font-mono"
                   />
                   <Input
                     value={memberCapsDrafts[m.memberId] ?? m.capabilities.join(', ')}
@@ -661,14 +864,16 @@ export function RoleSettingsForm({
                     }}
                     onBlur={(e) => updateMember(idx, { capabilities: splitCsv(e.target.value) })}
                     placeholder="caps"
-                    className="h-7 w-24 font-mono"
+                    className="h-7 w-24 min-w-0 shrink-0 font-mono"
                   />
                   <Button
                     type="button"
                     variant="ghost"
                     size="icon"
-                    className="h-7 w-7 text-destructive"
+                    className="h-7 w-7 shrink-0 text-destructive"
                     onClick={() => {
+                      dirtyBindingsRef.current.poolStructure = true;
+                      dirtyBindingsRef.current.memberIds.add(m.memberId);
                       setMemberCapsDrafts((prev) => {
                         const next = { ...prev };
                         delete next[m.memberId];
