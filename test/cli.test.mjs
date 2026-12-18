@@ -57,6 +57,29 @@ test('getDataDir prefers explicit env, then Antigravity plugin_data when present
     fs.writeFileSync(path.join(agyDir, 'dispatch.db'), '');
     assert.equal(getDataDir({ homeDir: home, env: {} }), agyDir);
 
+    // Own PLUGIN_DATA matching github-task-dispatch is honored
+    const ownPluginData = path.join(home, 'custom', 'github-task-dispatch');
+    assert.equal(
+      getDataDir({ homeDir: home, env: { PLUGIN_DATA: ownPluginData } }),
+      ownPluginData
+    );
+
+    // Foreign PLUGIN_DATA (e.g., another plugin injected in agent shell) MUST be ignored
+    const foreignPluginData = path.join(agyParent, 'other-plugin');
+    assert.equal(
+      getDataDir({ homeDir: home, env: { PLUGIN_DATA: foreignPluginData } }),
+      agyDir
+    );
+
+    // Explicit GITHUB_TASK_DISPATCH_DATA_DIR overrides both own and foreign PLUGIN_DATA
+    assert.equal(
+      getDataDir({
+        homeDir: home,
+        env: { GITHUB_TASK_DISPATCH_DATA_DIR: customDir, PLUGIN_DATA: ownPluginData },
+      }),
+      customDir
+    );
+
     // Fresh home where antigravity plugin_data parent exists defaults to agyDir
     const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-home2-'));
     try {
@@ -64,6 +87,10 @@ test('getDataDir prefers explicit env, then Antigravity plugin_data when present
       fs.mkdirSync(agyParent2, { recursive: true });
       assert.equal(
         getDataDir({ homeDir: home2, env: {} }),
+        path.join(agyParent2, 'github-task-dispatch')
+      );
+      assert.equal(
+        getDataDir({ homeDir: home2, env: { PLUGIN_DATA: path.join(agyParent2, 'agy-powertools') } }),
         path.join(agyParent2, 'github-task-dispatch')
       );
     } finally {

@@ -86,10 +86,17 @@ function startMcpStdioClient({ dataDir, extraEnv = {}, capabilities = {}, onServ
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const env = {
     ...process.env,
-    GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
     GTD_NO_SIDECAR_AUTOSTART: '1',
     ...extraEnv,
   };
+  if (dataDir) {
+    env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+  } else if (!Object.prototype.hasOwnProperty.call(extraEnv, 'GITHUB_TASK_DISPATCH_DATA_DIR')) {
+    delete env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  }
+  if (!Object.prototype.hasOwnProperty.call(extraEnv, 'PLUGIN_DATA')) {
+    delete env.PLUGIN_DATA;
+  }
   if (!Object.prototype.hasOwnProperty.call(extraEnv, 'ANTIGRAVITY_CONVERSATION_ID')) {
     delete env.ANTIGRAVITY_CONVERSATION_ID;
   }
@@ -2003,6 +2010,82 @@ test('Session isolation 8: UI primitives consolidate native checkboxes, TasksVie
     for (const m of mounts) {
       try { m?.unmount(); } catch {}
     }
+    env.cleanup();
+  }
+});
+
+test('Session isolation 9: CLI ignores foreign agent-shell PLUGIN_DATA and writes identify nonce to github-task-dispatch DB visible to MCP', async () => {
+  const env = makeTempEnv('gtd-foreign-pd-');
+  const tempHome = env.dir;
+  const agyParent = path.join(tempHome, '.gemini', 'antigravity', 'plugin_data');
+  const ownDataDir = path.join(agyParent, 'github-task-dispatch');
+  const foreignDataDir = path.join(agyParent, 'other-plugin');
+  const repoDir = path.join(tempHome, 'workspace-repo');
+  fs.mkdirSync(ownDataDir, { recursive: true });
+  fs.mkdirSync(foreignDataDir, { recursive: true });
+  makeFakeGitRepo(repoDir, 'https://github.com/acme/repo-a.git');
+
+  saveConfig(
+    normalizeConfig({
+      repos: [{ repo: 'acme/repo-a', alias: 'a', localPath: repoDir, enabled: true }],
+      subscriptions: [makeSub('acme/repo-a', 'Control-A', 'control')],
+    }),
+    path.join(ownDataDir, 'config.json')
+  );
+
+  const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
+  const cliEnv = {
+    ...process.env,
+    HOME: tempHome,
+    PLUGIN_DATA: foreignDataDir,
+    ANTIGRAVITY_CONVERSATION_ID: 'conv-foreign-pd-1',
+  };
+  delete cliEnv.GITHUB_TASK_DISPATCH_DATA_DIR;
+
+  const client = startMcpStdioClient({
+    dataDir: '',
+    extraEnv: {
+      HOME: tempHome,
+      PLUGIN_DATA: ownDataDir,
+    },
+  });
+
+  try {
+    const out = execFileSync(
+      process.execPath,
+      [binPath, 'window', 'identify', '--nonce', 'pane_foreign_pd_1', '--workspace', repoDir],
+      {
+        cwd: repoDir,
+        env: cliEnv,
+        encoding: 'utf8',
+      }
+    );
+    const cliRes = JSON.parse(out);
+    assert.equal(cliRes.conversationId, 'conv-foreign-pd-1');
+    assert.equal(cliRes.repo, 'acme/repo-a');
+
+    assert.equal(
+      fs.existsSync(path.join(foreignDataDir, 'dispatch.db')),
+      false,
+      'Foreign PLUGIN_DATA directory must never receive github-task-dispatch DB writes'
+    );
+    assert.equal(
+      fs.existsSync(path.join(ownDataDir, 'dispatch.db')),
+      true,
+      'CLI must resolve github-task-dispatch own plugin_data directory'
+    );
+
+    await client.init();
+    const stateRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce: 'pane_foreign_pd_1' },
+    });
+    const sc = stateRes.result?.structuredContent;
+    assert.equal(sc?.currentConversationId, 'conv-foreign-pd-1');
+    assert.equal(sc?.sessionRepo, 'acme/repo-a');
+    assert.equal(sc?.workspaceContext?.repo, 'acme/repo-a');
+  } finally {
+    await client.close();
     env.cleanup();
   }
 });

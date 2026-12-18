@@ -19,13 +19,21 @@ function hasExistingData(dir) {
   );
 }
 
+const PLUGIN_DIR_NAME = 'github-task-dispatch';
+
+function isOwnPluginDataDir(candidatePath) {
+  const trimmed = String(candidatePath || '').trim();
+  if (!trimmed) return false;
+  return path.basename(path.resolve(trimmed)).toLowerCase() === PLUGIN_DIR_NAME;
+}
+
 export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
-  const override =
-    env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() ||
-    env.PLUGIN_DATA?.trim();
+  const explicitOverride = env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() || '';
+  const pluginDataEnv = env.PLUGIN_DATA?.trim() || '';
+  const override = explicitOverride || (isOwnPluginDataDir(pluginDataEnv) ? pluginDataEnv : '');
   const agyPluginDataParent = path.join(homeDir, '.gemini', 'antigravity', 'plugin_data');
-  const agyDir = path.join(agyPluginDataParent, 'github-task-dispatch');
-  const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', 'github-task-dispatch');
+  const agyDir = path.join(agyPluginDataParent, PLUGIN_DIR_NAME);
+  const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', PLUGIN_DIR_NAME);
 
   const dir = override
     ? path.resolve(override)
