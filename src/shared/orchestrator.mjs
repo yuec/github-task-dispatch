@@ -729,7 +729,7 @@ export async function evaluateAndDispatchRepo(
     fetchFn,
     secretsPath = '',
     localConversations = [],
-    livenessGraceMs = DEFAULT_LIVENESS_GRACE_MS,
+    livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
   } = {}
 ) {
@@ -1118,7 +1118,7 @@ export async function runTickOnce(
     fetchFn,
     secretsPath = '',
     localConversations = [],
-    livenessGraceMs = DEFAULT_LIVENESS_GRACE_MS,
+    livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
   } = {}
 ) {

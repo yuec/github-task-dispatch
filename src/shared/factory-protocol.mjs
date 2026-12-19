@@ -311,8 +311,26 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
 }
 
 export function getExpiredLeases(events = [], nowMs = Date.now()) {
+  const records = parseLeaseRecords(events);
+  const releasedAfterIndex = new Set();
+  for (let i = 0; i < records.length; i += 1) {
+    const ri = records[i];
+    if (ri.status !== 'active') continue;
+    const riSlot = ri.slot || 'default';
+    for (let j = i + 1; j < records.length; j += 1) {
+      const rj = records[j];
+      if (rj.status !== 'released' && rj.status !== 'expired') continue;
+      if ((rj.slot || 'default') !== riSlot) continue;
+      if ((ri.nonce && rj.nonce === ri.nonce) || (!ri.nonce && !rj.nonce && ri.unit === rj.unit)) {
+        releasedAfterIndex.add(i);
+        break;
+      }
+    }
+  }
+
   const holderBySlot = new Map();
-  for (const r of parseLeaseRecords(events)) {
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
     const slot = r.slot || 'default';
     const holder = holderBySlot.get(slot) || null;
 
@@ -342,12 +360,18 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
     const acqMs = Date.parse(r.acquiredAt || r.createdAt || '');
     const rExpMs = Date.parse(r.expiresAt || '');
     const holderExpiredAtAcq =
-      Number.isFinite(holderExpMs) && Number.isFinite(acqMs) && acqMs >= holderExpMs;
-    const supersededByNewActive =
-      (!Number.isFinite(holderExpMs) || holderExpMs <= nowMs) &&
+      !Number.isFinite(holderExpMs) ||
+      (Number.isFinite(acqMs) && acqMs >= holderExpMs);
+    // Only fall back to wall-clock takeover when event acquisition time is missing
+    // and this active claim was never explicitly released/expired as a CAS backoff.
+    const fallbackTakeover =
+      !Number.isFinite(acqMs) &&
+      !releasedAfterIndex.has(i) &&
+      Number.isFinite(holderExpMs) &&
+      holderExpMs <= nowMs &&
       Number.isFinite(rExpMs) &&
       rExpMs > nowMs;
-    if (holderExpiredAtAcq || supersededByNewActive) {
+    if (holderExpiredAtAcq || fallbackTakeover) {
       holderBySlot.set(slot, r);
     }
   }

@@ -14,7 +14,7 @@ import { setChannelSecret } from '../src/shared/channels/index.mjs';
 import { normalizeConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { extractItemSignals, getExpiredLeases } from '../src/shared/factory-protocol.mjs';
-import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { evaluateAndDispatchRepo, runTickOnce } from '../src/shared/orchestrator.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
 import {
   createTrackedTimers,
@@ -386,7 +386,12 @@ test('getExpiredLeases preserves expired CAS winner when conflict loser backs of
 
   // Before expiry -> none expired
   assert.equal(getExpiredLeases(events, t0 + 10 * 60_000).length, 0);
-  // After winner expires -> win-1 is reported expired despite lose-2 release comment
+  // Right after winner expires (45.5m) while conflict loser TTL (46m) is still > nowMs -> win-1 must still be reported expired
+  const expiredMid = getExpiredLeases(events, t0 + 45.5 * 60_000);
+  assert.equal(expiredMid.length, 1);
+  assert.equal(expiredMid[0].nonce, 'win-1');
+  assert.equal(expiredMid[0].unit, 'Worker-A');
+  // After winner expires (50m) -> win-1 is reported expired despite lose-2 release comment
   const expired = getExpiredLeases(events, t0 + 50 * 60_000);
   assert.equal(expired.length, 1);
   assert.equal(expired[0].nonce, 'win-1');
@@ -624,6 +629,90 @@ test('localConversations runState triggers early dead-session recovery after gra
   }
 });
 
+test('evaluateAndDispatchRepo and runTickOnce honor cfg.leaseLivenessGraceSec when livenessGraceMs is omitted', async () => {
+  const env = createIsolatedEnv('gtd-wd-grace-cfg-');
+  try {
+    const { db, dir, secretsPath } = env;
+    const cfg = { ...makeSensorAndControlCfg({ dir }), leaseLivenessGraceSec: 30 };
+    const repoCfg = cfg.repos[0];
+    const t0 = Date.parse('2026-12-19T03:00:00.000Z');
+
+    db.upsertRepoItem(
+      {
+        repo: 'acme/watchdog-repo',
+        number: 28,
+        kind: 'issue',
+        title: 'Custom grace sec config',
+        state: 'open',
+        html_url: 'https://github.com/acme/watchdog-repo/issues/28',
+        labels: ['stage:sensor', 'P1'],
+        stage: 'stage:sensor',
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    let convCounter = 0;
+    const execFn = async (_bin, args) => {
+      if (args[0] === 'new-conversation') {
+        convCounter += 1;
+        return { stdout: JSON.stringify({ conversationId: `conv-grace-${convCounter}` }), stderr: '' };
+      }
+      if (args[0] === 'auth') {
+        return { stdout: 'Logged in to github.com account octocat', stderr: '' };
+      }
+      return { stdout: JSON.stringify({ login: 'octocat' }), stderr: '' };
+    };
+
+    const initRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, { nowMs: t0, execFn, secretsPath });
+    assert.equal(initRes.dispatched.length, 1);
+    assert.equal(initRes.dispatched[0].conversationId, 'conv-grace-1');
+
+    db.upsertRepoEvents('acme/watchdog-repo', 28, [
+      makeLeaseComment({
+        issue: 28,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'grace-cfg-n1',
+        acquiredAt: new Date(t0 + 5_000).toISOString(),
+        expiresAt: new Date(t0 + 120 * 60_000).toISOString(),
+        status: 'active',
+      }, 301),
+    ]);
+
+    // 20s idle (< 30s leaseLivenessGraceSec) via evaluateAndDispatchRepo -> must NOT trigger
+    const shortGraceBefore = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 30_000,
+      execFn,
+      secretsPath,
+      localConversations: [
+        { id: 'conv-grace-1', runState: 'idle', updateTime: new Date(t0 + 10_000).toISOString() },
+      ],
+    });
+    assert.equal(shortGraceBefore.dispatched.length, 0);
+
+    // 45s idle (> 30s leaseLivenessGraceSec, < default 120s) via runTickOnce -> MUST trigger early recovery
+    const tickGraceAfter = await runTickOnce(db, cfg, {
+      nowMs: t0 + 55_000,
+      execFn,
+      skipSync: true,
+      includeChannels: false,
+      secretsPath,
+      localConversations: [
+        { id: 'conv-grace-1', runState: 'idle', updateTime: new Date(t0 + 10_000).toISOString() },
+      ],
+    });
+    assert.equal(tickGraceAfter.dispatchResults.length, 1);
+    assert.equal(tickGraceAfter.dispatchResults[0].number, 28);
+    assert.equal(tickGraceAfter.dispatchResults[0].watchdogReason, 'session_dead');
+    assert.equal(tickGraceAfter.dispatchResults[0].conversationId, 'conv-grace-2');
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('createSidecarRunner snapshots localConversations into runTickFn and degrades safely on error', async () => {
   const env = createIsolatedEnv('gtd-wd-daemon-');
   try {
@@ -751,10 +840,6 @@ import { createUiTestHarness } from ${JSON.stringify(harnessUrl)};
 test('omitting unmount with active setInterval exits cleanly via t.after', async (t) => {
   const harness = createUiTestHarness(t);
   let ticks = 0;
-  function PollingWidget() {
-    const { useEffect, createElement } = globalThis.__testShim || {};
-    return null;
-  }
   const ui = await harness.loadBundle();
   function LeakingComponent() {
     ui.useEffect(() => {
