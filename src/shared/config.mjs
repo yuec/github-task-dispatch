@@ -129,6 +129,38 @@ export function normalizeChannelAccountConfig(raw = {}) {
   };
 }
 
+function normalizeStringMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    const val = String(v || '').trim();
+    if (key && val) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function normalizeRepoGithubProject(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rawMode = String(src.mode || '').trim().toLowerCase();
+  const mode = rawMode === 'simple' || rawMode === 'factory-v3' ? rawMode : '';
+  const num = Number(src.number);
+  return {
+    enabled: Boolean(src.enabled),
+    number: Number.isFinite(num) && num > 0 ? Math.floor(num) : 0,
+    projectId: String(src.projectId || '').trim(),
+    url: String(src.url || '').trim(),
+    title: String(src.title || '').trim(),
+    statusFieldId: String(src.statusFieldId || '').trim(),
+    priorityFieldId: String(src.priorityFieldId || '').trim(),
+    statusOptionIds: normalizeStringMap(src.statusOptionIds),
+    priorityOptionIds: normalizeStringMap(src.priorityOptionIds),
+    mode,
+  };
+}
+
 export function normalizeRepoConfig(raw = {}) {
   const repo = normalizeRepoSlug(raw.repo || raw.slug);
   if (!repo) return null;
@@ -141,6 +173,7 @@ export function normalizeRepoConfig(raw = {}) {
     enabled: raw.enabled !== false,
     factoryConfigPath: String(raw.factoryConfigPath || 'factory/config.json').trim(),
     allowSelfWakeMarkers: raw.allowSelfWakeMarkers !== false,
+    githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
 
@@ -444,18 +477,28 @@ export function saveConfig(cfg, configPath = getConfigPath()) {
 }
 
 export function upsertRepo(cfg, repoInput) {
-  const norm = normalizeRepoConfig(repoInput);
-  if (!norm) {
+  const initial = normalizeRepoConfig(repoInput);
+  if (!initial) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
   const next = normalizeConfig(cfg);
-  const idx = next.repos.findIndex((r) => r.repo === norm.repo || r.id === norm.id);
+  const idx = next.repos.findIndex((r) => r.repo === initial.repo || r.id === initial.id);
   if (idx >= 0) {
-    next.repos[idx] = { ...next.repos[idx], ...norm, id: next.repos[idx].id };
-  } else {
-    next.repos.push(norm);
+    const existing = next.repos[idx];
+    const patch = pickDefinedFields(repoInput);
+    const hasExplicitProject = Object.prototype.hasOwnProperty.call(patch, 'githubProject');
+    const merged = normalizeRepoConfig({
+      ...existing,
+      ...patch,
+      id: existing.id,
+      repo: existing.repo,
+      githubProject: hasExplicitProject ? patch.githubProject : existing.githubProject,
+    });
+    next.repos[idx] = merged;
+    return { config: next, repo: merged };
   }
-  return { config: next, repo: idx >= 0 ? next.repos[idx] : norm };
+  next.repos.push(initial);
+  return { config: next, repo: initial };
 }
 
 export function removeRepo(cfg, repoOrId) {

@@ -14,6 +14,12 @@ import {
   parseFactoryConfigToSubscriptions,
   STANDARD_FACTORY_LABELS,
 } from './factory-protocol.mjs';
+import {
+  ensureRepoGithubProject,
+  importRepoItemsToProject,
+  MISSING_PROJECT_SCOPE_HINT,
+  redactSensitiveText,
+} from './github-projects.mjs';
 import { listRepoLabels } from './github-sync.mjs';
 import { resolveGhBin } from './paths.mjs';
 import { importFactoryConfig } from './workspace.mjs';
@@ -232,7 +238,7 @@ export function applyRepoPreset(
   nextCfg = upsertRepo(nextCfg, {
     repo: slug,
     localPath: resolvedLocalPath,
-    enabled: true,
+    ...(existingRepo ? {} : { enabled: true }),
   }).config;
 
   if (replaceExisting) {
@@ -1049,6 +1055,10 @@ export async function initFactoryRepository(
     overwrite = false,
     applySubscriptions = true,
     replaceExisting = false,
+    createGithubProject = false,
+    githubProjectTitle = '',
+    projectItems = [],
+    includeClosedProjectItems = false,
     dryRun = false,
     configPath,
     execFn = execFileAsync,
@@ -1109,6 +1119,7 @@ export async function initFactoryRepository(
       syncLabels: Boolean(syncLabels),
       writeScaffold: Boolean(writeScaffold),
       applySubscriptions: Boolean(applySubscriptions),
+      createGithubProject: Boolean(createGithubProject),
       labelsPlan: syncLabels ? STANDARD_FACTORY_LABELS : [],
       filesPlan: writeScaffold ? filesPlan : [],
       willImportRoles: applySubscriptions ? 5 : 0,
@@ -1199,9 +1210,68 @@ export async function initFactoryRepository(
     nextCfg = upsertRepo(nextCfg, {
       repo: slug,
       localPath: effectiveLocalPath,
-      enabled: true,
+      ...(existingRepo ? {} : { enabled: true }),
     }).config;
     nextCfg = saveConfig(nextCfg, configPath);
+  }
+
+  let githubProjectResult = null;
+  if (createGithubProject) {
+    try {
+      const currentRepo = (nextCfg.repos || []).find((r) => r.repo === slug) || existingRepo || null;
+      const projectRes = await ensureRepoGithubProject({
+        repo: slug,
+        mode: 'factory-v3',
+        title: githubProjectTitle,
+        existingProject: currentRepo?.githubProject || null,
+        execFn,
+      });
+      if (projectRes?.ok && projectRes.project) {
+        nextCfg = upsertRepo(nextCfg, {
+          repo: slug,
+          githubProject: projectRes.project,
+        }).config;
+        nextCfg = saveConfig(nextCfg, configPath);
+
+        let importResult = null;
+        if (Array.isArray(projectItems) && projectItems.length > 0) {
+          importResult = await importRepoItemsToProject({
+            repo: slug,
+            project: projectRes.project,
+            items: projectItems,
+            mode: 'factory-v3',
+            includeClosed: Boolean(includeClosedProjectItems),
+            execFn,
+          });
+          if (Array.isArray(importResult?.warnings) && importResult.warnings.length > 0) {
+            warnings.push(`部分任务同步到 GitHub 看板失败: ${importResult.warnings.slice(0, 3).join('; ')}`);
+          }
+        }
+        githubProjectResult = { ...projectRes, importResult };
+      } else {
+        const hint = projectRes?.hint || MISSING_PROJECT_SCOPE_HINT;
+        const reasonText = projectRes?.error || '未获得 project 权限或看板创建失败';
+        warnings.push(`已跳过 GitHub Projects 看板创建（${reasonText}；可执行 ${hint}）`);
+        githubProjectResult = projectRes || {
+          ok: false,
+          skipped: true,
+          reason: 'github_project_error',
+          hint,
+        };
+      }
+    } catch (err) {
+      const msg = redactSensitiveText(
+        String(err?.stderr || err?.message || err || 'GitHub Project setup failed')
+      ).trim();
+      warnings.push(`已跳过 GitHub Projects 看板创建（${msg}；可执行 ${MISSING_PROJECT_SCOPE_HINT}）`);
+      githubProjectResult = {
+        ok: false,
+        skipped: true,
+        reason: 'github_project_error',
+        hint: MISSING_PROJECT_SCOPE_HINT,
+        error: msg,
+      };
+    }
   }
 
   return {
@@ -1213,6 +1283,7 @@ export async function initFactoryRepository(
     warnings,
     fileResults,
     importedSubscriptions,
+    githubProjectResult,
     config: nextCfg,
     gitPush: false,
   };

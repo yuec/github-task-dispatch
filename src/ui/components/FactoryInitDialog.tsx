@@ -42,6 +42,7 @@ export function FactoryInitDialog({
   const [writeScaffold, setWriteScaffold] = React.useState(true);
   const [overwrite, setOverwrite] = React.useState(false);
   const [replaceExisting, setReplaceExisting] = React.useState(hasExistingSubs);
+  const [createGithubProject, setCreateGithubProject] = React.useState(false);
   const [preview, setPreview] = React.useState<any>(null);
   const [loadingPreview, setLoadingPreview] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
@@ -72,6 +73,7 @@ export function FactoryInitDialog({
         overwrite,
         applySubscriptions: true,
         replaceExisting,
+        createGithubProject,
         dryRun: true,
       });
       if (reqId !== previewReqIdRef.current) return;
@@ -96,7 +98,16 @@ export function FactoryInitDialog({
         setLoadingPreview(false);
       }
     }
-  }, [callUiTool, repo, localPath, syncLabels, writeScaffold, overwrite, replaceExisting]);
+  }, [
+    callUiTool,
+    repo,
+    localPath,
+    syncLabels,
+    writeScaffold,
+    overwrite,
+    replaceExisting,
+    createGithubProject,
+  ]);
 
   React.useEffect(() => {
     if (!repo) return;
@@ -145,6 +156,7 @@ export function FactoryInitDialog({
         overwrite,
         applySubscriptions: true,
         replaceExisting,
+        createGithubProject,
         dryRun: false,
       });
       const r = res?.initResult;
@@ -165,6 +177,15 @@ export function FactoryInitDialog({
       }
       if (r?.labelResult?.failedCount > 0) {
         parts.push(`${r.labelResult.failedCount} 个标签同步失败`);
+      }
+      if (r?.githubProjectResult) {
+        if (r.githubProjectResult.ok && r.githubProjectResult.project?.number) {
+          parts.push(`已关联 GitHub 看板 #${r.githubProjectResult.project.number}`);
+        } else if (r.githubProjectResult.skipped) {
+          parts.push(
+            `GitHub 看板已跳过（可执行 ${r.githubProjectResult.hint || 'gh auth refresh -s project'}）`
+          );
+        }
       }
       onSuccess(res?.state || null, parts.join('，'));
     } catch (err: any) {
@@ -195,6 +216,7 @@ export function FactoryInitDialog({
     setWriteScaffold(true);
     setOverwrite(false);
     setReplaceExisting(nextHasSubs);
+    setCreateGithubProject(false);
     setPreview(null);
     setLoadingPreview(false);
     setSubmitting(false);
@@ -338,6 +360,23 @@ export function FactoryInitDialog({
                   />
                 </div>
               )}
+
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <Label htmlFor="factory-create-github-project" className="cursor-pointer font-medium">
+                    同时创建并关联 GitHub Projects 看板
+                  </Label>
+                  <div className="text-[11px] text-muted-foreground">
+                    单向镜像 stage:* 到 9 列看板（需执行 <code className="font-mono">gh auth refresh -s project</code> 授权；默认 Table 视图，如需按列查看请在 GitHub 网页切换为 Board）
+                  </div>
+                </div>
+                <Switch
+                  id="factory-create-github-project"
+                  aria-label="同时创建并关联 GitHub Projects 看板"
+                  checked={createGithubProject}
+                  onCheckedChange={setCreateGithubProject}
+                />
+              </div>
             </div>
           )}
 
@@ -375,13 +414,13 @@ export function FactoryInitDialog({
                 </Button>
               </div>
 
-              {!syncLabels && !writeScaffold && (
+              {!syncLabels && !writeScaffold && !createGithubProject && (
                 <div className="rounded-lg border border-border bg-muted/30 p-3 text-muted-foreground">
                   未启用同步标签与生成本地脚手架，本次仅套用五角色流水线订阅规则。
                 </div>
               )}
 
-              {preview && (syncLabels || writeScaffold) && (
+              {preview && (syncLabels || writeScaffold || createGithubProject) && (
                 <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
                   {syncLabels && Array.isArray(preview.labelsPlan) && (
                     <div className="space-y-1.5">
@@ -420,6 +459,17 @@ export function FactoryInitDialog({
                             </Badge>
                           </div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {createGithubProject && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-muted-foreground">
+                        GitHub Projects v2 看板（单向镜像）
+                      </div>
+                      <div className="text-[11px] text-foreground">
+                        将创建或复用同名 9 列看板并关联仓库（若缺少 <code className="font-mono">gh auth refresh -s project</code> 权限将优雅跳过，不阻塞初始化；默认 Table 视图可在 GitHub 网页切换为 Board）
                       </div>
                     </div>
                   )}
