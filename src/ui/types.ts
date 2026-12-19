@@ -620,6 +620,28 @@ export interface RepoSyncSummary {
   totalAgentCount: number;
 }
 
+export interface HostAdapterCapabilities {
+  dispatchTransport: 'cli-session' | 'pull-only';
+  livenessProbe: 'api' | 'none';
+  uiSurface: 'mcp-apps-sidebar' | 'external-or-none';
+  lifecycleHooks: 'native-hook' | 'none';
+  sidecarHost: 'native-sidecar' | 'managed-child';
+}
+
+export interface HostAdapterInfo {
+  id: string;
+  name: string;
+  capabilities: HostAdapterCapabilities;
+}
+
+export interface HostRuntimeStatus {
+  id: string;
+  label: string;
+  bin: string;
+  found: boolean;
+  source?: string;
+}
+
 export interface AppState {
   version: string;
   config: DispatcherConfig;
@@ -644,10 +666,12 @@ export interface AppState {
   channelOAuthStatus?: SlackOAuthStatus | null;
   sidecar: SidecarHealth;
   auth: { ok: boolean; login: string; error: string };
+  hostInfo?: HostAdapterInfo;
   toolchain: {
     gh: { bin: string; found: boolean };
     git: { bin: string; found: boolean };
-    agentapi: { bin: string; found: boolean };
+    agentapi: { bin: string; found: boolean; source?: string };
+    hostRuntime?: HostRuntimeStatus;
   };
   syncStates: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
   tasks: TaskItem[];

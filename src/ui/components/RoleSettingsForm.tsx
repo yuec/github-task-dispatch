@@ -1,6 +1,12 @@
 import * as React from 'react';
 import { AlertCircle, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
-import type { PoolMemberConfig, RepoLabelInfo, RouteMode, SubscriptionConfig } from '@/types';
+import type {
+  HostAdapterInfo,
+  PoolMemberConfig,
+  RepoLabelInfo,
+  RouteMode,
+  SubscriptionConfig,
+} from '@/types';
 import { splitCsv } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -33,6 +39,7 @@ import { Switch } from '@/components/ui/switch';
 interface RoleSettingsFormProps {
   sub: SubscriptionConfig;
   repos: string[];
+  hostInfo?: HostAdapterInfo;
   repoLabels?: RepoLabelInfo[];
   loadingRepoLabels?: boolean;
   onRefreshRepoLabels?: () => void;
@@ -43,12 +50,14 @@ interface RoleSettingsFormProps {
 export function RoleSettingsForm({
   sub,
   repos,
+  hostInfo,
   repoLabels = [],
   loadingRepoLabels = false,
   onRefreshRepoLabels,
   onSave,
   onDelete,
 }: RoleSettingsFormProps) {
+  const isPullOnlyHost = hostInfo?.capabilities?.dispatchTransport === 'pull-only';
   const formId = React.useId();
   const [form, setForm] = React.useState<SubscriptionConfig>(() => structuredClone(sub));
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
@@ -410,13 +419,24 @@ export function RoleSettingsForm({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="pool">pool (多人调度池)</SelectItem>
-                <SelectItem value="per-role">per-role (固定窗口)</SelectItem>
-                <SelectItem value="ephemeral">ephemeral (自动新开窗口)</SelectItem>
+                <SelectItem value="pool" disabled={isPullOnlyHost}>
+                  pool (多人调度池)
+                </SelectItem>
+                <SelectItem value="per-role" disabled={isPullOnlyHost}>
+                  per-role (固定窗口)
+                </SelectItem>
+                <SelectItem value="ephemeral" disabled={isPullOnlyHost}>
+                  ephemeral (自动新开窗口)
+                </SelectItem>
                 <SelectItem value="active-pane">active-pane (当前窗格)</SelectItem>
                 <SelectItem value="notify-only">notify-only (仅桌面通知)</SelectItem>
               </SelectContent>
             </Select>
+            {isPullOnlyHost && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                当前宿主 ({hostInfo?.name || hostInfo?.id}) 仅支持拉取模式 (pull-only)，暂不支持自动创建或注入对话窗口；已保存的旧模式将保留。
+              </p>
+            )}
           </div>
         </div>
 

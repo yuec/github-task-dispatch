@@ -2390,6 +2390,7 @@ export function App() {
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={bindingWait}
+        hostInfo={state.hostInfo}
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}

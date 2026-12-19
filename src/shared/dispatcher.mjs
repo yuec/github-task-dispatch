@@ -1,15 +1,23 @@
 import { execFile } from 'node:child_process';
 import { platform } from 'node:os';
 import { promisify } from 'node:util';
-import { resolveAgentApiBin } from './paths.mjs';
+import {
+  QUOTA_ERROR_RE,
+  extractSessionIdFromOutput,
+  isQuotaOrCapacityError,
+  resolveActiveHostAdapter,
+} from './hosts/index.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 
 const execFileAsync = promisify(execFile);
 
 export const AUTO_RETRY_DELAYS_MS = [15_000, 60_000, 180_000];
 export const MAX_AUTO_RETRIES = AUTO_RETRY_DELAYS_MS.length;
-export const QUOTA_ERROR_RE =
-  /(quota|rate.?limit|429|capacity|exhausted|overloaded|resource_exhausted|unavailable|too many requests|model.*not.*found)/i;
+export { QUOTA_ERROR_RE, isQuotaOrCapacityError };
+
+export function parseNewConversationId(output = '') {
+  return extractSessionIdFromOutput(output);
+}
 
 export function buildModelTryChain(primaryModel = 'inherit', fallbackModels = [], cfg = null) {
   const rawPrimary = String(primaryModel || cfg?.defaultModel || 'inherit').trim() || 'inherit';
@@ -31,26 +39,6 @@ export function buildModelTryChain(primaryModel = 'inherit', fallbackModels = []
     chain.push(fb);
   }
   return chain;
-}
-
-export function isQuotaOrCapacityError(errText = '') {
-  return QUOTA_ERROR_RE.test(String(errText || ''));
-}
-
-export function parseNewConversationId(output = '') {
-  const text = String(output || '').trim();
-  if (!text) return '';
-  try {
-    const parsed = JSON.parse(text);
-    const id = parsed?.conversationId || parsed?.conversation_id || parsed?.id || '';
-    if (id) return String(id).trim();
-  } catch {
-    // fallback regex match
-  }
-  const m = text.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
-  if (m) return m[1];
-  const kv = text.match(/conversation(?:_?id)?[:=]\s*([a-zA-Z0-9._:-]+)/i);
-  return kv ? kv[1] : '';
 }
 
 export function scheduleFailedDispatchRetry(
@@ -172,12 +160,23 @@ export async function executeDispatchTarget(
     cfg
   );
 
+  const hostAdapter = resolveActiveHostAdapter(process.env);
+  const isCliRoute = routeMode !== 'active-pane' && routeMode !== 'notify-only';
+  const isPullOnlyDegraded =
+    isCliRoute && hostAdapter.capabilities.dispatchTransport === 'pull-only';
+
   if (dryRun) {
     return {
       dispatched: false,
       dryRun: true,
       status: target.status,
       routeMode,
+      ...(isPullOnlyDegraded
+        ? {
+            effectiveRouteMode: 'pending_pane',
+            degradedReason: `Host "${hostAdapter.id}" uses pull-only dispatchTransport`,
+          }
+        : {}),
       unit,
       slot,
       conversationId: target.conversationId || '',
@@ -385,8 +384,47 @@ export async function executeDispatchTarget(
     };
   }
 
-  // agentapi delivery modes: pool | per-role | ephemeral
-  const agentapiBin = resolveAgentApiBin();
+  // pull-only host degradation for pool | per-role | ephemeral
+  if (hostAdapter.capabilities.dispatchTransport === 'pull-only') {
+    const hasOwner = db.hasLiveActivePaneOwner(item.repo, nowMs);
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'pending_pane',
+      {
+        detail: `Host "${hostAdapter.id}" uses pull-only dispatchTransport; queued for pane pull`,
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+    db.upsertSubscriptionItem(
+      subscription.id,
+      item.repo,
+      item.number,
+      { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
+      nowMs
+    );
+    if (!hasOwner && cfg?.notifyDesktop !== false) {
+      try {
+        await notifyRunner(
+          `[${unit}] ${item.repo} #${item.number}`,
+          `${item.title} (open GitHub Task Dispatch pane to receive)`
+        );
+      } catch {
+        // desktop notify failure must not abort
+      }
+    }
+    return {
+      dispatched: true,
+      status: 'pending_pane',
+      routeMode,
+      effectiveRouteMode: 'pending_pane',
+      unit,
+      slot,
+      eventKey: effectiveEventKey,
+    };
+  }
+
+  // cli-session delivery modes: pool | per-role | ephemeral
   const attempts = [];
   let lastError = '';
   let sentConvId = target.conversationId || '';
@@ -395,30 +433,35 @@ export async function executeDispatchTarget(
 
   for (let i = 0; i < modelChain.length; i++) {
     const model = modelChain[i];
-    const modelFlags = model && model !== 'inherit' ? [`--model=${model}`] : [];
     try {
-      let args;
+      let res;
       if (routeMode === 'ephemeral' || target.isEphemeral) {
-        args = [
-          'new-conversation',
-          ...modelFlags,
-          `--title=[${unit}] ${item.repo}#${item.number}`,
+        res = await hostAdapter.createSession({
           prompt,
-        ];
+          model,
+          title: `[${unit}] ${item.repo}#${item.number}`,
+          env: process.env,
+          execFn: runExec,
+        });
       } else {
         if (!sentConvId) {
           throw new Error(`Missing conversationId for ${routeMode} dispatch (${unit})`);
         }
-        args = ['send-message', '--as-user', ...modelFlags, sentConvId, prompt];
+        res = await hostAdapter.sendMessage({
+          conversationId: sentConvId,
+          prompt,
+          model,
+          env: process.env,
+          execFn: runExec,
+        });
       }
 
-      const res = await runExec(agentapiBin, args);
       const stdout = String(res?.stdout || '').trim();
       const stderr = String(res?.stderr || '').trim();
       usedModel = model;
       sentDetail = stdout || stderr || 'sent';
       if (routeMode === 'ephemeral' || target.isEphemeral) {
-        const parsedId = parseNewConversationId(stdout);
+        const parsedId = String(res?.sessionId || '').trim() || parseNewConversationId(stdout);
         if (parsedId) sentConvId = parsedId;
       }
       attempts.push({ model, ok: true });

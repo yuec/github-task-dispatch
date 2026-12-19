@@ -4,6 +4,7 @@ import type {
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
+  HostAdapterInfo,
   OccupancyItem,
   RepoLabelInfo,
   SubscriptionConfig,
@@ -56,6 +57,7 @@ interface RoleDetailSheetProps {
   occupancies: OccupancyItem[];
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
+  hostInfo?: HostAdapterInfo;
   thisWindowConvId?: string;
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
@@ -78,6 +80,7 @@ export function RoleDetailSheet({
   occupancies,
   conversationTitles,
   bindingWait,
+  hostInfo,
   thisWindowConvId = '',
   channelAccounts = [],
   channelAccountAvatars = {},
@@ -129,6 +132,7 @@ export function RoleDetailSheet({
           <RoleSettingsForm
             sub={sub}
             repos={repos}
+            hostInfo={hostInfo}
             repoLabels={repoLabels}
             loadingRepoLabels={loadingRepoLabels}
             onRefreshRepoLabels={onRefreshRepoLabels}
@@ -435,6 +439,7 @@ export function RoleDetailSheet({
               <RoleSettingsForm
                 sub={sub}
                 repos={repos}
+                hostInfo={hostInfo}
                 repoLabels={repoLabels}
                 loadingRepoLabels={loadingRepoLabels}
                 onRefreshRepoLabels={onRefreshRepoLabels}
