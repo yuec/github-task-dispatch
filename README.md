@@ -51,4 +51,21 @@ npm run install:local
 
 ## Configuration Data Directory
 
-Runtime config (`config.json`) and SQLite database (`dispatch.db`) live outside git in `~/.gemini/config/plugin-data/github-task-dispatch/` (override via `GITHUB_TASK_DISPATCH_DATA_DIR`). Zero secrets are stored; GitHub auth delegates entirely to local `gh` CLI.
+Runtime config (`config.json`) and SQLite database (`dispatch.db`) live outside git in `~/.gemini/config/plugin-data/github-task-dispatch/` (or `~/.gemini/antigravity/plugin_data/github-task-dispatch/` on Antigravity; override via `GITHUB_TASK_DISPATCH_DATA_DIR`). Zero secrets are stored; GitHub auth delegates entirely to local `gh` CLI.
+
+## OpenCode Desktop Support (Isolated Lifecycle)
+
+OpenCode Desktop (`opencode-cli`) uses an isolated installation and data lifecycle completely separate from Antigravity:
+
+- **Install**: `node scripts/install-local.mjs --host opencode` installs into `~/.github-task-dispatch/installs/opencode` without touching `~/.config/opencode/` or `~/.gemini/`.
+- **Data Directory**: Isolated under `~/.github-task-dispatch/hosts/opencode` (`dispatch.db`, `config.json`, `sidecar.lock`).
+- **MCP Registration**: Register the MCP server manually using `adapters/opencode/opencode-mcp.template.json` (replace literal `~` with your expanded `$HOME` absolute path, because Node `spawn` and `path.resolve` do not expand `~`) or the `opencode-cli mcp add` command printed by the installer (with `GTD_HOST_ID=opencode` and `GITHUB_TASK_DISPATCH_DATA_DIR=~/.github-task-dispatch/hosts/opencode`). On macOS, if `opencode-cli` is not on `PATH`, invoke `/Applications/OpenCode.app/Contents/Resources/opencode-cli`.
+- **Auth & Lifecycle Notes**: By default, `opencodeAdapter` discovers the running OpenCode Desktop service via `opencode-cli service status` and invokes `opencode-cli api ...` without `--server` so the official CLI handles `service.json` authentication directly (never triggers `service.ensure` when `stopped`, though an unavoidable narrow TOCTOU window exists if OpenCode Desktop exits between `service status` and `api` since `opencode-cli v2.6.4` has no `--no-start` flag). If you explicitly set `OPENCODE_SERVER_URL` or `GTD_OPENCODE_SERVER_URL` to a password-protected server, also set `OPENCODE_PASSWORD` in the environment.
+- **Sidecar Lifecycle**: Manage the `managed-child` Sidecar independently via:
+  ```bash
+  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs start
+  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs status
+  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs stop
+  ```
+- **Uninstall**: `node scripts/install-local.mjs --host opencode --uninstall` stops the managed OpenCode Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/opencode` (`dispatch.db` and `config.json`).
+- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository in both Antigravity and OpenCode simultaneously (单仓库请勿同时开启双端自动派发), to prevent duplicate role triggers and competing leases.

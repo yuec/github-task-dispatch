@@ -1,0 +1,32 @@
+{
+  "id": "opencode",
+  "name": "OpenCode",
+  "sidecarHost": "managed-child",
+  "defaultInstallDir": "~/.github-task-dispatch/installs/opencode",
+  "defaultDataDir": "~/.github-task-dispatch/hosts/opencode",
+  "includeItems": [
+    "plugin.json",
+    "package.json",
+    "package-lock.json",
+    "README.md",
+    "bin",
+    "dist",
+    "src/shared",
+    "src/cli",
+    "src/server",
+    "src/sidecar",
+    "skills",
+    "adapters/opencode"
+  ],
+  "cleanDirs": [
+    "bin",
+    "dist",
+    "src",
+    "skills",
+    "adapters"
+  ],
+  "executableItems": [
+    "bin/dispatch.mjs",
+    "adapters/opencode/sidecar-ctl.mjs"
+  ]
+}

@@ -3,14 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stopManagedSidecar } from '../src/shared/hosts/sidecar-launcher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SRC_ROOT = path.resolve(__dirname, '..');
 const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-function parseHostArg(argv) {
+function parseArgs(argv) {
   let hostId = 'antigravity';
+  let uninstall = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--host') {
@@ -26,6 +28,8 @@ function parseHostArg(argv) {
         throw new Error('Missing value for --host=');
       }
       hostId = val;
+    } else if (arg === '--uninstall') {
+      uninstall = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -34,7 +38,7 @@ function parseHostArg(argv) {
   if (!clean || !HOST_ID_RE.test(clean)) {
     throw new Error(`Invalid host adapter id "${hostId}"`);
   }
-  return clean;
+  return { hostId: clean, uninstall };
 }
 
 function loadHostManifest(hostId) {
@@ -68,16 +72,75 @@ function loadHostManifest(hostId) {
   return manifest;
 }
 
-function resolveInstallTarget(defaultInstallDir) {
-  if (process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR) {
-    return path.resolve(process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR);
-  }
-  const raw = String(defaultInstallDir || '').trim();
+function expandHomePath(rawPath) {
+  const raw = String(rawPath || '').trim();
+  if (!raw) return '';
   if (raw === '~') return os.homedir();
   if (raw.startsWith('~/') || raw.startsWith(`~${path.sep}`)) {
     return path.join(os.homedir(), raw.slice(2));
   }
   return path.resolve(raw);
+}
+
+function resolveInstallTarget(defaultInstallDir) {
+  if (process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR) {
+    return path.resolve(process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR);
+  }
+  return expandHomePath(defaultInstallDir);
+}
+
+function resolveDataDirTarget(manifest) {
+  const override = String(process.env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
+  if (override) {
+    return path.resolve(override);
+  }
+  if (typeof manifest.defaultDataDir === 'string' && manifest.defaultDataDir.trim()) {
+    return expandHomePath(manifest.defaultDataDir);
+  }
+  return '';
+}
+
+function canonicalExistingPath(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+  } catch {
+    return resolved;
+  }
+}
+
+function isSameOrNestedPath(parentPath, childPath) {
+  return childPath === parentPath || childPath.startsWith(`${parentPath}${path.sep}`);
+}
+
+function assertSafeUninstallTarget(targetRoot, dataDir = '') {
+  const resolvedTarget = path.resolve(targetRoot);
+  const resolvedHome = path.resolve(os.homedir());
+  const resolvedSrcRoot = path.resolve(SRC_ROOT);
+  const realTarget = canonicalExistingPath(resolvedTarget);
+  const realHome = canonicalExistingPath(resolvedHome);
+  const realSrcRoot = canonicalExistingPath(resolvedSrcRoot);
+
+  const isRoot =
+    path.parse(resolvedTarget).root === resolvedTarget ||
+    path.parse(realTarget).root === realTarget;
+  const isHome = resolvedTarget === resolvedHome || realTarget === realHome;
+  const isSrcOrAncestor =
+    isSameOrNestedPath(resolvedTarget, resolvedSrcRoot) ||
+    isSameOrNestedPath(realTarget, realSrcRoot);
+
+  let containsDataDir = false;
+  if (dataDir) {
+    const resolvedData = path.resolve(dataDir);
+    const realData = canonicalExistingPath(resolvedData);
+    containsDataDir =
+      isSameOrNestedPath(resolvedTarget, resolvedData) ||
+      isSameOrNestedPath(realTarget, realData);
+  }
+
+  if (isRoot || isHome || isSrcOrAncestor || containsDataDir) {
+    throw new Error(`Refusing to uninstall unsafe target directory: ${resolvedTarget}`);
+  }
 }
 
 function copyRel(relPath, targetRoot) {
@@ -90,10 +153,35 @@ function copyRel(relPath, targetRoot) {
   fs.cpSync(src, dst, { recursive: true, force: true });
 }
 
+function runUninstall(hostId, manifest, targetRoot) {
+  const dataDir = resolveDataDirTarget(manifest);
+  assertSafeUninstallTarget(targetRoot, dataDir);
+
+  if (manifest.sidecarHost === 'managed-child' && dataDir) {
+    stopManagedSidecar({ dataDir });
+  }
+
+  if (fs.existsSync(targetRoot)) {
+    fs.rmSync(targetRoot, { recursive: true, force: true });
+    console.log(`Uninstalled (${hostId}) -> removed ${targetRoot}`);
+  } else {
+    console.log(`Already uninstalled (${hostId}) -> ${targetRoot} does not exist`);
+  }
+
+  if (dataDir) {
+    console.log(`Preserved data directory (${hostId}) -> ${dataDir}`);
+  }
+}
+
 function main() {
-  const hostId = parseHostArg(process.argv.slice(2));
+  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
   const manifest = loadHostManifest(hostId);
   const targetRoot = resolveInstallTarget(manifest.defaultInstallDir);
+
+  if (uninstall) {
+    runUninstall(hostId, manifest, targetRoot);
+    return;
+  }
 
   const distApp = path.join(SRC_ROOT, 'dist', 'app.html');
   if (!fs.existsSync(distApp)) {
@@ -128,6 +216,20 @@ function main() {
   });
 
   console.log(`Installed clean production bundle (${hostId}) -> ${targetRoot}`);
+
+  if (hostId === 'opencode') {
+    const dataDir = resolveDataDirTarget(manifest);
+    const mcpServerPath = path.join(targetRoot, 'src', 'server', 'mcp-server.mjs');
+    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'opencode', 'sidecar-ctl.mjs');
+    console.log('\nNext steps for OpenCode Desktop (global config untouched):');
+    console.log(
+      `  opencode-cli mcp add --global --env GTD_HOST_ID=opencode --env GITHUB_TASK_DISPATCH_DATA_DIR=${dataDir} github-task-dispatch -- node ${mcpServerPath}`
+    );
+    console.log(
+      '  (If opencode-cli is not on PATH on macOS, use /Applications/OpenCode.app/Contents/Resources/opencode-cli)'
+    );
+    console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
+  }
 }
 
 try {
