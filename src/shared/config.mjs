@@ -129,6 +129,38 @@ export function normalizeChannelAccountConfig(raw = {}) {
   };
 }
 
+function normalizeStringMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim();
+    const val = String(v || '').trim();
+    if (key && val) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function normalizeRepoGithubProject(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const rawMode = String(src.mode || '').trim().toLowerCase();
+  const mode = rawMode === 'simple' || rawMode === 'factory-v3' ? rawMode : '';
+  const num = Number(src.number);
+  return {
+    enabled: Boolean(src.enabled),
+    number: Number.isFinite(num) && num > 0 ? Math.floor(num) : 0,
+    projectId: String(src.projectId || '').trim(),
+    url: String(src.url || '').trim(),
+    title: String(src.title || '').trim(),
+    statusFieldId: String(src.statusFieldId || '').trim(),
+    priorityFieldId: String(src.priorityFieldId || '').trim(),
+    statusOptionIds: normalizeStringMap(src.statusOptionIds),
+    priorityOptionIds: normalizeStringMap(src.priorityOptionIds),
+    mode,
+  };
+}
+
 export function normalizeRepoConfig(raw = {}) {
   const repo = normalizeRepoSlug(raw.repo || raw.slug);
   if (!repo) return null;
@@ -141,6 +173,7 @@ export function normalizeRepoConfig(raw = {}) {
     enabled: raw.enabled !== false,
     factoryConfigPath: String(raw.factoryConfigPath || 'factory/config.json').trim(),
     allowSelfWakeMarkers: raw.allowSelfWakeMarkers !== false,
+    githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
 
@@ -451,7 +484,18 @@ export function upsertRepo(cfg, repoInput) {
   const next = normalizeConfig(cfg);
   const idx = next.repos.findIndex((r) => r.repo === norm.repo || r.id === norm.id);
   if (idx >= 0) {
-    next.repos[idx] = { ...next.repos[idx], ...norm, id: next.repos[idx].id };
+    const existing = next.repos[idx];
+    const hasExplicitProject =
+      repoInput &&
+      typeof repoInput === 'object' &&
+      Object.prototype.hasOwnProperty.call(repoInput, 'githubProject') &&
+      repoInput.githubProject !== undefined;
+    next.repos[idx] = {
+      ...existing,
+      ...norm,
+      id: existing.id,
+      githubProject: hasExplicitProject ? norm.githubProject : existing.githubProject,
+    };
   } else {
     next.repos.push(norm);
   }

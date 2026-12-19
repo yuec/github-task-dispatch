@@ -64,6 +64,11 @@ import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { applyRepoPreset, initFactoryRepository, syncMissingRepoLabels } from '../shared/factory-init.mjs';
 import { computeFactoryConfigHash } from '../shared/factory-protocol.mjs';
 import {
+  ensureRepoGithubProject,
+  importRepoItemsToProject,
+  MISSING_PROJECT_SCOPE_HINT,
+} from '../shared/github-projects.mjs';
+import {
   checkGhAuth,
   listAccessibleRepos,
   listRepoLabels,
@@ -1579,6 +1584,9 @@ registerUiAction(
       overwrite: z.boolean().optional(),
       applySubscriptions: z.boolean().optional(),
       replaceExisting: z.boolean().optional(),
+      createGithubProject: z.boolean().optional(),
+      githubProjectTitle: z.string().optional(),
+      includeClosedProjectItems: z.boolean().optional(),
       dryRun: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
@@ -1601,6 +1609,7 @@ registerUiAction(
     );
     const authLogin = await resolveAuthLogin(db);
     const dryRun = Boolean(args.dryRun);
+    const createGithubProject = Boolean(args.createGithubProject);
 
     let res;
     let prevSubIds = [];
@@ -1614,6 +1623,8 @@ registerUiAction(
         overwrite: Boolean(args.overwrite),
         applySubscriptions: args.applySubscriptions !== false,
         replaceExisting: Boolean(args.replaceExisting),
+        createGithubProject,
+        githubProjectTitle: args.githubProjectTitle || '',
         dryRun: true,
       });
     } else {
@@ -1632,6 +1643,7 @@ registerUiAction(
             overwrite: Boolean(args.overwrite),
             applySubscriptions: args.applySubscriptions !== false,
             replaceExisting: Boolean(args.replaceExisting),
+            createGithubProject: false,
             dryRun: false,
           });
           return { initRes, oldSubIds };
@@ -1640,6 +1652,69 @@ registerUiAction(
       );
       res = locked.initRes;
       prevSubIds = locked.oldSubIds;
+
+      if (createGithubProject) {
+        if (!Array.isArray(res.warnings)) res.warnings = [];
+        try {
+          const currentRepo = (loadConfig().repos || []).find((r) => r.repo === slug) || null;
+          const projectRes = await ensureRepoGithubProject({
+            repo: slug,
+            mode: 'factory-v3',
+            title: args.githubProjectTitle || '',
+            existingProject: currentRepo?.githubProject || null,
+          });
+          if (projectRes?.ok && projectRes.project) {
+            await withConfigLock(
+              async () => {
+                const latest = loadConfig();
+                const { config: patched } = upsertRepo(latest, {
+                  repo: slug,
+                  githubProject: projectRes.project,
+                });
+                saveConfig(patched);
+              },
+              { timeoutMs: 10_000 }
+            );
+            const items = db.listRepoItems({ repo: slug, limit: 250 });
+            let importResult = null;
+            if (items.length > 0) {
+              importResult = await importRepoItemsToProject({
+                repo: slug,
+                project: projectRes.project,
+                items,
+                mode: 'factory-v3',
+                includeClosed: Boolean(args.includeClosedProjectItems),
+              });
+              if (Array.isArray(importResult?.warnings) && importResult.warnings.length > 0) {
+                res.warnings.push(
+                  `部分任务同步到 GitHub 看板失败: ${importResult.warnings.slice(0, 3).join('; ')}`
+                );
+              }
+            }
+            res.githubProjectResult = { ...projectRes, importResult };
+          } else {
+            const hint = projectRes?.hint || MISSING_PROJECT_SCOPE_HINT;
+            const reasonText = projectRes?.error || '未获得 project 权限或看板创建失败';
+            res.warnings.push(`已跳过 GitHub Projects 看板创建（${reasonText}；可执行 ${hint}）`);
+            res.githubProjectResult = projectRes || {
+              ok: false,
+              skipped: true,
+              reason: 'github_project_error',
+              hint,
+            };
+          }
+        } catch (projErr) {
+          const msg = String(projErr?.stderr || projErr?.message || projErr || 'GitHub Project setup failed').trim();
+          res.warnings.push(`已跳过 GitHub Projects 看板创建（${msg}；可执行 ${MISSING_PROJECT_SCOPE_HINT}）`);
+          res.githubProjectResult = {
+            ok: false,
+            skipped: true,
+            reason: 'github_project_error',
+            hint: MISSING_PROJECT_SCOPE_HINT,
+            error: msg,
+          };
+        }
+      }
     }
     res.autoDetected = autoDetected;
 
@@ -1676,6 +1751,99 @@ registerUiAction(
     return jsonToolResponse({
       initResult: res,
       state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_setup_github_project',
+  {
+    title: 'UI Setup GitHub Project',
+    description: 'App-only one-way GitHub Projects v2 board creator and item syncer.',
+    inputSchema: {
+      repo: z.string(),
+      mode: z.enum(['factory-v3', 'simple']).optional(),
+      title: z.string().optional(),
+      syncItems: z.boolean().optional(),
+      includeClosed: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const slug = normalizeRepoSlug(args.repo);
+    if (!slug) {
+      throw new Error(`Invalid repository slug: ${args.repo}`);
+    }
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const existingRepo = (cfg.repos || []).find((r) => r.repo === slug) || null;
+    const repoSubs = (cfg.subscriptions || []).filter((s) => s.repo === slug);
+    const inferredMode =
+      repoSubs.length > 0 && repoSubs.every((s) => s.rules?.matchAllOpen)
+        ? 'simple'
+        : 'factory-v3';
+    const mode = args.mode || existingRepo?.githubProject?.mode || inferredMode;
+
+    const projectRes = await ensureRepoGithubProject({
+      repo: slug,
+      mode,
+      title: args.title || '',
+      existingProject: existingRepo?.githubProject || null,
+    });
+
+    if (!projectRes?.ok || !projectRes.project) {
+      return jsonToolResponse({
+        ok: false,
+        skipped: Boolean(projectRes?.skipped ?? true),
+        reason: projectRes?.reason || 'github_project_error',
+        hint: projectRes?.hint || MISSING_PROJECT_SCOPE_HINT,
+        error: projectRes?.error || '创建或同步 GitHub Projects 看板失败',
+        projectResult: projectRes,
+        state: await buildStateForCall(db, cfg, extra),
+      });
+    }
+
+    const savedCfg = await withConfigLock(
+      async () => {
+        const latest = loadConfig();
+        const { config: patched } = upsertRepo(latest, {
+          repo: slug,
+          ...(existingRepo ? {} : { enabled: true }),
+          githubProject: projectRes.project,
+        });
+        return saveConfig(patched);
+      },
+      { timeoutMs: 10_000 }
+    );
+
+    let importResult = null;
+    if (args.syncItems !== false) {
+      let items = db.listRepoItems({ repo: slug, limit: 250 });
+      if (items.length === 0) {
+        const savedRepo = (savedCfg.repos || []).find((r) => r.repo === slug);
+        if (savedRepo) {
+          await syncRepo(db, savedRepo, { skipDetails: true }).catch(() => {});
+          items = db.listRepoItems({ repo: slug, limit: 250 });
+        }
+      }
+      importResult = await importRepoItemsToProject({
+        repo: slug,
+        project: projectRes.project,
+        items,
+        mode,
+        includeClosed: Boolean(args.includeClosed),
+      });
+    }
+
+    const latestCfg = loadConfig();
+    return jsonToolResponse({
+      ok: true,
+      skipped: false,
+      projectResult: projectRes,
+      project: projectRes.project,
+      importResult,
+      hint: projectRes.hint,
+      state: await buildStateForCall(db, latestCfg, extra),
     });
   }
 );

@@ -2273,6 +2273,7 @@ export function App() {
         onClose={() => setRepoSettingsOpen(false)}
         onOpenFactoryInit={(repo) => setFactoryInitRepo(repo)}
         onDeleteRepo={handleDeleteRepo}
+        onOpenExternalUrl={openExternalUrl}
       />
 
       {/* Window Bind Dialog */}

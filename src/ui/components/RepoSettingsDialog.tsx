@@ -3,8 +3,11 @@ import {
   AlertCircle,
   Check,
   Copy,
+  ExternalLink,
   FileCode2,
   FolderOpen,
+  Info,
+  Kanban,
   RefreshCw,
   Sparkles,
   Tag,
@@ -48,6 +51,7 @@ interface RepoSettingsDialogProps {
   onClose: () => void;
   onOpenFactoryInit: (repo: string) => void;
   onDeleteRepo: (repo: string) => Promise<void>;
+  onOpenExternalUrl?: (url: string) => void | Promise<boolean>;
 }
 
 export function RepoSettingsDialog({
@@ -60,6 +64,7 @@ export function RepoSettingsDialog({
   onClose,
   onOpenFactoryInit,
   onDeleteRepo,
+  onOpenExternalUrl,
 }: RepoSettingsDialogProps) {
   const { toast } = useToast();
   const [deleting, setDeleting] = React.useState(false);
@@ -72,6 +77,8 @@ export function RepoSettingsDialog({
   const [loadingWorkflow, setLoadingWorkflow] = React.useState(false);
   const [workflowTemplate, setWorkflowTemplate] = React.useState<{ path: string; yaml: string } | null>(null);
   const [copiedWorkflow, setCopiedWorkflow] = React.useState(false);
+  const [settingUpProject, setSettingUpProject] = React.useState(false);
+  const [projectNotice, setProjectNotice] = React.useState<{ variant: 'info' | 'warning'; text: string } | null>(null);
   const [errorMsg, setErrorMsg] = React.useState('');
 
   React.useEffect(() => {
@@ -79,6 +86,8 @@ export function RepoSettingsDialog({
     setLocalPathInput(repoConfig.localPath || workspaceLocalPath || '');
     setWorkflowTemplate(null);
     setCopiedWorkflow(false);
+    setSettingUpProject(false);
+    setProjectNotice(null);
     setErrorMsg('');
   }, [open, repoConfig?.repo]);
 
@@ -260,6 +269,70 @@ export function RepoSettingsDialog({
       toast('已复制 Workflow YAML 到剪贴板');
     } catch {
       toast({ variant: 'destructive', title: '复制失败', description: '请手动选中上方 YAML 复制' });
+    }
+  };
+
+  const githubProject = repoConfig.githubProject;
+  const hasLinkedProject = Boolean(githubProject?.enabled && Number(githubProject?.number) > 0);
+
+  const handleSetupGithubProject = async () => {
+    setSettingUpProject(true);
+    setErrorMsg('');
+    setProjectNotice(null);
+    try {
+      const res = await callUiTool('ui_setup_github_project', {
+        repo: repoConfig.repo,
+        mode: isSimpleMode ? 'simple' : 'factory-v3',
+        syncItems: true,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.ok && res?.project) {
+        const syncedCount = Number(res?.importResult?.syncedCount ?? 0);
+        const totalCount = Number(res?.importResult?.total ?? 0);
+        const importSummary =
+          totalCount > 0 ? `，已单向镜像 ${syncedCount}/${totalCount} 个任务` : '';
+        const hintText = res.hint || '默认 Table 视图如需按列查看请在 GitHub 网页切换为 Board';
+        setProjectNotice({
+          variant: 'info',
+          text: `已关联看板 #${res.project.number}${importSummary}（${hintText}）`,
+        });
+        toast({
+          title: `GitHub 看板 #${res.project.number} 已就绪`,
+          description: hintText,
+        });
+      } else {
+        const hint = res?.hint || 'gh auth refresh -s project';
+        const reason = res?.error || '缺少 project 权限或看板操作已跳过';
+        setProjectNotice({
+          variant: 'warning',
+          text: `${reason}（请执行 ${hint} 后重试）`,
+        });
+        toast({
+          variant: 'destructive',
+          title: 'GitHub 看板未同步',
+          description: `请执行 ${hint}`,
+        });
+      }
+    } catch (err: any) {
+      const msg = err?.message || '创建或同步 GitHub 看板失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '同步 GitHub 看板失败', description: msg });
+    } finally {
+      setSettingUpProject(false);
+    }
+  };
+
+  const handleOpenGithubProject = () => {
+    const url = String(githubProject?.url || '').trim();
+    if (!url) return;
+    if (onOpenExternalUrl) {
+      void onOpenExternalUrl(url);
+      return;
+    }
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch {
+      // ignore in headless test environments
     }
   };
 
@@ -466,6 +539,55 @@ export function RepoSettingsDialog({
                   </pre>
                 </div>
               )}
+            </div>
+
+            <div className="space-y-2 rounded-lg border border-border p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <span>GitHub Projects 看板</span>
+                    {hasLinkedProject && (
+                      <Badge variant="success" className="font-mono">
+                        #{githubProject?.number}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    {hasLinkedProject
+                      ? `${githubProject?.title || 'Projects v2'} | 单向镜像 stage:* 标签（默认 Table 视图可在 GitHub 网页切换为 Board）`
+                      : '单向镜像 stage:* 与优先级到 GitHub Projects v2（需 gh auth refresh -s project）'}
+                  </div>
+                </div>
+              </div>
+              {projectNotice && (
+                <Alert variant={projectNotice.variant}>
+                  {projectNotice.variant === 'warning' ? <AlertCircle /> : <Info />}
+                  <AlertDescription>{projectNotice.text}</AlertDescription>
+                </Alert>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={settingUpProject}
+                  onClick={() => void handleSetupGithubProject()}
+                >
+                  <Kanban className="h-3 w-3" />
+                  <span>{settingUpProject ? '同步中...' : '创建 / 同步 GitHub 看板'}</span>
+                </Button>
+                {hasLinkedProject && githubProject?.url && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={handleOpenGithubProject}
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>打开 GitHub 看板</span>
+                  </Button>
+                )}
+              </div>
             </div>
           </div>
 

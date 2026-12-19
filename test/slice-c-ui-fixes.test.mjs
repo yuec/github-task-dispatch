@@ -1270,7 +1270,7 @@ test('P2-4 & P3-3: FactoryInitDialog blocks invalid localPath at Step 0, shows l
     try {
       // P3-3: Switches on Step 0 must have aria-label and associated Label htmlFor
       const switches = mounted.findAll((el) => el.props?.role === 'switch');
-      assert.equal(switches.length, 2);
+      assert.equal(switches.length, 3);
       for (const sw of switches) {
         assert.ok(sw.props?.['aria-label'], 'FactoryInitDialog Switch must have aria-label');
         assert.ok(sw.props?.id, 'FactoryInitDialog Switch must have id');

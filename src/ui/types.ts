@@ -226,6 +226,19 @@ export interface SubscriptionConfig {
   humanChannel?: HumanChannelConfig;
 }
 
+export interface RepoGithubProjectConfig {
+  enabled: boolean;
+  number: number;
+  projectId: string;
+  url: string;
+  title: string;
+  statusFieldId: string;
+  priorityFieldId: string;
+  statusOptionIds: Record<string, string>;
+  priorityOptionIds: Record<string, string>;
+  mode: 'factory-v3' | 'simple' | '';
+}
+
 export interface RepoConfig {
   id: string;
   repo: string;
@@ -234,6 +247,7 @@ export interface RepoConfig {
   enabled: boolean;
   factoryConfigPath: string;
   allowSelfWakeMarkers: boolean;
+  githubProject?: RepoGithubProjectConfig;
 }
 
 export interface DispatcherConfig {

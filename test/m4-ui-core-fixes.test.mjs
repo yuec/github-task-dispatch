@@ -1090,7 +1090,7 @@ test('P1-14: FactoryInitDialog resets replaceExisting, localPath, userEditedPath
     const pathInputB = mounted.findAll((el) => el.tag === 'input' && el.props?.id === 'factory-local-path')[0];
     assert.equal(pathInputB.props?.value, '', 'localPath must reset across repo switch');
     const switches = mounted.findAll((el) => el.props?.role === 'switch');
-    assert.equal(switches.length, 3, 'replaceExisting switch must render for hasExistingSubs=true');
+    assert.equal(switches.length, 4, 'replaceExisting and githubProject switches must render for hasExistingSubs=true');
     assert.equal(switches[2].props?.['aria-checked'], true, 'replaceExisting must reset to true from hasExistingSubs');
 
     // Wait for debounced preview -> since userEditedPathRef reset to false, autoDetected path fills Repo B's path
