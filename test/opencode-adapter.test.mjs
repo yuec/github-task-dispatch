@@ -474,7 +474,7 @@ test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract 
     assert.equal(aliasCalls[0].data?.model, undefined, `Alias "${alias}" must not be sent as Model.Ref`);
   }
 
-  // 3c. Service discovery via `service status` when no server URL env is set
+  // 3c. Service discovery via `service status` when no server URL env is set (omits --server so opencode-cli uses its own service.json auth)
   const statusCalls = [];
   const discovered = await opencodeAdapter.createSession({
     prompt: 'Via service status',
@@ -491,8 +491,34 @@ test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract 
     },
   });
   assert.equal(discovered.sessionId, 'ses_status_ok_2');
+  assert.equal(statusCalls.length, 3);
   assert.equal(statusCalls[0].isServiceStatus, true);
-  assert.equal(statusCalls[1].server, 'http://127.0.0.1:4098');
+  assert.equal(statusCalls[1].isApi, true);
+  assert.equal(statusCalls[1].server, '');
+  assert.equal(statusCalls[1].apiPath, '/api/session');
+  assert.equal(statusCalls[2].isApi, true);
+  assert.equal(statusCalls[2].server, '');
+  assert.equal(statusCalls[2].apiPath, '/api/session/ses_status_ok_2/prompt');
+
+  // sendMessage via `service status` also omits --server
+  const statusSendCalls = [];
+  await opencodeAdapter.sendMessage({
+    conversationId: 'ses_status_ok_2',
+    prompt: 'Follow up via service',
+    model: 'inherit',
+    env: { GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli' },
+    execFn: async (_bin, args) => {
+      const parsed = parseApiCall(args);
+      statusSendCalls.push(parsed);
+      if (parsed.isServiceStatus) return { stdout: 'http://127.0.0.1:4098\n', stderr: '' };
+      return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+    },
+  });
+  assert.equal(statusSendCalls.length, 2);
+  assert.equal(statusSendCalls[0].isServiceStatus, true);
+  assert.equal(statusSendCalls[1].isApi, true);
+  assert.equal(statusSendCalls[1].server, '');
+  assert.equal(statusSendCalls[1].apiPath, '/api/session/ses_status_ok_2/prompt');
 
   // 3d. Stopped server never calls api POST (never spawns background service)
   const stoppedCalls = [];
@@ -526,6 +552,7 @@ test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract 
       },
     })
   );
+  assert.equal(badUrlCalls.length, 0, 'Invalid explicit server URL must not fall back to service status');
   assert.equal(badUrlCalls.some((c) => c.server.includes('secret')), false);
 
   // 3f. Invalid session ID returned by /api/session aborts before /prompt
@@ -646,6 +673,35 @@ test('opencodeAdapter listSessions merges active status, skips archived, maps ru
   assert.equal(byId.ses_stop_3?.runState, 'STOPPED');
   assert.equal(byId.ses_idle_4?.runState, 'IDLE');
   assert.equal(byId.ses_run_1?.title, 'Active task');
+
+  // Service discovery via `service status` omits --server for both /api/session and /api/session/active
+  const serviceListCalls = [];
+  const serviceListRes = await opencodeAdapter.listSessions({
+    pageSize: 10,
+    env: { GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli' },
+    execFn: async (_bin, args) => {
+      const parsed = parseApiCall(args);
+      serviceListCalls.push(parsed);
+      if (parsed.isServiceStatus) return { stdout: 'http://127.0.0.1:4098\n', stderr: '' };
+      assert.equal(parsed.server, '', 'service status path must omit --server');
+      if (parsed.apiPath.startsWith('/api/session/active')) {
+        return { stdout: JSON.stringify({ data: { ses_svc_1: { type: 'running' } } }), stderr: '' };
+      }
+      return {
+        stdout: JSON.stringify({
+          data: [{ id: 'ses_svc_1', title: 'Service session', time: { updated: 300 } }],
+        }),
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(serviceListRes.available, true);
+  assert.equal(serviceListRes.sessions.length, 1);
+  assert.equal(serviceListRes.sessions[0].runState, 'RUNNING');
+  assert.equal(serviceListCalls.length, 3);
+  assert.equal(serviceListCalls[0].isServiceStatus, true);
+  assert.equal(serviceListCalls[1].server, '');
+  assert.equal(serviceListCalls[2].server, '');
 
   // Stopped server -> unavailable, zero api calls
   const offlineCalls = [];
@@ -1028,6 +1084,22 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
     });
     assert.match(statusRunning, new RegExp(String(ocDaemonPid)));
 
+    // Tilde expansion for --data-dir
+    const statusTilde = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [sidecarCtl, 'status', '--data-dir', '~/.github-task-dispatch/hosts/opencode'],
+        {
+          cwd: PROJECT_ROOT,
+          env: ctlEnv,
+          encoding: 'utf8',
+        }
+      )
+    );
+    assert.equal(statusTilde.dataDir, ocData);
+    assert.equal(statusTilde.running, true);
+    assert.equal(statusTilde.pid, ocDaemonPid);
+
     // Idempotent second start keeps same PID
     execFileSync(process.execPath, [sidecarCtl, 'start', '--data-dir', ocData], {
       cwd: PROJECT_ROOT,
@@ -1148,6 +1220,8 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
       ['homedir', fakeHome],
       ['src_root', fakeRepo],
       ['src_root_ancestor', fakeParent],
+      ['data_dir_same', path.join(sandbox, 'isolated-data')],
+      ['data_dir_parent', sandbox],
     ]) {
       let failed = false;
       try {

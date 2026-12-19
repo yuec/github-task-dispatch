@@ -109,7 +109,11 @@ function canonicalExistingPath(p) {
   }
 }
 
-function assertSafeUninstallTarget(targetRoot) {
+function isSameOrNestedPath(parentPath, childPath) {
+  return childPath === parentPath || childPath.startsWith(`${parentPath}${path.sep}`);
+}
+
+function assertSafeUninstallTarget(targetRoot, dataDir = '') {
   const resolvedTarget = path.resolve(targetRoot);
   const resolvedHome = path.resolve(os.homedir());
   const resolvedSrcRoot = path.resolve(SRC_ROOT);
@@ -122,12 +126,19 @@ function assertSafeUninstallTarget(targetRoot) {
     path.parse(realTarget).root === realTarget;
   const isHome = resolvedTarget === resolvedHome || realTarget === realHome;
   const isSrcOrAncestor =
-    resolvedTarget === resolvedSrcRoot ||
-    realTarget === realSrcRoot ||
-    resolvedSrcRoot.startsWith(`${resolvedTarget}${path.sep}`) ||
-    realSrcRoot.startsWith(`${realTarget}${path.sep}`);
+    isSameOrNestedPath(resolvedTarget, resolvedSrcRoot) ||
+    isSameOrNestedPath(realTarget, realSrcRoot);
 
-  if (isRoot || isHome || isSrcOrAncestor) {
+  let containsDataDir = false;
+  if (dataDir) {
+    const resolvedData = path.resolve(dataDir);
+    const realData = canonicalExistingPath(resolvedData);
+    containsDataDir =
+      isSameOrNestedPath(resolvedTarget, resolvedData) ||
+      isSameOrNestedPath(realTarget, realData);
+  }
+
+  if (isRoot || isHome || isSrcOrAncestor || containsDataDir) {
     throw new Error(`Refusing to uninstall unsafe target directory: ${resolvedTarget}`);
   }
 }
@@ -143,8 +154,8 @@ function copyRel(relPath, targetRoot) {
 }
 
 function runUninstall(hostId, manifest, targetRoot) {
-  assertSafeUninstallTarget(targetRoot);
   const dataDir = resolveDataDirTarget(manifest);
+  assertSafeUninstallTarget(targetRoot, dataDir);
 
   if (manifest.sidecarHost === 'managed-child' && dataDir) {
     stopManagedSidecar({ dataDir });
@@ -213,6 +224,9 @@ function main() {
     console.log('\nNext steps for OpenCode Desktop (global config untouched):');
     console.log(
       `  opencode-cli mcp add --global --env GTD_HOST_ID=opencode --env GITHUB_TASK_DISPATCH_DATA_DIR=${dataDir} github-task-dispatch -- node ${mcpServerPath}`
+    );
+    console.log(
+      '  (If opencode-cli is not on PATH on macOS, use /Applications/OpenCode.app/Contents/Resources/opencode-cli)'
     );
     console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
   }

@@ -14,6 +14,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DAEMON_SCRIPT = path.resolve(__dirname, '../../src/sidecar/daemon.mjs');
 
+function expandHomePath(rawPath) {
+  const raw = String(rawPath || '').trim();
+  if (!raw) return '';
+  if (raw === '~') return os.homedir();
+  if (raw.startsWith('~/') || raw.startsWith(`~${path.sep}`)) {
+    return path.join(os.homedir(), raw.slice(2));
+  }
+  return path.resolve(raw);
+}
+
 function parseArgs(argv) {
   let command = '';
   let dataDir = '';
@@ -45,9 +55,11 @@ function parseArgs(argv) {
   }
 
   const envDataDir = String(process.env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
-  const resolvedDataDir = path.resolve(
-    dataDir || envDataDir || opencodeAdapter.resolveDataDir({ homeDir: os.homedir() })
-  );
+  const resolvedDataDir = dataDir
+    ? expandHomePath(dataDir)
+    : envDataDir
+      ? expandHomePath(envDataDir)
+      : path.resolve(opencodeAdapter.resolveDataDir({ homeDir: os.homedir() }));
 
   return { command, dataDir: resolvedDataDir };
 }

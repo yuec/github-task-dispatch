@@ -52,7 +52,12 @@ function stripTrailingSlashes(url) {
   return String(url || '').replace(/\/+$/, '');
 }
 
-async function resolveServerUrl({ bin, env = process.env, execFn = null, timeoutMs = 5000 } = {}) {
+async function resolveServerConnection({
+  bin,
+  env = process.env,
+  execFn = null,
+  timeoutMs = 5000,
+} = {}) {
   const sourceEnv = env && typeof env === 'object' ? env : {};
   const rawEnvUrl = String(
     sourceEnv.OPENCODE_SERVER_URL || sourceEnv.GTD_OPENCODE_SERVER_URL || ''
@@ -60,24 +65,36 @@ async function resolveServerUrl({ bin, env = process.env, execFn = null, timeout
 
   if (rawEnvUrl) {
     const validated = validateExternalHttpUrl(rawEnvUrl);
-    return validated ? stripTrailingSlashes(validated) : '';
+    return validated
+      ? { mode: 'explicit', serverUrl: stripTrailingSlashes(validated) }
+      : { mode: 'none', serverUrl: '' };
   }
 
   try {
     const statusTimeout = Math.min(Number(timeoutMs) || 5000, 5000);
     const res = await execHostCli(bin, ['service', 'status'], {
       timeoutMs: statusTimeout,
+      env: sourceEnv,
       execFn,
     });
     const firstLine = String(res?.stdout || '').trim().split(/\r?\n/)[0]?.trim() || '';
     if (!firstLine || /^stopped$/i.test(firstLine)) {
-      return '';
+      return { mode: 'none', serverUrl: '' };
     }
     const validated = validateExternalHttpUrl(firstLine);
-    return validated ? stripTrailingSlashes(validated) : '';
+    return validated
+      ? { mode: 'service', serverUrl: stripTrailingSlashes(validated) }
+      : { mode: 'none', serverUrl: '' };
   } catch {
-    return '';
+    return { mode: 'none', serverUrl: '' };
   }
+}
+
+function buildApiArgs(connection, apiArgs) {
+  if (connection?.mode === 'explicit' && connection.serverUrl) {
+    return ['--server', connection.serverUrl, ...apiArgs];
+  }
+  return apiArgs;
 }
 
 function mapRunState(item, activeMap) {
@@ -177,9 +194,10 @@ export const opencodeAdapter = Object.freeze({
     execFn = null,
     timeoutMs = 30_000,
   } = {}) {
-    const bin = this.getRuntimeStatus({ env }).bin;
-    const serverUrl = await resolveServerUrl({ bin, env, execFn, timeoutMs });
-    if (!serverUrl) {
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    const connection = await resolveServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    if (connection.mode === 'none') {
       throw new Error('OpenCode server is not running (stopped or invalid server URL)');
     }
 
@@ -195,8 +213,8 @@ export const opencodeAdapter = Object.freeze({
 
     const createRes = await execHostCli(
       bin,
-      ['--server', serverUrl, 'api', 'POST', '/api/session', '--data', JSON.stringify(sessionPayload)],
-      { timeoutMs, execFn }
+      buildApiArgs(connection, ['api', 'POST', '/api/session', '--data', JSON.stringify(sessionPayload)]),
+      { timeoutMs, env: sourceEnv, execFn }
     );
     const createParsed = parseJsonObject(createRes.stdout);
     const sessionId = String(createParsed?.data?.id || createParsed?.id || '').trim();
@@ -206,16 +224,14 @@ export const opencodeAdapter = Object.freeze({
 
     const promptRes = await execHostCli(
       bin,
-      [
-        '--server',
-        serverUrl,
+      buildApiArgs(connection, [
         'api',
         'POST',
         `/api/session/${sessionId}/prompt`,
         '--data',
         JSON.stringify({ text: String(prompt ?? ''), delivery: 'queue' }),
-      ],
-      { timeoutMs, execFn }
+      ]),
+      { timeoutMs, env: sourceEnv, execFn }
     );
 
     return {
@@ -238,9 +254,10 @@ export const opencodeAdapter = Object.freeze({
       throw new Error(`Invalid OpenCode session conversationId: "${sessionId}"`);
     }
 
-    const bin = this.getRuntimeStatus({ env }).bin;
-    const serverUrl = await resolveServerUrl({ bin, env, execFn, timeoutMs });
-    if (!serverUrl) {
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    const connection = await resolveServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    if (connection.mode === 'none') {
       throw new Error('OpenCode server is not running (stopped or invalid server URL)');
     }
 
@@ -248,31 +265,27 @@ export const opencodeAdapter = Object.freeze({
     if (modelRef) {
       await execHostCli(
         bin,
-        [
-          '--server',
-          serverUrl,
+        buildApiArgs(connection, [
           'api',
           'POST',
           `/api/session/${sessionId}/model`,
           '--data',
           JSON.stringify({ model: modelRef }),
-        ],
-        { timeoutMs, execFn }
+        ]),
+        { timeoutMs, env: sourceEnv, execFn }
       );
     }
 
     const promptRes = await execHostCli(
       bin,
-      [
-        '--server',
-        serverUrl,
+      buildApiArgs(connection, [
         'api',
         'POST',
         `/api/session/${sessionId}/prompt`,
         '--data',
         JSON.stringify({ text: String(prompt ?? ''), delivery: 'queue' }),
-      ],
-      { timeoutMs, execFn }
+      ]),
+      { timeoutMs, env: sourceEnv, execFn }
     );
 
     return {
@@ -287,9 +300,10 @@ export const opencodeAdapter = Object.freeze({
     env = process.env,
     execFn = null,
   } = {}) {
-    const bin = this.getRuntimeStatus({ env }).bin;
-    const serverUrl = await resolveServerUrl({ bin, env, execFn, timeoutMs });
-    if (!serverUrl) {
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    const connection = await resolveServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    if (connection.mode === 'none') {
       return { available: false, sessions: [] };
     }
 
@@ -297,8 +311,8 @@ export const opencodeAdapter = Object.freeze({
     try {
       const listRes = await execHostCli(
         bin,
-        ['--server', serverUrl, 'api', 'GET', `/api/session?limit=${limit}`],
-        { timeoutMs, execFn }
+        buildApiArgs(connection, ['api', 'GET', `/api/session?limit=${limit}`]),
+        { timeoutMs, env: sourceEnv, execFn }
       );
       const listParsed = parseJsonObject(listRes.stdout);
       const rawList = Array.isArray(listParsed?.data) ? listParsed.data : null;
@@ -310,8 +324,8 @@ export const opencodeAdapter = Object.freeze({
       try {
         const activeRes = await execHostCli(
           bin,
-          ['--server', serverUrl, 'api', 'GET', '/api/session/active'],
-          { timeoutMs, execFn }
+          buildApiArgs(connection, ['api', 'GET', '/api/session/active']),
+          { timeoutMs, env: sourceEnv, execFn }
         );
         const activeParsed = parseJsonObject(activeRes.stdout);
         if (
