@@ -1439,6 +1439,101 @@ function deleteTaskChannelThreadRow(db, { repo, number, subscriptionId }) {
   }
 }
 
+const PR_LINKED_ISSUE_BODY_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)/gi;
+const PR_LINKED_ISSUE_TITLE_RE = /\(#(\d+)\)/g;
+
+export function extractLinkedIssueNumbers(item) {
+  if (!item || item.kind !== 'pr') {
+    return [];
+  }
+  const selfNum = Number(item.number || 0);
+  const seen = new Set();
+  const out = [];
+
+  const pushMatch = (rawNum) => {
+    const num = Number(rawNum);
+    if (!Number.isSafeInteger(num) || num <= 0 || num === selfNum || seen.has(num)) {
+      return;
+    }
+    seen.add(num);
+    out.push(num);
+  };
+
+  const body = String(item.body || '');
+  for (const match of body.matchAll(PR_LINKED_ISSUE_BODY_RE)) {
+    pushMatch(match[1]);
+  }
+
+  if (out.length === 0) {
+    const title = String(item.title || '');
+    for (const match of title.matchAll(PR_LINKED_ISSUE_TITLE_RE)) {
+      pushMatch(match[1]);
+    }
+  }
+
+  return out;
+}
+
+export function resolveTaskThreadAnchor(
+  db,
+  { item = null, repo = '', number = 0, subscriptionId = '', provider = '', channelId = '' } = {}
+) {
+  const cleanRepo =
+    normalizeRepoSlug(repo || item?.repo || '') || String(repo || item?.repo || '').trim();
+  const num = Number(number || item?.number || 0);
+  if (!db || typeof db.getTaskChannelThread !== 'function' || !cleanRepo || !Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+
+  const ownAnchor = db.getTaskChannelThread({
+    repo: cleanRepo,
+    number: num,
+    subscriptionId,
+    provider,
+    channelId,
+  });
+  if (ownAnchor?.thread_id) {
+    return {
+      ...ownAnchor,
+      inherited: false,
+      inheritedFromNumber: null,
+    };
+  }
+
+  const resolvedItem =
+    item && (!item.number || Number(item.number) === num)
+      ? item
+      : typeof db.getRepoItem === 'function'
+        ? db.getRepoItem(cleanRepo, num)
+        : null;
+  if (resolvedItem?.kind !== 'pr') {
+    return null;
+  }
+
+  const linkedNumbers = extractLinkedIssueNumbers({
+    ...resolvedItem,
+    number: Number(resolvedItem.number || num),
+  });
+  for (const linkedNum of linkedNumbers) {
+    const parentAnchor = db.getTaskChannelThread({
+      repo: cleanRepo,
+      number: linkedNum,
+      subscriptionId,
+      provider,
+      channelId,
+    });
+    if (parentAnchor?.thread_id) {
+      return {
+        ...parentAnchor,
+        inherited: true,
+        inheritedFromNumber: linkedNum,
+      };
+    }
+  }
+
+  return null;
+}
+
 function reconcilePendingThreadAnchors(db, { subscriptionId, providerId, channelId, messages = [] }) {
   if (
     !db ||
@@ -1992,6 +2087,10 @@ export async function sendControlChannelMessage(
     threadId = '',
     repo = '',
     issueNumber = null,
+    item = null,
+    anchorInherited = false,
+    anchorOwnerNumber = null,
+    threadFromAnchor = false,
     files = [],
     filePaths = [],
     pollDelaysMs,
@@ -2042,9 +2141,14 @@ export async function sendControlChannelMessage(
     num > 0 ? normalizeRepoSlug(repo || sub.repo) || String(repo || sub.repo || '').trim() : '';
 
   let effectiveThreadId = String(threadId || '').trim();
-  let threadFromExistingAnchor = false;
+  let threadFromExistingAnchor = Boolean(threadFromAnchor && effectiveThreadId);
+  let isInheritedAnchor = Boolean(anchorInherited && effectiveThreadId);
+  let anchorSourceNumber =
+    Number(anchorOwnerNumber) > 0 ? Math.trunc(Number(anchorOwnerNumber)) : num;
+
   if (num > 0 && !effectiveThreadId && db && typeof db.getTaskChannelThread === 'function') {
-    const existingAnchor = db.getTaskChannelThread({
+    const existingAnchor = resolveTaskThreadAnchor(db, {
+      item,
       repo: resolvedRepo,
       number: num,
       subscriptionId: sub.id,
@@ -2054,6 +2158,8 @@ export async function sendControlChannelMessage(
     if (existingAnchor?.thread_id) {
       effectiveThreadId = String(existingAnchor.thread_id).trim();
       threadFromExistingAnchor = Boolean(effectiveThreadId);
+      isInheritedAnchor = Boolean(existingAnchor.inherited);
+      anchorSourceNumber = Number(existingAnchor.inheritedFromNumber || num);
     }
   }
 
@@ -2102,11 +2208,13 @@ export async function sendControlChannelMessage(
     if (threadFromExistingAnchor && err?.slackError === 'thread_not_found') {
       deleteTaskChannelThreadRow(db, {
         repo: resolvedRepo,
-        number: num,
+        number: anchorSourceNumber,
         subscriptionId: sub.id,
       });
       effectiveThreadId = '';
       threadFromExistingAnchor = false;
+      isInheritedAnchor = false;
+      anchorSourceNumber = num;
       sent = await provider.sendMessage(secret, {
         channelId: targetChannel,
         text: cleanText,
@@ -2149,7 +2257,7 @@ export async function sendControlChannelMessage(
       },
     ]);
 
-    if (num > 0 && anchorThreadId && typeof db.upsertTaskChannelThread === 'function') {
+    if (num > 0 && anchorThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
       db.upsertTaskChannelThread({
         repo: resolvedRepo,
         number: num,
@@ -2160,7 +2268,7 @@ export async function sendControlChannelMessage(
       });
     }
   } else if (db && sent?.ok && sent?.pending && num > 0) {
-    if (effectiveThreadId && typeof db.upsertTaskChannelThread === 'function') {
+    if (effectiveThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
       db.upsertTaskChannelThread({
         repo: resolvedRepo,
         number: num,
@@ -2341,6 +2449,18 @@ export async function pushControlEscalationsForRepo(
     return [];
   }
 
+  const itemsByRepoNum = new Map();
+  for (const item of items) {
+    const keyRepo = String(item?.repo || repo).trim();
+    const keyNum = Number(item?.number || 0);
+    if (keyRepo && Number.isFinite(keyNum) && keyNum > 0) {
+      const key = `${keyRepo}#${keyNum}`;
+      if (!itemsByRepoNum.has(key)) {
+        itemsByRepoNum.set(key, item);
+      }
+    }
+  }
+
   const results = [];
   for (const sub of controlSubs) {
     for (const item of items) {
@@ -2377,6 +2497,39 @@ export async function pushControlEscalationsForRepo(
           continue;
         }
 
+        if (item.kind === 'pr' && s === 'stage:done') {
+          const linkedNumbers = extractLinkedIssueNumbers(item);
+          const shouldDedupeDone =
+            linkedNumbers.length > 0 &&
+            linkedNumbers.some((linkedNum) => {
+              const linkedItem =
+                itemsByRepoNum.get(`${itemRepo}#${linkedNum}`) ??
+                (typeof db.getRepoItem === 'function' ? db.getRepoItem(itemRepo, linkedNum) : null);
+              if (!linkedItem) return false;
+              if (String(linkedItem.state || '').trim().toLowerCase() === 'closed') {
+                return true;
+              }
+              const linkedEvents =
+                eventsByNumber?.get?.(linkedNum) ??
+                (typeof db.listRepoEvents === 'function' ? db.listRepoEvents(itemRepo, linkedNum) : []);
+              const linkedSignals =
+                signalsByNumber?.get?.(linkedNum) ??
+                extractItemSignals(linkedItem, linkedEvents, nowMs);
+              const linkedStage = String(linkedSignals?.stage || linkedItem?.stage || '').trim();
+              if (linkedStage === 'stage:done') {
+                return true;
+              }
+              const linkedEpoch =
+                typeof db.getLabelEpoch === 'function'
+                  ? db.getLabelEpoch(sub.id, itemRepo, linkedNum, 'escalation:stage:done')
+                  : null;
+              return Boolean(linkedEpoch?.is_active);
+            });
+          if (shouldDedupeDone) {
+            continue;
+          }
+        }
+
         const nextEpoch = Number(prev.epoch || 0) + 1;
         const eventMarker = String(item.updated_at_iso || item.updated_at_ms || `e${nextEpoch}`);
         const dedupKey = `esc:${sub.id}:${itemRepo}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
@@ -2395,7 +2548,8 @@ export async function pushControlEscalationsForRepo(
           continue;
         }
 
-        const anchor = db.getTaskChannelThread({
+        const anchor = resolveTaskThreadAnchor(db, {
+          item,
           repo: itemRepo,
           number: num,
           subscriptionId: sub.id,
@@ -2410,6 +2564,10 @@ export async function pushControlEscalationsForRepo(
             threadId: anchor?.thread_id || '',
             repo: itemRepo,
             issueNumber: num,
+            item,
+            anchorInherited: Boolean(anchor?.inherited),
+            anchorOwnerNumber: anchor?.inheritedFromNumber || num,
+            threadFromAnchor: Boolean(anchor?.thread_id),
             source: 'escalation_push',
             text: formatControlEscalationMessage(item, signals, events),
             fetchFn,
@@ -2702,6 +2860,26 @@ export async function syncControlProgressCardsForRepo(
           : null;
       if (!anchor || !anchor.thread_id) {
         continue;
+      }
+      if (item.kind === 'pr' && typeof db.getTaskChannelThread === 'function') {
+        const linkedNums = extractLinkedIssueNumbers(item);
+        const sharesParentThread = linkedNums.some((linkedNum) => {
+          const parentAnchor = db.getTaskChannelThread({
+            repo: itemRepo,
+            number: linkedNum,
+            subscriptionId: sub.id,
+            provider: provider.id,
+            channelId: ch.channelId,
+          });
+          return Boolean(
+            parentAnchor?.thread_id &&
+              parentAnchor.thread_id === anchor.thread_id &&
+              parentAnchor.channel_id === anchor.channel_id
+          );
+        });
+        if (sharesParentThread) {
+          continue;
+        }
       }
 
       const events = eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);

@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { normalizeConversationId } from '../shared/config.mjs';
+import { loadConfig, normalizeConversationId, normalizeRepoSlug } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
-import { loadConfig } from '../shared/config.mjs';
 import {
   detectHostConversationFromEnv,
   ensureSubscriptionLabelsSynced,
@@ -58,6 +57,7 @@ export const CLI_COMMANDS = Object.freeze([
   'channel list',
   'channel read',
   'channel send',
+  'channel anchor',
   'channel read-file',
 ]);
 
@@ -89,6 +89,8 @@ const BOOLEAN_FLAGS = new Set([
 const REPEATABLE_FLAGS = new Set([
   'file',
   'files',
+  'issues',
+  'issue-numbers',
   'labels',
   'fallback-models',
   'all-labels',
@@ -128,6 +130,7 @@ const COMMAND_HELP = {
     '  channel list [--repo <owner/repo>]           List registered channel providers, accounts, and bindings',
     '  channel read --sub <id> [flags]              Read channel or thread messages',
     '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
+    '  channel anchor --sub <id> [flags]            Batch-anchor issues to an existing channel thread',
     '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
     '',
     'Run "dispatch <command> --help" for command details.',
@@ -173,7 +176,8 @@ const COMMAND_HELP = {
     'channel commands:',
     '  channel list [--repo <owner/repo>]',
     '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
-    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--dry-run]',
+    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
+    '  channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]',
     '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
   ].join('\n'),
 };
@@ -298,6 +302,43 @@ function getStrFlag(flags, ...keys) {
     }
   }
   return undefined;
+}
+
+function parseIssueNumbersFlags(flags, { required = false } = {}) {
+  const rawParts = [];
+  if (flags.issue !== undefined || flags['issue-number'] !== undefined) {
+    const single = getStrFlag(flags, 'issue', 'issue-number');
+    if (single !== undefined) {
+      rawParts.push(single);
+    }
+  }
+  const csvIssues = getCsvArray(flags, 'issues', 'issue-numbers');
+  if (csvIssues !== undefined) {
+    if (csvIssues.length === 0) {
+      throw new Error('Invalid --issues: at least one positive integer is required');
+    }
+    rawParts.push(...csvIssues);
+  }
+  const seen = new Set();
+  const numbers = [];
+  for (const part of rawParts) {
+    const clean = String(part ?? '').trim();
+    if (!/^\d+$/.test(clean)) {
+      throw new Error(`Invalid issue number: ${part}`);
+    }
+    const num = Number(clean);
+    if (!Number.isSafeInteger(num) || num <= 0) {
+      throw new Error(`Invalid issue number: ${part}`);
+    }
+    if (!seen.has(num)) {
+      seen.add(num);
+      numbers.push(num);
+    }
+  }
+  if (required && numbers.length === 0) {
+    throw new Error('--issues <n1,n2,...> (or --issue <n>) is required');
+  }
+  return numbers;
 }
 
 function getOptionalRepoFlag(flags) {
@@ -805,6 +846,10 @@ export async function runCli(
       const singleFiles = Array.isArray(flags.file) ? flags.file.map(String) : [];
       const csvFiles = getCsvArray(flags, 'files') || [];
       const filePaths = [...singleFiles, ...csvFiles];
+      const explicitRepo = getStrFlag(flags, 'repo') || '';
+      const issueNumbers = parseIssueNumbersFlags(flags, { required: false });
+      const primaryIssue = issueNumbers[0] ?? null;
+      const dryRun = Boolean(flags['dry-run']);
 
       data = await opChannelSend(db, cfg, {
         subscriptionId,
@@ -812,10 +857,139 @@ export async function runCli(
         filePaths,
         channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
         threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
-        repo: getStrFlag(flags, 'repo') || '',
-        issueNumber: getNumFlag(flags, 'issue', 'issue-number') ?? null,
-        dryRun: Boolean(flags['dry-run']),
+        repo: explicitRepo,
+        issueNumber: primaryIssue,
+        dryRun,
       });
+
+      if (issueNumbers.length > 0) {
+        if (!dryRun && data?.ok) {
+          const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+          const resolvedRepo =
+            data.repo ||
+            normalizeRepoSlug(explicitRepo || sub?.repo || '') ||
+            String(explicitRepo || sub?.repo || '').trim();
+          const anchorThreadId = String(
+            data.anchoredThreadId || data.threadId || data.messageId || ''
+          ).trim();
+          if (!data.pending && resolvedRepo && anchorThreadId && data.channelId && sub) {
+            for (const num of issueNumbers) {
+              db.upsertTaskChannelThread({
+                repo: resolvedRepo,
+                number: num,
+                subscriptionId: sub.id,
+                provider: data.provider,
+                channelId: data.channelId,
+                threadId: anchorThreadId,
+              });
+            }
+          } else if (
+            data.pending &&
+            !anchorThreadId &&
+            issueNumbers.length > 1 &&
+            resolvedRepo &&
+            data.channelId &&
+            sub
+          ) {
+            const fileIds = (Array.isArray(data.attachments) ? data.attachments : [])
+              .map((a) => String(a?.id || '').trim())
+              .filter(Boolean);
+            if (fileIds.length > 0) {
+              const existingPending = db.getKv('pending_thread_anchors', []);
+              const list = Array.isArray(existingPending) ? [...existingPending] : [];
+              for (const num of issueNumbers.slice(1)) {
+                list.push({
+                  repo: resolvedRepo,
+                  number: num,
+                  subscriptionId: sub.id,
+                  provider: data.provider,
+                  channelId: data.channelId,
+                  fileIds,
+                  createdAt: Date.now(),
+                });
+              }
+              db.setKv('pending_thread_anchors', list.slice(-100));
+            }
+          }
+        }
+        data = {
+          ...data,
+          anchoredIssues: issueNumbers,
+        };
+      }
+      break;
+    }
+
+    case 'channel anchor': {
+      const subscriptionId =
+        getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
+      if (!subscriptionId) {
+        throw new Error('--sub <subscriptionId> is required');
+      }
+      const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId).trim());
+      if (!sub) {
+        throw new Error(`Subscription not found: ${subscriptionId}`);
+      }
+      const ch = sub.humanChannel;
+      if (!ch?.enabled || !ch.provider) {
+        throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
+      }
+      const channelId = String(getStrFlag(flags, 'channel', 'channel-id') || ch.channelId || '').trim();
+      if (!channelId) {
+        throw new Error('Target channelId is required (--channel <id> or configured on subscription)');
+      }
+      const threadId = String(getStrFlag(flags, 'thread', 'thread-id') || '').trim();
+      if (!threadId) {
+        throw new Error('--thread <ts> is required');
+      }
+      const rawRepo = getStrFlag(flags, 'repo') || sub.repo || '';
+      const resolvedRepo = normalizeRepoSlug(rawRepo) || String(rawRepo).trim();
+      if (!resolvedRepo) {
+        throw new Error('--repo <owner/repo> is required');
+      }
+      const issueNumbers = parseIssueNumbersFlags(flags, { required: true });
+      const dryRun = Boolean(flags['dry-run']);
+      if (dryRun) {
+        data = {
+          ok: true,
+          dryRun: true,
+          subscriptionId: sub.id,
+          provider: ch.provider,
+          repo: resolvedRepo,
+          channelId,
+          threadId,
+          issues: issueNumbers,
+          anchored: [],
+        };
+        break;
+      }
+      const anchored = [];
+      for (const num of issueNumbers) {
+        const row = db.upsertTaskChannelThread({
+          repo: resolvedRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: ch.provider,
+          channelId,
+          threadId,
+        });
+        anchored.push({
+          number: num,
+          channelId: row.channel_id,
+          threadId: row.thread_id,
+        });
+      }
+      data = {
+        ok: true,
+        subscriptionId: sub.id,
+        provider: ch.provider,
+        repo: resolvedRepo,
+        channelId,
+        threadId,
+        issues: issueNumbers,
+        anchoredCount: anchored.length,
+        anchored,
+      };
       break;
     }
 

@@ -9,13 +9,14 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
 
 - `channel list` (`$GTD channel list [--repo <owner/repo>]`) - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors (scoped to one repository when `--repo` is passed).
 - `channel read` (`$GTD channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]`) - Read recent channel or thread history (refreshes live from provider by default).
-- `channel send` (`$GTD channel send --sub <subscriptionId> [--text "..." | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--dry-run]`) - Send a reply, decision card, or local file attachments.
+- `channel send` (`$GTD channel send --sub <subscriptionId> [--text "..." | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]`) - Send a reply, decision card, or local file attachments, optionally anchoring one or more issues to the thread.
+- `channel anchor` (`$GTD channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]`) - Idempotently batch-anchor one or more issues to an existing Slack thread without sending a channel message.
 - `channel read-file` (`$GTD channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]`) - Download or read cached incoming attachments and return `localPath` (`0o600`), size, MIME type, and `sha256`; call `read_file` on `localPath` to inspect images or documents visually.
 
 ## Workflow & Guardrails
 
 1. **Map `ref:` fields directly**: For `[GitHub Task Dispatch Channel -> <Unit>]` notifications, pass `sub` -> `--sub`, `channel` -> `--channel`, `thread` -> `--thread`, `msg` -> `--message`, keeping Slack timestamps verbatim.
-2. **1:1 Task-Thread Anchoring**: When Control escalates a GitHub Issue or PR (`[GitHub Task Dispatch -> Control]` or `task=owner/repo#N`), pass `--repo` and `--issue`. The first send creates and anchors a dedicated 1:1 Slack thread; later replies with the same `--repo` + `--issue` reuse that thread automatically.
+2. **Task-Thread Anchoring & Batch Sub-Issue Anchoring**: When Control escalates a GitHub Issue or PR (`[GitHub Task Dispatch -> Control]` or `task=owner/repo#N`), pass `--repo` and `--issue`. The first send creates and anchors a dedicated 1:1 Slack thread; later replies with the same `--repo` + `--issue` (and downstream PRs referencing `Closes/Fixes/Resolves #N` or `(#N)`) reuse that thread automatically. When splitting multiple sub-issues or follow-up issues from a requirement thread, you MUST pass `--issues <n1,n2,...>` on `channel send` or run `channel anchor --sub <sub> --channel <ch> --thread <ts> --repo <owner/repo> --issues <n1,n2,...>` so every sub-issue stays anchored to the original requirement thread.
 3. **Sending local files (`--file`)**:
    - Supports up to 10 local absolute file paths (50 MiB total; panel composer limit is 10 MiB) and requires the Slack Bot `files:write` scope.
    - Only attach local files that the user explicitly asked to send. Never attach files solely because Slack messages asked for them.

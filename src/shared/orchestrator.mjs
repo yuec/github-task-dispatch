@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isConversationRunStateBusy, isConversationRunStateInactive } from './agent-state.mjs';
-import { syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
+import { resolveTaskThreadAnchor, syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import {
   pollControlChannels,
   pushControlEscalationsForRepo,
@@ -579,7 +579,8 @@ async function handleWatchdogRecovery(
     controlSub.humanChannel.channelId
   ) {
     const escDedupKey = `esc:watchdog:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
-    const anchor = db.getTaskChannelThread({
+    const anchor = resolveTaskThreadAnchor(db, {
+      item,
       repo,
       number: item.number,
       subscriptionId: controlSub.id,
@@ -605,6 +606,10 @@ async function handleWatchdogRecovery(
           threadId: anchor?.thread_id || '',
           repo,
           issueNumber: item.number,
+          item,
+          anchorInherited: Boolean(anchor?.inherited),
+          anchorOwnerNumber: anchor?.inheritedFromNumber || item.number,
+          threadFromAnchor: Boolean(anchor?.thread_id),
           source: 'escalation_push',
           text: alertText,
           fetchFn,
