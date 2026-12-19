@@ -311,12 +311,73 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
 }
 
 export function getExpiredLeases(events = [], nowMs = Date.now()) {
-  const lastBySlot = new Map();
-  for (const r of parseLeaseRecords(events)) {
-    lastBySlot.set(r.slot || 'default', r);
+  const records = parseLeaseRecords(events);
+  const releasedAfterIndex = new Set();
+  for (let i = 0; i < records.length; i += 1) {
+    const ri = records[i];
+    if (ri.status !== 'active') continue;
+    const riSlot = ri.slot || 'default';
+    for (let j = i + 1; j < records.length; j += 1) {
+      const rj = records[j];
+      if (rj.status !== 'released' && rj.status !== 'expired') continue;
+      if ((rj.slot || 'default') !== riSlot) continue;
+      if ((ri.nonce && rj.nonce === ri.nonce) || (!ri.nonce && !rj.nonce && ri.unit === rj.unit)) {
+        releasedAfterIndex.add(i);
+        break;
+      }
+    }
   }
+
+  const holderBySlot = new Map();
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const slot = r.slot || 'default';
+    const holder = holderBySlot.get(slot) || null;
+
+    if (r.status === 'released' || r.status === 'expired') {
+      if (
+        holder &&
+        (!holder.nonce || !r.nonce || r.nonce === holder.nonce || r.unit === holder.unit)
+      ) {
+        holderBySlot.delete(slot);
+      }
+      continue;
+    }
+
+    if (r.status !== 'active') continue;
+
+    if (!holder) {
+      holderBySlot.set(slot, r);
+      continue;
+    }
+
+    if (holder.nonce && r.nonce === holder.nonce && (!holder.unit || !r.unit || holder.unit === r.unit)) {
+      holderBySlot.set(slot, r);
+      continue;
+    }
+
+    const holderExpMs = Date.parse(holder.expiresAt || '');
+    const acqMs = Date.parse(r.acquiredAt || r.createdAt || '');
+    const rExpMs = Date.parse(r.expiresAt || '');
+    const holderExpiredAtAcq =
+      !Number.isFinite(holderExpMs) ||
+      (Number.isFinite(acqMs) && acqMs >= holderExpMs);
+    // Only fall back to wall-clock takeover when event acquisition time is missing
+    // and this active claim was never explicitly released/expired as a CAS backoff.
+    const fallbackTakeover =
+      !Number.isFinite(acqMs) &&
+      !releasedAfterIndex.has(i) &&
+      Number.isFinite(holderExpMs) &&
+      holderExpMs <= nowMs &&
+      Number.isFinite(rExpMs) &&
+      rExpMs > nowMs;
+    if (holderExpiredAtAcq || fallbackTakeover) {
+      holderBySlot.set(slot, r);
+    }
+  }
+
   const expired = [];
-  for (const [slot, r] of lastBySlot.entries()) {
+  for (const [slot, r] of holderBySlot.entries()) {
     if (r.status !== 'active') continue;
     const expMs = Date.parse(r.expiresAt || '');
     if (Number.isFinite(expMs) && expMs <= nowMs) {

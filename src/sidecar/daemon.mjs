@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { listLocalConversations } from '../shared/antigravity.mjs';
 import {
   ChannelSocketManager,
   SLACK_APP_FACTORY_ERROR_KV,
@@ -315,6 +316,9 @@ export function createSidecarRunner({
   fetchFn = globalThis.fetch,
   execFn = null,
   notifyFn = null,
+  listLocalConversationsFn = listLocalConversations,
+  localConversations = null,
+  livenessGraceMs = undefined,
   unrefTimers = false,
   stopGraceMs = 2000,
 } = {}) {
@@ -837,12 +841,27 @@ export function createSidecarRunner({
       try {
         const cfg = loadConfigFn();
         nextDelayMs = getGithubDelayMs(cfg);
+        let conversationsSnapshot = Array.isArray(localConversations) ? localConversations : null;
+        if (!conversationsSnapshot && typeof listLocalConversationsFn === 'function') {
+          try {
+            const convRes = await listLocalConversationsFn({ fetchFn, pageSize: 100 });
+            conversationsSnapshot = Array.isArray(convRes)
+              ? convRes
+              : Array.isArray(convRes?.conversations)
+                ? convRes.conversations
+                : [];
+          } catch {
+            conversationsSnapshot = [];
+          }
+        }
         await runTickFn(db, cfg, {
           includeChannels: false,
           fetchFn,
           secretsPath: effectiveSecretsPath,
           execFn,
           notifyFn,
+          localConversations: conversationsSnapshot || [],
+          ...(livenessGraceMs !== undefined ? { livenessGraceMs } : {}),
         });
         for (const repoCfg of cfg?.repos || []) {
           if (repoCfg?.enabled === false) continue;

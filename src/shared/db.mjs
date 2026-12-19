@@ -313,6 +313,26 @@ export class DispatchDb {
       );
       CREATE INDEX IF NOT EXISTS idx_escalation_log_sub
         ON channel_escalation_log (subscription_id, repo, number, updated_at);
+
+      CREATE TABLE IF NOT EXISTS lease_watchdog_log (
+        dedup_key TEXT PRIMARY KEY,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        subscription_id TEXT NOT NULL,
+        unit TEXT NOT NULL,
+        slot TEXT DEFAULT 'default',
+        nonce TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        action TEXT NOT NULL,
+        retry_attempt INTEGER DEFAULT 0,
+        conversation_id TEXT DEFAULT '',
+        detail TEXT DEFAULT '',
+        superseded INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lease_watchdog_item
+        ON lease_watchdog_log (repo, number, subscription_id, slot, superseded, created_at);
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
@@ -2553,6 +2573,163 @@ export class DispatchDb {
       .prepare(
         `SELECT * FROM channel_escalation_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
          ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(...params);
+  }
+
+  // ---------- Lease Watchdog Log ----------
+  hasLeaseWatchdogHandled(dedupKey) {
+    const cleanKey = String(dedupKey || '').trim();
+    if (!cleanKey) return false;
+    const row = this.conn
+      .prepare('SELECT 1 AS found FROM lease_watchdog_log WHERE dedup_key = ?')
+      .get(cleanKey);
+    return Boolean(row?.found);
+  }
+
+  countActiveLeaseWatchdogRetries({ repo, number, subscriptionId, slot = 'default' } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanSlot = String(slot || 'default').trim() || 'default';
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return 0;
+    const row = this.conn
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM lease_watchdog_log
+         WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
+           AND action = 'retry' AND superseded = 0`
+      )
+      .get(cleanRepo, num, cleanSub, cleanSlot);
+    return Number(row?.cnt || 0);
+  }
+
+  hasActiveLeaseWatchdogEscalation({ repo, number, subscriptionId, slot = 'default' } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanSub = String(subscriptionId || '').trim();
+    const cleanSlot = String(slot || 'default').trim() || 'default';
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return false;
+    const row = this.conn
+      .prepare(
+        `SELECT 1 AS found FROM lease_watchdog_log
+         WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
+           AND action = 'escalated' AND superseded = 0
+         LIMIT 1`
+      )
+      .get(cleanRepo, num, cleanSub, cleanSlot);
+    return Boolean(row?.found);
+  }
+
+  recordLeaseWatchdog(
+    {
+      dedupKey,
+      repo,
+      number,
+      subscriptionId,
+      unit = '',
+      slot = 'default',
+      nonce = '',
+      reason = 'lease_expired',
+      action = 'retry',
+      retryAttempt = 0,
+      conversationId = '',
+      detail = '',
+    } = {},
+    nowMs = Date.now()
+  ) {
+    const cleanKey = String(dedupKey || '').trim();
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    const cleanSub = String(subscriptionId || '').trim();
+    if (!cleanKey || !cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
+      return false;
+    }
+    const ts = Number(nowMs) || Date.now();
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.conn
+        .prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?')
+        .get(cleanKey);
+      if (existing) {
+        this.conn.exec('COMMIT');
+        return false;
+      }
+      this.conn
+        .prepare(
+          `INSERT INTO lease_watchdog_log (
+             dedup_key, repo, number, subscription_id, unit, slot, nonce,
+             reason, action, retry_attempt, conversation_id, detail, superseded, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        )
+        .run(
+          cleanKey,
+          cleanRepo,
+          num,
+          cleanSub,
+          String(unit || '').trim(),
+          String(slot || 'default').trim() || 'default',
+          String(nonce || '').trim(),
+          String(reason || 'lease_expired').trim(),
+          String(action || 'retry').trim(),
+          Number(retryAttempt || 0),
+          String(conversationId || '').trim(),
+          String(detail || '').trim(),
+          ts,
+          ts
+        );
+      this.conn.exec('COMMIT');
+      return true;
+    } catch (err) {
+      try {
+        this.conn.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  supersedeLeaseWatchdog({ repo, number, subscriptionId = '', slot = '' } = {}, nowMs = Date.now()) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0) return 0;
+    const where = ['repo = ?', 'number = ?', 'superseded = 0'];
+    const params = [Number(nowMs) || Date.now(), cleanRepo, num];
+    if (subscriptionId) {
+      where.push('subscription_id = ?');
+      params.push(String(subscriptionId).trim());
+    }
+    if (slot) {
+      where.push('slot = ?');
+      params.push(String(slot).trim());
+    }
+    const res = this.conn
+      .prepare(`UPDATE lease_watchdog_log SET superseded = 1, updated_at = ? WHERE ${where.join(' AND ')}`)
+      .run(...params);
+    return Number(res?.changes || 0);
+  }
+
+  listLeaseWatchdogLogs({ repo = '', number = null, subscriptionId = '', limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    if (repo) {
+      where.push('repo = ?');
+      params.push(String(repo).trim());
+    }
+    if (number !== null && number !== undefined) {
+      where.push('number = ?');
+      params.push(Number(number));
+    }
+    if (subscriptionId) {
+      where.push('subscription_id = ?');
+      params.push(String(subscriptionId).trim());
+    }
+    const maxLimit = Math.max(1, Math.min(500, Number(limit) || 50));
+    params.push(maxLimit);
+    return this.conn
+      .prepare(
+        `SELECT * FROM lease_watchdog_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ORDER BY updated_at DESC, created_at DESC LIMIT ?`
       )
       .all(...params);
   }

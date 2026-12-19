@@ -210,13 +210,20 @@ export function computeTaskPipelineProgress(item) {
   };
 }
 
-function isConversationRunStateBusy(runState = '') {
+export function isConversationRunStateBusy(runState = '') {
   const s = String(runState || '').trim().toUpperCase();
   if (!s) return false;
   if (/IDLE|WAITING|DONE|STOPPED|COMPLETED|ERROR/.test(s)) return false;
   return /(RUNNING|BUSY|THINKING|EXECUTING|STREAMING|IN_PROGRESS|ACTIVE)/.test(
     s
   );
+}
+
+export function isConversationRunStateInactive(runState = '') {
+  const s = String(runState || '').trim().toUpperCase();
+  if (!s) return false;
+  if (isConversationRunStateBusy(s)) return false;
+  return /(IDLE|STOPPED|ERROR|DONE|COMPLETED|FAILED|CANCELLED|TERMINATED)/.test(s);
 }
 
 function isActiveOccupancyRow(occ, repoLower, nowMs) {
