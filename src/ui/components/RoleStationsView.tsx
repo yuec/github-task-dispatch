@@ -92,21 +92,92 @@ const ROLE_BUSY_ACCENT_CLASSES: Record<RoleKind, string> = {
     'border-l-[3px] border-l-cyan-500 bg-cyan-500/[0.04] dark:bg-cyan-500/[0.08]',
 };
 
+function resolvePipelineCharacterTarget(progress?: TaskPipelineProgress | null): {
+  activeIdx: number;
+  total: number;
+  leftPercent: number;
+} {
+  const steps = Array.isArray(progress?.steps) ? progress.steps : [];
+  const rawTotalSteps = Number(progress?.totalSteps);
+  const total =
+    steps.length > 0
+      ? steps.length
+      : Number.isFinite(rawTotalSteps) && rawTotalSteps > 0
+        ? Math.floor(rawTotalSteps)
+        : 0;
+
+  if (total <= 0) {
+    return { activeIdx: 0, total: 0, leftPercent: 0 };
+  }
+
+  let activeIdx = -1;
+  if (steps.length > 0) {
+    activeIdx = steps.findIndex((step) => step?.state === 'active');
+    if (activeIdx < 0) {
+      activeIdx = steps.findIndex((step) => step?.state === 'blocked');
+    }
+    if (activeIdx < 0) {
+      for (let i = steps.length - 1; i >= 0; i--) {
+        if (steps[i]?.state === 'done') {
+          activeIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  if (activeIdx < 0) {
+    const rawStepIndex = Number(progress?.stepIndex);
+    const safeStepIndex = Number.isFinite(rawStepIndex) ? rawStepIndex : 1;
+    activeIdx = Math.max(0, Math.min(total - 1, (safeStepIndex || 1) - 1));
+  }
+
+  const rawPercent = ((activeIdx + 0.5) / total) * 100;
+  const leftPercent = Number.isFinite(rawPercent) ? Number(rawPercent.toFixed(2)) : 0;
+
+  return { activeIdx, total, leftPercent };
+}
+
 function PipelineProgressBar({
+  role,
+  busy = false,
   progress,
   acquiredAt = 0,
 }: {
+  role?: RoleKind;
+  busy?: boolean;
   progress: TaskPipelineProgress;
   acquiredAt?: number;
 }) {
   const elapsed = acquiredAt > 0 ? formatElapsedDuration(acquiredAt) : '';
   const steps = Array.isArray(progress?.steps) ? progress.steps : [];
+  const stepIndex = Number.isFinite(Number(progress?.stepIndex)) ? Number(progress.stepIndex) : 0;
+  const totalSteps = Number.isFinite(Number(progress?.totalSteps)) ? Number(progress.totalSteps) : 0;
+  const stageLabel = progress?.stageLabel || '';
+  const { activeIdx, total, leftPercent } = resolvePipelineCharacterTarget(progress);
+  const characterLeft = `clamp(32px, ${leftPercent}%, calc(100% - 32px))`;
 
   return (
     <div className="mt-1.5 space-y-1">
+      {role && (
+        <div
+          className="relative h-10 w-full overflow-hidden"
+          data-pipeline-character-track="true"
+          data-active-step-index={activeIdx}
+          data-total-steps={total}
+        >
+          <div
+            className="pointer-events-none absolute bottom-0 -translate-x-1/2 transition-[left] duration-500 ease-out motion-reduce:transition-none"
+            style={{ left: characterLeft }}
+            data-pipeline-character-pos={String(leftPercent)}
+          >
+            <RoleWorkstationSvg role={role} busy={busy} />
+          </div>
+        </div>
+      )}
       <div
         className="flex items-center gap-1"
-        aria-label={`流水线进度 ${progress.stepIndex}/${progress.totalSteps}`}
+        aria-label={`流水线进度 ${stepIndex}/${totalSteps}`}
       >
         {steps.map((step) => (
           <Tooltip key={step.key}>
@@ -136,7 +207,7 @@ function PipelineProgressBar({
       </div>
       <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
         <span className="min-w-0 truncate font-medium">
-          {progress.stepIndex}/{progress.totalSteps} {progress.stageLabel}
+          {stepIndex}/{totalSteps} {stageLabel}
         </span>
         {elapsed && (
           <span className="inline-flex shrink-0 items-center gap-0.5 font-mono tabular-nums">
@@ -179,78 +250,94 @@ function ActiveWorkstationCard({
       )
     : '';
 
+  const unitHeader = unitLabel ? (
+    <div className="mb-0.5 flex min-w-0 items-center justify-between gap-1.5">
+      <span className="truncate text-[11px] font-medium text-foreground">
+        {unitLabel}
+      </span>
+      {model && (
+        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+          {model}
+        </span>
+      )}
+    </div>
+  ) : null;
+
+  if (!activeTask) {
+    return (
+      <div
+        className={cn(
+          'flex min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors',
+          busy
+            ? 'bg-background/75 dark:bg-background/40'
+            : 'bg-muted/35'
+        )}
+      >
+        <RoleWorkstationSvg role={role} busy={busy} />
+        <div className="min-w-0 flex-1">
+          {unitHeader}
+          <div className="truncate text-[11px] font-medium text-foreground">
+            运行中
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className={cn(
-        'flex min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors',
+        'min-w-0 rounded-md px-2 py-1.5 transition-colors',
         busy
           ? 'bg-background/75 dark:bg-background/40'
           : 'bg-muted/35'
       )}
     >
-      <RoleWorkstationSvg role={role} busy={busy} />
-      <div className="min-w-0 flex-1">
-        {unitLabel && (
-          <div className="mb-0.5 flex min-w-0 items-center justify-between gap-1.5">
-            <span className="truncate text-[11px] font-medium text-foreground">
-              {unitLabel}
+      {unitHeader}
+      <div className="min-w-0">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onInspect}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground/85 tabular-nums">
+              #{activeTask.number}
             </span>
-            {model && (
-              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                {model}
-              </span>
+            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
+              {activeTask.title}
+            </span>
+          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {activeTask.priority && <PriorityBarsIcon priority={activeTask.priority} />}
+            {onOpenExternalUrl && resolvedUrl && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                    aria-label={`在 GitHub 打开 #${activeTask.number}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onOpenExternalUrl(resolvedUrl);
+                    }}
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>在 GitHub 打开</TooltipContent>
+              </Tooltip>
             )}
           </div>
-        )}
-        {activeTask ? (
-          <div className="min-w-0">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={onInspect}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <span className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground/85 tabular-nums">
-                  #{activeTask.number}
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
-                  {activeTask.title}
-                </span>
-              </button>
-              <div className="flex shrink-0 items-center gap-1">
-                {activeTask.priority && <PriorityBarsIcon priority={activeTask.priority} />}
-                {onOpenExternalUrl && resolvedUrl && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        className="shrink-0 text-muted-foreground hover:text-foreground"
-                        aria-label={`在 GitHub 打开 #${activeTask.number}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void onOpenExternalUrl(resolvedUrl);
-                        }}
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>在 GitHub 打开</TooltipContent>
-                  </Tooltip>
-                )}
-              </div>
-            </div>
-            <PipelineProgressBar
-              progress={activeTask.progress}
-              acquiredAt={activeTask.acquiredAt}
-            />
-          </div>
-        ) : (
-          <div className="truncate text-[11px] font-medium text-foreground">
-            运行中
-          </div>
-        )}
+        </div>
+        <PipelineProgressBar
+          role={role}
+          busy={busy}
+          progress={activeTask.progress}
+          acquiredAt={activeTask.acquiredAt}
+        />
       </div>
     </div>
   );
