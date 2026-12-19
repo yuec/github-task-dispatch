@@ -7,7 +7,7 @@ import type {
   SlackScopeGap,
 } from '@/types';
 import { getControlChannelHealth } from '@/lib/status';
-import { splitCsv } from '@/lib/utils';
+import { copyTextToClipboard, splitCsv } from '@/lib/utils';
 import type {
   AccountBindingEntry,
   CreatedManualApp,
@@ -1223,11 +1223,12 @@ export function useSlackChannelController({
 
   const copyAuthLink = async (url: string) => {
     if (!url) return;
+    const area = resolveActiveFeedbackArea();
     try {
-      await navigator.clipboard?.writeText(url);
-      showNotice('bot', '已复制授权链接，可粘贴到浏览器打开');
+      await copyTextToClipboard(url);
+      showNotice(area, '已复制授权链接，可粘贴到浏览器打开');
     } catch {
-      showNotice('bot', '请点击「未弹出？重新打开」手动打开链接');
+      setError(area, '复制失败，请点击「未弹出？重新打开」手动打开链接');
     }
   };
 
@@ -1712,25 +1713,14 @@ export function useSlackChannelController({
 
   const handleCopyInvite = async (botHandle: string) => {
     const cmd = `/invite @${botHandle || 'Control'}`;
+    const area = resolveActiveFeedbackArea();
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cmd);
-      } else {
-        throw new Error('clipboard_unavailable');
-      }
+      await copyTextToClipboard(cmd);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 1800);
     } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = cmd;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.focus();
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+      setError(area, `复制失败，请手动复制：${cmd}`);
     }
-    setCopiedInvite(true);
-    setTimeout(() => setCopiedInvite(false), 1800);
   };
 
   const applyTransport = async () => {

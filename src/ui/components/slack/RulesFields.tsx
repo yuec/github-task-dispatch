@@ -78,12 +78,19 @@ export function RulesFields({ ctl, showEscalation }: RulesFieldsProps) {
       {showEscalation && (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2.5">
           <div className="space-y-0.5">
-            <div className="font-medium text-foreground">阻塞与审批提醒</div>
+            <Label
+              htmlFor="slack-rules-notify-escalation"
+              className="cursor-pointer font-medium text-foreground"
+            >
+              阻塞与审批提醒
+            </Label>
             <div className="text-[11px] text-muted-foreground">
               遇到 stage:blocked 或待审批时在频道里提醒你
             </div>
           </div>
           <Switch
+            id="slack-rules-notify-escalation"
+            aria-label="阻塞与审批提醒"
             checked={ctl.notifyOnEscalation}
             onCheckedChange={(checked) => {
               if (ctl.view === 'manage') {

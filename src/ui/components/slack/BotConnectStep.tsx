@@ -184,18 +184,19 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
                   在 api.slack.com/apps 页面底部点击 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
                 </p>
-                <a
-                  href={ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(e) =>
-                    ctl.openHref(e, ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps')
-                  }
-                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-                >
-                  <span>前往 api.slack.com/apps 获取令牌</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                <Button variant="link" size="inline" asChild>
+                  <a
+                    href={ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps'}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={(e) =>
+                      ctl.openHref(e, ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps')
+                    }
+                  >
+                    <span>前往 api.slack.com/apps 获取令牌</span>
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </Button>
                 <Input
                   id="slack-factory-refresh-token"
                   type="password"
@@ -290,95 +291,102 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
             {ctl.oauthWaiting &&
               !ctl.oauthStatus?.existingAccountRecordId &&
               ctl.oauthStatus?.authorizeUrl && (
-              <div className="space-y-1.5 rounded-md border border-indigo-500/30 bg-indigo-500/5 p-2.5">
-                <div className="flex items-center gap-2 text-xs font-medium text-foreground">
-                  <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
-                  <span>已自动打开浏览器，请在 Slack 页面点击「Allow」完成授权...</span>
-                </div>
-                <div className="flex flex-wrap items-center justify-end gap-1">
-                  <a
-                    href={ctl.oauthStatus.authorizeUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    onClick={(e) => ctl.openHref(e, ctl.oauthStatus!.authorizeUrl)}
-                    className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <ExternalLink className="h-3 w-3" />
-                    <span>未弹出？重新打开</span>
-                  </a>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => void ctl.copyAuthLink(ctl.oauthStatus!.authorizeUrl)}
-                  >
-                    <Copy className="h-3 w-3" />
-                    <span>复制链接</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => void ctl.handleCancelOAuth()}
-                  >
-                    取消
-                  </Button>
-                </div>
-              </div>
-            )}
-
-            {ctl.createdManualApp && (
-              <div className="space-y-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
-                <div className="text-[11px] font-medium text-foreground">
-                  已创建应用「{ctl.createdManualApp.botName}」，安装后请粘贴 Bot Token：
-                </div>
-                <a
-                  href={ctl.createdManualApp.installPageUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(e) => ctl.openHref(e, ctl.createdManualApp!.installPageUrl)}
-                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-[11px] font-medium text-foreground hover:bg-muted"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  <span>未弹出？重新打开安装页</span>
-                </a>
-                <div className="space-y-1.5">
-                  <Input
-                    type="password"
-                    value={ctl.createdBotTokenInput}
-                    onChange={(e) => ctl.setCreatedBotTokenInput(e.target.value)}
-                    placeholder="粘贴安装后生成的 Bot Token (xoxb-...)"
-                    className="font-mono"
-                  />
-                  <div className="flex items-center justify-end gap-1.5">
+              <Alert variant="info" className="p-2.5">
+                <Spinner className="text-sky-600 dark:text-sky-400" />
+                <AlertDescription className="min-w-0 flex-1 space-y-1.5 opacity-100">
+                  <div className="text-xs font-medium text-foreground">
+                    已自动打开浏览器，请在 Slack 页面点击「Allow」完成授权...
+                  </div>
+                  <div className="flex flex-wrap items-center justify-end gap-1">
+                    <Button variant="ghost" size="xs" asChild>
+                      <a
+                        href={ctl.oauthStatus.authorizeUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => ctl.openHref(e, ctl.oauthStatus!.authorizeUrl)}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        <span>未弹出？重新打开</span>
+                      </a>
+                    </Button>
                     <Button
                       type="button"
                       size="xs"
                       variant="ghost"
-                      disabled={ctl.verifying}
-                      onClick={() => ctl.cancelCreatedManualApp()}
+                      onClick={() => void ctl.copyAuthLink(ctl.oauthStatus!.authorizeUrl)}
                     >
-                      取消 / 更换名称
+                      <Copy className="h-3 w-3" />
+                      <span>复制链接</span>
                     </Button>
                     <Button
                       type="button"
                       size="xs"
-                      disabled={ctl.verifying || !ctl.createdBotTokenInput.trim()}
-                      onClick={() => {
-                        void (async () => {
-                          const newId = await ctl.handleSaveManualAccount({
-                            appId: ctl.createdManualApp!.appId,
-                            botToken: ctl.createdBotTokenInput,
-                          });
-                          if (newId) onConnected(newId);
-                        })();
-                      }}
+                      variant="ghost"
+                      onClick={() => void ctl.handleCancelOAuth()}
                     >
-                      {ctl.verifying ? '验证中...' : '验证并完成连接'}
+                      取消
                     </Button>
                   </div>
-                </div>
-              </div>
+                </AlertDescription>
+              </Alert>
+            )}
+
+            {ctl.createdManualApp && (
+              <Alert variant="success" className="p-2.5">
+                <AlertDescription className="min-w-0 flex-1 space-y-2.5 opacity-100">
+                  <div className="text-[11px] font-medium text-foreground">
+                    已创建应用「{ctl.createdManualApp.botName}」，安装后请粘贴 Bot Token：
+                  </div>
+                  <Button variant="outline" size="sm" asChild>
+                    <a
+                      href={ctl.createdManualApp.installPageUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => ctl.openHref(e, ctl.createdManualApp!.installPageUrl)}
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>未弹出？重新打开安装页</span>
+                    </a>
+                  </Button>
+                  <div className="space-y-1.5">
+                    <Input
+                      type="password"
+                      value={ctl.createdBotTokenInput}
+                      onChange={(e) => ctl.setCreatedBotTokenInput(e.target.value)}
+                      placeholder="粘贴安装后生成的 Bot Token (xoxb-...)"
+                      className="bg-background font-mono"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={ctl.verifying}
+                        onClick={() => ctl.cancelCreatedManualApp()}
+                      >
+                        取消 / 更换名称
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={ctl.verifying || !ctl.createdBotTokenInput.trim()}
+                        onClick={() => {
+                          void (async () => {
+                            const newId = await ctl.handleSaveManualAccount({
+                              appId: ctl.createdManualApp!.appId,
+                              botToken: ctl.createdBotTokenInput,
+                            });
+                            if (newId) onConnected(newId);
+                          })();
+                        }}
+                      >
+                        {ctl.verifying ? '验证中...' : '验证并完成连接'}
+                      </Button>
+                    </div>
+                  </div>
+                </AlertDescription>
+              </Alert>
             )}
 
             {!ctl.oauthWaiting && !ctl.createdManualApp && !ctl.duplicateBotAccount && (
@@ -474,16 +482,17 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
             </div>
 
             {ctl.onboardingUrl && (
-              <a
-                href={ctl.onboardingUrl}
-                target="_blank"
-                rel="noreferrer"
-                onClick={(e) => ctl.openHref(e, ctl.onboardingUrl)}
-                className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-              >
-                <span>打开预填 Manifest 创建页</span>
-                <ExternalLink className="h-3 w-3" />
-              </a>
+              <Button variant="link" size="inline" asChild>
+                <a
+                  href={ctl.onboardingUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={(e) => ctl.openHref(e, ctl.onboardingUrl)}
+                >
+                  <span>打开预填 Manifest 创建页</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </Button>
             )}
 
             {ctl.errors.bot && <p className="text-[11px] text-destructive">{ctl.errors.bot}</p>}

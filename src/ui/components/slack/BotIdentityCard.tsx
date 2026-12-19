@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyTextToClipboard } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { Button } from '@/components/ui/button';
 
@@ -37,7 +38,7 @@ export function BotIdentityCard({
   const handleCopyBotId = async () => {
     if (!botId) return;
     try {
-      await navigator.clipboard?.writeText(botId);
+      await copyTextToClipboard(botId);
       setCopiedBotId(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => {
@@ -45,7 +46,7 @@ export function BotIdentityCard({
         copyTimerRef.current = null;
       }, 1600);
     } catch {
-      // ignore clipboard errors
+      // ignore clipboard errors; copiedBotId stays false
     }
   };
 

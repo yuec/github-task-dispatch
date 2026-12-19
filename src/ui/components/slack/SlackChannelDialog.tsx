@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Item, ItemGroup } from '@/components/ui/item';
+import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { Stepper } from '@/components/ui/stepper';
 import { Switch } from '@/components/ui/switch';
@@ -225,30 +226,32 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
               {ctl.oauthWaiting &&
                 !ctl.oauthStatus?.existingAccountRecordId &&
                 ctl.editing !== 'bot' && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-indigo-500/30 bg-indigo-500/5 px-3 py-2 text-[11px]">
-                    <div className="flex items-center gap-2 font-medium text-foreground">
-                      <Spinner className="h-3.5 w-3.5 shrink-0 text-indigo-500" />
-                      <span>正在等待新 Bot 完成 Slack OAuth 授权...</span>
-                    </div>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => ctl.setEditing('bot')}
-                      >
-                        查看
-                      </Button>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => void ctl.handleCancelOAuth()}
-                      >
-                        取消
-                      </Button>
-                    </div>
-                  </div>
+                  <Alert variant="info" className="items-center py-2">
+                    <Spinner className="text-sky-600 dark:text-sky-400" />
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-2 opacity-100">
+                      <span className="font-medium text-foreground">
+                        正在等待新 Bot 完成 Slack OAuth 授权...
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => ctl.setEditing('bot')}
+                        >
+                          查看
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void ctl.handleCancelOAuth()}
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    </AlertDescription>
+                  </Alert>
                 )}
 
               {/* 5 Immediate-Apply Settings Rows */}
@@ -330,9 +333,16 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
 
                 {/* Row 4: 阻塞与审批提醒 (inline Switch, no expansion) */}
                 <Item>
-                  <span className="font-medium text-foreground">阻塞与审批提醒</span>
+                  <Label
+                    htmlFor="slack-notify-escalation"
+                    className="cursor-pointer font-medium text-foreground"
+                  >
+                    阻塞与审批提醒
+                  </Label>
                   <div className="ml-auto">
                     <Switch
+                      id="slack-notify-escalation"
+                      aria-label="阻塞与审批提醒"
                       checked={ctl.notifyOnEscalation}
                       disabled={ctl.saving}
                       onCheckedChange={(checked) => {

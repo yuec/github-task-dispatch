@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   Copy,
+  Info,
   MessageSquare,
   RefreshCw,
   Search,
@@ -24,7 +25,7 @@ import type {
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
-import { cn } from '@/lib/utils';
+import { cn, copyTextToClipboard } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import {
   ChannelComposer,
@@ -631,23 +632,55 @@ export function ChannelMessagesView({
 
   React.useEffect(() => {
     if (!active || !selectedSub || !selectedSub.humanChannel?.channelId) return;
+    let cancelled = false;
     const chKey = `${selectedSub.id}::${selectedSub.humanChannel?.channelId || ''}`;
-    void loadMessages(false, messages.length === 0).then((list) => {
-      if (
-        list &&
-        list.length === 0 &&
-        !debouncedQuery &&
-        !initialSyncedChannelsRef.current.has(chKey)
-      ) {
-        initialSyncedChannelsRef.current.add(chKey);
-        void loadMessages(true, false);
+    let initialDone = false;
+
+    const runInitialOrPoll = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!initialDone) {
+        initialDone = true;
+        void loadMessages(false, messages.length === 0).then((list) => {
+          if (
+            !cancelled &&
+            list &&
+            list.length === 0 &&
+            !debouncedQuery &&
+            !initialSyncedChannelsRef.current.has(chKey)
+          ) {
+            initialSyncedChannelsRef.current.add(chKey);
+            void loadMessages(true, false);
+          }
+        });
+        return;
       }
-    });
+      void loadMessages(false, false);
+    };
+
+    runInitialOrPoll();
 
     const timer = setInterval(() => {
-      void loadMessages(false, false);
+      runInitialOrPoll();
     }, 3000);
-    return () => clearInterval(timer);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        runInitialOrPoll();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
   }, [active, selectedSub, debouncedQuery, loadMessages]);
 
   React.useEffect(() => {
@@ -709,6 +742,14 @@ export function ChannelMessagesView({
     () =>
       (effectiveScopeGap?.missing || []).filter(
         (s) => s === 'files:read' || s === 'files:write'
+      ),
+    [effectiveScopeGap]
+  );
+
+  const otherMissingScopes = React.useMemo(
+    () =>
+      (effectiveScopeGap?.missing || []).filter(
+        (s) => s !== 'files:read' && s !== 'files:write'
       ),
     [effectiveScopeGap]
   );
@@ -834,7 +875,8 @@ export function ChannelMessagesView({
         (Boolean(syncWarning) && syncWarning !== connectionErrorText) ||
         failedInboxCount > 0 ||
         waitingTargetInboxCount > 0 ||
-        missingFileScopes.length > 0) && (
+        missingFileScopes.length > 0 ||
+        otherMissingScopes.length > 0) && (
         <div className="shrink-0 space-y-1.5 border-b border-border bg-background px-3 py-2">
           {connectionErrorText && selectedSub && (
             <Alert variant="destructive" className="py-2">
@@ -854,12 +896,15 @@ export function ChannelMessagesView({
               </AlertDescription>
             </Alert>
           )}
-          {missingFileScopes.length > 0 && (
+          {missingFileScopes.length > 0 ? (
             <Alert variant="warning" className="py-2">
               <ShieldAlert />
               <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                 <span className="min-w-0 flex-1">
                   当前 Bot 缺少附件权限（{missingFileScopes.join(', ')}），无法查看或发送文件
+                  {otherMissingScopes.length > 0
+                    ? `；另缺 ${otherMissingScopes.join(', ')}`
+                    : ''}
                 </span>
                 <Button
                   type="button"
@@ -871,6 +916,28 @@ export function ChannelMessagesView({
                 </Button>
               </AlertDescription>
             </Alert>
+          ) : (
+            otherMissingScopes.length > 0 && (
+              <Alert variant="info" className="py-2">
+                <Info />
+                <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="min-w-0 flex-1">
+                    当前 Bot 缺少部分能力权限（{otherMissingScopes.join(', ')}）
+                    {effectiveScopeGap?.uses?.length
+                      ? `：${effectiveScopeGap.uses.join('、')}`
+                      : '，部分增强功能（如思考进度提示等）将受限'}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => onOpenChannelSettings(selectedSub.id, 'permissions')}
+                  >
+                    补齐权限
+                  </Button>
+                </AlertDescription>
+              </Alert>
+            )
           )}
           {failedInboxCount > 0 && (
             <Alert variant="destructive" className="py-2">
@@ -978,17 +1045,7 @@ export function ChannelMessagesView({
                 <Button type="button" size="xs" variant="outline" onClick={() => setSearchInput('')}>
                   清空搜索
                 </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={refreshing}
-                  onClick={() => void loadMessages(true, false)}
-                >
-                  立即从 Slack 同步
-                </Button>
-              )
+              ) : undefined
             }
           />
         ) : (
@@ -1137,7 +1194,7 @@ export function ChannelMessagesView({
                           const p = lightboxPreview?.localPath || '';
                           if (!p) return;
                           try {
-                            await navigator.clipboard?.writeText(p);
+                            await copyTextToClipboard(p);
                             setCopiedLightboxPath(true);
                             toast({ title: '已复制本地路径', description: p });
                             setTimeout(() => setCopiedLightboxPath(false), 1800);
