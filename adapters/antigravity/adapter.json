@@ -1,0 +1,37 @@
+{
+  "id": "antigravity",
+  "name": "Antigravity",
+  "defaultInstallDir": "~/.gemini/config/plugins/github-task-dispatch",
+  "includeItems": [
+    "plugin.json",
+    "mcp_config.json",
+    "hooks.json",
+    "package.json",
+    "package-lock.json",
+    "README.md",
+    "assets",
+    "bin",
+    "rules",
+    "skills",
+    "sidecars",
+    "dist",
+    "src/shared",
+    "src/cli",
+    "src/server",
+    "src/sidecar",
+    "scripts/workspace-hook.mjs"
+  ],
+  "cleanDirs": [
+    "assets",
+    "bin",
+    "rules",
+    "skills",
+    "sidecars",
+    "dist",
+    "src",
+    "scripts"
+  ],
+  "executableItems": [
+    "bin/dispatch.mjs"
+  ]
+}

@@ -6,7 +6,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
-import { listLocalConversations, openInSystemBrowser } from '../shared/antigravity.mjs';
+import { openInSystemBrowser, resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
 import {
   MAX_OUTGOING_FILES,
   SLACK_PENDING_APP_PREFIX,
@@ -114,6 +114,7 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
 const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://task-dispatch/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+const hostAdapter = resolveActiveHostAdapter(process.env);
 
 function purgePendingSlackBotSecrets({ appId = '', botNames = [], teamId = '' } = {}) {
   const cleanAppId = String(appId || '').trim();
@@ -256,6 +257,8 @@ function readBuiltAppHtml() {
 function extractMetaConversationId(extra) {
   const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
   if (!meta) return '';
+  const fromHost = normalizeConversationId(hostAdapter.extractMetaConversationId(meta) || '');
+  if (fromHost) return fromHost;
   const candidates = [
     meta.conversationId,
     meta['com.google.antigravity/conversationId'],
@@ -402,15 +405,19 @@ async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
   if (!forceRefresh && convTitlesCacheAt && nowMs - convTitlesCacheAt < TITLE_CACHE_TTL_MS) {
     return persisted;
   }
+  if (hostAdapter.capabilities.livenessProbe !== 'api' || typeof hostAdapter.listSessions !== 'function') {
+    return persisted;
+  }
   try {
-    const res = await listLocalConversations({ pageSize: 50, timeoutMs: 800 });
+    const res = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env });
     convTitlesCacheAt = nowMs;
-    if (!res?.available || !Array.isArray(res.conversations)) {
+    const list = Array.isArray(res?.sessions) ? res.sessions : [];
+    if (!res?.available || list.length === 0) {
       return persisted;
     }
     let changed = false;
     const merged = { ...persisted };
-    for (const c of res.conversations) {
+    for (const c of list) {
       if (c?.id && c?.title && merged[c.id] !== c.title) {
         merged[c.id] = c.title;
         changed = true;
@@ -629,6 +636,11 @@ function buildUiState(
     channelOAuthStatus: slackOAuthManager.getStatus(),
     sidecar,
     auth,
+    hostInfo: {
+      id: hostAdapter.id,
+      name: hostAdapter.name,
+      capabilities: { ...hostAdapter.capabilities },
+    },
     toolchain: getToolchainStatus(),
     syncStates,
     tasks,
@@ -914,12 +926,7 @@ server.registerTool(
     },
     _meta: {
       ui: { resourceUri: APP_URI },
-      'com.google.antigravity/ui': {
-        entrypoints: [
-          { type: 'aux_pane', title: 'GitHub Task Dispatch', hideFloatingComposer: true },
-          { type: 'global', title: 'GitHub Task Dispatch' },
-        ],
-      },
+      ...hostAdapter.getUiToolMeta(),
     },
   },
   async (args, extra) => {
@@ -997,9 +1004,9 @@ server.registerTool(
     const explicitConv = normalizeConversationId(args?.conversationId || '');
     const metaConv = extractMetaConversationId(extra);
     const detectedEnv = detectHostConversationFromEnv(process.env);
-    const isAntigravityHost = Boolean(
-      String(process.env.ANTIGRAVITY_LS_ADDRESS || '').trim() &&
-        String(process.env.ANTIGRAVITY_CSRF_TOKEN || '').trim()
+    const hasNativeHook = Boolean(
+      hostAdapter.capabilities.lifecycleHooks === 'native-hook' &&
+        hostAdapter.isActiveInEnv(process.env)
     );
 
     let convId = '';
@@ -1021,7 +1028,7 @@ server.registerTool(
       }
     }
 
-    if (!convId && !isAntigravityHost) {
+    if (!convId && !hasNativeHook) {
       const mcpSess = normalizeConversationId(extra?.sessionId || '');
       if (mcpSess) {
         convId = normalizeConversationId(`mcp:${mcpSess}`);
@@ -1035,6 +1042,7 @@ server.registerTool(
     if (!convId) {
       const subStr = String(args?.subscriptionId || '').trim();
       const memStr = String(args?.memberId || '').trim();
+      const fallbackHint = hostAdapter.getHandshakeFallbackHint();
       return jsonToolResponse(
         {
           ok: false,
@@ -1043,31 +1051,40 @@ server.registerTool(
           ...(cleanNonce ? { nonce: cleanNonce } : {}),
           ...(subStr ? { subscriptionId: subStr } : {}),
           ...(memStr ? { memberId: memStr } : {}),
-          error: isAntigravityHost
-            ? 'Antigravity conversationId was not injected by PreToolUse hook; fall back to local dispatch-roles CLI (`window identify` / `window bind`) to read $ANTIGRAVITY_CONVERSATION_ID.'
+          error: hasNativeHook
+            ? fallbackHint
             : 'Could not determine conversationId; pass conversationId or nonce.',
         },
-        isAntigravityHost
-          ? 'needsCliFallback=true: Antigravity conversationId missing; run local dispatch-roles CLI (`window identify` / `window bind`).'
+        hasNativeHook
+          ? `needsCliFallback=true: ${fallbackHint}`
           : 'Could not determine conversationId; pass conversationId or nonce.'
       );
     }
 
+    const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
+    const inferHostFromMeta = (m) => {
+      if (!m || typeof m !== 'object') return '';
+      if (hostAdapter.extractMetaConversationId(m)) return hostAdapter.id;
+      if (m['com.google.antigravity/conversationId'] || m['com.google.antigravity/message']?.conversationId) {
+        return 'antigravity';
+      }
+      return '';
+    };
+
     const detectedHost =
       normalizeHostAdapter(args?.host || '') ||
-      (isAntigravityHost ? 'antigravity' : '') ||
+      (hasNativeHook ? hostAdapter.id : '') ||
       detectedEnv.host ||
-      (extra?._meta?.['com.google.antigravity/conversationId'] ? 'antigravity' : '') ||
+      inferHostFromMeta(meta) ||
       'mcp';
 
-    const meta = extra?._meta && typeof extra._meta === 'object' ? extra._meta : null;
     const hasExplicitWs = Boolean(
       (args?.workspacePath && String(args.workspacePath).trim()) ||
         (Array.isArray(meta?.workspacePaths) && meta.workspacePaths.length > 0) ||
         (typeof meta?.workspacePath === 'string' && meta.workspacePath.trim())
     );
     const hostPaths =
-      hasExplicitWs || !isAntigravityHost
+      hasExplicitWs || !hasNativeHook
         ? await collectCallWorkspacePaths({ workspacePath: args?.workspacePath || '', extra })
         : [];
 
@@ -2153,8 +2170,14 @@ registerUiAction(
     _meta: APP_ONLY_META,
   },
   async () => {
-    const res = await listLocalConversations({ pageSize: 30 });
-    return jsonToolResponse(res);
+    if (hostAdapter.capabilities.livenessProbe !== 'api' || typeof hostAdapter.listSessions !== 'function') {
+      return jsonToolResponse({ available: false, conversations: [] });
+    }
+    const res = await hostAdapter.listSessions({ pageSize: 30, env: process.env });
+    return jsonToolResponse({
+      available: Boolean(res?.available),
+      conversations: Array.isArray(res?.sessions) ? res.sessions : [],
+    });
   }
 );
 

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listLocalConversations } from '../shared/antigravity.mjs';
+import {
+  acquireManagedSidecarLock,
+  releaseManagedSidecarLock,
+  resolveActiveHostAdapter,
+} from '../shared/hosts/index.mjs';
 import {
   ChannelSocketManager,
   SLACK_APP_FACTORY_ERROR_KV,
@@ -35,144 +39,18 @@ export function getSidecarLockPath(dataDirOverride = '') {
   return path.join(dataDirOverride || getDataDir(), 'sidecar.lock');
 }
 
-function isProcessAlive(pid) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0) return false;
-  try {
-    process.kill(n, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
 export function acquireSidecarLock(
   lockPath = getSidecarLockPath(),
-  { pid = process.pid, isPidAlive = isProcessAlive } = {}
+  { pid = process.pid, isPidAlive = undefined } = {}
 ) {
-  const target = path.resolve(lockPath);
-  const dir = path.dirname(target);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-
-  const tryCreate = () => {
-    const tmp = `${target}.tmp.${pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    fs.writeFileSync(tmp, JSON.stringify({ pid, startedAt: Date.now() }), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    try {
-      fs.linkSync(tmp, target);
-    } finally {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore temp cleanup failure
-      }
-    }
-    return { acquired: true, lockPath: target, pid };
-  };
-
-  try {
-    return tryCreate();
-  } catch (err) {
-    if (err?.code !== 'EEXIST') throw err;
-  }
-
-  let staleStat = null;
-  let holder = null;
-  try {
-    staleStat = fs.statSync(target);
-    holder = JSON.parse(fs.readFileSync(target, 'utf8'));
-  } catch {
-    holder = null;
-  }
-
-  if (holder?.pid && holder.pid !== pid && isPidAlive(holder.pid)) {
-    return { acquired: false, lockPath: target, holder };
-  }
-
-  const reclaimLockPath = `${target}.reclaim`;
-  let reclaimFd = null;
-  try {
-    reclaimFd = fs.openSync(
-      reclaimLockPath,
-      fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-      0o600
-    );
-  } catch (reclaimErr) {
-    if (reclaimErr?.code === 'EEXIST') {
-      return { acquired: false, lockPath: target, holder };
-    }
-    throw reclaimErr;
-  }
-
-  try {
-    let curStat = null;
-    try {
-      curStat = fs.statSync(target);
-    } catch (statErr) {
-      if (statErr?.code === 'ENOENT') {
-        return tryCreate();
-      }
-      throw statErr;
-    }
-
-    if (staleStat && curStat.ino !== staleStat.ino) {
-      return { acquired: false, lockPath: target, holder };
-    }
-
-    let curHolder = holder;
-    try {
-      curHolder = JSON.parse(fs.readFileSync(target, 'utf8'));
-    } catch {
-      curHolder = null;
-    }
-    if (curHolder?.pid && curHolder.pid !== pid && isPidAlive(curHolder.pid)) {
-      return { acquired: false, lockPath: target, holder: curHolder };
-    }
-
-    fs.rmSync(target, { force: true });
-    return tryCreate();
-  } catch (err) {
-    if (err?.code === 'EEXIST') {
-      return { acquired: false, lockPath: target, holder };
-    }
-    throw err;
-  } finally {
-    if (reclaimFd !== null) {
-      try {
-        fs.closeSync(reclaimFd);
-      } catch {
-        // ignore close error
-      }
-      try {
-        fs.rmSync(reclaimLockPath, { force: true });
-      } catch {
-        // ignore reclaim lock cleanup error
-      }
-    }
-  }
+  return acquireManagedSidecarLock(lockPath, {
+    pid,
+    ...(typeof isPidAlive === 'function' ? { isPidAlive } : {}),
+  });
 }
 
 export function releaseSidecarLock(lockHandle) {
-  if (!lockHandle?.acquired || !lockHandle?.lockPath) return false;
-  try {
-    if (!fs.existsSync(lockHandle.lockPath)) return false;
-    const data = JSON.parse(fs.readFileSync(lockHandle.lockPath, 'utf8'));
-    if (data?.pid && lockHandle.pid && data.pid !== lockHandle.pid) {
-      return false;
-    }
-  } catch {
-    // remove corrupted lock if owned
-  }
-  try {
-    fs.rmSync(lockHandle.lockPath, { force: true });
-    return true;
-  } catch {
-    return false;
-  }
+  return releaseManagedSidecarLock(lockHandle);
 }
 
 export function hasActiveControlChannel(cfg) {
@@ -316,12 +194,14 @@ export function createSidecarRunner({
   fetchFn = globalThis.fetch,
   execFn = null,
   notifyFn = null,
-  listLocalConversationsFn = listLocalConversations,
+  hostAdapter = null,
+  listLocalConversationsFn = null,
   localConversations = null,
   livenessGraceMs = undefined,
   unrefTimers = false,
   stopGraceMs = 2000,
 } = {}) {
+  const activeHostAdapter = hostAdapter || resolveActiveHostAdapter(process.env);
   const hasExplicitConfigPath = Boolean(String(configPath || '').trim());
   const effectiveConfigPath = hasExplicitConfigPath ? configPath : getConfigPath();
   const effectiveSecretsPath =
@@ -842,15 +722,38 @@ export function createSidecarRunner({
         const cfg = loadConfigFn();
         nextDelayMs = getGithubDelayMs(cfg);
         let conversationsSnapshot = Array.isArray(localConversations) ? localConversations : null;
-        if (!conversationsSnapshot && typeof listLocalConversationsFn === 'function') {
-          try {
-            const convRes = await listLocalConversationsFn({ fetchFn, pageSize: 100 });
-            conversationsSnapshot = Array.isArray(convRes)
-              ? convRes
-              : Array.isArray(convRes?.conversations)
-                ? convRes.conversations
-                : [];
-          } catch {
+        if (!conversationsSnapshot) {
+          if (typeof listLocalConversationsFn === 'function') {
+            try {
+              const convRes = await listLocalConversationsFn({ fetchFn, pageSize: 100 });
+              conversationsSnapshot = Array.isArray(convRes)
+                ? convRes
+                : Array.isArray(convRes?.conversations)
+                  ? convRes.conversations
+                  : Array.isArray(convRes?.sessions)
+                    ? convRes.sessions
+                    : [];
+            } catch {
+              conversationsSnapshot = [];
+            }
+          } else if (
+            activeHostAdapter?.capabilities?.livenessProbe === 'api' &&
+            typeof activeHostAdapter.listSessions === 'function'
+          ) {
+            try {
+              const sessionRes = await activeHostAdapter.listSessions({
+                fetchFn,
+                pageSize: 100,
+                env: process.env,
+              });
+              conversationsSnapshot =
+                sessionRes?.available && Array.isArray(sessionRes.sessions)
+                  ? sessionRes.sessions
+                  : [];
+            } catch {
+              conversationsSnapshot = [];
+            }
+          } else {
             conversationsSnapshot = [];
           }
         }

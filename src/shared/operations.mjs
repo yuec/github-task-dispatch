@@ -47,6 +47,7 @@ import {
   syncSingleTask,
 } from './github-sync.mjs';
 import { runTickOnce } from './orchestrator.mjs';
+import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { getConfigPath, getToolchainStatus } from './paths.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import {
@@ -186,6 +187,22 @@ export function normalizeHostAdapter(raw) {
 
 export function detectHostConversationFromEnv(env = process.env) {
   const source = env && typeof env === 'object' ? env : {};
+  let activeHost = null;
+  try {
+    activeHost = resolveActiveHostAdapter(source);
+  } catch {
+    activeHost = null;
+  }
+  if (activeHost) {
+    const adapterConvId = normalizeConversationId(activeHost.detectSessionId(source) || '');
+    if (adapterConvId) {
+      return {
+        conversationId: adapterConvId,
+        host: activeHost.id,
+        envVar: activeHost.id === 'antigravity' ? 'ANTIGRAVITY_CONVERSATION_ID' : 'HOST_ADAPTER',
+      };
+    }
+  }
   const fallbackHost = normalizeHostAdapter(source.GTD_HOST || '') || 'mcp';
   const candidates = [
     ['ANTIGRAVITY_CONVERSATION_ID', 'antigravity'],
@@ -701,6 +718,13 @@ export async function opStatus(
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
 
+  const hostAdapter = resolveActiveHostAdapter(process.env);
+  const hostInfo = {
+    id: hostAdapter.id,
+    name: hostAdapter.name,
+    capabilities: { ...hostAdapter.capabilities },
+  };
+
   if (!scopedSlug) {
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
     const activeOccupancies = configuredRepos.size
@@ -722,6 +746,7 @@ export async function opStatus(
       workspaceContext,
       sidecar: getSidecarHealth(db, { cfg }),
       auth,
+      hostInfo,
       toolchain: getToolchainStatus(),
       reposCount: cfg.repos.length,
       subscriptionsCount: cfg.subscriptions.length,
@@ -838,6 +863,7 @@ export async function opStatus(
     workspaceContext: scopedWorkspaceContext,
     sidecar,
     auth,
+    hostInfo,
     toolchain: getToolchainStatus(),
     reposCount: matchedRepos.length,
     subscriptionsCount: matchedSubs.length,

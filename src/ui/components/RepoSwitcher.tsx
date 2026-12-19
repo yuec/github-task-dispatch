@@ -36,6 +36,12 @@ export function RepoSwitcher({
   const channelSubs = activeSubs.filter(
     (s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId
   );
+  const runtimeStatus = state.toolchain.hostRuntime || {
+    id: state.hostInfo?.id || 'antigravity',
+    label: 'agentapi',
+    bin: state.toolchain.agentapi?.bin || '',
+    found: Boolean(state.toolchain.agentapi?.found),
+  };
 
   return (
     <DropdownMenu>
@@ -93,9 +99,9 @@ export function RepoSwitcher({
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">agentapi</span>
+            <span className="text-muted-foreground">{runtimeStatus.label}</span>
             <span className="font-medium">
-              {state.toolchain.agentapi.found ? '可用' : '未找到'}
+              {runtimeStatus.found ? '可用' : '未找到'}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">

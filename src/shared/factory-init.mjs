@@ -21,6 +21,7 @@ import {
   redactSensitiveText,
 } from './github-projects.mjs';
 import { listRepoLabels } from './github-sync.mjs';
+import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { resolveGhBin } from './paths.mjs';
 import { importFactoryConfig } from './workspace.mjs';
 
@@ -268,7 +269,7 @@ export function applyRepoPreset(
   };
 }
 
-function renderControlPlaybook(repo) {
+function renderControlPlaybook(repo, cliCommand) {
   return `# Control 总控角色手册 (${repo})
 
 > 职责定位：维护需求口径、协调跨角色阻塞、审核高风险人工卡点，并把关合并队列。默认不直接修改业务实现代码。
@@ -280,7 +281,7 @@ function renderControlPlaybook(repo) {
 
 ## 标准动作
 
-1. 先执行 \`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
+1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
 2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
 3. 针对不同阶段执行处置：
    - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单后推进到 \`stage:plan\` 或 \`stage:work\`。
@@ -289,7 +290,7 @@ function renderControlPlaybook(repo) {
 `;
 }
 
-function renderPlannerPlaybook(repo) {
+function renderPlannerPlaybook(repo, cliCommand) {
   return `# Planner 需求拆分角色手册 (${repo})
 
 > 职责定位：将复杂需求拆解为边界清晰、可独立验证的实施切片，补齐优先级与验收标准。
@@ -301,7 +302,7 @@ function renderPlannerPlaybook(repo) {
 
 ## 标准动作
 
-1. 执行 \`node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs task read --repo "${repo}" --number <N> --refresh\` 阅读原始需求与设计文档。
+1. 执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 阅读原始需求与设计文档。
 2. 明确本切片修改边界（避免多人改同一热区文件）、数据库或接口契约影响以及回滚风险。
 3. **前置挑战者对抗（Challenger）**：对 \`track:full\`、拆单数 >= 2 或高风险需求，定稿前先拉只读 Challenger 子代理从需求口径歧义、迁移/并发扩散风险、反向边界用例、过度设计或多余交互步骤四个视角挑刺，并将取舍结论记入方案后再流转。
 4. 为拆出的每个开发子单补充：
@@ -739,8 +740,10 @@ if (isMain) {
 `;
 }
 
-export function buildFactoryScaffoldFiles(repo, { authLogin = '' } = {}) {
+export function buildFactoryScaffoldFiles(repo, { authLogin = '', cliCommand = '' } = {}) {
   const configObj = buildDefaultFactoryConfigJson(repo, { authLogin });
+  const resolvedCliCommand =
+    String(cliCommand || '').trim() || resolveActiveHostAdapter(process.env).getCliCommand();
   return [
     {
       relPath: 'factory/config.json',
@@ -749,12 +752,12 @@ export function buildFactoryScaffoldFiles(repo, { authLogin = '' } = {}) {
     },
     {
       relPath: 'factory/playbooks/control.md',
-      content: renderControlPlaybook(configObj.repo),
+      content: renderControlPlaybook(configObj.repo, resolvedCliCommand),
       executable: false,
     },
     {
       relPath: 'factory/playbooks/planner.md',
-      content: renderPlannerPlaybook(configObj.repo),
+      content: renderPlannerPlaybook(configObj.repo, resolvedCliCommand),
       executable: false,
     },
     {
@@ -1060,6 +1063,7 @@ export async function initFactoryRepository(
     projectItems = [],
     includeClosedProjectItems = false,
     dryRun = false,
+    cliCommand = '',
     configPath,
     execFn = execFileAsync,
   } = {}
@@ -1089,7 +1093,7 @@ export async function initFactoryRepository(
     throw new Error(localPathHint || '写入 factory/ 脚手架需要有效的本地仓库目录路径');
   }
 
-  const scaffoldFiles = buildFactoryScaffoldFiles(slug, { authLogin });
+  const scaffoldFiles = buildFactoryScaffoldFiles(slug, { authLogin, cliCommand });
   const filesPlan = scaffoldFiles.map((f) => {
     let exists = false;
     let absTarget = '';
