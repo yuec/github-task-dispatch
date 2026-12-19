@@ -67,6 +67,7 @@ import {
   ensureRepoGithubProject,
   importRepoItemsToProject,
   MISSING_PROJECT_SCOPE_HINT,
+  redactSensitiveText,
 } from '../shared/github-projects.mjs';
 import {
   checkGhAuth,
@@ -1675,7 +1676,9 @@ registerUiAction(
               },
               { timeoutMs: 10_000 }
             );
-            const items = db.listRepoItems({ repo: slug, limit: 250 });
+            const items = listRepoItemsForProjectSync(db, slug, {
+              includeClosed: Boolean(args.includeClosedProjectItems),
+            });
             let importResult = null;
             if (items.length > 0) {
               importResult = await importRepoItemsToProject({
@@ -1704,7 +1707,9 @@ registerUiAction(
             };
           }
         } catch (projErr) {
-          const msg = String(projErr?.stderr || projErr?.message || projErr || 'GitHub Project setup failed').trim();
+          const msg = redactSensitiveText(
+            String(projErr?.stderr || projErr?.message || projErr || 'GitHub Project setup failed')
+          ).trim();
           res.warnings.push(`已跳过 GitHub Projects 看板创建（${msg}；可执行 ${MISSING_PROJECT_SCOPE_HINT}）`);
           res.githubProjectResult = {
             ok: false,
@@ -1754,6 +1759,14 @@ registerUiAction(
     });
   }
 );
+
+function listRepoItemsForProjectSync(db, repoSlug, { includeClosed = false, maxClosed = 20 } = {}) {
+  const openItems = db.listRepoItems({ repo: repoSlug, state: 'open', limit: 250 });
+  if (!includeClosed) return openItems;
+  const closedLimit = Math.max(1, Math.min(100, Number(maxClosed) || 20));
+  const closedItems = db.listRepoItems({ repo: repoSlug, state: 'closed', limit: closedLimit });
+  return [...openItems, ...closedItems];
+}
 
 registerUiAction(
   'ui_setup_github_project',
@@ -1808,7 +1821,6 @@ registerUiAction(
         const latest = loadConfig();
         const { config: patched } = upsertRepo(latest, {
           repo: slug,
-          ...(existingRepo ? {} : { enabled: true }),
           githubProject: projectRes.project,
         });
         return saveConfig(patched);
@@ -1818,12 +1830,16 @@ registerUiAction(
 
     let importResult = null;
     if (args.syncItems !== false) {
-      let items = db.listRepoItems({ repo: slug, limit: 250 });
+      let items = listRepoItemsForProjectSync(db, slug, {
+        includeClosed: Boolean(args.includeClosed),
+      });
       if (items.length === 0) {
         const savedRepo = (savedCfg.repos || []).find((r) => r.repo === slug);
         if (savedRepo) {
           await syncRepo(db, savedRepo, { skipDetails: true }).catch(() => {});
-          items = db.listRepoItems({ repo: slug, limit: 250 });
+          items = listRepoItemsForProjectSync(db, slug, {
+            includeClosed: Boolean(args.includeClosed),
+          });
         }
       }
       importResult = await importRepoItemsToProject({

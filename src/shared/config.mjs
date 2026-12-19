@@ -477,29 +477,28 @@ export function saveConfig(cfg, configPath = getConfigPath()) {
 }
 
 export function upsertRepo(cfg, repoInput) {
-  const norm = normalizeRepoConfig(repoInput);
-  if (!norm) {
+  const initial = normalizeRepoConfig(repoInput);
+  if (!initial) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
   const next = normalizeConfig(cfg);
-  const idx = next.repos.findIndex((r) => r.repo === norm.repo || r.id === norm.id);
+  const idx = next.repos.findIndex((r) => r.repo === initial.repo || r.id === initial.id);
   if (idx >= 0) {
     const existing = next.repos[idx];
-    const hasExplicitProject =
-      repoInput &&
-      typeof repoInput === 'object' &&
-      Object.prototype.hasOwnProperty.call(repoInput, 'githubProject') &&
-      repoInput.githubProject !== undefined;
-    next.repos[idx] = {
+    const patch = pickDefinedFields(repoInput);
+    const hasExplicitProject = Object.prototype.hasOwnProperty.call(patch, 'githubProject');
+    const merged = normalizeRepoConfig({
       ...existing,
-      ...norm,
+      ...patch,
       id: existing.id,
-      githubProject: hasExplicitProject ? norm.githubProject : existing.githubProject,
-    };
-  } else {
-    next.repos.push(norm);
+      repo: existing.repo,
+      githubProject: hasExplicitProject ? patch.githubProject : existing.githubProject,
+    });
+    next.repos[idx] = merged;
+    return { config: next, repo: merged };
   }
-  return { config: next, repo: idx >= 0 ? next.repos[idx] : norm };
+  next.repos.push(initial);
+  return { config: next, repo: initial };
 }
 
 export function removeRepo(cfg, repoOrId) {

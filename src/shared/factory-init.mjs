@@ -18,6 +18,7 @@ import {
   ensureRepoGithubProject,
   importRepoItemsToProject,
   MISSING_PROJECT_SCOPE_HINT,
+  redactSensitiveText,
 } from './github-projects.mjs';
 import { listRepoLabels } from './github-sync.mjs';
 import { resolveGhBin } from './paths.mjs';
@@ -237,7 +238,7 @@ export function applyRepoPreset(
   nextCfg = upsertRepo(nextCfg, {
     repo: slug,
     localPath: resolvedLocalPath,
-    enabled: true,
+    ...(existingRepo ? {} : { enabled: true }),
   }).config;
 
   if (replaceExisting) {
@@ -1209,7 +1210,7 @@ export async function initFactoryRepository(
     nextCfg = upsertRepo(nextCfg, {
       repo: slug,
       localPath: effectiveLocalPath,
-      enabled: true,
+      ...(existingRepo ? {} : { enabled: true }),
     }).config;
     nextCfg = saveConfig(nextCfg, configPath);
   }
@@ -1259,7 +1260,9 @@ export async function initFactoryRepository(
         };
       }
     } catch (err) {
-      const msg = String(err?.stderr || err?.message || err || 'GitHub Project setup failed').trim();
+      const msg = redactSensitiveText(
+        String(err?.stderr || err?.message || err || 'GitHub Project setup failed')
+      ).trim();
       warnings.push(`已跳过 GitHub Projects 看板创建（${msg}；可执行 ${MISSING_PROJECT_SCOPE_HINT}）`);
       githubProjectResult = {
         ok: false,

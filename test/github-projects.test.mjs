@@ -165,6 +165,31 @@ test('config normalization backward-compatibly adds githubProject and upsertRepo
   assert.equal(afterPathUpdate.repo.githubProject.enabled, true);
   assert.equal(afterPathUpdate.repo.githubProject.number, 7);
   assert.equal(afterPathUpdate.repo.githubProject.statusOptionIds.Work, 'opt_work');
+
+  // Partial update with githubProject must preserve custom alias, localPath, factoryConfigPath, enabled=false, allowSelfWakeMarkers=false
+  const customCfg = normalizeConfig({
+    repos: [
+      {
+        repo: 'acme/demo',
+        alias: 'MyCustomAlias',
+        localPath: '/Users/dev/demo',
+        enabled: false,
+        factoryConfigPath: 'custom/factory.json',
+        allowSelfWakeMarkers: false,
+      },
+    ],
+  });
+  const afterProjectPatch = upsertRepo(customCfg, {
+    repo: 'acme/demo',
+    githubProject: { enabled: true, number: 5 },
+  });
+  assert.equal(afterProjectPatch.repo.alias, 'MyCustomAlias');
+  assert.equal(afterProjectPatch.repo.localPath, '/Users/dev/demo');
+  assert.equal(afterProjectPatch.repo.enabled, false);
+  assert.equal(afterProjectPatch.repo.factoryConfigPath, 'custom/factory.json');
+  assert.equal(afterProjectPatch.repo.allowSelfWakeMarkers, false);
+  assert.equal(afterProjectPatch.repo.githubProject.enabled, true);
+  assert.equal(afterProjectPatch.repo.githubProject.number, 5);
 });
 
 test('checkGhProjectScope parses JSON & text scopes, detects missing project scope, and redacts tokens', async () => {
@@ -606,6 +631,72 @@ test('initFactoryRepository optionally creates GitHub Project and degrades grace
     const savedRepo = loadConfig(env.cfgPath).repos.find((r) => r.repo === 'acme/demo');
     assert.equal(savedRepo.githubProject.enabled, true);
     assert.equal(savedRepo.githubProject.number, 42);
+
+    // 3. Re-running initFactoryRepository with createGithubProject=true on repo with custom settings preserves all fields
+    const customSeedCfg = normalizeConfig({
+      repos: [
+        {
+          repo: 'acme/demo',
+          alias: 'CustomDemoAlias',
+          localPath: repoDir,
+          enabled: false,
+          factoryConfigPath: 'custom/factory.json',
+          allowSelfWakeMarkers: false,
+        },
+      ],
+    });
+    saveConfig(customSeedCfg, env.cfgPath);
+    const preserveRes = await initFactoryRepository(loadConfig(env.cfgPath), {
+      repo: 'acme/demo',
+      localPath: repoDir,
+      authLogin: 'octocat',
+      syncLabels: false,
+      writeScaffold: false,
+      applySubscriptions: false,
+      createGithubProject: true,
+      configPath: env.cfgPath,
+      execFn: async (_bin, args) => {
+        if (args[0] === 'auth') {
+          return { stdout: JSON.stringify({ hosts: { 'github.com': [{ active: true, scopes: 'repo, project' }] } }) };
+        }
+        if (args[0] === 'project' && args[1] === 'list') {
+          return {
+            stdout: JSON.stringify({
+              projects: [{ id: 'PVT_42', number: 42, title: 'demo Task Dispatch', url: 'https://github.com/users/acme/projects/42' }],
+            }),
+          };
+        }
+        if (args[0] === 'project' && args[1] === 'link') return { stdout: '' };
+        if (args[0] === 'project' && args[1] === 'field-list') {
+          return {
+            stdout: JSON.stringify({
+              fields: [
+                {
+                  id: 'PVTSSF_status',
+                  name: 'Status',
+                  options: Object.values(STAGE_TO_STATUS_MAP).map((name, i) => ({ id: `opt_s_${i}`, name })),
+                },
+                {
+                  id: 'PVTSSF_prio',
+                  name: 'Priority',
+                  options: ['P0', 'P1', 'P2', 'P3'].map((name, i) => ({ id: `opt_p_${i}`, name })),
+                },
+              ],
+            }),
+          };
+        }
+        throw new Error(`Unexpected call: ${args.join(' ')}`);
+      },
+    });
+    assert.equal(preserveRes.githubProjectResult.ok, true);
+    const preservedRepo = loadConfig(env.cfgPath).repos.find((r) => r.repo === 'acme/demo');
+    assert.equal(preservedRepo.alias, 'CustomDemoAlias');
+    assert.equal(preservedRepo.localPath, repoDir);
+    assert.equal(preservedRepo.factoryConfigPath, 'custom/factory.json');
+    assert.equal(preservedRepo.enabled, false);
+    assert.equal(preservedRepo.allowSelfWakeMarkers, false);
+    assert.equal(preservedRepo.githubProject.enabled, true);
+    assert.equal(preservedRepo.githubProject.number, 42);
   } finally {
     env.cleanup();
   }
@@ -788,6 +879,101 @@ test('MCP server keeps strictly 5 tools (<=30 chars) and handles ui_init_factory
       loggedCalls.some((a) => (a[0] === 'issue' || a[0] === 'pr') && a[1] === 'edit'),
       false
     );
+
+    // 4. Custom repo fields (alias, localPath, factoryConfigPath, enabled=false, allowSelfWakeMarkers=false)
+    //    are preserved across both ui_init_factory(createGithubProject: true) and ui_setup_github_project,
+    //    and closed P0 items do not crowd out open P2 items.
+    const customRepoDir = path.join(env.dir, 'acme-custom');
+    initGitRepo(customRepoDir, 'https://github.com/acme/custom.git');
+    const customCfg = normalizeConfig({
+      repos: [
+        {
+          repo: 'acme/custom',
+          alias: 'CustomBoardAlias',
+          localPath: customRepoDir,
+          enabled: false,
+          factoryConfigPath: 'custom/factory.json',
+          allowSelfWakeMarkers: false,
+        },
+      ],
+    });
+    saveConfig(customCfg, env.cfgPath);
+
+    const db2 = new DispatchDb(env.dbPath);
+    for (let i = 1; i <= 5; i += 1) {
+      db2.upsertRepoItem({
+        repo: 'acme/custom',
+        number: i,
+        kind: 'issue',
+        title: `Closed P0 #${i}`,
+        state: 'closed',
+        labels: ['stage:done', 'P0'],
+        stage: 'stage:done',
+        priority: 'P0',
+        priority_rank: 0,
+        html_url: `https://github.com/acme/custom/issues/${i}`,
+        updated_at_ms: Date.now() - i * 1000,
+      });
+    }
+    db2.upsertRepoItem({
+      repo: 'acme/custom',
+      number: 202,
+      kind: 'issue',
+      title: 'Open P2 task',
+      state: 'open',
+      labels: ['stage:work', 'P2'],
+      stage: 'stage:work',
+      priority: 'P2',
+      priority_rank: 2,
+      html_url: 'https://github.com/acme/custom/issues/202',
+      updated_at_ms: Date.now(),
+    });
+    db2.close();
+
+    const initCustomRes = await client.rpc(6, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_init_factory',
+        params: {
+          repo: 'acme/custom',
+          localPath: customRepoDir,
+          syncLabels: false,
+          writeScaffold: false,
+          applySubscriptions: false,
+          createGithubProject: true,
+        },
+      },
+    });
+    assert.equal(initCustomRes.result?.isError, undefined);
+    const initCustomPayload = initCustomRes.result?.structuredContent?.initResult;
+    assert.equal(initCustomPayload?.githubProjectResult?.ok, true);
+    assert.equal(initCustomPayload?.githubProjectResult?.importResult?.syncedCount, 1);
+    assert.equal(initCustomPayload?.githubProjectResult?.importResult?.results?.[0]?.number, 202);
+
+    const afterInitCustom = loadConfig(env.cfgPath).repos.find((r) => r.repo === 'acme/custom');
+    assert.equal(afterInitCustom?.alias, 'CustomBoardAlias');
+    assert.equal(afterInitCustom?.localPath, customRepoDir);
+    assert.equal(afterInitCustom?.factoryConfigPath, 'custom/factory.json');
+    assert.equal(afterInitCustom?.enabled, false);
+    assert.equal(afterInitCustom?.allowSelfWakeMarkers, false);
+    assert.equal(afterInitCustom?.githubProject?.number, 88);
+
+    const setupCustomRes = await client.rpc(7, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_setup_github_project',
+        params: { repo: 'acme/custom' },
+      },
+    });
+    assert.equal(setupCustomRes.result?.structuredContent?.ok, true);
+    assert.equal(setupCustomRes.result?.structuredContent?.importResult?.syncedCount, 1);
+    const afterSetupCustom = loadConfig(env.cfgPath).repos.find((r) => r.repo === 'acme/custom');
+    assert.equal(afterSetupCustom?.alias, 'CustomBoardAlias');
+    assert.equal(afterSetupCustom?.localPath, customRepoDir);
+    assert.equal(afterSetupCustom?.factoryConfigPath, 'custom/factory.json');
+    assert.equal(afterSetupCustom?.enabled, false);
+    assert.equal(afterSetupCustom?.allowSelfWakeMarkers, false);
+    assert.equal(afterSetupCustom?.githubProject?.number, 88);
   } finally {
     await client.close();
     env.cleanup();
