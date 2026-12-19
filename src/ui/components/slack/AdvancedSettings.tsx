@@ -282,18 +282,19 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
       {ctl.selectedAccount?.appId && (
         <>
           <Separator />
-          <a
-            href={`https://api.slack.com/apps/${ctl.selectedAccount.appId}/oauth`}
-            target="_blank"
-            rel="noreferrer"
-            onClick={(e) =>
-              ctl.openHref(e, `https://api.slack.com/apps/${ctl.selectedAccount!.appId}/oauth`)
-            }
-            className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-primary hover:underline"
-          >
-            <span>打开 Slack App 后台</span>
-            <ExternalLink className="h-3 w-3" />
-          </a>
+          <Button variant="link" size="inline" asChild>
+            <a
+              href={`https://api.slack.com/apps/${ctl.selectedAccount.appId}/oauth`}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) =>
+                ctl.openHref(e, `https://api.slack.com/apps/${ctl.selectedAccount!.appId}/oauth`)
+              }
+            >
+              <span>打开 Slack App 后台</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </Button>
         </>
       )}
     </div>

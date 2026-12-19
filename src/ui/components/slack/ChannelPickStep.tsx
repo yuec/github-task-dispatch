@@ -264,12 +264,15 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                 if (!uid) return null;
                 const checked = ctl.selectedInviteUserIds.includes(uid);
                 const label = String(u.display_name || u.real_name || u.name || uid).trim();
+                const checkboxId = `slack-invite-user-${uid}`;
                 return (
-                  <label
+                  <Label
                     key={uid}
-                    className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-muted/50"
+                    htmlFor={checkboxId}
+                    className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] font-normal hover:bg-muted/50"
                   >
                     <Checkbox
+                      id={checkboxId}
                       checked={checked}
                       onCheckedChange={(nextChecked) => {
                         ctl.setSelectedInviteUserIds((prev) =>
@@ -284,7 +287,7 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
                     <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground">
                       {uid}
                     </span>
-                  </label>
+                  </Label>
                 );
               })}
             </div>
@@ -497,34 +500,37 @@ export function ChannelPickStep({ ctl }: ChannelPickStepProps) {
 
       {/* 4. Non-member row */}
       {!ctl.showManualChannel && ctl.selectedTargetObj && !ctl.selectedTargetObj.isMember && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-2 text-[11px] text-amber-700 dark:text-amber-300">
-          <span className="min-w-0 flex-1">
-            {ctl.selectedTargetObj.kind === 'private_channel'
-              ? `私有频道 #${ctl.selectedTargetObj.name} 需在 Slack 内邀请 Bot`
-              : `Bot 尚未加入公开频道 #${ctl.selectedTargetObj.name}`}
-          </span>
-          {ctl.selectedTargetObj.kind === 'private_channel' ? (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              onClick={() => void ctl.handleCopyInvite(ctl.selectedAccount?.accountName || 'Control')}
-            >
-              <Copy className="h-3 w-3" />
-              <span>{ctl.copiedInvite ? '已复制' : '复制 /invite 命令'}</span>
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              size="xs"
-              disabled={ctl.joiningChannel || ctl.loadingTargets}
-              onClick={() => void ctl.handleJoinChannel()}
-            >
-              <UserPlus className="h-3 w-3" />
-              <span>{ctl.joiningChannel ? '加入中...' : '让 Bot 加入'}</span>
-            </Button>
-          )}
-        </div>
+        <Alert variant="warning">
+          <ShieldAlert />
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span className="min-w-0 flex-1">
+              {ctl.selectedTargetObj.kind === 'private_channel'
+                ? `私有频道 #${ctl.selectedTargetObj.name} 需在 Slack 内邀请 Bot`
+                : `Bot 尚未加入公开频道 #${ctl.selectedTargetObj.name}`}
+            </span>
+            {ctl.selectedTargetObj.kind === 'private_channel' ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void ctl.handleCopyInvite(ctl.selectedAccount?.accountName || 'Control')}
+              >
+                <Copy className="h-3 w-3" />
+                <span>{ctl.copiedInvite ? '已复制' : '复制 /invite 命令'}</span>
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="xs"
+                disabled={ctl.joiningChannel || ctl.loadingTargets}
+                onClick={() => void ctl.handleJoinChannel()}
+              >
+                <UserPlus className="h-3 w-3" />
+                <span>{ctl.joiningChannel ? '加入中...' : '让 Bot 加入'}</span>
+              </Button>
+            )}
+          </AlertDescription>
+        </Alert>
       )}
 
       {/* 5. Missing scope warning & inline scope upgrade */}

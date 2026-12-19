@@ -1,10 +1,15 @@
 import * as React from 'react';
 import { AlertCircle, CheckCircle2, ShieldAlert } from 'lucide-react';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { BotIdentityCard } from './BotIdentityCard';
-import { RefreshTokenRecoveryCard, ScopeFixControls } from './IssueRow';
+import {
+  openManualAppNotFoundFallback,
+  openManualFactoryFallback,
+  RefreshTokenRecoveryCard,
+  ScopeFixControls,
+} from './IssueRow';
 import type { SlackSettingsRow } from './types';
 import type { SlackChannelController } from './useSlackChannelController';
 
@@ -46,20 +51,11 @@ export function PermissionsUpgradeView({
     : missingList;
 
   const openManualFallback = () => {
-    ctl.setUpgradeFactoryReauth(null);
-    ctl.setInlineRefreshTokenError('');
-    ctl.setUpgradeManualApp({
+    openManualFactoryFallback(ctl, {
       appId: fallbackAppId,
-      installPageUrl:
-        fallbackInstallUrl || ctl.onboarding?.configTokensUrl || 'https://api.slack.com/apps',
-      factoryMissing: true,
-      manualReason: 'factory_expired',
+      installPageUrl: fallbackInstallUrl,
       addedScopes: fallbackScopes,
     });
-    ctl.setUpgradeBotTokenInput('');
-    if (fallbackInstallUrl) {
-      ctl.openExternalUrl(fallbackInstallUrl);
-    }
   };
 
   const hasScopeSection =
@@ -142,20 +138,9 @@ export function PermissionsUpgradeView({
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => {
-                  const missing = ctl.upgradeAppMissing!;
-                  ctl.setUpgradeAppMissing(null);
-                  ctl.setUpgradeManualApp({
-                    appId: '',
-                    installPageUrl: 'https://api.slack.com/apps',
-                    factoryMissing: true,
-                    manualReason: 'app_not_found',
-                    fromAppNotFound: true,
-                    addedScopes: missing.addedScopes,
-                  });
-                  ctl.setUpgradeBotTokenInput('');
-                  ctl.setUpgradeAppTokenInput?.('');
-                }}
+                onClick={() =>
+                  openManualAppNotFoundFallback(ctl, ctl.upgradeAppMissing!.addedScopes)
+                }
               >
                 手动粘贴新 Bot Token
               </Button>
@@ -192,35 +177,37 @@ export function PermissionsUpgradeView({
       {hasScopeSection && (
         <>
           {missingList.length > 0 ? (
-            <div className="space-y-2 rounded-lg border border-amber-500/35 bg-amber-500/5 p-3">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                <span>当前缺少以下 Slack 权限</span>
+            <Alert variant="warning">
+              <ShieldAlert />
+              <div className="min-w-0 flex-1 space-y-2">
+                <AlertTitle>当前缺少以下 Slack 权限</AlertTitle>
+                <AlertDescription className="space-y-2 opacity-100">
+                  <div className="text-[11px] text-muted-foreground">受影响功能：{usesText}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {missingList.map((scope) => (
+                      <Badge
+                        key={scope}
+                        variant="outline"
+                        className="bg-background font-mono text-[10px]"
+                      >
+                        {scope}
+                      </Badge>
+                    ))}
+                  </div>
+                </AlertDescription>
               </div>
-              <div className="text-[11px] text-muted-foreground">受影响功能：{usesText}</div>
-              <div className="flex flex-wrap gap-1.5 pt-0.5">
-                {missingList.map((scope) => (
-                  <Badge
-                    key={scope}
-                    variant="outline"
-                    className="bg-background font-mono text-[10px]"
-                  >
-                    {scope}
-                  </Badge>
-                ))}
-              </div>
-            </div>
+            </Alert>
           ) : (
             hasUnknownScopes && (
-              <div className="space-y-1.5 rounded-lg border border-amber-500/35 bg-amber-500/5 p-3">
-                <div className="flex items-center gap-1.5 font-medium text-foreground">
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span>权限状态未知（未记录当前 Scopes）</span>
+              <Alert variant="warning">
+                <ShieldAlert />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <AlertTitle>权限状态未知（未记录当前 Scopes）</AlertTitle>
+                  <AlertDescription className="text-muted-foreground opacity-100">
+                    当前 Bot 凭证未记录已授权的权限列表，可直接点击下方按钮核对并补齐所需权限（{usesText}）。
+                  </AlertDescription>
                 </div>
-                <div className="text-[11px] text-muted-foreground">
-                  当前 Bot 凭证未记录已授权的权限列表，可直接点击下方按钮核对并补齐所需权限（{usesText}）。
-                </div>
-              </div>
+              </Alert>
             )
           )}
 

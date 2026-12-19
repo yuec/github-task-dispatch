@@ -28,7 +28,7 @@ import type {
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction } from '@/lib/status';
-import { cn } from '@/lib/utils';
+import { cn, copyTextToClipboard } from '@/lib/utils';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -36,7 +36,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty';
-import { Textarea } from '@/components/ui/input';
+import { Input, Textarea } from '@/components/ui/input';
 import { Item, ItemContent, ItemGroup } from '@/components/ui/item';
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -165,7 +165,7 @@ export function ChannelMessageRow({
 
   const handleCopyPath = async (fileId: string, localPath: string) => {
     try {
-      await navigator.clipboard?.writeText(localPath);
+      await copyTextToClipboard(localPath);
       setCopiedFileId(fileId);
       setTimeout(() => setCopiedFileId((prev) => (prev === fileId ? '' : prev)), 1800);
       toast({ title: '已复制本地路径', description: localPath });
@@ -224,14 +224,28 @@ export function ChannelMessageRow({
           </span>
           {inboxMeta && (
             <>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Badge variant="outline" className={cn('h-4 px-1.5 text-[10px]', inboxMeta.tone)}>
-                    {inboxMeta.label}
-                  </Badge>
-                </TooltipTrigger>
-                {message.inboxError && <TooltipContent>{message.inboxError}</TooltipContent>}
-              </Tooltip>
+              {message.inboxError ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Badge
+                      variant="outline"
+                      tabIndex={0}
+                      aria-label={`${inboxMeta.label}: ${message.inboxError}`}
+                      className={cn(
+                        'h-4 cursor-help px-1.5 text-[10px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
+                        inboxMeta.tone
+                      )}
+                    >
+                      {inboxMeta.label}
+                    </Badge>
+                  </TooltipTrigger>
+                  <TooltipContent>{message.inboxError}</TooltipContent>
+                </Tooltip>
+              ) : (
+                <Badge variant="outline" className={cn('h-4 px-1.5 text-[10px]', inboxMeta.tone)}>
+                  {inboxMeta.label}
+                </Badge>
+              )}
               {message.inboxStatus === 'waiting_target' &&
                 (onBindSubscription || onOpenActivity) && (
                   <Button
@@ -568,6 +582,7 @@ export function ChannelComposer({
   const [pendingFiles, setPendingFiles] = React.useState<PendingOutgoingFile[]>([]);
   const [linkedIssue, setLinkedIssue] = React.useState<TaskItem | null>(null);
   const [issuePickerOpen, setIssuePickerOpen] = React.useState(false);
+  const [issuePickerQuery, setIssuePickerQuery] = React.useState('');
   const [missingScopeError, setMissingScopeError] = React.useState('');
   const [sendError, setSendError] = React.useState('');
   const [dragOver, setDragOver] = React.useState(false);
@@ -590,6 +605,17 @@ export function ChannelComposer({
       }
     };
   }, []);
+
+  const filteredOpenTasks = React.useMemo(() => {
+    const q = issuePickerQuery.trim().toLowerCase();
+    if (!q) return openTasks;
+    return openTasks.filter(
+      (t) =>
+        String(t.number).includes(q) ||
+        `#${t.number}`.includes(q) ||
+        (t.title || '').toLowerCase().includes(q)
+    );
+  }, [openTasks, issuePickerQuery]);
 
   const missingFilesWriteScope = Boolean(
     scopeGap?.missing?.includes('files:write') && pendingFiles.length > 0
@@ -851,10 +877,12 @@ export function ChannelComposer({
         });
       }
     } catch (err: any) {
+      const errText = String(err?.message || 'Slack 消息发送失败');
+      setSendError(errText);
       toast({
         variant: 'destructive',
         title: '发送失败',
-        description: err?.message || 'Slack 消息发送失败',
+        description: errText,
       });
     } finally {
       setSending(false);
@@ -912,20 +940,32 @@ export function ChannelComposer({
           <AlertCircle />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span className="min-w-0 flex-1">{sendError}</span>
-            {onOpenChannelSettings &&
-              (() => {
-                const action = getConnectionRecoveryAction(sendError);
-                return action.isRecoverable ? (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    onClick={() => onOpenChannelSettings(action.focus)}
-                  >
-                    {action.label}
-                  </Button>
-                ) : null;
-              })()}
+            <div className="flex shrink-0 items-center gap-1">
+              {onOpenChannelSettings &&
+                (() => {
+                  const action = getConnectionRecoveryAction(sendError);
+                  return action.isRecoverable ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onOpenChannelSettings(action.focus)}
+                    >
+                      {action.label}
+                    </Button>
+                  ) : null;
+                })()}
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={sending || (!text.trim() && pendingFiles.length === 0)}
+                onClick={() => void handleSend()}
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>重试</span>
+              </Button>
+            </div>
           </AlertDescription>
         </Alert>
       )}
@@ -968,10 +1008,16 @@ export function ChannelComposer({
       )}
 
       {!threadId && linkedIssue && (
-        <div className="mb-2 flex items-center gap-1.5">
-          <Badge variant="outline" className="gap-1 border-primary/30 bg-primary/8 text-[11px] text-primary">
-            <Hash className="h-3 w-3" />
-            <span>
+        <div className="mb-2 flex min-w-0 items-center gap-1.5">
+          <Badge
+            variant="outline"
+            className="max-w-full min-w-0 gap-1 border-primary/30 bg-primary/8 text-[11px] text-primary"
+          >
+            <Hash className="h-3 w-3 shrink-0" />
+            <span
+              className="min-w-0 truncate"
+              title={`关联任务 #${linkedIssue.number} ${linkedIssue.title}`}
+            >
               关联任务 #{linkedIssue.number} {linkedIssue.title}
             </span>
             <Button
@@ -979,7 +1025,7 @@ export function ChannelComposer({
               variant="ghost"
               size="icon-xs"
               onClick={() => setLinkedIssue(null)}
-              className="ml-0.5 h-3.5 w-3.5 text-primary hover:bg-primary/15 hover:text-primary"
+              className="ml-0.5 h-3.5 w-3.5 shrink-0 text-primary hover:bg-primary/15 hover:text-primary"
               aria-label="取消关联任务"
             >
               <X className="h-2.5 w-2.5" />
@@ -1116,7 +1162,13 @@ export function ChannelComposer({
                 </Tooltip>
 
                 {!threadId && openTasks.length > 0 && (
-                  <Popover open={issuePickerOpen} onOpenChange={setIssuePickerOpen}>
+                  <Popover
+                    open={issuePickerOpen}
+                    onOpenChange={(nextOpen) => {
+                      setIssuePickerOpen(nextOpen);
+                      if (!nextOpen) setIssuePickerQuery('');
+                    }}
+                  >
                     <PopoverTrigger asChild>
                       <Button
                         type="button"
@@ -1128,28 +1180,47 @@ export function ChannelComposer({
                         <Hash className="h-3.5 w-3.5" />
                       </Button>
                     </PopoverTrigger>
-                    <PopoverContent side="top" align="start" className="w-64 p-1">
-                      <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
+                    <PopoverContent side="top" align="start" className="w-64 p-1.5">
+                      <div className="px-1.5 py-1 text-[10px] font-medium text-muted-foreground">
                         发送并关联到 GitHub Issue/PR
                       </div>
+                      <Input
+                        value={issuePickerQuery}
+                        onChange={(e) => setIssuePickerQuery(e.target.value)}
+                        placeholder="搜索 #编号或标题..."
+                        aria-label="搜索关联任务"
+                        className="mb-1 h-7 text-[11px]"
+                      />
                       <div className="max-h-48 space-y-0.5 overflow-y-auto">
-                        {openTasks.slice(0, 20).map((t) => (
-                          <button
-                            key={`${t.repo}#${t.number}`}
-                            type="button"
-                            onClick={() => {
-                              setLinkedIssue(t);
-                              setIssuePickerOpen(false);
-                            }}
-                            className="flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 text-left text-[11px] hover:bg-muted"
-                          >
-                            <span className="shrink-0 font-mono text-muted-foreground">
-                              #{t.number}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate">{t.title}</span>
-                          </button>
-                        ))}
+                        {filteredOpenTasks.length === 0 ? (
+                          <div className="px-2 py-2 text-center text-[11px] text-muted-foreground">
+                            没有匹配的开放任务
+                          </div>
+                        ) : (
+                          filteredOpenTasks.slice(0, 20).map((t) => (
+                            <button
+                              key={`${t.repo}#${t.number}`}
+                              type="button"
+                              onClick={() => {
+                                setLinkedIssue(t);
+                                setIssuePickerOpen(false);
+                                setIssuePickerQuery('');
+                              }}
+                              className="flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 text-left text-[11px] hover:bg-muted"
+                            >
+                              <span className="shrink-0 font-mono text-muted-foreground">
+                                #{t.number}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate">{t.title}</span>
+                            </button>
+                          ))
+                        )}
                       </div>
+                      {filteredOpenTasks.length > 20 && (
+                        <div className="mt-1 border-t border-border px-1.5 pt-1 text-[10px] text-muted-foreground">
+                          仅显示前 20 条（共 {filteredOpenTasks.length} 条），请输入关键词缩小范围
+                        </div>
+                      )}
                     </PopoverContent>
                   </Popover>
                 )}
@@ -1382,23 +1453,58 @@ export function ChannelThreadSheet({
       setLoading(false);
       return;
     }
+    let cancelled = false;
+    let initialDone = false;
     const threadKey = `${subscriptionId}::${channelId}::${threadId}`;
     setLoading(true);
 
-    void fetchThread(false).then((list) => {
-      if (list && list.length <= 1 && initialSyncedRef.current !== threadKey) {
-        initialSyncedRef.current = threadKey;
-        void fetchThread(true);
+    const runInitialOrPoll = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!initialDone) {
+        initialDone = true;
+        void fetchThread(false).then((list) => {
+          if (
+            !cancelled &&
+            list &&
+            list.length <= 1 &&
+            initialSyncedRef.current !== threadKey
+          ) {
+            initialSyncedRef.current = threadKey;
+            void fetchThread(true);
+          }
+          if (!cancelled) {
+            requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ block: 'end' }));
+          }
+        });
+        return;
       }
-      requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ block: 'end' }));
-    });
+      void fetchThread(false);
+    };
+
+    runInitialOrPoll();
 
     const timer = setInterval(() => {
-      void fetchThread(false);
+      runInitialOrPoll();
     }, 3000);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        runInitialOrPoll();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     return () => {
+      cancelled = true;
       threadGenRef.current += 1;
       clearInterval(timer);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, [open, subscriptionId, channelId, threadId, fetchThread]);
 
