@@ -66,9 +66,12 @@ export function ConnectRepoView({
     ? repos.find((r) => r.repo.toLowerCase() === trimmedQuery.toLowerCase()) || null
     : null;
   const manualAlready = Boolean(manualMatched);
+  const workspaceSlug = workspaceContext?.repo || '';
+  const workspaceSlugLower = workspaceSlug.toLowerCase();
   const manualInList =
     isManualSlug &&
-    ghRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase());
+    (ghRepos.some((r) => r.nameWithOwner.toLowerCase() === trimmedQuery.toLowerCase()) ||
+      Boolean(workspaceSlugLower && trimmedQuery.toLowerCase() === workspaceSlugLower));
   const showManualRow = isManualSlug && !manualInList && (!manualAlready || Boolean(onLinkExistingRepo));
 
   const filtered = React.useMemo(() => {
@@ -79,8 +82,6 @@ export function ConnectRepoView({
     });
   }, [ghRepos, trimmedQuery]);
 
-  const workspaceSlug = workspaceContext?.repo || '';
-  const workspaceSlugLower = workspaceSlug.toLowerCase();
   const synthesizedWorkspaceItem: GithubRepoSummary | null = workspaceSlug
     ? ghRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
         nameWithOwner: workspaceSlug,

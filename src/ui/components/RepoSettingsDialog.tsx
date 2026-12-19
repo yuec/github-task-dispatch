@@ -12,7 +12,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { AppState, RepoConfig, SubscriptionConfig } from '@/types';
-import { getRepoModeBadge, isFactoryConfiguredSubs } from '@/lib/utils';
+import { copyTextToClipboard, getRepoModeBadge, isFactoryConfiguredSubs } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -165,10 +165,19 @@ export function RepoSettingsDialog({
       const res = await callUiTool('ui_sync_repo_labels', { repo: repoConfig.repo });
       if (res?.state) onStateUpdated(res.state);
       const r = res?.labelSyncResult;
-      if (r?.failedCount > 0 && r?.syncedCount === 0) {
-        const msg = r.failed?.[0]?.error || '同步 GitHub 标签失败';
+      if (r?.failedCount > 0) {
+        const firstErr = r.failed?.[0]?.error || '同步 GitHub 标签失败';
+        const syncedCount = Number(r?.syncedCount ?? r?.created?.length ?? 0);
+        const hasPartial = syncedCount > 0;
+        const msg = hasPartial
+          ? `已同步 ${syncedCount} 个标签，${r.failedCount} 个失败：${firstErr}`
+          : firstErr;
         setErrorMsg(msg);
-        toast({ variant: 'destructive', title: '同步标签失败', description: msg });
+        toast({
+          variant: 'destructive',
+          title: hasPartial ? `同步标签部分失败（${r.failedCount} 个失败）` : '同步标签失败',
+          description: msg,
+        });
       } else if (r?.created?.length > 0) {
         toast({
           title: `已补齐 ${r.created.length} 个缺失标签`,
@@ -245,7 +254,7 @@ export function RepoSettingsDialog({
   const handleCopyWorkflow = async () => {
     if (!workflowTemplate?.yaml) return;
     try {
-      await navigator.clipboard.writeText(workflowTemplate.yaml);
+      await copyTextToClipboard(workflowTemplate.yaml);
       setCopiedWorkflow(true);
       setTimeout(() => setCopiedWorkflow(false), 1800);
       toast('已复制 Workflow YAML 到剪贴板');
@@ -292,7 +301,7 @@ export function RepoSettingsDialog({
                     if (errorMsg) setErrorMsg('');
                   }}
                   placeholder="未记录本地路径，可输入或选择目录"
-                  className="font-mono text-[11px]"
+                  className="min-w-0 flex-1 font-mono text-[11px]"
                 />
                 <Button
                   type="button"
@@ -321,7 +330,7 @@ export function RepoSettingsDialog({
 
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
-              <div className="space-y-0.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="font-medium">Factory v3 流水线</div>
                 <div className="text-[11px] text-muted-foreground">
                   同步 23 个标准标签或生成本地 factory/ 脚手架
@@ -343,7 +352,7 @@ export function RepoSettingsDialog({
             </div>
 
             <div className="flex items-center justify-between gap-3 rounded-lg border border-border p-3">
-              <div className="space-y-0.5">
+              <div className="min-w-0 flex-1 space-y-0.5">
                 <div className="font-medium">极简模式 (Coder + Reviewer)</div>
                 <div className="text-[11px] text-muted-foreground">
                   无需标签流转，双角色直接承接全部开放 Issue 与 PR
@@ -463,7 +472,7 @@ export function RepoSettingsDialog({
           <Separator />
 
           <div className="flex items-center justify-between gap-3 rounded-lg border border-destructive/30 p-3">
-            <div className="space-y-0.5">
+            <div className="min-w-0 flex-1 space-y-0.5">
               <div className="font-medium text-destructive">危险操作</div>
               <div className="text-[11px] text-muted-foreground">
                 仅移除插件内的配置和本地缓存，不改动 GitHub 仓库。
