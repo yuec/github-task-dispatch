@@ -847,6 +847,7 @@ export async function runCli(
       const csvFiles = getCsvArray(flags, 'files') || [];
       const filePaths = [...singleFiles, ...csvFiles];
       const explicitRepo = getStrFlag(flags, 'repo') || '';
+      const hasIssuesFlag = flags.issues !== undefined || flags['issue-numbers'] !== undefined;
       const issueNumbers = parseIssueNumbersFlags(flags, { required: false });
       const primaryIssue = issueNumbers[0] ?? null;
       const dryRun = Boolean(flags['dry-run']);
@@ -863,7 +864,7 @@ export async function runCli(
       });
 
       if (issueNumbers.length > 0) {
-        if (!dryRun && data?.ok) {
+        if (!dryRun && data?.ok && issueNumbers.length > 1) {
           const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
           const resolvedRepo =
             data.repo ||
@@ -872,8 +873,9 @@ export async function runCli(
           const anchorThreadId = String(
             data.anchoredThreadId || data.threadId || data.messageId || ''
           ).trim();
-          if (!data.pending && resolvedRepo && anchorThreadId && data.channelId && sub) {
-            for (const num of issueNumbers) {
+          const extraIssues = issueNumbers.slice(1);
+          if (resolvedRepo && anchorThreadId && data.channelId && sub) {
+            for (const num of extraIssues) {
               db.upsertTaskChannelThread({
                 repo: resolvedRepo,
                 number: num,
@@ -886,7 +888,6 @@ export async function runCli(
           } else if (
             data.pending &&
             !anchorThreadId &&
-            issueNumbers.length > 1 &&
             resolvedRepo &&
             data.channelId &&
             sub
@@ -897,7 +898,7 @@ export async function runCli(
             if (fileIds.length > 0) {
               const existingPending = db.getKv('pending_thread_anchors', []);
               const list = Array.isArray(existingPending) ? [...existingPending] : [];
-              for (const num of issueNumbers.slice(1)) {
+              for (const num of extraIssues) {
                 list.push({
                   repo: resolvedRepo,
                   number: num,
@@ -912,10 +913,12 @@ export async function runCli(
             }
           }
         }
-        data = {
-          ...data,
-          anchoredIssues: issueNumbers,
-        };
+        if (hasIssuesFlag || issueNumbers.length > 1) {
+          data = {
+            ...data,
+            anchoredIssues: issueNumbers,
+          };
+        }
       }
       break;
     }

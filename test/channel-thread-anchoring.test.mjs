@@ -710,3 +710,208 @@ test('CLI channel send --issues and channel anchor batch-write task_channel_thre
     env.cleanup();
   }
 });
+
+test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and pending --issues with --thread anchors all issues', () => {
+  const env = makeTempEnv('gtd-cli-pr-inherit-');
+  const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-upload-'));
+  try {
+    const { cfg, sub } = buildBaseSetup(env);
+    saveConfig(cfg, env.cfgPath);
+
+    const parentThreadTs = '1700000017.000100';
+    env.db.upsertRepoItem({
+      repo: 'acme/app',
+      number: 17,
+      kind: 'issue',
+      state: 'open',
+      title: 'Parent issue',
+      stage: 'stage:work',
+      labels: ['stage:work'],
+      updated_at_iso: '2026-12-19T01:00:00Z',
+      updated_at_ms: 1000,
+    });
+    env.db.upsertRepoItem({
+      repo: 'acme/app',
+      number: 22,
+      kind: 'pr',
+      state: 'open',
+      title: 'PR linked to parent issue',
+      body: 'Closes #17',
+      stage: 'stage:judge',
+      labels: ['stage:judge'],
+      updated_at_iso: '2026-12-19T01:05:00Z',
+      updated_at_ms: 2000,
+    });
+    env.db.upsertTaskChannelThread({
+      repo: 'acme/app',
+      number: 17,
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL_1',
+      threadId: parentThreadTs,
+    });
+    env.db.close();
+
+    const postLogPath = path.join(env.dir, 'posts.jsonl');
+    const preloadPath = path.join(env.dir, 'fetch-preload.mjs');
+    const sampleFilePath = path.join(uploadDir, 'note.txt');
+    fs.writeFileSync(sampleFilePath, 'attachment body');
+    fs.writeFileSync(
+      preloadPath,
+      `
+      import fs from 'node:fs';
+      let n = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        if (u.includes('chat.postMessage')) {
+          n += 1;
+          const body = JSON.parse(String(init.body || '{}'));
+          fs.appendFileSync(${JSON.stringify(postLogPath)}, JSON.stringify(body) + '\\n');
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              ok: true,
+              channel: body.channel,
+              ts: '170000095' + n + '.000100',
+              message: { thread_ts: body.thread_ts || '' },
+            }),
+          };
+        }
+        if (u.includes('files.getUploadURLExternal')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({
+              ok: true,
+              upload_url: 'https://files.slack.com/upload/v1/mock',
+              file_id: 'F_PENDING_1',
+            }),
+          };
+        }
+        if (u.includes('files.slack.com/upload/v1/mock')) {
+          return { ok: true, status: 200, headers: new Headers(), text: async () => 'OK' };
+        }
+        if (u.includes('files.completeUploadExternal')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({ ok: true, files: [{ id: 'F_PENDING_1', title: 'note.txt' }] }),
+          };
+        }
+        if (u.includes('files.info')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: async () => ({ ok: false, error: 'missing_scope' }),
+          };
+        }
+        throw new Error('Unexpected fetch: ' + url);
+      };
+      `
+    );
+
+    const runBin = (args) =>
+      execFileSync(process.execPath, [BIN_PATH, ...args], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+          NODE_OPTIONS: `--import=${preloadPath}`,
+        },
+      });
+
+    // 1. CLI channel send --issue 22 inherits Issue #17's thread without hijacking task_channel_threads
+    const prReplyOut = JSON.parse(
+      runBin([
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--repo',
+        'acme/app',
+        '--issue',
+        '22',
+        '--text',
+        'Reply for PR #22',
+      ])
+    );
+    assert.equal(prReplyOut.ok, true);
+    assert.equal(prReplyOut.threadId, parentThreadTs);
+    assert.equal(prReplyOut.anchoredThreadId, parentThreadTs);
+    assert.equal('anchoredIssues' in prReplyOut, false);
+
+    const posts = fs.readFileSync(postLogPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].thread_ts, parentThreadTs);
+
+    const checkDb1 = new DispatchDb(env.dbPath);
+    try {
+      assert.equal(
+        checkDb1.getTaskChannelThread({
+          repo: 'acme/app',
+          number: 22,
+          subscriptionId: sub.id,
+        }),
+        null
+      );
+      assert.equal(
+        checkDb1.getTaskByChannelThread({
+          subscriptionId: sub.id,
+          provider: 'slack',
+          channelId: 'C_CTRL_1',
+          threadId: parentThreadTs,
+        })?.number,
+        17
+      );
+    } finally {
+      checkDb1.close();
+    }
+
+    // 2. Pending file upload with explicit --thread and --issues still anchors all issues
+    const pendingOut = JSON.parse(
+      runBin([
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--repo',
+        'acme/app',
+        '--issues',
+        '30,31',
+        '--thread',
+        parentThreadTs,
+        '--file',
+        sampleFilePath,
+        '--text',
+        'Pending upload for #30 and #31',
+      ])
+    );
+    assert.equal(pendingOut.ok, true);
+    assert.equal(pendingOut.pending, true);
+    assert.equal(pendingOut.anchoredThreadId, parentThreadTs);
+    assert.deepEqual(pendingOut.anchoredIssues, [30, 31]);
+
+    const checkDb2 = new DispatchDb(env.dbPath);
+    try {
+      for (const num of [30, 31]) {
+        const row = checkDb2.getTaskChannelThread({
+          repo: 'acme/app',
+          number: num,
+          subscriptionId: sub.id,
+        });
+        assert.equal(row?.channel_id, 'C_CTRL_1');
+        assert.equal(row?.thread_id, parentThreadTs);
+      }
+    } finally {
+      checkDb2.close();
+    }
+  } finally {
+    fs.rmSync(uploadDir, { recursive: true, force: true });
+    env.cleanup();
+  }
+});
