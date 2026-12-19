@@ -3904,3 +3904,280 @@ test('Workstation 11: Slice A TaskSheet Collapsible dispatch logs & narrow title
     env.cleanup();
   }
 });
+
+// =====================================================================
+// 12. Issue #26: Pixel Character Follows Latest Pipeline Progress Node
+// =====================================================================
+
+test('Workstation 12: pixel character tracks latest pipeline node (1/4 -> 2/4 -> 4/4), clamps 360px edges, degrades safely on 0/0 or empty steps, and keeps inline fallback', async () => {
+  const env = makeTempEnv('gtd-ws-char-track-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subs = makeFactorySubs('acme/app');
+    const now = Date.now();
+
+    const makeWorkerPoolState = (progress, overrides = {}) => ({
+      subscriptionId: subs[3].id,
+      repo: 'acme/app',
+      unit: 'Worker',
+      name: 'Worker Pool',
+      role: 'worker',
+      routeMode: 'pool',
+      enabled: true,
+      model: 'inherit',
+      conversationId: '',
+      maxConcurrent: 2,
+      status: 'busy',
+      busyCount: 1,
+      idleCount: 1,
+      readyCount: 2,
+      totalMembers: 2,
+      memberStates: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          modelFamily: 'gemini',
+          capabilities: ['cap:worker-a'],
+          maxConcurrent: 1,
+          enabled: true,
+          status: 'busy',
+          activeTasks:
+            overrides.noActiveTask === true
+              ? []
+              : [
+                  {
+                    number: 26,
+                    kind: 'issue',
+                    title: 'Pixel Character Node Tracking',
+                    htmlUrl: 'https://github.com/acme/app/issues/26',
+                    stage: progress?.currentStage || 'stage:work',
+                    priority: 'P1',
+                    slot: 'default',
+                    unit: 'Worker-A',
+                    acquiredAt: now - 30_000,
+                    expiresAt: now + 600_000,
+                    progress,
+                  },
+                ],
+        },
+      ],
+      activeTasks: [],
+      pendingTasks: [],
+      pendingInboxCount: 0,
+      pendingCount: 0,
+    });
+
+    const mountWithProgress = (progress, overrides = {}) =>
+      ui.__mount(
+        (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
+        {
+          repo: 'acme/app',
+          tasks: [makeTask('acme/app', 26, { title: 'Pixel Character Node Tracking', stage: 'stage:work' })],
+          subscriptions: [subs[0], subs[3]],
+          agentStates: [
+            ...(overrides.includeControlBusy
+              ? [
+                  {
+                    subscriptionId: subs[0].id,
+                    repo: 'acme/app',
+                    unit: 'Control',
+                    name: 'Control',
+                    role: 'control',
+                    routeMode: 'per-role',
+                    enabled: true,
+                    model: 'pro',
+                    conversationId: 'conv-ctrl',
+                    maxConcurrent: 1,
+                    status: 'busy',
+                    busyCount: 1,
+                    idleCount: 0,
+                    readyCount: 1,
+                    totalMembers: 1,
+                    memberStates: [],
+                    activeTasks: [],
+                    pendingTasks: [],
+                    pendingInboxCount: 0,
+                    pendingCount: 0,
+                  },
+                ]
+              : []),
+            makeWorkerPoolState(progress, overrides),
+          ],
+          onInspectTask: () => {},
+          onSyncNow: () => {},
+        }
+      );
+
+    const readTrackInfo = (mounted) => {
+      const tracks = mounted.findAll((el) => el.props?.['data-pipeline-character-track'] === 'true');
+      assert.equal(tracks.length, 1, 'Active task must render exactly one character track above PipelineProgressBar');
+      const track = tracks[0];
+      assert.ok(
+        String(track.props?.className || '').includes('relative') &&
+          String(track.props?.className || '').includes('w-full'),
+        'Track container must use relative w-full'
+      );
+      const posWrappers = findInSubtree(
+        track,
+        (el) => el.props?.['data-pipeline-character-pos'] !== undefined
+      );
+      assert.equal(posWrappers.length, 1, 'Track must wrap RoleWorkstationSvg in a positioned element');
+      const wrapper = posWrappers[0];
+      const wrapperCls = String(wrapper.props?.className || '');
+      assert.ok(wrapperCls.includes('-translate-x-1/2'), 'Character must center on target node with -translate-x-1/2');
+      assert.ok(
+        wrapperCls.includes('transition-[left]') &&
+          wrapperCls.includes('duration-500') &&
+          wrapperCls.includes('motion-reduce:transition-none'),
+        `Character must animate left smoothly while respecting prefers-reduced-motion, got: ${wrapperCls}`
+      );
+      const svgCount = findInSubtree(wrapper, isWorkstationSvg).length;
+      assert.equal(svgCount, 1, 'Positioned wrapper must contain the transparent RoleWorkstationSvg');
+      const leftStyle = String(wrapper.props?.style?.left || '');
+      assert.equal(leftStyle.includes('NaN'), false, `left style must never contain NaN: ${leftStyle}`);
+      assert.match(leftStyle, /^clamp\(32px,\s*[\d.]+%,\s*calc\(100% - 32px\)\)$/);
+
+      // Ensure SVG is inside PipelineProgressBar track rather than fixed left of title row
+      const titleButtons = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('Pixel Character Node Tracking')
+      );
+      assert.equal(titleButtons.length, 1);
+      const cardRoot = titleButtons[0].parent?.parent?.parent;
+      assert.equal(
+        (cardRoot?.children || []).some((child) => isWorkstationSvg(child)),
+        false,
+        'ActiveWorkstationCard must NOT place RoleWorkstationSvg in fixed left column when activeTask exists'
+      );
+
+      return {
+        activeIdx: Number(track.props?.['data-active-step-index']),
+        total: Number(track.props?.['data-total-steps']),
+        leftPercent: Number(wrapper.props?.['data-pipeline-character-pos']),
+        leftStyle,
+      };
+    };
+
+    // 1. Progress 1/4, 2/4, 4/4: positioning percentage increases monotonically across nodes
+    const m1 = mountWithProgress(makeStepList('stage:work', 'track:fast', false));
+    const p1 = readTrackInfo(m1);
+    assert.equal(p1.activeIdx, 0);
+    assert.equal(p1.total, 4);
+    assert.equal(p1.leftPercent, 12.5);
+    m1.unmount();
+
+    const m2 = mountWithProgress(makeStepList('stage:judge', 'track:fast', false));
+    const p2 = readTrackInfo(m2);
+    assert.equal(p2.activeIdx, 1);
+    assert.equal(p2.total, 4);
+    assert.equal(p2.leftPercent, 37.5);
+    m2.unmount();
+
+    const m4 = mountWithProgress(makeStepList('stage:done', 'track:fast', false));
+    const p4 = readTrackInfo(m4);
+    assert.equal(p4.activeIdx, 3);
+    assert.equal(p4.total, 4);
+    assert.equal(p4.leftPercent, 87.5);
+    m4.unmount();
+
+    assert.ok(p1.leftPercent < p2.leftPercent && p2.leftPercent < p4.leftPercent);
+
+    // 2. Priority fallback: blocked when no active, last done when no active/blocked, stepIndex when all pending
+    const mBlocked = mountWithProgress(makeStepList('stage:judge', 'track:fast', true));
+    const pBlocked = readTrackInfo(mBlocked);
+    assert.equal(pBlocked.activeIdx, 1);
+    assert.equal(pBlocked.leftPercent, 37.5);
+    mBlocked.unmount();
+
+    const allDoneProgress = {
+      stepIndex: 4,
+      totalSteps: 4,
+      currentStage: 'stage:done',
+      stageLabel: '已完成',
+      isBlocked: false,
+      steps: [
+        { key: 'stage:work', label: '实施', state: 'done' },
+        { key: 'stage:judge', label: '验收', state: 'done' },
+        { key: 'stage:merge-queue', label: '待合并', state: 'done' },
+        { key: 'stage:done', label: '已完成', state: 'done' },
+      ],
+    };
+    const mAllDone = mountWithProgress(allDoneProgress);
+    const pAllDone = readTrackInfo(mAllDone);
+    assert.equal(pAllDone.activeIdx, 3);
+    assert.equal(pAllDone.leftPercent, 87.5);
+    mAllDone.unmount();
+
+    const allPendingProgress = {
+      stepIndex: 3,
+      totalSteps: 4,
+      currentStage: 'stage:merge-queue',
+      stageLabel: '待合并',
+      isBlocked: false,
+      steps: [
+        { key: 'stage:work', label: '实施', state: 'pending' },
+        { key: 'stage:judge', label: '验收', state: 'pending' },
+        { key: 'stage:merge-queue', label: '待合并', state: 'pending' },
+        { key: 'stage:done', label: '已完成', state: 'pending' },
+      ],
+    };
+    const mAllPending = mountWithProgress(allPendingProgress);
+    const pAllPending = readTrackInfo(mAllPending);
+    assert.equal(pAllPending.activeIdx, 2);
+    assert.equal(pAllPending.leftPercent, 62.5);
+    mAllPending.unmount();
+
+    // 3. Safe degradation: 0/0, empty steps, and undefined progress never throw or emit NaN
+    const mZero = mountWithProgress({
+      stepIndex: 0,
+      totalSteps: 0,
+      currentStage: '',
+      stageLabel: '',
+      isBlocked: false,
+      steps: [],
+    });
+    const pZero = readTrackInfo(mZero);
+    assert.equal(Number.isFinite(pZero.leftPercent), true);
+    assert.equal(pZero.leftStyle.includes('NaN'), false);
+    mZero.unmount();
+
+    const mNoSteps = mountWithProgress({
+      stepIndex: 2,
+      totalSteps: 4,
+      currentStage: 'stage:judge',
+      stageLabel: '验收',
+      isBlocked: false,
+      steps: [],
+    });
+    const pNoSteps = readTrackInfo(mNoSteps);
+    assert.equal(pNoSteps.activeIdx, 1);
+    assert.equal(pNoSteps.leftPercent, 37.5);
+    mNoSteps.unmount();
+
+    const mNullProgress = mountWithProgress(undefined);
+    const pNull = readTrackInfo(mNullProgress);
+    assert.equal(Number.isFinite(pNull.leftPercent), true);
+    assert.equal(pNull.leftStyle.includes('NaN'), false);
+    mNullProgress.unmount();
+
+    // 4. Inline RoleWorkstationSvg preserved when activeTask is absent (运行中 placeholder) and Control busy strip
+    const mInline = mountWithProgress(null, { noActiveTask: true, includeControlBusy: true });
+    assert.equal(
+      mInline.findAll((el) => el.props?.['data-pipeline-character-track'] === 'true').length,
+      0,
+      'Placeholder / Control busy strips without activeTask must NOT render pipeline character track'
+    );
+    assert.equal(
+      mInline.findAll(isWorkstationSvg).length,
+      2,
+      'Both Control busy strip and Worker-A 运行中 placeholder must preserve inline RoleWorkstationSvg'
+    );
+    assert.ok(mInline.textOf().includes('运行中'));
+    assert.ok(mInline.textOf().includes('窗口对话运行中'));
+    mInline.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
