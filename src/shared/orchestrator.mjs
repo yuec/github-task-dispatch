@@ -9,6 +9,7 @@ import {
 } from './channels/index.mjs';
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
 import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
+import { syncRepoGithubProject } from './github-projects.mjs';
 import { checkGhAuth, syncRepo } from './github-sync.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
@@ -1103,13 +1104,67 @@ export async function processDueRetries(
   return results;
 }
 
+async function notifyProjectSyncWarning(
+  db,
+  cfg,
+  repoConfig,
+  warningInfo,
+  { execFn = null, notifyFn = null, fetchFn, secretsPath = '' } = {}
+) {
+  const repo = String(repoConfig?.repo || warningInfo?.repo || '').trim();
+  const warningText = String(warningInfo?.warning || '').trim();
+  if (!repo || !warningText) return;
+
+  const alertTitle = `[GitHub Projects 同步告警] ${repo}`;
+  const controlSub =
+    (cfg?.subscriptions || []).find(
+      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+    ) || null;
+
+  if (
+    controlSub?.humanChannel?.enabled &&
+    controlSub.humanChannel.notifyOnEscalation !== false &&
+    controlSub.humanChannel.channelId
+  ) {
+    try {
+      await sendControlChannelMessage(db, cfg, {
+        subscriptionId: controlSub.id,
+        channelId: controlSub.humanChannel.channelId,
+        repo,
+        source: 'project_sync_warning',
+        text: warningText,
+        fetchFn,
+        secretsPath,
+      });
+    } catch {
+      // Channel warning failure must never block dispatch or polling
+    }
+  }
+
+  if (typeof notifyFn === 'function') {
+    try {
+      await notifyFn(alertTitle, warningText);
+    } catch {
+      // notify failure must not abort tick
+    }
+  } else if (cfg?.notifyDesktop !== false && !execFn && !process.env.NODE_TEST_CONTEXT) {
+    try {
+      await sendDesktopNotification(alertTitle, warningText);
+    } catch {
+      // desktop notify failure must not abort tick
+    }
+  }
+}
+
 /**
  * Full orchestrator cycle used by the Sidecar daemon:
  * 1. Check gh auth (cached);
  * 2. Sync each enabled repo once via ETag-aware poller;
  * 3. Evaluate & dispatch across all isolated subscriptions;
- * 4. Process due failed retries;
- * 5. Update sidecar_heartbeat KV.
+ * 4. Incrementally mirror enabled GitHub Projects v2 boards (one-way, hash-deduped, non-blocking);
+ * 5. Process due failed retries;
+ * 6. Poll control channels (unless includeChannels=false);
+ * 7. Update sidecar_heartbeat KV.
  */
 export async function runTickOnce(
   db,
@@ -1119,18 +1174,22 @@ export async function runTickOnce(
     execFn = null,
     notifyFn = null,
     skipSync = false,
+    skipProjectSync = false,
     includeChannels = true,
     fetchFn,
     secretsPath = '',
     localConversations = [],
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
+    projectScopeBackoffMs = undefined,
+    projectRateLimitBackoffMs = undefined,
   } = {}
 ) {
   const auth = await resolveAuthCached(db, { nowMs, execFn });
   const enabledRepos = (cfg.repos || []).filter((r) => r.enabled !== false);
   const syncResults = [];
   const dispatchResults = [];
+  const projectSyncResults = [];
   let lastError = '';
 
   if (!auth.ok) {
@@ -1162,6 +1221,42 @@ export async function runTickOnce(
       maxLeaseRetries,
     });
     dispatchResults.push(...dRes.dispatched);
+
+    if (
+      !skipProjectSync &&
+      auth.ok &&
+      repoCfg.githubProject?.enabled &&
+      repoCfg.githubProject?.projectId
+    ) {
+      try {
+        const pRes = await syncRepoGithubProject(db, repoCfg, {
+          nowMs,
+          ...(execFn ? { execFn } : {}),
+          ...(projectScopeBackoffMs !== undefined ? { scopeBackoffMs: projectScopeBackoffMs } : {}),
+          ...(projectRateLimitBackoffMs !== undefined
+            ? { rateLimitBackoffMs: projectRateLimitBackoffMs }
+            : {}),
+          onWarning: async (warningInfo) => {
+            await notifyProjectSyncWarning(db, cfg, repoCfg, warningInfo, {
+              execFn,
+              notifyFn,
+              fetchFn,
+              secretsPath,
+            });
+          },
+        });
+        projectSyncResults.push(pRes);
+      } catch (projErr) {
+        projectSyncResults.push({
+          ok: false,
+          skipped: false,
+          repo: repoCfg.repo,
+          error: String(projErr?.message || projErr || 'GitHub Project sync failed'),
+          warned: false,
+          warning: '',
+        });
+      }
+    }
   }
 
   const retryResults = await processDueRetries(db, cfg, { nowMs, execFn, notifyFn });
@@ -1198,6 +1293,7 @@ export async function runTickOnce(
     auth,
     syncResults,
     dispatchResults,
+    projectSyncResults,
     retryResults,
     channelResults,
     activeOccupancies,
