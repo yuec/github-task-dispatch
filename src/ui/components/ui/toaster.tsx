@@ -98,7 +98,7 @@ export function Toaster() {
   return (
     <div
       aria-live="polite"
-      className="pointer-events-none fixed right-3 bottom-16 z-[70] flex w-[calc(100%-1.5rem)] max-w-[340px] flex-col gap-1.5"
+      className="pointer-events-none fixed right-3 bottom-3 z-[70] flex w-[calc(100%-1.5rem)] max-w-[340px] flex-col gap-1.5"
     >
       {ctx.toasts.map((t) => (
         <div

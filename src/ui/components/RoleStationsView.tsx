@@ -155,13 +155,13 @@ function PipelineProgressBar({
   const totalSteps = Number.isFinite(Number(progress?.totalSteps)) ? Number(progress.totalSteps) : 0;
   const stageLabel = progress?.stageLabel || '';
   const { activeIdx, total, leftPercent } = resolvePipelineCharacterTarget(progress);
-  const characterLeft = `clamp(32px, ${leftPercent}%, calc(100% - 32px))`;
+  const characterLeft = `clamp(24px, ${leftPercent}%, calc(100% - 24px))`;
 
   return (
-    <div className="mt-1.5 space-y-1">
+    <div className="mt-0">
       {role && (
         <div
-          className="relative h-10 w-full overflow-hidden"
+          className="relative -mb-0.5 h-7 w-full overflow-hidden"
           data-pipeline-character-track="true"
           data-active-step-index={activeIdx}
           data-total-steps={total}
@@ -186,7 +186,7 @@ function PipelineProgressBar({
                 tabIndex={0}
                 aria-label={step.label}
                 className={cn(
-                  'relative h-2 flex-1 overflow-hidden rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'relative h-1.5 flex-1 overflow-hidden rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   step.state === 'done'
                     ? 'bg-emerald-500'
                     : step.state === 'active'
@@ -205,7 +205,7 @@ function PipelineProgressBar({
           </Tooltip>
         ))}
       </div>
-      <div className="flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
+      <div className="mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[10px] leading-tight text-muted-foreground">
         <span className="min-w-0 truncate font-medium">
           {stepIndex}/{totalSteps} {stageLabel}
         </span>
@@ -265,14 +265,7 @@ function ActiveWorkstationCard({
 
   if (!activeTask) {
     return (
-      <div
-        className={cn(
-          'flex min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors',
-          busy
-            ? 'bg-background/75 dark:bg-background/40'
-            : 'bg-muted/35'
-        )}
-      >
+      <div className="flex min-w-0 items-center gap-2 py-0.5 transition-colors">
         <RoleWorkstationSvg role={role} busy={busy} />
         <div className="min-w-0 flex-1">
           {unitHeader}
@@ -285,14 +278,7 @@ function ActiveWorkstationCard({
   }
 
   return (
-    <div
-      className={cn(
-        'min-w-0 rounded-md px-2 py-1.5 transition-colors',
-        busy
-          ? 'bg-background/75 dark:bg-background/40'
-          : 'bg-muted/35'
-      )}
-    >
+    <div className="min-w-0 transition-colors">
       {unitHeader}
       <div className="min-w-0">
         <div className="flex min-w-0 items-center gap-1.5">
@@ -301,10 +287,10 @@ function ActiveWorkstationCard({
             onClick={onInspect}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <span className="inline-flex shrink-0 items-center rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-foreground/85 tabular-nums">
+            <span className="inline-flex shrink-0 items-center rounded bg-muted/80 px-1.5 py-0 font-mono text-[10px] font-medium leading-4 text-foreground/85 tabular-nums">
               #{activeTask.number}
             </span>
-            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-foreground">
+            <span className="min-w-0 flex-1 truncate text-[12px] font-medium leading-4 text-foreground">
               {activeTask.title}
             </span>
           </button>
@@ -488,12 +474,21 @@ export function RoleStationsView({
     );
   }
 
-  const renderPoolMember = (agent: AgentRoleState, member: PoolMemberRuntimeState) => {
-    const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
+  const isPoolMemberActive = (agent: AgentRoleState, member: PoolMemberRuntimeState) => {
     const visibleActive = member.activeTasks.filter(filterTaskCandidate);
     const isMemberBusy =
       member.enabled && agent.enabled && (member.status === 'busy' || visibleActive.length > 0);
     const showMemberActiveStrip = visibleActive.length > 0 || (isMemberBusy && !hasActiveFilter);
+    return { visibleActive, isMemberBusy, showMemberActiveStrip };
+  };
+
+  const renderBusyPoolMember = (
+    agent: AgentRoleState,
+    member: PoolMemberRuntimeState,
+    visibleActive: AgentActiveTask[],
+    isMemberBusy: boolean
+  ) => {
+    const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
     const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
 
     return (
@@ -501,12 +496,10 @@ export function RoleStationsView({
         key={memberKey}
         className={cn(
           'min-w-0 transition-colors',
-          isMemberBusy && showMemberActiveStrip
-            ? 'bg-emerald-500/[0.06] dark:bg-emerald-500/[0.09]'
-            : ''
+          isMemberBusy ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.07]' : ''
         )}
       >
-        <div className="flex min-h-[36px] w-full min-w-0 items-center justify-between gap-2 px-3 py-1.5">
+        <div className="flex min-h-[32px] w-full min-w-0 items-center justify-between gap-2 px-2.5 py-1">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <RoleAvatar
               role={agent.role}
@@ -523,35 +516,86 @@ export function RoleStationsView({
           </div>
         </div>
 
-        {showMemberActiveStrip && (
-          <div className="min-w-0 space-y-1.5 px-2.5 pb-2 pt-0.5">
-            {visibleActive.length > 0 ? (
-              visibleActive.map((at) => (
-                <ActiveWorkstationCard
-                  key={`${memberKey}:active:${at.number}`}
-                  repo={repo}
-                  role={agent.role}
-                  model={member.model}
-                  activeTask={at}
-                  matchedTask={taskByNumber.get(Number(at.number))}
-                  busy={isMemberBusy}
-                  onInspect={() => inspectByNumber(at.number)}
-                  onOpenExternalUrl={onOpenExternalUrl}
-                />
-              ))
-            ) : (
+        <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
+          {visibleActive.length > 0 ? (
+            visibleActive.map((at) => (
               <ActiveWorkstationCard
+                key={`${memberKey}:active:${at.number}`}
                 repo={repo}
                 role={agent.role}
                 model={member.model}
+                activeTask={at}
+                matchedTask={taskByNumber.get(Number(at.number))}
                 busy={isMemberBusy}
+                onInspect={() => inspectByNumber(at.number)}
+                onOpenExternalUrl={onOpenExternalUrl}
               />
-            )}
-          </div>
-        )}
+            ))
+          ) : (
+            <ActiveWorkstationCard
+              repo={repo}
+              role={agent.role}
+              model={member.model}
+              busy={isMemberBusy}
+            />
+          )}
+        </div>
       </div>
     );
   };
+
+  const renderIdlePoolPills = (
+    agent: AgentRoleState,
+    members: PoolMemberRuntimeState[],
+    hasBusySiblings: boolean
+  ) => (
+    <div
+      className={cn(
+        'flex flex-wrap items-center gap-1.5 px-2.5',
+        hasBusySiblings ? 'bg-muted/10 py-1.5' : 'pb-1.5 pt-0.5'
+      )}
+      data-pool-idle-pills="true"
+    >
+      {members.map((member) => {
+        const memberKey = `${agent.subscriptionId}:pill:${member.memberId}`;
+        const statusInfo =
+          STATUS_BADGE_MAP[member.enabled ? member.status : 'disabled'] || STATUS_BADGE_MAP.idle;
+        const isUnbound = member.enabled && member.status === 'unbound';
+        return (
+          <span
+            key={memberKey}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md border px-1.5 py-0 text-[10px] leading-none',
+              isUnbound
+                ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                : member.enabled
+                  ? 'border-border/70 bg-muted/40 text-muted-foreground'
+                  : 'border-border/50 bg-transparent text-muted-foreground/60'
+            )}
+          >
+            <RoleWorkstationSvg
+              role={agent.role}
+              busy={false}
+              size="xs"
+              className={!member.enabled ? 'opacity-45' : undefined}
+            />
+            <span
+              className={cn(
+                'h-1.5 w-1.5 shrink-0 rounded-full',
+                isUnbound
+                  ? 'bg-amber-500'
+                  : member.enabled
+                    ? 'bg-emerald-500/75'
+                    : 'bg-muted-foreground/35'
+              )}
+            />
+            <span className="font-medium text-foreground/85">{member.unit}</span>
+            <span>{statusInfo.label}</span>
+          </span>
+        );
+      })}
+    </div>
+  );
 
   type PreparedAgent = {
     agent: AgentRoleState;
@@ -613,7 +657,11 @@ export function RoleStationsView({
   const elevatedAgents = preparedAgents.filter((item) => item.isElevated);
   const idleAgents = preparedAgents.filter((item) => !item.isElevated);
 
-  const renderRoleHeaderButton = (item: PreparedAgent, compactRow = false) => {
+  const renderRoleHeaderButton = (
+    item: PreparedAgent,
+    compactRow = false,
+    poolExpanded = false
+  ) => {
     const {
       agent,
       isPool,
@@ -635,10 +683,10 @@ export function RoleStationsView({
             : undefined
         }
         className={cn(
-          'flex w-full min-w-0 items-center justify-between gap-2 px-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-          compactRow ? 'min-h-[38px] py-1.5' : 'min-h-[40px] py-1.5',
+          'flex w-full min-w-0 items-center justify-between gap-2 px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+          compactRow ? 'min-h-[34px] py-1' : 'py-0.5',
           canOpenDrawer ? 'cursor-pointer hover:bg-muted/40' : 'cursor-default',
-          isPool && 'border-b border-border/50 bg-muted/20'
+          isPool && poolExpanded && 'border-b border-border/50 bg-muted/20'
         )}
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -654,6 +702,14 @@ export function RoleStationsView({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {compactRow && (
+            <RoleWorkstationSvg
+              role={agent.role}
+              busy={false}
+              size="xs"
+              className={!agent.enabled ? 'opacity-45' : undefined}
+            />
+          )}
           {visiblePending.length > 0 ? (
             <span className="tabular-nums text-[11px] text-muted-foreground">
               {visiblePending.length} 待办
@@ -684,6 +740,12 @@ export function RoleStationsView({
           showRoleActiveStrip,
         } = item;
         const roleKey = agent.subscriptionId;
+        const poolMembersEval = isPool
+          ? agent.memberStates.map((m) => ({ member: m, ...isPoolMemberActive(agent, m) }))
+          : [];
+        const activePoolMembers = poolMembersEval.filter((m) => m.showMemberActiveStrip);
+        const idlePoolMembers = poolMembersEval.filter((m) => !m.showMemberActiveStrip);
+        const poolExpanded = activePoolMembers.length > 0;
         const poolHasVisibleWork =
           isPool && (visibleActive.length > 0 || (isBusy && !hasActiveFilter));
         const accentClass =
@@ -693,12 +755,12 @@ export function RoleStationsView({
 
         return (
           <Card key={roleKey} className={cn('min-w-0 overflow-hidden shadow-none', accentClass)}>
-            {renderRoleHeaderButton(item)}
+            {renderRoleHeaderButton(item, false, poolExpanded)}
 
             {showRoleActiveStrip && (
-              <div className="min-w-0 space-y-1.5 px-2.5 pb-2.5 pt-0.5">
+              <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
                 {showControlBusyStrip ? (
-                  <div className="flex min-w-0 items-center gap-2.5 rounded-md bg-background/75 px-2 py-1.5 dark:bg-background/40">
+                  <div className="flex min-w-0 items-center gap-2 py-0.5">
                     <RoleWorkstationSvg role={agent.role} busy={true} />
                     <div className="min-w-0 flex-1 space-y-0.5">
                       <div className="truncate text-[12px] font-medium text-foreground">
@@ -739,11 +801,31 @@ export function RoleStationsView({
               </div>
             )}
 
-            {isPool && (
-              <div className="min-w-0 divide-y divide-border/50">
-                {agent.memberStates.map((m) => renderPoolMember(agent, m))}
-              </div>
-            )}
+            {isPool &&
+              (poolExpanded ? (
+                <div className="min-w-0 divide-y divide-border/50">
+                  {activePoolMembers.map((entry) =>
+                    renderBusyPoolMember(
+                      agent,
+                      entry.member,
+                      entry.visibleActive,
+                      entry.isMemberBusy
+                    )
+                  )}
+                  {idlePoolMembers.length > 0 &&
+                    renderIdlePoolPills(
+                      agent,
+                      idlePoolMembers.map((entry) => entry.member),
+                      true
+                    )}
+                </div>
+              ) : (
+                renderIdlePoolPills(
+                  agent,
+                  idlePoolMembers.map((entry) => entry.member),
+                  false
+                )
+              ))}
           </Card>
         );
       })}

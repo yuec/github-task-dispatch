@@ -1908,6 +1908,30 @@ export function App() {
         onOpenActivity={() => setActivitySheetOpen(true)}
       />
 
+      {showRepoWorkspace && activeSubs.length > 0 && (
+        <IdentityBar
+          thisWindow={thisWindow}
+          subscriptions={activeSubs}
+          conversationTitles={state.conversationTitles || {}}
+          bindingWait={bindingWait}
+          identifying={Boolean(identifyWait)}
+          channelCursors={state.channelCursors || []}
+          channelRuntimeStatus={state.channelRuntimeStatus || {}}
+          channelAccounts={state.config.channelAccounts || []}
+          channelAccountAvatars={state.channelAccountAvatars || {}}
+          onIdentify={() => void startIdentifyWindow()}
+          onSwitchRole={handleSwitchThisWindowRole}
+          onUnbind={handleUnbind}
+          onOpenRoleDetail={(sub) => {
+            setNewRoleDraft(null);
+            setDetailSubId(sub.id);
+            setDetailTab('overview');
+          }}
+          onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
+          onOpenTeam={() => setTeamSheetOpen(true)}
+        />
+      )}
+
       {healthIssue && (
         <div className="flex shrink-0 items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
           <div className="flex min-w-0 flex-1 items-start gap-1.5">
@@ -2233,30 +2257,6 @@ export function App() {
           </div>
         )}
       </main>
-
-      {showRepoWorkspace && activeSubs.length > 0 && (
-        <IdentityBar
-          thisWindow={thisWindow}
-          subscriptions={activeSubs}
-          conversationTitles={state.conversationTitles || {}}
-          bindingWait={bindingWait}
-          identifying={Boolean(identifyWait)}
-          channelCursors={state.channelCursors || []}
-          channelRuntimeStatus={state.channelRuntimeStatus || {}}
-          channelAccounts={state.config.channelAccounts || []}
-          channelAccountAvatars={state.channelAccountAvatars || {}}
-          onIdentify={() => void startIdentifyWindow()}
-          onSwitchRole={handleSwitchThisWindowRole}
-          onUnbind={handleUnbind}
-          onOpenRoleDetail={(sub) => {
-            setNewRoleDraft(null);
-            setDetailSubId(sub.id);
-            setDetailTab('overview');
-          }}
-          onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
-          onOpenTeam={() => setTeamSheetOpen(true)}
-        />
-      )}
 
       {/* Repo Settings Dialog */}
       <RepoSettingsDialog

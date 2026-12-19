@@ -1822,7 +1822,7 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
   }
 });
 
-test('Session isolation 7: Toaster lifts above IdentityBar (bottom-16) and caps stack at 1 toast', async () => {
+test('Session isolation 7: Toaster restores bottom-3 without bottom IdentityBar, caps stack at 1 toast, and IdentityBar sits at top with side="bottom"', async () => {
   const env = makeTempEnv('gtd-toast-pos-');
   try {
     const ui = await loadUiHarness(env.dir);
@@ -1865,8 +1865,19 @@ test('Session isolation 7: Toaster lifts above IdentityBar (bottom-16) and caps 
       const region = mounted.findAll((el) => el.props?.['aria-live'] === 'polite')[0];
       assert.ok(region, 'Toaster region must be rendered');
       const cls = String(region.props?.className || '');
-      assert.ok(cls.includes('bottom-16'), `Expected bottom-16 to clear footer, got: ${cls}`);
-      assert.equal(/\bbottom-3\b/.test(cls), false, 'Must not retain bottom-3 overlapping IdentityBar');
+      assert.ok(cls.includes('bottom-3'), `Expected bottom-3 when IdentityBar is at top, got: ${cls}`);
+      assert.equal(/\bbottom-16\b/.test(cls), false, 'Must not retain bottom-16 spacing from bottom IdentityBar');
+
+      const appSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+      const headerPos = appSrc.indexOf('<AppHeader');
+      const identityPos = appSrc.indexOf('<IdentityBar');
+      const mainPos = appSrc.indexOf('<main className="flex min-h-0 flex-1 flex-col overflow-hidden">');
+      assert.ok(headerPos >= 0 && identityPos > headerPos && mainPos > identityPos, 'IdentityBar must be placed below AppHeader and above <main>');
+
+      const idBarSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'components', 'IdentityBar.tsx'), 'utf8');
+      assert.ok(idBarSrc.includes('border-b px-3 py-1.5'), 'IdentityBar must use border-b and py-1.5 at top');
+      assert.equal(idBarSrc.includes('side="top"'), false, 'IdentityBar menus and popovers must not open upward with side="top"');
+      assert.equal((idBarSrc.match(/side="bottom"/g) || []).length, 2, 'IdentityBar DropdownMenuContent and PopoverContent must use side="bottom"');
     } finally {
       mounted.unmount();
     }
