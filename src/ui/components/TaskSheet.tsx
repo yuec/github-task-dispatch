@@ -20,6 +20,7 @@ import type {
 import { getDispatchStatusMeta } from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
 import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
+import { MarkdownContent } from '@/components/MarkdownContent';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -34,6 +35,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { EmptyState } from '@/components/ui/empty';
 import { Textarea } from '@/components/ui/input';
@@ -248,9 +250,13 @@ export function TaskSheet({
 
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">正文描述</div>
-                      <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed text-foreground">
-                        {task.body || '(无正文描述)'}
-                      </pre>
+                      <Card className="max-h-80 overflow-y-auto overflow-x-hidden bg-muted/30 p-3 shadow-none">
+                        <MarkdownContent
+                          content={task.body || ''}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                          emptyFallback="(无正文描述)"
+                        />
+                      </Card>
                     </div>
 
                     {task.labels.length > 0 && (
@@ -289,9 +295,13 @@ export function TaskSheet({
                                   </span>
                                   <span className="shrink-0">{ev.created_at_iso}</span>
                                 </div>
-                                <pre className="whitespace-pre-wrap text-xs leading-relaxed">
-                                  {ev.body}
-                                </pre>
+                                <MarkdownContent
+                                  content={ev.body || ''}
+                                  onOpenExternalUrl={onOpenExternalUrl}
+                                  compact
+                                  emptyFallback="(无内容)"
+                                  commentOnlyFallback="系统状态标记"
+                                />
                               </ItemContent>
                             </Item>
                           ))}
