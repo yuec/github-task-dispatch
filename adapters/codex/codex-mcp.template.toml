@@ -1,0 +1,10 @@
+# Replace ~ / $HOME with your expanded absolute home path before adding to ~/.codex/config.toml
+# (or run the `codex mcp add` command printed by `node scripts/install-local.mjs --host codex`).
+
+[mcp_servers.github-task-dispatch]
+command = "node"
+args = ["$HOME/.github-task-dispatch/installs/codex/src/server/mcp-server.mjs"]
+
+[mcp_servers.github-task-dispatch.env]
+GTD_HOST_ID = "codex"
+GITHUB_TASK_DISPATCH_DATA_DIR = "$HOME/.github-task-dispatch/hosts/codex"

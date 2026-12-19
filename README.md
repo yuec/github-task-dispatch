@@ -69,3 +69,20 @@ OpenCode Desktop (`opencode-cli`) uses an isolated installation and data lifecyc
   ```
 - **Uninstall**: `node scripts/install-local.mjs --host opencode --uninstall` stops the managed OpenCode Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/opencode` (`dispatch.db` and `config.json`).
 - **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository in both Antigravity and OpenCode simultaneously (单仓库请勿同时开启双端自动派发), to prevent duplicate role triggers and competing leases.
+
+## ChatGPT / Codex Desktop Support (Isolated Lifecycle)
+
+ChatGPT / Codex Desktop (`codex-cli`) uses an isolated installation and data lifecycle completely separate from Antigravity and OpenCode:
+
+- **Install**: `node scripts/install-local.mjs --host codex` installs into `~/.github-task-dispatch/installs/codex` without touching `~/.codex/`, `~/.config/opencode/`, or `~/.gemini/`.
+- **Dual Directory Isolation (`CODEX_HOME` vs `dataDir`)**: Never redirect `CODEX_HOME` to the GTD data directory (`CODEX_HOME` holds Codex's own login, `config.toml`, and sessions under `~/.codex`). Keep GTD state (`dispatch.db`, `config.json`, `sidecar.lock`) strictly isolated under `~/.github-task-dispatch/hosts/codex` via `GITHUB_TASK_DISPATCH_DATA_DIR`.
+- **MCP Registration**: Register the MCP server using the `codex mcp add` command printed by the installer or `adapters/codex/codex-mcp.template.toml` (replace `~` / `$HOME` with your expanded absolute home path). On macOS, if `codex` is not on `PATH`, invoke `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`.
+- **Transport & App-Server Notes**: ChatGPT Desktop spawns a private `codex app-server --listen stdio://` child process and does not expose an external control port by default, so `codexAdapter` degrades honestly (`listSessions` returns `{ available: false, sessions: [] }` with zero spawned processes, and `createSession` / `sendMessage` explain the missing endpoint). To enable asynchronous `cli-session` dispatch and session liveness checks, launch `codex app-server --listen ws://127.0.0.1:<port>` and set `GTD_CODEX_APP_SERVER_URL` (plus optional `GTD_CODEX_APP_SERVER_TOKEN`); for remote hosts, bind loopback only and tunnel via SSH port forwarding or TLS `wss://` proxy.
+- **Sidecar Lifecycle**: Manage the `managed-child` Sidecar independently via:
+  ```bash
+  node ~/.github-task-dispatch/installs/codex/adapters/codex/sidecar-ctl.mjs start
+  node ~/.github-task-dispatch/installs/codex/adapters/codex/sidecar-ctl.mjs status
+  node ~/.github-task-dispatch/installs/codex/adapters/codex/sidecar-ctl.mjs stop
+  ```
+- **Uninstall**: `node scripts/install-local.mjs --host codex --uninstall` stops the managed Codex Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/codex` (`dispatch.db` and `config.json`).
+- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, OpenCode, and Codex simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.
