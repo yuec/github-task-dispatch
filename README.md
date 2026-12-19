@@ -86,3 +86,25 @@ ChatGPT / Codex Desktop (`codex-cli`) uses an isolated installation and data lif
   ```
 - **Uninstall**: `node scripts/install-local.mjs --host codex --uninstall` stops the managed Codex Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/codex` (`dispatch.db` and `config.json`).
 - **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, OpenCode, and Codex simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.
+
+## DeepSeek Harness Desktop Support (Pull-Only / Isolated Lifecycle)
+
+DeepSeek Harness Desktop (`dsh`) uses an isolated installation and data lifecycle and operates strictly in `pull-only` mode (`livenessProbe: 'none'`):
+
+- **Install**: `node scripts/install-local.mjs --host deepseek-harness` installs into `~/.github-task-dispatch/installs/deepseek-harness` without touching `~/.dsh/`, `~/.codex/`, `~/.config/opencode/`, or `~/.gemini/`.
+- **Dual Directory Isolation (`DSH_HOME` vs `dataDir`)**: Never redirect `DSH_HOME` to the GTD data directory (`DSH_HOME` holds DeepSeek Harness's own credentials, profiles, and sessions under `~/.dsh`). Keep GTD state (`dispatch.db`, `config.json`, `sidecar.lock`) strictly isolated under `~/.github-task-dispatch/hosts/deepseek-harness` via `GITHUB_TASK_DISPATCH_DATA_DIR`.
+- **MCP Registration (`cordis.patch.yml`)**: Merge `config.servers.github-task-dispatch` from `adapters/deepseek-harness/deepseek-harness-mcp.template.yml` into your `mcp-manager` entry in `cordis.patch.yml` (expand `~` / `$HOME` to your absolute home path). Because Cordis patch replaces the whole `config` block, always merge into existing `servers` rather than overwriting other MCP servers. On macOS, if `dsh` is not on `PATH`, the bundled CLI is at `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`.
+- **Verified Capability Matrix (`0.2.2-rc.2`)**:
+  - `desktop`: Locked exclusively by the Electron app (`profile "desktop" is managed exclusively by the Electron application`) with no public headless session injection or listing API.
+  - `web`: Runs an authenticated local server (`401 unauthorized` without its ephemeral token) with no public Desktop attach protocol.
+  - `headless`: One-shot task execution that disables account credentials and `mcp-manager`, incompatible with interactive session dispatch.
+  - `acp` / `sdk`: Per-client stdio JSON-RPC subprocesses that exit on stdin close, do not attach to the running Desktop UI, and do not load `dsh-mcp-manager`.
+  - Therefore `deepseekHarnessAdapter` honestly declares `dispatchTransport: 'pull-only'` and `livenessProbe: 'none'` (`pool`, `per-role`, and `ephemeral` routes degrade to `pending_pane` with desktop notifications, and tasks are pulled via `active-pane` / `notify-only` / MCP).
+- **Sidecar Lifecycle**: Manage the `managed-child` Sidecar independently via:
+  ```bash
+  node ~/.github-task-dispatch/installs/deepseek-harness/adapters/deepseek-harness/sidecar-ctl.mjs start
+  node ~/.github-task-dispatch/installs/deepseek-harness/adapters/deepseek-harness/sidecar-ctl.mjs status
+  node ~/.github-task-dispatch/installs/deepseek-harness/adapters/deepseek-harness/sidecar-ctl.mjs stop
+  ```
+- **Uninstall**: `node scripts/install-local.mjs --host deepseek-harness --uninstall` stops the managed DeepSeek Harness Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/deepseek-harness` (`dispatch.db` and `config.json`).
+- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, OpenCode, Codex, and DeepSeek Harness simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.

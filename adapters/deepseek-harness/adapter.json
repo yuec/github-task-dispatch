@@ -1,0 +1,32 @@
+{
+  "id": "deepseek-harness",
+  "name": "DeepSeek Harness",
+  "sidecarHost": "managed-child",
+  "defaultInstallDir": "~/.github-task-dispatch/installs/deepseek-harness",
+  "defaultDataDir": "~/.github-task-dispatch/hosts/deepseek-harness",
+  "includeItems": [
+    "plugin.json",
+    "package.json",
+    "package-lock.json",
+    "README.md",
+    "bin",
+    "dist",
+    "src/shared",
+    "src/cli",
+    "src/server",
+    "src/sidecar",
+    "skills",
+    "adapters/deepseek-harness"
+  ],
+  "cleanDirs": [
+    "bin",
+    "dist",
+    "src",
+    "skills",
+    "adapters"
+  ],
+  "executableItems": [
+    "bin/dispatch.mjs",
+    "adapters/deepseek-harness/sidecar-ctl.mjs"
+  ]
+}

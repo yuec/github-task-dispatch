@@ -244,6 +244,26 @@ function main() {
       '  (Optional auto-dispatch: start `codex app-server --listen ws://127.0.0.1:49321` and set GTD_CODEX_APP_SERVER_URL=ws://127.0.0.1:49321; ChatGPT Desktop uses private stdio:// by default)'
     );
     console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
+  } else if (hostId === 'deepseek-harness') {
+    const dataDir = resolveDataDirTarget(manifest);
+    const templatePath = path.join(
+      targetRoot,
+      'adapters',
+      'deepseek-harness',
+      'deepseek-harness-mcp.template.yml'
+    );
+    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
+    console.log('\nNext steps for DeepSeek Harness Desktop (global ~/.dsh config untouched):');
+    console.log(
+      `  1. Merge servers.github-task-dispatch from ${templatePath} into your Cordis patch config (cordis.patch.yml -> mcp-manager.config.servers) without overwriting existing MCP servers, expanding paths to ${targetRoot} and ${dataDir}.`
+    );
+    console.log(
+      '  2. Optional dsh CLI path on macOS if not on PATH: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+    );
+    console.log(
+      '  3. Note: DeepSeek Harness uses pull-only dispatch (active-pane / notify-only / MCP pull); headless session injection into the Desktop UI is not supported.'
+    );
+    console.log(`  4. Start managed Sidecar: node ${sidecarCtlPath} start --data-dir ${dataDir}`);
   }
 }
 

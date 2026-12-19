@@ -1,0 +1,19 @@
+# DeepSeek Harness Cordis MCP configuration template for github-task-dispatch
+# IMPORTANT: Cordis patch replaces the whole plugin config block ("replaces the whole config").
+# Merge `config.servers.github-task-dispatch` into your existing `mcp-manager` entry in
+# ~/.dsh/cordis.patch.yml instead of overwriting existing MCP servers.
+# Expand `~` / `$HOME` (replace `/Users/your-user` below) to your actual absolute home path,
+# because Node `spawn` and `path.resolve` do not expand `~` or `$HOME`.
+
+- id: mcp-manager
+  config:
+    servers:
+      github-task-dispatch:
+        transport: stdio
+        command: node
+        args:
+          - /Users/your-user/.github-task-dispatch/installs/deepseek-harness/src/server/mcp-server.mjs
+        env:
+          GTD_HOST_ID: deepseek-harness
+          GITHUB_TASK_DISPATCH_DATA_DIR: /Users/your-user/.github-task-dispatch/hosts/deepseek-harness
+        enabled: true
