@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import { normalizeRepoSlug } from './config.mjs';
 import { normalizeLabels, PRIORITY_ORDER } from './factory-protocol.mjs';
@@ -8,6 +9,10 @@ const execFileAsync = promisify(execFile);
 
 export const MISSING_PROJECT_SCOPE_HINT = 'gh auth refresh -s project';
 export const BOARD_VIEW_HINT = '默认 Table 视图如需按列查看请在 GitHub 网页切换为 Board';
+export const PROJECT_SYNC_STATE_KV = 'github_project_sync_state';
+export const DEFAULT_PROJECT_SCOPE_BACKOFF_MS = 15 * 60_000;
+export const DEFAULT_PROJECT_RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
+export const DEFAULT_PROJECT_ERROR_BACKOFF_MS = 60_000;
 
 /**
  * Factory v3 9-column status mapping (single source of truth stays in GitHub stage:* labels).
@@ -73,11 +78,47 @@ export function redactSensitiveText(raw = '') {
 export function isMissingProjectScopeError(message = '') {
   const text = String(message || '');
   return (
+    /missing_project_scope/i.test(text) ||
     /missing required scopes.*project/i.test(text) ||
     /INSUFFICIENT_SCOPES/i.test(text) ||
     /not been granted.*project/i.test(text) ||
-    /requires.*project.*scope/i.test(text) ||
+    /requires?.*(?:read:)?project.*scope/i.test(text) ||
     /gh auth refresh -s (?:read:)?project/i.test(text)
+  );
+}
+
+export function isGithubRateLimitError(errOrMsg = '') {
+  const status = Number(errOrMsg?.status || errOrMsg?.statusCode || 0);
+  if (status === 429) return true;
+  const text =
+    typeof errOrMsg === 'string'
+      ? errOrMsg
+      : `${errOrMsg?.stderr || ''}\n${errOrMsg?.message || ''}\n${errOrMsg?.stdout || ''}`;
+  return /\b429\b|too many requests|secondary rate limit|rate limit(?: exceeded)?|RATE_LIMITED|abuse detection|wait a few minutes before you try again/i.test(
+    text
+  );
+}
+
+function parseRetryAfterMs(errOrMsg = '') {
+  const text =
+    typeof errOrMsg === 'string'
+      ? errOrMsg
+      : `${errOrMsg?.stderr || ''}\n${errOrMsg?.message || ''}\n${errOrMsg?.stdout || ''}`;
+  const match = text.match(/retry[-_ ]after\s*[:=]\s*(\d+)/i);
+  if (!match) return 0;
+  const sec = Number(match[1]);
+  if (!Number.isFinite(sec) || sec <= 0) return 0;
+  return Math.max(1000, Math.min(60 * 60_000, Math.round(sec * 1000)));
+}
+
+function extractItemStage(item = {}) {
+  const direct = String(item?.stage || '').trim();
+  if (direct) return direct;
+  const labels = normalizeLabels(item?.labels ?? item?.labels_json);
+  return (
+    labels.find((l) => Object.prototype.hasOwnProperty.call(STAGE_TO_STATUS_MAP, l)) ||
+    labels.find((l) => l.startsWith('stage:')) ||
+    ''
   );
 }
 
@@ -95,12 +136,7 @@ export function resolveProjectStatusForItem(item = {}, mode = 'factory-v3') {
   const normalizedMode = normalizeProjectMode(mode);
   const state = String(item?.state || '').trim().toLowerCase();
   const isMerged = Boolean(item?.is_merged || item?.merged_at || item?.pull_request?.merged_at);
-  const labels = normalizeLabels(item?.labels ?? item?.labels_json);
-  const stage =
-    String(item?.stage || '').trim() ||
-    labels.find((l) => Object.prototype.hasOwnProperty.call(STAGE_TO_STATUS_MAP, l)) ||
-    labels.find((l) => l.startsWith('stage:')) ||
-    '';
+  const stage = extractItemStage(item);
 
   if (state === 'closed' || isMerged || stage === 'stage:done') {
     return 'Done';
@@ -138,6 +174,18 @@ export function resolveProjectPriorityForItem(item = {}) {
     }
   }
   return '';
+}
+
+export function computeProjectMirrorHash(item = {}, project = {}) {
+  const payload = {
+    projectId: String(project?.projectId || '').trim(),
+    mode: normalizeProjectMode(project?.mode || 'factory-v3'),
+    stage: extractItemStage(item),
+    priority: resolveProjectPriorityForItem(item),
+    state: String(item?.state || 'open').trim().toLowerCase() || 'open',
+    isMerged: Boolean(item?.is_merged || item?.merged_at || item?.pull_request?.merged_at),
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
 async function runGh(args, { execFn = execFileAsync, timeout = 25_000 } = {}) {
@@ -542,6 +590,188 @@ export async function ensureRepoGithubProject({
   }
 }
 
+function isProjectItemNotFoundError(message = '') {
+  return /could not resolve to a node|not found|does not exist/i.test(String(message || ''));
+}
+
+async function editProjectSingleSelectField({
+  projectItemId,
+  projectNumber,
+  owner,
+  project,
+  itemUrl,
+  fieldName,
+  fieldId,
+  optionId,
+  value,
+  requireFieldIdForFallback = false,
+  execFn,
+}) {
+  if (projectItemId && project?.projectId && fieldId && optionId) {
+    await runGh(
+      [
+        'project',
+        'item-edit',
+        '--id',
+        projectItemId,
+        '--project-id',
+        project.projectId,
+        '--field-id',
+        fieldId,
+        '--single-select-option-id',
+        optionId,
+      ],
+      { execFn }
+    );
+    return;
+  }
+  if (requireFieldIdForFallback && !fieldId) {
+    return;
+  }
+  if (!projectNumber) {
+    throw new Error(`Missing GitHub Project number for ${fieldName} update`);
+  }
+  await runGh(
+    [
+      'project',
+      'item-edit',
+      String(projectNumber),
+      '--owner',
+      owner,
+      '--url',
+      itemUrl,
+      '--field',
+      fieldName,
+      '--value',
+      value,
+    ],
+    { execFn }
+  );
+}
+
+async function syncSingleProjectItem({
+  slug,
+  owner,
+  project,
+  item,
+  effectiveMode,
+  prevMirror = null,
+  execFn = execFileAsync,
+}) {
+  const number = Number(item?.number || 0);
+  const kind = item?.kind === 'pr' || item?.pull_request ? 'pr' : 'issue';
+  const itemUrl =
+    String(item?.html_url || '').trim() ||
+    `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`;
+  const projectNumber = Number(project?.number || 0);
+  const projectId = String(project?.projectId || '').trim();
+  const targetStatus = resolveProjectStatusForItem(item, effectiveMode);
+  const targetPriority = resolveProjectPriorityForItem(item);
+
+  const cachedItemId =
+    prevMirror && String(prevMirror.project_id || '') === projectId
+      ? String(prevMirror.project_item_id || '').trim()
+      : '';
+
+  if (
+    cachedItemId &&
+    String(prevMirror?.status_value || '') === targetStatus &&
+    String(prevMirror?.priority_value || '') === targetPriority
+  ) {
+    return {
+      number,
+      kind,
+      ok: true,
+      mutated: false,
+      projectItemId: cachedItemId,
+      status: targetStatus,
+      priority: targetPriority,
+    };
+  }
+
+  const addItem = async () => {
+    if (!projectNumber) {
+      throw new Error('Missing GitHub Project number for item-add');
+    }
+    const addOut = await runGh(
+      ['project', 'item-add', String(projectNumber), '--owner', owner, '--url', itemUrl, '--format', 'json'],
+      { execFn }
+    );
+    const addedParsed = parseJsonSafe(addOut.stdout);
+    return String(addedParsed?.id || addedParsed?.item?.id || '').trim();
+  };
+
+  const applyFields = async (projectItemId, forceAll = false) => {
+    const needStatus = Boolean(
+      targetStatus && (forceAll || !prevMirror || String(prevMirror.status_value || '') !== targetStatus)
+    );
+    const needPriority = Boolean(
+      targetPriority &&
+        (forceAll || !prevMirror || String(prevMirror.priority_value || '') !== targetPriority)
+    );
+
+    if (needStatus) {
+      await editProjectSingleSelectField({
+        projectItemId,
+        projectNumber,
+        owner,
+        project,
+        itemUrl,
+        fieldName: 'Status',
+        fieldId: project?.statusFieldId,
+        optionId: project?.statusOptionIds?.[targetStatus] || '',
+        value: targetStatus,
+        requireFieldIdForFallback: false,
+        execFn,
+      });
+    }
+
+    if (needPriority) {
+      await editProjectSingleSelectField({
+        projectItemId,
+        projectNumber,
+        owner,
+        project,
+        itemUrl,
+        fieldName: 'Priority',
+        fieldId: project?.priorityFieldId,
+        optionId: project?.priorityOptionIds?.[targetPriority] || '',
+        value: targetPriority,
+        requireFieldIdForFallback: true,
+        execFn,
+      });
+    }
+  };
+
+  let projectItemId = cachedItemId;
+  if (!projectItemId) {
+    projectItemId = await addItem();
+    await applyFields(projectItemId, true);
+  } else {
+    try {
+      await applyFields(projectItemId, false);
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || err || '');
+      if (isMissingProjectScopeError(msg) || isGithubRateLimitError(err) || !isProjectItemNotFoundError(msg)) {
+        throw err;
+      }
+      // Cached item was removed from the GitHub board; re-add and re-apply fields
+      projectItemId = await addItem();
+      await applyFields(projectItemId, true);
+    }
+  }
+
+  return {
+    number,
+    kind,
+    ok: true,
+    mutated: true,
+    projectItemId,
+    status: targetStatus,
+    priority: targetPriority,
+  };
+}
+
 export async function importRepoItemsToProject({
   repo,
   project,
@@ -590,103 +820,24 @@ export async function importRepoItemsToProject({
     const number = Number(item?.number || 0);
     if (!number) continue;
     const kind = item?.kind === 'pr' || item?.pull_request ? 'pr' : 'issue';
-    const itemUrl =
-      String(item?.html_url || '').trim() ||
-      `https://github.com/${slug}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`;
 
     try {
-      const addOut = await runGh(
-        ['project', 'item-add', String(projectNumber), '--owner', owner, '--url', itemUrl, '--format', 'json'],
-        { execFn }
-      );
-      const addedParsed = parseJsonSafe(addOut.stdout);
-      const projectItemId = String(addedParsed?.id || addedParsed?.item?.id || '').trim();
-
-      const targetStatus = resolveProjectStatusForItem(item, effectiveMode);
-      const statusOptionId = targetStatus ? project?.statusOptionIds?.[targetStatus] || '' : '';
-      if (targetStatus) {
-        if (projectItemId && project?.projectId && project?.statusFieldId && statusOptionId) {
-          await runGh(
-            [
-              'project',
-              'item-edit',
-              '--id',
-              projectItemId,
-              '--project-id',
-              project.projectId,
-              '--field-id',
-              project.statusFieldId,
-              '--single-select-option-id',
-              statusOptionId,
-            ],
-            { execFn }
-          );
-        } else {
-          await runGh(
-            [
-              'project',
-              'item-edit',
-              String(projectNumber),
-              '--owner',
-              owner,
-              '--url',
-              itemUrl,
-              '--field',
-              'Status',
-              '--value',
-              targetStatus,
-            ],
-            { execFn }
-          );
-        }
-      }
-
-      const targetPriority = resolveProjectPriorityForItem(item);
-      const priorityOptionId = targetPriority ? project?.priorityOptionIds?.[targetPriority] || '' : '';
-      if (targetPriority) {
-        if (projectItemId && project?.projectId && project?.priorityFieldId && priorityOptionId) {
-          await runGh(
-            [
-              'project',
-              'item-edit',
-              '--id',
-              projectItemId,
-              '--project-id',
-              project.projectId,
-              '--field-id',
-              project.priorityFieldId,
-              '--single-select-option-id',
-              priorityOptionId,
-            ],
-            { execFn }
-          );
-        } else if (project?.priorityFieldId) {
-          await runGh(
-            [
-              'project',
-              'item-edit',
-              String(projectNumber),
-              '--owner',
-              owner,
-              '--url',
-              itemUrl,
-              '--field',
-              'Priority',
-              '--value',
-              targetPriority,
-            ],
-            { execFn }
-          );
-        }
-      }
-
+      const synced = await syncSingleProjectItem({
+        slug,
+        owner,
+        project,
+        item,
+        effectiveMode,
+        prevMirror: null,
+        execFn,
+      });
       results.push({
-        number,
-        kind,
+        number: synced.number,
+        kind: synced.kind,
         ok: true,
-        projectItemId,
-        status: targetStatus,
-        priority: targetPriority,
+        projectItemId: synced.projectItemId,
+        status: synced.status,
+        priority: synced.priority,
       });
     } catch (err) {
       const safeErr = redactSensitiveText(
@@ -714,5 +865,384 @@ export async function importRepoItemsToProject({
     failedCount,
     results,
     warnings,
+  };
+}
+
+function readAllProjectSyncStates(db) {
+  if (typeof db?.getKv !== 'function') return {};
+  const raw = db.getKv(PROJECT_SYNC_STATE_KV, {});
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+export function getGithubProjectSyncState(db, repo) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) return null;
+  const all = readAllProjectSyncStates(db);
+  return all[slug] || null;
+}
+
+export function clearGithubProjectSyncBackoff(db, repo, nowMs = Date.now()) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug || typeof db?.setKv !== 'function') return null;
+  const all = readAllProjectSyncStates(db);
+  const prev = all[slug];
+  if (!prev) return null;
+  const nextEntry = {
+    ...prev,
+    backoffUntil: 0,
+    backoffReason: '',
+    consecutiveFailures: 0,
+    warnedKey: '',
+    lastError: '',
+    updatedAt: nowMs,
+  };
+  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [slug]: nextEntry }, nowMs);
+  return nextEntry;
+}
+
+function writeRepoProjectSyncState(db, slug, nextEntry, nowMs) {
+  if (typeof db?.setKv !== 'function') return;
+  const all = readAllProjectSyncStates(db);
+  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [slug]: nextEntry }, nowMs);
+}
+
+function buildProjectSyncWarningText(slug, reason, backoffMs, safeErr) {
+  if (reason === 'missing_project_scope') {
+    return `[${slug}] GitHub Projects 增量同步已自动退避（缺少 project 权限，请执行 ${MISSING_PROJECT_SCOPE_HINT}）；正常任务派发与 Slack 轮询不受影响。`;
+  }
+  if (reason === 'rate_limit') {
+    const mins = Math.max(1, Math.ceil(backoffMs / 60_000));
+    return `[${slug}] GitHub Projects 增量同步触发限流（429/rate limit），已自动退避约 ${mins} 分钟后重试；正常任务派发与 Slack 轮询不受影响。`;
+  }
+  return `[${slug}] GitHub Projects 增量同步异常已自动退避（${safeErr || 'unknown error'}）；正常任务派发与 Slack 轮询不受影响。`;
+}
+
+/**
+ * Incrementally mirror repository items (stage:* -> Status, P0-P3 -> Priority) one-way to GitHub Projects v2.
+ * Deduplicates unchanged items by (repo, number) { stage, priority, state } hash (zero API calls when unchanged)
+ * and backs off automatically on missing_project_scope or 429/rate limit while warning at most once per episode.
+ */
+export async function syncRepoGithubProject(
+  db,
+  repoConfig,
+  {
+    nowMs = Date.now(),
+    execFn = execFileAsync,
+    force = false,
+    includeClosed = false,
+    scopeBackoffMs = DEFAULT_PROJECT_SCOPE_BACKOFF_MS,
+    rateLimitBackoffMs = DEFAULT_PROJECT_RATE_LIMIT_BACKOFF_MS,
+    errorBackoffMs = DEFAULT_PROJECT_ERROR_BACKOFF_MS,
+    onWarning = null,
+  } = {}
+) {
+  const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const project = repoConfig?.githubProject;
+  const projectId = String(project?.projectId || '').trim();
+  if (!project?.enabled || !projectId) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: 'project_disabled',
+      repo: slug,
+      projectId: '',
+      syncedCount: 0,
+      skippedUnchangedCount: 0,
+      failedCount: 0,
+      warned: false,
+      warning: '',
+      results: [],
+    };
+  }
+
+  const prevStateRaw = getGithubProjectSyncState(db, slug);
+  const prevState =
+    prevStateRaw && prevStateRaw.projectId === projectId
+      ? prevStateRaw
+      : {
+          projectId,
+          backoffUntil: 0,
+          backoffReason: '',
+          consecutiveFailures: 0,
+          warnedKey: '',
+          warnedAt: 0,
+          lastError: '',
+          lastSyncedAt: 0,
+          updatedAt: 0,
+        };
+
+  if (!force && Number(prevState.backoffUntil || 0) > nowMs) {
+    return {
+      ok: false,
+      skipped: true,
+      reason: prevState.backoffReason || 'backoff_active',
+      repo: slug,
+      projectId,
+      backoffUntil: Number(prevState.backoffUntil),
+      syncedCount: 0,
+      skippedUnchangedCount: 0,
+      failedCount: 0,
+      warned: false,
+      warning: '',
+      error: prevState.lastError || '',
+      results: [],
+    };
+  }
+
+  const [owner] = slug.split('/');
+  const effectiveMode = normalizeProjectMode(project?.mode || 'factory-v3');
+  const allItems = typeof db?.listRepoItems === 'function' ? db.listRepoItems({ repo: slug, limit: 500 }) : [];
+  const existingMirrors =
+    typeof db?.listGithubProjectMirrors === 'function' ? db.listGithubProjectMirrors(slug) : [];
+  const mirrorByNumber = new Map(existingMirrors.map((m) => [Number(m.number), m]));
+
+  const targetItems = allItems.filter((item) => {
+    const num = Number(item?.number || 0);
+    if (!num) return false;
+    if (String(item?.state || 'open').toLowerCase() !== 'closed') return true;
+    return includeClosed || mirrorByNumber.has(num);
+  });
+
+  const results = [];
+  let syncedCount = 0;
+  let skippedUnchangedCount = 0;
+  let failedCount = 0;
+  let lastTransientFailure = '';
+
+  const emitBackoff = async (reason, backoffMs, safeErr) => {
+    const nextFailures = Number(prevState.consecutiveFailures || 0) + 1;
+    const backoffUntil = nowMs + Math.max(1000, backoffMs);
+    const warnedKey = `${reason}:${projectId}`;
+    const shouldWarn = prevState.warnedKey !== warnedKey;
+    const warning = buildProjectSyncWarningText(slug, reason, backoffMs, safeErr);
+
+    writeRepoProjectSyncState(
+      db,
+      slug,
+      {
+        ...prevState,
+        projectId,
+        backoffUntil,
+        backoffReason: reason,
+        consecutiveFailures: nextFailures,
+        warnedKey,
+        warnedAt: shouldWarn ? nowMs : Number(prevState.warnedAt || 0),
+        lastError: safeErr,
+        updatedAt: nowMs,
+      },
+      nowMs
+    );
+
+    if (shouldWarn && typeof onWarning === 'function') {
+      try {
+        await onWarning({
+          repo: slug,
+          projectId,
+          reason,
+          warning,
+          backoffUntil,
+          error: safeErr,
+        });
+      } catch {
+        // Alert callback failures must never abort sync/dispatch loops
+      }
+    }
+
+    return {
+      backoffUntil,
+      shouldWarn,
+      warning: shouldWarn ? warning : '',
+    };
+  };
+
+  for (const item of targetItems) {
+    const number = Number(item?.number || 0);
+    const kind = item?.kind === 'pr' || item?.pull_request ? 'pr' : 'issue';
+    const hash = computeProjectMirrorHash(item, project);
+    const prevMirror = mirrorByNumber.get(number) || null;
+
+    if (
+      !force &&
+      prevMirror &&
+      String(prevMirror.project_id || '') === projectId &&
+      String(prevMirror.mirror_hash || '') === hash
+    ) {
+      skippedUnchangedCount++;
+      continue;
+    }
+
+    try {
+      const synced = await syncSingleProjectItem({
+        slug,
+        owner,
+        project,
+        item,
+        effectiveMode,
+        prevMirror,
+        execFn,
+      });
+
+      if (typeof db?.upsertGithubProjectMirror === 'function') {
+        db.upsertGithubProjectMirror(
+          {
+            repo: slug,
+            number,
+            project_id: projectId,
+            project_item_id: synced.projectItemId,
+            mirror_hash: hash,
+            stage: extractItemStage(item),
+            priority: synced.priority,
+            state: String(item?.state || 'open').trim().toLowerCase() || 'open',
+            status_value: synced.status,
+            priority_value: synced.priority,
+            last_synced_at: nowMs,
+          },
+          nowMs
+        );
+      }
+
+      syncedCount++;
+      results.push({
+        number,
+        kind,
+        ok: true,
+        mutated: synced.mutated,
+        projectItemId: synced.projectItemId,
+        status: synced.status,
+        priority: synced.priority,
+      });
+    } catch (err) {
+      const safeErr = redactSensitiveText(
+        String(err?.stderr || err?.message || err || 'project sync failed')
+      ).trim();
+      const missingScope = isMissingProjectScopeError(safeErr);
+      const rateLimited = !missingScope && (isGithubRateLimitError(err) || isGithubRateLimitError(safeErr));
+
+      if (missingScope || rateLimited) {
+        const reason = missingScope ? 'missing_project_scope' : 'rate_limit';
+        const prevFailures = Number(prevState.consecutiveFailures || 0);
+        const expFactor = Math.min(8, Math.pow(2, prevFailures));
+        const backoffMs = missingScope
+          ? Math.max(1000, Number(scopeBackoffMs) || DEFAULT_PROJECT_SCOPE_BACKOFF_MS)
+          : Math.max(
+              parseRetryAfterMs(err) || parseRetryAfterMs(safeErr),
+              Math.min(
+                60 * 60_000,
+                (Math.max(1000, Number(rateLimitBackoffMs) || DEFAULT_PROJECT_RATE_LIMIT_BACKOFF_MS)) *
+                  expFactor
+              )
+            );
+        const info = await emitBackoff(reason, backoffMs, safeErr);
+        results.push({ number, kind, ok: false, error: safeErr });
+        failedCount++;
+        return {
+          ok: false,
+          skipped: false,
+          aborted: true,
+          reason,
+          repo: slug,
+          projectId,
+          projectNumber: Number(project?.number || 0),
+          backoffUntil: info.backoffUntil,
+          warned: info.shouldWarn,
+          warning: info.warning,
+          error: safeErr,
+          syncedCount,
+          skippedUnchangedCount,
+          failedCount,
+          results,
+        };
+      }
+
+      lastTransientFailure = safeErr;
+      failedCount++;
+      results.push({ number, kind, ok: false, error: safeErr });
+    }
+  }
+
+  if (failedCount === 0) {
+    if (
+      prevState.backoffUntil ||
+      prevState.warnedKey ||
+      prevState.consecutiveFailures ||
+      syncedCount > 0
+    ) {
+      writeRepoProjectSyncState(
+        db,
+        slug,
+        {
+          projectId,
+          backoffUntil: 0,
+          backoffReason: '',
+          consecutiveFailures: 0,
+          warnedKey: '',
+          warnedAt: 0,
+          lastError: '',
+          lastSyncedAt: syncedCount > 0 ? nowMs : Number(prevState.lastSyncedAt || 0),
+          updatedAt: nowMs,
+        },
+        nowMs
+      );
+    }
+    return {
+      ok: true,
+      skipped: false,
+      aborted: false,
+      repo: slug,
+      projectId,
+      projectNumber: Number(project?.number || 0),
+      syncedCount,
+      skippedUnchangedCount,
+      failedCount: 0,
+      warned: false,
+      warning: '',
+      results,
+    };
+  }
+
+  if (syncedCount === 0 && failedCount > 0) {
+    const expFactor = Math.min(8, Math.pow(2, Number(prevState.consecutiveFailures || 0)));
+    const backoffMs = Math.min(
+      15 * 60_000,
+      Math.max(1000, Number(errorBackoffMs) || DEFAULT_PROJECT_ERROR_BACKOFF_MS) * expFactor
+    );
+    const info = await emitBackoff('github_project_error', backoffMs, lastTransientFailure);
+    return {
+      ok: false,
+      skipped: false,
+      aborted: false,
+      reason: 'github_project_error',
+      repo: slug,
+      projectId,
+      projectNumber: Number(project?.number || 0),
+      backoffUntil: info.backoffUntil,
+      warned: info.shouldWarn,
+      warning: info.warning,
+      error: lastTransientFailure,
+      syncedCount,
+      skippedUnchangedCount,
+      failedCount,
+      results,
+    };
+  }
+
+  return {
+    ok: false,
+    skipped: false,
+    aborted: false,
+    reason: 'partial_failure',
+    repo: slug,
+    projectId,
+    projectNumber: Number(project?.number || 0),
+    syncedCount,
+    skippedUnchangedCount,
+    failedCount,
+    warned: false,
+    warning: '',
+    error: lastTransientFailure,
+    results,
   };
 }

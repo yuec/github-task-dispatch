@@ -333,6 +333,24 @@ export class DispatchDb {
       );
       CREATE INDEX IF NOT EXISTS idx_lease_watchdog_item
         ON lease_watchdog_log (repo, number, subscription_id, slot, superseded, created_at);
+
+      CREATE TABLE IF NOT EXISTS github_project_mirrors (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        project_id TEXT DEFAULT '',
+        project_item_id TEXT DEFAULT '',
+        mirror_hash TEXT DEFAULT '',
+        stage TEXT DEFAULT '',
+        priority TEXT DEFAULT '',
+        state TEXT DEFAULT '',
+        status_value TEXT DEFAULT '',
+        priority_value TEXT DEFAULT '',
+        last_synced_at INTEGER DEFAULT 0,
+        updated_at INTEGER DEFAULT 0,
+        PRIMARY KEY (repo, number)
+      );
+      CREATE INDEX IF NOT EXISTS idx_github_project_mirrors_repo
+        ON github_project_mirrors (repo, project_id, updated_at);
     `);
 
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
@@ -2732,6 +2750,81 @@ export class DispatchDb {
          ORDER BY updated_at DESC, created_at DESC LIMIT ?`
       )
       .all(...params);
+  }
+
+  getGithubProjectMirror(repo, number) {
+    const cleanRepo = String(repo || '').trim();
+    const num = Number(number);
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+    return (
+      this.conn
+        .prepare('SELECT * FROM github_project_mirrors WHERE repo = ? AND number = ?')
+        .get(cleanRepo, num) || null
+    );
+  }
+
+  listGithubProjectMirrors(repo, { projectId = '', limit = 500 } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    if (!cleanRepo) return [];
+    const where = ['repo = ?'];
+    const params = [cleanRepo];
+    if (projectId) {
+      where.push('project_id = ?');
+      params.push(String(projectId).trim());
+    }
+    params.push(Math.max(1, Math.min(1000, Number(limit) || 500)));
+    return this.conn
+      .prepare(
+        `SELECT * FROM github_project_mirrors
+         WHERE ${where.join(' AND ')}
+         ORDER BY number ASC LIMIT ?`
+      )
+      .all(...params);
+  }
+
+  upsertGithubProjectMirror(entry = {}, nowMs = Date.now()) {
+    const cleanRepo = String(entry.repo || '').trim();
+    const num = Number(entry.number);
+    if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+    const ts = Number(nowMs) || Date.now();
+    this.conn
+      .prepare(
+        `INSERT INTO github_project_mirrors (
+           repo, number, project_id, project_item_id, mirror_hash,
+           stage, priority, state, status_value, priority_value,
+           last_synced_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(repo, number) DO UPDATE SET
+           project_id = excluded.project_id,
+           project_item_id = CASE
+             WHEN excluded.project_item_id <> '' THEN excluded.project_item_id
+             WHEN github_project_mirrors.project_id = excluded.project_id THEN github_project_mirrors.project_item_id
+             ELSE ''
+           END,
+           mirror_hash = excluded.mirror_hash,
+           stage = excluded.stage,
+           priority = excluded.priority,
+           state = excluded.state,
+           status_value = excluded.status_value,
+           priority_value = excluded.priority_value,
+           last_synced_at = excluded.last_synced_at,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        cleanRepo,
+        num,
+        String(entry.project_id || entry.projectId || '').trim(),
+        String(entry.project_item_id || entry.projectItemId || '').trim(),
+        String(entry.mirror_hash || entry.mirrorHash || '').trim(),
+        String(entry.stage || '').trim(),
+        String(entry.priority || '').trim(),
+        String(entry.state || 'open').trim().toLowerCase(),
+        String(entry.status_value || entry.statusValue || '').trim(),
+        String(entry.priority_value || entry.priorityValue || '').trim(),
+        Number(entry.last_synced_at ?? entry.lastSyncedAt ?? ts),
+        ts
+      );
+    return this.getGithubProjectMirror(cleanRepo, num);
   }
 }
 
