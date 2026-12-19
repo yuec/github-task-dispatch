@@ -47,6 +47,7 @@ export function FactoryInitDialog({
   const [submitting, setSubmitting] = React.useState(false);
   const [pickingDir, setPickingDir] = React.useState(false);
   const [autoDetectedPath, setAutoDetectedPath] = React.useState(Boolean(initialLocalPath));
+  const [validatedInputPath, setValidatedInputPath] = React.useState<string | null>(null);
   const [modalError, setModalError] = React.useState('');
 
   const userEditedPathRef = React.useRef(Boolean(initialLocalPath));
@@ -79,9 +80,13 @@ export function FactoryInitDialog({
       if (!userEditedPathRef.current && initRes?.localPath && initRes.localPath !== localPath) {
         lastLoadedPathRef.current = initRes.localPath;
         setLocalPath(initRes.localPath);
+        setValidatedInputPath(initRes.localPath);
         setAutoDetectedPath(Boolean(initRes.autoDetected || initRes.localPathValid));
-      } else if (initRes?.localPathValid && initRes?.autoDetected) {
-        setAutoDetectedPath(true);
+      } else {
+        setValidatedInputPath(localPath);
+        if (initRes?.localPathValid && initRes?.autoDetected) {
+          setAutoDetectedPath(true);
+        }
       }
     } catch (err: any) {
       if (reqId !== previewReqIdRef.current) return;
@@ -195,6 +200,7 @@ export function FactoryInitDialog({
     setSubmitting(false);
     setPickingDir(false);
     setAutoDetectedPath(Boolean(nextPath));
+    setValidatedInputPath(null);
     setModalError('');
     setStep(0);
     userEditedPathRef.current = Boolean(nextPath);
@@ -224,26 +230,38 @@ export function FactoryInitDialog({
           {step === 0 && (
             <div className="space-y-2.5">
               <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
-                <div className="space-y-0.5">
-                  <div className="font-medium">
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <Label htmlFor="factory-sync-labels" className="cursor-pointer font-medium">
                     同步 {preview?.labelsPlan?.length || 23} 个标准 GitHub 标签
-                  </div>
+                  </Label>
                   <div className="text-[11px] text-muted-foreground">
                     幂等补齐 stage:* / P0-P3 / track:* / mode:best-of-2 / rc:* / 叫停，不删已有标签
                   </div>
                 </div>
-                <Switch checked={syncLabels} onCheckedChange={setSyncLabels} />
+                <Switch
+                  id="factory-sync-labels"
+                  aria-label="同步标准 GitHub 标签"
+                  checked={syncLabels}
+                  onCheckedChange={setSyncLabels}
+                />
               </div>
 
               <div className="space-y-2.5 rounded-lg border border-border p-3">
                 <div className="flex items-start justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="font-medium">生成本地 factory/ 脚手架（8 份文件）</div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <Label htmlFor="factory-write-scaffold" className="cursor-pointer font-medium">
+                      生成本地 factory/ 脚手架（8 份文件）
+                    </Label>
                     <div className="text-[11px] text-muted-foreground">
                       含 config.json、5 份角色手册、advisories.md 与独立锁脚本 lease.mjs
                     </div>
                   </div>
-                  <Switch checked={writeScaffold} onCheckedChange={setWriteScaffold} />
+                  <Switch
+                    id="factory-write-scaffold"
+                    aria-label="生成本地 factory/ 脚手架"
+                    checked={writeScaffold}
+                    onCheckedChange={setWriteScaffold}
+                  />
                 </div>
 
                 {writeScaffold && (
@@ -287,23 +305,37 @@ export function FactoryInitDialog({
                       </div>
                     )}
 
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <Checkbox checked={overwrite} onCheckedChange={setOverwrite} />
+                    <Label
+                      htmlFor="factory-overwrite"
+                      className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-normal text-muted-foreground"
+                    >
+                      <Checkbox
+                        id="factory-overwrite"
+                        checked={overwrite}
+                        onCheckedChange={(checked) => setOverwrite(Boolean(checked))}
+                      />
                       <span>覆盖已有同名文件（默认跳过不覆盖）</span>
-                    </label>
+                    </Label>
                   </div>
                 )}
               </div>
 
               {hasExistingSubs && (
                 <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
-                  <div className="space-y-0.5">
-                    <div className="font-medium">替换该仓库已有角色订阅</div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <Label htmlFor="factory-replace-existing" className="cursor-pointer font-medium">
+                      替换该仓库已有角色订阅
+                    </Label>
                     <div className="text-[11px] text-muted-foreground">
                       移除极简模式等旧订阅，切换为 Factory v3 五角色流水线
                     </div>
                   </div>
-                  <Switch checked={replaceExisting} onCheckedChange={setReplaceExisting} />
+                  <Switch
+                    id="factory-replace-existing"
+                    aria-label="替换该仓库已有角色订阅"
+                    checked={replaceExisting}
+                    onCheckedChange={setReplaceExisting}
+                  />
                 </div>
               )}
             </div>
@@ -317,6 +349,15 @@ export function FactoryInitDialog({
                   安全边界：仅写入本地工作区与幂等补齐 GitHub 标签，绝不自动执行 git commit 或 git push。
                 </AlertDescription>
               </Alert>
+
+              {writeScaffold && preview && !preview.localPathValid && (
+                <Alert variant="warning">
+                  <AlertCircle />
+                  <AlertDescription>
+                    {preview.localPathHint || '请输入有效的本地仓库目录'}
+                  </AlertDescription>
+                </Alert>
+              )}
 
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold">
@@ -403,7 +444,13 @@ export function FactoryInitDialog({
             {step === 0 ? (
               <Button
                 type="button"
-                disabled={writeScaffold && !localPath.trim()}
+                disabled={
+                  writeScaffold &&
+                  (!localPath.trim() ||
+                    loadingPreview ||
+                    (validatedInputPath !== null && validatedInputPath !== localPath) ||
+                    Boolean(preview && !preview.localPathValid))
+                }
                 onClick={() => {
                   void loadPreview();
                   setStep(1);

@@ -3,6 +3,7 @@ import type { AppState, SubscriptionConfig } from '@/types';
 import { cn } from '@/lib/utils';
 import { RepoSwitcher } from '@/components/RepoSwitcher';
 import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -40,15 +41,17 @@ export function AppHeader({
   return (
     <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3">
       {hasActiveRepo ? (
-        <RepoSwitcher
-          state={state}
-          activeRepo={activeRepo}
-          activeSubs={activeSubs}
-          busy={Boolean(busyMsg)}
-          onOpenRepoSettings={onOpenRepoSettings}
-          onChangeRepo={onChangeRepo}
-          onSyncNow={onSyncNow}
-        />
+        <div className="flex min-w-0 flex-1 items-center [&>button]:max-w-[min(195px,100%)]">
+          <RepoSwitcher
+            state={state}
+            activeRepo={activeRepo}
+            activeSubs={activeSubs}
+            busy={Boolean(busyMsg)}
+            onOpenRepoSettings={onOpenRepoSettings}
+            onChangeRepo={onChangeRepo}
+            onSyncNow={onSyncNow}
+          />
+        </div>
       ) : (
         <div className="flex items-center gap-2">
           <div className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-primary-foreground">
@@ -65,7 +68,9 @@ export function AppHeader({
             <Tooltip>
               <TooltipTrigger asChild>
                 <span
-                  className="inline-flex h-7 w-5 items-center justify-center"
+                  tabIndex={0}
+                  role="status"
+                  className="inline-flex h-7 w-5 items-center justify-center rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   aria-label={busyMsg}
                 >
                   <Spinner className="h-3.5 w-3.5 text-muted-foreground" />
@@ -76,7 +81,8 @@ export function AppHeader({
           )}
 
           {activeSubs.length > 0 && (
-            <label
+            <Label
+              htmlFor="header-dispatch-switch"
               className={cn(
                 'inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors',
                 dispatchToggling ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
@@ -84,6 +90,8 @@ export function AppHeader({
               )}
             >
               <Switch
+                id="header-dispatch-switch"
+                aria-label="自动派发"
                 checked={state.config.dispatchEnabled}
                 disabled={dispatchToggling}
                 onCheckedChange={onToggleDispatch}
@@ -92,7 +100,7 @@ export function AppHeader({
               <span className="whitespace-nowrap text-[12px] font-medium text-foreground">
                 自动派发
               </span>
-            </label>
+            </Label>
           )}
 
           <Tooltip>

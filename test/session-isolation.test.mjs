@@ -1719,7 +1719,7 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     assert.ok(appMounted.textOf().includes('acme/repo-a'));
     assert.ok(appMounted.textOf().includes('Control-A'));
 
-    // Click 更换当前对话仓库 in RepoSwitcher -> calls ui_unbind_conversation_repo, resets Control-A sheet, opens ConnectRepoView
+    // Click 更换当前对话仓库 in RepoSwitcher -> enters changingRepo without unbinding server sessionRepo, resets Control-A sheet, opens ConnectRepoView
     const changeBtn = appMounted.findAll(
       (el) => el.tag === 'button' && appMounted.textOf(el).includes('更换当前对话仓库')
     )[0];
@@ -1727,8 +1727,9 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     appMounted.clickElement(changeBtn);
     await new Promise((r) => setTimeout(r, 40));
     appMounted.settle();
-    assert.equal(unbindCalls, 1);
+    assert.equal(unbindCalls, 0);
     assert.ok(appMounted.textOf().includes('为当前对话关联 GitHub 仓库'));
+    assert.match(appMounted.textOf(), /返回\s+acme\/repo-a/);
 
     // Re-identify into conv-b -> moves to acme/repo-b without leaking Control-A sheet
     const reIdBtn = appMounted.findAll(

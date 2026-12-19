@@ -29,7 +29,7 @@ import {
   resolveActiveRepo,
   type ThisWindowInfo,
 } from '@/lib/status';
-import { parseToolResponse } from '@/lib/utils';
+import { cn, copyTextToClipboard, parseToolResponse } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
 import { ChannelMessagesView, type ChannelHealthSyncPatch } from '@/components/ChannelMessagesView';
@@ -50,6 +50,7 @@ import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { EmptyState } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
@@ -69,6 +70,7 @@ export function App() {
   const [busyOps, setBusyOps] = React.useState<Array<{ id: number; label: string }>>([]);
   const [dispatchToggling, setDispatchToggling] = React.useState<boolean>(false);
   const [checkingHealth, setCheckingHealth] = React.useState<boolean>(false);
+  const [retryingConnect, setRetryingConnect] = React.useState<boolean>(false);
 
   const nextBusyIdRef = React.useRef(1);
   const dispatchTogglingRef = React.useRef(false);
@@ -152,6 +154,7 @@ export function App() {
   const [dispatchError, setDispatchError] = React.useState<string>('');
 
   const appRef = React.useRef<McpExtApp | null>(null);
+  const hostConnectedRef = React.useRef<boolean>(false);
   const stateRef = React.useRef<AppState | null>(null);
   stateRef.current = state;
   const activeRepoRef = React.useRef<string>('');
@@ -237,14 +240,12 @@ export function App() {
         // Fallback to clipboard copy
       }
       try {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(url);
-          toast({
-            title: '已复制链接',
-            description: '未能直接拉起系统浏览器，请在浏览器中粘贴打开',
-          });
-          return false;
-        }
+        await copyTextToClipboard(url);
+        toast({
+          title: '已复制链接',
+          description: '未能直接拉起系统浏览器，请在浏览器中粘贴打开',
+        });
+        return false;
       } catch {
         // Clipboard unavailable
       }
@@ -421,6 +422,55 @@ export function App() {
     });
   }, []);
 
+  const connectAndLoadInitialState = React.useCallback(async () => {
+    const app = appRef.current;
+    if (!app) return;
+    setErrorMsg('');
+    try {
+      if (!hostConnectedRef.current) {
+        await app.connect();
+        hostConnectedRef.current = true;
+        const ctx = app.getHostContext();
+        setHostContext(ctx);
+        applyHostTheme(ctx);
+        const caps =
+          typeof app.getHostCapabilities === 'function'
+            ? app.getHostCapabilities()
+            : undefined;
+        setHostCapabilities(caps);
+      }
+      const snapshot = await app.callServerTool({
+        name: 'ui_get_state',
+        arguments: {
+          ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
+          ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
+        },
+      });
+      if (snapshot?.isError) {
+        const first = snapshot?.content?.[0];
+        const msg = first && first.type === 'text' ? first.text : '';
+        throw new Error(msg || '读取初始状态失败');
+      }
+      const parsed = parseToolResponse<AppState>(snapshot);
+      if (parsed?.config) {
+        applyNextStateRef.current(parsed);
+      } else {
+        throw new Error('未获取到有效插件状态');
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || '连接 MCP App Host 失败');
+    }
+  }, [applyHostTheme]);
+
+  const handleRetryConnect = React.useCallback(async () => {
+    setRetryingConnect(true);
+    try {
+      await connectAndLoadInitialState();
+    } finally {
+      setRetryingConnect(false);
+    }
+  }, [connectAndLoadInitialState]);
+
   React.useEffect(() => {
     const app = new McpExtApp(
       {
@@ -430,6 +480,7 @@ export function App() {
       {}
     );
     appRef.current = app;
+    hostConnectedRef.current = false;
 
     app.ontoolresult = (params: any) => {
       try {
@@ -447,33 +498,8 @@ export function App() {
       applyHostTheme(ctx);
     };
 
-    app
-      .connect()
-      .then(async () => {
-        const ctx = app.getHostContext();
-        setHostContext(ctx);
-        applyHostTheme(ctx);
-        const caps =
-          typeof app.getHostCapabilities === 'function'
-            ? app.getHostCapabilities()
-            : undefined;
-        setHostCapabilities(caps);
-        const snapshot = await app.callServerTool({
-          name: 'ui_get_state',
-          arguments: {
-            ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
-            ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
-          },
-        });
-        const parsed = parseToolResponse<AppState>(snapshot);
-        if (parsed?.config) {
-          applyNextStateRef.current(parsed);
-        }
-      })
-      .catch((err) => {
-        setErrorMsg(err?.message || '连接 MCP App Host 失败');
-      });
-  }, [applyHostTheme]);
+    void connectAndLoadInitialState();
+  }, [applyHostTheme, connectAndLoadInitialState]);
 
   const refreshState = React.useCallback(async () => {
     const res = await callUiTool('ui_get_state');
@@ -675,7 +701,6 @@ export function App() {
       const msg = err?.message || '拉取 GitHub 仓库列表失败';
       setGhReposError(msg);
       setGhReposStatus('error');
-      setErrorMsg(msg);
       toast({ variant: 'destructive', title: '无法拉取仓库列表', description: msg });
     }
   }, [callUiTool, toast]);
@@ -790,6 +815,9 @@ export function App() {
     const prev = prevActiveRepoRef.current;
     prevActiveRepoRef.current = activeRepo;
     if (prev && prev !== activeRepo) {
+      setErrorMsg('');
+      setConnectError('');
+      setGhReposError('');
       setDetailSubId('');
       setNewRoleDraft(null);
       setHumanChannelSubId('');
@@ -922,7 +950,6 @@ export function App() {
       } catch (err: any) {
         const msg = err?.message || '接入仓库失败';
         setConnectError(msg);
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '接入失败', description: msg });
       } finally {
         setConnectingRepo('');
@@ -951,7 +978,6 @@ export function App() {
       } catch (err: any) {
         const msg = err?.message || '关联仓库失败';
         setConnectError(msg);
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '关联失败', description: msg });
       } finally {
         setConnectingRepo('');
@@ -960,40 +986,25 @@ export function App() {
     [callUiTool, applyNextState, refreshState, toast]
   );
 
-  const handleChangeConversationRepo = React.useCallback(async () => {
+  const handleChangeConversationRepo = React.useCallback(() => {
     if (!thisWindow.convId) return;
     setErrorMsg('');
     setConnectError('');
-    const opId = beginBusy('切换仓库...');
-    try {
-      const res = await callUiTool('ui_unbind_conversation_repo', {});
-      setDetailSubId('');
-      setNewRoleDraft(null);
-      setHumanChannelSubId('');
-      setHumanChannelFocus('');
-      setInspectedTaskKey(null);
-      setFallbackTask(null);
-      setTeamSheetOpen(false);
-      setActivitySheetOpen(false);
-      setRepoSettingsOpen(false);
-      setBindTarget(null);
-      setBindPaneUnavailable(false);
-      setRequestedThread(null);
-      setFactoryInitRepo('');
-      if (res?.state) {
-        applyNextState(res.state as AppState, { resetActiveRepo: true });
-      } else {
-        await refreshState();
-      }
-      setChangingRepo(true);
-    } catch (err: any) {
-      const msg = err?.message || '解除当前对话仓库关联失败';
-      setErrorMsg(msg);
-      toast({ variant: 'destructive', title: '操作失败', description: msg });
-    } finally {
-      endBusy(opId);
-    }
-  }, [thisWindow.convId, beginBusy, endBusy, callUiTool, applyNextState, refreshState, toast]);
+    setDetailSubId('');
+    setNewRoleDraft(null);
+    setHumanChannelSubId('');
+    setHumanChannelFocus('');
+    setInspectedTaskKey(null);
+    setFallbackTask(null);
+    setTeamSheetOpen(false);
+    setActivitySheetOpen(false);
+    setRepoSettingsOpen(false);
+    setBindTarget(null);
+    setBindPaneUnavailable(false);
+    setRequestedThread(null);
+    setFactoryInitRepo('');
+    setChangingRepo(true);
+  }, [thisWindow.convId]);
 
   const handleApplySimplePreset = React.useCallback(async () => {
     if (!activeRepo) return;
@@ -1152,7 +1163,6 @@ export function App() {
         }
       } catch (err: any) {
         const msg = err?.message || '设置窗口失败';
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '设置窗口失败', description: msg });
         throw err;
       }
@@ -1381,7 +1391,6 @@ export function App() {
         }
       } catch (err: any) {
         const msg = err?.message || '保存角色设置失败';
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '保存失败', description: msg });
         throw err;
       } finally {
@@ -1476,7 +1485,6 @@ export function App() {
         toast('已移除角色订阅');
       } catch (err: any) {
         const msg = err?.message || '删除角色失败';
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '删除失败', description: msg });
         throw err;
       } finally {
@@ -1525,7 +1533,6 @@ export function App() {
         if (reqId !== taskReadReqIdRef.current) return;
         const msg = err?.message || '读取任务详情失败';
         setTaskError(msg);
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '读取失败', description: msg });
       }
     },
@@ -1601,7 +1608,6 @@ export function App() {
                     ? '手动派发失败'
                     : '未触发派发';
           setDispatchError(detail);
-          setErrorMsg(detail);
           toast({ variant: 'destructive', title, description: detail });
           return false;
         }
@@ -1611,7 +1617,6 @@ export function App() {
       } catch (err: any) {
         const msg = err?.message || '派发任务失败';
         setDispatchError(msg);
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '派发失败', description: msg });
         return false;
       } finally {
@@ -1660,7 +1665,6 @@ export function App() {
       } catch (err: any) {
         const msg = err?.message || '发布评论失败';
         setTaskError(msg);
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '发送失败', description: msg });
         return false;
       } finally {
@@ -1682,7 +1686,6 @@ export function App() {
         toast({ title: '已移除仓库接入', description: repo });
       } catch (err: any) {
         const msg = err?.message || '移除仓库失败';
-        setErrorMsg(msg);
         toast({ variant: 'destructive', title: '移除失败', description: msg });
         throw err;
       } finally {
@@ -1856,15 +1859,31 @@ export function App() {
           <div className="text-[13px] font-semibold">GitHub Task Dispatch</div>
         </div>
         <div className="space-y-3 p-4">
-          {errorMsg && (
-            <Alert variant="destructive">
-              <AlertCircle />
-              <AlertDescription>{errorMsg}</AlertDescription>
-            </Alert>
+          {errorMsg ? (
+            <EmptyState
+              icon={<AlertCircle className="h-7 w-7 text-destructive" />}
+              title="连接失败"
+              description={errorMsg}
+              action={
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={retryingConnect}
+                  onClick={() => void handleRetryConnect()}
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', retryingConnect && 'animate-spin')} />
+                  <span>{retryingConnect ? '重连中...' : '重试连接'}</span>
+                </Button>
+              }
+            />
+          ) : (
+            <>
+              <Skeleton className="h-16 w-full" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-24 w-full" />
+            </>
           )}
-          <Skeleton className="h-16 w-full" />
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
         </div>
       </div>
     );
@@ -1883,17 +1902,19 @@ export function App() {
         }
         alertCount={alertCount}
         onOpenRepoSettings={() => setRepoSettingsOpen(true)}
-        onChangeRepo={thisWindow.convId ? () => void handleChangeConversationRepo() : undefined}
+        onChangeRepo={thisWindow.convId ? () => handleChangeConversationRepo() : undefined}
         onToggleDispatch={handleToggleDispatch}
         onSyncNow={handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
       />
 
       {healthIssue && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 truncate">{healthIssue}</span>
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words leading-snug" title={healthIssue}>
+              {healthIssue}
+            </span>
           </div>
           <Button
             type="button"
@@ -1910,10 +1931,12 @@ export function App() {
       )}
 
       {errorMsg && showRepoWorkspace && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 truncate">{errorMsg}</span>
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <div className="flex min-w-0 flex-1 items-start gap-1.5">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words leading-snug" title={errorMsg}>
+              {errorMsg}
+            </span>
           </div>
           <Button
             type="button"
@@ -2016,7 +2039,12 @@ export function App() {
                     type="button"
                     size="xs"
                     variant="ghost"
-                    onClick={() => setChangingRepo(false)}
+                    onClick={() => {
+                      setErrorMsg('');
+                      setConnectError('');
+                      setGhReposError('');
+                      setChangingRepo(false);
+                    }}
                     className="shrink-0"
                   >
                     返回 {activeRepo}
@@ -2120,8 +2148,16 @@ export function App() {
               </TabsList>
             </div>
 
-            <TabsContent value="tasks" className="mt-0 min-h-0 flex-1 overflow-y-auto">
+            <TabsContent
+              value="tasks"
+              forceMount
+              hidden={mainTab !== 'tasks'}
+              className={
+                mainTab === 'tasks' ? 'mt-0 min-h-0 flex-1 overflow-y-auto' : 'mt-0 hidden'
+              }
+            >
               <TasksView
+                key={activeRepo}
                 repo={activeRepo}
                 tasks={activeTasks}
                 subscriptions={activeSubs}
@@ -2132,6 +2168,7 @@ export function App() {
                 sidecar={state.sidecar}
                 channelCursors={state.channelCursors}
                 channelRuntimeStatus={state.channelRuntimeStatus}
+                channelAccountAvatars={state.channelAccountAvatars || {}}
                 agentStates={extractRepoAgentStates(state, activeRepo)}
                 syncSummary={extractRepoSyncSummary(state, activeRepo)}
                 taskSheetOpen={Boolean(inspectedTask)}
@@ -2173,6 +2210,7 @@ export function App() {
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto">
             <TasksView
+              key={activeRepo}
               repo={activeRepo}
               tasks={activeTasks}
               subscriptions={activeSubs}
@@ -2183,6 +2221,7 @@ export function App() {
               sidecar={state.sidecar}
               channelCursors={state.channelCursors}
               channelRuntimeStatus={state.channelRuntimeStatus}
+              channelAccountAvatars={state.channelAccountAvatars || {}}
               agentStates={extractRepoAgentStates(state, activeRepo)}
               syncSummary={extractRepoSyncSummary(state, activeRepo)}
               taskSheetOpen={Boolean(inspectedTask)}
