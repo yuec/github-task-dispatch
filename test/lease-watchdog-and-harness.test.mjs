@@ -1,0 +1,818 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  isConversationRunStateBusy,
+  isConversationRunStateInactive,
+} from '../src/shared/agent-state.mjs';
+import { setChannelSecret } from '../src/shared/channels/index.mjs';
+import { normalizeConfig } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { extractItemSignals, getExpiredLeases } from '../src/shared/factory-protocol.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
+import {
+  createTrackedTimers,
+  createUiTestHarness,
+  installUiGlobals,
+} from './helpers/ui-harness.mjs';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function createIsolatedEnv(prefix = 'gtd-watchdog-test-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  return {
+    dir,
+    db,
+    secretsPath,
+    cleanup: () => {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeLeaseComment(payload, id = 1, createdAtIso = '') {
+  return {
+    event_uid: `comment:${id}`,
+    event_type: 'comment',
+    author_login: 'octocat',
+    body: `<!-- factory:lease ${JSON.stringify(payload)} -->\n【${payload.unit}】租约记录`,
+    created_at_iso: createdAtIso || payload.acquiredAt || '',
+    created_at_ms: Date.parse(createdAtIso || payload.acquiredAt || '') || 0,
+  };
+}
+
+function makeSensorAndControlCfg({ dir, accountId = 'chacct:slack:test1' } = {}) {
+  return normalizeConfig({
+    dispatchEnabled: true,
+    notifyDesktop: false,
+    defaultOccupancyTtlMin: 45,
+    repos: [
+      {
+        repo: 'acme/watchdog-repo',
+        localPath: dir,
+        enabled: true,
+      },
+    ],
+    channelAccounts: [
+      {
+        id: accountId,
+        provider: 'slack',
+        label: 'Test Slack',
+        workspaceId: 'T123',
+        accountId: 'U_BOT',
+        botId: 'B_BOT',
+      },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:acme__watchdog-repo:sensor',
+        repo: 'acme/watchdog-repo',
+        name: 'Sensor',
+        unit: 'Sensor',
+        role: 'sensor',
+        enabled: true,
+        routeMode: 'ephemeral',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          allLabels: ['stage:sensor'],
+          excludeLabels: ['stage:blocked'],
+          respectLeases: true,
+        },
+      },
+      {
+        id: 'sub:acme__watchdog-repo:control',
+        repo: 'acme/watchdog-repo',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-control-1',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          anyLabels: ['stage:blocked', 'stage:human-gate'],
+          excludeLabels: ['叫停'],
+          respectLeases: false,
+        },
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId,
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-test',
+          triggerMode: 'all',
+          notifyOnEscalation: true,
+        },
+      },
+    ],
+  });
+}
+
+test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint and trips circuit breaker after maxRetries', async () => {
+  const env = createIsolatedEnv('gtd-wd-exp-');
+  try {
+    const { db, dir, secretsPath } = env;
+    // Align maxRetries from factory/config.json (2)
+    fs.mkdirSync(path.join(dir, 'factory'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'factory', 'config.json'),
+      JSON.stringify({ leases: { ttlMinutes: 45, maxRetries: 2 } }),
+      'utf8'
+    );
+
+    setChannelSecret('chacct:slack:test1', { botToken: 'xoxb-fake-unit-test' }, secretsPath);
+
+    const cfg = makeSensorAndControlCfg({ dir });
+    const repoCfg = cfg.repos[0];
+    const t0 = Date.parse('2026-12-19T00:00:00.000Z');
+
+    db.upsertRepoItem(
+      {
+        repo: 'acme/watchdog-repo',
+        number: 19,
+        kind: 'issue',
+        title: 'Sensor silent stall test',
+        state: 'open',
+        html_url: 'https://github.com/acme/watchdog-repo/issues/19',
+        labels: ['stage:sensor', 'P1'],
+        stage: 'stage:sensor',
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    // Anchor a task Slack thread so escalation goes into the anchored thread
+    db.upsertTaskChannelThread(
+      {
+        repo: 'acme/watchdog-repo',
+        number: 19,
+        subscriptionId: 'sub:acme__watchdog-repo:control',
+        provider: 'slack',
+        channelId: 'C_CTRL',
+        threadId: '1700000000.000100',
+      },
+      t0
+    );
+
+    const execCalls = [];
+    let convSeq = 0;
+    const execFn = async (bin, args) => {
+      execCalls.push({ bin, args });
+      if (args[0] === 'new-conversation') {
+        convSeq += 1;
+        return {
+          stdout: JSON.stringify({
+            conversationId: `conv-sensor-${convSeq}`,
+          }),
+          stderr: '',
+        };
+      }
+      return { stdout: 'ok', stderr: '' };
+    };
+
+    const slackPosts = [];
+    const fetchFn = async (url, init = {}) => {
+      if (String(url).includes('chat.postMessage')) {
+        const body = JSON.parse(String(init.body || '{}'));
+        slackPosts.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            channel: body.channel,
+            ts: `1700000001.000${slackPosts.length}`,
+            message: { ts: `1700000001.000${slackPosts.length}`, thread_ts: body.thread_ts },
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch URL in unit test: ${url}`);
+    };
+
+    const notifyCalls = [];
+    const notifyFn = async (title, body) => {
+      notifyCalls.push({ title, body });
+    };
+
+    // Tick 1: initial stage_enter dispatch
+    const r1 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    assert.equal(r1.dispatched.length, 1);
+    assert.equal(r1.dispatched[0].status, 'sent');
+    assert.equal(r1.dispatched[0].conversationId, 'conv-sensor-1');
+
+    // Lease #1 acquired and expires at t0 + 45m
+    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+      makeLeaseComment({
+        issue: 19,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'nonce-1',
+        acquiredAt: new Date(t0 + 60_000).toISOString(),
+        expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+        status: 'active',
+      }, 101),
+    ]);
+
+    // Tick 2 at t0 + 46m: 1st expiry triggers retry #1
+    const tExpire1 = t0 + 46 * 60_000;
+    const r2 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tExpire1,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    assert.equal(r2.dispatched.length, 1);
+    assert.equal(r2.dispatched[0].watchdogReason, 'lease_expired');
+    assert.equal(r2.dispatched[0].watchdogAction, 'retry');
+    assert.equal(r2.dispatched[0].retryAttempt, 1);
+    assert.equal(r2.dispatched[0].conversationId, 'conv-sensor-2');
+    const retryPrompt1 = execCalls[execCalls.length - 1].args.at(-1);
+    assert.match(retryPrompt1, /上次租约超时\/中断，先检查遗留 worktree 与未提交改动/);
+
+    // Tick 3 at t0 + 46m + 30s: SAME nonce-1 must NOT re-dispatch
+    const r3 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tExpire1 + 30_000,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    assert.equal(r3.dispatched.length, 0);
+    assert.equal(r3.watchdog.length, 0);
+    assert.equal(slackPosts.filter((p) => /租约看门狗熔断/.test(p.text)).length, 0);
+
+    // Lease #2 acquired and expires at t0 + 91m
+    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+      makeLeaseComment({
+        issue: 19,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'nonce-2',
+        acquiredAt: new Date(tExpire1 + 60_000).toISOString(),
+        expiresAt: new Date(t0 + 91 * 60_000).toISOString(),
+        status: 'active',
+      }, 102),
+    ]);
+
+    // Tick 4 at t0 + 92m: 2nd expiry triggers retry #2
+    const tExpire2 = t0 + 92 * 60_000;
+    const r4 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tExpire2,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    assert.equal(r4.dispatched.length, 1);
+    assert.equal(r4.dispatched[0].watchdogAction, 'retry');
+    assert.equal(r4.dispatched[0].retryAttempt, 2);
+    assert.equal(r4.dispatched[0].conversationId, 'conv-sensor-3');
+
+    // Lease #3 acquired and expires at t0 + 137m -> exceeds maxRetries (2)
+    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+      makeLeaseComment({
+        issue: 19,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'nonce-3',
+        acquiredAt: new Date(tExpire2 + 60_000).toISOString(),
+        expiresAt: new Date(t0 + 137 * 60_000).toISOString(),
+        status: 'active',
+      }, 103),
+    ]);
+
+    const tExpire3 = t0 + 138 * 60_000;
+    const r5 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tExpire3,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    // Must NOT re-dispatch Sensor again
+    assert.equal(r5.dispatched.length, 0);
+    assert.equal(r5.watchdog.length, 1);
+    assert.equal(r5.watchdog[0].watchdogAction, 'escalated');
+    assert.equal(r5.escalations.length, 1);
+    assert.equal(r5.escalations[0].kind, 'lease_watchdog_exhausted');
+
+    // Terminal dispatch_log recorded
+    const terminalLog = db.getDispatchByEventKey(r5.watchdog[0].terminalDispatchEventKey);
+    assert.ok(terminalLog);
+    assert.equal(terminalLog.status, 'failed');
+    assert.equal(terminalLog.next_retry_at, 0);
+    assert.equal(terminalLog.rule_reason, 'lease_expired_exhausted');
+
+    // Exactly ONE Slack escalation alert sent to anchored thread + ONE notifyFn + ONE Control send-message
+    const escPosts = slackPosts.filter((p) => /租约看门狗熔断/.test(p.text));
+    assert.equal(escPosts.length, 1);
+    assert.equal(escPosts[0].channel, 'C_CTRL');
+    assert.equal(escPosts[0].thread_ts, '1700000000.000100');
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(
+      execCalls.filter((c) => c.args[0] === 'send-message' && c.args.includes('conv-control-1')).length,
+      1
+    );
+
+    // Tick 6 at t0 + 138m + 30s: SAME nonce-3 must NOT emit duplicate alert or terminal log
+    const r6 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tExpire3 + 30_000,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+    });
+    assert.equal(r6.dispatched.length, 0);
+    assert.equal(r6.escalations.length, 0);
+    assert.equal(slackPosts.filter((p) => /租约看门狗熔断/.test(p.text)).length, 1);
+    assert.equal(notifyCalls.length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('getExpiredLeases preserves expired CAS winner when conflict loser backs off, and Best-of-2 only recovers expired slot', async () => {
+  const t0 = Date.parse('2026-12-19T01:00:00.000Z');
+  const events = [
+    makeLeaseComment({
+      issue: 5,
+      slot: 'default',
+      unit: 'Worker-A',
+      nonce: 'win-1',
+      acquiredAt: new Date(t0).toISOString(),
+      expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+      status: 'active',
+    }, 1),
+    makeLeaseComment({
+      issue: 5,
+      slot: 'default',
+      unit: 'Worker-B',
+      nonce: 'lose-2',
+      acquiredAt: new Date(t0 + 1000).toISOString(),
+      expiresAt: new Date(t0 + 46 * 60_000).toISOString(),
+      status: 'active',
+    }, 2),
+    makeLeaseComment({
+      issue: 5,
+      slot: 'default',
+      unit: 'Worker-B',
+      nonce: 'lose-2',
+      status: 'released',
+    }, 3, new Date(t0 + 2000).toISOString()),
+  ];
+
+  // Before expiry -> none expired
+  assert.equal(getExpiredLeases(events, t0 + 10 * 60_000).length, 0);
+  // After winner expires -> win-1 is reported expired despite lose-2 release comment
+  const expired = getExpiredLeases(events, t0 + 50 * 60_000);
+  assert.equal(expired.length, 1);
+  assert.equal(expired[0].nonce, 'win-1');
+  assert.equal(expired[0].unit, 'Worker-A');
+
+  // Best-of-2: candidate-a expired, candidate-b still active -> recover only candidate-a
+  const env = createIsolatedEnv('gtd-wd-bo2-');
+  try {
+    const { db, dir } = env;
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/bo2-repo', localPath: dir, enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:acme__bo2-repo:worker-pool',
+          repo: 'acme/bo2-repo',
+          name: 'Worker Pool',
+          unit: 'Worker',
+          role: 'worker',
+          enabled: true,
+          routeMode: 'pool',
+          cooldownSec: 0,
+          rules: {
+            itemKinds: ['issue'],
+            allLabels: ['stage:work'],
+            excludeLabels: ['stage:blocked'],
+            respectLeases: true,
+            bestOf2Enabled: true,
+            bestOf2Slots: ['candidate-a', 'candidate-b'],
+          },
+          poolMembers: [
+            { memberId: 'worker-a', unit: 'Worker-A', windowMode: 'ephemeral', modelFamily: 'gemini' },
+            { memberId: 'worker-b', unit: 'Worker-B', windowMode: 'ephemeral', modelFamily: 'claude' },
+          ],
+        },
+      ],
+    });
+    db.upsertRepoItem(
+      {
+        repo: 'acme/bo2-repo',
+        number: 7,
+        kind: 'issue',
+        title: 'Best-of-2 partial recovery',
+        state: 'open',
+        labels: ['stage:work', 'mode:best-of-2'],
+        stage: 'stage:work',
+        is_best_of_2: 1,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+    db.setLabelEpoch('sub:acme__bo2-repo:worker-pool', 'acme/bo2-repo', 7, 'stage_rule', { isActive: true, epoch: 1 }, t0);
+    db.upsertRepoEvents('acme/bo2-repo', 7, [
+      makeLeaseComment({
+        issue: 7,
+        slot: 'candidate-a',
+        unit: 'Worker-A',
+        nonce: 'ca-1',
+        acquiredAt: new Date(t0).toISOString(),
+        expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+        status: 'active',
+      }, 11),
+      makeLeaseComment({
+        issue: 7,
+        slot: 'candidate-b',
+        unit: 'Worker-B',
+        nonce: 'cb-1',
+        acquiredAt: new Date(t0).toISOString(),
+        expiresAt: new Date(t0 + 90 * 60_000).toISOString(),
+        status: 'active',
+      }, 12),
+    ]);
+
+    const dispatchedUnits = [];
+    const execFn = async (_bin, args) => {
+      dispatchedUnits.push(args);
+      return { stdout: JSON.stringify({ conversationId: `conv-bo2-${dispatchedUnits.length}` }), stderr: '' };
+    };
+
+    const res = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: t0 + 50 * 60_000,
+      execFn,
+    });
+    assert.equal(res.dispatched.length, 1);
+    assert.equal(res.dispatched[0].slot, 'candidate-a');
+    assert.equal(res.dispatched[0].unit, 'Worker-A');
+    assert.equal(res.dispatched[0].watchdogAction, 'retry');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('localConversations runState triggers early dead-session recovery after grace period and never false-kills active/missing/grace/progressing sessions', async () => {
+  const env = createIsolatedEnv('gtd-wd-live-');
+  try {
+    const { db, dir, secretsPath } = env;
+    const cfg = makeSensorAndControlCfg({ dir });
+    const repoCfg = cfg.repos[0];
+    const t0 = Date.parse('2026-12-19T02:00:00.000Z');
+
+    assert.equal(isConversationRunStateBusy('RUN_STATE_RUNNING'), true);
+    assert.equal(isConversationRunStateInactive('idle'), true);
+    assert.equal(isConversationRunStateInactive('RUN_STATE_STOPPED'), true);
+    assert.equal(isConversationRunStateInactive('error'), true);
+    assert.equal(isConversationRunStateInactive('RUN_STATE_RUNNING'), false);
+    assert.equal(isConversationRunStateInactive(''), false);
+
+    db.upsertRepoItem(
+      {
+        repo: 'acme/watchdog-repo',
+        number: 25,
+        kind: 'issue',
+        title: 'Early liveness detection',
+        state: 'open',
+        html_url: 'https://github.com/acme/watchdog-repo/issues/25',
+        labels: ['stage:sensor', 'P0'],
+        stage: 'stage:sensor',
+        priority: 'P0',
+        priority_rank: 0,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    let convCounter = 0;
+    const execCalls = [];
+    const execFn = async (_bin, args) => {
+      execCalls.push(args);
+      convCounter += 1;
+      return { stdout: JSON.stringify({ conversationId: `conv-live-${convCounter}` }), stderr: '' };
+    };
+
+    // Tick 1: initial dispatch -> conv-live-1
+    await evaluateAndDispatchRepo(db, cfg, repoCfg, { nowMs: t0, execFn, secretsPath });
+    assert.equal(convCounter, 1);
+
+    // Active 45m lease acquired right after dispatch
+    db.upsertRepoEvents('acme/watchdog-repo', 25, [
+      makeLeaseComment({
+        issue: 25,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'live-n1',
+        acquiredAt: new Date(t0 + 5_000).toISOString(),
+        expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+        status: 'active',
+      }, 201),
+    ]);
+
+    // 1) Missing localConversations -> MUST NOT kill
+    const missRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 180_000,
+      execFn,
+      secretsPath,
+      localConversations: [],
+    });
+    assert.equal(missRes.dispatched.length, 0);
+
+    // 2) Cross-machine / unreported session ID -> MUST NOT kill
+    const otherRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 180_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: 'conv-unrelated', runState: 'idle' }],
+    });
+    assert.equal(otherRes.dispatched.length, 0);
+
+    // 3) Busy state -> MUST NOT kill
+    const busyRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 180_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: 'conv-live-1', runState: 'RUN_STATE_RUNNING' }],
+    });
+    assert.equal(busyRes.dispatched.length, 0);
+
+    // 4) Just transitioned to idle within 120s grace period -> MUST NOT kill
+    const graceRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 210_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: 'conv-live-1', runState: 'idle', updateTime: new Date(t0 + 190_000).toISOString() }],
+    });
+    assert.equal(graceRes.dispatched.length, 0);
+
+    // 5) Beyond 120s grace period, idle, with NO progress -> SHOULD trigger early recovery!
+    const deadRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 350_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: 'conv-live-1', runState: 'idle', updateTime: new Date(t0 + 190_000).toISOString() }],
+    });
+    assert.equal(deadRes.dispatched.length, 1);
+    assert.equal(deadRes.dispatched[0].watchdogReason, 'session_dead');
+    assert.equal(deadRes.dispatched[0].watchdogAction, 'retry');
+    assert.equal(deadRes.dispatched[0].conversationId, 'conv-live-2');
+    assert.match(execCalls.at(-1).at(-1), /上次租约超时\/中断，先检查遗留 worktree 与未提交改动/);
+
+    // 6) For conv-live-2 with active lease live-n2: if a PR referencing #25 is opened, MUST NOT kill even if stopped!
+    db.upsertRepoEvents('acme/watchdog-repo', 25, [
+      makeLeaseComment({
+        issue: 25,
+        slot: 'default',
+        unit: 'Sensor',
+        nonce: 'live-n2',
+        acquiredAt: new Date(t0 + 355_000).toISOString(),
+        expiresAt: new Date(t0 + 90 * 60_000).toISOString(),
+        status: 'active',
+      }, 202),
+    ]);
+    db.upsertRepoItem(
+      {
+        repo: 'acme/watchdog-repo',
+        number: 26,
+        kind: 'pr',
+        title: 'test(sensor): add red tests for #25',
+        body: 'Implements tests for #25',
+        state: 'open',
+        updated_at_ms: t0 + 400_000,
+      },
+      t0 + 400_000
+    );
+    const prProgressRes = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 700_000,
+      execFn,
+      secretsPath,
+      localConversations: [
+        { id: 'conv-live-2', runState: 'stopped', updateTime: new Date(t0 + 450_000).toISOString() },
+      ],
+    });
+    assert.equal(prProgressRes.dispatched.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('createSidecarRunner snapshots localConversations into runTickFn and degrades safely on error', async () => {
+  const env = createIsolatedEnv('gtd-wd-daemon-');
+  try {
+    const configPath = path.join(env.dir, 'config.json');
+    const received = [];
+    const cfg = normalizeConfig({ dispatchEnabled: false, pollIntervalSec: 60, repos: [], subscriptions: [] });
+    const runner = createSidecarRunner({
+      configPath,
+      secretsPath: env.secretsPath,
+      loadConfigFn: () => cfg,
+      getDbFn: () => env.db,
+      closeDbFn: () => {},
+      configWatchIntervalMs: 0,
+      sleepWatchIntervalMs: 0,
+      listLocalConversationsFn: async () => ({
+        available: true,
+        conversations: [{ id: 'conv-snap-1', runState: 'idle' }],
+      }),
+      runTickFn: async (_db, _cfg, opts) => {
+        received.push(opts.localConversations);
+        return {};
+      },
+    });
+    runner.start();
+    await new Promise((r) => setTimeout(r, 40));
+    await runner.stop();
+    assert.equal(received.length >= 1, true);
+    assert.deepEqual(received[0], [{ id: 'conv-snap-1', runState: 'idle' }]);
+
+    // Error fallback case
+    const errReceived = [];
+    const errRunner = createSidecarRunner({
+      configPath,
+      secretsPath: env.secretsPath,
+      loadConfigFn: () => cfg,
+      getDbFn: () => env.db,
+      closeDbFn: () => {},
+      configWatchIntervalMs: 0,
+      sleepWatchIntervalMs: 0,
+      listLocalConversationsFn: async () => {
+        throw new Error('LS offline');
+      },
+      runTickFn: async (_db, _cfg, opts) => {
+        errReceived.push(opts.localConversations);
+        return {};
+      },
+    });
+    errRunner.start();
+    await new Promise((r) => setTimeout(r, 40));
+    await errRunner.stop();
+    assert.equal(errReceived.length >= 1, true);
+    assert.deepEqual(errReceived[0], []);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('ui-harness automatically unmounts omitted roots, clears intervals/timeouts, restores globals, and deletes temp dirs idempotently', async (t) => {
+  // 1. Snapshot global descriptors before harness runs
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevWinDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+
+  const harness = createUiTestHarness(t, { prefix: 'gtd-harness-verify-' });
+  const tempDir = harness.dir;
+  assert.equal(fs.existsSync(tempDir), true);
+
+  // Confirm navigator/window/document are mocked safely (even Node 22 getter-only navigator)
+  assert.equal(globalThis.navigator.userAgent, 'node-ui-test-harness');
+  assert.equal(typeof globalThis.window.localStorage.setItem, 'function');
+
+  // 2. Mount a real UI component bundle and a component with an active setInterval, intentionally omitting unmount()
+  const ui = await harness.loadBundle({
+    exports: [`export { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';`],
+  });
+
+  let cleanupsRun = 0;
+  function TickerAlert() {
+    ui.useEffect(() => {
+      const iv = setInterval(() => {}, 20);
+      const to = setTimeout(() => {}, 5000);
+      return () => {
+        cleanupsRun += 1;
+        clearInterval(iv);
+        clearTimeout(to);
+      };
+    }, []);
+    return ui.createElement(
+      ui.Alert,
+      null,
+      ui.createElement(ui.AlertTitle, null, 'Watchdog Alert'),
+      ui.createElement(ui.AlertDescription, null, 'Auto-cleanup test')
+    );
+  }
+
+  const mounted = await harness.mount(TickerAlert);
+  assert.match(mounted.textOf(), /Watchdog Alert/);
+  assert.equal(harness.timers.activeCount(), 2);
+
+  // Intentionally DO NOT call mounted.unmount(); test idempotent cleanup() directly too
+  harness.cleanup();
+  harness.cleanup(); // Second call must be safe no-op
+
+  assert.equal(cleanupsRun, 1);
+  assert.equal(mounted.unmounted, true);
+  assert.equal(harness.timers.activeCount(), 0);
+  assert.equal(fs.existsSync(tempDir), false);
+
+  assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'navigator'), prevNavDesc);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'window'), prevWinDesc);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, 'document'), prevDocDesc);
+
+  // 3. Subprocess check: a node --test file using createUiTestHarness(t) that omits unmount() with setInterval exits 0 quickly without hanging
+  const subDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-harness-subproc-'));
+  try {
+    const subTestFile = path.join(subDir, 'auto-exit.test.mjs');
+    const harnessUrl = new URL('./helpers/ui-harness.mjs', import.meta.url).href;
+    fs.writeFileSync(
+      subTestFile,
+      `
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createUiTestHarness } from ${JSON.stringify(harnessUrl)};
+
+test('omitting unmount with active setInterval exits cleanly via t.after', async (t) => {
+  const harness = createUiTestHarness(t);
+  let ticks = 0;
+  function PollingWidget() {
+    const { useEffect, createElement } = globalThis.__testShim || {};
+    return null;
+  }
+  const ui = await harness.loadBundle();
+  function LeakingComponent() {
+    ui.useEffect(() => {
+      setInterval(() => { ticks += 1; }, 10);
+      // Intentionally omit return cleanup to prove trackedTimers.clearAll() saves the event loop!
+    }, []);
+    return ui.createElement('div', null, 'polling');
+  }
+  const mounted = await harness.mount(LeakingComponent);
+  assert.equal(mounted.textOf(), 'polling');
+  assert.equal(harness.timers.activeCount() > 0, true);
+  // Deliberately omit mounted.unmount() and harness.cleanup()
+});
+`,
+      'utf8'
+    );
+
+    const childEnv = { ...process.env };
+    delete childEnv.NODE_TEST_CONTEXT;
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', '--test-timeout=10000', subTestFile],
+      {
+        encoding: 'utf8',
+        env: childEnv,
+        timeout: 15_000,
+      }
+    );
+    assert.match(stdout, /# pass 1/);
+  } finally {
+    fs.rmSync(subDir, { recursive: true, force: true });
+  }
+});
+
+test('createTrackedTimers and installUiGlobals work standalone and package.json enforces test timeout and 3-dep constraint', () => {
+  const timers = createTrackedTimers();
+  const id1 = timers.setInterval(() => {}, 100);
+  const id2 = timers.setTimeout(() => {}, 1000);
+  assert.equal(timers.getStats().total, 2);
+  timers.clearInterval(id1);
+  assert.equal(timers.getStats().intervals, 0);
+  assert.equal(timers.getStats().timeouts, 1);
+  timers.clearAll();
+  timers.clearAll();
+  assert.equal(timers.activeCount(), 0);
+  timers.clearTimeout(id2);
+
+  const restore = installUiGlobals({ window: { customFlag: true } });
+  assert.equal(globalThis.window.customFlag, true);
+  restore();
+  restore();
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
+  assert.match(pkg.scripts.test, /--test-timeout=60000/);
+  assert.equal(pkg.scripts.test.includes('--test-force-exit'), false);
+  assert.deepEqual(Object.keys(pkg.dependencies).sort(), [
+    '@modelcontextprotocol/ext-apps',
+    '@modelcontextprotocol/sdk',
+    'zod',
+  ]);
+});

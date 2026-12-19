@@ -1,9 +1,17 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { isConversationRunStateBusy, isConversationRunStateInactive } from './agent-state.mjs';
 import { syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
-import { pollControlChannels, pushControlEscalationsForRepo } from './channels/index.mjs';
-import { executeDispatchTarget } from './dispatcher.mjs';
-import { extractItemSignals } from './factory-protocol.mjs';
+import {
+  pollControlChannels,
+  pushControlEscalationsForRepo,
+  sendControlChannelMessage,
+} from './channels/index.mjs';
+import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
+import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
 import { checkGhAuth, syncRepo } from './github-sync.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
+import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   evaluateEventTriggers,
   evaluateLabelTransition,
@@ -11,11 +19,698 @@ import {
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
 
+export const DEFAULT_LEASE_MAX_RETRIES = 2;
+export const DEFAULT_LIVENESS_GRACE_MS = 120_000;
+const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
+
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
   if (!multiSlot && (!slot || slot === 'default')) {
     return baseEventKey;
   }
   return `${baseEventKey}:${slot}`;
+}
+
+function resolveLeaseMaxRetries(cfg, repoConfig, explicitMaxRetries) {
+  for (const candidate of [
+    explicitMaxRetries,
+    cfg?.leases?.maxRetries,
+    cfg?.leaseMaxRetries,
+    repoConfig?.leases?.maxRetries,
+  ]) {
+    if (candidate !== undefined && candidate !== null && candidate !== '') {
+      const n = Number(candidate);
+      if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
+    }
+  }
+  const localPath = String(repoConfig?.localPath || '').trim();
+  if (localPath) {
+    const factoryRel =
+      String(repoConfig?.factoryConfigPath || 'factory/config.json').trim() ||
+      'factory/config.json';
+    const localFile = path.join(path.resolve(localPath), factoryRel);
+    try {
+      if (fs.existsSync(localFile)) {
+        const parsed = JSON.parse(fs.readFileSync(localFile, 'utf8'));
+        const n = Number(parsed?.leases?.maxRetries);
+        if (Number.isFinite(n)) return Math.max(0, Math.floor(n));
+      }
+    } catch {
+      // ignore local factory/config.json parse errors
+    }
+  }
+  return DEFAULT_LEASE_MAX_RETRIES;
+}
+
+function buildWatchdogDedupKey({ repo, number, subscriptionId, unit, nonce }) {
+  const cleanUnit = String(unit || 'unknown').trim() || 'unknown';
+  const cleanNonce = String(nonce || 'no-nonce').trim() || 'no-nonce';
+  return `watchdog:${repo}#${number}:${subscriptionId}:${cleanUnit}:${cleanNonce}`;
+}
+
+function resolveLeaseNonce(lease) {
+  return String(
+    lease?.nonce || lease?.commentId || lease?.expiresAt || lease?.acquiredAt || 'no-nonce'
+  ).trim();
+}
+
+function subscriptionOwnsUnit(sub, unitLower) {
+  if (!unitLower) return false;
+  if (String(sub?.unit || '').trim().toLowerCase() === unitLower) return true;
+  if (Array.isArray(sub?.poolMembers)) {
+    return sub.poolMembers.some(
+      (m) => String(m?.unit || '').trim().toLowerCase() === unitLower
+    );
+  }
+  return false;
+}
+
+function subscriptionMatchesLease(sub, lease, matchingSubsForItem = []) {
+  const leaseUnitLower = String(lease?.unit || '').trim().toLowerCase();
+  if (!leaseUnitLower) {
+    return matchingSubsForItem[0]?.id === sub.id;
+  }
+  if (subscriptionOwnsUnit(sub, leaseUnitLower)) {
+    return true;
+  }
+  const claimedByOther = matchingSubsForItem.some(
+    (other) => other.id !== sub.id && subscriptionOwnsUnit(other, leaseUnitLower)
+  );
+  if (claimedByOther) return false;
+  if (sub.role === 'worker' && leaseUnitLower.startsWith('worker')) {
+    return true;
+  }
+  return matchingSubsForItem.length === 1;
+}
+
+function findDispatchedEphemeralLog(db, subscriptionId, repo, number, slot, leaseUnit = '') {
+  const logs = db.listDispatchLogs({ subscriptionId, repo, number, limit: 40 });
+  const targetSlot = String(slot || 'default').trim() || 'default';
+  const matching = logs.filter(
+    (l) =>
+      l &&
+      l.status === 'sent' &&
+      l.route_mode === 'ephemeral' &&
+      Boolean(String(l.target_conversation_id || '').trim()) &&
+      (String(l.slot || 'default').trim() || 'default') === targetSlot
+  );
+  if (matching.length === 0) return null;
+  const cleanUnit = String(leaseUnit || '').trim().toLowerCase();
+  if (cleanUnit) {
+    const byUnit = matching.find(
+      (l) => String(l.unit || '').trim().toLowerCase() === cleanUnit
+    );
+    if (byUnit) return byUnit;
+  }
+  return matching[0];
+}
+
+function isOwnLeaseEvent(ev, nonce) {
+  const body = String(ev?.body || '');
+  if (!body.includes('factory:lease')) return false;
+  const records = parseLeaseRecords([ev]);
+  return records.some((r) => String(r?.nonce || '').trim() === nonce);
+}
+
+function hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, nonce) {
+  for (const ev of Array.isArray(events) ? events : []) {
+    const ts = Number(ev?.created_at_ms || 0);
+    if (!Number.isFinite(ts) || ts <= dispatchedAtMs) continue;
+    if (isOwnLeaseEvent(ev, nonce)) continue;
+    return true;
+  }
+  const issueNum = Number(item?.number || 0);
+  if (issueNum > 0) {
+    const refRe = new RegExp(`(?:^|[^0-9])#${issueNum}(?:$|[^0-9])`);
+    for (const candidate of Array.isArray(allRepoItems) ? allRepoItems : []) {
+      if (!candidate || candidate.kind !== 'pr') continue;
+      if (Number(candidate.number) === issueNum) continue;
+      if (candidate.state !== 'open' && !candidate.is_merged) continue;
+      if (Number(candidate.updated_at_ms || 0) < dispatchedAtMs) continue;
+      const text = `${candidate.title || ''}\n${candidate.body || ''}`;
+      if (refRe.test(text)) return true;
+    }
+  }
+  return false;
+}
+
+function buildWatchdogRecoverySummary({ reason, lease, conv, unit, slot, nonce, attempt, maxRetries }) {
+  const detail =
+    reason === 'session_dead'
+      ? `会话疑似异常退出 (conversation=${conv?.id || ''}, runState=${conv?.runState || ''})`
+      : `租约已过期 (expiresAt=${lease?.expiresAt || ''})`;
+  return `上次租约超时/中断，先检查遗留 worktree 与未提交改动 (${detail}, unit=${unit}, slot=${slot}, nonce=${nonce}, retry=${attempt}/${maxRetries})`;
+}
+
+function buildPromptWithWatchdogNotice(subscription, item, signals, { slot, unit, triggerReason, eventKey, summary }) {
+  if (!subscription?.promptTemplate || !subscription.promptTemplate.trim()) {
+    return '';
+  }
+  if (subscription.promptTemplate.includes('{{summary}}')) {
+    return '';
+  }
+  const base = buildDispatchPrompt({
+    subscription,
+    item,
+    signals,
+    slot,
+    unit,
+    triggerReason,
+    eventKey,
+    summary,
+  });
+  const refIdx = base.lastIndexOf('\n\nref: ');
+  const noticeLine = `[Watchdog Notice] ${summary}`;
+  if (refIdx >= 0) {
+    return `${base.slice(0, refIdx)}\n\n${noticeLine}${base.slice(refIdx)}`;
+  }
+  return `${base}\n\n${noticeLine}`;
+}
+
+function pruneLivenessObservations(mapObj, nowMs) {
+  const out = {};
+  const maxAgeMs = 24 * 60 * 60_000;
+  for (const [k, v] of Object.entries(mapObj || {})) {
+    if (v && Number(v.updatedAt || 0) + maxAgeMs > nowMs) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function detectStalledActiveLeasesForItem(
+  db,
+  sub,
+  item,
+  signals,
+  events,
+  allRepoItems,
+  convById,
+  observations,
+  { nowMs, graceMs }
+) {
+  if (convById.size === 0) return [];
+  const activeLeases = signals?.activeLeases || {};
+  const stalled = [];
+
+  for (const [slot, lease] of Object.entries(activeLeases)) {
+    if (!lease) continue;
+    const unit = String(lease.unit || sub.unit || '').trim() || sub.unit;
+    const nonce = resolveLeaseNonce(lease);
+    const dedupKey = buildWatchdogDedupKey({
+      repo: item.repo,
+      number: item.number,
+      subscriptionId: sub.id,
+      unit,
+      nonce,
+    });
+    if (db.hasLeaseWatchdogHandled(dedupKey)) continue;
+
+    const dispatchLog = findDispatchedEphemeralLog(
+      db,
+      sub.id,
+      item.repo,
+      item.number,
+      slot,
+      lease.unit || ''
+    );
+    if (!dispatchLog) continue;
+
+    const convId = String(dispatchLog.target_conversation_id || '').trim();
+    const conv = convById.get(convId);
+    if (!conv) continue;
+
+    const obsKey = `${convId}:${nonce}`;
+    const prevObs = observations[obsKey] || null;
+    if (isConversationRunStateBusy(conv.runState)) {
+      observations[obsKey] = { lastBusyAt: nowMs, firstInactiveAt: 0, updatedAt: nowMs };
+      continue;
+    }
+    if (!isConversationRunStateInactive(conv.runState)) {
+      continue;
+    }
+
+    const leaseActivityMs = Math.max(
+      Date.parse(lease.acquiredAt || '') || 0,
+      Date.parse(lease.createdAt || '') || 0
+    );
+    const dispatchedAtMs = Math.max(Number(dispatchLog.updated_at || 0), leaseActivityMs);
+    if (dispatchedAtMs <= 0 || nowMs - dispatchedAtMs < graceMs) {
+      continue;
+    }
+
+    const updateTimeMs = Date.parse(conv.updateTime || '');
+    let inactiveSinceMs = dispatchedAtMs;
+    if (Number.isFinite(updateTimeMs) && updateTimeMs > 0) {
+      inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
+    } else if (prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
+      const firstInactiveAt =
+        Number(prevObs.firstInactiveAt || 0) > 0 ? Number(prevObs.firstInactiveAt) : nowMs;
+      observations[obsKey] = {
+        lastBusyAt: Number(prevObs.lastBusyAt),
+        firstInactiveAt,
+        updatedAt: nowMs,
+      };
+      inactiveSinceMs = Math.max(dispatchedAtMs, firstInactiveAt);
+    }
+
+    if (nowMs - inactiveSinceMs < graceMs) {
+      continue;
+    }
+
+    if (hasProgressSinceDispatch(item, events, allRepoItems, dispatchedAtMs, nonce)) {
+      continue;
+    }
+
+    stalled.push({ slot, lease, conv, dispatchLog });
+  }
+
+  return stalled;
+}
+
+async function handleWatchdogRecovery(
+  db,
+  cfg,
+  subs,
+  {
+    sub,
+    item,
+    signals,
+    lease,
+    slot,
+    reason,
+    conv = null,
+    dispatchLog = null,
+    maxRetries,
+    nowMs,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    dispatched,
+    watchdogResults,
+    watchdogEscalations,
+  }
+) {
+  const repo = item.repo;
+  const unit = String(lease?.unit || sub.unit || '').trim() || sub.unit;
+  const nonce = resolveLeaseNonce(lease);
+  const dedupKey = buildWatchdogDedupKey({
+    repo,
+    number: item.number,
+    subscriptionId: sub.id,
+    unit,
+    nonce,
+  });
+  if (db.hasLeaseWatchdogHandled(dedupKey)) {
+    return;
+  }
+
+  const priorRetries = db.countActiveLeaseWatchdogRetries({
+    repo,
+    number: item.number,
+    subscriptionId: sub.id,
+    slot,
+  });
+
+  if (priorRetries < maxRetries) {
+    if (cfg.dispatchEnabled !== true) {
+      db.upsertSubscriptionItem(
+        sub.id,
+        repo,
+        item.number,
+        {
+          pending_dispatch: 1,
+          last_dispatch_action: `${reason}_retry_pending (paused)`,
+        },
+        nowMs
+      );
+      return;
+    }
+
+    const attempt = priorRetries + 1;
+    db.releaseOccupancy({
+      subscriptionId: sub.id,
+      repo,
+      number: item.number,
+      slot,
+    });
+
+    const prevEpochRow = db.getLabelEpoch(sub.id, repo, item.number, 'stage_rule');
+    const nextEpoch = Math.max(1, Number(prevEpochRow?.epoch || 0)) + 1;
+    const baseEventKey = `rule:${sub.id}:${repo}#${item.number}:e${nextEpoch}`;
+    const isBestOf2 = Boolean(
+      sub.rules?.bestOf2Enabled && signals?.isBestOf2 && !signals?.hasWinner
+    );
+    const evKey = buildSlotEventKey(baseEventKey, slot, isBestOf2);
+    const triggerReason = reason === 'session_dead' ? 'session_dead_retry' : 'lease_expired_retry';
+    const summary = buildWatchdogRecoverySummary({
+      reason,
+      lease,
+      conv,
+      unit,
+      slot,
+      nonce,
+      attempt,
+      maxRetries,
+    });
+
+    const signalsForRecovery = {
+      ...signals,
+      activeLeases: { ...(signals?.activeLeases || {}) },
+    };
+    delete signalsForRecovery.activeLeases[slot];
+
+    const { targets } = selectDispatchTargets(db, sub, item, signalsForRecovery, {
+      nowMs,
+      slotOverride: slot,
+    });
+    const target = targets[0];
+    if (!target) return;
+
+    const promptOverride = buildPromptWithWatchdogNotice(sub, item, signalsForRecovery, {
+      slot: target.slot || slot,
+      unit: target.unit || unit,
+      triggerReason,
+      eventKey: evKey,
+      summary,
+    });
+
+    const res = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target,
+      item,
+      signals: signalsForRecovery,
+      triggerReason,
+      eventKey: evKey,
+      summary,
+      promptOverride,
+      ignoreCooldown: true,
+      nowMs,
+      execFn,
+      notifyFn,
+    });
+
+    const handled =
+      res.dispatched === true ||
+      res.status === 'sent' ||
+      res.status === 'notified' ||
+      res.status === 'pending_pane' ||
+      res.status === 'queued_busy' ||
+      res.status === 'unconfigured' ||
+      res.status === 'already_processed' ||
+      (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
+
+    if (handled) {
+      db.setLabelEpoch(
+        sub.id,
+        repo,
+        item.number,
+        'stage_rule',
+        { isActive: true, epoch: nextEpoch },
+        nowMs
+      );
+      db.recordLeaseWatchdog(
+        {
+          dedupKey,
+          repo,
+          number: item.number,
+          subscriptionId: sub.id,
+          unit,
+          slot,
+          nonce,
+          reason,
+          action: 'retry',
+          retryAttempt: attempt,
+          conversationId: res.conversationId || dispatchLog?.target_conversation_id || '',
+          detail: summary,
+        },
+        nowMs
+      );
+    }
+
+    const entry = {
+      subscriptionId: sub.id,
+      repo,
+      number: item.number,
+      watchdogReason: reason,
+      watchdogAction: 'retry',
+      retryAttempt: attempt,
+      maxRetries,
+      ...res,
+    };
+    dispatched.push(entry);
+    watchdogResults.push(entry);
+    return;
+  }
+
+  // Exceeded maxRetries -> circuit breaker: terminal dispatch_log + single escalation alert
+  const alreadyEscalated = db.hasActiveLeaseWatchdogEscalation({
+    repo,
+    number: item.number,
+    subscriptionId: sub.id,
+    slot,
+  });
+
+  const reasonLabel = reason === 'session_dead' ? '会话疑似异常退出' : '租约过期未释放';
+  const branchHint =
+    sub.role === 'sensor'
+      ? `sensor/issue-${item.number}`
+      : `work/issue-${item.number}${slot !== 'default' ? `-${slot}` : ''}`;
+  const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
+  const alertTitle = `[租约看门狗熔断] ${repo} #${item.number}`;
+  const alertLines = [
+    `[租约看门狗熔断告警] ${kindLabel} ${repo} #${item.number}`,
+    `标题: ${item.title || `#${item.number}`}`,
+    `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
+    `原因: ${reasonLabel}，已重派 ${priorRetries} 次仍未闭环（上限 ${maxRetries} 次），已停止自动重派。`,
+    `建议: 请人工检查遗留 worktree / 分支（${branchHint}）与对话状态后介入处理。`,
+  ];
+  if (item.html_url) {
+    alertLines.push(`链接: ${item.html_url}`);
+  }
+  const alertText = alertLines.join('\n');
+
+  db.recordLeaseWatchdog(
+    {
+      dedupKey,
+      repo,
+      number: item.number,
+      subscriptionId: sub.id,
+      unit,
+      slot,
+      nonce,
+      reason,
+      action: alreadyEscalated ? 'superseded_escalated' : 'escalated',
+      retryAttempt: priorRetries,
+      conversationId: dispatchLog?.target_conversation_id || '',
+      detail: alertText,
+    },
+    nowMs
+  );
+
+  if (alreadyEscalated) {
+    return;
+  }
+
+  db.releaseOccupancy({
+    subscriptionId: sub.id,
+    repo,
+    number: item.number,
+    slot,
+  });
+
+  const exhaustedEventKey = `watchdog:${sub.id}:${repo}#${item.number}:${slot}:${nonce}:exhausted`;
+  const claimedTerminal = db.claimDispatchEvent({
+    eventKey: exhaustedEventKey,
+    subscriptionId: sub.id,
+    repo,
+    number: item.number,
+    unit,
+    slot,
+    routeMode: sub.routeMode || 'ephemeral',
+    ruleReason: reason === 'session_dead' ? 'session_dead_exhausted' : 'lease_expired_exhausted',
+    modelRequested: sub.model || 'inherit',
+    promptPreview: alertText,
+    nowMs,
+  });
+  if (claimedTerminal || db.getDispatchByEventKey(exhaustedEventKey)) {
+    db.updateDispatchStatus(
+      exhaustedEventKey,
+      'failed',
+      {
+        detail: `租约看门狗熔断 (${reasonLabel}, retries=${priorRetries}/${maxRetries}, nonce=${nonce})`,
+        targetConversationId: dispatchLog?.target_conversation_id || '',
+        retryCount: priorRetries,
+        nextRetryAt: 0,
+        promptPreview: alertText,
+      },
+      nowMs
+    );
+  }
+
+  db.upsertSubscriptionItem(
+    sub.id,
+    repo,
+    item.number,
+    {
+      pending_dispatch: 1,
+      last_dispatch_action: 'lease_watchdog_exhausted',
+      increment_unread: 1,
+    },
+    nowMs
+  );
+
+  const controlSub =
+    subs.find((s) => s.role === 'control') ||
+    (cfg.subscriptions || []).find(
+      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+    ) ||
+    null;
+
+  let slackStatus = '';
+  let slackMessageId = '';
+  let slackThreadId = '';
+  let slackChannelId = '';
+  let controlDispatchStatus = '';
+
+  if (
+    controlSub?.humanChannel?.enabled &&
+    controlSub.humanChannel.notifyOnEscalation !== false &&
+    controlSub.humanChannel.channelId
+  ) {
+    const escDedupKey = `esc:watchdog:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
+    const anchor = db.getTaskChannelThread({
+      repo,
+      number: item.number,
+      subscriptionId: controlSub.id,
+      provider: controlSub.humanChannel.provider,
+      channelId: controlSub.humanChannel.channelId,
+    });
+    const claimedEsc = db.claimEscalationPush({
+      dedupKey: escDedupKey,
+      subscriptionId: controlSub.id,
+      repo,
+      number: item.number,
+      stage: signals?.stage || item.stage || 'lease_watchdog_exhausted',
+      eventMarker: nonce,
+      channelId: controlSub.humanChannel.channelId,
+      threadId: anchor?.thread_id || '',
+      nowMs,
+    });
+    if (claimedEsc) {
+      try {
+        const sentRes = await sendControlChannelMessage(db, cfg, {
+          subscriptionId: controlSub.id,
+          channelId: controlSub.humanChannel.channelId,
+          threadId: anchor?.thread_id || '',
+          repo,
+          issueNumber: item.number,
+          source: 'escalation_push',
+          text: alertText,
+          fetchFn,
+          secretsPath,
+        });
+        slackStatus = 'sent';
+        slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
+        slackThreadId = String(
+          sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
+        ).trim();
+        slackMessageId = sentRes.messageId || '';
+        db.updateEscalationPushStatus(
+          escDedupKey,
+          'sent',
+          {
+            channelId: slackChannelId,
+            threadId: slackThreadId,
+            messageId: slackMessageId,
+          },
+          nowMs
+        );
+      } catch (err) {
+        slackStatus = 'failed';
+        db.updateEscalationPushStatus(
+          escDedupKey,
+          'failed',
+          { detail: String(err?.message || err || 'Watchdog escalation send failed') },
+          nowMs
+        );
+      }
+    }
+  }
+
+  if (controlSub && cfg.dispatchEnabled === true) {
+    const ctrlTargets = selectDispatchTargets(db, controlSub, item, signals, {
+      nowMs,
+      force: true,
+    }).targets;
+    const ctrlTarget = ctrlTargets[0];
+    if (ctrlTarget && ctrlTarget.status === 'ready') {
+      const ctrlEventKey = `watchdog:control:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
+      const ctrlPrompt = [
+        alertText,
+        '',
+        `ref: repo=${repo} number=${item.number} kind=${item.kind || 'issue'} sub=${controlSub.id} unit=${ctrlTarget.unit || controlSub.unit} slot=${slot} stage=${signals?.stage || 'none'} event=${ctrlEventKey}`,
+      ].join('\n');
+      const ctrlRes = await executeDispatchTarget(db, cfg, {
+        subscription: controlSub,
+        target: ctrlTarget,
+        item,
+        signals,
+        triggerReason: 'lease_watchdog_exhausted',
+        eventKey: ctrlEventKey,
+        promptOverride: ctrlPrompt,
+        ignoreCooldown: true,
+        trackOccupancy: false,
+        scheduleRetry: false,
+        nowMs,
+        execFn,
+        notifyFn,
+      });
+      controlDispatchStatus = ctrlRes.status || '';
+    }
+  }
+
+  if (typeof notifyFn === 'function') {
+    try {
+      await notifyFn(alertTitle, alertText);
+    } catch {
+      // notify failure must not abort watchdog
+    }
+  } else if (cfg?.notifyDesktop !== false && !execFn && !process.env.NODE_TEST_CONTEXT) {
+    await sendDesktopNotification(alertTitle, alertText);
+  }
+
+  const escEntry = {
+    subscriptionId: controlSub?.id || sub.id,
+    sourceSubscriptionId: sub.id,
+    repo,
+    number: item.number,
+    stage: signals?.stage || item.stage || '',
+    kind: 'lease_watchdog_exhausted',
+    reason,
+    unit,
+    slot,
+    nonce,
+    retries: priorRetries,
+    maxRetries,
+    terminalDispatchEventKey: exhaustedEventKey,
+    status: slackStatus || controlDispatchStatus || 'recorded',
+    ...(slackChannelId ? { channelId: slackChannelId } : {}),
+    ...(slackThreadId ? { threadId: slackThreadId } : {}),
+    ...(slackMessageId ? { messageId: slackMessageId } : {}),
+  };
+  watchdogEscalations.push(escEntry);
+  watchdogResults.push({
+    subscriptionId: sub.id,
+    repo,
+    number: item.number,
+    watchdogReason: reason,
+    watchdogAction: 'escalated',
+    retries: priorRetries,
+    maxRetries,
+    terminalDispatchEventKey: exhaustedEventKey,
+    status: escEntry.status,
+  });
 }
 
 /**
@@ -26,16 +721,46 @@ export async function evaluateAndDispatchRepo(
   db,
   cfg,
   repoConfig,
-  { authLogin = '', nowMs = Date.now(), execFn = null, notifyFn = null, fetchFn, secretsPath = '' } = {}
+  {
+    authLogin = '',
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+    fetchFn,
+    secretsPath = '',
+    localConversations = [],
+    livenessGraceMs = DEFAULT_LIVENESS_GRACE_MS,
+    maxLeaseRetries = undefined,
+  } = {}
 ) {
   const repo = repoConfig.repo;
   const subs = (cfg.subscriptions || []).filter((s) => s.enabled !== false && s.repo === repo);
   if (subs.length === 0) {
-    return { repo, dispatched: [], skipped: [], escalations: [], progressUpdates: [] };
+    return { repo, dispatched: [], skipped: [], escalations: [], progressUpdates: [], watchdog: [] };
   }
 
   // Reap expired local occupancies first
   db.reapExpiredOccupancy(nowMs);
+
+  const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
+  const effectiveGraceMs = Math.max(
+    1000,
+    Number(
+      livenessGraceMs ??
+        (Number.isFinite(Number(cfg?.leaseLivenessGraceSec))
+          ? Number(cfg.leaseLivenessGraceSec) * 1000
+          : DEFAULT_LIVENESS_GRACE_MS)
+    ) || DEFAULT_LIVENESS_GRACE_MS
+  );
+  const convById = new Map();
+  for (const c of Array.isArray(localConversations) ? localConversations : []) {
+    const id = String(c?.id || c?.conversationId || '').trim();
+    if (id) convById.set(id, c);
+  }
+  const observations =
+    convById.size > 0
+      ? pruneLivenessObservations(db.getKv(LIVENESS_OBSERVATIONS_KV, {}), nowMs)
+      : null;
 
   const allRepoItems = db.listRepoItems({ repo, limit: 300 });
   const eventsByNumber = new Map();
@@ -47,19 +772,31 @@ export async function evaluateAndDispatchRepo(
     signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs));
   }
 
+  const subsForEval = subs.map((sub) => ({
+    ...sub,
+    rules: {
+      ...sub.rules,
+      allowSelfWakeMarkers:
+        repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
+    },
+  }));
+  const matchingLeaseSubsByNumber = new Map();
+  for (const item of allRepoItems) {
+    if (item.state !== 'open') continue;
+    const matched = subsForEval.filter(
+      (s) => s.rules?.respectLeases !== false && matchesLabelCompoundRule(item, s.rules)
+    );
+    if (matched.length > 0) {
+      matchingLeaseSubsByNumber.set(item.number, matched);
+    }
+  }
+
   const dispatched = [];
   const candidates = [];
+  const watchdogTasks = [];
 
-  for (const sub of subs) {
-    const subForEval = {
-      ...sub,
-      rules: {
-        ...sub.rules,
-        allowSelfWakeMarkers:
-          repoConfig.allowSelfWakeMarkers !== false && sub.rules?.allowSelfWakeMarkers !== false,
-      },
-    };
-
+  for (const subForEval of subsForEval) {
+    const sub = subForEval;
     const existingQueuedLogs = db
       .listQueuedBusyDispatches(sub.id, 100)
       .filter((l) => l.repo === repo);
@@ -81,6 +818,7 @@ export async function evaluateAndDispatchRepo(
         // Task left stage or closed: free worker occupancy immediately!
         db.releaseOccupancy({ subscriptionId: sub.id, repo, number: item.number });
         db.upsertSubscriptionItem(sub.id, repo, item.number, { pending_dispatch: 0 }, nowMs);
+        db.supersedeLeaseWatchdog({ repo, number: item.number, subscriptionId: sub.id }, nowMs);
         continue;
       }
 
@@ -95,23 +833,74 @@ export async function evaluateAndDispatchRepo(
           transitionEpoch: transition.epoch,
           summary: `${signals.stage || 'rule'} matched (${transition.reason})`,
         });
-      } else if (matchesLabelCompoundRule(item, subForEval.rules) && queuedByNumber.has(item.number)) {
-        // Re-attempt previously queued_busy slots when workers free up
-        for (const ql of queuedByNumber.get(item.number)) {
-          candidates.push({
-            subscription: subForEval,
-            item,
-            signals,
-            triggerReason: ql.rule_reason || 'queued_retry',
-            baseEventKey: ql.event_key,
-            slotOverride: ql.slot,
-            exactEventKey: ql.event_key,
-            summary: `Retrying queued task (${signals.stage || 'rule'})`,
-          });
+      } else if (matchesLabelCompoundRule(item, subForEval.rules)) {
+        if (queuedByNumber.has(item.number)) {
+          // Re-attempt previously queued_busy slots when workers free up
+          for (const ql of queuedByNumber.get(item.number)) {
+            candidates.push({
+              subscription: subForEval,
+              item,
+              signals,
+              triggerReason: ql.rule_reason || 'queued_retry',
+              baseEventKey: ql.event_key,
+              slotOverride: ql.slot,
+              exactEventKey: ql.event_key,
+              summary: `Retrying queued task (${signals.stage || 'rule'})`,
+            });
+          }
+        } else if (subForEval.rules?.respectLeases !== false) {
+          const matchingSubs = matchingLeaseSubsByNumber.get(item.number) || [subForEval];
+          for (const expiredLease of signals.expiredLeases || []) {
+            const slot = String(expiredLease.slot || 'default').trim() || 'default';
+            if (signals.activeLeases?.[slot]) continue;
+            if (!subscriptionMatchesLease(subForEval, expiredLease, matchingSubs)) continue;
+            watchdogTasks.push({
+              sub: subForEval,
+              item,
+              signals,
+              lease: expiredLease,
+              slot,
+              reason: 'lease_expired',
+            });
+          }
+
+          if (convById.size > 0 && observations) {
+            const activeForSub = {};
+            for (const [slot, activeLease] of Object.entries(signals.activeLeases || {})) {
+              if (subscriptionMatchesLease(subForEval, activeLease, matchingSubs)) {
+                activeForSub[slot] = activeLease;
+              }
+            }
+            if (Object.keys(activeForSub).length > 0) {
+              const stalledList = detectStalledActiveLeasesForItem(
+                db,
+                subForEval,
+                item,
+                { ...signals, activeLeases: activeForSub },
+                events,
+                allRepoItems,
+                convById,
+                observations,
+                { nowMs, graceMs: effectiveGraceMs }
+              );
+              for (const stalled of stalledList) {
+                watchdogTasks.push({
+                  sub: subForEval,
+                  item,
+                  signals,
+                  lease: stalled.lease,
+                  slot: stalled.slot,
+                  reason: 'session_dead',
+                  conv: stalled.conv,
+                  dispatchLog: stalled.dispatchLog,
+                });
+              }
+            }
+          }
         }
       }
 
-      // Check explicit <!-- wake:... --> and @mention events
+      // Check explicit <!-- wake:<agentId>:<delivery> --> and @mention events
       const evTriggers = evaluateEventTriggers(subForEval, item, events, { selfLogin: authLogin });
       for (const trig of evTriggers) {
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
@@ -127,6 +916,10 @@ export async function evaluateAndDispatchRepo(
         });
       }
     }
+  }
+
+  if (observations) {
+    db.setKv(LIVENESS_OBSERVATIONS_KV, observations, nowMs);
   }
 
   // Sort globally by P0 > P1 > P2 > P3 then oldest updated first
@@ -207,6 +1000,24 @@ export async function evaluateAndDispatchRepo(
     }
   }
 
+  const watchdogResults = [];
+  const watchdogEscalations = [];
+  const sortedWatchdogs = sortCandidatesByPriority(watchdogTasks);
+  for (const task of sortedWatchdogs) {
+    await handleWatchdogRecovery(db, cfg, subsForEval, {
+      ...task,
+      maxRetries,
+      nowMs,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+      dispatched,
+      watchdogResults,
+      watchdogEscalations,
+    });
+  }
+
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
@@ -216,17 +1027,25 @@ export async function evaluateAndDispatchRepo(
     secretsPath,
   });
 
+  const combinedEscalations = [...escalations, ...watchdogEscalations];
+
   const progressUpdates = await syncControlProgressCardsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
     signalsByNumber,
-    escalations,
+    escalations: combinedEscalations,
     nowMs,
     fetchFn,
     secretsPath,
   });
 
-  return { repo, dispatched, escalations, progressUpdates };
+  return {
+    repo,
+    dispatched,
+    escalations: combinedEscalations,
+    progressUpdates,
+    watchdog: watchdogResults,
+  };
 }
 
 /**
@@ -298,6 +1117,9 @@ export async function runTickOnce(
     includeChannels = true,
     fetchFn,
     secretsPath = '',
+    localConversations = [],
+    livenessGraceMs = DEFAULT_LIVENESS_GRACE_MS,
+    maxLeaseRetries = undefined,
   } = {}
 ) {
   const auth = await resolveAuthCached(db, { nowMs, execFn });
@@ -330,6 +1152,9 @@ export async function runTickOnce(
       notifyFn,
       fetchFn,
       secretsPath,
+      localConversations,
+      livenessGraceMs,
+      maxLeaseRetries,
     });
     dispatchResults.push(...dRes.dispatched);
   }
