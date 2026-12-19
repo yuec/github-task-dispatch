@@ -292,9 +292,11 @@ export function IdentityBar({
 
   return (
     <>
-      <footer
+      <div
+        role="region"
+        aria-label="当前窗口身份与团队"
         className={cn(
-          'flex shrink-0 items-center gap-2 border-t px-3 py-2',
+          'flex shrink-0 items-center gap-2 border-b px-3 py-1.5',
           !convId
             ? 'border-primary/25 bg-primary/[0.06]'
             : 'border-border bg-muted/25'
@@ -394,9 +396,9 @@ export function IdentityBar({
                 </DropdownMenuTrigger>
 
                 <DropdownMenuContent
-                  side="top"
+                  side="bottom"
                   align="start"
-                  sideOffset={8}
+                  sideOffset={6}
                   className="max-h-80 w-64 overflow-y-auto"
                 >
                   <DropdownMenuLabel>切换本窗口角色</DropdownMenuLabel>
@@ -588,9 +590,9 @@ export function IdentityBar({
                           </button>
                         </PopoverTrigger>
                         <PopoverContent
-                          side="top"
+                          side="bottom"
                           align="end"
-                          sideOffset={8}
+                          sideOffset={6}
                           className="w-64 space-y-2.5 p-3 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
@@ -728,7 +730,7 @@ export function IdentityBar({
             </div>
           </>
         )}
-      </footer>
+      </div>
 
       {/* Switch Role Confirm Dialog */}
       <AlertDialog

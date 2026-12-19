@@ -1889,14 +1889,17 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       'Idle role/member Tabs must remain compact without placeholder card'
     );
 
-    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-10 w-16 transparent backdrop)
+    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-7 aspect-[32/20] transparent backdrop)
     const initialSvgs = mounted.findAll(isWorkstationSvg);
     assert.ok(initialSvgs.length >= 4, 'Busy role/member Tabs must render workstation SVGs while collapsed');
     for (const svg of initialSvgs) {
       const cls = String(svg.props?.className || '');
       assert.equal(svg.props?.viewBox, '0 0 32 20', 'Pixel workstation SVG must use 32x20 grid');
       assert.equal(svg.props?.shapeRendering, 'crispEdges', 'Pixel workstation SVG must use crispEdges');
-      assert.ok(cls.includes('h-10') && cls.includes('w-16'), `Expected h-10 w-16 pixel SVG, got: ${cls}`);
+      assert.ok(
+        cls.includes('h-7') && cls.includes('aspect-[32/20]'),
+        `Expected h-7 aspect-[32/20] pixel SVG, got: ${cls}`
+      );
       assert.ok(cls.includes('bg-transparent'), `Expected transparent viewport backdrop, got: ${cls}`);
       assert.equal(cls.includes('bg-slate-950'), false, `Must not render dark bg-slate-950 backdrop, got: ${cls}`);
       assert.equal(cls.includes('border-slate-700/80'), false, `Must not render dark border frame, got: ${cls}`);
@@ -2240,7 +2243,7 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     const workerAHeaderDiv = mounted.findAll(
       (el) =>
         el.tag === 'div' &&
-        String(el.props?.className || '').includes('min-h-[36px]') &&
+        String(el.props?.className || '').includes('min-h-[32px]') &&
         mounted.textOf(el).includes('Worker-A')
     )[0];
     assert.ok(workerAHeaderDiv, 'Worker-A pool member header must be a semantic <div>');
@@ -4038,7 +4041,7 @@ test('Workstation 12: pixel character tracks latest pipeline node (1/4 -> 2/4 ->
       assert.equal(svgCount, 1, 'Positioned wrapper must contain the transparent RoleWorkstationSvg');
       const leftStyle = String(wrapper.props?.style?.left || '');
       assert.equal(leftStyle.includes('NaN'), false, `left style must never contain NaN: ${leftStyle}`);
-      assert.match(leftStyle, /^clamp\(32px,\s*[\d.]+%,\s*calc\(100% - 32px\)\)$/);
+      assert.match(leftStyle, /^clamp\(24px,\s*[\d.]+%,\s*calc\(100% - 24px\)\)$/);
 
       // Ensure SVG is inside PipelineProgressBar track rather than fixed left of title row
       const titleButtons = mounted.findAll(
@@ -4177,6 +4180,231 @@ test('Workstation 12: pixel character tracks latest pipeline node (1/4 -> 2/4 ->
     assert.ok(mInline.textOf().includes('运行中'));
     assert.ok(mInline.textOf().includes('窗口对话运行中'));
     mInline.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Workstation 13: Issue #38 compact single-layer busy cards, compact track/bar, idle rows, and all-idle Worker Pool pill collapse', async () => {
+  const env = makeTempEnv('gtd-ws-compact-38-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subs = makeFactorySubs('acme/app');
+    const now = Date.now();
+
+    const makeAllIdleStates = () => [
+      {
+        subscriptionId: subs[0].id,
+        repo: 'acme/app',
+        unit: 'Control',
+        name: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        enabled: true,
+        model: 'pro',
+        conversationId: 'conv-ctrl',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[3].id,
+        repo: 'acme/app',
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 2,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 2,
+        readyCount: 2,
+        totalMembers: 2,
+        memberStates: [
+          {
+            memberId: 'worker-a',
+            unit: 'Worker-A',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'gemini',
+            capabilities: ['cap:worker-a'],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+          {
+            memberId: 'worker-b',
+            unit: 'Worker-B',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'claude-or-codex',
+            capabilities: ['cap:worker-b'],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+        ],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[4].id,
+        repo: 'acme/app',
+        unit: 'Judge',
+        name: 'Judge',
+        role: 'judge',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'pro',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'busy',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 38,
+            kind: 'pr',
+            title: 'Compact UI Redesign',
+            htmlUrl: 'https://github.com/acme/app/pull/38',
+            stage: 'stage:judge',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Judge',
+            acquiredAt: now - 120_000,
+            expiresAt: now + 600_000,
+            progress: makeStepList('stage:judge', 'track:fast', false),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const mounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
+      {
+        repo: 'acme/app',
+        tasks: [makeTask('acme/app', 38, { kind: 'pr', title: 'Compact UI Redesign', stage: 'stage:judge' })],
+        subscriptions: [subs[0], subs[3], subs[4]],
+        agentStates: makeAllIdleStates(),
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+      }
+    );
+
+    // 1. Busy Judge card has single-layer surface (no nested bg-background/75 inner box)
+    const nestedBoxes = mounted.findAll((el) =>
+      String(el.props?.className || '').includes('bg-background/75')
+    );
+    assert.equal(nestedBoxes.length, 0, 'Busy cards must remove nested bg-background/75 inner box');
+
+    // 2. Compact track (h-7, -mb-0.5, no h-10) and compact progress bar (h-1.5)
+    const track = mounted.findAll((el) => el.props?.['data-pipeline-character-track'] === 'true')[0];
+    assert.ok(track);
+    const trackCls = String(track.props?.className || '');
+    assert.ok(trackCls.includes('h-7') && trackCls.includes('-mb-0.5'), `Expected compact h-7 -mb-0.5 track, got: ${trackCls}`);
+    assert.equal(trackCls.includes('h-10'), false, 'Track must not retain h-10');
+
+    const progressSegments = mounted.findAll(
+      (el) => el.tag === 'span' && el.props?.tabIndex === 0 && Boolean(el.props?.['aria-label'])
+    );
+    assert.ok(progressSegments.length > 0);
+    for (const seg of progressSegments) {
+      assert.ok(String(seg.props?.className || '').includes('h-1.5'), 'Progress segments must use h-1.5');
+    }
+
+    // 3. Idle role row tightened to min-h-[34px] py-1 px-2.5
+    const idleCtrlBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('Control')
+    )[0];
+    assert.ok(idleCtrlBtn);
+    const idleBtnCls = String(idleCtrlBtn.props?.className || '');
+    assert.ok(
+      idleBtnCls.includes('min-h-[34px]') && idleBtnCls.includes('py-1') && idleBtnCls.includes('px-2.5'),
+      `Expected compact idle role row classes, got: ${idleBtnCls}`
+    );
+
+    // 4. All-idle Worker Pool collapses members into inline status pills
+    const pillRow = mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true');
+    assert.equal(pillRow.length, 1, 'All-idle Worker Pool must render inline pill strip');
+    const pillText = mounted.textOf(pillRow[0]);
+    assert.ok(pillText.includes('Worker-A') && pillText.includes('Worker-B'));
+    assert.ok(pillText.includes('空闲'));
+    assert.equal(
+      mounted.findAll((el) => String(el.props?.className || '').includes('min-h-[32px]')).length,
+      0,
+      'All-idle Worker Pool must not render expanded member rows'
+    );
+
+    // 5. Once Worker-A becomes busy, Worker-A expands into compact workstation card while Worker-B stays compact pill
+    const mixedStates = makeAllIdleStates();
+    mixedStates[1].status = 'busy';
+    mixedStates[1].busyCount = 1;
+    mixedStates[1].idleCount = 1;
+    mixedStates[1].memberStates[0].status = 'busy';
+    mixedStates[1].memberStates[0].activeTasks = [
+      {
+        number: 40,
+        kind: 'issue',
+        title: 'Expand Busy Member Only',
+        htmlUrl: 'https://github.com/acme/app/issues/40',
+        stage: 'stage:work',
+        priority: 'P1',
+        slot: 'default',
+        unit: 'Worker-A',
+        acquiredAt: now - 60_000,
+        expiresAt: now + 600_000,
+        progress: makeStepList('stage:work', 'track:fast', false),
+      },
+    ];
+    mixedStates[1].activeTasks = [...mixedStates[1].memberStates[0].activeTasks];
+
+    mounted.update({
+      repo: 'acme/app',
+      tasks: [
+        makeTask('acme/app', 38, { kind: 'pr', title: 'Compact UI Redesign', stage: 'stage:judge' }),
+        makeTask('acme/app', 40, { kind: 'issue', title: 'Expand Busy Member Only', stage: 'stage:work' }),
+      ],
+      subscriptions: [subs[0], subs[3], subs[4]],
+      agentStates: mixedStates,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+    });
+
+    assert.equal(
+      mounted.findAll((el) => String(el.props?.className || '').includes('min-h-[32px]')).length,
+      1,
+      'Busy Worker-A must expand its compact member header'
+    );
+    assert.ok(mounted.textOf().includes('Expand Busy Member Only'));
+    const remainingPills = mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true');
+    assert.equal(remainingPills.length, 1);
+    assert.ok(mounted.textOf(remainingPills[0]).includes('Worker-B'));
+    assert.equal(mounted.textOf(remainingPills[0]).includes('Worker-A'), false);
+
+    mounted.unmount();
   } finally {
     env.cleanup();
   }

@@ -10,7 +10,7 @@ interface RoleWorkstationSvgProps {
 }
 
 const SIZE_CLASSES: Record<'sm' | 'md', string> = {
-  sm: 'h-10 w-16',
+  sm: 'h-7 aspect-[32/20]',
   md: 'h-11 aspect-[32/20]',
 };
 
