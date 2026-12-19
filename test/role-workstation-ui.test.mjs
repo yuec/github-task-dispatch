@@ -1889,7 +1889,7 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       'Idle role/member Tabs must remain compact without placeholder card'
     );
 
-    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-10 w-16 dark viewport)
+    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-10 w-16 transparent backdrop)
     const initialSvgs = mounted.findAll(isWorkstationSvg);
     assert.ok(initialSvgs.length >= 4, 'Busy role/member Tabs must render workstation SVGs while collapsed');
     for (const svg of initialSvgs) {
@@ -1897,7 +1897,10 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       assert.equal(svg.props?.viewBox, '0 0 32 20', 'Pixel workstation SVG must use 32x20 grid');
       assert.equal(svg.props?.shapeRendering, 'crispEdges', 'Pixel workstation SVG must use crispEdges');
       assert.ok(cls.includes('h-10') && cls.includes('w-16'), `Expected h-10 w-16 pixel SVG, got: ${cls}`);
-      assert.ok(cls.includes('bg-slate-950'), `Expected high-contrast dark viewport backdrop, got: ${cls}`);
+      assert.ok(cls.includes('bg-transparent'), `Expected transparent viewport backdrop, got: ${cls}`);
+      assert.equal(cls.includes('bg-slate-950'), false, `Must not render dark bg-slate-950 backdrop, got: ${cls}`);
+      assert.equal(cls.includes('border-slate-700/80'), false, `Must not render dark border frame, got: ${cls}`);
+      assert.equal(cls.includes('shadow-xs'), false, `Must not render box shadow frame, got: ${cls}`);
     }
 
     // Active roles & Pool members display active task, progress, elapsed time & external link directly on Tab
@@ -3751,7 +3754,7 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     );
     poolFilteredMounted.unmount();
 
-    // 9. Regression: RoleWorkstationSvg md size keeps 32:20 aspect lock across all 6 roles without fixed px mismatch
+    // 9. Regression: RoleWorkstationSvg md/sm keeps 32:20 aspect lock, transparent backdrop, crispEdges & gtd-px-* animations across all 6 roles
     for (const role of ['control', 'planner', 'sensor', 'worker', 'judge', 'custom']) {
       const svgMounted = ui.__mount(
         (props) => ui.createElement(ui.RoleWorkstationSvg, props),
@@ -3762,6 +3765,24 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
       const cls = String(svgEl.props?.className || '');
       assert.ok(cls.includes('aspect-[32/20]'), `RoleWorkstationSvg md must lock 32:20 aspect ratio, got: ${cls}`);
       assert.equal(cls.includes('w-[70px]'), false, 'RoleWorkstationSvg md must not mix rem height with fixed w-[70px]');
+      assert.ok(cls.includes('bg-transparent'), `RoleWorkstationSvg ${role} must use bg-transparent, got: ${cls}`);
+      assert.equal(cls.includes('bg-slate-950'), false, `RoleWorkstationSvg ${role} must not use bg-slate-950`);
+      const rects = svgMounted.findAll((el) => el.tag === 'rect');
+      const hasDarkBackdropRect = rects.some((r) => {
+        const w = String(r.props?.width || '');
+        const h = String(r.props?.height || '');
+        const fill = String(r.props?.fill || '').toLowerCase();
+        return (
+          (w === '32' && h === '20' && (fill === '#0f172a' || fill === '#131d33')) ||
+          (w === '30' && h === '16' && fill === '#131d33') ||
+          (w === '32' && h === '3' && fill === '#1e293b')
+        );
+      });
+      assert.equal(hasDarkBackdropRect, false, `RoleWorkstationSvg ${role} must not render full-canvas dark backdrop rects`);
+      const hasAnimClass = svgMounted
+        .findAll((el) => typeof el.props?.className === 'string' && el.props.className.includes('gtd-px-'))
+        .length > 0;
+      assert.equal(hasAnimClass, true, `RoleWorkstationSvg ${role} busy=true must preserve gtd-px-* animation classes`);
       svgMounted.unmount();
     }
   } finally {

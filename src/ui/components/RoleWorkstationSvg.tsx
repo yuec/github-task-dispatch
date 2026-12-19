@@ -17,10 +17,8 @@ const SIZE_CLASSES: Record<'sm' | 'md', string> = {
 function PixelViewportFrame({ accent }: { accent: string }) {
   return (
     <>
-      <rect x="0" y="0" width="32" height="20" fill="#0f172a" />
-      <rect x="1" y="1" width="30" height="16" fill="#131d33" />
-      <rect x="0" y="17" width="32" height="3" fill="#1e293b" />
-      <rect x="1" y="1" width="30" height="1" fill={accent} opacity="0.22" />
+      <rect x="1" y="17" width="30" height="1" fill="currentColor" opacity="0.18" />
+      <rect x="2" y="17" width="28" height="1" fill={accent} opacity="0.12" />
     </>
   );
 }
@@ -34,7 +32,7 @@ export function RoleWorkstationSvg({
   const sizeClass = SIZE_CLASSES[size];
   const frameClass = cn(
     sizeClass,
-    'shrink-0 overflow-hidden rounded-md border border-slate-700/80 bg-slate-950 shadow-xs dark:border-slate-600/80',
+    'shrink-0 overflow-hidden rounded-md bg-transparent',
     className
   );
 
@@ -46,7 +44,7 @@ export function RoleWorkstationSvg({
         className={frameClass}
         aria-hidden="true"
       >
-        <PixelViewportFrame accent="#818cf8" />
+        <PixelViewportFrame accent="#6366f1" />
         {/* Signal tower */}
         <rect x="5" y="7" width="2" height="10" fill="#64748b" />
         <rect x="3" y="15" width="6" height="2" fill="#475569" />
@@ -55,24 +53,25 @@ export function RoleWorkstationSvg({
           y="5"
           width="2"
           height="2"
-          fill={busy ? '#818cf8' : '#4f46e5'}
+          fill={busy ? '#6366f1' : '#4f46e5'}
           className={busy ? 'gtd-px-node-1' : undefined}
         />
         {/* Expanding pixel radio waves */}
-        <g className={busy ? 'gtd-px-wave-1' : undefined} opacity={busy ? 1 : 0.25}>
-          <rect x="3" y="4" width="1" height="2" fill="#a5b4fc" />
-          <rect x="8" y="4" width="1" height="2" fill="#a5b4fc" />
-          <rect x="4" y="3" width="4" height="1" fill="#a5b4fc" />
+        <g className={busy ? 'gtd-px-wave-1' : undefined} opacity={busy ? 1 : 0.45}>
+          <rect x="3" y="4" width="1" height="2" fill="#6366f1" />
+          <rect x="8" y="4" width="1" height="2" fill="#6366f1" />
+          <rect x="4" y="3" width="4" height="1" fill="#6366f1" />
         </g>
         {busy && (
           <g className="gtd-px-wave-2">
-            <rect x="1" y="3" width="1" height="3" fill="#6366f1" />
-            <rect x="10" y="3" width="1" height="3" fill="#6366f1" />
-            <rect x="3" y="1" width="6" height="1" fill="#6366f1" />
+            <rect x="1" y="3" width="1" height="3" fill="#4f46e5" />
+            <rect x="10" y="3" width="1" height="3" fill="#4f46e5" />
+            <rect x="3" y="1" width="6" height="1" fill="#4f46e5" />
           </g>
         )}
         {/* Control console & indicator LEDs */}
-        <rect x="10" y="11" width="10" height="6" fill="#334155" />
+        <rect x="10" y="11" width="10" height="6" fill="#475569" />
+        <rect x="10" y="15" width="10" height="2" fill="#334155" />
         <rect x="11" y="12" width="6" height="3" fill="#1e1b4b" />
         <rect
           x="12"
@@ -95,24 +94,27 @@ export function RoleWorkstationSvg({
           y="12"
           width="1"
           height="1"
-          fill={busy ? '#f43f5e' : '#64748b'}
+          fill={busy ? '#f43f5e' : '#94a3b8'}
           className={busy ? 'gtd-px-cursor' : undefined}
         />
         {/* Pixel commander with headset */}
         <g className={busy ? 'gtd-px-bob' : undefined}>
-          <rect x="22" y="4" width="5" height="1" fill="#818cf8" />
-          <rect x="26" y="6" width="2" height="3" fill="#6366f1" />
-          <rect x="20" y="8" width="2" height="1" fill="#c7d2fe" />
-          <rect x="22" y="5" width="4" height="4" fill="#fde68a" />
+          <rect x="22" y="4" width="5" height="1" fill="#6366f1" />
+          <rect x="26" y="6" width="2" height="3" fill="#4f46e5" />
+          <rect x="20" y="8" width="2" height="1" fill="#4338ca" />
+          <rect x="21" y="5" width="1" height="3" fill="#1e293b" />
+          <rect x="22" y="5" width="4" height="4" fill="#f5b864" />
           <rect x="23" y="6" width="1" height="1" fill="#0f172a" />
           <rect x="21" y="9" width="6" height="6" fill="#4338ca" />
           <rect x="22" y="11" width="1" height="1" fill="#fde047" />
+          <rect x="22" y="15" width="2" height="2" fill="#334155" />
+          <rect x="25" y="15" width="2" height="2" fill="#334155" />
           <rect
             x="19"
             y="11"
             width="2"
             height="1"
-            fill="#fde68a"
+            fill="#d97706"
             className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
@@ -128,10 +130,10 @@ export function RoleWorkstationSvg({
         className={frameClass}
         aria-hidden="true"
       >
-        <PixelViewportFrame accent="#38bdf8" />
+        <PixelViewportFrame accent="#0ea5e9" />
         {/* Blueprint / Kanban board */}
         <rect x="2" y="2" width="16" height="12" fill="#0c4a6e" />
-        <rect x="2" y="2" width="16" height="1" fill="#38bdf8" />
+        <rect x="2" y="2" width="16" height="1" fill="#0284c7" />
         <rect x="2" y="13" width="16" height="1" fill="#0284c7" />
         <rect x="4" y="14" width="1" height="3" fill="#475569" />
         <rect x="15" y="14" width="1" height="3" fill="#475569" />
@@ -178,16 +180,27 @@ export function RoleWorkstationSvg({
         {/* Pixel planner */}
         <g className={busy ? 'gtd-px-bob' : undefined}>
           <rect x="22" y="4" width="5" height="2" fill="#0284c7" />
-          <rect x="22" y="6" width="4" height="3" fill="#fde68a" />
+          <rect x="26" y="6" width="1" height="3" fill="#1e293b" />
+          <rect x="22" y="6" width="4" height="3" fill="#f5b864" />
           <rect x="23" y="7" width="1" height="1" fill="#0f172a" />
           <rect x="21" y="9" width="6" height="6" fill="#0369a1" />
-          <rect x="23" y="9" width="2" height="1" fill="#e0f2fe" />
+          <rect x="23" y="9" width="2" height="1" fill="#bae6fd" />
+          <rect x="22" y="15" width="2" height="2" fill="#334155" />
+          <rect x="25" y="15" width="2" height="2" fill="#334155" />
           <rect
             x="18"
             y="10"
-            width="3"
+            width="2"
             height="1"
-            fill="#fde68a"
+            fill="#d97706"
+            className={busy ? 'gtd-px-hand-l' : undefined}
+          />
+          <rect
+            x="20"
+            y="10"
+            width="1"
+            height="1"
+            fill="#0284c7"
             className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
@@ -203,10 +216,10 @@ export function RoleWorkstationSvg({
         className={frameClass}
         aria-hidden="true"
       >
-        <PixelViewportFrame accent="#f59e0b" />
+        <PixelViewportFrame accent="#d97706" />
         {/* Radar monitor */}
-        <rect x="2" y="3" width="15" height="12" fill="#1e293b" />
-        <rect x="7" y="15" width="5" height="2" fill="#475569" />
+        <rect x="2" y="3" width="15" height="12" fill="#475569" />
+        <rect x="7" y="15" width="5" height="2" fill="#334155" />
         <rect x="3" y="4" width="13" height="10" fill="#052e16" />
         {/* Radar crosshair */}
         <rect x="9" y="4" width="1" height="10" fill="#14532d" />
@@ -236,17 +249,20 @@ export function RoleWorkstationSvg({
         {/* Pixel scout */}
         <g className={busy ? 'gtd-px-bob' : undefined}>
           <rect x="21" y="4" width="6" height="2" fill="#d97706" />
-          <rect x="20" y="6" width="3" height="1" fill="#fde047" />
-          <rect x="21" y="6" width="5" height="3" fill="#fde68a" />
+          <rect x="26" y="6" width="1" height="3" fill="#78350f" />
+          <rect x="21" y="6" width="5" height="3" fill="#f5b864" />
+          <rect x="20" y="6" width="2" height="1" fill="#f59e0b" />
           <rect x="22" y="7" width="1" height="1" fill="#0f172a" />
           <rect x="20" y="9" width="6" height="6" fill="#b45309" />
           <rect x="22" y="9" width="2" height="6" fill="#f59e0b" />
+          <rect x="21" y="15" width="2" height="2" fill="#78350f" />
+          <rect x="24" y="15" width="2" height="2" fill="#78350f" />
           <rect
             x="18"
             y="11"
             width="2"
             height="1"
-            fill="#fde68a"
+            fill="#d97706"
             className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
@@ -265,10 +281,10 @@ export function RoleWorkstationSvg({
         <PixelViewportFrame accent="#10b981" />
         {/* Desk */}
         <rect x="2" y="14" width="28" height="2" fill="#475569" />
-        <rect x="3" y="16" width="2" height="2" fill="#334155" />
-        <rect x="27" y="16" width="2" height="2" fill="#334155" />
+        <rect x="3" y="16" width="2" height="1" fill="#334155" />
+        <rect x="27" y="16" width="2" height="1" fill="#334155" />
         {/* Glowing monitor */}
-        <rect x="3" y="4" width="13" height="9" fill="#334155" />
+        <rect x="3" y="4" width="13" height="9" fill="#475569" />
         <rect x="8" y="13" width="3" height="1" fill="#64748b" />
         <rect x="4" y="5" width="11" height="7" fill="#06281e" />
         {/* Code lines & blinking cursor */}
@@ -298,19 +314,20 @@ export function RoleWorkstationSvg({
           className={busy ? 'gtd-px-cursor' : undefined}
         />
         {/* Keyboard */}
-        <rect x="12" y="13" width="6" height="1" fill="#94a3b8" />
+        <rect x="12" y="13" width="6" height="1" fill="#64748b" />
         {/* Busy spark pixels */}
         {busy && (
           <>
-            <rect x="15" y="3" width="1" height="1" fill="#fde047" className="gtd-px-spark" />
-            <rect x="17" y="4" width="1" height="1" fill="#34d399" className="gtd-px-spark" />
+            <rect x="15" y="3" width="1" height="1" fill="#d97706" className="gtd-px-spark" />
+            <rect x="17" y="4" width="1" height="1" fill="#059669" className="gtd-px-spark" />
           </>
         )}
         {/* Pixel developer */}
         <g className={busy ? 'gtd-px-bob' : undefined}>
           <rect x="21" y="4" width="5" height="2" fill="#10b981" />
-          <rect x="20" y="5" width="1" height="2" fill="#059669" />
-          <rect x="21" y="6" width="5" height="3" fill="#fde68a" />
+          <rect x="20" y="5" width="1" height="2" fill="#047857" />
+          <rect x="26" y="5" width="1" height="4" fill="#047857" />
+          <rect x="21" y="6" width="5" height="3" fill="#f5b864" />
           <rect x="22" y="7" width="1" height="1" fill="#0f172a" />
           <rect x="20" y="9" width="6" height="5" fill="#059669" />
           <rect x="21" y="10" width="4" height="3" fill="#10b981" />
@@ -319,7 +336,7 @@ export function RoleWorkstationSvg({
             y="12"
             width="2"
             height="1"
-            fill="#fde68a"
+            fill="#d97706"
             className={busy ? 'gtd-px-hand-l' : undefined}
           />
           <rect
@@ -327,7 +344,7 @@ export function RoleWorkstationSvg({
             y="13"
             width="2"
             height="1"
-            fill="#fcd34d"
+            fill="#b45309"
             className={busy ? 'gtd-px-hand-r' : undefined}
           />
         </g>
@@ -343,38 +360,49 @@ export function RoleWorkstationSvg({
         className={frameClass}
         aria-hidden="true"
       >
-        <PixelViewportFrame accent="#f43f5e" />
+        <PixelViewportFrame accent="#e11d48" />
         {/* Scale pillar & base */}
-        <rect x="9" y="5" width="2" height="11" fill="#94a3b8" />
-        <rect x="6" y="15" width="8" height="2" fill="#64748b" />
+        <rect x="9" y="5" width="2" height="11" fill="#64748b" />
+        <rect x="6" y="15" width="8" height="2" fill="#475569" />
         {/* Tilting pixel balance scale */}
         <g className={busy ? 'gtd-px-scale' : undefined}>
-          <rect x="4" y="6" width="12" height="1" fill="#e2e8f0" />
-          <rect x="4" y="7" width="1" height="3" fill="#94a3b8" />
-          <rect x="2" y="10" width="5" height="2" fill="#fb7185" />
-          <rect x="15" y="7" width="1" height="3" fill="#94a3b8" />
-          <rect x="13" y="10" width="5" height="2" fill="#c084fc" />
+          <rect x="4" y="6" width="12" height="1" fill="#64748b" />
+          <rect x="4" y="7" width="1" height="3" fill="#475569" />
+          <rect x="2" y="10" width="5" height="2" fill="#f43f5e" />
+          <rect x="15" y="7" width="1" height="3" fill="#475569" />
+          <rect x="13" y="10" width="5" height="2" fill="#a855f7" />
         </g>
         {/* Verification checkmark */}
-        <g className={busy ? 'gtd-px-node-1' : undefined} opacity={busy ? 1 : 0.4}>
-          <rect x="17" y="6" width="1" height="1" fill="#4ade80" />
-          <rect x="18" y="7" width="1" height="1" fill="#4ade80" />
-          <rect x="19" y="6" width="1" height="1" fill="#4ade80" />
-          <rect x="20" y="5" width="1" height="1" fill="#4ade80" />
+        <g className={busy ? 'gtd-px-node-1' : undefined} opacity={busy ? 1 : 0.55}>
+          <rect x="17" y="6" width="1" height="1" fill="#16a34a" />
+          <rect x="18" y="7" width="1" height="1" fill="#16a34a" />
+          <rect x="19" y="6" width="1" height="1" fill="#16a34a" />
+          <rect x="20" y="5" width="1" height="1" fill="#16a34a" />
         </g>
         {/* Pixel judge */}
         <g className={busy ? 'gtd-px-bob' : undefined}>
           <rect x="23" y="3" width="5" height="2" fill="#e11d48" />
-          <rect x="23" y="5" width="4" height="3" fill="#fde68a" />
+          <rect x="27" y="5" width="1" height="3" fill="#881337" />
+          <rect x="23" y="5" width="4" height="3" fill="#f5b864" />
           <rect x="24" y="6" width="1" height="1" fill="#0f172a" />
           <rect x="22" y="8" width="6" height="7" fill="#9f1239" />
-          <rect x="24" y="8" width="2" height="2" fill="#ffe4e6" />
+          <rect x="24" y="8" width="2" height="2" fill="#fecdd3" />
+          <rect x="23" y="15" width="2" height="2" fill="#334155" />
+          <rect x="26" y="15" width="2" height="2" fill="#334155" />
           <rect
             x="19"
             y="10"
-            width="3"
+            width="2"
             height="1"
-            fill="#fde68a"
+            fill="#d97706"
+            className={busy ? 'gtd-px-hand-l' : undefined}
+          />
+          <rect
+            x="21"
+            y="10"
+            width="1"
+            height="1"
+            fill="#9f1239"
             className={busy ? 'gtd-px-hand-l' : undefined}
           />
         </g>
@@ -390,11 +418,11 @@ export function RoleWorkstationSvg({
       className={frameClass}
       aria-hidden="true"
     >
-      <PixelViewportFrame accent="#22d3ee" />
-      <rect x="4" y="15" width="24" height="2" fill="#334155" />
+      <PixelViewportFrame accent="#0891b2" />
+      <rect x="4" y="15" width="24" height="2" fill="#475569" />
       <g className={busy ? 'gtd-px-antenna' : undefined}>
-        <rect x="15" y="3" width="2" height="2" fill="#94a3b8" />
-        <rect x="15" y="1" width="2" height="2" fill={busy ? '#22d3ee' : '#475569'} />
+        <rect x="15" y="3" width="2" height="2" fill="#64748b" />
+        <rect x="15" y="1" width="2" height="2" fill={busy ? '#0891b2' : '#475569'} />
       </g>
       <rect x="10" y="5" width="12" height="6" fill="#475569" />
       <rect x="11" y="6" width="10" height="4" fill="#0f172a" />
@@ -416,7 +444,7 @@ export function RoleWorkstationSvg({
         y="11"
         width="2"
         height="3"
-        fill="#94a3b8"
+        fill="#475569"
         className={busy ? 'gtd-px-hand-l' : undefined}
       />
       <rect
@@ -424,7 +452,7 @@ export function RoleWorkstationSvg({
         y="11"
         width="2"
         height="3"
-        fill="#94a3b8"
+        fill="#475569"
         className={busy ? 'gtd-px-hand-r' : undefined}
       />
     </svg>
