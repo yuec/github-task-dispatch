@@ -2,14 +2,17 @@ import * as React from 'react';
 import type { RoleKind } from '@/types';
 import { cn } from '@/lib/utils';
 
+export type RoleWorkstationSize = 'xs' | 'sm' | 'md';
+
 interface RoleWorkstationSvgProps {
   role: RoleKind;
   busy?: boolean;
-  size?: 'sm' | 'md';
+  size?: RoleWorkstationSize;
   className?: string;
 }
 
-const SIZE_CLASSES: Record<'sm' | 'md', string> = {
+const SIZE_CLASSES: Record<RoleWorkstationSize, string> = {
+  xs: 'h-6 aspect-[32/20]',
   sm: 'h-7 aspect-[32/20]',
   md: 'h-11 aspect-[32/20]',
 };
@@ -35,14 +38,64 @@ export function RoleWorkstationSvg({
     'shrink-0 overflow-hidden rounded-md bg-transparent',
     className
   );
+  const svgMeta = {
+    'data-role': role,
+    'data-busy': busy ? 'true' : 'false',
+    'data-size': size,
+  };
 
   if (role === 'control') {
+    if (!busy) {
+      // Idle control: relaxing with a steaming coffee mug
+      return (
+        <svg
+          viewBox="0 0 32 20"
+          shapeRendering="crispEdges"
+          className={frameClass}
+          aria-hidden="true"
+          {...svgMeta}
+        >
+          <PixelViewportFrame accent="#6366f1" />
+          {/* Dimmed signal tower */}
+          <rect x="4" y="9" width="2" height="8" fill="#64748b" opacity="0.65" />
+          <rect x="3" y="15" width="4" height="2" fill="#475569" opacity="0.7" />
+          <rect x="4" y="7" width="2" height="2" fill="#6366f1" opacity="0.6" />
+          {/* Rising pixel coffee steam */}
+          <g className="gtd-px-idle-steam-1">
+            <rect x="11" y="7" width="1" height="2" fill="#94a3b8" />
+            <rect x="12" y="5" width="1" height="2" fill="#64748b" />
+          </g>
+          <g className="gtd-px-idle-steam-2">
+            <rect x="14" y="6" width="1" height="2" fill="#94a3b8" />
+            <rect x="13" y="4" width="1" height="1" fill="#64748b" />
+          </g>
+          {/* Coffee mug + commander relaxing */}
+          <g className="gtd-px-idle-bob">
+            <rect x="11" y="10" width="4" height="4" fill="#cbd5e1" />
+            <rect x="11" y="10" width="4" height="1" fill="#78350f" />
+            <rect x="10" y="11" width="1" height="2" fill="#94a3b8" />
+            <rect x="20" y="4" width="5" height="1" fill="#6366f1" />
+            <rect x="24" y="5" width="2" height="3" fill="#4f46e5" />
+            <rect x="19" y="5" width="1" height="3" fill="#1e293b" />
+            <rect x="20" y="5" width="4" height="4" fill="#f5b864" />
+            <rect x="21" y="6" width="1" height="1" fill="#0f172a" />
+            <rect x="19" y="9" width="6" height="6" fill="#4338ca" />
+            <rect x="20" y="11" width="1" height="1" fill="#fde047" />
+            <rect x="15" y="11" width="4" height="1" fill="#d97706" />
+            <rect x="20" y="15" width="2" height="2" fill="#334155" />
+            <rect x="23" y="15" width="2" height="2" fill="#334155" />
+          </g>
+        </svg>
+      );
+    }
+
     return (
       <svg
         viewBox="0 0 32 20"
         shapeRendering="crispEdges"
         className={frameClass}
         aria-hidden="true"
+        {...svgMeta}
       >
         <PixelViewportFrame accent="#6366f1" />
         {/* Signal tower */}
@@ -123,12 +176,55 @@ export function RoleWorkstationSvg({
   }
 
   if (role === 'planner') {
+    if (!busy) {
+      // Idle planner: resting chin on hand, daydreaming with floating "..." bubble
+      return (
+        <svg
+          viewBox="0 0 32 20"
+          shapeRendering="crispEdges"
+          className={frameClass}
+          aria-hidden="true"
+          {...svgMeta}
+        >
+          <PixelViewportFrame accent="#0ea5e9" />
+          {/* Dimmed blueprint board */}
+          <rect x="2" y="5" width="10" height="9" fill="#0c4a6e" opacity="0.65" />
+          <rect x="2" y="5" width="10" height="1" fill="#0284c7" opacity="0.7" />
+          <rect x="4" y="14" width="1" height="3" fill="#475569" opacity="0.7" />
+          <rect x="9" y="14" width="1" height="3" fill="#475569" opacity="0.7" />
+          <rect x="4" y="8" width="5" height="1" fill="#38bdf8" opacity="0.55" />
+          {/* Daydreaming "..." thought bubble */}
+          <g className="gtd-px-idle-dots">
+            <rect x="22" y="2" width="8" height="4" fill="#0284c7" />
+            <rect x="23" y="3" width="1" height="1" fill="#bae6fd" />
+            <rect x="25" y="3" width="1" height="1" fill="#bae6fd" />
+            <rect x="27" y="3" width="1" height="1" fill="#bae6fd" />
+            <rect x="21" y="6" width="1" height="1" fill="#38bdf8" />
+          </g>
+          {/* Pixel planner resting chin on hand */}
+          <g className="gtd-px-idle-bob">
+            <rect x="15" y="5" width="5" height="2" fill="#0284c7" />
+            <rect x="19" y="7" width="1" height="3" fill="#1e293b" />
+            <rect x="15" y="7" width="4" height="3" fill="#f5b864" />
+            <rect x="16" y="8" width="1" height="1" fill="#0f172a" />
+            <rect x="14" y="10" width="6" height="5" fill="#0369a1" />
+            <rect x="16" y="10" width="2" height="1" fill="#bae6fd" />
+            <rect x="13" y="10" width="2" height="2" fill="#d97706" />
+            <rect x="14" y="9" width="1" height="1" fill="#f5b864" />
+            <rect x="15" y="15" width="2" height="2" fill="#334155" />
+            <rect x="18" y="15" width="2" height="2" fill="#334155" />
+          </g>
+        </svg>
+      );
+    }
+
     return (
       <svg
         viewBox="0 0 32 20"
         shapeRendering="crispEdges"
         className={frameClass}
         aria-hidden="true"
+        {...svgMeta}
       >
         <PixelViewportFrame accent="#0ea5e9" />
         {/* Blueprint / Kanban board */}
@@ -209,12 +305,58 @@ export function RoleWorkstationSvg({
   }
 
   if (role === 'sensor') {
+    if (!busy) {
+      // Idle sensor: dozing off with gentle head nod and floating "z" pixels
+      return (
+        <svg
+          viewBox="0 0 32 20"
+          shapeRendering="crispEdges"
+          className={frameClass}
+          aria-hidden="true"
+          {...svgMeta}
+        >
+          <PixelViewportFrame accent="#d97706" />
+          {/* Quiet radar monitor */}
+          <rect x="2" y="6" width="10" height="9" fill="#475569" opacity="0.7" />
+          <rect x="5" y="15" width="4" height="2" fill="#334155" opacity="0.7" />
+          <rect x="3" y="7" width="8" height="7" fill="#052e16" />
+          <rect x="6" y="7" width="1" height="7" fill="#14532d" />
+          <rect x="3" y="10" width="8" height="1" fill="#14532d" />
+          {/* Floating Zzz pixels */}
+          <g className="gtd-px-idle-zzz-1">
+            <rect x="23" y="5" width="3" height="1" fill="#f59e0b" />
+            <rect x="24" y="6" width="1" height="1" fill="#f59e0b" />
+            <rect x="23" y="7" width="3" height="1" fill="#d97706" />
+          </g>
+          <g className="gtd-px-idle-zzz-2">
+            <rect x="27" y="2" width="3" height="1" fill="#fbbf24" />
+            <rect x="28" y="3" width="1" height="1" fill="#fbbf24" />
+            <rect x="27" y="4" width="3" height="1" fill="#f59e0b" />
+          </g>
+          {/* Dozing pixel scout */}
+          <g className="gtd-px-idle-nod">
+            <rect x="16" y="5" width="6" height="2" fill="#d97706" />
+            <rect x="21" y="7" width="1" height="3" fill="#78350f" />
+            <rect x="16" y="7" width="5" height="3" fill="#f5b864" />
+            <rect x="15" y="7" width="2" height="1" fill="#f59e0b" />
+            {/* Closed sleepy eye */}
+            <rect x="17" y="8" width="2" height="1" fill="#0f172a" />
+          </g>
+          <rect x="15" y="10" width="6" height="5" fill="#b45309" />
+          <rect x="17" y="10" width="2" height="5" fill="#f59e0b" />
+          <rect x="16" y="15" width="2" height="2" fill="#78350f" />
+          <rect x="19" y="15" width="2" height="2" fill="#78350f" />
+        </svg>
+      );
+    }
+
     return (
       <svg
         viewBox="0 0 32 20"
         shapeRendering="crispEdges"
         className={frameClass}
         aria-hidden="true"
+        {...svgMeta}
       >
         <PixelViewportFrame accent="#d97706" />
         {/* Radar monitor */}
@@ -271,12 +413,54 @@ export function RoleWorkstationSvg({
   }
 
   if (role === 'worker') {
+    if (!busy) {
+      // Idle worker: leaning back playing a pixel handheld game console
+      return (
+        <svg
+          viewBox="0 0 32 20"
+          shapeRendering="crispEdges"
+          className={frameClass}
+          aria-hidden="true"
+          {...svgMeta}
+        >
+          <PixelViewportFrame accent="#10b981" />
+          {/* Standby desk & dimmed monitor */}
+          <rect x="2" y="14" width="28" height="2" fill="#475569" opacity="0.65" />
+          <rect x="2" y="6" width="9" height="7" fill="#475569" opacity="0.7" />
+          <rect x="3" y="7" width="7" height="5" fill="#06281e" />
+          <rect x="8" y="11" width="1" height="1" fill="#f59e0b" />
+          {/* Handheld gaming console */}
+          <rect x="11" y="10" width="8" height="4" fill="#334155" />
+          <rect x="13" y="11" width="4" height="2" fill="#0f172a" />
+          <g className="gtd-px-idle-game">
+            <rect x="13" y="12" width="1" height="1" fill="#34d399" />
+            <rect x="15" y="11" width="1" height="1" fill="#fbbf24" />
+            <rect x="16" y="12" width="1" height="1" fill="#f43f5e" />
+          </g>
+          {/* Thumbs pressing console buttons */}
+          <rect x="11" y="12" width="2" height="1" fill="#f5b864" className="gtd-px-idle-press" />
+          <rect x="17" y="12" width="2" height="1" fill="#d97706" className="gtd-px-idle-press" />
+          {/* Pixel developer leaning over handheld */}
+          <g className="gtd-px-idle-bob">
+            <rect x="21" y="4" width="5" height="2" fill="#10b981" />
+            <rect x="20" y="5" width="1" height="2" fill="#047857" />
+            <rect x="26" y="5" width="1" height="4" fill="#047857" />
+            <rect x="21" y="6" width="5" height="3" fill="#f5b864" />
+            <rect x="22" y="7" width="1" height="1" fill="#0f172a" />
+            <rect x="20" y="9" width="6" height="5" fill="#059669" />
+            <rect x="21" y="10" width="4" height="3" fill="#10b981" />
+          </g>
+        </svg>
+      );
+    }
+
     return (
       <svg
         viewBox="0 0 32 20"
         shapeRendering="crispEdges"
         className={frameClass}
         aria-hidden="true"
+        {...svgMeta}
       >
         <PixelViewportFrame accent="#10b981" />
         {/* Desk */}
@@ -353,12 +537,51 @@ export function RoleWorkstationSvg({
   }
 
   if (role === 'judge') {
+    if (!busy) {
+      // Idle judge: casually tossing a small pixel wooden gavel up and down
+      return (
+        <svg
+          viewBox="0 0 32 20"
+          shapeRendering="crispEdges"
+          className={frameClass}
+          aria-hidden="true"
+          {...svgMeta}
+        >
+          <PixelViewportFrame accent="#e11d48" />
+          {/* Resting balance scale */}
+          <rect x="6" y="7" width="2" height="9" fill="#64748b" opacity="0.65" />
+          <rect x="4" y="15" width="6" height="2" fill="#475569" opacity="0.7" />
+          <rect x="2" y="8" width="10" height="1" fill="#64748b" opacity="0.7" />
+          <rect x="2" y="9" width="3" height="2" fill="#f43f5e" opacity="0.65" />
+          <rect x="9" y="9" width="3" height="2" fill="#a855f7" opacity="0.65" />
+          {/* Tossed wooden gavel */}
+          <g className="gtd-px-idle-toss">
+            <rect x="14" y="5" width="4" height="2" fill="#b45309" />
+            <rect x="15" y="7" width="1" height="3" fill="#d97706" />
+          </g>
+          {/* Relaxed pixel judge */}
+          <g className="gtd-px-idle-bob">
+            <rect x="22" y="3" width="5" height="2" fill="#e11d48" />
+            <rect x="26" y="5" width="1" height="3" fill="#881337" />
+            <rect x="22" y="5" width="4" height="3" fill="#f5b864" />
+            <rect x="23" y="6" width="1" height="1" fill="#0f172a" />
+            <rect x="21" y="8" width="6" height="7" fill="#9f1239" />
+            <rect x="23" y="8" width="2" height="2" fill="#fecdd3" />
+            <rect x="18" y="11" width="3" height="1" fill="#f5b864" />
+            <rect x="22" y="15" width="2" height="2" fill="#334155" />
+            <rect x="25" y="15" width="2" height="2" fill="#334155" />
+          </g>
+        </svg>
+      );
+    }
+
     return (
       <svg
         viewBox="0 0 32 20"
         shapeRendering="crispEdges"
         className={frameClass}
         aria-hidden="true"
+        {...svgMeta}
       >
         <PixelViewportFrame accent="#e11d48" />
         {/* Scale pillar & base */}
@@ -410,13 +633,51 @@ export function RoleWorkstationSvg({
     );
   }
 
-  // Custom role: Pixel robot + jittering antenna + blinking visor
+  // Custom role: idle robot gently swaying & blinking with floating music note; busy robot alert
+  if (!busy) {
+    return (
+      <svg
+        viewBox="0 0 32 20"
+        shapeRendering="crispEdges"
+        className={frameClass}
+        aria-hidden="true"
+        {...svgMeta}
+      >
+        <PixelViewportFrame accent="#0891b2" />
+        <rect x="4" y="15" width="24" height="2" fill="#475569" opacity="0.7" />
+        <g className="gtd-px-idle-sway">
+          <rect x="12" y="3" width="2" height="2" fill="#64748b" />
+          <rect x="12" y="1" width="2" height="2" fill="#0891b2" />
+          <rect x="7" y="5" width="12" height="6" fill="#475569" />
+          <rect x="8" y="6" width="10" height="4" fill="#0f172a" />
+          <g className="gtd-px-idle-blink">
+            <rect x="10" y="7" width="2" height="2" fill="#38bdf8" />
+            <rect x="14" y="7" width="2" height="2" fill="#38bdf8" />
+          </g>
+          <rect x="8" y="11" width="10" height="4" fill="#64748b" />
+          <rect x="11" y="12" width="4" height="2" fill="#334155" />
+          <rect x="5" y="11" width="2" height="3" fill="#475569" />
+          <rect x="19" y="11" width="2" height="3" fill="#475569" />
+        </g>
+        {/* Floating pixel music note */}
+        <g className="gtd-px-idle-note">
+          <rect x="24" y="4" width="3" height="1" fill="#0891b2" />
+          <rect x="24" y="5" width="1" height="3" fill="#22d3ee" />
+          <rect x="26" y="5" width="1" height="3" fill="#22d3ee" />
+          <rect x="23" y="7" width="2" height="2" fill="#0891b2" />
+          <rect x="25" y="7" width="2" height="2" fill="#0891b2" />
+        </g>
+      </svg>
+    );
+  }
+
   return (
     <svg
       viewBox="0 0 32 20"
       shapeRendering="crispEdges"
       className={frameClass}
       aria-hidden="true"
+      {...svgMeta}
     >
       <PixelViewportFrame accent="#0891b2" />
       <rect x="4" y="15" width="24" height="2" fill="#475569" />

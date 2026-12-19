@@ -158,7 +158,7 @@ function PipelineProgressBar({
   const characterLeft = `clamp(24px, ${leftPercent}%, calc(100% - 24px))`;
 
   return (
-    <div className="mt-0.5">
+    <div className="mt-0">
       {role && (
         <div
           className="relative -mb-0.5 h-7 w-full overflow-hidden"
@@ -516,7 +516,7 @@ export function RoleStationsView({
           </div>
         </div>
 
-        <div className="min-w-0 space-y-1.5 px-2.5 pb-1.5 pt-0">
+        <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
           {visibleActive.length > 0 ? (
             visibleActive.map((at) => (
               <ActiveWorkstationCard
@@ -565,7 +565,7 @@ export function RoleStationsView({
           <span
             key={memberKey}
             className={cn(
-              'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] leading-none',
+              'inline-flex items-center gap-1 rounded-md border px-1.5 py-0 text-[10px] leading-none',
               isUnbound
                 ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
                 : member.enabled
@@ -573,6 +573,12 @@ export function RoleStationsView({
                   : 'border-border/50 bg-transparent text-muted-foreground/60'
             )}
           >
+            <RoleWorkstationSvg
+              role={agent.role}
+              busy={false}
+              size="xs"
+              className={!member.enabled ? 'opacity-45' : undefined}
+            />
             <span
               className={cn(
                 'h-1.5 w-1.5 shrink-0 rounded-full',
@@ -678,7 +684,7 @@ export function RoleStationsView({
         }
         className={cn(
           'flex w-full min-w-0 items-center justify-between gap-2 px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-          compactRow ? 'min-h-[34px] py-1' : 'py-1',
+          compactRow ? 'min-h-[34px] py-1' : 'py-0.5',
           canOpenDrawer ? 'cursor-pointer hover:bg-muted/40' : 'cursor-default',
           isPool && poolExpanded && 'border-b border-border/50 bg-muted/20'
         )}
@@ -696,6 +702,14 @@ export function RoleStationsView({
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          {compactRow && (
+            <RoleWorkstationSvg
+              role={agent.role}
+              busy={false}
+              size="xs"
+              className={!agent.enabled ? 'opacity-45' : undefined}
+            />
+          )}
           {visiblePending.length > 0 ? (
             <span className="tabular-nums text-[11px] text-muted-foreground">
               {visiblePending.length} 待办
@@ -744,7 +758,7 @@ export function RoleStationsView({
             {renderRoleHeaderButton(item, false, poolExpanded)}
 
             {showRoleActiveStrip && (
-              <div className="min-w-0 space-y-1.5 px-2.5 pb-1.5 pt-0">
+              <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
                 {showControlBusyStrip ? (
                   <div className="flex min-w-0 items-center gap-2 py-0.5">
                     <RoleWorkstationSvg role={agent.role} busy={true} />
