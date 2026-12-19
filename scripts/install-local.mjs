@@ -229,6 +229,21 @@ function main() {
       '  (If opencode-cli is not on PATH on macOS, use /Applications/OpenCode.app/Contents/Resources/opencode-cli)'
     );
     console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
+  } else if (hostId === 'codex') {
+    const dataDir = resolveDataDirTarget(manifest);
+    const mcpServerPath = path.join(targetRoot, 'src', 'server', 'mcp-server.mjs');
+    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'codex', 'sidecar-ctl.mjs');
+    console.log('\nNext steps for ChatGPT / Codex Desktop (global ~/.codex config untouched):');
+    console.log(
+      `  codex mcp add --env GTD_HOST_ID=codex --env GITHUB_TASK_DISPATCH_DATA_DIR=${dataDir} github-task-dispatch -- node ${mcpServerPath}`
+    );
+    console.log(
+      '  (If codex is not on PATH on macOS, use /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex)'
+    );
+    console.log(
+      '  (Optional auto-dispatch: start `codex app-server --listen ws://127.0.0.1:49321` and set GTD_CODEX_APP_SERVER_URL=ws://127.0.0.1:49321; ChatGPT Desktop uses private stdio:// by default)'
+    );
+    console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
   }
 }
 

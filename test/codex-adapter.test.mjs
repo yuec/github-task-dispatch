@@ -1291,7 +1291,7 @@ test('dispatcher.mjs routes ephemeral, per-role, quota fallback, and offline fai
         });
         assert.equal(offRes.dispatched, false);
         assert.equal(offRes.status, 'failed');
-        assert.match(offRes.detail, /GTD_CODEX_APP_SERVER_URL|app-server|ws:\/\//i);
+        assert.match(offRes.detail, /GTD_CODEX_APP_SERVER_URL|app-server|ws:\\/\\//i);
         console.log('OK');
       } finally {
         db.close();

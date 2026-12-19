@@ -1,11 +1,13 @@
 import { antigravityAdapter } from './adapters/antigravity-adapter.mjs';
+import { codexAdapter } from './adapters/codex-adapter.mjs';
 import { opencodeAdapter } from './adapters/opencode-adapter.mjs';
 import { registerHostAdapter } from './registry.mjs';
 
 registerHostAdapter(antigravityAdapter);
+registerHostAdapter(codexAdapter);
 registerHostAdapter(opencodeAdapter);
 
-export { antigravityAdapter, opencodeAdapter };
+export { antigravityAdapter, codexAdapter, opencodeAdapter };
 export {
   HOST_CAPABILITY_ENUMS,
   HostAdapterRegistry,

@@ -1,0 +1,32 @@
+{
+  "id": "codex",
+  "name": "ChatGPT / Codex",
+  "sidecarHost": "managed-child",
+  "defaultInstallDir": "~/.github-task-dispatch/installs/codex",
+  "defaultDataDir": "~/.github-task-dispatch/hosts/codex",
+  "includeItems": [
+    "plugin.json",
+    "package.json",
+    "package-lock.json",
+    "README.md",
+    "bin",
+    "dist",
+    "src/shared",
+    "src/cli",
+    "src/server",
+    "src/sidecar",
+    "skills",
+    "adapters/codex"
+  ],
+  "cleanDirs": [
+    "bin",
+    "dist",
+    "src",
+    "skills",
+    "adapters"
+  ],
+  "executableItems": [
+    "bin/dispatch.mjs",
+    "adapters/codex/sidecar-ctl.mjs"
+  ]
+}
