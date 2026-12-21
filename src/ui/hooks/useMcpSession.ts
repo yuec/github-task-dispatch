@@ -1,0 +1,488 @@
+import * as React from 'react';
+import {
+  App as McpExtApp,
+  applyDocumentTheme,
+  applyHostFonts,
+  applyHostStyleVariables,
+  type McpUiHostCapabilities,
+  type McpUiHostContext,
+} from '@modelcontextprotocol/ext-apps';
+import type { AppState } from '@/types';
+import { resolveActiveRepo, type ThisWindowInfo } from '@/lib/status';
+import { copyTextToClipboard, parseToolResponse } from '@/lib/utils';
+import type { ChannelHealthSyncPatch } from '@/components/ChannelMessagesView';
+
+declare const __GTD_VERSION__: string;
+
+export function generatePaneNonce(): string {
+  return `pane_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface UseMcpSessionParams {
+  onInitialFocus: (
+    focus: NonNullable<AppState['initialFocus']>,
+    mergedNext: AppState
+  ) => boolean;
+  toast: (opts: any) => void;
+}
+
+export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
+  const [state, setState] = React.useState<AppState | null>(null);
+  const [activeRepo, setActiveRepo] = React.useState<string>('');
+  const [errorMsg, setErrorMsg] = React.useState<string>('');
+  const [busyOps, setBusyOps] = React.useState<Array<{ id: number; label: string }>>([]);
+  const [retryingConnect, setRetryingConnect] = React.useState<boolean>(false);
+  const [paneIdentifiedConv, setPaneIdentifiedConv] = React.useState<{
+    convId: string;
+    identifiedAt: number;
+  } | null>(null);
+  const [hostContext, setHostContext] = React.useState<McpUiHostContext | undefined>(undefined);
+  const [hostCapabilities, setHostCapabilities] = React.useState<McpUiHostCapabilities | undefined>(
+    undefined
+  );
+
+  const nextBusyIdRef = React.useRef(1);
+  const dispatchTogglingRef = React.useRef(false);
+  const busyOpsCountRef = React.useRef(0);
+  busyOpsCountRef.current = busyOps.length;
+  const stateEpochRef = React.useRef(0);
+  const pollInFlightRef = React.useRef(false);
+  const consumedInitialFocusRef = React.useRef('');
+
+  const appRef = React.useRef<McpExtApp | null>(null);
+  const hostConnectedRef = React.useRef<boolean>(false);
+  const stateRef = React.useRef<AppState | null>(null);
+  stateRef.current = state;
+  const activeRepoRef = React.useRef<string>('');
+  activeRepoRef.current = activeRepo;
+  const paneNonceRef = React.useRef<string>(generatePaneNonce());
+  const paneIdentifiedConvRef = React.useRef<{ convId: string; identifiedAt: number } | null>(null);
+  paneIdentifiedConvRef.current = paneIdentifiedConv;
+  const verifiedConvIdRef = React.useRef<string>('');
+  const onInitialFocusRef = React.useRef(onInitialFocus);
+  onInitialFocusRef.current = onInitialFocus;
+  const applyNextStateRef = React.useRef<
+    (
+      next: AppState,
+      opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean }
+    ) => void
+  >(() => {});
+
+  const beginBusy = React.useCallback((label: string) => {
+    const id = nextBusyIdRef.current++;
+    setBusyOps((prev) => [...prev, { id, label }]);
+    return id;
+  }, []);
+  const endBusy = React.useCallback((id: number) => {
+    setBusyOps((prev) => prev.filter((op) => op.id !== id));
+  }, []);
+  const busyMsg = busyOps.length > 0 ? busyOps[busyOps.length - 1].label : '';
+
+  const callUiTool = React.useCallback(async (name: string, args: Record<string, any> = {}) => {
+    const app = appRef.current;
+    if (!app) throw new Error('MCP App bridge not connected');
+    const convId = verifiedConvIdRef.current;
+    const identifyNonce = paneNonceRef.current;
+    const res =
+      name === 'ui_get_state'
+        ? await app.callServerTool({
+            name: 'ui_get_state',
+            arguments: {
+              ...args,
+              ...(convId && !args.conversationId ? { conversationId: convId } : {}),
+              ...(identifyNonce && !args.identifyNonce ? { identifyNonce } : {}),
+            },
+          })
+        : name.startsWith('ui_channel_')
+          ? await app.callServerTool({
+              name: 'ui_channel_action',
+              arguments: {
+                action: name,
+                params: args,
+                ...(convId ? { conversationId: convId } : {}),
+                ...(identifyNonce ? { identifyNonce } : {}),
+              },
+            })
+          : await app.callServerTool({
+              name: 'ui_action',
+              arguments: {
+                action: name,
+                params: args,
+                ...(convId ? { conversationId: convId } : {}),
+                ...(identifyNonce ? { identifyNonce } : {}),
+              },
+            });
+    if (res?.isError) {
+      const first = res?.content?.[0];
+      const msg = first && first.type === 'text' ? first.text : '';
+      throw new Error(msg || `Tool ${name} failed`);
+    }
+    return parseToolResponse(res);
+  }, []);
+
+  const openExternalUrl = React.useCallback(
+    async (rawUrl: string): Promise<boolean> => {
+      const url = String(rawUrl || '').trim();
+      if (!url) return false;
+      try {
+        await callUiTool('ui_open_external_url', { url });
+        return true;
+      } catch {
+        // Fallback to MCP host openLink
+      }
+      try {
+        const app = appRef.current;
+        if (app && typeof app.openLink === 'function') {
+          const res = await app.openLink({ url });
+          if (!res?.isError) return true;
+        }
+      } catch {
+        // Fallback to window.open
+      }
+      try {
+        if (window.open(url, '_blank', 'noopener,noreferrer')) return true;
+      } catch {
+        // Fallback to clipboard copy
+      }
+      try {
+        await copyTextToClipboard(url);
+        toast({
+          title: '已复制链接',
+          description: '未能直接拉起系统浏览器，请在浏览器中粘贴打开',
+        });
+        return false;
+      } catch {
+        // Clipboard unavailable
+      }
+      toast({
+        variant: 'destructive',
+        title: '无法打开外部链接',
+        description: url,
+      });
+      return false;
+    },
+    [callUiTool, toast]
+  );
+
+  const applyHostTheme = React.useCallback((ctx?: McpUiHostContext) => {
+    if (!ctx) return;
+    if (ctx.theme) applyDocumentTheme(ctx.theme);
+    if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+  }, []);
+
+  const applyNextState = React.useCallback(
+    (
+      next: AppState,
+      {
+        allowClearConversationId = false,
+        resetActiveRepo = false,
+        fromPoll = false,
+      }: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean } = {}
+    ) => {
+      if (!next) return;
+      if (!fromPoll) {
+        stateEpochRef.current += 1;
+      }
+      const paneIdentified =
+        next.identifiedSession?.nonce &&
+        next.identifiedSession.nonce === paneNonceRef.current &&
+        next.identifiedSession.conversationId
+          ? {
+              convId: next.identifiedSession.conversationId,
+              identifiedAt: Number(next.identifiedSession.identifiedAt || Date.now()),
+            }
+          : null;
+      if (paneIdentified) {
+        paneIdentifiedConvRef.current = paneIdentified;
+        verifiedConvIdRef.current = paneIdentified.convId;
+        setPaneIdentifiedConv(paneIdentified);
+      }
+
+      const prevSnapshot = stateRef.current;
+      const resolvedConvId = allowClearConversationId
+        ? next.currentConversationId || ''
+        : next.currentConversationId ||
+          prevSnapshot?.currentConversationId ||
+          paneIdentified?.convId ||
+          paneIdentifiedConvRef.current?.convId ||
+          '';
+
+      const shouldPreservePrevContext =
+        !next.currentConversationId &&
+        !allowClearConversationId &&
+        Boolean(prevSnapshot?.currentConversationId);
+
+      const mergedNext: AppState = {
+        ...next,
+        currentConversationId: resolvedConvId,
+        workspaceContext:
+          shouldPreservePrevContext && !next.workspaceContext
+            ? prevSnapshot?.workspaceContext || null
+            : next.workspaceContext ?? null,
+        sessionRepo:
+          shouldPreservePrevContext && !next.sessionRepo
+            ? prevSnapshot?.sessionRepo || ''
+            : next.sessionRepo || '',
+      };
+
+      if (resolvedConvId && !verifiedConvIdRef.current) {
+        verifiedConvIdRef.current = resolvedConvId;
+      }
+
+      stateRef.current = mergedNext;
+      setState(mergedNext);
+
+      const resolvedRepo = resolveActiveRepo(
+        mergedNext,
+        resetActiveRepo ? '' : activeRepoRef.current
+      );
+      const effectiveRepo = resolvedRepo;
+      activeRepoRef.current = effectiveRepo;
+      setActiveRepo(effectiveRepo);
+
+      const focus = mergedNext.initialFocus;
+      if (!focus || (!focus.view && !focus.subscriptionId)) {
+        consumedInitialFocusRef.current = '';
+        return;
+      }
+      const focusKey = `${focus.repo || ''}|${focus.view || ''}|${focus.subscriptionId || ''}`;
+      if (focusKey === consumedInitialFocusRef.current) {
+        return;
+      }
+
+      if (onInitialFocusRef.current(focus, mergedNext)) {
+        consumedInitialFocusRef.current = focusKey;
+      }
+    },
+    []
+  );
+
+  applyNextStateRef.current = applyNextState;
+
+  const handleChannelHealthSync = React.useCallback((patch: ChannelHealthSyncPatch) => {
+    setState((prev) => {
+      if (!prev) return prev;
+      let changed = false;
+      let nextCursors = prev.channelCursors || [];
+      if (patch.channelCursor && patch.channelId) {
+        const curList = prev.channelCursors || [];
+        const matchIdx = curList.findIndex(
+          (c) =>
+            c.subscription_id === patch.subscriptionId &&
+            c.provider === patch.provider &&
+            c.channel_id === patch.channelId
+        );
+        const cur = matchIdx >= 0 ? curList[matchIdx] : undefined;
+        const incoming = patch.channelCursor;
+        if (
+          !cur ||
+          (cur.last_error || '') !== (incoming.last_error || '') ||
+          (cur.cursor || '') !== (incoming.cursor || '')
+        ) {
+          changed = true;
+          nextCursors =
+            matchIdx >= 0
+              ? curList.map((c, i) => (i === matchIdx ? incoming : c))
+              : [...curList, incoming];
+        }
+      }
+      let nextRuntime = prev.channelRuntimeStatus || {};
+      if (patch.accountRuntime && patch.accountId) {
+        const prevRt = nextRuntime[patch.accountId];
+        const incRt = patch.accountRuntime;
+        if (
+          !prevRt ||
+          prevRt.status !== incRt.status ||
+          (prevRt.lastError || '') !== (incRt.lastError || '') ||
+          prevRt.transportMode !== incRt.transportMode
+        ) {
+          changed = true;
+          nextRuntime = { ...nextRuntime, [patch.accountId]: incRt };
+        }
+      }
+      if (!changed) return prev;
+      return {
+        ...prev,
+        channelCursors: nextCursors,
+        channelRuntimeStatus: nextRuntime,
+      };
+    });
+  }, []);
+
+  const connectAndLoadInitialState = React.useCallback(async () => {
+    const app = appRef.current;
+    if (!app) return;
+    setErrorMsg('');
+    try {
+      if (!hostConnectedRef.current) {
+        await app.connect();
+        hostConnectedRef.current = true;
+        const ctx = app.getHostContext();
+        setHostContext(ctx);
+        applyHostTheme(ctx);
+        const caps =
+          typeof app.getHostCapabilities === 'function'
+            ? app.getHostCapabilities()
+            : undefined;
+        setHostCapabilities(caps);
+      }
+      const snapshot = await app.callServerTool({
+        name: 'ui_get_state',
+        arguments: {
+          ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
+          ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
+        },
+      });
+      if (snapshot?.isError) {
+        const first = snapshot?.content?.[0];
+        const msg = first && first.type === 'text' ? first.text : '';
+        throw new Error(msg || '读取初始状态失败');
+      }
+      const parsed = parseToolResponse<AppState>(snapshot);
+      if (parsed?.config) {
+        applyNextStateRef.current(parsed);
+      } else {
+        throw new Error('未获取到有效插件状态');
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || '连接 MCP App Host 失败');
+    }
+  }, [applyHostTheme]);
+
+  const handleRetryConnect = React.useCallback(async () => {
+    setRetryingConnect(true);
+    try {
+      await connectAndLoadInitialState();
+    } finally {
+      setRetryingConnect(false);
+    }
+  }, [connectAndLoadInitialState]);
+
+  React.useEffect(() => {
+    const app = new McpExtApp(
+      {
+        name: 'GitHub Task Dispatch',
+        version: typeof __GTD_VERSION__ !== 'undefined' ? __GTD_VERSION__ : '1.0.0',
+      },
+      {}
+    );
+    appRef.current = app;
+    hostConnectedRef.current = false;
+
+    app.ontoolresult = (params: any) => {
+      try {
+        const next = parseToolResponse<AppState>(params);
+        if (next && next.config) {
+          applyNextStateRef.current(next);
+        }
+      } catch {
+        // Ignore malformed tool result
+      }
+    };
+
+    app.onhostcontextchanged = (ctx) => {
+      setHostContext(ctx);
+      applyHostTheme(ctx);
+    };
+
+    void connectAndLoadInitialState();
+  }, [applyHostTheme, connectAndLoadInitialState]);
+
+  const refreshState = React.useCallback(async () => {
+    const res = await callUiTool('ui_get_state');
+    if (res?.config) {
+      applyNextState(res as AppState);
+    }
+    return res;
+  }, [callUiTool, applyNextState]);
+
+  const repos = state?.config.repos || [];
+  const hasRepos = repos.length > 0;
+  const canMessageConversation =
+    hostCapabilities === undefined ? true : Boolean(hostCapabilities?.message);
+
+  const thisWindow = React.useMemo<ThisWindowInfo>(() => {
+    if (state?.currentConversationId) {
+      return {
+        convId: state.currentConversationId,
+        source:
+          paneIdentifiedConv?.convId === state.currentConversationId ? 'identified' : 'host',
+        identifiedAt:
+          paneIdentifiedConv?.convId === state.currentConversationId
+            ? paneIdentifiedConv.identifiedAt
+            : 0,
+      };
+    }
+    const hc = (hostContext || appRef.current?.getHostContext()) as
+      | Record<string, unknown>
+      | undefined;
+    const rawHc =
+      hc?.conversationId ??
+      hc?.['com.google.antigravity/conversationId'] ??
+      hc?.threadId ??
+      hc?.['com.anthropic.claude/conversationId'] ??
+      hc?.['openai/conversationId'] ??
+      hc?.['openai/threadId'];
+    const fromHostCtx = typeof rawHc === 'string' ? rawHc.trim() : '';
+    if (fromHostCtx) {
+      return { convId: fromHostCtx, source: 'host', identifiedAt: 0 };
+    }
+    if (paneIdentifiedConv?.convId) {
+      return {
+        convId: paneIdentifiedConv.convId,
+        source: 'identified',
+        identifiedAt: paneIdentifiedConv.identifiedAt,
+      };
+    }
+    return { convId: '', source: '', identifiedAt: 0 };
+  }, [state?.currentConversationId, paneIdentifiedConv, hostContext]);
+
+  verifiedConvIdRef.current = thisWindow.convId;
+
+  const isNativeSidebar = state?.hostInfo?.capabilities?.uiSurface === 'native-sidebar';
+
+  const workspaceLocalPathForRepo = (targetRepo: string) => {
+    const cfg = repos.find((r) => r.repo === targetRepo);
+    if (cfg?.localPath) return cfg.localPath;
+    if (state?.workspaceContext?.repo === targetRepo) {
+      return state.workspaceContext.localPath || '';
+    }
+    return '';
+  };
+
+  return {
+    state,
+    activeRepo,
+    setActiveRepo,
+    activeRepoRef,
+    errorMsg,
+    setErrorMsg,
+    busyMsg,
+    beginBusy,
+    endBusy,
+    retryingConnect,
+    handleRetryConnect,
+    repos,
+    hasRepos,
+    canMessageConversation,
+    thisWindow,
+    isNativeSidebar,
+    appRef,
+    stateRef,
+    paneNonceRef,
+    paneIdentifiedConvRef,
+    setPaneIdentifiedConv,
+    verifiedConvIdRef,
+    stateEpochRef,
+    dispatchTogglingRef,
+    busyOpsCountRef,
+    pollInFlightRef,
+    callUiTool,
+    openExternalUrl,
+    applyNextState,
+    refreshState,
+    handleChannelHealthSync,
+    workspaceLocalPathForRepo,
+  };
+}
