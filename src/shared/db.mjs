@@ -934,30 +934,43 @@ export class DispatchDb {
     nowMs = Date.now(),
   }) {
     const expiresAt = nowMs + Math.max(60_000, Number(ttlMs));
-    this.conn
-      .prepare(
-        `INSERT INTO worker_occupancy (
-           member_id, subscription_id, repo, number, slot, conversation_id, unit, acquired_at, expires_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
-         ON CONFLICT(member_id, repo, number, slot) DO UPDATE SET
-           subscription_id = excluded.subscription_id,
-           conversation_id = excluded.conversation_id,
-           unit = excluded.unit,
-           acquired_at = excluded.acquired_at,
-           expires_at = excluded.expires_at,
-           status = 'busy'`
-      )
-      .run(
-        memberId,
-        subscriptionId,
-        repo,
-        Number(number),
-        slot,
-        conversationId,
-        unit,
-        nowMs,
-        expiresAt
-      );
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      this.conn
+        .prepare(
+          `DELETE FROM worker_occupancy
+           WHERE subscription_id = ? AND repo = ? AND number = ? AND slot = ? AND member_id != ?`
+        )
+        .run(subscriptionId, repo, Number(number), slot, memberId);
+      this.conn
+        .prepare(
+          `INSERT INTO worker_occupancy (
+             member_id, subscription_id, repo, number, slot, conversation_id, unit, acquired_at, expires_at, status
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
+           ON CONFLICT(member_id, repo, number, slot) DO UPDATE SET
+             subscription_id = excluded.subscription_id,
+             conversation_id = excluded.conversation_id,
+             unit = excluded.unit,
+             acquired_at = excluded.acquired_at,
+             expires_at = excluded.expires_at,
+             status = 'busy'`
+        )
+        .run(
+          memberId,
+          subscriptionId,
+          repo,
+          Number(number),
+          slot,
+          conversationId,
+          unit,
+          nowMs,
+          expiresAt
+        );
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   releaseOccupancy({ memberId = '', subscriptionId = '', repo = '', number = null, slot = '' } = {}) {

@@ -10,7 +10,7 @@ import {
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
 import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
 import { syncRepoGithubProject } from './github-projects.mjs';
-import { checkGhAuth, syncRepo } from './github-sync.mjs';
+import { checkGhAuth, postGitHubComment, syncRepo } from './github-sync.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
@@ -121,6 +121,8 @@ function findDispatchedEphemeralLog(db, subscriptionId, repo, number, slot, leas
       (l) => String(l.unit || '').trim().toLowerCase() === cleanUnit
     );
     if (byUnit) return byUnit;
+    // Never cross-match a different pool member's ephemeral session to this lease unit
+    return matching.find((l) => !String(l.unit || '').trim()) || null;
   }
   return matching[0];
 }
@@ -422,6 +424,60 @@ async function handleWatchdogRecovery(
       (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
 
     if (handled) {
+      const leaseUnit = String(lease?.unit || '').trim();
+      const dispatchedUnit = String(res?.unit || target.unit || '').trim();
+      const handedOffToOtherUnit =
+        reason === 'session_dead' &&
+        (res.dispatched === true ||
+          res.status === 'sent' ||
+          res.status === 'notified' ||
+          res.status === 'pending_pane') &&
+        leaseUnit &&
+        dispatchedUnit &&
+        leaseUnit.toLowerCase() !== dispatchedUnit.toLowerCase();
+
+      if (handedOffToOtherUnit) {
+        const releasePayload = {
+          issue: Number(item.number),
+          slot,
+          unit: leaseUnit,
+          nonce,
+          status: 'released',
+        };
+        const releaseBody = `<!-- factory:lease ${JSON.stringify(releasePayload)} -->\n【${leaseUnit}】释放租约 (slot=${slot})：watchdog session_dead handoff to ${dispatchedUnit}`;
+        let commentRes = null;
+        try {
+          commentRes = await postGitHubComment(repo, item.number, releaseBody, {
+            ...(execFn ? { execFn } : {}),
+          });
+        } catch {
+          // Best-effort GitHub release: local occupancy & watchdog retry must still proceed
+        }
+        if (commentRes) {
+          const releaseEvent = {
+            event_uid: commentRes?.id
+              ? `comment:${commentRes.id}`
+              : `watchdog-release:${repo}#${item.number}:${slot}:${nonce}:${nowMs}`,
+            event_type: 'comment',
+            author_login: commentRes?.user?.login || 'watchdog',
+            body: releaseBody,
+            created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
+            created_at_ms: nowMs,
+          };
+          db.upsertRepoEvents(repo, item.number, [releaseEvent]);
+          const refreshedEvents = db.listRepoEvents(repo, item.number);
+          const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs);
+          db.upsertRepoItem(
+            {
+              ...item,
+              active_leases: refreshedSignals.activeLeases,
+              has_human_override: refreshedSignals.hasHumanOverride,
+            },
+            nowMs
+          );
+        }
+      }
+
       db.setLabelEpoch(
         sub.id,
         repo,

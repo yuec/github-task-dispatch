@@ -12,15 +12,70 @@ export function isQuotaOrCapacityError(errText = '') {
   return QUOTA_ERROR_RE.test(String(errText || ''));
 }
 
+const PRIMARY_SESSION_ID_KEYS = Object.freeze([
+  'conversationId',
+  'conversation_id',
+  'sessionId',
+  'session_id',
+  'threadId',
+  'thread_id',
+]);
+const FALLBACK_SESSION_ID_KEYS = Object.freeze(['id']);
+const IGNORED_TEXT_PAYLOAD_KEYS = new Set([
+  'prompt',
+  'input',
+  'message',
+  'text',
+  'body',
+  'content',
+  'summary',
+  'title',
+  'description',
+]);
+
+function findSessionIdInJson(root, keys) {
+  if (!root || typeof root !== 'object') return '';
+  const queue = [root];
+  const seen = new Set();
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (item && typeof item === 'object') queue.push(item);
+      }
+      continue;
+    }
+    for (const key of keys) {
+      const val = node[key];
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+    }
+    for (const [k, val] of Object.entries(node)) {
+      if (IGNORED_TEXT_PAYLOAD_KEYS.has(k)) continue;
+      if (val && typeof val === 'object') {
+        queue.push(val);
+      }
+    }
+  }
+  return '';
+}
+
 export function extractSessionIdFromOutput(output = '') {
   const text = String(output || '').trim();
   if (!text) return '';
   try {
     const parsed = JSON.parse(text);
-    const id = parsed?.conversationId || parsed?.conversation_id || parsed?.id || '';
-    if (id) return String(id).trim();
+    if (parsed && typeof parsed === 'object') {
+      return (
+        findSessionIdInJson(parsed, PRIMARY_SESSION_ID_KEYS) ||
+        findSessionIdInJson(parsed, FALLBACK_SESSION_ID_KEYS)
+      );
+    }
   } catch {
-    // fallback regex match
+    // fallback regex match for non-JSON CLI output
   }
   const uuidMatch = text.match(
     /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i

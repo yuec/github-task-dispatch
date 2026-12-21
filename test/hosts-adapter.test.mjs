@@ -475,6 +475,33 @@ test('cli-runtime.mjs provides execHostCli, resolveBinary with explicit env, out
   assert.equal(cli.extractSessionIdFromOutput('{"conversation_id":"conv-json-2"}'), 'conv-json-2');
   assert.equal(cli.extractSessionIdFromOutput('{"id":"conv-json-3"}'), 'conv-json-3');
   assert.equal(
+    cli.extractSessionIdFromOutput(
+      JSON.stringify({
+        response: {
+          id: 'wrapper-resp-id',
+          newConversation: {
+            prompt:
+              'Watchdog retry (conversation=d4d7b4b5-af6a-4a3e-b2c8-facf4eb091ba, runState=RUN_STATE_IDLE)',
+            conversationId: '019d14c5-256a-4637-8f88-bb16f9246eb5',
+          },
+        },
+      })
+    ),
+    '019d14c5-256a-4637-8f88-bb16f9246eb5'
+  );
+  assert.equal(
+    cli.extractSessionIdFromOutput(
+      JSON.stringify({
+        response: {
+          newConversation: {
+            prompt: 'conversation=d4d7b4b5-af6a-4a3e-b2c8-facf4eb091ba',
+          },
+        },
+      })
+    ),
+    ''
+  );
+  assert.equal(
     cli.extractSessionIdFromOutput('created 11111111-2222-3333-4444-555555555555 ok'),
     '11111111-2222-3333-4444-555555555555'
   );
