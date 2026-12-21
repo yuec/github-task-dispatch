@@ -1,3 +1,5 @@
+import { redactSensitiveText } from '../../../github-projects.mjs';
+
 const SLACK_API_BASE = 'https://slack.com/api';
 
 const USER_FRIENDLY_ERRORS = {
@@ -39,6 +41,31 @@ export function compareSlackTs(a = '', b = '') {
 export function slackTsToMs(ts = '') {
   const n = Number(ts);
   return Number.isFinite(n) ? Math.round(n * 1000) : Date.now();
+}
+
+function sanitizeSlackDiagnosticLine(raw = '') {
+  return redactSensitiveText(String(raw || ''))
+    .replace(/https?:\/\/(?:files|downloads)\.slack\.com\/[^\s>|"']*/gi, '[REDACTED_URL]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractSlackErrorDiagnostics(data) {
+  const rawList = [
+    ...(Array.isArray(data?.response_metadata?.messages) ? data.response_metadata.messages : []),
+    ...(Array.isArray(data?.errors) ? data.errors : []),
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const clean = sanitizeSlackDiagnosticLine(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean.length > 300 ? `${clean.slice(0, 297)}...` : clean);
+    if (out.length >= 10) break;
+  }
+  return out;
 }
 
 /**
@@ -126,11 +153,17 @@ export async function slackApiCall(
         await sleepFn(retryAfter * 1000);
         continue;
       }
+      const diagnostics = extractSlackErrorDiagnostics(data);
       const friendly = USER_FRIENDLY_ERRORS[code];
-      const msg = friendly ? `${friendly} (${code})` : `Slack API error (${method}): ${code}`;
-      const err = new Error(msg);
+      const baseMsg = friendly ? `${friendly} (${code})` : `Slack API error (${method}): ${code}`;
+      const detailSuffix = diagnostics.length > 0 ? ` - ${diagnostics.join('; ')}` : '';
+      const err = new Error(`${baseMsg}${detailSuffix}`);
       err.slackError = code;
       err.needed = data?.needed || '';
+      if (diagnostics.length > 0) {
+        err.slackMessages = diagnostics;
+        err.responseMetadata = { messages: diagnostics };
+      }
       if (code === 'ratelimited') {
         const retrySec = Math.max(1, Math.min(60, Number(res.headers?.get?.('retry-after') || 15)));
         err.retryAfterMs = retrySec * 1000;

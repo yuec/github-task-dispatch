@@ -15,7 +15,11 @@ import {
   setChannelSecret,
   slackAdapter,
 } from '../src/shared/channels/index.mjs';
-import { syncControlProgressCardsForRepo } from '../src/shared/channels/channel-engine.mjs';
+import {
+  buildTaskProgressCardPayload,
+  syncControlProgressCardsForRepo,
+} from '../src/shared/channels/channel-engine.mjs';
+import { slackApiCall } from '../src/shared/channels/adapters/slack-adapter.mjs';
 import {
   createDefaultConfig,
   upsertChannelAccount,
@@ -695,8 +699,12 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
     assert.equal(updates.length, 0);
     assert.equal(posts[0].thread_ts, '1700000010.000100');
     assert.equal(posts[0].reply_broadcast, undefined);
+    assert.equal(posts[0].blocks.length, 1);
     assert.equal(posts[0].blocks[0].type, 'plan');
-    assert.equal(posts[0].blocks[1].type, 'task_card');
+    assert.equal(posts[0].blocks.some((b) => b.type === 'task_card'), false);
+    assert.equal(posts[0].blocks[0].tasks[0].task_id, 'plan');
+    assert.equal(posts[0].blocks[0].tasks[0].status, 'in_progress');
+    assert.match(posts[0].blocks[0].tasks[0].title, /方案规划 \(stage:plan\)/);
     const anchorAfterPlan = env.db.getTaskChannelThread({ repo: 'acme/app', number: 10 });
     assert.equal(anchorAfterPlan.progress_message_id, '1700000010.000900');
     assert.ok(anchorAfterPlan.progress_state_hash);
@@ -773,7 +781,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
   }
 });
 
-test('Progress card boundaries: invalid_blocks falls back to section+context, message_not_found clears stale ts and rebuilds cleanly, and blocked adds warning emoji non-fatally', async () => {
+test('Progress card boundaries: invalid_blocks falls back to unified context block with sanitized fallbackReason, message_not_found clears stale ts and rebuilds cleanly, and blocked adds warning emoji non-fatally', async () => {
   const env = makeTempEnv('gtd-card-edge-');
   try {
     const { cfg } = makeSetup(env, { notifyOnEscalation: false });
@@ -797,7 +805,7 @@ test('Progress card boundaries: invalid_blocks falls back to section+context, me
       updated_at_ms: 1000,
     });
 
-    // 1. invalid_blocks on plan/task_card automatically falls back to section + context
+    // 1. invalid_blocks on plan automatically falls back to unified grey context block with fallbackReason
     let rejectPlanBlocks = true;
     let simulateDeleted = false;
     let failReactions = true;
@@ -811,7 +819,13 @@ test('Progress card boundaries: invalid_blocks falls back to section+context, me
       if (u.endsWith('/chat.postMessage')) {
         seenPosts.push(body);
         if (rejectPlanBlocks && body.blocks?.[0]?.type === 'plan') {
-          return makeSlackResponse({ ok: false, error: 'invalid_blocks' });
+          return makeSlackResponse({
+            ok: false,
+            error: 'invalid_blocks',
+            response_metadata: {
+              messages: ['[ERROR] Workspace does not support plan blocks [json-pointer:/blocks/0]'],
+            },
+          });
         }
         postSeq += 1;
         return makeSlackResponse({
@@ -848,9 +862,12 @@ test('Progress card boundaries: invalid_blocks falls back to section+context, me
     assert.equal(res1.length, 1);
     assert.equal(res1[0].status, 'created');
     assert.equal(res1[0].usedFallbackBlocks, true);
-    assert.equal(seenPosts.length, 2); // 1 rejected plan + 1 fallback section+context
-    assert.equal(seenPosts[1].blocks[0].type, 'section');
-    assert.equal(seenPosts[1].blocks[1].type, 'context');
+    assert.match(res1[0].fallbackReason, /invalid_blocks/);
+    assert.match(res1[0].fallbackReason, /json-pointer:\/blocks\/0/);
+    assert.equal(seenPosts.length, 2); // 1 rejected plan + 1 fallback context block
+    assert.equal(seenPosts[1].blocks.length, 1);
+    assert.equal(seenPosts[1].blocks[0].type, 'context');
+    assert.equal(seenPosts[1].blocks.some((b) => b.type === 'section'), false);
     assert.equal(
       env.db.getTaskChannelThread({ repo: 'acme/app', number: 20 }).progress_message_id,
       '1700000020.000501'
@@ -893,10 +910,122 @@ test('Progress card boundaries: invalid_blocks falls back to section+context, me
     assert.equal(resRebuilt.length, 1);
     assert.equal(resRebuilt[0].status, 'created');
     assert.equal(resRebuilt[0].usedFallbackBlocks, false);
+    assert.equal(resRebuilt[0].fallbackReason, '');
     assert.equal(
       env.db.getTaskChannelThread({ repo: 'acme/app', number: 20 }).progress_message_id,
       '1700000020.000502'
     );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('slackApiCall & buildTaskProgressCardPayload: preserves redacted response_metadata.messages, avoids plan+task_card collision, and prevents non-block errors from falling back', async () => {
+  await assert.rejects(
+    () =>
+      slackApiCall(
+        'chat.postMessage',
+        'xoxb-mock-token',
+        { channel: 'C_1', text: 'hi', blocks: [] },
+        {
+          httpMethod: 'POST',
+          retries: 0,
+          fetchFn: async () =>
+            makeSlackResponse({
+              ok: false,
+              error: 'invalid_blocks',
+              errors: ['[ERROR] invalid field with user@example.com'],
+              response_metadata: {
+                messages: [
+                  '[ERROR] Plan block and task blocks are mutually exclusive token=secret123',
+                  '[ERROR] leak xoxb-mock-secret-value-123456 [json-pointer:/blocks/0]',
+                ],
+              },
+            }),
+        }
+      ),
+    (err) => {
+      assert.equal(err.slackError, 'invalid_blocks');
+      assert.ok(Array.isArray(err.slackMessages));
+      assert.equal(err.slackMessages.length, 3);
+      assert.deepEqual(err.responseMetadata, { messages: err.slackMessages });
+      assert.match(err.message, /Plan block and task blocks are mutually exclusive/);
+      assert.match(err.message, /json-pointer:\/blocks\/0/);
+      assert.equal(err.message.includes('xoxb-mock-secret-value-123456'), false);
+      assert.equal(err.message.includes('secret123'), false);
+      assert.equal(err.message.includes('user@example.com'), false);
+      assert.ok(err.message.includes('[REDACTED_TOKEN]'));
+      assert.ok(err.message.includes('[REDACTED_EMAIL]'));
+      return true;
+    }
+  );
+
+  // Payload compliance: plan only, active task holds rich_text details, fallback is pure context
+  const card = buildTaskProgressCardPayload(
+    { repo: 'acme/app', number: 97, kind: 'issue', title: 'Fix native plan card', stage: 'stage:work', state: 'open' },
+    { stage: 'stage:work', activeLeases: { default: { unit: 'Worker-B' } } },
+    [{ body: 'Verified plan block details payload' }]
+  );
+  assert.equal(card.primaryBlocks.length, 1);
+  assert.equal(card.primaryBlocks[0].type, 'plan');
+  assert.equal(card.primaryBlocks.some((b) => b.type === 'task_card'), false);
+  const workTask = card.primaryBlocks[0].tasks.find((t) => t.task_id === 'work');
+  assert.equal(workTask.status, 'in_progress');
+  assert.match(workTask.title, /研发实现 \(stage:work\) - Worker-B/);
+  assert.deepEqual(workTask.details, {
+    type: 'rich_text',
+    elements: [
+      {
+        type: 'rich_text_section',
+        elements: [{ type: 'text', text: 'Verified plan block details payload' }],
+      },
+    ],
+  });
+  assert.equal(card.primaryBlocks[0].tasks.find((t) => t.task_id === 'plan').details, undefined);
+  assert.equal(card.fallbackBlocks.length, 1);
+  assert.equal(card.fallbackBlocks[0].type, 'context');
+  assert.equal(card.fallbackBlocks[0].elements[0].type, 'mrkdwn');
+
+  // Non-block error (e.g. not_in_channel even if message mentions "block") must NOT fall back
+  const env = makeTempEnv('gtd-non-block-err-');
+  try {
+    const { cfg } = makeSetup(env, { notifyOnEscalation: false });
+    env.db.upsertTaskChannelThread({
+      repo: 'acme/app',
+      number: 30,
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_PROG_1',
+      threadId: '1700000030.000100',
+    });
+    env.db.upsertRepoItem({
+      repo: 'acme/app',
+      number: 30,
+      kind: 'issue',
+      title: 'Non-block error check',
+      state: 'open',
+      stage: 'stage:work',
+      labels: ['stage:work'],
+      updated_at_ms: 1000,
+    });
+    let postCount = 0;
+    const res = await syncControlProgressCardsForRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 10_000,
+      secretsPath: env.secretsPath,
+      fetchFn: async () => {
+        postCount += 1;
+        return makeSlackResponse({
+          ok: false,
+          error: 'not_in_channel',
+          response_metadata: { messages: ['Bot is not in channel blocklist check'] },
+        });
+      },
+    });
+    assert.equal(postCount, 1);
+    assert.equal(res.length, 1);
+    assert.equal(res[0].status, 'failed');
+    assert.equal(res[0].slackError, 'not_in_channel');
+    assert.ok(res[0].slackMessages[0].includes('Bot is not in channel'));
   } finally {
     env.cleanup();
   }
