@@ -1,77 +1,96 @@
-function formatAnchoredTaskLines(anchoredTask, fallbackThreadId = '') {
+function sanitizeHeaderValue(value, { stripPipes = false } = {}) {
+  let clean = String(value ?? '')
+    .replace(/[\r\n\v\f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripPipes) {
+    clean = clean.replace(/\|/g, '/').trim();
+  }
+  return clean;
+}
+
+function formatAnchoredTaskLine(anchoredTask) {
   if (!anchoredTask || !anchoredTask.repo || !Number(anchoredTask.number)) {
     return [];
   }
+  const repo = sanitizeHeaderValue(anchoredTask.repo);
+  const num = Number(anchoredTask.number);
+  const stage = sanitizeHeaderValue(anchoredTask.stage || '');
+  const title = sanitizeHeaderValue(anchoredTask.title || '');
   const parts = [
-    `${anchoredTask.repo} #${Number(anchoredTask.number)}`,
-    anchoredTask.stage ? `[${anchoredTask.stage}]` : '',
-    anchoredTask.title ? `- ${anchoredTask.title}` : '',
-    anchoredTask.html_url ? `(${anchoredTask.html_url})` : '',
+    `${repo}#${num}`,
+    stage ? `[${stage}]` : '',
+    title ? `- ${title}` : '',
   ].filter(Boolean);
-  const threadVal = String(anchoredTask.threadId || fallbackThreadId || '').trim();
-  return [
-    `Anchored Task: ${parts.join(' ')}`,
-    ...(threadVal ? [`Anchored Thread: ${threadVal}`] : []),
-  ];
+  return [`task: ${parts.join(' ')}`];
 }
 
 function formatAttachmentLines(attachments = []) {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return [];
   }
-  const lines = ['Attachments:'];
+  const lines = ['files:'];
   for (const att of attachments) {
-    const fileId = String(att?.id || '').trim();
-    const name = String(att?.name || fileId || 'attachment').trim();
-    const mime = String(att?.mimeType || 'application/octet-stream').trim();
-    const size = Number(att?.size || 0);
+    const fileId = sanitizeHeaderValue(att?.id || '');
+    const name = sanitizeHeaderValue(att?.name || fileId || 'attachment').replace(/"/g, "'");
+    const mime = sanitizeHeaderValue(att?.mimeType || 'application/octet-stream');
+    const size = Math.max(0, Number(att?.size || 0) || 0);
     const type = att?.isImage ? 'image' : 'file';
-    lines.push(`- file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
+    lines.push(`  - file_id=${fileId} name="${name}" mime=${mime} size=${size} type=${type}`);
   }
   return lines;
 }
 
-function formatTaskRefSuffix(anchoredTask) {
-  if (!anchoredTask || !anchoredTask.repo || !Number(anchoredTask.number)) {
-    return '';
+function buildChannelFrontmatter({ unit, subscriptionId, channelId, threadId, messageId, anchoredTask, attachments }) {
+  const cleanUnit = sanitizeHeaderValue(unit || 'Control', { stripPipes: true }) || 'Control';
+  const cleanSub = sanitizeHeaderValue(subscriptionId, { stripPipes: true });
+  const cleanCh = sanitizeHeaderValue(channelId, { stripPipes: true });
+  const cleanTh = sanitizeHeaderValue(threadId, { stripPipes: true });
+  const cleanMsg = sanitizeHeaderValue(messageId, { stripPipes: true });
+  const chParts = [`ch: ${cleanCh}`, `th: ${cleanTh}`];
+  if (cleanMsg && cleanMsg !== cleanTh) {
+    chParts.push(`msg: ${cleanMsg}`);
   }
-  return ` task=${anchoredTask.repo}#${Number(anchoredTask.number)}`;
+  return [
+    '---',
+    `gtd: channel | to: ${cleanUnit}`,
+    `sub: ${cleanSub}`,
+    chParts.join(' | '),
+    ...formatAnchoredTaskLine(anchoredTask),
+    ...formatAttachmentLines(attachments),
+    '---',
+  ];
 }
 
 /**
- * Format a single inbound Control channel message into the host prompt envelope.
+ * Format a single inbound Control channel message into the YAML Frontmatter prompt envelope.
  */
 export function buildControlChannelPrompt({
   subscription,
-  provider,
   msg,
   anchoredTask = null,
 }) {
-  const ch = subscription.humanChannel || {};
-  const channelLabel = ch.channelName ? `#${ch.channelName}` : msg.channelId;
-  const effectiveThread = msg.threadId || msg.messageId;
+  const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
   const trimmedText = String(msg.text || '').trim();
-  const messageLine =
+  const senderLabel = sanitizeHeaderValue(msg.senderName || msg.senderId || 'human') || 'human';
+  const bodyLine =
     !trimmedText && attachments.length > 0
-      ? 'Message: (no text; see attachments)'
-      : `Message: ${trimmedText}`;
+      ? `${senderLabel}: (attachment only)`
+      : `${senderLabel}: ${trimmedText}`;
 
-  const senderLabel = msg.senderName || msg.senderId || 'human';
-  const lines = [
-    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider.name} / ${channelLabel}) | ${senderLabel}`,
-    ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
-    messageLine,
-    ...formatAttachmentLines(attachments),
-  ];
-
-  const taskRef = formatTaskRefSuffix(anchoredTask);
-  lines.push(
-    '',
-    `ref: provider=${provider.id} sub=${subscription.id} repo=${subscription.repo} channel=${msg.channelId} thread=${effectiveThread} msg=${msg.messageId}${taskRef}`
-  );
-
-  return lines.join('\n');
+  return [
+    ...buildChannelFrontmatter({
+      unit: subscription?.unit,
+      subscriptionId: subscription?.id,
+      channelId: msg.channelId,
+      threadId: effectiveThread,
+      messageId: msg.messageId,
+      anchoredTask,
+      attachments,
+    }),
+    bodyLine,
+  ].join('\n');
 }
 
 /**
@@ -79,7 +98,6 @@ export function buildControlChannelPrompt({
  */
 export function buildCoalescedControlChannelPrompt({
   subscription,
-  provider,
   items = [],
   anchoredTask = null,
 }) {
@@ -91,9 +109,7 @@ export function buildCoalescedControlChannelPrompt({
   }
 
   const last = items[items.length - 1];
-  const ch = subscription?.humanChannel || {};
-  const channelLabel = ch.channelName ? `#${ch.channelName}` : last.channel_id;
-  const effectiveThread = last.thread_id || last.message_id;
+  const effectiveThread = String(last.thread_id || last.message_id || '').trim();
 
   const attachmentMap = new Map();
   for (const it of items) {
@@ -107,27 +123,24 @@ export function buildCoalescedControlChannelPrompt({
   }
   const mergedAttachments = Array.from(attachmentMap.values());
 
-  const lines = [
-    `[GitHub Task Dispatch Channel -> ${subscription.unit}] (${provider?.name || last.provider} / ${channelLabel}) | ${items.length} messages (coalesced)`,
-    ...formatAnchoredTaskLines(anchoredTask, effectiveThread),
-  ];
-
-  items.forEach((it, idx) => {
-    const preview = String(it.text_preview || '').trim();
-    const hasAtts = Array.isArray(it.attachments) && it.attachments.length > 0;
-    const msgLine = !preview && hasAtts ? '(no text; see attachments)' : preview;
-    lines.push(
-      `[${idx + 1}] ${it.sender_name || it.sender_id || 'human'} (msg=${it.message_id}): ${msgLine}`
-    );
+  const lines = buildChannelFrontmatter({
+    unit: subscription?.unit,
+    subscriptionId: subscription?.id,
+    channelId: last.channel_id,
+    threadId: effectiveThread,
+    messageId: last.message_id,
+    anchoredTask,
+    attachments: mergedAttachments,
   });
 
-  lines.push(...formatAttachmentLines(mergedAttachments));
-
-  const taskRef = formatTaskRefSuffix(anchoredTask);
-  lines.push(
-    '',
-    `ref: provider=${provider?.id || last.provider} sub=${subscription.id} repo=${subscription.repo} channel=${last.channel_id} thread=${effectiveThread} msg=${last.message_id}${taskRef}`
-  );
+  items.forEach((it, idx) => {
+    const sender = sanitizeHeaderValue(it.sender_name || it.sender_id || 'human') || 'human';
+    const preview = String(it.text_preview || '').trim();
+    const hasAtts = Array.isArray(it.attachments) && it.attachments.length > 0;
+    const msgText = !preview && hasAtts ? '(attachment only)' : preview;
+    const msgId = sanitizeHeaderValue(it.message_id || '');
+    lines.push(`[${idx + 1}] ${sender} (msg=${msgId}): ${msgText}`);
+  });
 
   return lines.join('\n');
 }

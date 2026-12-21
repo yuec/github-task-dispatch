@@ -1091,9 +1091,11 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
         threadId: '1700000088.000100',
       },
     });
-    assert.match(prompt1, /Anchored Task: acme\/app #88 \[stage:human-gate\] - Fix OAuth redirect race/);
-    assert.match(prompt1, /Anchored Thread: 1700000088\.000100/);
-    assert.match(prompt1, /task=acme\/app#88/);
+    assert.match(
+      prompt1,
+      /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000200\ntask: acme\/app#88 \[stage:human-gate\] - Fix OAuth redirect race\n---\nAlice: Please merge it now$/
+    );
+    assert.equal(prompt1.includes('Anchored Thread:'), false);
     assert.equal(prompt1.includes('Instructions:'), false);
 
     const coalesced = buildCoalescedControlChannelPrompt({
@@ -1122,9 +1124,11 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
         threadId: '1700000088.000100',
       },
     });
-    assert.match(coalesced, /Anchored Task: acme\/app #88/);
-    assert.match(coalesced, /Anchored Thread: 1700000088\.000100/);
-    assert.match(coalesced, /task=acme\/app#88/);
+    assert.match(
+      coalesced,
+      /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000300\ntask: acme\/app#88 \[stage:human-gate\]\n---/
+    );
+    assert.equal(coalesced.includes('Anchored Thread:'), false);
     assert.equal(coalesced.includes('Instructions:'), false);
 
     const dispatchPrompt = buildDispatchPrompt({
@@ -1138,8 +1142,12 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
       },
       signals: { stage: 'stage:human-gate' },
     });
-    assert.match(dispatchPrompt, /Channel: slack \/ #ctrl-app \(escalation enabled\)/);
-    assert.match(dispatchPrompt, /ref: repo=acme\/app number=88 kind=issue sub=sub:acme__app:control/);
+    assert.match(
+      dispatchPrompt,
+      /^---\ngtd: task \| to: Control\nsub: sub:acme__app:control\nrepo: acme\/app \| num: 88 \| kind: issue \| stage: stage:human-gate \| priority: unranked \| track: default \| slot: default\n---\nFix OAuth redirect race$/
+    );
+    assert.equal(dispatchPrompt.includes('Channel:'), false);
+    assert.equal(dispatchPrompt.includes('URL:'), false);
     assert.equal(dispatchPrompt.includes('Instructions:'), false);
 
     // 2. Unit evaluation checks for thread_continuation vs rejections
@@ -1222,8 +1230,8 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     assert.equal(d1.matched, true);
     assert.equal(d1.reason, 'thread_continuation');
     assert.equal(d1.dispatched, true);
-    assert.match(dispatchedPrompts[0], /Anchored Task: acme\/app #88/);
-    assert.match(dispatchedPrompts[0], /Anchored Thread: 1700000088\.000100/);
+    assert.match(dispatchedPrompts[0], /task: acme\/app#88 \[stage:human-gate\] - Fix OAuth redirect race/);
+    assert.match(dispatchedPrompts[0], /ch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000200/);
 
     // Unrelated thread where only 3rd-party bot posted does NOT make Control a participant
     env.db.upsertChannelMessages(sub.id, 'slack', 'C_CTRL_1', [

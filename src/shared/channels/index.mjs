@@ -53,7 +53,6 @@ export {
 } from './channel-engine.mjs';
 
 export {
-  CONTROL_CHANNEL_REPLY_CONTRACT,
   isControlChannelPrompt,
   parseControlChannelRef,
   readAgentRules,

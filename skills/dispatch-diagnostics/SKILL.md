@@ -18,7 +18,7 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
 
 ## Single-Repo Context Boundary
 
-- When diagnosing inside a dispatched task or Control channel thread (`ref: repo=<owner/repo>`), ALWAYS pass `--repo <owner/repo>` to `status`, `repo list`, `task list`, `channel list`, and `sync` so shared config/SQLite data from other repositories is never returned or leaked into replies.
+- When diagnosing inside a dispatched task (`gtd: task` frontmatter `repo`) or Control channel thread (`gtd: channel` frontmatter `sub` bound to one repo), ALWAYS pass `--repo <owner/repo>` to `status`, `repo list`, `task list`, `channel list`, and `sync` so shared config/SQLite data from other repositories is never returned or leaked into replies.
 
 ## Common Remediations
 

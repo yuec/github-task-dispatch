@@ -832,6 +832,7 @@ export async function runCli(
         getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || extraPos[0] || '';
       data = await opChannelRead(db, cfg, {
         subscriptionId,
+        repo: getOptionalRepoFlag(flags),
         channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
         threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
         limit: getNumFlag(flags, 'limit') || 30,
@@ -853,7 +854,7 @@ export async function runCli(
       const singleFiles = Array.isArray(flags.file) ? flags.file.map(String) : [];
       const csvFiles = getCsvArray(flags, 'files') || [];
       const filePaths = [...singleFiles, ...csvFiles];
-      const explicitRepo = getStrFlag(flags, 'repo') || '';
+      const explicitRepo = getOptionalRepoFlag(flags);
       const hasIssuesFlag = flags.issues !== undefined || flags['issue-numbers'] !== undefined;
       const issueNumbers = parseIssueNumbersFlags(flags, { required: false });
       const primaryIssue = issueNumbers[0] ?? null;
@@ -952,8 +953,21 @@ export async function runCli(
       if (!threadId) {
         throw new Error('--thread <ts> is required');
       }
-      const rawRepo = getStrFlag(flags, 'repo') || sub.repo || '';
-      const resolvedRepo = normalizeRepoSlug(rawRepo) || String(rawRepo).trim();
+      const explicitRepo = getOptionalRepoFlag(flags);
+      const subRepo = normalizeRepoSlug(sub.repo || '') || String(sub.repo || '').trim();
+      let resolvedRepo = subRepo;
+      if (explicitRepo) {
+        const normalizedExplicit = normalizeRepoSlug(explicitRepo);
+        if (!normalizedExplicit) {
+          throw new Error(`Invalid repository slug: ${explicitRepo}`);
+        }
+        if (subRepo && normalizedExplicit.toLowerCase() !== subRepo.toLowerCase()) {
+          throw new Error(
+            `Repository mismatch: --repo "${normalizedExplicit}" conflicts with subscription "${sub.id}" repo "${subRepo}"`
+          );
+        }
+        resolvedRepo = subRepo || normalizedExplicit;
+      }
       if (!resolvedRepo) {
         throw new Error('--repo <owner/repo> is required');
       }
@@ -1010,6 +1024,7 @@ export async function runCli(
       const res = await opChannelReadFile(db, cfg, {
         subscriptionId,
         fileId,
+        repo: getOptionalRepoFlag(flags),
         channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
         messageId: getStrFlag(flags, 'message', 'message-id') || '',
         refresh: Boolean(flags.refresh),

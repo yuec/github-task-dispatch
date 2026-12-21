@@ -20,4 +20,4 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
 
 ## Single-Repo Context Boundary
 
-- When acting inside a dispatched task or Control channel (`ref: repo=<owner/repo>`), always pass `--repo <owner/repo>` to `task list`, `status`, `repo list`, `channel list`, and `sync`, and never reference or leak tasks, role states, or logs from other configured repositories in GitHub comments or channel replies.
+- When acting inside a dispatched task (`gtd: task` frontmatter `repo`) or Control channel (`gtd: channel` frontmatter `sub` bound to one repo), always pass `--repo <owner/repo>` to `task list`, `status`, `repo list`, `channel list`, and `sync`, and never reference or leak tasks, role states, or logs from other configured repositories in GitHub comments or channel replies.

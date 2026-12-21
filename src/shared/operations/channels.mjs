@@ -120,13 +120,14 @@ export function opChannelList(db, cfg, { repo = '' } = {}) {
 export async function opChannelRead(
   db,
   cfg,
-  { subscriptionId, channelId = '', threadId = '', limit = 30, refresh = true }
+  { subscriptionId, repo = '', channelId = '', threadId = '', limit = 30, refresh = true }
 ) {
   if (!subscriptionId) {
     throw new Error('subscriptionId is required');
   }
   return readControlChannelHistory(db, cfg, {
     subscriptionId,
+    repo: repo || '',
     channelId: channelId || '',
     threadId: threadId || '',
     limit: limit || 30,
@@ -186,7 +187,7 @@ export async function opChannelSend(
 export async function opChannelReadFile(
   db,
   cfg,
-  { subscriptionId, fileId, channelId = '', messageId = '', refresh = false, includeBase64 = true }
+  { subscriptionId, fileId, repo = '', channelId = '', messageId = '', refresh = false, includeBase64 = true }
 ) {
   if (!subscriptionId || !fileId) {
     throw new Error('subscriptionId and fileId are required');
@@ -194,6 +195,7 @@ export async function opChannelReadFile(
   const res = await readControlChannelAttachment(db, cfg, {
     subscriptionId,
     fileId,
+    repo: repo || '',
     channelId: channelId || '',
     messageId: messageId || '',
     refresh: Boolean(refresh),
@@ -215,6 +217,7 @@ export async function opChannelReadFile(
     structured: {
       ok: Boolean(res.ok),
       provider: res.provider,
+      ...(res.repo ? { repo: res.repo } : {}),
       subscriptionId: res.subscriptionId,
       channelId: res.channelId,
       fileId: res.fileId,

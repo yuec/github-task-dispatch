@@ -1,3 +1,14 @@
+function sanitizeHeaderValue(value, { stripPipes = false } = {}) {
+  let clean = String(value ?? '')
+    .replace(/[\r\n\v\f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripPipes) {
+    clean = clean.replace(/\|/g, '/').trim();
+  }
+  return clean;
+}
+
 function suggestBranch({ role, number, slot }) {
   if (role === 'sensor') return `sensor/issue-${number}`;
   if (role === 'worker') {
@@ -9,6 +20,21 @@ function suggestBranch({ role, number, slot }) {
   return '';
 }
 
+function isBoilerplateTriggerSummary(summary, triggerReason = '') {
+  const clean = String(summary || '').trim();
+  if (!clean) return true;
+  if (/^(?:stage:[a-z0-9_-]+|rule|none)\s+matched\s+\((?:stage_enter|stage_reentry|stage_rule)\)$/i.test(clean)) {
+    return true;
+  }
+  if (
+    (triggerReason === 'stage_enter' || triggerReason === 'stage_reentry' || triggerReason === 'stage_rule') &&
+    /^[a-z0-9:_-]+\s+matched\s+\((?:stage_enter|stage_reentry|stage_rule)\)$/i.test(clean)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function formatHumanOverrideBlock(humanOverrides = []) {
   if (!Array.isArray(humanOverrides) || humanOverrides.length === 0) return '';
   const latest = humanOverrides[humanOverrides.length - 1];
@@ -18,6 +44,58 @@ function formatHumanOverrideBlock(humanOverrides = []) {
     latest.excerpt || '(See latest human-override comment on GitHub)',
     '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!',
   ].join('\n');
+}
+
+function buildTaskFrontmatter({
+  effectiveUnit,
+  subscription,
+  item,
+  rawKind,
+  stage,
+  priority,
+  track,
+  slot,
+  branchHint,
+  playbookPath,
+  eventKey,
+}) {
+  const role = subscription?.role || 'custom';
+  const cleanUnit = sanitizeHeaderValue(effectiveUnit || 'Agent', { stripPipes: true }) || 'Agent';
+  const cleanSub = sanitizeHeaderValue(subscription?.id || '', { stripPipes: true });
+  const cleanRepo = sanitizeHeaderValue(item.repo || '', { stripPipes: true });
+  const num = Number(item.number) || 0;
+  const cleanKind = sanitizeHeaderValue(rawKind || 'issue', { stripPipes: true }) || 'issue';
+  const cleanStage = sanitizeHeaderValue(stage || 'none', { stripPipes: true }) || 'none';
+  const cleanPriority = sanitizeHeaderValue(priority || 'unranked', { stripPipes: true }) || 'unranked';
+  const cleanTrack = sanitizeHeaderValue(track || 'default', { stripPipes: true }) || 'default';
+  const cleanSlot = sanitizeHeaderValue(slot || 'default', { stripPipes: true }) || 'default';
+  const cleanBranch = sanitizeHeaderValue(branchHint || '');
+  const cleanPlaybook = sanitizeHeaderValue(playbookPath || '');
+  const cleanEvent = sanitizeHeaderValue(eventKey || '');
+
+  const lines = [
+    '---',
+    `gtd: task | to: ${cleanUnit}`,
+    ...(cleanSub ? [`sub: ${cleanSub}`] : []),
+    `repo: ${cleanRepo} | num: ${num} | kind: ${cleanKind} | stage: ${cleanStage} | priority: ${cleanPriority} | track: ${cleanTrack} | slot: ${cleanSlot}`,
+  ];
+
+  if (cleanBranch) {
+    lines.push(`branch: ${cleanBranch} (isolated worktree)`);
+  }
+  if (role === 'worker' && subscription?.rules?.respectLeases !== false) {
+    lines.push(
+      `lease: node factory/runner/lease.mjs acquire --issue ${num} --unit ${cleanUnit} --slot ${cleanSlot}`
+    );
+  }
+  if (cleanPlaybook) {
+    lines.push(`playbook: ${cleanPlaybook}`);
+  }
+  if (cleanEvent) {
+    lines.push(`event: ${cleanEvent}`);
+  }
+  lines.push('---');
+  return lines;
 }
 
 export function buildDispatchPrompt({
@@ -32,6 +110,7 @@ export function buildDispatchPrompt({
 }) {
   const effectiveUnit = unit || subscription?.unit || 'Agent';
   const role = subscription?.role || 'custom';
+  const rawKind = item.kind === 'pr' ? 'pr' : 'issue';
   const kind = item.kind === 'pr' ? 'PR' : 'Issue';
   const branchHint = suggestBranch({ role, number: item.number, slot });
   const stage = signals.stage || 'none';
@@ -39,6 +118,21 @@ export function buildDispatchPrompt({
   const track = signals.track || 'default';
   const playbookPath = String(subscription?.playbookPath || '').trim();
   const humanOverrideBlock = formatHumanOverrideBlock(signals.humanOverrides);
+  const cleanSummary = isBoilerplateTriggerSummary(summary, triggerReason) ? '' : String(summary || '').trim();
+
+  const headerLines = buildTaskFrontmatter({
+    effectiveUnit,
+    subscription,
+    item,
+    rawKind,
+    stage,
+    priority,
+    track,
+    slot,
+    branchHint,
+    playbookPath,
+    eventKey,
+  });
 
   const vars = {
     repo: item.repo,
@@ -54,7 +148,7 @@ export function buildDispatchPrompt({
     track,
     branch: branchHint || 'N/A',
     playbookPath: playbookPath || 'N/A',
-    summary: summary || '',
+    summary: cleanSummary,
     eventKey,
     humanOverrideBlock,
   };
@@ -64,55 +158,24 @@ export function buildDispatchPrompt({
     for (const [k, v] of Object.entries(vars)) {
       rendered = rendered.replaceAll(`{{${k}}}`, String(v));
     }
-    if (!rendered.includes('ref: ')) {
-      rendered += `\n\nref: repo=${item.repo} number=${item.number} kind=${item.kind} sub=${subscription.id} unit=${effectiveUnit} slot=${slot} stage=${stage} event=${eventKey}`;
+    const trimmed = rendered.trim();
+    if (trimmed.startsWith('---\n')) {
+      return trimmed;
     }
-    return rendered.trim();
+    return [...headerLines, trimmed].join('\n');
   }
 
-  const lines = [
-    `[GitHub Task Dispatch -> ${effectiveUnit}] ${item.repo} #${item.number} (${kind})`,
-    `Title: ${item.title}`,
-    `URL: ${item.html_url}`,
-    `Context: Stage=${stage} | Priority=${priority} | Track=${track} | Slot=${slot} | Trigger=${triggerReason}`,
-  ];
-
-  if (branchHint) {
-    lines.push(`Branch: ${branchHint} (isolated worktree)`);
-  }
-
-  if (playbookPath) {
-    lines.push(`Playbook: ${playbookPath}`);
-  }
-
-  if (role === 'worker' && subscription?.rules?.respectLeases !== false) {
-    lines.push(
-      `Lease: node factory/runner/lease.mjs acquire --issue ${item.number} --unit ${effectiveUnit} --slot ${slot}`
-    );
-  }
-
-  if (role === 'control') {
-    const ch = subscription?.humanChannel;
-    if (ch?.enabled && ch.notifyOnEscalation !== false && ch.channelId) {
-      const label = ch.channelName ? `#${ch.channelName}` : ch.channelId;
-      lines.push(`Channel: ${ch.provider} / ${label} (escalation enabled)`);
-    }
-  }
-
+  const bodyLines = [];
   if (humanOverrideBlock) {
-    lines.push('');
-    lines.push(humanOverrideBlock);
+    bodyLines.push(humanOverrideBlock);
+  }
+  if (cleanSummary) {
+    bodyLines.push(cleanSummary);
+  }
+  const cleanTitle = sanitizeHeaderValue(item.title || '');
+  if (cleanTitle) {
+    bodyLines.push(cleanTitle);
   }
 
-  if (summary) {
-    lines.push('');
-    lines.push(`Trigger Summary: ${summary}`);
-  }
-
-  lines.push('');
-  lines.push(
-    `ref: repo=${item.repo} number=${item.number} kind=${item.kind} sub=${subscription.id} unit=${effectiveUnit} slot=${slot} stage=${stage} event=${eventKey}`
-  );
-
-  return lines.join('\n');
+  return [...headerLines, ...bodyLines].join('\n');
 }

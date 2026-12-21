@@ -1476,7 +1476,7 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
     slot: 'channel',
     routeMode: 'per-role',
     ruleReason: 'channel:slack:all_messages',
-    promptPreview: '[GitHub Task Dispatch Channel -> Control] Message: hello from Slack',
+    promptPreview: '---\ngtd: channel | to: Control\nsub: sub:acme__app:control\nch: C_ENG | th: 1700.1\n---\nAlice: hello from Slack',
   });
   db.updateDispatchStatus('pane-event-1', 'pending_pane', {
     detail: 'Host "deepseek-harness" uses pull-only dispatchTransport; queued for pane pull',
@@ -1868,10 +1868,12 @@ test('DeepSeek native sidebar relays a completed Control answer once with the or
   assert.equal(typeof messageHandler, 'function');
 
   const prompt = [
-    '[GitHub Task Dispatch Channel -> Control] (Slack / #ctrl-acme-app) | Bob',
-    'Message: please review',
-    '',
-    'ref: provider=slack sub=sub:acme__app:control repo=acme/app channel=C_ENG thread=1700000004.000000 msg=1700000004.000000',
+    '---',
+    'gtd: channel | to: Control',
+    'sub: sub:acme__app:control',
+    'ch: C_ENG | th: 1700000004.000000',
+    '---',
+    'Bob: please review',
   ].join('\n');
   await messageHandler({
     source: frameWindow,
@@ -1955,7 +1957,6 @@ test('DeepSeek native sidebar relays a completed Control answer once with the or
   assert.equal(relay.params.arguments.action, 'ui_channel_relay_assistant');
   assert.deepEqual(relay.params.arguments.params, {
     subscriptionId: 'sub:acme__app:control',
-    provider: 'slack',
     channelId: 'C_ENG',
     threadId: '1700000004.000000',
     messageId: '1700000004.000000',
