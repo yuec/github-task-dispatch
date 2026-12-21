@@ -626,7 +626,7 @@ export function RoleSettingsForm({
             >
               <Checkbox
                 id={`${formId}-unassigned-only`}
-                aria-label="仅未指派或兜底认领 (unassignedOnly)"
+                aria-label="包含未指派任务 (unassignedOnly)"
                 checked={Boolean(form.rules.unassignedOnly)}
                 onCheckedChange={(checked) =>
                   setForm({

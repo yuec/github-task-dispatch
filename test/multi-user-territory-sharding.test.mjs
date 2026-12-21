@@ -8,7 +8,12 @@ import { runCli } from '../src/cli/run-cli.mjs';
 import { buildAgentStatesForRepo } from '../src/shared/agent-state.mjs';
 import { loadConfig, normalizeConfig, normalizeSubscriptionRules, saveConfig } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
-import { getActiveLeasesBySlot, parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
+import {
+  getActiveLeasesBySlot,
+  getExpiredLeases,
+  parseFactoryConfigToSubscriptions,
+} from '../src/shared/factory-protocol.mjs';
+import { claimAndVerifyLeaseWithReadback } from '../src/shared/lease-claim.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
 import { opUpsertRole } from '../src/shared/operations/factory.mjs';
 import { opListTasks, opReadTask } from '../src/shared/operations/tasks.mjs';
@@ -179,7 +184,16 @@ test('config, factory-protocol, and zod schema normalize and preserve rules.assi
             unit: 'Reviewer-Bob',
             role: 'custom',
             allLabels: ['stage:judge'],
-            assignees: ['Bob'],
+            rules: { assignees: ['Bob'] },
+          },
+          {
+            id: 'ignored-top-level',
+            unit: 'Ignored-TopLevel',
+            role: 'custom',
+            allLabels: ['stage:judge'],
+            assignees: ['Mallory'],
+            unassignedOnly: true,
+            claimReadback: true,
           },
         ],
       },
@@ -194,6 +208,11 @@ test('config, factory-protocol, and zod schema normalize and preserve rules.assi
   const customSub = parsed.subscriptions.find((s) => s.unit === 'Reviewer-Bob');
   assert.deepEqual(customSub.rules.assignees, ['bob']);
   assert.equal(customSub.rules.unassignedOnly, false);
+
+  const ignoredTopLevelSub = parsed.subscriptions.find((s) => s.unit === 'Ignored-TopLevel');
+  assert.deepEqual(ignoredTopLevelSub.rules.assignees, []);
+  assert.equal(ignoredTopLevelSub.rules.unassignedOnly, false);
+  assert.equal('claimReadback' in ignoredTopLevelSub.rules, false);
 
   // Re-import without assignees in factory/config.json preserves previous territory rules
   const reimported = parseFactoryConfigToSubscriptions(
@@ -530,6 +549,17 @@ test('simulated dual-machine concurrent claim under same GitHub login triggers r
     // Exactly ONE agentapi/session launch occurred across both machines
     const agentLaunchCalls = remote.state.calls.filter((c) => path.basename(c.bin) !== 'gh');
     assert.equal(agentLaunchCalls.length, 1);
+
+    // Winner self-assigned 'yuec' AFTER winning lease readback; loser backoff MUST NOT remove winner's assignee
+    assert.deepEqual(remote.state.assignees, ['yuec']);
+    assert.deepEqual(envA.db.getRepoItem(repo, issueNumber).assignees, ['yuec']);
+    const deleteAssigneeCalls = remote.state.calls.filter(
+      (c) =>
+        path.basename(c.bin) === 'gh' &&
+        c.args.includes('DELETE') &&
+        c.args.some((a) => String(a).endsWith('/assignees'))
+    );
+    assert.equal(deleteAssigneeCalls.length, 0);
   } finally {
     envA.cleanup();
     envB.cleanup();
@@ -760,6 +790,44 @@ test('CLI role upsert (--assignees / --unassigned-only) and task list / read inc
     const readTask = await opReadTask(env.db, { repo, number: 11 });
     assert.deepEqual(readTask.item.assignees, ['alice']);
     assert.deepEqual(opListTasks(env.db, { repo }).tasks.find((t) => t.number === 11).assignees, ['alice']);
+
+    // Verify --assignee SQLite filtering does not miss items when open tasks exceed 250
+    for (let i = 100; i < 370; i += 1) {
+      env.db.upsertRepoItem(
+        {
+          repo,
+          number: i,
+          kind: 'issue',
+          title: `Filler ${i}`,
+          state: 'open',
+          labels: ['stage:work'],
+          assignees: ['bob'],
+          stage: 'stage:work',
+          priority: 'P1',
+          priority_rank: 1,
+          updated_at_ms: 10_000 + i,
+        },
+        10_000 + i
+      );
+    }
+    env.db.upsertRepoItem(
+      {
+        repo,
+        number: 999,
+        kind: 'issue',
+        title: 'Alice tail task',
+        state: 'open',
+        labels: ['stage:work'],
+        assignees: ['Alice'],
+        stage: 'stage:work',
+        priority: 'P3',
+        priority_rank: 3,
+        updated_at_ms: 500,
+      },
+      500
+    );
+    const listAliceTail = opListTasks(env.db, { repo, assignee: '@Alice', limit: 10 });
+    assert.deepEqual(listAliceTail.tasks.map((t) => t.number), [999, 11]);
   } finally {
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
@@ -976,8 +1044,388 @@ test('UI RoleSettingsForm, RoleDetailSheet, TasksView, TaskRow, and TaskSheet su
     const sheetText = sheetMount.textOf();
     assert.equal(sheetText.includes('Assignee 与领地'), true);
     assert.equal(sheetText.includes('@alice'), true);
+    // 5. README and dispatch-roles skill documentation
     assert.equal(sheetText.includes('命中订阅领地 (Worker-Alice)'), true);
     sheetMount.unmount();
+  }
+});
+
+test('strict nonce lease matching, strict readback winner check, and failed delivery receipt cleanup', async () => {
+  // 1. Strict nonce release matching in getActiveLeasesBySlot & getExpiredLeases (Override #2)
+  const t0 = Date.parse('2026-12-21T12:00:00.000Z');
+  const activeWithManualRelease = [
+    {
+      body: `<!-- factory:lease ${JSON.stringify({
+        issue: 201,
+        slot: 'default',
+        unit: 'Worker-A',
+        nonce: 'real-1',
+        acquiredAt: new Date(t0).toISOString(),
+        expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+        status: 'active',
+      })} -->`,
+    },
+    {
+      body: `<!-- factory:lease ${JSON.stringify({
+        issue: 201,
+        slot: 'default',
+        unit: 'Worker-A',
+        nonce: 'manual',
+        status: 'released',
+      })} -->`,
+    },
+    {
+      body: `<!-- factory:lease ${JSON.stringify({
+        issue: 201,
+        slot: 'default',
+        unit: 'Worker-A',
+        status: 'released',
+      })} -->`,
+    },
+  ];
+  const stillActive = getActiveLeasesBySlot(activeWithManualRelease, t0 + 10_000);
+  assert.equal(stillActive.default?.nonce, 'real-1');
+  const stillExpired = getExpiredLeases(activeWithManualRelease, t0 + 50 * 60_000);
+  assert.equal(stillExpired.length, 1);
+  assert.equal(stillExpired[0].nonce, 'real-1');
+
+  // Matching nonce releases cleanly
+  const releasedEvents = [
+    ...activeWithManualRelease,
+    {
+      body: `<!-- factory:lease ${JSON.stringify({
+        issue: 201,
+        slot: 'default',
+        unit: 'Worker-A',
+        nonce: 'real-1',
+        status: 'released',
+      })} -->`,
+    },
+  ];
+  assert.deepEqual(getActiveLeasesBySlot(releasedEvents, t0 + 10_000), {});
+  assert.deepEqual(getExpiredLeases(releasedEvents, t0 + 50 * 60_000), []);
+
+  // 2. Strict isOwnWinner & no mock readback backfill in claimAndVerifyLeaseWithReadback (Override #3)
+  const envStrict = makeTempEnv('gtd-mu-strict-');
+  try {
+    const repo = 'acme/strict-claim';
+    const sub = {
+      id: 'sub:acme__strict-claim:worker',
+      repo,
+      name: 'Worker-A',
+      unit: 'Worker-A',
+      role: 'worker',
+      model: 'inherit',
+      rules: { assignees: ['alice'], unassignedOnly: true, respectLeases: true },
+    };
+    const item = {
+      repo,
+      number: 202,
+      kind: 'issue',
+      title: 'Strict claim test',
+      state: 'open',
+      labels: ['stage:work'],
+      assignees: [],
+      updated_at_ms: t0,
+    };
+    // Remote readback omits our comment (e.g. stale/missing readback) -> MUST back off instead of backfilling
+    const missingReadbackExec = async (bin, args) => {
+      if (path.basename(String(bin)) === 'gh' && args[0] === 'api') {
+        const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+        if (isPost) {
+          return {
+            stdout: JSON.stringify({
+              id: 5001,
+              body: args.find((a) => String(a).startsWith('body='))?.slice(5) || '',
+              user: { login: 'alice' },
+              created_at: new Date(t0).toISOString(),
+            }),
+            stderr: '',
+          };
+        }
+        if (args.some((a) => String(a).includes('/comments'))) {
+          return { stdout: JSON.stringify([]), stderr: '' };
+        }
+        return {
+          stdout: JSON.stringify({
+            number: 202,
+            title: 'Strict claim test',
+            body: '',
+            state: 'open',
+            labels: [{ name: 'stage:work' }],
+            assignees: [],
+            updated_at: new Date(t0).toISOString(),
+          }),
+          stderr: '',
+        };
+      }
+      return { stdout: '{}', stderr: '' };
+    };
+    const resMissing = await claimAndVerifyLeaseWithReadback(envStrict.db, {
+      subscription: sub,
+      target: { slot: 'default', unit: 'Worker-A', model: 'inherit' },
+      item,
+      authLogin: 'alice',
+      instanceId: 'inst-1',
+      nowMs: t0,
+      execFn: missingReadbackExec,
+    });
+    assert.equal(resMissing.ok, false);
+    assert.equal(resMissing.status, 'claim_backoff');
+    assert.match(resMissing.reason, /no_active_winner/);
+  } finally {
+    envStrict.cleanup();
+  }
+
+    // 3. Dispatcher receipt status === 'failed' triggers onDispatchAbort (releases lease + self-assignee),
+  //    while status === 'unconfirmed' preserves lease to prevent double-dispatch.
+  const createFakeCodexBin = (turnStatus) => {
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mu-codex-'));
+    const binPath = path.join(binDir, 'codex.cjs');
+    const script = `#!/usr/bin/env node
+const readline = require('node:readline');
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (!msg.method || msg.method === 'initialized') return;
+  const ok = (result) => process.stdout.write(JSON.stringify({ id: msg.id, result }) + '\\n');
+  if (msg.method === 'initialize') return ok({ userAgent: 'fake-codex' });
+  if (msg.method === 'thread/start') return ok({ thread: { id: '01a28cfe-0000-7000-8000-000000000099' } });
+  if (msg.method === 'thread/name/set') return ok({});
+  if (msg.method === 'turn/start') {
+    if (${JSON.stringify(turnStatus)} === 'unconfirmed') return ok({});
+    return ok({ turn: { id: 'turn-1', status: ${JSON.stringify(turnStatus)} } });
+  }
+  return ok({});
+});
+`;
+    fs.writeFileSync(binPath, script, { mode: 0o755 });
+    return {
+      binPath,
+      cleanup: () => fs.rmSync(binDir, { recursive: true, force: true }),
+    };
+  };
+
+  // Also verify strict isOwnWinner rejects missing instanceId/subscriptionId even if nonce matches (Override #3)
+  const envStrictWinner = makeTempEnv('gtd-mu-strict-winner-');
+  try {
+    const repo = 'acme/strict-winner';
+    const sub = {
+      id: 'sub:acme__strict-winner:worker',
+      repo,
+      name: 'Worker-A',
+      unit: 'Worker-A',
+      role: 'worker',
+      model: 'inherit',
+      rules: { assignees: ['alice'], unassignedOnly: true, respectLeases: true },
+    };
+    const item = {
+      repo,
+      number: 205,
+      kind: 'issue',
+      title: 'Strict winner fields test',
+      state: 'open',
+      labels: ['stage:work'],
+      assignees: [],
+      updated_at_ms: t0,
+    };
+    const partialWinnerExec = async (bin, args) => {
+      if (path.basename(String(bin)) === 'gh' && args[0] === 'api') {
+        const isPost = args.includes('-X') && args[args.indexOf('-X') + 1] === 'POST';
+        if (isPost) {
+          return {
+            stdout: JSON.stringify({
+              id: 5002,
+              body: args.find((a) => String(a).startsWith('body='))?.slice(5) || '',
+              user: { login: 'alice' },
+              created_at: new Date(t0).toISOString(),
+            }),
+            stderr: '',
+          };
+        }
+        if (args.some((a) => String(a).includes('/comments'))) {
+          // Return a lease with matching nonce ONLY if we extract it, but omit instanceId/subscriptionId
+          const postCall = partialWinnerExec.lastPostedBody || '';
+          const m = postCall.match(/"nonce":"([^"]+)"/);
+          const nonce = m ? m[1] : 'unknown';
+          return {
+            stdout: JSON.stringify([
+              {
+                id: 5002,
+                body: `<!-- factory:lease ${JSON.stringify({
+                  issue: 205,
+                  slot: 'default',
+                  unit: 'Worker-A',
+                  nonce,
+                  acquiredAt: new Date(t0).toISOString(),
+                  expiresAt: new Date(t0 + 45 * 60_000).toISOString(),
+                  status: 'active',
+                })} -->`,
+                user: { login: 'alice' },
+                created_at: new Date(t0).toISOString(),
+              },
+            ]),
+            stderr: '',
+          };
+        }
+        return {
+          stdout: JSON.stringify({
+            number: 205,
+            title: 'Strict winner fields test',
+            body: '',
+            state: 'open',
+            labels: [{ name: 'stage:work' }],
+            assignees: [],
+            updated_at: new Date(t0).toISOString(),
+          }),
+          stderr: '',
+        };
+      }
+      return { stdout: '{}', stderr: '' };
+    };
+    const wrappedExec = async (bin, args) => {
+      if (args.includes('POST')) {
+        wrappedExec.lastPostedBody = args.find((a) => String(a).startsWith('body='))?.slice(5) || '';
+      }
+      partialWinnerExec.lastPostedBody = wrappedExec.lastPostedBody;
+      return partialWinnerExec(bin, args);
+    };
+    const resPartial = await claimAndVerifyLeaseWithReadback(envStrictWinner.db, {
+      subscription: sub,
+      target: { slot: 'default', unit: 'Worker-A', model: 'inherit' },
+      item,
+      authLogin: 'alice',
+      instanceId: 'inst-strict',
+      nowMs: t0,
+      execFn: wrappedExec,
+    });
+    assert.equal(resPartial.ok, false);
+    assert.equal(resPartial.status, 'claim_backoff');
+    assert.match(resPartial.reason, /lease_readback_conflict/);
+  } finally {
+    envStrictWinner.cleanup();
+  }
+
+  const envDisp = makeTempEnv('gtd-mu-disp-abort-');
+  const prevHostId = process.env.GTD_HOST_ID;
+  const prevCodexBin = process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
+  const fakeFailed = createFakeCodexBin('failed');
+  const fakeUnconf = createFakeCodexBin('unconfirmed');
+  try {
+    const repo = 'acme/disp-abort';
+    const issueNumber = 203;
+    const makeTestCfg = () =>
+      normalizeConfig({
+        dispatchEnabled: true,
+        notifyDesktop: false,
+        repos: [{ repo, localPath: envDisp.dir, enabled: true }],
+        subscriptions: [
+          {
+            id: 'sub:acme__disp-abort:worker',
+            repo,
+            name: 'Worker-A',
+            unit: 'Worker-A',
+            role: 'worker',
+            enabled: true,
+            routeMode: 'ephemeral',
+            cooldownSec: 0,
+            rules: {
+              itemKinds: ['issue'],
+              allLabels: ['stage:work'],
+              assignees: ['yuec'],
+              unassignedOnly: true,
+              respectLeases: true,
+            },
+          },
+        ],
+      });
+
+    envDisp.db.upsertRepoItem(
+      {
+        repo,
+        number: issueNumber,
+        kind: 'issue',
+        title: 'Failed receipt cleanup',
+        state: 'open',
+        labels: ['stage:work'],
+        assignees: [],
+        stage: 'stage:work',
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    process.env.GTD_HOST_ID = 'codex';
+    process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = fakeFailed.binPath;
+    const remoteFailed = createSharedRemoteGitHubMock({ repo, issueNumber, actorLogin: 'yuec' });
+    const tickFailed = await evaluateAndDispatchRepo(envDisp.db, makeTestCfg(), makeTestCfg().repos[0], {
+      authLogin: 'yuec',
+      instanceId: 'inst-fail',
+      nowMs: t0,
+      execFn: remoteFailed.makeExecFn('yuec'),
+    });
+    assert.equal(tickFailed.dispatched.length, 1);
+    assert.equal(tickFailed.dispatched[0].status, 'failed');
+    assert.deepEqual(remoteFailed.state.assignees, []);
+    const activeAfterFail = getActiveLeasesBySlot(
+      remoteFailed.state.comments.map((c) => ({
+        event_uid: `comment:${c.id}`,
+        body: c.body,
+        author_login: c.user.login,
+        created_at_iso: c.created_at,
+      })),
+      t0 + 1000
+    );
+    assert.deepEqual(activeAfterFail, {});
+
+    // Unconfirmed receipt must NOT release lease
+    const issueUnconf = 204;
+    envDisp.db.upsertRepoItem(
+      {
+        repo,
+        number: issueUnconf,
+        kind: 'issue',
+        title: 'Unconfirmed receipt keeps lease',
+        state: 'open',
+        labels: ['stage:work'],
+        assignees: [],
+        stage: 'stage:work',
+        updated_at_ms: t0,
+      },
+      t0
+    );
+    process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = fakeUnconf.binPath;
+    const remoteUnconf = createSharedRemoteGitHubMock({
+      repo,
+      issueNumber: issueUnconf,
+      actorLogin: 'yuec',
+    });
+    const tickUnconf = await evaluateAndDispatchRepo(envDisp.db, makeTestCfg(), makeTestCfg().repos[0], {
+      authLogin: 'yuec',
+      instanceId: 'inst-unconf',
+      nowMs: t0 + 1000,
+      execFn: remoteUnconf.makeExecFn('yuec'),
+    });
+    const unconfItem = tickUnconf.dispatched.find((d) => d.number === issueUnconf);
+    assert.equal(unconfItem?.status, 'unconfirmed');
+    assert.deepEqual(remoteUnconf.state.assignees, ['yuec']);
+    const activeAfterUnconf = getActiveLeasesBySlot(
+      remoteUnconf.state.comments.map((c) => ({
+        event_uid: `comment:${c.id}`,
+        body: c.body,
+        author_login: c.user.login,
+        created_at_iso: c.created_at,
+      })),
+      t0 + 2000
+    );
+    assert.ok(activeAfterUnconf.default, 'unconfirmed dispatch must retain active lease');
+  } finally {
+    if (prevHostId === undefined) delete process.env.GTD_HOST_ID;
+    else process.env.GTD_HOST_ID = prevHostId;
+    if (prevCodexBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
+    else process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = prevCodexBin;
+    fakeFailed.cleanup();
+    fakeUnconf.cleanup();
+    envDisp.cleanup();
   }
 });
 

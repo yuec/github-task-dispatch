@@ -169,10 +169,150 @@ async function releaseClaimBestEffort(
 }
 
 /**
+ * Verify readback snapshot against territory rules and strict CAS lease ownership.
+ */
+function evaluateClaimReadback(
+  readbackEvents,
+  refreshedItem,
+  { subscription, slot, nonce, resolvedInstanceId, nowMs }
+) {
+  const remoteAssignees = normalizeItemAssignees(refreshedItem);
+  if (!matchesAssigneeRule(refreshedItem, subscription.rules)) {
+    return {
+      ok: false,
+      remoteAssignees,
+      holder: null,
+      reason: `remote_assignee_conflict: assignees=[${remoteAssignees.join(',')}] outside subscription territory`,
+    };
+  }
+  const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs);
+  const winner = activeLeases[slot] || null;
+  const isOwnWinner = Boolean(
+    winner &&
+      winner.nonce === nonce &&
+      winner.instanceId === resolvedInstanceId &&
+      winner.subscriptionId === subscription.id
+  );
+  if (!isOwnWinner) {
+    const winnerDesc = winner
+      ? `unit=${winner.unit || '?'}, nonce=${winner.nonce || '?'}, instance=${winner.instanceId || '?'}, sub=${winner.subscriptionId || '?'}`
+      : 'no_active_winner';
+    return {
+      ok: false,
+      remoteAssignees,
+      holder: winner,
+      reason: `lease_readback_conflict: slot=${slot} held by ${winnerDesc}`,
+    };
+  }
+  return { ok: true, remoteAssignees, holder: winner };
+}
+
+/**
+ * Fetch remote issue snapshot, persist locally, verify territory + strict lease ownership,
+ * and automatically release + return a backoff result if any check fails.
+ */
+async function verifyReadbackStep(
+  db,
+  {
+    item,
+    subscription,
+    slot,
+    nonce,
+    resolvedInstanceId,
+    claimPayload,
+    addedSelfAssignee,
+    cleanLogin,
+    fallbackAssignees = null,
+    fallbackSignals = null,
+    nowMs,
+    execFn,
+  }
+) {
+  let snapshot;
+  try {
+    snapshot = await fetchIssueSnapshot(item.repo, item.number, {
+      ...(execFn ? { execFn } : {}),
+    });
+  } catch (err) {
+    const backoffReason = `claim_readback_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
+    await releaseClaimBestEffort(db, {
+      item,
+      claimPayload,
+      note: backoffReason,
+      addedSelfAssignee,
+      selfAssignee: cleanLogin,
+      nowMs,
+      execFn,
+    });
+    return {
+      ok: false,
+      failureResult: {
+        ok: false,
+        status: 'claim_backoff',
+        claimNonce: nonce,
+        claimPayload,
+        ...(fallbackAssignees ? { remoteAssignees: fallbackAssignees } : {}),
+        ...(fallbackSignals ? { refreshedItem: item, refreshedSignals: fallbackSignals } : {}),
+        reason: backoffReason,
+      },
+    };
+  }
+
+  const readbackEvents = Array.isArray(snapshot?.events) ? [...snapshot.events] : [];
+  const { refreshedItem, refreshedEvents, refreshedSignals } = await persistItemReadbackSnapshot(
+    db,
+    item,
+    snapshot?.rawIssue || null,
+    readbackEvents,
+    nowMs
+  );
+
+  const check = evaluateClaimReadback(refreshedEvents, refreshedItem, {
+    subscription,
+    slot,
+    nonce,
+    resolvedInstanceId,
+    nowMs,
+  });
+  if (!check.ok) {
+    await releaseClaimBestEffort(db, {
+      item: refreshedItem,
+      claimPayload,
+      note: check.reason,
+      addedSelfAssignee,
+      selfAssignee: cleanLogin,
+      nowMs,
+      execFn,
+    });
+    return {
+      ok: false,
+      failureResult: {
+        ok: false,
+        status: 'claim_backoff',
+        claimNonce: nonce,
+        claimPayload,
+        ...(check.holder ? { holder: check.holder } : {}),
+        remoteAssignees: check.remoteAssignees,
+        refreshedItem,
+        refreshedSignals,
+        reason: check.reason,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    refreshedItem,
+    refreshedSignals,
+    remoteAssignees: check.remoteAssignees,
+  };
+}
+
+/**
  * Claim a slot on GitHub with unique identity (`subscriptionId`, `instanceId`, `nonce`, `acquiredAt`),
- * optionally claim `assignee` when picking up an unassigned issue in own territory,
- * immediately read back remote `assignees` and `factory:lease` comments, and automatically
- * release + back off if another instance/account already won the lease or assignee drifted.
+ * immediately read back remote `assignees` and `factory:lease` comments, release + back off if
+ * another instance/account already won or assignee drifted, and only after winning the lease
+ * optionally self-assign an unassigned issue in own territory (with a second readback check).
  */
 export async function claimAndVerifyLeaseWithReadback(
   db,
@@ -192,6 +332,7 @@ export async function claimAndVerifyLeaseWithReadback(
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const nonce = crypto.randomUUID().slice(0, 8);
   const ttl = Math.max(5, Number(ttlMinutes) || 45);
+  const cleanLogin = String(authLogin || '').trim().replace(/^@+/, '');
 
   const claimPayload = {
     issue: Number(item.number),
@@ -208,9 +349,8 @@ export async function claimAndVerifyLeaseWithReadback(
   };
 
   const claimBody = buildLeaseCommentBody(claimPayload, '认领');
-  let postCommentRes = null;
   try {
-    postCommentRes = await postGitHubComment(item.repo, item.number, claimBody, {
+    await postGitHubComment(item.repo, item.number, claimBody, {
       ...(execFn ? { execFn } : {}),
     });
   } catch (err) {
@@ -223,8 +363,24 @@ export async function claimAndVerifyLeaseWithReadback(
     };
   }
 
-  const cleanLogin = String(authLogin || '').trim().replace(/^@+/, '');
-  const currentAssignees = normalizeItemAssignees(item);
+  const firstReadback = await verifyReadbackStep(db, {
+    item,
+    subscription,
+    slot,
+    nonce,
+    resolvedInstanceId,
+    claimPayload,
+    addedSelfAssignee: false,
+    cleanLogin,
+    nowMs,
+    execFn,
+  });
+  if (!firstReadback.ok) {
+    return firstReadback.failureResult;
+  }
+
+  let { refreshedItem, refreshedSignals, remoteAssignees } = firstReadback;
+
   const ruleAssignees = Array.isArray(subscription.rules?.assignees)
     ? subscription.rules.assignees
         .map((a) => String(a || '').trim().replace(/^@+/, '').toLowerCase())
@@ -232,7 +388,7 @@ export async function claimAndVerifyLeaseWithReadback(
     : [];
   const shouldAssignSelf = Boolean(
     cleanLogin &&
-      currentAssignees.length === 0 &&
+      remoteAssignees.length === 0 &&
       subscription.rules?.unassignedOnly &&
       ruleAssignees.includes(cleanLogin.toLowerCase())
   );
@@ -245,120 +401,31 @@ export async function claimAndVerifyLeaseWithReadback(
       });
       addedSelfAssignee = true;
     } catch {
-      // Non-fatal: lease CAS readback still arbitrates ownership
+      // Non-fatal: lease CAS ownership already won
     }
   }
 
-  let snapshot;
-  try {
-    snapshot = await fetchIssueSnapshot(item.repo, item.number, {
-      ...(execFn ? { execFn } : {}),
-    });
-  } catch (err) {
-    const backoffReason = `claim_readback_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
-    await releaseClaimBestEffort(db, {
-      item,
-      claimPayload,
-      note: backoffReason,
-      addedSelfAssignee,
-      selfAssignee: cleanLogin,
-      nowMs,
-      execFn,
-    });
-    return {
-      ok: false,
-      status: 'claim_backoff',
-      claimNonce: nonce,
-      claimPayload,
-      reason: backoffReason,
-    };
-  }
-
-  // Ensure our own posted comment is represented if a mock readback omitted it, without altering remote ordering
-  const readbackEvents = Array.isArray(snapshot?.events) ? [...snapshot.events] : [];
-  if (
-    postCommentRes?.id &&
-    !readbackEvents.some((ev) => ev?.event_uid === `comment:${postCommentRes.id}`)
-  ) {
-    readbackEvents.push({
-      event_uid: `comment:${postCommentRes.id}`,
-      event_type: 'comment',
-      author_login: postCommentRes.user?.login || cleanLogin,
-      is_bot: false,
-      review_state: '',
-      body: claimBody,
-      metadata: { html_url: postCommentRes.html_url || '' },
-      created_at_iso: postCommentRes.created_at || claimPayload.acquiredAt,
-      created_at_ms: nowMs,
-    });
-  }
-
-  const { refreshedItem, refreshedEvents, refreshedSignals } = await persistItemReadbackSnapshot(
-    db,
-    item,
-    snapshot?.rawIssue || null,
-    readbackEvents,
-    nowMs
-  );
-
-  const remoteAssignees = normalizeItemAssignees(refreshedItem);
-  if (!matchesAssigneeRule(refreshedItem, subscription.rules)) {
-    const backoffReason = `remote_assignee_conflict: assignees=[${remoteAssignees.join(',')}] outside subscription territory`;
-    await releaseClaimBestEffort(db, {
+  if (addedSelfAssignee) {
+    const secondReadback = await verifyReadbackStep(db, {
       item: refreshedItem,
+      subscription,
+      slot,
+      nonce,
+      resolvedInstanceId,
       claimPayload,
-      note: backoffReason,
-      addedSelfAssignee,
-      selfAssignee: cleanLogin,
+      addedSelfAssignee: true,
+      cleanLogin,
+      fallbackAssignees: remoteAssignees,
+      fallbackSignals: refreshedSignals,
       nowMs,
       execFn,
     });
-    return {
-      ok: false,
-      status: 'claim_backoff',
-      claimNonce: nonce,
-      claimPayload,
-      remoteAssignees,
-      refreshedItem,
-      refreshedSignals,
-      reason: backoffReason,
-    };
-  }
-
-  const activeLeases = getActiveLeasesBySlot(readbackEvents, nowMs);
-  const winner = activeLeases[slot] || null;
-  const isOwnWinner = Boolean(
-    winner &&
-      winner.nonce === nonce &&
-      (!winner.instanceId || winner.instanceId === resolvedInstanceId) &&
-      (!winner.subscriptionId || winner.subscriptionId === subscription.id)
-  );
-
-  if (!isOwnWinner) {
-    const winnerDesc = winner
-      ? `unit=${winner.unit || '?'}, nonce=${winner.nonce || '?'}, instance=${winner.instanceId || '?'}, sub=${winner.subscriptionId || '?'}`
-      : 'no_active_winner';
-    const backoffReason = `lease_readback_conflict: slot=${slot} held by ${winnerDesc}`;
-    await releaseClaimBestEffort(db, {
-      item: refreshedItem,
-      claimPayload,
-      note: backoffReason,
-      addedSelfAssignee,
-      selfAssignee: cleanLogin,
-      nowMs,
-      execFn,
-    });
-    return {
-      ok: false,
-      status: 'claim_backoff',
-      claimNonce: nonce,
-      claimPayload,
-      holder: winner,
-      remoteAssignees,
-      refreshedItem,
-      refreshedSignals,
-      reason: backoffReason,
-    };
+    if (!secondReadback.ok) {
+      return secondReadback.failureResult;
+    }
+    refreshedItem = secondReadback.refreshedItem;
+    refreshedSignals = secondReadback.refreshedSignals;
+    remoteAssignees = secondReadback.remoteAssignees;
   }
 
   return {

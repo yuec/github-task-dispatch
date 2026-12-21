@@ -115,6 +115,15 @@ export async function sendDesktopNotification(title, body, { execFn = execFileAs
   }
 }
 
+async function invokeDispatchAbort(onDispatchAbort, preDispatchResult, reason, nowMs) {
+  if (typeof onDispatchAbort !== 'function' || !preDispatchResult?.ok) return;
+  try {
+    await onDispatchAbort(preDispatchResult, { reason, nowMs });
+  } catch {
+    // Best-effort lease cleanup on failed dispatch
+  }
+}
+
 export async function executeDispatchTarget(
   db,
   cfg,
@@ -684,6 +693,13 @@ export async function executeDispatchTarget(
         },
         nowMs
       );
+    } else if (status === 'failed') {
+      await invokeDispatchAbort(
+        onDispatchAbort,
+        preDispatchResult,
+        `dispatch_failed: ${sentDetail || 'delivery failed'}`,
+        nowMs
+      );
     }
     return {
       dispatched: accepted,
@@ -706,16 +722,12 @@ export async function executeDispatchTarget(
     fallbackAttempts: attempts,
     nowMs,
   });
-  if (typeof onDispatchAbort === 'function' && preDispatchResult?.ok) {
-    try {
-      await onDispatchAbort(preDispatchResult, {
-        reason: `dispatch_failed: ${lastError || 'unknown error'}`,
-        nowMs,
-      });
-    } catch {
-      // Best-effort lease cleanup on failed dispatch
-    }
-  }
+  await invokeDispatchAbort(
+    onDispatchAbort,
+    preDispatchResult,
+    `dispatch_failed: ${lastError || 'unknown error'}`,
+    nowMs
+  );
   return {
     dispatched: false,
     status: 'failed',

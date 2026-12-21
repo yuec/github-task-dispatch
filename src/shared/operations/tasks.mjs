@@ -77,7 +77,8 @@ export function opListTasks(
     state: state || 'open',
     kind: kind || '',
     query: query || '',
-    limit: cleanAssignee ? Math.max(250, limit || 100) : limit || 100,
+    assignee: cleanAssignee,
+    limit: cleanAssignee ? Math.max(500, limit || 100) : limit || 100,
   });
   let items = attachDependencyStateToTasks(db, rawItems).map((item) => ({
     ...item,

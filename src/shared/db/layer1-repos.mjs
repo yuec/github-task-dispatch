@@ -182,7 +182,7 @@ export function getRepoItem(conn, repo, number) {
   return hydrateItem(row);
 }
 
-export function listRepoItems(conn, { repo = '', state = '', stage = '', priority = '', kind = '', query = '', limit = 200 } = {}) {
+export function listRepoItems(conn, { repo = '', state = '', stage = '', priority = '', kind = '', query = '', assignee = '', limit = 200 } = {}) {
   const where = [];
   const params = [];
   if (repo) {
@@ -209,6 +209,13 @@ export function listRepoItems(conn, { repo = '', state = '', stage = '', priorit
     const q = `%${String(query).trim()}%`;
     where.push('(title LIKE ? OR body LIKE ? OR CAST(number AS TEXT) LIKE ?)');
     params.push(q, q, q);
+  }
+  const cleanAssignee = String(assignee || '').trim().replace(/^@+/, '').toLowerCase();
+  if (cleanAssignee) {
+    where.push(
+      "json_valid(assignees_json) AND EXISTS (SELECT 1 FROM json_each(assignees_json) WHERE LOWER(LTRIM(value, '@')) = ?)"
+    );
+    params.push(cleanAssignee);
   }
   const sql = `SELECT * FROM repo_items ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY priority_rank ASC, updated_at_ms DESC LIMIT ?`;

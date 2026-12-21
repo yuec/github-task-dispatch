@@ -273,7 +273,7 @@ export function parseLeaseRecords(events = []) {
  * Resolve currently active lease per slot using exact Factory v3 CAS semantics:
  * - First active non-expired claim wins the slot;
  * - Renewal with same nonce + unit refreshes expiration;
- * - Explicit release/expired record clears the slot if nonce or unit matches (or active is empty).
+ * - Explicit release/expired record clears the slot only on strict nonce match (or when slot is empty).
  */
 export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
   const bySlot = {};
@@ -285,12 +285,7 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
 
     if (r.status === 'released' || r.status === 'expired') {
       const nonceMatches = Boolean(current?.nonce && r.nonce && r.nonce === current.nonce);
-      const legacyUnitRelease = Boolean(
-        (!current?.nonce || !r.nonce || r.nonce === 'manual') &&
-          r.unit &&
-          r.unit === current?.unit
-      );
-      if (!current || nonceMatches || legacyUnitRelease) {
+      if (!current || nonceMatches) {
         delete bySlot[slot];
       }
       continue;
@@ -300,14 +295,14 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
       const expMs = Date.parse(r.expiresAt || '');
       const expired = !Number.isFinite(expMs) || expMs <= nowMs;
       if (expired) {
-        if (current && current.nonce === r.nonce) {
+        if (current?.nonce && r.nonce && current.nonce === r.nonce) {
           delete bySlot[slot];
         }
         continue;
       }
       if (!current) {
         bySlot[slot] = r;
-      } else if (current.nonce === r.nonce && current.unit === r.unit) {
+      } else if (current.nonce && r.nonce && current.nonce === r.nonce && current.unit === r.unit) {
         bySlot[slot] = r;
       }
     }
@@ -327,7 +322,7 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
       const rj = records[j];
       if (rj.status !== 'released' && rj.status !== 'expired') continue;
       if ((rj.slot || 'default') !== riSlot) continue;
-      if ((ri.nonce && rj.nonce === ri.nonce) || (!ri.nonce && !rj.nonce && ri.unit === rj.unit)) {
+      if (ri.nonce && rj.nonce === ri.nonce) {
         releasedAfterIndex.add(i);
         break;
       }
@@ -342,12 +337,7 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
 
     if (r.status === 'released' || r.status === 'expired') {
       const nonceMatches = Boolean(holder?.nonce && r.nonce && r.nonce === holder.nonce);
-      const legacyUnitRelease = Boolean(
-        (!holder?.nonce || !r.nonce || r.nonce === 'manual') &&
-          r.unit &&
-          r.unit === holder?.unit
-      );
-      if (holder && (nonceMatches || legacyUnitRelease)) {
+      if (holder && nonceMatches) {
         holderBySlot.delete(slot);
       }
       continue;
@@ -493,19 +483,16 @@ function findExistingSub(existingSubscriptions = [], repo, id, role) {
 
 function mergeTerritoryRules(rawRole, prevSub) {
   const rawRules = rawRole?.rules && typeof rawRole.rules === 'object' ? rawRole.rules : {};
-  const hasExplicitAssignees =
-    Array.isArray(rawRules.assignees) || Array.isArray(rawRole?.assignees);
+  const hasExplicitAssignees = Array.isArray(rawRules.assignees);
   const assignees = normalizeHandleArray(
-    hasExplicitAssignees
-      ? rawRules.assignees ?? rawRole?.assignees
-      : prevSub?.rules?.assignees || []
+    hasExplicitAssignees ? rawRules.assignees : prevSub?.rules?.assignees || []
   );
-  const explicitUnassigned = rawRules.unassignedOnly ?? rawRole?.unassignedOnly;
+  const explicitUnassigned = rawRules.unassignedOnly;
   const unassignedOnly =
     explicitUnassigned !== undefined
       ? Boolean(explicitUnassigned)
       : Boolean(prevSub?.rules?.unassignedOnly);
-  const explicitClaimReadback = rawRules.claimReadback ?? rawRole?.claimReadback;
+  const explicitClaimReadback = rawRules.claimReadback;
   const claimReadback =
     typeof explicitClaimReadback === 'boolean'
       ? explicitClaimReadback
