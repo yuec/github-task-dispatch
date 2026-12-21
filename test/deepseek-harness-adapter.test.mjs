@@ -1476,7 +1476,7 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
     slot: 'channel',
     routeMode: 'per-role',
     ruleReason: 'channel:slack:all_messages',
-    promptPreview: '---\ngtd: channel | to: Control\nsub: sub:acme__app:control\nch: C_ENG | th: 1700.1\n---\nAlice: hello from Slack',
+    promptPreview: '---\ngtd: channel | to: Control | sender: Alice\nsub: sub:acme__app:control\nch: C_ENG | th: 1700.1\n---\nhello from Slack',
   });
   db.updateDispatchStatus('pane-event-1', 'pending_pane', {
     detail: 'Host "deepseek-harness" uses pull-only dispatchTransport; queued for pane pull',
@@ -1869,11 +1869,11 @@ test('DeepSeek native sidebar relays a completed Control answer once with the or
 
   const prompt = [
     '---',
-    'gtd: channel | to: Control',
+    'gtd: channel | to: Control | sender: Bob',
     'sub: sub:acme__app:control',
     'ch: C_ENG | th: 1700000004.000000',
     '---',
-    'Bob: please review',
+    'please review',
   ].join('\n');
   await messageHandler({
     source: frameWindow,

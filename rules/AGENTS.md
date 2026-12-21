@@ -25,7 +25,7 @@ These rules are loaded once for the host session. ChatGPT, Codex, Antigravity, D
 
 ## Control human channel messages
 
-Every message starting with a `gtd: channel` YAML Frontmatter header (`---\ngtd: channel | to: <Unit>\nsub: <sub>\nch: <ch> | th: <ts>[ | msg: <ts>]\n---`) is an active work request.
+Every message starting with a `gtd: channel` YAML Frontmatter header (`---\ngtd: channel | to: <Unit>[ | sender: <sender>]\nsub: <sub>\nch: <ch> | th: <ts>[ | msg: <ts>]\n---`) is an active work request.
 
 1. Map frontmatter `sub` to `--sub`, `ch` to `--channel`, `th` to `--thread`, and `msg` (defaulting to `th` when omitted) to `--message`.
 2. Read the original channel or thread only when prior context is needed. `sub` uniquely determines the single repository and provider; keep all queries strictly inside that repository boundary and pass `--repo <owner/repo>` to `$GTD channel list --repo <owner/repo>`, `status`, `repo list`, `task list`, and `sync`.

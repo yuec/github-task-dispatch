@@ -41,19 +41,33 @@ function formatAttachmentLines(attachments = []) {
   return lines;
 }
 
-function buildChannelFrontmatter({ unit, subscriptionId, channelId, threadId, messageId, anchoredTask, attachments }) {
+function buildChannelFrontmatter({
+  unit,
+  sender = '',
+  subscriptionId,
+  channelId,
+  threadId,
+  messageId,
+  anchoredTask,
+  attachments,
+}) {
   const cleanUnit = sanitizeHeaderValue(unit || 'Control', { stripPipes: true }) || 'Control';
+  const cleanSender = sanitizeHeaderValue(sender, { stripPipes: true });
   const cleanSub = sanitizeHeaderValue(subscriptionId, { stripPipes: true });
   const cleanCh = sanitizeHeaderValue(channelId, { stripPipes: true });
   const cleanTh = sanitizeHeaderValue(threadId, { stripPipes: true });
   const cleanMsg = sanitizeHeaderValue(messageId, { stripPipes: true });
+  const firstLineParts = ['gtd: channel', `to: ${cleanUnit}`];
+  if (cleanSender) {
+    firstLineParts.push(`sender: ${cleanSender}`);
+  }
   const chParts = [`ch: ${cleanCh}`, `th: ${cleanTh}`];
   if (cleanMsg && cleanMsg !== cleanTh) {
     chParts.push(`msg: ${cleanMsg}`);
   }
   return [
     '---',
-    `gtd: channel | to: ${cleanUnit}`,
+    firstLineParts.join(' | '),
     `sub: ${cleanSub}`,
     chParts.join(' | '),
     ...formatAnchoredTaskLine(anchoredTask),
@@ -73,15 +87,13 @@ export function buildControlChannelPrompt({
   const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
   const trimmedText = String(msg.text || '').trim();
-  const senderLabel = sanitizeHeaderValue(msg.senderName || msg.senderId || 'human') || 'human';
-  const bodyLine =
-    !trimmedText && attachments.length > 0
-      ? `${senderLabel}: (attachment only)`
-      : `${senderLabel}: ${trimmedText}`;
+  const senderLabel = sanitizeHeaderValue(msg.senderName || msg.senderId || 'human', { stripPipes: true }) || 'human';
+  const bodyText = !trimmedText && attachments.length > 0 ? '(attachment only)' : trimmedText;
 
   return [
     ...buildChannelFrontmatter({
       unit: subscription?.unit,
+      sender: senderLabel,
       subscriptionId: subscription?.id,
       channelId: msg.channelId,
       threadId: effectiveThread,
@@ -89,7 +101,7 @@ export function buildControlChannelPrompt({
       anchoredTask,
       attachments,
     }),
-    bodyLine,
+    bodyText,
   ].join('\n');
 }
 
@@ -123,8 +135,14 @@ export function buildCoalescedControlChannelPrompt({
   }
   const mergedAttachments = Array.from(attachmentMap.values());
 
+  const itemSenders = items.map(
+    (it) => sanitizeHeaderValue(it.sender_name || it.sender_id || 'human', { stripPipes: true }) || 'human'
+  );
+  const singleSender = new Set(itemSenders).size === 1 ? itemSenders[0] : '';
+
   const lines = buildChannelFrontmatter({
     unit: subscription?.unit,
+    sender: singleSender,
     subscriptionId: subscription?.id,
     channelId: last.channel_id,
     threadId: effectiveThread,
@@ -134,12 +152,14 @@ export function buildCoalescedControlChannelPrompt({
   });
 
   items.forEach((it, idx) => {
-    const sender = sanitizeHeaderValue(it.sender_name || it.sender_id || 'human') || 'human';
+    const sender = itemSenders[idx];
     const preview = String(it.text_preview || '').trim();
     const hasAtts = Array.isArray(it.attachments) && it.attachments.length > 0;
     const msgText = !preview && hasAtts ? '(attachment only)' : preview;
     const msgId = sanitizeHeaderValue(it.message_id || '');
-    lines.push(`[${idx + 1}] ${sender} (msg=${msgId}): ${msgText}`);
+    lines.push(
+      singleSender ? `[${idx + 1}] (msg=${msgId}): ${msgText}` : `[${idx + 1}] ${sender} (msg=${msgId}): ${msgText}`
+    );
   });
 
   return lines.join('\n');

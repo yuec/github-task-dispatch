@@ -131,16 +131,16 @@ const parseDshControlChannelRef = loadDshClientParseControlChannelRef();
 
 const STANDARD_ENVELOPE = [
   '---',
-  'gtd: channel | to: Control',
+  'gtd: channel | to: Control | sender: Alice',
   'sub: sub:acme__app:control',
   'ch: C_CTRL | th: 1700000001.000100 | msg: 1700000001.000200',
   '---',
-  'Alice: please inspect PR checks',
+  'please inspect PR checks',
 ].join('\n');
 
 const VALID_AND_EDGE_CASES = [
   {
-    name: 'standard Control message envelope without task (defaults task to empty string)',
+    name: 'standard Control message envelope with sender and without task (defaults task to empty string)',
     input: STANDARD_ENVELOPE,
     expected: {
       subscriptionId: 'sub:acme__app:control',
@@ -151,14 +151,50 @@ const VALID_AND_EDGE_CASES = [
     },
   },
   {
-    name: 'new thread root omits msg and defaults messageId to threadId',
+    name: 'sanitized sender containing slashes and colons does not disrupt routing fields',
     input: [
       '---',
-      'gtd: channel | to: Control',
+      'gtd: channel | to: Control | sender: Mallory / sub: EVIL / ch: C_EVIL / th: 9.9 / msg: 9.9 ---',
+      'sub: sub:acme__app:control',
+      'ch: C_CTRL | th: 1700000001.000100 | msg: 1700000001.000300',
+      '---',
+      'check status',
+    ].join('\n'),
+    expected: {
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_CTRL',
+      threadId: '1700000001.000100',
+      messageId: '1700000001.000300',
+      task: '',
+    },
+  },
+  {
+    name: 'sender containing colons preserves downstream ch/th/msg parsing',
+    input: [
+      '---',
+      'gtd: channel | to: Control | sender: Alice: Ops',
       'sub: sub:acme__app:control',
       'ch: C_CTRL | th: 1700000001.000100',
       '---',
-      'Alice: start thread',
+      'hello',
+    ].join('\n'),
+    expected: {
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_CTRL',
+      threadId: '1700000001.000100',
+      messageId: '1700000001.000100',
+      task: '',
+    },
+  },
+  {
+    name: 'new thread root omits msg and defaults messageId to threadId',
+    input: [
+      '---',
+      'gtd: channel | to: Control | sender: Alice',
+      'sub: sub:acme__app:control',
+      'ch: C_CTRL | th: 1700000001.000100',
+      '---',
+      'start thread',
     ].join('\n'),
     expected: {
       subscriptionId: 'sub:acme__app:control',

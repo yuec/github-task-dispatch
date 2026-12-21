@@ -360,8 +360,7 @@ test('channel-engine handles cold-start seeding, anti-self-loop, dispatch & dedu
     assert.equal(agentApiCalls.length, 1);
     assert.equal(agentApiCalls[0].includes('conv-control-1'), true);
     const promptSent = agentApiCalls[0][agentApiCalls[0].length - 1];
-    assert.match(promptSent, /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_ENG \| th: 1700000004\.000000\n---\n/);
-    assert.match(promptSent, /please approve merge #9/);
+    assert.match(promptSent, /^---\ngtd: channel \| to: Control \| sender: Alice\nsub: sub:acme__app:control\nch: C_ENG \| th: 1700000004\.000000\n---\nHey @Bob please approve merge #9$/);
     // Must NOT hold a 45-min worker_occupancy slot that would starve Control GitHub issues!
     assert.equal(db.listActiveOccupancy({ subscriptionId: 'sub:acme__app:control' }).length, 0);
 

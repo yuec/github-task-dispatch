@@ -1093,7 +1093,7 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     });
     assert.match(
       prompt1,
-      /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000200\ntask: acme\/app#88 \[stage:human-gate\] - Fix OAuth redirect race\n---\nAlice: Please merge it now$/
+      /^---\ngtd: channel \| to: Control \| sender: Alice\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000200\ntask: acme\/app#88 \[stage:human-gate\] - Fix OAuth redirect race\n---\nPlease merge it now$/
     );
     assert.equal(prompt1.includes('Anchored Thread:'), false);
     assert.equal(prompt1.includes('Instructions:'), false);
@@ -1126,7 +1126,7 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     });
     assert.match(
       coalesced,
-      /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000300\ntask: acme\/app#88 \[stage:human-gate\]\n---/
+      /^---\ngtd: channel \| to: Control \| sender: Alice\nsub: sub:acme__app:control\nch: C_CTRL_1 \| th: 1700000088\.000100 \| msg: 1700000088\.000300\ntask: acme\/app#88 \[stage:human-gate\]\n---\n\[1\] \(msg=1700000088\.000200\): Msg 1\n\[2\] \(msg=1700000088\.000300\): Msg 2$/
     );
     assert.equal(coalesced.includes('Anchored Thread:'), false);
     assert.equal(coalesced.includes('Instructions:'), false);

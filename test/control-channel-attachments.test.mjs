@@ -641,7 +641,7 @@ test('R1: buildControlChannelPrompt and readControlChannelAttachment handle inli
         ],
       },
     });
-    assert.match(prompt, /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_ENG \| th: 1700000200\.000100\nfiles:\n  - file_id=F_SCR_1 name="error\.png" mime=image\/png size=128 type=image\n---\nAlice: \(attachment only\)$/);
+    assert.match(prompt, /^---\ngtd: channel \| to: Control \| sender: Alice\nsub: sub:acme__app:control\nch: C_ENG \| th: 1700000200\.000100\nfiles:\n  - file_id=F_SCR_1 name="error\.png" mime=image\/png size=128 type=image\n---\n\(attachment only\)$/);
     assert.equal(prompt.includes('Instructions:'), false);
 
     // Persist message in DB
