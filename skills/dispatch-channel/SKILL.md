@@ -5,6 +5,8 @@ description: Read and reply in Control's Slack channel, inspect incoming screens
 
 # Dispatch Channel (Control External Communication)
 
+Agent Rules already define the active request envelope and completion contract for every host. This Skill supplies the channel operations only. Preserve `ref.sub`, `ref.repo`, `ref.channel`, `ref.thread`, and `ref.msg`, send the final answer into the same Control thread, and remember that a host-only reply is incomplete.
+
 Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` when managing Control's external human communication channel (currently Slack, extensible via the provider registry):
 
 - `channel list` (`$GTD channel list [--repo <owner/repo>]`) - Inspect registered providers, masked accounts, Control channel bindings, and sync cursors (scoped to one repository when `--repo` is passed).

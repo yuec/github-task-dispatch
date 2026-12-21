@@ -7,6 +7,8 @@ import {
   isQuotaOrCapacityError,
   resolveActiveHostAdapter,
 } from './hosts/index.mjs';
+import { DELIVERY_DETAILS, trackHostDelivery } from './host-delivery.mjs';
+import { getRememberedRepoLocalPath } from './workspace.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -186,6 +188,18 @@ export async function executeDispatchTarget(
     };
   }
 
+  const prevLog = db.getDispatchByEventKey(effectiveEventKey);
+  if (prevLog?.delivery_id && ['queued', 'started', 'unconfirmed'].includes(prevLog.status)) {
+    return {
+      dispatched: false,
+      status: 'already_processed',
+      detail: prevLog.detail,
+      deliveryId: prevLog.delivery_id,
+      conversationId: prevLog.target_conversation_id,
+      eventKey: effectiveEventKey,
+    };
+  }
+
   // Handle non-ready scheduling outcomes
   if (target.status === 'skipped_leased' || target.status === 'skipped_occupied') {
     return {
@@ -255,7 +269,6 @@ export async function executeDispatchTarget(
   }
 
   // Claim atomically unless already queued_busy or forced retry
-  const prevLog = db.getDispatchByEventKey(effectiveEventKey);
   if (prevLog) {
     const allowedReopen =
       force ||
@@ -275,6 +288,7 @@ export async function executeDispatchTarget(
       effectiveEventKey,
       'claimed',
       {
+        deliveryId: '',
         unit,
         slot,
         routeMode,
@@ -430,36 +444,39 @@ export async function executeDispatchTarget(
   let sentConvId = target.conversationId || '';
   let usedModel = '';
   let sentDetail = '';
+  let delivery;
 
   for (let i = 0; i < modelChain.length; i++) {
     const model = modelChain[i];
     try {
+      const invocation = {
+        prompt, model, env: process.env, execFn: runExec,
+        // A user retry after a confirmed failure needs a new correlation ID.
+        eventKey: prevLog?.delivery_id && prevLog.status === 'failed'
+          ? `${effectiveEventKey}:retry:${prevLog.delivery_id}`
+          : effectiveEventKey,
+        recovering: prevLog?.status === 'claimed' || prevLog?.detail === 'released_on_shutdown',
+      };
       let res;
       if (routeMode === 'ephemeral' || target.isEphemeral) {
         res = await hostAdapter.createSession({
-          prompt,
-          model,
+          ...invocation,
           title: `[${unit}] ${item.repo}#${item.number}`,
-          env: process.env,
-          execFn: runExec,
+          repoPath: cfg?.repos?.find((r) => r.repo === item.repo)?.localPath ||
+            getRememberedRepoLocalPath(db, item.repo),
         });
       } else {
         if (!sentConvId) {
           throw new Error(`Missing conversationId for ${routeMode} dispatch (${unit})`);
         }
-        res = await hostAdapter.sendMessage({
-          conversationId: sentConvId,
-          prompt,
-          model,
-          env: process.env,
-          execFn: runExec,
-        });
+        res = await hostAdapter.sendMessage({ ...invocation, conversationId: sentConvId });
       }
 
       const stdout = String(res?.stdout || '').trim();
       const stderr = String(res?.stderr || '').trim();
       usedModel = model;
-      sentDetail = stdout || stderr || 'sent';
+      if (res?.deliveryId && Object.hasOwn(DELIVERY_DETAILS, res.status)) delivery = res;
+      sentDetail = delivery ? DELIVERY_DETAILS[delivery.status] : stdout || stderr || 'sent';
       if (routeMode === 'ephemeral' || target.isEphemeral) {
         const parsedId = String(res?.sessionId || '').trim() || parseNewConversationId(stdout);
         if (parsedId) sentConvId = parsedId;
@@ -479,7 +496,9 @@ export async function executeDispatchTarget(
   }
 
   if (usedModel) {
-    if (trackOccupancy) {
+    const status = delivery?.status || 'sent';
+    const accepted = status !== 'failed' && status !== 'unconfirmed';
+    if (accepted && trackOccupancy) {
       const ttlMs = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45)) * 60_000;
       const memberId = target.memberId || subscription.id;
       db.acquireOccupancy({
@@ -489,6 +508,7 @@ export async function executeDispatchTarget(
         number: item.number,
         slot,
         conversationId: sentConvId,
+        deliveryId: delivery?.deliveryId,
         unit,
         ttlMs,
         nowMs,
@@ -496,8 +516,9 @@ export async function executeDispatchTarget(
     }
     db.updateDispatchStatus(
       effectiveEventKey,
-      'sent',
+      status,
       {
+        deliveryId: delivery?.deliveryId,
         detail: sentDetail,
         targetConversationId: sentConvId,
         modelUsed: usedModel,
@@ -508,21 +529,25 @@ export async function executeDispatchTarget(
       },
       nowMs
     );
-    db.upsertSubscriptionItem(
-      subscription.id,
-      item.repo,
-      item.number,
-      {
-        pending_dispatch: 1,
-        last_dispatch_action: triggerReason,
-        last_dispatched_at: nowMs,
-        increment_unread: 1,
-      },
-      nowMs
-    );
+    trackHostDelivery(db, delivery);
+    if (accepted) {
+      db.upsertSubscriptionItem(
+        subscription.id,
+        item.repo,
+        item.number,
+        {
+          pending_dispatch: 1,
+          last_dispatch_action: triggerReason,
+          last_dispatched_at: nowMs,
+          increment_unread: 1,
+        },
+        nowMs
+      );
+    }
     return {
-      dispatched: true,
-      status: 'sent',
+      dispatched: accepted,
+      status,
+      ...(delivery ? { deliveryId: delivery.deliveryId, detail: sentDetail } : {}),
       routeMode,
       unit,
       slot,

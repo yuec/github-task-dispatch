@@ -1,6 +1,132 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+
+// A manual stop must survive window changes, even if it happens during startup.
+export function sidecarPaused(dataDir) {
+  return fs.existsSync(path.join(dataDir, 'sidecar.paused'));
+}
+
+export function setSidecarPaused(dataDir, paused) {
+  const marker = path.join(dataDir, 'sidecar.paused');
+  if (!paused) return fs.rmSync(marker, { force: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(marker, '', { mode: 0o600 });
+}
+
+// Native hosts can pause the managed child while their plugin lifecycle is
+// being torn down. Keep this marker separate from the user's manual pause so
+// reloading a host plugin does not overwrite an explicit user choice.
+export function sidecarLifecyclePaused(dataDir) {
+  return fs.existsSync(path.join(dataDir, 'sidecar.lifecycle.paused'));
+}
+
+export function setSidecarLifecyclePaused(dataDir, paused) {
+  const marker = path.join(dataDir, 'sidecar.lifecycle.paused');
+  if (!paused) return fs.rmSync(marker, { force: true });
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(marker, '', { mode: 0o600 });
+}
+
+const MANAGED_SIDECAR_OWNER_DIR = 'sidecar.owners';
+
+function managedSidecarOwnerDir(dataDir) {
+  return path.join(path.resolve(dataDir), MANAGED_SIDECAR_OWNER_DIR);
+}
+
+function writeManagedSidecarOwner(filePath, value) {
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(value), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tempPath, filePath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
+}
+
+/**
+ * Register one live plugin/MCP process as an owner of a panel-managed Sidecar.
+ * Stale owner records are removed so a new plugin process can recover after a
+ * host crash. The returned lease is safe to release more than once.
+ */
+export function registerManagedSidecarOwner(
+  dataDir,
+  { hostId = '', pid = process.pid, startedAt = Date.now(), token = randomUUID(), isPidAliveFn = isProcessAlive } = {}
+) {
+  if (!dataDir || !String(dataDir).trim()) {
+    throw new Error('registerManagedSidecarOwner requires dataDir');
+  }
+  const ownerDir = managedSidecarOwnerDir(dataDir);
+  fs.mkdirSync(ownerDir, { recursive: true, mode: 0o700 });
+  const activeBefore = listManagedSidecarOwners(dataDir, { isPidAliveFn });
+  const safeHost = String(hostId || 'host').trim().replace(/[^a-z0-9._-]/gi, '_') || 'host';
+  const ownerPath = path.join(ownerDir, `${safeHost}-${pid}-${token}.json`);
+  const record = { hostId: String(hostId || '').trim(), pid: Number(pid), startedAt, token };
+  writeManagedSidecarOwner(ownerPath, record);
+  return {
+    ownerPath,
+    token,
+    dataDir: path.resolve(dataDir),
+    hostId: record.hostId,
+    hadActiveOwners: activeBefore.length > 0,
+    activeCount: activeBefore.length + 1,
+  };
+}
+
+/**
+ * Return live owner records and prune records whose process has exited.
+ */
+export function listManagedSidecarOwners(dataDir, { isPidAliveFn = isProcessAlive } = {}) {
+  if (!dataDir || !String(dataDir).trim()) return [];
+  const ownerDir = managedSidecarOwnerDir(dataDir);
+  if (!fs.existsSync(ownerDir)) return [];
+  const owners = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(ownerDir, { withFileTypes: true });
+  } catch {
+    return owners;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const ownerPath = path.join(ownerDir, entry.name);
+    let record = null;
+    try {
+      record = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+    } catch {
+      record = null;
+    }
+    const pid = Number(record?.pid);
+    if (!record || !Number.isInteger(pid) || pid <= 0 || !isPidAliveFn(pid)) {
+      fs.rmSync(ownerPath, { force: true });
+      continue;
+    }
+    owners.push({ ...record, pid, ownerPath });
+  }
+  return owners;
+}
+
+/**
+ * Release an owner lease and report whether this was the last live owner.
+ */
+export function releaseManagedSidecarOwner(lease, { isPidAliveFn = isProcessAlive } = {}) {
+  if (!lease?.ownerPath) return { released: false, lastOwner: false, activeCount: 0 };
+  let released = false;
+  try {
+    const record = JSON.parse(fs.readFileSync(lease.ownerPath, 'utf8'));
+    if (!lease.token || record?.token === lease.token) {
+      fs.rmSync(lease.ownerPath, { force: true });
+      released = true;
+    }
+  } catch {
+    fs.rmSync(lease.ownerPath, { force: true });
+    released = true;
+  }
+  const owners = listManagedSidecarOwners(lease.dataDir, { isPidAliveFn });
+  return { released, lastOwner: owners.length === 0, activeCount: owners.length };
+}
 
 export function isProcessAlive(pid) {
   const n = Number(pid);
@@ -224,12 +350,23 @@ export async function ensureManagedSidecarRunning({
   if (hostId) {
     childEnv.GTD_HOST_ID = String(hostId).trim();
   }
+  if (process.versions?.electron && nodeBin === process.execPath && !childEnv.ELECTRON_RUN_AS_NODE) {
+    childEnv.ELECTRON_RUN_AS_NODE = '1';
+  }
 
   const child = spawnFn(nodeBin, [daemonScript], {
     detached: true,
     stdio: 'ignore',
     env: childEnv,
   });
+  // A failed spawn emits an asynchronous error (e.g. EAGAIN). Surface it
+  // to the caller rather than crashing the MCP process.
+  if (child?.once) {
+    await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('spawn', resolve);
+    });
+  }
   child?.unref?.();
 
   return {
@@ -283,4 +420,23 @@ export function stopManagedSidecar({
     signal,
     dataDir: resolvedDataDir,
   };
+}
+
+export async function waitForManagedSidecarStopped({
+  dataDir,
+  timeoutMs = 5000,
+  intervalMs = 50,
+  isPidAliveFn = isProcessAlive,
+  sleepFn = delay,
+} = {}) {
+  if (!dataDir || !String(dataDir).trim()) return true;
+  const lockPath = path.join(path.resolve(dataDir), 'sidecar.lock');
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  const pollMs = Math.max(10, Number(intervalMs) || 50);
+  while (true) {
+    const holder = readSidecarLockMetadata(lockPath);
+    if (!holder?.pid || !isPidAliveFn(holder.pid)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleepFn(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
 }

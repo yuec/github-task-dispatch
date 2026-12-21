@@ -7,6 +7,7 @@ import {
   buildCoalescedControlChannelPrompt,
   buildControlChannelPrompt,
 } from '../src/shared/channels/channel-engine.mjs';
+import { CONTROL_CHANNEL_REPLY_CONTRACT } from '../src/shared/channels/control-contract.mjs';
 import { slackAdapter } from '../src/shared/channels/adapters/slack-adapter.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
 import { CLI_COMMANDS } from '../src/cli/run-cli.mjs';
@@ -38,7 +39,7 @@ function collectRegisteredToolNames() {
   return names;
 }
 
-test('buildControlChannelPrompt and buildCoalescedControlChannelPrompt stay slim without Instructions boilerplate', () => {
+test('buildControlChannelPrompt and buildCoalescedControlChannelPrompt stay slim without session-rule boilerplate', () => {
   const sub = {
     id: 'sub:acme__app:control',
     repo: 'acme/app',
@@ -69,6 +70,7 @@ test('buildControlChannelPrompt and buildCoalescedControlChannelPrompt stay slim
   assert.equal(single.includes('Instructions:'), false);
   assert.equal(single.includes('Repo: '), false);
   assert.equal(single.includes('\u00b7'), false);
+  assert.equal(single.includes(CONTROL_CHANNEL_REPLY_CONTRACT), false);
   assert.match(single, /^\[GitHub Task Dispatch Channel -> Control\] \(Slack \/ #ctrl-app\) \| Alice/);
   assert.match(single, /\nMessage: Hello Control\n/);
   assert.match(
@@ -319,9 +321,28 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
   assert.equal(rulesContent.includes('$GTD status --repo <owner/repo>'), true);
   assert.equal(rulesContent.includes('$GTD repo list --repo <owner/repo>'), true);
   assert.equal(rulesContent.includes('$GTD channel list --repo <owner/repo>'), true);
+  assert.equal(rulesContent.includes('.gemini/config/plugins/github-task-dispatch'), false);
+  assert.equal(rulesContent.includes('canonical rules are session-scoped'), true);
+  for (const host of ['codex', 'deepseek-harness', 'opencode']) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'adapters', host, 'adapter.json'), 'utf8'));
+    assert.equal(manifest.includeItems.includes('rules'), true, `${host} must bundle canonical Agent Rules`);
+  }
+  const mcpSource = fs.readFileSync(path.join(ROOT, 'src', 'server', 'mcp-server.mjs'), 'utf8');
+  assert.equal(mcpSource.includes('readAgentRules(PLUGIN_ROOT)'), true);
+  assert.equal(mcpSource.includes('CONTROL_CHANNEL_REPLY_CONTRACT'), false);
+  const contractDoc = fs.readFileSync(path.join(ROOT, 'docs', 'control-channel-contract.md'), 'utf8');
+  const channelSkill = skillContents.find((s) => s.skillName === 'dispatch-channel')?.content || '';
+  for (const phrase of [
+    'Control thread',
+    'host-only reply is incomplete',
+    'ref.thread',
+  ]) {
+    assert.equal(rulesContent.includes(phrase), true, `rules/AGENTS.md missing shared contract phrase ${phrase}`);
+    assert.equal(channelSkill.includes(phrase), true, `dispatch-channel skill missing shared contract phrase ${phrase}`);
+    assert.equal(contractDoc.includes(phrase), true, `contract doc missing shared contract phrase ${phrase}`);
+  }
 
   const diagSkill = skillContents.find((s) => s.skillName === 'dispatch-diagnostics')?.content || '';
-  const channelSkill = skillContents.find((s) => s.skillName === 'dispatch-channel')?.content || '';
   const tasksSkill = skillContents.find((s) => s.skillName === 'dispatch-tasks')?.content || '';
   assert.equal(diagSkill.includes('--repo <owner/repo>'), true);
   assert.equal(channelSkill.includes('--repo <owner/repo>'), true);

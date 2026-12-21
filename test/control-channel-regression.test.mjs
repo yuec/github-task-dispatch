@@ -630,8 +630,7 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
   const preloadPath = path.join(envMcp.dir, 'preload.mjs');
   fs.writeFileSync(
     preloadPath,
-    `const orig = globalThis.fetch;
-     globalThis.fetch = async (url, init) => {
+    `globalThis.fetch = async (url) => {
        if (String(url).includes('slack.com/api/auth.test')) {
          return {
            ok: true, status: 200, headers: new Map([['x-oauth-scopes', 'channels:read,files:read']]),
@@ -644,7 +643,13 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
            json: async () => ({ ok: true, url: 'wss://wss-primary.slack.com/link/?ticket=mock' }),
          };
        }
-       return orig(url, init);
+       if (String(url).includes('slack.com/api/bots.info')) {
+         return Response.json({ ok: true, bot: { id: 'B_B', app_id: 'A_TEST' } });
+       }
+       if (String(url).includes('slack.com/api/users.info')) {
+         return Response.json({ ok: true, user: { id: 'U_B' } });
+       }
+       throw new Error('Unexpected test request');
      };`
   );
   const client = startMcpClient({ dataDir: envMcp.dir, preloadPath });
@@ -769,6 +774,7 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
   };
   const pollRuns = [];
   let releaseFirst;
+  const firstPoll = new Promise((resolve) => { releaseFirst = resolve; });
   const runnerRace = createSidecarRunner({
     loadConfigFn: () => cfgRace,
     getDbFn: () => dbRace,
@@ -777,16 +783,21 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
     secretsPath: secretsPathRace,
     socketManager: fakeMgr,
     unrefTimers: true,
+    // Directory and avatar lookups run before polling. Keep their network
+    // latency out of the simulated hello/poll race.
+    fetchFn: async (url) => {
+      const method = new URL(url).pathname.split('/').pop();
+      if (method === 'users.list') return Response.json({ ok: true, members: [] });
+      if (method === 'bots.info') return Response.json({ ok: true, bot: {} });
+      if (method === 'users.info') return Response.json({ ok: true, user: {} });
+      throw new Error('Unexpected test request: ' + method);
+    },
     runTickFn: async () => ({}),
     pollChannelsFn: async (_db, _cfg, opts) => {
       const sub = cfgRace.subscriptions[0];
       const skipped = Boolean(opts.shouldSkipSubscriptionPoll?.(sub, { cursor: '1700000010.000000' }));
       pollRuns.push({ skipped });
-      if (pollRuns.length === 1) {
-        await new Promise((r) => {
-          releaseFirst = r;
-        });
-      }
+      if (pollRuns.length === 1) await firstPoll;
       const res = skipped ? { subscriptionId: sub.id, skipped: true } : { subscriptionId: sub.id, fetchedCount: 0 };
       await opts.onSubscriptionPolled?.(sub, res);
       return [res];
@@ -803,6 +814,7 @@ test('Regression R3 Daemon & Config: boundary clamping, polling->socket->polling
     await waitFor(() => pollRuns.length >= 2);
     assert.equal(pollRuns[1].skipped, false);
   } finally {
+    releaseFirst();
     await runnerRace.stop({ closeDb: false });
     dbRace.close();
     envRace.cleanup();

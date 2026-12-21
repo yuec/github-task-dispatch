@@ -17,7 +17,7 @@ import type {
   TaskEvent,
   TaskItem,
 } from '@/types';
-import { getDispatchStatusMeta } from '@/lib/status';
+import { computeTaskPipelineProgress, getDispatchStatusMeta } from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
 import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
 import { MarkdownContent } from '@/components/MarkdownContent';
@@ -111,6 +111,10 @@ export function TaskSheet({
     setExpandedLogId(null);
   }, [task?.repo, task?.number]);
 
+  const progress = task && computeTaskPipelineProgress(task);
+  const phase = progress && progress.stepIndex && progress.totalSteps
+    ? progress.stageLabel + ' ' + progress.stepIndex + '/' + progress.totalSteps
+    : progress?.stageLabel || '无阶段标签';
   const leaseEntries = Object.entries(task?.active_leases || {});
   const effectiveError = localError || errorMsg;
 
@@ -135,12 +139,12 @@ export function TaskSheet({
           <SheetHeader>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1 space-y-1">
-                <SheetTitle className="flex min-w-0 items-center gap-1.5 leading-snug">
+                <SheetTitle className="flex min-w-0 items-start gap-1.5 leading-snug">
                   <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
-                  <span className="min-w-0 truncate">{task?.title}</span>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{task?.title}</span>
                 </SheetTitle>
                 <SheetDescription>
-                  {task?.repo} | {task?.stage || '无阶段标签'} | {task?.priority || '未分级'}
+                  {task?.repo} | {phase} | {task?.priority || '未分级'}
                 </SheetDescription>
               </div>
 
@@ -250,7 +254,7 @@ export function TaskSheet({
 
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">正文描述</div>
-                      <Card className="max-h-80 overflow-y-auto overflow-x-hidden bg-muted/30 p-3 shadow-none">
+                      <Card className="overflow-x-hidden bg-muted/30 p-3 shadow-none">
                         <MarkdownContent
                           content={task.body || ''}
                           onOpenExternalUrl={onOpenExternalUrl}

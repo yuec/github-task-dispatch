@@ -282,7 +282,8 @@ export function useState(initial) {
       if (rootState) rootState.dirty = true;
     }
   };
-  return [c.hooks[idx], setState];
+  // Match React's stable setter identity across preview renders and effect cleanups.
+  return [c.hooks[idx], useMemo(() => setState, [])];
 }
 
 export function useRef(initial) {
@@ -960,7 +961,10 @@ function extractCssAnimationClasses(cssText) {
 function isSheetContent(el) {
   return (
     el?.props?.['data-stub-content'] === '1' &&
-    String(el?.props?.className || '').includes('fixed inset-y-0 right-0')
+    el.props['data-slot'] === 'sheet-content' &&
+    ['details', 'settings', 'thread'].includes(el.props['data-variant']) &&
+    String(el.props.className).includes('fixed inset-x-0 bottom-') &&
+    !String(el.props.className).includes('h-full')
   );
 }
 
@@ -1004,6 +1008,26 @@ function findInSubtree(node, predicate, out = []) {
   if (predicate(node)) out.push(node);
   for (const c of node.children || []) findInSubtree(c, predicate, out);
   return out;
+}
+
+// Give the mock trigger the same parent geometry as an edge desk in the sidebar.
+function officeBubble(view, match) {
+  const trigger = view.findAll(el => el.tag === 'button' &&
+    el.props?.['aria-pressed'] !== undefined && match(el.props))[0];
+  assert.ok(trigger, 'Expected a bubble preview trigger');
+  const surface = trigger.parent;
+  surface.parentElement = { getBoundingClientRect: () =>
+    ({ width: 90, height: 48, left: 210, top: 340, bottom: 388 }) };
+  surface.closest = selector => ({ getBoundingClientRect: () => selector === '.gtd-office'
+    ? { width: 300, left: 10, right: 310 } : { top: 100, bottom: 660 } });
+  surface.querySelector = () => null;
+  surface.contains = node => node != null && findInSubtree(surface, entry => entry === node).length > 0;
+  surface.props.ref.current = surface;
+  trigger.matches = selector => selector === ':focus-visible';
+  const detail = findInSubtree(surface, el => el.tag === 'button' && el.props?.['aria-haspopup'] === 'dialog');
+  assert.equal(detail.length, 1);
+  assert.equal(findInSubtree(trigger, el => el.tag === 'button').length, 1, 'Buttons must not be nested');
+  return { trigger, surface, detail: detail[0] };
 }
 
 function findSiblingExternalBtn(mainRowBtn) {
@@ -2926,24 +2950,29 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
       'Stale poll response superseded by user mutation must be discarded by stateEpoch guard'
     );
 
-    // 6. Click station task #777 absent from state.tasks -> hydrates via ui_read_task(refresh=true)
-    const station777Btn = mounted.findAll(
-      (el) =>
-        (el.tag === 'button' || el.props?.role === 'button') &&
-        typeof el.props?.onClick === 'function' &&
-        el.props?.['aria-haspopup'] === undefined &&
-        mounted.textOf(el).includes('Station Active #777')
-    )[0];
-    assert.ok(station777Btn);
-    mounted.clickElement(station777Btn);
+    // 6. Only the explicit details action hydrates a task absent from state.tasks.
+    const station777 = () => officeBubble(mounted, p => p['data-job'] === 777);
+    assert.match(mounted.textOf(station777().trigger), /Station Active #777/);
+    assert.equal(station777().detail.props.disabled, true);
+    mounted.clickElement(station777().trigger);
+    await flushMicrotasks();
+    mounted.settle();
+    assert.equal(mounted.findAll(isSheetContent).length, 0);
+    assert.equal(rpcLog.some(c => c.args?.action === 'ui_read_task' && c.args?.params?.number === 777), false);
+    assert.equal(station777().detail.props.disabled, false);
+    assert.equal(mounted.textOf(station777().detail), '详情');
+    mounted.clickElement(station777().detail);
     await flushMicrotasks();
     mounted.settle();
     const read777Call = rpcLog.find(
       (c) => c.args?.action === 'ui_read_task' && c.args?.params?.number === 777
     );
-    assert.ok(read777Call, 'Clicking station task outside tasks[] must call ui_read_task');
+    assert.ok(read777Call, 'Opening details outside tasks[] must call ui_read_task');
+    assert.equal(rpcLog.filter(c => c.args?.action === 'ui_read_task' && c.args?.params?.number === 777).length, 1);
     assert.equal(read777Call.args.params.refresh, true, 'Missing task hydration must pass refresh=true');
     assert.ok(mounted.textOf().includes('HYDRATED_BODY_777'));
+    assert.equal(mounted.findAll(isSheetContent).length, 1);
+    assert.equal(mounted.findAll(isSheetContent)[0].props['data-variant'], 'details');
 
     const closeTaskSheetBtn = mounted.findAll(
       (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
@@ -2952,18 +2981,19 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
 
     // 7. Open Worker Pool drawer -> ExternalLink on #101 calls ui_open_external_url without closing drawer;
     //    clicking #101 opens TaskSheet (hiding Worker Pool drawer, zero double overlay), closing TaskSheet restores Worker Pool drawer
-    const workerPoolBtn = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        !el.props?.disabled &&
-        mounted.textOf(el).includes('Worker Pool')
-    )[0];
-    assert.ok(workerPoolBtn, 'Worker Pool with 1 pending task must be clickable');
-    assert.ok(mounted.textOf(workerPoolBtn).includes('1 待办'));
-    mounted.clickElement(workerPoolBtn);
+    const workerPool = () => officeBubble(mounted, p => p['aria-label']?.includes('Worker Pool 共享'));
+    assert.ok(!workerPool().trigger.props.disabled, 'Worker Pool with 1 pending task must be clickable');
+    assert.match(mounted.textOf(workerPool().trigger), /Worker Pool.*1 待办/);
+    mounted.clickElement(workerPool().trigger);
+    assert.equal(mounted.findAll(isSheetContent).length, 0);
+    assert.equal(mounted.textOf(workerPool().detail), '队列详情');
+    assert.equal(workerPool().detail.props.disabled, false);
+    mounted.clickElement(workerPool().detail);
     assert.equal(mounted.findAll(isSheetContent).length, 1);
 
-    const row101Btn = mounted.findAll(
+    // The queue preview also names this task. Verify the actual row inside the drawer.
+    const row101Btn = findInSubtree(
+      mounted.findAll(isSheetContent)[0],
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Poll Visible Task')
     )[0];
     assert.ok(row101Btn);
@@ -4735,6 +4765,219 @@ test('Workstation 14: Issue #38 idle slacking pixel characters (xs, 6 distinct a
 
     mountedView.unmount();
   } finally {
+    env.cleanup();
+  }
+});
+
+test('Team desks keep member order and route busy, idle, unbound and disabled seats without dispatching', async () => {
+  const env = makeTempEnv('gtd-office-');
+  const browser = setupMockBrowserEnv();
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subscriptions = makeFactorySubs(repo);
+    const [control, planner, sensor, pool, judge] = subscriptions;
+    Object.assign(planner, { routeMode: 'per-role', conversationId: '' });
+    Object.assign(pool.poolMembers[1], { windowMode: 'bound', conversationId: '' });
+    judge.enabled = false;
+    const tasks = [
+      makeTask(repo, 11, { stage: 'stage:work' }),
+      makeTask(repo, 12, { stage: 'stage:blocked' }),
+      makeTask(repo, 13, { stage: 'stage:work' }),
+    ];
+    const calls = [];
+    const officeActions = {
+      scene: false,
+      onToggleScene: () => calls.push('scene'),
+      onOpenBindDialog: t => calls.push([t.subscriptionId, t.memberId]),
+      onOpenRoleDetail: s => calls.push(s.id),
+    };
+    const props = {
+      repo, tasks, subscriptions, officeActions,
+      occupancies: [{
+        subscription_id: pool.id, member_id: 'worker-a', unit: 'Worker-A',
+        repo, number: 11, slot: 'default', status: 'busy', acquired_at: Date.now(),
+      }],
+      onInspectTask: t => calls.push(t.number),
+      onSyncNow: () => assert.fail('Navigation must not start a sync'),
+    };
+    const view = ui.__mount(
+      p => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)), props
+    );
+    const desks = () => view.findAll(el => el.tag === 'button' && el.props['data-desk']);
+    const button = text => view.findAll(el => el.tag === 'button' && view.textOf(el).includes(text))[0];
+    const ids = [control.id, planner.id, sensor.id, 'worker-a', 'worker-b', judge.id];
+    assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
+    assert.deepEqual(desks().map(el => el.props['data-status']),
+      ['idle', 'unbound', 'idle', 'busy', 'unbound', 'disabled']);
+    assert.match(view.textOf(button('团队工位')), /1 忙碌.*2 空闲.*2 待绑定.*1 已停用/);
+    const deskMotions = () => view.findAll(el => el.props?.className === 'gtd-office-person')
+      .map(el => el.props['data-motion']);
+    assert.deepEqual(deskMotions(), ['0-idle', undefined, '2-idle', '3-busy', undefined, undefined]);
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-roster').length, 1);
+    assert.equal(view.textOf().includes('角色待办'), false);
+    const job = () => officeBubble(view, p => p['data-job'] === 11);
+    const queue = () => officeBubble(view, p => p['aria-label']?.includes('Worker Pool 共享'));
+    const enter = (bubble, pointerType = 'mouse') => {
+      const { surface } = bubble();
+      surface.props.onPointerEnter({ pointerType, currentTarget: surface });
+      view.settle();
+    };
+    const leave = bubble => {
+      const { surface } = bubble();
+      surface.props.onPointerLeave({ currentTarget: surface });
+      view.settle();
+    };
+    const focusJob = () => {
+      const { trigger } = job();
+      trigger.props.onFocus({ currentTarget: trigger });
+      view.settle();
+    };
+    assert.match(job().trigger.props['aria-label'], /Worker-A.*#11.*实施.*4\/6/);
+    assert.equal(findInSubtree(job().trigger, el => el.props?.['data-step'] === 'active').length, 1);
+    assert.equal(job().trigger.props['aria-haspopup'], undefined);
+    enter(job, 'touch');
+    assert.equal(job().trigger.props['aria-expanded'], false);
+    assert.equal(job().detail.props.disabled, true);
+    view.clickElement(job().trigger);
+    assert.equal(job().trigger.props['aria-pressed'], true, 'A tap pins the preview');
+    leave(job);
+    enter(queue);
+    assert.equal(queue().trigger.props['aria-expanded'], false, 'Passing another desk must not steal a pinned preview');
+    assert.equal(job().trigger.props['aria-expanded'], true);
+    view.clickElement(job().trigger);
+    assert.equal(job().trigger.props['aria-expanded'], false);
+    assert.equal(view.findAll(isSheetContent).length, 0);
+    assert.deepEqual(calls, [], 'Tapping the bubble never opens a sheet');
+    enter(job);
+    assert.equal(job().trigger.props['aria-expanded'], true);
+    assert.match(view.textOf(job().surface), /Task #11.*Worker-A.*已耗时/);
+    assert.equal(view.findAll(el => el.props?.['data-job'] === 11).length, 1);
+    assert.equal(view.textOf().includes('点击查看任务'), false);
+    assert.equal(210 + job().surface.props.style.left + job().surface.props.style.width, 310);
+    assert.deepEqual(calls, [], 'Hovering does not open a sheet or start a request');
+    assert.equal(job().detail.props.disabled, false);
+    assert.equal(view.textOf(job().detail), '详情');
+    view.clickElement(job().detail);
+    assert.deepEqual(calls.splice(0), [11]);
+    assert.equal(job().trigger.props['aria-expanded'], false);
+    assert.equal(job().detail.props.disabled, true);
+    focusJob();
+    assert.equal(job().trigger.props['aria-expanded'], true);
+    const { surface, detail } = job();
+    surface.props.onBlur({ currentTarget: surface, relatedTarget: detail });
+    browser.document.emit('pointerdown', { target: detail });
+    view.settle();
+    assert.equal(job().trigger.props['aria-expanded'], true, 'Tab can reach details without losing the preview');
+    enter(queue);
+    assert.equal(job().trigger.props['aria-expanded'], false, 'Only one job may remain expanded after focus returns');
+    assert.equal(queue().trigger.props['aria-expanded'], true);
+    leave(queue);
+    assert.equal(queue().trigger.props['aria-expanded'], false);
+    focusJob();
+    assert.equal(job().trigger.props['aria-expanded'], true);
+    browser.document.emit('keydown', { key: 'Escape' });
+    view.settle();
+    assert.equal(job().trigger.props['aria-expanded'], false);
+    enter(job);
+    view.clickElement(job().trigger);
+    leave(job);
+    assert.equal(job().trigger.props['aria-pressed'], true);
+    browser.document.emit('pointerdown', { target: {} });
+    view.settle();
+    assert.equal(job().trigger.props['aria-expanded'], false);
+    assert.equal(view.findAll(el => el.props?.['aria-pressed'] !== undefined &&
+      el.props?.['aria-label']?.includes('Worker Pool 共享')).length, 1);
+    const pending = () => officeBubble(view, p => p['aria-label']?.includes('1 阻塞'));
+    view.clickElement(pending().trigger);
+    assert.equal(view.textOf(pending().detail), '详情');
+    assert.deepEqual(calls, []);
+    view.clickElement(pending().detail);
+    assert.deepEqual(calls.splice(0), [12]);
+    const rollup = () => view.findAll(el => el.tag === 'button' && /^(执行中|待办|阻塞|未分配) \d+ 项$/.test(el.props?.['aria-label']));
+    assert.deepEqual(rollup().map(el => el.props['aria-label']), ['执行中 1 项', '待办 1 项', '阻塞 1 项', '未分配 0 项']);
+    view.clickElement(rollup()[1]);
+    assert.equal(rollup()[1].props['aria-expanded'], true);
+    assert.ok(button('Task #13'));
+    view.clickElement(rollup()[1]);
+    assert.equal(rollup()[1].props['aria-expanded'], false);
+    assert.match(desks()[3].props['aria-label'], /Worker-A.*#11/);
+    view.clickElement(desks()[3]);
+    view.clickElement(desks()[4]);
+    view.clickElement(desks()[1]);
+    view.clickElement(desks()[2]);
+    view.clickElement(desks()[5]);
+    view.clickElement(button('1 项阻塞'));
+    view.clickElement(button('办公室'));
+    assert.deepEqual(calls, [11, [pool.id, 'worker-b'], [planner.id, ''], sensor.id, judge.id, 12, 'scene']);
+    view.update({ ...props, officeActions: { ...officeActions, scene: true } });
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-room').length, 1);
+    assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
+    view.clickElement(desks()[0]);
+    assert.match(view.textOf(view.findAll(isSheetContent)[0]), /Task #12/);
+    assert.match(view.textOf(view.findAll(isSheetContent)[0]), /1 阻塞/);
+    view.clickElement(view.findAll(el => el.props?.['aria-label'] === '关闭')[0]);
+    view.clickElement(button('团队工位'));
+    assert.equal(desks().length, 0);
+    assert.ok(button('Task #11') && button('1 项阻塞') && button('Worker Pool'));
+    view.clickElement(button('团队工位'));
+    view.update({ ...props, occupancies: [] });
+    assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
+    assert.equal(desks()[3].props['data-status'], 'idle');
+    assert.deepEqual(deskMotions(), ['0-idle', undefined, '2-idle', '3-idle', undefined, undefined]);
+    view.unmount();
+  } finally {
+    browser.restore();
+    env.cleanup();
+  }
+});
+
+test('Team desks reveal large teams, search pending tasks directly and review multiple blocked tasks', async () => {
+  const env = makeTempEnv('gtd-office-search-');
+  const browser = setupMockBrowserEnv();
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subscriptions = [...makeFactorySubs(repo), makeSub(repo, 'Extra', 'custom', { enabled: false })];
+    const tasks = [
+      makeTask(repo, 21, { title: 'Find this spec', stage: 'stage:spec' }),
+      makeTask(repo, 22, { title: 'Review access', stage: 'stage:human-gate' }),
+      makeTask(repo, 23, { title: 'Waiting for approval', stage: 'stage:blocked' }),
+    ];
+    const opened = [];
+    const props = {
+      repo, tasks, subscriptions,
+      officeActions: { scene: false, onToggleScene() {}, onOpenBindDialog() {}, onOpenRoleDetail() {} },
+      onInspectTask: item => opened.push(item.number),
+      onSyncNow: () => assert.fail('Resetting filters must not start a sync'),
+    };
+    const view = ui.__mount(
+      p => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, p)), props
+    );
+    const desks = () => view.findAll(el => el.tag === 'button' && el.props['data-desk']);
+    const button = text => view.findAll(el => el.tag === 'button' && view.textOf(el).includes(text))[0];
+    assert.equal(desks().length, 6);
+    view.clickElement(button('再看 1 个工位'));
+    assert.equal(desks().length, 7);
+    view.clickElement(button('仅显示前 6 个工位'));
+    assert.equal(desks().length, 6);
+    view.clickElement(view.findAll(el => el.props?.['aria-label'] === '搜索任务')[0]);
+    const input = () => view.findAll(el => el.tag === 'input')[0];
+    view.changeValue(input(), '#21');
+    assert.equal(desks().length, 0);
+    assert.ok(button('Find this spec'));
+    view.clickElement(button('Find this spec'));
+    assert.deepEqual(opened, [21]);
+    view.changeValue(input(), 'missing title');
+    view.clickElement(button('清除筛选'));
+    assert.equal(desks().length, 6);
+    view.clickElement(button('2 项阻塞'));
+    assert.equal(button('阶段列表').props['aria-pressed'], true);
+    assert.ok(button('Review access') && button('Waiting for approval'));
+    assert.equal(button('Find this spec'), undefined);
+    view.unmount();
+  } finally {
+    browser.restore();
     env.cleanup();
   }
 });

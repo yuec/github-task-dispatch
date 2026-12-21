@@ -338,7 +338,7 @@ export function RepoSettingsDialog({
 
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent className="flex max-h-[85vh] max-w-md flex-col">
+      <DialogContent className="max-w-md">
         <DialogHeader>
           <DialogTitle>仓库设置</DialogTitle>
           <DialogDescription className="font-mono">{repoConfig.repo}</DialogDescription>

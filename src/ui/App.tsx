@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, MessageSquare, RefreshCw, X } from 'lucide-react';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import {
   App as McpExtApp,
   applyDocumentTheme,
@@ -48,13 +48,11 @@ import { TasksView } from '@/components/TasksView';
 import { TeamSheet } from '@/components/TeamSheet';
 import { WindowBindDialog } from '@/components/WindowBindDialog';
 import { Alert, AlertDescription } from '@/components/ui/alert';
-import { Badge } from '@/components/ui/badge';
+import { BossDesk } from '@/components/BossDesk';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/toaster';
-import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 declare const __GTD_VERSION__: string;
 
@@ -132,7 +130,8 @@ export function App() {
   }, []);
 
   // Main view tabs & Slack thread navigation
-  const [mainTab, setMainTab] = React.useState<'tasks' | 'messages'>('tasks');
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [officeScene, setOfficeScene] = React.useState(true);
   const [requestedThread, setRequestedThread] = React.useState<{
     subscriptionId: string;
     channelId: string;
@@ -172,6 +171,13 @@ export function App() {
   const taskReadReqIdRef = React.useRef(0);
   const inspectedTaskKeyRef = React.useRef<{ repo: string; number: number } | null>(null);
   inspectedTaskKeyRef.current = inspectedTaskKey;
+  const paneClaimInFlightRef = React.useRef(false);
+  const paneClaimRetryAtRef = React.useRef(0);
+  const paneFinalizeRef = React.useRef<{
+    eventKey: string;
+    success: boolean;
+    detail: string;
+  } | null>(null);
 
   const callUiTool = React.useCallback(async (name: string, args: Record<string, any> = {}) => {
     const app = appRef.current;
@@ -332,8 +338,9 @@ export function App() {
         mergedNext,
         resetActiveRepo ? '' : activeRepoRef.current
       );
-      activeRepoRef.current = resolvedRepo;
-      setActiveRepo(resolvedRepo);
+      const effectiveRepo = resolvedRepo;
+      activeRepoRef.current = effectiveRepo;
+      setActiveRepo(effectiveRepo);
 
       const focus = mergedNext.initialFocus;
       if (!focus || (!focus.view && !focus.subscriptionId)) {
@@ -701,9 +708,8 @@ export function App() {
       const msg = err?.message || '拉取 GitHub 仓库列表失败';
       setGhReposError(msg);
       setGhReposStatus('error');
-      toast({ variant: 'destructive', title: '无法拉取仓库列表', description: msg });
     }
-  }, [callUiTool, toast]);
+  }, [callUiTool]);
 
   const repos = state?.config.repos || [];
   const hasRepos = repos.length > 0;
@@ -750,7 +756,131 @@ export function App() {
 
   const showConnectView = Boolean(thisWindow.convId) && (!activeRepo || changingRepo);
   const showRepoWorkspace = Boolean(activeRepo) && !changingRepo;
+  const isNativeSidebar = state?.hostInfo?.capabilities?.uiSurface === 'native-sidebar';
   const shouldLivePoll = Boolean(state) && showRepoWorkspace && !bindingWait && !identifyWait;
+
+  const claimPendingPaneDispatch = React.useCallback(async () => {
+    if (paneClaimInFlightRef.current) return;
+    if (Date.now() < paneClaimRetryAtRef.current) return;
+    const currentState = stateRef.current;
+    const repo = activeRepoRef.current;
+    const conversationId = verifiedConvIdRef.current;
+    const app = appRef.current;
+    if (
+      !currentState ||
+      !repo ||
+      !conversationId ||
+      currentState.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      !currentState.pendingPaneCount ||
+      !app ||
+      !canMessageConversation
+    ) {
+      return;
+    }
+
+    paneClaimInFlightRef.current = true;
+    try {
+      const pendingFinalize = paneFinalizeRef.current;
+      if (pendingFinalize) {
+        const finalized = await callUiTool('ui_complete_pending_dispatch', pendingFinalize);
+        if (finalized?.ok || finalized?.status === 'pending_pane') {
+          paneFinalizeRef.current = null;
+        } else {
+          paneClaimRetryAtRef.current = Date.now() + 5000;
+          return;
+        }
+      }
+
+      const claimed = await callUiTool('ui_claim_pending_dispatch', { repo });
+      const dispatch = claimed?.dispatches?.[0];
+      if (!dispatch?.eventKey || !dispatch.prompt) return;
+
+      let success = false;
+      let detail = 'DeepSeek 侧栏已注入当前会话';
+      try {
+        const sendRes = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: String(dispatch.prompt) }],
+        });
+        success = !sendRes?.isError;
+        if (!success) detail = 'DeepSeek 宿主拒绝了侧栏消息';
+      } catch (err: any) {
+        detail = String(err?.message || err || 'DeepSeek 侧栏消息注入失败').trim();
+      }
+
+      const finalize = {
+        eventKey: String(dispatch.eventKey),
+        success,
+        detail,
+      };
+      paneFinalizeRef.current = finalize;
+      try {
+        const completed = await callUiTool('ui_complete_pending_dispatch', finalize);
+        if (completed?.ok || completed?.status === 'pending_pane') {
+          paneFinalizeRef.current = null;
+        }
+      } catch {
+        // Keep the claim for the next heartbeat. The server reclaims stale claims safely.
+      }
+      if (!success) paneClaimRetryAtRef.current = Date.now() + 5000;
+    } catch {
+      paneClaimRetryAtRef.current = Date.now() + 5000;
+    } finally {
+      paneClaimInFlightRef.current = false;
+    }
+  }, [callUiTool, canMessageConversation]);
+
+  // Keep the pull-only host pane alive independently from the regular board refresh.
+  React.useEffect(() => {
+    if (!state || state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only') return;
+    let cancelled = false;
+    const beat = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      try {
+        await callUiTool('ui_heartbeat', { repo: activeRepoRef.current || undefined });
+      } catch {
+        // A transient heartbeat failure must not interrupt the board.
+      }
+    };
+    void beat();
+    const interval = setInterval(() => void beat(), 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [state?.hostInfo?.capabilities?.dispatchTransport, callUiTool]);
+
+  // Pull one pending dispatch at a time and inject it into the active DeepSeek conversation.
+  React.useEffect(() => {
+    if (
+      !state ||
+      !showRepoWorkspace ||
+      state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      !thisWindow.convId ||
+      !activeRepo
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      await claimPendingPaneDispatch();
+    };
+    void tick();
+    const interval = setInterval(() => void tick(), 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [
+    Boolean(state),
+    state?.hostInfo?.capabilities?.dispatchTransport,
+    Boolean(state?.pendingPaneCount),
+    showRepoWorkspace,
+    activeRepo,
+    thisWindow.convId,
+    claimPendingPaneDispatch,
+  ]);
 
   // Lightweight 4s workspace polling (pauses when page is hidden, refreshes immediately on visible)
   React.useEffect(() => {
@@ -831,7 +961,7 @@ export function App() {
       setBindPaneUnavailable(false);
       setRequestedThread(null);
       setFactoryInitRepo('');
-      setMainTab('tasks');
+      setHistoryOpen(false);
     }
   }, [activeRepo]);
 
@@ -866,6 +996,9 @@ export function App() {
     () =>
       activeSubs.filter((s) =>
         Boolean(s.humanChannel?.enabled && s.humanChannel?.provider && s.humanChannel?.accountId)
+      ).sort((a, b) =>
+        Number(Boolean(b.humanChannel?.channelId)) - Number(Boolean(a.humanChannel?.channelId)) ||
+        Number(b.role === 'control') - Number(a.role === 'control')
       ),
     [activeSubs]
   );
@@ -886,10 +1019,10 @@ export function App() {
   );
 
   React.useEffect(() => {
-    if (activeChannelSubs.length === 0 && mainTab === 'messages') {
-      setMainTab('tasks');
+    if (activeChannelSubs.length === 0 && historyOpen) {
+      setHistoryOpen(false);
     }
-  }, [activeChannelSubs.length, mainTab]);
+  }, [activeChannelSubs.length, historyOpen]);
 
   const detailSub = React.useMemo(() => {
     if (newRoleDraft) return newRoleDraft;
@@ -1140,6 +1273,8 @@ export function App() {
           memberId: target.memberId,
           windowMode,
           conversationId: conversationId || undefined,
+          model: target.model || undefined,
+          fallbackModels: target.fallbackModels,
         });
         if (res?.state) applyNextState(res.state as AppState);
         setBindTarget(null);
@@ -1262,6 +1397,10 @@ export function App() {
             '`action="bind"`',
             `\`subscriptionId=${JSON.stringify(target.subscriptionId)}\``,
             ...(target.memberId ? [`\`memberId=${JSON.stringify(target.memberId)}\``] : []),
+            ...(target.model ? [`\`model=${JSON.stringify(target.model)}\``] : []),
+            ...(target.fallbackModels?.length
+              ? [`\`fallbackModels=${JSON.stringify(target.fallbackModels)}\``]
+              : []),
             `\`nonce=${JSON.stringify(nonce)}\``,
           ].join(', ');
           const handshakeText = [
@@ -1606,13 +1745,15 @@ export function App() {
                   ? '派发已跳过'
                   : st === 'failed'
                     ? '手动派发失败'
-                    : '未触发派发';
+                    : st === 'unconfirmed'
+                      ? '请检查原对话'
+                      : '未触发派发';
           setDispatchError(detail);
           toast({ variant: 'destructive', title, description: detail });
           return false;
         }
 
-        toast({ title: '已触发手动派发', description: `#${inspectedTask.number}` });
+        toast({ title: tr?.deliveryId ? tr.detail : '已触发手动派发', description: `#${inspectedTask.number}` });
         return true;
       } catch (err: any) {
         const msg = err?.message || '派发任务失败';
@@ -1746,7 +1887,7 @@ export function App() {
           setErrorMsg(String(errDesc));
           toast({
             variant: 'destructive',
-            title: '重试投递失败',
+            title: dr?.lastDispatchResult?.status === 'unconfirmed' ? '投递结果待确认' : '重试投递失败',
             description: String(errDesc),
           });
         } else if (
@@ -1778,16 +1919,25 @@ export function App() {
     [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
+  const canStartSidecar =
+    state?.hostInfo?.capabilities?.sidecarControl === 'panel-managed' &&
+    state.hostInfo.capabilities.sidecarHost === 'managed-child' &&
+    !state.sidecar.running && state.sidecar.status !== 'unresponsive';
+  const sidecarStarting = canStartSidecar && state.sidecar.status === 'starting';
+  const sidecarPaused = canStartSidecar && state.sidecar.status === 'paused';
+  const sidecarOptional = canStartSidecar && !state.config.dispatchEnabled;
+
   const handleCheckHealth = React.useCallback(async () => {
     setCheckingHealth(true);
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_check_health');
+      const res = await callUiTool('ui_check_health', canStartSidecar ? { startSidecar: true } : {});
       if (res?.state) applyNextState(res.state as AppState);
       const sidecarOk = Boolean(res?.sidecar?.running ?? res?.state?.sidecar?.running);
       const authOk = Boolean(res?.auth?.ok ?? res?.state?.auth?.ok);
+      if (authOk && showConnectView && ghReposStatus === 'error') void refreshGithubRepos();
       if (sidecarOk && authOk) {
-        toast('运行状态正常');
+        toast(canStartSidecar ? 'Sidecar 已启动' : '运行状态正常');
       } else if (!sidecarOk) {
         toast({
           variant: 'destructive',
@@ -1797,7 +1947,7 @@ export function App() {
       } else {
         toast({
           variant: 'destructive',
-          title: 'GitHub CLI 仍未登录',
+          title: 'GitHub 连接检查失败',
           description: res?.auth?.error || '请先执行 gh auth login',
         });
       }
@@ -1808,7 +1958,7 @@ export function App() {
     } finally {
       setCheckingHealth(false);
     }
-  }, [callUiTool, applyNextState, toast]);
+  }, [callUiTool, applyNextState, canStartSidecar, showConnectView, ghReposStatus, refreshGithubRepos, toast]);
 
   const handleDismissChannelInbox = React.useCallback(
     async (id: number) => {
@@ -1835,21 +1985,45 @@ export function App() {
     return '';
   };
 
+  const openRoleDetail = (sub: SubscriptionConfig) => {
+    setNewRoleDraft(null);
+    setDetailSubId(sub.id);
+    setDetailTab('overview');
+  };
+  const openBindDialog = (target: BindWindowTarget) => {
+    setBindPaneUnavailable(false);
+    setBindTarget(target);
+  };
+  const officeActions = {
+    scene: officeScene,
+    onToggleScene: () => setOfficeScene(value => !value),
+    onOpenRoleDetail: openRoleDetail,
+    onOpenBindDialog: openBindDialog,
+  };
+
   // Activity alert badge count (only actionable channel inbox issues, not normal occupancies)
   const alertCount = activeInboxItems.filter(
-    (item) => item.status === 'failed' || item.status === 'waiting_target'
+    (item) => ['failed', 'waiting_target', 'blocked_hop_limit', 'unconfirmed'].includes(item.status)
   ).length;
   const setupProgress = computeSetupProgress(
     activeSubs,
     Boolean(state?.config.dispatchEnabled),
     bindingWait
   );
-  const healthIssue =
-    state && (!state.sidecar.running || !state.auth.ok)
-      ? !state.sidecar.running
-        ? 'Sidecar 未运行，自动派发暂不可用'
-        : state.auth.error || 'GitHub CLI 未登录，请先执行 gh auth login'
-      : '';
+  function healthMessage() {
+    if (!state) return '';
+    if (sidecarStarting) return '正在启动 Sidecar…';
+    if (sidecarPaused) return 'Sidecar 已手动停止，自动恢复已暂停';
+    if (sidecarOptional) return 'Sidecar 未运行，仍可手动操作';
+    if (state.sidecar.status === 'unresponsive') return 'Sidecar 进程仍在，暂未收到心跳';
+    if (!state.sidecar.running) {
+      return state.sidecar.status === 'retrying'
+        ? 'Sidecar 暂未就绪，将自动重试'
+        : 'Sidecar 未运行，自动派发暂不可用';
+    }
+    return state.auth.ok ? '' : state.auth.error || 'GitHub CLI 登录状态待检查';
+  }
+  const healthIssue = healthMessage();
 
   // Initial loading / error screen
   if (!state) {
@@ -1922,36 +2096,35 @@ export function App() {
           onIdentify={() => void startIdentifyWindow()}
           onSwitchRole={handleSwitchThisWindowRole}
           onUnbind={handleUnbind}
-          onOpenRoleDetail={(sub) => {
-            setNewRoleDraft(null);
-            setDetailSubId(sub.id);
-            setDetailTab('overview');
-          }}
+          onOpenRoleDetail={openRoleDetail}
           onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
 
       {healthIssue && (
-        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
-          <div className="flex min-w-0 flex-1 items-start gap-1.5">
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 break-words leading-snug" title={healthIssue}>
-              {healthIssue}
-            </span>
-          </div>
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={checkingHealth}
-            onClick={() => void handleCheckHealth()}
-            className="shrink-0 border-destructive/30 bg-background/80 text-destructive hover:bg-background"
-          >
-            <RefreshCw className={`h-3 w-3 ${checkingHealth ? 'animate-spin' : ''}`} />
-            <span>{checkingHealth ? '检查中...' : '重新检查'}</span>
-          </Button>
-        </div>
+        <Alert
+          variant={sidecarOptional || sidecarStarting || sidecarPaused ? 'default' : 'destructive'}
+          className="shrink-0 items-center gap-1.5 rounded-none border-x-0 border-t-0 py-1.5"
+        >
+          {sidecarStarting ? <RefreshCw className="animate-spin" /> : <AlertCircle />}
+          <span className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]" title={healthIssue}>
+            {healthIssue}
+          </span>
+          {!sidecarStarting && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={checkingHealth}
+              onClick={() => void handleCheckHealth()}
+              className="shrink-0"
+            >
+              <RefreshCw className={`h-3 w-3 ${checkingHealth ? 'animate-spin' : ''}`} />
+              <span>{checkingHealth ? '检查中...' : canStartSidecar ? '启动 Sidecar' : '重新检查'}</span>
+            </Button>
+          )}
+        </Alert>
       )}
 
       {errorMsg && showRepoWorkspace && (
@@ -2018,15 +2191,12 @@ export function App() {
           onBindMember={(sub, member) =>
             void startBindCurrentHandshake(buildMemberBindTarget(sub, member))
           }
-          onOpenBindDialog={(target) => {
-            setBindPaneUnavailable(false);
-            setBindTarget(target);
-          }}
+          onOpenBindDialog={openBindDialog}
         />
       )}
 
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!showRepoWorkspace && !thisWindow.convId ? (
+        {!showRepoWorkspace && !thisWindow.convId && !isNativeSidebar ? (
           <SessionGateView
             mode={canMessageConversation ? 'needs_identify' : 'global_isolated'}
             identifying={Boolean(identifyWait)}
@@ -2115,98 +2285,50 @@ export function App() {
               />
             </div>
           </div>
-        ) : activeChannelSubs.length > 0 ? (
-          <Tabs
-            value={mainTab}
-            onValueChange={(v) => setMainTab(v as 'tasks' | 'messages')}
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            <div className="flex shrink-0 items-center border-b border-border bg-background px-3 py-1.5">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="tasks" className="gap-1.5 text-xs">
-                  <span>任务</span>
-                  <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                    {activeTasks.length}
-                  </Badge>
-                </TabsTrigger>
-                <TabsTrigger value="messages" className="gap-1.5 text-xs">
-                  <MessageSquare className="h-3 w-3" />
-                  <span>消息</span>
-                  {(() => {
-                    const inboxCount = activeInboxItems.length;
-                    if (inboxCount <= 0) return null;
-                    const hasInboxFailure = activeInboxItems.some(
-                      (i) => i.status === 'failed' || i.status === 'blocked_hop_limit'
-                    );
-                    const hasInboxAttention = activeInboxItems.some(
-                      (i) =>
-                        i.status === 'failed' ||
-                        i.status === 'waiting_target' ||
-                        i.status === 'blocked_hop_limit'
-                    );
-                    return (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Badge
-                            variant={
-                              hasInboxFailure
-                                ? 'destructive'
-                                : hasInboxAttention
-                                  ? 'warning'
-                                  : 'info'
-                            }
-                            className="h-4 px-1.5 text-[10px]"
-                          >
-                            {hasInboxAttention
-                              ? `${inboxCount} 待处理`
-                              : `${inboxCount} 队列中`}
-                          </Badge>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          入站指令队列中有 {inboxCount} 条消息待派发或处理（非未读聊天数）
-                        </TooltipContent>
-                      </Tooltip>
-                    );
-                  })()}
-                </TabsTrigger>
-              </TabsList>
+        ) : (
+          <>
+            <div
+              className={historyOpen ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+              hidden={historyOpen}
+            >
+              {activeChannelSubs.length > 0 && (
+                <BossDesk
+                  subscription={activeChannelSubs[0]}
+                  preview={state.channelPreview}
+                  inbox={activeInboxItems}
+                  onOpen={() => activeChannelSubs[0].humanChannel?.channelId
+                    ? setHistoryOpen(true)
+                    : openHumanChannel(activeChannelSubs[0].id, 'channel')}
+                />
+              )}
+              <div data-board-scroll="" className="min-h-0 flex-1 overflow-y-auto">
+                <TasksView
+                  officeActions={officeActions}
+                  onOpenMessages={activeChannelSubs.length ? () => setHistoryOpen(true) : undefined}
+                  onOpenActivity={() => setActivitySheetOpen(true)}
+                  key={activeRepo}
+                  repo={activeRepo}
+                  tasks={activeTasks}
+                  subscriptions={activeSubs}
+                  occupancies={activeOccupancies}
+                  dispatchLogs={activeDispatchLogs}
+                  inboxItems={activeInboxItems}
+                  syncStates={state.syncStates}
+                  sidecar={state.sidecar}
+                  channelCursors={state.channelCursors}
+                  channelRuntimeStatus={state.channelRuntimeStatus}
+                  channelAccountAvatars={state.channelAccountAvatars || {}}
+                  agentStates={extractRepoAgentStates(state, activeRepo)}
+                  syncSummary={extractRepoSyncSummary(state, activeRepo)}
+                  taskSheetOpen={Boolean(inspectedTask)}
+                  onInspectTask={(t) => void loadTaskDetails(t, false)}
+                  onOpenTaskByNumber={openTaskByRepoAndNumber}
+                  onOpenExternalUrl={openExternalUrl}
+                  onSyncNow={() => void handleSyncNow()}
+                />
+              </div>
             </div>
-
-            <TabsContent
-              value="tasks"
-              forceMount
-              hidden={mainTab !== 'tasks'}
-              className={
-                mainTab === 'tasks' ? 'mt-0 min-h-0 flex-1 overflow-y-auto' : 'mt-0 hidden'
-              }
-            >
-              <TasksView
-                key={activeRepo}
-                repo={activeRepo}
-                tasks={activeTasks}
-                subscriptions={activeSubs}
-                occupancies={activeOccupancies}
-                dispatchLogs={activeDispatchLogs}
-                inboxItems={activeInboxItems}
-                syncStates={state.syncStates}
-                sidecar={state.sidecar}
-                channelCursors={state.channelCursors}
-                channelRuntimeStatus={state.channelRuntimeStatus}
-                channelAccountAvatars={state.channelAccountAvatars || {}}
-                agentStates={extractRepoAgentStates(state, activeRepo)}
-                syncSummary={extractRepoSyncSummary(state, activeRepo)}
-                taskSheetOpen={Boolean(inspectedTask)}
-                onInspectTask={(t) => void loadTaskDetails(t, false)}
-                onOpenTaskByNumber={openTaskByRepoAndNumber}
-                onOpenExternalUrl={openExternalUrl}
-                onSyncNow={() => void handleSyncNow()}
-              />
-            </TabsContent>
-
-            <TabsContent
-              value="messages"
-              className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden"
-            >
+            {historyOpen && activeChannelSubs.length > 0 && (
               <ChannelMessagesView
                 repo={activeRepo}
                 subscriptions={activeChannelSubs}
@@ -2218,7 +2340,9 @@ export function App() {
                 channelRuntimeStatus={state.channelRuntimeStatus || {}}
                 inboxItems={activeInboxItems}
                 tasks={activeTasks}
-                active={mainTab === 'messages'}
+                active
+                onBack={() => setHistoryOpen(false)}
+                onOpenExternalUrl={openExternalUrl}
                 requestedThread={requestedThread}
                 onConsumeRequestedThread={() => setRequestedThread(null)}
                 callUiTool={callUiTool}
@@ -2229,32 +2353,8 @@ export function App() {
                 onStateUpdated={applyNextState}
                 onChannelHealthSync={handleChannelHealthSync}
               />
-            </TabsContent>
-          </Tabs>
-        ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <TasksView
-              key={activeRepo}
-              repo={activeRepo}
-              tasks={activeTasks}
-              subscriptions={activeSubs}
-              occupancies={activeOccupancies}
-              dispatchLogs={activeDispatchLogs}
-              inboxItems={activeInboxItems}
-              syncStates={state.syncStates}
-              sidecar={state.sidecar}
-              channelCursors={state.channelCursors}
-              channelRuntimeStatus={state.channelRuntimeStatus}
-              channelAccountAvatars={state.channelAccountAvatars || {}}
-              agentStates={extractRepoAgentStates(state, activeRepo)}
-              syncSummary={extractRepoSyncSummary(state, activeRepo)}
-              taskSheetOpen={Boolean(inspectedTask)}
-              onInspectTask={(t) => void loadTaskDetails(t, false)}
-              onOpenTaskByNumber={openTaskByRepoAndNumber}
-              onOpenExternalUrl={openExternalUrl}
-              onSyncNow={() => void handleSyncNow()}
-            />
-          </div>
+            )}
+          </>
         )}
       </main>
 
@@ -2370,15 +2470,8 @@ export function App() {
             ? handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {})
             : startBindCurrentHandshake(to)
         }
-        onOpenBindDialog={(target) => {
-          setBindPaneUnavailable(false);
-          setBindTarget(target);
-        }}
-        onOpenRoleDetail={(sub) => {
-          setNewRoleDraft(null);
-          setDetailSubId(sub.id);
-          setDetailTab('overview');
-        }}
+        onOpenBindDialog={openBindDialog}
+        onOpenRoleDetail={openRoleDetail}
         onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
         onOpenCreateCustom={openCreateCustomRole}
       />
@@ -2405,10 +2498,7 @@ export function App() {
           setNewRoleDraft(null);
           setDetailSubId('');
         }}
-        onOpenBindDialog={(target) => {
-          setBindPaneUnavailable(false);
-          setBindTarget(target);
-        }}
+        onOpenBindDialog={openBindDialog}
         onUnbind={handleUnbind}
         onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
         onSaveSub={handleSaveSub}
@@ -2459,7 +2549,7 @@ export function App() {
           setDryRunResult(null);
           setTaskError('');
           setDispatchError('');
-          setMainTab('messages');
+          setHistoryOpen(true);
           setRequestedThread({
             subscriptionId: thread.subscription_id,
             channelId: thread.channel_id,

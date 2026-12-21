@@ -2182,6 +2182,29 @@ test('M3 R1-4 & R2-7: ChannelMessagesView, ChannelMessageRow, ChannelThreadSheet
       },
     ]);
     actMounted.unmount();
+
+    // A mixed list must scope retries to actionable subscriptions.
+    const tracked = ['queued', 'started', 'unconfirmed'].map((status, i) => ({
+      ...inboxItems[0], id: i + 21, subscription_id: 'sub:tracked', status, last_error: '',
+    }));
+    const mixed = ui.__mount((props) => ui.createElement(ui.ActivityView, props), {
+      repo: 'acme/alpha',
+      channelInboxItems: [...tracked, inboxItems[0]],
+      occupancies: [], dispatchLogs: [],
+      onRetryChannelInbox: args => retryCalls.push(args),
+      onDismissChannelInbox: () => {},
+    });
+    const buttons = mixed.findAll(el => el.tag === 'button');
+    const bulk = buttons.find(btn => mixed.textOf(btn).includes('重试 1 条'));
+    assert.ok(bulk);
+    mixed.clickElement(bulk);
+    assert.deepEqual(retryCalls.at(-1), { repo: 'acme/alpha', subscriptionId: fx.controlSub.id });
+    assert.equal(buttons.filter(el => mixed.textOf(el).trim() === '重试').length, 1);
+    assert.equal(buttons.filter(el => mixed.textOf(el).trim() === '忽略').length, 2);
+    for (const label of ['已排队', '处理中', '待确认']) {
+      assert.ok(mixed.findAll(el => mixed.textOf(el).trim() === label).length > 0, label);
+    }
+    mixed.unmount();
   } finally {
     env.cleanup();
   }
@@ -2463,14 +2486,14 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
     mounted.renderNow();
     mounted.flushEffects();
 
-    // 1. Messages tab badge shows descriptive label '1 待处理' (not bare '1')
+    // 1. Boss desk badge shows descriptive label '1 待处理' (not bare '1')
     const messagesTrigger = mounted.findAll(
       (el) => el.tag === 'button' && el.props?.value === 'messages'
     )[0];
-    assert.ok(messagesTrigger, 'Messages tab trigger should render');
+    assert.ok(messagesTrigger, 'Boss desk button should render');
     assert.ok(
       mounted.textOf(messagesTrigger).includes('1 待处理'),
-      `Expected '1 待处理' in messages tab, got: ${mounted.textOf(messagesTrigger)}`
+      `Expected '1 待处理' in the desk preview, got: ${mounted.textOf(messagesTrigger)}`
     );
 
     // 2. Top health banner renders 重新检查 button and calls ui_check_health
@@ -2516,6 +2539,68 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
     } else {
       globalThis.window = prevWindow;
     }
+    env.cleanup();
+  }
+});
+
+test('Workspace selection reuses the only team, respects bindings and drops typed credentials on a switch', async () => {
+  const env = makeTempEnv('gtd-ui-workspaces-');
+  let mounted;
+  try {
+    const ui = await loadInteractiveUiHarness(env.dir);
+    const { account1, account2 } = makeUiTestFixtures();
+    const alpha = { teamId: 'T_1', configured: true, hasRefreshToken: true, authError: null };
+    const beta = { teamId: 'T_2', configured: false, hasRefreshToken: false, authError: null };
+    const calls = [];
+    const props = {
+      subscription: makeSub('example/first', 'Control', 'control'),
+      accounts: [account1], providers: [], appFactory: { ...alpha, workspaces: [alpha] },
+      callUiTool: async (name, args) => { calls.push({ name, args }); return { mode: 'create_error' }; },
+      onStateUpdated: () => {}, onClose: () => {},
+    };
+    let ctl;
+    function Probe(input) {
+      ctl = ui.useSlackChannelController(input);
+      return null;
+    }
+    mounted = ui.__mount(Probe, props);
+    assert.equal(ctl.workspaceValue, 'T_1');
+    assert.equal(ctl.appFactory.configured, true);
+    await ctl.handleCreateSlackBotApp();
+    const first = calls.find(call => call.name === 'ui_channel_create_slack_app');
+    assert.equal(first.args.teamId, 'T_1');
+    assert.equal('configRefreshToken' in first.args, false);
+    const other = {
+      ...props, subscription: makeSub('example/second', 'Control', 'control'),
+      accounts: [account1, { ...account2, workspaceId: 'T_2' }],
+      appFactory: { configured: false, workspaces: [alpha, beta] },
+    };
+    mounted.update(other);
+    assert.equal(ctl.workspaceRequired, true);
+    assert.equal(ctl.appFactory, null);
+    await ctl.handleCreateSlackBotApp();
+    assert.equal(calls.filter(call => call.name === 'ui_channel_create_slack_app').length, 1);
+    ctl.chooseWorkspace('new');
+    mounted.update(other);
+    assert.equal(ctl.appFactory, null);
+    ctl.setFactoryTokenInput('fake-input');
+    mounted.update(other);
+    assert.equal(ctl.factoryTokenInput, 'fake-input');
+    ctl.chooseWorkspace('T_1');
+    mounted.update(other);
+    assert.equal(ctl.factoryTokenInput, '');
+    assert.equal(ctl.appFactory.configured, true);
+    mounted.update({
+      ...other,
+      subscription: makeSub('example/third', 'Control', 'control', {
+        humanChannel: { accountId: 'acct-2', provider: 'slack', enabled: true, channelId: 'C_TEST' },
+      }),
+    });
+    assert.equal(ctl.workspaceValue, 'T_2');
+    assert.equal(ctl.appFactory.configured, false);
+    assert.equal(ctl.workspaceRequired, false);
+  } finally {
+    mounted?.unmount();
     env.cleanup();
   }
 });

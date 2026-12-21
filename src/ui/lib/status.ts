@@ -76,8 +76,12 @@ export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'wa
 export const DISPATCH_STATUS_META: Record<string, { label: string; variant: BadgeVariant }> = {
   sent: { label: '已送达', variant: 'success' },
   failed: { label: '失败', variant: 'destructive' },
+  queued: { label: '已排队', variant: 'info' },
+  started: { label: '处理中', variant: 'info' },
+  unconfirmed: { label: '待确认', variant: 'warning' },
   queued_busy: { label: '排队中', variant: 'warning' },
   pending_pane: { label: '待侧栏认领', variant: 'info' },
+  pane_claimed: { label: '正在注入侧栏', variant: 'info' },
   claimed: { label: '处理中', variant: 'info' },
   notified: { label: '已通知', variant: 'secondary' },
   cooldown: { label: '冷却中', variant: 'secondary' },
@@ -248,6 +252,8 @@ export function buildRoleBindTarget(sub: SubscriptionConfig): BindWindowTarget {
     subscriptionId: sub.id,
     memberId: '',
     label: sub.name,
+    model: sub.model || 'inherit',
+    fallbackModels: [...(sub.fallbackModels || [])],
     currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
     currentConvId: sub.conversationId || '',
   };
@@ -261,6 +267,8 @@ export function buildMemberBindTarget(
     subscriptionId: sub.id,
     memberId: member.memberId,
     label: member.unit,
+    model: member.model || sub.model || 'inherit',
+    fallbackModels: [...(member.fallbackModels || sub.fallbackModels || [])],
     currentMode:
       member.windowMode === 'ephemeral' && !member.conversationId ? 'ephemeral' : 'bound',
     currentConvId: member.conversationId || '',
@@ -910,10 +918,10 @@ export function resolveRepoAgentStates({
     const activeNumSet = new Set(activeTasks.map((t) => t.number));
 
     const subInbox = (inboxItems || []).filter((i) => i && i.subscription_id === sub.id);
-    const claimedInboxCount = enabled ? subInbox.filter((i) => i.status === 'claimed').length : 0;
+    const claimedInboxCount = enabled ? subInbox.filter((i) => i.status === 'claimed' || i.status === 'started').length : 0;
     const pendingInboxCount =
       enabled && role === 'control'
-        ? subInbox.filter((i) => i.status === 'pending' || i.status === 'waiting_target').length
+        ? subInbox.filter((i) => ['pending', 'waiting_target', 'queued'].includes(i.status)).length
         : 0;
 
     let memberStates: PoolMemberRuntimeState[] = [];

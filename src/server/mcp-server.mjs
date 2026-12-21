@@ -1,12 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { SIDECAR_BOOT_MS, watchManagedSidecar } from './codex-sidecar.mjs';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
-import { openInSystemBrowser, resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
+import {
+  ensureManagedSidecarRunning,
+  registerManagedSidecarOwner,
+  releaseManagedSidecarOwner,
+  openInSystemBrowser,
+  readSidecarLockMetadata,
+  resolveActiveHostAdapter,
+  setSidecarLifecyclePaused,
+  setSidecarPaused,
+  stopManagedSidecar,
+  waitForManagedSidecarStopped,
+} from '../shared/hosts/index.mjs';
 import {
   MAX_OUTGOING_FILES,
   SLACK_PENDING_APP_PREFIX,
@@ -25,6 +38,7 @@ import {
   getChannelProvider,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  slackTeamId,
   isAllowedSlackAvatarUrl,
   isChannelScopedSlackError,
   isSlackAccountUnhealthy,
@@ -35,12 +49,14 @@ import {
   readCachedAvatarDataUrl,
   readControlChannelAttachment,
   readControlChannelHistory,
+  relayAssistantChannelReply,
   resolveEffectiveOAuthRedirectUri,
   saveSlackAppFactory,
   sendControlChannelMessage,
   setChannelSecret,
   syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
+import { readAgentRules } from '../shared/channels/control-contract.mjs';
 import {
   bindConversation,
   collectAccountBoundRepos,
@@ -99,7 +115,7 @@ import {
   setConversationRepoBinding,
 } from '../shared/operations.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
-import { getToolchainStatus } from '../shared/paths.mjs';
+import { getDataDir, getToolchainStatus } from '../shared/paths.mjs';
 import {
   connectRepoSmart,
   importFactoryConfig,
@@ -115,6 +131,73 @@ const DIST_APP_HTML = path.join(PLUGIN_ROOT, 'dist', 'app.html');
 const APP_URI = 'ui://task-dispatch/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 const hostAdapter = resolveActiveHostAdapter(process.env);
+const sidecarWatch = watchManagedSidecar(hostAdapter, startManagedSidecar);
+const panelManagedSidecar = hostAdapter.capabilities.sidecarHost === 'managed-child' &&
+  hostAdapter.capabilities.sidecarControl === 'panel-managed';
+const sidecarLifecycleDataDir = panelManagedSidecar ? getDataDir() : '';
+let sidecarOwner = null;
+let sidecarLifecycleReleased = false;
+
+async function prepareManagedSidecarLifecycle() {
+  if (!panelManagedSidecar) return;
+  sidecarOwner = registerManagedSidecarOwner(sidecarLifecycleDataDir, { hostId: hostAdapter.id });
+  if (sidecarOwner.hadActiveOwners) return;
+
+  setSidecarLifecyclePaused(sidecarLifecycleDataDir, true);
+  try {
+    stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
+  } catch {
+    // A concurrent shutdown can remove the lock before the signal is sent.
+  }
+  let stopped = await waitForManagedSidecarStopped({ dataDir: sidecarLifecycleDataDir });
+  if (!stopped) {
+    try {
+      stopManagedSidecar({ dataDir: sidecarLifecycleDataDir, signal: 'SIGKILL' });
+    } catch {
+      // The follow-up wait below reports whether the process actually exited.
+    }
+    stopped = await waitForManagedSidecarStopped({ dataDir: sidecarLifecycleDataDir });
+  }
+  if (!stopped) {
+    throw new Error('旧 Sidecar 未能退出，已保留生命周期暂停状态');
+  }
+  sidecarWatch.resetBackoff();
+}
+
+function releaseManagedSidecarLifecycle() {
+  if (!panelManagedSidecar || !sidecarOwner || sidecarLifecycleReleased) return;
+  sidecarLifecycleReleased = true;
+  const result = releaseManagedSidecarOwner(sidecarOwner);
+  if (!result.lastOwner) return;
+  setSidecarLifecyclePaused(sidecarLifecycleDataDir, true);
+  try {
+    stopManagedSidecar({ dataDir: sidecarLifecycleDataDir });
+  } catch {
+    // Process teardown remains best effort. A later plugin start retries cleanup.
+  }
+}
+
+async function resolveFactoryTarget(cfg, { teamId, accountId, subscriptionId } = {}) {
+  const requested = slackTeamId(teamId);
+  const boundId = cfg.subscriptions?.find(s => s.id === subscriptionId)?.humanChannel?.accountId;
+  const account = cfg.channelAccounts?.find(a => a.provider === 'slack' && a.id === (accountId || boundId));
+  if ((accountId || boundId) && !account) throw new Error('找不到指定的 Slack Bot');
+  let boundTeam = slackTeamId(account?.workspaceId);
+  // Very old bot records can lack a workspace. Verify their own bot token
+  // before using a configuration credential, even if only one is saved.
+  if (account && !boundTeam) {
+    const secret = getChannelSecret(account.id);
+    if (secret?.botToken) {
+      const verified = await getChannelProvider('slack').verifyCredentials(secret);
+      boundTeam = slackTeamId(verified.workspaceId);
+    }
+    if (!boundTeam) throw new Error('无法确认 Slack Bot 所属工作区，请重新验证 Bot');
+  }
+  if (boundTeam && requested && boundTeam !== requested) {
+    throw new Error('所选工作区与已绑定的 Slack Bot 不符');
+  }
+  return boundTeam || requested;
+}
 
 function purgePendingSlackBotSecrets({ appId = '', botNames = [], teamId = '' } = {}) {
   const cleanAppId = String(appId || '').trim();
@@ -155,6 +238,9 @@ const slackOAuthManager = createSlackOAuthSessionManager({
       throw new Error('Slack 渠道适配器未注册');
     }
     const verified = await provider.verifyCredentials({ botToken: accessToken });
+    if (teamId && slackTeamId(verified.workspaceId) !== slackTeamId(teamId)) {
+      throw new Error('Slack Bot 工作区与授权工作区不符，已保留原绑定');
+    }
     const cleanExistingId = String(existingAccountRecordId || '').trim();
     const cleanIncomingAppId = String(appId || '').trim();
     const { savedCfg, savedAccount, recordId } = await withConfigLock(async () => {
@@ -166,6 +252,9 @@ const slackOAuthManager = createSlackOAuthSessionManager({
         botId: verified.botId || '',
         appId: cleanIncomingAppId,
       });
+      if (existingAccount?.workspaceId && slackTeamId(existingAccount.workspaceId) !== slackTeamId(verified.workspaceId || teamId)) {
+        throw new Error('无法用其他工作区的授权覆盖现有 Bot');
+      }
       const acctRecordId = existingAccount?.id || `chacct:slack:${randomUUID().slice(0, 8)}`;
       const existingSecret = existingAccount ? getChannelSecret(acctRecordId) || {} : {};
       const cleanAppId =
@@ -409,7 +498,7 @@ async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
     return persisted;
   }
   try {
-    const res = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env });
+    const res = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env, background: !forceRefresh });
     convTitlesCacheAt = nowMs;
     const list = Array.isArray(res?.sessions) ? res.sessions : [];
     if (!res?.available || list.length === 0) {
@@ -513,6 +602,47 @@ async function ensureSlackAccountAvatarsWarm(db, cfg) {
   return nextCfg;
 }
 
+// The board only needs a short local preview for its own bound channel.
+// Keep files, private Slack links and unredacted message payloads out of state.
+function safeChannelText(text) {
+  return redactSensitiveText(text).replace(/https?:\/\/(?:files|downloads)\.slack\.com\/[^\s>|]*/gi, '[附件]');
+}
+
+function getDeskPreview(db, cfg, repo) {
+  if (!repo) return null;
+  const ready = cfg.subscriptions.filter(s => s.repo === repo && s.humanChannel?.enabled
+    && s.humanChannel.provider && s.humanChannel.accountId && s.humanChannel.channelId);
+  const sub = ready.find(s => s.role === 'control') || ready[0];
+  if (!sub) return null;
+  const { provider, accountId, channelId } = sub.humanChannel;
+  const [row] = db.listChannelMessages({ subscriptionId: sub.id, provider, channelId, limit: 1 });
+  if (!row) return null;
+  const snippet = value => safeChannelText(value).replace(/https?:\/\/\S+/gi, '[链接]').replace(/\s+/g, ' ').trim();
+  return {
+    repo, subscriptionId: sub.id, accountId, channelId,
+    sender: snippet(row.sender_name).slice(0, 36),
+    text: snippet(row.text).slice(0, 100) || (row.attachments?.length ? '[附件]' : ''),
+    isReply: Boolean(row.thread_id && row.thread_id !== row.message_id),
+    createdAtMs: row.created_at_ms,
+  };
+}
+
+function registerPullOnlyPaneOwner(
+  db,
+  cfg,
+  { conversationId = '', workspaceContext = null, sessionRepo = '' } = {}
+) {
+  if (hostAdapter.capabilities.dispatchTransport !== 'pull-only') return '';
+  const convId = normalizeConversationId(conversationId);
+  if (!convId) return '';
+  const repo = findConfiguredRepoSlug(cfg, sessionRepo || workspaceContext?.repo || '');
+  if (!repo) return '';
+  db.registerActivePaneOwner(repo, `conversation:${convId}`, {
+    conversationId: convId,
+  });
+  return repo;
+}
+
 function buildUiState(
   db,
   cfg,
@@ -526,8 +656,13 @@ function buildUiState(
   } = {}
 ) {
   const nowMs = Date.now();
+  registerPullOnlyPaneOwner(db, cfg, {
+    conversationId: currentConversationId,
+    workspaceContext,
+    sessionRepo,
+  });
   db.reapExpiredOccupancy(nowMs);
-  const sidecar = getSidecarHealth(db);
+  const sidecar = sidecarWatch.health(db, cfg, getSidecarHealth(db, { cfg }));
   const auth = db.getKv('gh_auth_cache', null) || { ok: false, login: '', error: '' };
   const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
   const tasks = configuredRepos.size
@@ -585,7 +720,7 @@ function buildUiState(
   const inboxItemsForAgents = subIds.size
     ? db
         .listChannelInboxItems({
-          statuses: ['pending', 'waiting_target', 'claimed'],
+          statuses: ['pending', 'waiting_target', 'claimed', 'queued', 'started'],
           limit: 200,
         })
         .filter((i) => subIds.has(i.subscription_id))
@@ -628,6 +763,7 @@ function buildUiState(
     channelCursors,
     channelRuntimeStatus,
     channelInboxSummary,
+    channelPreview: getDeskPreview(db, cfg, sessionRepo),
     channelScopeGaps,
     taskChannelThreads,
     channelAppFactory: {
@@ -867,8 +1003,10 @@ async function resolveAuthLogin(db) {
 
 const MCP_SERVER_INSTRUCTIONS = [
   'GitHub Task Dispatch orchestrates Factory v3 role subscriptions, worker pools, and Slack control channels.',
+  'The canonical GitHub Task Dispatch Agent Rules below are loaded once for this host session. Incoming messages use the compact shared envelope and do not repeat the reply contract.',
+  readAgentRules(PLUGIN_ROOT),
   'When a prompt starts with `[GitHub Task Dispatch Identify]`, call MCP tool `window_handshake({ action: "identify", nonce })` preserving any provided `nonce`, reply briefly confirming identification, and never post to GitHub.',
-  'When a prompt starts with `[GitHub Task Dispatch Bind]`, call MCP tool `window_handshake({ action: "bind", subscriptionId, memberId, nonce })` preserving provided parameters, reply briefly confirming binding, and never post to GitHub.',
+  'When a prompt starts with `[GitHub Task Dispatch Bind]`, call MCP tool `window_handshake({ action: "bind", subscriptionId, memberId, model, nonce })` preserving provided parameters, reply briefly confirming binding, and never post to GitHub.',
   'Only fall back to the local `dispatch-roles` CLI (`window identify` / `window bind`) if `window_handshake` returns `needsCliFallback: true`.',
 ].join(' ');
 
@@ -946,15 +1084,14 @@ server.registerTool(
       setConversationRepoBinding(db, convId, matchedArgRepo);
     }
 
-    if (workspaceContext?.repo) {
-      db.registerActivePaneOwner(workspaceContext.repo, extra?.sessionId || 'ui', {
-        conversationId: convId,
-      });
-    }
-
     const sessionRepo = convId
       ? resolveConversationRepo(db, cfg, convId, { workspaceContext })
       : '';
+    registerPullOnlyPaneOwner(db, cfg, {
+      conversationId: convId,
+      workspaceContext,
+      sessionRepo,
+    });
     const conversationTitles = await resolveConversationTitles(db);
     const state = await buildStateForCall(db, cfg, extra, {
       currentConversationId: convId,
@@ -963,7 +1100,14 @@ server.registerTool(
       conversationTitles,
     });
     return jsonToolResponse(
-      { ...state, initialFocus: { repo: args?.repo || '', subscriptionId: args?.subscriptionId || '', view: args?.view || '' } },
+      {
+        ...state,
+        initialFocus: {
+          repo: args?.repo || '',
+          subscriptionId: args?.subscriptionId || '',
+          view: args?.view ?? hostAdapter.getDefaultView(),
+        },
+      },
       `GitHub Task Dispatch ready: ${cfg.repos.length} repos, ${cfg.subscriptions.length} subscriptions, autoDispatch=${cfg.dispatchEnabled}`
     );
   }
@@ -989,6 +1133,8 @@ server.registerTool(
       nonce: z.string().optional().describe('Optional pane handshake nonce supplied by the sidebar.'),
       subscriptionId: z.string().optional().describe('Subscription ID required when action="bind".'),
       memberId: z.string().optional().describe('Optional worker pool member ID when action="bind".'),
+      model: z.string().optional().describe('Optional model declaration copied from the role binding.'),
+      fallbackModels: z.array(z.string()).optional().describe('Optional fallback models copied from the role binding.'),
       conversationId: z.string().optional().describe('Optional explicit host conversation/thread ID.'),
       workspacePath: z.string().optional().describe('Optional local workspace directory path.'),
       host: z
@@ -1099,6 +1245,8 @@ server.registerTool(
         memberId: String(args?.memberId || '').trim(),
         conversationId: convId,
         nonce: cleanNonce,
+        model: args?.model,
+        fallbackModels: args?.fallbackModels,
         workspacePath: args?.workspacePath || '',
         hostPaths,
         host: detectedHost,
@@ -1159,6 +1307,7 @@ server.registerTool(
     inputSchema: {
       conversationId: z.string().optional(),
       identifyNonce: z.string().optional(),
+      workspacePath: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -1174,6 +1323,7 @@ server.registerTool(
       extractCallConversationId(extra, args?.conversationId) ||
       normalizeConversationId(identifiedSession?.conversationId || '');
     const workspaceContext = await detectWorkspaceContext(db, {
+      workspacePath: args?.workspacePath || '',
       extra,
       conversationId: convId,
       allowGlobalFallback: false,
@@ -1182,12 +1332,159 @@ server.registerTool(
     return jsonToolResponse(
       await buildStateForCall(db, cfg, extra, {
         currentConversationId: convId,
+      workspacePath: args?.workspacePath || '',
         workspaceContext,
         conversationTitles,
         identifyNonce,
         identifiedSession,
       })
     );
+  }
+);
+
+async function resolvePullOnlyPaneCall(db, cfg, args, extra) {
+  const { convId } = resolveCallConversationIdentity(db, extra);
+  const workspaceContext = await detectWorkspaceContext(db, {
+    workspacePath: args?.workspacePath || '',
+    extra,
+    conversationId: convId,
+    allowGlobalFallback: false,
+  });
+  const sessionRepo = convId
+    ? resolveConversationRepo(db, cfg, convId, { workspaceContext })
+    : '';
+  const requestedRepo = args?.repo ? findConfiguredRepoSlug(cfg, args.repo) : '';
+  const boundRepo = findConfiguredRepoSlug(cfg, sessionRepo || workspaceContext?.repo || '');
+  const repoMismatch = Boolean(requestedRepo && boundRepo && requestedRepo !== boundRepo);
+  const currentRepo = requestedRepo || boundRepo;
+  return { convId, workspaceContext, sessionRepo, repo: currentRepo, boundRepo, repoMismatch };
+}
+
+registerUiAction(
+  'ui_heartbeat',
+  {
+    title: 'UI Pane Heartbeat',
+    description: 'App-only active pane heartbeat for pull-only hosts.',
+    inputSchema: {
+      repo: z.string().optional(),
+      workspacePath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const pane = await resolvePullOnlyPaneCall(db, cfg, args, extra);
+    const registeredRepo = registerPullOnlyPaneOwner(db, cfg, {
+      conversationId: pane.convId,
+      workspaceContext: pane.workspaceContext,
+      sessionRepo: pane.repo || pane.sessionRepo,
+    });
+    return jsonToolResponse({
+      ok: Boolean(registeredRepo),
+      repo: registeredRepo || pane.repo,
+      conversationId: pane.convId,
+      pendingPaneCount: db.countPendingPaneDispatches(),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_claim_pending_dispatch',
+  {
+    title: 'UI Claim Pending Pane Dispatch',
+    description: 'App-only atomic claim of the next pull-only pane dispatch.',
+    inputSchema: {
+      repo: z.string().optional(),
+      workspacePath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const pane = await resolvePullOnlyPaneCall(db, cfg, args, extra);
+    if (hostAdapter.capabilities.dispatchTransport !== 'pull-only') {
+      return jsonToolResponse({ ok: false, reason: 'host_does_not_use_pull_only', dispatches: [] });
+    }
+    if (pane.repoMismatch) {
+      return jsonToolResponse({ ok: false, reason: 'repo_mismatch', dispatches: [] });
+    }
+    if (!pane.convId || !pane.repo) {
+      return jsonToolResponse({
+        ok: false,
+        reason: !pane.convId ? 'missing_conversation' : 'missing_repo_binding',
+        dispatches: [],
+      });
+    }
+
+    registerPullOnlyPaneOwner(db, cfg, {
+      conversationId: pane.convId,
+      workspaceContext: pane.workspaceContext,
+      sessionRepo: pane.repo,
+    });
+    const row = db.claimPendingPaneDispatch({
+      repo: pane.repo,
+      conversationId: pane.convId,
+      paneId: `conversation:${pane.convId}`,
+    });
+    if (!row) {
+      return jsonToolResponse({
+        ok: true,
+        repo: pane.repo,
+        conversationId: pane.convId,
+        dispatches: [],
+        pendingPaneCount: db.countPendingPaneDispatches(),
+      });
+    }
+
+    return jsonToolResponse({
+      ok: true,
+      repo: pane.repo,
+      conversationId: pane.convId,
+      dispatches: [
+        {
+          eventKey: row.event_key,
+          deliveryId: row.delivery_id,
+          repo: row.repo,
+          unit: row.unit,
+          slot: row.slot,
+          routeMode: row.route_mode,
+          prompt: safeChannelText(row.prompt_preview || ''),
+          createdAt: row.created_at,
+        },
+      ],
+      pendingPaneCount: db.countPendingPaneDispatches(),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_complete_pending_dispatch',
+  {
+    title: 'UI Complete Pending Pane Dispatch',
+    description: 'App-only acknowledgement or rollback for a pane injection.',
+    inputSchema: {
+      eventKey: z.string().min(1),
+      success: z.boolean(),
+      detail: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const result = db.settlePendingPaneDispatch({
+      eventKey: args.eventKey,
+      conversationId: resolveCallConversationIdentity(db, extra).convId,
+      success: Boolean(args.success),
+      detail: args.detail || '',
+    });
+    return jsonToolResponse({
+      ok: Boolean(result),
+      status: result?.status || '',
+      eventKey: args.eventKey,
+      pendingPaneCount: db.countPendingPaneDispatches(),
+    });
   }
 );
 
@@ -2095,6 +2392,7 @@ registerUiAction(
       conversationId: z.string().optional(),
       windowMode: z.enum(['bound', 'ephemeral']).optional(),
       model: z.string().optional(),
+      fallbackModels: z.array(z.string()).optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -2123,6 +2421,7 @@ registerUiAction(
         conversationId: convId,
         windowMode,
         model: args.model,
+        fallbackModels: args.fallbackModels,
       });
       return { saved: saveConfig(bound.config), res: bound };
     });
@@ -2164,8 +2463,8 @@ registerUiAction(
 registerUiAction(
   'ui_list_conversations',
   {
-    title: 'UI List Antigravity Conversations',
-    description: 'App-only local Antigravity conversation list reader.',
+    title: 'UI List Host Conversations',
+    description: 'App-only local host conversation list reader.',
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
@@ -2206,6 +2505,7 @@ registerUiAction(
           : {}),
       });
     });
+    if (args.dispatchEnabled === true) void sidecarWatch.check();
     return jsonToolResponse({ state: await buildStateForCall(db, saved, extra) });
   }
 );
@@ -2325,16 +2625,42 @@ registerUiAction(
   }
 );
 
+async function startManagedSidecar(db, manual = false) {
+  if (
+    hostAdapter.capabilities.sidecarHost !== 'managed-child' ||
+    hostAdapter.capabilities.sidecarControl !== 'panel-managed'
+  ) {
+    throw new Error('当前宿主不支持从面板启动 Sidecar。');
+  }
+  if (manual) setSidecarPaused(getDataDir(), false);
+  const { lockPath } = await ensureManagedSidecarRunning({
+    dataDir: getDataDir(),
+    hostId: hostAdapter.id,
+    daemonScript: path.join(PLUGIN_ROOT, 'src/sidecar/daemon.mjs'),
+  });
+  // Two panels can race to start. Only the lock owner's heartbeat confirms readiness.
+  const deadline = Date.now() + SIDECAR_BOOT_MS;
+  const cfg = loadConfig();
+  do {
+    const owner = readSidecarLockMetadata(lockPath);
+    const health = getSidecarHealth(db, { cfg });
+    if (owner?.pid && health.running && health.pid === owner.pid) return;
+    await delay(50);
+  } while (Date.now() < deadline);
+  throw new Error('未收到 Sidecar 启动心跳，请检查当前宿主的 Sidecar 状态。');
+}
+
 registerUiAction(
   'ui_check_health',
   {
     title: 'UI Check Runtime Health',
-    description: 'App-only live health re-check for gh CLI auth and Sidecar heartbeat.',
-    inputSchema: {},
+    description: 'Check GitHub auth and Sidecar health, optionally starting the panel-managed Sidecar on request.',
+    inputSchema: { startSidecar: z.boolean().optional() },
     _meta: APP_ONLY_META,
   },
-  async (_args, extra) => {
+  async ({ startSidecar }, extra) => {
     const db = getSharedDb();
+    if (startSidecar) await startManagedSidecar(db, true);
     const nowMs = Date.now();
     const auth = await checkGhAuth();
     db.setKv('gh_auth_cache', { ...auth, checkedAt: nowMs }, nowMs);
@@ -2467,6 +2793,10 @@ registerUiAction(
         })
       : null;
     const effectiveExisting = existingAccount || matchedByBot || null;
+    if (provider.id === 'slack' && effectiveExisting?.workspaceId &&
+        slackTeamId(effectiveExisting.workspaceId) !== slackTeamId(verified.workspaceId)) {
+      throw new Error('该 Bot 属于其他 Slack 工作区，请单独接入，原有绑定已保留');
+    }
     const deduplicated = Boolean(!requestedId && matchedByBot);
     const recordId =
       requestedId || matchedByBot?.id || `chacct:${provider.id}:${randomUUID().slice(0, 8)}`;
@@ -2521,6 +2851,9 @@ registerUiAction(
     if (cleanAppId && provider.id === 'slack') {
       const pendingKey = `${SLACK_PENDING_APP_PREFIX}${cleanAppId}`;
       const pendingApp = getChannelSecret(pendingKey);
+      if (pendingApp?.teamId && slackTeamId(pendingApp.teamId) !== slackTeamId(verified.workspaceId)) {
+        throw new Error('待安装应用与 Bot 所属的 Slack 工作区不符');
+      }
       if (pendingApp) {
         pendingBotName = String(pendingApp.botName || '').trim().toLowerCase();
         if (!mergedCreds.clientId && pendingApp.clientId) {
@@ -2873,12 +3206,9 @@ registerUiAction(
     } else if (String(account.installerUserId || '').trim()) {
       inviteUserIds = [String(account.installerUserId).trim()];
     } else {
-      const appFactorySummary = getSafeSlackAppFactorySummary({ db, cfg });
-      const factoryUserId = String(appFactorySummary?.userId || '').trim();
-      const factoryTeamId = String(appFactorySummary?.teamId || '').trim();
-      const acctWorkspaceId = String(account.workspaceId || '').trim();
-      const workspaceMatches = !factoryTeamId || !acctWorkspaceId || factoryTeamId === acctWorkspaceId;
-      if (factoryUserId && workspaceMatches) {
+      const teamId = slackTeamId(account.workspaceId);
+      const factoryUserId = teamId ? getSafeSlackAppFactorySummary({ db, cfg, teamId }).userId : '';
+      if (factoryUserId) {
         inviteUserIds = [factoryUserId];
       } else {
         return jsonToolResponse({
@@ -3247,6 +3577,8 @@ registerUiAction(
       'App-only tool to save or clear Slack App Configuration Refresh Token and optional OAuth redirect URI.',
     inputSchema: {
       provider: z.enum(['slack']).optional(),
+      teamId: z.string().optional(),
+      accountId: z.string().optional(),
       configRefreshToken: z.string().optional(),
       configToken: z.string().optional(),
       oauthRedirectUri: z.string().optional(),
@@ -3260,6 +3592,7 @@ registerUiAction(
     const res = await saveSlackAppFactory({
       db,
       cfg,
+      teamId: await resolveFactoryTarget(cfg, args),
       configRefreshToken: args?.configRefreshToken || '',
       configToken: args?.configToken || '',
       oauthRedirectUri: args?.oauthRedirectUri,
@@ -3313,6 +3646,8 @@ registerUiAction(
       'App-only tool to automatically create a Slack Bot App from Refresh Token via apps.manifest.create.',
     inputSchema: {
       botName: z.string().min(1),
+      teamId: z.string().optional(),
+      newWorkspace: z.boolean().optional(),
       displayName: z.string().optional(),
       socketMode: z.boolean().optional(),
       label: z.string().optional(),
@@ -3328,14 +3663,21 @@ registerUiAction(
     const db = getSharedDb();
     const cfg = loadConfig();
     const incomingRefreshToken = String(args.configRefreshToken || '').trim();
+    if (args.newWorkspace && (!incomingRefreshToken || args.teamId)) {
+      throw new Error('添加 Slack 工作区需要新的 Refresh Token');
+    }
+    // An explicit selection applies to a new bot only. Existing bots stay
+    // pinned to their own workspace for upgrades and credential changes.
+    let targetTeam = args.newWorkspace ? '' : slackTeamId(args.teamId) || await resolveFactoryTarget(cfg, args);
     let refreshTokenSaved = false;
     if (incomingRefreshToken) {
       try {
-        await saveSlackAppFactory({
-          db,
+        const saved = await saveSlackAppFactory({
+          db, teamId: targetTeam,
           cfg,
           configRefreshToken: incomingRefreshToken,
         });
+        targetTeam = saved.summary.teamId;
         refreshTokenSaved = true;
       } catch (err) {
         if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
@@ -3345,7 +3687,10 @@ registerUiAction(
       }
     }
     const latestCfg = loadConfig();
-    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg: latestCfg });
+    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg: latestCfg, teamId: targetTeam });
+    if (!targetTeam && !factorySummary.teamId && factorySummary.workspaces.length > 1) {
+      throw new Error('请先选择 Slack 工作区');
+    }
     const factoryTeamId = String(factorySummary?.teamId || '').trim();
     const runtimeStatus = db.getKv('channel_runtime_status', {});
     if (!args.allowDuplicate) {
@@ -3357,6 +3702,7 @@ registerUiAction(
       if (existingAccount) {
         return jsonToolResponse({
           duplicate: true,
+          teamId: factoryTeamId,
           refreshTokenSaved,
           existingAccount,
           state: await buildStateForCall(db, latestCfg, extra),
@@ -3393,6 +3739,7 @@ registerUiAction(
         return jsonToolResponse({
           duplicate: false,
           mode: 'create_error',
+          teamId: factoryTeamId,
           refreshTokenSaved: true,
           errorCode: String(err?.slackError || '').trim(),
           errorMessage: err?.message || String(err),
@@ -3408,6 +3755,7 @@ registerUiAction(
     if (redirectUri) {
       try {
         oauthStatus = await slackOAuthManager.start({
+          teamId: factoryTeamId,
           clientId: created.clientId,
           clientSecret: created.clientSecret,
           appId: created.appId,
@@ -3437,6 +3785,7 @@ registerUiAction(
     return jsonToolResponse({
       duplicate: false,
       reusedPending: Boolean(created.reusedPending),
+      teamId: factoryTeamId,
       mode,
       appId: created.appId,
       botName: created.botName,
@@ -3516,6 +3865,7 @@ registerUiAction(
       'App-only tool to patch missing Bot scopes via apps.manifest.update and trigger in-place OAuth or reinstall.',
     inputSchema: {
       accountId: z.string().min(1),
+      teamId: z.string().optional(),
       appId: z.string().optional(),
       subscriptionId: z.string().optional(),
       configRefreshToken: z.string().optional(),
@@ -3533,6 +3883,7 @@ registerUiAction(
     if (!acct) {
       throw new Error(`未找到 Slack 账号: ${args.accountId}`);
     }
+    const teamId = await resolveFactoryTarget(cfg, args);
     const secret = getChannelSecret(acct.id) || {};
     if (!secret.botToken) {
       throw new Error('缺少 Slack Bot Token，请重新连接 Bot');
@@ -3547,7 +3898,7 @@ registerUiAction(
     if (incomingRefreshToken) {
       try {
         await saveSlackAppFactory({
-          db,
+          db, teamId,
           cfg,
           configRefreshToken: incomingRefreshToken,
         });
@@ -3598,7 +3949,7 @@ registerUiAction(
     }
 
     const installPageUrl = `https://api.slack.com/apps/${encodeURIComponent(appId)}/oauth`;
-    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg });
+    const factorySummary = getSafeSlackAppFactorySummary({ db, cfg, teamId });
     if (!factorySummary.configured) {
       const gap = computeSlackScopeGap(acct.scopes);
       const browserOpened =
@@ -3629,7 +3980,7 @@ registerUiAction(
     let upgraded;
     try {
       upgraded = await addMissingSlackBotScopes({
-        db,
+        db, teamId: factorySummary.teamId,
         appId,
         redirectUri: clientId && clientSecret && redirectUri ? redirectUri : '',
       });
@@ -3705,6 +4056,7 @@ registerUiAction(
     if (redirectUri && clientId && clientSecret) {
       try {
         oauthStatus = await slackOAuthManager.start({
+          teamId: factorySummary.teamId,
           clientId,
           clientSecret,
           appId,
@@ -3808,6 +4160,7 @@ registerUiAction(
       channelId: z.string().optional(),
       threadId: z.string().optional(),
       query: z.string().optional(),
+      before: z.object({ createdAtMs: z.number().int().nonnegative(), messageId: z.string().min(1).max(256) }).optional(),
       limit: z.number().int().min(1).max(200).optional(),
       refresh: z.boolean().optional(),
     },
@@ -3863,8 +4216,8 @@ registerUiAction(
       }
     }
 
-    const rows = targetChannel
-      ? db.listChannelMessages({
+    const { messages: rows, hasMore } = targetChannel
+      ? db.listChannelMessagePage({
           subscriptionId: sub.id,
           provider: ch.provider,
           channelId: targetChannel,
@@ -3872,8 +4225,9 @@ registerUiAction(
           limit,
           topLevelOnly: !threadId,
           query,
+          before: args.before,
         })
-      : [];
+      : { messages: [], hasMore: false };
 
     const replyCounts =
       !threadId && targetChannel
@@ -3999,13 +4353,13 @@ registerUiAction(
         message_id: row.message_id,
         thread_id: row.thread_id || '',
         sender_id: row.sender_id || '',
-        sender_name: row.sender_name || row.sender_id || 'unknown',
+        sender_name: safeChannelText(row.sender_name || row.sender_id || 'unknown'),
         senderAvatarDataUrl,
         bot_id: row.bot_id || '',
         is_bot: Boolean(row.is_bot),
         isSelfBot,
         direction: row.direction || 'inbound',
-        text: row.text || '',
+        text: safeChannelText(row.text),
         created_at_ms: Number(row.created_at_ms || 0),
         replyCount: Number(replyMeta?.count || 0),
         latestReplyAtMs: Number(replyMeta?.latestAtMs || 0),
@@ -4073,6 +4427,7 @@ registerUiAction(
       channelName: ch.channelName || targetChannel,
       threadId,
       messages,
+      hasMore,
       knownUsers,
       scopeGap: ch.provider === 'slack' ? computeSlackScopeGap(account?.scopes || []) : null,
       channelCursor,
@@ -4123,7 +4478,10 @@ registerUiAction(
         repo: args.repo || '',
         issueNumber: args.issueNumber ?? null,
         files,
-        source: 'ui_sent',
+        // Calls from the rendered panel carry the pane identify nonce and are
+        // human UI sends. A host assistant invoking this app-only workflow has
+        // no pane nonce and must use the shared assistant completion path.
+        source: extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent',
       });
     } catch (err) {
       if (lacksFileWriteScope(files, err)) {
@@ -4174,6 +4532,42 @@ registerUiAction(
       pending: Boolean(res.pending),
       sent: res,
       state: await buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+    });
+  }
+);
+
+registerUiAction(
+  'ui_channel_relay_assistant',
+  {
+    title: 'UI Relay Assistant Reply to Control Channel',
+    description: 'App-only idempotent relay of a host assistant answer into the originating Control channel thread.',
+    inputSchema: {
+      subscriptionId: z.string().min(1),
+      provider: z.string().optional(),
+      channelId: z.string().min(1),
+      threadId: z.string().min(1),
+      messageId: z.string().optional(),
+      text: z.string().min(1),
+      replyKey: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const db = getSharedDb();
+    const cfg = loadConfig();
+    const res = await relayAssistantChannelReply(db, cfg, {
+      subscriptionId: args.subscriptionId,
+      provider: args.provider || '',
+      channelId: args.channelId,
+      threadId: args.threadId,
+      messageId: args.messageId || '',
+      text: args.text,
+      replyKey: args.replyKey || '',
+    });
+    return jsonToolResponse({
+      ok: true,
+      ...res,
+      state: await buildStateForCall(db, loadConfig(), extra),
     });
   }
 );
@@ -4289,6 +4683,8 @@ server.registerTool(
 );
 
 function handleExit() {
+  releaseManagedSidecarLifecycle();
+  sidecarWatch.close();
   slackOAuthManager.close();
   closeSharedDb();
   process.exit(0);
@@ -4297,8 +4693,12 @@ function handleExit() {
 process.on('SIGINT', handleExit);
 process.on('SIGTERM', handleExit);
 process.on('exit', () => {
+  releaseManagedSidecarLifecycle();
   slackOAuthManager.close();
 });
 
+await prepareManagedSidecarLifecycle();
 const transport = new StdioServerTransport();
 await server.connect(transport);
+if (panelManagedSidecar) setSidecarLifecyclePaused(sidecarLifecycleDataDir, false);
+sidecarWatch.begin();

@@ -1703,7 +1703,7 @@ test('P2-10: App hides Skeletons on initial connection failure, renders EmptySta
   }
 });
 
-test('P2-12: App preserves TasksView viewMode and filters across 任务 <-> 消息 tab switches and resets on activeRepo change', async () => {
+test('P2-12: App preserves TasksView viewMode and filters when returning from 老板席 and resets on activeRepo change', async () => {
   const env = makeTempEnv('gtd-slicec-p212-');
   const mockEnv = setupMockEnvironment();
   try {
@@ -1822,16 +1822,19 @@ test('P2-12: App preserves TasksView viewMode and filters across 任务 <-> 消�
       assert.ok(searchInput);
       mounted.changeValue(searchInput, 'Alpha Special');
 
-      // Switch main tab to 消息 and back to 任务
-      const msgTab = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0];
-      assert.ok(msgTab);
-      mounted.clickElement(msgTab);
+      // Open the shared conversation from the board and return
+      const deskButton = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0];
+      assert.ok(deskButton);
+      assert.match(mounted.textOf(deskButton), /老板席.*全部对话/);
+      assert.notEqual(deskButton.props.role, 'tab');
+      mounted.clickElement(deskButton);
       await new Promise((r) => setTimeout(r, 20));
       mounted.settle();
 
-      const tasksTab = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'tasks')[0];
-      assert.ok(tasksTab);
-      mounted.clickElement(tasksTab);
+      const backButton = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'tasks')[0];
+      assert.ok(backButton);
+      assert.match(mounted.textOf(backButton), /返回看板/);
+      mounted.clickElement(backButton);
 
       const stageBtnAfterReturn = mounted.findAll(
         (el) => el.tag === 'button' && mounted.textOf(el).trim() === '阶段列表'
@@ -1844,7 +1847,7 @@ test('P2-12: App preserves TasksView viewMode and filters across 任务 <-> 消�
       const searchInputAfterReturn = mounted.findAll(
         (el) => el.tag === 'input' && el.props?.value === 'Alpha Special'
       )[0];
-      assert.ok(searchInputAfterReturn, 'TasksView search query must be preserved across mainTab switches');
+      assert.ok(searchInputAfterReturn, 'TasksView search query must be preserved on return from the shared conversation');
 
       // Switch activeRepo to acme/beta -> TasksView state resets
       const changeBtn = mounted.findAll(

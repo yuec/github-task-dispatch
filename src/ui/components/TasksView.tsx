@@ -23,6 +23,7 @@ import {
   STAGE_META,
 } from '@/lib/utils';
 import { RoleStationsView } from '@/components/RoleStationsView';
+import type { OfficeActions } from '@/components/TeamOffice';
 import { StageStatusIcon, TaskRow } from '@/components/TaskRow';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
@@ -31,6 +32,7 @@ import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 interface TasksViewProps {
+  officeActions?: OfficeActions;
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
@@ -54,10 +56,75 @@ interface TasksViewProps {
 }
 
 type StageSegment = 'all' | 'active' | 'blocked';
-type SimpleSegment = 'all' | 'issue' | 'pr';
+type SimpleSegment = 'all' | 'issue' | 'pr' | 'blocked';
 type TasksViewMode = 'stations' | 'stages';
 
+const summaryGroups = [
+  { key: 'running', label: '执行中', color: 'text-emerald-700 dark:text-emerald-300' },
+  { key: 'pending', label: '待办', color: 'text-primary dark:text-blue-300' },
+  { key: 'blocked', label: '阻塞', color: 'text-amber-700 dark:text-amber-300' },
+  { key: 'unassigned', label: '未分配', color: 'text-foreground' },
+] as const;
+type SummaryGroup = (typeof summaryGroups)[number]['key'];
+
+function TaskSummary({ tasks, agents, isBlocked, renderRow }: {
+  tasks: Map<number, TaskItem>;
+  agents: AgentRoleState[];
+  isBlocked: (task: TaskItem) => boolean;
+  renderRow: (task: TaskItem) => React.ReactNode;
+}) {
+  // A GitHub item can match multiple subscriptions or occupy two slots.
+  // Count it once, with human attention taking precedence over a running lease.
+  const groups = React.useMemo(() => {
+    const active = new Set(agents.flatMap(a => a.activeTasks.map(t => t.number)));
+    const queued = new Set(agents.flatMap(a => a.pendingTasks.map(t => t.number)));
+    const result: Record<SummaryGroup, TaskItem[]> = { running: [], pending: [], blocked: [], unassigned: [] };
+    for (const task of tasks.values()) {
+      if (isBlocked(task)) result.blocked.push(task);
+      else if (active.has(task.number) || Object.keys(task.active_leases || {}).length) result.running.push(task);
+      else if (queued.has(task.number)) result.pending.push(task);
+      else result.unassigned.push(task);
+    }
+    return result;
+  }, [tasks, agents, isBlocked]);
+  const [selected, setSelected] = React.useState<SummaryGroup | null>(() =>
+    groups.unassigned.length && groups.unassigned.length <= 3 ? 'unassigned' : null
+  );
+  const visible = selected ? groups[selected] : [];
+  const section = React.useRef<HTMLElement | null>(null);
+  return (
+    <section ref={section} aria-label="任务总览" className="min-w-0 px-2.5 pb-3">
+      <div className="mb-1.5 flex items-center justify-between px-1 text-[12px]">
+        <h3 className="font-semibold">任务总览</h3>
+        <span className="text-[11px] text-muted-foreground">共 {tasks.size} 项</span>
+      </div>
+      <div className="grid grid-cols-4 gap-1 rounded-lg border border-border bg-card p-1">
+        {summaryGroups.map(({ key, label, color }) => {
+          const count = groups[key].length;
+          const open = selected === key && count > 0;
+          return (
+            <Button type="button" key={key} variant="ghost" disabled={!count}
+              aria-expanded={open} aria-label={label + ' ' + count + ' 项'}
+              className={cn('h-auto flex-col gap-0.5 py-1.5 text-[11px] font-normal', open && 'bg-accent')}
+              onClick={() => {
+                setSelected(open ? null : key);
+                if (!open && section.current) requestAnimationFrame(() => {
+                  section.current?.scrollIntoView({ block: 'nearest' });
+                });
+              }}>
+              <span className={cn('text-[16px] leading-tight font-semibold tabular-nums', color)}>{count}</span>
+              {label}
+            </Button>
+          );
+        })}
+      </div>
+      {visible.length > 0 && <div className="mt-1.5 divide-y divide-border overflow-hidden rounded-lg border border-border">{visible.map(renderRow)}</div>}
+    </section>
+  );
+}
+
 export function TasksView({
+  officeActions,
   repo,
   tasks,
   subscriptions,
@@ -172,7 +239,7 @@ export function TasksView({
           return false;
         }
       } else {
-        if (simpleSeg !== 'all' && c.kind !== simpleSeg) return false;
+        if (simpleSeg === 'blocked' ? !isBlockedCandidate(c) : simpleSeg !== 'all' && c.kind !== simpleSeg) return false;
       }
 
       const q = query.trim().toLowerCase();
@@ -186,7 +253,8 @@ export function TasksView({
   );
 
   const activeCount = React.useMemo(() => tasks.filter(isActiveTask).length, [tasks, isActiveTask]);
-  const blockedCount = React.useMemo(() => tasks.filter(isBlockedTask).length, [tasks, isBlockedTask]);
+  const blockedTasks = React.useMemo(() => tasks.filter(isBlockedTask), [tasks, isBlockedTask]);
+  const blockedCount = blockedTasks.length;
   const issueCount = React.useMemo(() => tasks.filter((t) => t.kind === 'issue').length, [tasks]);
   const prCount = React.useMemo(() => tasks.filter((t) => t.kind === 'pr').length, [tasks]);
 
@@ -197,7 +265,7 @@ export function TasksView({
         if (stageSeg === 'active' && !isActiveTask(t)) return false;
         if (stageSeg === 'blocked' && !isBlockedTask(t)) return false;
       } else {
-        if (simpleSeg !== 'all' && t.kind !== simpleSeg) return false;
+        if (simpleSeg === 'blocked' ? !isBlockedTask(t) : simpleSeg !== 'all' && t.kind !== simpleSeg) return false;
       }
       if (q) {
         const hay = `#${t.number} ${t.title} ${t.stage} ${t.priority} ${t.labels.join(' ')}`.toLowerCase();
@@ -267,6 +335,31 @@ export function TasksView({
   const hasActiveFilter =
     Boolean(query.trim()) ||
     (isStageMode ? stageSeg !== 'all' : simpleSeg !== 'all');
+  const resetFilters = () => {
+    setQuery('');
+    setSearchOpen(false);
+    setStageSeg('all');
+    setSimpleSeg('all');
+  };
+
+  const deskMode = officeActions && viewMode === 'stations' && !hasActiveFilter && resolvedAgentStates.length > 0;
+  const openSearch = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 shrink-0"
+          onClick={() => setSearchOpen(true)}
+          aria-label="搜索任务"
+        >
+          <Search className="h-3.5 w-3.5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>搜索任务</TooltipContent>
+    </Tooltip>
+  );
 
   const renderTaskRow = (t: TaskItem) => (
     <TaskRow
@@ -292,14 +385,19 @@ export function TasksView({
     <div className="flex min-w-0 flex-col">
       {/* Row 1: Readonly Sync Summary Bar + View Mode Switcher */}
       <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-3 py-1.5">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden text-[11px] text-muted-foreground">
-          <span className="truncate">GH {ghSyncText}</span>
-          <span aria-hidden="true">|</span>
-          <span className="truncate">Slack {slackSyncText}</span>
-          <span aria-hidden="true">|</span>
-          <span className="shrink-0 tabular-nums">
-            {resolvedSyncSummary.activeAgentCount}/{resolvedSyncSummary.totalAgentCount} 忙碌
-          </span>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-1.5 text-[11px] text-muted-foreground">
+          <span className="truncate">GitHub {ghSyncText}</span>
+          {(!officeActions || onOpenMessages) && (
+            <>
+              <span aria-hidden="true">|</span>
+              <span className="truncate">Slack {slackSyncText}</span>
+            </>
+          )}
+          {(!officeActions || viewMode === 'stages') && (
+            <span className="shrink-0 tabular-nums">
+              {resolvedSyncSummary.activeAgentCount}/{resolvedSyncSummary.totalAgentCount} 角色忙碌
+            </span>
+          )}
         </div>
 
         <div
@@ -334,112 +432,119 @@ export function TasksView({
             阶段列表
           </button>
         </div>
+        {deskMode && !showingSearch && openSearch}
       </div>
 
       {/* Row 2: Segmented Filter Tabs + Expandable Search */}
-      <div className="flex h-10 min-w-0 items-center justify-between gap-2 border-b border-border/60 px-3">
-        {showingSearch ? (
-          <div className="flex w-full min-w-0 items-center gap-1.5">
-            <div className="relative min-w-0 flex-1">
-              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                ref={searchInputRef}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索 #号 / 标题 / 标签..."
-                className="h-7 border-0 bg-muted/60 pl-8 text-[12px] shadow-none"
-              />
+      {(!deskMode || showingSearch) && (
+        <div className="flex h-10 min-w-0 items-center justify-between gap-2 border-b border-border/60 px-3">
+          {showingSearch ? (
+            <div className="flex w-full min-w-0 items-center gap-1.5">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  ref={searchInputRef}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label="搜索任务编号、标题或标签"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && !e.nativeEvent?.isComposing) resetFilters();
+                  }}
+                  placeholder="搜索 #号 / 标题 / 标签..."
+                  className="h-7 border-0 bg-muted/60 pl-8 text-[12px] shadow-none"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 shrink-0"
+                aria-label="关闭搜索"
+                onClick={() => {
+                  setQuery('');
+                  setSearchOpen(false);
+                }}
+              >
+                <X className="h-3.5 w-3.5" />
+              </Button>
             </div>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="h-7 w-7 shrink-0"
-              aria-label="关闭搜索"
-              onClick={() => {
-                setQuery('');
-                setSearchOpen(false);
-              }}
-            >
-              <X className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-        ) : (
-          <>
-            <Tabs
-              value={isStageMode ? stageSeg : simpleSeg}
-              onValueChange={(v) =>
-                isStageMode
-                  ? setStageSeg(v as StageSegment)
-                  : setSimpleSeg(v as SimpleSegment)
-              }
-            >
-              <TabsList variant="pill">
-                {(isStageMode
-                  ? [
-                      { key: 'all', label: `全部 ${tasks.length}` },
-                      { key: 'active', label: `进行中 ${activeCount}` },
-                      { key: 'blocked', label: `阻塞 ${blockedCount}` },
-                    ]
-                  : [
-                      { key: 'all', label: `全部 ${tasks.length}` },
-                      { key: 'issue', label: `Issue ${issueCount}` },
-                      { key: 'pr', label: `PR ${prCount}` },
-                    ]
-                ).map((item) => (
-                  <TabsTrigger key={item.key} value={item.key} variant="pill">
-                    {item.label}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
+          ) : (
+            <>
+              <Tabs
+                value={isStageMode ? stageSeg : simpleSeg}
+                onValueChange={(v) =>
+                  isStageMode
+                    ? setStageSeg(v as StageSegment)
+                    : setSimpleSeg(v as SimpleSegment)
+                }
+              >
+                <TabsList variant="pill">
+                  {(isStageMode
+                    ? [
+                        { key: 'all', label: `全部 ${tasks.length}` },
+                        { key: 'active', label: `进行中 ${activeCount}` },
+                        { key: 'blocked', label: `阻塞 ${blockedCount}` },
+                      ]
+                    : [
+                        { key: 'all', label: `全部 ${tasks.length}` },
+                        { key: 'issue', label: `Issue ${issueCount}` },
+                        { key: 'pr', label: `PR ${prCount}` },
+                        ...(blockedCount || simpleSeg === 'blocked' ? [{ key: 'blocked', label: `阻塞 ${blockedCount}` }] : []),
+                      ]
+                  ).map((item) => (
+                    <TabsTrigger key={item.key} value={item.key} variant="pill">
+                      {item.label}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
 
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="h-7 w-7 shrink-0"
-                  onClick={() => setSearchOpen(true)}
-                  aria-label="搜索任务"
-                >
-                  <Search className="h-3.5 w-3.5" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>搜索任务</TooltipContent>
-            </Tooltip>
-          </>
-        )}
-      </div>
+              {openSearch}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Main Content */}
       {viewMode === 'stations' ? (
-        <RoleStationsView
-          repo={repo}
-          tasks={tasks}
-          subscriptions={subscriptions}
-          agentStates={resolvedAgentStates}
-          channelAccountAvatars={channelAccountAvatars}
-          hasActiveFilter={hasActiveFilter}
-          matchesFilter={matchesFilterCandidate}
-          taskSheetOpen={taskSheetOpen}
-          onInspectTask={onInspectTask}
-          onOpenTaskByNumber={onOpenTaskByNumber}
-          onOpenExternalUrl={onOpenExternalUrl}
-          onOpenMessages={onOpenMessages}
-          onOpenActivity={onOpenActivity}
-          onSyncNow={onSyncNow}
-        />
+        <>
+          <RoleStationsView
+            officeActions={officeActions}
+            blockedTasks={blockedTasks}
+            onReviewBlocked={() => {
+              if (isStageMode) setStageSeg('blocked');
+              else setSimpleSeg('blocked');
+              setViewMode('stages');
+            }}
+            onResetFilters={resetFilters}
+            repo={repo}
+            tasks={tasks}
+            subscriptions={subscriptions}
+            agentStates={resolvedAgentStates}
+            channelAccountAvatars={channelAccountAvatars}
+            hasActiveFilter={hasActiveFilter}
+            matchesFilter={matchesFilterCandidate}
+            taskSheetOpen={taskSheetOpen}
+            onInspectTask={onInspectTask}
+            onOpenTaskByNumber={onOpenTaskByNumber}
+            onOpenExternalUrl={onOpenExternalUrl}
+            onOpenMessages={onOpenMessages}
+            onOpenActivity={onOpenActivity}
+            onSyncNow={onSyncNow}
+          />
+          {deskMode && tasks.length > 0 && (
+            <TaskSummary key={repo} tasks={taskByNumber} agents={resolvedAgentStates} isBlocked={isBlockedTask} renderRow={renderTaskRow} />
+          )}
+        </>
       ) : filteredTasks.length === 0 ? (
         <div className="p-4">
           <EmptyState
             icon={<Kanban className="h-7 w-7" />}
             title={`${repo} 暂无匹配的开放 Issue 或 PR`}
-            description="可点击同步最新状态，或切换筛选项。"
+            description={hasActiveFilter ? '当前筛选没有匹配结果，清除后可查看全部任务。' : '同步 GitHub 后，开放的任务会出现在这里。'}
             action={
-              <Button variant="outline" size="sm" onClick={onSyncNow}>
-                立即同步
+              <Button variant="outline" size="sm" onClick={hasActiveFilter ? resetFilters : onSyncNow}>
+                {hasActiveFilter ? '清除筛选' : '立即同步'}
               </Button>
             }
           />

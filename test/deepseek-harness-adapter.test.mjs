@@ -5,8 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { CLI_COMMANDS } from '../src/cli/run-cli.mjs';
-import { normalizeConfig } from '../src/shared/config.mjs';
+import { bindConversation, normalizeConfig, saveConfig } from '../src/shared/config.mjs';
+import {
+  relayAssistantChannelReply,
+  setChannelSecret,
+} from '../src/shared/channels/index.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { getDataDir, getToolchainStatus } from '../src/shared/paths.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
@@ -45,9 +50,10 @@ const CLEAN_ENV_KEYS = [
 const EXPECTED_CAPABILITIES = Object.freeze({
   dispatchTransport: 'pull-only',
   livenessProbe: 'none',
-  uiSurface: 'external-or-none',
+  uiSurface: 'native-sidebar',
   lifecycleHooks: 'none',
   sidecarHost: 'managed-child',
+  sidecarControl: 'panel-managed',
 });
 
 const DSH_PREFERRED_PATHS = Object.freeze([
@@ -782,12 +788,12 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
     'adapters/codex',
     'hooks.json',
     'mcp_config.json',
-    'rules',
     'sidecars',
     'scripts/workspace-hook.mjs',
   ]) {
     assert.equal(manifest.includeItems.includes(excluded), false, `Must exclude: ${excluded}`);
   }
+  assert.ok(manifest.includeItems.includes('rules'));
   assert.ok(manifest.executableItems.includes('bin/dispatch.mjs'));
   assert.ok(manifest.executableItems.includes('adapters/deepseek-harness/sidecar-ctl.mjs'));
 
@@ -902,7 +908,6 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
       'adapters/codex',
       'hooks.json',
       'mcp_config.json',
-      'rules',
       'sidecars',
       'scripts/workspace-hook.mjs',
     ]) {
@@ -911,6 +916,16 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
         false,
         `Installed bundle must omit ${excluded}`
       );
+    }
+    assert.equal(fs.existsSync(path.join(tmpInstall, 'rules', 'AGENTS.md')), true);
+    assert.equal(
+      fs.readFileSync(path.join(tmpInstall, 'rules', 'AGENTS.md'), 'utf8'),
+      fs.readFileSync(path.join(PROJECT_ROOT, 'rules', 'AGENTS.md'), 'utf8')
+    );
+    for (const skillName of ['dispatch-setup', 'dispatch-roles', 'dispatch-tasks', 'dispatch-channel', 'dispatch-diagnostics']) {
+      const skillText = fs.readFileSync(path.join(tmpInstall, 'skills', skillName, 'SKILL.md'), 'utf8');
+      assert.doesNotMatch(skillText, /\.gemini\/config\/plugins\/github-task-dispatch\/bin\/dispatch\.mjs|\$GTD /);
+      assert.match(skillText, new RegExp(`${tmpInstall.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*bin[\\\\/]dispatch\\.mjs`));
     }
     assert.ok((fs.statSync(path.join(tmpInstall, 'bin', 'dispatch.mjs')).mode & 0o111) !== 0);
     assert.ok(
@@ -1384,5 +1399,738 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
     const txt = fs.readFileSync(file, 'utf8');
     assert.equal(txt.includes(middleDot), false, `${path.relative(PROJECT_ROOT, file)} must not contain U+00B7`);
     assert.equal(tokenRe.test(txt), false, `${path.relative(PROJECT_ROOT, file)} must not contain real token patterns`);
+  }
+});
+
+test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and heartbeated', async t => {
+  const tmpHome = makeTempDir('gtd-dsh-pane-home-');
+  const tmpData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'deepseek-harness');
+  const repoDir = path.join(tmpHome, 'acme-app');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(path.join(repoDir, '.git'), { recursive: true });
+  const cfg = normalizeConfig({
+    dispatchEnabled: true,
+    repos: [{ repo: 'acme/app', alias: 'app', localPath: repoDir, enabled: true }],
+    subscriptions: [
+      {
+        id: 'sub:acme__app:control',
+        repo: 'acme/app',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'dsh-conversation-1',
+      },
+    ],
+  });
+  const cfgPath = path.join(tmpData, 'config.json');
+  fs.mkdirSync(tmpData, { recursive: true });
+  saveConfig(cfg, cfgPath);
+
+  const db = new DispatchDb(path.join(tmpData, 'dispatch.db'));
+  db.claimDispatchEvent({
+    eventKey: 'pane-event-1',
+    subscriptionId: 'sub:acme__app:control',
+    repo: 'acme/app',
+    number: 0,
+    unit: 'Control',
+    slot: 'channel',
+    routeMode: 'per-role',
+    ruleReason: 'channel:slack:all_messages',
+    promptPreview: '[GitHub Task Dispatch Channel -> Control] Message: hello from Slack',
+  });
+  db.updateDispatchStatus('pane-event-1', 'pending_pane', {
+    detail: 'Host "deepseek-harness" uses pull-only dispatchTransport; queued for pane pull',
+  });
+  db.close();
+
+  const client = startMcpStdioClient({
+    serverPath: path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs'),
+    dataDir: tmpData,
+    extraEnv: {
+      HOME: tmpHome,
+      GTD_HOST_ID: 'deepseek-harness',
+      GITHUB_TASK_DISPATCH_CONFIG_PATH: cfgPath,
+    },
+  });
+  t.after(async () => {
+    await client.close();
+    cleanupTempDir(tmpHome);
+    cleanupTempDir(tmpData);
+  });
+
+  await client.init();
+  const stateRes = await client.rpc(2, 'tools/call', {
+    name: 'ui_get_state',
+    arguments: { conversationId: 'dsh-conversation-1' },
+  });
+  assert.equal(stateRes.result?.structuredContent?.hostInfo?.id, 'deepseek-harness');
+  assert.equal(stateRes.result?.structuredContent?.pendingPaneCount, 1);
+
+  const ownerDb = new DispatchDb(path.join(tmpData, 'dispatch.db'));
+  const owners = ownerDb.getKv('active_pane_owners', {});
+  assert.equal(
+    owners['acme/app:conversation:dsh-conversation-1']?.conversationId,
+    'dsh-conversation-1'
+  );
+  ownerDb.close();
+
+  const claimRes = await client.rpc(3, 'tools/call', {
+    name: 'ui_action',
+    arguments: {
+      action: 'ui_claim_pending_dispatch',
+      params: { repo: 'acme/app' },
+      conversationId: 'dsh-conversation-1',
+    },
+  });
+  const claimed = claimRes.result?.structuredContent;
+  assert.equal(claimed?.ok, true);
+  assert.equal(claimed?.dispatches?.length, 1);
+  assert.match(claimed.dispatches[0].prompt, /hello from Slack/);
+
+  const claimDb = new DispatchDb(path.join(tmpData, 'dispatch.db'));
+  assert.equal(claimDb.getDispatchByEventKey('pane-event-1')?.status, 'pane_claimed');
+  claimDb.close();
+
+  const completeRes = await client.rpc(4, 'tools/call', {
+    name: 'ui_action',
+    arguments: {
+      action: 'ui_complete_pending_dispatch',
+      params: {
+        eventKey: 'pane-event-1',
+        success: true,
+        detail: 'DeepSeek 侧栏已注入当前会话',
+      },
+      conversationId: 'dsh-conversation-1',
+    },
+  });
+  assert.equal(completeRes.result?.structuredContent?.ok, true);
+  assert.equal(completeRes.result?.structuredContent?.status, 'sent');
+
+  const heartbeatRes = await client.rpc(5, 'tools/call', {
+    name: 'ui_action',
+    arguments: {
+      action: 'ui_heartbeat',
+      params: { repo: 'acme/app' },
+      conversationId: 'dsh-conversation-1',
+    },
+  });
+  assert.equal(heartbeatRes.result?.structuredContent?.ok, true);
+  assert.equal(heartbeatRes.result?.structuredContent?.pendingPaneCount, 0);
+});
+
+test('DeepSeek native sidebar injects ui/message into the retained current session', async () => {
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'client.js'), 'utf8');
+  let moduleDefinition;
+  let messageHandler;
+  let frameWindow;
+  const posted = [];
+  const promptCalls = [];
+  const session = {
+    id: 'dsh-session-1',
+    retainedBy: { mainView: 1 },
+  };
+  const sessions = {
+    list: {
+      getSnapshot: () => ({ byId: { [session.id]: session } }),
+      subscribe: () => () => {},
+    },
+    binding: id =>
+      id === session.id
+        ? {
+            session: {
+              prompt: async (content, mode) => {
+                promptCalls.push({ content, mode });
+                return { ok: true, value: { accepted: true } };
+              },
+            },
+          }
+        : undefined,
+  };
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(definition) {
+        moduleDefinition = definition;
+      },
+    },
+    addEventListener(type, handler) {
+      if (type === 'message') messageHandler = handler;
+    },
+    removeEventListener() {},
+  };
+  const React = {
+    createElement(type, props, ...children) {
+      if (typeof type === 'function') return type(props || {});
+      if (type === 'iframe') {
+        frameWindow = { postMessage: value => posted.push(value) };
+        props?.ref && (props.ref.current = { contentWindow: frameWindow });
+      }
+      return { type, props, children };
+    },
+    useRef(initialValue) {
+      return { current: initialValue };
+    },
+    useState(initialValue) {
+      return [initialValue, () => {}];
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) {
+      return getSnapshot();
+    },
+    useEffect(effect) {
+      effect();
+    },
+  };
+  const context = vm.createContext({
+    window: fakeWindow,
+    setInterval,
+    clearInterval,
+    fetch: async () => {
+      throw new Error('ui/message should be handled by the native session bridge');
+    },
+  });
+  vm.runInContext(source, context, { filename: 'dsh/client.js' });
+  assert.ok(moduleDefinition, 'DeepSeek client module should register');
+  const plugin = moduleDefinition.factory(name => {
+    assert.equal(name, 'react');
+    return React;
+  });
+
+  let renderPanel;
+  const sidebarRight = {
+    mounted: {
+      getSnapshot: () => session.id,
+      subscribe: () => () => {},
+    },
+    openTab() {},
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return sessions;
+      if (name === 'sidebarRightTabs') return { register: () => () => {} };
+      if (name === 'sidebarRight') return sidebarRight;
+      return undefined;
+    },
+    slots: {
+      inject(_name, factory) {
+        factory();
+      },
+      register(_definition, render) {
+        renderPanel = render;
+        return {};
+      },
+    },
+  };
+  plugin.apply(ctx);
+  assert.equal(typeof renderPanel, 'function');
+  renderPanel();
+  assert.equal(typeof messageHandler, 'function');
+
+  await messageHandler({
+    source: frameWindow,
+    data: {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'ui/message',
+      params: { role: 'user', content: [{ type: 'text', text: '来自 Slack 的待投递消息' }] },
+    },
+  });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(promptCalls)), [
+    {
+      content: [{ type: 'text', text: '来自 Slack 的待投递消息' }],
+      mode: 'queue',
+    },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [
+    { jsonrpc: '2.0', id: 7, result: { isError: false } },
+  ]);
+  assert.match(
+    fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'index.mjs'), 'utf8'),
+    /hostCapabilities:\s*\{\s*message:\s*\{\s*text:\s*\{\}\s*\}\s*\}/
+  );
+});
+
+test('DeepSeek native bridge uses the current anonymous WebServer route contract', () => {
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'index.mjs'), 'utf8');
+  assert.doesNotMatch(source, /requestRejection\s*\(/);
+  assert.match(
+    source,
+    /webServer\.register\(\{\s*kind:\s*['"]prefix['"],\s*path:\s*ROUTE_PREFIX,\s*auth:\s*['"]anonymous['"],\s*handler\s*\}\)/s,
+  );
+});
+
+test('DeepSeek native plugin loads the canonical Agent Rules through systemPrompt', () => {
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'index.mjs'), 'utf8');
+  assert.match(source, /export const inject = \['webServer', 'connection', 'systemPrompt'\]/);
+  assert.match(source, /ctx\.systemPrompt\.section\(/);
+  assert.match(source, /readAgentRules\(ROOT\)/);
+  assert.doesNotMatch(source, /CONTROL_CHANNEL_REPLY_CONTRACT/);
+});
+
+test('DeepSeek native plugin binds managed Sidecar lifecycle to plugin reload', () => {
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'index.mjs'), 'utf8');
+  assert.match(source, /setSidecarLifecyclePaused/);
+  assert.match(source, /stopManagedSidecar/);
+  assert.match(source, /waitForManagedSidecarStopped/);
+  assert.match(source, /prepareSidecarForPluginStart\(\)/);
+  assert.match(source, /stopSidecarForPluginLifecycle\(\)/);
+});
+
+test('DeepSeek binding validates the model declaration and preserves fallbacks', () => {
+  const cfg = normalizeConfig({
+    repos: [{ repo: 'acme/app', enabled: true }],
+    subscriptions: [{
+      id: 'sub:acme__app:control',
+      repo: 'acme/app',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+    }],
+  });
+  const bound = bindConversation(cfg, {
+    subscriptionId: 'sub:acme__app:control',
+    conversationId: 'dsh-session-1',
+    model: 'deepseek-official/deepseek-flash',
+    fallbackModels: ['deepseek-official/deepseek-chat'],
+  });
+  assert.equal(bound.subscription.model, 'deepseek-official/deepseek-flash');
+  assert.deepEqual(bound.subscription.fallbackModels, ['deepseek-official/deepseek-chat']);
+  assert.throws(
+    () => bindConversation(cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      conversationId: 'dsh-session-2',
+      model: 'deepseek flash',
+    }),
+    /Invalid model declaration/
+  );
+});
+
+test('DeepSeek native sidebar relays a completed Control answer once with the original Slack ref', async () => {
+  const source = fs.readFileSync(path.join(PROJECT_ROOT, 'dsh', 'client.js'), 'utf8');
+  let moduleDefinition;
+  let messageHandler;
+  let frameWindow;
+  let eventListener;
+  let snapshot = { entries: [] };
+  const posted = [];
+  const relayRequests = [];
+  const session = {
+    id: 'dsh-session-control-1',
+    retainedBy: { mainView: 1 },
+  };
+  const sessions = {
+    list: {
+      getSnapshot: () => ({ byId: { [session.id]: session } }),
+      subscribe: () => () => {},
+    },
+    binding: id => id === session.id
+      ? {
+          eventSource: {
+            getSnapshot: () => snapshot,
+            subscribe(listener) {
+              eventListener = listener;
+              return () => {
+                if (eventListener === listener) eventListener = null;
+              };
+            },
+          },
+          session: {
+            prompt: async () => ({ ok: true, value: { accepted: true } }),
+          },
+        }
+      : undefined,
+  };
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(definition) {
+        moduleDefinition = definition;
+      },
+    },
+    addEventListener(type, handler) {
+      if (type === 'message') messageHandler = handler;
+    },
+    removeEventListener() {},
+  };
+  const React = {
+    createElement(type, props, ...children) {
+      if (typeof type === 'function') return type(props || {});
+      if (type === 'iframe') {
+        frameWindow = { postMessage: value => posted.push(value) };
+        props?.ref && (props.ref.current = { contentWindow: frameWindow });
+      }
+      return { type, props, children };
+    },
+    useRef(initialValue) {
+      return { current: initialValue };
+    },
+    useState(initialValue) {
+      return [initialValue, () => {}];
+    },
+    useSyncExternalStore(_subscribe, getSnapshot) {
+      return getSnapshot();
+    },
+    useEffect(effect) {
+      effect();
+    },
+  };
+  const context = vm.createContext({
+    window: fakeWindow,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+    fetch: async (_url, init) => {
+      relayRequests.push(JSON.parse(init.body));
+      return { ok: true, json: async () => ({ result: { isError: false } }) };
+    },
+  });
+  vm.runInContext(source, context, { filename: 'dsh/client.js' });
+  const plugin = moduleDefinition.factory(name => {
+    assert.equal(name, 'react');
+    return React;
+  });
+  const sidebarRight = {
+    mounted: {
+      getSnapshot: () => session.id,
+      subscribe: () => () => {},
+    },
+    openTab() {},
+  };
+  const ctx = {
+    get(name) {
+      if (name === 'sessions') return sessions;
+      if (name === 'sidebarRightTabs') return { register: () => () => {} };
+      if (name === 'sidebarRight') return sidebarRight;
+      return undefined;
+    },
+    slots: {
+      inject(_name, factory) {
+        factory();
+      },
+      register(_definition, render) {
+        return render;
+      },
+    },
+  };
+  plugin.apply(ctx);
+  // The panel render installs the iframe message bridge and captures its source window.
+  const renderPanel = ctx.slots.register({}, () => {});
+  assert.equal(typeof renderPanel, 'function');
+  // Re-register with a real render callback because the host slot mock above is intentionally minimal.
+  let panelRender;
+  ctx.slots.register = (_definition, render) => {
+    panelRender = render;
+    return {};
+  };
+  plugin.apply(ctx);
+  panelRender();
+  assert.equal(typeof messageHandler, 'function');
+
+  const prompt = [
+    '[GitHub Task Dispatch Channel -> Control] (Slack / #ctrl-acme-app) | Bob',
+    'Message: please review',
+    '',
+    'ref: provider=slack sub=sub:acme__app:control repo=acme/app channel=C_ENG thread=1700000004.000000 msg=1700000004.000000',
+  ].join('\n');
+  await messageHandler({
+    source: frameWindow,
+    data: {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'ui/message',
+      params: { role: 'user', content: [{ type: 'text', text: prompt }] },
+    },
+  });
+  snapshot = {
+    entries: [{
+      type: 'event',
+      event: {
+        seq: 1,
+        type: 'turn/start',
+        data: { turn: 1 },
+      },
+    }, {
+      type: 'event',
+      event: {
+        seq: 2,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { content: [{ type: 'text', text: '中间规划内容，不应回传。' }] },
+        },
+      },
+    }],
+  };
+  eventListener?.();
+  await new Promise(resolve => setTimeout(resolve, 900));
+  assert.equal(relayRequests.length, 0);
+
+  snapshot = {
+    entries: [{
+      type: 'event',
+      event: {
+        seq: 1,
+        type: 'turn/start',
+        data: { turn: 1 },
+      },
+    }, {
+      type: 'event',
+      event: {
+        seq: 2,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 1,
+          message: { content: [{ type: 'text', text: '中间规划内容，不应回传。' }] },
+        },
+      },
+    }, {
+      type: 'event',
+      event: {
+        seq: 3,
+        type: 'assistant/message',
+        data: {
+          turn: 1,
+          step: 2,
+          message: { content: [{ type: 'text', text: '已完成审查并回传。' }] },
+        },
+      },
+    }, {
+      type: 'event',
+      event: {
+        seq: 4,
+        type: 'turn/end',
+        data: { turn: 1 },
+      },
+    }],
+  };
+  eventListener?.();
+  await new Promise(resolve => setTimeout(resolve, 900));
+
+  assert.equal(relayRequests.length, 1);
+  const relay = relayRequests[0];
+  assert.equal(relay.params.name, 'ui_channel_action');
+  assert.equal(relay.params.arguments.action, 'ui_channel_relay_assistant');
+  assert.deepEqual(relay.params.arguments.params, {
+    subscriptionId: 'sub:acme__app:control',
+    provider: 'slack',
+    channelId: 'C_ENG',
+    threadId: '1700000004.000000',
+    messageId: '1700000004.000000',
+    text: '已完成审查并回传。',
+    replyKey: 'deepseek:dsh-session-control-1:1700000004.000000',
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(posted)), [
+    { jsonrpc: '2.0', id: 8, result: { isError: false } },
+  ]);
+});
+
+test('assistant relay sends one Slack reply and deduplicates an existing bot thread reply', async () => {
+  const dir = makeTempDir('gtd-dsh-relay-');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  try {
+    setChannelSecret('acct-ctrl', { botToken: 'xoxb-mock-relay-token' }, secretsPath);
+    const cfg = normalizeConfig({
+      channelAccounts: [{
+        id: 'acct-ctrl',
+        provider: 'slack',
+        accountId: 'U_BOT',
+        botId: 'B_BOT',
+        accountName: 'control-bot',
+      }],
+      subscriptions: [{
+        id: 'sub:acme__app:control',
+        repo: 'acme/app',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId: 'acct-ctrl',
+          channelId: 'C_ENG',
+        },
+      }],
+    });
+    const posted = [];
+    const fetchFn = async (_url, init) => {
+      posted.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, channel: 'C_ENG', ts: '1700000004.000001' }) };
+    };
+    const first = await relayAssistantChannelReply(db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_ENG',
+      threadId: '1700000004.000000',
+      text: '已完成审查并回传。',
+      replyKey: 'deepseek:dsh-session-control-1:1700000004.000000',
+      fetchFn,
+      sleepFn: async () => {},
+      secretsPath,
+    });
+    const second = await relayAssistantChannelReply(db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_ENG',
+      threadId: '1700000004.000000',
+      text: '重复回传不应发送。',
+      replyKey: 'deepseek:dsh-session-control-1:1700000004.000000',
+      fetchFn,
+      sleepFn: async () => {},
+      secretsPath,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.duplicate, false);
+    assert.equal(second.duplicate, true);
+    assert.equal(posted.filter((body) => body.channel).length, 1);
+    assert.equal(posted[0].thread_ts, '1700000004.000000');
+
+    db.upsertChannelMessages('sub:acme__app:control', 'slack', 'C_ENG', [{
+      messageId: '1700000005.000001',
+      threadId: '1700000005.000000',
+      channelId: 'C_ENG',
+      senderId: 'U_BOT',
+      senderName: 'control-bot',
+      botId: 'B_BOT',
+      isBot: true,
+      direction: 'outbound',
+      text: '已通过 UI 发送。',
+      createdAtMs: Date.now(),
+      raw: { source: 'ui_sent' },
+    }]);
+    const uiSentDuplicate = await relayAssistantChannelReply(db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_ENG',
+      threadId: '1700000005.000000',
+      text: 'UI 发送后不应再次回传。',
+      replyKey: 'deepseek:ui-sent-dedupe:1700000005.000000',
+      fetchFn,
+      sleepFn: async () => {},
+      secretsPath,
+    });
+    assert.equal(uiSentDuplicate.duplicate, true);
+    assert.equal(posted.filter((body) => body.channel).length, 1);
+
+    const stored = db.listChannelMessages({
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_ENG',
+      threadId: '1700000004.000000',
+    });
+    assert.equal(stored.filter(item => item.is_bot && item.direction === 'outbound').length, 1);
+  } finally {
+    db.close();
+    cleanupTempDir(dir);
+  }
+});
+
+test('DeepSeek Harness panel-managed Sidecar auto-starts, respects manual stop/paused, and resumes via ui_check_health', async () => {
+  const home = makeTempDir('gtd-dsh-panel-sidecar-');
+  const dataDir = path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const cfgPath = path.join(dataDir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ dispatchEnabled: true, notifyDesktop: false }));
+  const mockGh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const sidecarCtlPath = path.join(PROJECT_ROOT, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
+  const connect = () =>
+    startMcpStdioClient({
+      serverPath,
+      dataDir,
+      extraEnv: {
+        HOME: home,
+        GTD_HOST_ID: 'deepseek-harness',
+        GTD_NO_SIDECAR_AUTOSTART: '0',
+        GITHUB_TASK_DISPATCH_GH_BIN: mockGh,
+        GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+      },
+    });
+  const lockPath = path.join(dataDir, 'sidecar.lock');
+  const readOwnerPid = () => {
+    if (!fs.existsSync(lockPath)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(lockPath, 'utf8')).pid || null;
+    } catch {
+      return null;
+    }
+  };
+  const health = async (client, id, params = {}) => {
+    const res = await client.rpc(id, 'tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_check_health', params },
+    });
+    return res.result.structuredContent;
+  };
+  const clients = [];
+  try {
+    const firstClient = connect();
+    clients.push(firstClient);
+    await firstClient.init();
+    const firstPid = await waitForCondition(
+      () => {
+        const pid = readOwnerPid();
+        return pid && isPidAlive(pid) ? pid : null;
+      },
+      { label: 'DeepSeek Harness automatic Sidecar start', timeoutMs: 10_000 }
+    );
+    const aliveHealth = await waitForCondition(
+      async () => {
+        const h = await health(firstClient, 2);
+        return h?.sidecar?.running && h?.sidecar?.pid === firstPid ? h : null;
+      },
+      { label: 'DeepSeek Harness Sidecar heartbeat', timeoutMs: 8_000 }
+    );
+    assert.equal(aliveHealth.sidecar.running, true);
+    assert.equal(aliveHealth.state.hostInfo.capabilities.sidecarControl, 'panel-managed');
+
+    // Manual stop writes sidecar.paused so a newly opened MCP client does not auto-restart it.
+    execFileSync(process.execPath, [sidecarCtlPath, 'stop', '--data-dir', dataDir], {
+      cwd: PROJECT_ROOT,
+      env: { ...process.env, HOME: home, GTD_HOST_ID: 'deepseek-harness' },
+      encoding: 'utf8',
+    });
+    await waitForCondition(() => !isPidAlive(firstPid), {
+      label: 'DeepSeek Harness manual Sidecar stop',
+    });
+    assert.equal(fs.existsSync(path.join(dataDir, 'sidecar.paused')), true);
+    await firstClient.close();
+
+    const reopenedClient = connect();
+    clients.push(reopenedClient);
+    await reopenedClient.init();
+    const pausedHealth = await health(reopenedClient, 2);
+    assert.equal(pausedHealth.state.sidecar.running, false);
+    assert.equal(pausedHealth.state.sidecar.status, 'paused');
+
+    // ui_check_health({ startSidecar: true }) clears sidecar.paused and starts a new Sidecar.
+    const resumed = await health(reopenedClient, 3, { startSidecar: true });
+    assert.equal(resumed.sidecar.running, true);
+    assert.equal(resumed.state.sidecar.running, true);
+    const secondPid = readOwnerPid();
+    assert.ok(secondPid && isPidAlive(secondPid));
+    assert.equal(resumed.sidecar.pid, secondPid);
+    assert.equal(resumed.state.sidecar.pid, secondPid);
+    assert.equal(fs.existsSync(path.join(dataDir, 'sidecar.paused')), false);
+  } finally {
+    await Promise.all(clients.map((c) => c.close()));
+    const ownerPid = readOwnerPid();
+    if (ownerPid && isPidAlive(ownerPid)) {
+      try {
+        process.kill(ownerPid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+      await waitForCondition(() => !isPidAlive(ownerPid), {
+        label: 'DeepSeek Harness test Sidecar cleanup',
+      });
+    }
+    cleanupTempDir(home);
   }
 });

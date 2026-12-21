@@ -26,6 +26,7 @@ export const antigravityAdapter = Object.freeze({
     uiSurface: 'mcp-apps-sidebar',
     lifecycleHooks: 'native-hook',
     sidecarHost: 'native-sidecar',
+    sidecarControl: 'native',
   }),
 
   resolveDataDir({
@@ -109,6 +110,24 @@ export const antigravityAdapter = Object.freeze({
 
   getHandshakeFallbackHint() {
     return 'Antigravity conversationId was not injected by PreToolUse hook; fall back to local dispatch-roles CLI (`window identify` / `window bind`) to read $ANTIGRAVITY_CONVERSATION_ID.';
+  },
+
+  getDefaultView() {
+    return '';
+  },
+
+  getToolchainExtras({ hostRuntime = {} } = {}) {
+    return {
+      agentapi: {
+        bin: hostRuntime.bin || '',
+        found: Boolean(hostRuntime.found),
+        source: hostRuntime.source || 'fallback',
+      },
+    };
+  },
+
+  getConversationEnvVar() {
+    return 'ANTIGRAVITY_CONVERSATION_ID';
   },
 
   async createSession({

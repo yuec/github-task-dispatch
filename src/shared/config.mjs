@@ -24,6 +24,18 @@ export function normalizeConversationId(raw) {
   return val;
 }
 
+export function normalizeModelDeclaration(raw, { allowEmpty = true } = {}) {
+  const value = String(raw ?? '').trim();
+  if (!value) {
+    if (allowEmpty) return '';
+    throw new Error('Model declaration cannot be empty');
+  }
+  if (value.length > 128 || !/^[a-zA-Z0-9][a-zA-Z0-9._:/#@+-]*$/.test(value)) {
+    throw new Error(`Invalid model declaration: ${value}`);
+  }
+  return value;
+}
+
 function normalizeStringArray(arr, { lower = false } = {}) {
   if (!Array.isArray(arr)) return [];
   const out = [];
@@ -771,6 +783,13 @@ export function bindConversation(
     throw new Error('Invalid conversationId');
   }
 
+  const hasModel = model !== undefined && model !== null;
+  const cleanModel = hasModel ? normalizeModelDeclaration(model, { allowEmpty: false }) : '';
+  const hasFallbackModels = Array.isArray(fallbackModels);
+  const cleanFallbackModels = hasFallbackModels
+    ? normalizeStringArray(fallbackModels).map((item) => normalizeModelDeclaration(item, { allowEmpty: false }))
+    : [];
+
   const displaced = [];
 
   if (memberId || sub.routeMode === 'pool') {
@@ -822,10 +841,8 @@ export function bindConversation(
       member.windowMode = 'bound';
       member.conversationId = cleanConvId;
     }
-    if (model) member.model = String(model).trim();
-    if (Array.isArray(fallbackModels)) {
-      member.fallbackModels = normalizeStringArray(fallbackModels);
-    }
+    if (hasModel) member.model = cleanModel;
+    if (hasFallbackModels) member.fallbackModels = cleanFallbackModels;
     return { config: next, subscription: sub, member, displaced };
   }
 
@@ -863,10 +880,8 @@ export function bindConversation(
       sub.routeMode = 'per-role';
     }
   }
-  if (model) sub.model = String(model).trim();
-  if (Array.isArray(fallbackModels)) {
-    sub.fallbackModels = normalizeStringArray(fallbackModels);
-  }
+  if (hasModel) sub.model = cleanModel;
+  if (hasFallbackModels) sub.fallbackModels = cleanFallbackModels;
   return { config: next, subscription: sub, member: null, displaced };
 }
 

@@ -7,6 +7,7 @@ import {
   ensureManagedSidecarRunning,
   isProcessAlive,
   readSidecarLockMetadata,
+  setSidecarPaused,
   stopManagedSidecar,
 } from '../../src/shared/hosts/sidecar-launcher.mjs';
 
@@ -69,6 +70,7 @@ async function main() {
   const lockPath = path.join(dataDir, 'sidecar.lock');
 
   if (command === 'start') {
+    setSidecarPaused(dataDir, false);
     const res = await ensureManagedSidecarRunning({
       dataDir,
       hostId: 'deepseek-harness',
@@ -80,6 +82,7 @@ async function main() {
   }
 
   if (command === 'stop') {
+    setSidecarPaused(dataDir, true);
     const res = stopManagedSidecar({ dataDir });
     console.log(JSON.stringify({ ok: true, action: 'stop', ...res }));
     return;

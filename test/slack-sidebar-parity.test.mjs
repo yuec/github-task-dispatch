@@ -204,7 +204,7 @@ test('Parity 1: pending-by-name cache reuses un-installed app within 24h, recrea
     assert.equal(createCalls, 1);
 
     // Expire pending-by-name entry beyond 24h -> must create a fresh app
-    const cacheKey = `${SLACK_PENDING_BY_NAME_PREFIX}control`;
+    const cacheKey = `${SLACK_PENDING_BY_NAME_PREFIX}t_mock:control`;
     const cached = getChannelSecret(cacheKey, env.secretsPath);
     assert.ok(cached);
     setChannelSecret(

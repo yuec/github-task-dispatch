@@ -3,6 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "main": "./dsh/index.mjs",
+  "exports": {
+    ".": "./dsh/index.mjs",
+    "./client": "./dsh/client.js"
+  },
   "bin": {
     "github-task-dispatch": "./bin/dispatch.mjs"
   },
@@ -21,6 +26,19 @@
     "@modelcontextprotocol/ext-apps": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.24.0",
     "zod": "^3.25.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./adapters/deepseek-harness/cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    },
+    "manifestVersion": 1
   },
   "devDependencies": {
     "@radix-ui/react-alert-dialog": "^1.2.4",

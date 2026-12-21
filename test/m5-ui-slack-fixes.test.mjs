@@ -3669,9 +3669,22 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     );
     await appMounted.settle(30);
 
-    // 1. App forwards channelRuntimeStatus to ChannelMessagesView
+    // 1. Entering the shared desk mounts ChannelMessagesView with the channel runtime status.
+    assert.equal(listMessageCalls.length, 0, 'The closed desk must not poll the conversation');
+    const desk = appMounted.findAll(
+      el => el.tag === 'button' && appMounted.textOf(el).includes('老板席')
+    )[0];
+    assert.ok(desk && appMounted.textOf(desk).includes('全部对话'));
+    appMounted.clickElement(desk);
+    await appMounted.settle(20);
     assert.match(appMounted.textOf(), /account_inactive/);
     assert.match(appMounted.textOf(), /更换或新建 Bot/);
+    const backToBoard = appMounted.findAll(
+      el => el.tag === 'button' && appMounted.textOf(el).includes('返回看板')
+    )[0];
+    assert.ok(backToBoard);
+    appMounted.clickElement(backToBoard);
+    await appMounted.settle(20);
 
     // 2. Open task #42 when active sub is C_NEW and only C_OLD thread exists -> Slack 讨论 must NOT appear
     const taskRowBtn = appMounted.findAll(

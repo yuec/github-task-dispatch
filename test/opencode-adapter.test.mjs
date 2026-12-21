@@ -241,6 +241,7 @@ test('opencodeAdapter satisfies host contract and is statically registered in ho
     uiSurface: 'external-or-none',
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
+    sidecarControl: 'external-managed',
   });
 
   // Static registration in src/shared/hosts/index.mjs
@@ -879,9 +880,10 @@ test('adapters/opencode manifests are valid and install-local.mjs --host opencod
   assert.equal(manifest.defaultDataDir.includes('.gemini'), false);
   assert.ok(manifest.includeItems.includes('adapters/opencode'));
   assert.ok(manifest.includeItems.includes('dist'));
-  for (const agyOnly of ['hooks.json', 'mcp_config.json', 'rules', 'sidecars', 'scripts/workspace-hook.mjs']) {
+  for (const agyOnly of ['hooks.json', 'mcp_config.json', 'sidecars', 'scripts/workspace-hook.mjs']) {
     assert.equal(manifest.includeItems.includes(agyOnly), false, `Must exclude Antigravity item: ${agyOnly}`);
   }
+  assert.ok(manifest.includeItems.includes('rules'));
   assert.ok(manifest.executableItems.includes('bin/dispatch.mjs'));
   assert.ok(manifest.executableItems.includes('adapters/opencode/sidecar-ctl.mjs'));
 
@@ -946,8 +948,17 @@ test('adapters/opencode manifests are valid and install-local.mjs --host opencod
     assert.equal(fs.existsSync(path.join(tmpInstall, 'adapters', 'opencode', 'sidecar-ctl.mjs')), true);
     assert.equal(fs.existsSync(path.join(tmpInstall, 'dist', 'app.html')), true);
     assert.equal(fs.existsSync(path.join(tmpInstall, 'src', 'server', 'mcp-server.mjs')), true);
-    for (const agyOnly of ['hooks.json', 'mcp_config.json', 'rules', 'sidecars', 'scripts/workspace-hook.mjs']) {
+    for (const agyOnly of ['hooks.json', 'mcp_config.json', 'sidecars', 'scripts/workspace-hook.mjs']) {
       assert.equal(fs.existsSync(path.join(tmpInstall, agyOnly)), false, `Installed bundle must omit ${agyOnly}`);
+    }
+    assert.equal(fs.existsSync(path.join(tmpInstall, 'rules', 'AGENTS.md')), true);
+    assert.equal(
+      fs.readFileSync(path.join(tmpInstall, 'rules', 'AGENTS.md'), 'utf8'),
+      fs.readFileSync(path.join(PROJECT_ROOT, 'rules', 'AGENTS.md'), 'utf8')
+    );
+    for (const skillName of ['dispatch-setup', 'dispatch-roles', 'dispatch-tasks', 'dispatch-channel', 'dispatch-diagnostics']) {
+      const skillText = fs.readFileSync(path.join(tmpInstall, 'skills', skillName, 'SKILL.md'), 'utf8');
+      assert.doesNotMatch(skillText, /\.gemini\/config\/plugins\/github-task-dispatch\/bin\/dispatch\.mjs|\$GTD /);
     }
     assert.ok((fs.statSync(path.join(tmpInstall, 'bin', 'dispatch.mjs')).mode & 0o111) !== 0);
     assert.ok((fs.statSync(path.join(tmpInstall, 'adapters', 'opencode', 'sidecar-ctl.mjs')).mode & 0o111) !== 0);

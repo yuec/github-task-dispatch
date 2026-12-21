@@ -109,7 +109,7 @@ function findDispatchedEphemeralLog(db, subscriptionId, repo, number, slot, leas
   const matching = logs.filter(
     (l) =>
       l &&
-      l.status === 'sent' &&
+      ['sent', 'started', 'queued'].includes(l.status) &&
       l.route_mode === 'ephemeral' &&
       Boolean(String(l.target_conversation_id || '').trim()) &&
       (String(l.slot || 'default').trim() || 'default') === targetSlot
@@ -413,6 +413,7 @@ async function handleWatchdogRecovery(
 
     const handled =
       res.dispatched === true ||
+      Boolean(res.deliveryId) ||
       res.status === 'sent' ||
       res.status === 'notified' ||
       res.status === 'pending_pane' ||
@@ -978,6 +979,7 @@ export async function evaluateAndDispatchRepo(
       });
       if (
         res.dispatched === true ||
+        Boolean(res.deliveryId) ||
         res.status === 'sent' ||
         res.status === 'notified' ||
         res.status === 'pending_pane' ||

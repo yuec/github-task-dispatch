@@ -276,6 +276,7 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
       fetchFn: async () =>
         makeSlackResponse({
           ok: true,
+          team_id: 'T_LOCK',
           token: 'xoxe-1-mock-cfg-1',
           refresh_token: 'xoxe-1-mock-ref-1',
           exp: Math.floor((Date.now() + 60_000) / 1000),
@@ -284,7 +285,7 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
     assert.equal(nullDbSaved.summary.configured, true);
 
     // 3. When lock is held, both ensureFreshSlackConfigToken (force: true) and saveSlackAppFactory throw LOCK_BUSY
-    assert.equal(env.db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, 'external-holder', 20_000), true);
+    assert.equal(env.db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY + ':T_LOCK', 'external-holder', 20_000), true);
     await assert.rejects(
       () =>
         ensureFreshSlackConfigToken({
@@ -303,6 +304,7 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
       () =>
         saveSlackAppFactory({
           db: env.db,
+          teamId: 'T_LOCK',
           configRefreshToken: 'xoxe-1-mock-blocked',
           lockTimeoutMs: 120,
           sleepFn: async () => {},
@@ -313,7 +315,7 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
         }),
       (err) => err.code === 'LOCK_BUSY'
     );
-    env.db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, 'external-holder');
+    env.db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY + ':T_LOCK', 'external-holder');
 
     // 4. Error KV race guard: if configRefreshToken changed while old rotation failed, do NOT write stale error KV
     await assert.rejects(
@@ -325,8 +327,9 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
           fetchFn: async () => {
             // Simulate concurrent saveSlackAppFactory replacing the refresh token while this request is in flight
             setChannelSecret(
-              SLACK_APP_FACTORY_SECRET_KEY,
+              SLACK_APP_FACTORY_SECRET_KEY + ':T_LOCK',
               {
+                teamId: 'T_LOCK',
                 configToken: 'xoxe-1-mock-cfg-fresh',
                 configRefreshToken: 'xoxe-1-mock-ref-fresh',
                 expiresAt: Date.now() + 3600_000,
@@ -338,7 +341,7 @@ test('P0-5: lock-busy handling in saveSlackAppFactory/ensureFreshSlackConfigToke
         }),
       (err) => err.slackError === 'invalid_refresh_token'
     );
-    assert.equal(env.db.getKv(SLACK_APP_FACTORY_ERROR_KV, null), null);
+    assert.equal(env.db.getKv(SLACK_APP_FACTORY_ERROR_KV + ':T_LOCK', null), null);
   } finally {
     env.cleanup();
   }
@@ -1837,19 +1840,19 @@ test('findDuplicateSlackAccount ignores other workspaces and createSlackBotApp s
 
   const env = makeTempEnv('gtd-m2-pending-team-');
   try {
-    setChannelSecret(
-      SLACK_APP_FACTORY_SECRET_KEY,
-      {
-        configToken: 'xoxe-1-mock-cfg-team',
-        configRefreshToken: 'xoxe-1-mock-ref-team',
-        expiresAt: Date.now() + 3600_000,
-      },
-      env.secretsPath
-    );
+    for (const teamId of ['T_ALPHA', 'T_BETA']) {
+      setChannelSecret(
+        SLACK_APP_FACTORY_SECRET_KEY + ':' + teamId,
+        { teamId, configToken: 'mock-config-' + teamId, expiresAt: Date.now() + 3600_000 },
+        env.secretsPath
+      );
+    }
 
     let seq = 0;
-    const mockFetch = async (url) => {
+    const mockFetch = async (url, init) => {
       if (String(url).endsWith('/apps.manifest.create')) {
+        const expectedTeam = seq === 1 ? 'T_BETA' : 'T_ALPHA';
+        assert.equal(init.headers.Authorization, 'Bearer mock-config-' + expectedTeam);
         seq += 1;
         return makeSlackResponse({
           ok: true,

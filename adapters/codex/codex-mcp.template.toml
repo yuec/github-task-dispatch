@@ -1,5 +1,5 @@
-# Replace ~ / $HOME with your expanded absolute home path before adding to ~/.codex/config.toml
-# (or run the `codex mcp add` command printed by `node scripts/install-local.mjs --host codex`).
+# Manual standalone MCP only. The native Codex plugin already supplies this server.
+# Replace ~ / $HOME with your expanded absolute home path before adding to ~/.codex/config.toml.
 
 [mcp_servers.github-task-dispatch]
 command = "node"

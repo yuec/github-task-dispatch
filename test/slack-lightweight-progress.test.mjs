@@ -401,6 +401,43 @@ test('assistant:write status: sets processing once on inbound dispatch, clears o
     });
     const afterSecondSend = apiCalls.filter((c) => c.method === 'agents.sessions.setStatus').length;
     assert.equal(afterSecondSend, beforeSecondSend);
+
+    // DeepSeek may complete through the app-only channel sender. The shared
+    // engine treats that outbound assistant reply exactly like CLI relay.
+    await dispatchInboundChannelMessage({
+      db: env.db,
+      cfg,
+      subscription: sub,
+      account,
+      provider: slackAdapter,
+      msg: {
+        messageId: '1700000100.000300',
+        threadId: '',
+        channelId: 'C_PROG_1',
+        senderId: 'U_HUMAN',
+        senderName: 'Alice',
+        isBot: false,
+        text: '<@U_BOT_CTRL> DeepSeek reply path',
+      },
+      nowMs: 20_000,
+      execFn: mockExec,
+      fetchFn: mockFetch,
+      secretsPath: env.secretsPath,
+    });
+    await sendControlChannelMessage(env.db, cfg, {
+      subscriptionId: sub.id,
+      threadId: '1700000100.000300',
+      text: 'DeepSeek 已完成回传',
+      source: 'ui_sent',
+      fetchFn: mockFetch,
+      secretsPath: env.secretsPath,
+    });
+    const deepSeekClear = apiCalls.filter(
+      (c) => c.method === 'agents.sessions.setStatus'
+        && c.body.status === 'active'
+        && c.body.thread_ts === '1700000100.000300'
+    );
+    assert.equal(deepSeekClear.length, 1);
   } finally {
     env.cleanup();
   }
@@ -483,6 +520,86 @@ test('assistant:write status: sets processing once on inbound dispatch, clears o
     assert.equal(oldCalls.some((u) => u.includes('setStatus')), false);
   } finally {
     env2.cleanup();
+  }
+});
+
+test('assistant status cleanup keeps the shared activity marker when Slack temporarily rejects the clear call', async () => {
+  const env = makeTempEnv('gtd-assist-retry-');
+  try {
+    const { cfg, account, sub } = makeSetup(env);
+    let clearFailures = 1;
+    const calls = [];
+    const fetchFn = async (url, init) => {
+      const method = String(url).split('/').pop();
+      const body = JSON.parse(String(init?.body || '{}'));
+      calls.push({ method, body });
+      if (method === 'agents.sessions.setStatus' && body.status === 'active' && clearFailures > 0) {
+        clearFailures -= 1;
+        return makeSlackResponse({ ok: false, error: 'ratelimited' });
+      }
+      if (method === 'assistant.threads.setStatus' && clearFailures === 0) {
+        return makeSlackResponse({ ok: false, error: 'ratelimited' });
+      }
+      if (method === 'agents.sessions.setStatus' || method === 'reactions.add' || method === 'reactions.remove') {
+        return makeSlackResponse({ ok: true });
+      }
+      if (method === 'chat.postMessage') {
+        return makeSlackResponse({
+          ok: true,
+          channel: body.channel,
+          ts: `1700000400.${calls.length}`,
+          message: { thread_ts: body.thread_ts || '' },
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    await dispatchInboundChannelMessage({
+      db: env.db,
+      cfg,
+      subscription: sub,
+      account,
+      provider: slackAdapter,
+      msg: {
+        messageId: '1700000400.000100',
+        threadId: '',
+        channelId: 'C_PROG_1',
+        senderId: 'U_HUMAN',
+        senderName: 'Alice',
+        isBot: false,
+        text: '<@U_BOT_CTRL> retry status cleanup',
+      },
+      nowMs: 30_000,
+      execFn: async () => ({ stdout: 'delivered', stderr: '' }),
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+
+    await sendControlChannelMessage(env.db, cfg, {
+      subscriptionId: sub.id,
+      threadId: '1700000400.000100',
+      text: 'first reply',
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    const activeAfterFailure = env.db.getKv('slack_active_assistant_threads', {});
+    assert.ok(Object.keys(activeAfterFailure).some((key) => key.endsWith('::1700000400.000100')));
+
+    await sendControlChannelMessage(env.db, cfg, {
+      subscriptionId: sub.id,
+      threadId: '1700000400.000100',
+      text: 'retry reply',
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    const activeAfterRetry = env.db.getKv('slack_active_assistant_threads', {});
+    assert.equal(Object.keys(activeAfterRetry).some((key) => key.endsWith('::1700000400.000100')), false);
+    assert.equal(
+      calls.filter((call) => call.method === 'agents.sessions.setStatus' && call.body.status === 'active').length,
+      2
+    );
+  } finally {
+    env.cleanup();
   }
 });
 

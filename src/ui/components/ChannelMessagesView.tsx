@@ -1,6 +1,8 @@
 import * as React from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
+  ArrowUpRight,
   Check,
   Copy,
   Info,
@@ -26,6 +28,7 @@ import type {
 } from '@/types';
 import { getConnectionRecoveryAction, getControlChannelHealth } from '@/lib/status';
 import { cn, copyTextToClipboard } from '@/lib/utils';
+import { useMessageHistory } from '@/components/MessageHistory';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import {
   ChannelComposer,
@@ -102,6 +105,8 @@ interface ChannelMessagesViewProps {
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
   active: boolean;
+  onBack?: () => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean>;
   requestedThread?: { subscriptionId: string; channelId: string; threadId: string } | null;
   onConsumeRequestedThread?: () => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
@@ -125,6 +130,8 @@ export function ChannelMessagesView({
   inboxItems,
   tasks,
   active,
+  onBack,
+  onOpenExternalUrl,
   requestedThread = null,
   onConsumeRequestedThread,
   callUiTool,
@@ -139,7 +146,6 @@ export function ChannelMessagesView({
   const [selectedSubId, setSelectedSubId] = React.useState<string>('');
   const [searchInput, setSearchInput] = React.useState<string>('');
   const [debouncedQuery, setDebouncedQuery] = React.useState<string>('');
-  const [messages, setMessages] = React.useState<ChannelMessageItem[]>([]);
   const [knownUsers, setKnownUsers] = React.useState<ChannelUserItem[]>([]);
   const [channelMeta, setChannelMeta] = React.useState<{
     channelId: string;
@@ -215,6 +221,12 @@ export function ChannelMessagesView({
     [channelSubs, selectedSubId]
   );
 
+  const { messages, setNewest, earlier } = useMessageHistory({
+    subscriptionId: selectedSub?.id || '',
+    accountId: selectedSub?.humanChannel?.accountId,
+    channelId: selectedSub?.humanChannel?.channelId || '',
+    query: debouncedQuery, limit: 80,
+  }, callUiTool);
   const selectedAccount = React.useMemo(() => {
     const acctId = selectedSub?.humanChannel?.accountId || '';
     return channelAccounts.find((a) => a.id === acctId) || null;
@@ -315,7 +327,7 @@ export function ChannelMessagesView({
 
   React.useEffect(() => {
     if (!activeThread) return;
-    if (!channelSubs.some((s) => s.id === activeThread.subscriptionId)) {
+    if (!channelSubs.some((s) => s.id === activeThread.subscriptionId && s.humanChannel?.channelId === activeThread.channelId)) {
       setActiveThread(null);
     }
   }, [activeThread, channelSubs]);
@@ -521,7 +533,7 @@ export function ChannelMessagesView({
           wasNearBottomRef.current =
             wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 90;
         }
-        setMessages(list);
+        setNewest(list, Boolean(res?.hasMore));
         setKnownUsers(Array.isArray(res?.knownUsers) ? (res.knownUsers as ChannelUserItem[]) : []);
         setChannelMeta({
           channelId: String(res?.channelId || selectedSub.humanChannel?.channelId || ''),
@@ -607,6 +619,7 @@ export function ChannelMessagesView({
     [
       selectedSub,
       debouncedQuery,
+      setNewest,
       callUiTool,
       ensurePreviews,
       missingFilesRead,
@@ -626,9 +639,9 @@ export function ChannelMessagesView({
     loadGenRef.current += 1;
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
-    setMessages([]);
     setSyncWarning('');
-  }, [selectedSub?.id, debouncedQuery]);
+    setKnownUsers([]);
+  }, [selectedSub?.id, selectedSub?.humanChannel?.channelId, selectedSub?.humanChannel?.accountId, debouncedQuery]);
 
   React.useEffect(() => {
     if (!active || !selectedSub || !selectedSub.humanChannel?.channelId) return;
@@ -717,7 +730,7 @@ export function ChannelMessagesView({
         (i) =>
           selectedSub &&
           i.subscription_id === selectedSub.id &&
-          (i.status === 'failed' || i.status === 'blocked_hop_limit')
+          (i.status === 'failed' || i.status === 'blocked_hop_limit' || i.status === 'unconfirmed')
       ).length,
     [inboxItems, selectedSub]
   );
@@ -783,59 +796,92 @@ export function ChannelMessagesView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {onBack && (
+        <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-2 py-2">
+          <Button type="button" variant="ghost" value="tasks" size="sm" onClick={onBack} autoFocus>
+            <ArrowLeft className="size-4" />返回看板
+          </Button>
+          <h2 className="text-[13px] font-semibold">全部对话</h2>
+          {selectedSub.humanChannel?.provider === 'slack' && hasSelectedChannel && onOpenExternalUrl ? (
+            <Button type="button" variant="ghost" size="sm" className="gap-0.5 px-1 text-[11px] text-primary dark:text-blue-300"
+              title="查看 Slack 中有权访问的完整频道历史"
+              onClick={() => {
+                const target = new URL('https://slack.com/app_redirect');
+                target.searchParams.set('channel', effectiveChannelId);
+                if (selectedAccount?.workspaceId) target.searchParams.set('team', selectedAccount.workspaceId);
+                void onOpenExternalUrl(target.href);
+              }}>
+              在 Slack 打开<ArrowUpRight className="size-4" />
+            </Button>
+          ) : <span className="w-16" />}
+        </header>
+      )}
       {/* Toolbar */}
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/20 px-3 py-2">
-        {channelSubs.length > 1 ? (
-          <Select value={selectedSub.id} onValueChange={setSelectedSubId}>
-            <SelectTrigger className="h-7 w-auto min-w-[140px] max-w-[200px] text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {channelSubs.map((sub) => (
-                <SelectItem key={sub.id} value={sub.id}>
-                  {sub.humanChannel?.channelId
-                    ? `${sub.unit} (#${sub.humanChannel?.channelName || sub.humanChannel?.channelId})`
-                    : `${sub.unit} (待选频道)`}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        ) : (
-          <Badge variant="outline" className="h-7 gap-1.5 px-2 text-xs font-medium">
-            {selfBotAvatarUrl ? (
-              <RoleAvatar
-                role="control"
-                size="sm"
-                className="h-4 w-4 [&_span]:h-4 [&_span]:w-4"
-                imageUrl={selfBotAvatarUrl}
-                label={selectedAccount?.accountName || 'Bot'}
-              />
-            ) : (
-              <MessageSquare className="h-3 w-3 text-primary" />
-            )}
-            <span className="max-w-[140px] truncate">
-              {hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接'}
-            </span>
-          </Badge>
-        )}
+        <div className="flex w-full min-w-0 items-center gap-1.5">
+          {channelSubs.length > 1 ? (
+            <Select value={selectedSub.id} onValueChange={setSelectedSubId}>
+              <SelectTrigger className="h-7 min-w-0 max-w-[55%] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {channelSubs.map((sub) => (
+                  <SelectItem key={sub.id} value={sub.id}>
+                    {sub.humanChannel?.channelId
+                      ? `${sub.unit} (#${sub.humanChannel?.channelName || sub.humanChannel?.channelId})`
+                      : `${sub.unit} (待选频道)`}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          ) : (
+            <Badge variant="outline" className="h-7 max-w-[55%] min-w-0 gap-1.5 px-2 text-xs font-medium">
+              {selfBotAvatarUrl ? (
+                <RoleAvatar
+                  role="control"
+                  size="sm"
+                  className="h-4 w-4 [&_span]:h-4 [&_span]:w-4"
+                  imageUrl={selfBotAvatarUrl}
+                  label={selectedAccount?.accountName || 'Bot'}
+                />
+              ) : (
+                <MessageSquare className="h-3 w-3 text-primary" />
+              )}
+              <span className="max-w-[140px] truncate">
+                {hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接'}
+              </span>
+            </Badge>
+          )}
 
-        {selectedBotId && (
-          <Badge
-            variant="outline"
-            className="h-7 max-w-[130px] gap-1 px-2 font-mono text-[10px] font-normal text-muted-foreground"
-            title={`@${selectedAccount?.accountName || 'Bot'} | Bot ID: ${selectedBotId}${hasSelectedChannel && effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
+          {selectedBotId && (
+            <Badge
+              variant="secondary"
+              className="h-7 min-w-0 max-w-[42%] gap-1 px-2 text-[11px] font-normal text-muted-foreground"
+              title={`Bot: ${selectedBotId} | @${selectedAccount?.accountName || 'Bot'}${hasSelectedChannel && effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
+            >
+              <span className="truncate">由 {selectedAccount?.accountName || 'Bot'} 发送</span>
+            </Badge>
+          )}
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="ml-auto h-7 w-7 shrink-0"
+            onClick={() => onOpenChannelSettings(selectedSub.id, '')}
+            aria-label="Slack 渠道设置"
+            title="Slack 渠道设置"
           >
-            <span className="truncate">Bot: {selectedBotId}</span>
-          </Badge>
-        )}
-
-        {hasSelectedChannel ? (
-          <>
-            <div className="relative min-w-[120px] flex-1">
+            <Settings2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+        {hasSelectedChannel && (
+          <div className="flex w-full items-center gap-1.5">
+            <div className="relative min-w-[140px] flex-1">
               <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
+                aria-label="搜索消息、发送人或回复"
                 placeholder="搜索消息、发送人或回复..."
                 className="h-7 pl-7 text-xs"
               />
@@ -852,22 +898,8 @@ export function ChannelMessagesView({
               <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
               <span>刷新</span>
             </Button>
-          </>
-        ) : (
-          <div className="flex-1" />
+          </div>
         )}
-
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="h-7 w-7"
-          onClick={() => onOpenChannelSettings(selectedSub.id, '')}
-          aria-label="Slack 渠道设置"
-          title="Slack 渠道设置"
-        >
-          <Settings2 className="h-3.5 w-3.5" />
-        </Button>
       </div>
 
       {/* Conditional warning banners */}
@@ -944,7 +976,7 @@ export function ChannelMessagesView({
               <AlertCircle />
               <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  当前频道有 {failedInboxCount} 条入站指令派发失败或被防循环拦截，可前往活动面板重试或忽略
+                  当前频道有 {failedInboxCount} 条入站指令需要处理，请前往活动面板查看原因
                 </span>
                 {onOpenActivity && (
                   <Button
@@ -1009,7 +1041,8 @@ export function ChannelMessagesView({
       )}
 
       {/* Message Feed */}
-      <div ref={feedScrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+      <div data-history-feed="" ref={feedScrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+        {hasSelectedChannel && earlier}
         {!hasSelectedChannel ? (
           <EmptyState
             icon={<MessageSquare className="h-7 w-7" />}
@@ -1163,7 +1196,7 @@ export function ChannelMessagesView({
                 : ''}
             </DialogDescription>
           </DialogHeader>
-          <div className="flex flex-col gap-3 p-4">
+          <div className="flex min-h-0 flex-col gap-3 overflow-y-auto p-4">
             {(() => {
               const lightboxPreview = lightbox
                 ? (lightbox.message.subscription_id
@@ -1173,11 +1206,11 @@ export function ChannelMessagesView({
               return (
                 <>
                   {lightbox && lightboxPreview?.dataUrl && (
-                    <div className="flex max-h-[68vh] items-center justify-center overflow-auto rounded-md border border-border bg-muted/20 p-2">
+                    <div className="flex max-h-[50dvh] items-center justify-center overflow-auto rounded-md border border-border bg-muted/20 p-2">
                       <img
                         src={lightboxPreview.dataUrl}
                         alt={lightbox.att.name}
-                        className="max-h-[64vh] w-auto max-w-full rounded object-contain"
+                        className="max-h-[46dvh] w-auto max-w-full rounded object-contain"
                       />
                     </div>
                   )}

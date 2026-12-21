@@ -1,17 +1,18 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { normalizeRepoSlug } from './config.mjs';
 import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
 import { resolveGhBin } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
+const GH_READ_INTERRUPTED =
+  /\b(?:EOF|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timeout|timed out|connection reset by peer|HTTP (?:502|503|504))\b/i;
 
 export function isTransientGhError(message = '') {
-  return /(timeout|timed out|ECONNRESET|ENOTFOUND|EAI_AGAIN|502|503|504|rate limit|429|TLS)/i.test(
-    String(message || '')
-  );
+  return GH_READ_INTERRUPTED.test(message) || /ENOTFOUND|502|503|504|rate limit|429|TLS/i.test(message);
 }
 
 /**
@@ -67,10 +68,40 @@ async function runGh(args, { execFn = execFileAsync, timeout = 25_000 } = {}) {
   return runner(ghBin, args, { encoding: 'utf8', timeout, maxBuffer: 25 * 1024 * 1024 });
 }
 
+// Only retry the two read-only account lookups. Keep the original total time budget.
+async function readGhAccountApi(endpoint, execFn, timeout) {
+  const deadline = Date.now() + timeout;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { stdout } = await runGh(['api', endpoint], {
+        execFn,
+        timeout: Math.max(1, deadline - Date.now()),
+      });
+      return JSON.parse(stdout);
+    } catch (err) {
+      // execFile errors can include the entire command, local paths and URLs.
+      const detail = String(err?.stderr || err?.message || '');
+      if (err?.code === 'ENOENT') throw new Error('找不到 GitHub CLI，请先安装 gh。');
+      if (/rate limit|HTTP 429/i.test(detail)) throw new Error('GitHub 请求已达上限，请稍后重试。');
+      if (/HTTP 401|bad credentials|gh auth login|not (?:logged in|authenticated)/i.test(detail)) {
+        throw new Error('请在终端运行 gh auth login 登录 GitHub。');
+      }
+      if (/HTTP 403|forbidden/i.test(detail)) throw new Error('GitHub 拒绝了请求，请检查账号权限。');
+      if (err?.killed || GH_READ_INTERRUPTED.test(detail)) {
+        if (attempt === 0 && deadline - Date.now() > 500) {
+          await delay(300);
+          continue;
+        }
+        throw new Error('GitHub 连接中断，请检查网络后重试。');
+      }
+      throw new Error('暂时无法读取 GitHub 数据，请稍后重试。');
+    }
+  }
+}
+
 export async function checkGhAuth({ execFn = execFileAsync } = {}) {
   try {
-    const { stdout } = await runGh(['api', 'user'], { execFn, timeout: 10_000 });
-    const user = JSON.parse(stdout);
+    const user = await readGhAccountApi('user', execFn, 10_000);
     return {
       ok: true,
       login: String(user?.login || '').trim(),
@@ -82,7 +113,7 @@ export async function checkGhAuth({ execFn = execFileAsync } = {}) {
       ok: false,
       login: '',
       name: '',
-      error: String(err?.stderr || err?.message || err || 'gh auth check failed').trim(),
+      error: err.message,
     };
   }
 }
@@ -442,11 +473,11 @@ export async function fetchRemoteFactoryConfig(
 
 export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync } = {}) {
   const perPage = Math.max(1, Math.min(100, Number(limit) || 40));
-  const { stdout } = await runGh(
-    ['api', `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`],
-    { execFn }
+  const raw = await readGhAccountApi(
+    `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`,
+    execFn,
+    25_000
   );
-  const raw = JSON.parse(stdout);
   if (!Array.isArray(raw)) return [];
   return raw.map((r) => ({
     nameWithOwner: String(r.full_name || '').trim(),

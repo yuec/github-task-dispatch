@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { getDbPath } from './paths.mjs';
 
 export const PANE_OWNER_TTL_MS = 90_000;
+export const PANE_CLAIM_TTL_MS = 60_000;
 
 function parseJsonSafe(str, fallback = null) {
   if (!str) return fallback;
@@ -157,6 +158,7 @@ export class DispatchDb {
         number INTEGER NOT NULL,
         slot TEXT NOT NULL,
         conversation_id TEXT DEFAULT '',
+        delivery_id TEXT DEFAULT '',
         unit TEXT DEFAULT '',
         acquired_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL,
@@ -175,6 +177,7 @@ export class DispatchDb {
         slot TEXT DEFAULT 'default',
         route_mode TEXT DEFAULT '',
         target_conversation_id TEXT DEFAULT '',
+        delivery_id TEXT DEFAULT '',
         model_requested TEXT DEFAULT '',
         model_used TEXT DEFAULT '',
         fallback_attempts_json TEXT DEFAULT '[]',
@@ -353,6 +356,19 @@ export class DispatchDb {
         ON github_project_mirrors (repo, project_id, updated_at);
     `);
 
+    for (const table of ['dispatch_log', 'worker_occupancy']) {
+      const columns = this.conn.prepare(`PRAGMA table_info(${table})`).all();
+      if (columns.some((c) => c.name === 'delivery_id')) continue;
+      try {
+        this.conn.exec(`ALTER TABLE ${table} ADD COLUMN delivery_id TEXT DEFAULT ''`);
+      } catch (err) {
+        // A concurrent MCP process may have completed the same upgrade.
+        if (!/duplicate column name: delivery_id/i.test(err.message)) throw err;
+      }
+    }
+    this.conn.exec(`CREATE INDEX IF NOT EXISTS idx_dispatch_receipts
+      ON dispatch_log (delivery_id) WHERE status IN ('queued', 'started')`);
+
     const cmCols = this.conn.prepare('PRAGMA table_info(channel_messages)').all();
     if (!cmCols.some((c) => c.name === 'attachments_json')) {
       this.conn.exec(`ALTER TABLE channel_messages ADD COLUMN attachments_json TEXT DEFAULT '[]'`);
@@ -476,6 +492,205 @@ export class DispatchDb {
       }
     }
     return false;
+  }
+
+  // ---------- Pull-only Pane Dispatch ----------
+  reclaimStalePaneDispatchClaims(nowMs = Date.now(), { repo = '' } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const where = [
+      "status = 'pane_claimed'",
+      'updated_at <= ?',
+    ];
+    const params = [Number(nowMs) - PANE_CLAIM_TTL_MS];
+    if (cleanRepo) {
+      where.push('repo = ?');
+      params.push(cleanRepo);
+    }
+    const result = this.conn
+      .prepare(
+        `UPDATE dispatch_log
+         SET status = 'pending_pane',
+             target_conversation_id = '',
+             delivery_id = '',
+             detail = 'pane_claim_expired',
+             updated_at = ?
+         WHERE ${where.join(' AND ')}`
+      )
+      .run(Number(nowMs), ...params);
+    return Number(result?.changes || 0);
+  }
+
+  listPendingPaneDispatches({ repo = '', limit = 20, nowMs = Date.now() } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const max = Math.max(1, Math.min(100, Number(limit) || 20));
+    const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
+    const where = [
+      "(status = 'pending_pane' OR (status = 'pane_claimed' AND updated_at <= ?))",
+    ];
+    const params = [staleBefore];
+    if (cleanRepo) {
+      where.push('repo = ?');
+      params.push(cleanRepo);
+    }
+    params.push(max);
+    return this.conn
+      .prepare(
+        `SELECT * FROM dispatch_log
+         WHERE ${where.join(' AND ')}
+         ORDER BY created_at ASC, id ASC
+         LIMIT ?`
+      )
+      .all(...params)
+      .map((row) => ({
+        ...row,
+        fallback_attempts: parseJsonSafe(row.fallback_attempts_json, []),
+      }));
+  }
+
+  claimPendingPaneDispatch({
+    repo = '',
+    conversationId = '',
+    paneId = '',
+    nowMs = Date.now(),
+  } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const cleanConversationId = String(conversationId || '').trim();
+    const cleanPaneId = String(paneId || '').trim() || `conversation:${cleanConversationId}`;
+    if (!cleanRepo || !cleanConversationId) return null;
+
+    const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      this.conn
+        .prepare(
+          `UPDATE dispatch_log
+           SET status = 'pending_pane',
+               target_conversation_id = '',
+               delivery_id = '',
+               detail = 'pane_claim_expired',
+               updated_at = ?
+           WHERE status = 'pane_claimed' AND updated_at <= ? AND repo = ?`
+        )
+        .run(Number(nowMs), staleBefore, cleanRepo);
+
+      const row = this.conn
+        .prepare(
+          `SELECT * FROM dispatch_log
+           WHERE status = 'pending_pane' AND repo = ?
+           ORDER BY created_at ASC, id ASC
+           LIMIT 1`
+        )
+        .get(cleanRepo);
+      if (!row) {
+        this.conn.exec('COMMIT');
+        return null;
+      }
+
+      const deliveryId = `pane-${row.id}-${Number(nowMs)}`;
+      this.conn
+        .prepare(
+          `UPDATE dispatch_log
+           SET status = 'pane_claimed',
+               target_conversation_id = ?,
+               delivery_id = ?,
+               detail = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'pending_pane'`
+        )
+        .run(
+          cleanConversationId,
+          deliveryId,
+          `pane_claimed:${cleanPaneId}`,
+          Number(nowMs),
+          Number(row.id)
+        );
+      this.conn.exec('COMMIT');
+      return {
+        ...row,
+        status: 'pane_claimed',
+        target_conversation_id: cleanConversationId,
+        delivery_id: deliveryId,
+        detail: `pane_claimed:${cleanPaneId}`,
+        updated_at: Number(nowMs),
+        fallback_attempts: parseJsonSafe(row.fallback_attempts_json, []),
+      };
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  settlePendingPaneDispatch({
+    eventKey = '',
+    conversationId = '',
+    success = false,
+    detail = '',
+    nowMs = Date.now(),
+  } = {}) {
+    const cleanEventKey = String(eventKey || '').trim();
+    const cleanConversationId = String(conversationId || '').trim();
+    if (!cleanEventKey) return null;
+
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.conn
+        .prepare(
+          `SELECT * FROM dispatch_log
+           WHERE event_key = ? AND status = 'pane_claimed'
+           LIMIT 1`
+        )
+        .get(cleanEventKey);
+      if (!row) {
+        this.conn.exec('COMMIT');
+        return null;
+      }
+      if (
+        cleanConversationId &&
+        String(row.target_conversation_id || '').trim() !== cleanConversationId
+      ) {
+        this.conn.exec('COMMIT');
+        return null;
+      }
+
+      const nextStatus = success ? 'sent' : 'pending_pane';
+      const nextDetail =
+        String(detail || '').trim() || (success ? 'Injected into active pane' : 'Pane injection failed');
+      this.conn
+        .prepare(
+          `UPDATE dispatch_log
+           SET status = ?,
+               target_conversation_id = ?,
+               delivery_id = ?,
+               detail = ?,
+               retry_count = ?,
+               next_retry_at = 0,
+               updated_at = ?
+           WHERE event_key = ? AND status = 'pane_claimed'`
+        )
+        .run(
+          nextStatus,
+          success ? String(row.target_conversation_id || '') : '',
+          success ? String(row.delivery_id || '') : '',
+          nextDetail,
+          success ? Number(row.retry_count || 0) : Number(row.retry_count || 0) + 1,
+          Number(nowMs),
+          cleanEventKey
+        );
+      this.conn.exec('COMMIT');
+      return {
+        ...row,
+        status: nextStatus,
+        target_conversation_id: success ? String(row.target_conversation_id || '') : '',
+        delivery_id: success ? String(row.delivery_id || '') : '',
+        detail: nextDetail,
+        retry_count: success ? Number(row.retry_count || 0) : Number(row.retry_count || 0) + 1,
+        next_retry_at: 0,
+        updated_at: Number(nowMs),
+      };
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ---------- Layer 1: Repo Sync State, Items & Events ----------
@@ -929,6 +1144,7 @@ export class DispatchDb {
     number,
     slot = 'default',
     conversationId = '',
+    deliveryId = '',
     unit = '',
     ttlMs = 45 * 60_000,
     nowMs = Date.now(),
@@ -937,11 +1153,12 @@ export class DispatchDb {
     this.conn
       .prepare(
         `INSERT INTO worker_occupancy (
-           member_id, subscription_id, repo, number, slot, conversation_id, unit, acquired_at, expires_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
+           member_id, subscription_id, repo, number, slot, conversation_id, delivery_id, unit, acquired_at, expires_at, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
          ON CONFLICT(member_id, repo, number, slot) DO UPDATE SET
            subscription_id = excluded.subscription_id,
            conversation_id = excluded.conversation_id,
+           delivery_id = excluded.delivery_id,
            unit = excluded.unit,
            acquired_at = excluded.acquired_at,
            expires_at = excluded.expires_at,
@@ -954,6 +1171,7 @@ export class DispatchDb {
         Number(number),
         slot,
         conversationId,
+        deliveryId,
         unit,
         nowMs,
         expiresAt
@@ -1055,6 +1273,7 @@ export class DispatchDb {
     {
       detail,
       targetConversationId,
+      deliveryId,
       modelUsed,
       fallbackAttempts,
       retryCount,
@@ -1075,6 +1294,10 @@ export class DispatchDb {
     if (targetConversationId !== undefined) {
       sets.push('target_conversation_id = ?');
       params.push(String(targetConversationId));
+    }
+    if (deliveryId !== undefined) {
+      sets.push('delivery_id = ?');
+      params.push(String(deliveryId));
     }
     if (modelUsed !== undefined) {
       sets.push('model_used = ?');
@@ -1145,7 +1368,7 @@ export class DispatchDb {
     const row = this.conn
       .prepare(
         `SELECT MAX(updated_at) AS last_at FROM dispatch_log
-         WHERE subscription_id = ? AND repo = ? AND number = ? AND status IN ('sent', 'notified', 'pending_pane')`
+         WHERE subscription_id = ? AND repo = ? AND number = ? AND status IN ('sent', 'notified', 'pending_pane', 'pane_claimed', 'queued', 'started', 'unconfirmed')`
       )
       .get(subscriptionId, repo, Number(number));
     return Number(row?.last_at || 0);
@@ -1167,6 +1390,43 @@ export class DispatchDb {
         ...r,
         fallback_attempts: parseJsonSafe(r.fallback_attempts_json, []),
       }));
+  }
+
+  listPendingDeliveries() {
+    return this.conn.prepare(`
+      SELECT delivery_id AS deliveryId, target_conversation_id AS conversationId,
+             status, MIN(updated_at) AS updatedAt
+      FROM dispatch_log WHERE status IN ('queued', 'started') AND delivery_id <> ''
+      GROUP BY delivery_id, target_conversation_id, status
+    `).all();
+  }
+
+  // One submission can represent several coalesced Slack messages. A delayed
+  // receipt must never overwrite a terminal status or a dismissed inbox row.
+  settleDelivery(deliveryId, status, detail, nowMs = Date.now()) {
+    if (!deliveryId || !['started', 'sent', 'failed', 'unconfirmed'].includes(status)) return;
+    this.conn.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.conn.prepare(`
+        UPDATE dispatch_log SET status = ?, detail = ?, updated_at = ?
+        WHERE delivery_id = ? AND status IN ('queued', 'started') AND status <> ?
+        RETURNING event_key
+      `).all(status, detail, nowMs, deliveryId, status);
+      const update = this.conn.prepare(`
+        UPDATE channel_inbox SET status = ?, last_error = ?, updated_at = ?
+        WHERE event_key = ? AND status IN ('queued', 'started')
+      `);
+      const error = status === 'failed' || status === 'unconfirmed' ? detail : '';
+      for (const row of rows) update.run(status, error, nowMs, row.event_key);
+      if (status === 'failed' && rows.length) {
+        // Never release a newer assignment of the same slot.
+        this.conn.prepare('DELETE FROM worker_occupancy WHERE delivery_id = ?').run(deliveryId);
+      }
+      this.conn.exec('COMMIT');
+    } catch (err) {
+      this.conn.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   listQueuedBusyDispatches(subscriptionId = '', limit = 50) {
@@ -1207,7 +1467,7 @@ export class DispatchDb {
 
   countPendingPaneDispatches() {
     const row = this.conn
-      .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'pending_pane'`)
+      .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status IN ('pending_pane', 'pane_claimed')`)
       .get();
     return Number(row?.cnt || 0);
   }
@@ -1710,6 +1970,12 @@ export class DispatchDb {
     return released;
   }
 
+  markChannelAckReacted(ids) {
+    // An asynchronous reaction must not roll back a newer delivery receipt.
+    const stmt = this.conn.prepare('UPDATE channel_inbox SET ack_reacted = 1 WHERE id = ?');
+    for (const id of ids) stmt.run(id);
+  }
+
   updateChannelInboxStatus(ids, status, patch = {}, nowMs = Date.now()) {
     const cleanIds = Array.from(
       new Set((Array.isArray(ids) ? ids : [ids]).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))
@@ -1920,7 +2186,11 @@ export class DispatchDb {
     return inserted;
   }
 
-  listChannelMessages({
+  listChannelMessages(opts = {}) {
+    return this.listChannelMessagePage(opts).messages;
+  }
+
+  listChannelMessagePage({
     subscriptionId,
     provider = '',
     channelId = '',
@@ -1928,6 +2198,7 @@ export class DispatchDb {
     limit = 40,
     topLevelOnly = false,
     query = '',
+    before = null,
   } = {}) {
     const where = ['subscription_id = ?'];
     const params = [subscriptionId];
@@ -1944,6 +2215,11 @@ export class DispatchDb {
       params.push(threadId, threadId);
     } else if (topLevelOnly) {
       where.push("(thread_id = '' OR thread_id = message_id)");
+    }
+    if (before) {
+      // Slack timestamps can share a millisecond. Match both sort keys.
+      where.push('(created_at_ms, message_id) < (?, ?)');
+      params.push(before.createdAtMs, before.messageId);
     }
     const q = String(query || '').trim().toLowerCase();
     if (q) {
@@ -1966,7 +2242,7 @@ export class DispatchDb {
       }
     }
     const maxLimit = Math.max(1, Math.min(200, Number(limit) || 40));
-    params.push(maxLimit);
+    params.push(maxLimit + 1);
     const rows = this.conn
       .prepare(
         `SELECT * FROM (
@@ -1975,12 +2251,15 @@ export class DispatchDb {
          ) sub ORDER BY created_at_ms ASC, message_id ASC`
       )
       .all(...params);
-    return rows.map((r) => ({
+    const hasMore = rows.length > maxLimit;
+    if (hasMore) rows.shift();
+    const messages = rows.map((r) => ({
       ...r,
       is_bot: Boolean(r.is_bot),
       raw: parseJsonSafe(r.raw_json, {}),
       attachments: parseJsonSafe(r.attachments_json, []),
     }));
+    return { messages, hasMore };
   }
 
   getChannelThreadReplyCounts(subscriptionId, provider = '', channelId = '') {

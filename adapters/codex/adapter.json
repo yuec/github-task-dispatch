@@ -9,8 +9,10 @@
     "package.json",
     "package-lock.json",
     "README.md",
+    "assets",
     "bin",
     "dist",
+    "rules",
     "src/shared",
     "src/cli",
     "src/server",
@@ -19,8 +21,10 @@
     "adapters/codex"
   ],
   "cleanDirs": [
+    "assets",
     "bin",
     "dist",
+    "rules",
     "src",
     "skills",
     "adapters"

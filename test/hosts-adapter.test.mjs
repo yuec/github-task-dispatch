@@ -51,6 +51,7 @@ function makeFakeAdapter(overrides = {}) {
     uiSurface: 'external-or-none',
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
+    sidecarControl: 'external-managed',
   };
   const capabilities = { ...baseCaps, ...(overrides.capabilities || {}) };
   const adapter = {
@@ -74,6 +75,9 @@ function makeFakeAdapter(overrides = {}) {
     extractMetaConversationId: (meta) => String(meta?.[`${id}/conversationId`] || '').trim(),
     getUiToolMeta: () => ({}),
     getHandshakeFallbackHint: () => `Run ${id} fallback CLI`,
+    getDefaultView: () => '',
+    getToolchainExtras: () => ({ agentapi: { bin: '', found: false, source: 'unsupported' } }),
+    getConversationEnvVar: () => `${id.toUpperCase().replaceAll('-', '_')}_SESSION_ID`,
     ...(capabilities.dispatchTransport === 'cli-session'
       ? {
           createSession: async ({ execFn, prompt, model, title }) => {
@@ -336,7 +340,7 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
   assert.throws(() => assertHostAdapterContract(makeFakeAdapter({ id: 'UpperCase' })));
 
   // Invalid capability enums across all 5 orthogonal axes
-  for (const capKey of ['dispatchTransport', 'livenessProbe', 'uiSurface', 'lifecycleHooks', 'sidecarHost']) {
+  for (const capKey of ['dispatchTransport', 'livenessProbe', 'uiSurface', 'lifecycleHooks', 'sidecarHost', 'sidecarControl']) {
     assert.throws(
       () => assertHostAdapterContract(makeFakeAdapter({ capabilities: { [capKey]: 'bogus-value' } })),
       `Expected invalid ${capKey} to fail contract assertion`
@@ -404,6 +408,54 @@ test('src/shared/hosts registry statically registers antigravity, ignores legacy
   delete bad.sendMessage;
   assert.throws(() => registryMod.validateHostAdapterContract(bad));
   assert.throws(() => registryMod.validateHostAdapterContract(makeFakeAdapter({ id: '../bad' })));
+});
+
+test('all built-in host adapters satisfy the unified capability contract', async () => {
+  const hosts = await import('../src/shared/hosts/index.mjs');
+  const adapters = [
+    hosts.antigravityAdapter,
+    hosts.codexAdapter,
+    hosts.deepseekHarnessAdapter,
+    hosts.opencodeAdapter,
+  ];
+  const expected = new Map([
+    ['antigravity', { sidecarControl: 'native', defaultView: '' }],
+    ['codex', { sidecarControl: 'panel-managed', defaultView: 'board' }],
+    ['deepseek-harness', { sidecarControl: 'panel-managed', defaultView: '' }],
+    ['opencode', { sidecarControl: 'external-managed', defaultView: '' }],
+  ]);
+
+  assert.equal(new Set(adapters.map((adapter) => adapter.id)).size, adapters.length);
+  for (const adapter of adapters) {
+    assertHostAdapterContract(adapter);
+    const expectedAdapter = expected.get(adapter.id);
+    assert.ok(expectedAdapter, `Missing expectations for ${adapter.id}`);
+    assert.equal(adapter.capabilities.sidecarControl, expectedAdapter.sidecarControl);
+    assert.equal(adapter.getDefaultView(), expectedAdapter.defaultView);
+    assert.deepEqual(
+      adapter.getToolchainExtras({ hostRuntime: { bin: '/bin/test', found: true, source: 'test' } }),
+      adapter.id === 'antigravity'
+        ? { agentapi: { bin: '/bin/test', found: true, source: 'test' } }
+        : { agentapi: { bin: '', found: false, source: 'unsupported' } }
+    );
+    assert.match(adapter.getConversationEnvVar(), /^[A-Z][A-Z0-9_]*$/);
+  }
+});
+
+test('runtime host orchestration branches on capabilities instead of concrete host IDs', () => {
+  const runtimeFiles = [
+    'src/server/mcp-server.mjs',
+    'src/server/codex-sidecar.mjs',
+    'src/shared/paths.mjs',
+    'src/shared/operations.mjs',
+    'src/sidecar/daemon.mjs',
+    'src/ui/App.tsx',
+  ];
+  for (const rel of runtimeFiles) {
+    const source = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+    assert.doesNotMatch(source, /host(?:Adapter)?\.id\s*===\s*['"](?:codex|antigravity|deepseek-harness|opencode)['"]/);
+    assert.doesNotMatch(source, /process\.env\.GTD_HOST_ID\s*===\s*['"](?:codex|antigravity|deepseek-harness|opencode)['"]/);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -651,6 +703,79 @@ test('sidecar-launcher.mjs enforces atomic lock, inode reclaim, backoff caps, is
   }
 });
 
+test('sidecar lifecycle pause is isolated from manual pause and waits for graceful shutdown', async () => {
+  const launcher = await import('../src/shared/hosts/sidecar-launcher.mjs');
+  const dataDir = makeTempDir('gtd-sidecar-lifecycle-');
+  try {
+    assert.equal(launcher.sidecarPaused(dataDir), false);
+    assert.equal(launcher.sidecarLifecyclePaused(dataDir), false);
+
+    launcher.setSidecarPaused(dataDir, true);
+    launcher.setSidecarLifecyclePaused(dataDir, true);
+    assert.equal(launcher.sidecarPaused(dataDir), true);
+    assert.equal(launcher.sidecarLifecyclePaused(dataDir), true);
+
+    launcher.setSidecarLifecyclePaused(dataDir, false);
+    assert.equal(launcher.sidecarPaused(dataDir), true);
+    assert.equal(launcher.sidecarLifecyclePaused(dataDir), false);
+
+    const lockPath = path.join(dataDir, 'sidecar.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 7001 }), { mode: 0o600 });
+    let alive = true;
+    const stopped = await launcher.waitForManagedSidecarStopped({
+      dataDir,
+      timeoutMs: 100,
+      intervalMs: 10,
+      isPidAliveFn: () => alive,
+      sleepFn: async () => {
+        alive = false;
+      },
+    });
+    assert.equal(stopped, true);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('panel-managed Sidecar owner leases stop only after the last plugin process exits', async () => {
+  const launcher = await import('../src/shared/hosts/sidecar-launcher.mjs');
+  const dataDir = makeTempDir('gtd-sidecar-owners-');
+  const alive = new Set([8101, 8102]);
+  const isPidAliveFn = (pid) => alive.has(Number(pid));
+  try {
+    const first = launcher.registerManagedSidecarOwner(dataDir, {
+      hostId: 'codex',
+      pid: 8101,
+      token: 'owner-a',
+      isPidAliveFn,
+    });
+    assert.equal(first.hadActiveOwners, false);
+    assert.equal(first.activeCount, 1);
+
+    const second = launcher.registerManagedSidecarOwner(dataDir, {
+      hostId: 'codex',
+      pid: 8102,
+      token: 'owner-b',
+      isPidAliveFn,
+    });
+    assert.equal(second.hadActiveOwners, true);
+    assert.equal(second.activeCount, 2);
+    assert.equal(launcher.listManagedSidecarOwners(dataDir, { isPidAliveFn }).length, 2);
+
+    const releasedFirst = launcher.releaseManagedSidecarOwner(first, { isPidAliveFn });
+    assert.equal(releasedFirst.lastOwner, false);
+    assert.equal(releasedFirst.activeCount, 1);
+
+    alive.delete(8102);
+    const releasedSecond = launcher.releaseManagedSidecarOwner(second, { isPidAliveFn });
+    assert.equal(releasedSecond.lastOwner, true);
+    assert.equal(releasedSecond.activeCount, 0);
+    assert.equal(launcher.listManagedSidecarOwners(dataDir, { isPidAliveFn }).length, 0);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 4. AntigravityAdapter, paths.mjs guards, and antigravity.mjs compat
 // ---------------------------------------------------------------------------
@@ -665,6 +790,7 @@ test('antigravityAdapter satisfies contract, preserves 4-tier dataDir, scopes de
     uiSurface: 'mcp-apps-sidebar',
     lifecycleHooks: 'native-hook',
     sidecarHost: 'native-sidecar',
+    sidecarControl: 'native',
   });
 
   // Only ANTIGRAVITY_CONVERSATION_ID is matched
@@ -800,6 +926,7 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
             uiSurface: 'external-or-none',
             lifecycleHooks: 'none',
             sidecarHost: 'managed-child',
+            sidecarControl: 'external-managed',
           },
           resolveDataDir: ({ homeDir }) => path.join(homeDir, '.custom-x', 'github-task-dispatch'),
           isOwnPluginDataDir: (p) => Boolean(p) && path.basename(path.resolve(String(p))).toLowerCase() === 'github-task-dispatch',
@@ -816,6 +943,9 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
           extractMetaConversationId: () => '',
           getUiToolMeta: () => ({}),
           getHandshakeFallbackHint: () => '',
+          getDefaultView: () => '',
+          getToolchainExtras: () => ({ agentapi: { bin: '', found: false, source: 'unsupported' } }),
+          getConversationEnvVar: () => 'CUSTOM_X_SESSION_ID',
         });
 
         assert.throws(() =>
@@ -918,6 +1048,7 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         uiSurface: 'external-or-none',
         lifecycleHooks: 'none',
         sidecarHost: 'managed-child',
+        sidecarControl: 'external-managed',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.fake-cli', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -928,6 +1059,9 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
       extractMetaConversationId: () => '',
       getUiToolMeta: () => ({}),
       getHandshakeFallbackHint: () => '',
+      getDefaultView: () => '',
+      getToolchainExtras: () => ({ agentapi: { bin: '', found: false, source: 'unsupported' } }),
+      getConversationEnvVar: () => 'FAKE_CLI_SESSION_ID',
       createSession: async ({ model, execFn, prompt }) => {
         seen.push({ op: 'create', model, promptLen: prompt.length });
         const r = await execFn('fake-cli', ['spawn', '--model=' + model]);
@@ -991,6 +1125,7 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         uiSurface: 'external-or-none',
         lifecycleHooks: 'none',
         sidecarHost: 'managed-child',
+        sidecarControl: 'external-managed',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.pull-host', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -1001,6 +1136,9 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
       extractMetaConversationId: () => '',
       getUiToolMeta: () => ({}),
       getHandshakeFallbackHint: () => '',
+      getDefaultView: () => '',
+      getToolchainExtras: () => ({ agentapi: { bin: '', found: false, source: 'unsupported' } }),
+      getConversationEnvVar: () => 'PULL_HOST_SESSION_ID',
     });
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-disp-pull-'));

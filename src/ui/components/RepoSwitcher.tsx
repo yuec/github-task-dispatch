@@ -33,6 +33,9 @@ export function RepoSwitcher({
   onSyncNow,
 }: RepoSwitcherProps) {
   const badge = getRepoModeBadge(activeSubs);
+  const sidecarLabel: Record<string, string> = {
+    starting: '正在启动', paused: '已手动停止', retrying: '等待自动重试',
+  };
   const channelSubs = activeSubs.filter(
     (s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId
   );
@@ -83,11 +86,11 @@ export function RepoSwitcher({
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">Sidecar</span>
             <span
-              className={`font-medium ${!state.sidecar.running ? 'text-destructive' : ''}`}
+              className={`font-medium ${!state.sidecar.running && !sidecarLabel[state.sidecar.status] ? 'text-destructive' : ''}`}
             >
               {state.sidecar.running
                 ? `运行中 | ${formatTimeAgo(state.sidecar.lastTickAt)}`
-                : state.sidecar.status || '未运行'}
+                : state.sidecar.status === 'unresponsive' ? '心跳超时' : sidecarLabel[state.sidecar.status] || '未运行'}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">

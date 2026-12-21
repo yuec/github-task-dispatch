@@ -11,6 +11,7 @@
     "README.md",
     "bin",
     "dist",
+    "rules",
     "src/shared",
     "src/cli",
     "src/server",
@@ -21,6 +22,7 @@
   "cleanDirs": [
     "bin",
     "dist",
+    "rules",
     "src",
     "skills",
     "adapters"

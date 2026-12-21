@@ -41,7 +41,24 @@ const bundleResult = await esbuild.build({
   },
 });
 
-const safeCssCode = rawCssCode.replace(/<\/style>/gi, '<\\/style>').replaceAll('\u00b7', ' ');
+// MCP Apps receive one offline document. Each asset is shared by all desks.
+const textures = ['office-room', 'office-team', 'office-boss'].map((name) => {
+  const bytes = fs.readFileSync(path.join(ROOT, 'assets', name + '.webp'));
+  return '--gtd-' + name + ':url("data:image/webp;base64,' + bytes.toString('base64') + '")';
+});
+// Keep motion URLs out of component markup. Reduced motion only loads the atlas.
+const deskMotion = [];
+for (let portrait = 0; portrait < 6; portrait++) {
+  for (const state of ['idle', 'busy']) {
+    const key = portrait + '-' + state;
+    const gif = fs.readFileSync(path.join(ROOT, 'assets', 'office', key + '.gif'));
+    deskMotion.push('.gtd-office-person[data-motion="' + key + '"]{background:url("data:image/gif;base64,'
+      + gif.toString('base64') + '") center / contain no-repeat}');
+  }
+}
+const safeCssCode = rawCssCode.replace(/<\/style>/gi, '<\\/style>').replaceAll('\u00b7', ' ')
+  + ':root{' + textures.join(';') + '}'
+  + '@media (prefers-reduced-motion:no-preference){' + deskMotion.join('') + '}';
 const safeJsCode = bundleResult.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
 const htmlTemplate = fs.readFileSync(htmlTemplatePath, 'utf8');
 

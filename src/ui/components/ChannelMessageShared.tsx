@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { useMessageHistory } from '@/components/MessageHistory';
 import {
   AlertCircle,
   ArrowUpRight,
@@ -80,13 +81,16 @@ function getInboxBadgeMeta(
   switch (status) {
     case 'pending':
     case 'claimed':
+    case 'started':
+    case 'queued':
       return {
-        label: '处理中',
+        label: status === 'queued' ? '已排队' : '处理中',
         tone: 'border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300',
       };
     case 'waiting_target':
+    case 'unconfirmed':
       return {
-        label: '待绑定窗口',
+        label: status === 'unconfirmed' ? '待确认' : '待绑定窗口',
         tone: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300',
       };
     case 'failed':
@@ -262,7 +266,7 @@ export function ChannelMessageRow({
                     去绑定窗口
                   </Button>
                 )}
-              {(message.inboxStatus === 'failed' || message.inboxStatus === 'blocked_hop_limit') &&
+              {(message.inboxStatus === 'failed' || message.inboxStatus === 'unconfirmed' || message.inboxStatus === 'blocked_hop_limit') &&
                 onOpenActivity && (
                   <Button
                     type="button"
@@ -1377,7 +1381,9 @@ export function ChannelThreadSheet({
   onChannelHealthSync,
   callUiTool,
 }: ChannelThreadSheetProps) {
-  const [messages, setMessages] = React.useState<ChannelMessageItem[]>([]);
+  const { messages, setNewest, earlier } = useMessageHistory({
+    subscriptionId: open ? subscriptionId : '', channelId, threadId, limit: 100,
+  }, callUiTool);
   const [users, setUsers] = React.useState<ChannelUserItem[]>(fallbackUsers);
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -1408,7 +1414,7 @@ export function ChannelThreadSheet({
         });
         if (reqGen !== threadGenRef.current) return null;
         const list = Array.isArray(res?.messages) ? (res.messages as ChannelMessageItem[]) : [];
-        setMessages(list);
+        setNewest(list, Boolean(res?.hasMore));
         if (Array.isArray(res?.knownUsers) && res.knownUsers.length > 0) {
           setUsers(res.knownUsers as ChannelUserItem[]);
         }
@@ -1440,12 +1446,11 @@ export function ChannelThreadSheet({
         }
       }
     },
-    [subscriptionId, channelId, threadId, callUiTool]
+    [subscriptionId, channelId, threadId, callUiTool, setNewest]
   );
 
   React.useEffect(() => {
     threadGenRef.current += 1;
-    setMessages([]);
     setUsers(fallbackUsersRef.current);
     setErrorMsg('');
     setRefreshing(false);
@@ -1529,19 +1534,20 @@ export function ChannelThreadSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex max-w-lg flex-col p-0">
-        <SheetHeader className="shrink-0 border-b border-border px-4 py-3">
-          <div className="flex items-start justify-between gap-2 pr-6">
+      <SheetContent variant="thread">
+        <SheetHeader>
+          <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 space-y-0.5">
               <SheetTitle className="flex items-center gap-1.5 text-sm">
                 <MessageSquare className="h-3.5 w-3.5 text-primary" />
                 <span>线程讨论</span>
-                <Badge variant="outline" className="font-mono text-[10px]">
+                <Badge variant="outline" className="min-w-0 truncate font-mono text-[10px]">
                   #{channelName || channelId}
                 </Badge>
               </SheetTitle>
               <SheetDescription className="text-[11px]">
-                共 {Math.max(0, messages.length - 1)} 条回复
+                {earlier ? '已显示 ' + messages.length + ' 条记录' :
+                  '共 ' + messages.filter(m => m.message_id !== threadId).length + ' 条回复'}
               </SheetDescription>
             </div>
             <div className="flex shrink-0 items-center gap-1">
@@ -1570,7 +1576,8 @@ export function ChannelThreadSheet({
           </div>
         </SheetHeader>
 
-        <SheetBody className="min-h-0 flex-1 overflow-y-auto p-3">
+        <SheetBody data-history-feed="" className="min-h-0 flex-1 overflow-y-auto p-3">
+          {earlier}
           {errorMsg && (
             <Alert variant="warning" className="mb-2.5">
               <AlertCircle />
@@ -1607,7 +1614,7 @@ export function ChannelThreadSheet({
             />
           ) : (
             <ItemGroup>
-              {messages.map((msg, idx) => (
+              {messages.map(msg => (
                 <ChannelMessageRow
                   key={`${msg.channel_id}::${msg.message_id}`}
                   message={msg}
@@ -1623,7 +1630,7 @@ export function ChannelThreadSheet({
                   }
                   onOpenActivity={handleOpenActivityFromThread}
                   onBindSubscription={handleBindSubscriptionFromThread}
-                  isThreadHeader={idx === 0}
+                  isThreadHeader={msg.message_id === threadId}
                   hideThreadAction
                 />
               ))}

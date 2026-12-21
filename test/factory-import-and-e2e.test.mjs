@@ -15,7 +15,7 @@ import {
   STANDARD_FACTORY_LABELS,
 } from '../src/shared/factory-init.mjs';
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
-import { fetchRemoteFactoryConfig, listAccessibleRepos, syncRepo } from '../src/shared/github-sync.mjs';
+import { checkGhAuth, fetchRemoteFactoryConfig, listAccessibleRepos, syncRepo } from '../src/shared/github-sync.mjs';
 import { runTickOnce } from '../src/shared/orchestrator.mjs';
 import {
   connectRepoSmart,
@@ -392,6 +392,52 @@ test('CLI window identify records identifiedWindow and ui_get_state exposes it',
     child.kill('SIGTERM');
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('GitHub account reads recover from EOF once and keep the same request and time budget', async () => {
+  const calls = [];
+  const repos = await listAccessibleRepos({
+    limit: 30,
+    execFn: async (_bin, args, options) => {
+      calls.push({ args, timeout: options.timeout });
+      if (calls.length === 1) throw new Error('Get "https://api.github.com/user/repos": EOF');
+      return { stdout: JSON.stringify([{ full_name: 'example/board' }]) };
+    },
+  });
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].args[1], /per_page=30$/);
+  assert.deepEqual(calls[1].args, calls[0].args);
+  assert.ok(calls[1].timeout > 0 && calls[1].timeout < calls[0].timeout);
+  assert.equal(repos[0].nameWithOwner, 'example/board');
+});
+
+test('GitHub account reads hide CLI details and never replay rejected requests', async () => {
+  for (const [detail, attempts, hint] of [
+    ['unexpected EOF', 2, /连接中断/],
+    ['HTTP 401', 1, /gh auth login/],
+    ['HTTP 403', 1, /权限/],
+    ['API rate limit exceeded (HTTP 403)', 1, /上限/],
+    ['HTTP 429', 1, /上限/],
+    ['some other failure', 1, /稍后重试/],
+  ]) {
+    let count = 0;
+    const execFn = async () => {
+      count++;
+      throw new Error('Command failed: /opt/bin/gh api /user/repos?per_page=30 ' + detail);
+    };
+    await assert.rejects(listAccessibleRepos({ execFn }), (err) => {
+      assert.match(err.message, hint);
+      assert.doesNotMatch(err.message, /Command failed|\/opt|\/user\/repos|EOF/);
+      return true;
+    });
+    assert.equal(count, attempts);
+  }
+  const auth = await checkGhAuth({ execFn: async () => {
+    throw Object.assign(new Error('Command failed: gh api user'), { stderr: 'connection reset by peer' });
+  } });
+  assert.equal(auth.ok, false);
+  assert.match(auth.error, /连接中断/);
+  assert.doesNotMatch(auth.error, /gh auth login|Command failed/);
 });
 
 test('listAccessibleRepos fetches owner/collaborator/org repos and workspace-hook parses stdin JSON', async () => {

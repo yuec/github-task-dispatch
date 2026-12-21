@@ -639,6 +639,42 @@ async function trySetAssistantStatus({
   }
 }
 
+/**
+ * Clear the shared assistant activity marker and the provider-side status.
+ * Keep the marker when the provider call fails so a later assistant reply can
+ * retry the cleanup instead of leaving the thread permanently processing.
+ */
+async function clearAssistantThreadStatus({
+  db,
+  threadKey,
+  provider,
+  secret,
+  account,
+  channelId,
+  threadId,
+  fetchFn,
+  sleepFn,
+  nowMs = Date.now(),
+  force = false,
+} = {}) {
+  const active = consumeAssistantThreadActive(db, threadKey, nowMs);
+  if (!active && !force) return { active: false, cleared: false };
+  const result = await trySetAssistantStatus({
+    provider,
+    secret,
+    account,
+    channelId,
+    threadId,
+    status: '',
+    fetchFn,
+    sleepFn,
+  });
+  if (!result?.ok && active) {
+    markAssistantThreadActive(db, threadKey, nowMs);
+  }
+  return { active, cleared: Boolean(result?.ok), result };
+}
+
 async function trySetReactionState({
   provider,
   secret,
@@ -912,7 +948,7 @@ export async function dispatchInboundChannelMessage({
 
   const eventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
   const prevLog = db.getDispatchByEventKey(eventKey);
-  if (prevLog && ['sent', 'pending_pane', 'notified', 'claimed'].includes(prevLog.status)) {
+  if (prevLog && ['sent', 'pending_pane', 'pane_claimed', 'notified', 'claimed', 'queued', 'started', 'unconfirmed'].includes(prevLog.status)) {
     const cursorUpdated = advanceCursorSafely();
     return {
       persisted: true,
@@ -1244,12 +1280,31 @@ export async function drainChannelInbox(
         }
 
         const finishNowMs = awaitCompletion ? nowMs : Date.now();
-        if (dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
+        const clearAssistantStatus = async () => {
+          if (!assistantStatusActivated || !statusThreadId) return;
+          await clearAssistantThreadStatus({
+            db,
+            threadKey: statusThreadKey,
+            provider,
+            secret,
+            account,
+            channelId: first.channel_id,
+            threadId: statusThreadId,
+            fetchFn,
+            sleepFn,
+            nowMs: finishNowMs,
+          });
+        };
+        // The host may already have completed while the assistant status was pending.
+        const receipt = dispatchResult?.deliveryId ? db.getDispatchByEventKey(primaryRow.event_key) : null;
+        if (receipt || dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
           if (entry.released) return;
+          const inboxStatus = receipt?.status || 'sent';
+          const needsReview = inboxStatus === 'failed' || inboxStatus === 'unconfirmed';
           db.updateChannelInboxStatus(
             claimedIds,
-            'sent',
-            { lastError: '', nextRetryAt: 0 },
+            inboxStatus,
+            { lastError: needsReview ? receipt.detail : '', nextRetryAt: 0 },
             finishNowMs
           );
 
@@ -1275,14 +1330,22 @@ export async function drainChannelInbox(
             if (entry.released) return;
             db.updateDispatchStatus(
               extra.event_key,
-              'sent',
+              inboxStatus,
               {
-                detail: `coalesced into ${primaryRow.event_key}`,
+                deliveryId: receipt?.delivery_id,
+                detail: receipt?.detail || `coalesced into ${primaryRow.event_key}`,
                 targetConversationId: dispatchResult.conversationId || '',
                 nextRetryAt: 0,
               },
               finishNowMs
             );
+          }
+
+          if (needsReview) {
+            lastDispatchResult = { ...dispatchResult, dispatched: false, status: inboxStatus, detail: receipt.detail };
+            failedCount += claimedIds.length;
+            await clearAssistantStatus();
+            return;
           }
 
           const toReactIds = claimedRows.filter((r) => !r.ack_reacted).map((r) => r.message_id);
@@ -1303,12 +1366,7 @@ export async function drainChannelInbox(
                 .filter((r) => reactedSet.has(r.message_id))
                 .map((r) => r.id);
               if (reactedInboxIds.length > 0 && !entry.released) {
-                db.updateChannelInboxStatus(
-                  reactedInboxIds,
-                  'sent',
-                  { ackReacted: true },
-                  finishNowMs
-                );
+                db.markChannelAckReacted(reactedInboxIds);
               }
             }
           }
@@ -1331,19 +1389,7 @@ export async function drainChannelInbox(
           }
         } else if (dispatchResult?.status === 'unconfigured') {
           if (entry.released) return;
-          if (assistantStatusActivated && statusThreadId) {
-            consumeAssistantThreadActive(db, statusThreadKey, finishNowMs);
-            await trySetAssistantStatus({
-              provider,
-              secret,
-              account,
-              channelId: first.channel_id,
-              threadId: statusThreadId,
-              status: '',
-              fetchFn,
-              sleepFn,
-            });
-          }
+          await clearAssistantStatus();
           db.updateChannelInboxStatus(
             claimedIds,
             'waiting_target',
@@ -1353,19 +1399,7 @@ export async function drainChannelInbox(
           waitingTargetCount += claimedIds.length;
         } else {
           if (entry.released) return;
-          if (assistantStatusActivated && statusThreadId) {
-            consumeAssistantThreadActive(db, statusThreadKey, finishNowMs);
-            await trySetAssistantStatus({
-              provider,
-              secret,
-              account,
-              channelId: first.channel_id,
-              threadId: statusThreadId,
-              status: '',
-              fetchFn,
-              sleepFn,
-            });
-          }
+          await clearAssistantStatus();
           const errDetail = execErr || dispatchResult?.detail || dispatchResult?.reason || 'Control 唤醒投递失败';
           const nextRetry = maxPrevRetry + 1;
           const maxRetries = Math.min(...claimedRows.map((r) => Number(r.max_retries ?? DEFAULT_INBOX_MAX_RETRIES)));
@@ -2097,6 +2131,7 @@ export async function sendControlChannelMessage(
     allowLocalTestServer = false,
     allowedHosts = [],
     source = 'agent_sent',
+    replyKey = '',
     dryRun = false,
     fetchFn,
     sleepFn,
@@ -2253,7 +2288,10 @@ export async function sendControlChannelMessage(
         text: cleanText,
         attachments: resolvedAttachments,
         createdAtMs: Date.now(),
-        raw: { source: String(source || 'agent_sent') },
+        raw: {
+          source: String(source || 'agent_sent'),
+          ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
+        },
       },
     ]);
 
@@ -2297,7 +2335,7 @@ export async function sendControlChannelMessage(
   }
 
   const clearThreadId = String(resolvedThreadId || anchorThreadId || effectiveThreadId || '').trim();
-  const isAgentReply = String(source || 'agent_sent') === 'agent_sent';
+  const isAgentReply = ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(source || 'agent_sent'));
   if (clearThreadId && isAgentReply) {
     const threadKey = makeAssistantThreadKey({
       subscriptionId: sub.id,
@@ -2305,18 +2343,17 @@ export async function sendControlChannelMessage(
       channelId: resolvedChannel,
       threadId: clearThreadId,
     });
-    if (consumeAssistantThreadActive(db, threadKey)) {
-      await trySetAssistantStatus({
-        provider,
-        secret,
-        account,
-        channelId: resolvedChannel,
-        threadId: clearThreadId,
-        status: '',
-        fetchFn,
-        sleepFn,
-      });
-    }
+    await clearAssistantThreadStatus({
+      db,
+      threadKey,
+      provider,
+      secret,
+      account,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+      fetchFn,
+      sleepFn,
+    });
     const humanTargets = resolveThreadHumanTargetMessageIds(db, {
       subscriptionId: sub.id,
       providerId: provider.id,
@@ -2355,6 +2392,102 @@ export async function sendControlChannelMessage(
         }
       : {}),
   };
+}
+
+/**
+ * Relay one completed host assistant answer into the originating Control
+ * channel thread. Existing assistant-originated bot replies in the same
+ * thread win, which makes this safe when a host model already followed the
+ * channel Skill and sent its own reply before the native host callback ran.
+ */
+export async function relayAssistantChannelReply(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    provider = '',
+    channelId = '',
+    threadId = '',
+    messageId = '',
+    text = '',
+    replyKey = '',
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) throw new Error(`Subscription not found: ${subscriptionId}`);
+  const channel = sub.humanChannel || {};
+  const configuredProvider = String(channel.provider || '').trim();
+  if (provider && configuredProvider !== String(provider).trim()) {
+    throw new Error(`Control channel provider mismatch for subscription ${subscriptionId}`);
+  }
+  const targetChannel = String(channelId || channel.channelId || '').trim();
+  const targetThread = String(threadId || messageId || '').trim();
+  const cleanText = String(text || '').trim();
+  if (!targetChannel || !targetThread) throw new Error('Control channel reply requires channelId and threadId');
+  if (!cleanText) throw new Error('Assistant reply text cannot be empty');
+
+  const providerAdapter = getChannelProvider(configuredProvider);
+  const account = (cfg.channelAccounts || []).find((item) => item.id === channel.accountId);
+  const secret = channel.accountId ? getChannelSecret(channel.accountId, secretsPath) : null;
+  const targetThreadKey = makeAssistantThreadKey({
+    subscriptionId: sub.id,
+    providerId: configuredProvider,
+    channelId: targetChannel,
+    threadId: targetThread,
+  });
+
+  const existing = typeof db?.listChannelMessages === 'function'
+    ? db.listChannelMessages({
+        subscriptionId: sub.id,
+        provider: configuredProvider,
+        channelId: targetChannel,
+        threadId: targetThread,
+        limit: 200,
+      }).find((item) =>
+        item?.is_bot &&
+        item?.direction === 'outbound' &&
+        ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(item?.raw?.source || ''))
+      )
+    : null;
+  if (existing) {
+    await clearAssistantThreadStatus({
+      db,
+      threadKey: targetThreadKey,
+      provider: providerAdapter,
+      secret,
+      account,
+      channelId: targetChannel,
+      threadId: targetThread,
+      fetchFn,
+      sleepFn,
+      force: true,
+    });
+    return {
+      ok: true,
+      duplicate: true,
+      provider: configuredProvider,
+      channelId: targetChannel,
+      threadId: targetThread,
+      messageId: String(existing.message_id || ''),
+    };
+  }
+
+  const sent = await sendControlChannelMessage(db, cfg, {
+    subscriptionId: sub.id,
+    provider: configuredProvider,
+    channelId: targetChannel,
+    threadId: targetThread,
+    text: cleanText,
+    source: 'assistant_relay',
+    replyKey,
+    fetchFn,
+    sleepFn,
+    secretsPath,
+  });
+  return { ...sent, duplicate: false };
 }
 
 export const ESCALATION_STAGES = new Set(['stage:human-gate', 'stage:blocked', 'stage:done']);
