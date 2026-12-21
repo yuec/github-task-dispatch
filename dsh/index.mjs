@@ -54,18 +54,45 @@ export function isLoopbackHostHeader(rawHost) {
   }
 }
 
-export function isLoopbackOriginHeader(rawOrigin) {
+function resolveAuthorityPort(urlObj, fallbackProtocol = 'http:') {
+  if (urlObj.port) return urlObj.port;
+  const protocol = urlObj.protocol || fallbackProtocol;
+  return protocol === 'https:' ? '443' : '80';
+}
+
+export function isLoopbackOriginHeader(rawOrigin, rawHost = undefined) {
   if (rawOrigin === undefined) return true;
   if (Array.isArray(rawOrigin)) return false;
   const origin = String(rawOrigin).trim();
   if (!origin || origin.toLowerCase() === 'null') return false;
   try {
-    const parsed = new URL(origin);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') return false;
+    if (
+      parsedOrigin.username ||
+      parsedOrigin.password ||
+      parsedOrigin.pathname !== '/' ||
+      parsedOrigin.search ||
+      parsedOrigin.hash
+    ) {
       return false;
     }
-    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+    if (!LOOPBACK_HOSTNAMES.has(parsedOrigin.hostname.toLowerCase())) {
+      return false;
+    }
+    if (rawHost !== undefined) {
+      if (!isLoopbackHostHeader(rawHost)) return false;
+      const hostText = String(rawHost).trim();
+      const normalizedHost = hostText === '::1' ? '[::1]' : hostText;
+      const parsedHost = new URL(`${parsedOrigin.protocol}//${normalizedHost}`);
+      if (
+        resolveAuthorityPort(parsedOrigin) !==
+        resolveAuthorityPort(parsedHost, parsedOrigin.protocol)
+      ) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -73,10 +100,11 @@ export function isLoopbackOriginHeader(rawOrigin) {
 
 export function validateLoopbackRequest(req) {
   const headers = req?.headers && typeof req.headers === 'object' ? req.headers : {};
-  if (!isLoopbackHostHeader(getHeader(headers, 'host'))) {
+  const rawHost = getHeader(headers, 'host');
+  if (!isLoopbackHostHeader(rawHost)) {
     return { ok: false, error: 'forbidden host' };
   }
-  if (!isLoopbackOriginHeader(getHeader(headers, 'origin'))) {
+  if (!isLoopbackOriginHeader(getHeader(headers, 'origin'), rawHost)) {
     return { ok: false, error: 'forbidden origin' };
   }
   return { ok: true };

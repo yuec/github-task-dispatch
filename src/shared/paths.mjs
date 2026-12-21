@@ -21,7 +21,8 @@ const PLUGIN_DIR_NAME = 'github-task-dispatch';
 export function getDataDir({ homeDir = os.homedir(), env = process.env } = {}) {
   const hostAdapter = resolveActiveHostAdapter(env);
   const explicitOverride = env.GITHUB_TASK_DISPATCH_DATA_DIR?.trim() || '';
-  const pluginDataEnv = env.PLUGIN_DATA?.trim() || '';
+  const rawPluginData = typeof env.PLUGIN_DATA === 'string' ? env.PLUGIN_DATA : '';
+  const pluginDataEnv = /[\x00-\x1f\x7f]/.test(rawPluginData) ? '' : rawPluginData.trim();
   const override =
     explicitOverride ||
     (hostAdapter.isOwnPluginDataDir(pluginDataEnv, PLUGIN_DIR_NAME) ? pluginDataEnv : '');

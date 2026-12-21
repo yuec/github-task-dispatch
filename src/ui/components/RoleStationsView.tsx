@@ -233,6 +233,13 @@ function PipelineProgressBar({
   );
 }
 
+function resolveFallbackMemberId(agent: AgentRoleState, task?: AgentActiveTask): string {
+  if (agent.routeMode === 'pool') return task?.memberId || '';
+  if (agent.routeMode === 'ephemeral') return `ephemeral:${agent.subscriptionId}`;
+  if (agent.routeMode === 'per-role') return agent.subscriptionId;
+  return '';
+}
+
 function ActiveWorkstationCard({
   repo,
   role,
@@ -265,6 +272,13 @@ function ActiveWorkstationCard({
   onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
 }) {
   const isCardStalled = Boolean(stalled || activeTask?.isStalled);
+  const stalledNoticeText = isCardStalled
+    ? `持有租约但会话已停滞${
+        activeTask?.lastActiveAt && activeTask.lastActiveAt > 0
+          ? ` | 最后活跃 ${formatTimeAgo(activeTask.lastActiveAt)}`
+          : ' | 请核查或释放占用'
+      }`
+    : '';
   const resolvedUrl = activeTask
     ? buildTaskGithubUrl(
         repo,
@@ -358,12 +372,18 @@ function ActiveWorkstationCard({
           >
             <div className="flex min-w-0 flex-1 items-center gap-1">
               <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span className="min-w-0 truncate">
-                持有租约但会话已停滞
-                {activeTask.lastActiveAt && activeTask.lastActiveAt > 0
-                  ? ` | 最后活跃 ${formatTimeAgo(activeTask.lastActiveAt)}`
-                  : ' | 请核查或释放占用'}
-              </span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    tabIndex={0}
+                    aria-label={stalledNoticeText}
+                    className="min-w-0 truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {stalledNoticeText}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>{stalledNoticeText}</TooltipContent>
+              </Tooltip>
             </div>
             {onReleaseSlot ? (
               <Button
@@ -900,6 +920,7 @@ export function RoleStationsView({
                   repo={repo}
                   role={agent.role}
                   busy
+                  memberId={resolveFallbackMemberId(agent, task)}
                   owner={agent.memberStates.find(member => member.memberId === task.memberId)?.unit
                     || task.unit || agent.name || agent.unit}
                   activeTask={task}
@@ -984,7 +1005,7 @@ export function RoleStationsView({
                       repo={repo}
                       role={agent.role}
                       model={agent.model}
-                      memberId={agent.subscriptionId}
+                      memberId={resolveFallbackMemberId(agent, at)}
                       activeTask={at}
                       matchedTask={taskByNumber.get(Number(at.number))}
                       busy={isBusy}
@@ -1000,7 +1021,7 @@ export function RoleStationsView({
                     repo={repo}
                     role={agent.role}
                     model={agent.model}
-                    memberId={agent.subscriptionId}
+                    memberId={resolveFallbackMemberId(agent)}
                     busy={isBusy}
                     stalled={isStalled}
                     onOpenActivity={onOpenActivity}

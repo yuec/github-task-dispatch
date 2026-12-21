@@ -48,6 +48,25 @@ export function resolveManagedSidecarAdapter(hostId, { registry = null } = {}) {
 }
 
 /**
+ * Resolve the effective sidecar data directory from `--data-dir`,
+ * `GITHUB_TASK_DISPATCH_DATA_DIR`, or the host adapter's default path.
+ */
+export function resolveSidecarDataDir(
+  adapter,
+  { dataDir = '', env = process.env, homeDir = os.homedir() } = {}
+) {
+  const explicitDataDir = String(dataDir || '').trim();
+  if (explicitDataDir) {
+    return expandHomePath(explicitDataDir, homeDir);
+  }
+  const envDataDir = String(env?.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
+  if (envDataDir) {
+    return expandHomePath(envDataDir, homeDir);
+  }
+  return path.resolve(adapter.resolveDataDir({ homeDir }));
+}
+
+/**
  * Parse `<start|stop|status> [--data-dir <dir>]` CLI arguments and resolve `dataDir`.
  */
 export function parseSidecarCtlArgs(
@@ -84,12 +103,7 @@ export function parseSidecarCtlArgs(
     throw new Error('Usage: sidecar-ctl.mjs <start|stop|status> [--data-dir <dir>]');
   }
 
-  const envDataDir = String(env?.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
-  const resolvedDataDir = dataDir
-    ? expandHomePath(dataDir, homeDir)
-    : envDataDir
-      ? expandHomePath(envDataDir, homeDir)
-      : path.resolve(adapter.resolveDataDir({ homeDir }));
+  const resolvedDataDir = resolveSidecarDataDir(adapter, { dataDir, env, homeDir });
 
   return { command, dataDir: resolvedDataDir, hostId: adapter.id };
 }
@@ -114,12 +128,7 @@ export async function runSidecarCtl({
   isLifecyclePausedFn = sidecarLifecyclePaused,
 } = {}) {
   const adapter = resolveManagedSidecarAdapter(hostId, { registry });
-  const envDataDir = String(env?.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
-  const resolvedDataDir = dataDir
-    ? expandHomePath(dataDir, homeDir)
-    : envDataDir
-      ? expandHomePath(envDataDir, homeDir)
-      : path.resolve(adapter.resolveDataDir({ homeDir }));
+  const resolvedDataDir = resolveSidecarDataDir(adapter, { dataDir, env, homeDir });
   const lockPath = path.join(resolvedDataDir, 'sidecar.lock');
 
   if (command === 'start') {

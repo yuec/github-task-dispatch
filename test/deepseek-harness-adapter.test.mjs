@@ -2202,6 +2202,14 @@ test('DeepSeek native bridge enforces loopback Origin/Host checks and returns se
   assert.equal(isLoopbackOriginHeader('http://127.0.0.1:3080'), true);
   assert.equal(isLoopbackOriginHeader('http://localhost:3080'), true);
   assert.equal(isLoopbackOriginHeader('http://[::1]:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://127.0.0.1:3080', '127.0.0.1:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://localhost:3080', '127.0.0.1:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://[::1]:3080', 'localhost:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://127.0.0.1', '127.0.0.1:80'), true);
+  assert.equal(isLoopbackOriginHeader('https://127.0.0.1', '127.0.0.1:443'), true);
+  assert.equal(isLoopbackOriginHeader('http://127.0.0.1:9999', '127.0.0.1:3080'), false);
+  assert.equal(isLoopbackOriginHeader('http://localhost:5173', 'localhost:3080'), false);
+  assert.equal(isLoopbackOriginHeader('http://127.0.0.1', '127.0.0.1:3080'), false);
   assert.equal(isLoopbackOriginHeader('https://evil.example'), false);
   assert.equal(isLoopbackOriginHeader('http://localhost.evil.example'), false);
   assert.equal(isLoopbackOriginHeader('null'), false);
@@ -2255,11 +2263,14 @@ test('DeepSeek native bridge enforces loopback Origin/Host checks and returns se
     });
 
   try {
-    // 1. Cross-site Origin & non-loopback Host rejected with 403
+    // 1. Cross-site & cross-port loopback Origin & non-loopback Host rejected with 403
     for (const badOrigin of [
       'https://evil.example',
       'http://localhost.evil.example:3080',
       'http://127.0.0.1.nip.io:3080',
+      `http://127.0.0.1:${port + 1}`,
+      `http://localhost:${port + 2}`,
+      'http://127.0.0.1',
       'null',
       'file://',
     ]) {

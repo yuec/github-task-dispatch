@@ -1,6 +1,8 @@
-function isSqliteBusyError(err) {
+export function isSqliteBusyError(err) {
   if (!err) return false;
-  if (err.errcode === 5) return true;
+  if (Number.isInteger(err.errcode)) {
+    return (err.errcode & 0xff) === 5;
+  }
   const msg = `${err.message || ''} ${err.errstr || ''}`;
   return /SQLITE_BUSY|database is locked/i.test(msg);
 }
