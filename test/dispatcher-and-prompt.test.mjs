@@ -368,7 +368,7 @@ test('dispatcher persists unconfirmed without fallbackModels or retry when adapt
     assert.equal(forceAmb.status, 'already_processed');
     assert.equal(forceAmb.previousStatus, 'unconfirmed');
 
-    // Case 2: Host returns status='unconfirmed' without deliveryId via custom host adapter contract
+    // Case 2: Adapter/execFn throws an error with status='unconfirmed' without deliveryId
     const retRes = await executeDispatchTarget(db, cfg, {
       subscription: sub,
       target: {
@@ -394,6 +394,54 @@ test('dispatcher persists unconfirmed without fallbackModels or retry when adapt
     assert.equal(db.getDispatchByEventKey('rule:sub:worker:acme/app#164:returned').status, 'unconfirmed');
     assert.equal(db.listPendingRetries().length, 0);
     assert.equal(db.listActiveOccupancy().length, 0);
+
+    // Case 3: Adapter directly returns status='unconfirmed' (without throwing and without deliveryId)
+    const prevHost = process.env.GTD_HOST_ID;
+    const prevOcUrl = process.env.OPENCODE_SERVER_URL;
+    const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+    process.env.GTD_HOST_ID = 'opencode';
+    process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
+    process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
+    let directReturnPromptCalls = 0;
+    try {
+      const directRes = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
+        target: {
+          status: 'ready',
+          slot: 'default',
+          routeMode: 'pool',
+          unit: 'Worker-A',
+          memberId: 'worker-a',
+          conversationId: 'ses_direct_unconfirmed_1',
+          model: 'openai/p1',
+          fallbackModels: ['openai/p2'],
+        },
+        item,
+        eventKey: 'rule:sub:worker:acme/app#164:direct-return',
+        execFn: async (_bin, args) => {
+          if (args.some((a) => String(a).endsWith('/prompt'))) {
+            directReturnPromptCalls++;
+            throw Object.assign(new Error('HTTP 500 Internal Server Error: backend unavailable'), {
+              stderr: 'HTTP 500 Internal Server Error: backend unavailable',
+            });
+          }
+          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+        },
+      });
+      assert.equal(directReturnPromptCalls, 1);
+      assert.equal(directRes.dispatched, false);
+      assert.equal(directRes.status, 'unconfirmed');
+      assert.equal(db.getDispatchByEventKey('rule:sub:worker:acme/app#164:direct-return').status, 'unconfirmed');
+      assert.equal(db.listPendingRetries().length, 0);
+      assert.equal(db.listActiveOccupancy().length, 0);
+    } finally {
+      if (prevHost === undefined) delete process.env.GTD_HOST_ID;
+      else process.env.GTD_HOST_ID = prevHost;
+      if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
+      else process.env.OPENCODE_SERVER_URL = prevOcUrl;
+      if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+      else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
+    }
   } finally {
     cleanup();
   }

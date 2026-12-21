@@ -26,8 +26,20 @@ const STREAM_DROP_OR_TIMEOUT_RE =
 const MODEL_OR_QUOTA_RE =
   /(unknown model|invalid model|unsupported model|model.?not.?found|provider not found|unknown provider|model.*unavailable|model.*disabled)/i;
 
+const PROMPT_SEND_QUOTA_RE =
+  /(quota|rate.?limit|429|capacity|exhausted|overloaded|resource_exhausted|too many requests|model.*not.*found)/i;
+
 const EXPLICIT_4XX_RE =
   /\b(bad request|unauthorized|forbidden|unprocessable|validation error|invalid (?:argument|param|parameter|payload|session|request|directory)|session not found)\b/i;
+
+function sanitizeCliErrorMessage(message = '') {
+  const text = String(message || '').trim();
+  if (!text) return '';
+  return text
+    .replace(/\bCommand failed:[^\r\n]*/gi, '')
+    .replace(/[:\s]+$/, '')
+    .trim();
+}
 
 function extractHttpStatus(err, text = '') {
   const direct = Number(err?.status ?? err?.statusCode);
@@ -56,24 +68,50 @@ function classifyOpenCodeApiError(err, { phase, endpoint }) {
   const stderr = String(err?.stderr || '').trim();
   const stdout = String(err?.stdout || '').trim();
   const message = String(err?.message || '').trim();
-  const rawDetail = stderr || stdout || message || 'OpenCode CLI API call failed';
-  const combinedText = [stderr, stdout, message, err?.code, err?.signal].filter(Boolean).join(' ');
+  const sanitizedMessage = sanitizeCliErrorMessage(message);
+  const outputText = [stderr, stdout].filter(Boolean).join(' ');
+  const scanText = outputText || sanitizedMessage;
+  const rawDetail =
+    stderr ||
+    stdout ||
+    sanitizedMessage ||
+    (err?.code ? `OpenCode CLI exited with code ${err.code}` : 'OpenCode CLI API call failed');
   const code = String(err?.code || '').trim().toUpperCase();
-  const httpStatus = extractHttpStatus(err, combinedText);
+  const signal = String(err?.signal || '').trim().toUpperCase();
   const isPromptSend = phase === 'prompt_send';
+  const httpStatus = extractHttpStatus(err, scanText);
   const isTimedOut =
-    Boolean(err?.killed || err?.signal) ||
+    Boolean(err?.killed || signal) ||
     ['ETIMEDOUT', 'ESOCKETTIMEDOUT'].includes(code) ||
-    /\b(ETIMEDOUT|ESOCKETTIMEDOUT)\b|timed out|timeout/i.test(combinedText);
+    httpStatus === 408 ||
+    /\b(ETIMEDOUT|ESOCKETTIMEDOUT)\b|timed out|timeout/i.test(scanText);
+
+  if (isPromptSend && isTimedOut) {
+    return {
+      kind: 'unconfirmed',
+      detail: `OpenCode ${endpoint} timed out or interrupted (${rawDetail})`,
+      stdout,
+      stderr,
+    };
+  }
+
+  if (isPromptSend && [500, 502, 504].includes(httpStatus)) {
+    return {
+      kind: 'unconfirmed',
+      detail: `OpenCode ${endpoint} failed ambiguously with HTTP ${httpStatus} (${rawDetail})`,
+      stdout,
+      stderr,
+    };
+  }
 
   const isDefinitelyOffline =
     ['ENOENT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(code) ||
     httpStatus === 503 ||
-    OFFLINE_ERROR_RE.test(combinedText) ||
+    OFFLINE_ERROR_RE.test(scanText) ||
     (!isPromptSend &&
       !isTimedOut &&
       (['ECONNRESET', 'EPIPE', 'ECONNABORTED'].includes(code) ||
-        STREAM_DROP_OR_TIMEOUT_RE.test(combinedText)));
+        STREAM_DROP_OR_TIMEOUT_RE.test(scanText)));
 
   if (isDefinitelyOffline) {
     return {
@@ -94,7 +132,11 @@ function classifyOpenCodeApiError(err, { phase, endpoint }) {
     };
   }
 
-  if (httpStatus === 429 || MODEL_OR_QUOTA_RE.test(combinedText) || QUOTA_ERROR_RE.test(combinedText)) {
+  const quotaMatch = isPromptSend
+    ? PROMPT_SEND_QUOTA_RE.test(scanText)
+    : ![500, 502, 504].includes(httpStatus) && QUOTA_ERROR_RE.test(scanText);
+
+  if (httpStatus === 429 || MODEL_OR_QUOTA_RE.test(scanText) || quotaMatch) {
     return {
       kind: 'model_rejected',
       error: Object.assign(
@@ -113,7 +155,7 @@ function classifyOpenCodeApiError(err, { phase, endpoint }) {
   }
 
   const is4xx =
-    (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) || EXPLICIT_4XX_RE.test(combinedText);
+    (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) || EXPLICIT_4XX_RE.test(scanText);
   if (is4xx) {
     return {
       kind: 'rejected',

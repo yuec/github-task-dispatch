@@ -931,11 +931,32 @@ test('opencodeAdapter classifies TOCTOU exit, explicit model/4xx rejections, and
     }
   );
 
-  // 3. Adapter-level POST /prompt timeout or mid-flight drop returns status='unconfirmed' + ambiguous=true
+  // 3. Adapter-level POST /prompt timeout, 5xx, bare unavailable, or mid-flight drop returns status='unconfirmed' + ambiguous=true
   for (const makePromptErr of [
     () => Object.assign(new Error('Host CLI timed out / killed (SIGTERM)'), { killed: true, signal: 'SIGTERM' }),
     () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET', stderr: 'ECONNRESET' }),
     () => Object.assign(new Error('unexpected EOF'), { stderr: 'unexpected EOF' }),
+    () =>
+      Object.assign(new Error('HTTP 500 Internal Server Error: backend unavailable'), {
+        stderr: 'HTTP 500 Internal Server Error: backend unavailable',
+      }),
+    () => Object.assign(new Error('HTTP 502 Bad Gateway'), { stderr: 'HTTP 502 Bad Gateway' }),
+    () => Object.assign(new Error('HTTP 504 Gateway Timeout'), { stderr: 'HTTP 504 Gateway Timeout' }),
+    () => Object.assign(new Error('backend unavailable'), { stderr: 'backend unavailable' }),
+    () =>
+      Object.assign(
+        new Error(
+          'Host CLI timed out / killed (SIGTERM): Command failed: /bin/opencode-cli api POST /api/session/ses_oc_unconfirmed_1/prompt --data {"text":"Issue #64 mentions 429 quota unknown model ECONNREFUSED service unavailable 400 bad request","delivery":"queue"}'
+        ),
+        { killed: true, signal: 'SIGTERM', stdout: '', stderr: '' }
+      ),
+    () =>
+      Object.assign(
+        new Error(
+          'Command failed: /bin/opencode-cli api POST /api/session/ses_oc_unconfirmed_1/prompt --data {"text":"429 quota unknown model ECONNREFUSED service unavailable 400 bad request","delivery":"queue"}'
+        ),
+        { code: 1, killed: false, signal: null, stdout: '', stderr: '' }
+      ),
   ]) {
     const createUnconfirmed = await opencodeAdapter.createSession({
       prompt: 'Prompt timeout create',
@@ -962,6 +983,65 @@ test('opencodeAdapter classifies TOCTOU exit, explicit model/4xx rejections, and
     });
     assert.equal(sendUnconfirmed.status, 'unconfirmed');
     assert.equal(sendUnconfirmed.ambiguous, true);
+  }
+
+  // 3b. POST /prompt still classifies 503 as offline and explicit 429 / model_not_found as model_rejected
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: '503 check',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          throw Object.assign(new Error('503 Service Unavailable'), { stderr: '503 Service Unavailable' });
+        },
+      }),
+    (err) => err.offline === true && err.allowModelFallback === false && err.classification === 'offline'
+  );
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: '429 check',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          throw Object.assign(new Error('HTTP 429 Too Many Requests'), { stderr: 'HTTP 429 Too Many Requests' });
+        },
+      }),
+    (err) => err.rejected === true && err.allowModelFallback === true && err.classification === 'model_rejected'
+  );
+
+  // 3c. Real execHostCli timeout (empty stdout/stderr) with poisoned prompt payloads must return unconfirmed
+  const timeoutStubDir = makeTempDir('gtd-oc-real-timeout-');
+  try {
+    const timeoutBin = writeStubExecutable(
+      timeoutStubDir,
+      'opencode-cli',
+      '#!/bin/sh\nsleep 2\n'
+    );
+    const poisonedPrompts = [
+      'Issue #64 mentions 429 and ECONNREFUSED',
+      'Handle 429 quota fallback',
+      'Classify unknown model error',
+      'Check service unavailable handling',
+      'Validate 400 bad request rejection',
+    ];
+    for (const poisonedPrompt of poisonedPrompts) {
+      const realTimeoutRes = await opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_real_timeout_1',
+        prompt: poisonedPrompt,
+        timeoutMs: 80,
+        env: {
+          OPENCODE_SERVER_URL: 'http://127.0.0.1:4096',
+          GITHUB_TASK_DISPATCH_OPENCODE_BIN: timeoutBin,
+        },
+      });
+      assert.equal(realTimeoutRes.status, 'unconfirmed', `Failed for prompt: ${poisonedPrompt}`);
+      assert.equal(realTimeoutRes.ambiguous, true, `Failed for prompt: ${poisonedPrompt}`);
+      assert.equal(realTimeoutRes.detail.includes(poisonedPrompt), false, 'Must strip --data command echo from detail');
+    }
+  } finally {
+    cleanupTempDir(timeoutStubDir);
   }
 
   // 4. End-to-end dispatcher.mjs behavior under GTD_HOST_ID=opencode
@@ -1080,6 +1160,33 @@ test('opencodeAdapter classifies TOCTOU exit, explicit model/4xx rejections, and
       assert.equal(forcedRes.dispatched, false);
       assert.equal(forcedRes.status, 'already_processed');
       assert.equal(forcedRes.previousStatus, 'unconfirmed');
+
+      // 4d. POST /prompt returning HTTP 500 Internal Server Error: backend unavailable -> unconfirmed (no fallbackModels, no retry)
+      let err500Attempts = 0;
+      const err500Res = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:500', repo: 'acme/app', unit: 'Control', role: 'control', routeMode: 'per-role', conversationId: 'ses_role_500', cooldownSec: 0, model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'per-role', unit: 'Control', conversationId: 'ses_role_500', model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        item,
+        eventKey: 'rule:oc:500:64',
+        execFn: async (_bin, args) => {
+          if (args[0] === 'service' && args[1] === 'status') {
+            return { stdout: 'http://127.0.0.1:4098\\n', stderr: '' };
+          }
+          if (args.some((a) => String(a).endsWith('/prompt'))) {
+            err500Attempts++;
+            const err = new Error('HTTP 500 Internal Server Error: backend unavailable');
+            err.stderr = 'HTTP 500 Internal Server Error: backend unavailable';
+            throw err;
+          }
+          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+        },
+      });
+      assert.equal(err500Res.dispatched, false);
+      assert.equal(err500Res.status, 'unconfirmed');
+      assert.equal(err500Res.retryCount, 0);
+      assert.equal(err500Res.nextRetryAt, 0);
+      assert.equal(err500Attempts, 1, 'HTTP 500 backend unavailable on POST /prompt must not trigger fallbackModels');
+      assert.equal(db.getDispatchByEventKey('rule:oc:500:64').status, 'unconfirmed');
 
       console.log('OK');
     } finally {
