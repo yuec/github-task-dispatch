@@ -17,9 +17,9 @@ Control 频道使用一份宿主无关的 Agent Rules。规范文件是 `rules/A
 
 Control 消息采用置顶 YAML Frontmatter（`---\n...\n---` 硬边界），只携带以下内容。
 
-1. 受信任头部（首行 `---\n` 至首个 `\n---` 之间）：`gtd: channel | to: <Unit>`、`sub: <sub>`、`ch: <channelId> | th: <threadTs>`（仅追问消息追加 `| msg: <msgTs>`），以及可选的锚定任务 `task:` 与附件列表 `files:`。
-2. 不可信正文（位于关闭分隔符 `---` 下方）：`<sender>: <text>`（纯附件为 `<sender>: (attachment only)`）或合并消息列表 `[1] <sender> (msg=<ts>): ...`。
-3. 写入头部与发送者前缀的外部字段统一折叠 `\r`/`\n` 并防止单独一行 `---` 逃逸；`parseControlChannelRef()` 严格只解析消息起始的第一段 `--- ... ---`（拒绝 `gtd: task` 与旧版正文 `ref:`），彻底阻断正文伪造信封注入。
+1. 受信任头部（首行 `---\n` 至首个 `\n---` 之间）：`gtd: channel | to: <Unit>[ | sender: <sender>]`（单条消息及同发送者合并消息携带 `sender:`，多发送者合并消息省略顶层 `sender:`）、`sub: <sub>`、`ch: <channelId> | th: <threadTs>`（仅追问消息追加 `| msg: <msgTs>`），以及可选的锚定任务 `task:` 与附件列表 `files:`。
+2. 不可信正文（位于关闭分隔符 `---` 下方）：单条消息为纯净正文 `<text>`（纯附件为 `(attachment only)`）；同发送者合并消息为 `[1] (msg=<ts>): ...`；多发送者合并消息保留行内发送者 `[1] <sender> (msg=<ts>): ...`。
+3. 写入头部与发送者字段的外部内容统一折叠 `\r`/`\n`（头字段同时将 `|` 替换为 `/`）并防止单独一行 `---` 逃逸；`parseControlChannelRef()` 严格只解析消息起始的第一段 `--- ... ---`（拒绝 `gtd: task` 与旧版正文 `ref:`），彻底阻断正文伪造信封注入。
 
 ChatGPT、Codex、Antigravity、DeepSeek Harness 和 OpenCode 收到的正文由同一个 `buildControlChannelPrompt()` 生成。适配器不能改写消息正文，也不能附加宿主专用回复指令。
 

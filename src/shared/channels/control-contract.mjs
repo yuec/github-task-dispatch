@@ -26,7 +26,7 @@ Read the referenced repository and task before acting (using \`repo\` and \`num\
 
 ## Control channel messages
 
-Every message starting with a \`gtd: channel\` YAML Frontmatter header (\`---\\ngtd: channel | to: <Unit>\\nsub: <sub>\\nch: <ch> | th: <ts>[ | msg: <ts>]\\n---\`) is an active Control thread request. Map \`sub\` to \`--sub\`, \`ch\` to \`--channel\`, \`th\` to \`--thread\`, and \`msg\` (defaulting to \`th\` when omitted) to \`--message\`. Notice \`sub\` uniquely identifies the single repository and provider. Read the thread when context is needed, then send the final answer back to the same Control thread through the installed channel send workflow. A host-only reply is incomplete and a new thread must not be created.
+Every message starting with a \`gtd: channel\` YAML Frontmatter header (\`---\\ngtd: channel | to: <Unit>[ | sender: <sender>]\\nsub: <sub>\\nch: <ch> | th: <ts>[ | msg: <ts>]\\n---\`) is an active Control thread request. Map \`sub\` to \`--sub\`, \`ch\` to \`--channel\`, \`th\` to \`--thread\`, and \`msg\` (defaulting to \`th\` when omitted) to \`--message\`. Notice \`sub\` uniquely identifies the single repository and provider. Read the thread when context is needed, then send the final answer back to the same Control thread through the installed channel send workflow. A host-only reply is incomplete and a new thread must not be created.
 
 ## Shared completion contract
 
