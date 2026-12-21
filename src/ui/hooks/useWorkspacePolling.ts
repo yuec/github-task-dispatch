@@ -1,0 +1,223 @@
+import * as React from 'react';
+import type { App as McpExtApp } from '@modelcontextprotocol/ext-apps';
+import type { AppState } from '@/types';
+
+export interface UseWorkspacePollingParams {
+  state: AppState | null;
+  activeRepo: string;
+  showRepoWorkspace: boolean;
+  shouldLivePoll: boolean;
+  thisWindowConvId: string;
+  canMessageConversation: boolean;
+  appRef: React.MutableRefObject<McpExtApp | null>;
+  stateRef: React.MutableRefObject<AppState | null>;
+  activeRepoRef: React.MutableRefObject<string>;
+  verifiedConvIdRef: React.MutableRefObject<string>;
+  stateEpochRef: React.MutableRefObject<number>;
+  pollInFlightRef: React.MutableRefObject<boolean>;
+  busyOpsCountRef: React.MutableRefObject<number>;
+  dispatchTogglingRef: React.MutableRefObject<boolean>;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  applyNextState: (
+    next: AppState,
+    opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean }
+  ) => void;
+}
+
+export function useWorkspacePolling({
+  state,
+  activeRepo,
+  showRepoWorkspace,
+  shouldLivePoll,
+  thisWindowConvId,
+  canMessageConversation,
+  appRef,
+  stateRef,
+  activeRepoRef,
+  verifiedConvIdRef,
+  stateEpochRef,
+  pollInFlightRef,
+  busyOpsCountRef,
+  dispatchTogglingRef,
+  callUiTool,
+  applyNextState,
+}: UseWorkspacePollingParams) {
+  const paneClaimInFlightRef = React.useRef(false);
+  const paneClaimRetryAtRef = React.useRef(0);
+  const paneFinalizeRef = React.useRef<{
+    eventKey: string;
+    success: boolean;
+    detail: string;
+  } | null>(null);
+
+  const claimPendingPaneDispatch = React.useCallback(async () => {
+    if (paneClaimInFlightRef.current) return;
+    if (Date.now() < paneClaimRetryAtRef.current) return;
+    const currentState = stateRef.current;
+    const repo = activeRepoRef.current;
+    const conversationId = verifiedConvIdRef.current;
+    const app = appRef.current;
+    if (
+      !currentState ||
+      !repo ||
+      !conversationId ||
+      currentState.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      !currentState.pendingPaneCount ||
+      !app ||
+      !canMessageConversation
+    ) {
+      return;
+    }
+
+    paneClaimInFlightRef.current = true;
+    try {
+      const pendingFinalize = paneFinalizeRef.current;
+      if (pendingFinalize) {
+        const finalized = await callUiTool('ui_complete_pending_dispatch', pendingFinalize);
+        if (finalized?.ok || finalized?.status === 'pending_pane') {
+          paneFinalizeRef.current = null;
+        } else {
+          paneClaimRetryAtRef.current = Date.now() + 5000;
+          return;
+        }
+      }
+
+      const claimed = await callUiTool('ui_claim_pending_dispatch', { repo });
+      const dispatch = claimed?.dispatches?.[0];
+      if (!dispatch?.eventKey || !dispatch.prompt) return;
+
+      let success = false;
+      let detail = 'DeepSeek 侧栏已注入当前会话';
+      try {
+        const sendRes = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text: String(dispatch.prompt) }],
+        });
+        success = !sendRes?.isError;
+        if (!success) detail = 'DeepSeek 宿主拒绝了侧栏消息';
+      } catch (err: any) {
+        detail = String(err?.message || err || 'DeepSeek 侧栏消息注入失败').trim();
+      }
+
+      const finalize = {
+        eventKey: String(dispatch.eventKey),
+        success,
+        detail,
+      };
+      paneFinalizeRef.current = finalize;
+      try {
+        const completed = await callUiTool('ui_complete_pending_dispatch', finalize);
+        if (completed?.ok || completed?.status === 'pending_pane') {
+          paneFinalizeRef.current = null;
+        }
+      } catch {
+        // Keep the claim for the next heartbeat. The server reclaims stale claims safely.
+      }
+      if (!success) paneClaimRetryAtRef.current = Date.now() + 5000;
+    } catch {
+      paneClaimRetryAtRef.current = Date.now() + 5000;
+    } finally {
+      paneClaimInFlightRef.current = false;
+    }
+  }, [callUiTool, canMessageConversation]);
+
+  // Keep the pull-only host pane alive independently from the regular board refresh.
+  React.useEffect(() => {
+    if (!state || state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only') return;
+    let cancelled = false;
+    const beat = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      try {
+        await callUiTool('ui_heartbeat', { repo: activeRepoRef.current || undefined });
+      } catch {
+        // A transient heartbeat failure must not interrupt the board.
+      }
+    };
+    void beat();
+    const interval = setInterval(() => void beat(), 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [state?.hostInfo?.capabilities?.dispatchTransport, callUiTool]);
+
+  // Pull one pending dispatch at a time and inject it into the active DeepSeek conversation.
+  React.useEffect(() => {
+    if (
+      !state ||
+      !showRepoWorkspace ||
+      state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      !thisWindowConvId ||
+      !activeRepo
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      await claimPendingPaneDispatch();
+    };
+    void tick();
+    const interval = setInterval(() => void tick(), 2000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [
+    Boolean(state),
+    state?.hostInfo?.capabilities?.dispatchTransport,
+    Boolean(state?.pendingPaneCount),
+    showRepoWorkspace,
+    activeRepo,
+    thisWindowConvId,
+    claimPendingPaneDispatch,
+  ]);
+
+  // Lightweight 4s workspace polling (pauses when page is hidden, refreshes immediately on visible)
+  React.useEffect(() => {
+    if (!shouldLivePoll) return;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (busyOpsCountRef.current > 0 || dispatchTogglingRef.current) return;
+
+      pollInFlightRef.current = true;
+      const pollEpoch = stateEpochRef.current;
+      try {
+        const next = (await callUiTool('ui_get_state')) as AppState | null;
+        if (cancelled || pollEpoch !== stateEpochRef.current) return;
+        if (next?.config) {
+          applyNextState(next, { fromPoll: true });
+        }
+      } catch {
+        // Silently ignore transient background poll errors
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+
+    const interval = setInterval(() => {
+      void pollOnce();
+    }, 4000);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void pollOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [shouldLivePoll, callUiTool, applyNextState]);
+}
