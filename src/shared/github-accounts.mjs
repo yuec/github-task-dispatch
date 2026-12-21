@@ -9,6 +9,7 @@ import {
   GITHUB_ACCOUNT_SOURCES,
   normalizeGithubAccountId,
   normalizeGithubHost,
+  normalizeGithubLogin,
   removeGithubAccount,
   upsertGithubAccount,
 } from './config.mjs';
@@ -61,7 +62,13 @@ export function redactGithubSecrets(text = '', { knownSecrets = [] } = {}) {
 export function sanitizeGithubErrorMessage(errOrMsg, { knownSecrets = [] } = {}) {
   let msg = '';
   if (errOrMsg instanceof Error) {
-    msg = [errOrMsg.message, errOrMsg.stderr].filter(Boolean).join(' ').trim();
+    const rawMessage = String(errOrMsg.message || '').trim();
+    const rawStderr = String(errOrMsg.stderr || '').trim();
+    const parts = [rawMessage];
+    if (rawStderr && !rawMessage.includes(rawStderr)) {
+      parts.push(rawStderr);
+    }
+    msg = parts.filter(Boolean).join('\n').trim();
   } else {
     msg = String(errOrMsg || '').trim();
   }
@@ -70,7 +77,7 @@ export function sanitizeGithubErrorMessage(errOrMsg, { knownSecrets = [] } = {})
   msg = redactGithubSecrets(msg, { knownSecrets });
 
   // Strip execFile command dumps (`Command failed: /path/to/gh arg1 arg2 ...`)
-  msg = msg.replace(/^Command failed:\s*[^\r\n]+/im, '').trim();
+  msg = msg.replace(/^Command failed:\s*[^\r\n]+/gim, '').trim();
   // Strip any residual gh CLI flag/arg fragments (e.g. --hostname ... --user ...)
   msg = msg.replace(/(?:^|\s)(?:--hostname|--user|--header|-H|-f)\s+\S+/g, ' ').trim();
   // Strip local binary paths
@@ -97,21 +104,85 @@ export function createSanitizedGithubError(
   return err;
 }
 
-function buildIsolatedGhEnv({ token = '', host = 'github.com', stripTokens = false } = {}) {
+export function isGithubEnterpriseHost(host = 'github.com') {
+  const cleanHost = normalizeGithubHost(host);
+  if (!cleanHost) return false;
+  const hostname = cleanHost.replace(/:\d+$/, '');
+  if (
+    hostname === 'github.com' ||
+    hostname === 'github.localhost' ||
+    hostname.endsWith('.ghe.com')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function buildScopedGithubEnvVars({ token = '', host = 'github.com' } = {}) {
+  const cleanToken = String(token || '').trim();
+  const cleanHost = normalizeGithubHost(host);
+  if (!cleanHost) {
+    throw createSanitizedGithubError('Invalid GitHub host', {
+      code: 'github_account_auth_failed',
+      knownSecrets: cleanToken ? [cleanToken] : [],
+    });
+  }
+  const env = {};
+  if (cleanToken) {
+    if (isGithubEnterpriseHost(cleanHost)) {
+      env.GH_ENTERPRISE_TOKEN = cleanToken;
+    } else {
+      env.GH_TOKEN = cleanToken;
+    }
+  }
+  if (cleanHost !== 'github.com') {
+    env.GH_HOST = cleanHost;
+  }
+  return env;
+}
+
+export function extractGithubEnvCredentials(resolvedEnv, { accountId = '' } = {}) {
+  if (!resolvedEnv || typeof resolvedEnv !== 'object' || Array.isArray(resolvedEnv)) {
+    throw createSanitizedGithubError('Invalid resolvedEnv passed to runGh', {
+      code: 'github_account_auth_failed',
+      accountId,
+    });
+  }
+  const rawHost = String(resolvedEnv.GH_HOST || '').trim();
+  const host = rawHost ? normalizeGithubHost(rawHost) : 'github.com';
+  if (!host) {
+    throw createSanitizedGithubError(
+      accountId
+        ? `GitHub account "${accountId}" resolvedEnv has invalid GH_HOST`
+        : 'GitHub resolvedEnv has invalid GH_HOST',
+      { code: 'github_account_auth_failed', accountId }
+    );
+  }
+  const ghToken = String(resolvedEnv.GH_TOKEN || '').trim();
+  const ghesToken = String(resolvedEnv.GH_ENTERPRISE_TOKEN || '').trim();
+  const knownSecrets = [...new Set([ghToken, ghesToken].filter(Boolean))];
+  const isEnterprise = isGithubEnterpriseHost(host);
+  const token = isEnterprise ? ghesToken || ghToken : ghToken;
+  if (!token) {
+    const missingKey = isEnterprise ? 'GH_ENTERPRISE_TOKEN' : 'GH_TOKEN';
+    throw createSanitizedGithubError(
+      accountId
+        ? `GitHub account "${accountId}" resolvedEnv is missing ${missingKey}`
+        : `GitHub resolvedEnv is missing ${missingKey}`,
+      { code: 'github_account_auth_failed', accountId, knownSecrets }
+    );
+  }
+  return { token, host, knownSecrets };
+}
+
+export function buildIsolatedGhEnv({ token = '', host = 'github.com', stripTokens = false } = {}) {
   const childEnv = { ...process.env };
-  if (stripTokens) {
-    for (const key of GH_TOKEN_ENV_KEYS) {
-      delete childEnv[key];
-    }
-  } else {
-    delete childEnv.GH_HOST;
-    if (token) {
-      childEnv.GH_TOKEN = String(token);
-    }
-    const cleanHost = normalizeGithubHost(host) || 'github.com';
-    if (cleanHost !== 'github.com') {
-      childEnv.GH_HOST = cleanHost;
-    }
+  for (const key of GH_TOKEN_ENV_KEYS) {
+    delete childEnv[key];
+  }
+  if (!stripTokens) {
+    const scopedVars = buildScopedGithubEnvVars({ token, host });
+    Object.assign(childEnv, scopedVars);
   }
   return childEnv;
 }
@@ -284,10 +355,10 @@ export async function discoverLocalGhAccounts({
     if (parsedFromErr.length > 0) {
       return parsedFromErr;
     }
-    if (/not logged in|no oauth|no accounts|logged into any/i.test(combined)) {
+    if (/not logged in|no oauth|no accounts|logged into any|failed to log in/i.test(combined)) {
       return [];
     }
-    return [];
+    throw classifyGhCredentialError(err);
   }
 
   return parseGhAuthStatusOutput(combined);
@@ -302,8 +373,21 @@ async function resolveGhCliToken({
 } = {}) {
   const ghBin = resolveGhBin();
   const runner = typeof execFn === 'function' ? execFn : execFileAsync;
-  const cleanHost = normalizeGithubHost(host) || 'github.com';
-  const cleanLogin = String(login || '').trim().replace(/^@+/, '');
+  const cleanHost = normalizeGithubHost(host);
+  if (!cleanHost) {
+    throw createSanitizedGithubError(
+      accountId ? `GitHub account "${accountId}" has invalid host` : 'Invalid GitHub host',
+      { code: 'github_account_auth_failed', accountId }
+    );
+  }
+  const rawLogin = String(login || '').trim().replace(/^@+/, '');
+  const cleanLogin = rawLogin ? normalizeGithubLogin(rawLogin) : '';
+  if (rawLogin && !cleanLogin) {
+    throw createSanitizedGithubError(
+      accountId ? `GitHub account "${accountId}" has invalid login` : 'Invalid GitHub login',
+      { code: 'github_account_auth_failed', accountId }
+    );
+  }
   const args = ['auth', 'token', '--hostname', cleanHost];
   if (cleanLogin) {
     args.push('--user', cleanLogin);
@@ -344,9 +428,16 @@ const CREDENTIAL_SOURCE_HANDLERS = {
         { code: 'github_account_auth_failed', accountId: account.id }
       );
     }
+    const cleanHost = normalizeGithubHost(account.host);
+    if (!cleanHost) {
+      throw createSanitizedGithubError(
+        `GitHub account "${account.id}" has invalid host`,
+        { code: 'github_account_auth_failed', accountId: account.id, knownSecrets: [token] }
+      );
+    }
     return {
       token,
-      host: normalizeGithubHost(account.host) || 'github.com',
+      host: cleanHost,
     };
   },
   'gh-cli': async (account, { execFn = execFileAsync, timeout = 10_000 } = {}) => {
@@ -406,11 +497,14 @@ export async function resolveGithubAccountEnv(
     );
   }
 
-  const cleanHost = normalizeGithubHost(host) || 'github.com';
-  const env = {
-    GH_TOKEN: cleanToken,
-    ...(cleanHost !== 'github.com' ? { GH_HOST: cleanHost } : {}),
-  };
+  const cleanHost = normalizeGithubHost(host);
+  if (!cleanHost) {
+    throw createSanitizedGithubError(
+      `GitHub account "${cleanId}" has invalid host`,
+      { code: 'github_account_auth_failed', accountId: cleanId, knownSecrets: [cleanToken] }
+    );
+  }
+  const env = buildScopedGithubEnvVars({ token: cleanToken, host: cleanHost });
   return { account: { ...account }, env };
 }
 
@@ -515,7 +609,14 @@ export async function registerGithubAccount(
   if (!host) {
     throw new Error(`Invalid GitHub host: ${input.host}`);
   }
-  const requestedLogin = String(input.login || '').trim().replace(/^@+/, '');
+  const rawLogin = String(input.login || '').trim().replace(/^@+/, '');
+  const requestedLogin = rawLogin ? normalizeGithubLogin(rawLogin) : '';
+  if (rawLogin && !requestedLogin) {
+    throw createSanitizedGithubError('Invalid GitHub login', {
+      code: 'github_account_auth_failed',
+      accountId: normalizeGithubAccountId(input.id),
+    });
+  }
 
   let verified;
   let tokenToPersist = '';
@@ -583,8 +684,9 @@ export async function verifyGithubAccount(
     execFn,
     timeout,
   });
+  const { token } = extractGithubEnvCredentials(env, { accountId: account.id });
   const verified = await verifyGithubCredentials({
-    token: env.GH_TOKEN,
+    token,
     host: account.host,
     expectedLogin: account.login,
     accountId: account.id,

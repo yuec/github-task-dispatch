@@ -6,7 +6,9 @@ import { promisify } from 'node:util';
 import { loadConfig, normalizeRepoSlug } from './config.mjs';
 import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
 import {
+  buildIsolatedGhEnv,
   createSanitizedGithubError,
+  extractGithubEnvCredentials,
   redactGithubSecrets,
   resolveGithubAccountEnv,
   sanitizeGithubErrorMessage,
@@ -125,23 +127,11 @@ export async function runGh(
   const cleanAccountId = String(accountId || '').trim();
   const hasExplicitResolvedEnv = resolvedEnv !== null && resolvedEnv !== undefined;
 
-  let effectiveEnv = null;
+  let effectiveCredentials = null;
   if (hasExplicitResolvedEnv) {
-    if (typeof resolvedEnv !== 'object' || Array.isArray(resolvedEnv)) {
-      throw createSanitizedGithubError('Invalid resolvedEnv passed to runGh', {
-        code: 'github_account_auth_failed',
-        accountId: cleanAccountId,
-      });
-    }
-    if (!String(resolvedEnv.GH_TOKEN || '').trim()) {
-      throw createSanitizedGithubError(
-        cleanAccountId
-          ? `GitHub account "${cleanAccountId}" resolvedEnv is missing GH_TOKEN`
-          : 'GitHub resolvedEnv is missing GH_TOKEN',
-        { code: 'github_account_auth_failed', accountId: cleanAccountId }
-      );
-    }
-    effectiveEnv = resolvedEnv;
+    effectiveCredentials = extractGithubEnvCredentials(resolvedEnv, {
+      accountId: cleanAccountId,
+    });
   } else if (cleanAccountId) {
     const effectiveCfg = cfg || loadConfig(configPath || getConfigPath());
     const resolved = await resolveGithubAccountEnv(effectiveCfg, cleanAccountId, {
@@ -149,7 +139,9 @@ export async function runGh(
       execFn: runner,
       timeout,
     });
-    effectiveEnv = resolved.env;
+    effectiveCredentials = extractGithubEnvCredentials(resolved.env, {
+      accountId: cleanAccountId,
+    });
   }
 
   const execOptions = {
@@ -158,23 +150,26 @@ export async function runGh(
     maxBuffer: 25 * 1024 * 1024,
   };
 
-  if (effectiveEnv) {
-    const childEnv = { ...process.env };
-    delete childEnv.GH_HOST;
-    childEnv.GH_TOKEN = String(effectiveEnv.GH_TOKEN);
-    if (effectiveEnv.GH_HOST && effectiveEnv.GH_HOST !== 'github.com') {
-      childEnv.GH_HOST = String(effectiveEnv.GH_HOST);
-    }
-    execOptions.env = childEnv;
+  if (effectiveCredentials) {
+    execOptions.env = buildIsolatedGhEnv({
+      token: effectiveCredentials.token,
+      host: effectiveCredentials.host,
+    });
   }
 
   try {
     return await runner(ghBin, args, execOptions);
   } catch (err) {
-    if (effectiveEnv || cleanAccountId) {
-      const knownSecrets = effectiveEnv?.GH_TOKEN ? [effectiveEnv.GH_TOKEN] : [];
-      const detail = String(err?.stderr || err?.message || '');
-      if (/HTTP 401|bad credentials|gh auth login|not (?:logged in|authenticated)|token.*expired|invalid.*token/i.test(detail)) {
+    if (effectiveCredentials || cleanAccountId) {
+      const knownSecrets = effectiveCredentials?.knownSecrets || [];
+      const stderrOrMsg = String(err?.stderr || err?.message || '');
+      const stdoutStatus401 = /^HTTP\/\S+\s+401\b/im.test(String(err?.stdout || ''));
+      if (
+        stdoutStatus401 ||
+        /HTTP 401|bad credentials|gh auth login|not (?:logged in|authenticated)|token.*expired|invalid.*token/i.test(
+          stderrOrMsg
+        )
+      ) {
         throw createSanitizedGithubError(
           `GitHub account "${cleanAccountId || 'scoped'}" authentication failed (401); token missing, expired, or invalid`,
           {
@@ -234,7 +229,10 @@ async function readGhAccountApi(endpoint, execFn, timeout, ghOpts = {}) {
               code: 'github_account_auth_failed',
               accountId: cleanAccountId,
               status: 401,
-              knownSecrets: ghOpts?.resolvedEnv?.GH_TOKEN ? [ghOpts.resolvedEnv.GH_TOKEN] : [],
+              knownSecrets: [
+                ghOpts?.resolvedEnv?.GH_TOKEN,
+                ghOpts?.resolvedEnv?.GH_ENTERPRISE_TOKEN,
+              ].filter(Boolean),
             }
           );
         }
@@ -293,10 +291,16 @@ export async function checkGhAuth({
     const login = String(user?.login || '').trim();
     const name = String(user?.name || '').trim();
 
+    if (cleanAccountId && !login) {
+      throw createSanitizedGithubError(
+        `GitHub account "${cleanAccountId}" GET /user response did not include login`,
+        { code: 'github_account_auth_failed', accountId: cleanAccountId }
+      );
+    }
+
     if (
       cleanAccountId &&
       configuredAccount?.login &&
-      login &&
       configuredAccount.login.toLowerCase() !== login.toLowerCase()
     ) {
       throw createSanitizedGithubError(
@@ -489,6 +493,9 @@ export async function fetchIssueBlockedBy(
         { execFn, ...pickGhAuthOpts(ghOpts) }
       );
     } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
       const failure = classifyDependencyApiFailure(err);
       return { ok: false, degraded: true, ...failure, items: [] };
     }
@@ -576,7 +583,10 @@ export async function syncItemDetails(
         { execFn, ...authOpts }
       );
       events.push(...mapReviewsToEvents(reviewsRes.data || []));
-    } catch {
+    } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
       // PR reviews fetch failure must not block item sync
     }
   }

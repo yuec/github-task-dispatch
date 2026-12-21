@@ -9,6 +9,8 @@ import {
   createDefaultConfig,
   loadConfig,
   normalizeConfig,
+  normalizeGithubAccountConfig,
+  normalizeGithubHost,
   normalizePoolMember,
   normalizeRepoConfig,
   normalizeSubscriptionConfig,
@@ -21,8 +23,10 @@ import {
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import {
+  buildIsolatedGhEnv,
   discoverLocalGhAccounts,
   githubSecretKey,
+  isGithubEnterpriseHost,
   parseGhAuthStatusOutput,
   registerGithubAccount,
   resolveGithubAccountEnv,
@@ -225,7 +229,8 @@ test('token credential registration verifies GET /user, writes authoritative log
         secretsPath: env.secretsPath,
         execFn: async (bin, args, opts) => {
           capturedCall = { bin, args, opts };
-          assert.equal(opts.env.GH_TOKEN, tokenValue);
+          assert.equal(opts.env.GH_ENTERPRISE_TOKEN, tokenValue);
+          assert.equal(opts.env.GH_TOKEN, undefined);
           assert.equal(opts.env.GH_HOST, 'ghe.internal.test');
           return {
             stdout: JSON.stringify({ login: 'AliceReal', name: 'Alice' }),
@@ -273,7 +278,7 @@ test('token credential registration verifies GET /user, writes authoritative log
       }
     );
 
-    // 3. Error sanitization strips tokens and CLI args
+    // 3. Error sanitization strips tokens and CLI args while preserving stderr details
     const sanitized = sanitizeGithubErrorMessage(
       new Error(
         `Command failed: /opt/homebrew/bin/gh api user --hostname ghe.internal.test --user alice Authorization: Bearer ${tokenValue}`
@@ -284,6 +289,17 @@ test('token credential registration verifies GET /user, writes authoritative log
     assert.equal(sanitized.includes('Command failed'), false);
     assert.equal(sanitized.includes('--hostname'), false);
     assert.equal(sanitized.includes('--user'), false);
+
+    const sanitizedWithStderr = sanitizeGithubErrorMessage(
+      Object.assign(
+        new Error('Command failed: /opt/homebrew/bin/gh api user --hostname ghe.internal.test'),
+        { stderr: `HTTP 500: Internal Server Error (token ${tokenValue})` }
+      ),
+      { knownSecrets: [tokenValue] }
+    );
+    assert.equal(sanitizedWithStderr.includes('Command failed'), false);
+    assert.equal(sanitizedWithStderr.includes(tokenValue), false);
+    assert.equal(sanitizedWithStderr.includes('HTTP 500: Internal Server Error'), true);
 
     // 4. verifyGithubCredentials sanitizes 401 failures without leaking token
     await assert.rejects(
@@ -404,6 +420,37 @@ test('gh-cli discovery and runtime token resolution parse gh auth status, strip 
     assert.equal(verified.ok, true);
     assert.equal(verified.login, 'alice');
 
+    // Reject leading '-' or whitespace in gh-cli login
+    await assert.rejects(
+      () =>
+        registerGithubAccount(
+          reg.config,
+          { source: 'gh-cli', login: '-evil', host: 'github.com' },
+          { secretsPath: env.secretsPath }
+        ),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+    await assert.rejects(
+      () =>
+        registerGithubAccount(
+          reg.config,
+          { source: 'gh-cli', login: 'alice bob', host: 'github.com' },
+          { secretsPath: env.secretsPath }
+        ),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+
+    // Unexpected discoverLocalGhAccounts error (e.g. timeout) propagates instead of returning []
+    await assert.rejects(
+      () =>
+        discoverLocalGhAccounts({
+          execFn: async () => {
+            throw Object.assign(new Error('ETIMEDOUT'), { killed: true, stderr: 'timed out' });
+          },
+        }),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+
     // Global process.env must remain untouched
     assert.equal(process.env.GH_TOKEN, 'ambient-parent-token');
   } finally {
@@ -420,9 +467,15 @@ test('runGh isolates child process env without mutating process.env and fails cl
   const env = makeTempEnv();
   const prevGhBin = process.env.GITHUB_TASK_DISPATCH_GH_BIN;
   const prevGhToken = process.env.GH_TOKEN;
+  const prevGithubToken = process.env.GITHUB_TOKEN;
+  const prevGhEnterpriseToken = process.env.GH_ENTERPRISE_TOKEN;
+  const prevGithubEnterpriseToken = process.env.GITHUB_ENTERPRISE_TOKEN;
   const prevGhHost = process.env.GH_HOST;
 
   process.env.GH_TOKEN = 'parent-default-token';
+  process.env.GITHUB_TOKEN = 'parent-ambient-github-token';
+  process.env.GH_ENTERPRISE_TOKEN = 'parent-ambient-ghes-token';
+  process.env.GITHUB_ENTERPRISE_TOKEN = 'parent-ambient-github-enterprise-token';
   process.env.GH_HOST = 'parent.ghe.test';
 
   try {
@@ -431,20 +484,33 @@ test('runGh isolates child process env without mutating process.env and fails cl
       mockGh,
       `#!/usr/bin/env node
 const args = process.argv.slice(2);
+const host = process.env.GH_HOST || 'github.com';
+const isGhes = host !== 'github.com' && host !== 'github.localhost' && !host.endsWith('.ghe.com');
+const effectiveToken = isGhes
+  ? (process.env.GH_ENTERPRISE_TOKEN || process.env.GITHUB_ENTERPRISE_TOKEN || '')
+  : (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '');
 if (args[0] === 'api' && args[1] === 'user') {
-  if (process.env.GH_TOKEN === 'mock-expired-token') {
+  if (effectiveToken === 'mock-expired-token' || effectiveToken === 'mock-expired-ghes-token') {
     process.stderr.write('HTTP 401: Bad credentials\\n');
     process.exit(1);
   }
+  const loginMap = {
+    'mock-alice-token': 'alice',
+    'mock-ghe-token': 'ghe-bot',
+    'mock-ghe-cloud-token': 'ghe-cloud-bot',
+  };
   process.stdout.write(JSON.stringify({
-    login: process.env.GH_TOKEN === 'mock-alice-token' ? 'alice' : 'default-user',
-    host: process.env.GH_HOST || 'github.com',
+    login: loginMap[effectiveToken] || 'default-user',
+    host,
   }) + '\\n');
   process.exit(0);
 }
 process.stdout.write(JSON.stringify({
   args,
   ghToken: process.env.GH_TOKEN || '',
+  githubToken: process.env.GITHUB_TOKEN || '',
+  ghEnterpriseToken: process.env.GH_ENTERPRISE_TOKEN || '',
+  githubEnterpriseToken: process.env.GITHUB_ENTERPRISE_TOKEN || '',
   ghHost: process.env.GH_HOST || '',
 }) + '\\n');
 `
@@ -459,14 +525,12 @@ process.stdout.write(JSON.stringify({
     const regGhe = await registerGithubAccount(
       regAlice.config,
       { id: 'ghacct:ghe', source: 'token', token: 'mock-ghe-token', host: 'ghe.corp.test' },
-      {
-        secretsPath: env.secretsPath,
-        execFn: async (_bin, args, opts) => {
-          assert.equal(opts.env.GH_TOKEN, 'mock-ghe-token');
-          assert.equal(opts.env.GH_HOST, 'ghe.corp.test');
-          return { stdout: JSON.stringify({ login: 'ghe-bot' }), stderr: '' };
-        },
-      }
+      { secretsPath: env.secretsPath }
+    );
+    const regGheCloud = await registerGithubAccount(
+      regGhe.config,
+      { id: 'ghacct:ghecloud', source: 'token', token: 'mock-ghe-cloud-token', host: 'tenant.ghe.com' },
+      { secretsPath: env.secretsPath }
     );
 
     // 1. Unbound runGh preserves default behavior without injecting account env
@@ -474,40 +538,69 @@ process.stdout.write(JSON.stringify({
     assert.equal(defaultRes.ghToken, 'parent-default-token');
     assert.equal(defaultRes.ghHost, 'parent.ghe.test');
 
-    // 2. Bound github.com account injects GH_TOKEN and clears inherited GH_HOST in child env only
+    // 2. Bound github.com account injects GH_TOKEN and strips ALL other ambient token/host vars
     const aliceRes = JSON.parse(
       (await runGh(['api', 'repos/acme/app'], {
         accountId: 'ghacct:alice',
-        cfg: regGhe.config,
+        cfg: regGheCloud.config,
         secretsPath: env.secretsPath,
       })).stdout
     );
     assert.equal(aliceRes.ghToken, 'mock-alice-token');
+    assert.equal(aliceRes.githubToken, '');
+    assert.equal(aliceRes.ghEnterpriseToken, '');
+    assert.equal(aliceRes.githubEnterpriseToken, '');
     assert.equal(aliceRes.ghHost, '');
 
-    // 3. Bound GHE account injects both GH_TOKEN and GH_HOST in child env only
+    // 3. Bound GHES account injects GH_ENTERPRISE_TOKEN + GH_HOST and strips GH_TOKEN / GITHUB_*_TOKEN
     const gheRes = JSON.parse(
       (await runGh(['api', 'repos/acme/app'], {
         accountId: 'ghacct:ghe',
-        cfg: regGhe.config,
+        cfg: regGheCloud.config,
         secretsPath: env.secretsPath,
       })).stdout
     );
-    assert.equal(gheRes.ghToken, 'mock-ghe-token');
+    assert.equal(gheRes.ghToken, '');
+    assert.equal(gheRes.githubToken, '');
+    assert.equal(gheRes.ghEnterpriseToken, 'mock-ghe-token');
+    assert.equal(gheRes.githubEnterpriseToken, '');
     assert.equal(gheRes.ghHost, 'ghe.corp.test');
+
+    // verifyGithubAccount works for GHES accounts using GH_ENTERPRISE_TOKEN
+    const gheVerified = await verifyGithubAccount(regGheCloud.config, 'ghacct:ghe', {
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(gheVerified.ok, true);
+    assert.equal(gheVerified.login, 'ghe-bot');
+    assert.equal(gheVerified.host, 'ghe.corp.test');
+
+    // 3b. Subdomain of ghe.com uses GH_TOKEN + GH_HOST (per gh help environment)
+    const gheCloudRes = JSON.parse(
+      (await runGh(['api', 'repos/acme/app'], {
+        accountId: 'ghacct:ghecloud',
+        cfg: regGheCloud.config,
+        secretsPath: env.secretsPath,
+      })).stdout
+    );
+    assert.equal(gheCloudRes.ghToken, 'mock-ghe-cloud-token');
+    assert.equal(gheCloudRes.ghEnterpriseToken, '');
+    assert.equal(gheCloudRes.ghHost, 'tenant.ghe.com');
 
     // Parent process.env must NEVER be mutated
     assert.equal(process.env.GH_TOKEN, 'parent-default-token');
+    assert.equal(process.env.GITHUB_TOKEN, 'parent-ambient-github-token');
+    assert.equal(process.env.GH_ENTERPRISE_TOKEN, 'parent-ambient-ghes-token');
+    assert.equal(process.env.GITHUB_ENTERPRISE_TOKEN, 'parent-ambient-github-enterprise-token');
     assert.equal(process.env.GH_HOST, 'parent.ghe.test');
 
     // 4. Fail-closed: unknown accountId throws github_account_auth_failed (never falls back to default)
     await assert.rejects(
-      () => runGh(['api', 'user'], { accountId: 'ghacct:missing', cfg: regGhe.config, secretsPath: env.secretsPath }),
+      () => runGh(['api', 'user'], { accountId: 'ghacct:missing', cfg: regGheCloud.config, secretsPath: env.secretsPath }),
       (err) => err?.code === 'github_account_auth_failed'
     );
 
     // 5. Fail-closed: missing secret in secret-store throws github_account_auth_failed
-    const cfgMissingSecret = upsertGithubAccount(regGhe.config, {
+    const cfgMissingSecret = upsertGithubAccount(regGheCloud.config, {
       id: 'ghacct:no-secret',
       login: 'ghost',
       source: 'token',
@@ -530,10 +623,30 @@ process.stdout.write(JSON.stringify({
         return true;
       }
     );
+    await assert.rejects(
+      () =>
+        runGh(['api', 'user'], {
+          accountId: 'ghacct:expired-ghes',
+          resolvedEnv: { GH_ENTERPRISE_TOKEN: 'mock-expired-ghes-token', GH_HOST: 'ghe.corp.test' },
+        }),
+      (err) => {
+        assert.equal(err?.code, 'github_account_auth_failed');
+        assert.equal(err.message.includes('mock-expired-ghes-token'), false);
+        return true;
+      }
+    );
+    await assert.rejects(
+      () =>
+        runGh(['api', 'user'], {
+          accountId: 'ghacct:missing-ghes-host',
+          resolvedEnv: { GH_ENTERPRISE_TOKEN: 'mock-expired-ghes-token' },
+        }),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
 
     // 7. Fail-closed: resolveGithubAccountEnv rejects missing account
     await assert.rejects(
-      () => resolveGithubAccountEnv(regGhe.config, 'ghacct:missing', { secretsPath: env.secretsPath }),
+      () => resolveGithubAccountEnv(regGheCloud.config, 'ghacct:missing', { secretsPath: env.secretsPath }),
       (err) => err?.code === 'github_account_auth_failed'
     );
   } finally {
@@ -541,6 +654,12 @@ process.stdout.write(JSON.stringify({
     else process.env.GITHUB_TASK_DISPATCH_GH_BIN = prevGhBin;
     if (prevGhToken === undefined) delete process.env.GH_TOKEN;
     else process.env.GH_TOKEN = prevGhToken;
+    if (prevGithubToken === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = prevGithubToken;
+    if (prevGhEnterpriseToken === undefined) delete process.env.GH_ENTERPRISE_TOKEN;
+    else process.env.GH_ENTERPRISE_TOKEN = prevGhEnterpriseToken;
+    if (prevGithubEnterpriseToken === undefined) delete process.env.GITHUB_ENTERPRISE_TOKEN;
+    else process.env.GITHUB_ENTERPRISE_TOKEN = prevGithubEnterpriseToken;
     if (prevGhHost === undefined) delete process.env.GH_HOST;
     else process.env.GH_HOST = prevGhHost;
     env.cleanup();
@@ -643,7 +762,68 @@ test('checkGhAuth caches independently in gh_auth_cache_by_account without cross
     });
     assert.equal(aliceCached.login, 'alice');
     assert.equal(calls, callsBeforeHit);
+
+    // Empty login from GET /user for an explicit accountId must fail closed (never cache ok=true)
+    const emptyLoginAuth = await checkGhAuth({
+      db: env.db,
+      accountId: 'ghacct:alice',
+      cfg,
+      secretsPath: env.secretsPath,
+      execFn: async () => ({ stdout: JSON.stringify({ name: 'No Login' }), stderr: '' }),
+      nowMs: now + 120_000,
+      force: true,
+    });
+    assert.equal(emptyLoginAuth.ok, false);
+    assert.equal(emptyLoginAuth.code, 'github_account_auth_failed');
+    assert.equal(getGhAuthCacheEntry(env.db, 'ghacct:alice')?.ok, false);
   } finally {
     env.cleanup();
   }
+});
+
+test('host validation rejects leading hyphens/invalid labels and invalid account hosts fail closed', () => {
+  assert.equal(normalizeGithubHost(''), 'github.com');
+  assert.equal(normalizeGithubHost('https://ghe.corp.test:8443/api'), 'ghe.corp.test:8443');
+  assert.equal(normalizeGithubHost('tenant.ghe.com'), 'tenant.ghe.com');
+  assert.equal(normalizeGithubHost('--hostname'), '');
+  assert.equal(normalizeGithubHost('-bad.host'), '');
+  assert.equal(normalizeGithubHost('bad-.host'), '');
+  assert.equal(normalizeGithubHost('foo..bar'), '');
+  assert.equal(normalizeGithubHost('.github.com'), '');
+  assert.equal(normalizeGithubHost('github.com.'), '');
+  assert.equal(normalizeGithubHost('https://'), '');
+  assert.equal(normalizeGithubHost('ghe.corp.test:99999'), '');
+
+  assert.equal(isGithubEnterpriseHost('github.com'), false);
+  assert.equal(isGithubEnterpriseHost('github.localhost'), false);
+  assert.equal(isGithubEnterpriseHost('tenant.ghe.com'), false);
+  assert.equal(isGithubEnterpriseHost('ghe.corp.test'), true);
+
+  // Explicit invalid host must return null rather than silently falling back to github.com
+  assert.equal(
+    normalizeGithubAccountConfig({
+      id: 'ghacct:corrupt',
+      source: 'token',
+      host: '--hostname',
+      login: 'alice',
+    }),
+    null
+  );
+
+  const normalizedCfg = normalizeConfig({
+    githubAccounts: [
+      { id: 'ghacct:corrupt', source: 'token', host: 'foo..bar', login: 'alice' },
+    ],
+    repos: [{ repo: 'acme/app', githubAccountId: 'ghacct:corrupt' }],
+  });
+  assert.equal(normalizedCfg.githubAccounts.length, 0);
+  assert.throws(
+    () => resolveScopedGithubAccount(normalizedCfg, { repo: 'acme/app' }),
+    (err) => err?.code === 'GITHUB_ACCOUNT_NOT_FOUND'
+  );
+
+  const isoEnv = buildIsolatedGhEnv({ token: 'tok-123', host: 'ghe.corp.test' });
+  assert.equal(isoEnv.GH_ENTERPRISE_TOKEN, 'tok-123');
+  assert.equal(isoEnv.GH_HOST, 'ghe.corp.test');
+  assert.equal(isoEnv.GH_TOKEN, undefined);
 });

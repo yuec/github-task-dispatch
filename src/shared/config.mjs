@@ -15,8 +15,30 @@ export function normalizeGithubHost(raw = '') {
   let host = String(raw ?? '').trim().toLowerCase();
   if (!host) return 'github.com';
   host = host.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-  if (!host || !/^[a-z0-9.-]+(?::\d+)?$/.test(host)) return '';
+  if (!host) return '';
+  const match = host.match(/^([^:]+)(?::(\d+))?$/);
+  if (!match) return '';
+  const hostname = match[1];
+  const portStr = match[2];
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+  }
+  if (hostname.length > 253) return '';
+  const labels = hostname.split('.');
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      return '';
+    }
+  }
   return host;
+}
+
+export function normalizeGithubLogin(raw = '') {
+  const login = String(raw ?? '').trim().replace(/^@+/, '');
+  if (!login) return '';
+  if (login.startsWith('-') || /\s/.test(login)) return '';
+  return login;
 }
 
 export function normalizeGithubAccountConfig(raw = {}) {
@@ -24,8 +46,11 @@ export function normalizeGithubAccountConfig(raw = {}) {
   const id = normalizeGithubAccountId(raw.id);
   const source = String(raw.source || '').trim().toLowerCase();
   if (!id || !GITHUB_ACCOUNT_SOURCES.includes(source)) return null;
-  const host = normalizeGithubHost(raw.host) || 'github.com';
-  const login = String(raw.login || '').trim().replace(/^@+/, '');
+  const host = normalizeGithubHost(raw.host);
+  if (!host) return null;
+  const rawLogin = String(raw.login || '').trim().replace(/^@+/, '');
+  const login = rawLogin ? normalizeGithubLogin(rawLogin) : '';
+  if (rawLogin && !login) return null;
   const defaultLabel = login ? (host !== 'github.com' ? `${login}@${host}` : login) : id;
   const label = String(raw.label || '').trim() || defaultLabel;
   const now = Date.now();
@@ -1103,9 +1128,9 @@ export function upsertGithubAccount(cfg, input = {}) {
   if (!host) {
     throw new Error(`Invalid GitHub host: ${input.host}`);
   }
-  const login = String(input.login || '').trim().replace(/^@+/, '');
+  const login = normalizeGithubLogin(input.login);
   if (!login) {
-    throw new Error('GitHub account login is required');
+    throw new Error('Valid GitHub account login is required');
   }
   const requestedId = normalizeGithubAccountId(input.id);
   const next = normalizeConfig(cfg);
