@@ -703,7 +703,6 @@ export interface AppState {
   factoryConfigDrift?: Record<string, FactoryConfigDriftInfo>;
   conversationTitles?: Record<string, string>;
   lastBindEvent?: BindEventRecord | null;
-  identifiedWindow?: { conversationId: string; identifiedAt: number; nonce?: string } | null;
   channelProviders?: ChannelProviderMeta[];
   channelAccountAvatars?: Record<string, string>;
   channelCursors?: ChannelCursorInfo[];

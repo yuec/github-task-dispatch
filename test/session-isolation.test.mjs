@@ -674,7 +674,6 @@ function makeBaseAppState(overrides = {}) {
     identifiedSession: overrides.identifiedSession ?? null,
     conversationTitles: overrides.conversationTitles ?? {},
     lastBindEvent: null,
-    identifiedWindow: overrides.identifiedWindow ?? null,
     channelProviders: [],
     channelCursors: [],
     channelRuntimeStatus: {},
@@ -1010,7 +1009,7 @@ test('Session isolation 3: MCP server isolates ui_get_state, identifyNonce panes
   }
 });
 
-test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, resolves nonce handshake, hides multi-repo list, and isolates global view', async () => {
+test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and foreign nonce, resolves nonce handshake, hides multi-repo list, and isolates global view', async () => {
   const env = makeTempEnv('gtd-ui-iso-');
   const prevWin = globalThis.window;
   globalThis.window = {
@@ -1053,17 +1052,20 @@ test('Session isolation 4: UI aux_pane gate ignores stale identifiedWindow, reso
               currentConversationId: '',
               sessionRepo: '',
               conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win' },
-              identifiedWindow:
+              identifiedSession:
                 pollPhase === 'foreign_nonce_poll'
                   ? {
-                      conversationId: 'conv-other',
-                      identifiedAt: Date.now() + 100,
                       nonce: 'pane_other_999',
-                    }
-                  : {
                       conversationId: 'conv-other',
-                      identifiedAt: Date.now() - 60_000,
-                    },
+                      repo: 'acme/repo-a',
+                      localPath: '/tmp/a',
+                      identifiedAt: Date.now() + 100,
+                    }
+                  : null,
+              identifiedWindow: {
+                conversationId: 'conv-other',
+                identifiedAt: Date.now() + 100,
+              },
             })
           );
         }

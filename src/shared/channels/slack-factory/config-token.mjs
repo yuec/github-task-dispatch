@@ -192,10 +192,12 @@ export async function saveSlackAppFactory({
   const hasUriUpdate = oauthRedirectUri !== undefined;
   const uri = hasUriUpdate ? validateHttpsRedirectUri(oauthRedirectUri) : undefined;
   const cleanRefresh = String(configRefreshToken || '').trim();
-  const cleanToken = String(configToken || '').trim();
+  const cleanAccessOnlyToken = String(configToken || '').trim();
   let target = slackTeamId(teamId);
-  const records = readFactories(db, secretsPath);
-  if (clear || cleanRefresh || cleanToken) {
+  if (!clear && !cleanRefresh && cleanAccessOnlyToken) {
+    throw new Error('请使用 Slack Refresh Token (xoxe-1-...) 验证工作区');
+  }
+  if (clear || cleanRefresh) {
     if (clear && !target) {
       const catalog = getSafeSlackAppFactorySummary({ db, cfg, secretsPath });
       if (catalog.workspaces.length > 1) throw new Error('请先选择要清除令牌的 Slack 工作区');
@@ -207,7 +209,7 @@ export async function saveSlackAppFactory({
     try {
       if (clear) {
         deleteChannelSecret(keys.secret, secretsPath);
-      } else if (cleanRefresh) {
+      } else {
         const rotated = await rotateSlackConfigToken({ refreshToken: cleanRefresh, fetchFn, timeoutMs });
         assertTeam(target, rotated.teamId);
         const actual = slackTeamId(rotated.teamId);
@@ -218,13 +220,6 @@ export async function saveSlackAppFactory({
           unlockDiscovered = await acquireFactoryLock(db, keys.lock, sleepFn, lockTimeoutMs);
         }
         setChannelSecret(keys.secret, { ...rotated, teamId: target }, secretsPath);
-      } else {
-        // Legacy access-only input has no verified workspace. Keep it unscoped.
-        if (target || [...records.keys()].some(Boolean)) {
-          throw new Error('请使用 Slack Refresh Token 验证工作区');
-        }
-        const existing = getChannelSecret(keys.secret, secretsPath) || {};
-        setChannelSecret(keys.secret, { ...existing, configToken: cleanToken }, secretsPath);
       }
       db?.setKv?.(keys.error, null);
     } finally {

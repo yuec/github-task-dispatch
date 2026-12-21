@@ -300,10 +300,10 @@ test('opencodeAdapter parses provider/model[#variant], isolates dataDir, and kee
     assert.notEqual(resolvedDir, antigravityAdapter.resolveDataDir({ homeDir: home }));
     assert.notEqual(resolvedDir, path.join(home, '.local', 'share', 'opencode'));
 
-    // isOwnPluginDataDir positive & negative guards against .gemini bleed
+    // isOwnPluginDataDir positive & negative guards against .gemini bleed and legacy suffixes
     assert.equal(opencodeAdapter.isOwnPluginDataDir(expectedDir), true);
     assert.equal(opencodeAdapter.isOwnPluginDataDir(`${expectedDir}${path.sep}`), true);
-    assert.equal(opencodeAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-opencode')), true);
+    assert.equal(opencodeAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-opencode')), false);
     for (const foreign of [
       '',
       null,

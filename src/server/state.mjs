@@ -268,7 +268,6 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       factoryConfigDrift,
       conversationTitles: conversationTitles || db.getKv('conversation_titles', {}) || {},
       lastBindEvent: db.getKv('last_bind_event', null),
-      identifiedWindow: db.getKv('identified_window', null),
       channelProviders: listChannelProviders(),
       channelAccountAvatars,
       channelCursors,

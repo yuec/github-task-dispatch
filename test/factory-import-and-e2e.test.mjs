@@ -325,7 +325,7 @@ test('MCP server stdio JSON-RPC handshake serves strictly 4 tools and CLI writes
   }
 });
 
-test('CLI window identify records identifiedWindow and ui_get_state exposes it', async () => {
+test('CLI window identify with nonce records identifiedSession and ui_get_state exposes it', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-identify-'));
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const child = spawn(process.execPath, [serverPath], {
@@ -373,21 +373,32 @@ test('CLI window identify records identifiedWindow and ui_get_state exposes it',
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
 
     const targetUuid = '11111111-2222-3333-4444-555555555555';
+    const identifyNonce = 'pane_cli_identify_1';
     const binPath = path.join(PROJECT_ROOT, 'bin', 'dispatch.mjs');
     const identifyOut = execFileSync(
       process.execPath,
-      [binPath, 'window', 'identify', '--conversation', targetUuid],
+      [binPath, 'window', 'identify', '--conversation', targetUuid, '--nonce', identifyNonce],
       { env: { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dataDir }, encoding: 'utf8' }
     );
     assert.equal(JSON.parse(identifyOut).conversationId, targetUuid);
+    assert.equal(JSON.parse(identifyOut).nonce, identifyNonce);
 
-    const stateCall = await rpc(3, 'tools/call', {
+    const bareStateCall = await rpc(2, 'tools/call', {
       name: 'ui_get_state',
       arguments: {},
     });
+    assert.equal(bareStateCall.result.isError, undefined);
+    assert.equal(bareStateCall.result.structuredContent.identifiedSession, null);
+    assert.equal(bareStateCall.result.structuredContent.identifiedWindow, undefined);
+
+    const stateCall = await rpc(3, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: { identifyNonce },
+    });
     assert.equal(stateCall.result.isError, undefined);
-    assert.equal(stateCall.result.structuredContent.identifiedWindow?.conversationId, targetUuid);
-    assert.ok(Number(stateCall.result.structuredContent.identifiedWindow?.identifiedAt) > 0);
+    assert.equal(stateCall.result.structuredContent.identifiedSession?.conversationId, targetUuid);
+    assert.equal(stateCall.result.structuredContent.identifiedSession?.nonce, identifyNonce);
+    assert.ok(Number(stateCall.result.structuredContent.identifiedSession?.identifiedAt) > 0);
   } finally {
     child.kill('SIGTERM');
     fs.rmSync(dataDir, { recursive: true, force: true });

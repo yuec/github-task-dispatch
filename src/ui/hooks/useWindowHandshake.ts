@@ -239,19 +239,10 @@ export function useWindowHandshake({
         if (cancelled || !next?.config) return;
 
         const ns = next.identifiedSession;
-        const iw = next.identifiedWindow;
-        const nonceMatch =
+        const matchedConvId =
           ns && ns.nonce === identifyWait.nonce && ns.conversationId
             ? ns.conversationId
             : '';
-        const legacyMatch =
-          !nonceMatch &&
-          iw?.conversationId &&
-          (!iw.nonce || iw.nonce === identifyWait.nonce) &&
-          Number(iw.identifiedAt || 0) >= identifyWait.startedAt
-            ? iw.conversationId
-            : '';
-        const matchedConvId = nonceMatch || legacyMatch;
 
         if (matchedConvId) {
           let finalState = next;
@@ -270,7 +261,7 @@ export function useWindowHandshake({
 
           const nextIdentified = {
             convId: matchedConvId,
-            identifiedAt: Number((nonceMatch ? ns?.identifiedAt : iw?.identifiedAt) || Date.now()),
+            identifiedAt: Number(ns?.identifiedAt || Date.now()),
           };
           paneIdentifiedConvRef.current = nextIdentified;
           verifiedConvIdRef.current = matchedConvId;

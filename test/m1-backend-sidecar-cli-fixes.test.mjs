@@ -1554,3 +1554,66 @@ console.log('[]');
     env.cleanup();
   }
 });
+
+test('syncRepo reconciliation preserves local open state and skips etag advance when syncSingleTask fails', async () => {
+  const env = makeTempEnv('gtd-sync-reconcile-err-');
+  try {
+    const repo = 'acme/reconcile-err';
+    env.db.upsertRepoItem({
+      repo,
+      number: 77,
+      kind: 'issue',
+      title: 'Locally open task during transient detail outage',
+      state: 'open',
+      stage: 'stage:work',
+      labels: ['stage:work'],
+      html_url: `https://github.com/${repo}/issues/77`,
+      updated_at_iso: '2026-12-21T01:00:00Z',
+      updated_at_ms: 1000,
+      events_synced_at: 1000,
+    });
+
+    let failDetails = true;
+    const execFn = async (_bin, args) => {
+      const endpoint = args.find((a) => String(a).startsWith('/repos/')) || '';
+      if (endpoint.includes('/issues?state=open')) {
+        return { stdout: 'HTTP/1.1 200 OK\nETag: "e-reconcile"\n\n[]', stderr: '' };
+      }
+      if (endpoint === `/repos/${repo}/issues/77`) {
+        if (failDetails) {
+          throw new Error('gh: HTTP 502 Bad Gateway');
+        }
+        return {
+          stdout: JSON.stringify({
+            number: 77,
+            title: 'Locally open task during transient detail outage',
+            state: 'closed',
+            labels: [{ name: 'stage:done' }],
+            html_url: `https://github.com/${repo}/issues/77`,
+            updated_at: '2026-12-21T02:00:00Z',
+          }),
+          stderr: '',
+        };
+      }
+      if (endpoint.includes('/comments') || endpoint.includes('/dependencies/blocked_by')) {
+        return { stdout: 'HTTP/1.1 200 OK\n\n[]', stderr: '' };
+      }
+      throw new Error(`Unexpected gh call: ${args.join(' ')}`);
+    };
+
+    const failRes = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 10_000, execFn });
+    assert.match(failRes.reconcileWarning || '', /502 Bad Gateway/);
+    assert.equal(env.db.getRepoItem(repo, 77)?.state, 'open', 'Must NOT mark local open task closed on detail fetch error');
+    assert.equal(env.db.getRepoSyncState(repo)?.etag, '', 'Must keep etag empty so next full sync retries reconciliation');
+
+    failDetails = false;
+    const recoverRes = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 20_000, execFn });
+    assert.equal(recoverRes.reconcileWarning, undefined);
+    assert.equal(recoverRes.detailFetched, 1);
+    assert.equal(env.db.getRepoItem(repo, 77)?.state, 'closed');
+    assert.equal(env.db.getRepoItem(repo, 77)?.stage, 'stage:done');
+    assert.equal(env.db.getRepoSyncState(repo)?.etag, '"e-reconcile"');
+  } finally {
+    env.cleanup();
+  }
+});
