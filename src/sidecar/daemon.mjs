@@ -5,6 +5,7 @@ import {
   acquireManagedSidecarLock,
   releaseManagedSidecarLock,
   resolveActiveHostAdapter,
+  sidecarPaused,
 } from '../shared/hosts/index.mjs';
 import {
   ChannelSocketManager,
@@ -987,6 +988,12 @@ const isMainModule =
 if (isMainModule) {
   const daemonLock = acquireSidecarLock();
   if (!daemonLock.acquired) {
+    process.exit(0);
+  }
+
+  const activeHost = resolveActiveHostAdapter(process.env);
+  if (activeHost.capabilities.sidecarHost === 'managed-child' && sidecarPaused(getDataDir())) {
+    releaseSidecarLock(daemonLock);
     process.exit(0);
   }
 

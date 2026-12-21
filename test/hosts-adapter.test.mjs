@@ -645,9 +645,157 @@ test('sidecar-launcher.mjs enforces atomic lock, inode reclaim, backoff caps, is
     });
     assert.equal(deadAgain?.stopped ?? false, false);
     assert.equal(killed.length, 1);
+
+    // Pause markers stay independent (sidecar.paused vs sidecar.lifecycle.paused)
+    assert.equal(launcher.sidecarPaused(dirA), false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), false);
+    launcher.setSidecarPaused(dirA, true);
+    launcher.setSidecarLifecyclePaused(dirA, true);
+    assert.equal(launcher.sidecarPaused(dirA), true);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), true);
+    launcher.setSidecarPaused(dirA, false);
+    assert.equal(launcher.sidecarPaused(dirA), false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), true);
+    launcher.setSidecarLifecyclePaused(dirA, false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), false);
   } finally {
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, and host validation', async () => {
+  const ctl = await import('../src/shared/hosts/sidecar-ctl.mjs');
+  const launcher = await import('../src/shared/hosts/sidecar-launcher.mjs');
+  const tmpHome = makeTempDir('gtd-sc-ctl-home-');
+  const tmpData = makeTempDir('gtd-sc-ctl-data-');
+  try {
+    // Rejects native-sidecar (antigravity) and unknown host IDs
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'antigravity' }), /native-sidecar|cannot be controlled/i);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'unknown-host' }), /unknown host/i);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['--data-dir'], { hostId: 'opencode' }), /Missing value/);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status', '--bogus'], { hostId: 'codex' }), /Unknown argument/);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['restart'], { hostId: 'deepseek-harness' }), /Usage:/);
+
+    // Resolves default dataDir via each managed-child host adapter, env override, and tilde expansion
+    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+      const parsedDefault = ctl.parseSidecarCtlArgs(['status'], {
+        hostId,
+        env: {},
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedDefault.command, 'status');
+      assert.equal(parsedDefault.dataDir, path.join(tmpHome, '.github-task-dispatch', 'hosts', hostId));
+
+      const parsedEnv = ctl.parseSidecarCtlArgs(['start'], {
+        hostId,
+        env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/custom-env-dir' },
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedEnv.dataDir, path.join(tmpHome, 'custom-env-dir'));
+
+      const parsedCli = ctl.parseSidecarCtlArgs(['stop', `--data-dir=${tmpData}`], {
+        hostId,
+        env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/custom-env-dir' },
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedCli.dataDir, path.resolve(tmpData));
+    }
+
+    // Thin proxy check on all 3 adapter entrypoints
+    for (const hostId of ['codex', 'deepseek-harness', 'opencode']) {
+      const wrapperSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'adapters', hostId, 'sidecar-ctl.mjs'), 'utf8');
+      assert.match(wrapperSrc, /src\/shared\/hosts\/sidecar-ctl\.mjs/);
+      assert.ok(wrapperSrc.split(/\r?\n/).length <= 20, `adapters/${hostId}/sidecar-ctl.mjs should be a thin proxy`);
+    }
+
+    // Consistent status schema and paused vs lifecycle.paused isolation across all 3 hosts
+    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+      const hostDir = path.join(tmpData, hostId);
+      fs.mkdirSync(hostDir, { recursive: true });
+      launcher.setSidecarLifecyclePaused(hostDir, true);
+
+      const stopRes = await ctl.runSidecarCtl({
+        hostId,
+        command: 'stop',
+        dataDir: hostDir,
+        stopSidecarFn: ({ dataDir }) => ({ stopped: false, reason: 'no_lock', dataDir }),
+      });
+      assert.equal(stopRes.ok, true);
+      assert.equal(stopRes.action, 'stop');
+      assert.equal(launcher.sidecarPaused(hostDir), true);
+      assert.equal(launcher.sidecarLifecyclePaused(hostDir), true);
+
+      const statusPaused = await ctl.runSidecarCtl({
+        hostId,
+        command: 'status',
+        dataDir: hostDir,
+      });
+      assert.deepEqual(Object.keys(statusPaused).sort(), [
+        'action',
+        'dataDir',
+        'lifecyclePaused',
+        'lockPath',
+        'ok',
+        'paused',
+        'pid',
+        'running',
+        'startedAt',
+      ]);
+      assert.equal(statusPaused.ok, true);
+      assert.equal(statusPaused.action, 'status');
+      assert.equal(statusPaused.running, false);
+      assert.equal(statusPaused.paused, true);
+      assert.equal(statusPaused.lifecyclePaused, true);
+      assert.equal(statusPaused.pid, null);
+      assert.equal(statusPaused.startedAt, null);
+      assert.equal(statusPaused.dataDir, path.resolve(hostDir));
+      assert.equal(statusPaused.lockPath, path.join(path.resolve(hostDir), 'sidecar.lock'));
+
+      const startRes = await ctl.runSidecarCtl({
+        hostId,
+        command: 'start',
+        dataDir: hostDir,
+        ensureRunningFn: async ({ dataDir }) => ({
+          started: true,
+          alreadyRunning: false,
+          pid: 4242,
+          lockPath: path.join(dataDir, 'sidecar.lock'),
+          dataDir,
+        }),
+      });
+      assert.equal(startRes.ok, true);
+      assert.equal(startRes.action, 'start');
+      assert.equal(launcher.sidecarPaused(hostDir), false);
+      assert.equal(launcher.sidecarLifecyclePaused(hostDir), true, `${hostId} start must not clear sidecar.lifecycle.paused`);
+
+      const statusCleared = await ctl.runSidecarCtl({
+        hostId,
+        command: 'status',
+        dataDir: hostDir,
+      });
+      assert.equal(statusCleared.paused, false);
+      assert.equal(statusCleared.lifecyclePaused, true);
+    }
+
+    // daemon.mjs exits immediately if sidecar.paused is present for managed-child host
+    const pausedDaemonDir = path.join(tmpData, 'daemon-paused');
+    fs.mkdirSync(pausedDaemonDir, { recursive: true });
+    launcher.setSidecarPaused(pausedDaemonDir, true);
+    const daemonPath = path.join(PROJECT_ROOT, 'src', 'sidecar', 'daemon.mjs');
+    execFileSync(process.execPath, [daemonPath], {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        GTD_HOST_ID: 'opencode',
+        GITHUB_TASK_DISPATCH_DATA_DIR: pausedDaemonDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(fs.existsSync(path.join(pausedDaemonDir, 'sidecar.lock')), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
 

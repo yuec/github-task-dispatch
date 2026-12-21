@@ -2,6 +2,47 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const SIDECAR_PAUSED_MARKER = 'sidecar.paused';
+const SIDECAR_LIFECYCLE_PAUSED_MARKER = 'sidecar.lifecycle.paused';
+
+function hasSidecarMarker(dataDir, markerName) {
+  if (!dataDir || !String(dataDir).trim()) return false;
+  return fs.existsSync(path.join(path.resolve(dataDir), markerName));
+}
+
+function setSidecarMarker(dataDir, markerName, active) {
+  if (!dataDir || !String(dataDir).trim()) {
+    throw new Error(`Updating ${markerName} requires a non-empty dataDir`);
+  }
+  const resolvedDataDir = path.resolve(dataDir);
+  const marker = path.join(resolvedDataDir, markerName);
+  if (!active) {
+    fs.rmSync(marker, { force: true });
+    return;
+  }
+  fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(marker, '', { mode: 0o600 });
+}
+
+// A manual stop must survive window changes, even if it happens during startup.
+export function sidecarPaused(dataDir) {
+  return hasSidecarMarker(dataDir, SIDECAR_PAUSED_MARKER);
+}
+
+export function setSidecarPaused(dataDir, paused) {
+  setSidecarMarker(dataDir, SIDECAR_PAUSED_MARKER, Boolean(paused));
+}
+
+// Host lifecycle teardown pauses the managed child separately from explicit user stops
+// so restarting a host plugin never overwrites an explicit user pause choice.
+export function sidecarLifecyclePaused(dataDir) {
+  return hasSidecarMarker(dataDir, SIDECAR_LIFECYCLE_PAUSED_MARKER);
+}
+
+export function setSidecarLifecyclePaused(dataDir, paused) {
+  setSidecarMarker(dataDir, SIDECAR_LIFECYCLE_PAUSED_MARKER, Boolean(paused));
+}
+
 export function isProcessAlive(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return false;
