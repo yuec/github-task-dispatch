@@ -11,6 +11,7 @@ import {
   normalizeGithubHost,
   normalizeGithubLogin,
   removeGithubAccount,
+  resolveScopedGithubAccount,
   upsertGithubAccount,
 } from './config.mjs';
 import { resolveGhBin } from './paths.mjs';
@@ -175,8 +176,13 @@ export function extractGithubEnvCredentials(resolvedEnv, { accountId = '' } = {}
   return { token, host, knownSecrets };
 }
 
-export function buildIsolatedGhEnv({ token = '', host = 'github.com', stripTokens = false } = {}) {
-  const childEnv = { ...process.env };
+export function buildIsolatedGhEnv({
+  token = '',
+  host = 'github.com',
+  stripTokens = false,
+  baseEnv = process.env,
+} = {}) {
+  const childEnv = { ...(baseEnv || process.env) };
   for (const key of GH_TOKEN_ENV_KEYS) {
     delete childEnv[key];
   }
@@ -185,6 +191,75 @@ export function buildIsolatedGhEnv({ token = '', host = 'github.com', stripToken
     Object.assign(childEnv, scopedVars);
   }
   return childEnv;
+}
+
+function shellQuoteSingleArg(val = '') {
+  return `'${String(val || '').replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Build an isolated subprocess environment for `git` using `GIT_CONFIG_COUNT` and
+ * `gh auth git-credential` without polluting `.git/config` or persisting tokens on disk.
+ */
+export function buildIsolatedGitEnv({
+  token = '',
+  host = 'github.com',
+  ghBin = resolveGhBin(),
+  baseEnv = process.env,
+} = {}) {
+  const childEnv = buildIsolatedGhEnv({ token, host, baseEnv });
+  const cleanHost = normalizeGithubHost(host) || 'github.com';
+  for (const key of Object.keys(childEnv)) {
+    if (
+      key === 'GIT_CONFIG_COUNT' ||
+      key === 'GIT_CONFIG_PARAMETERS' ||
+      key.startsWith('GIT_CONFIG_KEY_') ||
+      key.startsWith('GIT_CONFIG_VALUE_')
+    ) {
+      delete childEnv[key];
+    }
+  }
+  const helperCmd = `!${shellQuoteSingleArg(ghBin || resolveGhBin())} auth git-credential`;
+  childEnv.GIT_TERMINAL_PROMPT = '0';
+  childEnv.GCM_INTERACTIVE = 'never';
+  childEnv.GIT_CONFIG_COUNT = '4';
+  childEnv.GIT_CONFIG_KEY_0 = 'credential.helper';
+  childEnv.GIT_CONFIG_VALUE_0 = '';
+  childEnv.GIT_CONFIG_KEY_1 = 'credential.helper';
+  childEnv.GIT_CONFIG_VALUE_1 = helperCmd;
+  childEnv.GIT_CONFIG_KEY_2 = `credential.https://${cleanHost}.helper`;
+  childEnv.GIT_CONFIG_VALUE_2 = '';
+  childEnv.GIT_CONFIG_KEY_3 = `credential.https://${cleanHost}.helper`;
+  childEnv.GIT_CONFIG_VALUE_3 = helperCmd;
+  return childEnv;
+}
+
+/**
+ * Normalize scoped GitHub authentication/lookup errors into a fail-closed `github_account_auth_failed` error.
+ */
+export function normalizeScopedGithubAuthError(err, fallbackAccountId = '') {
+  const accountId = String(err?.accountId || fallbackAccountId || '').trim();
+  const message = sanitizeGithubErrorMessage(err?.message || err || 'GitHub account authentication failed');
+  const normalized = createSanitizedGithubError(message, {
+    code: 'github_account_auth_failed',
+    accountId,
+    status: Number(err?.status || 0),
+  });
+  if (err?.scope) normalized.scope = err.scope;
+  if (err?.code) normalized.originalCode = err.code;
+  return normalized;
+}
+
+/**
+ * Resolve the scoped GitHub account for `{ repo, subscription, member }`,
+ * mapping missing configured account IDs to `github_account_auth_failed` so callers fail closed.
+ */
+export function resolveScopedGithubAccountStrict(cfg, { repo = null, subscription = null, member = null } = {}) {
+  try {
+    return resolveScopedGithubAccount(cfg, { repo, subscription, member });
+  } catch (err) {
+    throw normalizeScopedGithubAuthError(err);
+  }
 }
 
 function extractGhErrorDetail(err) {

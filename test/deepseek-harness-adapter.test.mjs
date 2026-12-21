@@ -1404,14 +1404,14 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
     );
   }
 
-  // Production dependencies strictly 3 & CLI command count strictly 26
+  // Production dependencies strictly 3 & CLI command count strictly 33
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
     '@modelcontextprotocol/ext-apps',
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 26);
+  assert.equal(CLI_COMMANDS.length, 33);
 
   // Zero U+00B7 and zero real token fixtures across Phase 3 files
   const middleDot = '\u00b7';

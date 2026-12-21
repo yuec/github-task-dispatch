@@ -3,6 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   loadConfig,
+  normalizeGithubAccountId,
   normalizeRepoSlug,
   removeRepo,
   saveConfig,
@@ -12,6 +13,7 @@ import {
 import { getSharedDb } from '../../shared/db.mjs';
 import { initFactoryRepository, syncMissingRepoLabels } from '../../shared/factory-init.mjs';
 import { computeFactoryConfigHash } from '../../shared/factory-protocol.mjs';
+import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import {
   ensureRepoGithubProject,
   importRepoItemsToProject,
@@ -166,9 +168,13 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         }
         if (args?.syncMissingLabels !== false && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
           try {
+            const curCfg = loadConfig();
+            const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo.repo });
             labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
               labels: res.declaredLabels,
               dryRun: false,
+              cfg: curCfg,
+              ...(scoped?.id ? { accountId: scoped.id } : {}),
             });
           } catch (err) {
             labelSyncWarning = String(err?.stderr || err?.message || err || '同步缺失标签失败').trim();
@@ -365,7 +371,7 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         slug,
         { explicitLocalPath: args?.localPath || '', extra }
       );
-      const authLogin = await resolveAuthLogin(db);
+      const authLogin = await resolveAuthLogin(db, { cfg, repo: slug });
       const dryRun = Boolean(args.dryRun);
       const createGithubProject = Boolean(args.createGithubProject);
 
@@ -414,12 +420,18 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         if (createGithubProject) {
           if (!Array.isArray(res.warnings)) res.warnings = [];
           try {
-            const currentRepo = (loadConfig().repos || []).find((r) => r.repo === slug) || null;
+            const latestCfgForProj = loadConfig();
+            const currentRepo = (latestCfgForProj.repos || []).find((r) => r.repo === slug) || null;
+            const scopedProjAcct = resolveScopedGithubAccountStrict(latestCfgForProj, {
+              repo: currentRepo || slug,
+            });
             const projectRes = await ensureRepoGithubProject({
               repo: slug,
               mode: 'factory-v3',
               title: args.githubProjectTitle || '',
               existingProject: currentRepo?.githubProject || null,
+              cfg: latestCfgForProj,
+              ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
             });
             if (projectRes?.ok && projectRes.project) {
               await withConfigLock(
@@ -444,6 +456,8 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
                   items,
                   mode: 'factory-v3',
                   includeClosed: Boolean(args.includeClosedProjectItems),
+                  cfg: loadConfig(),
+                  ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
                 });
                 if (Array.isArray(importResult?.warnings) && importResult.warnings.length > 0) {
                   res.warnings.push(
@@ -546,11 +560,17 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
           : 'factory-v3';
       const mode = args.mode || existingRepo?.githubProject?.mode || inferredMode;
 
+      const scopedProjAcct = resolveScopedGithubAccountStrict(cfg, { repo: existingRepo || slug });
+      const projGhOpts = {
+        cfg,
+        ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
+      };
       const projectRes = await ensureRepoGithubProject({
         repo: slug,
         mode,
         title: args.title || '',
         existingProject: existingRepo?.githubProject || null,
+        ...projGhOpts,
       });
 
       if (!projectRes?.ok || !projectRes.project) {
@@ -585,7 +605,7 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         if (items.length === 0) {
           const savedRepo = (savedCfg.repos || []).find((r) => r.repo === slug);
           if (savedRepo) {
-            await syncRepo(db, savedRepo, { skipDetails: true }).catch(() => {});
+            await syncRepo(db, savedRepo, { skipDetails: true, cfg: savedCfg }).catch(() => {});
             items = listRepoItemsForProjectSync(db, slug, {
               includeClosed: Boolean(args.includeClosed),
             });
@@ -597,6 +617,8 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
           items,
           mode,
           includeClosed: Boolean(args.includeClosed),
+          cfg: savedCfg,
+          ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
         });
       }
 
@@ -679,11 +701,30 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
     {
       title: 'UI List Accessible GitHub Repos',
       description: 'App-only gh repo list fetcher.',
-      inputSchema: {},
+      inputSchema: {
+        accountId: z.string().optional(),
+        repo: z.string().optional(),
+      },
       _meta: APP_ONLY_META,
     },
-    async () => {
-      const repos = await listAccessibleRepos({ limit: 30 });
+    async (args) => {
+      const cfg = loadConfig();
+      const explicitAccountId = normalizeGithubAccountId(args?.accountId);
+      let resolvedAccountId = explicitAccountId;
+      if (resolvedAccountId) {
+        const exists = (cfg.githubAccounts || []).some((a) => a && a.id === resolvedAccountId);
+        if (!exists) {
+          throw new Error(`github_account_auth_failed: GitHub account "${resolvedAccountId}" not found`);
+        }
+      } else if (args?.repo) {
+        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: args.repo });
+        resolvedAccountId = scoped?.id || '';
+      }
+      const repos = await listAccessibleRepos({
+        limit: 30,
+        cfg,
+        ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+      });
       return jsonToolResponse({ repos });
     }
   );

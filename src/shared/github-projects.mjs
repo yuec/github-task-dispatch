@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { normalizeRepoSlug } from './config.mjs';
 import { normalizeLabels, PRIORITY_ORDER } from './factory-protocol.mjs';
-import { resolveGhBin } from './paths.mjs';
+import { runGh as runScopedGh } from './github-sync.mjs';
+import { resolveScopedGithubAccountStrict } from './github-accounts.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -188,10 +189,31 @@ export function computeProjectMirrorHash(item = {}, project = {}) {
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
-async function runGh(args, { execFn = execFileAsync, timeout = 25_000 } = {}) {
-  const ghBin = resolveGhBin();
-  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
-  return runner(ghBin, args, { encoding: 'utf8', timeout, maxBuffer: 10 * 1024 * 1024 });
+function pickProjectGhOpts(opts = {}) {
+  return {
+    ...(opts.accountId ? { accountId: opts.accountId } : {}),
+    ...(opts.resolvedEnv ? { resolvedEnv: opts.resolvedEnv } : {}),
+    ...(opts.cfg ? { cfg: opts.cfg } : {}),
+    ...(opts.configPath ? { configPath: opts.configPath } : {}),
+    ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}),
+  };
+}
+
+function resolveProjectGhOpts(opts = {}, repo = null) {
+  const base = pickProjectGhOpts(opts);
+  if (base.resolvedEnv || base.accountId) return base;
+  if (base.cfg && repo) {
+    const scoped = resolveScopedGithubAccountStrict(base.cfg, { repo });
+    if (scoped?.id) return { ...base, accountId: scoped.id };
+  }
+  if (repo && typeof repo === 'object' && String(repo.githubAccountId || '').trim()) {
+    return { ...base, accountId: String(repo.githubAccountId).trim() };
+  }
+  return base;
+}
+
+async function runGh(args, { execFn = execFileAsync, timeout = 25_000, ...ghOpts } = {}) {
+  return runScopedGh(args, { execFn, timeout, ...pickProjectGhOpts(ghOpts) });
 }
 
 function parseJsonSafe(raw) {
@@ -247,14 +269,15 @@ function parseAuthStatusOutput(rawText = '') {
   return { parsedJson: false, authenticated, login, scopes };
 }
 
-export async function checkGhProjectScope({ execFn = execFileAsync } = {}) {
+export async function checkGhProjectScope({ execFn = execFileAsync, ...ghOpts } = {}) {
+  const authOpts = pickProjectGhOpts(ghOpts);
   let rawCombined = '';
   let lastError = '';
   let parsed = null;
 
   const tryCmd = async (args) => {
     try {
-      const res = await runGh(args, { execFn, timeout: 10_000 });
+      const res = await runGh(args, { execFn, timeout: 10_000, ...authOpts });
       return { ok: true, text: `${res?.stdout || ''}\n${res?.stderr || ''}`.trim() };
     } catch (err) {
       const text = `${err?.stdout || ''}\n${err?.stderr || ''}`.trim();
@@ -367,10 +390,10 @@ function hasAllDesiredOptions(field, desiredColumns) {
   return desiredColumns.every((col) => existingNames.has(col.name.toLowerCase()));
 }
 
-async function listProjectFields(projectNumber, owner, { execFn }) {
+async function listProjectFields(projectNumber, owner, { execFn, ...ghOpts }) {
   const { stdout } = await runGh(
     ['project', 'field-list', String(projectNumber), '--owner', owner, '--format', 'json'],
-    { execFn }
+    { execFn, ...pickProjectGhOpts(ghOpts) }
   );
   const parsed = parseJsonSafe(stdout);
   if (Array.isArray(parsed)) return parsed;
@@ -384,7 +407,9 @@ async function ensureSingleSelectField({
   desiredColumns,
   existingField,
   execFn,
+  ...ghOpts
 }) {
+  const authOpts = pickProjectGhOpts(ghOpts);
   if (!existingField) {
     const { stdout } = await runGh(
       [
@@ -402,7 +427,7 @@ async function ensureSingleSelectField({
         '--format',
         'json',
       ],
-      { execFn }
+      { execFn, ...authOpts }
     );
     const created = parseJsonSafe(stdout);
     return { mutated: true, field: created?.field || created || null };
@@ -424,7 +449,7 @@ async function ensureSingleSelectField({
       '-f',
       `name=${existingField.name || fieldName}`,
     ],
-    { execFn }
+    { execFn, ...authOpts }
   );
   const updated = parseJsonSafe(stdout);
   const updatedField = updated?.data?.updateProjectV2Field?.projectV2Field || null;
@@ -437,18 +462,20 @@ export async function ensureRepoGithubProject({
   title = '',
   existingProject = null,
   execFn = execFileAsync,
+  ...ghOpts
 } = {}) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
+  const authOpts = resolveProjectGhOpts(ghOpts, slug);
   const [owner, repoName] = slug.split('/');
   const normalizedMode = normalizeProjectMode(mode);
   const desiredStatusColumns = getStatusColumnsForMode(normalizedMode);
   const projectTitle =
     String(title || existingProject?.title || '').trim() || `${repoName} Task Dispatch`;
 
-  const scopeCheck = await checkGhProjectScope({ execFn });
+  const scopeCheck = await checkGhProjectScope({ execFn, ...authOpts });
   if (!scopeCheck.hasProjectScope) {
     return {
       ok: false,
@@ -463,7 +490,7 @@ export async function ensureRepoGithubProject({
   try {
     const listOut = await runGh(
       ['project', 'list', '--owner', owner, '--format', 'json', '--limit', '100'],
-      { execFn }
+      { execFn, ...authOpts }
     );
     const listParsed = parseJsonSafe(listOut.stdout);
     const existingList = Array.isArray(listParsed)
@@ -485,7 +512,7 @@ export async function ensureRepoGithubProject({
     if (!projectMeta) {
       const createOut = await runGh(
         ['project', 'create', '--owner', owner, '--title', projectTitle, '--format', 'json'],
-        { execFn }
+        { execFn, ...authOpts }
       );
       const createdParsed = parseJsonSafe(createOut.stdout);
       projectMeta = createdParsed?.project || createdParsed || null;
@@ -506,7 +533,7 @@ export async function ensureRepoGithubProject({
     try {
       await runGh(
         ['project', 'link', String(projectNumber), '--owner', owner, '--repo', slug],
-        { execFn }
+        { execFn, ...authOpts }
       );
     } catch (linkErr) {
       const msg = String(linkErr?.stderr || linkErr?.message || linkErr || '');
@@ -515,7 +542,7 @@ export async function ensureRepoGithubProject({
       }
     }
 
-    let fields = await listProjectFields(projectNumber, owner, { execFn });
+    let fields = await listProjectFields(projectNumber, owner, { execFn, ...authOpts });
     const findField = (list, name) =>
       list.find((f) => String(f?.name || '').trim().toLowerCase() === name.toLowerCase()) || null;
 
@@ -526,6 +553,7 @@ export async function ensureRepoGithubProject({
       desiredColumns: desiredStatusColumns,
       existingField: findField(fields, 'Status'),
       execFn,
+      ...authOpts,
     });
 
     const priorityEnsure = await ensureSingleSelectField({
@@ -535,12 +563,13 @@ export async function ensureRepoGithubProject({
       desiredColumns: PRIORITY_COLUMNS,
       existingField: findField(fields, 'Priority'),
       execFn,
+      ...authOpts,
     });
 
     let statusField = statusEnsure.field;
     let priorityField = priorityEnsure.field;
     if (statusEnsure.mutated || priorityEnsure.mutated) {
-      const refreshedFields = await listProjectFields(projectNumber, owner, { execFn });
+      const refreshedFields = await listProjectFields(projectNumber, owner, { execFn, ...authOpts });
       const refreshedStatus = findField(refreshedFields, 'Status');
       const refreshedPriority = findField(refreshedFields, 'Priority');
       if (refreshedStatus && (!statusField?.options?.length || refreshedStatus.options?.length)) {
@@ -606,7 +635,9 @@ async function editProjectSingleSelectField({
   value,
   requireFieldIdForFallback = false,
   execFn,
+  ...ghOpts
 }) {
+  const authOpts = pickProjectGhOpts(ghOpts);
   if (projectItemId && project?.projectId && fieldId && optionId) {
     await runGh(
       [
@@ -621,7 +652,7 @@ async function editProjectSingleSelectField({
         '--single-select-option-id',
         optionId,
       ],
-      { execFn }
+      { execFn, ...authOpts }
     );
     return;
   }
@@ -645,7 +676,7 @@ async function editProjectSingleSelectField({
       '--value',
       value,
     ],
-    { execFn }
+    { execFn, ...authOpts }
   );
 }
 
@@ -657,7 +688,9 @@ async function syncSingleProjectItem({
   effectiveMode,
   prevMirror = null,
   execFn = execFileAsync,
+  ...ghOpts
 }) {
+  const authOpts = pickProjectGhOpts(ghOpts);
   const number = Number(item?.number || 0);
   const kind = item?.kind === 'pr' || item?.pull_request ? 'pr' : 'issue';
   const itemUrl =
@@ -695,7 +728,7 @@ async function syncSingleProjectItem({
     }
     const addOut = await runGh(
       ['project', 'item-add', String(projectNumber), '--owner', owner, '--url', itemUrl, '--format', 'json'],
-      { execFn }
+      { execFn, ...authOpts }
     );
     const addedParsed = parseJsonSafe(addOut.stdout);
     return String(addedParsed?.id || addedParsed?.item?.id || '').trim();
@@ -723,6 +756,7 @@ async function syncSingleProjectItem({
         value: targetStatus,
         requireFieldIdForFallback: false,
         execFn,
+        ...authOpts,
       });
     }
 
@@ -739,6 +773,7 @@ async function syncSingleProjectItem({
         value: targetPriority,
         requireFieldIdForFallback: true,
         execFn,
+        ...authOpts,
       });
     }
   };
@@ -780,11 +815,13 @@ export async function importRepoItemsToProject({
   includeClosed = false,
   maxClosed = 20,
   execFn = execFileAsync,
+  ...ghOpts
 } = {}) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
+  const authOpts = resolveProjectGhOpts(ghOpts, slug);
   const projectNumber = Number(project?.number || 0);
   if (!projectNumber) {
     return {
@@ -830,6 +867,7 @@ export async function importRepoItemsToProject({
         effectiveMode,
         prevMirror: null,
         execFn,
+        ...authOpts,
       });
       results.push({
         number: synced.number,
@@ -934,12 +972,14 @@ export async function syncRepoGithubProject(
     rateLimitBackoffMs = DEFAULT_PROJECT_RATE_LIMIT_BACKOFF_MS,
     errorBackoffMs = DEFAULT_PROJECT_ERROR_BACKOFF_MS,
     onWarning = null,
+    ...ghOpts
   } = {}
 ) {
   const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
+  const authOpts = resolveProjectGhOpts(ghOpts, repoConfig);
   const project = repoConfig?.githubProject;
   const projectId = String(project?.projectId || '').trim();
   if (!project?.enabled || !projectId) {
@@ -1083,6 +1123,7 @@ export async function syncRepoGithubProject(
         effectiveMode,
         prevMirror,
         execFn,
+        ...authOpts,
       });
 
       if (typeof db?.upsertGithubProjectMirror === 'function') {

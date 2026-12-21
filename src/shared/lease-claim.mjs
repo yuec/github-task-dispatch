@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { extractItemSignals, getActiveLeasesBySlot } from './factory-protocol.mjs';
 import {
+  normalizeScopedGithubAuthError,
+  resolveScopedGithubAccountStrict,
+} from './github-accounts.mjs';
+import {
   addIssueAssignees,
   fetchIssueSnapshot,
   postGitHubComment,
@@ -114,7 +118,7 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
 
 async function releaseClaimBestEffort(
   db,
-  { item, claimPayload, note, addedSelfAssignee, selfAssignee, nowMs, execFn }
+  { item, claimPayload, note, addedSelfAssignee, selfAssignee, nowMs, execFn, ghAuthOpts = {} }
 ) {
   const releasePayload = {
     issue: Number(item.number),
@@ -130,6 +134,7 @@ async function releaseClaimBestEffort(
   try {
     commentRes = await postGitHubComment(item.repo, item.number, releaseBody, {
       ...(execFn ? { execFn } : {}),
+      ...ghAuthOpts,
     });
   } catch {
     // Best-effort GitHub lease release during backoff
@@ -161,6 +166,7 @@ async function releaseClaimBestEffort(
     try {
       await removeIssueAssignees(item.repo, item.number, [selfAssignee], {
         ...(execFn ? { execFn } : {}),
+        ...ghAuthOpts,
       });
     } catch {
       // Best-effort assignee cleanup
@@ -174,7 +180,7 @@ async function releaseClaimBestEffort(
 function evaluateClaimReadback(
   readbackEvents,
   refreshedItem,
-  { subscription, slot, nonce, resolvedInstanceId, nowMs }
+  { subscription, slot, nonce, resolvedInstanceId, expectedLogin = '', nowMs }
 ) {
   const remoteAssignees = normalizeItemAssignees(refreshedItem);
   if (!matchesAssigneeRule(refreshedItem, subscription.rules)) {
@@ -204,6 +210,20 @@ function evaluateClaimReadback(
       reason: `lease_readback_conflict: slot=${slot} held by ${winnerDesc}`,
     };
   }
+  const cleanExpected = String(expectedLogin || '').trim().replace(/^@+/, '');
+  const actualAuthor = String(winner?.githubUser || '').trim().replace(/^@+/, '');
+  if (cleanExpected && actualAuthor && actualAuthor.toLowerCase() !== cleanExpected.toLowerCase()) {
+    return {
+      ok: false,
+      code: 'github_identity_mismatch',
+      status: 'failed',
+      remoteAssignees,
+      holder: winner,
+      actualLogin: actualAuthor,
+      expectedLogin: cleanExpected,
+      reason: `github_identity_mismatch: factory:lease author @${actualAuthor} != expected @${cleanExpected}`,
+    };
+  }
   return { ok: true, remoteAssignees, holder: winner };
 }
 
@@ -222,6 +242,8 @@ async function verifyReadbackStep(
     claimPayload,
     addedSelfAssignee,
     cleanLogin,
+    expectedLogin = '',
+    ghAuthOpts = {},
     fallbackAssignees = null,
     fallbackSignals = null,
     nowMs,
@@ -232,23 +254,38 @@ async function verifyReadbackStep(
   try {
     snapshot = await fetchIssueSnapshot(item.repo, item.number, {
       ...(execFn ? { execFn } : {}),
+      ...ghAuthOpts,
     });
   } catch (err) {
-    const backoffReason = `claim_readback_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
-    await releaseClaimBestEffort(db, {
-      item,
-      claimPayload,
-      note: backoffReason,
-      addedSelfAssignee,
-      selfAssignee: cleanLogin,
-      nowMs,
-      execFn,
-    });
+    const isAuthErr =
+      err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND';
+    const normalizedErr = isAuthErr ? normalizeScopedGithubAuthError(err, ghAuthOpts.accountId) : null;
+    const backoffReason = isAuthErr
+      ? `github_account_auth_failed: ${normalizedErr.message}`
+      : `claim_readback_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`;
+    if (!isAuthErr) {
+      await releaseClaimBestEffort(db, {
+        item,
+        claimPayload,
+        note: backoffReason,
+        addedSelfAssignee,
+        selfAssignee: cleanLogin,
+        nowMs,
+        execFn,
+        ghAuthOpts,
+      });
+    }
     return {
       ok: false,
       failureResult: {
         ok: false,
-        status: 'claim_backoff',
+        status: isAuthErr ? 'failed' : 'claim_backoff',
+        ...(isAuthErr
+          ? {
+              code: 'github_account_auth_failed',
+              accountId: normalizedErr.accountId || ghAuthOpts.accountId || '',
+            }
+          : {}),
         claimNonce: nonce,
         claimPayload,
         ...(fallbackAssignees ? { remoteAssignees: fallbackAssignees } : {}),
@@ -272,6 +309,7 @@ async function verifyReadbackStep(
     slot,
     nonce,
     resolvedInstanceId,
+    expectedLogin,
     nowMs,
   });
   if (!check.ok) {
@@ -283,12 +321,16 @@ async function verifyReadbackStep(
       selfAssignee: cleanLogin,
       nowMs,
       execFn,
+      ghAuthOpts,
     });
     return {
       ok: false,
       failureResult: {
         ok: false,
-        status: 'claim_backoff',
+        status: check.status || 'claim_backoff',
+        ...(check.code ? { code: check.code } : {}),
+        ...(check.actualLogin ? { actualLogin: check.actualLogin } : {}),
+        ...(check.expectedLogin ? { expectedLogin: check.expectedLogin } : {}),
         claimNonce: nonce,
         claimPayload,
         ...(check.holder ? { holder: check.holder } : {}),
@@ -321,6 +363,11 @@ export async function claimAndVerifyLeaseWithReadback(
     target,
     item,
     authLogin = '',
+    accountId = '',
+    expectedLogin = '',
+    cfg = null,
+    configPath = '',
+    secretsPath = '',
     instanceId = '',
     ttlMinutes = 45,
     nowMs = Date.now(),
@@ -332,7 +379,56 @@ export async function claimAndVerifyLeaseWithReadback(
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const nonce = crypto.randomUUID().slice(0, 8);
   const ttl = Math.max(5, Number(ttlMinutes) || 45);
-  const cleanLogin = String(authLogin || '').trim().replace(/^@+/, '');
+
+  let resolvedAccountId = String(accountId || '').trim();
+  let resolvedExpectedLogin = String(expectedLogin || '').trim().replace(/^@+/, '');
+  if (cfg && !resolvedAccountId) {
+    try {
+      const scoped = resolveScopedGithubAccountStrict(cfg, {
+        repo: item.repo,
+        subscription,
+        member: target?.memberId || unit,
+      });
+      if (scoped) {
+        resolvedAccountId = scoped.id;
+        if (!resolvedExpectedLogin) {
+          resolvedExpectedLogin = String(scoped.login || '').trim().replace(/^@+/, '');
+        }
+      }
+    } catch (err) {
+      const authErr = normalizeScopedGithubAuthError(err);
+      return {
+        ok: false,
+        status: 'failed',
+        code: 'github_account_auth_failed',
+        accountId: authErr.accountId || '',
+        claimNonce: nonce,
+        reason: `github_account_auth_failed: ${authErr.message}`,
+      };
+    }
+  } else if (cfg && resolvedAccountId && !resolvedExpectedLogin) {
+    const acct = (cfg.githubAccounts || []).find((a) => a && a.id === resolvedAccountId) || null;
+    if (!acct) {
+      return {
+        ok: false,
+        status: 'failed',
+        code: 'github_account_auth_failed',
+        accountId: resolvedAccountId,
+        claimNonce: nonce,
+        reason: `github_account_auth_failed: GitHub account "${resolvedAccountId}" does not exist in configuration`,
+      };
+    }
+    resolvedExpectedLogin = String(acct.login || '').trim().replace(/^@+/, '');
+  }
+
+  const ghAuthOpts = {
+    ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+    ...(cfg ? { cfg } : {}),
+    ...(configPath ? { configPath } : {}),
+    ...(secretsPath ? { secretsPath } : {}),
+  };
+
+  const cleanLogin = String(authLogin || resolvedExpectedLogin || '').trim().replace(/^@+/, '');
 
   const claimPayload = {
     issue: Number(item.number),
@@ -349,17 +445,63 @@ export async function claimAndVerifyLeaseWithReadback(
   };
 
   const claimBody = buildLeaseCommentBody(claimPayload, '认领');
+  let claimCommentRes = null;
   try {
-    await postGitHubComment(item.repo, item.number, claimBody, {
+    claimCommentRes = await postGitHubComment(item.repo, item.number, claimBody, {
       ...(execFn ? { execFn } : {}),
+      ...ghAuthOpts,
     });
   } catch (err) {
+    const isAuthErr =
+      err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND';
+    if (isAuthErr) {
+      const authErr = normalizeScopedGithubAuthError(err, resolvedAccountId);
+      return {
+        ok: false,
+        status: 'failed',
+        code: 'github_account_auth_failed',
+        accountId: authErr.accountId || resolvedAccountId,
+        claimNonce: nonce,
+        claimPayload,
+        reason: `github_account_auth_failed: ${authErr.message}`,
+      };
+    }
     return {
       ok: false,
       status: 'claim_backoff',
       claimNonce: nonce,
       claimPayload,
       reason: `claim_post_failed: ${String(err?.stderr || err?.message || err || 'unknown error').trim()}`,
+    };
+  }
+
+  const postedLogin = String(claimCommentRes?.user?.login || '').trim().replace(/^@+/, '');
+  if (
+    resolvedExpectedLogin &&
+    postedLogin &&
+    postedLogin.toLowerCase() !== resolvedExpectedLogin.toLowerCase()
+  ) {
+    const mismatchReason = `github_identity_mismatch: factory:lease author @${postedLogin} != expected @${resolvedExpectedLogin}`;
+    await releaseClaimBestEffort(db, {
+      item,
+      claimPayload,
+      note: mismatchReason,
+      addedSelfAssignee: false,
+      selfAssignee: cleanLogin,
+      nowMs,
+      execFn,
+      ghAuthOpts,
+    });
+    return {
+      ok: false,
+      status: 'failed',
+      code: 'github_identity_mismatch',
+      accountId: resolvedAccountId,
+      expectedLogin: resolvedExpectedLogin,
+      actualLogin: postedLogin,
+      claimNonce: nonce,
+      claimPayload,
+      reason: mismatchReason,
     };
   }
 
@@ -372,6 +514,8 @@ export async function claimAndVerifyLeaseWithReadback(
     claimPayload,
     addedSelfAssignee: false,
     cleanLogin,
+    expectedLogin: resolvedExpectedLogin,
+    ghAuthOpts,
     nowMs,
     execFn,
   });
@@ -398,6 +542,7 @@ export async function claimAndVerifyLeaseWithReadback(
     try {
       await addIssueAssignees(item.repo, item.number, [cleanLogin], {
         ...(execFn ? { execFn } : {}),
+        ...ghAuthOpts,
       });
       addedSelfAssignee = true;
     } catch {
@@ -415,6 +560,8 @@ export async function claimAndVerifyLeaseWithReadback(
       claimPayload,
       addedSelfAssignee: true,
       cleanLogin,
+      expectedLogin: resolvedExpectedLogin,
+      ghAuthOpts,
       fallbackAssignees: remoteAssignees,
       fallbackSignals: refreshedSignals,
       nowMs,
@@ -434,6 +581,9 @@ export async function claimAndVerifyLeaseWithReadback(
     claimPayload,
     addedSelfAssignee,
     selfAssignee: cleanLogin,
+    accountId: resolvedAccountId,
+    expectedLogin: resolvedExpectedLogin,
+    ghAuthOpts,
     remoteAssignees,
     refreshedItem,
     refreshedSignals,
@@ -452,5 +602,6 @@ export async function releaseClaimedLeaseOnAbort(db, claimResult, { reason = 'di
     selfAssignee: claimResult.selfAssignee || '',
     nowMs,
     execFn,
+    ghAuthOpts: claimResult.ghAuthOpts || {},
   });
 }

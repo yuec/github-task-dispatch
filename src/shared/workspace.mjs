@@ -468,7 +468,10 @@ export async function importFactoryConfig(
   }
 
   if (!factoryJson && resolvedRepo) {
-    factoryJson = await fetchRemoteFactoryConfig(resolvedRepo, 'factory/config.json', { execFn });
+    factoryJson = await fetchRemoteFactoryConfig(resolvedRepo, 'factory/config.json', {
+      execFn,
+      cfg: normalizeConfig(cfg),
+    });
     configSource = 'remote';
   }
 
@@ -604,7 +607,13 @@ export async function connectRepoSmart(
   let syncError = '';
   if (sync && db && savedRepo) {
     try {
-      syncResult = await syncRepo(db, savedRepo, { forceFull: false, skipDetails: true, execFn });
+      syncResult = await syncRepo(db, savedRepo, {
+        forceFull: false,
+        skipDetails: true,
+        execFn,
+        cfg: savedCfg,
+        ...(savedRepo.githubAccountId ? { accountId: savedRepo.githubAccountId } : {}),
+      });
       if (syncResult?.error) syncError = syncResult.error;
     } catch (err) {
       syncError = String(err?.message || err || '');

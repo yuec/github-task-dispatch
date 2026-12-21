@@ -59,6 +59,16 @@ export function registerSidecarActions(
       const auth = await checkGhAuth();
       db.setKv('gh_auth_cache', { ...auth, checkedAt: nowMs }, nowMs);
       const latestCfg = loadConfig();
+      const githubAccountsAuth = {};
+      for (const acct of latestCfg.githubAccounts || []) {
+        if (!acct?.id) continue;
+        githubAccountsAuth[acct.id] = await checkGhAuth({
+          db,
+          cfg: latestCfg,
+          accountId: acct.id,
+          nowMs,
+        });
+      }
       const sidecar = getSidecarHealth(db, { cfg: latestCfg });
       const conversationTitles = await stateRuntime.resolveConversationTitles(db);
       return jsonToolResponse({
@@ -67,6 +77,7 @@ export function registerSidecarActions(
         sidecarPause: readSidecarPauseState(db),
         unconfirmedDeliveries: readUnconfirmedDeliveries(db),
         auth,
+        githubAccountsAuth,
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { conversationTitles }),
       });
     }

@@ -10,6 +10,7 @@ import {
   withConfigLockSync,
 } from '../config.mjs';
 import { syncMissingRepoLabels } from '../factory-init.mjs';
+import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
 import { getConfigPath } from '../paths.mjs';
 import {
   connectRepoSmart,
@@ -200,6 +201,9 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
       const { config: nextCfg, repo: nextRepo } = upsertRepo(currentCfg, input);
+      if (nextRepo.githubAccountId) {
+        resolveScopedGithubAccountStrict(nextCfg, { repo: nextRepo });
+      }
       const persisted = saveConfig(nextCfg, targetConfigPath);
       return { saved: persisted, repo: nextRepo };
     },
