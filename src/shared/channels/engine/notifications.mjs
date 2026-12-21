@@ -1,0 +1,738 @@
+import crypto from 'node:crypto';
+import { selectActiveControlChannelSubs } from '../../config.mjs';
+import { extractItemSignals } from '../../factory-protocol.mjs';
+import { getChannelProvider } from '../registry.mjs';
+import { getChannelSecret } from '../secret-store.mjs';
+import { extractLinkedIssueNumbers, resolveTaskThreadAnchor } from './anchoring.mjs';
+import { resolveThreadHumanTargetMessageIds, trySetReactionState } from './assistant-state.mjs';
+import { sendControlChannelMessage } from './messaging.mjs';
+
+export const PROGRESS_CARD_STAGES = new Set([
+  'stage:plan',
+  'stage:sensor',
+  'stage:work',
+  'stage:judge',
+  'stage:human-gate',
+  'stage:blocked',
+  'stage:done',
+]);
+
+export const ESCALATION_STAGES = new Set(['stage:human-gate', 'stage:blocked', 'stage:done']);
+
+/**
+ * Format a human-readable escalation notification message for a GitHub task stage.
+ */
+export function formatControlEscalationMessage(item, signals = {}, events = []) {
+  const stage = String(signals?.stage || item?.stage || '').trim();
+  const kindLabel = item?.kind === 'pr' ? 'PR' : 'Issue';
+  const repoSlug = String(item?.repo || '').trim();
+  const num = Number(item?.number || 0);
+
+  let headline = `[状态更新] ${kindLabel} ${repoSlug} #${num}`;
+  if (stage === 'stage:human-gate') {
+    headline = `[需要人工审批] ${kindLabel} ${repoSlug} #${num}`;
+  } else if (stage === 'stage:blocked') {
+    headline = `[任务已阻塞] ${kindLabel} ${repoSlug} #${num}`;
+  } else if (stage === 'stage:done') {
+    headline = `[任务已完成] ${kindLabel} ${repoSlug} #${num}`;
+  }
+
+  const title = String(item?.title || '').trim() || `#${num}`;
+  const url = String(item?.html_url || (repoSlug && num ? `https://github.com/${repoSlug}/issues/${num}` : '')).trim();
+
+  let reasonText = '';
+  if (Array.isArray(events) && events.length > 0) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const cleaned = String(events[i]?.body || '')
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned) {
+        reasonText = cleaned;
+        break;
+      }
+    }
+  }
+  if (!reasonText && Array.isArray(signals?.humanOverrides) && signals.humanOverrides.length > 0) {
+    reasonText = String(signals.humanOverrides[signals.humanOverrides.length - 1]?.excerpt || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (reasonText.length > 200) {
+    reasonText = `${reasonText.slice(0, 197)}...`;
+  }
+
+  let nextStep = '可直接在本 Thread 回复处理意见，Control 将自动跟进。';
+  if (stage === 'stage:human-gate') {
+    nextStep = '请确认审批或合并意见；可直接在本 Thread 回复，Control 将自动跟进。';
+  } else if (stage === 'stage:blocked') {
+    nextStep = '任务当前受阻需要人工介入；可直接在本 Thread 回复处理指令，Control 将自动跟进。';
+  } else if (stage === 'stage:done') {
+    nextStep = '任务已完结；如需补充说明或后续操作，可直接在本 Thread 回复。';
+  }
+
+  const lines = [headline, `标题: ${title}`];
+  if (url) {
+    lines.push(`链接: ${url}`);
+  }
+  if (reasonText) {
+    lines.push(`原因/进展: ${reasonText}`);
+  }
+  lines.push(`下一步: ${nextStep}`);
+  return lines.join('\n');
+}
+
+/**
+ * Push stage escalation messages (`stage:human-gate`, `stage:blocked`, `stage:done`)
+ * for repository tasks to all active Control subscriptions with escalation enabled.
+ */
+export async function pushControlEscalationsForRepo(
+  db,
+  cfg,
+  repoConfig,
+  {
+    allRepoItems = null,
+    eventsByNumber = null,
+    signalsByNumber = null,
+    nowMs = Date.now(),
+    fetchFn,
+    secretsPath = '',
+  } = {}
+) {
+  const repo = String(repoConfig?.repo || '').trim();
+  if (!db || !repo) return [];
+
+  const controlSubs = selectActiveControlChannelSubs(cfg, { repo }).filter(
+    (s) => s.humanChannel?.notifyOnEscalation !== false
+  );
+  if (controlSubs.length === 0) {
+    return [];
+  }
+
+  const items = Array.isArray(allRepoItems)
+    ? allRepoItems
+    : db.listRepoItems({ repo, limit: 300 });
+  if (items.length === 0) {
+    return [];
+  }
+
+  const itemsByRepoNum = new Map();
+  for (const item of items) {
+    const keyRepo = String(item?.repo || repo).trim();
+    const keyNum = Number(item?.number || 0);
+    if (keyRepo && Number.isFinite(keyNum) && keyNum > 0) {
+      const key = `${keyRepo}#${keyNum}`;
+      if (!itemsByRepoNum.has(key)) {
+        itemsByRepoNum.set(key, item);
+      }
+    }
+  }
+
+  const results = [];
+  for (const sub of controlSubs) {
+    for (const item of items) {
+      const itemRepo = String(item.repo || repo).trim();
+      const num = Number(item.number || 0);
+      if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
+
+      const events =
+        eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+      const signals =
+        signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
+      const stage = String(signals?.stage || item?.stage || '').trim();
+
+      for (const s of ESCALATION_STAGES) {
+        const ruleKey = `escalation:${s}`;
+        const eligible = stage === s && (item.state === 'open' || s === 'stage:done');
+        const prev = db.getLabelEpoch(sub.id, itemRepo, num, ruleKey);
+
+        if (!eligible) {
+          if (prev.is_active) {
+            db.setLabelEpoch(
+              sub.id,
+              itemRepo,
+              num,
+              ruleKey,
+              { isActive: false, epoch: prev.epoch },
+              nowMs
+            );
+          }
+          continue;
+        }
+
+        if (prev.is_active) {
+          continue;
+        }
+
+        if (item.kind === 'pr' && s === 'stage:done') {
+          const linkedNumbers = extractLinkedIssueNumbers(item);
+          const shouldDedupeDone =
+            linkedNumbers.length > 0 &&
+            linkedNumbers.some((linkedNum) => {
+              const linkedItem =
+                itemsByRepoNum.get(`${itemRepo}#${linkedNum}`) ??
+                (typeof db.getRepoItem === 'function' ? db.getRepoItem(itemRepo, linkedNum) : null);
+              if (!linkedItem) return false;
+              if (String(linkedItem.state || '').trim().toLowerCase() === 'closed') {
+                return true;
+              }
+              const linkedEvents =
+                eventsByNumber?.get?.(linkedNum) ??
+                (typeof db.listRepoEvents === 'function' ? db.listRepoEvents(itemRepo, linkedNum) : []);
+              const linkedSignals =
+                signalsByNumber?.get?.(linkedNum) ??
+                extractItemSignals(linkedItem, linkedEvents, nowMs);
+              const linkedStage = String(linkedSignals?.stage || linkedItem?.stage || '').trim();
+              if (linkedStage === 'stage:done') {
+                return true;
+              }
+              const linkedEpoch =
+                typeof db.getLabelEpoch === 'function'
+                  ? db.getLabelEpoch(sub.id, itemRepo, linkedNum, 'escalation:stage:done')
+                  : null;
+              return Boolean(linkedEpoch?.is_active);
+            });
+          if (shouldDedupeDone) {
+            continue;
+          }
+        }
+
+        const nextEpoch = Number(prev.epoch || 0) + 1;
+        const eventMarker = String(item.updated_at_iso || item.updated_at_ms || `e${nextEpoch}`);
+        const dedupKey = `esc:${sub.id}:${itemRepo}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
+
+        const claimed = db.claimEscalationPush({
+          dedupKey,
+          subscriptionId: sub.id,
+          repo: itemRepo,
+          number: num,
+          stage: s,
+          eventMarker,
+          channelId: sub.humanChannel.channelId,
+          nowMs,
+        });
+        if (!claimed) {
+          continue;
+        }
+
+        const anchor = resolveTaskThreadAnchor(db, {
+          item,
+          repo: itemRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: sub.humanChannel.provider,
+          channelId: sub.humanChannel.channelId,
+        });
+
+        try {
+          const res = await sendControlChannelMessage(db, cfg, {
+            subscriptionId: sub.id,
+            channelId: sub.humanChannel.channelId,
+            threadId: anchor?.thread_id || '',
+            repo: itemRepo,
+            issueNumber: num,
+            item,
+            anchorInherited: Boolean(anchor?.inherited),
+            anchorOwnerNumber: anchor?.inheritedFromNumber || num,
+            threadFromAnchor: Boolean(anchor?.thread_id),
+            source: 'escalation_push',
+            text: formatControlEscalationMessage(item, signals, events),
+            fetchFn,
+            secretsPath,
+          });
+          const finalThreadId = String(
+            res.anchoredThreadId || res.threadId || res.messageId || ''
+          ).trim();
+          db.updateEscalationPushStatus(
+            dedupKey,
+            'sent',
+            {
+              channelId: res.channelId,
+              threadId: finalThreadId,
+              messageId: res.messageId,
+            },
+            nowMs
+          );
+          db.setLabelEpoch(
+            sub.id,
+            itemRepo,
+            num,
+            ruleKey,
+            { isActive: true, epoch: nextEpoch },
+            nowMs
+          );
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: s,
+            status: 'sent',
+            dedupKey,
+            channelId: res.channelId,
+            threadId: finalThreadId,
+            messageId: res.messageId,
+          });
+        } catch (err) {
+          const detail = String(err?.message || err || 'Escalation push failed').trim();
+          db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: s,
+            status: 'failed',
+            dedupKey,
+            error: detail,
+          });
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+function isSlackBlockFallbackError(err) {
+  const code = String(err?.slackError || '').trim();
+  if (
+    code === 'invalid_blocks' ||
+    code === 'invalid_blocks_format' ||
+    code === 'unknown_block_type' ||
+    code === 'invalid_arguments'
+  ) {
+    return true;
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  return msg.includes('invalid_blocks') || msg.includes('block');
+}
+
+function getLatestCleanEventExcerpt(events = []) {
+  if (!Array.isArray(events) || events.length === 0) return '';
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const cleaned = String(events[i]?.body || '')
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\u00b7/g, '|')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) {
+      return cleaned.length > 140 ? `${cleaned.slice(0, 137)}...` : cleaned;
+    }
+  }
+  return '';
+}
+
+/**
+ * Build Slack Block Kit primary/fallback progress card payloads and a deterministic state hash.
+ */
+export function buildTaskProgressCardPayload(item, signals = {}, events = []) {
+  const rawStage = String(signals?.stage || item?.stage || '').trim();
+  const stage = rawStage || (item?.state === 'closed' ? 'stage:done' : 'stage:plan');
+  const kindLabel = item?.kind === 'pr' ? 'PR' : 'Issue';
+  const repoSlug = String(item?.repo || '').trim();
+  const num = Number(item?.number || 0);
+  const rawTitle = String(item?.title || `#${num}`)
+    .replace(/\u00b7/g, '|')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortTitle = rawTitle.length > 120 ? `${rawTitle.slice(0, 117)}...` : rawTitle;
+
+  const activeLeases = signals?.activeLeases && typeof signals.activeLeases === 'object' ? signals.activeLeases : {};
+  const activeUnits = Object.values(activeLeases)
+    .map((l) => String(l?.unit || '').trim())
+    .filter(Boolean);
+  const unitSummary = Array.from(new Set(activeUnits)).join(', ');
+  const detailText = getLatestCleanEventExcerpt(events);
+
+  const steps = [
+    { id: 'plan', stage: 'stage:plan', label: '方案规划' },
+    ...(stage === 'stage:sensor' ? [{ id: 'sensor', stage: 'stage:sensor', label: '巡检分析' }] : []),
+    { id: 'work', stage: 'stage:work', label: '研发实现' },
+    { id: 'judge', stage: 'stage:judge', label: '审查验收' },
+    ...(stage === 'stage:human-gate' ? [{ id: 'human-gate', stage: 'stage:human-gate', label: '人工审批' }] : []),
+    ...(stage === 'stage:blocked' ? [{ id: 'blocked', stage: 'stage:blocked', label: '阻塞处理' }] : []),
+    { id: 'done', stage: 'stage:done', label: '任务完成' },
+  ];
+
+  const activeIndex = Math.max(
+    0,
+    steps.findIndex((s) => s.stage === stage)
+  );
+  const stepEntries = steps.map((step, idx) => {
+    let status = 'pending';
+    if (stage === 'stage:done') {
+      status = 'complete';
+    } else if (stage === 'stage:blocked') {
+      if (step.stage === 'stage:blocked') status = 'error';
+      else if (idx < activeIndex) status = 'complete';
+      else status = 'pending';
+    } else if (idx < activeIndex) {
+      status = 'complete';
+    } else if (idx === activeIndex) {
+      status = 'in_progress';
+    }
+    return { ...step, status };
+  });
+
+  const currentStep = stepEntries[activeIndex] || stepEntries[0];
+  const currentCardStatus =
+    stage === 'stage:done' ? 'complete' : stage === 'stage:blocked' ? 'error' : 'in_progress';
+
+  const fallbackText = `[任务进度] ${kindLabel} ${repoSlug} #${num} | ${currentStep.label} (${stage}) | ${shortTitle}`;
+
+  const primaryBlocks = [
+    {
+      type: 'plan',
+      title: `${kindLabel} ${repoSlug} #${num}: ${shortTitle}`,
+      tasks: stepEntries.map((s) => ({
+        task_id: s.id,
+        title: s.label,
+        status: s.status,
+      })),
+    },
+    {
+      type: 'task_card',
+      task_id: `current-${currentStep.id}`,
+      title: `${currentStep.label} (${stage})${unitSummary ? ` - ${unitSummary}` : ''}`,
+      status: currentCardStatus,
+      ...(detailText
+        ? {
+            details: {
+              type: 'rich_text',
+              elements: [
+                {
+                  type: 'rich_text_section',
+                  elements: [{ type: 'text', text: detailText }],
+                },
+              ],
+            },
+          }
+        : {}),
+    },
+  ];
+
+  const statusMarker = (status) => {
+    if (status === 'complete') return '[x]';
+    if (status === 'error') return '[!]';
+    if (status === 'in_progress') return '[>]';
+    return '[ ]';
+  };
+
+  const fallbackBlocks = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `*${kindLabel} ${repoSlug} #${num}* - ${shortTitle}\n${stepEntries
+          .map((s) => `${statusMarker(s.status)} ${s.label}`)
+          .join(' | ')}`,
+      },
+    },
+    {
+      type: 'context',
+      elements: [
+        {
+          type: 'mrkdwn',
+          text: [
+            `当前阶段: ${currentStep.label} (${stage})`,
+            unitSummary ? `执行者: ${unitSummary}` : '',
+            detailText ? `进展: ${detailText}` : '',
+          ]
+            .filter(Boolean)
+            .join(' | '),
+        },
+      ],
+    },
+  ];
+
+  const stateHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        repo: repoSlug,
+        number: num,
+        stage,
+        state: String(item?.state || ''),
+        isMerged: Boolean(item?.is_merged),
+        title: shortTitle,
+        unitSummary,
+        detailText,
+      })
+    )
+    .digest('hex')
+    .slice(0, 24);
+
+  return {
+    stage,
+    fallbackText,
+    primaryBlocks,
+    fallbackBlocks,
+    stateHash,
+  };
+}
+
+/**
+ * Create or update anchored Slack progress cards for repository tasks and sync terminal reactions.
+ */
+export async function syncControlProgressCardsForRepo(
+  db,
+  cfg,
+  repoConfig,
+  {
+    allRepoItems = null,
+    eventsByNumber = null,
+    signalsByNumber = null,
+    escalations = [],
+    nowMs = Date.now(),
+    fetchFn,
+    secretsPath = '',
+  } = {}
+) {
+  const repo = String(repoConfig?.repo || '').trim();
+  if (!db || !repo) return [];
+
+  const controlSubs = selectActiveControlChannelSubs(cfg, { repo });
+  if (controlSubs.length === 0) return [];
+
+  const items = Array.isArray(allRepoItems) ? allRepoItems : db.listRepoItems({ repo, limit: 300 });
+  if (items.length === 0) return [];
+
+  const newlyEscalatedKeys = new Set(
+    (Array.isArray(escalations) ? escalations : [])
+      .filter((e) => e && e.status === 'sent')
+      .map((e) => `${e.subscriptionId}::${e.repo}#${e.number}`)
+  );
+
+  const results = [];
+  for (const sub of controlSubs) {
+    const ch = sub.humanChannel || {};
+    const provider = getChannelProvider(ch.provider);
+    const secret = ch.accountId ? getChannelSecret(ch.accountId, secretsPath) : null;
+    if (!provider || typeof provider.sendMessage !== 'function' || !secret) {
+      continue;
+    }
+    const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+    const knownUsers =
+      typeof db.listChannelUsers === 'function'
+        ? db.listChannelUsers(ch.accountId, { includeBots: true })
+        : [];
+
+    for (const item of items) {
+      const itemRepo = String(item.repo || repo).trim();
+      const num = Number(item.number || 0);
+      if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
+
+      const anchor =
+        typeof db.getTaskChannelThread === 'function'
+          ? db.getTaskChannelThread({
+              repo: itemRepo,
+              number: num,
+              subscriptionId: sub.id,
+              provider: provider.id,
+              channelId: ch.channelId,
+            })
+          : null;
+      if (!anchor || !anchor.thread_id) {
+        continue;
+      }
+      if (item.kind === 'pr' && typeof db.getTaskChannelThread === 'function') {
+        const linkedNums = extractLinkedIssueNumbers(item);
+        const sharesParentThread = linkedNums.some((linkedNum) => {
+          const parentAnchor = db.getTaskChannelThread({
+            repo: itemRepo,
+            number: linkedNum,
+            subscriptionId: sub.id,
+            provider: provider.id,
+            channelId: ch.channelId,
+          });
+          return Boolean(
+            parentAnchor?.thread_id &&
+              parentAnchor.thread_id === anchor.thread_id &&
+              parentAnchor.channel_id === anchor.channel_id
+          );
+        });
+        if (sharesParentThread) {
+          continue;
+        }
+      }
+
+      const events = eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+      const signals = signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
+      const rawStage = String(signals?.stage || item?.stage || '').trim();
+      const effectiveStage =
+        rawStage || (item.state === 'closed' && anchor.progress_message_id ? 'stage:done' : '');
+      if (!PROGRESS_CARD_STAGES.has(effectiveStage)) {
+        continue;
+      }
+
+      const existingMsgId = String(anchor.progress_message_id || '').trim();
+      const existingHash = String(anchor.progress_state_hash || '').trim();
+
+      if (!existingMsgId) {
+        if (newlyEscalatedKeys.has(`${sub.id}::${itemRepo}#${num}`)) {
+          continue;
+        }
+        if (typeof db.listChannelMessages === 'function') {
+          const threadMsgs = db.listChannelMessages({
+            subscriptionId: sub.id,
+            provider: provider.id,
+            channelId: anchor.channel_id,
+            threadId: anchor.thread_id,
+            limit: 20,
+          });
+          if (
+            threadMsgs.length > 0 &&
+            threadMsgs.every((m) => m.is_bot && m.raw?.source === 'escalation_push')
+          ) {
+            continue;
+          }
+        }
+      }
+
+      const card = buildTaskProgressCardPayload(
+        item,
+        { ...signals, stage: effectiveStage },
+        events
+      );
+      if (existingMsgId && existingHash === card.stateHash) {
+        continue;
+      }
+
+      if (existingMsgId && typeof provider.updateMessage !== 'function') {
+        continue;
+      }
+
+      const dispatchCard = async (blocks) => {
+        if (existingMsgId) {
+          return await provider.updateMessage(secret, {
+            channelId: anchor.channel_id,
+            messageId: existingMsgId,
+            text: card.fallbackText,
+            blocks,
+            knownUsers,
+            fetchFn,
+          });
+        }
+        return await provider.sendMessage(secret, {
+          channelId: anchor.channel_id,
+          threadId: anchor.thread_id,
+          text: card.fallbackText,
+          blocks,
+          knownUsers,
+          fetchFn,
+        });
+      };
+
+      let res = null;
+      let usedFallbackBlocks = false;
+      try {
+        try {
+          res = await dispatchCard(card.primaryBlocks);
+        } catch (primaryErr) {
+          if (isSlackBlockFallbackError(primaryErr)) {
+            usedFallbackBlocks = true;
+            res = await dispatchCard(card.fallbackBlocks);
+          } else {
+            throw primaryErr;
+          }
+        }
+      } catch (err) {
+        if (existingMsgId && err?.slackError === 'message_not_found') {
+          if (typeof db.clearTaskChannelThreadProgress === 'function') {
+            db.clearTaskChannelThreadProgress(
+              { repo: itemRepo, number: num, subscriptionId: sub.id },
+              nowMs
+            );
+          }
+          results.push({
+            subscriptionId: sub.id,
+            repo: itemRepo,
+            number: num,
+            stage: effectiveStage,
+            status: 'cleared_missing_message',
+          });
+          continue;
+        }
+        results.push({
+          subscriptionId: sub.id,
+          repo: itemRepo,
+          number: num,
+          stage: effectiveStage,
+          status: 'failed',
+          error: String(err?.message || err || 'Progress card sync failed').trim(),
+        });
+        continue;
+      }
+
+      const persistedMsgId = String(res?.messageId || existingMsgId || '').trim();
+      if (persistedMsgId && typeof db.updateTaskChannelThreadProgress === 'function') {
+        db.updateTaskChannelThreadProgress(
+          {
+            repo: itemRepo,
+            number: num,
+            subscriptionId: sub.id,
+            progressMessageId: persistedMsgId,
+            progressStateHash: card.stateHash,
+          },
+          nowMs
+        );
+      }
+
+      if (!existingMsgId && persistedMsgId && typeof db.upsertChannelMessages === 'function') {
+        db.upsertChannelMessages(sub.id, provider.id, anchor.channel_id, [
+          {
+            messageId: persistedMsgId,
+            threadId: anchor.thread_id,
+            channelId: anchor.channel_id,
+            senderId: account?.accountId || 'bot',
+            senderName: account?.accountName || sub.unit,
+            botId: account?.botId || '',
+            isBot: true,
+            direction: 'outbound',
+            text: card.fallbackText,
+            attachments: [],
+            createdAtMs: nowMs,
+            raw: { source: 'progress_card' },
+          },
+        ]);
+      }
+
+      if (effectiveStage === 'stage:done' || effectiveStage === 'stage:blocked') {
+        const targetEmoji = effectiveStage === 'stage:done' ? 'white_check_mark' : 'warning';
+        const humanTargets = resolveThreadHumanTargetMessageIds(db, {
+          subscriptionId: sub.id,
+          providerId: provider.id,
+          channelId: anchor.channel_id,
+          threadId: anchor.thread_id,
+        });
+        const reactionTargets =
+          humanTargets.length > 0 ? humanTargets : [anchor.thread_id];
+        await trySetReactionState({
+          provider,
+          secret,
+          account,
+          subscription: sub,
+          channelId: anchor.channel_id,
+          messageIds: reactionTargets,
+          removeReaction: 'eyes',
+          addReaction: targetEmoji,
+          fetchFn,
+        });
+      }
+
+      results.push({
+        subscriptionId: sub.id,
+        repo: itemRepo,
+        number: num,
+        stage: effectiveStage,
+        status: existingMsgId ? 'updated' : 'created',
+        channelId: anchor.channel_id,
+        threadId: anchor.thread_id,
+        messageId: persistedMsgId,
+        usedFallbackBlocks,
+        stateHash: card.stateHash,
+      });
+    }
+  }
+
+  return results;
+}

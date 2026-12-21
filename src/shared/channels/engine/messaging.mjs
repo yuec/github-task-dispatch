@@ -1,0 +1,644 @@
+import { normalizeRepoSlug } from '../../config.mjs';
+import {
+  findCachedAttachment,
+  readCachedAttachment,
+  writeCachedAttachment,
+} from '../attachment-cache.mjs';
+import { readOutgoingFiles } from '../outgoing-files.mjs';
+import { getChannelProvider } from '../registry.mjs';
+import { getChannelSecret } from '../secret-store.mjs';
+import {
+  deleteTaskChannelThreadRow,
+  reconcilePendingThreadAnchors,
+  resolveTaskThreadAnchor,
+} from './anchoring.mjs';
+import {
+  clearAssistantThreadStatus,
+  makeAssistantThreadKey,
+  resolveThreadHumanTargetMessageIds,
+  trySetReactionState,
+} from './assistant-state.mjs';
+import { INLINE_IMAGE_MAX_BYTES, inferMimeTypeFromName } from './coordinator.mjs';
+
+/**
+ * Send a message (and optional files) to a Control channel or task-anchored thread.
+ */
+export async function sendControlChannelMessage(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    text = '',
+    channelId = '',
+    threadId = '',
+    repo = '',
+    issueNumber = null,
+    item = null,
+    anchorInherited = false,
+    anchorOwnerNumber = null,
+    threadFromAnchor = false,
+    files = [],
+    filePaths = [],
+    pollDelaysMs,
+    allowLocalTestServer = false,
+    allowedHosts = [],
+    source = 'agent_sent',
+    replyKey = '',
+    dryRun = false,
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) {
+    throw new Error(`Subscription not found: ${subscriptionId}`);
+  }
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.provider || !ch.accountId) {
+    throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
+  }
+  const targetChannel = String(channelId || ch.channelId || '').trim();
+  if (!targetChannel) {
+    throw new Error('Target channelId is not configured');
+  }
+  const outgoingFiles =
+    Array.isArray(files) && files.length > 0
+      ? files
+      : Array.isArray(filePaths) && filePaths.length > 0
+        ? readOutgoingFiles(filePaths)
+        : [];
+  const cleanText = String(text || '').trim();
+  if (!cleanText && outgoingFiles.length === 0) {
+    throw new Error('Message text cannot be empty');
+  }
+
+  const provider = getChannelProvider(ch.provider);
+  if (!provider) {
+    throw new Error(`Channel provider not registered: ${ch.provider}`);
+  }
+  const secret = getChannelSecret(ch.accountId, secretsPath);
+  if (!secret) {
+    throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
+  }
+
+  const parsedNum = Number(issueNumber);
+  const num = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.trunc(parsedNum) : 0;
+  const resolvedRepo =
+    num > 0 ? normalizeRepoSlug(repo || sub.repo) || String(repo || sub.repo || '').trim() : '';
+
+  let effectiveThreadId = String(threadId || '').trim();
+  let threadFromExistingAnchor = Boolean(threadFromAnchor && effectiveThreadId);
+  let isInheritedAnchor = Boolean(anchorInherited && effectiveThreadId);
+  let anchorSourceNumber =
+    Number(anchorOwnerNumber) > 0 ? Math.trunc(Number(anchorOwnerNumber)) : num;
+
+  if (num > 0 && !effectiveThreadId && db && typeof db.getTaskChannelThread === 'function') {
+    const existingAnchor = resolveTaskThreadAnchor(db, {
+      item,
+      repo: resolvedRepo,
+      number: num,
+      subscriptionId: sub.id,
+      provider: provider.id,
+      channelId: targetChannel,
+    });
+    if (existingAnchor?.thread_id) {
+      effectiveThreadId = String(existingAnchor.thread_id).trim();
+      threadFromExistingAnchor = Boolean(effectiveThreadId);
+      isInheritedAnchor = Boolean(existingAnchor.inherited);
+      anchorSourceNumber = Number(existingAnchor.inheritedFromNumber || num);
+    }
+  }
+
+  if (dryRun) {
+    return {
+      dryRun: true,
+      provider: provider.id,
+      channelId: targetChannel,
+      threadId: effectiveThreadId,
+      ...(outgoingFiles.length > 0
+        ? {
+            files: outgoingFiles.map((f) => ({ name: f.name, size: f.bytes.length })),
+          }
+        : {}),
+      ...(num > 0
+        ? {
+            repo: resolvedRepo,
+            issueNumber: num,
+            anchoredThreadId: effectiveThreadId,
+          }
+        : {}),
+      text: cleanText,
+    };
+  }
+
+  const knownUsers =
+    typeof db?.listChannelUsers === 'function'
+      ? db.listChannelUsers(ch.accountId, { includeBots: true })
+      : [];
+
+  let sent;
+  try {
+    sent = await provider.sendMessage(secret, {
+      channelId: targetChannel,
+      text: cleanText,
+      threadId: effectiveThreadId,
+      knownUsers,
+      files: outgoingFiles,
+      pollDelaysMs,
+      allowLocalTestServer,
+      allowedHosts,
+      fetchFn,
+      sleepFn,
+    });
+  } catch (err) {
+    if (threadFromExistingAnchor && err?.slackError === 'thread_not_found') {
+      deleteTaskChannelThreadRow(db, {
+        repo: resolvedRepo,
+        number: anchorSourceNumber,
+        subscriptionId: sub.id,
+      });
+      effectiveThreadId = '';
+      threadFromExistingAnchor = false;
+      isInheritedAnchor = false;
+      anchorSourceNumber = num;
+      sent = await provider.sendMessage(secret, {
+        channelId: targetChannel,
+        text: cleanText,
+        threadId: '',
+        knownUsers,
+        files: outgoingFiles,
+        pollDelaysMs,
+        allowLocalTestServer,
+        allowedHosts,
+        fetchFn,
+        sleepFn,
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  const resolvedChannel = sent.channelId || targetChannel;
+  const resolvedThreadId = String(sent.threadId || effectiveThreadId || '').trim();
+  const resolvedAttachments = Array.isArray(sent.attachments) ? sent.attachments : [];
+  const anchorThreadId =
+    num > 0 ? String(sent.threadId || effectiveThreadId || sent.messageId || '').trim() : '';
+
+  const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+  if (db && sent?.messageId) {
+    db.upsertChannelMessages(sub.id, provider.id, resolvedChannel, [
+      {
+        messageId: sent.messageId,
+        threadId: resolvedThreadId,
+        channelId: resolvedChannel,
+        senderId: account?.accountId || 'bot',
+        senderName: account?.accountName || sub.unit,
+        botId: account?.botId || '',
+        isBot: true,
+        direction: 'outbound',
+        text: cleanText,
+        attachments: resolvedAttachments,
+        createdAtMs: Date.now(),
+        raw: {
+          source: String(source || 'agent_sent'),
+          ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
+        },
+      },
+    ]);
+
+    if (num > 0 && anchorThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
+      db.upsertTaskChannelThread({
+        repo: resolvedRepo,
+        number: num,
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: resolvedChannel,
+        threadId: anchorThreadId,
+      });
+    }
+  } else if (db && sent?.ok && sent?.pending && num > 0) {
+    if (effectiveThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
+      db.upsertTaskChannelThread({
+        repo: resolvedRepo,
+        number: num,
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: resolvedChannel,
+        threadId: effectiveThreadId,
+      });
+    } else if (!effectiveThreadId && typeof db.getKv === 'function' && typeof db.setKv === 'function') {
+      const fileIds = resolvedAttachments.map((a) => String(a?.id || '').trim()).filter(Boolean);
+      if (fileIds.length > 0) {
+        const existingPending = db.getKv('pending_thread_anchors', []);
+        const list = Array.isArray(existingPending) ? [...existingPending] : [];
+        list.push({
+          repo: resolvedRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: provider.id,
+          channelId: resolvedChannel,
+          fileIds,
+          createdAt: Date.now(),
+        });
+        db.setKv('pending_thread_anchors', list.slice(-100));
+      }
+    }
+  }
+
+  const clearThreadId = String(resolvedThreadId || anchorThreadId || effectiveThreadId || '').trim();
+  const isAgentReply = ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(source || 'agent_sent'));
+  if (clearThreadId && isAgentReply) {
+    const threadKey = makeAssistantThreadKey({
+      subscriptionId: sub.id,
+      providerId: provider.id,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+    });
+    await clearAssistantThreadStatus({
+      db,
+      threadKey,
+      provider,
+      secret,
+      account,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+      fetchFn,
+      sleepFn,
+    });
+    const humanTargets = resolveThreadHumanTargetMessageIds(db, {
+      subscriptionId: sub.id,
+      providerId: provider.id,
+      channelId: resolvedChannel,
+      threadId: clearThreadId,
+    });
+    if (humanTargets.length > 0) {
+      await trySetReactionState({
+        provider,
+        secret,
+        account,
+        subscription: sub,
+        channelId: resolvedChannel,
+        messageIds: humanTargets,
+        removeReaction: 'eyes',
+        addReaction: 'white_check_mark',
+        fetchFn,
+        sleepFn,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    pending: Boolean(sent?.pending),
+    provider: provider.id,
+    channelId: resolvedChannel,
+    messageId: sent.messageId || '',
+    threadId: resolvedThreadId,
+    attachments: resolvedAttachments,
+    ...(num > 0
+      ? {
+          repo: resolvedRepo,
+          issueNumber: num,
+          anchoredThreadId: anchorThreadId || effectiveThreadId,
+        }
+      : {}),
+  };
+}
+
+/**
+ * Relay one completed host assistant answer into the originating Control
+ * channel thread. Existing assistant-originated bot replies in the same
+ * thread win, which makes this safe when a host model already followed the
+ * channel Skill and sent its own reply before the native host callback ran.
+ */
+export async function relayAssistantChannelReply(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    provider = '',
+    channelId = '',
+    threadId = '',
+    messageId = '',
+    text = '',
+    replyKey = '',
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) throw new Error(`Subscription not found: ${subscriptionId}`);
+  const channel = sub.humanChannel || {};
+  const configuredProvider = String(channel.provider || '').trim();
+  if (provider && configuredProvider !== String(provider).trim()) {
+    throw new Error(`Control channel provider mismatch for subscription ${subscriptionId}`);
+  }
+  const targetChannel = String(channelId || channel.channelId || '').trim();
+  const targetThread = String(threadId || messageId || '').trim();
+  const cleanText = String(text || '').trim();
+  if (!targetChannel || !targetThread) throw new Error('Control channel reply requires channelId and threadId');
+  if (!cleanText) throw new Error('Assistant reply text cannot be empty');
+
+  const providerAdapter = getChannelProvider(configuredProvider);
+  const account = (cfg.channelAccounts || []).find((item) => item.id === channel.accountId);
+  const secret = channel.accountId ? getChannelSecret(channel.accountId, secretsPath) : null;
+  const targetThreadKey = makeAssistantThreadKey({
+    subscriptionId: sub.id,
+    providerId: configuredProvider,
+    channelId: targetChannel,
+    threadId: targetThread,
+  });
+
+  const existing = typeof db?.listChannelMessages === 'function'
+    ? db.listChannelMessages({
+        subscriptionId: sub.id,
+        provider: configuredProvider,
+        channelId: targetChannel,
+        threadId: targetThread,
+        limit: 200,
+      }).find((item) =>
+        item?.is_bot &&
+        item?.direction === 'outbound' &&
+        ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(item?.raw?.source || ''))
+      )
+    : null;
+  if (existing) {
+    await clearAssistantThreadStatus({
+      db,
+      threadKey: targetThreadKey,
+      provider: providerAdapter,
+      secret,
+      account,
+      channelId: targetChannel,
+      threadId: targetThread,
+      fetchFn,
+      sleepFn,
+      force: true,
+    });
+    return {
+      ok: true,
+      duplicate: true,
+      provider: configuredProvider,
+      channelId: targetChannel,
+      threadId: targetThread,
+      messageId: String(existing.message_id || ''),
+    };
+  }
+
+  const sent = await sendControlChannelMessage(db, cfg, {
+    subscriptionId: sub.id,
+    provider: configuredProvider,
+    channelId: targetChannel,
+    threadId: targetThread,
+    text: cleanText,
+    source: 'assistant_relay',
+    replyKey,
+    fetchFn,
+    sleepFn,
+    secretsPath,
+  });
+  return { ...sent, duplicate: false };
+}
+
+/**
+ * Fetch or query cached Control channel or thread message history.
+ */
+export async function readControlChannelHistory(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    channelId = '',
+    threadId = '',
+    limit = 30,
+    topLevelOnly = false,
+    query = '',
+    refresh = true,
+    fetchFn,
+    secretsPath = '',
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) {
+    throw new Error(`Subscription not found: ${subscriptionId}`);
+  }
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.provider || !ch.accountId) {
+    throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
+  }
+  const targetChannel = String(channelId || ch.channelId || '').trim();
+  const provider = getChannelProvider(ch.provider);
+  if (!provider) {
+    throw new Error(`Channel provider not registered: ${ch.provider}`);
+  }
+  const secret = getChannelSecret(ch.accountId, secretsPath);
+  if (!secret) {
+    throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
+  }
+
+  if (refresh) {
+    if (threadId && typeof provider.fetchThread === 'function') {
+      const threadMsgs = await provider.fetchThread(secret, {
+        channelId: targetChannel,
+        threadId,
+        limit,
+        db,
+        accountId: ch.accountId,
+        fetchFn,
+      });
+      if (db && threadMsgs.length > 0) {
+        db.upsertChannelMessages(sub.id, provider.id, targetChannel, threadMsgs);
+      }
+      return {
+        provider: provider.id,
+        channelId: targetChannel,
+        threadId,
+        messages: threadMsgs,
+      };
+    }
+
+    const res = await provider.fetchMessages(secret, {
+      channelId: targetChannel,
+      oldestCursor: '',
+      limit,
+      db,
+      accountId: ch.accountId,
+      fetchFn,
+    });
+    const fetched = Array.isArray(res?.messages) ? res.messages : [];
+    if (db && fetched.length > 0) {
+      reconcilePendingThreadAnchors(db, {
+        subscriptionId: sub.id,
+        providerId: provider.id,
+        channelId: targetChannel,
+        messages: fetched,
+      });
+      db.upsertChannelMessages(sub.id, provider.id, targetChannel, fetched);
+    }
+    return {
+      provider: provider.id,
+      channelId: targetChannel,
+      threadId: String(threadId || ''),
+      messages: fetched,
+    };
+  }
+
+  const cached = db
+    ? db.listChannelMessages({
+        subscriptionId: sub.id,
+        provider: provider.id,
+        channelId: targetChannel,
+        threadId,
+        limit,
+        topLevelOnly,
+        query,
+      })
+    : [];
+
+  return {
+    provider: provider.id,
+    channelId: targetChannel,
+    threadId: String(threadId || ''),
+    messages: cached,
+  };
+}
+
+/**
+ * Download or read a cached Control channel attachment safely by fileId.
+ */
+export async function readControlChannelAttachment(
+  db,
+  cfg,
+  {
+    subscriptionId,
+    fileId,
+    channelId = '',
+    messageId = '',
+    refresh = false,
+    maxBytes,
+    cacheDir = '',
+    fetchFn,
+    sleepFn,
+    secretsPath = '',
+    allowLocalTestServer = false,
+    allowedHosts = [],
+  } = {}
+) {
+  const sub = (cfg?.subscriptions || []).find((s) => s.id === String(subscriptionId || '').trim());
+  if (!sub) {
+    throw new Error(`Subscription not found: ${subscriptionId}`);
+  }
+  const ch = sub.humanChannel;
+  if (!ch?.enabled || !ch.provider || !ch.accountId) {
+    throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
+  }
+  const cleanFileId = String(fileId || '').trim();
+  if (!cleanFileId) {
+    throw new Error('fileId is required');
+  }
+
+  const provider = getChannelProvider(ch.provider);
+  if (!provider) {
+    throw new Error(`Channel provider not registered: ${ch.provider}`);
+  }
+
+  const dbMatch =
+    db?.findChannelAttachment?.(sub.id, cleanFileId, {
+      provider: provider.id,
+      channelId: String(channelId || '').trim(),
+      messageId: String(messageId || '').trim(),
+    }) || null;
+
+  const targetChannel = String(channelId || dbMatch?.channelId || ch.channelId || '').trim();
+  const cacheChannelKey = targetChannel || 'unknown';
+  const targetMessageId = String(messageId || dbMatch?.messageId || '').trim();
+  const attachmentMeta = dbMatch?.attachment || null;
+
+  if (!refresh) {
+    const cachedPath = findCachedAttachment(cacheDir, {
+      provider: provider.id,
+      channelId: cacheChannelKey,
+      fileId: cleanFileId,
+    });
+    if (cachedPath) {
+      const cached = readCachedAttachment(cachedPath);
+      if (cached) {
+        const name = attachmentMeta?.name || cached.name || cleanFileId;
+        const mimeType = attachmentMeta?.mimeType || inferMimeTypeFromName(name);
+        const isImage = Boolean(
+          attachmentMeta?.isImage ?? mimeType.toLowerCase().startsWith('image/')
+        );
+        const inlineImage = isImage && cached.size <= INLINE_IMAGE_MAX_BYTES;
+        return {
+          ok: true,
+          provider: provider.id,
+          subscriptionId: sub.id,
+          channelId: targetChannel,
+          messageId: targetMessageId,
+          fileId: cleanFileId,
+          name,
+          mimeType,
+          size: cached.size,
+          isImage,
+          sha256: cached.sha256,
+          cached: true,
+          filePath: cached.filePath,
+          inlineImage,
+          base64Data: inlineImage ? cached.buffer.toString('base64') : null,
+        };
+      }
+    }
+  }
+
+  if (typeof provider.downloadAttachment !== 'function') {
+    throw new Error(`Channel provider "${provider.id}" does not support attachment downloads`);
+  }
+
+  const secret = getChannelSecret(ch.accountId, secretsPath);
+  if (!secret) {
+    throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
+  }
+  const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+
+  const downloaded = await provider.downloadAttachment(secret, attachmentMeta || cleanFileId, {
+    grantedScopes: refresh ? [] : account?.scopes || [],
+    maxBytes,
+    fetchFn,
+    sleepFn,
+    allowLocalTestServer,
+    allowedHosts,
+  });
+
+  const written = writeCachedAttachment(cacheDir, {
+    provider: provider.id,
+    channelId: cacheChannelKey,
+    fileId: downloaded.id || cleanFileId,
+    name: downloaded.name || cleanFileId,
+    buffer: downloaded.buffer,
+  });
+
+  const isImage = Boolean(
+    downloaded.isImage || String(downloaded.mimeType || '').toLowerCase().startsWith('image/')
+  );
+  const inlineImage = isImage && downloaded.size <= INLINE_IMAGE_MAX_BYTES;
+
+  return {
+    ok: true,
+    provider: provider.id,
+    subscriptionId: sub.id,
+    channelId: targetChannel,
+    messageId: targetMessageId,
+    fileId: downloaded.id || cleanFileId,
+    name: downloaded.name,
+    mimeType: downloaded.mimeType,
+    size: downloaded.size,
+    isImage,
+    sha256: downloaded.sha256 || written.sha256,
+    cached: false,
+    filePath: written.filePath,
+    inlineImage,
+    base64Data: inlineImage ? downloaded.buffer.toString('base64') : null,
+  };
+}
