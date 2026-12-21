@@ -709,7 +709,7 @@ export async function performManualTrigger(
 export async function opStatus(
   db,
   cfg,
-  { currentConversationId = '', workspacePath = '', hostPaths = [], repo = '' } = {}
+  { currentConversationId = '', workspacePath = '', hostPaths = [], repo = '', localConversations = null } = {}
 ) {
   const scopedSlug = resolveOptionalRepoSlug(repo);
   const auth = await checkGhAuth();
@@ -836,7 +836,23 @@ export async function opStatus(
         })
         .filter((i) => subIds.has(i.subscription_id))
     : [];
+  let resolvedConversations = Array.isArray(localConversations) ? localConversations : [];
+  if (
+    !Array.isArray(localConversations) &&
+    hostAdapter.capabilities.livenessProbe === 'api' &&
+    typeof hostAdapter.listSessions === 'function'
+  ) {
+    try {
+      const sRes = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env });
+      if (sRes?.available && Array.isArray(sRes.sessions)) {
+        resolvedConversations = sRes.sessions;
+      }
+    } catch {
+      resolvedConversations = [];
+    }
+  }
   const agentStateRes = buildAgentStatesForRepo({
+    cfg,
     repo: canonicalRepo,
     subscriptions: matchedSubs,
     tasks,
@@ -848,6 +864,9 @@ export async function opStatus(
     channelRuntimeStatus,
     syncState,
     sidecar,
+    localConversations: resolvedConversations,
+    livenessProbe: hostInfo.capabilities.livenessProbe,
+    livenessObservations: db.getKv('lease_liveness_observations', {}),
     nowMs,
   });
 

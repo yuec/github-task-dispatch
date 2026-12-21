@@ -38,6 +38,32 @@ const FULL_PIPELINE_STAGES = [
 
 const DOWNSTREAM_ROLES = new Set(['planner', 'sensor', 'worker', 'judge']);
 
+export const DEFAULT_LIVENESS_GRACE_MS = 120_000;
+
+export function resolveLivenessGraceMs(cfg = null, explicitGraceMs = undefined) {
+  const configuredMs = Number.isFinite(Number(cfg?.leaseLivenessGraceSec))
+    ? Number(cfg.leaseLivenessGraceSec) * 1000
+    : DEFAULT_LIVENESS_GRACE_MS;
+  return Math.max(1000, Number(explicitGraceMs ?? configuredMs) || DEFAULT_LIVENESS_GRACE_MS);
+}
+
+export function parseLivenessTimestampMs(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return 0;
+    return value < 1e12 ? value * 1000 : value;
+  }
+  const s = String(value).trim();
+  if (!s) return 0;
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n < 1e12 ? n * 1000 : n;
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
 function getStageLabel(stageKey = '') {
   const clean = String(stageKey || '').trim();
   if (!clean) return '未贴阶段';
@@ -237,7 +263,114 @@ function isActiveOccupancyRow(occ, repoLower, nowMs) {
   return true;
 }
 
-function buildActiveTaskEntry(occ, taskByNumber) {
+function findObservationForConv(observations, convId) {
+  if (!observations || typeof observations !== 'object' || !convId) return null;
+  if (observations[convId] && typeof observations[convId] === 'object') {
+    return observations[convId];
+  }
+  const prefix = `${convId}:`;
+  let best = null;
+  let bestUpdated = -1;
+  for (const [k, v] of Object.entries(observations)) {
+    if (!k.startsWith(prefix) || !v || typeof v !== 'object') continue;
+    const upd = Number(v.updatedAt || v.firstInactiveAt || v.lastBusyAt || 0);
+    if (upd >= bestUpdated) {
+      bestUpdated = upd;
+      best = v;
+    }
+  }
+  return best;
+}
+
+function evaluateOccupancyLiveness({
+  occ,
+  fallbackConvId = '',
+  convById,
+  observations,
+  livenessEnabled,
+  nowMs,
+  graceMs,
+}) {
+  const convId = String(occ?.conversation_id || fallbackConvId || '').trim();
+  if (!livenessEnabled || !convId) {
+    return {
+      liveness: 'unknown',
+      isStalled: false,
+      conversationRunState: '',
+      lastActiveAt: 0,
+      inactiveSinceAt: 0,
+    };
+  }
+  const conv = convById.get(convId);
+  if (!conv) {
+    return {
+      liveness: 'unknown',
+      isStalled: false,
+      conversationRunState: '',
+      lastActiveAt: 0,
+      inactiveSinceAt: 0,
+    };
+  }
+
+  const runState = String(conv.runState || '').trim();
+  const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
+  if (isConversationRunStateBusy(runState)) {
+    return {
+      liveness: 'running',
+      isStalled: false,
+      conversationRunState: runState,
+      lastActiveAt: updateTimeMs || nowMs,
+      inactiveSinceAt: 0,
+    };
+  }
+  if (!isConversationRunStateInactive(runState)) {
+    return {
+      liveness: 'unknown',
+      isStalled: false,
+      conversationRunState: runState,
+      lastActiveAt: updateTimeMs,
+      inactiveSinceAt: 0,
+    };
+  }
+
+  const obs = findObservationForConv(observations, convId);
+  const acquiredAtMs = Number(occ?.acquired_at || 0);
+  const dispatchedAtMs =
+    acquiredAtMs > 0 ? acquiredAtMs : updateTimeMs > 0 ? updateTimeMs : 0;
+  if (dispatchedAtMs <= 0) {
+    return {
+      liveness: 'unknown',
+      isStalled: false,
+      conversationRunState: runState,
+      lastActiveAt: updateTimeMs,
+      inactiveSinceAt: 0,
+    };
+  }
+
+  let inactiveSinceMs = dispatchedAtMs;
+  if (updateTimeMs > 0) {
+    inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
+  } else if (obs && Number(obs.lastBusyAt || 0) > 0) {
+    const firstInactiveAt =
+      Number(obs.firstInactiveAt || 0) > 0 ? Number(obs.firstInactiveAt) : nowMs;
+    inactiveSinceMs = Math.max(dispatchedAtMs, firstInactiveAt);
+  }
+
+  const isStalled =
+    nowMs - dispatchedAtMs >= graceMs && nowMs - inactiveSinceMs >= graceMs;
+  const lastActiveAt =
+    updateTimeMs || Number(obs?.lastBusyAt || 0) || acquiredAtMs || 0;
+
+  return {
+    liveness: isStalled ? 'stalled' : 'idle_grace',
+    isStalled,
+    conversationRunState: runState,
+    lastActiveAt,
+    inactiveSinceAt: inactiveSinceMs,
+  };
+}
+
+function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null) {
   const num = Number(occ.number);
   const item = taskByNumber.get(num) || null;
   const labels = item ? normalizeLabels(item.labels ?? item.labels_json) : [];
@@ -260,6 +393,11 @@ function buildActiveTaskEntry(occ, taskByNumber) {
     conversationId: String(occ.conversation_id || ''),
     acquiredAt: Number(occ.acquired_at || 0),
     expiresAt: Number(occ.expires_at || 0),
+    liveness: livenessInfo?.liveness || 'unknown',
+    isStalled: Boolean(livenessInfo?.isStalled),
+    conversationRunState: livenessInfo?.conversationRunState || '',
+    lastActiveAt: Number(livenessInfo?.lastActiveAt || 0),
+    inactiveSinceAt: Number(livenessInfo?.inactiveSinceAt || 0),
     progress,
   };
 }
@@ -496,6 +634,19 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     if (id) convById.set(id, c);
   }
 
+  const rawLivenessProbe = String(opts.livenessProbe || '').trim().toLowerCase();
+  const livenessEnabled =
+    rawLivenessProbe === 'none'
+      ? false
+      : rawLivenessProbe === 'api'
+        ? true
+        : convById.size > 0;
+  const graceMs = resolveLivenessGraceMs(cfg, opts.livenessGraceMs);
+  const livenessObservations =
+    opts.livenessObservations ??
+    (db ? db.getKv('lease_liveness_observations', {}) : {}) ??
+    {};
+
   const repoSubIds = new Set(repoSubs.map((s) => s.id));
   const repoAccountIds = new Set(
     repoSubs
@@ -512,9 +663,34 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       .filter((o) => o.subscription_id === sub.id)
       .sort((a, b) => Number(a.acquired_at || 0) - Number(b.acquired_at || 0));
 
-    const activeTasks = subOccupancies.map((occ) =>
-      buildActiveTaskEntry(occ, taskByNumber)
-    );
+    const poolMemberByUnitOrId = new Map();
+    if (routeMode === 'pool' && Array.isArray(sub.poolMembers)) {
+      for (const m of sub.poolMembers) {
+        if (m.memberId) poolMemberByUnitOrId.set(`id:${m.memberId}`, m);
+        const ul = String(m.unit || '').trim().toLowerCase();
+        if (ul) poolMemberByUnitOrId.set(`unit:${ul}`, m);
+      }
+    }
+
+    const activeTasks = subOccupancies.map((occ) => {
+      const matchedMember =
+        routeMode === 'pool'
+          ? (occ.member_id ? poolMemberByUnitOrId.get(`id:${occ.member_id}`) : null) ||
+            poolMemberByUnitOrId.get(`unit:${String(occ.unit || '').trim().toLowerCase()}`)
+          : null;
+      const fallbackConvId =
+        matchedMember?.conversationId || (routeMode !== 'pool' ? sub.conversationId : '') || '';
+      const livenessInfo = evaluateOccupancyLiveness({
+        occ,
+        fallbackConvId,
+        convById,
+        observations: livenessObservations,
+        livenessEnabled,
+        nowMs,
+        graceMs,
+      });
+      return buildActiveTaskEntry(occ, taskByNumber, livenessInfo);
+    });
     const activeNumberSet = new Set(activeTasks.map((t) => t.number));
 
     const subInbox = channelInboxItems.filter(
@@ -533,11 +709,13 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     let memberStates = [];
     let status = 'idle';
     let busyCount = 0;
+    let stalledCount = 0;
     let idleCount = 0;
     let readyCount = 0;
     let totalMembers = 0;
     let conversationRunState = '';
     let isConversationActive = false;
+    let lastActiveAt = 0;
 
     if (!enabled) {
       status = 'disabled';
@@ -555,6 +733,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
           enabled: false,
           status: 'disabled',
           conversationRunState: '',
+          lastActiveAt: 0,
+          isStalled: false,
+          stalledCount: 0,
           activeTasks: [],
         }));
         totalMembers = memberStates.length;
@@ -564,28 +745,40 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       memberStates = members.map((m) => {
         const memEnabled = m.enabled !== false;
         const memUnitLower = String(m.unit || '').trim().toLowerCase();
-        const memOccs = subOccupancies.filter((o) => {
-          if (o.member_id) return o.member_id === m.memberId;
-          return memUnitLower && String(o.unit || '').trim().toLowerCase() === memUnitLower;
+        const memActiveTasks = activeTasks.filter((at) => {
+          if (at.memberId) return at.memberId === m.memberId;
+          return memUnitLower && String(at.unit || '').trim().toLowerCase() === memUnitLower;
         });
-        const memActiveTasks = memOccs.map((occ) =>
-          buildActiveTaskEntry(occ, taskByNumber)
-        );
         const memConvId = String(m.conversationId || '').trim();
         const memConv = memConvId ? convById.get(memConvId) : null;
-        const memRunState = String(memConv?.runState || '');
-        const memConvActive = isConversationRunStateBusy(memRunState);
+        const memBoundRunState = String(memConv?.runState || '');
+        const memConvActive = livenessEnabled && isConversationRunStateBusy(memBoundRunState);
         const memConfigured =
           m.windowMode === 'ephemeral' || Boolean(memConvId);
+
+        const memHasRunningTask = memActiveTasks.some((t) => !t.isStalled);
+        const memStalledTasks = memActiveTasks.filter((t) => t.isStalled);
+        const memAllStalled =
+          memActiveTasks.length > 0 && memStalledTasks.length === memActiveTasks.length;
 
         let memStatus = 'idle';
         if (!memEnabled) {
           memStatus = 'disabled';
-        } else if (memOccs.length > 0 || memConvActive) {
+        } else if (memHasRunningTask || memConvActive) {
           memStatus = 'busy';
+        } else if (memAllStalled) {
+          memStatus = 'stalled';
         } else if (!memConfigured) {
           memStatus = 'unbound';
         }
+
+        const memLastActiveAt =
+          memActiveTasks.reduce((max, t) => Math.max(max, Number(t.lastActiveAt || 0)), 0) ||
+          parseLivenessTimestampMs(memConv?.updateTime);
+        const memEffectiveRunState =
+          memBoundRunState ||
+          memActiveTasks.find((t) => t.conversationRunState)?.conversationRunState ||
+          '';
 
         return {
           memberId: m.memberId,
@@ -598,7 +791,10 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
           maxConcurrent: Number(m.maxConcurrent || 1),
           enabled: memEnabled,
           status: memStatus,
-          conversationRunState: memRunState,
+          conversationRunState: memEffectiveRunState,
+          lastActiveAt: memLastActiveAt,
+          isStalled: memStatus === 'stalled',
+          stalledCount: memStalledTasks.length,
           activeTasks: memActiveTasks,
         };
       });
@@ -606,29 +802,52 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       const enabledMembers = memberStates.filter((m) => m.enabled);
       totalMembers = enabledMembers.length;
       busyCount = enabledMembers.filter((m) => m.status === 'busy').length;
+      stalledCount = enabledMembers.filter((m) => m.status === 'stalled').length;
       idleCount = enabledMembers.filter((m) => m.status === 'idle').length;
       readyCount = enabledMembers.filter((m) => m.status !== 'unbound').length;
 
-      if (busyCount > 0 || subOccupancies.length > 0) {
+      const hasRunningSubTask = activeTasks.some((t) => !t.isStalled);
+      const hasOnlyStalledSubTasks =
+        activeTasks.length > 0 && activeTasks.every((t) => t.isStalled);
+
+      if (busyCount > 0 || hasRunningSubTask) {
         status = 'busy';
+      } else if (stalledCount > 0 || hasOnlyStalledSubTasks) {
+        status = 'stalled';
       } else if (readyCount === 0) {
         status = 'unbound';
       } else {
         status = 'idle';
       }
+      lastActiveAt = Math.max(
+        0,
+        ...memberStates.map((m) => Number(m.lastActiveAt || 0)),
+        ...activeTasks.map((t) => Number(t.lastActiveAt || 0))
+      );
     } else {
       const convId = String(sub.conversationId || '').trim();
-      const conv = convId ? convById.get(convId) : null;
-      conversationRunState = String(conv?.runState || '');
-      isConversationActive = isConversationRunStateBusy(conversationRunState);
+      const boundConv = convId ? convById.get(convId) : null;
+      const occConvId = String(subOccupancies[0]?.conversation_id || '').trim();
+      const occConv = occConvId ? convById.get(occConvId) : null;
+      const effectiveConv = boundConv || occConv;
+      conversationRunState = String(
+        effectiveConv?.runState ||
+          activeTasks.find((t) => t.conversationRunState)?.conversationRunState ||
+          ''
+      );
+      isConversationActive = livenessEnabled && isConversationRunStateBusy(conversationRunState);
       const needsBind = routeMode === 'per-role' && !convId;
+      const hasRunningOcc = activeTasks.some((t) => !t.isStalled);
+      const hasStalledOcc = activeTasks.length > 0 && activeTasks.every((t) => t.isStalled);
       const isBusy =
-        subOccupancies.length > 0 ||
+        hasRunningOcc ||
         claimedInboxCount > 0 ||
         isConversationActive;
 
       if (isBusy) {
         status = 'busy';
+      } else if (hasStalledOcc) {
+        status = 'stalled';
       } else if (needsBind) {
         status = 'unbound';
       } else {
@@ -636,9 +855,13 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       }
 
       busyCount = status === 'busy' ? 1 : 0;
+      stalledCount = status === 'stalled' ? 1 : 0;
       idleCount = status === 'idle' ? 1 : 0;
       readyCount = status === 'unbound' ? 0 : 1;
       totalMembers = 1;
+      lastActiveAt =
+        activeTasks.reduce((max, t) => Math.max(max, Number(t.lastActiveAt || 0)), 0) ||
+        parseLivenessTimestampMs(effectiveConv?.updateTime);
     }
 
     const effectiveRules = buildEffectiveRulesForAgent(sub);
@@ -690,6 +913,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       status,
       conversationRunState,
       isConversationActive,
+      lastActiveAt,
+      isStalled: status === 'stalled',
+      stalledCount,
       claimedInboxCount,
       busyCount,
       idleCount,

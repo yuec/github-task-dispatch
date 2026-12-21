@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  AlertTriangle,
   ChevronRight,
   Clock,
   ExternalLink,
@@ -21,7 +22,7 @@ import {
   resolveRoleBotAvatar,
   resolveUnmatchedOpenTasks,
 } from '@/lib/status';
-import { cn, formatElapsedDuration } from '@/lib/utils';
+import { cn, formatElapsedDuration, formatTimeAgo } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleWorkstationSvg } from '@/components/RoleWorkstationSvg';
 import { PriorityBarsIcon, TaskRow } from '@/components/TaskRow';
@@ -64,6 +65,7 @@ export interface RoleStationsViewProps {
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onOpenMessages?: () => void;
   onOpenActivity?: () => void;
+  onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onSyncNow: () => void;
 }
 
@@ -72,10 +74,14 @@ const STATUS_BADGE_MAP: Record<
   { label: string; variant: 'info' | 'secondary' | 'warning' | 'outline' }
 > = {
   busy: { label: '忙碌', variant: 'info' },
+  stalled: { label: '停滞待确认', variant: 'warning' },
   idle: { label: '空闲', variant: 'secondary' },
   unbound: { label: '待绑定', variant: 'warning' },
   disabled: { label: '已停用', variant: 'outline' },
 };
+
+const ROLE_STALLED_ACCENT_CLASS =
+  'border-l-[3px] border-l-amber-500 bg-amber-500/[0.04] dark:bg-amber-500/[0.08]';
 
 const ROLE_BUSY_ACCENT_CLASSES: Record<RoleKind, string> = {
   control:
@@ -225,22 +231,31 @@ function ActiveWorkstationCard({
   role,
   unitLabel,
   model,
+  memberId,
   activeTask,
   matchedTask,
   busy,
+  stalled = false,
   onInspect,
   onOpenExternalUrl,
+  onOpenActivity,
+  onReleaseSlot,
 }: {
   repo: string;
   role: AgentRoleState['role'];
   unitLabel?: string;
   model?: string;
+  memberId?: string;
   activeTask?: AgentActiveTask | null;
   matchedTask?: TaskItem | null;
   busy: boolean;
+  stalled?: boolean;
   onInspect?: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
+  onOpenActivity?: () => void;
+  onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
 }) {
+  const isCardStalled = Boolean(stalled || activeTask?.isStalled);
   const resolvedUrl = activeTask
     ? buildTaskGithubUrl(
         repo,
@@ -266,11 +281,11 @@ function ActiveWorkstationCard({
   if (!activeTask) {
     return (
       <div className="flex min-w-0 items-center gap-2 py-0.5 transition-colors">
-        <RoleWorkstationSvg role={role} busy={busy} />
+        <RoleWorkstationSvg role={role} busy={busy && !isCardStalled} />
         <div className="min-w-0 flex-1">
           {unitHeader}
           <div className="truncate text-[11px] font-medium text-foreground">
-            运行中
+            {isCardStalled ? '持有租约但会话已停滞' : '运行中'}
           </div>
         </div>
       </div>
@@ -320,10 +335,58 @@ function ActiveWorkstationCard({
         </div>
         <PipelineProgressBar
           role={role}
-          busy={busy}
+          busy={busy && !isCardStalled}
           progress={activeTask.progress}
           acquiredAt={activeTask.acquiredAt}
         />
+        {isCardStalled && (
+          <div
+            className="mt-1 flex min-w-0 items-center justify-between gap-1.5 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[10px] leading-tight text-amber-800 dark:text-amber-200"
+            data-stalled-notice="true"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1">
+              <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span className="min-w-0 truncate">
+                持有租约但会话已停滞
+                {activeTask.lastActiveAt && activeTask.lastActiveAt > 0
+                  ? ` | 最后活跃 ${formatTimeAgo(activeTask.lastActiveAt)}`
+                  : ' | 请核查或释放占用'}
+              </span>
+            </div>
+            {onReleaseSlot ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-5 shrink-0 border-amber-500/40 bg-background/80 px-1.5 text-[10px] text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onReleaseSlot({
+                    repo,
+                    number: activeTask.number,
+                    memberId: activeTask.memberId || memberId,
+                    slot: activeTask.slot,
+                  });
+                }}
+              >
+                释放占用
+              </Button>
+            ) : onOpenActivity ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-5 shrink-0 border-amber-500/40 bg-background/80 px-1.5 text-[10px] text-amber-800 hover:bg-amber-500/15 dark:text-amber-200"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenActivity();
+                }}
+              >
+                去处理
+              </Button>
+            ) : null}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -343,6 +406,7 @@ export function RoleStationsView({
   onOpenExternalUrl,
   onOpenMessages,
   onOpenActivity,
+  onReleaseSlot,
   onSyncNow,
 }: RoleStationsViewProps) {
   const [drawerTarget, setDrawerTarget] = React.useState<{ subscriptionId: string } | null>(null);
@@ -476,17 +540,22 @@ export function RoleStationsView({
 
   const isPoolMemberActive = (agent: AgentRoleState, member: PoolMemberRuntimeState) => {
     const visibleActive = member.activeTasks.filter(filterTaskCandidate);
+    const isMemberStalled = member.enabled && agent.enabled && member.status === 'stalled';
     const isMemberBusy =
-      member.enabled && agent.enabled && (member.status === 'busy' || visibleActive.length > 0);
-    const showMemberActiveStrip = visibleActive.length > 0 || (isMemberBusy && !hasActiveFilter);
-    return { visibleActive, isMemberBusy, showMemberActiveStrip };
+      member.enabled &&
+      agent.enabled &&
+      (member.status === 'busy' || (!isMemberStalled && visibleActive.length > 0));
+    const showMemberActiveStrip =
+      visibleActive.length > 0 || ((isMemberBusy || isMemberStalled) && !hasActiveFilter);
+    return { visibleActive, isMemberBusy, isMemberStalled, showMemberActiveStrip };
   };
 
   const renderBusyPoolMember = (
     agent: AgentRoleState,
     member: PoolMemberRuntimeState,
     visibleActive: AgentActiveTask[],
-    isMemberBusy: boolean
+    isMemberBusy: boolean,
+    isMemberStalled: boolean
   ) => {
     const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
     const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
@@ -496,7 +565,11 @@ export function RoleStationsView({
         key={memberKey}
         className={cn(
           'min-w-0 transition-colors',
-          isMemberBusy ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.07]' : ''
+          isMemberStalled
+            ? 'bg-amber-500/[0.05] dark:bg-amber-500/[0.08]'
+            : isMemberBusy
+              ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.07]'
+              : ''
         )}
       >
         <div className="flex min-h-[32px] w-full min-w-0 items-center justify-between gap-2 px-2.5 py-1">
@@ -524,11 +597,15 @@ export function RoleStationsView({
                 repo={repo}
                 role={agent.role}
                 model={member.model}
+                memberId={member.memberId}
                 activeTask={at}
                 matchedTask={taskByNumber.get(Number(at.number))}
                 busy={isMemberBusy}
+                stalled={Boolean(isMemberStalled || at.isStalled)}
                 onInspect={() => inspectByNumber(at.number)}
                 onOpenExternalUrl={onOpenExternalUrl}
+                onOpenActivity={onOpenActivity}
+                onReleaseSlot={onReleaseSlot}
               />
             ))
           ) : (
@@ -536,7 +613,11 @@ export function RoleStationsView({
               repo={repo}
               role={agent.role}
               model={member.model}
+              memberId={member.memberId}
               busy={isMemberBusy}
+              stalled={isMemberStalled}
+              onOpenActivity={onOpenActivity}
+              onReleaseSlot={onReleaseSlot}
             />
           )}
         </div>
@@ -604,6 +685,7 @@ export function RoleStationsView({
     visibleActive: AgentActiveTask[];
     visiblePending: AgentPendingTask[];
     isBusy: boolean;
+    isStalled: boolean;
     hasControlInbox: boolean;
     canOpenDrawer: boolean;
     statusInfo: { label: string; variant: 'info' | 'secondary' | 'warning' | 'outline' };
@@ -620,6 +702,7 @@ export function RoleStationsView({
     const visibleActive = agent.activeTasks.filter(filterTaskCandidate);
     const visiblePending = agent.pendingTasks.filter(filterTaskCandidate);
     const isBusy = agent.enabled && agent.status === 'busy';
+    const isStalled = agent.enabled && agent.status === 'stalled';
     const hasControlInbox = agent.role === 'control' && agent.pendingInboxCount > 0 && !hasActiveFilter;
     const hasWork = visibleActive.length > 0 || visiblePending.length > 0;
 
@@ -634,7 +717,8 @@ export function RoleStationsView({
     const showControlBusyStrip =
       !isPool && agent.role === 'control' && isBusy && visibleActive.length === 0 && !hasActiveFilter;
     const showRoleActiveStrip =
-      !isPool && (visibleActive.length > 0 || showControlBusyStrip || (isBusy && !hasActiveFilter));
+      !isPool &&
+      (visibleActive.length > 0 || showControlBusyStrip || ((isBusy || isStalled) && !hasActiveFilter));
     const isElevated = isPool || showRoleActiveStrip;
 
     preparedAgents.push({
@@ -644,6 +728,7 @@ export function RoleStationsView({
       visibleActive,
       visiblePending,
       isBusy,
+      isStalled,
       hasControlInbox,
       canOpenDrawer,
       statusInfo,
@@ -736,6 +821,7 @@ export function RoleStationsView({
           isPool,
           visibleActive,
           isBusy,
+          isStalled,
           showControlBusyStrip,
           showRoleActiveStrip,
         } = item;
@@ -747,11 +833,14 @@ export function RoleStationsView({
         const idlePoolMembers = poolMembersEval.filter((m) => !m.showMemberActiveStrip);
         const poolExpanded = activePoolMembers.length > 0;
         const poolHasVisibleWork =
-          isPool && (visibleActive.length > 0 || (isBusy && !hasActiveFilter));
+          isPool && (visibleActive.length > 0 || ((isBusy || isStalled) && !hasActiveFilter));
+        const poolHasStalledOnly = isPool && !isBusy && isStalled && !hasActiveFilter;
         const accentClass =
-          (!isPool && showRoleActiveStrip) || poolHasVisibleWork
-            ? ROLE_BUSY_ACCENT_CLASSES[agent.role] || ROLE_BUSY_ACCENT_CLASSES.custom
-            : '';
+          (!isPool && isStalled) || poolHasStalledOnly
+            ? ROLE_STALLED_ACCENT_CLASS
+            : (!isPool && showRoleActiveStrip) || poolHasVisibleWork
+              ? ROLE_BUSY_ACCENT_CLASSES[agent.role] || ROLE_BUSY_ACCENT_CLASSES.custom
+              : '';
 
         return (
           <Card key={roleKey} className={cn('min-w-0 overflow-hidden shadow-none', accentClass)}>
@@ -783,11 +872,15 @@ export function RoleStationsView({
                       repo={repo}
                       role={agent.role}
                       model={agent.model}
+                      memberId={agent.subscriptionId}
                       activeTask={at}
                       matchedTask={taskByNumber.get(Number(at.number))}
                       busy={isBusy}
+                      stalled={Boolean(isStalled || at.isStalled)}
                       onInspect={() => inspectByNumber(at.number)}
                       onOpenExternalUrl={onOpenExternalUrl}
+                      onOpenActivity={onOpenActivity}
+                      onReleaseSlot={onReleaseSlot}
                     />
                   ))
                 ) : (
@@ -795,7 +888,11 @@ export function RoleStationsView({
                     repo={repo}
                     role={agent.role}
                     model={agent.model}
+                    memberId={agent.subscriptionId}
                     busy={isBusy}
+                    stalled={isStalled}
+                    onOpenActivity={onOpenActivity}
+                    onReleaseSlot={onReleaseSlot}
                   />
                 )}
               </div>
@@ -809,7 +906,8 @@ export function RoleStationsView({
                       agent,
                       entry.member,
                       entry.visibleActive,
-                      entry.isMemberBusy
+                      entry.isMemberBusy,
+                      entry.isMemberStalled
                     )
                   )}
                   {idlePoolMembers.length > 0 &&

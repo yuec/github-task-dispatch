@@ -2199,6 +2199,8 @@ export function App() {
                 onInspectTask={(t) => void loadTaskDetails(t, false)}
                 onOpenTaskByNumber={openTaskByRepoAndNumber}
                 onOpenExternalUrl={openExternalUrl}
+                onOpenActivity={() => setActivitySheetOpen(true)}
+                onReleaseSlot={(args) => void handleReleaseSlot(args)}
                 onSyncNow={() => void handleSyncNow()}
               />
             </TabsContent>
@@ -2252,6 +2254,8 @@ export function App() {
               onInspectTask={(t) => void loadTaskDetails(t, false)}
               onOpenTaskByNumber={openTaskByRepoAndNumber}
               onOpenExternalUrl={openExternalUrl}
+              onOpenActivity={() => setActivitySheetOpen(true)}
+              onReleaseSlot={(args) => void handleReleaseSlot(args)}
               onSyncNow={() => void handleSyncNow()}
             />
           </div>

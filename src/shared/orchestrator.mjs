@@ -1,6 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isConversationRunStateBusy, isConversationRunStateInactive } from './agent-state.mjs';
+import {
+  DEFAULT_LIVENESS_GRACE_MS,
+  isConversationRunStateBusy,
+  isConversationRunStateInactive,
+  parseLivenessTimestampMs,
+  resolveLivenessGraceMs,
+} from './agent-state.mjs';
 import { resolveTaskThreadAnchor, syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import {
   pollControlChannels,
@@ -20,8 +26,8 @@ import {
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
 
+export { DEFAULT_LIVENESS_GRACE_MS };
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
-export const DEFAULT_LIVENESS_GRACE_MS = 120_000;
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
@@ -261,9 +267,9 @@ function detectStalledActiveLeasesForItem(
       continue;
     }
 
-    const updateTimeMs = Date.parse(conv.updateTime || '');
+    const updateTimeMs = parseLivenessTimestampMs(conv.updateTime);
     let inactiveSinceMs = dispatchedAtMs;
-    if (Number.isFinite(updateTimeMs) && updateTimeMs > 0) {
+    if (updateTimeMs > 0) {
       inactiveSinceMs = Math.max(dispatchedAtMs, updateTimeMs);
     } else if (prevObs && Number(prevObs.lastBusyAt || 0) > 0) {
       const firstInactiveAt =
@@ -805,15 +811,7 @@ export async function evaluateAndDispatchRepo(
   db.reapExpiredOccupancy(nowMs);
 
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
-  const effectiveGraceMs = Math.max(
-    1000,
-    Number(
-      livenessGraceMs ??
-        (Number.isFinite(Number(cfg?.leaseLivenessGraceSec))
-          ? Number(cfg.leaseLivenessGraceSec) * 1000
-          : DEFAULT_LIVENESS_GRACE_MS)
-    ) || DEFAULT_LIVENESS_GRACE_MS
-  );
+  const effectiveGraceMs = resolveLivenessGraceMs(cfg, livenessGraceMs);
   const convById = new Map();
   for (const c of Array.isArray(localConversations) ? localConversations : []) {
     const id = String(c?.id || c?.conversationId || '').trim();
