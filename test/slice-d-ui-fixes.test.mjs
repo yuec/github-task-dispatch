@@ -1752,6 +1752,10 @@ test('Static hygiene & Slice D boundaries: zero U+00B7, no duplicate copyTextToC
   const sliceDFiles = [
     'src/ui/components/ChannelMessagesView.tsx',
     'src/ui/components/ChannelMessageShared.tsx',
+    'src/ui/components/channel/formatters.ts',
+    'src/ui/components/channel/ChannelMessageRow.tsx',
+    'src/ui/components/channel/ChannelComposer.tsx',
+    'src/ui/components/channel/ChannelThreadSheet.tsx',
     'src/ui/components/slack/AdvancedSettings.tsx',
     'src/ui/components/slack/BotConnectStep.tsx',
     'src/ui/components/slack/BotIdentityCard.tsx',
