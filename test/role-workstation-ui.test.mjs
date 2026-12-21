@@ -5250,7 +5250,7 @@ test('Workstation 15: Issue #57 stalled worker displays 停滞待确认, last ac
   }
 });
 
-test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses ephemeral:<subscriptionId> fallback memberId for non-pool roles', async () => {
+test('RoleStationsView attaches Radix Tooltip on truncated stalled notice and resolves fallback memberId by routeMode', async () => {
   const env = makeTempEnv('gtd-ui-stalled-ephem-');
   try {
     const ui = await loadUiHarness(env.dir);
@@ -5270,7 +5270,35 @@ test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses e
       rules: { itemKinds: ['issue'], allLabels: ['stage:sensor'] },
       poolMembers: [],
     };
-    const task = {
+    const controlSub = {
+      id: 'sub:acme__ephem-stalled-repo:control',
+      repo,
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      model: 'pro',
+      conversationId: 'conv-control-bound',
+      maxConcurrent: 1,
+      rules: { itemKinds: ['issue'], allLabels: ['stage:control'] },
+      poolMembers: [],
+    };
+    const plannerSub = {
+      id: 'sub:acme__ephem-stalled-repo:planner',
+      repo,
+      name: 'Planner',
+      unit: 'Planner',
+      role: 'planner',
+      enabled: true,
+      routeMode: 'active-pane',
+      model: 'inherit',
+      conversationId: '',
+      maxConcurrent: 1,
+      rules: { itemKinds: ['issue'], allLabels: ['stage:plan'] },
+      poolMembers: [],
+    };
+    const sensorTask = {
       repo,
       number: 88,
       kind: 'issue',
@@ -5280,6 +5308,32 @@ test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses e
       priority: 'P1',
       labels: ['stage:sensor', 'P1'],
       updated_at_ms: nowMs - 10_000,
+      has_human_override: false,
+      active_leases: {},
+    };
+    const controlTask = {
+      repo,
+      number: 89,
+      kind: 'issue',
+      title: 'Stalled per-role control item',
+      html_url: `https://github.com/${repo}/issues/89`,
+      stage: 'stage:control',
+      priority: 'P1',
+      labels: ['stage:control', 'P1'],
+      updated_at_ms: nowMs - 12_000,
+      has_human_override: false,
+      active_leases: {},
+    };
+    const plannerTask = {
+      repo,
+      number: 90,
+      kind: 'issue',
+      title: 'Stalled active-pane planner item',
+      html_url: `https://github.com/${repo}/issues/90`,
+      stage: 'stage:plan',
+      priority: 'P2',
+      labels: ['stage:plan', 'P2'],
+      updated_at_ms: nowMs - 15_000,
       has_human_override: false,
       active_leases: {},
     };
@@ -5320,7 +5374,93 @@ test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses e
             liveness: 'stalled',
             isStalled: true,
             lastActiveAt: 0,
-            progress: ui.StatusLib.computeTaskPipelineProgress(task),
+            progress: ui.StatusLib.computeTaskPipelineProgress(sensorTask),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: controlSub.id,
+        repo,
+        unit: 'Control',
+        name: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        enabled: true,
+        model: 'pro',
+        conversationId: 'conv-control-bound',
+        maxConcurrent: 1,
+        status: 'stalled',
+        isStalled: true,
+        stalledCount: 1,
+        busyCount: 0,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 89,
+            kind: 'issue',
+            title: 'Stalled per-role control item',
+            htmlUrl: `https://github.com/${repo}/issues/89`,
+            stage: 'stage:control',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Control',
+            memberId: '', // omit memberId to verify per-role uses subscriptionId without ephemeral: prefix
+            conversationId: 'conv-control-bound',
+            acquiredAt: nowMs - 600_000,
+            expiresAt: nowMs + 1_800_000,
+            liveness: 'stalled',
+            isStalled: true,
+            lastActiveAt: 0,
+            progress: ui.StatusLib.computeTaskPipelineProgress(controlTask),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: plannerSub.id,
+        repo,
+        unit: 'Planner',
+        name: 'Planner',
+        role: 'planner',
+        routeMode: 'active-pane',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'stalled',
+        isStalled: true,
+        stalledCount: 1,
+        busyCount: 0,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 90,
+            kind: 'issue',
+            title: 'Stalled active-pane planner item',
+            htmlUrl: `https://github.com/${repo}/issues/90`,
+            stage: 'stage:plan',
+            priority: 'P2',
+            slot: 'default',
+            unit: 'Planner',
+            memberId: '', // omit memberId to verify active-pane falls back to empty string
+            conversationId: '',
+            acquiredAt: nowMs - 600_000,
+            expiresAt: nowMs + 1_800_000,
+            liveness: 'stalled',
+            isStalled: true,
+            lastActiveAt: 0,
+            progress: ui.StatusLib.computeTaskPipelineProgress(plannerTask),
           },
         ],
         pendingTasks: [],
@@ -5334,8 +5474,8 @@ test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses e
       (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
       {
         repo,
-        tasks: [task],
-        subscriptions: [sensorSub],
+        tasks: [sensorTask, controlTask, plannerTask],
+        subscriptions: [sensorSub, controlSub, plannerSub],
         agentStates,
         onInspectTask: () => {},
         onReleaseSlot: (args) => releasedCalls.push(args),
@@ -5343,26 +5483,43 @@ test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses e
       }
     );
 
-    // 1. Stalled notice truncated span exposes full text in title attribute
+    // 1. Stalled notice truncated span uses Radix Tooltip trigger & TooltipContent without duplicate native title
     const stalledNotice = mounted.findAll(
       (el) => el.props?.['data-stalled-notice'] === 'true'
     )[0];
     assert.ok(stalledNotice, 'Must render stalled notice banner');
     const truncatedSpan = mounted.findAll(
-      (el) => el.tag === 'span' && typeof el.props?.className === 'string' && el.props.className.includes('truncate') && typeof el.props?.title === 'string' && el.props.title.includes('持有租约但会话已停滞'),
+      (el) =>
+        el.tag === 'span' &&
+        typeof el.props?.className === 'string' &&
+        el.props.className.includes('truncate') &&
+        typeof el.props?.['aria-label'] === 'string' &&
+        el.props['aria-label'].includes('持有租约但会话已停滞'),
       stalledNotice
     )[0];
-    assert.ok(truncatedSpan, 'Truncated stalled notice span must carry full title attribute');
-    assert.match(truncatedSpan.props.title, /持有租约但会话已停滞 \| 请核查或释放占用/);
-
-    // 2. Non-pooled role fallback memberId must use ephemeral:<subscriptionId>
-    const releaseBtn = mounted.findAll(
-      (el) => el.tag === 'button' && mounted.textOf(el).includes('释放占用')
+    assert.ok(truncatedSpan, 'Truncated stalled notice span must expose full text via aria-label');
+    assert.match(truncatedSpan.props['aria-label'], /持有租约但会话已停滞 \| 请核查或释放占用/);
+    assert.equal(truncatedSpan.props.title, undefined, 'Must not set native title alongside Radix Tooltip');
+    assert.equal(truncatedSpan.props['data-stub-trigger'], '1', 'Radix TooltipTrigger must wrap truncated span');
+    const tooltipContent = mounted.findAll(
+      (el) => el.props?.['data-stub-content'] === '1' && mounted.textOf(el).includes('持有租约但会话已停滞'),
+      stalledNotice
     )[0];
-    assert.ok(releaseBtn);
-    mounted.clickElement(releaseBtn);
+    assert.ok(tooltipContent, 'Must render TooltipContent with full stalled notice text');
+    assert.match(mounted.textOf(tooltipContent), /持有租约但会话已停滞 \| 请核查或释放占用/);
+
+    // 2. Fallback memberId matches pool-scheduler.mjs per routeMode
+    const releaseBtns = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('释放占用')
+    );
+    assert.equal(releaseBtns.length, 3, 'Must render 释放占用 button for all three stalled cards');
+    for (const btn of releaseBtns) {
+      mounted.clickElement(btn);
+    }
     assert.deepEqual(releasedCalls, [
       { repo, number: 88, memberId: `ephemeral:${sensorSub.id}`, slot: 'default' },
+      { repo, number: 89, memberId: controlSub.id, slot: 'default' },
+      { repo, number: 90, memberId: '', slot: 'default' },
     ]);
 
     mounted.unmount();

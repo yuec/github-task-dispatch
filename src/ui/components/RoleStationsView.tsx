@@ -233,6 +233,13 @@ function PipelineProgressBar({
   );
 }
 
+function resolveFallbackMemberId(agent: AgentRoleState, task?: AgentActiveTask): string {
+  if (agent.routeMode === 'pool') return task?.memberId || '';
+  if (agent.routeMode === 'ephemeral') return `ephemeral:${agent.subscriptionId}`;
+  if (agent.routeMode === 'per-role') return agent.subscriptionId;
+  return '';
+}
+
 function ActiveWorkstationCard({
   repo,
   role,
@@ -369,7 +376,7 @@ function ActiveWorkstationCard({
                 <TooltipTrigger asChild>
                   <span
                     tabIndex={0}
-                    title={stalledNoticeText}
+                    aria-label={stalledNoticeText}
                     className="min-w-0 truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {stalledNoticeText}
@@ -913,7 +920,7 @@ export function RoleStationsView({
                   repo={repo}
                   role={agent.role}
                   busy
-                  memberId={agent.routeMode === 'pool' ? task.memberId : `ephemeral:${agent.subscriptionId}`}
+                  memberId={resolveFallbackMemberId(agent, task)}
                   owner={agent.memberStates.find(member => member.memberId === task.memberId)?.unit
                     || task.unit || agent.name || agent.unit}
                   activeTask={task}
@@ -998,7 +1005,7 @@ export function RoleStationsView({
                       repo={repo}
                       role={agent.role}
                       model={agent.model}
-                      memberId={`ephemeral:${agent.subscriptionId}`}
+                      memberId={resolveFallbackMemberId(agent, at)}
                       activeTask={at}
                       matchedTask={taskByNumber.get(Number(at.number))}
                       busy={isBusy}
@@ -1014,7 +1021,7 @@ export function RoleStationsView({
                     repo={repo}
                     role={agent.role}
                     model={agent.model}
-                    memberId={`ephemeral:${agent.subscriptionId}`}
+                    memberId={resolveFallbackMemberId(agent)}
                     busy={isBusy}
                     stalled={isStalled}
                     onOpenActivity={onOpenActivity}
