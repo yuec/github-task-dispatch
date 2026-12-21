@@ -206,3 +206,65 @@ test('db.deleteRepoData purges all cached tables & active_pane_owners for delete
     cleanup();
   }
 });
+
+test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain acyclic and clean', async () => {
+  const dbMod = await import('../src/shared/db.mjs');
+  for (const key of [
+    'DispatchDb',
+    'getSharedDb',
+    'closeSharedDb',
+    'SCHEMA_MIGRATIONS',
+    'LATEST_SCHEMA_VERSION',
+    'runSchemaMigrations',
+    'PANE_OWNER_TTL_MS',
+    'PANE_CLAIM_TTL_MS',
+    'readUserVersion',
+    'ensureColumn',
+  ]) {
+    assert.ok(key in dbMod, `src/shared/db.mjs must export ${key}`);
+  }
+  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 5);
+  assert.equal(dbMod.PANE_OWNER_TTL_MS, 90_000);
+  assert.equal(dbMod.PANE_CLAIM_TTL_MS, 60_000);
+
+  // Verify expected modular files exist, have no circular imports among src/shared/db/*, and pass hygiene checks
+  const dbDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../src/shared/db');
+  const expectedFiles = [
+    'schema.mjs',
+    'migrations.mjs',
+    'coordination.mjs',
+    'layer1-repos.mjs',
+    'layer2-subscriptions.mjs',
+    'channels.mjs',
+  ];
+  const graph = new Map();
+  for (const file of expectedFiles) {
+    const content = fs.readFileSync(path.join(dbDir, file), 'utf8');
+    assert.equal(content.includes('\u00B7'), false, `${file} must not contain U+00B7`);
+    assert.equal(/(xoxb|xapp|xoxe-1)-[0-9]{6,}/.test(content), false, `${file} must not contain Slack tokens`);
+    assert.equal(/\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/.test(content), false, `${file} must not contain GitHub tokens`);
+    const deps = [];
+    for (const m of content.matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+      deps.push(m[1]);
+    }
+    graph.set(file, deps);
+  }
+
+  // DFS cycle detection across src/shared/db/*.mjs
+  const visiting = new Set();
+  const visited = new Set();
+  function hasCycle(node) {
+    if (visiting.has(node)) return true;
+    if (visited.has(node)) return false;
+    visiting.add(node);
+    for (const dep of graph.get(node) || []) {
+      if (hasCycle(dep)) return true;
+    }
+    visiting.delete(node);
+    visited.add(node);
+    return false;
+  }
+  for (const file of expectedFiles) {
+    assert.equal(hasCycle(file), false, `src/shared/db/${file} must not participate in a dependency cycle`);
+  }
+});
