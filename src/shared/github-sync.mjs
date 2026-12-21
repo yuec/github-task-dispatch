@@ -3,9 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { normalizeRepoSlug } from './config.mjs';
+import { loadConfig, normalizeRepoSlug } from './config.mjs';
 import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
-import { resolveGhBin } from './paths.mjs';
+import {
+  buildIsolatedGhEnv,
+  createSanitizedGithubError,
+  extractGithubEnvCredentials,
+  redactGithubSecrets,
+  resolveGithubAccountEnv,
+  sanitizeGithubErrorMessage,
+} from './github-accounts.mjs';
+import { getConfigPath, resolveGhBin } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
 const GH_READ_INTERRUPTED =
@@ -62,28 +70,172 @@ export function parseGhApiHttpOutput(rawOutput = '') {
   return { status, etag, data, rawBody: bodyText };
 }
 
-async function runGh(args, { execFn = execFileAsync, timeout = 25_000 } = {}) {
+export const GH_AUTH_CACHE_KV_KEY = 'gh_auth_cache_by_account';
+
+export function getGhAuthCacheKey(accountId = '') {
+  return String(accountId || '').trim() || 'default';
+}
+
+export function getGhAuthCacheEntry(db, accountId = '') {
+  if (!db || typeof db.getKv !== 'function') return null;
+  const store = db.getKv(GH_AUTH_CACHE_KV_KEY, null);
+  if (!store || typeof store !== 'object' || Array.isArray(store)) return null;
+  const key = getGhAuthCacheKey(accountId);
+  const entry = store[key];
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+export function setGhAuthCacheEntry(db, accountId = '', record = null, nowMs = Date.now()) {
+  if (!db || typeof db.getKv !== 'function' || typeof db.setKv !== 'function') return null;
+  const rawStore = db.getKv(GH_AUTH_CACHE_KV_KEY, {});
+  const store =
+    rawStore && typeof rawStore === 'object' && !Array.isArray(rawStore) ? { ...rawStore } : {};
+  const key = getGhAuthCacheKey(accountId);
+  if (record === null) {
+    delete store[key];
+  } else {
+    store[key] = record;
+  }
+  db.setKv(GH_AUTH_CACHE_KV_KEY, store, nowMs);
+  return record;
+}
+
+function pickGhAuthOpts(opts = {}) {
+  return {
+    ...(opts.accountId ? { accountId: opts.accountId } : {}),
+    ...(opts.resolvedEnv ? { resolvedEnv: opts.resolvedEnv } : {}),
+    ...(opts.cfg ? { cfg: opts.cfg } : {}),
+    ...(opts.configPath ? { configPath: opts.configPath } : {}),
+    ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}),
+  };
+}
+
+export async function runGh(
+  args,
+  {
+    execFn = execFileAsync,
+    timeout = 25_000,
+    accountId = '',
+    resolvedEnv = null,
+    cfg = null,
+    configPath = '',
+    secretsPath = '',
+  } = {}
+) {
   const ghBin = resolveGhBin();
   const runner = typeof execFn === 'function' ? execFn : execFileAsync;
-  return runner(ghBin, args, { encoding: 'utf8', timeout, maxBuffer: 25 * 1024 * 1024 });
+  const cleanAccountId = String(accountId || '').trim();
+  const hasExplicitResolvedEnv = resolvedEnv !== null && resolvedEnv !== undefined;
+
+  let effectiveCredentials = null;
+  if (hasExplicitResolvedEnv) {
+    effectiveCredentials = extractGithubEnvCredentials(resolvedEnv, {
+      accountId: cleanAccountId,
+    });
+  } else if (cleanAccountId) {
+    const effectiveCfg = cfg || loadConfig(configPath || getConfigPath());
+    const resolved = await resolveGithubAccountEnv(effectiveCfg, cleanAccountId, {
+      secretsPath,
+      execFn: runner,
+      timeout,
+    });
+    effectiveCredentials = extractGithubEnvCredentials(resolved.env, {
+      accountId: cleanAccountId,
+    });
+  }
+
+  const execOptions = {
+    encoding: 'utf8',
+    timeout,
+    maxBuffer: 25 * 1024 * 1024,
+  };
+
+  if (effectiveCredentials) {
+    execOptions.env = buildIsolatedGhEnv({
+      token: effectiveCredentials.token,
+      host: effectiveCredentials.host,
+    });
+  }
+
+  try {
+    return await runner(ghBin, args, execOptions);
+  } catch (err) {
+    if (effectiveCredentials || cleanAccountId) {
+      const knownSecrets = effectiveCredentials?.knownSecrets || [];
+      const stderrOrMsg = String(err?.stderr || err?.message || '');
+      const stdoutStatus401 = /^HTTP\/\S+\s+401\b/im.test(String(err?.stdout || ''));
+      if (
+        stdoutStatus401 ||
+        /HTTP 401|bad credentials|gh auth login|not (?:logged in|authenticated)|token.*expired|invalid.*token/i.test(
+          stderrOrMsg
+        )
+      ) {
+        throw createSanitizedGithubError(
+          `GitHub account "${cleanAccountId || 'scoped'}" authentication failed (401); token missing, expired, or invalid`,
+          {
+            code: 'github_account_auth_failed',
+            accountId: cleanAccountId,
+            status: 401,
+            knownSecrets,
+          }
+        );
+      }
+      if (knownSecrets.length > 0) {
+        const safeErr = createSanitizedGithubError(
+          sanitizeGithubErrorMessage(err, { knownSecrets }),
+          {
+            code: err?.code || 'github_command_failed',
+            accountId: cleanAccountId,
+            status: err?.status || 0,
+            knownSecrets,
+          }
+        );
+        if (err?.killed) safeErr.killed = true;
+        if (err?.stdout) safeErr.stdout = redactGithubSecrets(err.stdout, { knownSecrets });
+        if (err?.stderr) safeErr.stderr = redactGithubSecrets(err.stderr, { knownSecrets });
+        throw safeErr;
+      }
+    }
+    throw err;
+  }
 }
 
 // Only retry the two read-only account lookups. Keep the original total time budget.
-async function readGhAccountApi(endpoint, execFn, timeout) {
+async function readGhAccountApi(endpoint, execFn, timeout, ghOpts = {}) {
+  const cleanAccountId = String(ghOpts?.accountId || '').trim();
+  const hasScopedAuth = Boolean(cleanAccountId || ghOpts?.resolvedEnv);
   const deadline = Date.now() + timeout;
   for (let attempt = 0; ; attempt++) {
     try {
       const { stdout } = await runGh(['api', endpoint], {
+        ...ghOpts,
         execFn,
         timeout: Math.max(1, deadline - Date.now()),
       });
       return JSON.parse(stdout);
     } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
       // execFile errors can include the entire command, local paths and URLs.
       const detail = String(err?.stderr || err?.message || '');
       if (err?.code === 'ENOENT') throw new Error('找不到 GitHub CLI，请先安装 gh。');
       if (/rate limit|HTTP 429/i.test(detail)) throw new Error('GitHub 请求已达上限，请稍后重试。');
       if (/HTTP 401|bad credentials|gh auth login|not (?:logged in|authenticated)/i.test(detail)) {
+        if (hasScopedAuth) {
+          throw createSanitizedGithubError(
+            `GitHub account "${cleanAccountId || 'scoped'}" authentication failed (401); check or update credentials`,
+            {
+              code: 'github_account_auth_failed',
+              accountId: cleanAccountId,
+              status: 401,
+              knownSecrets: [
+                ghOpts?.resolvedEnv?.GH_TOKEN,
+                ghOpts?.resolvedEnv?.GH_ENTERPRISE_TOKEN,
+              ].filter(Boolean),
+            }
+          );
+        }
         throw new Error('请在终端运行 gh auth login 登录 GitHub。');
       }
       if (/HTTP 403|forbidden/i.test(detail)) throw new Error('GitHub 拒绝了请求，请检查账号权限。');
@@ -99,32 +251,102 @@ async function readGhAccountApi(endpoint, execFn, timeout) {
   }
 }
 
-export async function checkGhAuth({ execFn = execFileAsync } = {}) {
+export async function checkGhAuth({
+  execFn = execFileAsync,
+  accountId = '',
+  resolvedEnv = null,
+  cfg = null,
+  configPath = '',
+  secretsPath = '',
+  db = null,
+  nowMs = Date.now(),
+  ttlMs = 5 * 60_000,
+  force = false,
+} = {}) {
+  const cleanAccountId = String(accountId || '').trim();
+  const cacheKey = getGhAuthCacheKey(cleanAccountId);
+
+  if (db && !force) {
+    const cached = getGhAuthCacheEntry(db, cacheKey);
+    if (cached && cached.ok && Number(cached.checkedAt || 0) + ttlMs > nowMs) {
+      return cached;
+    }
+  }
+
   try {
-    const user = await readGhAccountApi('user', execFn, 10_000);
-    return {
+    const effectiveCfg =
+      cleanAccountId && !resolvedEnv ? cfg || loadConfig(configPath || getConfigPath()) : cfg;
+    const configuredAccount =
+      cleanAccountId && effectiveCfg
+        ? (effectiveCfg.githubAccounts || []).find((a) => a && a.id === cleanAccountId) || null
+        : null;
+
+    const user = await readGhAccountApi('user', execFn, 10_000, {
+      accountId: cleanAccountId,
+      resolvedEnv,
+      cfg: effectiveCfg,
+      configPath,
+      secretsPath,
+    });
+    const login = String(user?.login || '').trim();
+    const name = String(user?.name || '').trim();
+
+    if (cleanAccountId && !login) {
+      throw createSanitizedGithubError(
+        `GitHub account "${cleanAccountId}" GET /user response did not include login`,
+        { code: 'github_account_auth_failed', accountId: cleanAccountId }
+      );
+    }
+
+    if (
+      cleanAccountId &&
+      configuredAccount?.login &&
+      configuredAccount.login.toLowerCase() !== login.toLowerCase()
+    ) {
+      throw createSanitizedGithubError(
+        `GitHub account "${cleanAccountId}" login mismatch: expected @${configuredAccount.login}, got @${login}`,
+        { code: 'github_account_auth_failed', accountId: cleanAccountId }
+      );
+    }
+
+    const result = {
       ok: true,
-      login: String(user?.login || '').trim(),
-      name: String(user?.name || '').trim(),
+      login,
+      name,
       error: '',
+      ...(cleanAccountId ? { accountId: cleanAccountId } : {}),
     };
+    if (db) {
+      const record = { ...result, accountId: cleanAccountId, checkedAt: nowMs };
+      setGhAuthCacheEntry(db, cacheKey, record, nowMs);
+      return record;
+    }
+    return result;
   } catch (err) {
-    return {
+    const result = {
       ok: false,
       login: '',
       name: '',
       error: err.message,
+      ...(err?.code ? { code: err.code } : {}),
+      ...(cleanAccountId ? { accountId: cleanAccountId } : {}),
     };
+    if (db) {
+      const record = { ...result, accountId: cleanAccountId, checkedAt: nowMs };
+      setGhAuthCacheEntry(db, cacheKey, record, nowMs);
+      return record;
+    }
+    return result;
   }
 }
 
-async function ghApiWithEtag(endpoint, etag = '', { execFn = execFileAsync } = {}) {
+async function ghApiWithEtag(endpoint, etag = '', { execFn = execFileAsync, ...ghOpts } = {}) {
   const args = ['api', '-i', endpoint];
   if (etag) {
     args.push('-H', `If-None-Match: ${etag}`);
   }
   try {
-    const { stdout } = await runGh(args, { execFn });
+    const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
     return parseGhApiHttpOutput(stdout);
   } catch (err) {
     const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
@@ -253,7 +475,7 @@ function updateRepoDependencyWarning(db, repo, warning, nowMs = Date.now()) {
 export async function fetchIssueBlockedBy(
   repo,
   number,
-  { execFn = execFileAsync, maxPages = 10 } = {}
+  { execFn = execFileAsync, maxPages = 10, ...ghOpts } = {}
 ) {
   const num = Number(number);
   if (!repo || !Number.isInteger(num) || num <= 0) {
@@ -268,9 +490,12 @@ export async function fetchIssueBlockedBy(
       res = await ghApiWithEtag(
         `/repos/${repo}/issues/${num}/dependencies/blocked_by?per_page=100&page=${page}`,
         '',
-        { execFn }
+        { execFn, ...pickGhAuthOpts(ghOpts) }
       );
     } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
       const failure = classifyDependencyApiFailure(err);
       return { ok: false, degraded: true, ...failure, items: [] };
     }
@@ -309,9 +534,9 @@ export async function syncIssueDependencies(
   db,
   repo,
   number,
-  { nowMs = Date.now(), execFn = execFileAsync } = {}
+  { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const res = await fetchIssueBlockedBy(repo, number, { execFn });
+  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...pickGhAuthOpts(ghOpts) });
   if (!res.ok) {
     console.warn(`[github-sync] ${repo}#${number}: ${res.warning}`);
     return res;
@@ -324,14 +549,15 @@ export async function syncItemDetails(
   db,
   repo,
   rawItem,
-  { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false } = {}
+  { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false, ...ghOpts } = {}
 ) {
+  const authOpts = pickGhAuthOpts(ghOpts);
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
   const commentsRes = await ghApiWithEtag(
     `/repos/${repo}/issues/${number}/comments?per_page=100&page=1`,
     '',
-    { execFn }
+    { execFn, ...authOpts }
   );
   let allComments = Array.isArray(commentsRes.data) ? [...commentsRes.data] : [];
   let reachedCommentsEnd = allComments.length < 100;
@@ -339,7 +565,7 @@ export async function syncItemDetails(
     const nextRes = await ghApiWithEtag(
       `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`,
       '',
-      { execFn }
+      { execFn, ...authOpts }
     );
     const batch = Array.isArray(nextRes.data) ? nextRes.data : [];
     allComments = allComments.concat(batch);
@@ -354,10 +580,13 @@ export async function syncItemDetails(
       const reviewsRes = await ghApiWithEtag(
         `/repos/${repo}/pulls/${number}/reviews?per_page=50`,
         '',
-        { execFn }
+        { execFn, ...authOpts }
       );
       events.push(...mapReviewsToEvents(reviewsRes.data || []));
-    } catch {
+    } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
       // PR reviews fetch failure must not block item sync
     }
   }
@@ -399,7 +628,7 @@ export async function syncItemDetails(
 
   let dependencySync = null;
   if (syncDependencies && kind === 'issue') {
-    dependencySync = await syncIssueDependencies(db, repo, number, { nowMs, execFn });
+    dependencySync = await syncIssueDependencies(db, repo, number, { nowMs, execFn, ...authOpts });
   }
 
   return { item: saved, events: allEvents, signals, ...(dependencySync ? { dependencySync } : {}) };
@@ -408,8 +637,9 @@ export async function syncItemDetails(
 export async function syncRepo(
   db,
   repoConfig,
-  { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false, skipDetails = false } = {}
+  { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false, skipDetails = false, ...ghOpts } = {}
 ) {
+  const authOpts = pickGhAuthOpts(ghOpts);
   const repo = repoConfig.repo;
   const syncState = db.getRepoSyncState(repo);
   const etagToSend = forceFull ? '' : syncState.etag || '';
@@ -418,7 +648,7 @@ export async function syncRepo(
     const res = await ghApiWithEtag(
       `/repos/${repo}/issues?state=open&per_page=100&sort=updated&direction=desc`,
       etagToSend,
-      { execFn }
+      { execFn, ...authOpts }
     );
 
     if (res.status === 304) {
@@ -457,7 +687,7 @@ export async function syncRepo(
       const nextPage = await ghApiWithEtag(
         `/repos/${repo}/issues?state=open&per_page=100&sort=updated&direction=desc&page=${page}`,
         '',
-        { execFn }
+        { execFn, ...authOpts }
       );
       const batch = Array.isArray(nextPage.data) ? nextPage.data : [];
       remoteItems = remoteItems.concat(batch);
@@ -523,7 +753,7 @@ export async function syncRepo(
       const workers = Array.from({ length: Math.min(8, detailQueue.length) }, async () => {
         while (nextIdx < detailQueue.length) {
           const raw = detailQueue[nextIdx++];
-          await syncItemDetails(db, repo, raw, { nowMs, execFn });
+          await syncItemDetails(db, repo, raw, { nowMs, execFn, ...authOpts });
           detailFetched++;
         }
       });
@@ -543,7 +773,7 @@ export async function syncRepo(
         const depWorkers = Array.from({ length: Math.min(8, openIssueNumbers.length) }, async () => {
           while (depIdx < openIssueNumbers.length && !stopFeatureUnsupported) {
             const num = openIssueNumbers[depIdx++];
-            const depRes = await syncIssueDependencies(db, repo, num, { nowMs, execFn });
+            const depRes = await syncIssueDependencies(db, repo, num, { nowMs, execFn, ...authOpts });
             if (depRes.ok) {
               depSuccessCount++;
             } else {
@@ -573,7 +803,7 @@ export async function syncRepo(
         if (seenOpenNumbers.has(Number(item.number))) continue;
         if (!skipDetails) {
           try {
-            await syncSingleTask(db, repo, item.number, { nowMs, execFn });
+            await syncSingleTask(db, repo, item.number, { nowMs, execFn, ...authOpts });
             detailFetched++;
           } catch (err) {
             const errMsg = String(err?.stderr || err?.message || err || 'unknown error').trim();
@@ -631,14 +861,16 @@ export async function syncSingleTask(
   db,
   repo,
   number,
-  { nowMs = Date.now(), execFn = execFileAsync } = {}
+  { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const { stdout } = await runGh([`api`, `/repos/${repo}/issues/${Number(number)}`], { execFn });
+  const authOpts = pickGhAuthOpts(ghOpts);
+  const { stdout } = await runGh([`api`, `/repos/${repo}/issues/${Number(number)}`], { execFn, ...authOpts });
   const raw = JSON.parse(stdout);
   const res = await syncItemDetails(db, repo, raw, {
     nowMs,
     execFn,
     syncDependencies: true,
+    ...authOpts,
   });
   if (res.dependencySync) {
     updateRepoDependencyWarning(
@@ -651,14 +883,14 @@ export async function syncSingleTask(
   return res;
 }
 
-export async function postGitHubComment(repo, number, body, { execFn = execFileAsync } = {}) {
+export async function postGitHubComment(repo, number, body, { execFn = execFileAsync, ...ghOpts } = {}) {
   const cleanBody = String(body || '').trim();
   if (!cleanBody) {
     throw new Error('Comment body cannot be empty');
   }
   const { stdout } = await runGh(
     ['api', '-X', 'POST', `/repos/${repo}/issues/${Number(number)}/comments`, '-f', `body=${cleanBody}`],
-    { execFn }
+    { execFn, ...pickGhAuthOpts(ghOpts) }
   );
   return JSON.parse(stdout);
 }
@@ -666,12 +898,12 @@ export async function postGitHubComment(repo, number, body, { execFn = execFileA
 export async function fetchRemoteFactoryConfig(
   repo,
   factoryConfigPath = 'factory/config.json',
-  { execFn = execFileAsync } = {}
+  { execFn = execFileAsync, ...ghOpts } = {}
 ) {
   try {
     const { stdout } = await runGh(
       ['api', `/repos/${repo}/contents/${factoryConfigPath}`, '-H', 'Accept: application/vnd.github.raw'],
-      { execFn }
+      { execFn, ...pickGhAuthOpts(ghOpts) }
     );
     return JSON.parse(stdout);
   } catch (err) {
@@ -687,12 +919,13 @@ export async function fetchRemoteFactoryConfig(
   }
 }
 
-export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync } = {}) {
+export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync, ...ghOpts } = {}) {
   const perPage = Math.max(1, Math.min(100, Number(limit) || 40));
   const raw = await readGhAccountApi(
     `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`,
     execFn,
-    25_000
+    25_000,
+    pickGhAuthOpts(ghOpts)
   );
   if (!Array.isArray(raw)) return [];
   return raw.map((r) => ({
@@ -706,16 +939,17 @@ export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync }
 /**
  * List existing GitHub labels on a repository (up to 500 labels, deduplicated case-insensitively).
  */
-export async function listRepoLabels(repo, { execFn = execFileAsync } = {}) {
+export async function listRepoLabels(repo, { execFn = execFileAsync, ...ghOpts } = {}) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
+  const authOpts = pickGhAuthOpts(ghOpts);
   const byLower = new Map();
   for (let page = 1; page <= 5; page++) {
     const { stdout } = await runGh(
       ['api', `/repos/${slug}/labels?per_page=100&page=${page}`],
-      { execFn, timeout: 15_000 }
+      { execFn, timeout: 15_000, ...authOpts }
     );
     const items = JSON.parse(stdout);
     if (!Array.isArray(items) || items.length === 0) break;
@@ -741,14 +975,14 @@ export async function listRepoLabels(repo, { execFn = execFileAsync } = {}) {
 export async function fetchRemoteFactoryConfigMeta(
   repo,
   factoryConfigPath = 'factory/config.json',
-  { execFn = execFileAsync } = {}
+  { execFn = execFileAsync, ...ghOpts } = {}
 ) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) return null;
   try {
     const { stdout } = await runGh(
       ['api', `/repos/${slug}/contents/${factoryConfigPath}`],
-      { execFn, timeout: 15_000 }
+      { execFn, timeout: 15_000, ...pickGhAuthOpts(ghOpts) }
     );
     const data = JSON.parse(stdout);
     const sha = String(data?.sha || '').trim();
@@ -872,21 +1106,22 @@ function parseJsonOrHttpOutput(stdout = '') {
 export async function fetchIssueSnapshot(
   repo,
   number,
-  { execFn = execFileAsync, maxCommentPages = 10 } = {}
+  { execFn = execFileAsync, maxCommentPages = 10, ...ghOpts } = {}
 ) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   if (!slug || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid repo or issue number: ${repo}#${number}`);
   }
-  const { stdout: issueStdout } = await runGh(['api', `/repos/${slug}/issues/${num}`], { execFn });
+  const authOpts = pickGhAuthOpts(ghOpts);
+  const { stdout: issueStdout } = await runGh(['api', `/repos/${slug}/issues/${num}`], { execFn, ...authOpts });
   const rawIssue = parseJsonOrHttpOutput(issueStdout);
 
   let allComments = [];
   for (let page = 1; page <= maxCommentPages; page += 1) {
     const { stdout: commentsStdout } = await runGh(
       ['api', `/repos/${slug}/issues/${num}/comments?per_page=100&page=${page}`],
-      { execFn }
+      { execFn, ...authOpts }
     );
     const batch = parseJsonOrHttpOutput(commentsStdout);
     if (!Array.isArray(batch) || batch.length === 0) break;
@@ -900,7 +1135,7 @@ export async function fetchIssueSnapshot(
   };
 }
 
-export async function addIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync } = {}) {
+export async function addIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync, ...ghOpts } = {}) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   const logins = (Array.isArray(assignees) ? assignees : [assignees])
@@ -913,11 +1148,11 @@ export async function addIssueAssignees(repo, number, assignees = [], { execFn =
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn });
+  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
   return parseJsonOrHttpOutput(stdout);
 }
 
-export async function removeIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync } = {}) {
+export async function removeIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync, ...ghOpts } = {}) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   const logins = (Array.isArray(assignees) ? assignees : [assignees])
@@ -930,6 +1165,6 @@ export async function removeIssueAssignees(repo, number, assignees = [], { execF
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn });
+  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
   return parseJsonOrHttpOutput(stdout);
 }

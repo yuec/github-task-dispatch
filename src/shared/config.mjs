@@ -5,6 +5,65 @@ import { getConfigPath } from './paths.mjs';
 
 export const ROUTE_MODES = ['pool', 'per-role', 'ephemeral', 'active-pane', 'notify-only'];
 export const ROLES = ['control', 'planner', 'sensor', 'worker', 'judge', 'custom'];
+export const GITHUB_ACCOUNT_SOURCES = ['gh-cli', 'token'];
+
+export function normalizeGithubAccountId(raw = '') {
+  return String(raw ?? '').trim();
+}
+
+export function normalizeGithubHost(raw = '') {
+  let host = String(raw ?? '').trim().toLowerCase();
+  if (!host) return 'github.com';
+  host = host.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  if (!host) return '';
+  const match = host.match(/^([^:]+)(?::(\d+))?$/);
+  if (!match) return '';
+  const hostname = match[1];
+  const portStr = match[2];
+  if (portStr !== undefined) {
+    const port = Number(portStr);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+  }
+  if (hostname.length > 253) return '';
+  const labels = hostname.split('.');
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      return '';
+    }
+  }
+  return host;
+}
+
+export function normalizeGithubLogin(raw = '') {
+  const login = String(raw ?? '').trim().replace(/^@+/, '');
+  if (!login) return '';
+  if (login.startsWith('-') || /\s/.test(login)) return '';
+  return login;
+}
+
+export function normalizeGithubAccountConfig(raw = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const id = normalizeGithubAccountId(raw.id);
+  const source = String(raw.source || '').trim().toLowerCase();
+  if (!id || !GITHUB_ACCOUNT_SOURCES.includes(source)) return null;
+  const host = normalizeGithubHost(raw.host);
+  if (!host) return null;
+  const rawLogin = String(raw.login || '').trim().replace(/^@+/, '');
+  const login = rawLogin ? normalizeGithubLogin(rawLogin) : '';
+  if (rawLogin && !login) return null;
+  const defaultLabel = login ? (host !== 'github.com' ? `${login}@${host}` : login) : id;
+  const label = String(raw.label || '').trim() || defaultLabel;
+  const now = Date.now();
+  return {
+    id,
+    label,
+    login,
+    host,
+    source,
+    createdAt: Number(raw.createdAt) || now,
+    updatedAt: Number(raw.updatedAt) || now,
+  };
+}
 
 export function normalizeRepoSlug(raw) {
   let s = String(raw || '').trim();
@@ -83,6 +142,7 @@ export function normalizePoolMember(raw = {}, idx = 0) {
     capabilities: normalizeStringArray(raw.capabilities),
     maxConcurrent: Math.max(1, Math.min(10, Number(raw.maxConcurrent) || 1)),
     enabled: raw.enabled !== false,
+    githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
   };
 }
 
@@ -202,6 +262,7 @@ export function normalizeRepoConfig(raw = {}) {
     ...(typeof raw.strictPriorityBarrier === 'boolean'
       ? { strictPriorityBarrier: raw.strictPriorityBarrier }
       : {}),
+    githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
     githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
@@ -240,6 +301,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
     rules: normalizeSubscriptionRules(raw.rules),
     poolMembers,
     humanChannel: normalizeHumanChannelConfig(raw.humanChannel),
+    githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
   };
 }
 
@@ -266,6 +328,7 @@ export function createDefaultConfig() {
     defaultOccupancyTtlMin: 45,
     repos: [],
     subscriptions: [],
+    githubAccounts: [],
     channelAccounts: [],
     channelFactoryMeta: normalizeChannelFactoryMeta(),
   };
@@ -289,6 +352,15 @@ export function normalizeConfig(raw = {}) {
     if (!norm || seenSubs.has(norm.id)) continue;
     seenSubs.add(norm.id);
     subscriptions.push(norm);
+  }
+
+  const githubAccounts = [];
+  const seenGithubAccounts = new Set();
+  for (const g of Array.isArray(raw.githubAccounts) ? raw.githubAccounts : []) {
+    const norm = normalizeGithubAccountConfig(g);
+    if (!norm || seenGithubAccounts.has(norm.id)) continue;
+    seenGithubAccounts.add(norm.id);
+    githubAccounts.push(norm);
   }
 
   const channelAccounts = [];
@@ -325,6 +397,7 @@ export function normalizeConfig(raw = {}) {
     ),
     repos,
     subscriptions,
+    githubAccounts,
     channelAccounts,
     channelFactoryMeta: normalizeChannelFactoryMeta(raw.channelFactoryMeta),
   };
@@ -1001,4 +1074,196 @@ export function removeChannelAccount(cfg, accountId) {
     }
   }
   return { config: next, removed };
+}
+
+export function collectGithubAccountBindings(cfg, accountId = '') {
+  const cleanId = normalizeGithubAccountId(accountId);
+  if (!cleanId) return [];
+  const bindings = [];
+  for (const r of cfg?.repos || []) {
+    if (normalizeGithubAccountId(r?.githubAccountId) === cleanId) {
+      bindings.push({
+        type: 'repo',
+        repo: r.repo,
+        id: r.id,
+        label: r.alias || r.repo,
+      });
+    }
+  }
+  for (const s of cfg?.subscriptions || []) {
+    if (normalizeGithubAccountId(s?.githubAccountId) === cleanId) {
+      bindings.push({
+        type: 'subscription',
+        repo: s.repo,
+        subscriptionId: s.id,
+        unit: s.unit,
+        label: `${s.repo} (${s.name || s.unit})`,
+      });
+    }
+    for (const m of s?.poolMembers || []) {
+      if (normalizeGithubAccountId(m?.githubAccountId) === cleanId) {
+        bindings.push({
+          type: 'member',
+          repo: s.repo,
+          subscriptionId: s.id,
+          memberId: m.memberId,
+          unit: m.unit,
+          label: `${s.repo} (${s.name || s.unit} / ${m.unit})`,
+        });
+      }
+    }
+  }
+  return bindings;
+}
+
+export function upsertGithubAccount(cfg, input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('Invalid GitHub account configuration');
+  }
+  const source = String(input.source || '').trim().toLowerCase();
+  if (!GITHUB_ACCOUNT_SOURCES.includes(source)) {
+    throw new Error(`Invalid GitHub account source: ${input.source || '(empty)'}`);
+  }
+  const host = normalizeGithubHost(input.host);
+  if (!host) {
+    throw new Error(`Invalid GitHub host: ${input.host}`);
+  }
+  const login = normalizeGithubLogin(input.login);
+  if (!login) {
+    throw new Error('Valid GitHub account login is required');
+  }
+  const requestedId = normalizeGithubAccountId(input.id);
+  const next = normalizeConfig(cfg);
+  let idx = requestedId ? next.githubAccounts.findIndex((a) => a.id === requestedId) : -1;
+  if (idx < 0 && !requestedId && source === 'gh-cli') {
+    idx = next.githubAccounts.findIndex(
+      (a) =>
+        a.source === 'gh-cli' &&
+        a.host === host &&
+        a.login.toLowerCase() === login.toLowerCase()
+    );
+  }
+  const now = Date.now();
+  const id =
+    idx >= 0
+      ? next.githubAccounts[idx].id
+      : requestedId || `ghacct:${crypto.randomUUID().slice(0, 8)}`;
+  const existing = idx >= 0 ? next.githubAccounts[idx] : null;
+  const account = normalizeGithubAccountConfig({
+    id,
+    label: input.label !== undefined ? input.label : existing?.label,
+    login,
+    host,
+    source,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+  });
+  if (!account) {
+    throw new Error('Invalid GitHub account configuration');
+  }
+  if (idx >= 0) {
+    next.githubAccounts[idx] = account;
+  } else {
+    next.githubAccounts.push(account);
+  }
+  return { config: next, account, created: idx < 0 };
+}
+
+export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
+  const id = normalizeGithubAccountId(accountId);
+  const next = normalizeConfig(cfg);
+  if (!id || !next.githubAccounts.some((a) => a.id === id)) {
+    return { config: next, removed: false, bindings: [] };
+  }
+  const bindings = collectGithubAccountBindings(next, id);
+  if (bindings.length > 0 && !unbind) {
+    const summary = bindings
+      .slice(0, 3)
+      .map((b) => b.label)
+      .join(', ');
+    const extra = bindings.length > 3 ? ` 等 ${bindings.length} 处` : '';
+    const err = new Error(
+      `GitHub 账号 ${id} 仍被绑定（${summary}${extra}），请先显式解绑后再删除。`
+    );
+    err.code = 'GITHUB_ACCOUNT_IN_USE';
+    err.accountId = id;
+    err.bindings = bindings;
+    throw err;
+  }
+  if (bindings.length > 0 && unbind) {
+    for (const r of next.repos) {
+      if (r.githubAccountId === id) r.githubAccountId = '';
+    }
+    for (const s of next.subscriptions) {
+      if (s.githubAccountId === id) s.githubAccountId = '';
+      for (const m of s.poolMembers || []) {
+        if (m.githubAccountId === id) m.githubAccountId = '';
+      }
+    }
+  }
+  next.githubAccounts = next.githubAccounts.filter((a) => a.id !== id);
+  return { config: next, removed: true, bindings };
+}
+
+/**
+ * Resolve the effective GitHub account for a given execution scope.
+ * Strict priority: poolMember.githubAccountId -> subscription.githubAccountId -> repo.githubAccountId -> null.
+ * Fails closed when an explicit githubAccountId does not exist in cfg.githubAccounts.
+ */
+export function resolveScopedGithubAccount(cfg, { repo = null, subscription = null, member = null } = {}) {
+  const subscriptions = Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : [];
+  const repos = Array.isArray(cfg?.repos) ? cfg.repos : [];
+  const accounts = Array.isArray(cfg?.githubAccounts) ? cfg.githubAccounts : [];
+
+  let subObj = null;
+  if (subscription && typeof subscription === 'object') {
+    subObj = subscription;
+  } else if (typeof subscription === 'string' && subscription.trim()) {
+    const subId = subscription.trim();
+    subObj = subscriptions.find((s) => s && s.id === subId) || null;
+  }
+
+  let memberObj = null;
+  if (member && typeof member === 'object') {
+    memberObj = member;
+  } else if (typeof member === 'string' && member.trim() && subObj) {
+    const target = member.trim();
+    memberObj =
+      (subObj.poolMembers || []).find(
+        (m) => m && (m.memberId === target || String(m.unit || '').toLowerCase() === target.toLowerCase())
+      ) || null;
+  }
+
+  let repoObj = null;
+  if (repo && typeof repo === 'object') {
+    repoObj = repo;
+  } else if (typeof repo === 'string' && repo.trim()) {
+    const key = repo.trim();
+    const slug = normalizeRepoSlug(key);
+    repoObj = repos.find((r) => r && (r.id === key || (slug && r.repo === slug) || r.repo === key)) || null;
+  } else if (!repo && subObj?.repo) {
+    const slug = normalizeRepoSlug(subObj.repo);
+    repoObj = repos.find((r) => r && r.repo === slug) || null;
+  }
+
+  const memberAccountId = normalizeGithubAccountId(memberObj?.githubAccountId);
+  const subAccountId = normalizeGithubAccountId(subObj?.githubAccountId);
+  const repoAccountId = normalizeGithubAccountId(repoObj?.githubAccountId);
+
+  const scopedAccountId = memberAccountId || subAccountId || repoAccountId || '';
+  if (!scopedAccountId) {
+    return null;
+  }
+
+  const account = accounts.find((a) => a && a.id === scopedAccountId) || null;
+  if (!account) {
+    const scope = memberAccountId ? 'member' : subAccountId ? 'subscription' : 'repo';
+    const err = new Error(`配置的 GitHub 账号 "${scopedAccountId}" 不存在或已删除`);
+    err.code = 'GITHUB_ACCOUNT_NOT_FOUND';
+    err.accountId = scopedAccountId;
+    err.scope = scope;
+    throw err;
+  }
+
+  return { ...account };
 }
