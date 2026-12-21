@@ -14,6 +14,11 @@ import {
   sendControlChannelMessage,
 } from './channels/index.mjs';
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
+import {
+  computeStrictPriorityBarrierRank,
+  evaluateRepoDagFromDb,
+  resolveStrictPriorityBarrier,
+} from './dag.mjs';
 import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
 import { syncRepoGithubProject } from './github-projects.mjs';
 import { checkGhAuth, postGitHubComment, syncRepo } from './github-sync.mjs';
@@ -22,6 +27,7 @@ import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   evaluateEventTriggers,
   evaluateLabelTransition,
+  getPriorityRank,
   matchesLabelCompoundRule,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
@@ -29,6 +35,7 @@ import {
 export { DEFAULT_LIVENESS_GRACE_MS };
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
+const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
 
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
   if (!multiSlot && (!slot || slot === 'default')) {
@@ -787,6 +794,211 @@ async function handleWatchdogRecovery(
   });
 }
 
+function isWorkCandidateForDagGate(cand) {
+  if (!cand || !cand.item || cand.item.kind === 'pr') return false;
+  return cand.subscription?.role === 'worker' || cand.signals?.stage === 'stage:work';
+}
+
+function buildCycleAlertText(repo, cycle, itemsByNumber) {
+  const numsText = cycle.numbers.map((n) => `#${n}`).join(' <-> ');
+  const edgeLines = cycle.edges.map((e) => {
+    const item = itemsByNumber.get(e.issue);
+    const title = item?.title ? ` (${item.title})` : '';
+    return `- #${e.issue}${title} blocked_by #${e.blockedBy}`;
+  });
+  return {
+    title: `[DAG 循环依赖告警] ${repo} (${numsText})`,
+    text: [
+      `[DAG 循环依赖告警] 仓库 ${repo} 检测到循环依赖，相关任务已暂停自动派发:`,
+      `涉及 Issue: ${numsText}`,
+      ...edgeLines,
+      '建议: 请在 GitHub 解除上述循环 blocked_by 依赖边，下一同步周期将自动恢复 DAG Ready Queue 派发。',
+    ].join('\n'),
+  };
+}
+
+function buildInflightDependencyAlertText(repo, item, blockedByOpen, activeUnits = []) {
+  const blockersText = blockedByOpen
+    .map((b) => `#${b.number}${b.title ? ` (${b.title})` : ''}`)
+    .join(', ');
+  const unitInfo = activeUnits.length > 0 ? ` | 执行中: ${activeUnits.join(', ')}` : '';
+  return {
+    title: `[DAG 在途依赖变更告警] ${repo} #${item.number}`,
+    text: [
+      `[DAG 在途依赖变更告警] Issue ${repo} #${item.number}${unitInfo}`,
+      `标题: ${item.title || `#${item.number}`}`,
+      `新增未满足前置依赖 (blocked_by): ${blockersText}`,
+      '处理策略: 已按安全约定保留当前运行中 Worker 与工作树不强杀，请人工决策是否继续或暂停。',
+      ...(item.html_url ? [`链接: ${item.html_url}`] : []),
+    ].join('\n'),
+  };
+}
+
+async function emitControlDependencyAlert(
+  db,
+  cfg,
+  subs,
+  {
+    repo,
+    kind,
+    alertKey,
+    anchorItem = null,
+    alertTitle,
+    alertText,
+    nowMs,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    extra = {},
+  }
+) {
+  console.warn(`[dag] ${alertTitle}: ${alertText.replace(/\n+/g, ' | ')}`);
+
+  const controlSub =
+    subs.find((s) => s.role === 'control') ||
+    (cfg.subscriptions || []).find(
+      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+    ) ||
+    null;
+
+  let slackStatus = '';
+  let slackChannelId = '';
+  let slackThreadId = '';
+  let slackMessageId = '';
+  let controlDispatchStatus = '';
+
+  if (
+    controlSub?.humanChannel?.enabled &&
+    controlSub.humanChannel.notifyOnEscalation !== false &&
+    controlSub.humanChannel.channelId
+  ) {
+    const anchorNumber = Number(anchorItem?.number || 0);
+    const escDedupKey = `esc:dag:${controlSub.id}:${alertKey}`;
+    const anchor =
+      anchorNumber > 0
+        ? resolveTaskThreadAnchor(db, {
+            item: anchorItem,
+            repo,
+            number: anchorNumber,
+            subscriptionId: controlSub.id,
+            provider: controlSub.humanChannel.provider,
+            channelId: controlSub.humanChannel.channelId,
+          })
+        : null;
+    const claimedEsc = db.claimEscalationPush({
+      dedupKey: escDedupKey,
+      subscriptionId: controlSub.id,
+      repo,
+      number: anchorNumber,
+      stage: kind,
+      eventMarker: alertKey,
+      channelId: controlSub.humanChannel.channelId,
+      threadId: anchor?.thread_id || '',
+      nowMs,
+    });
+    if (claimedEsc) {
+      try {
+        const sentRes = await sendControlChannelMessage(db, cfg, {
+          subscriptionId: controlSub.id,
+          channelId: controlSub.humanChannel.channelId,
+          threadId: anchor?.thread_id || '',
+          repo,
+          ...(anchorNumber > 0 ? { issueNumber: anchorNumber, item: anchorItem } : {}),
+          anchorInherited: Boolean(anchor?.inherited),
+          anchorOwnerNumber: anchor?.inheritedFromNumber || anchorNumber,
+          threadFromAnchor: Boolean(anchor?.thread_id),
+          source: 'escalation_push',
+          text: alertText,
+          fetchFn,
+          secretsPath,
+        });
+        slackStatus = 'sent';
+        slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
+        slackThreadId = String(
+          sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
+        ).trim();
+        slackMessageId = sentRes.messageId || '';
+        db.updateEscalationPushStatus(
+          escDedupKey,
+          'sent',
+          {
+            channelId: slackChannelId,
+            threadId: slackThreadId,
+            messageId: slackMessageId,
+          },
+          nowMs
+        );
+      } catch (err) {
+        slackStatus = 'failed';
+        db.updateEscalationPushStatus(
+          escDedupKey,
+          'failed',
+          { detail: String(err?.message || err || 'DAG Control alert send failed') },
+          nowMs
+        );
+      }
+    }
+  }
+
+  if (controlSub && cfg.dispatchEnabled === true && anchorItem) {
+    const ctrlSignals = extractItemSignals(anchorItem, db.listRepoEvents(repo, anchorItem.number), nowMs);
+    const ctrlTargets = selectDispatchTargets(db, controlSub, anchorItem, ctrlSignals, {
+      nowMs,
+      force: true,
+    }).targets;
+    const ctrlTarget = ctrlTargets[0];
+    if (ctrlTarget && ctrlTarget.status === 'ready') {
+      const ctrlEventKey = `dag:control:${controlSub.id}:${alertKey}`;
+      const ctrlPrompt = [
+        alertText,
+        '',
+        `ref: repo=${repo} number=${anchorItem.number} kind=${anchorItem.kind || 'issue'} sub=${controlSub.id} unit=${ctrlTarget.unit || controlSub.unit} slot=default stage=${ctrlSignals?.stage || 'none'} event=${ctrlEventKey}`,
+      ].join('\n');
+      const ctrlRes = await executeDispatchTarget(db, cfg, {
+        subscription: controlSub,
+        target: ctrlTarget,
+        item: anchorItem,
+        signals: ctrlSignals,
+        triggerReason: kind,
+        eventKey: ctrlEventKey,
+        promptOverride: ctrlPrompt,
+        ignoreCooldown: true,
+        trackOccupancy: false,
+        scheduleRetry: false,
+        nowMs,
+        execFn,
+        notifyFn,
+      });
+      controlDispatchStatus = ctrlRes.status || '';
+    }
+  }
+
+  if (typeof notifyFn === 'function') {
+    try {
+      await notifyFn(alertTitle, alertText);
+    } catch {
+      // notify failure must not abort tick
+    }
+  } else if (cfg?.notifyDesktop !== false && !execFn && !process.env.NODE_TEST_CONTEXT) {
+    await sendDesktopNotification(alertTitle, alertText);
+  }
+
+  return {
+    subscriptionId: controlSub?.id || '',
+    repo,
+    kind,
+    alertKey,
+    title: alertTitle,
+    message: alertText,
+    status: slackStatus || controlDispatchStatus || 'recorded',
+    ...(slackChannelId ? { channelId: slackChannelId } : {}),
+    ...(slackThreadId ? { threadId: slackThreadId } : {}),
+    ...(slackMessageId ? { messageId: slackMessageId } : {}),
+    ...extra,
+  };
+}
+
 /**
  * Process all subscriptions for one repo against synced Layer 1 items/events,
  * returning dispatch results. Works identically in daemon ticks and unit/integration tests.
@@ -810,7 +1022,17 @@ export async function evaluateAndDispatchRepo(
   const repo = repoConfig.repo;
   const subs = (cfg.subscriptions || []).filter((s) => s.enabled !== false && s.repo === repo);
   if (subs.length === 0) {
-    return { repo, dispatched: [], skipped: [], escalations: [], progressUpdates: [], watchdog: [] };
+    return {
+      repo,
+      dispatched: [],
+      skipped: [],
+      escalations: [],
+      progressUpdates: [],
+      watchdog: [],
+      dependencyAlerts: [],
+      deferredByDependency: [],
+      deferredByPriorityBarrier: [],
+    };
   }
 
   // Reap expired local occupancies first
@@ -829,6 +1051,7 @@ export async function evaluateAndDispatchRepo(
       : null;
 
   const allRepoItems = db.listRepoItems({ repo, limit: 300 });
+  const itemsByNumber = new Map(allRepoItems.map((it) => [Number(it.number), it]));
   const eventsByNumber = new Map();
   const signalsByNumber = new Map();
 
@@ -837,6 +1060,18 @@ export async function evaluateAndDispatchRepo(
     eventsByNumber.set(item.number, events);
     signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs));
   }
+
+  const dag = evaluateRepoDagFromDb(db, repo, allRepoItems);
+  const activeOccupanciesForRepo = db.listActiveOccupancy({ repo, nowMs });
+  const activeOccupancyByNumber = new Map();
+  for (const occ of activeOccupanciesForRepo) {
+    const num = Number(occ.number);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    const list = activeOccupancyByNumber.get(num) || [];
+    list.push(occ);
+    activeOccupancyByNumber.set(num, list);
+  }
+  const activeOccupancyNumbers = new Set(activeOccupancyByNumber.keys());
 
   const subsForEval = subs.map((sub) => ({
     ...sub,
@@ -988,8 +1223,58 @@ export async function evaluateAndDispatchRepo(
     db.setKv(LIVENESS_OBSERVATIONS_KV, observations, nowMs);
   }
 
+  // DAG Ready-Queue gating & optional strictPriorityBarrier BEFORE priority sorting
+  const deferredByDependency = [];
+  const deferredByPriorityBarrier = [];
+  const readyCandidates = [];
+
+  for (const cand of candidates) {
+    if (isWorkCandidateForDagGate(cand)) {
+      const depMeta = dag.metaByNumber.get(Number(cand.item.number)) || {
+        dependencyState: 'ready',
+        blockedByOpen: [],
+      };
+      if (depMeta.dependencyState !== 'ready') {
+        deferredByDependency.push({
+          subscriptionId: cand.subscription.id,
+          repo,
+          number: cand.item.number,
+          dependencyState: depMeta.dependencyState,
+          blockedByOpen: depMeta.blockedByOpen,
+        });
+        continue;
+      }
+    }
+    readyCandidates.push(cand);
+  }
+
+  const strictBarrierEnabled = resolveStrictPriorityBarrier(cfg, repoConfig);
+  const barrierRank = strictBarrierEnabled
+    ? computeStrictPriorityBarrierRank(allRepoItems, dag.metaByNumber, activeOccupancyNumbers)
+    : null;
+
+  const dispatchCandidates = [];
+  for (const cand of readyCandidates) {
+    if (
+      strictBarrierEnabled &&
+      barrierRank !== null &&
+      isWorkCandidateForDagGate(cand) &&
+      getPriorityRank(cand.item) > barrierRank
+    ) {
+      deferredByPriorityBarrier.push({
+        subscriptionId: cand.subscription.id,
+        repo,
+        number: cand.item.number,
+        priorityRank: getPriorityRank(cand.item),
+        barrierRank,
+      });
+      continue;
+    }
+    dispatchCandidates.push(cand);
+  }
+
   // Sort globally by P0 > P1 > P2 > P3 then oldest updated first
-  const sorted = sortCandidatesByPriority(candidates);
+  const sorted = sortCandidatesByPriority(dispatchCandidates);
 
   for (const cand of sorted) {
     if (cfg.dispatchEnabled !== true) {
@@ -1086,6 +1371,114 @@ export async function evaluateAndDispatchRepo(
     });
   }
 
+  const dependencyAlerts = [];
+  const activeDagAlertKeys = new Set();
+  const dagDedupStore = db.getKv(DAG_ALERT_DEDUP_KV, {});
+  const repoDedupMap =
+    dagDedupStore && typeof dagDedupStore === 'object' && dagDedupStore[repo]
+      ? { ...dagDedupStore[repo] }
+      : {};
+
+  // 1. Cycle detection alerts to Control
+  for (const cycle of dag.cycles) {
+    const alertKey = `cycle:${repo}:${cycle.signature}`;
+    activeDagAlertKeys.add(alertKey);
+    if (!repoDedupMap[alertKey]) {
+      const anchorItem =
+        cycle.numbers.map((n) => itemsByNumber.get(n)).find(Boolean) || null;
+      const { title, text } = buildCycleAlertText(repo, cycle, itemsByNumber);
+      const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+        repo,
+        kind: 'dependency_cycle',
+        alertKey,
+        anchorItem,
+        alertTitle: title,
+        alertText: text,
+        nowMs,
+        execFn,
+        notifyFn,
+        fetchFn,
+        secretsPath,
+        extra: {
+          numbers: cycle.numbers,
+          edges: cycle.edges,
+        },
+      });
+      repoDedupMap[alertKey] = nowMs;
+      dependencyAlerts.push(alertEntry);
+    }
+  }
+
+  // 2. Non-destructive warning when open blockers are dynamically added to an already-running Worker task
+  for (const item of allRepoItems) {
+    if (item.state !== 'open' || item.kind === 'pr') continue;
+    const num = Number(item.number);
+    const depMeta = dag.metaByNumber.get(num);
+    if (!depMeta || depMeta.dependencyState === 'ready' || depMeta.blockedByOpen.length === 0) {
+      continue;
+    }
+    const signals = signalsByNumber.get(num) || {};
+    const leaseUnits = Object.values(signals.activeLeases || {})
+      .map((l) => String(l?.unit || '').trim())
+      .filter(Boolean);
+    const occList = activeOccupancyByNumber.get(num) || [];
+    const occUnits = occList.map((o) => String(o.unit || '').trim()).filter(Boolean);
+    const isRunning = leaseUnits.length > 0 || occList.length > 0;
+    if (!isRunning) continue;
+
+    const blockerSig = depMeta.blockedByOpen.map((b) => b.number).join(',');
+    const alertKey = `inflight:${repo}#${num}:${blockerSig}`;
+    activeDagAlertKeys.add(alertKey);
+    if (!repoDedupMap[alertKey]) {
+      const activeUnits = Array.from(new Set([...leaseUnits, ...occUnits]));
+      const { title, text } = buildInflightDependencyAlertText(
+        repo,
+        item,
+        depMeta.blockedByOpen,
+        activeUnits
+      );
+      const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+        repo,
+        kind: 'inflight_dependency_added',
+        alertKey,
+        anchorItem: item,
+        alertTitle: title,
+        alertText: text,
+        nowMs,
+        execFn,
+        notifyFn,
+        fetchFn,
+        secretsPath,
+        extra: {
+          number: num,
+          blockedByOpen: depMeta.blockedByOpen,
+          activeUnits,
+        },
+      });
+      repoDedupMap[alertKey] = nowMs;
+      dependencyAlerts.push(alertEntry);
+    }
+  }
+
+  // Prune cleared DAG alerts so a resolved cycle or dependency re-alerts if re-introduced later
+  let dedupChanged = dependencyAlerts.length > 0;
+  for (const existingKey of Object.keys(repoDedupMap)) {
+    if (!activeDagAlertKeys.has(existingKey)) {
+      delete repoDedupMap[existingKey];
+      dedupChanged = true;
+    }
+  }
+  if (dedupChanged) {
+    db.setKv(
+      DAG_ALERT_DEDUP_KV,
+      {
+        ...(dagDedupStore && typeof dagDedupStore === 'object' ? dagDedupStore : {}),
+        [repo]: repoDedupMap,
+      },
+      nowMs
+    );
+  }
+
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
@@ -1095,7 +1488,7 @@ export async function evaluateAndDispatchRepo(
     secretsPath,
   });
 
-  const combinedEscalations = [...escalations, ...watchdogEscalations];
+  const combinedEscalations = [...escalations, ...watchdogEscalations, ...dependencyAlerts];
 
   const progressUpdates = await syncControlProgressCardsForRepo(db, cfg, repoConfig, {
     allRepoItems,
@@ -1113,6 +1506,10 @@ export async function evaluateAndDispatchRepo(
     escalations: combinedEscalations,
     progressUpdates,
     watchdog: watchdogResults,
+    dependencySummary: dag.summary,
+    dependencyAlerts,
+    deferredByDependency,
+    deferredByPriorityBarrier,
   };
 }
 
@@ -1140,6 +1537,13 @@ export async function processDueRetries(
     }
     const events = db.listRepoEvents(row.repo, row.number);
     const signals = extractItemSignals(item, events, nowMs);
+    if (item.kind !== 'pr' && (sub.role === 'worker' || signals.stage === 'stage:work')) {
+      const dag = evaluateRepoDagFromDb(db, row.repo);
+      const depMeta = dag.metaByNumber.get(Number(item.number));
+      if (depMeta && depMeta.dependencyState !== 'ready') {
+        continue;
+      }
+    }
     const { targets } = selectDispatchTargets(db, sub, item, signals, {
       nowMs,
       slotOverride: row.slot,

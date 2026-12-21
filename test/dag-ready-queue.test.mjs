@@ -1,0 +1,862 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { runCli } from '../src/cli/run-cli.mjs';
+import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
+import { evaluateRepoDag, evaluateRepoDagFromDb } from '../src/shared/dag.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { buildFactoryScaffoldFiles } from '../src/shared/factory-init.mjs';
+import { syncIssueDependencies, syncRepo } from '../src/shared/github-sync.mjs';
+import { opListTasks, opReadTask, opStatus } from '../src/shared/operations.mjs';
+import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { createStateRuntime } from '../src/server/state.mjs';
+import { getHostAdapter } from '../src/shared/hosts/index.mjs';
+import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function makeTempEnv(prefix = 'gtd-dag-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const cfgPath = path.join(dir, 'config.json');
+  const secretsPath = path.join(dir, 'channel-secrets.json');
+  const db = new DispatchDb(dbPath);
+  return {
+    dir,
+    dbPath,
+    cfgPath,
+    secretsPath,
+    db,
+    cleanup() {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeRepoAndSubs(repo = 'acme/dag', { strictPriorityBarrier = false, withSlack = false } = {}) {
+  const cfg = createDefaultConfig();
+  cfg.dispatchEnabled = true;
+  cfg.strictPriorityBarrier = strictPriorityBarrier;
+  cfg.repos.push({
+    id: `repo:${repo}`,
+    repo,
+    alias: 'dag',
+    localPath: '',
+    enabled: true,
+    factoryConfigPath: 'factory/config.json',
+    allowSelfWakeMarkers: true,
+  });
+
+  cfg.subscriptions.push(
+    {
+      id: `sub:${repo.replace('/', '__')}:control`,
+      repo,
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: 'conv-control',
+      maxConcurrent: 1,
+      model: 'pro',
+      fallbackModels: ['flash'],
+      playbookPath: 'factory/playbooks/control.md',
+      promptTemplate: '',
+      cooldownSec: 0,
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        matchAllOpen: false,
+        allLabels: [],
+        anyLabels: ['stage:spec', 'stage:human-gate', 'stage:blocked', 'stage:merge-queue'],
+        excludeLabels: ['叫停'],
+        wakeAgentIds: ['control'],
+        watchMentions: [],
+        allowSelfWakeMarkers: true,
+        respectLeases: false,
+        bestOf2Enabled: false,
+        bestOf2Slots: ['candidate-a', 'candidate-b'],
+      },
+      poolMembers: [],
+      humanChannel: withSlack
+        ? {
+            enabled: true,
+            provider: 'slack',
+            accountId: 'chacct:slack:dag',
+            channelId: 'C_DAG_CTRL',
+            channelName: 'ctrl-dag',
+            triggerMode: 'all',
+            triggerKeywords: [],
+            notifyOnEscalation: true,
+            ackReaction: false,
+            maxAutomatedHops: 8,
+          }
+        : undefined,
+    },
+    {
+      id: `sub:${repo.replace('/', '__')}:worker-pool`,
+      repo,
+      name: 'Worker Pool',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'pool',
+      conversationId: '',
+      maxConcurrent: 2,
+      model: 'inherit',
+      fallbackModels: ['flash'],
+      playbookPath: 'factory/playbooks/worker.md',
+      promptTemplate: '',
+      cooldownSec: 0,
+      rules: {
+        itemKinds: ['issue'],
+        matchAllOpen: false,
+        allLabels: ['stage:work'],
+        anyLabels: [],
+        excludeLabels: ['stage:blocked', '叫停'],
+        wakeAgentIds: ['worker'],
+        watchMentions: [],
+        allowSelfWakeMarkers: true,
+        respectLeases: true,
+        bestOf2Enabled: true,
+        bestOf2Slots: ['candidate-a', 'candidate-b'],
+      },
+      poolMembers: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: ['flash'],
+          modelFamily: 'gemini',
+          capabilities: ['fullstack'],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-b',
+          unit: 'Worker-B',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: ['flash'],
+          modelFamily: 'claude',
+          capabilities: ['fullstack'],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    }
+  );
+  return cfg;
+}
+
+function seedIssue(db, repo, number, {
+  title = `Issue #${number}`,
+  state = 'open',
+  stage = 'stage:work',
+  priority = 'P2',
+  priorityRank = 2,
+  labels = null,
+  updatedAtMs = 1000 + number,
+} = {}) {
+  const effectiveLabels = labels || [stage, priority, 'track:fast'].filter(Boolean);
+  return db.upsertRepoItem(
+    {
+      repo,
+      number,
+      kind: 'issue',
+      title,
+      body: '',
+      state,
+      author_login: 'alice',
+      html_url: `https://github.com/${repo}/issues/${number}`,
+      labels: effectiveLabels,
+      stage,
+      priority,
+      priority_rank: priorityRank,
+      track: 'track:fast',
+      updated_at_iso: new Date(updatedAtMs).toISOString(),
+      updated_at_ms: updatedAtMs,
+      events_synced_at: updatedAtMs,
+    },
+    updatedAtMs
+  );
+}
+
+test('syncRepo & syncIssueDependencies paginate blocked_by past 100 and replace deleted edges authoritatively', async () => {
+  const env = makeTempEnv('gtd-dag-sync-');
+  try {
+    const repo = 'acme/dag-sync';
+    const page1 = Array.from({ length: 100 }, (_, i) => ({
+      number: 1000 + i,
+      title: `Dep ${1000 + i}`,
+      state: 'open',
+      labels: [{ name: 'stage:work' }],
+      html_url: `https://github.com/${repo}/issues/${1000 + i}`,
+    }));
+    const page2 = [
+      {
+        number: 1100,
+        title: 'Dep 1100',
+        state: 'closed',
+        labels: [{ name: 'stage:done' }],
+        html_url: `https://github.com/${repo}/issues/1100`,
+      },
+    ];
+
+    let phase = 1;
+    const execFn = async (_bin, args) => {
+      const url = args.find((a) => String(a).includes('/repos/')) || '';
+      if (url.includes('/issues?state=open')) {
+        return {
+          stdout: `HTTP/2 200 OK\r\nETag: "e-${phase}"\r\n\r\n${JSON.stringify([
+            {
+              number: 50,
+              title: 'Downstream #50',
+              state: 'open',
+              user: { login: 'alice' },
+              labels: [{ name: 'stage:work' }, { name: 'P1' }],
+              updated_at: `2026-12-21T0${phase}:00:00Z`,
+              html_url: `https://github.com/${repo}/issues/50`,
+            },
+          ])}`,
+          stderr: '',
+        };
+      }
+      if (url.includes('/issues/50/comments')) {
+        return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+      }
+      if (url.includes('/issues/50/dependencies/blocked_by')) {
+        if (phase === 1) {
+          const payload = url.includes('page=2') ? page2 : page1;
+          return { stdout: `HTTP/2 200 OK\r\n\r\n${JSON.stringify(payload)}`, stderr: '' };
+        }
+        return {
+          stdout: `HTTP/2 200 OK\r\n\r\n${JSON.stringify([
+            {
+              number: 1005,
+              title: 'Dep 1005',
+              state: 'open',
+              labels: [{ name: 'stage:work' }],
+              html_url: `https://github.com/${repo}/issues/1005`,
+            },
+          ])}`,
+          stderr: '',
+        };
+      }
+      return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+    };
+
+    const res1 = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 10_000, execFn });
+    assert.equal(res1.syncedCount, 1);
+    const deps1 = env.db.listIssueDependencies({ repo, issueNumber: 50 });
+    assert.equal(deps1.length, 101);
+    assert.equal(deps1.find((d) => d.blocked_by_number === 1100)?.blocked_by_state, 'closed');
+    assert.equal(deps1.find((d) => d.blocked_by_number === 1100)?.blocked_by_stage, 'stage:done');
+
+    // Phase 2: 100 edges removed on GitHub; only #1005 remains
+    phase = 2;
+    await syncRepo(env.db, { repo, enabled: true }, { nowMs: 20_000, execFn, forceFull: true });
+    const deps2 = env.db.listIssueDependencies({ repo, issueNumber: 50 });
+    assert.equal(deps2.length, 1);
+    assert.equal(deps2[0].blocked_by_number, 1005);
+
+    // Direct syncIssueDependencies also clears when empty array returned
+    const directRes = await syncIssueDependencies(env.db, repo, 50, {
+      nowMs: 30_000,
+      execFn: async () => ({ stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' }),
+    });
+    assert.equal(directRes.ok, true);
+    assert.equal(directRes.count, 0);
+    assert.equal(env.db.listIssueDependencies({ repo, issueNumber: 50 }).length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('syncRepo degrades gracefully on 404/403 blocked_by endpoint and does not block normal dispatch', async () => {
+  const env = makeTempEnv('gtd-dag-degrade-');
+  try {
+    const repo = 'acme/ghes-legacy';
+    const cfg = makeRepoAndSubs(repo);
+    saveConfig(cfg, env.cfgPath);
+
+    for (const statusCode of [404, 403]) {
+      const syncRes = await syncRepo(
+        env.db,
+        cfg.repos[0],
+        {
+          nowMs: 1000 + statusCode,
+          forceFull: true,
+          execFn: async (_bin, args) => {
+            const url = args.find((a) => String(a).includes('/repos/')) || '';
+            if (url.includes('/issues?state=open')) {
+              return {
+                stdout: `HTTP/2 200 OK\r\n\r\n${JSON.stringify([
+                  {
+                    number: 1,
+                    title: 'Ready task on legacy GHES',
+                    state: 'open',
+                    user: { login: 'alice' },
+                    labels: [{ name: 'stage:work' }, { name: 'P1' }],
+                    updated_at: '2026-12-21T01:00:00Z',
+                    html_url: `https://github.com/${repo}/issues/1`,
+                  },
+                ])}`,
+                stderr: '',
+              };
+            }
+            if (url.includes('/comments')) {
+              return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+            }
+            if (url.includes('/dependencies/blocked_by')) {
+              const err = new Error(`gh: HTTP ${statusCode} Not Found / Forbidden`);
+              err.stderr = `HTTP ${statusCode}: feature unavailable`;
+              throw err;
+            }
+            return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+          },
+        }
+      );
+      assert.equal(syncRes.error, undefined);
+      assert.ok(syncRes.dependencyWarning && syncRes.dependencyWarning.includes('降级'));
+    }
+
+    const statusRes = await opStatus(env.db, cfg, { repo });
+    assert.ok(statusRes.dependencySummary.warning);
+
+    const evalRes = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 5000,
+      execFn: async () => ({ stdout: JSON.stringify({ conversationId: 'conv-w-1' }), stderr: '' }),
+    });
+    assert.equal(evalRes.dispatched.length, 1);
+    assert.equal(evalRes.dispatched[0].number, 1);
+    assert.equal(evalRes.dispatched[0].status, 'sent');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('DAG Ready Queue gates blocked stage:work items cleanly without slot/failure/retry cost and auto-unlocks when blocker closes or reaches stage:done', async () => {
+  const env = makeTempEnv('gtd-dag-gate-');
+  try {
+    const repo = 'acme/dag-gate';
+    const cfg = makeRepoAndSubs(repo);
+    // Single worker slot so only ready task takes it; verify blocked P0 never occupies slot
+    cfg.subscriptions[1].maxConcurrent = 2;
+
+    seedIssue(env.db, repo, 1, { stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 2, { stage: 'stage:work', priority: 'P0', priorityRank: 0 });
+    seedIssue(env.db, repo, 3, { stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+
+    // #2 (P0) is blocked_by #1 (P1 open); #3 (P2) is blocked_by #4 (closed) -> #3 is ready!
+    env.db.replaceIssueDependencies(
+      repo,
+      2,
+      [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open', blocked_by_title: 'Issue #1' }],
+      1000
+    );
+    env.db.replaceIssueDependencies(
+      repo,
+      3,
+      [{ blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'closed', blocked_by_title: 'Issue #4' }],
+      1000
+    );
+
+    let seq = 0;
+    const execFn = async () => ({
+      stdout: JSON.stringify({ conversationId: `conv-w-${++seq}` }),
+      stderr: '',
+    });
+
+    const tick1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 10_000, execFn });
+    const dispatchedNums1 = tick1.dispatched.filter((d) => d.status === 'sent').map((d) => d.number).sort((a, b) => a - b);
+    assert.deepEqual(dispatchedNums1, [1, 3]);
+    assert.equal(tick1.deferredByDependency.length, 1);
+    assert.equal(tick1.deferredByDependency[0].number, 2);
+    assert.equal(tick1.deferredByDependency[0].dependencyState, 'blocked');
+
+    // #2 must have zero occupancy, zero dispatch_log failure/retry, and uncommitted label epoch
+    assert.equal(env.db.listActiveOccupancy({ repo, number: 2, nowMs: 10_000 }).length, 0);
+    assert.equal(env.db.listDispatchLogs({ repo, number: 2 }).length, 0);
+    assert.equal(env.db.getLabelEpoch(cfg.subscriptions[1].id, repo, 2, 'stage_rule').is_active, 0);
+
+    // Upstream #1 finishes via stage:done -> releases #1 occupancy & auto-unlocks #2 on next tick!
+    seedIssue(env.db, repo, 1, { stage: 'stage:done', priority: 'P1', priorityRank: 1, updatedAtMs: 20_000 });
+    const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 20_000, execFn });
+    const dispatchedNums2 = tick2.dispatched.filter((d) => d.status === 'sent').map((d) => d.number);
+    assert.deepEqual(dispatchedNums2, [2]);
+    assert.equal(tick2.deferredByDependency.length, 0);
+    assert.equal(env.db.listActiveOccupancy({ repo, number: 2, nowMs: 20_000 }).length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('DAG cycle detection marks cycle, alerts Control once (Slack + notifyFn), avoids Worker dispatch, and recovers when edge is removed', async () => {
+  const env = makeTempEnv('gtd-dag-cycle-');
+  try {
+    const repo = 'acme/dag-cycle';
+    const cfg = makeRepoAndSubs(repo, { withSlack: true });
+    setChannelSecret('chacct:slack:dag', { botToken: 'mock-bot-token' }, env.secretsPath);
+
+    seedIssue(env.db, repo, 10, { title: 'Task A', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 11, { title: 'Task B', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+
+    env.db.replaceIssueDependencies(repo, 10, [{ blocked_by_repo: repo, blocked_by_number: 11, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(repo, 11, [{ blocked_by_repo: repo, blocked_by_number: 10, blocked_by_state: 'open' }], 1000);
+
+    const slackPosts = [];
+    const fetchFn = async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      slackPosts.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, channel: body.channel, ts: `1700000.${slackPosts.length}` }),
+      };
+    };
+    const notifyCalls = [];
+    const notifyFn = async (title, body) => notifyCalls.push({ title, body });
+    const execCalls = [];
+    const execFn = async (_bin, args) => {
+      execCalls.push(args);
+      return { stdout: JSON.stringify({ conversationId: `conv-${execCalls.length}` }), stderr: '' };
+    };
+
+    const tick1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 10_000,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+
+    assert.equal(tick1.dispatched.filter((d) => d.subscriptionId.includes('worker')).length, 0);
+    assert.equal(tick1.dependencySummary.cycleCount, 2);
+    assert.equal(tick1.dependencyAlerts.length, 1);
+    assert.equal(tick1.dependencyAlerts[0].kind, 'dependency_cycle');
+    assert.deepEqual(tick1.dependencyAlerts[0].numbers, [10, 11]);
+    assert.equal(slackPosts.length, 1);
+    assert.match(slackPosts[0].text, /循环依赖/);
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(env.db.listActiveOccupancy({ repo, nowMs: 10_000 }).length, 0);
+
+    // Repeat tick does not re-spam Control
+    const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 20_000,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tick2.dependencyAlerts.length, 0);
+    assert.equal(slackPosts.length, 1);
+    assert.equal(notifyCalls.length, 1);
+
+    // Remove #11 -> #10 dependency edge: cycle resolves, #11 becomes ready and #10 stays blocked by #11
+    env.db.replaceIssueDependencies(repo, 11, [], 30_000);
+    const tick3 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 30_000,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tick3.dependencySummary.cycleCount, 0);
+    const workerDispatched = tick3.dispatched.filter((d) => d.subscriptionId.includes('worker') && d.status === 'sent');
+    assert.deepEqual(workerDispatched.map((d) => d.number), [11]);
+    assert.equal(tick3.deferredByDependency.map((d) => d.number).join(','), '10');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('dynamic P0 line-jumping takes next free slot without preempting running Worker, and in-flight newly-added blocker warns without killing worktree', async () => {
+  const env = makeTempEnv('gtd-dag-inflight-');
+  try {
+    const repo = 'acme/dag-inflight';
+    const cfg = makeRepoAndSubs(repo);
+
+    seedIssue(env.db, repo, 20, { title: 'Running P2', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+    let seq = 0;
+    const execFn = async () => ({
+      stdout: JSON.stringify({ conversationId: `conv-run-${++seq}` }),
+      stderr: '',
+    });
+
+    const tick1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 1000, execFn });
+    assert.equal(tick1.dispatched.length, 1);
+    assert.equal(tick1.dispatched[0].number, 20);
+    assert.equal(tick1.dispatched[0].unit, 'Worker-A');
+
+    // Dynamically add urgent P0 #21 (ready) AND add blocker #22 onto already-running #20
+    seedIssue(env.db, repo, 21, { title: 'Urgent P0', stage: 'stage:work', priority: 'P0', priorityRank: 0 });
+    seedIssue(env.db, repo, 22, { title: 'New Blocker', stage: 'stage:spec', priority: 'P1', priorityRank: 1 });
+    env.db.replaceIssueDependencies(
+      repo,
+      20,
+      [{ blocked_by_repo: repo, blocked_by_number: 22, blocked_by_state: 'open', blocked_by_title: 'New Blocker' }],
+      2000
+    );
+
+    const notifyCalls = [];
+    const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 2000,
+      execFn,
+      notifyFn: async (title, body) => notifyCalls.push({ title, body }),
+    });
+
+    // P0 #21 takes free Worker-B without preempting Worker-A on #20
+    const workerDispatched = tick2.dispatched.filter((d) => d.subscriptionId.includes('worker') && d.status === 'sent');
+    assert.deepEqual(workerDispatched.map((d) => d.number), [21]);
+    assert.equal(workerDispatched[0].unit, 'Worker-B');
+
+    // #20 occupancy is NOT killed/released, and Control receives inflight warning
+    assert.equal(env.db.listActiveOccupancy({ repo, number: 20, nowMs: 2000 }).length, 1);
+    assert.equal(tick2.dependencyAlerts.length, 1);
+    assert.equal(tick2.dependencyAlerts[0].kind, 'inflight_dependency_added');
+    assert.equal(tick2.dependencyAlerts[0].number, 20);
+    assert.equal(notifyCalls.length, 1);
+    assert.match(notifyCalls[0].body, /不强杀/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('strictPriorityBarrier defaults to false (parallel) and when true defers lower-priority work until higher-priority stage:work/judge/merge-queue completes', async () => {
+  const envOff = makeTempEnv('gtd-dag-barrier-off-');
+  const envOn = makeTempEnv('gtd-dag-barrier-on-');
+  try {
+    const repo = 'acme/barrier';
+    let seq = 0;
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: `conv-b-${++seq}` }), stderr: '' });
+
+    // 1. Default strictPriorityBarrier=false -> P0 (#30) and P2 (#31) run in parallel
+    const cfgOff = makeRepoAndSubs(repo, { strictPriorityBarrier: false });
+    assert.equal(cfgOff.strictPriorityBarrier, false);
+    seedIssue(envOff.db, repo, 30, { stage: 'stage:work', priority: 'P0', priorityRank: 0 });
+    seedIssue(envOff.db, repo, 31, { stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+    const resOff = await evaluateAndDispatchRepo(envOff.db, cfgOff, cfgOff.repos[0], { nowMs: 1000, execFn });
+    assert.deepEqual(
+      resOff.dispatched.filter((d) => d.status === 'sent').map((d) => d.number).sort((a, b) => a - b),
+      [30, 31]
+    );
+    assert.equal(resOff.deferredByPriorityBarrier.length, 0);
+
+    // 2. strictPriorityBarrier=true -> P2 (#31) deferred while P0 (#30) is in stage:work / stage:judge / stage:merge-queue
+    const cfgOn = makeRepoAndSubs(repo, { strictPriorityBarrier: true });
+    seedIssue(envOn.db, repo, 30, { stage: 'stage:work', priority: 'P0', priorityRank: 0 });
+    seedIssue(envOn.db, repo, 31, { stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+
+    const tickWork = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 1000, execFn });
+    assert.deepEqual(tickWork.dispatched.filter((d) => d.status === 'sent').map((d) => d.number), [30]);
+    assert.equal(tickWork.deferredByPriorityBarrier.length, 1);
+    assert.equal(tickWork.deferredByPriorityBarrier[0].number, 31);
+
+    // Move #30 to stage:judge -> #31 still deferred
+    seedIssue(envOn.db, repo, 30, { stage: 'stage:judge', priority: 'P0', priorityRank: 0, updatedAtMs: 2000 });
+    const tickJudge = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 2000, execFn });
+    assert.equal(tickJudge.dispatched.filter((d) => d.subscriptionId.includes('worker')).length, 0);
+    assert.equal(tickJudge.deferredByPriorityBarrier.length, 1);
+
+    // Move #30 to stage:merge-queue -> #31 still deferred
+    seedIssue(envOn.db, repo, 30, { stage: 'stage:merge-queue', priority: 'P0', priorityRank: 0, updatedAtMs: 3000 });
+    const tickMerge = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 3000, execFn });
+    assert.equal(tickMerge.dispatched.filter((d) => d.subscriptionId.includes('worker')).length, 0);
+    assert.equal(tickMerge.deferredByPriorityBarrier.length, 1);
+
+    // #30 reaches stage:done -> #31 unlocks and dispatches!
+    seedIssue(envOn.db, repo, 30, { stage: 'stage:done', priority: 'P0', priorityRank: 0, updatedAtMs: 4000 });
+    const tickDone = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 4000, execFn });
+    assert.deepEqual(tickDone.dispatched.filter((d) => d.status === 'sent').map((d) => d.number), [31]);
+    assert.equal(tickDone.deferredByPriorityBarrier.length, 0);
+
+    // Blocked P0 (#40) waiting on ready P2 (#41) must NOT deadlock when strictPriorityBarrier=true
+    seedIssue(envOn.db, repo, 40, { stage: 'stage:work', priority: 'P0', priorityRank: 0, updatedAtMs: 5000 });
+    seedIssue(envOn.db, repo, 41, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 5000 });
+    envOn.db.replaceIssueDependencies(repo, 40, [{ blocked_by_repo: repo, blocked_by_number: 41, blocked_by_state: 'open' }], 5000);
+    const tickNoDeadlock = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 5000, execFn });
+    assert.deepEqual(tickNoDeadlock.dispatched.filter((d) => d.status === 'sent').map((d) => d.number), [41]);
+  } finally {
+    envOff.cleanup();
+    envOn.cleanup();
+  }
+});
+
+test('opStatus, opListTasks, opReadTask, ui_get_state, CLI config/repo, and TasksView/TaskSheet UI expose readonly dependencyState and blockedByOpen', async () => {
+  const env = makeTempEnv('gtd-dag-obs-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  try {
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+    const repo = 'acme/dag-obs';
+    const cfg = makeRepoAndSubs(repo);
+    saveConfig(cfg, env.cfgPath);
+
+    seedIssue(env.db, repo, 77, { title: 'Upstream #77', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 86, { title: 'Downstream #86', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+    seedIssue(env.db, repo, 90, { title: 'Cycle A', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+    seedIssue(env.db, repo, 91, { title: 'Cycle B', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
+
+    env.db.replaceIssueDependencies(repo, 86, [{ blocked_by_repo: repo, blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Upstream #77' }], 1000);
+    env.db.replaceIssueDependencies(repo, 90, [{ blocked_by_repo: repo, blocked_by_number: 91, blocked_by_state: 'open', blocked_by_title: 'Cycle B' }], 1000);
+    env.db.replaceIssueDependencies(repo, 91, [{ blocked_by_repo: repo, blocked_by_number: 90, blocked_by_state: 'open', blocked_by_title: 'Cycle A' }], 1000);
+
+    // 1. opListTasks / opReadTask / opStatus
+    const listRes = opListTasks(env.db, { repo });
+    const task86List = listRes.tasks.find((t) => t.number === 86);
+    const task90List = listRes.tasks.find((t) => t.number === 90);
+    assert.equal(task86List.dependencyState, 'blocked');
+    assert.equal(task86List.blockedByOpen.length, 1);
+    assert.equal(task86List.blockedByOpen[0].number, 77);
+    assert.equal(task90List.dependencyState, 'cycle');
+
+    const read86 = await opReadTask(env.db, { repo, number: 86 });
+    assert.equal(read86.dependencyState, 'blocked');
+    assert.equal(read86.blockedByOpen[0].number, 77);
+
+    const statusRes = await opStatus(env.db, cfg, { repo });
+    assert.equal(statusRes.dependencySummary.readyCount, 1);
+    assert.equal(statusRes.dependencySummary.blockedCount, 1);
+    assert.equal(statusRes.dependencySummary.cycleCount, 2);
+
+    // 2. ui_get_state (createStateRuntime)
+    const runtime = createStateRuntime({
+      hostAdapter: getHostAdapter('antigravity'),
+      sidecarWatch: { health: (_db, _cfg, h) => h },
+      slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+      server: null,
+    });
+    const uiState = runtime.buildUiState(env.db, cfg, {});
+    const uiTask86 = uiState.tasks.find((t) => t.number === 86);
+    const uiTask90 = uiState.tasks.find((t) => t.number === 90);
+    assert.equal(uiTask86.dependencyState, 'blocked');
+    assert.equal(uiTask86.blockedByOpen[0].number, 77);
+    assert.equal(uiTask90.dependencyState, 'cycle');
+
+    const workerAgent = uiState.agentStates[repo].find((a) => a.role === 'worker');
+    assert.equal(workerAgent.pendingTasks.find((p) => p.number === 86)?.dependencyState, 'blocked');
+    assert.equal(workerAgent.pendingTasks.find((p) => p.number === 90)?.dependencyState, 'cycle');
+
+    // 3. CLI config update / repo upsert strictPriorityBarrier
+    const cliCfgRes = await runCli(['config', 'update', '--strict-priority-barrier', 'true']);
+    assert.equal(cliCfgRes.data.strictPriorityBarrier, true);
+    const cliRepoRes = await runCli(['repo', 'upsert', '--repo', repo, '--strict-priority-barrier', 'false']);
+    assert.equal(cliRepoRes.data.repo.strictPriorityBarrier, false);
+
+    // 4. TasksView & TaskSheet readonly UI rendering (using esbuild + renderToStaticMarkup)
+    const bundleOut = path.join(env.dir, 'ui-test.cjs');
+    const entryCode = `
+      export * as React from 'react';
+      export { renderToStaticMarkup } from 'react-dom/server';
+      export { TasksView } from ${JSON.stringify(path.join(PROJECT_ROOT, 'src/ui/components/TasksView.tsx'))};
+      export { TaskRow } from ${JSON.stringify(path.join(PROJECT_ROOT, 'src/ui/components/TaskRow.tsx'))};
+      export { TaskSheet } from ${JSON.stringify(path.join(PROJECT_ROOT, 'src/ui/components/TaskSheet.tsx'))};
+      export { TooltipProvider } from ${JSON.stringify(path.join(PROJECT_ROOT, 'src/ui/components/ui/tooltip.tsx'))};
+    `;
+    const entryFile = path.join(env.dir, 'entry.tsx');
+    fs.writeFileSync(entryFile, entryCode, 'utf8');
+    fs.symlinkSync(
+      path.join(PROJECT_ROOT, 'node_modules'),
+      path.join(env.dir, 'node_modules'),
+      'dir'
+    );
+    await esbuild.build({
+      entryPoints: [entryFile],
+      outfile: bundleOut,
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      jsx: 'automatic',
+      absWorkingDir: PROJECT_ROOT,
+      nodePaths: [path.join(PROJECT_ROOT, 'node_modules')],
+      external: ['react', 'react-dom', 'react-dom/server'],
+      alias: { '@': path.join(PROJECT_ROOT, 'src/ui') },
+      plugins: [
+        {
+          name: 'radix-dialog-inline-portal',
+          setup(build) {
+            build.onResolve({ filter: /^@radix-ui\/react-(dialog|alert-dialog)$/ }, () => ({
+              path: 'radix-dialog-inline',
+              namespace: 'radix-inline',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'radix-inline' }, () => ({
+              contents: `
+                import * as React from 'react';
+                const makeEl = (Tag) => React.forwardRef(({ asChild, children, ...props }, ref) =>
+                  asChild && React.isValidElement(children)
+                    ? React.cloneElement(children, { ...props, ref })
+                    : React.createElement(Tag, { ...props, ref }, children)
+                );
+                export const createDialogScope = () => () => ({});
+                export const Root = ({ open, children }) => (open === false ? null : React.createElement('div', null, children));
+                export const Portal = ({ children }) => React.createElement(React.Fragment, null, children);
+                export const Overlay = makeEl('div');
+                export const Content = React.forwardRef(({ children, onOpenAutoFocus, onCloseAutoFocus, ...props }, ref) =>
+                  React.createElement('div', { ...props, ref }, children)
+                );
+                export const Trigger = makeEl('button');
+                export const Close = makeEl('button');
+                export const Action = makeEl('button');
+                export const Cancel = makeEl('button');
+                export const Title = makeEl('h2');
+                export const Description = makeEl('p');
+              `,
+              loader: 'jsx',
+            }));
+          },
+        },
+      ],
+    });
+    const uiMod = await import(pathToFileURL(bundleOut).href);
+    const ui = uiMod.default || uiMod;
+
+    const tasksHtml = ui.renderToStaticMarkup(
+      ui.React.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.React.createElement(ui.TasksView, {
+          repo,
+          tasks: uiState.tasks,
+          subscriptions: cfg.subscriptions,
+          agentStates: uiState.agentStates[repo],
+          onInspectTask: () => {},
+          onSyncNow: () => {},
+        })
+      )
+    );
+    assert.match(tasksHtml, /循环依赖告警/);
+
+    const blockedRowHtml = ui.renderToStaticMarkup(
+      ui.React.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.React.createElement(ui.TaskRow, {
+          repo,
+          number: uiTask86.number,
+          kind: uiTask86.kind,
+          title: uiTask86.title,
+          stage: uiTask86.stage,
+          priority: uiTask86.priority,
+          dependencyState: uiTask86.dependencyState,
+          blockedByOpen: uiTask86.blockedByOpen,
+          onInspect: () => {},
+        })
+      )
+    );
+    assert.match(blockedRowHtml, /等待前置: #77/);
+
+    const cycleRowHtml = ui.renderToStaticMarkup(
+      ui.React.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.React.createElement(ui.TaskRow, {
+          repo,
+          number: uiTask90.number,
+          kind: uiTask90.kind,
+          title: uiTask90.title,
+          stage: uiTask90.stage,
+          priority: uiTask90.priority,
+          dependencyState: uiTask90.dependencyState,
+          blockedByOpen: uiTask90.blockedByOpen,
+          onInspect: () => {},
+        })
+      )
+    );
+    assert.match(cycleRowHtml, /循环依赖告警/);
+
+    const sheetHtml = ui.renderToStaticMarkup(
+      ui.React.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.React.createElement(ui.TaskSheet, {
+          task: uiTask86,
+          events: [],
+          taskLogs: [],
+          subscriptions: cfg.subscriptions,
+          triggerSubId: cfg.subscriptions[1].id,
+          triggerSlot: 'default',
+          dryRunResult: null,
+          busy: false,
+          onChangeTriggerSubId: () => {},
+          onChangeTriggerSlot: () => {},
+          onClose: () => {},
+          onRefreshTask: () => {},
+          onTriggerDispatch: async () => true,
+          onPostComment: async () => true,
+        })
+      )
+    );
+    assert.match(sheetHtml, /等待前置: #77/);
+    assert.match(sheetHtml, /Upstream #77/);
+  } finally {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  }
+});
+
+test('Factory scaffold templates and dispatch-tasks skill document native blocked_by DAG Ready Queue without custom HTML comments', () => {
+  const files = buildFactoryScaffoldFiles('acme/new-project', { authLogin: 'octo' });
+  const controlMd = files.find((f) => f.relPath === 'factory/playbooks/control.md')?.content || '';
+  const plannerMd = files.find((f) => f.relPath === 'factory/playbooks/planner.md')?.content || '';
+  const factoryCfg = JSON.parse(files.find((f) => f.relPath === 'factory/config.json')?.content || '{}');
+
+  assert.equal(factoryCfg.strictPriorityBarrier, false);
+  for (const md of [controlMd, plannerMd]) {
+    assert.ok(md.includes('blocked_by'), 'playbook must reference native blocked_by');
+    assert.ok(md.includes('gh issue edit'), 'playbook must show gh issue edit --add-blocked-by');
+    assert.ok(md.includes('DAG Ready Queue'), 'playbook must mention DAG Ready Queue');
+    assert.ok(md.includes('stage:work'), 'playbook must mention stage:work');
+    assert.equal(md.includes('depends-on'), false, 'must not mention custom depends-on protocol');
+  }
+
+  const skillMd = fs.readFileSync(path.join(PROJECT_ROOT, 'skills', 'dispatch-tasks', 'SKILL.md'), 'utf8');
+  assert.ok(skillMd.includes('blocked_by'));
+  assert.ok(skillMd.includes('dependencyState'));
+  assert.ok(skillMd.includes('blockedByOpen'));
+  assert.ok(skillMd.includes('DAG Ready Queue'));
+});
+
+test('evaluateRepoDag handles cross-repo blockers and self-loops cleanly', () => {
+  const items = [
+    { repo: 'acme/a', number: 1, kind: 'issue', state: 'open', labels: ['stage:work'] },
+    { repo: 'acme/a', number: 2, kind: 'issue', state: 'open', labels: ['stage:work'] },
+  ];
+  const deps = [
+    {
+      repo: 'acme/a',
+      issue_number: 1,
+      blocked_by_repo: 'acme/a',
+      blocked_by_number: 1,
+      blocked_by_state: 'open',
+      blocked_by_stage: '',
+      blocked_by_title: 'Self',
+    },
+    {
+      repo: 'acme/a',
+      issue_number: 2,
+      blocked_by_repo: 'acme/other',
+      blocked_by_number: 99,
+      blocked_by_state: 'open',
+      blocked_by_stage: '',
+      blocked_by_title: 'External',
+    },
+  ];
+  const dag = evaluateRepoDag('acme/a', items, deps);
+  assert.equal(dag.metaByNumber.get(1)?.dependencyState, 'cycle');
+  assert.equal(dag.metaByNumber.get(2)?.dependencyState, 'blocked');
+  assert.equal(dag.metaByNumber.get(2)?.blockedByOpen[0].repo, 'acme/other');
+
+  // Standalone evaluateRepoDagFromDb with null db degrades cleanly
+  const emptyDag = evaluateRepoDagFromDb(null, 'acme/a', items);
+  assert.equal(emptyDag.metaByNumber.get(1)?.dependencyState, 'ready');
+});

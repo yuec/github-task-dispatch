@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { CircleDot, ExternalLink, GitPullRequest, Lock } from 'lucide-react';
-import type { LeaseRecord } from '@/types';
+import type { BlockedByRef, DependencyState, LeaseRecord } from '@/types';
 import { buildTaskGithubUrl } from '@/lib/status';
 import {
   cn,
@@ -125,6 +125,8 @@ export interface TaskRowProps {
   isBestOf2?: boolean;
   hasWinner?: boolean;
   queuedBusy?: boolean;
+  dependencyState?: DependencyState;
+  blockedByOpen?: BlockedByRef[];
   compact?: boolean;
   onInspect: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
@@ -146,10 +148,21 @@ export function TaskRow({
   isBestOf2 = false,
   hasWinner = false,
   queuedBusy = false,
+  dependencyState = 'ready',
+  blockedByOpen = [],
   compact = false,
   onInspect,
   onOpenExternalUrl,
 }: TaskRowProps) {
+  const openBlockers = Array.isArray(blockedByOpen) ? blockedByOpen : [];
+  const blockerSummary = openBlockers
+    .slice(0, 2)
+    .map((b) => `#${b.number}`)
+    .join(', ');
+  const blockerOverflow = openBlockers.length > 2 ? ` +${openBlockers.length - 2}` : '';
+  const blockerTooltip = openBlockers
+    .map((b) => `#${b.number}${b.title ? ` ${b.title}` : ''}`)
+    .join(' | ');
   const leaseEntries = Object.entries(activeLeases || {});
   const primaryLease = leaseEntries[0];
   const leaseUnitShort = primaryLease
@@ -208,6 +221,30 @@ export function TaskRow({
         <span className="min-w-0 flex-1 truncate text-[12px] text-foreground">{title}</span>
 
         <div className="flex shrink-0 items-center gap-1">
+          {dependencyState === 'cycle' && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                  循环依赖告警
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                {blockerTooltip ? `循环依赖: ${blockerTooltip}` : '检测到循环依赖，已暂停自动派发'}
+              </TooltipContent>
+            </Tooltip>
+          )}
+
+          {dependencyState === 'blocked' && openBlockers.length > 0 && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                  等待前置: {blockerSummary}{blockerOverflow}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>等待前置完成: {blockerTooltip}</TooltipContent>
+            </Tooltip>
+          )}
+
           {queuedBusy && (
             <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
               排队中

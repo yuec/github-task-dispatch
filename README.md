@@ -38,10 +38,15 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
    - Skips normal issues with an active non-expired `<!-- factory:lease ... -->`.
    - Routes each slot (`default`, or `candidate-a` + `candidate-b` for `mode:best-of-2`) to idle Pool members sorted by priority (`P0 > P1 > P2 > P3`), matching `cap:*` capabilities and preferring heterogeneous `modelFamily` pairs.
    - Enforces `maxConcurrent` backpressure with queued retry when all eligible workers are busy, releasing automatically on stage exit or TTL expiration.
-4. **One-Click `factory/config.json` Import**: Reads local or remote `factory/config.json` to configure Control / Planner / Sensor / Worker Pool / Judge in seconds without losing existing `conversationId` bindings.
-5. **Single-Account & Multi-Account Support**: Configurable `allowSelfWakeMarkers` handles `<!-- wake:<agentId>:<delivery> -->` markers authored by bots or GitHub Actions under the same login while guarding against self-loops.
-6. **Role Playbooks & Model Fallback Cascade**: Injects role playbook paths, branch hints, and `<!-- factory:human-override -->` alerts; cascades across `fallbackModels` on quota/rate-limit errors (`429`).
-7. **Interactive MCP App Stage Kanban**: Single-file React UI (`dist/app.html`) powered by `@modelcontextprotocol/ext-apps` with adaptive Board view, Task Timeline & Inspector (Dry-Run + confirmed GitHub reply), Worker Pool bindings, and Dispatch Health logs.
+4. **Native `blocked_by` DAG Ready Queue & Cycle Detection**:
+   - Syncs GitHub native Issue Dependencies (`GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` with pagination) into SQLite (`issue_dependencies`, schema `v6`), degrading gracefully on `404`/`403` without blocking normal dispatch.
+   - Gates `stage:work` candidates before priority sorting: issues with any open, non-`stage:done` blocker are deferred cleanly (zero slot occupancy, zero failed/retry consumption) and auto-unlock as soon as upstream blockers close, reach `stage:done`, or lose the edge.
+   - Runs repo-wide Tarjan SCC cycle detection (`dependencyState: 'cycle'`) and sends deduplicated Control alerts for cycles or newly-added blockers on already-running tasks (without killing active worktrees).
+   - Supports optional `strictPriorityBarrier` (default `false` for maximum parallel throughput; when `true`, defers lower-priority `stage:work` dispatch while higher-priority tasks remain in `stage:work` / `stage:judge` / `stage:merge-queue`).
+5. **One-Click `factory/config.json` Import**: Reads local or remote `factory/config.json` to configure Control / Planner / Sensor / Worker Pool / Judge in seconds without losing existing `conversationId` bindings.
+6. **Single-Account & Multi-Account Support**: Configurable `allowSelfWakeMarkers` handles `<!-- wake:<agentId>:<delivery> -->` markers authored by bots or GitHub Actions under the same login while guarding against self-loops.
+7. **Role Playbooks & Model Fallback Cascade**: Injects role playbook paths, branch hints, and `<!-- factory:human-override -->` alerts; cascades across `fallbackModels` on quota/rate-limit errors (`429`).
+8. **Interactive MCP App Stage Kanban**: Single-file React UI (`dist/app.html`) powered by `@modelcontextprotocol/ext-apps` with adaptive Board view, readonly `dependencyState` / `blockedByOpen` badges, Task Timeline & Inspector (Dry-Run + confirmed GitHub reply), Worker Pool bindings, and Dispatch Health logs.
 
 ## Commands
 

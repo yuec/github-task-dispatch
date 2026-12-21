@@ -80,6 +80,7 @@ const BOOLEAN_FLAGS = new Set([
   'include-base64',
   'enabled',
   'allow-self-wake-markers',
+  'strict-priority-barrier',
   'dispatch-enabled',
   'notify-desktop',
   'match-all-open',
@@ -137,7 +138,7 @@ const COMMAND_HELP = {
   ].join('\n'),
   'config': [
     'config commands:',
-    '  config update --dispatch-enabled <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min>',
+    '  config update --dispatch-enabled <true|false> --strict-priority-barrier <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min>',
   ].join('\n'),
   'window': [
     'window commands:',
@@ -148,7 +149,7 @@ const COMMAND_HELP = {
     'repo commands:',
     '  repo list [--repo <owner/repo>] [--workspace <path>]',
     '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
-    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false]',
+    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false]',
     '  repo remove --repo <owner/repo|id>',
   ].join('\n'),
   'factory': [
@@ -442,6 +443,9 @@ export async function runCli(
     case 'config update': {
       data = opUpdateConfig(cfg, {
         ...(flags['dispatch-enabled'] !== undefined ? { dispatchEnabled: Boolean(flags['dispatch-enabled']) } : {}),
+        ...(flags['strict-priority-barrier'] !== undefined
+          ? { strictPriorityBarrier: Boolean(flags['strict-priority-barrier']) }
+          : {}),
         ...(getNumFlag(flags, 'poll-interval', 'poll-interval-sec') !== undefined
           ? { pollIntervalSec: getNumFlag(flags, 'poll-interval', 'poll-interval-sec') }
           : {}),
@@ -571,6 +575,9 @@ export async function runCli(
             ...(flags.enabled !== undefined ? { enabled: Boolean(flags.enabled) } : {}),
             ...(flags['allow-self-wake-markers'] !== undefined
               ? { allowSelfWakeMarkers: Boolean(flags['allow-self-wake-markers']) }
+              : {}),
+            ...(flags['strict-priority-barrier'] !== undefined
+              ? { strictPriorityBarrier: Boolean(flags['strict-priority-barrier']) }
               : {}),
           },
           { db }

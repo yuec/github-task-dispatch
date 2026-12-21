@@ -901,6 +901,9 @@ export function resolveRepoAgentStates({
       conversationId: String(occ.conversation_id || ''),
       acquiredAt: Number(occ.acquired_at || 0),
       expiresAt: Number(occ.expires_at || 0),
+      dependencyState: item?.dependencyState || 'ready',
+      blockedByOpen: Array.isArray(item?.blockedByOpen) ? item.blockedByOpen : [],
+      ...(item?.cyclePeers?.length ? { cyclePeers: item.cyclePeers } : {}),
       progress: computeTaskPipelineProgress(item || { number: num, labels: [] }),
     };
   };
@@ -1054,6 +1057,9 @@ export function resolveRepoAgentStates({
           priorityRank,
           queuedBusy,
           updatedAtMs: Number(item.updated_at_ms || 0),
+          dependencyState: item.dependencyState || 'ready',
+          blockedByOpen: Array.isArray(item.blockedByOpen) ? item.blockedByOpen : [],
+          ...(item.cyclePeers?.length ? { cyclePeers: item.cyclePeers } : {}),
           progress: computeTaskPipelineProgress(item),
         };
       });

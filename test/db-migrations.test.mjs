@@ -12,6 +12,7 @@ import {
   runSchemaMigrations,
 } from '../src/shared/db.mjs';
 import { isSqliteBusyError } from '../src/shared/db/migrations.mjs';
+import { initBaselineSchema } from '../src/shared/db/schema.mjs';
 
 function makeTempDbPath(prefix = 'gtd-db-mig-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -48,6 +49,9 @@ test('fresh DispatchDb initializes user_version to LATEST_SCHEMA_VERSION with al
     assert.ok(getColumnNames(db.conn, 'channel_users').includes('bot_id'));
     assert.ok(getColumnNames(db.conn, 'task_channel_threads').includes('progress_message_id'));
     assert.ok(getColumnNames(db.conn, 'task_channel_threads').includes('progress_state_hash'));
+    assert.ok(getColumnNames(db.conn, 'issue_dependencies').includes('blocked_by_number'));
+    assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_lookup'));
+    assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_blocker'));
   } finally {
     db.close();
     cleanup();
@@ -446,6 +450,58 @@ test('ensureColumn handles concurrent duplicate column name race directly and re
   } finally {
     conn1.close();
     conn2.close();
+    cleanup();
+  }
+});
+
+test('v5 database upgrades atomically to v6, creates issue_dependencies table, and supports authoritative dependency replacement', () => {
+  const { dbPath, cleanup } = makeTempDbPath('gtd-v5-to-v6-');
+  const legacy = new DatabaseSync(dbPath);
+  try {
+    const v5Migrations = SCHEMA_MIGRATIONS.filter((m) => m.version <= 5);
+    initBaselineSchema(legacy);
+    legacy.exec('DROP TABLE IF EXISTS issue_dependencies;');
+    const res = runSchemaMigrations(legacy, v5Migrations);
+    assert.equal(res.toVersion, 5);
+    const hasDepsBefore = legacy
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'issue_dependencies'")
+      .get();
+    assert.equal(hasDepsBefore, undefined);
+  } finally {
+    legacy.close();
+  }
+
+  const db = new DispatchDb(dbPath);
+  try {
+    assert.equal(db.getSchemaVersion(), LATEST_SCHEMA_VERSION);
+    assert.ok(LATEST_SCHEMA_VERSION >= 6);
+    assert.ok(getColumnNames(db.conn, 'issue_dependencies').includes('blocked_by_number'));
+    assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_lookup'));
+    assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_blocker'));
+
+    db.replaceIssueDependencies(
+      'acme/dag',
+      86,
+      [
+        { blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Prep' },
+        { blocked_by_repo: 'acme/dag', blocked_by_number: 78, blocked_by_state: 'closed', blocked_by_title: 'Done' },
+      ],
+      1000
+    );
+    assert.equal(db.listIssueDependencies({ repo: 'acme/dag', issueNumber: 86 }).length, 2);
+
+    db.replaceIssueDependencies(
+      'acme/dag',
+      86,
+      [{ blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'closed', blocked_by_title: 'Prep' }],
+      2000
+    );
+    const afterReplace = db.listIssueDependencies({ repo: 'acme/dag', issueNumber: 86 });
+    assert.equal(afterReplace.length, 1);
+    assert.equal(afterReplace[0].blocked_by_number, 77);
+    assert.equal(afterReplace[0].blocked_by_state, 'closed');
+  } finally {
+    db.close();
     cleanup();
   }
 });

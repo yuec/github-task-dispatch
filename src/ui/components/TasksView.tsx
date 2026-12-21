@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Kanban, Search, X } from 'lucide-react';
+import { AlertTriangle, Kanban, Search, X } from 'lucide-react';
 import type {
   AgentRoleState,
   ChannelCursorInfo,
@@ -25,6 +25,7 @@ import {
 import { RoleStationsView } from '@/components/RoleStationsView';
 import type { OfficeActions } from '@/components/TeamOffice';
 import { StageStatusIcon, TaskRow } from '@/components/TaskRow';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Input } from '@/components/ui/input';
@@ -256,6 +257,10 @@ export function TasksView({
 
   const activeCount = React.useMemo(() => tasks.filter(isActiveTask).length, [tasks, isActiveTask]);
   const blockedTasks = React.useMemo(() => tasks.filter(isBlockedTask), [tasks, isBlockedTask]);
+  const cycleTasks = React.useMemo(
+    () => tasks.filter((t) => t.dependencyState === 'cycle'),
+    [tasks]
+  );
   const blockedCount = blockedTasks.length;
   const issueCount = React.useMemo(() => tasks.filter((t) => t.kind === 'issue').length, [tasks]);
   const prCount = React.useMemo(() => tasks.filter((t) => t.kind === 'pr').length, [tasks]);
@@ -389,6 +394,8 @@ export function TasksView({
       activeLeases={t.active_leases}
       isBestOf2={t.is_best_of_2}
       hasWinner={t.has_winner}
+      dependencyState={t.dependencyState}
+      blockedByOpen={t.blockedByOpen}
       onInspect={() => onInspectTask(t)}
       onOpenExternalUrl={onOpenExternalUrl}
     />
@@ -527,6 +534,20 @@ export function TasksView({
       )}
 
       {/* Main Content */}
+      {cycleTasks.length > 0 && (
+        <div className="px-2.5 pt-2">
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <div>
+              <AlertTitle>循环依赖告警</AlertTitle>
+              <AlertDescription>
+                检测到循环依赖 ({cycleTasks.map((t) => `#${t.number}`).join(', ')})，相关任务已暂停自动派发，请在 GitHub 解除循环 blocked_by 边。
+              </AlertDescription>
+            </div>
+          </Alert>
+        </div>
+      )}
+
       {viewMode === 'stations' ? (
         <>
           <RoleStationsView

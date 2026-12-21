@@ -1,3 +1,4 @@
+import { evaluateRepoDag, evaluateRepoDagFromDb } from './dag.mjs';
 import {
   normalizeLabels,
   PRIORITY_ORDER,
@@ -370,7 +371,7 @@ function evaluateOccupancyLiveness({
   };
 }
 
-function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null) {
+function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null, dag = null) {
   const num = Number(occ.number);
   const item = taskByNumber.get(num) || null;
   const labels = item ? normalizeLabels(item.labels ?? item.labels_json) : [];
@@ -379,6 +380,12 @@ function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null) {
   const progress = computeTaskPipelineProgress(
     item || { number: num, labels: [] }
   );
+
+  const depMeta = dag?.metaByNumber?.get(num) || {
+    dependencyState: item?.dependencyState || 'ready',
+    blockedByOpen: Array.isArray(item?.blockedByOpen) ? item.blockedByOpen : [],
+    cyclePeers: Array.isArray(item?.cyclePeers) ? item.cyclePeers : [],
+  };
 
   return {
     number: num,
@@ -398,6 +405,9 @@ function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null) {
     conversationRunState: livenessInfo?.conversationRunState || '',
     lastActiveAt: Number(livenessInfo?.lastActiveAt || 0),
     inactiveSinceAt: Number(livenessInfo?.inactiveSinceAt || 0),
+    dependencyState: depMeta.dependencyState,
+    blockedByOpen: depMeta.blockedByOpen,
+    ...(depMeta.cyclePeers?.length ? { cyclePeers: depMeta.cyclePeers } : {}),
     progress,
   };
 }
@@ -582,6 +592,11 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
   );
   const openTasks = repoTasks.filter((t) => t.state === 'open');
   const taskByNumber = new Map(repoTasks.map((t) => [Number(t.number), t]));
+  const dag = Array.isArray(opts.dependencies)
+    ? evaluateRepoDag(repo, repoTasks, opts.dependencies)
+    : db
+      ? evaluateRepoDagFromDb(db, repo, repoTasks)
+      : evaluateRepoDag(repo, repoTasks, []);
 
   const rawOccupancies = Array.isArray(opts.occupancies)
     ? opts.occupancies
@@ -689,7 +704,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
         nowMs,
         graceMs,
       });
-      return buildActiveTaskEntry(occ, taskByNumber, livenessInfo);
+      return buildActiveTaskEntry(occ, taskByNumber, livenessInfo, dag);
     });
     const activeNumberSet = new Set(activeTasks.map((t) => t.number));
 
@@ -885,6 +900,11 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       const stage = resolveItemStage(item, labels);
       const priority = resolveItemPriority(item, labels);
       const priorityRank = resolveItemPriorityRank(item, priority);
+      const depMeta = dag.metaByNumber.get(Number(item.number)) || {
+        dependencyState: item.dependencyState || 'ready',
+        blockedByOpen: Array.isArray(item.blockedByOpen) ? item.blockedByOpen : [],
+        cyclePeers: Array.isArray(item.cyclePeers) ? item.cyclePeers : [],
+      };
       return {
         number: Number(item.number),
         kind: item.kind === 'pr' ? 'pr' : 'issue',
@@ -895,6 +915,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
         priorityRank,
         queuedBusy: queuedBusyNumbers.has(Number(item.number)),
         updatedAtMs: Number(item.updated_at_ms || 0),
+        dependencyState: depMeta.dependencyState,
+        blockedByOpen: depMeta.blockedByOpen,
+        ...(depMeta.cyclePeers?.length ? { cyclePeers: depMeta.cyclePeers } : {}),
         progress: computeTaskPipelineProgress(item),
       };
     });

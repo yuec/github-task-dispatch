@@ -881,6 +881,9 @@ export function parseFactoryConfigToSubscriptions(
       enabled: true,
       factoryConfigPath: 'factory/config.json',
       allowSelfWakeMarkers,
+      ...(typeof factoryConfig?.strictPriorityBarrier === 'boolean'
+        ? { strictPriorityBarrier: factoryConfig.strictPriorityBarrier }
+        : {}),
     },
     identityMode: identityInfo.mode,
     githubLogins: identityInfo.logins,

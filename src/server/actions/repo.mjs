@@ -196,6 +196,7 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         localPath: z.string().optional(),
         enabled: z.boolean().optional(),
         allowSelfWakeMarkers: z.boolean().optional(),
+        strictPriorityBarrier: z.boolean().optional(),
       },
       _meta: APP_ONLY_META,
     },

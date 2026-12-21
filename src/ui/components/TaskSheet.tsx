@@ -236,6 +236,43 @@ export function TaskSheet({
                       </Alert>
                     )}
 
+                    {task.dependencyState === 'cycle' && (
+                      <Alert variant="destructive">
+                        <AlertCircle />
+                        <div>
+                          <AlertTitle>循环依赖告警</AlertTitle>
+                          <AlertDescription className="space-y-0.5 text-[11px]">
+                            <div>
+                              检测到循环依赖，已暂停自动派发，请在 GitHub 解除循环 blocked_by 依赖边。
+                            </div>
+                            {(task.blockedByOpen || []).map((b) => (
+                              <div key={`${b.repo || task.repo}#${b.number}`} className="font-mono">
+                                #{b.number} {b.title || ''} ({b.state || 'open'})
+                              </div>
+                            ))}
+                          </AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
+                    {task.dependencyState === 'blocked' && (task.blockedByOpen || []).length > 0 && (
+                      <Alert variant="warning">
+                        <AlertCircle />
+                        <div>
+                          <AlertTitle>
+                            等待前置: {(task.blockedByOpen || []).map((b) => `#${b.number}`).join(', ')}
+                          </AlertTitle>
+                          <AlertDescription className="space-y-0.5 text-[11px]">
+                            {(task.blockedByOpen || []).map((b) => (
+                              <div key={`${b.repo || task.repo}#${b.number}`} className="font-mono">
+                                #{b.number} {b.title || ''} ({b.stage || b.state || 'open'})
+                              </div>
+                            ))}
+                          </AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
                     {leaseEntries.length > 0 && (
                       <Alert variant="warning">
                         <Lock />

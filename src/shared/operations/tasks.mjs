@@ -1,4 +1,5 @@
 import { normalizeRepoSlug } from '../config.mjs';
+import { attachDependencyStateToTasks } from '../dag.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
 import { extractItemSignals } from '../factory-protocol.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../github-sync.mjs';
@@ -68,7 +69,7 @@ export function opListTasks(
   if (rawRepo && !slug) {
     throw new Error(`Invalid repository slug: ${repo}`);
   }
-  const items = db.listRepoItems({
+  const rawItems = db.listRepoItems({
     repo: slug,
     stage: stage || '',
     priority: priority || '',
@@ -77,6 +78,7 @@ export function opListTasks(
     query: query || '',
     limit: limit || 100,
   });
+  const items = attachDependencyStateToTasks(db, rawItems);
   return { count: items.length, tasks: items };
 }
 
@@ -89,16 +91,19 @@ export async function opReadTask(db, { repo, number, refresh = false }) {
   if (refresh) {
     await syncSingleTask(db, slug, num);
   }
-  const item = db.getRepoItem(slug, num);
-  if (!item) {
+  const rawItem = db.getRepoItem(slug, num);
+  if (!rawItem) {
     throw new Error(`Task not found: ${slug}#${num}. Pass --refresh to fetch from GitHub.`);
   }
+  const item = attachDependencyStateToTasks(db, [rawItem])[0] || rawItem;
   const events = db.listRepoEvents(slug, num);
   const signals = extractItemSignals(item, events);
   const dispatchLogs = db.listDispatchLogs({ repo: slug, number: num, limit: 20 });
   return {
     item,
     signals,
+    dependencyState: item.dependencyState || 'ready',
+    blockedByOpen: item.blockedByOpen || [],
     events,
     dispatchLogs,
   };

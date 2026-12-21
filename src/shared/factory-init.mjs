@@ -106,6 +106,7 @@ export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
       ttlMinutes: 45,
       maxRetries: 2,
     },
+    strictPriorityBarrier: false,
   };
 }
 
@@ -284,8 +285,8 @@ function renderControlPlaybook(repo, cliCommand) {
 1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
 2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
 3. 针对不同阶段执行处置：
-   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单后推进到 \`stage:plan\` 或 \`stage:work\`。
-   - \`stage:blocked\`：定位阻塞原因；可自动解除则清理阻碍并流转回对应 stage，否则向人类提交简洁决策卡片。
+   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单；若存在前后置代码/契约依赖，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <N> --add-blocked-by <前置单号>\`）建立依赖边，并对已拆清、无高风险歧义的任务直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单（或先到 \`stage:plan\`）。
+   - \`stage:blocked\`：定位阻塞原因；若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边，否则向人类提交简洁决策卡片；可自动解除则清理阻碍并流转回对应 stage。
    - \`stage:human-gate\` / \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，通知人类或推进合入并标记 \`stage:done\`。
 `;
 }
@@ -309,7 +310,8 @@ function renderPlannerPlaybook(repo, cliCommand) {
    - 优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）
    - 通道标签（\`track:fast\` 或 \`track:full\`）
    - 正向/反向/边界验收例（至少各 1 条）
-5. 就绪后流转到 \`stage:sensor\`（\`track:full\`）或 \`stage:work\`（\`track:fast\`）。
+   - 依赖顺序：若子单之间存在代码或契约先后关系，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释）。
+5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
 `;
 }
 
