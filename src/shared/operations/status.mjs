@@ -1,0 +1,370 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildAgentStatesForRepo } from '../agent-state.mjs';
+import {
+  loadConfig,
+  normalizeConversationId,
+  normalizeRepoSlug,
+} from '../config.mjs';
+import { checkGhAuth } from '../github-sync.mjs';
+import {
+  HOST_CAPABILITY_ENUMS,
+  resolveActiveHostAdapter,
+  sidecarLifecyclePaused,
+  sidecarPaused,
+} from '../hosts/index.mjs';
+import { getDataDir, getToolchainStatus } from '../paths.mjs';
+import {
+  buildChannelRuntimeSnapshot,
+  filterChannelRuntimeStatusForSubs,
+} from './channels.mjs';
+import {
+  detectWorkspaceContext,
+  resolveOptionalRepoSlug,
+} from './repos.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+function isProcessAliveSafe(pid) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === 'EPERM') return true;
+    return false;
+  }
+}
+
+export function getPluginVersion() {
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
+    return String(manifest?.version || '1.0.0');
+  } catch {
+    return '1.0.0';
+  }
+}
+
+export function getSidecarHealth(db, { cfg = null } = {}) {
+  const hb = db.getKv('sidecar_heartbeat', null);
+  if (!hb) {
+    return {
+      running: false,
+      status: 'not_started',
+      lastTickAt: 0,
+      lastError: '',
+      updatedAt: 0,
+      stale: false,
+    };
+  }
+  let effectiveCfg = cfg;
+  if (!effectiveCfg) {
+    try {
+      effectiveCfg = loadConfig();
+    } catch {
+      effectiveCfg = null;
+    }
+  }
+  const pollSec = Number(effectiveCfg?.pollIntervalSec ?? 60);
+  const ttlMs = Math.max(90_000, (Number.isFinite(pollSec) && pollSec > 0 ? pollSec : 60) * 2000);
+  const ttlExpired = Date.now() - Number(hb.updatedAt || 0) > ttlMs;
+  const pidAlive = hb.pid ? isProcessAliveSafe(hb.pid) : null;
+  const deadPid = pidAlive === false;
+  const stale = deadPid || ttlExpired;
+  return {
+    ...hb,
+    stale,
+    running: !stale && hb.status !== 'stopped',
+  };
+}
+
+export function readSchemaVersion(db) {
+  if (!db) return 0;
+  if (typeof db.getSchemaVersion === 'function') {
+    try {
+      const version = Number(db.getSchemaVersion());
+      return Number.isInteger(version) && version >= 0 ? version : 0;
+    } catch {
+      return 0;
+    }
+  }
+  try {
+    const row = db.conn?.prepare?.('PRAGMA user_version')?.get?.();
+    const version = Number(row?.user_version ?? 0);
+    return Number.isInteger(version) && version >= 0 ? version : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function readUnconfirmedDeliveries(db, repo = '') {
+  if (!db) return 0;
+  const cleanRepo = String(repo || '').trim();
+  if (typeof db.countUnconfirmedDeliveries === 'function') {
+    try {
+      const count = Number(db.countUnconfirmedDeliveries({ repo: cleanRepo }));
+      return Number.isFinite(count) && count >= 0 ? count : 0;
+    } catch {
+      return 0;
+    }
+  }
+  try {
+    const row = cleanRepo
+      ? db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND repo = ?`)?.get?.(cleanRepo)
+      : db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed'`)?.get?.();
+    const count = Number(row?.cnt ?? 0);
+    return Number.isFinite(count) && count >= 0 ? count : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveStatusDataDir(db, explicitDataDir = '') {
+  const explicit = String(explicitDataDir || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const dbPath = String(db?.dbPath || '').trim();
+  if (dbPath && dbPath !== ':memory:') {
+    return path.dirname(path.resolve(dbPath));
+  }
+  try {
+    return getDataDir();
+  } catch {
+    return '';
+  }
+}
+
+export function readSidecarPauseState(db, explicitDataDir = '') {
+  const dataDir = resolveStatusDataDir(db, explicitDataDir);
+  if (!dataDir) {
+    return { paused: false, lifecyclePaused: false };
+  }
+  return {
+    paused: sidecarPaused(dataDir),
+    lifecyclePaused: sidecarLifecyclePaused(dataDir),
+  };
+}
+
+export function buildHostInfo(hostAdapter) {
+  const capabilities = {};
+  const rawCaps = hostAdapter?.capabilities && typeof hostAdapter.capabilities === 'object'
+    ? hostAdapter.capabilities
+    : {};
+  for (const key of Object.keys(HOST_CAPABILITY_ENUMS)) {
+    if (Object.prototype.hasOwnProperty.call(rawCaps, key)) {
+      capabilities[key] = rawCaps[key];
+    }
+  }
+  for (const [key, value] of Object.entries(rawCaps)) {
+    if (!Object.prototype.hasOwnProperty.call(capabilities, key)) {
+      capabilities[key] = value;
+    }
+  }
+  return {
+    id: hostAdapter.id,
+    name: hostAdapter.name,
+    capabilities,
+  };
+}
+
+export async function opStatus(
+  db,
+  cfg,
+  {
+    currentConversationId = '',
+    workspacePath = '',
+    hostPaths = [],
+    repo = '',
+    localConversations = null,
+    dataDir = '',
+  } = {}
+) {
+  const scopedSlug = resolveOptionalRepoSlug(repo);
+  const auth = await checkGhAuth();
+  db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+  const workspaceContext = await detectWorkspaceContext(db, { workspacePath, hostPaths });
+  const nowMs = Date.now();
+  db.reapExpiredOccupancy(nowMs);
+
+  const hostAdapter = resolveActiveHostAdapter(process.env);
+  const hostInfo = buildHostInfo(hostAdapter);
+  const schemaVersion = readSchemaVersion(db);
+  const sidecarPause = readSidecarPauseState(db, dataDir);
+
+  if (!scopedSlug) {
+    const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+    const activeOccupancies = configuredRepos.size
+      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+      : [];
+    const recentDispatches = configuredRepos.size
+      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo)).slice(0, 15)
+      : [];
+    const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
+
+    return {
+      version: getPluginVersion(),
+      schemaVersion,
+      dispatchEnabled: cfg.dispatchEnabled,
+      pollIntervalSec: cfg.pollIntervalSec,
+      channelPollIntervalSec: cfg.channelPollIntervalSec,
+      channelRuntimeStatus,
+      channelInboxSummary,
+      currentConversationId: normalizeConversationId(currentConversationId),
+      workspaceContext,
+      sidecar: getSidecarHealth(db, { cfg }),
+      sidecarPause,
+      unconfirmedDeliveries: readUnconfirmedDeliveries(db),
+      auth,
+      hostInfo,
+      toolchain: getToolchainStatus(),
+      reposCount: cfg.repos.length,
+      subscriptionsCount: cfg.subscriptions.length,
+      activeOccupancies,
+      recentDispatches,
+    };
+  }
+
+  const slugLower = scopedSlug.toLowerCase();
+  const matchedRepos = (cfg.repos || []).filter(
+    (r) => normalizeRepoSlug(r.repo).toLowerCase() === slugLower
+  );
+  const matchedSubs = (cfg.subscriptions || []).filter(
+    (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
+  );
+  const canonicalRepo = matchedRepos[0]?.repo || matchedSubs[0]?.repo || scopedSlug;
+  const scopedCfg = {
+    ...cfg,
+    repos: matchedRepos,
+    subscriptions: matchedSubs,
+  };
+  const configuredRepos = new Set(matchedRepos.map((r) => r.repo));
+  const activeOccupancies = configuredRepos.size
+    ? db
+        .listActiveOccupancy({ repo: canonicalRepo, nowMs })
+        .filter((o) => configuredRepos.has(o.repo))
+    : [];
+  const recentDispatches = configuredRepos.size
+    ? db
+        .listDispatchLogs({ repo: canonicalRepo, limit: 80 })
+        .filter((l) => configuredRepos.has(l.repo))
+        .slice(0, 15)
+    : [];
+  const {
+    subIds,
+    channelCursors,
+    channelRuntimeStatus: rawChannelRuntimeStatus,
+    channelInboxSummary,
+  } = buildChannelRuntimeSnapshot(db, scopedCfg);
+  const channelRuntimeStatus = filterChannelRuntimeStatusForSubs(
+    rawChannelRuntimeStatus,
+    matchedSubs,
+    subIds
+  );
+
+  const rawSidecar = getSidecarHealth(db, { cfg: scopedCfg });
+  const sidecar = {
+    ...rawSidecar,
+    ...(Array.isArray(rawSidecar.syncedRepos)
+      ? {
+          syncedRepos: rawSidecar.syncedRepos.filter(
+            (r) => normalizeRepoSlug(r).toLowerCase() === slugLower
+          ),
+        }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(rawSidecar, 'activeOccupancies')
+      ? { activeOccupancies: activeOccupancies.length }
+      : {}),
+  };
+
+  const scopedWorkspaceContext =
+    workspaceContext &&
+    workspaceContext.repo &&
+    normalizeRepoSlug(workspaceContext.repo).toLowerCase() !== slugLower
+      ? null
+      : workspaceContext;
+
+  const syncState = db.getRepoSyncState(canonicalRepo);
+  const tasks = configuredRepos.size
+    ? db.listRepoItems({ repo: canonicalRepo, limit: 250 })
+    : [];
+  const dispatchLogsForAgents = configuredRepos.size
+    ? db.listDispatchLogs({ repo: canonicalRepo, limit: 120 })
+    : [];
+  const queuedBusyLogs =
+    configuredRepos.size && typeof db.listQueuedBusyDispatches === 'function'
+      ? db
+          .listQueuedBusyDispatches('', 200)
+          .filter((l) => normalizeRepoSlug(l.repo).toLowerCase() === slugLower)
+      : [];
+  const inboxItemsForAgents = subIds.size
+    ? db
+        .listChannelInboxItems({
+          subscriptionIds: [...subIds],
+          statuses: ['pending', 'waiting_target', 'claimed', 'queued', 'started'],
+          limit: 200,
+        })
+        .filter((i) => subIds.has(i.subscription_id))
+    : [];
+  let resolvedConversations = Array.isArray(localConversations) ? localConversations : [];
+  if (
+    !Array.isArray(localConversations) &&
+    hostAdapter.capabilities.livenessProbe === 'api' &&
+    typeof hostAdapter.listSessions === 'function'
+  ) {
+    try {
+      const sRes = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env });
+      if (sRes?.available && Array.isArray(sRes.sessions)) {
+        resolvedConversations = sRes.sessions;
+      }
+    } catch {
+      resolvedConversations = [];
+    }
+  }
+  const agentStateRes = buildAgentStatesForRepo({
+    cfg,
+    repo: canonicalRepo,
+    subscriptions: matchedSubs,
+    tasks,
+    occupancies: activeOccupancies,
+    dispatchLogs: dispatchLogsForAgents,
+    queuedBusyLogs,
+    channelInboxItems: inboxItemsForAgents,
+    channelCursors,
+    channelRuntimeStatus,
+    syncState,
+    sidecar,
+    localConversations: resolvedConversations,
+    livenessProbe: hostInfo.capabilities.livenessProbe,
+    livenessObservations: db.getKv('lease_liveness_observations', {}),
+    nowMs,
+  });
+
+  return {
+    version: getPluginVersion(),
+    schemaVersion,
+    repo: canonicalRepo,
+    dispatchEnabled: cfg.dispatchEnabled,
+    pollIntervalSec: cfg.pollIntervalSec,
+    channelPollIntervalSec: cfg.channelPollIntervalSec,
+    channelRuntimeStatus,
+    channelInboxSummary,
+    currentConversationId: normalizeConversationId(currentConversationId),
+    workspaceContext: scopedWorkspaceContext,
+    sidecar,
+    sidecarPause,
+    unconfirmedDeliveries: readUnconfirmedDeliveries(db, canonicalRepo),
+    auth,
+    hostInfo,
+    toolchain: getToolchainStatus(),
+    reposCount: matchedRepos.length,
+    subscriptionsCount: matchedSubs.length,
+    activeOccupancies,
+    recentDispatches,
+    syncState,
+    agentStates: agentStateRes.agents,
+    syncSummary: agentStateRes.syncSummary,
+  };
+}

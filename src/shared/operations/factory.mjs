@@ -1,0 +1,414 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  loadConfig,
+  normalizeRepoSlug,
+  removeSubscription,
+  ROUTE_MODES,
+  saveConfig,
+  upsertSubscription,
+  withConfigLock,
+  withConfigLockSync,
+} from '../config.mjs';
+import {
+  applyRepoPreset,
+  initFactoryRepository,
+  renderFactoryLabelsSyncWorkflowYaml,
+  syncMissingRepoLabels,
+} from '../factory-init.mjs';
+import {
+  collectDesiredLabelsForRepo,
+  computeFactoryConfigHash,
+} from '../factory-protocol.mjs';
+import { checkGhAuth, listRepoLabels } from '../github-sync.mjs';
+import { getConfigPath } from '../paths.mjs';
+import {
+  recordFactoryConfigSyncBaseline,
+  rememberRepoLocalPath,
+} from '../workspace.mjs';
+import {
+  detectWorkspaceContext,
+  resolveLocalPathForRepo,
+} from './repos.mjs';
+
+const poolMemberSchema = z.object({
+  memberId: z.string().optional(),
+  unit: z.string(),
+  windowMode: z.enum(['bound', 'ephemeral']).optional(),
+  conversationId: z.string().optional(),
+  model: z.string().optional(),
+  fallbackModels: z.array(z.string()).optional(),
+  modelFamily: z.string().optional(),
+  capabilities: z.array(z.string()).optional(),
+  maxConcurrent: z.number().optional(),
+  enabled: z.boolean().optional(),
+});
+
+const roleSubscriptionInputSchema = z.object({
+  id: z.string().optional(),
+  repo: z.string().min(1).optional(),
+  name: z.string().optional(),
+  description: z.string().optional(),
+  unit: z.string().min(1).optional(),
+  role: z.enum(['control', 'planner', 'sensor', 'worker', 'judge', 'custom']).optional(),
+  enabled: z.boolean().optional(),
+  routeMode: z.enum(ROUTE_MODES).optional(),
+  conversationId: z.string().optional(),
+  maxConcurrent: z.number().optional(),
+  model: z.string().optional(),
+  fallbackModels: z.array(z.string()).optional(),
+  playbookPath: z.string().optional(),
+  promptTemplate: z.string().optional(),
+  cooldownSec: z.number().optional(),
+  rules: z
+    .object({
+      itemKinds: z.array(z.enum(['issue', 'pr'])).optional(),
+      matchAllOpen: z.boolean().optional(),
+      allLabels: z.array(z.string()).optional(),
+      anyLabels: z.array(z.string()).optional(),
+      excludeLabels: z.array(z.string()).optional(),
+      wakeAgentIds: z.array(z.string()).optional(),
+      watchMentions: z.array(z.string()).optional(),
+      allowSelfWakeMarkers: z.boolean().optional(),
+      respectLeases: z.boolean().optional(),
+      bestOf2Enabled: z.boolean().optional(),
+      bestOf2Slots: z.array(z.string()).optional(),
+    })
+    .optional(),
+  poolMembers: z.array(poolMemberSchema).optional(),
+  humanChannel: z
+    .object({
+      enabled: z.boolean().optional(),
+      provider: z.string().optional(),
+      accountId: z.string().optional(),
+      channelId: z.string().optional(),
+      channelName: z.string().optional(),
+      triggerMode: z.enum(['mention', 'keyword', 'all']).optional(),
+      triggerKeywords: z.array(z.string()).optional(),
+      notifyOnEscalation: z.boolean().optional(),
+      ackReaction: z.boolean().optional(),
+      maxAutomatedHops: z.number().optional(),
+    })
+    .passthrough()
+    .optional(),
+});
+
+export function opUpsertRole(cfg, args, { configPath = '' } = {}) {
+  const parsed = roleSubscriptionInputSchema.parse(args || {});
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, subscription } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const existing = parsed.id
+        ? (currentCfg.subscriptions || []).find((s) => s.id === String(parsed.id).trim())
+        : null;
+      if (!existing && (!parsed.repo || !parsed.unit)) {
+        throw new Error('repo and unit are required when creating a new role subscription');
+      }
+      const roleInput = existing
+        ? {
+            ...parsed,
+            repo: parsed.repo || existing.repo,
+            unit: parsed.unit || existing.unit,
+          }
+        : parsed;
+      const { config: nextCfg, subscription: nextSub } = upsertSubscription(
+        currentCfg,
+        roleInput,
+        { mergeExisting: Boolean(existing) }
+      );
+      const persisted = saveConfig(nextCfg, targetConfigPath);
+      return { saved: persisted, subscription: nextSub };
+    },
+    { configPath: targetConfigPath }
+  );
+  return { subscription, config: saved };
+}
+
+export function opRemoveRole(db, cfg, { subscriptionId, configPath = '' }) {
+  const cleanId = String(subscriptionId || '').trim();
+  if (!cleanId) {
+    throw new Error('subscriptionId is required');
+  }
+  const targetConfigPath = configPath || getConfigPath();
+  const { saved, removed } = withConfigLockSync(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const res = removeSubscription(currentCfg, cleanId);
+      const persisted = res.removed ? saveConfig(res.config, targetConfigPath) : currentCfg;
+      return { saved: persisted, removed: res.removed };
+    },
+    { configPath: targetConfigPath }
+  );
+  if (removed) {
+    db.deleteSubscriptionData(cleanId);
+  }
+  return { removed, subscriptionId: cleanId, config: saved };
+}
+
+async function resolveAuthLoginWithFallback(db, { execFn } = {}) {
+  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  if (!authLogin) {
+    const auth = await checkGhAuth(execFn ? { execFn } : undefined);
+    if (auth?.ok && auth.login) {
+      authLogin = auth.login;
+      db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+    }
+  }
+  return authLogin;
+}
+
+export async function opApplyPreset(
+  db,
+  cfg,
+  { repo, preset, replaceExisting = false, hostPaths = [], configPath = '', execFn }
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
+  const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
+  const targetConfigPath = configPath || getConfigPath();
+  const { res, prevSubIds } = await withConfigLock(
+    () => {
+      const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+      const oldSubIds = (currentCfg.subscriptions || [])
+        .filter((s) => s.repo === slug)
+        .map((s) => s.id);
+      const applied = applyRepoPreset(currentCfg, {
+        repo: slug,
+        preset,
+        localPath,
+        authLogin,
+        replaceExisting: Boolean(replaceExisting),
+        configPath: targetConfigPath,
+      });
+      return { res: applied, prevSubIds: oldSubIds };
+    },
+    { configPath: targetConfigPath }
+  );
+  if (replaceExisting) {
+    for (const oldSubId of prevSubIds) {
+      db.deleteSubscriptionData(oldSubId);
+    }
+  }
+  return {
+    preset: res.preset,
+    repo: res.repo,
+    subscriptions: res.subscriptions,
+    config: res.config,
+  };
+}
+
+export async function opInitFactory(
+  db,
+  cfg,
+  {
+    repo,
+    localPath = '',
+    syncLabels = true,
+    writeScaffold = true,
+    overwrite = false,
+    applySubscriptions = true,
+    replaceExisting = false,
+    dryRun = false,
+    hostPaths = [],
+    configPath = '',
+    execFn,
+  }
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const ws = await detectWorkspaceContext(db, { hostPaths });
+  const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
+    db,
+    cfg,
+    slug,
+    { explicitLocalPath: localPath || '', hostPaths }
+  );
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
+  const targetConfigPath = configPath || getConfigPath();
+
+  let res;
+  let prevSubIds = [];
+  if (dryRun) {
+    res = await initFactoryRepository(cfg, {
+      repo: slug,
+      localPath: resolvedLocalPath,
+      authLogin,
+      syncLabels: syncLabels !== false,
+      writeScaffold: writeScaffold !== false,
+      overwrite: Boolean(overwrite),
+      applySubscriptions: applySubscriptions !== false,
+      replaceExisting: Boolean(replaceExisting),
+      dryRun: true,
+      configPath: targetConfigPath,
+      execFn,
+    });
+  } else {
+    const locked = await withConfigLock(
+      async () => {
+        const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+        const oldSubIds = (currentCfg.subscriptions || [])
+          .filter((s) => s.repo === slug)
+          .map((s) => s.id);
+        const initRes = await initFactoryRepository(currentCfg, {
+          repo: slug,
+          localPath: resolvedLocalPath,
+          authLogin,
+          syncLabels: syncLabels !== false,
+          writeScaffold: writeScaffold !== false,
+          overwrite: Boolean(overwrite),
+          applySubscriptions: applySubscriptions !== false,
+          replaceExisting: Boolean(replaceExisting),
+          dryRun: false,
+          configPath: targetConfigPath,
+          execFn,
+        });
+        return { initRes, oldSubIds };
+      },
+      { configPath: targetConfigPath, timeoutMs: 15_000 }
+    );
+    res = locked.initRes;
+    prevSubIds = locked.oldSubIds;
+  }
+  res.autoDetected = autoDetected;
+
+  if (!dryRun && replaceExisting) {
+    for (const oldSubId of prevSubIds) {
+      db.deleteSubscriptionData(oldSubId);
+    }
+  }
+  if (!dryRun && res.localPath) {
+    rememberRepoLocalPath(db, slug, res.localPath);
+    const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
+    if (db && fs.existsSync(localCfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
+        const configHash = computeFactoryConfigHash(parsed);
+        if (configHash) {
+          recordFactoryConfigSyncBaseline(db, slug, { configHash, source: 'local' });
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+  if (!dryRun && res.localPath && ws?.repo === res.repo) {
+    await detectWorkspaceContext(db, { workspacePath: res.localPath, hostPaths });
+  }
+  return res;
+}
+
+export async function ensureSubscriptionLabelsSynced(
+  repo,
+  subscription,
+  { execFn } = {}
+) {
+  const slug = normalizeRepoSlug(repo || subscription?.repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const labels = collectDesiredLabelsForRepo({
+    subscriptions: subscription ? [subscription] : [],
+  });
+  if (labels.length === 0) {
+    return {
+      repo: slug,
+      skipped: true,
+      reason: 'no_labels',
+      existingCount: 0,
+      desiredCount: 0,
+      skippedExisting: [],
+      missingLabels: [],
+      created: [],
+      failed: [],
+      syncedCount: 0,
+      failedCount: 0,
+      results: [],
+    };
+  }
+  return syncMissingRepoLabels(slug, {
+    labels,
+    dryRun: false,
+    ...(execFn ? { execFn } : {}),
+  });
+}
+
+export async function opListRepoLabels(repo, { execFn } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const labels = await listRepoLabels(slug, execFn ? { execFn } : undefined);
+  return { repo: slug, labels };
+}
+
+export async function opSyncLabels(
+  db,
+  cfg,
+  {
+    repo,
+    labels = [],
+    includeStandard = false,
+    dryRun = false,
+    hostPaths = [],
+    execFn,
+  } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  if (!slug) {
+    throw new Error('Invalid repository slug (expected owner/name)');
+  }
+  const currentCfg = cfg || loadConfig();
+  const repoEntry = (currentCfg.repos || []).find((r) => r.repo === slug) || null;
+  const subscriptions = (currentCfg.subscriptions || []).filter(
+    (s) => s.repo === slug && s.enabled !== false
+  );
+
+  let factoryConfig = null;
+  let localPath = String(repoEntry?.localPath || '').trim();
+  if (!localPath && db) {
+    const resolved = await resolveLocalPathForRepo(db, currentCfg, slug, { hostPaths }).catch(
+      () => null
+    );
+    localPath = String(resolved?.localPath || '').trim();
+  }
+  const relFactoryPath = String(repoEntry?.factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  if (localPath) {
+    const candidate = path.join(path.resolve(localPath), relFactoryPath);
+    if (fs.existsSync(candidate)) {
+      try {
+        factoryConfig = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+
+  const desired = collectDesiredLabelsForRepo({
+    subscriptions,
+    factoryConfig,
+    extraLabels: labels,
+    includeStandard: Boolean(includeStandard),
+  });
+
+  return syncMissingRepoLabels(slug, {
+    labels: desired,
+    dryRun: Boolean(dryRun),
+    ...(execFn ? { execFn } : {}),
+  });
+}
+
+export function opFactoryLabelWorkflowTemplate({ factoryConfigPath = 'factory/config.json' } = {}) {
+  const cleanPath = String(factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
+  return {
+    path: '.github/workflows/factory-labels-sync.yml',
+    factoryConfigPath: cleanPath,
+    yaml: renderFactoryLabelsSyncWorkflowYaml({ factoryConfigPath: cleanPath }),
+  };
+}
