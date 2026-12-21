@@ -154,15 +154,25 @@ export function buildDispatchPrompt({
   };
 
   if (subscription?.promptTemplate && subscription.promptTemplate.trim()) {
-    let rendered = subscription.promptTemplate;
-    for (const [k, v] of Object.entries(vars)) {
-      rendered = rendered.replaceAll(`{{${k}}}`, String(v));
+    const rawNormalized = String(subscription.promptTemplate).replace(/\r\n/g, '\n').trim();
+    const interpolate = (tpl, sanitize = false) =>
+      tpl.replace(/\{\{([a-zA-Z0-9_]+)\}\}/g, (match, key) => {
+        if (!Object.prototype.hasOwnProperty.call(vars, key)) return match;
+        const val = String(vars[key]);
+        return sanitize ? sanitizeHeaderValue(val, { stripPipes: true }) : val;
+      });
+
+    const fmMatch = rawNormalized.startsWith('---\n')
+      ? /^(---\n[\s\S]*?\n---(?:\n|$))([\s\S]*)$/.exec(rawNormalized)
+      : null;
+    if (fmMatch) {
+      const renderedHead = interpolate(fmMatch[1], true);
+      const renderedTail = interpolate(fmMatch[2], false);
+      return `${renderedHead}${renderedTail}`.trim();
     }
-    const trimmed = rendered.trim();
-    if (trimmed.startsWith('---\n')) {
-      return trimmed;
-    }
-    return [...headerLines, trimmed].join('\n');
+
+    const renderedBody = interpolate(rawNormalized, false).trim();
+    return renderedBody ? [...headerLines, renderedBody].join('\n') : headerLines.join('\n');
   }
 
   const bodyLines = [];
