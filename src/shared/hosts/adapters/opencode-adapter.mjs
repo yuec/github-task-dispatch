@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import {
+  QUOTA_ERROR_RE,
   execHostCli,
   resolveBinary,
   validateExternalHttpUrl,
@@ -15,6 +16,189 @@ const OPENCODE_PREFERRED_PATHS = Object.freeze([
   '/opt/homebrew/bin/opencode',
   '/usr/local/bin/opencode',
 ]);
+
+const OFFLINE_ERROR_RE =
+  /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|ENOTFOUND|ENOENT)\b|connection refused|connect failed|failed to connect|could not connect|unable to connect|dial tcp|no such host|host unreachable|network unreachable|command not found|no such file|(?:server|service|daemon|opencode)\s+(?:is\s+)?(?:not running|stopped|offline|unreachable|unavailable|closed)|\bservice unavailable\b/i;
+
+const STREAM_DROP_OR_TIMEOUT_RE =
+  /\b(ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|EPIPE|ECONNABORTED|EOF)\b|timed out|timeout|socket hang up|broken pipe|unexpected eof|stream closed|aborted|bad gateway|gateway timeout/i;
+
+const MODEL_OR_QUOTA_RE =
+  /(unknown model|invalid model|unsupported model|model.?not.?found|provider not found|unknown provider|model.*unavailable|model.*disabled)/i;
+
+const PROMPT_SEND_QUOTA_RE =
+  /(quota|rate.?limit|429|capacity|exhausted|overloaded|resource_exhausted|too many requests|model.*not.*found)/i;
+
+const EXPLICIT_4XX_RE =
+  /\b(bad request|unauthorized|forbidden|unprocessable|validation error|invalid (?:argument|param|parameter|payload|session|request|directory)|session not found)\b/i;
+
+function sanitizeCliErrorMessage(message = '') {
+  const text = String(message || '').trim();
+  if (!text) return '';
+  return text
+    .replace(/\bCommand failed:[^\r\n]*/gi, '')
+    .replace(/[:\s]+$/, '')
+    .trim();
+}
+
+function extractHttpStatus(err, text = '') {
+  const direct = Number(err?.status ?? err?.statusCode);
+  if (Number.isInteger(direct) && direct >= 100 && direct <= 599) {
+    return direct;
+  }
+  const explicitMatch = String(text).match(
+    /\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?[:=]?)\s*([45]\d{2})\b/i
+  );
+  if (explicitMatch) return Number(explicitMatch[1]);
+  const leadingMatch = String(text).match(/^\s*([45]\d{2})\b/);
+  if (leadingMatch) return Number(leadingMatch[1]);
+  const namedMatch = String(text).match(
+    /\b(400|401|403|404|408|409|422|429|500|502|503|504)\s+(?:bad request|unauthorized|forbidden|not found|request timeout|conflict|unprocessable|too many requests|rate limit|resource_exhausted|internal server error|bad gateway|service unavailable|gateway timeout)\b/i
+  );
+  return namedMatch ? Number(namedMatch[1]) : 0;
+}
+
+/**
+ * Classify an `opencode-cli api` failure across three distinct buckets:
+ * 1) `offline`: service not running / exited in the TOCTOU window (no model fallback)
+ * 2) `model_rejected` / `rejected`: explicit 4xx / model / quota rejection (safe to fallback/retry)
+ * 3) `unconfirmed`: `POST /prompt` already issued before timeout/disconnect (never retry/fallback)
+ */
+function classifyOpenCodeApiError(err, { phase, endpoint }) {
+  const stderr = String(err?.stderr || '').trim();
+  const stdout = String(err?.stdout || '').trim();
+  const message = String(err?.message || '').trim();
+  const sanitizedMessage = sanitizeCliErrorMessage(message);
+  const outputText = [stderr, stdout].filter(Boolean).join(' ');
+  const scanText = outputText || sanitizedMessage;
+  const rawDetail =
+    stderr ||
+    stdout ||
+    sanitizedMessage ||
+    (err?.code ? `OpenCode CLI exited with code ${err.code}` : 'OpenCode CLI API call failed');
+  const code = String(err?.code || '').trim().toUpperCase();
+  const signal = String(err?.signal || '').trim().toUpperCase();
+  const isPromptSend = phase === 'prompt_send';
+  const httpStatus = extractHttpStatus(err, scanText);
+  const isTimedOut =
+    Boolean(err?.killed || signal) ||
+    ['ETIMEDOUT', 'ESOCKETTIMEDOUT'].includes(code) ||
+    httpStatus === 408 ||
+    /\b(ETIMEDOUT|ESOCKETTIMEDOUT)\b|timed out|timeout/i.test(scanText);
+
+  if (isPromptSend && isTimedOut) {
+    return {
+      kind: 'unconfirmed',
+      detail: `OpenCode ${endpoint} timed out or interrupted (${rawDetail})`,
+      stdout,
+      stderr,
+    };
+  }
+
+  if (isPromptSend && [500, 502, 504].includes(httpStatus)) {
+    return {
+      kind: 'unconfirmed',
+      detail: `OpenCode ${endpoint} failed ambiguously with HTTP ${httpStatus} (${rawDetail})`,
+      stdout,
+      stderr,
+    };
+  }
+
+  const isDefinitelyOffline =
+    ['ENOENT', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND'].includes(code) ||
+    httpStatus === 503 ||
+    OFFLINE_ERROR_RE.test(scanText) ||
+    (!isPromptSend &&
+      !isTimedOut &&
+      (['ECONNRESET', 'EPIPE', 'ECONNABORTED'].includes(code) ||
+        STREAM_DROP_OR_TIMEOUT_RE.test(scanText)));
+
+  if (isDefinitelyOffline) {
+    return {
+      kind: 'offline',
+      error: Object.assign(
+        new Error(`OpenCode server offline or exited (TOCTOU) during ${endpoint}: ${rawDetail}`),
+        {
+          rejected: true,
+          offline: true,
+          allowModelFallback: false,
+          classification: 'offline',
+          stderr,
+          stdout,
+          code: err?.code,
+          cause: err,
+        }
+      ),
+    };
+  }
+
+  const quotaMatch = isPromptSend
+    ? PROMPT_SEND_QUOTA_RE.test(scanText)
+    : ![500, 502, 504].includes(httpStatus) && QUOTA_ERROR_RE.test(scanText);
+
+  if (httpStatus === 429 || MODEL_OR_QUOTA_RE.test(scanText) || quotaMatch) {
+    return {
+      kind: 'model_rejected',
+      error: Object.assign(
+        new Error(`OpenCode rejected model/quota during ${endpoint}: ${rawDetail}`),
+        {
+          rejected: true,
+          allowModelFallback: true,
+          classification: 'model_rejected',
+          stderr,
+          stdout,
+          code: err?.code,
+          cause: err,
+        }
+      ),
+    };
+  }
+
+  const is4xx =
+    (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) || EXPLICIT_4XX_RE.test(scanText);
+  if (is4xx) {
+    return {
+      kind: 'rejected',
+      error: Object.assign(
+        new Error(`OpenCode rejected request during ${endpoint}: ${rawDetail}`),
+        {
+          rejected: true,
+          allowModelFallback: false,
+          classification: 'rejected',
+          stderr,
+          stdout,
+          code: err?.code,
+          cause: err,
+        }
+      ),
+    };
+  }
+
+  if (isPromptSend) {
+    return {
+      kind: 'unconfirmed',
+      detail: `OpenCode ${endpoint} timed out or interrupted (${rawDetail})`,
+      stdout,
+      stderr,
+    };
+  }
+
+  return {
+    kind: 'rejected',
+    error: Object.assign(
+      new Error(`OpenCode ${endpoint} failed before prompt delivery: ${rawDetail}`),
+      {
+        rejected: true,
+        allowModelFallback: false,
+        classification: 'rejected',
+        stderr,
+        stdout,
+        code: err?.code,
+        cause: err,
+      }
+    ),
+  };
+}
 
 /**
  * Parse an OpenCode model specifier (`provider/model[#variant]`) into a Model.Ref object.
@@ -104,6 +288,56 @@ function mapRunState(item, activeMap) {
   if (item?.outcome === 'failed') return 'FAILED';
   if (item?.outcome === 'interrupted') return 'STOPPED';
   return 'IDLE';
+}
+
+async function requireServerConnection(opts) {
+  const connection = await resolveServerConnection(opts);
+  if (connection.mode === 'none') {
+    throw Object.assign(new Error('OpenCode server is not running (stopped or invalid server URL)'), {
+      rejected: true,
+      offline: true,
+      allowModelFallback: false,
+      classification: 'offline',
+    });
+  }
+  return connection;
+}
+
+async function sendSessionPrompt({ bin, connection, sessionId, prompt, timeoutMs, env, execFn }) {
+  const promptPath = `/api/session/${sessionId}/prompt`;
+  try {
+    const promptRes = await execHostCli(
+      bin,
+      buildApiArgs(connection, [
+        'api',
+        'POST',
+        promptPath,
+        '--data',
+        JSON.stringify({ text: String(prompt ?? ''), delivery: 'queue' }),
+      ]),
+      { timeoutMs, env, execFn }
+    );
+    return { unconfirmed: false, promptRes };
+  } catch (err) {
+    const classified = classifyOpenCodeApiError(err, {
+      phase: 'prompt_send',
+      endpoint: `POST ${promptPath}`,
+    });
+    if (classified.kind === 'unconfirmed') {
+      return {
+        unconfirmed: true,
+        result: {
+          sessionId,
+          status: 'unconfirmed',
+          ambiguous: true,
+          stdout: classified.stdout,
+          stderr: classified.stderr,
+          detail: classified.detail,
+        },
+      };
+    }
+    throw classified.error;
+  }
 }
 
 export const opencodeAdapter = Object.freeze({
@@ -199,10 +433,7 @@ export const opencodeAdapter = Object.freeze({
   } = {}) {
     const sourceEnv = env && typeof env === 'object' ? env : {};
     const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
-    const connection = await resolveServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
-    if (connection.mode === 'none') {
-      throw new Error('OpenCode server is not running (stopped or invalid server URL)');
-    }
+    const connection = await requireServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
 
     const sessionPayload = {};
     const cleanTitle = String(title || '').trim();
@@ -214,32 +445,39 @@ export const opencodeAdapter = Object.freeze({
     const cleanCwd = String(cwd || '').trim();
     if (cleanCwd) sessionPayload.location = { directory: cleanCwd };
 
-    const createRes = await execHostCli(
-      bin,
-      buildApiArgs(connection, ['api', 'POST', '/api/session', '--data', JSON.stringify(sessionPayload)]),
-      { timeoutMs, env: sourceEnv, execFn }
-    );
+    let createRes;
+    try {
+      createRes = await execHostCli(
+        bin,
+        buildApiArgs(connection, ['api', 'POST', '/api/session', '--data', JSON.stringify(sessionPayload)]),
+        { timeoutMs, env: sourceEnv, execFn }
+      );
+    } catch (err) {
+      throw classifyOpenCodeApiError(err, { phase: 'session_create', endpoint: 'POST /api/session' }).error;
+    }
     const createParsed = parseJsonObject(createRes.stdout);
     const sessionId = String(createParsed?.data?.id || createParsed?.id || '').trim();
     if (!SESSION_ID_RE.test(sessionId)) {
-      throw new Error(`Invalid OpenCode session ID returned from /api/session: "${sessionId}"`);
+      throw Object.assign(
+        new Error(`Invalid OpenCode session ID returned from /api/session: "${sessionId}"`),
+        { rejected: true, allowModelFallback: false, classification: 'rejected' }
+      );
     }
 
-    const promptRes = await execHostCli(
+    const promptOutcome = await sendSessionPrompt({
       bin,
-      buildApiArgs(connection, [
-        'api',
-        'POST',
-        `/api/session/${sessionId}/prompt`,
-        '--data',
-        JSON.stringify({ text: String(prompt ?? ''), delivery: 'queue' }),
-      ]),
-      { timeoutMs, env: sourceEnv, execFn }
-    );
+      connection,
+      sessionId,
+      prompt,
+      timeoutMs,
+      env: sourceEnv,
+      execFn,
+    });
+    if (promptOutcome.unconfirmed) return promptOutcome.result;
 
     return {
-      stdout: promptRes.stdout || createRes.stdout,
-      stderr: promptRes.stderr || createRes.stderr,
+      stdout: promptOutcome.promptRes.stdout || createRes.stdout,
+      stderr: promptOutcome.promptRes.stderr || createRes.stderr,
       sessionId,
     };
   },
@@ -254,46 +492,51 @@ export const opencodeAdapter = Object.freeze({
   } = {}) {
     const sessionId = String(conversationId || '').trim();
     if (!sessionId || !SESSION_ID_RE.test(sessionId)) {
-      throw new Error(`Invalid OpenCode session conversationId: "${sessionId}"`);
+      throw Object.assign(new Error(`Invalid OpenCode session conversationId: "${sessionId}"`), {
+        rejected: true,
+        allowModelFallback: false,
+        classification: 'rejected',
+      });
     }
 
     const sourceEnv = env && typeof env === 'object' ? env : {};
     const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
-    const connection = await resolveServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
-    if (connection.mode === 'none') {
-      throw new Error('OpenCode server is not running (stopped or invalid server URL)');
-    }
+    const connection = await requireServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
 
     const modelRef = parseOpenCodeModelRef(model);
     if (modelRef) {
-      await execHostCli(
-        bin,
-        buildApiArgs(connection, [
-          'api',
-          'POST',
-          `/api/session/${sessionId}/model`,
-          '--data',
-          JSON.stringify({ model: modelRef }),
-        ]),
-        { timeoutMs, env: sourceEnv, execFn }
-      );
+      const modelEndpoint = `POST /api/session/${sessionId}/model`;
+      try {
+        await execHostCli(
+          bin,
+          buildApiArgs(connection, [
+            'api',
+            'POST',
+            `/api/session/${sessionId}/model`,
+            '--data',
+            JSON.stringify({ model: modelRef }),
+          ]),
+          { timeoutMs, env: sourceEnv, execFn }
+        );
+      } catch (err) {
+        throw classifyOpenCodeApiError(err, { phase: 'model_set', endpoint: modelEndpoint }).error;
+      }
     }
 
-    const promptRes = await execHostCli(
+    const promptOutcome = await sendSessionPrompt({
       bin,
-      buildApiArgs(connection, [
-        'api',
-        'POST',
-        `/api/session/${sessionId}/prompt`,
-        '--data',
-        JSON.stringify({ text: String(prompt ?? ''), delivery: 'queue' }),
-      ]),
-      { timeoutMs, env: sourceEnv, execFn }
-    );
+      connection,
+      sessionId,
+      prompt,
+      timeoutMs,
+      env: sourceEnv,
+      execFn,
+    });
+    if (promptOutcome.unconfirmed) return promptOutcome.result;
 
     return {
-      stdout: promptRes.stdout,
-      stderr: promptRes.stderr,
+      stdout: promptOutcome.promptRes.stdout,
+      stderr: promptOutcome.promptRes.stderr,
     };
   },
 

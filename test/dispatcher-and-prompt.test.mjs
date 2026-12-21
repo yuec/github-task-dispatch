@@ -280,3 +280,169 @@ test('prompt builder injects playbookPath, branch hint, human-override alert, an
     'flash_lite',
   ]);
 });
+
+test('dispatcher persists unconfirmed without fallbackModels or retry when adapter throws ambiguous error or returns status=unconfirmed', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
+    const sub = {
+      id: 'sub:worker',
+      repo: 'acme/app',
+      unit: 'Worker-A',
+      role: 'worker',
+      routeMode: 'pool',
+      model: 'pro',
+      fallbackModels: ['flash', 'flash_lite'],
+      playbookPath: 'factory/playbooks/worker.md',
+      cooldownSec: 0,
+    };
+    const item = {
+      repo: 'acme/app',
+      number: 164,
+      kind: 'issue',
+      title: 'Ambiguous delivery guard',
+      state: 'open',
+      html_url: 'https://github.com/acme/app/issues/164',
+      labels: ['stage:work'],
+    };
+
+    // Case 1: Adapter/execFn throws an error with ambiguous=true (even with 429 in message + fallbackModels present)
+    let ambAttempts = 0;
+    const ambRes = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'pool',
+        unit: 'Worker-A',
+        memberId: 'worker-a',
+        conversationId: 'conv-wa',
+        model: 'pro',
+        fallbackModels: ['flash', 'flash_lite'],
+      },
+      item,
+      eventKey: 'rule:sub:worker:acme/app#164:ambiguous',
+      execFn: async () => {
+        ambAttempts++;
+        throw Object.assign(new Error('429 RESOURCE_EXHAUSTED after stream started'), {
+          ambiguous: true,
+        });
+      },
+    });
+
+    assert.equal(ambAttempts, 1);
+    assert.equal(ambRes.dispatched, false);
+    assert.equal(ambRes.status, 'unconfirmed');
+    assert.equal(ambRes.retryCount, 0);
+    assert.equal(ambRes.nextRetryAt, 0);
+    assert.match(ambRes.detail, /检查原对话/);
+    assert.equal(ambRes.fallbackAttempts.length, 1);
+
+    const loggedAmb = db.getDispatchByEventKey('rule:sub:worker:acme/app#164:ambiguous');
+    assert.equal(loggedAmb.status, 'unconfirmed');
+    assert.equal(loggedAmb.next_retry_at, 0);
+    assert.equal(db.listPendingRetries().length, 0);
+    assert.equal(db.listActiveOccupancy().length, 0);
+
+    // Force retry of unconfirmed event must return already_processed without re-invoking execFn
+    const forceAmb = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'pool',
+        unit: 'Worker-A',
+        memberId: 'worker-a',
+        conversationId: 'conv-wa',
+        model: 'pro',
+        fallbackModels: ['flash', 'flash_lite'],
+      },
+      item,
+      eventKey: 'rule:sub:worker:acme/app#164:ambiguous',
+      force: true,
+      execFn: async () => {
+        throw new Error('Must not resend ambiguous unconfirmed event');
+      },
+    });
+    assert.equal(forceAmb.dispatched, false);
+    assert.equal(forceAmb.status, 'already_processed');
+    assert.equal(forceAmb.previousStatus, 'unconfirmed');
+
+    // Case 2: Adapter/execFn throws an error with status='unconfirmed' without deliveryId
+    const retRes = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'pool',
+        unit: 'Worker-A',
+        memberId: 'worker-a',
+        conversationId: 'conv-wa',
+        model: 'pro',
+        fallbackModels: ['flash', 'flash_lite'],
+      },
+      item,
+      eventKey: 'rule:sub:worker:acme/app#164:returned',
+      execFn: async () => {
+        throw Object.assign(new Error('stream interrupted before ack'), {
+          status: 'unconfirmed',
+        });
+      },
+    });
+    assert.equal(retRes.dispatched, false);
+    assert.equal(retRes.status, 'unconfirmed');
+    assert.equal(db.getDispatchByEventKey('rule:sub:worker:acme/app#164:returned').status, 'unconfirmed');
+    assert.equal(db.listPendingRetries().length, 0);
+    assert.equal(db.listActiveOccupancy().length, 0);
+
+    // Case 3: Adapter directly returns status='unconfirmed' (without throwing and without deliveryId)
+    const prevHost = process.env.GTD_HOST_ID;
+    const prevOcUrl = process.env.OPENCODE_SERVER_URL;
+    const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+    process.env.GTD_HOST_ID = 'opencode';
+    process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
+    process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
+    let directReturnPromptCalls = 0;
+    try {
+      const directRes = await executeDispatchTarget(db, cfg, {
+        subscription: sub,
+        target: {
+          status: 'ready',
+          slot: 'default',
+          routeMode: 'pool',
+          unit: 'Worker-A',
+          memberId: 'worker-a',
+          conversationId: 'ses_direct_unconfirmed_1',
+          model: 'openai/p1',
+          fallbackModels: ['openai/p2'],
+        },
+        item,
+        eventKey: 'rule:sub:worker:acme/app#164:direct-return',
+        execFn: async (_bin, args) => {
+          if (args.some((a) => String(a).endsWith('/prompt'))) {
+            directReturnPromptCalls++;
+            throw Object.assign(new Error('HTTP 500 Internal Server Error: backend unavailable'), {
+              stderr: 'HTTP 500 Internal Server Error: backend unavailable',
+            });
+          }
+          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+        },
+      });
+      assert.equal(directReturnPromptCalls, 1);
+      assert.equal(directRes.dispatched, false);
+      assert.equal(directRes.status, 'unconfirmed');
+      assert.equal(db.getDispatchByEventKey('rule:sub:worker:acme/app#164:direct-return').status, 'unconfirmed');
+      assert.equal(db.listPendingRetries().length, 0);
+      assert.equal(db.listActiveOccupancy().length, 0);
+    } finally {
+      if (prevHost === undefined) delete process.env.GTD_HOST_ID;
+      else process.env.GTD_HOST_ID = prevHost;
+      if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
+      else process.env.OPENCODE_SERVER_URL = prevOcUrl;
+      if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+      else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
+    }
+  } finally {
+    cleanup();
+  }
+});

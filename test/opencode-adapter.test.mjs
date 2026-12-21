@@ -858,6 +858,352 @@ test('dispatcher.mjs routes ephemeral and per-role dispatches and quota fallback
   assert.equal(out.trim(), 'OK');
 });
 
+test('opencodeAdapter classifies TOCTOU exit, explicit model/4xx rejections, and POST /prompt timeout into unconfirmed protection', async () => {
+  const { opencodeAdapter } = await import('../src/shared/hosts/adapters/opencode-adapter.mjs');
+  const envBase = { GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli' };
+
+  // 1. Adapter-level TOCTOU: service status succeeds, then /api/session fails with ECONNREFUSED / EOF / service unavailable
+  for (const [label, makeErr] of [
+    ['ECONNREFUSED', () => Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:4098'), { code: 'ECONNREFUSED' })],
+    ['unexpected EOF', () => Object.assign(new Error('Post "http://127.0.0.1:4098/api/session": unexpected EOF'), { stderr: 'unexpected EOF' })],
+    ['service unavailable', () => Object.assign(new Error('503 Service Unavailable'), { stderr: '503 Service Unavailable' })],
+  ]) {
+    await assert.rejects(
+      () =>
+        opencodeAdapter.createSession({
+          prompt: 'TOCTOU check',
+          model: 'openai/gpt-5.4',
+          env: envBase,
+          execFn: async (_bin, args) => {
+            const parsed = parseApiCall(args);
+            if (parsed.isServiceStatus) return { stdout: 'http://127.0.0.1:4098\n', stderr: '' };
+            throw makeErr();
+          },
+        }),
+      (err) => {
+        assert.equal(err.rejected, true, `${label}: expected rejected=true`);
+        assert.equal(err.offline, true, `${label}: expected offline=true`);
+        assert.equal(err.allowModelFallback, false, `${label}: expected allowModelFallback=false`);
+        assert.match(err.message, /offline|TOCTOU/i);
+        return true;
+      }
+    );
+  }
+
+  // 2. Adapter-level explicit model rejection vs non-model 4xx rejection
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: 'Model check',
+        model: 'openai/does-not-exist',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          const err = new Error('HTTP 400 Bad Request: unknown model openai/does-not-exist');
+          err.stderr = 'HTTP 400 Bad Request: unknown model openai/does-not-exist';
+          throw err;
+        },
+      }),
+    (err) => {
+      assert.equal(err.rejected, true);
+      assert.equal(err.allowModelFallback, true);
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: 'Auth check',
+        model: 'openai/gpt-5.4',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          const err = new Error('HTTP 401 Unauthorized');
+          err.stderr = 'HTTP 401 Unauthorized';
+          throw err;
+        },
+      }),
+    (err) => {
+      assert.equal(err.rejected, true);
+      assert.equal(err.allowModelFallback, false);
+      return true;
+    }
+  );
+
+  // 3. Adapter-level POST /prompt timeout, 5xx, bare unavailable, or mid-flight drop returns status='unconfirmed' + ambiguous=true
+  for (const makePromptErr of [
+    () => Object.assign(new Error('Host CLI timed out / killed (SIGTERM)'), { killed: true, signal: 'SIGTERM' }),
+    () => Object.assign(new Error('socket hang up'), { code: 'ECONNRESET', stderr: 'ECONNRESET' }),
+    () => Object.assign(new Error('unexpected EOF'), { stderr: 'unexpected EOF' }),
+    () =>
+      Object.assign(new Error('HTTP 500 Internal Server Error: backend unavailable'), {
+        stderr: 'HTTP 500 Internal Server Error: backend unavailable',
+      }),
+    () => Object.assign(new Error('HTTP 502 Bad Gateway'), { stderr: 'HTTP 502 Bad Gateway' }),
+    () => Object.assign(new Error('HTTP 504 Gateway Timeout'), { stderr: 'HTTP 504 Gateway Timeout' }),
+    () => Object.assign(new Error('backend unavailable'), { stderr: 'backend unavailable' }),
+    () =>
+      Object.assign(
+        new Error(
+          'Host CLI timed out / killed (SIGTERM): Command failed: /bin/opencode-cli api POST /api/session/ses_oc_unconfirmed_1/prompt --data {"text":"Issue #64 mentions 429 quota unknown model ECONNREFUSED service unavailable 400 bad request","delivery":"queue"}'
+        ),
+        { killed: true, signal: 'SIGTERM', stdout: '', stderr: '' }
+      ),
+    () =>
+      Object.assign(
+        new Error(
+          'Command failed: /bin/opencode-cli api POST /api/session/ses_oc_unconfirmed_1/prompt --data {"text":"429 quota unknown model ECONNREFUSED service unavailable 400 bad request","delivery":"queue"}'
+        ),
+        { code: 1, killed: false, signal: null, stdout: '', stderr: '' }
+      ),
+  ]) {
+    const createUnconfirmed = await opencodeAdapter.createSession({
+      prompt: 'Prompt timeout create',
+      env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+      execFn: async (_bin, args) => {
+        const parsed = parseApiCall(args);
+        if (parsed.apiPath === '/api/session') {
+          return { stdout: JSON.stringify({ data: { id: 'ses_oc_unconfirmed_1' } }), stderr: '' };
+        }
+        throw makePromptErr();
+      },
+    });
+    assert.equal(createUnconfirmed.status, 'unconfirmed');
+    assert.equal(createUnconfirmed.ambiguous, true);
+    assert.equal(createUnconfirmed.sessionId, 'ses_oc_unconfirmed_1');
+
+    const sendUnconfirmed = await opencodeAdapter.sendMessage({
+      conversationId: 'ses_oc_unconfirmed_1',
+      prompt: 'Prompt timeout send',
+      env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+      execFn: async () => {
+        throw makePromptErr();
+      },
+    });
+    assert.equal(sendUnconfirmed.status, 'unconfirmed');
+    assert.equal(sendUnconfirmed.ambiguous, true);
+  }
+
+  // 3b. POST /prompt still classifies 503 as offline and explicit 429 / model_not_found as model_rejected
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: '503 check',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          throw Object.assign(new Error('503 Service Unavailable'), { stderr: '503 Service Unavailable' });
+        },
+      }),
+    (err) => err.offline === true && err.allowModelFallback === false && err.classification === 'offline'
+  );
+  await assert.rejects(
+    () =>
+      opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_cls_1',
+        prompt: '429 check',
+        env: { ...envBase, OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
+        execFn: async () => {
+          throw Object.assign(new Error('HTTP 429 Too Many Requests'), { stderr: 'HTTP 429 Too Many Requests' });
+        },
+      }),
+    (err) => err.rejected === true && err.allowModelFallback === true && err.classification === 'model_rejected'
+  );
+
+  // 3c. Real execHostCli timeout (empty stdout/stderr) with poisoned prompt payloads must return unconfirmed
+  const timeoutStubDir = makeTempDir('gtd-oc-real-timeout-');
+  try {
+    const timeoutBin = writeStubExecutable(
+      timeoutStubDir,
+      'opencode-cli',
+      '#!/bin/sh\nsleep 2\n'
+    );
+    const poisonedPrompts = [
+      'Issue #64 mentions 429 and ECONNREFUSED',
+      'Handle 429 quota fallback',
+      'Classify unknown model error',
+      'Check service unavailable handling',
+      'Validate 400 bad request rejection',
+    ];
+    for (const poisonedPrompt of poisonedPrompts) {
+      const realTimeoutRes = await opencodeAdapter.sendMessage({
+        conversationId: 'ses_oc_real_timeout_1',
+        prompt: poisonedPrompt,
+        timeoutMs: 80,
+        env: {
+          OPENCODE_SERVER_URL: 'http://127.0.0.1:4096',
+          GITHUB_TASK_DISPATCH_OPENCODE_BIN: timeoutBin,
+        },
+      });
+      assert.equal(realTimeoutRes.status, 'unconfirmed', `Failed for prompt: ${poisonedPrompt}`);
+      assert.equal(realTimeoutRes.ambiguous, true, `Failed for prompt: ${poisonedPrompt}`);
+      assert.equal(realTimeoutRes.detail.includes(poisonedPrompt), false, 'Must strip --data command echo from detail');
+    }
+  } finally {
+    cleanupTempDir(timeoutStubDir);
+  }
+
+  // 4. End-to-end dispatcher.mjs behavior under GTD_HOST_ID=opencode
+  const out = runIsolatedNode(
+    `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { normalizeConfig } from './src/shared/config.mjs';
+    import { DispatchDb } from './src/shared/db.mjs';
+    import { executeDispatchTarget } from './src/shared/dispatcher.mjs';
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-oc-toctou-'));
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+    try {
+      const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
+      const item = { repo: 'acme/app', number: 64, kind: 'issue', title: 'TOCTOU + unconfirmed', state: 'open', labels: ['stage:work'] };
+
+      // 4a. TOCTOU exit (service status ok -> /api/session fails with 503 Service Unavailable):
+      //     must NOT trigger fallbackModels storm (only 1 model attempted), marks failed with retry scheduled.
+      const toctouModels = [];
+      const toctouRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:toctou', repo: 'acme/app', unit: 'Worker-A', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'openai/m1', fallbackModels: ['openai/m2', 'openai/m3'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-A', model: 'openai/m1', fallbackModels: ['openai/m2', 'openai/m3'] },
+        item,
+        eventKey: 'rule:oc:toctou:64',
+        execFn: async (_bin, args) => {
+          if (args[0] === 'service' && args[1] === 'status') {
+            return { stdout: 'http://127.0.0.1:4098\\n', stderr: '' };
+          }
+          toctouModels.push(args);
+          const err = new Error('503 Service Unavailable');
+          err.stderr = '503 Service Unavailable';
+          throw err;
+        },
+      });
+      assert.equal(toctouRes.dispatched, false);
+      assert.equal(toctouRes.status, 'failed');
+      assert.equal(toctouRes.scheduled, true);
+      assert.equal(toctouModels.length, 1, 'TOCTOU offline must not cascade through fallbackModels');
+      assert.equal(toctouRes.fallbackAttempts.length, 1);
+
+      // 4b. Explicit unknown model rejection on /model safely cascades to fallbackModels
+      const unknownModelCalls = [];
+      const unknownModelRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:model', repo: 'acme/app', unit: 'Control', role: 'control', routeMode: 'per-role', conversationId: 'ses_role_64', cooldownSec: 0, model: 'openai/unknown-x', fallbackModels: ['openai/good-y'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'per-role', unit: 'Control', conversationId: 'ses_role_64', model: 'openai/unknown-x', fallbackModels: ['openai/good-y'] },
+        item,
+        eventKey: 'rule:oc:unknown-model:64',
+        execFn: async (_bin, args) => {
+          if (args[0] === 'service' && args[1] === 'status') {
+            return { stdout: 'http://127.0.0.1:4098\\n', stderr: '' };
+          }
+          unknownModelCalls.push(args);
+          if (args.includes('/api/session/ses_role_64/model') && args.some((a) => String(a).includes('"unknown-x"'))) {
+            const err = new Error('HTTP 400 Bad Request: unknown model openai/unknown-x');
+            err.stderr = 'HTTP 400 Bad Request: unknown model openai/unknown-x';
+            throw err;
+          }
+          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+        },
+      });
+      assert.equal(unknownModelRes.dispatched, true);
+      assert.equal(unknownModelRes.status, 'sent');
+      assert.equal(unknownModelRes.modelUsed, 'openai/good-y');
+      assert.equal(unknownModelCalls.length, 3);
+
+      // 4c. POST /prompt timeout after /api/session succeeds -> unconfirmed, zero fallback, zero retry, force blocked
+      let promptAttempts = 0;
+      const timeoutRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:timeout', repo: 'acme/app', unit: 'Worker-B', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-B', model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        item,
+        eventKey: 'rule:oc:timeout:64',
+        trackOccupancy: true,
+        execFn: async (_bin, args) => {
+          if (args[0] === 'service' && args[1] === 'status') {
+            return { stdout: 'http://127.0.0.1:4098\\n', stderr: '' };
+          }
+          if (args.includes('/api/session')) {
+            return { stdout: JSON.stringify({ data: { id: 'ses_timeout_64' } }), stderr: '' };
+          }
+          promptAttempts++;
+          throw Object.assign(new Error('Host CLI timed out / killed (SIGTERM)'), { killed: true, signal: 'SIGTERM' });
+        },
+      });
+      assert.equal(timeoutRes.dispatched, false);
+      assert.equal(timeoutRes.status, 'unconfirmed');
+      assert.equal(timeoutRes.conversationId, 'ses_timeout_64');
+      assert.equal(timeoutRes.retryCount, 0);
+      assert.equal(timeoutRes.nextRetryAt, 0);
+      assert.equal(promptAttempts, 1, 'POST /prompt timeout must not trigger fallbackModels');
+      assert.equal(db.listPendingRetries(Date.now() + 60_000).length, 1); // only toctouRes, never timeoutRes
+      assert.equal(
+        db.listActiveOccupancy().some((o) => o.subscription_id === 'sub:oc:timeout'),
+        false
+      );
+
+      const dbRow = db.getDispatchByEventKey('rule:oc:timeout:64');
+      assert.equal(dbRow.status, 'unconfirmed');
+      assert.equal(dbRow.target_conversation_id, 'ses_timeout_64');
+      assert.equal(dbRow.next_retry_at, 0);
+
+      // Even with force=true, unconfirmed event must never resend
+      const forcedRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:timeout', repo: 'acme/app', unit: 'Worker-B', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-B', model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        item,
+        eventKey: 'rule:oc:timeout:64',
+        force: true,
+        execFn: async () => {
+          throw new Error('Must never re-invoke CLI for unconfirmed dispatch');
+        },
+      });
+      assert.equal(forcedRes.dispatched, false);
+      assert.equal(forcedRes.status, 'already_processed');
+      assert.equal(forcedRes.previousStatus, 'unconfirmed');
+
+      // 4d. POST /prompt returning HTTP 500 Internal Server Error: backend unavailable -> unconfirmed (no fallbackModels, no retry)
+      let err500Attempts = 0;
+      const err500Res = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:oc:500', repo: 'acme/app', unit: 'Control', role: 'control', routeMode: 'per-role', conversationId: 'ses_role_500', cooldownSec: 0, model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'per-role', unit: 'Control', conversationId: 'ses_role_500', model: 'openai/p1', fallbackModels: ['openai/p2'] },
+        item,
+        eventKey: 'rule:oc:500:64',
+        execFn: async (_bin, args) => {
+          if (args[0] === 'service' && args[1] === 'status') {
+            return { stdout: 'http://127.0.0.1:4098\\n', stderr: '' };
+          }
+          if (args.some((a) => String(a).endsWith('/prompt'))) {
+            err500Attempts++;
+            const err = new Error('HTTP 500 Internal Server Error: backend unavailable');
+            err.stderr = 'HTTP 500 Internal Server Error: backend unavailable';
+            throw err;
+          }
+          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
+        },
+      });
+      assert.equal(err500Res.dispatched, false);
+      assert.equal(err500Res.status, 'unconfirmed');
+      assert.equal(err500Res.retryCount, 0);
+      assert.equal(err500Res.nextRetryAt, 0);
+      assert.equal(err500Attempts, 1, 'HTTP 500 backend unavailable on POST /prompt must not trigger fallbackModels');
+      assert.equal(db.getDispatchByEventKey('rule:oc:500:64').status, 'unconfirmed');
+
+      console.log('OK');
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    `,
+    {
+      env: {
+        GTD_HOST_ID: 'opencode',
+        GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli',
+      },
+    }
+  );
+  assert.equal(out.trim(), 'OK');
+});
+
 // ---------------------------------------------------------------------------
 // 6. adapters/opencode/ manifests, install-local.mjs --host opencode & MCP smoke
 // ---------------------------------------------------------------------------

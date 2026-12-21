@@ -427,6 +427,7 @@ async function handleWatchdogRecovery(
       res.status === 'pending_pane' ||
       res.status === 'queued_busy' ||
       res.status === 'unconfigured' ||
+      res.status === 'unconfirmed' ||
       res.status === 'already_processed' ||
       (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0);
 
@@ -1038,6 +1039,7 @@ export async function evaluateAndDispatchRepo(
         res.status === 'notified' ||
         res.status === 'pending_pane' ||
         res.status === 'queued_busy' ||
+        res.status === 'unconfirmed' ||
         res.status === 'already_processed' ||
         (res.status === 'failed' && Number(res.nextRetryAt || 0) > 0)
       ) {
