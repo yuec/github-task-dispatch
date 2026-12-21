@@ -152,7 +152,7 @@ test('receipt support is optional and existing dispatch history migrates in plac
   const old = new DispatchDb(file);
   old.claimDispatchEvent({ eventKey: 'keep', subscriptionId: 'sub', repo: 'acme/app', number: 1 });
   old.updateDispatchStatus('keep', 'sent', { detail: 'legacy' });
-  old.conn.exec('DROP INDEX idx_dispatch_receipts; ALTER TABLE dispatch_log DROP COLUMN delivery_id; ALTER TABLE worker_occupancy DROP COLUMN delivery_id');
+  old.conn.exec('DROP INDEX idx_dispatch_receipts; ALTER TABLE dispatch_log DROP COLUMN delivery_id; ALTER TABLE worker_occupancy DROP COLUMN delivery_id; PRAGMA user_version = 0');
   old.close();
   const migrated = new DispatchDb(file);
   t.after(() => migrated.close());
