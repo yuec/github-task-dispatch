@@ -133,6 +133,8 @@ export async function executeDispatchTarget(
     scheduleRetry = true,
     reopenClaimed = false,
     promptOverride = '',
+    beforeDispatch = null,
+    onDispatchAbort = null,
     nowMs = Date.now(),
     execFn = null,
     notifyFn = null,
@@ -286,6 +288,7 @@ export async function executeDispatchTarget(
       prevLog.status === 'queued_busy' ||
       prevLog.status === 'failed' ||
       prevLog.status === 'unconfigured' ||
+      prevLog.status === 'claim_backoff' ||
       (reopenClaimed && prevLog.status === 'claimed');
     if (!allowedReopen) {
       return {
@@ -338,6 +341,56 @@ export async function executeDispatchTarget(
 
   const notifyRunner =
     notifyFn || ((t, b) => sendDesktopNotification(t, b, { execFn: runExec }));
+
+  let preDispatchResult = null;
+  if (typeof beforeDispatch === 'function') {
+    preDispatchResult = await beforeDispatch({
+      subscription,
+      target,
+      item,
+      signals,
+      slot,
+      unit,
+      routeMode,
+      eventKey: effectiveEventKey,
+      nowMs,
+    });
+    if (preDispatchResult && preDispatchResult.ok === false) {
+      const backoffStatus = preDispatchResult.status || 'claim_backoff';
+      const backoffDetail = String(
+        preDispatchResult.reason || preDispatchResult.detail || backoffStatus
+      ).trim();
+      db.updateDispatchStatus(
+        effectiveEventKey,
+        backoffStatus,
+        {
+          detail: backoffDetail,
+          unit,
+          slot,
+          routeMode,
+          promptPreview: prompt,
+          retryCount: 0,
+          nextRetryAt: 0,
+        },
+        nowMs
+      );
+      return {
+        dispatched: false,
+        status: backoffStatus,
+        reason: backoffDetail,
+        detail: backoffDetail,
+        routeMode,
+        unit,
+        slot,
+        eventKey: effectiveEventKey,
+        ...(preDispatchResult.claimNonce ? { claimNonce: preDispatchResult.claimNonce } : {}),
+        ...(preDispatchResult.holder ? { holder: preDispatchResult.holder } : {}),
+        ...(preDispatchResult.remoteAssignees
+          ? { remoteAssignees: preDispatchResult.remoteAssignees }
+          : {}),
+      };
+    }
+  }
 
   // active-pane mode
   if (routeMode === 'active-pane') {
@@ -653,6 +706,16 @@ export async function executeDispatchTarget(
     fallbackAttempts: attempts,
     nowMs,
   });
+  if (typeof onDispatchAbort === 'function' && preDispatchResult?.ok) {
+    try {
+      await onDispatchAbort(preDispatchResult, {
+        reason: `dispatch_failed: ${lastError || 'unknown error'}`,
+        nowMs,
+      });
+    } catch {
+      // Best-effort lease cleanup on failed dispatch
+    }
+  }
   return {
     dispatched: false,
     status: 'failed',

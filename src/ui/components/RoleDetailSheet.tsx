@@ -334,12 +334,24 @@ export function RoleDetailSheet({
                   <div className="space-y-1.5 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
                     <div>{formatTriggerSummary(sub)}</div>
                     {((sub.rules?.excludeLabels?.length ?? 0) > 0 ||
+                      (sub.rules?.assignees?.length ?? 0) > 0 ||
+                      sub.rules?.unassignedOnly ||
                       sub.rules?.respectLeases ||
                       sub.rules?.bestOf2Enabled) && (
                       <div className="flex flex-wrap gap-1">
                         {(sub.rules?.excludeLabels?.length ?? 0) > 0 && (
                           <Badge variant="secondary" className="text-[10px] font-normal">
                             排除: {sub.rules.excludeLabels.join(', ')}
+                          </Badge>
+                        )}
+                        {(sub.rules?.assignees?.length ?? 0) > 0 && (
+                          <Badge variant="info" className="font-mono text-[10px] font-normal">
+                            Assignee: {sub.rules.assignees!.map((a) => `@${a}`).join(', ')}
+                          </Badge>
+                        )}
+                        {sub.rules?.unassignedOnly && (
+                          <Badge variant="secondary" className="text-[10px] font-normal">
+                            {(sub.rules?.assignees?.length ?? 0) > 0 ? '含未指派任务' : '仅未指派任务'}
                           </Badge>
                         )}
                         {sub.rules?.respectLeases && (

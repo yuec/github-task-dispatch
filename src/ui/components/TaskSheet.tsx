@@ -17,7 +17,11 @@ import type {
   TaskEvent,
   TaskItem,
 } from '@/types';
-import { computeTaskPipelineProgress, getDispatchStatusMeta } from '@/lib/status';
+import {
+  computeTaskPipelineProgress,
+  getDispatchStatusMeta,
+  resolveTaskTerritoryStatus,
+} from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
 import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
 import { MarkdownContent } from '@/components/MarkdownContent';
@@ -116,6 +120,8 @@ export function TaskSheet({
     ? progress.stageLabel + ' ' + progress.stepIndex + '/' + progress.totalSteps
     : progress?.stageLabel || '无阶段标签';
   const leaseEntries = Object.entries(task?.active_leases || {});
+  const assigneesList = Array.isArray(task?.assignees) ? task.assignees.filter(Boolean) : [];
+  const territoryStatus = task ? resolveTaskTerritoryStatus(task, subscriptions) : null;
   const effectiveError = localError || errorMsg;
 
   const handleConfirmSend = async () => {
@@ -299,6 +305,30 @@ export function TaskSheet({
                         />
                       </Card>
                     </div>
+
+                    {(assigneesList.length > 0 || territoryStatus?.shardingActive) && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">Assignee 与领地</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {assigneesList.length > 0 ? (
+                            assigneesList.map((login) => (
+                              <Badge key={login} variant="outline" className="font-mono">
+                                @{login}
+                              </Badge>
+                            ))
+                          ) : (
+                            <Badge variant="outline">未指派</Badge>
+                          )}
+                          {territoryStatus?.shardingActive && (
+                            <Badge variant={territoryStatus.matched ? 'info' : 'secondary'}>
+                              {territoryStatus.matched
+                                ? `命中订阅领地 (${territoryStatus.matchedUnits.join(', ')})`
+                                : '未命中当前订阅领地'}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {task.labels.length > 0 && (
                       <div className="space-y-1.5">

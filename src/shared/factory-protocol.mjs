@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeRepoSlug, ROLES } from './config.mjs';
+import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
 
 export const LEASE_RE = /<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/g;
 export const WAKE_RE =
@@ -284,7 +284,13 @@ export function getActiveLeasesBySlot(events = [], nowMs = Date.now()) {
     const current = bySlot[slot] || null;
 
     if (r.status === 'released' || r.status === 'expired') {
-      if (!current || !current.nonce || r.nonce === current.nonce || r.unit === current.unit) {
+      const nonceMatches = Boolean(current?.nonce && r.nonce && r.nonce === current.nonce);
+      const legacyUnitRelease = Boolean(
+        (!current?.nonce || !r.nonce || r.nonce === 'manual') &&
+          r.unit &&
+          r.unit === current?.unit
+      );
+      if (!current || nonceMatches || legacyUnitRelease) {
         delete bySlot[slot];
       }
       continue;
@@ -335,10 +341,13 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
     const holder = holderBySlot.get(slot) || null;
 
     if (r.status === 'released' || r.status === 'expired') {
-      if (
-        holder &&
-        (!holder.nonce || !r.nonce || r.nonce === holder.nonce || r.unit === holder.unit)
-      ) {
+      const nonceMatches = Boolean(holder?.nonce && r.nonce && r.nonce === holder.nonce);
+      const legacyUnitRelease = Boolean(
+        (!holder?.nonce || !r.nonce || r.nonce === 'manual') &&
+          r.unit &&
+          r.unit === holder?.unit
+      );
+      if (holder && (nonceMatches || legacyUnitRelease)) {
         holderBySlot.delete(slot);
       }
       continue;
@@ -482,6 +491,34 @@ function findExistingSub(existingSubscriptions = [], repo, id, role) {
   );
 }
 
+function mergeTerritoryRules(rawRole, prevSub) {
+  const rawRules = rawRole?.rules && typeof rawRole.rules === 'object' ? rawRole.rules : {};
+  const hasExplicitAssignees =
+    Array.isArray(rawRules.assignees) || Array.isArray(rawRole?.assignees);
+  const assignees = normalizeHandleArray(
+    hasExplicitAssignees
+      ? rawRules.assignees ?? rawRole?.assignees
+      : prevSub?.rules?.assignees || []
+  );
+  const explicitUnassigned = rawRules.unassignedOnly ?? rawRole?.unassignedOnly;
+  const unassignedOnly =
+    explicitUnassigned !== undefined
+      ? Boolean(explicitUnassigned)
+      : Boolean(prevSub?.rules?.unassignedOnly);
+  const explicitClaimReadback = rawRules.claimReadback ?? rawRole?.claimReadback;
+  const claimReadback =
+    typeof explicitClaimReadback === 'boolean'
+      ? explicitClaimReadback
+      : typeof prevSub?.rules?.claimReadback === 'boolean'
+        ? prevSub.rules.claimReadback
+        : undefined;
+  return {
+    assignees,
+    unassignedOnly,
+    ...(typeof claimReadback === 'boolean' ? { claimReadback } : {}),
+  };
+}
+
 /**
  * Convert a Factory v3 `factory/config.json` document into clean Role & Worker Pool subscriptions,
  * preserving already-bound conversationIds and model overrides on re-import.
@@ -534,6 +571,7 @@ export function parseFactoryConfigToSubscriptions(
         respectLeases: false,
         bestOf2Enabled: false,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(units.control, prev),
       },
       poolMembers: [],
       ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
@@ -571,6 +609,7 @@ export function parseFactoryConfigToSubscriptions(
         respectLeases: true,
         bestOf2Enabled: false,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(units.planner, prev),
       },
       poolMembers: [],
     });
@@ -607,6 +646,7 @@ export function parseFactoryConfigToSubscriptions(
         respectLeases: true,
         bestOf2Enabled: false,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(units.sensor, prev),
       },
       poolMembers: [],
     });
@@ -671,6 +711,7 @@ export function parseFactoryConfigToSubscriptions(
         respectLeases: true,
         bestOf2Enabled: true,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(units.workerPool, prev),
       },
       poolMembers,
     });
@@ -713,6 +754,7 @@ export function parseFactoryConfigToSubscriptions(
         respectLeases: true,
         bestOf2Enabled: false,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(judges[0], prev),
       },
       poolMembers: isPool
         ? judges.map((j, i) => {
@@ -861,6 +903,7 @@ export function parseFactoryConfigToSubscriptions(
         bestOf2Slots: normalizeList(rawRules.bestOf2Slots).length
           ? normalizeList(rawRules.bestOf2Slots)
           : ['candidate-a', 'candidate-b'],
+        ...mergeTerritoryRules(cr, prev),
       },
       poolMembers,
     });

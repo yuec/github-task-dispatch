@@ -89,6 +89,8 @@ export function useRoleManager({
         respectLeases: true,
         bestOf2Enabled: false,
         bestOf2Slots: ['candidate-a', 'candidate-b'],
+        assignees: [],
+        unassignedOnly: false,
       },
       poolMembers: [],
     });

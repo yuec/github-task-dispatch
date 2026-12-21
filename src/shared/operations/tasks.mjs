@@ -62,13 +62,14 @@ export async function performManualTrigger(
 
 export function opListTasks(
   db,
-  { repo = '', stage = '', priority = '', state = 'open', kind = '', query = '', limit = 100 } = {}
+  { repo = '', stage = '', priority = '', state = 'open', kind = '', query = '', assignee = '', limit = 100 } = {}
 ) {
   const rawRepo = String(repo || '').trim();
   const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
   if (rawRepo && !slug) {
     throw new Error(`Invalid repository slug: ${repo}`);
   }
+  const cleanAssignee = String(assignee || '').trim().replace(/^@+/, '').toLowerCase();
   const rawItems = db.listRepoItems({
     repo: slug,
     stage: stage || '',
@@ -76,9 +77,21 @@ export function opListTasks(
     state: state || 'open',
     kind: kind || '',
     query: query || '',
-    limit: limit || 100,
+    limit: cleanAssignee ? Math.max(250, limit || 100) : limit || 100,
   });
-  const items = attachDependencyStateToTasks(db, rawItems);
+  let items = attachDependencyStateToTasks(db, rawItems).map((item) => ({
+    ...item,
+    assignees: Array.isArray(item.assignees) ? item.assignees : [],
+  }));
+  if (cleanAssignee) {
+    items = items
+      .filter((item) =>
+        item.assignees.some(
+          (a) => String(a || '').trim().replace(/^@+/, '').toLowerCase() === cleanAssignee
+        )
+      )
+      .slice(0, limit || 100);
+  }
   return { count: items.length, tasks: items };
 }
 

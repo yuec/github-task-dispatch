@@ -50,6 +50,19 @@ function normalizeStringArray(arr, { lower = false } = {}) {
   return out;
 }
 
+export function normalizeHandleArray(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const val = String(item || '').trim().replace(/^@+/, '').toLowerCase();
+    if (!val || seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  return out;
+}
+
 export function normalizePoolMember(raw = {}, idx = 0) {
   const unit = String(raw.unit || raw.id || `Worker-${idx + 1}`).trim();
   const memberId = String(raw.memberId || unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')).trim();
@@ -85,13 +98,14 @@ export function normalizeSubscriptionRules(raw = {}) {
     anyLabels: normalizeStringArray(raw.anyLabels),
     excludeLabels: normalizeStringArray(raw.excludeLabels),
     wakeAgentIds: normalizeStringArray(raw.wakeAgentIds, { lower: true }),
-    watchMentions: normalizeStringArray(raw.watchMentions, { lower: true }).map((h) =>
-      h.replace(/^@+/, '')
-    ),
+    watchMentions: normalizeHandleArray(raw.watchMentions),
     allowSelfWakeMarkers: raw.allowSelfWakeMarkers !== false,
     respectLeases: raw.respectLeases !== false,
     bestOf2Enabled: Boolean(raw.bestOf2Enabled),
     bestOf2Slots: bestOf2Slots.length > 0 ? bestOf2Slots : ['candidate-a', 'candidate-b'],
+    assignees: normalizeHandleArray(raw.assignees),
+    unassignedOnly: Boolean(raw.unassignedOnly),
+    ...(typeof raw.claimReadback === 'boolean' ? { claimReadback: raw.claimReadback } : {}),
   };
 }
 

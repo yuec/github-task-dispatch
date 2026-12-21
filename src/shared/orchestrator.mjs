@@ -22,12 +22,19 @@ import {
 import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
 import { syncRepoGithubProject } from './github-projects.mjs';
 import { checkGhAuth, postGitHubComment, syncRepo } from './github-sync.mjs';
+import {
+  claimAndVerifyLeaseWithReadback,
+  releaseClaimedLeaseOnAbort,
+  resolveSidecarInstanceId,
+  shouldUseClaimReadback,
+} from './lease-claim.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
   evaluateEventTriggers,
   evaluateLabelTransition,
   getPriorityRank,
+  matchesAssigneeRule,
   matchesLabelCompoundRule,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
@@ -1035,6 +1042,7 @@ export async function evaluateAndDispatchRepo(
     localConversations = [],
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
+    instanceId = '',
   } = {}
 ) {
   const repo = repoConfig.repo;
@@ -1057,6 +1065,8 @@ export async function evaluateAndDispatchRepo(
   db.reapExpiredOccupancy(nowMs);
 
   const maxRetries = resolveLeaseMaxRetries(cfg, repoConfig, maxLeaseRetries);
+  const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
+  const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
   const effectiveGraceMs = resolveLivenessGraceMs(cfg, livenessGraceMs);
   const convById = new Map();
   for (const c of Array.isArray(localConversations) ? localConversations : []) {
@@ -1313,11 +1323,17 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
 
+    const freshItem = db.getRepoItem(repo, cand.item.number) || cand.item;
+    const freshSignals = signalsByNumber.get(cand.item.number) || cand.signals;
+    if (!matchesAssigneeRule(freshItem, cand.subscription.rules)) {
+      continue;
+    }
+
     const { targets } = selectDispatchTargets(
       db,
       cand.subscription,
-      cand.item,
-      cand.signals,
+      freshItem,
+      freshSignals,
       {
         nowMs,
         slotOverride: cand.slotOverride || '',
@@ -1330,14 +1346,44 @@ export async function evaluateAndDispatchRepo(
       const evKey =
         cand.exactEventKey ||
         buildSlotEventKey(cand.baseEventKey, target.slot, multiSlot);
+      const useReadback = shouldUseClaimReadback(cand.subscription, target);
       const res = await executeDispatchTarget(db, cfg, {
         subscription: cand.subscription,
         target,
-        item: cand.item,
-        signals: cand.signals,
+        item: freshItem,
+        signals: freshSignals,
         triggerReason: cand.triggerReason,
         eventKey: evKey,
         summary: cand.summary,
+        beforeDispatch: useReadback
+          ? async ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) => {
+              const claimRes = await claimAndVerifyLeaseWithReadback(db, {
+                subscription: subArg,
+                target: targetArg,
+                item: itemArg,
+                authLogin,
+                instanceId: resolvedInstanceId,
+                ttlMinutes: claimTtlMinutes,
+                nowMs: ts,
+                execFn,
+              });
+              if (claimRes.refreshedSignals) {
+                signalsByNumber.set(cand.item.number, claimRes.refreshedSignals);
+              }
+              return claimRes;
+            }
+          : null,
+        onDispatchAbort: useReadback
+          ? async (claimRes, { reason, nowMs: ts }) => {
+              await releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn });
+              const latestEvents = db.listRepoEvents(repo, cand.item.number);
+              const latestItem = db.getRepoItem(repo, cand.item.number) || freshItem;
+              signalsByNumber.set(
+                cand.item.number,
+                extractItemSignals(latestItem, latestEvents, ts)
+              );
+            }
+          : null,
         nowMs,
         execFn,
         notifyFn,
@@ -1540,11 +1586,13 @@ export async function evaluateAndDispatchRepo(
 export async function processDueRetries(
   db,
   cfg,
-  { nowMs = Date.now(), execFn = null, notifyFn = null } = {}
+  { nowMs = Date.now(), execFn = null, notifyFn = null, authLogin = '', instanceId = '' } = {}
 ) {
   if (cfg.dispatchEnabled !== true) return [];
   const due = db.listPendingRetries(nowMs, 15);
   const results = [];
+  const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
+  const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
 
   for (const row of due) {
     if (String(row.event_key || '').startsWith('ch:') || Number(row.number || 0) <= 0) {
@@ -1552,8 +1600,8 @@ export async function processDueRetries(
     }
     const sub = (cfg.subscriptions || []).find((s) => s.id === row.subscription_id && s.enabled !== false);
     const item = db.getRepoItem(row.repo, row.number);
-    if (!sub || !item || item.state !== 'open') {
-      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (closed or disabled)', nextRetryAt: 0 }, nowMs);
+    if (!sub || !item || item.state !== 'open' || !matchesAssigneeRule(item, sub.rules)) {
+      db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (closed, disabled, or outside territory)', nextRetryAt: 0 }, nowMs);
       continue;
     }
     const events = db.listRepoEvents(row.repo, row.number);
@@ -1573,6 +1621,7 @@ export async function processDueRetries(
     const target = targets[0];
     if (!target) continue;
 
+    const useReadback = shouldUseClaimReadback(sub, target);
     const res = await executeDispatchTarget(db, cfg, {
       subscription: sub,
       target,
@@ -1581,6 +1630,23 @@ export async function processDueRetries(
       triggerReason: row.rule_reason || 'retry',
       eventKey: row.event_key,
       ignoreCooldown: true,
+      beforeDispatch: useReadback
+        ? ({ subscription: subArg, target: targetArg, item: itemArg, nowMs: ts }) =>
+            claimAndVerifyLeaseWithReadback(db, {
+              subscription: subArg,
+              target: targetArg,
+              item: itemArg,
+              authLogin,
+              instanceId: resolvedInstanceId,
+              ttlMinutes: claimTtlMinutes,
+              nowMs: ts,
+              execFn,
+            })
+        : null,
+      onDispatchAbort: useReadback
+        ? (claimRes, { reason, nowMs: ts }) =>
+            releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn })
+        : null,
       nowMs,
       execFn,
       notifyFn,
@@ -1746,7 +1812,12 @@ export async function runTickOnce(
     }
   }
 
-  const retryResults = await processDueRetries(db, cfg, { nowMs, execFn, notifyFn });
+  const retryResults = await processDueRetries(db, cfg, {
+    nowMs,
+    execFn,
+    notifyFn,
+    authLogin: auth.login,
+  });
   const channelResults =
     includeChannels === false
       ? []

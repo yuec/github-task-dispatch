@@ -21,6 +21,7 @@ import type {
 import {
   buildTaskGithubUrl,
   resolveRoleBotAvatar,
+  resolveTaskTerritoryStatus,
   resolveUnmatchedOpenTasks,
 } from '@/lib/status';
 import { cn, formatElapsedDuration, formatTimeAgo } from '@/lib/utils';
@@ -62,6 +63,7 @@ export interface RoleStationsViewProps {
     stage: string;
     priority: string;
     labels?: string[];
+    assignees?: string[];
     hasHumanOverride?: boolean;
     isBlocked?: boolean;
     hasLeases?: boolean;
@@ -497,6 +499,7 @@ export function RoleStationsView({
         stage: matched?.stage ?? t.stage,
         priority: matched?.priority ?? t.priority,
         labels: matched?.labels,
+        assignees: matched?.assignees ?? t.assignees,
         hasHumanOverride: matched?.has_human_override,
         isBlocked: t.progress?.isBlocked,
         hasLeases: hasTaskLeases,
@@ -516,6 +519,7 @@ export function RoleStationsView({
         stage: t.stage,
         priority: t.priority,
         labels: t.labels,
+        assignees: t.assignees,
         hasHumanOverride: t.has_human_override,
         hasLeases: Object.keys(t.active_leases || {}).length > 0,
         isBlocked:
@@ -787,6 +791,8 @@ export function RoleStationsView({
 
   const renderPending = (pt: AgentPendingTask) => {
     const matched = taskByNumber.get(Number(pt.number));
+    const itemAssignees = matched?.assignees ?? pt.assignees ?? [];
+    const territory = resolveTaskTerritoryStatus(matched || { assignees: itemAssignees }, subscriptions);
     return (
       <TaskRow
         key={`${pt.kind}:${repo}#${pt.number}`}
@@ -805,6 +811,9 @@ export function RoleStationsView({
         queuedBusy={pt.queuedBusy}
         dependencyState={pt.dependencyState ?? matched?.dependencyState}
         blockedByOpen={pt.blockedByOpen ?? matched?.blockedByOpen}
+        assignees={itemAssignees}
+        territoryMatched={territory.matched}
+        territoryUnits={territory.matchedUnits}
         onInspect={() => inspectByNumber(pt.number)}
         onOpenExternalUrl={onOpenExternalUrl}
       />
@@ -1084,28 +1093,34 @@ export function RoleStationsView({
             </span>
           </div>
           <div className="divide-y divide-border/50">
-            {unmatchedOpenTasks.map((t) => (
-              <TaskRow
-                key={`unmatched:${t.repo}#${t.number}`}
-                repo={t.repo}
-                number={t.number}
-                kind={t.kind}
-                title={t.title}
-                stage={t.stage}
-                priority={t.priority}
-                htmlUrl={t.html_url}
-                updatedAtMs={t.updated_at_ms}
-                hasHumanOverride={t.has_human_override}
-                activeLeases={t.active_leases}
-                isBestOf2={t.is_best_of_2}
-                hasWinner={t.has_winner}
-                dependencyState={t.dependencyState}
-                blockedByOpen={t.blockedByOpen}
-                compact
-                onInspect={() => onInspectTask(t)}
-                onOpenExternalUrl={onOpenExternalUrl}
-              />
-            ))}
+            {unmatchedOpenTasks.map((t) => {
+              const territory = resolveTaskTerritoryStatus(t, subscriptions);
+              return (
+                <TaskRow
+                  key={`unmatched:${t.repo}#${t.number}`}
+                  repo={t.repo}
+                  number={t.number}
+                  kind={t.kind}
+                  title={t.title}
+                  stage={t.stage}
+                  priority={t.priority}
+                  htmlUrl={t.html_url}
+                  updatedAtMs={t.updated_at_ms}
+                  hasHumanOverride={t.has_human_override}
+                  activeLeases={t.active_leases}
+                  isBestOf2={t.is_best_of_2}
+                  hasWinner={t.has_winner}
+                  dependencyState={t.dependencyState}
+                  blockedByOpen={t.blockedByOpen}
+                  assignees={t.assignees}
+                  territoryMatched={territory.matched}
+                  territoryUnits={territory.matchedUnits}
+                  compact
+                  onInspect={() => onInspectTask(t)}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                />
+              );
+            })}
           </div>
         </Card>
       )}

@@ -6,6 +6,7 @@ import {
 } from './factory-protocol.mjs';
 import {
   matchesLabelCompoundRule,
+  normalizeItemAssignees,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
 
@@ -394,6 +395,7 @@ function buildActiveTaskEntry(occ, taskByNumber, livenessInfo = null, dag = null
     htmlUrl: item?.html_url || '',
     stage,
     priority,
+    assignees: normalizeItemAssignees(item),
     slot: String(occ.slot || 'default'),
     unit: String(occ.unit || ''),
     memberId: String(occ.member_id || ''),
@@ -913,6 +915,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
         stage,
         priority,
         priorityRank,
+        assignees: normalizeItemAssignees(item),
         queuedBusy: queuedBusyNumbers.has(Number(item.number)),
         updatedAtMs: Number(item.updated_at_ms || 0),
         dependencyState: depMeta.dependencyState,

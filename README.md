@@ -47,6 +47,32 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
 6. **Single-Account & Multi-Account Support**: Configurable `allowSelfWakeMarkers` handles `<!-- wake:<agentId>:<delivery> -->` markers authored by bots or GitHub Actions under the same login while guarding against self-loops.
 7. **Role Playbooks & Model Fallback Cascade**: Injects role playbook paths, branch hints, and `<!-- factory:human-override -->` alerts; cascades across `fallbackModels` on quota/rate-limit errors (`429`).
 8. **Interactive MCP App Stage Kanban**: Single-file React UI (`dist/app.html`) powered by `@modelcontextprotocol/ext-apps` with adaptive Board view, readonly `dependencyState` / `blockedByOpen` badges, Task Timeline & Inspector (Dry-Run + confirmed GitHub reply), Worker Pool bindings, and Dispatch Health logs.
+9. **Multi-User Territory Sharding (`rules.assignees` / `rules.unassignedOnly`) & Readback Backoff**:
+   - Supports optional per-subscription territory filtering by GitHub `assignees` (case-insensitive) and/or `unassignedOnly` (union semantics when both are set: matches unassigned items OR items intersecting `rules.assignees`; default empty matches all open items).
+   - Performs optimistic `factory:lease` claim + immediate remote `assignees` and comment readback backoff when sharding or `claimReadback` is active, distinguishing concurrent instances by `subscriptionId` + `instanceId` + `nonce` (safe even under a shared GitHub login).
+
+## Multi-User Territory Sharding & Dual-Layer Slack Topology (1-5 Developers)
+
+在不引入中心 DB、OAuth 网关或 Slack RBAC 服务的前提下，团队（1-5 人 + 多 GitHub 账户 + 多 Agent）可基于 GitHub 唯一真相源按以下约定协作：
+
+- **Territory Filtering Semantics (`rules.assignees` / `rules.unassignedOnly`)**:
+  - Default (`assignees: []`, `unassignedOnly: false`): matches all open tasks (single-machine behavior).
+  - `assignees: ["alice"]` only: matches items whose GitHub `assignees` intersect `["alice"]`.
+  - `unassignedOnly: true` only: matches items with zero assignees.
+  - Both set (`assignees: ["alice"]`, `unassignedOnly: true`): union semantics — matches unassigned items OR items assigned to `alice`. Claiming an unassigned item adds `alice` (when `authLogin` is in `rules.assignees`) and reads back remote `assignees` + `factory:lease` to back off automatically on race conflicts.
+- **GitHub Native Hard Gates (Required for Multi-User Safety)**:
+  - Enable **Branch Protection** on `main` (require PR + status checks passing + dismiss stale reviews).
+  - Enforce required **CI** workflows (`typecheck` / `build` / `test` / `static-hygiene`).
+  - Configure **`CODEOWNERS`** for sensitive paths and require **cross-account Review** (author account cannot self-approve its own PR).
+- **Three Recommended Deployment Topologies**:
+  - **Mode A (Single Controller Host)**: One shared workstation runs Control / Planner / Sensor / Worker Pool / Judge under a team or maintainer setup.
+  - **Mode B (Central Control + Judge, Distributed Developer Workers)**: One host runs Control + Judge (or CI/merge queue), while each developer runs local Worker subscriptions sharded by `rules.assignees: ["<my-github>"]` (optionally with `unassignedOnly: true` for pickup).
+  - **Mode C (Fully Sharded Peer Hosts)**: Each developer runs their own Sidecar locally with `rules.assignees: ["<my-github>"]` across Control/Worker/Judge roles and relies on GitHub native Branch Protection + `CODEOWNERS` for merge control.
+- **Dual-Layer Slack Topology**:
+  - **Shared Repo Layer (`#ctrl-<repo>`)**: Uses existing Thread-per-Task anchoring (`task_channel_threads`) for spec, blockers, and merge-queue coordination visible to the team.
+  - **Personal Layer (DM or `#ctrl-<repo>-<user>`)**: Bind each developer's personal `humanChannel` DM or private channel as needed for personal Worker/Control notifications without duplicating shared task threads.
+- **Stage 2 Escalation Thresholds (When to Outgrow Local Sidecar)**:
+  - Consider centralizing orchestration (Stage 2) if you hit: **5+ active developers** contending frequently on shared unassigned queues, **single-controller offline bottlenecks** stalling `stage:merge-queue` / `stage:judge`, or hard requirements for **Slack-side RBAC / approval enforcement** beyond GitHub native Branch Protection.
 
 ## Commands
 

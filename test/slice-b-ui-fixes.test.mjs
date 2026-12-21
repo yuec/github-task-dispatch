@@ -806,7 +806,7 @@ test('P1-6(2) & P3-1: RoleSettingsForm adds 360px flex-wrap/min-w-0/shrink-0 cla
 
     // Checkbox htmlFor + aria-label association
     const checkboxes = mounted.findAll((el) => el.tag === 'button' && el.props?.role === 'checkbox');
-    assert.equal(checkboxes.length, 6);
+    assert.equal(checkboxes.length, 7);
     for (const cb of checkboxes) {
       assert.ok(cb.props?.id, 'Checkbox must have an id');
       assert.ok(cb.props?.['aria-label'], 'Checkbox must have aria-label');
