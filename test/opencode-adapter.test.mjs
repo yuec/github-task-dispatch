@@ -957,8 +957,25 @@ test('adapters/opencode manifests are valid and install-local.mjs --host opencod
     assert.equal(fs.readFileSync(userOcDb, 'utf8'), 'keep-oc-db');
     assert.equal(fs.readFileSync(mockAgyDb, 'utf8'), 'keep-agy-db');
 
-    // Symlink node_modules for stdio MCP smoke check against installed mcp-server.mjs
+    // Symlink node_modules for stdio MCP smoke check & installed sidecar-ctl.mjs status check
     fs.symlinkSync(path.join(PROJECT_ROOT, 'node_modules'), path.join(tmpInstall, 'node_modules'));
+    const installedCtlStatus = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(tmpInstall, 'adapters', 'opencode', 'sidecar-ctl.mjs'), 'status', '--data-dir', tmpData],
+        {
+          cwd: tmpInstall,
+          env: { ...process.env, HOME: tmpHome, GTD_HOST_ID: 'opencode' },
+          encoding: 'utf8',
+        }
+      )
+    );
+    assert.equal(installedCtlStatus.ok, true);
+    assert.equal(installedCtlStatus.action, 'status');
+    assert.equal(installedCtlStatus.running, false);
+    assert.equal(installedCtlStatus.paused, false);
+    assert.equal(installedCtlStatus.dataDir, tmpData);
+
     const ocStubBin = writeStubExecutable(stubBinDir, 'opencode-cli', '#!/bin/sh\necho stopped\n');
     const client = startMcpStdioClient({
       serverPath: path.join(tmpInstall, 'src', 'server', 'mcp-server.mjs'),
@@ -1084,7 +1101,7 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
     });
     assert.match(statusRunning, new RegExp(String(ocDaemonPid)));
 
-    // Tilde expansion for --data-dir
+    // Tilde expansion for --data-dir and consistent status fields
     const statusTilde = JSON.parse(
       execFileSync(
         process.execPath,
@@ -1096,8 +1113,13 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
         }
       )
     );
+    assert.equal(statusTilde.ok, true);
+    assert.equal(statusTilde.action, 'status');
     assert.equal(statusTilde.dataDir, ocData);
+    assert.equal(statusTilde.lockPath, lockPath);
     assert.equal(statusTilde.running, true);
+    assert.equal(statusTilde.paused, false);
+    assert.equal(statusTilde.lifecyclePaused, false);
     assert.equal(statusTilde.pid, ocDaemonPid);
 
     // Idempotent second start keeps same PID
@@ -1109,13 +1131,35 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
     const lockAfterSecond = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
     assert.equal(lockAfterSecond.pid, ocDaemonPid);
 
-    execFileSync(process.execPath, [sidecarCtl, 'stop', '--data-dir', ocData], {
-      cwd: PROJECT_ROOT,
-      env: ctlEnv,
-      encoding: 'utf8',
-    });
+    // Set independent lifecycle pause marker to verify stop/start only manage sidecar.paused
+    const lifecycleMarker = path.join(ocData, 'sidecar.lifecycle.paused');
+    const pausedMarker = path.join(ocData, 'sidecar.paused');
+    fs.writeFileSync(lifecycleMarker, '', { mode: 0o600 });
+
+    const stopOut = JSON.parse(
+      execFileSync(process.execPath, [sidecarCtl, 'stop', '--data-dir', ocData], {
+        cwd: PROJECT_ROOT,
+        env: ctlEnv,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(stopOut.ok, true);
+    assert.equal(stopOut.action, 'stop');
     await waitForCondition(() => !isPidAlive(ocDaemonPid), { label: 'OpenCode sidecar stop' });
     ocDaemonPid = null;
+    assert.equal(fs.existsSync(pausedMarker), true, 'OpenCode stop must write sidecar.paused');
+    assert.equal(fs.existsSync(lifecycleMarker), true, 'OpenCode stop must preserve sidecar.lifecycle.paused');
+
+    const statusAfterStop = JSON.parse(
+      execFileSync(process.execPath, [sidecarCtl, 'status', '--data-dir', ocData], {
+        cwd: PROJECT_ROOT,
+        env: ctlEnv,
+        encoding: 'utf8',
+      })
+    );
+    assert.equal(statusAfterStop.running, false);
+    assert.equal(statusAfterStop.paused, true);
+    assert.equal(statusAfterStop.lifecyclePaused, true);
 
     // Mock Antigravity untouched
     assert.equal(isPidAlive(mockAgyProc.pid), true);
@@ -1127,6 +1171,9 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage OpenCode lifecycl
       env: ctlEnv,
       encoding: 'utf8',
     });
+    assert.equal(fs.existsSync(pausedMarker), false, 'OpenCode start must clear sidecar.paused');
+    assert.equal(fs.existsSync(lifecycleMarker), true, 'OpenCode start must NOT clear sidecar.lifecycle.paused');
+    fs.rmSync(lifecycleMarker, { force: true });
     const lockMeta2 = await waitForCondition(
       () => {
         if (!fs.existsSync(lockPath)) return null;

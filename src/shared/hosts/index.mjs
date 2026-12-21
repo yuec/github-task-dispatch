@@ -37,5 +37,9 @@ export {
   isProcessAlive,
   readSidecarLockMetadata,
   releaseManagedSidecarLock,
+  setSidecarLifecyclePaused,
+  setSidecarPaused,
+  sidecarLifecyclePaused,
+  sidecarPaused,
   stopManagedSidecar,
 } from './sidecar-launcher.mjs';
