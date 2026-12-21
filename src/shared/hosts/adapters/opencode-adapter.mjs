@@ -5,6 +5,7 @@ import {
   resolveBinary,
   validateExternalHttpUrl,
 } from '../cli-runtime.mjs';
+import { DEFAULT_PLUGIN_DIR_NAME, isManagedHostPluginDataDir } from '../data-dir-guard.mjs';
 
 const SESSION_ID_RE = /^ses[a-zA-Z0-9_-]+$/;
 const DEFAULT_HOST_DATA_SUBDIR = path.join('.github-task-dispatch', 'hosts', 'opencode');
@@ -120,21 +121,8 @@ export const opencodeAdapter = Object.freeze({
     return path.join(homeDir, DEFAULT_HOST_DATA_SUBDIR);
   },
 
-  isOwnPluginDataDir(candidatePath) {
-    const trimmed = String(candidatePath || '').trim();
-    if (!trimmed) return false;
-
-    const resolved = path.resolve(trimmed);
-    const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    // Never accept paths inside ~/.gemini to avoid cross-reading Antigravity PLUGIN_DATA.
-    if (normalized.includes('/.gemini/') || normalized.endsWith('/.gemini')) {
-      return false;
-    }
-
-    return (
-      normalized.endsWith('/hosts/opencode') ||
-      path.basename(resolved).toLowerCase() === 'github-task-dispatch-opencode'
-    );
+  isOwnPluginDataDir(candidatePath, pluginDirName = DEFAULT_PLUGIN_DIR_NAME) {
+    return isManagedHostPluginDataDir('opencode', candidatePath, { pluginDirName });
   },
 
   getRuntimeStatus({ env = process.env } = {}) {

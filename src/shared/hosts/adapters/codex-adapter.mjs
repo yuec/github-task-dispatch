@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { resolveBinary } from '../cli-runtime.mjs';
+import { DEFAULT_PLUGIN_DIR_NAME, isManagedHostPluginDataDir } from '../data-dir-guard.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_HOST_DATA_SUBDIR = path.join('.github-task-dispatch', 'hosts', 'codex');
@@ -267,26 +268,8 @@ export const codexAdapter = Object.freeze({
     return path.join(homeDir, DEFAULT_HOST_DATA_SUBDIR);
   },
 
-  isOwnPluginDataDir(candidatePath) {
-    const trimmed = String(candidatePath || '').trim();
-    if (!trimmed) return false;
-
-    const resolved = path.resolve(trimmed);
-    const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    // Never accept Antigravity (.gemini) or Codex CLI home (.codex) directories.
-    if (
-      normalized.includes('/.gemini/') ||
-      normalized.endsWith('/.gemini') ||
-      normalized.includes('/.codex/') ||
-      normalized.endsWith('/.codex')
-    ) {
-      return false;
-    }
-
-    return (
-      normalized.endsWith('/hosts/codex') ||
-      path.basename(resolved).toLowerCase() === 'github-task-dispatch-codex'
-    );
+  isOwnPluginDataDir(candidatePath, pluginDirName = DEFAULT_PLUGIN_DIR_NAME) {
+    return isManagedHostPluginDataDir('codex', candidatePath, { pluginDirName });
   },
 
   getRuntimeStatus({ env = process.env } = {}) {
