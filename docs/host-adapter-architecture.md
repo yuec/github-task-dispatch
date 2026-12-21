@@ -34,7 +34,7 @@ GitHub / Slack / SQLite / Dispatcher / Task Board / CLI
 
 `rules/AGENTS.md` 在会话级加载一次。Antigravity 由插件规则入口加载，ChatGPT / Codex 和 OpenCode 同时从 bundle 与 MCP Server instructions 获取同一份文本，DeepSeek Harness 通过原生 `systemPrompt.section()` 注册同名规则章节。规则内容不包含宿主路径，Skill 安装器只在 bundle 生成阶段展开当前宿主的 CLI 路径。
 
-Control 频道消息由共享 `buildControlChannelPrompt()` 生成，正文只包含头部、消息、附件元数据和 `ref`。回复契约已经在 Agent Rules 中声明，所以每条消息不再重复注入大段规则。宿主差异只存在于当前会话注入、完成事件观察和回传兜底。
+Control 频道消息由共享 `buildControlChannelPrompt()` 生成，采用置顶 YAML Frontmatter（`---\ngtd: channel ...`）+ `---` 硬边界，只包含路由元数据、任务/附件元数据与不可信正文。回复契约已经在 Agent Rules 中声明，所以每条消息不再重复注入大段规则。宿主差异只存在于当前会话注入、完成事件观察和回传兜底。
 
 ## HostAdapter 契约
 

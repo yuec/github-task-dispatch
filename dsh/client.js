@@ -67,30 +67,44 @@ window.__ModuleLoader__.load({
     }
 
     // Keep the browser bundle independent from the Node shared modules while
-    // using the same machine-readable Control channel ref contract.
+    // using the same YAML Frontmatter Control channel contract.
     function parseControlChannelRef(prompt) {
-      const text = String(prompt || '')
-      if (!/^\[GitHub Task Dispatch Channel -> [^\]]+\]/m.test(text)) return null
-      const match = /^ref:\s+(.+)$/m.exec(text)
+      if (typeof prompt !== 'string') return null
+      const text = prompt.replace(/\r\n/g, '\n')
+      const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text)
       if (!match) return null
-      const values = {}
-      for (const token of match[1].trim().split(/\s+/u)) {
-        const split = token.indexOf('=')
-        if (split <= 0) continue
-        const key = token.slice(0, split).trim()
-        const value = token.slice(split + 1).trim()
-        if (key && value) values[key] = value
+      const fields = Object.create(null)
+      for (const line of match[1].split('\n')) {
+        if (!line || /^\s/.test(line)) continue
+        if (line.startsWith('task:')) {
+          if (!('task' in fields)) {
+            const rawTask = line.slice(5).trim()
+            fields.task = rawTask ? rawTask.split(/\s+/u)[0] : ''
+          }
+          continue
+        }
+        for (const segment of line.split('|')) {
+          const colonIdx = segment.indexOf(':')
+          if (colonIdx <= 0) continue
+          const key = segment.slice(0, colonIdx).trim()
+          if (!key) continue
+          const val = segment.slice(colonIdx + 1).trim()
+          if (!(key in fields)) {
+            fields[key] = key === 'task' ? (val ? val.split(/\s+/u)[0] : '') : val
+          }
+        }
       }
-      const required = ['provider', 'sub', 'repo', 'channel', 'thread', 'msg']
-      if (required.some(key => !String(values[key] || '').trim())) return null
+      if (fields.gtd !== 'channel') return null
+      const subscriptionId = String(fields.sub || '').trim()
+      const channelId = String(fields.ch || '').trim()
+      const threadId = String(fields.th || '').trim()
+      if (!subscriptionId || !channelId || !threadId) return null
       return {
-        provider: String(values.provider).trim(),
-        subscriptionId: String(values.sub).trim(),
-        repo: String(values.repo).trim(),
-        channelId: String(values.channel).trim(),
-        threadId: String(values.thread).trim(),
-        messageId: String(values.msg).trim(),
-        task: String(values.task || '').trim(),
+        subscriptionId,
+        channelId,
+        threadId,
+        messageId: String(fields.msg || '').trim() || threadId,
+        task: String(fields.task || '').trim(),
       }
     }
 
@@ -108,7 +122,6 @@ window.__ModuleLoader__.load({
               action: 'ui_channel_relay_assistant',
               params: {
                 subscriptionId: ref.subscriptionId,
-                provider: ref.provider,
                 channelId: ref.channelId,
                 threadId: ref.threadId,
                 messageId: ref.messageId,

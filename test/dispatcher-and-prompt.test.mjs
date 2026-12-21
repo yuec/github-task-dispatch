@@ -265,14 +265,14 @@ test('prompt builder injects playbookPath, branch hint, human-override alert, an
     eventKey: 'rule:sub:worker:acme/app#88:e1:candidate-b',
   });
 
-  assert.ok(prompt.includes('factory/playbooks/worker.md'));
-  assert.ok(prompt.includes('work/issue-88-candidate-b'));
+  assert.match(prompt, /^---\ngtd: task \| to: Worker-B\nsub: sub:worker\nrepo: acme\/app \| num: 88 \| kind: issue \| stage: stage:work \| priority: P0 \| track: track:full \| slot: candidate-b\nbranch: work\/issue-88-candidate-b \(isolated worktree\)\nlease: node factory\/runner\/lease\.mjs acquire --issue 88 --unit Worker-B --slot candidate-b\nplaybook: factory\/playbooks\/worker\.md\nevent: rule:sub:worker:acme\/app#88:e1:candidate-b\n---/);
   assert.ok(prompt.includes('HUMAN OVERRIDE ALERT'));
   assert.ok(prompt.includes('必须保持两阶段幂等'));
-  assert.ok(prompt.includes('ref: repo=acme/app number=88 kind=issue sub=sub:worker unit=Worker-B slot=candidate-b'));
+  assert.ok(prompt.includes('Fix ledger rounding'));
   assert.equal(prompt.includes('Instructions:'), false);
-  assert.match(prompt, /Playbook: factory\/playbooks\/worker\.md/);
-  assert.match(prompt, /Lease: node factory\/runner\/lease\.mjs acquire --issue 88 --unit Worker-B --slot candidate-b/);
+  assert.equal(prompt.includes('URL:'), false);
+  assert.equal(prompt.includes('Trigger Summary:'), false);
+  assert.equal(prompt.includes('ref: '), false);
   assert.equal(prompt.includes('\u00b7'), false);
   assert.deepEqual(buildModelTryChain('pro', ['flash', 'pro', 'inherit', 'flash_lite']), [
     'pro',

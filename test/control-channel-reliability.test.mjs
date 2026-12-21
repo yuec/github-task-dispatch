@@ -651,7 +651,7 @@ test('Reliability 3: persistent channel_inbox holds waiting_target while unbound
     assert.equal(drainRes.deliveredMessageCount, 3);
     assert.equal(deliveredPrompts.length, 2);
 
-    const rootPrompt = deliveredPrompts.find((p) => p.includes('coalesced'));
+    const rootPrompt = deliveredPrompts.find((p) => p.includes('[1] ') && p.includes('[2] '));
     assert.ok(rootPrompt, 'Expected top-level burst messages to coalesce');
     assert.match(rootPrompt, /first screenshot/);
     assert.match(rootPrompt, /second detail in same channel/);
@@ -659,7 +659,7 @@ test('Reliability 3: persistent channel_inbox holds waiting_target while unbound
 
     const threadPrompt = deliveredPrompts.find((p) => p.includes('reply in separate thread'));
     assert.ok(threadPrompt, 'Expected separate thread reply to stay in its own thread prompt');
-    assert.match(threadPrompt, /thread=1700000005\.000000/);
+    assert.match(threadPrompt, /th: 1700000005\.000000 \| msg: 1700000012\.000100/);
 
     assert.equal(env.db.listChannelInboxItems({ statuses: ['sent'] }).length, 3);
     assert.equal(

@@ -194,11 +194,7 @@ function buildPromptWithWatchdogNotice(subscription, item, signals, { slot, unit
     eventKey,
     summary,
   });
-  const refIdx = base.lastIndexOf('\n\nref: ');
   const noticeLine = `[Watchdog Notice] ${summary}`;
-  if (refIdx >= 0) {
-    return `${base.slice(0, refIdx)}\n\n${noticeLine}${base.slice(refIdx)}`;
-  }
   return `${base}\n\n${noticeLine}`;
 }
 
@@ -727,11 +723,16 @@ async function handleWatchdogRecovery(
     const ctrlTarget = ctrlTargets[0];
     if (ctrlTarget && ctrlTarget.status === 'ready') {
       const ctrlEventKey = `watchdog:control:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
-      const ctrlPrompt = [
-        alertText,
-        '',
-        `ref: repo=${repo} number=${item.number} kind=${item.kind || 'issue'} sub=${controlSub.id} unit=${ctrlTarget.unit || controlSub.unit} slot=${slot} stage=${signals?.stage || 'none'} event=${ctrlEventKey}`,
-      ].join('\n');
+      const ctrlPrompt = buildDispatchPrompt({
+        subscription: controlSub,
+        item,
+        signals,
+        slot,
+        unit: ctrlTarget.unit || controlSub.unit,
+        triggerReason: 'lease_watchdog_exhausted',
+        eventKey: ctrlEventKey,
+        summary: alertText,
+      });
       const ctrlRes = await executeDispatchTarget(db, cfg, {
         subscription: controlSub,
         target: ctrlTarget,
@@ -962,11 +963,16 @@ async function emitControlDependencyAlert(
     const ctrlTarget = ctrlTargets[0];
     if (ctrlTarget && ctrlTarget.status === 'ready') {
       const ctrlEventKey = `dag:control:${controlSub.id}:${alertKey}`;
-      const ctrlPrompt = [
-        alertText,
-        '',
-        `ref: repo=${repo} number=${anchorItem.number} kind=${anchorItem.kind || 'issue'} sub=${controlSub.id} unit=${ctrlTarget.unit || controlSub.unit} slot=default stage=${ctrlSignals?.stage || 'none'} event=${ctrlEventKey}`,
-      ].join('\n');
+      const ctrlPrompt = buildDispatchPrompt({
+        subscription: controlSub,
+        item: anchorItem,
+        signals: ctrlSignals,
+        slot: 'default',
+        unit: ctrlTarget.unit || controlSub.unit,
+        triggerReason: kind,
+        eventKey: ctrlEventKey,
+        summary: alertText,
+      });
       const ctrlRes = await executeDispatchTarget(db, cfg, {
         subscription: controlSub,
         target: ctrlTarget,
@@ -1144,7 +1150,10 @@ export async function evaluateAndDispatchRepo(
           baseEventKey: transition.eventKey,
           isLabelTransition: true,
           transitionEpoch: transition.epoch,
-          summary: `${signals.stage || 'rule'} matched (${transition.reason})`,
+          summary:
+            transition.reason === 'stage_enter' || transition.reason === 'stage_reentry'
+              ? ''
+              : `${signals.stage || 'rule'} matched (${transition.reason})`,
         });
       } else if (matchesLabelCompoundRule(item, subForEval.rules)) {
         if (queuedByNumber.has(item.number)) {

@@ -20,6 +20,24 @@ import {
 } from './assistant-state.mjs';
 import { INLINE_IMAGE_MAX_BYTES, inferMimeTypeFromName } from './coordinator.mjs';
 
+function assertSubscriptionRepoMatches(sub, explicitRepo) {
+  const cleanExplicit = String(explicitRepo || '').trim();
+  const normalizedSub = normalizeRepoSlug(sub?.repo || '') || String(sub?.repo || '').trim();
+  if (!cleanExplicit) {
+    return normalizedSub;
+  }
+  const normalizedExplicit = normalizeRepoSlug(cleanExplicit);
+  if (!normalizedExplicit) {
+    throw new Error(`Invalid repository slug: ${cleanExplicit}`);
+  }
+  if (normalizedSub && normalizedExplicit.toLowerCase() !== normalizedSub.toLowerCase()) {
+    throw new Error(
+      `Repository mismatch: --repo "${normalizedExplicit}" conflicts with subscription "${sub?.id || ''}" repo "${normalizedSub}"`
+    );
+  }
+  return normalizedSub || normalizedExplicit;
+}
+
 /**
  * Send a message (and optional files) to a Control channel or task-anchored thread.
  */
@@ -82,10 +100,10 @@ export async function sendControlChannelMessage(
     throw new Error(`Missing credentials for channel account: ${ch.accountId}`);
   }
 
+  const subRepo = assertSubscriptionRepoMatches(sub, repo);
   const parsedNum = Number(issueNumber);
   const num = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.trunc(parsedNum) : 0;
-  const resolvedRepo =
-    num > 0 ? normalizeRepoSlug(repo || sub.repo) || String(repo || sub.repo || '').trim() : '';
+  const resolvedRepo = num > 0 ? subRepo : '';
 
   let effectiveThreadId = String(threadId || '').trim();
   let threadFromExistingAnchor = Boolean(threadFromAnchor && effectiveThreadId);
@@ -114,6 +132,7 @@ export async function sendControlChannelMessage(
     return {
       dryRun: true,
       provider: provider.id,
+      ...(subRepo ? { repo: subRepo } : {}),
       channelId: targetChannel,
       threadId: effectiveThreadId,
       ...(outgoingFiles.length > 0
@@ -292,6 +311,7 @@ export async function sendControlChannelMessage(
     ok: true,
     pending: Boolean(sent?.pending),
     provider: provider.id,
+    ...(subRepo ? { repo: subRepo } : {}),
     channelId: resolvedChannel,
     messageId: sent.messageId || '',
     threadId: resolvedThreadId,
@@ -410,6 +430,7 @@ export async function readControlChannelHistory(
   cfg,
   {
     subscriptionId,
+    repo = '',
     channelId = '',
     threadId = '',
     limit = 30,
@@ -424,6 +445,7 @@ export async function readControlChannelHistory(
   if (!sub) {
     throw new Error(`Subscription not found: ${subscriptionId}`);
   }
+  const subRepo = assertSubscriptionRepoMatches(sub, repo);
   const ch = sub.humanChannel;
   if (!ch?.enabled || !ch.provider || !ch.accountId) {
     throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
@@ -453,6 +475,7 @@ export async function readControlChannelHistory(
       }
       return {
         provider: provider.id,
+        ...(subRepo ? { repo: subRepo } : {}),
         channelId: targetChannel,
         threadId,
         messages: threadMsgs,
@@ -479,6 +502,7 @@ export async function readControlChannelHistory(
     }
     return {
       provider: provider.id,
+      ...(subRepo ? { repo: subRepo } : {}),
       channelId: targetChannel,
       threadId: String(threadId || ''),
       messages: fetched,
@@ -499,6 +523,7 @@ export async function readControlChannelHistory(
 
   return {
     provider: provider.id,
+    ...(subRepo ? { repo: subRepo } : {}),
     channelId: targetChannel,
     threadId: String(threadId || ''),
     messages: cached,
@@ -514,6 +539,7 @@ export async function readControlChannelAttachment(
   {
     subscriptionId,
     fileId,
+    repo = '',
     channelId = '',
     messageId = '',
     refresh = false,
@@ -530,6 +556,7 @@ export async function readControlChannelAttachment(
   if (!sub) {
     throw new Error(`Subscription not found: ${subscriptionId}`);
   }
+  const subRepo = assertSubscriptionRepoMatches(sub, repo);
   const ch = sub.humanChannel;
   if (!ch?.enabled || !ch.provider || !ch.accountId) {
     throw new Error(`Role "${sub.name}" has no enabled human communication channel`);
@@ -574,6 +601,7 @@ export async function readControlChannelAttachment(
         return {
           ok: true,
           provider: provider.id,
+          ...(subRepo ? { repo: subRepo } : {}),
           subscriptionId: sub.id,
           channelId: targetChannel,
           messageId: targetMessageId,
@@ -627,6 +655,7 @@ export async function readControlChannelAttachment(
   return {
     ok: true,
     provider: provider.id,
+    ...(subRepo ? { repo: subRepo } : {}),
     subscriptionId: sub.id,
     channelId: targetChannel,
     messageId: targetMessageId,

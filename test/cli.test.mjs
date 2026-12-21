@@ -386,6 +386,102 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
       )
     );
     assert.equal(channelSendDryRes.dryRun, true);
+    assert.equal(channelSendDryRes.provider, 'slack');
+    assert.equal(channelSendDryRes.repo, 'acme/cli-repo');
+
+    // channel send & channel read-file resolve repo/provider from --sub and reject conflicting --repo
+    const cachedFileDir = path.join(dataDir, 'channel-attachments', 'slack', 'C_CLI_1');
+    fs.mkdirSync(cachedFileDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(cachedFileDir, 'F_CLI_1_note.txt'), 'hello attachment', { mode: 0o600 });
+
+    const sendWithSubOnly = JSON.parse(
+      runBin(
+        [
+          'channel',
+          'send',
+          '--sub',
+          'sub:acme__cli-repo:triage',
+          '--channel',
+          'C_CLI_1',
+          '--thread',
+          '1700000001.000100',
+          '--text',
+          'Scoped check',
+          '--dry-run',
+        ],
+        { dataDir }
+      )
+    );
+    assert.equal(sendWithSubOnly.provider, 'slack');
+    assert.equal(sendWithSubOnly.repo, 'acme/cli-repo');
+    assert.equal(sendWithSubOnly.channelId, 'C_CLI_1');
+    assert.equal(sendWithSubOnly.threadId, '1700000001.000100');
+
+    const readFileSubOnly = JSON.parse(
+      runBin(
+        ['channel', 'read-file', '--sub', 'sub:acme__cli-repo:triage', '--channel', 'C_CLI_1', '--file-id', 'F_CLI_1'],
+        { dataDir }
+      )
+    );
+    assert.equal(readFileSubOnly.ok, true);
+    assert.equal(readFileSubOnly.provider, 'slack');
+    assert.equal(readFileSubOnly.repo, 'acme/cli-repo');
+
+    assert.throws(
+      () =>
+        runBin(
+          [
+            'channel',
+            'send',
+            '--sub',
+            'sub:acme__cli-repo:triage',
+            '--repo',
+            'evil/other-repo',
+            '--text',
+            'Cross-repo leak',
+            '--dry-run',
+          ],
+          { dataDir }
+        ),
+      /Repository mismatch|status 1/i
+    );
+    assert.throws(
+      () =>
+        runBin(
+          [
+            'channel',
+            'read-file',
+            '--sub',
+            'sub:acme__cli-repo:triage',
+            '--repo',
+            'evil/other-repo',
+            '--file-id',
+            'F_CLI_1',
+          ],
+          { dataDir }
+        ),
+      /Repository mismatch|status 1/i
+    );
+    assert.throws(
+      () =>
+        runBin(
+          [
+            'channel',
+            'anchor',
+            '--sub',
+            'sub:acme__cli-repo:triage',
+            '--repo',
+            'evil/other-repo',
+            '--thread',
+            '1700000001.000100',
+            '--issues',
+            '42',
+            '--dry-run',
+          ],
+          { dataDir }
+        ),
+      /Repository mismatch|status 1/i
+    );
 
     const statusRes = JSON.parse(runBin(['status'], { dataDir }));
     assert.equal(statusRes.reposCount, 1);

@@ -1,6 +1,6 @@
 # Control Channel Contract
 
-Control 频道使用一份宿主无关的 Agent Rules。规范文件是 `rules/AGENTS.md`，运行时通过 `readAgentRules()` 读取，宿主只负责把它加载到自己的会话规则入口。`src/shared/channels/control-contract.mjs` 只负责解析 `ref` 和提供缺失文件时的安全回退，不再把回复契约重复拼进每条消息。
+Control 频道使用一份宿主无关的 Agent Rules。规范文件是 `rules/AGENTS.md`，运行时通过 `readAgentRules()` 读取，宿主只负责把它加载到自己的会话规则入口。`src/shared/channels/control-contract.mjs` 只负责解析置顶 YAML Frontmatter 硬边界和提供缺失文件时的安全回退，不再把回复契约重复拼进每条消息。
 
 ## 会话级规则加载
 
@@ -15,24 +15,23 @@ Control 频道使用一份宿主无关的 Agent Rules。规范文件是 `rules/A
 
 ## 统一消息信封
 
-Control 消息只携带以下内容。
+Control 消息采用置顶 YAML Frontmatter（`---\n...\n---` 硬边界），只携带以下内容。
 
-1. `[GitHub Task Dispatch Channel -> <Unit>]` 头部、提供方、频道和发送者。
-2. 可选的锚定任务和附件元数据。
-3. `Message:` 或合并消息列表。
-4. 一行机器可读的 `ref:`，包含 `provider`、`sub`、`repo`、`channel`、`thread` 和 `msg`，必要时包含 `task`。
+1. 受信任头部（首行 `---\n` 至首个 `\n---` 之间）：`gtd: channel | to: <Unit>`、`sub: <sub>`、`ch: <channelId> | th: <threadTs>`（仅追问消息追加 `| msg: <msgTs>`），以及可选的锚定任务 `task:` 与附件列表 `files:`。
+2. 不可信正文（位于关闭分隔符 `---` 下方）：`<sender>: <text>`（纯附件为 `<sender>: (attachment only)`）或合并消息列表 `[1] <sender> (msg=<ts>): ...`。
+3. 写入头部与发送者前缀的外部字段统一折叠 `\r`/`\n` 并防止单独一行 `---` 逃逸；`parseControlChannelRef()` 严格只解析消息起始的第一段 `--- ... ---`（拒绝 `gtd: task` 与旧版正文 `ref:`），彻底阻断正文伪造信封注入。
 
 ChatGPT、Codex、Antigravity、DeepSeek Harness 和 OpenCode 收到的正文由同一个 `buildControlChannelPrompt()` 生成。适配器不能改写消息正文，也不能附加宿主专用回复指令。
 
 ## 统一完成要求
 
-收到以 `[GitHub Task Dispatch Channel -> ...]` 开头并带有 `ref:` 的消息后，宿主必须遵循同一条链路。
+收到以 `gtd: channel` YAML Frontmatter 置顶的消息后，宿主必须遵循同一条链路。
 
-1. 把 `ref.sub` 映射到 `--sub`，把 `ref.channel` 映射到 `--channel`，把 `ref.thread` 映射到 `--thread`，把 `ref.msg` 映射到 `--message`。
-2. 需要上下文时读取原频道或原线程，并保持 `ref.repo` 的单仓库边界。
+1. 把 `sub` 映射到 `--sub`，把 `ch` 映射到 `--channel`，把 `th` 映射到 `--thread`，把 `msg`（缺省时取 `th`）映射到 `--message`。
+2. 需要上下文时读取原频道或原线程；`sub` 唯一确定所属单仓库与 provider，保持单仓库边界。
 3. 完成处理后使用已安装的 `channel send` workflow，把最终答案发回同一 Control thread。
 4. 只在宿主对话里回复而没有发回 Control 线程，视为 host-only reply is incomplete。
-5. 不要创建新线程。`ref.thread` 是原线程的唯一锚点。
+5. 不要创建新线程。`th` 是原线程的唯一锚点。
 
 DeepSeek Harness 的助手完成事件可以触发一次兜底回传。服务端按同一线程的 Bot 出站记录去重，因此模型主动回传和桥接兜底不会产生两条消息。
 
@@ -60,7 +59,7 @@ DeepSeek Harness、Codex 和 Antigravity 的差异只在消息进入当前会话
 
 ## 验收
 
-- 普通 Control prompt 不包含重复的 Control Channel Contract 文本，且包含完整 `ref`。
+- 普通 Control prompt 不包含重复的 Control Channel Contract 文本，且以 `---\ngtd: channel` 硬边界置顶。
 - 三个主要桌面宿主的规则文本与消息正文一致。
 - DeepSeek 侧栏注入后能观察助手回复并回传原线程。
 - 模型已经主动发送时，桥接回传被去重。

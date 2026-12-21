@@ -641,14 +641,8 @@ test('R1: buildControlChannelPrompt and readControlChannelAttachment handle inli
         ],
       },
     });
-    assert.match(prompt, /Message: \(no text; see attachments\)/);
-    assert.match(prompt, /Attachments:/);
-    assert.match(prompt, /file_id=F_SCR_1 name="error\.png" mime=image\/png size=128 type=image/);
+    assert.match(prompt, /^---\ngtd: channel \| to: Control\nsub: sub:acme__app:control\nch: C_ENG \| th: 1700000200\.000100\nfiles:\n  - file_id=F_SCR_1 name="error\.png" mime=image\/png size=128 type=image\n---\nAlice: \(attachment only\)$/);
     assert.equal(prompt.includes('Instructions:'), false);
-    assert.match(
-      prompt,
-      /ref: provider=slack sub=sub:acme__app:control repo=acme\/app channel=C_ENG thread=1700000200\.000100 msg=1700000200\.000100/
-    );
 
     // Persist message in DB
     db.upsertChannelMessages(sub.id, 'slack', 'C_ENG', [
