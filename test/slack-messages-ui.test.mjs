@@ -231,6 +231,23 @@ test('M1: DB listChannelMessages supports topLevelOnly, query matching parent or
       threadAll.map((m) => m.message_id),
       ['1700.001', '1700.002', '1700.003']
     );
+    const scope = { subscriptionId: 'sub:1', provider: 'slack', channelId: 'C_ENG' };
+    const batch = Array.from({ length: 235 }, (_, i) => ({
+      messageId: 'msg-' + String(i).padStart(3, '0'), createdAtMs: 1800000000,
+      text: 'long history ' + i, senderName: 'Example',
+    }));
+    db.upsertChannelMessages(scope.subscriptionId, scope.provider, scope.channelId, batch);
+    db.upsertChannelMessages(scope.subscriptionId, scope.provider, 'other', batch);
+    const seen = [];
+    let before;
+    for (let page = 0; page < 3; page++) {
+      const response = db.listChannelMessagePage({ ...scope, query: 'long history', topLevelOnly: true, limit: 80, before });
+      assert.equal(response.hasMore, page < 2);
+      const first = response.messages[0];
+      before = { createdAtMs: first.created_at_ms, messageId: first.message_id };
+      seen.unshift(...response.messages.map(row => row.message_id));
+    }
+    assert.deepEqual(seen, batch.map(item => item.messageId));
   } finally {
     db.close();
     env.cleanup();
@@ -708,6 +725,10 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     `
     globalThis.fetch = async (url, init) => {
       const s = String(url);
+      if (s.endsWith('/auth.test')) {
+        // This legacy bot has no workspaceId. Its own token identifies the team.
+        return Response.json({ ok: true, user_id: 'U_MOCK_BOT', team_id: 'T1' });
+      }
       if (s.includes('/files.info')) {
         return {
           ok: true,
@@ -832,6 +853,32 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     const uiState = stateRes.result?.structuredContent;
     assert.equal(uiState.taskChannelThreads?.length, 1);
     assert.equal(uiState.taskChannelThreads[0].number, 7);
+    const deskState = await client.rpc(80, 'tools/call', {
+      name: 'ui_get_state', arguments: { conversationId: 'conv-control-msg' },
+    });
+    const preview = deskState.result.structuredContent.channelPreview;
+    assert.equal(preview.channelId, 'C_ENG');
+    assert.equal(preview.subscriptionId, 'sub:acme__app:control');
+    assert.equal(preview.isReply, true);
+    assert.equal(preview.text, 'Investigating #7');
+    assert.doesNotMatch(JSON.stringify(preview), /downloadUrl|raw_json|attachments|files\.slack/);
+    const unknown = await client.rpc(81, 'tools/call', {
+      name: 'ui_get_state', arguments: { conversationId: 'conv-unbound' },
+    });
+    assert.equal(unknown.result.structuredContent.channelPreview, null);
+    const history = async (id, before) => (await client.rpc(id, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: { action: 'ui_channel_list_messages', params: {
+        subscriptionId: preview.subscriptionId, threadId: '1700.100', refresh: false, limit: 1, before,
+      } },
+    })).result.structuredContent;
+    const newest = await history(82);
+    assert.equal(newest.hasMore, true);
+    const reply = newest.messages[0];
+    assert.equal(reply.message_id, '1700.101');
+    const older = await history(83, { createdAtMs: reply.created_at_ms, messageId: reply.message_id });
+    assert.equal(older.hasMore, false);
+    assert.deepEqual(older.messages.map(row => row.message_id), ['1700.100']);
 
     // ui_channel_list_messages enriches top-level message and strips downloadUrl
     const listRes = await client.rpc(4, 'tools/call', {
@@ -938,6 +985,7 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     assert.equal(autoBotPayload.mode, 'oauth');
     assert.equal(autoBotPayload.browserOpened, false);
     assert.ok(autoBotPayload.oauthStatus?.authorizeUrl);
+    assert.equal(new URL(autoBotPayload.oauthStatus.authorizeUrl).searchParams.get('team'), 'T1');
     // Cancel previous OAuth then test ui_channel_upgrade_slack_scopes with autoOpenBrowser: true
     await client.rpc(11, 'tools/call', {
       name: 'ui_channel_action',

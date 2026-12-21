@@ -4,6 +4,8 @@ import { buildSlackAppManifest, SLACK_BOT_SCOPES } from './adapters/slack-adapte
 import {
   deleteChannelSecret,
   getChannelSecret,
+  loadChannelSecrets,
+  moveChannelSecret,
   maskSecret,
   setChannelSecret,
 } from './secret-store.mjs';
@@ -268,11 +270,7 @@ export function findDuplicateSlackAccount(cfg = null, botName = '', options = {}
     if (options?.excludeInactive && isSlackAccountUnhealthy(acct.id, options.runtimeStatus)) {
       continue;
     }
-    if (
-      filterWorkspaceId &&
-      acct.workspaceId &&
-      String(acct.workspaceId).trim() !== filterWorkspaceId
-    ) {
+    if (filterWorkspaceId && storedTeamId(acct.workspaceId) !== slackTeamId(filterWorkspaceId)) {
       continue;
     }
     const acctNameKey = String(acct.accountName || '')
@@ -361,167 +359,198 @@ export async function discoverSlackBotAppId(opts = {}) {
   return res.appId || '';
 }
 
-export function getSafeSlackAppFactorySummary({
-  db = null,
-  cfg = null,
-  secretsPath = '',
-  oauthRedirectUriOverride,
-} = {}) {
-  const secret = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath) || {};
-  const configToken = String(secret.configToken || '').trim();
-  const configRefreshToken = String(secret.configRefreshToken || '').trim();
-  const authError = db && typeof db.getKv === 'function' ? db.getKv(SLACK_APP_FACTORY_ERROR_KV, null) : null;
-  const oauthRedirectUri = resolveEffectiveOAuthRedirectUri({
-    cfg,
-    overrideUri: oauthRedirectUriOverride,
-  });
+// An absent legacy ID and a corrupt one must not be treated alike. Skip damaged
+// records when listing teams, but fail closed for user input and Slack replies.
+function storedTeamId(value) {
+  if (value != null && typeof value !== 'string') return null;
+  const id = String(value ?? '').trim().toUpperCase();
+  return !id || /^[A-Z0-9_-]{1,100}$/.test(id) ? id : null;
+}
 
+export function slackTeamId(value) {
+  const id = storedTeamId(value);
+  if (id === null) throw new Error('无效的 Slack 工作区 ID');
+  return id;
+}
+
+export function slackFactoryKeys(teamId) {
+  const id = slackTeamId(teamId);
+  const suffix = id ? ':' + id : '';
   return {
-    configured: Boolean(configToken || configRefreshToken),
-    hasRefreshToken: Boolean(configRefreshToken),
-    refreshTokenMask: configRefreshToken ? maskSecret(configRefreshToken) : '',
-    tokenMask: configToken ? maskSecret(configToken) : '',
-    teamId: String(secret.teamId || '').trim(),
-    userId: String(secret.userId || '').trim(),
-    expiresAt: Number(secret.expiresAt || 0),
-    oauthRedirectUri,
-    authError: authError && typeof authError === 'object' ? authError : null,
-    updatedAt: Number(secret.updatedAt || 0),
+    secret: SLACK_APP_FACTORY_SECRET_KEY + suffix,
+    lock: SLACK_APP_FACTORY_LOCK_KEY + suffix,
+    error: SLACK_APP_FACTORY_ERROR_KV + suffix,
   };
 }
 
-export async function saveSlackAppFactory({
-  db = null,
-  cfg = null,
-  configRefreshToken = '',
-  configToken = '',
-  oauthRedirectUri,
-  clear = false,
-  secretsPath = '',
-  fetchFn = globalThis.fetch,
-  sleepFn = defaultSleep,
-  timeoutMs = 10_000,
-  lockTimeoutMs = 6000,
-} = {}) {
-  const acquireFactoryLock = async () => {
-    const hasLock = Boolean(
-      db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function'
-    );
-    if (!hasLock) return { hasLock: false, ownerId: '' };
-    const ownerId = `${process.pid}-${crypto.randomUUID()}`;
-    let acquired = db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000);
-    if (!acquired) {
-      const deadline = Date.now() + Math.max(100, Number(lockTimeoutMs) || 6000);
-      while (Date.now() < deadline) {
-        await sleepFn(100);
-        if (db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000)) {
-          acquired = true;
-          break;
-        }
-      }
+function readFactories(db, secretsPath) {
+  let all = loadChannelSecrets(secretsPath);
+  const old = all[SLACK_APP_FACTORY_SECRET_KEY];
+  if (storedTeamId(old?.teamId) && (old.configRefreshToken || old.configToken)) {
+    const keys = slackFactoryKeys(old.teamId);
+    const moved = moveChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, keys.secret, old, secretsPath);
+    if (moved && db?.getKv && db?.setKv) {
+      const oldError = db.getKv(SLACK_APP_FACTORY_ERROR_KV, null);
+      if (oldError && moved === 'moved') db.setKv(keys.error, oldError);
+      if (oldError) db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
     }
-    if (!acquired) {
-      const busyErr = new Error('Slack App Factory 正在刷新配置令牌，请稍后重试');
-      busyErr.code = 'LOCK_BUSY';
-      throw busyErr;
-    }
-    return { hasLock: true, ownerId };
-  };
-
-  if (clear === true) {
-    const lock = await acquireFactoryLock();
-    try {
-      deleteChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
-      if (db && typeof db.setKv === 'function') {
-        db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
-      }
-    } finally {
-      if (lock.hasLock) {
-        try {
-          db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, lock.ownerId);
-        } catch {
-          // ignore unlock error
-        }
-      }
-    }
-    const nextUri =
-      oauthRedirectUri !== undefined
-        ? validateHttpsRedirectUri(oauthRedirectUri)
-        : resolveEffectiveOAuthRedirectUri({ cfg });
-    return {
-      cleared: true,
-      oauthRedirectUri: nextUri,
-      summary: getSafeSlackAppFactorySummary({
-        db,
-        cfg,
-        secretsPath,
-        oauthRedirectUriOverride: nextUri,
-      }),
-    };
+    all = loadChannelSecrets(secretsPath);
   }
+  const records = new Map();
+  for (const [key, record] of Object.entries(all)) {
+    if (key !== SLACK_APP_FACTORY_SECRET_KEY && !key.startsWith(SLACK_APP_FACTORY_SECRET_KEY + ':')) continue;
+    if (!record?.configRefreshToken && !record?.configToken) continue;
+    const team = storedTeamId(record.teamId);
+    if (team !== null && key === slackFactoryKeys(team).secret) records.set(team, record);
+  }
+  return records;
+}
 
+export function listSlackFactoryRefreshTargets({ db, secretsPath = '', bufferMs = 0 } = {}) {
+  const records = readFactories(db, secretsPath);
+  const due = [];
+  for (const [team, record] of records) {
+    if (!team && records.size > 1) continue;
+    if (!record.configRefreshToken) continue;
+    if (record.configToken && (!record.expiresAt || Date.now() + bufferMs < record.expiresAt)) continue;
+    const error = db?.getKv?.(slackFactoryKeys(team).error, null);
+    if (!TERMINAL_REFRESH_ERRORS.has(error?.code)) due.push(team);
+  }
+  return due;
+}
+
+function resolveFactoryTeam(teamId, records) {
+  if (teamId) return slackTeamId(teamId);
+  const known = [...records.keys()].filter(Boolean);
+  if (known.length > 1) throw new Error('已配置多个 Slack 工作区，请先选择工作区');
+  return known[0] || '';
+}
+
+function assertTeam(expected, actual) {
+  if (expected && slackTeamId(actual) !== slackTeamId(expected)) {
+    const err = new Error('Slack 返回的工作区与目标工作区不符，请检查选择的工作区及令牌');
+    err.code = 'SLACK_WORKSPACE_MISMATCH';
+    throw err;
+  }
+}
+
+function safeFactoryError(db, teamId) {
+  const error = db?.getKv?.(slackFactoryKeys(teamId).error, null);
+  if (!TERMINAL_REFRESH_ERRORS.has(error?.code)) return null;
+  return {
+    code: error.code,
+    message: formatSlackRotateError(error.code),
+    updatedAt: Number(error.updatedAt || 0),
+  };
+}
+
+export function getSafeSlackAppFactorySummary({
+  db = null, cfg = null, secretsPath = '', teamId = '', oauthRedirectUriOverride,
+} = {}) {
+  const records = readFactories(db, secretsPath);
+  const names = new Map();
+  for (const account of cfg?.channelAccounts || []) {
+    if (account.provider !== 'slack' || !account.workspaceId) continue;
+    const id = storedTeamId(account.workspaceId);
+    if (!id) continue;
+    if (!names.has(id) || account.workspaceName) names.set(id, account.workspaceName || '');
+  }
+  const oauthRedirectUri = resolveEffectiveOAuthRedirectUri({ cfg, overrideUri: oauthRedirectUriOverride });
+  const summary = (id, secret = {}) => ({
+    configured: Boolean(secret.configToken || secret.configRefreshToken),
+    hasRefreshToken: Boolean(secret.configRefreshToken),
+    refreshTokenMask: secret.configRefreshToken ? maskSecret(secret.configRefreshToken) : '',
+    tokenMask: secret.configToken ? maskSecret(secret.configToken) : '',
+    teamId: id,
+    workspaceName: names.get(id) || '',
+    userId: String(secret.userId || '').trim(),
+    expiresAt: Number(secret.expiresAt || 0),
+    oauthRedirectUri,
+    authError: secret.configRefreshToken || secret.configToken ? safeFactoryError(db, id) : null,
+    updatedAt: Number(secret.updatedAt || 0),
+  });
+  const ids = new Set([...names.keys(), ...records.keys()].filter(Boolean));
+  const workspaces = [...ids].map(id => summary(id, records.get(id)));
+  const explicit = slackTeamId(teamId);
+  const selected = explicit
+    ? workspaces.find(w => w.teamId === explicit) || summary(explicit)
+    : workspaces.length === 1 ? workspaces[0]
+    : summary('', workspaces.length ? undefined : records.get(''));
+  return { ...selected, workspaces };
+}
+
+async function acquireFactoryLock(db, lockKey, sleepFn, lockTimeoutMs) {
+  if (!db?.tryAcquireLock || !db?.releaseLock) return () => {};
+  const owner = process.pid + '-' + crypto.randomUUID();
+  const deadline = Date.now() + Math.max(100, Number(lockTimeoutMs) || 6000);
+  while (!db.tryAcquireLock(lockKey, owner, 15_000)) {
+    if (Date.now() >= deadline) {
+      throw Object.assign(new Error('Slack 配置令牌正在刷新中，请稍后重试'), { code: 'LOCK_BUSY' });
+    }
+    await sleepFn(200);
+  }
+  return () => db.releaseLock(lockKey, owner);
+}
+
+export async function saveSlackAppFactory({
+  db = null, cfg = null, teamId = '', configRefreshToken = '', configToken = '',
+  oauthRedirectUri, clear = false, secretsPath = '', fetchFn = globalThis.fetch,
+  sleepFn = defaultSleep, timeoutMs = 10_000, lockTimeoutMs = 6000,
+} = {}) {
   const hasUriUpdate = oauthRedirectUri !== undefined;
-  const validatedUri = hasUriUpdate ? validateHttpsRedirectUri(oauthRedirectUri) : undefined;
+  const uri = hasUriUpdate ? validateHttpsRedirectUri(oauthRedirectUri) : undefined;
   const cleanRefresh = String(configRefreshToken || '').trim();
   const cleanToken = String(configToken || '').trim();
-
-  if (cleanRefresh || cleanToken) {
-    const lock = await acquireFactoryLock();
+  let target = slackTeamId(teamId);
+  const records = readFactories(db, secretsPath);
+  if (clear || cleanRefresh || cleanToken) {
+    if (clear && !target) {
+      const catalog = getSafeSlackAppFactorySummary({ db, cfg, secretsPath });
+      if (catalog.workspaces.length > 1) throw new Error('请先选择要清除令牌的 Slack 工作区');
+      target = catalog.teamId;
+    }
+    let keys = slackFactoryKeys(target);
+    const unlock = await acquireFactoryLock(db, keys.lock, sleepFn, lockTimeoutMs);
+    let unlockDiscovered;
     try {
-      if (cleanRefresh) {
-        const rotated = await rotateSlackConfigToken({
-          refreshToken: cleanRefresh,
-          fetchFn,
-          timeoutMs,
-        });
-        setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, rotated, secretsPath);
-        if (db && typeof db.setKv === 'function') {
-          db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+      if (clear) {
+        deleteChannelSecret(keys.secret, secretsPath);
+      } else if (cleanRefresh) {
+        const rotated = await rotateSlackConfigToken({ refreshToken: cleanRefresh, fetchFn, timeoutMs });
+        assertTeam(target, rotated.teamId);
+        const actual = slackTeamId(rotated.teamId);
+        if (!actual) throw new Error('Slack 未返回工作区 ID，无法安全保存令牌');
+        if (!target) {
+          target = actual;
+          keys = slackFactoryKeys(target);
+          unlockDiscovered = await acquireFactoryLock(db, keys.lock, sleepFn, lockTimeoutMs);
         }
-      } else if (cleanToken) {
-        const existing = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath) || {};
-        setChannelSecret(
-          SLACK_APP_FACTORY_SECRET_KEY,
-          {
-            teamId: existing.teamId || '',
-            userId: existing.userId || '',
-            configRefreshToken: existing.configRefreshToken || '',
-            expiresAt: existing.expiresAt || 0,
-            configToken: cleanToken,
-          },
-          secretsPath
-        );
-        if (db && typeof db.setKv === 'function') {
-          db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+        setChannelSecret(keys.secret, { ...rotated, teamId: target }, secretsPath);
+      } else {
+        // Legacy access-only input has no verified workspace. Keep it unscoped.
+        if (target || [...records.keys()].some(Boolean)) {
+          throw new Error('请使用 Slack Refresh Token 验证工作区');
         }
+        const existing = getChannelSecret(keys.secret, secretsPath) || {};
+        setChannelSecret(keys.secret, { ...existing, configToken: cleanToken }, secretsPath);
       }
+      db?.setKv?.(keys.error, null);
     } finally {
-      if (lock.hasLock) {
-        try {
-          db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, lock.ownerId);
-        } catch {
-          // ignore unlock error
-        }
-      }
+      unlockDiscovered?.();
+      unlock();
     }
   } else if (!hasUriUpdate) {
     throw new Error('请填写 Slack App Configuration Refresh Token (xoxe-1-...)');
   }
-
-  return {
-    cleared: false,
-    oauthRedirectUri: hasUriUpdate ? validatedUri : resolveEffectiveOAuthRedirectUri({ cfg }),
-    summary: getSafeSlackAppFactorySummary({
-      db,
-      cfg,
-      secretsPath,
-      oauthRedirectUriOverride: hasUriUpdate ? validatedUri : undefined,
-    }),
-  };
+  const summary = getSafeSlackAppFactorySummary({
+    db, cfg, teamId: target, secretsPath, oauthRedirectUriOverride: uri,
+  });
+  return { cleared: clear, oauthRedirectUri: uri ?? summary.oauthRedirectUri, summary };
 }
 
 export async function ensureFreshSlackConfigToken({
   db = null,
+  teamId = '',
   force = false,
   bufferMs = 15 * 60 * 1000,
   secretsPath = '',
@@ -530,7 +559,10 @@ export async function ensureFreshSlackConfigToken({
   timeoutMs = 10_000,
   lockTimeoutMs = 6000,
 } = {}) {
-  const current = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+  const records = readFactories(db, secretsPath);
+  const target = resolveFactoryTeam(teamId, records);
+  const keys = slackFactoryKeys(target);
+  const current = records.get(target);
   if (!current || (!current.configToken && !current.configRefreshToken)) {
     throw new Error('尚未配置 Slack App Configuration Refresh Token，请先完成配置令牌验证');
   }
@@ -554,12 +586,12 @@ export async function ensureFreshSlackConfigToken({
   let acquired = !hasLock;
 
   if (hasLock) {
-    acquired = db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000);
+    acquired = db.tryAcquireLock(keys.lock, ownerId, 15_000);
     if (!acquired) {
       const deadline = Date.now() + Math.max(50, Number(lockTimeoutMs) || 6000);
       while (Date.now() < deadline) {
         await sleepFn(200);
-        const reloaded = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+        const reloaded = getChannelSecret(keys.secret, secretsPath);
         if (
           reloaded &&
           reloaded.configRefreshToken &&
@@ -567,13 +599,13 @@ export async function ensureFreshSlackConfigToken({
         ) {
           return reloaded;
         }
-        if (db.tryAcquireLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId, 15_000)) {
+        if (db.tryAcquireLock(keys.lock, ownerId, 15_000)) {
           acquired = true;
           break;
         }
       }
       if (!acquired) {
-        const latestFallback = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+        const latestFallback = getChannelSecret(keys.secret, secretsPath);
         const fallbackExpiresAt = Number(latestFallback?.expiresAt || 0);
         if (
           !force &&
@@ -590,7 +622,7 @@ export async function ensureFreshSlackConfigToken({
   }
 
   try {
-    const latest = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+    const latest = getChannelSecret(keys.secret, secretsPath);
     if (!latest || !latest.configRefreshToken) {
       throw new Error('Slack Refresh Token 已不存在，请重新配置');
     }
@@ -608,17 +640,22 @@ export async function ensureFreshSlackConfigToken({
       fetchFn,
       timeoutMs,
     });
-    setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, rotated, secretsPath);
-    if (db && typeof db.setKv === 'function') {
-      db.setKv(SLACK_APP_FACTORY_ERROR_KV, null);
+    assertTeam(target, rotated.teamId);
+    if (getChannelSecret(keys.secret, secretsPath)?.configRefreshToken !== latest.configRefreshToken) {
+      throw new Error('配置令牌已被更换或清除，请重试');
     }
-    return getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath) || rotated;
+    setChannelSecret(keys.secret, rotated, secretsPath);
+    if (db && typeof db.setKv === 'function') {
+      db.setKv(keys.error, null);
+    }
+    if (!target && rotated.teamId) readFactories(db, secretsPath);
+    return rotated;
   } catch (err) {
     const code = err?.slackError || '';
     if (TERMINAL_REFRESH_ERRORS.has(code) && db && typeof db.setKv === 'function') {
       let shouldWriteErrorKv = true;
       try {
-        const latestAfterErr = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, secretsPath);
+        const latestAfterErr = getChannelSecret(keys.secret, secretsPath);
         if (
           !latestAfterErr?.configRefreshToken ||
           latestAfterErr.configRefreshToken !== current.configRefreshToken
@@ -629,7 +666,7 @@ export async function ensureFreshSlackConfigToken({
         // ignore read error
       }
       if (shouldWriteErrorKv) {
-        db.setKv(SLACK_APP_FACTORY_ERROR_KV, {
+        db.setKv(keys.error, {
           code,
           message: 'Slack 配置 Refresh Token 已失效或被撤销，请重新生成并保存',
           updatedAt: Date.now(),
@@ -640,7 +677,7 @@ export async function ensureFreshSlackConfigToken({
   } finally {
     if (hasLock && acquired) {
       try {
-        db.releaseLock(SLACK_APP_FACTORY_LOCK_KEY, ownerId);
+        db.releaseLock(keys.lock, ownerId);
       } catch {
         // ignore unlock error
       }
@@ -650,6 +687,7 @@ export async function ensureFreshSlackConfigToken({
 
 async function slackConfigTokenCall({
   db = null,
+  teamId = '',
   method,
   body = {},
   secretsPath = '',
@@ -713,7 +751,7 @@ async function slackConfigTokenCall({
   };
 
   const factorySecret = await ensureFreshSlackConfigToken({
-    db,
+    db, teamId,
     secretsPath,
     fetchFn,
     sleepFn,
@@ -726,7 +764,7 @@ async function slackConfigTokenCall({
       throw err;
     }
     const forced = await ensureFreshSlackConfigToken({
-      db,
+      db, teamId: factorySecret.teamId || teamId,
       force: true,
       secretsPath,
       fetchFn,
@@ -767,12 +805,12 @@ export async function createSlackBotApp({
   });
 
   const normalizedKey = nameCheck.name.toLowerCase();
-  const rawTeamId = String(teamId || '').trim();
+  const rawTeamId = resolveFactoryTeam(teamId, readFactories(db, secretsPath));
   const cleanTeamId = rawTeamId.toLowerCase();
   const byNameSecretKey = cleanTeamId
     ? `${SLACK_PENDING_BY_NAME_PREFIX}${cleanTeamId}:${normalizedKey}`
     : `${SLACK_PENDING_BY_NAME_PREFIX}${normalizedKey}`;
-  const lockKey = `slack_create_app:${normalizedKey}`;
+  const lockKey = `slack_create_app:${cleanTeamId}:${normalizedKey}`;
   const hasLock = Boolean(
     db && typeof db.tryAcquireLock === 'function' && typeof db.releaseLock === 'function'
   );
@@ -790,6 +828,7 @@ export async function createSlackBotApp({
       const ageMs = Date.now() - Number(cached?.createdAt || 0);
       if (
         cached?.appId &&
+        storedTeamId(cached.teamId) === rawTeamId &&
         cached?.clientId &&
         cached?.clientSecret &&
         Boolean(cached.socketMode) === Boolean(socketMode) &&
@@ -814,6 +853,7 @@ export async function createSlackBotApp({
 
     const data = await slackConfigTokenCall({
       db,
+      teamId: rawTeamId,
       method: 'apps.manifest.create',
       body: { manifest: JSON.stringify(manifest) },
       secretsPath,
@@ -870,6 +910,7 @@ export async function createSlackBotApp({
 export async function addMissingSlackBotScopes({
   db = null,
   appId,
+  teamId = '',
   targetScopes = SLACK_BOT_SCOPES,
   redirectUri = '',
   secretsPath = '',
@@ -883,8 +924,10 @@ export async function addMissingSlackBotScopes({
   }
   const validatedRedirect = redirectUri ? validateHttpsRedirectUri(redirectUri) : '';
   const cleanRedirect = validatedRedirect === 'manual' ? '' : validatedRedirect;
+  const targetTeam = resolveFactoryTeam(teamId, readFactories(db, secretsPath));
   const exported = await slackConfigTokenCall({
     db,
+    teamId: targetTeam,
     method: 'apps.manifest.export',
     body: { app_id: cleanAppId },
     secretsPath,
@@ -927,6 +970,7 @@ export async function addMissingSlackBotScopes({
   }
   await slackConfigTokenCall({
     db,
+    teamId: targetTeam,
     method: 'apps.manifest.update',
     body: { app_id: cleanAppId, manifest: JSON.stringify(manifest) },
     secretsPath,
@@ -1097,6 +1141,7 @@ function listenHttpServer(srv, port, host) {
 }
 
 export function buildSlackOAuthAuthorizeUrl({
+  teamId = '',
   clientId,
   redirectUri,
   state,
@@ -1107,6 +1152,7 @@ export function buildSlackOAuthAuthorizeUrl({
   url.searchParams.set('scope', (Array.isArray(botScopes) ? botScopes : SLACK_BOT_SCOPES).join(','));
   url.searchParams.set('redirect_uri', String(redirectUri || '').trim());
   url.searchParams.set('state', String(state || '').trim());
+  if (teamId) url.searchParams.set('team', slackTeamId(teamId));
   return url.toString();
 }
 
@@ -1193,6 +1239,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   }
 
   async function start({
+    teamId = '',
     clientId,
     clientSecret,
     appId = '',
@@ -1321,6 +1368,10 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
             return;
           }
 
+          assertTeam(teamId, tokenData.teamId);
+          if (appId && tokenData.appId && tokenData.appId !== appId) {
+            throw new Error('授权返回的 Slack App 与目标应用不符');
+          }
           const saved = onAuthorized
             ? await onAuthorized({
                 ...tokenData,
@@ -1447,6 +1498,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     }
 
     const authorizeUrl = buildSlackOAuthAuthorizeUrl({
+      teamId,
       clientId: cleanClientId,
       redirectUri: cleanRedirect,
       state: expectedState,

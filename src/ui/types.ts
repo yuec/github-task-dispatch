@@ -95,7 +95,8 @@ export interface ChannelOnboardingMeta {
   socketSteps?: string[];
 }
 
-export interface SlackAppFactorySummary {
+export interface SlackWorkspaceFactorySummary {
+  workspaceName?: string;
   configured: boolean;
   hasRefreshToken: boolean;
   refreshTokenMask: string;
@@ -106,6 +107,10 @@ export interface SlackAppFactorySummary {
   oauthRedirectUri: string;
   authError: { code?: string; message?: string; updatedAt?: number } | null;
   updatedAt: number;
+}
+
+export interface SlackAppFactorySummary extends SlackWorkspaceFactorySummary {
+  workspaces?: SlackWorkspaceFactorySummary[];
 }
 
 export interface SlackScopeGap {
@@ -479,6 +484,8 @@ export interface BindWindowTarget {
   subscriptionId: string;
   memberId: string;
   label: string;
+  model?: string;
+  fallbackModels?: string[];
   currentMode: 'bound' | 'ephemeral' | 'other';
   currentConvId: string;
 }
@@ -636,9 +643,10 @@ export interface RepoSyncSummary {
 export interface HostAdapterCapabilities {
   dispatchTransport: 'cli-session' | 'pull-only';
   livenessProbe: 'api' | 'none';
-  uiSurface: 'mcp-apps-sidebar' | 'external-or-none';
+  uiSurface: 'mcp-apps-sidebar' | 'native-sidebar' | 'external-or-none';
   lifecycleHooks: 'native-hook' | 'none';
   sidecarHost: 'native-sidecar' | 'managed-child';
+  sidecarControl: 'native' | 'panel-managed' | 'external-managed';
 }
 
 export interface HostAdapterInfo {
@@ -671,6 +679,16 @@ export interface AppState {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;
+  channelPreview?: {
+    repo: string;
+    subscriptionId: string;
+    accountId: string;
+    channelId: string;
+    sender: string;
+    text: string;
+    isReply: boolean;
+    createdAtMs: number;
+  } | null;
   channelScopeGaps?: Record<string, SlackScopeGap>;
   taskChannelThreads?: TaskChannelThreadItem[];
   channelAppFactory?: {

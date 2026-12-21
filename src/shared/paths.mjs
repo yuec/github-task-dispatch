@@ -106,22 +106,10 @@ export function resolveAgentApiBin() {
 export function getToolchainStatus({ homeDir = os.homedir(), env = process.env } = {}) {
   const hostAdapter = resolveActiveHostAdapter(env);
   const hostRuntime = hostAdapter.getRuntimeStatus({ homeDir, env });
-  const agentapi =
-    hostAdapter.id === 'antigravity'
-      ? {
-          bin: hostRuntime.bin,
-          found: Boolean(hostRuntime.found),
-          source: hostRuntime.source || 'fallback',
-        }
-      : {
-          bin: '',
-          found: false,
-          source: 'unsupported',
-        };
   return {
     gh: getGhResolution({ env }),
     git: getGitResolution({ env }),
-    agentapi,
     hostRuntime,
+    ...hostAdapter.getToolchainExtras({ homeDir, env, hostRuntime }),
   };
 }

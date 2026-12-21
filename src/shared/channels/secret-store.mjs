@@ -211,6 +211,21 @@ export function setChannelSecret(accountId, credsObj, secretsPath = '') {
   });
 }
 
+// Move an old record under a single file lock and atomic rename. Never replace
+// a newer destination or delete a source that rotated while waiting.
+export function moveChannelSecret(from, to, snapshot, secretsPath = '') {
+  if (!from || !to || from === to || !snapshot) return false;
+  return withSecretsLock(getChannelSecretsPath(secretsPath), () => {
+    const all = loadChannelSecrets(secretsPath);
+    if (JSON.stringify(all[from]) !== JSON.stringify(snapshot)) return false;
+    const conflict = Object.hasOwn(all, to);
+    if (!conflict) all[to] = all[from];
+    delete all[from];
+    saveChannelSecrets(all, secretsPath);
+    return conflict ? 'existing' : 'moved';
+  });
+}
+
 export function deleteChannelSecret(accountId, secretsPath = '') {
   const key = String(accountId || '').trim();
   if (!key) return false;

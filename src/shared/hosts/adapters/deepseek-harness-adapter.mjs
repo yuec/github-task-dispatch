@@ -17,9 +17,10 @@ export const deepseekHarnessAdapter = Object.freeze({
   capabilities: Object.freeze({
     dispatchTransport: 'pull-only',
     livenessProbe: 'none',
-    uiSurface: 'external-or-none',
+    uiSurface: 'native-sidebar',
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
+    sidecarControl: 'panel-managed',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
@@ -75,7 +76,30 @@ export const deepseekHarnessAdapter = Object.freeze({
     return {};
   },
 
+  getUiSurface() {
+    return {
+      kind: 'native-sidebar',
+      panelId: 'github-task-dispatch',
+      label: 'GitHub Task Dispatch',
+      bundle: 'github-task-dispatch',
+    };
+  },
+
   getHandshakeFallbackHint() {
-    return 'DeepSeek Harness does not inject a session ID automatically; pass an explicit conversationId or use the generated nonce fallback with window_handshake.';
+    return 'DeepSeek Harness injects the active session and workspace into the native sidebar. Use the generated nonce fallback with window_handshake only when the host session is unavailable.';
+  },
+
+  getDefaultView() {
+    return '';
+  },
+
+  getToolchainExtras() {
+    return {
+      agentapi: { bin: '', found: false, source: 'unsupported' },
+    };
+  },
+
+  getConversationEnvVar() {
+    return 'DSH_SESSION_ID';
   },
 });

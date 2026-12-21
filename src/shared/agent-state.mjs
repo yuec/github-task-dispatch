@@ -609,7 +609,7 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       ? opts.channelInboxSummary.items
       : db
         ? db.listChannelInboxItems({
-            statuses: ['pending', 'waiting_target', 'claimed'],
+            statuses: ['pending', 'waiting_target', 'claimed', 'queued', 'started'],
             limit: 200,
           })
         : [];
@@ -697,12 +697,12 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       (i) => i && i.subscription_id === sub.id
     );
     const claimedInboxCount = subInbox.filter(
-      (i) => i.status === 'claimed'
+      (i) => i.status === 'claimed' || i.status === 'started'
     ).length;
     const pendingInboxCount =
       role === 'control'
         ? subInbox.filter(
-            (i) => i.status === 'pending' || i.status === 'waiting_target'
+            (i) => ['pending', 'waiting_target', 'queued'].includes(i.status)
           ).length
         : 0;
 

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   AlertTriangle,
+  CircleAlert,
   ChevronRight,
   Clock,
   ExternalLink,
@@ -25,12 +26,14 @@ import {
 import { cn, formatElapsedDuration, formatTimeAgo } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleWorkstationSvg } from '@/components/RoleWorkstationSvg';
+import { TeamOffice, queueLabel, type OfficeActions } from '@/components/TeamOffice';
 import { PriorityBarsIcon, TaskRow } from '@/components/TaskRow';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty';
+import { ItemGroup } from '@/components/ui/item';
 import {
   Sheet,
   SheetBody,
@@ -42,6 +45,10 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export interface RoleStationsViewProps {
+  officeActions?: OfficeActions;
+  blockedTasks?: TaskItem[];
+  onReviewBlocked?: () => void;
+  onResetFilters?: () => void;
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
@@ -233,6 +240,7 @@ function ActiveWorkstationCard({
   model,
   memberId,
   activeTask,
+  owner,
   matchedTask,
   busy,
   stalled = false,
@@ -247,6 +255,7 @@ function ActiveWorkstationCard({
   model?: string;
   memberId?: string;
   activeTask?: AgentActiveTask | null;
+  owner?: string;
   matchedTask?: TaskItem | null;
   busy: boolean;
   stalled?: boolean;
@@ -302,6 +311,9 @@ function ActiveWorkstationCard({
             onClick={onInspect}
             className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-sm text-left hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
+            {owner && (
+              <span className="max-w-[28%] truncate text-[11px] font-semibold text-foreground">{owner}</span>
+            )}
             <span className="inline-flex shrink-0 items-center rounded bg-muted/80 px-1.5 py-0 font-mono text-[10px] font-medium leading-4 text-foreground/85 tabular-nums">
               #{activeTask.number}
             </span>
@@ -334,7 +346,7 @@ function ActiveWorkstationCard({
           </div>
         </div>
         <PipelineProgressBar
-          role={role}
+          role={owner ? undefined : role}
           busy={busy && !isCardStalled}
           progress={activeTask.progress}
           acquiredAt={activeTask.acquiredAt}
@@ -393,6 +405,10 @@ function ActiveWorkstationCard({
 }
 
 export function RoleStationsView({
+  officeActions,
+  blockedTasks = [],
+  onReviewBlocked,
+  onResetFilters,
   repo,
   tasks,
   subscriptions,
@@ -410,6 +426,11 @@ export function RoleStationsView({
   onSyncNow,
 }: RoleStationsViewProps) {
   const [drawerTarget, setDrawerTarget] = React.useState<{ subscriptionId: string } | null>(null);
+  const [officeExpanded, setOfficeExpanded] = React.useState(true);
+  const showOffice = officeActions && !hasActiveFilter && agentStates.length > 0;
+  const blocked = React.useMemo(() => new Set(blockedTasks.map(t => t.number)), [blockedTasks]);
+  const showResults = Boolean(officeActions && hasActiveFilter);
+  const showList = !officeActions || (!hasActiveFilter && !officeExpanded);
   const prevRepoRef = React.useRef(repo);
 
   React.useEffect(() => {
@@ -527,10 +548,10 @@ export function RoleStationsView({
         <EmptyState
           icon={<Kanban className="h-7 w-7" />}
           title={`${repo} 暂无匹配的开放 Issue 或 PR`}
-          description="可点击同步最新状态，或切换筛选项。"
+          description={hasActiveFilter ? '当前筛选没有匹配结果，清除后可查看全部任务。' : '同步 GitHub 后，开放的任务会出现在这里。'}
           action={
-            <Button variant="outline" size="sm" onClick={onSyncNow}>
-              立即同步
+            <Button variant="outline" size="sm" onClick={hasActiveFilter && onResetFilters ? onResetFilters : onSyncNow}>
+              {hasActiveFilter && onResetFilters ? '清除筛选' : '立即同步'}
             </Button>
           }
         />
@@ -741,6 +762,32 @@ export function RoleStationsView({
 
   const elevatedAgents = preparedAgents.filter((item) => item.isElevated);
   const idleAgents = preparedAgents.filter((item) => !item.isElevated);
+  const queues = preparedAgents.filter(item => item.canOpenDrawer);
+  const running = preparedAgents.filter(item => item.visibleActive.length);
+
+  const renderPending = (pt: AgentPendingTask) => {
+    const matched = taskByNumber.get(Number(pt.number));
+    return (
+      <TaskRow
+        key={`${pt.kind}:${repo}#${pt.number}`}
+        repo={repo}
+        number={pt.number}
+        kind={pt.kind}
+        title={pt.title}
+        stage={matched?.stage ?? pt.stage}
+        priority={matched?.priority ?? pt.priority}
+        htmlUrl={pt.htmlUrl || matched?.html_url || ''}
+        updatedAtMs={matched?.updated_at_ms ?? pt.updatedAtMs}
+        hasHumanOverride={matched?.has_human_override}
+        activeLeases={matched?.active_leases}
+        isBestOf2={matched?.is_best_of_2}
+        hasWinner={matched?.has_winner}
+        queuedBusy={pt.queuedBusy}
+        onInspect={() => inspectByNumber(pt.number)}
+        onOpenExternalUrl={onOpenExternalUrl}
+      />
+    );
+  };
 
   const renderRoleHeaderButton = (
     item: PreparedAgent,
@@ -815,7 +862,72 @@ export function RoleStationsView({
 
   return (
     <div className="flex min-w-0 flex-col gap-2 p-2.5">
-      {elevatedAgents.map((item) => {
+      {showOffice && blockedTasks.length > 0 && (
+        <Button
+          variant="ghost"
+          className="h-auto min-h-[34px] w-full justify-start gap-2 bg-amber-500/10 px-2.5 text-[12px] text-amber-900 hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200 dark:hover:text-amber-100"
+          onClick={() => blockedTasks.length > 1 && onReviewBlocked ? onReviewBlocked() : onInspectTask(blockedTasks[0])}
+        >
+          <CircleAlert className="size-4" />
+          <span className="shrink-0 font-semibold">{blockedTasks.length} 项阻塞</span>
+          <span className="min-w-0 truncate font-normal">
+            {blockedTasks.length > 1 && onReviewBlocked ? '查看全部阻塞任务' : '#' + blockedTasks[0].number + ' ' + blockedTasks[0].title}
+          </span>
+          <ChevronRight className="ml-auto size-4" />
+        </Button>
+      )}
+      {showOffice && (
+        <TeamOffice
+          {...officeActions}
+          blocked={blocked}
+          expanded={officeExpanded}
+          onToggle={() => setOfficeExpanded(value => !value)}
+          agents={agentStates}
+          subscriptions={subById}
+          channelAccountAvatars={channelAccountAvatars}
+          onInspect={inspectByNumber}
+          onQueue={subscriptionId => setDrawerTarget({ subscriptionId })}
+          onActivity={onOpenActivity}
+        />
+      )}
+      {showResults && running.length > 0 && (
+        <section className="min-w-0">
+          <h3 className="px-1 py-1.5 text-[12px] font-semibold">正在执行</h3>
+          <ItemGroup className="min-w-0">
+            {running.map(({ agent, visibleActive }) => visibleActive.map(task => (
+              <div className="min-w-0 px-2.5 py-2" key={JSON.stringify([agent.subscriptionId, task.number, task.memberId, task.slot])}>
+                <ActiveWorkstationCard
+                  repo={repo}
+                  role={agent.role}
+                  busy
+                  owner={agent.memberStates.find(member => member.memberId === task.memberId)?.unit
+                    || task.unit || agent.name || agent.unit}
+                  activeTask={task}
+                  matchedTask={taskByNumber.get(task.number)}
+                  onInspect={() => inspectByNumber(task.number)}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                />
+              </div>
+            )))}
+          </ItemGroup>
+        </section>
+      )}
+      {showResults && queues.length > 0 && (
+        <section className="min-w-0">
+          <h3 className="px-1 py-1.5 text-[12px] font-semibold">匹配的待办</h3>
+          <ItemGroup>
+            {queues.map(item => (
+              <div key={item.agent.subscriptionId}>
+                <div className="bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
+                  {item.agent.name || item.agent.unit}
+                </div>
+                {item.visiblePending.map(renderPending)}
+              </div>
+            ))}
+          </ItemGroup>
+        </section>
+      )}
+      {showList && elevatedAgents.map((item) => {
         const {
           agent,
           isPool,
@@ -928,7 +1040,7 @@ export function RoleStationsView({
         );
       })}
 
-      {idleAgents.length > 0 && (
+      {showList && idleAgents.length > 0 && (
         <Card className="min-w-0 divide-y divide-border/50 overflow-hidden shadow-none">
           {idleAgents.map((item) => (
             <div key={item.agent.subscriptionId} className="min-w-0">
@@ -938,7 +1050,7 @@ export function RoleStationsView({
         </Card>
       )}
 
-      {unmatchedOpenTasks.length > 0 && (
+      {!showOffice && unmatchedOpenTasks.length > 0 && (
         <Card className="min-w-0 overflow-hidden shadow-none">
           <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-3 py-2">
             <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">
@@ -1003,7 +1115,7 @@ export function RoleStationsView({
                   <div className="flex shrink-0 items-center gap-1.5">
                     {drawerData.visiblePending.length > 0 ? (
                       <span className="tabular-nums text-[11px] text-muted-foreground">
-                        {drawerData.visiblePending.length} 待办
+                        {queueLabel(drawerData.visiblePending, blocked)}
                       </span>
                     ) : drawerData.hasControlInbox ? (
                       <span className="tabular-nums text-[11px] text-amber-700 dark:text-amber-300">
@@ -1086,29 +1198,7 @@ export function RoleStationsView({
 
                 {drawerData.visiblePending.length > 0 && (
                   <div className="divide-y divide-border/50 overflow-hidden rounded-md border border-border/60 bg-background">
-                    {drawerData.visiblePending.map((pt) => {
-                      const matched = taskByNumber.get(Number(pt.number));
-                      return (
-                        <TaskRow
-                          key={`${drawerData.agent.subscriptionId}:${repo}#${pt.number}`}
-                          repo={repo}
-                          number={pt.number}
-                          kind={pt.kind}
-                          title={pt.title}
-                          stage={matched?.stage ?? pt.stage}
-                          priority={matched?.priority ?? pt.priority}
-                          htmlUrl={pt.htmlUrl || matched?.html_url || ''}
-                          updatedAtMs={matched?.updated_at_ms ?? pt.updatedAtMs}
-                          hasHumanOverride={matched?.has_human_override}
-                          activeLeases={matched?.active_leases}
-                          isBestOf2={matched?.is_best_of_2}
-                          hasWinner={matched?.has_winner}
-                          queuedBusy={pt.queuedBusy}
-                          onInspect={() => inspectByNumber(pt.number)}
-                          onOpenExternalUrl={onOpenExternalUrl}
-                        />
-                      );
-                    })}
+                    {drawerData.visiblePending.map(renderPending)}
                   </div>
                 )}
               </SheetBody>

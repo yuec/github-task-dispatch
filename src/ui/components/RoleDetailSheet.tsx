@@ -109,7 +109,7 @@ export function RoleDetailSheet({
 
   return (
     <Sheet open={Boolean(sub)} onOpenChange={(open) => !open && onClose()}>
-      <SheetContent>
+      <SheetContent variant="settings">
         <SheetHeader>
           <div className="flex min-w-0 items-center gap-2">
             <SheetTitle className="min-w-0 truncate">

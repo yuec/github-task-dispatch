@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Item, ItemGroup } from '@/components/ui/item';
 import { Label } from '@/components/ui/label';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Spinner } from '@/components/ui/spinner';
 import type { SlackChannelController } from './useSlackChannelController';
@@ -172,7 +173,30 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
               )}
             </div>
 
-            {showTokenInput ? (
+            {ctl.factoryWorkspaces?.length > 0 && (
+              <div className="space-y-1">
+                <Label htmlFor="slack-factory-workspace">Slack 工作区</Label>
+                <Select
+                  value={ctl.workspaceValue}
+                  onValueChange={ctl.chooseWorkspace}
+                  disabled={ctl.creatingApp || ctl.oauthWaiting || Boolean(ctl.createdManualApp)}
+                >
+                  <SelectTrigger id="slack-factory-workspace">
+                    <SelectValue placeholder="选择要创建 Bot 的工作区" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {ctl.factoryWorkspaces.map((w) => (
+                      <SelectItem key={w.teamId} value={w.teamId}>
+                        {w.workspaceName ? `${w.workspaceName} (${w.teamId})` : w.teamId}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value="new">添加其他工作区</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            {ctl.workspaceRequired ? null : showTokenInput ? (
               <div className="space-y-1.5 rounded-md border border-border bg-background p-2.5">
                 <Label htmlFor="slack-factory-refresh-token">Slack 配置令牌（Refresh Token）</Label>
                 {ctl.appFactory?.authError && (
@@ -182,7 +206,7 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                   </p>
                 )}
                 <p className="text-[11px] leading-relaxed text-muted-foreground">
-                  在 api.slack.com/apps 页面底部点击 Generate Token 获取；请勿与其他 Slack 插件共用同一条令牌
+                  每个工作区只需配置一次，新项目会自动复用。请使用该工作区在 Slack 生成的专用令牌。
                 </p>
                 <Button variant="link" size="inline" asChild>
                   <a
@@ -396,6 +420,7 @@ export function BotConnectStep({ ctl, onConnected }: BotConnectStepProps) {
                 className="w-full"
                 disabled={
                   ctl.creatingApp ||
+                  ctl.workspaceRequired ||
                   Boolean(ctl.botNameError) ||
                   !ctl.botNameInput.trim() ||
                   (showTokenInput && !ctl.factoryTokenInput.trim())

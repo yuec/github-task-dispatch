@@ -1376,7 +1376,9 @@ test('P2-8: ChannelMessagesView and ChannelThreadSheet pause 3s polling on docum
   try {
     const ui = await loadSliceDUiHarness(env.dir);
     const sub = makeSub();
-    const acct = makeAccount();
+    const acct = makeAccount({ workspaceId: 'T_EXAMPLE' });
+    let openedUrl;
+    let olderPageRequest;
 
     // 1. ChannelMessagesView polling pause/resume
     let viewListCalls = 0;
@@ -1416,10 +1418,19 @@ test('P2-8: ChannelMessagesView and ChannelThreadSheet pause 3s polling on docum
         inboxItems: [],
         tasks: [],
         active: true,
-        callUiTool: async (name) => {
+        onBack: () => {},
+        onOpenExternalUrl: async (url) => { openedUrl = url; return true; },
+        callUiTool: async (name, args) => {
           if (name === 'ui_channel_list_messages') {
             viewListCalls += 1;
-            return { messages: [seedMsg], knownUsers: [] };
+            if (args.before) {
+              olderPageRequest = args;
+              return {
+                messages: [{ ...seedMsg, message_id: '1700.09', text: 'Earlier message' }],
+                knownUsers: [], hasMore: false,
+              };
+            }
+            return { messages: [seedMsg], knownUsers: [], hasMore: true };
           }
           return {};
         },
@@ -1445,6 +1456,22 @@ test('P2-8: ChannelMessagesView and ChannelThreadSheet pause 3s polling on docum
     mockEnv.dispatchVisibilityChange(false);
     await viewMounted.flushAsync();
     assert.equal(viewListCalls, 2, 'visibilitychange to visible must resume polling immediately');
+    const findAction = (label) => viewMounted.findAll(
+      el => el.tag === 'button' && viewMounted.textOf(el).includes(label)
+    )[0];
+    await findAction('加载更早的消息').props.onClick({ currentTarget: null });
+    await viewMounted.flushAsync();
+    assert.deepEqual(olderPageRequest.before, { createdAtMs: seedMsg.created_at_ms, messageId: seedMsg.message_id });
+    assert.equal(olderPageRequest.refresh, false);
+    assert.equal(olderPageRequest.channelId, sub.humanChannel.channelId);
+    poll3sView[0].fn();
+    await viewMounted.flushAsync();
+    assert.equal(viewListCalls, 4);
+    assert.match(viewMounted.textOf(), /Earlier message.*hello/s);
+    assert.equal(viewMounted.textOf().split('hello').length, 2, 'A poll must not duplicate messages');
+    assert.equal(findAction('加载更早的消息'), undefined, 'A poll must preserve the end of the cache');
+    findAction('在 Slack 打开').props.onClick();
+    assert.equal(openedUrl, 'https://slack.com/app_redirect?channel=C_CTRL&team=T_EXAMPLE');
     viewMounted.unmount();
 
     // 2. ChannelThreadSheet polling pause/resume

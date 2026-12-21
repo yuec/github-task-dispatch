@@ -697,11 +697,11 @@ export class ChannelSocketManager {
             anchoredTask,
           });
           const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+          const submitted = ['claimed', 'queued', 'started', 'sent', 'unconfirmed'].includes(existingInbox.status);
           if (
             existingInbox.status === 'pending' ||
             existingInbox.status === 'waiting_target' ||
-            existingInbox.status === 'claimed' ||
-            existingInbox.status === 'sent'
+            submitted
           ) {
             this.db.updateChannelInboxStatus?.(
               existingInbox.id,
@@ -713,7 +713,7 @@ export class ChannelSocketManager {
               nowMs
             );
           }
-          if (existingInbox.status === 'claimed' || existingInbox.status === 'sent') {
+          if (submitted) {
             if (typeof this.notifyFn === 'function') {
               try {
                 await this.notifyFn({

@@ -1,3 +1,4 @@
+import { refreshHostDeliveries } from '../shared/host-delivery.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,9 +10,7 @@ import {
 } from '../shared/hosts/index.mjs';
 import {
   ChannelSocketManager,
-  SLACK_APP_FACTORY_ERROR_KV,
-  SLACK_APP_FACTORY_SECRET_KEY,
-  TERMINAL_REFRESH_ERRORS,
+  listSlackFactoryRefreshTargets,
   createChannelDispatchCoordinator,
   drainChannelInbox,
   ensureFreshSlackConfigToken,
@@ -449,19 +448,11 @@ export function createSidecarRunner({
           nowMs - lastFactoryRefreshAt >= Number(factoryRefreshIntervalMs)
         ) {
           lastFactoryRefreshAt = nowMs;
-          const factoryAuthErr =
-            typeof db?.getKv === 'function' ? db.getKv(SLACK_APP_FACTORY_ERROR_KV, null) : null;
-          const hasTerminalFactoryErr = Boolean(
-            factoryAuthErr?.code && TERMINAL_REFRESH_ERRORS.has(factoryAuthErr.code)
-          );
-          const factorySecret = !hasTerminalFactoryErr
-            ? getChannelSecretFn(SLACK_APP_FACTORY_SECRET_KEY, effectiveSecretsPath)
-            : null;
-          if (factorySecret?.configRefreshToken) {
+          const options = { db, secretsPath: effectiveSecretsPath, bufferMs: 30 * 60 * 1000 };
+          for (const teamId of listSlackFactoryRefreshTargets(options)) {
             await ensureFreshConfigTokenFn({
-              db,
-              bufferMs: 30 * 60 * 1000,
-              secretsPath: effectiveSecretsPath,
+              ...options,
+              teamId,
               fetchFn,
             }).catch(() => {});
           }
@@ -722,6 +713,7 @@ export function createSidecarRunner({
       try {
         const cfg = loadConfigFn();
         nextDelayMs = getGithubDelayMs(cfg);
+        await refreshHostDeliveries(db, activeHostAdapter, nowFn()).catch(() => {});
         let conversationsSnapshot = Array.isArray(localConversations) ? localConversations : null;
         if (!conversationsSnapshot) {
           if (typeof listLocalConversationsFn === 'function') {
@@ -743,6 +735,7 @@ export function createSidecarRunner({
           ) {
             try {
               const sessionRes = await activeHostAdapter.listSessions({
+                background: true,
                 fetchFn,
                 pageSize: 100,
                 env: process.env,

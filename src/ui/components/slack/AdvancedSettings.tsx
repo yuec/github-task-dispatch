@@ -154,6 +154,12 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
           )}
         </div>
 
+        {ctl.appFactory?.teamId && (
+          <p className="break-words text-[11px] text-muted-foreground">
+            {ctl.appFactory.workspaceName || '工作区'} ({ctl.appFactory.teamId}) 的项目共用此令牌
+          </p>
+        )}
+
         {ctl.appFactory?.authError && (
           <p className="text-[11px] text-destructive">
             {ctl.appFactory.authError.message ||
@@ -198,7 +204,6 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
           <div className="flex items-center justify-between gap-2 text-[11px]">
             <span className="truncate font-mono text-muted-foreground">
               {ctl.appFactory?.refreshTokenMask || '已保存'}
-              {ctl.appFactory?.teamId ? ` (${ctl.appFactory.teamId})` : ''}
             </span>
             <div className="flex shrink-0 items-center gap-1">
               <Button
@@ -219,7 +224,7 @@ export function AdvancedSettings({ ctl }: AdvancedSettingsProps) {
                   <AlertDialogHeader>
                     <AlertDialogTitle>清除 App Factory 配置令牌？</AlertDialogTitle>
                     <AlertDialogDescription>
-                      清除后不影响已接入的 Bot，但下次自动创建新 Bot 时需要重新填写 Refresh Token。
+                      清除后，此工作区的所有项目下次自动创建 Bot 或升级权限时都需要重新配置。已连接的 Bot 和频道将保留。
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>

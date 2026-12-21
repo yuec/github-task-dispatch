@@ -354,6 +354,18 @@ test('P2-3: slow async RPCs reload loadConfig() after I/O so newer config edits 
     assert.equal(res.result?.structuredContent?.state?.config?.dispatchEnabled, true);
   } finally {
     await client.close();
+    const verifyDb = new DispatchDb(env.dbPath);
+    try {
+      const sentRows = verifyDb.listChannelMessages({
+        subscriptionId: 'sub:acme__slow:control',
+        provider: 'slack',
+        channelId: 'C_SLOW',
+        limit: 20,
+      });
+      assert.equal(sentRows.at(-1)?.raw?.source, 'agent_sent');
+    } finally {
+      verifyDb.close();
+    }
     env.cleanup();
   }
 });
@@ -448,7 +460,7 @@ test('P0-2: ui_channel_create_slack_app handles refreshTokenSaved create_error, 
     assert.equal(errPayload.errorCode, 'invalid_manifest');
     assert.equal(errPayload.state?.channelAppFactory?.slack?.configured, true);
     assert.equal(
-      getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath)?.configRefreshToken,
+      getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY + ':T_P02', env.secretsPath)?.configRefreshToken,
       'xoxe-mock-ref-rotated-1'
     );
 
@@ -498,8 +510,8 @@ test('P0-2: ui_channel_create_slack_app handles refreshTokenSaved create_error, 
 
     // 4. Expired configToken without refreshToken -> factory_reauth_required
     setChannelSecret(
-      SLACK_APP_FACTORY_SECRET_KEY,
-      { configToken: 'xoxe-expired-no-ref', configRefreshToken: '', expiresAt: Date.now() - 1000 },
+      SLACK_APP_FACTORY_SECRET_KEY + ':T_P02',
+      { teamId: 'T_P02', configToken: 'xoxe-expired-no-ref', configRefreshToken: '', expiresAt: Date.now() - 1000 },
       env.secretsPath
     );
     const expRes = await client.rpc(6, 'tools/call', {
@@ -597,6 +609,7 @@ test('P1-1: ui_channel_upgrade_slack_scopes saves token before discovery, defers
   let cfg = createDefaultConfig();
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-no-appid',
+    workspaceId: 'T_P11',
     provider: 'slack',
     accountId: 'U_BOT_1',
     botId: 'B_P11',
@@ -605,6 +618,7 @@ test('P1-1: ui_channel_upgrade_slack_scopes saves token before discovery, defers
   }).config;
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-with-appid',
+    workspaceId: 'T_P11',
     provider: 'slack',
     accountId: 'U_BOT_2',
     botId: 'B_BOT_2',
@@ -702,8 +716,8 @@ test('P1-1: ui_channel_upgrade_slack_scopes saves token before discovery, defers
 
     // 4. token_expired without refresh token -> factory_reauth_required
     setChannelSecret(
-      SLACK_APP_FACTORY_SECRET_KEY,
-      { configToken: 'xoxe-expired', configRefreshToken: '', expiresAt: Date.now() - 1000 },
+      SLACK_APP_FACTORY_SECRET_KEY + ':T_P11',
+      { teamId: 'T_P11', configToken: 'xoxe-expired', configRefreshToken: '', expiresAt: Date.now() - 1000 },
       env.secretsPath
     );
     const res5 = await client.rpc(7, 'tools/call', {
@@ -1459,6 +1473,7 @@ test('ui_channel_configure_control and ui_channel_create_slack_app distinguish c
   );
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-sock',
+    workspaceId: 'T_TEST',
     provider: 'slack',
     accountId: 'U_SOCK',
     botId: 'B_SOCK',
@@ -1470,6 +1485,7 @@ test('ui_channel_configure_control and ui_channel_create_slack_app distinguish c
   }).config;
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-dead',
+    workspaceId: 'T_TEST',
     provider: 'slack',
     accountId: 'U_DEAD',
     botId: 'B_DEAD',
@@ -1480,6 +1496,7 @@ test('ui_channel_configure_control and ui_channel_create_slack_app distinguish c
   }).config;
   cfg = upsertChannelAccount(cfg, {
     id: 'acct-healthy',
+    workspaceId: 'T_TEST',
     provider: 'slack',
     accountId: 'U_FRESH',
     botId: 'B_FRESH',
@@ -2375,7 +2392,7 @@ test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and 
       name: 'ui_channel_action',
       arguments: {
         action: 'ui_channel_create_slack_app',
-        params: { botName: 'DeadCacheBot', manualInstall: true },
+        params: { botName: 'DeadCacheBot', teamId: 'T_TEAM_A', manualInstall: true },
       },
     });
     assert.equal(deadBypassRes.result?.isError, undefined);
@@ -2389,7 +2406,7 @@ test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and 
       name: 'ui_channel_action',
       arguments: {
         action: 'ui_channel_create_slack_app',
-        params: { botName: 'CrossTeamBot', manualInstall: true },
+        params: { botName: 'CrossTeamBot', teamId: 'T_TEAM_A', manualInstall: true },
       },
     });
     assert.equal(crossTeamRes.result?.isError, undefined);
@@ -2403,7 +2420,7 @@ test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and 
       name: 'ui_channel_action',
       arguments: {
         action: 'ui_channel_create_slack_app',
-        params: { botName: 'IsolatedBot', manualInstall: true },
+        params: { botName: 'IsolatedBot', teamId: 'T_TEAM_A', manualInstall: true },
       },
     });
     assert.equal(isolated1.result?.isError, undefined);
@@ -2415,7 +2432,7 @@ test('ui_channel_create_slack_app bypasses stale pending cache for dead Bot and 
       name: 'ui_channel_action',
       arguments: {
         action: 'ui_channel_create_slack_app',
-        params: { botName: 'IsolatedBot', manualInstall: true },
+        params: { botName: 'IsolatedBot', teamId: 'T_TEAM_A', manualInstall: true },
       },
     });
     assert.equal(isolated2.result?.isError, undefined);

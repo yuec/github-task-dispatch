@@ -1,9 +1,12 @@
 export const HOST_CAPABILITY_ENUMS = Object.freeze({
   dispatchTransport: Object.freeze(['cli-session', 'pull-only']),
   livenessProbe: Object.freeze(['api', 'none']),
-  uiSurface: Object.freeze(['mcp-apps-sidebar', 'external-or-none']),
+  uiSurface: Object.freeze(['mcp-apps-sidebar', 'native-sidebar', 'external-or-none']),
   lifecycleHooks: Object.freeze(['native-hook', 'none']),
   sidecarHost: Object.freeze(['native-sidecar', 'managed-child']),
+  // Who owns the managed sidecar lifecycle. Runtime code should consume this
+  // capability instead of branching on a concrete host identifier.
+  sidecarControl: Object.freeze(['native', 'panel-managed', 'external-managed']),
 });
 
 export const REQUIRED_BASE_METHODS = Object.freeze([
@@ -16,6 +19,9 @@ export const REQUIRED_BASE_METHODS = Object.freeze([
   'extractMetaConversationId',
   'getUiToolMeta',
   'getHandshakeFallbackHint',
+  'getDefaultView',
+  'getToolchainExtras',
+  'getConversationEnvVar',
 ]);
 
 const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
@@ -74,6 +80,10 @@ export function validateHostAdapterContract(adapter) {
         `HostAdapter "${normalizedId}" with dispatchTransport="cli-session" must implement sendMessage()`
       );
     }
+  }
+
+  if (adapter.checkDeliveries !== undefined && typeof adapter.checkDeliveries !== 'function') {
+    throw new Error(`HostAdapter "${normalizedId}" checkDeliveries must be a function`);
   }
 
   if (normalizedCaps.livenessProbe === 'api') {

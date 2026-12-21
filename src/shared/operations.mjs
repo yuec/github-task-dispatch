@@ -199,7 +199,7 @@ export function detectHostConversationFromEnv(env = process.env) {
       return {
         conversationId: adapterConvId,
         host: activeHost.id,
-        envVar: activeHost.id === 'antigravity' ? 'ANTIGRAVITY_CONVERSATION_ID' : 'HOST_ADAPTER',
+        envVar: activeHost.getConversationEnvVar(),
       };
     }
   }
@@ -592,13 +592,13 @@ export function buildChannelInboxSummary(db, subIds) {
     ? db
         .listChannelInboxItems({
           subscriptionIds: [...subIds],
-          statuses: ['pending', 'waiting_target', 'claimed', 'failed', 'blocked_hop_limit'],
+          statuses: ['pending', 'waiting_target', 'claimed', 'queued', 'started', 'unconfirmed', 'failed', 'blocked_hop_limit'],
           limit: 50,
         })
         .filter((i) => subIds.has(i.subscription_id))
     : [];
   return {
-    pendingCount: channelInboxRows.filter((i) => i.status === 'pending' || i.status === 'claimed')
+    pendingCount: channelInboxRows.filter((i) => ['pending', 'claimed', 'queued', 'started'].includes(i.status))
       .length,
     waitingTargetCount: channelInboxRows.filter((i) => i.status === 'waiting_target').length,
     failedCount: channelInboxRows.filter((i) => i.status === 'failed').length,
@@ -831,7 +831,7 @@ export async function opStatus(
     ? db
         .listChannelInboxItems({
           subscriptionIds: [...subIds],
-          statuses: ['pending', 'waiting_target', 'claimed'],
+          statuses: ['pending', 'waiting_target', 'claimed', 'queued', 'started'],
           limit: 200,
         })
         .filter((i) => subIds.has(i.subscription_id))

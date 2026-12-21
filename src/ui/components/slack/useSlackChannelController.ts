@@ -90,7 +90,7 @@ export function useSlackChannelController({
   providers,
   accounts,
   accountAvatars = {},
-  appFactory = null,
+  appFactory: factoryCatalog = null,
   channelScopeGaps = {},
   initialOAuthStatus = null,
   channelCursors = [],
@@ -115,6 +115,7 @@ export function useSlackChannelController({
   const [verifying, setVerifying] = React.useState<boolean>(false);
 
   // App Factory state
+  const [workspaceChoice, setWorkspaceChoice] = React.useState('');
   const [factoryTokenInput, setFactoryTokenInput] = React.useState<string>('');
   const [editingFactoryToken, setEditingFactoryToken] = React.useState<boolean>(false);
   const [savingFactory, setSavingFactory] = React.useState<boolean>(false);
@@ -197,8 +198,44 @@ export function useSlackChannelController({
   latestAccountsRef.current = accounts;
   const latestPollSecRef = React.useRef(channelPollIntervalSec);
   latestPollSecRef.current = channelPollIntervalSec;
-  const latestAppFactoryRef = React.useRef(appFactory);
-  latestAppFactoryRef.current = appFactory;
+  // Selecting an existing bot is independent of creating a new one. In
+  // particular, an auto-highlighted first bot must not choose a workspace.
+  const factoryWorkspaces = factoryCatalog?.workspaces || [];
+  const creatingBot = (view === 'setup' && setupStep === 0) || (view === 'manage' && editing === 'bot');
+  const accountForScope = creatingBot ? subscription?.humanChannel?.accountId : accountId;
+  const boundTeam = accounts.find(a => a.id === accountForScope)?.workspaceId?.trim().toUpperCase() || '';
+  const soleTeam = factoryWorkspaces.length === 1 ? factoryWorkspaces[0].teamId : '';
+  const workspaceValue = (creatingBot && workspaceChoice) || boundTeam || soleTeam;
+  const workspaceRequired = factoryWorkspaces.length > 1 && !workspaceValue;
+  const appFactory = factoryWorkspaces.length || workspaceValue === 'new'
+    ? factoryWorkspaces.find(w => w.teamId === workspaceValue) || null
+    : factoryCatalog;
+  const factoryTeamId = appFactory?.teamId || boundTeam;
+  const accountScope = {
+    ...(accountId ? { accountId } : {}),
+    ...(boundTeam ? { teamId: boundTeam } : {}),
+  };
+  const chooseWorkspace = (value: string) => {
+    setWorkspaceChoice(value);
+    setFactoryTokenInput('');
+    setEditingFactoryToken(false);
+    setInlineRefreshTokenInput('');
+    setInlineRefreshTokenError('');
+    setDuplicateBotAccount(null);
+    setError('bot', '');
+    setNotice(null);
+  };
+  React.useEffect(() => {
+    setWorkspaceChoice('');
+  }, [subscriptionId, accountForScope]);
+  React.useEffect(() => {
+    setFactoryTokenInput('');
+    setEditingFactoryToken(false);
+    setInlineRefreshTokenInput('');
+    setInlineRefreshTokenError('');
+  }, [subscriptionId, accountForScope, workspaceValue]);
+  const latestAppFactoryRef = React.useRef(factoryCatalog);
+  latestAppFactoryRef.current = factoryCatalog;
   const latestOAuthRef = React.useRef(initialOAuthStatus);
   latestOAuthRef.current = initialOAuthStatus;
   const latestFocusRef = React.useRef<SlackDialogFocus>(focus);
@@ -717,6 +754,9 @@ export function useSlackChannelController({
 
   const handleSelectExistingAccount = (nextAcctId: string) => {
     setAccountId(nextAcctId);
+    setWorkspaceChoice('');
+    setFactoryTokenInput('');
+    setEditingFactoryToken(false);
     accountIdRef.current = nextAcctId;
     const nextAcct = providerAccounts.find((a) => a.id === nextAcctId) || null;
     const nextMode = nextAcct?.transportMode === 'socket' ? 'socket' : 'polling';
@@ -1076,7 +1116,7 @@ export function useSlackChannelController({
             provider: 'slack',
             ...(factoryTokenInput.trim() ? { configRefreshToken: factoryTokenInput.trim() } : {}),
           };
-      const res = await callUiTool('ui_channel_save_app_factory', args);
+      const res = await callUiTool('ui_channel_save_app_factory', { ...args, ...accountScope });
       if (res?.state) onStateUpdated(res.state);
       setFactoryTokenInput('');
       setEditingFactoryToken(false);
@@ -1123,6 +1163,10 @@ export function useSlackChannelController({
       setError('bot', nameErr);
       return;
     }
+    if (workspaceRequired) {
+      setError('bot', '请选择 Slack 工作区');
+      return;
+    }
     const showTokenInput =
       !appFactory?.configured || Boolean(appFactory?.authError) || editingFactoryToken;
     const inlineToken = showTokenInput ? factoryTokenInput.trim() : '';
@@ -1131,6 +1175,8 @@ export function useSlackChannelController({
     setError('bot', '');
     try {
       const res = await callUiTool('ui_channel_create_slack_app', {
+        ...(workspaceValue === 'new' ? { newWorkspace: true }
+          : factoryTeamId ? { teamId: factoryTeamId } : {}),
         botName: botNameInput.trim(),
         displayName: botNameInput.trim(),
         socketMode: false,
@@ -1141,6 +1187,7 @@ export function useSlackChannelController({
         ...(inlineToken ? { configRefreshToken: inlineToken } : {}),
       });
       if (res?.state) onStateUpdated(res.state);
+      if (res?.teamId) setWorkspaceChoice(res.teamId);
       const tokenAccepted = Boolean(
         res?.duplicate ||
           res?.refreshTokenSaved ||
@@ -1251,6 +1298,7 @@ export function useSlackChannelController({
     try {
       const res = await callUiTool('ui_channel_save_app_factory', {
         provider: 'slack',
+        ...accountScope,
         configRefreshToken: cleanToken,
       });
       if (res?.state) onStateUpdated(res.state);
@@ -1280,6 +1328,7 @@ export function useSlackChannelController({
     try {
       const res = await callUiTool('ui_channel_upgrade_slack_scopes', {
         accountId: selectedAccount.id,
+        ...(selectedAccount.workspaceId ? { teamId: selectedAccount.workspaceId } : {}),
         autoOpenBrowser: true,
         ...(subscriptionRef.current?.id ? { subscriptionId: subscriptionRef.current.id } : {}),
         ...(cleanOverride ? { configRefreshToken: cleanOverride } : {}),
@@ -1950,6 +1999,10 @@ export function useSlackChannelController({
   return {
     subscription,
     appFactory,
+    factoryWorkspaces,
+    workspaceRequired,
+    workspaceValue,
+    chooseWorkspace,
     providerMeta,
     providerAccounts,
     selectedAccount,

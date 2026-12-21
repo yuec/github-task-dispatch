@@ -115,6 +115,7 @@ export const opencodeAdapter = Object.freeze({
     uiSurface: 'external-or-none',
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
+    sidecarControl: 'external-managed',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
@@ -171,6 +172,20 @@ export const opencodeAdapter = Object.freeze({
 
   getHandshakeFallbackHint() {
     return 'OpenCode Desktop does not inject a session ID automatically; pass your OpenCode session ID (ses_...) or use the generated nonce fallback with window_handshake.';
+  },
+
+  getDefaultView() {
+    return '';
+  },
+
+  getToolchainExtras() {
+    return {
+      agentapi: { bin: '', found: false, source: 'unsupported' },
+    };
+  },
+
+  getConversationEnvVar() {
+    return 'OPENCODE_SESSION_ID';
   },
 
   async createSession({

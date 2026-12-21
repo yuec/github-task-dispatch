@@ -75,26 +75,32 @@ export function ActivityView({
     );
   }
 
+  const retryable = channelInboxItems.filter((item) =>
+    ['pending', 'failed', 'waiting_target', 'blocked_hop_limit'].includes(item.status)
+  );
+  const needsAttention = channelInboxItems.some((item) =>
+    ['failed', 'waiting_target', 'blocked_hop_limit', 'unconfirmed'].includes(item.status)
+  );
   const shownLogs = dispatchLogs.slice(0, visibleCount);
   const hasMoreLogs = dispatchLogs.length > visibleCount;
 
   return (
     <div className="flex flex-col gap-3">
-      {/* 1. Undelivered Channel Messages */}
+      {/* 1. Outstanding channel messages */}
       {channelInboxItems.length > 0 && (
         <section className="space-y-1.5">
-          <Alert variant="warning" className="flex-wrap items-center justify-between gap-2 py-2">
+          <Alert variant={needsAttention ? 'warning' : 'info'} className="flex-wrap items-center justify-between gap-2 py-2">
             <div className="flex items-center gap-2">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              <AlertTitle>未送达的渠道消息 ({channelInboxItems.length})</AlertTitle>
+              {needsAttention && <AlertTriangle className="h-3.5 w-3.5 shrink-0" />}
+              <AlertTitle>渠道消息 ({channelInboxItems.length})</AlertTitle>
             </div>
-            {onRetryChannelInbox && (
+            {onRetryChannelInbox && retryable.length > 0 && (
               <Button
                 variant="outline"
                 size="xs"
                 onClick={() => {
                   const subIds = Array.from(
-                    new Set(channelInboxItems.map((i) => i.subscription_id).filter(Boolean))
+                    new Set(retryable.map((i) => i.subscription_id).filter(Boolean))
                   );
                   onRetryChannelInbox({
                     ...(repo ? { repo } : {}),
@@ -108,15 +114,17 @@ export function ActivityView({
                 className="shrink-0 bg-background"
               >
                 <RotateCcw className="h-3 w-3" />
-                <span>全部重试</span>
+                <span>{retryable.length === channelInboxItems.length ? '全部重试' : `重试 ${retryable.length} 条`}</span>
               </Button>
             )}
           </Alert>
 
           <ItemGroup>
             {channelInboxItems.map((item) => {
-              const badge =
-                item.status === 'failed'
+              const processing = ['queued', 'started', 'claimed'].includes(item.status);
+              const badge = processing || item.status === 'unconfirmed'
+                ? getDispatchStatusMeta(item.status)
+                : item.status === 'failed'
                   ? { label: '派发失败', variant: 'destructive' as const }
                   : item.status === 'waiting_target'
                     ? { label: '待绑定窗口', variant: 'warning' as const }
@@ -150,7 +158,7 @@ export function ActivityView({
                     </ItemTitle>
                     {item.text_preview && <ItemDescription>{item.text_preview}</ItemDescription>}
                     {item.last_error && (
-                      <div className="truncate text-[11px] text-destructive">
+                      <div className="break-words text-[11px] text-destructive">
                         {item.last_error}
                       </div>
                     )}
@@ -165,7 +173,7 @@ export function ActivityView({
                         去绑定窗口
                       </Button>
                     )}
-                    {onRetryChannelInbox && (
+                    {onRetryChannelInbox && retryable.includes(item) && (
                       <Button
                         variant="ghost"
                         size="xs"
@@ -180,7 +188,7 @@ export function ActivityView({
                         <span>重试</span>
                       </Button>
                     )}
-                    {onDismissChannelInbox && (
+                    {onDismissChannelInbox && !processing && (
                       <Button
                         variant="ghost"
                         size="xs"

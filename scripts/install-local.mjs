@@ -3,12 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { stopManagedSidecar } from '../src/shared/hosts/sidecar-launcher.mjs';
+import {
+  setSidecarLifecyclePaused,
+  stopManagedSidecar,
+} from '../src/shared/hosts/sidecar-launcher.mjs';
+import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SRC_ROOT = path.resolve(__dirname, '..');
 const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const SCENARIO_SKILLS = ['dispatch-setup', 'dispatch-roles', 'dispatch-tasks', 'dispatch-channel', 'dispatch-diagnostics'];
 
 function parseArgs(argv) {
   let hostId = 'antigravity';
@@ -173,21 +178,7 @@ function runUninstall(hostId, manifest, targetRoot) {
   }
 }
 
-function main() {
-  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
-  const manifest = loadHostManifest(hostId);
-  const targetRoot = resolveInstallTarget(manifest.defaultInstallDir);
-
-  if (uninstall) {
-    runUninstall(hostId, manifest, targetRoot);
-    return;
-  }
-
-  const distApp = path.join(SRC_ROOT, 'dist', 'app.html');
-  if (!fs.existsSync(distApp)) {
-    throw new Error('dist/app.html not built yet. Run `npm run build` first.');
-  }
-
+function installBundle(manifest, targetRoot) {
   fs.mkdirSync(targetRoot, { recursive: true });
 
   // Clean managed subdirectories so stale files never accumulate
@@ -214,11 +205,98 @@ function main() {
     cwd: targetRoot,
     stdio: 'inherit',
   });
+}
+
+function renderInstalledSkills(hostId, targetRoot) {
+  const adapter = getHostAdapter(hostId);
+  if (!adapter) throw new Error(`Unknown host adapter "${hostId}"`);
+  const cli = adapter.getCliCommand({ env: { GITHUB_TASK_DISPATCH_INSTALL_DIR: targetRoot } });
+  for (const skillName of SCENARIO_SKILLS) {
+    const skillPath = path.join(targetRoot, 'skills', skillName, 'SKILL.md');
+    if (!fs.existsSync(skillPath)) continue;
+    const rendered = fs.readFileSync(skillPath, 'utf8')
+      .replace(/(?:GTD="|`)?node ~\/\.gemini\/config\/plugins\/github-task-dispatch\/bin\/dispatch\.mjs(?:"|`)?/g, cli)
+      .replaceAll('$GTD ', `${cli} `);
+    if (rendered.includes('~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs') || rendered.includes('$GTD ')) {
+      throw new Error(`Invalid ${hostId} CLI reference in ${skillName}`);
+    }
+    fs.writeFileSync(skillPath, rendered);
+  }
+}
+
+function registerDeepSeekBundle(targetRoot) {
+  const profile = String(process.env.GITHUB_TASK_DISPATCH_DSH_PROFILE || 'desktop').trim() || 'desktop';
+  const candidates = [
+    String(process.env.GITHUB_TASK_DISPATCH_DSH_BIN || '').trim(),
+    '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
+    'dsh',
+  ].filter(Boolean);
+  const dsh = candidates.find((candidate) => candidate === 'dsh' || fs.existsSync(candidate));
+  if (!dsh) return { registered: false, profile, reason: 'dsh-not-found' };
+  try {
+    execFileSync(dsh, ['plugin', '--profile', profile, 'add', targetRoot], { stdio: 'inherit' });
+    return { registered: true, profile, dsh };
+  } catch (error) {
+    return { registered: false, profile, dsh, reason: error?.code || 'dsh-plugin-add-failed' };
+  }
+}
+
+async function main() {
+  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
+  const manifest = loadHostManifest(hostId);
+  const targetRoot = resolveInstallTarget(manifest.defaultInstallDir);
+  const dataDir = resolveDataDirTarget(manifest);
+  // An explicit non-default installation directory is an isolated bundle export.
+  const native = hostId === 'codex' && targetRoot === expandHomePath(manifest.defaultInstallDir);
+
+  if (uninstall) {
+    if (native) {
+      assertSafeUninstallTarget(targetRoot, dataDir);
+      const { unregisterCodexPlugin } = await import('./codex-plugin.mjs');
+      unregisterCodexPlugin(targetRoot);
+    }
+    runUninstall(hostId, manifest, targetRoot);
+    return;
+  }
+
+  if (!fs.existsSync(path.join(SRC_ROOT, 'dist', 'app.html'))) {
+    throw new Error('dist/app.html not built yet. Run `npm run build` first.');
+  }
+
+  const managedSidecar = manifest.sidecarHost === 'managed-child' && dataDir;
+  if (managedSidecar) {
+    setSidecarLifecyclePaused(dataDir, true);
+    stopManagedSidecar({ dataDir });
+  }
+
+  try {
+    if (hostId === 'codex') {
+      assertSafeUninstallTarget(targetRoot, dataDir);
+      const { installCodexPlugin } = await import('./codex-plugin.mjs');
+      installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle });
+    } else {
+      installBundle(manifest, targetRoot);
+      renderInstalledSkills(hostId, targetRoot);
+      if (hostId === 'deepseek-harness') {
+        const registration = registerDeepSeekBundle(targetRoot);
+        if (registration.registered) {
+          console.log(`Registered DeepSeek Harness native sidebar bundle in profile ${registration.profile}.`);
+        } else {
+          console.log(`DeepSeek Harness native sidebar bundle registration deferred (${registration.reason}).`);
+        }
+      }
+    }
+  } finally {
+    // DeepSeek clears this marker after its native bridge connects. Codex and
+    // OpenCode can resume their existing panel-managed supervisors immediately.
+    if (managedSidecar && hostId !== 'deepseek-harness') {
+      setSidecarLifecyclePaused(dataDir, false);
+    }
+  }
 
   console.log(`Installed clean production bundle (${hostId}) -> ${targetRoot}`);
 
   if (hostId === 'opencode') {
-    const dataDir = resolveDataDirTarget(manifest);
     const mcpServerPath = path.join(targetRoot, 'src', 'server', 'mcp-server.mjs');
     const sidecarCtlPath = path.join(targetRoot, 'adapters', 'opencode', 'sidecar-ctl.mjs');
     console.log('\nNext steps for OpenCode Desktop (global config untouched):');
@@ -230,22 +308,19 @@ function main() {
     );
     console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
   } else if (hostId === 'codex') {
-    const dataDir = resolveDataDirTarget(manifest);
-    const mcpServerPath = path.join(targetRoot, 'src', 'server', 'mcp-server.mjs');
     const sidecarCtlPath = path.join(targetRoot, 'adapters', 'codex', 'sidecar-ctl.mjs');
-    console.log('\nNext steps for ChatGPT / Codex Desktop (global ~/.codex config untouched):');
+    if (!native) {
+      console.log('Export only. To use standalone MCP without the native plugin, run');
+      console.log(
+        `  codex mcp add github-task-dispatch --env GTD_HOST_ID=codex --env GITHUB_TASK_DISPATCH_DATA_DIR="${dataDir}" -- node "${path.join(targetRoot, 'src/server/mcp-server.mjs')}"`
+      );
+      console.log('  macOS CLI path /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
+    }
     console.log(
-      `  codex mcp add --env GTD_HOST_ID=codex --env GITHUB_TASK_DISPATCH_DATA_DIR=${dataDir} github-task-dispatch -- node ${mcpServerPath}`
+      'Auto-dispatch uses the local Codex CLI on demand (app-server --listen stdio://). No extra listener required.'
     );
-    console.log(
-      '  (If codex is not on PATH on macOS, use /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex)'
-    );
-    console.log(
-      '  (Optional auto-dispatch: start `codex app-server --listen ws://127.0.0.1:49321` and set GTD_CODEX_APP_SERVER_URL=ws://127.0.0.1:49321; ChatGPT Desktop uses private stdio:// by default)'
-    );
-    console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
+    console.log(`  node "${sidecarCtlPath}" start --data-dir "${dataDir}"`);
   } else if (hostId === 'deepseek-harness') {
-    const dataDir = resolveDataDirTarget(manifest);
     const templatePath = path.join(
       targetRoot,
       'adapters',
@@ -254,6 +329,7 @@ function main() {
     );
     const sidecarCtlPath = path.join(targetRoot, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
     console.log('\nNext steps for DeepSeek Harness Desktop (global ~/.dsh config untouched):');
+    console.log('  0. Restart DeepSeek Harness after this install or update so the native client bundle and Sidecar lifecycle hook are loaded.');
     console.log(
       `  1. Merge servers.github-task-dispatch from ${templatePath} into your Cordis patch config (cordis.patch.yml -> mcp-manager.config.servers) without overwriting existing MCP servers, expanding paths to ${targetRoot} and ${dataDir}.`
     );
@@ -261,14 +337,16 @@ function main() {
       '  2. Optional dsh CLI path on macOS if not on PATH: /Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
     );
     console.log(
-      '  3. Note: DeepSeek Harness uses pull-only dispatch (active-pane / notify-only / MCP pull); headless session injection into the Desktop UI is not supported.'
+      '  3. Note: DeepSeek Harness uses pull-only dispatch. The native sidebar injects claimed messages into the selected current conversation; headless session injection remains unsupported.'
     );
-    console.log(`  4. Start managed Sidecar: node ${sidecarCtlPath} start --data-dir ${dataDir}`);
+    console.log(
+      `  4. The native plugin now restarts the managed Sidecar with its lifecycle. If the panel reports a manual pause, resume it with: node ${sidecarCtlPath} start --data-dir ${dataDir}`
+    );
   }
 }
 
 try {
-  main();
+  await main();
 } catch (err) {
   console.error(err?.message || String(err));
   process.exit(1);

@@ -48,8 +48,16 @@ export {
   pushControlEscalationsForRepo,
   readControlChannelAttachment,
   readControlChannelHistory,
+  relayAssistantChannelReply,
   sendControlChannelMessage,
 } from './channel-engine.mjs';
+
+export {
+  CONTROL_CHANNEL_REPLY_CONTRACT,
+  isControlChannelPrompt,
+  parseControlChannelRef,
+  readAgentRules,
+} from './control-contract.mjs';
 
 export {
   ChannelSocketManager,
@@ -121,6 +129,9 @@ export {
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,
   getSafeSlackAppFactorySummary,
+  listSlackFactoryRefreshTargets,
+  slackFactoryKeys,
+  slackTeamId,
   isChannelScopedSlackError,
   isRateLimitSlackError,
   isSlackAccountUnhealthy,

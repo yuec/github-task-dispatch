@@ -1,0 +1,40 @@
+/* Let short panels fit their contents and leave the source view visible. */
+[data-slot="sheet-content"] {
+  --limit: 56;
+  bottom: max(6px, env(safe-area-inset-bottom, 0px));
+  max-height: calc(var(--limit) * 1vh);
+  max-height: calc(var(--limit) * 1dvh);
+  box-shadow: 0 8px 32px #0f172a26, 0 1px 6px #0f172a18;
+}
+[data-slot="sheet-content"][data-variant="thread"] { --limit: 64; }
+[data-slot="sheet-content"][data-variant="settings"] { --limit: 70; }
+[data-slot="sheet-content"] > :first-child {
+  max-height: 20dvh;
+  overflow-y: auto;
+}
+[data-slot="sheet-content"] [role="tablist"] { flex-shrink: 0; }
+[data-slot="sheet-content"] .overflow-y-auto { overscroll-behavior: contain; }
+/* Keep the parent mounted, including its form state and scroll position. */
+[data-slot="sheet-overlay"]:has(~ [data-slot="sheet-overlay"][data-state="open"]),
+[data-slot="sheet-content"]:has(~ [data-slot="sheet-content"][data-state="open"]) {
+  visibility: hidden;
+}
+@media (max-height: 540px) {
+  [data-slot="sheet-content"][data-variant] { --limit: 76; }
+}
+@media (max-height: 350px) {
+  [data-slot="sheet-content"][data-variant] { overflow-y: auto; }
+  [data-slot="sheet-content"] > * { flex-shrink: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes gtd-drawer-in {
+    from { transform: translateY(calc(100% + 8px)); }
+    to { transform: translateY(0); }
+  }
+  @keyframes gtd-backdrop-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  [data-slot="sheet-content"][data-state="open"] { animation: gtd-drawer-in 185ms cubic-bezier(.2, .8, .24, 1); }
+  [data-slot="sheet-overlay"][data-state="open"] { animation: gtd-backdrop-in 135ms ease-out; }
+}

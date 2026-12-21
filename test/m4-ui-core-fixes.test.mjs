@@ -817,6 +817,103 @@ test('P0-1: App fetches ui_list_github_repos once on gh error or empty [] withou
   }
 });
 
+test('Codex panel distinguishes startup, retry and manual pause without launching from the UI', async () => {
+  const env = makeTempEnv('gtd-sidecar-ui-');
+  const restoreWindow = setupMockWindow();
+  try {
+    const ui = await loadM4UiHarness(env.dir);
+    for (const [status, message] of [
+      ['starting', '正在启动 Sidecar'],
+      ['retrying', '将自动重试'],
+      ['unresponsive', '暂未收到心跳'],
+      ['paused', '自动恢复已暂停'],
+    ]) {
+      const state = makeAppState({
+        hostInfo: { id: 'codex', capabilities: { sidecarHost: 'managed-child', sidecarControl: 'panel-managed' } },
+        sidecar: { running: false, status },
+      });
+      state.config.dispatchEnabled = true;
+      const actions = [];
+      ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+        if (name === 'ui_get_state') return toolJson(state);
+        if (args?.action === 'ui_list_github_repos') return toolJson({ repos: [] });
+        actions.push(args?.action);
+        return toolJson({});
+      };
+      const mounted = ui.__mount(() => ui.createElement(ui.ToastProvider, null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))), {});
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        mounted.settle();
+        assert.ok(mounted.textOf().includes(message));
+        assert.doesNotMatch(mounted.textOf(), /Sidecar 未运行/);
+        assert.equal(mounted.findAll(el => el.tag === 'button' && mounted.textOf(el) === '启动 Sidecar').length,
+          ['starting', 'unresponsive'].includes(status) ? 0 : 1);
+        assert.ok(!actions.includes('ui_check_health'));
+      } finally {
+        mounted.unmount();
+      }
+    }
+  } finally {
+    restoreWindow();
+    env.cleanup();
+  }
+});
+
+test('Codex setup keeps the workspace usable offline and starts Sidecar only on a click', async () => {
+  const env = makeTempEnv('gtd-panel-setup-');
+  const restoreWindow = setupMockWindow();
+  let mounted;
+  try {
+    const ui = await loadM4UiHarness(env.dir);
+    const state = makeAppState({
+      currentConversationId: 'conv-setup',
+      workspaceContext: { repo: 'example/board' },
+      hostInfo: { id: 'codex', capabilities: { sidecarHost: 'managed-child', sidecarControl: 'panel-managed' } },
+      sidecar: { running: false },
+    });
+    const actions = [];
+    let reads = 0;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') return toolJson(state);
+      if (args?.action === 'ui_list_github_repos') {
+        if (++reads === 1) return { isError: true, content: [{ type: 'text', text: 'GitHub 连接中断' }] };
+        return toolJson({ repos: [{ nameWithOwner: 'example/board', isPrivate: true }] });
+      }
+      actions.push([name, args.action, args.params]);
+      return toolJson({ state: { ...state, sidecar: { running: true } } });
+    };
+    mounted = ui.__mount(
+      () => ui.createElement(ui.ToastProvider, null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))),
+      {}
+    );
+    const settle = async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      mounted.settle();
+    };
+    await settle();
+    await settle();
+    assert.match(mounted.textOf(), /GitHub 连接中断/);
+    assert.doesNotMatch(mounted.textOf(), /Public|Private|自动派发暂不可用/);
+    assert.ok(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el) === '接入' && !el.props.disabled).length);
+    assert.deepEqual(actions, []);
+    const start = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('启动 Sidecar'));
+    assert.equal(start.length, 1);
+    mounted.clickElement(start[0]);
+    await settle();
+    await settle();
+    assert.deepEqual(actions, [['ui_action', 'ui_check_health', { startSidecar: true }]]);
+    assert.equal(reads, 2);
+    assert.match(mounted.textOf(), /Private/);
+    assert.doesNotMatch(mounted.textOf(), /Sidecar 未运行|GitHub 连接中断/);
+  } finally {
+    mounted?.unmount();
+    restoreWindow();
+    env.cleanup();
+  }
+});
+
 test('P0-3: App.applyNextState preserves prev currentConversationId when action response omits it', async () => {
   const env = makeTempEnv('gtd-m4-p03-');
   const restoreWindow = setupMockWindow();

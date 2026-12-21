@@ -21,7 +21,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 export interface GithubRepoSummary {
   nameWithOwner: string;
   description: string;
-  isPrivate: boolean;
+  isPrivate?: boolean;
   updatedAt: string;
 }
 
@@ -86,7 +86,6 @@ export function ConnectRepoView({
     ? ghRepos.find((r) => r.nameWithOwner.toLowerCase() === workspaceSlugLower) || {
         nameWithOwner: workspaceSlug,
         description: workspaceContext?.localPath || '',
-        isPrivate: false,
         updatedAt: '',
       }
     : null;
@@ -127,7 +126,9 @@ export function ConnectRepoView({
         <ItemContent>
           <ItemTitle>
             <span className="truncate font-mono">{r.nameWithOwner}</span>
-            <Badge variant="outline">{r.isPrivate ? 'Private' : 'Public'}</Badge>
+            {typeof r.isPrivate === 'boolean' && (
+              <Badge variant="outline">{r.isPrivate ? 'Private' : 'Public'}</Badge>
+            )}
             {isWorkspaceFactory && <Badge variant="info">含 Factory v3</Badge>}
           </ItemTitle>
           {r.description && <ItemDescription>{r.description}</ItemDescription>}
@@ -189,7 +190,7 @@ export function ConnectRepoView({
       )}
 
       <div className="flex items-center gap-2">
-        <div className="relative flex-1">
+        <div className="relative min-w-0 flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
             ref={inputRef}
@@ -219,7 +220,7 @@ export function ConnectRepoView({
       {errorMsg && (
         <Alert variant="destructive">
           <AlertCircle />
-          <AlertDescription>{errorMsg}</AlertDescription>
+          <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">{errorMsg}</AlertDescription>
         </Alert>
       )}
 

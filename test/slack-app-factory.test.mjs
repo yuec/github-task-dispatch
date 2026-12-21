@@ -16,9 +16,11 @@ import {
   getChannelSecret,
   getSafeSlackAppFactorySummary,
   isTerminalSlackRefreshError,
+  listSlackFactoryRefreshTargets,
   rotateSlackConfigToken,
   saveSlackAppFactory,
   setChannelSecret,
+  slackFactoryKeys,
   validateHttpsRedirectUri,
   validateSlackBotName,
 } from '../src/shared/channels/index.mjs';
@@ -275,7 +277,8 @@ test('Factory 4: saveSlackAppFactory & ensureFreshSlackConfigToken store 0o600 s
     // Secret file permissions must be 0o600
     const mode = fs.statSync(env.secretsPath).mode & 0o777;
     assert.equal(mode, 0o600);
-    const rawSecret = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath);
+    assert.equal(getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath), null);
+    const rawSecret = getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY + ':T_FACTORY', env.secretsPath);
     assert.equal(rawSecret.configToken, 'xoxe-mock-cfg-1');
 
     // Parallel ensureFreshSlackConfigToken should only rotate once thanks to lock + double-checked read
@@ -338,7 +341,7 @@ test('Factory 4: saveSlackAppFactory & ensureFreshSlackConfigToken store 0o600 s
         }),
       })
     );
-    const notice = db.getKv(SLACK_APP_FACTORY_ERROR_KV, null);
+    const notice = db.getKv(SLACK_APP_FACTORY_ERROR_KV + ':T_FACTORY', null);
     assert.equal(notice.code, 'token_revoked');
 
     // Clear removes secret & KV notice
@@ -350,8 +353,8 @@ test('Factory 4: saveSlackAppFactory & ensureFreshSlackConfigToken store 0o600 s
     });
     assert.equal(cleared.cleared, true);
     assert.equal(cleared.summary.configured, false);
-    assert.equal(getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath), null);
-    assert.equal(db.getKv(SLACK_APP_FACTORY_ERROR_KV, null), null);
+    assert.equal(getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY + ':T_FACTORY', env.secretsPath), null);
+    assert.equal(db.getKv(SLACK_APP_FACTORY_ERROR_KV + ':T_FACTORY', null), null);
   } finally {
     db.close();
     env.cleanup();
@@ -993,6 +996,9 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
     saveConfig(cfg, daemonEnv.cfgPath);
     setChannelSecret('chacct:slack:t1', { botToken: 'xoxb-mock-daemon' }, daemonEnv.secretsPath);
 
+    setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, {
+      configRefreshToken: 'xoxe-dead-daemon-token',
+    }, daemonEnv.secretsPath);
     let nowMs = 100_000;
     let refreshCalls = 0;
     db.setKv(SLACK_APP_FACTORY_ERROR_KV, {
@@ -1017,10 +1023,6 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
       ensureFreshConfigTokenFn: async () => {
         refreshCalls += 1;
       },
-      getChannelSecretFn: (key) =>
-        key === SLACK_APP_FACTORY_SECRET_KEY
-          ? { configRefreshToken: 'xoxe-dead-daemon-token' }
-          : { botToken: 'xoxb-mock-daemon' },
     });
 
     runner.start();
@@ -1117,6 +1119,7 @@ test('Factory 9: terminal Refresh Token errors pause daemon retries and return i
   let cfg = normalizeConfig(createDefaultConfig());
   cfg = upsertChannelAccount(cfg, {
     id: 'chacct:slack:reauth1',
+    workspaceId: 'T_REAUTH',
     provider: 'slack',
     accountId: 'U_BOT_R1',
     botId: 'B_BOT_R1',
@@ -1292,6 +1295,7 @@ test('Factory 10: ui_channel_upgrade_slack_scopes preserves saved refresh token 
   let cfg = normalizeConfig(createDefaultConfig());
   cfg = upsertChannelAccount(cfg, {
     id: 'chacct:slack:missing1',
+    workspaceId: 'T_MISS',
     provider: 'slack',
     accountId: 'U_BOT_M1',
     botId: 'B_BOT_M1',
@@ -1300,6 +1304,7 @@ test('Factory 10: ui_channel_upgrade_slack_scopes preserves saved refresh token 
   }).config;
   cfg = upsertChannelAccount(cfg, {
     id: 'chacct:slack:denied1',
+    workspaceId: 'T_MISS',
     provider: 'slack',
     accountId: 'U_BOT_D1',
     botId: 'B_BOT_D1',
@@ -1435,5 +1440,262 @@ test('Factory 10: ui_channel_upgrade_slack_scopes preserves saved refresh token 
   assert.ok(permViewSrc.includes('needsRefreshTokenFix'));
   for (const src of [ctlSrc, issueRowSrc, permViewSrc]) {
     assert.equal(src.includes('\u00b7'), false);
+  }
+});
+
+test('Workspace factory validates ownership, isolates rotation failures, and never clears another team', async () => {
+  const env = makeTempEnv();
+  const db = new DispatchDb(env.dbPath);
+  const opts = { db, secretsPath: env.secretsPath };
+  const rotate = (team, seed) => async (url, init) => {
+    assert.ok(url.endsWith('/tooling.tokens.rotate'));
+    assert.equal(new URLSearchParams(init.body).get('refresh_token'), seed);
+    return Response.json({
+      ok: true, team_id: team, user_id: 'installer-' + team,
+      token: 'mock-config-' + team, refresh_token: 'mock-refresh-' + team,
+    });
+  };
+  const save = (team, returned = team) => saveSlackAppFactory({
+    ...opts, teamId: team, configRefreshToken: 'fake-seed', fetchFn: rotate(returned, 'fake-seed'),
+  });
+  const read = team => getChannelSecret(slackFactoryKeys(team).secret, env.secretsPath);
+  try {
+    await save('', 'T_ALPHA');
+    assert.equal(getSafeSlackAppFactorySummary(opts).teamId, 'T_ALPHA');
+    assert.equal(getSafeSlackAppFactorySummary({ ...opts, teamId: 'T_BETA' }).configured, false);
+    await assert.rejects(ensureFreshSlackConfigToken({ ...opts, teamId: 'T_BETA' }), /尚未配置/);
+    await save('T_BETA');
+    const before = fs.readFileSync(env.secretsPath, 'utf8');
+    await assert.rejects(save('T_BETA', 'T_ALPHA'), { code: 'SLACK_WORKSPACE_MISMATCH' });
+    await assert.rejects(save('', ''), /未返回工作区 ID/);
+    await assert.rejects(saveSlackAppFactory({ ...opts, clear: true }), /选择/);
+    await assert.rejects(ensureFreshSlackConfigToken(opts), /选择/);
+    assert.equal(fs.readFileSync(env.secretsPath, 'utf8'), before);
+    const summary = getSafeSlackAppFactorySummary(opts);
+    assert.equal(summary.configured, false);
+    assert.deepEqual(summary.workspaces.map(w => w.teamId), ['T_ALPHA', 'T_BETA']);
+    for (const w of summary.workspaces) {
+      assert.equal(w.hasRefreshToken, true);
+      assert.ok(w.refreshTokenMask.includes('***'));
+      assert.equal(JSON.stringify(summary).includes(read(w.teamId).configRefreshToken), false);
+      assert.equal(JSON.stringify(summary).includes(read(w.teamId).configToken), false);
+    }
+    const force = (teamId, fetchFn) => ensureFreshSlackConfigToken({ ...opts, teamId, force: true, fetchFn });
+    await assert.rejects(force('T_ALPHA', rotate('T_BETA', 'mock-refresh-T_ALPHA')),
+      { code: 'SLACK_WORKSPACE_MISMATCH' });
+    assert.equal(fs.readFileSync(env.secretsPath, 'utf8'), before);
+    const results = await Promise.allSettled([
+      force('T_ALPHA', async () => Response.json({ ok: false, error: 'token_revoked' })),
+      force('T_BETA', rotate('T_BETA', 'mock-refresh-T_BETA')),
+    ]);
+    assert.equal(results[0].reason.slackError, 'token_revoked');
+    assert.equal(results[1].value.teamId, 'T_BETA');
+    assert.equal(getSafeSlackAppFactorySummary({ ...opts, teamId: 'T_ALPHA' }).authError.code, 'token_revoked');
+    assert.equal(getSafeSlackAppFactorySummary({ ...opts, teamId: 'T_BETA' }).authError, null);
+    assert.deepEqual(listSlackFactoryRefreshTargets(opts), []);
+    assert.deepEqual(listSlackFactoryRefreshTargets({ ...opts, bufferMs: 24 * 3600_000 }), ['T_BETA']);
+    const beta = read('T_BETA');
+    await saveSlackAppFactory({ ...opts, teamId: 'T_ALPHA', clear: true });
+    assert.equal(read('T_ALPHA'), null);
+    assert.deepEqual(read('T_BETA'), beta);
+    assert.equal(db.getKv(slackFactoryKeys('T_ALPHA').error, null), null);
+    const manual = await saveSlackAppFactory({ ...opts, oauthRedirectUri: 'manual' });
+    assert.equal(manual.oauthRedirectUri, 'manual');
+    assert.equal(manual.summary.oauthRedirectUri, '');
+  } finally {
+    db.close();
+    env.cleanup();
+  }
+});
+
+test('Workspace migration preserves bot secrets and bindings, handles collisions and never guesses an unknown team', async () => {
+  const env = makeTempEnv();
+  const db = new DispatchDb(env.dbPath);
+  const account = { id: 'acct-old', provider: 'slack', workspaceId: 'T_OLD', workspaceName: 'Demo' };
+  const cfg = {
+    channelAccounts: [account, { ...account, id: 'acct-another', workspaceId: 'T_OTHER' }],
+    subscriptions: [{ id: 'sub-a', humanChannel: { accountId: account.id, channelId: 'C_OLD' } }],
+  };
+  const original = structuredClone(cfg);
+  const opts = { db, cfg, secretsPath: env.secretsPath };
+  const legacy = SLACK_APP_FACTORY_SECRET_KEY;
+  const keys = slackFactoryKeys('T_OLD');
+  try {
+    setChannelSecret(account.id, { botToken: 'mock-bot-token', appToken: 'mock-app-token' }, env.secretsPath);
+    const bot = getChannelSecret(account.id, env.secretsPath);
+    setChannelSecret(legacy, { configRefreshToken: 'mock-unidentified' }, env.secretsPath);
+    assert.ok(getSafeSlackAppFactorySummary(opts).workspaces.every(w => !w.configured));
+    await assert.rejects(ensureFreshSlackConfigToken({ ...opts, teamId: 'T_OLD' }), /尚未配置/);
+    setChannelSecret(legacy, { configRefreshToken: 'mock-original', teamId: 'T_OLD' }, env.secretsPath);
+    db.setKv(SLACK_APP_FACTORY_ERROR_KV, { code: 'invalid_refresh_token', message: 'expired mock-original' });
+    const catalog = getSafeSlackAppFactorySummary(opts);
+    assert.equal(JSON.stringify(catalog).includes('mock-original'), false);
+    assert.equal(catalog.teamId, '');
+    assert.equal(catalog.workspaces[0].authError.code, 'invalid_refresh_token');
+    assert.equal(catalog.workspaces[1].configured, false);
+    assert.equal(db.getKv(SLACK_APP_FACTORY_ERROR_KV, null), null);
+    assert.equal(getChannelSecret(legacy, env.secretsPath), null);
+    assert.equal(getChannelSecret(keys.secret, env.secretsPath).configRefreshToken, 'mock-original');
+    setChannelSecret(legacy, { configRefreshToken: 'older-loser', teamId: 'T_OLD' }, env.secretsPath);
+    getSafeSlackAppFactorySummary(opts);
+    assert.equal(getChannelSecret(legacy, env.secretsPath), null);
+    assert.equal(getChannelSecret(keys.secret, env.secretsPath).configRefreshToken, 'mock-original');
+    await assert.rejects(saveSlackAppFactory({ ...opts, clear: true }), /选择/);
+    await saveSlackAppFactory({ ...opts, clear: true, teamId: 'T_OLD' });
+    assert.deepEqual(cfg, original);
+    assert.deepEqual(getChannelSecret(account.id, env.secretsPath), bot);
+    assert.equal(fs.statSync(env.secretsPath).mode & 0o777, 0o600);
+  } finally {
+    db.close();
+    env.cleanup();
+  }
+});
+
+test('Workspace factory skips malformed metadata without losing healthy refresh targets', async () => {
+  const env = makeTempEnv();
+  const opts = { secretsPath: env.secretsPath };
+  try {
+    const invalid = { teamId: 'wrong:id', configRefreshToken: 'fake-invalid' };
+    setChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, invalid, env.secretsPath);
+    setChannelSecret(slackFactoryKeys('T_INVALID').secret, invalid, env.secretsPath);
+    setChannelSecret(slackFactoryKeys('T_OTHER').secret, {
+      teamId: 'T_WRONG', configRefreshToken: 'fake-mismatch',
+    }, env.secretsPath);
+    setChannelSecret(slackFactoryKeys('T_VALID').secret, {
+      teamId: 'T_VALID', configRefreshToken: 'fake-healthy',
+    }, env.secretsPath);
+    assert.deepEqual(listSlackFactoryRefreshTargets(opts), ['T_VALID']);
+    assert.deepEqual(getSafeSlackAppFactorySummary(opts).workspaces.map(w => w.teamId), ['T_VALID']);
+    await assert.rejects(ensureFreshSlackConfigToken({ ...opts, teamId: 'T_OTHER' }), /尚未配置/);
+    await assert.rejects(saveSlackAppFactory({ ...opts, teamId: 'wrong:id', clear: true }), /无效/);
+    assert.ok(getChannelSecret(slackFactoryKeys('T_VALID').secret, env.secretsPath));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Workspace MCP reuses one refresh per team across repositories and pins existing bots to their team', async () => {
+  const env = makeTempEnv();
+  const preloadPath = path.join(env.dir, 'workspace-fetch.mjs');
+  const log = path.join(env.dir, 'methods.log');
+  fs.writeFileSync(preloadPath, [
+    "import fs from 'node:fs';",
+    'const log = ' + JSON.stringify(log) + ';',
+    'let next = 0;',
+    'globalThis.fetch = ' + (async (url, init) => {
+      const method = String(url).split('/').pop();
+      if (method === 'tooling.tokens.rotate') {
+        const token = new URLSearchParams(init.body).get('refresh_token');
+        const team = { 'seed-red': 'T_RED', 'seed-blue': 'T_BLUE' }[token];
+        if (!team) throw new Error('Unexpected refresh');
+        fs.appendFileSync(log, method + ' ' + team + '\n');
+        return Response.json({ ok: true, team_id: team, token: 'access-secret-' + team,
+          refresh_token: 'rotated-secret-' + team });
+      }
+      const team = String(init.headers.Authorization).replace('Bearer access-secret-', '');
+      if (!['T_BLUE', 'T_RED'].includes(team)) throw new Error('Unexpected workspace credential');
+      fs.appendFileSync(log, method + ' ' + team + '\n');
+      if (method === 'apps.manifest.create') {
+        return Response.json({ ok: true, app_id: 'A_' + team + '_' + ++next,
+          credentials: { client_id: 'mock-client', client_secret: 'mock-secret' } });
+      }
+      if (method === 'apps.manifest.export') {
+        return Response.json({ ok: true, manifest: { oauth_config: { scopes: { bot: ['chat:write'] } } } });
+      }
+      if (method === 'apps.manifest.update') return Response.json({ ok: true });
+      throw new Error('Unexpected method ' + method);
+    }).toString(),
+  ].join('\n'));
+  let cfg = createDefaultConfig();
+  for (const team of ['T_BLUE', 'T_RED']) {
+    cfg = upsertChannelAccount(cfg, {
+      id: 'bot-' + team, provider: 'slack', workspaceId: team, workspaceName: 'Same Name',
+      appId: 'APP_' + team, accountName: 'Existing', botId: 'B_' + team,
+    }).config;
+    setChannelSecret('bot-' + team, { botToken: 'bot-secret-' + team, appId: 'APP_' + team }, env.secretsPath);
+  }
+  for (const [name, team] of [['first', 'T_RED'], ['second', 'T_RED'], ['third', 'T_BLUE']]) {
+    cfg = upsertSubscription(cfg, {
+      id: 'sub-' + name, repo: 'example/' + name, role: 'control', unit: 'Control',
+      humanChannel: { enabled: true, provider: 'slack', accountId: 'bot-' + team, channelId: 'C_' + name },
+    }).config;
+  }
+  saveConfig(cfg, env.cfgPath);
+  const original = loadConfig(env.cfgPath);
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  let id = 1;
+  const call = async (action, params, rejection) => {
+    const response = await client.rpc(++id, 'tools/call', {
+      name: 'ui_channel_action', arguments: { action: 'ui_channel_' + action, params },
+    });
+    assert.doesNotMatch(JSON.stringify(response), /access-secret-|rotated-secret-|bot-secret-|mock-secret/);
+    if (rejection) {
+      assert.ok(response.error || response.result?.isError);
+      assert.match(JSON.stringify(response), rejection);
+      return;
+    }
+    assert.ok(response.result?.structuredContent, response.result?.content?.[0]?.text);
+    return response.result.structuredContent;
+  };
+  try {
+    await client.init();
+    await call('save_app_factory', { teamId: 'T_RED', configRefreshToken: 'seed-red' });
+    await call('create_slack_app', { botName: 'ControlDemo' }, /选择 Slack 工作区/);
+    await call('create_slack_app', { botName: 'ControlDemo', subscriptionId: 'sub-third' }, /尚未配置/);
+    const added = await call('create_slack_app', {
+      botName: 'DemoBlue', newWorkspace: true, configRefreshToken: 'seed-blue', manualInstall: true,
+    });
+    assert.equal(added.teamId, 'T_BLUE');
+    for (const [subscriptionId, botName, team] of [
+      ['sub-first', 'DemoOne', 'T_RED'], ['sub-second', 'DemoTwo', 'T_RED'], ['sub-third', 'DemoOne', 'T_BLUE'],
+    ]) {
+      const result = await call('create_slack_app', { subscriptionId, botName, manualInstall: true });
+      assert.equal(result.teamId, team);
+      assert.ok(result.appId.startsWith('A_' + team));
+      assert.equal(result.refreshTokenSaved, false);
+    }
+    const mismatch = { accountId: 'bot-T_RED', teamId: 'T_BLUE' };
+    await call('upgrade_slack_scopes', mismatch, /不符/);
+    await call('save_app_factory', { ...mismatch, clear: true }, /不符/);
+    await call('upgrade_slack_scopes', { accountId: 'bot-T_RED', manualInstall: true });
+    await call('save_app_factory', { accountId: 'bot-T_RED', clear: true });
+    assert.equal(getChannelSecret(slackFactoryKeys('T_RED').secret, env.secretsPath), null);
+    assert.ok(getChannelSecret(slackFactoryKeys('T_BLUE').secret, env.secretsPath));
+    assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [
+      'tooling.tokens.rotate T_RED', 'tooling.tokens.rotate T_BLUE',
+      'apps.manifest.create T_BLUE', 'apps.manifest.create T_RED', 'apps.manifest.create T_RED',
+      'apps.manifest.create T_BLUE', 'apps.manifest.export T_RED', 'apps.manifest.update T_RED',
+    ]);
+    const after = loadConfig(env.cfgPath);
+    assert.deepEqual(after.subscriptions, original.subscriptions);
+    assert.deepEqual(after.channelAccounts, original.channelAccounts);
+    assert.equal(getChannelSecret('bot-T_RED', env.secretsPath).botToken, 'bot-secret-T_RED');
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('Workspace OAuth rejects a callback from another workspace before saving a bot', async () => {
+  let saves = 0;
+  const manager = createSlackOAuthSessionManager({ onAuthorized: async () => { saves++; } });
+  try {
+    const status = await manager.start({
+      teamId: 'T_BLUE', appId: 'A_OAUTH', botName: 'Control',
+      clientId: 'mock-client', clientSecret: 'mock-secret',
+      redirectUri: 'https://example.org/callback',
+      fetchFn: async () => Response.json({ ok: true, app_id: 'A_OAUTH', access_token: 'mock-token',
+        bot_user_id: 'U_DEMO', team: { id: 'T_RED' } }),
+    });
+    const params = new URL(status.authorizeUrl).searchParams;
+    assert.equal(params.get('team'), 'T_BLUE');
+    const url = new URL(status.localCallbackUrl);
+    url.searchParams.set('code', 'mock-code');
+    url.searchParams.set('state', params.get('state'));
+    assert.equal((await fetch(url)).status, 500);
+    assert.equal(saves, 0);
+    assert.match(manager.getStatus().error, /工作区/);
+  } finally {
+    manager.close();
   }
 });

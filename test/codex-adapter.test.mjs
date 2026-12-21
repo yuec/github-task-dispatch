@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import crypto from 'node:crypto';
+import { mockCodex } from './helpers/codex-stdio.mjs';
 import fs from 'node:fs';
-import http from 'node:http';
+import { codexAdapter } from '../src/shared/hosts/adapters/codex-adapter.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,8 +17,6 @@ import { assertHostAdapterContract } from './helpers/host-contract.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
-
-const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 const CLEAN_ENV_KEYS = [
   'GTD_HOST_ID',
@@ -80,219 +78,6 @@ async function waitForCondition(fn, { timeoutMs = 5000, intervalMs = 50, label =
   throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`);
 }
 
-function encodeWsFrame(payloadBuf, opcode = 0x01) {
-  const len = payloadBuf.length;
-  let header;
-  if (len < 126) {
-    header = Buffer.alloc(2);
-    header[0] = 0x80 | opcode;
-    header[1] = len;
-  } else if (len < 65536) {
-    header = Buffer.alloc(4);
-    header[0] = 0x80 | opcode;
-    header[1] = 126;
-    header.writeUInt16BE(len, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header[0] = 0x80 | opcode;
-    header[1] = 127;
-    header.writeBigUInt64BE(BigInt(len), 2);
-  }
-  return Buffer.concat([header, payloadBuf]);
-}
-
-function parseWsFrames(buffer) {
-  const frames = [];
-  let offset = 0;
-  while (offset + 2 <= buffer.length) {
-    const b0 = buffer[offset];
-    const b1 = buffer[offset + 1];
-    const opcode = b0 & 0x0f;
-    const masked = (b1 & 0x80) !== 0;
-    let payloadLen = b1 & 0x7f;
-    let headerLen = 2;
-
-    if (payloadLen === 126) {
-      if (offset + 4 > buffer.length) break;
-      payloadLen = buffer.readUInt16BE(offset + 2);
-      headerLen = 4;
-    } else if (payloadLen === 127) {
-      if (offset + 10 > buffer.length) break;
-      payloadLen = Number(buffer.readBigUInt64BE(offset + 2));
-      headerLen = 10;
-    }
-
-    const maskLen = masked ? 4 : 0;
-    const totalLen = headerLen + maskLen + payloadLen;
-    if (offset + totalLen > buffer.length) break;
-
-    let payload = buffer.subarray(offset + headerLen + maskLen, offset + totalLen);
-    if (masked) {
-      const mask = buffer.subarray(offset + headerLen, offset + headerLen + 4);
-      const unmasked = Buffer.alloc(payloadLen);
-      for (let i = 0; i < payloadLen; i++) {
-        unmasked[i] = payload[i] ^ mask[i % 4];
-      }
-      payload = unmasked;
-    }
-
-    frames.push({ opcode, payload });
-    offset += totalLen;
-  }
-  return { frames, remaining: buffer.subarray(offset) };
-}
-
-/**
- * Minimal RFC 6455 loopback mock WebSocket server using node:http + node:crypto.
- * Tracks every socket and destroys them on close() so node --test never hangs.
- */
-async function createMockWsServer({
-  rejectStatus = 0,
-  onConnection = null,
-  onMessage = null,
-} = {}) {
-  const sockets = new Set();
-  const requests = [];
-  const server = http.createServer((req, res) => {
-    if (req.url === '/readyz' || req.url === '/healthz') {
-      res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end('ok');
-      return;
-    }
-    res.writeHead(404);
-    res.end('not found');
-  });
-
-  server.on('upgrade', (req, socket) => {
-    const reqInfo = {
-      url: req.url || '/',
-      headers: { ...req.headers },
-    };
-    requests.push(reqInfo);
-
-    if (rejectStatus > 0) {
-      socket.write(
-        `HTTP/1.1 ${rejectStatus} ${rejectStatus === 401 ? 'Unauthorized' : 'Error'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`
-      );
-      socket.destroy();
-      return;
-    }
-
-    const key = req.headers['sec-websocket-key'];
-    if (!key) {
-      socket.destroy();
-      return;
-    }
-    const accept = crypto
-      .createHash('sha1')
-      .update(`${key}${WS_MAGIC_GUID}`)
-      .digest('base64');
-
-    socket.write(
-      [
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${accept}`,
-        'x-codex-websocket-max-unfragmented-message-bytes: 16777216',
-        '',
-        '',
-      ].join('\r\n')
-    );
-
-    sockets.add(socket);
-    let rxBuf = Buffer.alloc(0);
-
-    const ctx = {
-      headers: reqInfo.headers,
-      sendJson(obj) {
-        if (socket.destroyed || !socket.writable) return;
-        socket.write(encodeWsFrame(Buffer.from(JSON.stringify(obj), 'utf8'), 0x01));
-      },
-      closeSocket() {
-        sockets.delete(socket);
-        try {
-          socket.destroy();
-        } catch {
-          // ignore
-        }
-      },
-    };
-
-    socket.on('close', () => {
-      sockets.delete(socket);
-    });
-    socket.on('error', () => {
-      sockets.delete(socket);
-    });
-
-    if (typeof onConnection === 'function') {
-      onConnection(ctx);
-    }
-
-    socket.on('data', (chunk) => {
-      rxBuf = Buffer.concat([rxBuf, chunk]);
-      const { frames, remaining } = parseWsFrames(rxBuf);
-      rxBuf = remaining;
-      for (const frame of frames) {
-        if (frame.opcode === 0x08) {
-          try {
-            socket.write(encodeWsFrame(Buffer.alloc(0), 0x08));
-          } catch {
-            // ignore
-          }
-          ctx.closeSocket();
-          return;
-        }
-        if (frame.opcode === 0x09) {
-          if (!socket.destroyed && socket.writable) {
-            socket.write(encodeWsFrame(frame.payload, 0x0a));
-          }
-          continue;
-        }
-        if (frame.opcode !== 0x01) continue;
-        let msg;
-        try {
-          msg = JSON.parse(frame.payload.toString('utf8'));
-        } catch {
-          continue;
-        }
-        if (typeof onMessage === 'function') {
-          onMessage(msg, ctx);
-        }
-      }
-    });
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
-
-  const addr = server.address();
-  const url = `ws://127.0.0.1:${addr.port}`;
-
-  return {
-    url,
-    port: addr.port,
-    requests,
-    async close() {
-      for (const socket of sockets) {
-        try {
-          socket.destroy();
-        } catch {
-          // ignore
-        }
-      }
-      sockets.clear();
-      await new Promise((resolve) => server.close(() => resolve()));
-    },
-  };
-}
-
-/**
- * Spawn an isolated Node child asynchronously so parent loopback mock servers stay responsive.
- */
 function runIsolatedNodeAsync(code, { env = {}, cwd = PROJECT_ROOT, timeoutMs = 20_000 } = {}) {
   const cleanEnv = { ...process.env };
   for (const key of CLEAN_ENV_KEYS) {
@@ -475,7 +260,8 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
   const hosts = await import('../src/shared/hosts/index.mjs');
 
   assert.ok(mod.codexAdapter, 'Expected named export codexAdapter');
-  assert.equal(typeof mod.validateAppServerWsUrl, 'function', 'Expected named export validateAppServerWsUrl');
+  assert.equal(typeof mod.codexAdapter.checkDeliveries, 'function');
+  assert.equal(mod.validateAppServerWsUrl, undefined);
   assert.equal(typeof mod.normalizeCodexModel, 'function', 'Expected named export normalizeCodexModel');
   assertHostAdapterContract(mod.codexAdapter);
 
@@ -484,9 +270,10 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
   assert.deepEqual(mod.codexAdapter.capabilities, {
     dispatchTransport: 'cli-session',
     livenessProbe: 'api',
-    uiSurface: 'external-or-none',
+    uiSurface: 'mcp-apps-sidebar',
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
+    sidecarControl: 'panel-managed',
   });
 
   // Static registration in src/shared/hosts/index.mjs
@@ -501,11 +288,11 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
 });
 
 // ---------------------------------------------------------------------------
-// 2. URL/model validation, path isolation, runtime status, honest stubs
+// 2. CLI/model validation, path isolation, runtime status, honest stubs
 // ---------------------------------------------------------------------------
 
-test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gemini/.codex/opencode, and detects CODEX_THREAD_ID', async () => {
-  const { codexAdapter, validateAppServerWsUrl, normalizeCodexModel } = await import(
+test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/opencode, and detects CODEX_THREAD_ID', async () => {
+  const { codexAdapter, normalizeCodexModel } = await import(
     '../src/shared/hosts/adapters/codex-adapter.mjs'
   );
   const { antigravityAdapter } = await import(
@@ -514,39 +301,6 @@ test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gem
   const { opencodeAdapter } = await import(
     '../src/shared/hosts/adapters/opencode-adapter.mjs'
   );
-
-  // validateAppServerWsUrl positive cases
-  for (const goodUrl of [
-    'ws://127.0.0.1:49321',
-    'ws://127.0.0.1:49321/',
-    'wss://example.com:8443/rpc',
-    'ws://[::1]:9000',
-  ]) {
-    const out = validateAppServerWsUrl(goodUrl);
-    assert.equal(typeof out, 'string');
-    assert.match(out, /^wss?:\/\//, `Expected valid normalized ws/wss URL for ${goodUrl}`);
-  }
-
-  // validateAppServerWsUrl negative cases
-  for (const badUrl of [
-    '',
-    '   ',
-    null,
-    undefined,
-    'http://127.0.0.1:49321',
-    'https://127.0.0.1:49321',
-    'unix:///tmp/codex.sock',
-    'file:///etc/passwd',
-    'ws://user:pass@127.0.0.1:49321',
-    'wss://token@example.com',
-    'ws://127.0.0.1:49321/a\\b',
-    'ws://127.0.0.1:49321/\nfoo',
-    'ws://127.0.0.1:49321/\x00',
-    'ws://',
-    `ws://${'a'.repeat(33_000)}`,
-  ]) {
-    assert.equal(validateAppServerWsUrl(badUrl), '', `Must reject invalid app-server URL: ${String(badUrl).slice(0, 60)}`);
-  }
 
   // normalizeCodexModel positive & ignored aliases
   assert.equal(normalizeCodexModel('gpt-6.3-astra'), 'gpt-6.3-astra');
@@ -656,7 +410,7 @@ test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gem
     // isActiveInEnv
     assert.equal(codexAdapter.isActiveInEnv({ GTD_HOST_ID: 'codex' }), true);
     assert.equal(codexAdapter.isActiveInEnv({ CODEX_THREAD_ID: '01a28cfe-1111-7222-8333-444455556666' }), true);
-    assert.equal(codexAdapter.isActiveInEnv({ GTD_CODEX_APP_SERVER_URL: 'ws://127.0.0.1:49321' }), true);
+    assert.equal(codexAdapter.isActiveInEnv({ GTD_CODEX_APP_SERVER_URL: 'ws://127.0.0.1:49321' }), false);
     assert.equal(codexAdapter.isActiveInEnv({}), false);
     assert.equal(
       codexAdapter.isActiveInEnv({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4096', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
@@ -664,7 +418,7 @@ test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gem
     );
     assert.equal(codexAdapter.isActiveInEnv({ OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' }), false);
 
-    // Session detection & honest UI/hook stubs
+    // Session detection and the Codex conversation panel entrypoint
     assert.equal(
       codexAdapter.detectSessionId({ CODEX_THREAD_ID: '  01a28cfe-1111-7222-8333-444455556666  ' }),
       '01a28cfe-1111-7222-8333-444455556666'
@@ -677,7 +431,9 @@ test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gem
       codexAdapter.extractMetaConversationId({ 'com.google.antigravity/conversationId': 'agy-1' }),
       ''
     );
-    assert.deepEqual(codexAdapter.getUiToolMeta(), {});
+    assert.deepEqual(codexAdapter.getUiToolMeta(), {
+      'openai/ui': { entrypoints: [{ type: 'thread' }] },
+    });
     const hint = codexAdapter.getHandshakeFallbackHint();
     assert.equal(typeof hint, 'string');
     assert.ok(hint.trim().length > 0);
@@ -692,289 +448,148 @@ test('codexAdapter validates ws URLs and model slugs, isolates dataDir from .gem
 });
 
 // ---------------------------------------------------------------------------
-// 3. createSession / sendMessage WS JSON-RPC 2.0 contract & negative guards
-// ---------------------------------------------------------------------------
+// 3. On-demand stdio, correlated receipts and submission safety.
+const resumeId = '01a28cfe-dddd-7eee-8fff-444455556666';
 
-test('codexAdapter createSession and sendMessage speak app-server WS JSON-RPC, ignore notifications, preserve policy, and guard secrets/IDs', async () => {
-  const { codexAdapter } = await import('../src/shared/hosts/adapters/codex-adapter.mjs');
-
-  const createdUuid = '01a28cfe-aaaa-7bbb-8ccc-111122223333';
-  const resumeUuid = '01a28cfe-dddd-7eee-8fff-444455556666';
-  const tokenCanary = 'tok-canary-never-leak-999';
-  let mode = 'normal';
-  let receivedMessages = [];
-
-  const mockServer = await createMockWsServer({
-    onConnection(ctx) {
-      // Unsolicited notification before any RPC response
-      ctx.sendJson({
-        jsonrpc: '2.0',
-        method: 'remoteControl/status/changed',
-        params: { connected: false },
-      });
-    },
-    onMessage(msg, ctx) {
-      receivedMessages.push(msg);
-      if (msg.method === 'initialized') return;
-
-      if (msg.method === 'initialize') {
-        ctx.sendJson({ jsonrpc: '2.0', method: 'mcpServer/startupStatus/updated', params: { name: 'gtd', status: 'starting' } });
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-test' } });
-        return;
-      }
-      if (msg.method === 'thread/start') {
-        if (mode === 'bad_thread_id') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'not-a-uuid' } } });
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', method: 'thread/started', params: { thread: { id: createdUuid } } });
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: createdUuid }, model: msg.params?.model || 'default' } });
-        return;
-      }
-      if (msg.method === 'thread/name/set') {
-        if (mode === 'name_fail_and_turn_quota') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'name set failed' } });
-          return;
-        }
-        if (mode === 'name_fail_best_effort') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'name set unsupported' } });
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: {} });
-        return;
-      }
-      if (msg.method === 'thread/resume') {
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId } } });
-        return;
-      }
-      if (msg.method === 'turn/start') {
-        if (mode === 'name_fail_and_turn_quota') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: '429 rate limit exceeded' } });
-          return;
-        }
-        if (mode === 'abrupt_close') {
-          ctx.closeSocket();
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_1', status: 'inProgress' } } });
-        return;
-      }
-      ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Unknown method: ${msg.method}` } });
-    },
+test('codexAdapter starts one stdio CLI, preserves policies, filters notifications and guards credentials', async (t) => {
+  const cli = mockCodex(t);
+  const env = {
+    ...cli.env, GTD_CODEX_APP_SERVER_URL: 'ws://user:secret@127.0.0.1:49321',
+    GTD_CODEX_APP_SERVER_TOKEN: 'secret-canary', CODEX_THREAD_ID: 'inherited-thread',
+  };
+  const prompt = 'prompt must stay out of argv';
+  const created = await codexAdapter.createSession({
+    prompt, title: '  Work  ', model: 'gpt-6.3-astra', cwd: '/tmp/acme-app', env,
   });
+  assert.equal(created.sessionId, cli.id);
+  assert.equal(created.status, 'started');
+  assert.equal(await created.completion, 'sent');
+  assert.equal(created.stderr, '');
+  assert.ok(created.stdout.length > 0);
+  assert.doesNotMatch(JSON.stringify(created), /secret-canary|prompt must stay/);
+  assert.equal(cli.calls.length, 1);
+  assert.deepEqual(cli.calls[0].argv, ['app-server', '--listen', 'stdio://']);
+  assert.equal(cli.calls[0].legacy, undefined);
+  assert.equal(cli.calls[0].thread, undefined);
+  assert.equal(env.GTD_CODEX_APP_SERVER_TOKEN, 'secret-canary');
+  const msgs = cli.messages;
+  assert.deepEqual(msgs.map(m => m.method), ['initialize', 'initialized', 'thread/start', 'thread/name/set', 'turn/start']);
+  assert.ok(msgs[0].params.clientInfo.name && msgs[0].params.clientInfo.version);
+  assert.equal(msgs[0].params.capabilities.experimentalApi, true);
+  assert.equal(msgs[1].id, undefined);
+  assert.deepEqual(msgs[2].params, { cwd: '/tmp/acme-app', model: 'gpt-6.3-astra' });
+  assert.deepEqual(msgs[3].params, { threadId: cli.id, name: 'Work' });
+  assert.deepEqual(msgs[4].params, {
+    threadId: cli.id, model: 'gpt-6.3-astra', clientUserMessageId: created.deliveryId,
+    input: [{ type: 'text', text: prompt }],
+  });
+  cli.configure({ mode: 'nameFailure' });
+  const alias = await codexAdapter.createSession({ title: 'Best effort', prompt, model: 'pro', env });
+  assert.equal(alias.sessionId, cli.id);
+  assert.equal(await alias.completion, 'sent');
+  assert.equal(cli.requests('thread/start').at(-1).params.model, undefined);
+  assert.equal(cli.requests('turn/start').at(-1).params.model, undefined);
 
-  const authRejectServer = await createMockWsServer({ rejectStatus: 401 });
-
-  try {
-    // 3a. createSession full sequence with single-arg WebSocket when token is absent
-    const wsCalls = [];
-    const trackingWsFactory = (...args) => {
-      wsCalls.push(args);
-      return new globalThis.WebSocket(...args);
-    };
-    const created = await codexAdapter.createSession({
-      prompt: 'Implement phase 2',
-      model: 'gpt-6.3-astra',
-      title: '[Worker-A] acme/app#44',
-      cwd: '/tmp/acme-app',
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
-      wsFactory: trackingWsFactory,
-    });
-    assert.equal(created.sessionId, createdUuid);
-    assert.equal(created.stderr, '');
-    assert.ok(typeof created.stdout === 'string' && created.stdout.trim().length > 0);
-    assert.equal(wsCalls.length, 1);
-    assert.equal(wsCalls[0].length, 1, 'Must pass only (url) to WebSocket when token is empty');
-    assert.equal(mockServer.requests[0].headers.authorization, undefined);
-
-    const methods = receivedMessages.map((m) => m.method);
-    assert.deepEqual(methods, ['initialize', 'initialized', 'thread/start', 'thread/name/set', 'turn/start']);
-    assert.equal(receivedMessages[1].id, undefined, 'initialized must be a notification without id');
-    assert.ok(receivedMessages[0].params?.clientInfo?.name);
-    assert.ok(receivedMessages[0].params?.clientInfo?.version);
-
-    const startParams = receivedMessages[2].params || {};
-    assert.equal(startParams.cwd, '/tmp/acme-app');
-    assert.equal(startParams.model, 'gpt-6.3-astra');
-    assert.equal(startParams.approvalPolicy, undefined, 'Must preserve user approvalPolicy');
-    assert.equal(startParams.approvalsReviewer, undefined, 'Must preserve user approvalsReviewer');
-    assert.equal(startParams.sandbox, undefined, 'Must preserve user sandbox');
-
-    assert.deepEqual(receivedMessages[3].params, {
-      threadId: createdUuid,
-      name: '[Worker-A] acme/app#44',
-    });
-    assert.deepEqual(receivedMessages[4].params, {
-      threadId: createdUuid,
-      input: [{ type: 'text', text: 'Implement phase 2' }],
-      model: 'gpt-6.3-astra',
-    });
-
-    // 3b. Real globalThis.WebSocket with Bearer token, best-effort thread/name/set failure, and ignored aliases
-    receivedMessages = [];
-    mode = 'name_fail_best_effort';
-    const reqIdxBeforeToken = mockServer.requests.length;
-    const createdWithToken = await codexAdapter.createSession({
-      prompt: 'Alias and token check',
-      model: 'pro',
-      title: '[Worker-B] acme/app#44',
-      env: {
-        GTD_CODEX_APP_SERVER_URL: mockServer.url,
-        GTD_CODEX_APP_SERVER_TOKEN: tokenCanary,
-      },
-    });
-    assert.equal(createdWithToken.sessionId, createdUuid);
-    assert.equal(mockServer.requests[reqIdxBeforeToken].headers.authorization, `Bearer ${tokenCanary}`);
-    assert.equal(createdWithToken.stdout.includes(tokenCanary), false, 'Must not leak token in stdout');
-    assert.equal(createdWithToken.stderr.includes(tokenCanary), false, 'Must not leak token in stderr');
-    const startWithAlias = receivedMessages.find((m) => m.method === 'thread/start');
-    const turnWithAlias = receivedMessages.find((m) => m.method === 'turn/start');
-    assert.equal(startWithAlias?.params?.model, undefined, 'Must omit Antigravity alias "pro" on thread/start');
-    assert.equal(turnWithAlias?.params?.model, undefined, 'Must omit Antigravity alias "pro" on turn/start');
-
-    // 3c. sendMessage full sequence with model slug and with ignored alias
-    receivedMessages = [];
-    mode = 'normal';
-    const sent = await codexAdapter.sendMessage({
-      conversationId: resumeUuid,
-      prompt: 'Follow up task',
-      model: 'gpt-6.2-sol',
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
-    });
-    assert.equal(sent.stderr, '');
-    assert.deepEqual(
-      receivedMessages.map((m) => m.method),
-      ['initialize', 'initialized', 'thread/resume', 'turn/start']
-    );
-    assert.deepEqual(receivedMessages[2].params, { threadId: resumeUuid, model: 'gpt-6.2-sol' });
-    assert.deepEqual(receivedMessages[3].params, {
-      threadId: resumeUuid,
-      input: [{ type: 'text', text: 'Follow up task' }],
-      model: 'gpt-6.2-sol',
-    });
-
-    receivedMessages = [];
-    await codexAdapter.sendMessage({
-      conversationId: resumeUuid,
-      prompt: 'Keep model',
-      model: 'flash',
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
-    });
-    assert.equal(receivedMessages.find((m) => m.method === 'thread/resume')?.params?.model, undefined);
-    assert.equal(receivedMessages.find((m) => m.method === 'turn/start')?.params?.model, undefined);
-
-    // 3d. Negative guards: missing/invalid URL, non-UUID IDs, turn/start error preserved, abrupt close, HTTP 401 token safety
-    for (const badEnv of [
-      {},
-      { GTD_CODEX_APP_SERVER_URL: 'http://127.0.0.1:49321', GTD_CODEX_APP_SERVER_TOKEN: tokenCanary },
-      { GTD_CODEX_APP_SERVER_URL: 'ws://user:secret@127.0.0.1:49321', GTD_CODEX_APP_SERVER_TOKEN: tokenCanary },
-    ]) {
-      await assert.rejects(
-        () => codexAdapter.createSession({ prompt: 'Offline', env: badEnv }),
-        (err) => {
-          const msg = String(err?.message || err);
-          assert.match(msg, /GTD_CODEX_APP_SERVER_URL|app-server|ws:\/\//i);
-          assert.equal(msg.includes(tokenCanary), false, 'Error must not leak token');
-          assert.equal(msg.includes('secret'), false, 'Error must not leak URL credentials');
-          return true;
-        }
-      );
-      await assert.rejects(
-        () => codexAdapter.sendMessage({ conversationId: resumeUuid, prompt: 'Offline', env: badEnv }),
-        (err) => {
-          const msg = String(err?.message || err);
-          assert.match(msg, /GTD_CODEX_APP_SERVER_URL|app-server|ws:\/\//i);
-          assert.equal(msg.includes(tokenCanary), false, 'Error must not leak token');
-          return true;
-        }
-      );
-    }
-
-    const reqCountBeforeBadIds = mockServer.requests.length;
-    for (const badId of ['', '   ', '../mcp', 'ses_0123456789', 'not-a-uuid']) {
-      await assert.rejects(
-        () =>
-          codexAdapter.sendMessage({
-            conversationId: badId,
-            prompt: 'Blocked',
-            env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
-          }),
-        /(uuid|thread|conversation|id|invalid)/i
-      );
-    }
-    assert.equal(mockServer.requests.length, reqCountBeforeBadIds, 'Invalid conversationId must not open WebSocket');
-
-    // Non-UUID thread.id returned by server aborts before turn/start
-    receivedMessages = [];
-    mode = 'bad_thread_id';
-    await assert.rejects(
-      () =>
-        codexAdapter.createSession({
-          prompt: 'Bad returned ID',
-          env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
-        }),
-      /(uuid|thread|session|id|invalid)/i
-    );
-    assert.equal(receivedMessages.some((m) => m.method === 'turn/start'), false, 'Must abort before turn/start');
-
-    // turn/start error must NOT be masked by earlier thread/name/set failure
-    mode = 'name_fail_and_turn_quota';
-    await assert.rejects(
-      () =>
-        codexAdapter.createSession({
-          prompt: 'Quota hit',
-          title: 'Trigger name fail',
-          env: { GTD_CODEX_APP_SERVER_URL: mockServer.url, GTD_CODEX_APP_SERVER_TOKEN: tokenCanary },
-        }),
-      (err) => {
-        const msg = String(err?.message || err);
-        assert.match(msg, /429|rate limit/i);
-        assert.equal(msg.includes(tokenCanary), false);
-        return true;
-      }
-    );
-
-    // Abrupt WebSocket close rejects promptly without waiting for full timeout
-    mode = 'abrupt_close';
-    const closeStart = Date.now();
-    await assert.rejects(
-      () =>
-        codexAdapter.createSession({
-          prompt: 'Disconnect mid-rpc',
-          timeoutMs: 10_000,
-          env: { GTD_CODEX_APP_SERVER_URL: mockServer.url, GTD_CODEX_APP_SERVER_TOKEN: tokenCanary },
-        }),
-      (err) => {
-        assert.equal(String(err?.message || err).includes(tokenCanary), false);
-        return true;
-      }
-    );
-    assert.ok(Date.now() - closeStart < 4000, 'Abrupt disconnect must reject promptly');
-
-    // HTTP 401 upgrade rejection must not leak token
-    await assert.rejects(
-      () =>
-        codexAdapter.createSession({
-          prompt: 'Unauthorized',
-          timeoutMs: 5000,
-          env: { GTD_CODEX_APP_SERVER_URL: authRejectServer.url, GTD_CODEX_APP_SERVER_TOKEN: tokenCanary },
-        }),
-      (err) => {
-        assert.equal(String(err?.message || err).includes(tokenCanary), false, 'HTTP 401 error must not leak token');
-        return true;
-      }
-    );
-  } finally {
-    await mockServer.close();
-    await authRejectServer.close();
-  }
+  cli.configure({ mode: 'approval', delay: 30 });
+  const sent = await codexAdapter.sendMessage({ conversationId: resumeId, prompt, model: 'gpt-6.2-sol', env });
+  assert.equal(sent.stderr, '');
+  assert.equal(await sent.completion, 'sent');
+  assert.deepEqual(cli.requests('thread/resume')[0].params, {
+    threadId: resumeId, model: 'gpt-6.2-sol', excludeTurns: true,
+  });
+  assert.deepEqual(cli.requests('turn/start').at(-1).params, {
+    threadId: resumeId, model: 'gpt-6.2-sol', clientUserMessageId: sent.deliveryId,
+    input: [{ type: 'text', text: prompt }],
+  });
+  assert.ok(cli.messages.find(m => m.id === 501)?.error, 'must not grant unattended approval');
+  cli.configure({ terminal: 'failed' });
+  const failed = await codexAdapter.sendMessage({ conversationId: resumeId, prompt, model: 'flash', env });
+  assert.equal(await failed.completion, 'failed');
+  assert.equal(cli.requests('thread/resume').at(-1).params.model, undefined);
+  assert.equal(cli.requests('turn/start').at(-1).params.model, undefined);
+  assert.equal(cli.requests('thread/queue/add').length, 0);
+  await waitForCondition(() => cli.calls.every(c => !isPidAlive(c.pid)), { label: 'short-lived CLI cleanup' });
 });
 
-// ---------------------------------------------------------------------------
-// 4. listSessions merging, status mapping, ISO updateTime, daemon degradation
-// ---------------------------------------------------------------------------
+test('codexAdapter validates IDs before submission, sanitizes errors and never retries an ambiguous send', async (t) => {
+  const cli = mockCodex(t);
+  const opts = { conversationId: resumeId, prompt: 'hello', env: cli.env };
+  const missing = { GITHUB_TASK_DISPATCH_CODEX_BIN: '/missing/codex-test', GTD_CODEX_APP_SERVER_TOKEN: 'secret-canary' };
+  await assert.rejects(codexAdapter.createSession({ env: missing }), /GITHUB_TASK_DISPATCH_CODEX_BIN/);
+  await assert.rejects(codexAdapter.sendMessage({ ...opts, env: missing }), /GITHUB_TASK_DISPATCH_CODEX_BIN/);
+  for (const conversationId of ['', '   ', '../mcp', 'ses_0123456789', 'not-a-uuid']) {
+    await assert.rejects(codexAdapter.sendMessage({ ...opts, conversationId }), /UUID/i);
+  }
+  assert.equal(cli.calls.length, 0);
+  cli.configure({ mode: 'badId' });
+  await assert.rejects(codexAdapter.createSession(opts), /Invalid Codex thread ID/);
+  for (const mode of ['wrongId', 'otherBusy', 'auth', 'badJSON', 'exitEarly', 'hang']) {
+    cli.configure({ mode });
+    const start = Date.now();
+    await assert.rejects(codexAdapter.sendMessage({ ...opts, timeoutMs: mode === 'hang' ? 180 : 3000 }), err => {
+      assert.doesNotMatch(err.message, /secret-canary/);
+      if (mode === 'hang') assert.match(err.message, /超时/);
+      if (mode === 'auth') assert.match(err.message, /登录/);
+      return true;
+    });
+    assert.ok(Date.now() - start < 4000);
+  }
+  assert.equal(cli.requests('turn/start').length, 0);
+  cli.configure({});
+  await assert.rejects(codexAdapter.sendMessage({ ...opts, model: 'gpt-bad' }), err => {
+    assert.match(err.message, /quota/);
+    assert.doesNotMatch(err.message, /secret-canary/);
+    return true;
+  });
+  for (const mode of ['badAck', 'exitLate', 'exitAfterStart']) {
+    cli.configure({ mode });
+    const res = await codexAdapter.sendMessage(opts);
+    assert.equal(await (res.completion || res.status), 'unconfirmed');
+  }
+  assert.equal(cli.requests('turn/start').length, 4);
+  assert.equal(cli.requests('thread/queue/add').length, 0);
+  await waitForCondition(() => cli.calls.every(c => !isPidAlive(c.pid)), { label: 'timed-out CLI cleanup' });
+});
 
-test('codexAdapter listSessions maps thread states and Unix seconds to ISO, degrades cleanly, and daemon skips session_dead', async () => {
+test('codexAdapter queues only a matching active writer and deduplicates pending, drained and recovered messages', async (t) => {
+  const cli = mockCodex(t, { mode: 'busy' });
+  const opts = { conversationId: resumeId, prompt: 'hello', eventKey: 'evt-a', env: cli.env };
+  const first = await codexAdapter.sendMessage(opts);
+  assert.equal(first.status, 'queued');
+  assert.equal(cli.calls.length, 1);
+  assert.equal(first.completion, undefined);
+  assert.deepEqual(cli.messages.map(m => m.method), [
+    'initialize', 'initialized', 'thread/resume', 'thread/queue/list', 'thread/turns/list', 'thread/queue/add',
+  ]);
+  const clientId = first.deliveryId;
+  assert.deepEqual(cli.requests('thread/queue/add')[0].params, {
+    threadId: resumeId, input: [{ type: 'text', text: 'hello' }], clientUserMessageId: clientId,
+  });
+  cli.configure({ mode: 'busy', pagination: true, queue: [{ clientUserMessageId: clientId }] });
+  assert.equal((await codexAdapter.sendMessage(opts)).status, 'queued');
+  assert.equal(cli.requests('thread/queue/list').at(-1).params.cursor, 'page2');
+  const turns = [{ status: 'completed', items: [{ type: 'userMessage', clientId }] }];
+  cli.configure({ mode: 'busy', turns });
+  assert.equal((await codexAdapter.sendMessage(opts)).status, 'sent');
+  cli.configure({ turns });
+  assert.equal((await codexAdapter.sendMessage({ ...opts, recovering: true })).status, 'sent');
+  cli.configure({ mode: 'busy', noQueue: true });
+  await assert.rejects(codexAdapter.sendMessage(opts), /不支持/);
+  assert.equal(cli.requests('thread/queue/add').length, 1);
+  for (const flag of ['mismatch', 'queueExit']) {
+    cli.configure({ mode: 'busy', [flag]: true });
+    const result = await codexAdapter.sendMessage({ ...opts, eventKey: flag });
+    assert.notEqual(result.deliveryId, clientId);
+    assert.equal(result.status, 'unconfirmed');
+  }
+  assert.equal(cli.requests('turn/start').length, 0);
+  assert.equal(cli.requests('thread/start').length, 0);
+  assert.equal(cli.requests('thread/queue/add').length, 3);
+});
+
+// 4. Manual conversation picker and passive Sidecar.
+
+test('codexAdapter listSessions maps thread states and Unix seconds to ISO, degrades cleanly, and daemon skips session_dead', async (t) => {
   const { codexAdapter } = await import('../src/shared/hosts/adapters/codex-adapter.mjs');
 
   const idActive = '01a28cfe-0001-7000-8000-000000000001';
@@ -985,106 +600,70 @@ test('codexAdapter listSessions maps thread states and Unix seconds to ISO, degr
   const idFallbackTitle = '01a28cfe-0006-7000-8000-000000000006';
   const sampleSec = 1797661000;
 
-  let listMode = 'normal';
-  let lastListParams = null;
-
-  const mockServer = await createMockWsServer({
-    onMessage(msg, ctx) {
-      if (msg.method === 'initialized') return;
-      if (msg.method === 'initialize') {
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-test' } });
-        return;
-      }
-      if (msg.method === 'thread/list') {
-        lastListParams = msg.params;
-        if (listMode === 'list_error') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'db locked' } });
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', method: 'remoteControl/status/changed', params: {} });
-        ctx.sendJson({
-          jsonrpc: '2.0',
-          id: msg.id,
-          result: {
-            data: [
-              {
-                id: idActive,
-                name: '  Active\n   task  ',
-                preview: 'ignored preview',
-                status: { type: 'active' },
-                archived: false,
-                updatedAt: sampleSec,
-                projectId: 'proj-1',
-              },
-              {
-                id: idError,
-                name: 'Errored task',
-                status: { type: 'systemError' },
-                archived: false,
-                updatedAt: sampleSec - 10,
-              },
-              {
-                id: idIdle,
-                name: '',
-                preview: `Preview ${'x'.repeat(120)}`,
-                status: { type: 'idle' },
-                archived: false,
-                updatedAt: sampleSec - 20,
-              },
-              {
-                id: idNotLoaded,
-                name: 'Cold thread',
-                status: { type: 'notLoaded' },
-                archived: false,
-                updatedAt: sampleSec - 30,
-              },
-              {
-                id: idArchived,
-                name: 'Archived thread',
-                status: { type: 'idle' },
-                archived: true,
-                updatedAt: sampleSec - 40,
-              },
-              {
-                id: idFallbackTitle,
-                name: '',
-                preview: '',
-                status: { type: 'idle' },
-                archived: false,
-                updatedAt: sampleSec - 50,
-              },
-            ],
-            nextCursor: null,
-          },
-        });
-        return;
-      }
-      if (msg.method === 'thread/loaded/list') {
-        if (listMode === 'loaded_error') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'loaded unsupported' } });
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { data: [idActive, idIdle], nextCursor: null } });
-        return;
-      }
-      ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Unknown method: ${msg.method}` } });
+  const sessions = [
+    {
+      id: idActive,
+      name: '  Active\n   task  ',
+      preview: 'ignored preview',
+      status: { type: 'active' },
+      archived: false,
+      updatedAt: sampleSec,
+      projectId: 'proj-1',
     },
-  });
-
+    {
+      id: idError,
+      name: 'Errored task',
+      status: { type: 'systemError' },
+      archived: false,
+      updatedAt: sampleSec - 10,
+    },
+    {
+      id: idIdle,
+      name: '',
+      preview: `Preview ${'x'.repeat(120)}`,
+      status: { type: 'idle' },
+      archived: false,
+      updatedAt: sampleSec - 20,
+    },
+    {
+      id: idNotLoaded,
+      name: 'Cold thread',
+      status: { type: 'notLoaded' },
+      archived: false,
+      updatedAt: sampleSec - 30,
+    },
+    {
+      id: idArchived,
+      name: 'Archived thread',
+      status: { type: 'idle' },
+      archived: true,
+      updatedAt: sampleSec - 40,
+    },
+    {
+      id: idFallbackTitle,
+      name: '',
+      preview: '',
+      status: { type: 'idle' },
+      archived: false,
+      updatedAt: sampleSec - 50,
+    },
+  ];
+  const cli = mockCodex(t, { sessions });
+  const lastListParams = () => cli.requests('thread/list').at(-1).params;
   const cfgDir = makeTempDir('gtd-cx-daemon-');
   const dbPath = path.join(cfgDir, 'dispatch.db');
   const cfgPath = path.join(cfgDir, 'config.json');
   const db = new DispatchDb(dbPath);
-  const prevAppUrl = process.env.GTD_CODEX_APP_SERVER_URL;
+  const prevBin = process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
   try {
     // 4a. Normal merge & state mapping + limit clamping
     const res = await codexAdapter.listSessions({
       pageSize: 999,
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
+      env: cli.env,
     });
     assert.equal(res.available, true);
-    assert.equal(lastListParams?.archived, false);
-    assert.equal(lastListParams?.limit, 200);
+    assert.equal(lastListParams().archived, false);
+    assert.equal(lastListParams().limit, 200);
 
     const byId = Object.fromEntries(res.sessions.map((s) => [s.id, s]));
     assert.equal(byId[idArchived], undefined, 'Archived threads must be filtered out');
@@ -1102,43 +681,37 @@ test('codexAdapter listSessions maps thread states and Unix seconds to ISO, degr
     // pageSize <= 0 clamps to >= 1
     await codexAdapter.listSessions({
       pageSize: 0,
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
+      env: cli.env,
     });
-    assert.ok(lastListParams?.limit >= 1 && lastListParams?.limit <= 200);
+    assert.ok(lastListParams().limit >= 1 && lastListParams().limit <= 200);
 
-    // thread/loaded/list failure degrades gracefully
-    listMode = 'loaded_error';
+    // A separate process cannot report the desktop's list of loaded threads.
     const partialRes = await codexAdapter.listSessions({
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
+      env: cli.env,
     });
     assert.equal(partialRes.available, true);
     assert.ok(partialRes.sessions.length >= 4);
 
     // thread/list failure degrades to unavailable
-    listMode = 'list_error';
+    assert.equal(cli.requests('thread/loaded/list').length, 0);
+    cli.configure({ mode: 'list_error' });
     const errRes = await codexAdapter.listSessions({
-      env: { GTD_CODEX_APP_SERVER_URL: mockServer.url },
+      env: cli.env,
     });
     assert.deepEqual(errRes, { available: false, sessions: [] });
 
-    // 4b. Missing / invalid URL returns immediately with zero WebSocket connections
-    let wsFactoryCalls = 0;
+    // Passive polls and missing executables must never launch a process.
+    const launches = cli.calls.length;
     const t0 = Date.now();
-    for (const badEnv of [{}, { GTD_CODEX_APP_SERVER_URL: 'http://127.0.0.1:49321' }]) {
-      const offlineRes = await codexAdapter.listSessions({
-        env: badEnv,
-        wsFactory: () => {
-          wsFactoryCalls++;
-          throw new Error('should not connect');
-        },
-      });
-      assert.deepEqual(offlineRes, { available: false, sessions: [] });
-    }
-    assert.equal(wsFactoryCalls, 0);
-    assert.ok(Date.now() - t0 < 200, 'Missing/invalid URL listSessions must return immediately');
-
-    // 4c. daemon.mjs createSidecarRunner degrades to [] when GTD_CODEX_APP_SERVER_URL is unset
-    delete process.env.GTD_CODEX_APP_SERVER_URL;
+    assert.deepEqual(await codexAdapter.listSessions({ env: cli.env, background: true }), {
+      available: false, sessions: [],
+    });
+    assert.deepEqual(await codexAdapter.listSessions({ env: { GITHUB_TASK_DISPATCH_CODEX_BIN: '/missing/codex-test' } }), {
+      available: false, sessions: [],
+    });
+    assert.equal(cli.calls.length, launches);
+    assert.ok(Date.now() - t0 < 200);
+    process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = cli.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
     const cfg = normalizeConfig({ dispatchEnabled: false, pollIntervalSec: 60, repos: [], subscriptions: [] });
     fs.writeFileSync(cfgPath, JSON.stringify(cfg));
     const captured = [];
@@ -1160,150 +733,112 @@ test('codexAdapter listSessions maps thread states and Unix seconds to ISO, degr
     await new Promise((r) => setTimeout(r, 40));
     await runner.stop();
     assert.deepEqual(captured[0], []);
+    assert.equal(cli.calls.length, launches);
   } finally {
-    if (prevAppUrl === undefined) delete process.env.GTD_CODEX_APP_SERVER_URL;
-    else process.env.GTD_CODEX_APP_SERVER_URL = prevAppUrl;
+    if (prevBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
+    else process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = prevBin;
     db.close();
     cleanupTempDir(cfgDir);
-    await mockServer.close();
   }
 });
 
 // ---------------------------------------------------------------------------
-// 5. dispatcher.mjs end-to-end with GTD_HOST_ID=codex (zero dispatcher edits)
+// 5. dispatcher.mjs end-to-end with GTD_HOST_ID=codex
 // ---------------------------------------------------------------------------
 
-test('dispatcher.mjs routes ephemeral, per-role, quota fallback, and offline failure through codexAdapter', async () => {
-  let seq = 0;
-  const seenTurnModels = [];
-  const mockServer = await createMockWsServer({
-    onMessage(msg, ctx) {
-      if (msg.method === 'initialized') return;
-      if (msg.method === 'initialize') {
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { userAgent: 'codex-disp-test' } });
-        return;
-      }
-      if (msg.method === 'thread/start') {
-        seq++;
-        const id = `01a28cfe-0000-7000-8000-${String(seq).padStart(12, '0')}`;
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { thread: { id } } });
-        return;
-      }
-      if (msg.method === 'thread/name/set') {
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: {} });
-        return;
-      }
-      if (msg.method === 'thread/resume') {
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId } } });
-        return;
-      }
-      if (msg.method === 'turn/start') {
-        seenTurnModels.push(msg.params?.model ?? '<omitted>');
-        if (msg.params?.model === 'gpt-bad') {
-          ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: '429 RESOURCE_EXHAUSTED' } });
-          return;
-        }
-        ctx.sendJson({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: 'turn_ok', status: 'inProgress' } } });
-        return;
-      }
-      ctx.sendJson({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Unknown method: ${msg.method}` } });
-    },
-  });
+test('dispatcher.mjs routes ephemeral, per-role, quota fallback, and offline failure through codexAdapter', async (t) => {
+  const cli = mockCodex(t, { mode: 'sync' });
+  const res = await runIsolatedNodeAsync(
+    `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { normalizeConfig } from './src/shared/config.mjs';
+    import { DispatchDb } from './src/shared/db.mjs';
+    import { executeDispatchTarget } from './src/shared/dispatcher.mjs';
 
-  try {
-    const res = await runIsolatedNodeAsync(
-      `
-      import assert from 'node:assert/strict';
-      import fs from 'node:fs';
-      import os from 'node:os';
-      import path from 'node:path';
-      import { normalizeConfig } from './src/shared/config.mjs';
-      import { DispatchDb } from './src/shared/db.mjs';
-      import { executeDispatchTarget } from './src/shared/dispatcher.mjs';
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cx-disp-'));
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+    try {
+      const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
+      const item = { repo: 'acme/app', number: 44, kind: 'issue', title: 'Codex dispatch', state: 'open', labels: ['stage:work'] };
 
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cx-disp-'));
-      const db = new DispatchDb(path.join(dir, 'dispatch.db'));
-      try {
-        const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
-        const item = { repo: 'acme/app', number: 44, kind: 'issue', title: 'Codex dispatch', state: 'open', labels: ['stage:work'] };
+      // Ephemeral with 429 quota fallback
+      const ephRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:cx:eph', repo: 'acme/app', unit: 'Worker-A', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'gpt-bad', fallbackModels: ['gpt-6.2-sol'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-A', model: 'gpt-bad', fallbackModels: ['gpt-6.2-sol'] },
+        item,
+        eventKey: 'rule:cx:eph:44',
+      });
+      assert.equal(ephRes.dispatched, true);
+      assert.equal(ephRes.status, 'sent');
+      assert.equal(ephRes.modelUsed, 'gpt-6.2-sol');
+      assert.equal(ephRes.fallbackAttempts.length, 2);
+      assert.match(ephRes.conversationId, /^01a28cfe-0000-7000-8000-/);
 
-        // Ephemeral with 429 quota fallback
-        const ephRes = await executeDispatchTarget(db, cfg, {
-          subscription: { id: 'sub:cx:eph', repo: 'acme/app', unit: 'Worker-A', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'gpt-bad', fallbackModels: ['gpt-6.2-sol'] },
-          target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-A', model: 'gpt-bad', fallbackModels: ['gpt-6.2-sol'] },
-          item,
-          eventKey: 'rule:cx:eph:44',
-        });
-        assert.equal(ephRes.dispatched, true);
-        assert.equal(ephRes.status, 'sent');
-        assert.equal(ephRes.modelUsed, 'gpt-6.2-sol');
-        assert.equal(ephRes.fallbackAttempts.length, 2);
-        assert.match(ephRes.conversationId, /^01a28cfe-0000-7000-8000-/);
+      // per-role with Antigravity alias omits model and succeeds
+      const roleConvId = '01a28cfe-9999-7000-8000-000000000099';
+      const roleRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:cx:role', repo: 'acme/app', unit: 'Control', role: 'control', routeMode: 'per-role', conversationId: roleConvId, cooldownSec: 0, model: 'pro', fallbackModels: ['flash'] },
+        target: { status: 'ready', slot: 'default', routeMode: 'per-role', unit: 'Control', conversationId: roleConvId, model: 'pro', fallbackModels: ['flash'] },
+        item,
+        eventKey: 'rule:cx:role:44',
+      });
+      assert.equal(roleRes.status, 'sent');
+      assert.equal(roleRes.modelUsed, 'pro');
+      console.log('OK');
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    `,
+    {
+      env: {
+        GTD_HOST_ID: 'codex',
+        ...cli.env,
+      },
+    }
+  );
+  assert.equal(res.stdout.trim(), 'OK');
+  const seenTurnModels = cli.requests('turn/start').map(m => m.params.model ?? '<omitted>');
+  assert.deepEqual(seenTurnModels, ['gpt-bad', 'gpt-6.2-sol', '<omitted>']);
 
-        // per-role with Antigravity alias omits model and succeeds
-        const roleConvId = '01a28cfe-9999-7000-8000-000000000099';
-        const roleRes = await executeDispatchTarget(db, cfg, {
-          subscription: { id: 'sub:cx:role', repo: 'acme/app', unit: 'Control', role: 'control', routeMode: 'per-role', conversationId: roleConvId, cooldownSec: 0, model: 'pro', fallbackModels: ['flash'] },
-          target: { status: 'ready', slot: 'default', routeMode: 'per-role', unit: 'Control', conversationId: roleConvId, model: 'pro', fallbackModels: ['flash'] },
-          item,
-          eventKey: 'rule:cx:role:44',
-        });
-        assert.equal(roleRes.status, 'sent');
-        assert.equal(roleRes.modelUsed, 'pro');
-        console.log('OK');
-      } finally {
-        db.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-      `,
-      {
-        env: {
-          GTD_HOST_ID: 'codex',
-          GTD_CODEX_APP_SERVER_URL: mockServer.url,
-        },
-      }
-    );
-    assert.equal(res.stdout.trim(), 'OK');
-    assert.deepEqual(seenTurnModels, ['gpt-bad', 'gpt-6.2-sol', '<omitted>']);
+  // Offline (no Codex binary) fails honestly instead of returning fake sent
+  const offline = await runIsolatedNodeAsync(
+    `
+    import assert from 'node:assert/strict';
+    import fs from 'node:fs';
+    import os from 'node:os';
+    import path from 'node:path';
+    import { normalizeConfig } from './src/shared/config.mjs';
+    import { DispatchDb } from './src/shared/db.mjs';
+    import { executeDispatchTarget } from './src/shared/dispatcher.mjs';
 
-    // Offline (no GTD_CODEX_APP_SERVER_URL) fails honestly instead of returning fake sent
-    const offline = await runIsolatedNodeAsync(
-      `
-      import assert from 'node:assert/strict';
-      import fs from 'node:fs';
-      import os from 'node:os';
-      import path from 'node:path';
-      import { normalizeConfig } from './src/shared/config.mjs';
-      import { DispatchDb } from './src/shared/db.mjs';
-      import { executeDispatchTarget } from './src/shared/dispatcher.mjs';
-
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cx-disp-off-'));
-      const db = new DispatchDb(path.join(dir, 'dispatch.db'));
-      try {
-        const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
-        const item = { repo: 'acme/app', number: 44, kind: 'issue', title: 'Offline', state: 'open', labels: ['stage:work'] };
-        const offRes = await executeDispatchTarget(db, cfg, {
-          subscription: { id: 'sub:cx:off', repo: 'acme/app', unit: 'Worker-A', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'inherit' },
-          target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-A', model: 'inherit' },
-          item,
-          eventKey: 'rule:cx:off:44',
-          scheduleRetry: false,
-        });
-        assert.equal(offRes.dispatched, false);
-        assert.equal(offRes.status, 'failed');
-        assert.match(offRes.detail, /GTD_CODEX_APP_SERVER_URL|app-server|ws:\\/\\//i);
-        console.log('OK');
-      } finally {
-        db.close();
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-      `,
-      { env: { GTD_HOST_ID: 'codex' } }
-    );
-    assert.equal(offline.stdout.trim(), 'OK');
-  } finally {
-    await mockServer.close();
-  }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cx-disp-off-'));
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+    try {
+      const cfg = normalizeConfig({ dispatchEnabled: true, notifyDesktop: false });
+      const item = { repo: 'acme/app', number: 44, kind: 'issue', title: 'Offline', state: 'open', labels: ['stage:work'] };
+      const offRes = await executeDispatchTarget(db, cfg, {
+        subscription: { id: 'sub:cx:off', repo: 'acme/app', unit: 'Worker-A', role: 'worker', routeMode: 'ephemeral', cooldownSec: 0, model: 'inherit' },
+        target: { status: 'ready', slot: 'default', routeMode: 'ephemeral', isEphemeral: true, unit: 'Worker-A', model: 'inherit' },
+        item,
+        eventKey: 'rule:cx:off:44',
+        scheduleRetry: false,
+      });
+      assert.equal(offRes.dispatched, false);
+      assert.equal(offRes.status, 'failed');
+      assert.match(offRes.detail, /GITHUB_TASK_DISPATCH_CODEX_BIN/);
+      console.log('OK');
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    `,
+    { env: { GTD_HOST_ID: 'codex', GITHUB_TASK_DISPATCH_CODEX_BIN: '/missing/codex-test' } }
+  );
+  assert.equal(offline.stdout.trim(), 'OK');
 });
 
 // ---------------------------------------------------------------------------
@@ -1331,9 +866,10 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
   assert.ok(manifest.includeItems.includes('adapters/codex'));
   assert.ok(manifest.includeItems.includes('dist'));
   assert.equal(manifest.includeItems.includes('adapters/opencode'), false);
-  for (const agyOnly of ['hooks.json', 'mcp_config.json', 'rules', 'sidecars', 'scripts/workspace-hook.mjs']) {
+  for (const agyOnly of ['hooks.json', 'mcp_config.json', 'sidecars', 'scripts/workspace-hook.mjs']) {
     assert.equal(manifest.includeItems.includes(agyOnly), false, `Must exclude Antigravity item: ${agyOnly}`);
   }
+  assert.ok(manifest.includeItems.includes('rules'));
   assert.ok(manifest.executableItems.includes('bin/dispatch.mjs'));
   assert.ok(manifest.executableItems.includes('adapters/codex/sidecar-ctl.mjs'));
 
@@ -1396,7 +932,8 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
 
     assert.match(installOut, /codex\s+mcp\s+add/i);
     assert.match(installOut, /\/Applications\/ChatGPT\.app\/Contents\/Resources\/codex-cli\/bin\/codex/);
-    assert.match(installOut, /GTD_CODEX_APP_SERVER_URL/);
+    assert.match(installOut, /app-server --listen stdio:\/\//);
+    assert.doesNotMatch(installOut, /GTD_CODEX_APP_SERVER_URL/);
     assert.match(installOut, /sidecar-ctl\.mjs/);
     assert.equal(fs.readFileSync(npmLogPath, 'utf8').trim(), 'ci --omit=dev');
 
@@ -1407,9 +944,10 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
     assert.equal(fs.existsSync(path.join(tmpInstall, 'adapters', 'opencode')), false);
     assert.equal(fs.existsSync(path.join(tmpInstall, 'dist', 'app.html')), true);
     assert.equal(fs.existsSync(path.join(tmpInstall, 'src', 'server', 'mcp-server.mjs')), true);
-    for (const agyOnly of ['hooks.json', 'mcp_config.json', 'rules', 'sidecars', 'scripts/workspace-hook.mjs']) {
+    for (const agyOnly of ['hooks.json', 'mcp_config.json', 'sidecars', 'scripts/workspace-hook.mjs']) {
       assert.equal(fs.existsSync(path.join(tmpInstall, agyOnly)), false, `Installed bundle must omit ${agyOnly}`);
     }
+    assert.equal(fs.existsSync(path.join(tmpInstall, 'rules', 'AGENTS.md')), true);
     assert.ok((fs.statSync(path.join(tmpInstall, 'bin', 'dispatch.mjs')).mode & 0o111) !== 0);
     assert.ok((fs.statSync(path.join(tmpInstall, 'adapters', 'codex', 'sidecar-ctl.mjs')).mode & 0o111) !== 0);
 
@@ -1459,6 +997,31 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
       }
       const openTool = tools.find((t) => t.name === 'open_task_dispatch');
       assert.equal(openTool?._meta?.['com.google.antigravity/ui'], undefined);
+      assert.equal(openTool.title, 'GitHub Task Dispatch');
+      assert.deepEqual(openTool.inputSchema.required ?? [], []);
+      assert.deepEqual(
+        tools.flatMap((tool) =>
+          (tool._meta?.['openai/ui']?.entrypoints ?? []).map((entry) => [tool.name, entry])
+        ),
+        [['open_task_dispatch', { type: 'thread' }]]
+      );
+
+      // New tab invokes the entrypoint with empty arguments, without a model turn.
+      const openRes = await client.rpc(6, 'tools/call', { name: openTool.name, arguments: {} });
+      assert.ok(openRes.result && !openRes.result.isError);
+      assert.equal(openRes.result.structuredContent.initialFocus.view, 'board');
+      assert.equal(openRes.result.structuredContent.hostInfo.capabilities.uiSurface, 'mcp-apps-sidebar');
+      const uri = openTool._meta.ui.resourceUri;
+      assert.equal(uri, 'ui://task-dispatch/app.html');
+      const resource = await client.rpc(7, 'resources/read', { uri });
+      const [board] = resource.result.contents;
+      assert.equal(board.mimeType, 'text/html;profile=mcp-app');
+      assert.equal(board.text, fs.readFileSync(path.join(tmpInstall, 'dist', 'app.html'), 'utf8'));
+      assert.match(board.text, /<title>GitHub Task Dispatch<\/title>/);
+      const explicitView = await client.rpc(8, 'tools/call', {
+        name: openTool.name, arguments: { view: 'logs' },
+      });
+      assert.equal(explicitView.result.structuredContent.initialFocus.view, 'logs');
 
       const stateRes = await client.rpc(3, 'tools/call', { name: 'ui_get_state', arguments: {} });
       const state = stateRes.result?.structuredContent;
@@ -1494,6 +1057,210 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
 // ---------------------------------------------------------------------------
 // 7. sidecar-ctl.mjs lifecycle, crash/uninstall isolation, safety guards
 // ---------------------------------------------------------------------------
+
+test('Codex auto-dispatch shares one daemon, survives window loss, restarts on crash and honors explicit stop', async () => {
+  const home = makeTempDir('gtd-codex-watch-');
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir);
+  const cfg = path.join(dataDir, 'config.json');
+  fs.writeFileSync(cfg, JSON.stringify({ dispatchEnabled: true, notifyDesktop: false }));
+  const gh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const connect = (off = false) => startMcpStdioClient({
+    serverPath: path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs'), dataDir,
+    extraEnv: { HOME: home, GTD_HOST_ID: 'codex', GTD_NO_SIDECAR_AUTOSTART: off ? '1' : '0', GITHUB_TASK_DISPATCH_GH_BIN: gh },
+  });
+  const lock = path.join(dataDir, 'sidecar.lock');
+  const pid = () => fs.existsSync(lock) && JSON.parse(fs.readFileSync(lock, 'utf8')).pid;
+  const health = async (c, id, params = {}) => {
+    const res = await c.rpc(id, 'tools/call', { name: 'ui_action', arguments: { action: 'ui_check_health', params } });
+    return res.result.structuredContent.state.sidecar;
+  };
+  const clients = [connect(true)];
+  try {
+    await clients[0].init();
+    assert.equal((await health(clients[0], 2)).running, false);
+    assert.equal(pid(), false);
+    const windows = [connect(), connect()];
+    clients.push(...windows);
+    await Promise.all(windows.map(c => c.init()));
+    const first = await waitForCondition(() => isPidAlive(pid()) && pid(), { label: 'automatic cold start' });
+    for (const c of windows) {
+      const state = await health(c, 2);
+      assert.equal(state.running, true);
+      assert.equal(state.pid, first);
+    }
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    try {
+      assert.equal(db.getKv('codex_sidecar_attempt').failures, 0);
+      await windows[0].close();
+      assert.equal(pid(), first);
+      assert.ok(isPidAlive(first));
+      process.kill(first, 'SIGKILL');
+      const second = await waitForCondition(() => {
+        const next = pid();
+        return next && next !== first && isPidAlive(next) && db.getKv('sidecar_heartbeat')?.pid === next && next;
+      }, { label: 'automatic recovery without UI polling', timeoutMs: 12_000 });
+      assert.equal((await health(windows[1], 3)).pid, second);
+      const retry = db.getKv('codex_sidecar_attempt');
+      assert.equal(retry.failures, 1);
+      assert.equal(retry.retryAt - retry.at, 10_000);
+      execFileSync(process.execPath, [path.join(PROJECT_ROOT, 'adapters/codex/sidecar-ctl.mjs'), 'stop', '--data-dir', dataDir]);
+      await waitForCondition(() => !isPidAlive(second), { label: 'manual stop' });
+      // Remove the backoff window so only the user's pause prevents startup.
+      db.setKv('codex_sidecar_attempt', null);
+      const reopened = connect();
+      clients.push(reopened);
+      await reopened.init();
+      assert.equal((await health(reopened, 2)).status, 'paused');
+      assert.equal(pid(), false);
+      const resumed = await health(reopened, 3, { startSidecar: true });
+      assert.equal(resumed.running, true);
+      assert.equal(resumed.pid, pid());
+      assert.equal(JSON.parse(fs.readFileSync(cfg)).dispatchEnabled, true);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await Promise.all(clients.map(c => c.close()));
+    const owner = pid();
+    if (isPidAlive(owner)) {
+      process.kill(owner, 'SIGTERM');
+      await waitForCondition(() => !isPidAlive(owner), { label: 'cleanup' });
+    }
+    cleanupTempDir(home);
+  }
+});
+
+test('Codex plugin lifecycle stops the last managed Sidecar and starts a clean process on reload', async () => {
+  const home = makeTempDir('gtd-codex-plugin-lifecycle-');
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ dispatchEnabled: true, notifyDesktop: false }));
+  const gh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const serverPath = path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs');
+  const connect = () => startMcpStdioClient({
+    serverPath,
+    dataDir,
+    extraEnv: {
+      HOME: home,
+      GTD_HOST_ID: 'codex',
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      GITHUB_TASK_DISPATCH_GH_BIN: gh,
+    },
+  });
+  const lock = path.join(dataDir, 'sidecar.lock');
+  const lifecycleMarker = path.join(dataDir, 'sidecar.lifecycle.paused');
+  const pid = () => fs.existsSync(lock) && JSON.parse(fs.readFileSync(lock, 'utf8')).pid;
+  let first = null;
+  let second = null;
+  try {
+    first = connect();
+    await first.init();
+    const firstPid = await waitForCondition(() => isPidAlive(pid()) && pid(), { label: 'Codex lifecycle sidecar start' });
+    assert.equal(fs.readdirSync(path.join(dataDir, 'sidecar.owners')).filter((name) => name.endsWith('.json')).length, 1);
+
+    await first.close();
+    await waitForCondition(() => !isPidAlive(firstPid), { label: 'last Codex owner sidecar stop' });
+    assert.equal(fs.existsSync(lifecycleMarker), true);
+
+    second = connect();
+    await second.init();
+    assert.equal(fs.existsSync(lifecycleMarker), false);
+    const secondPid = await waitForCondition(() => isPidAlive(pid()) && pid(), { label: 'Codex lifecycle sidecar reload' });
+    assert.notEqual(secondPid, firstPid);
+  } finally {
+    await second?.close();
+    await first?.close();
+    const owner = pid();
+    if (isPidAlive(owner)) {
+      process.kill(owner, 'SIGTERM');
+      await waitForCondition(() => !isPidAlive(owner), { label: 'Codex lifecycle cleanup' });
+    }
+    cleanupTempDir(home);
+  }
+});
+
+test('Codex supervises only with dispatch enabled and reacts to a live toggle', async () => {
+  const home = makeTempDir('gtd-codex-toggle-');
+  const dataDir = path.join(home, 'data');
+  const gh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const client = startMcpStdioClient({
+    serverPath: path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs'), dataDir,
+    extraEnv: { HOME: home, GTD_HOST_ID: 'codex', GTD_NO_SIDECAR_AUTOSTART: '0', GITHUB_TASK_DISPATCH_GH_BIN: gh },
+  });
+  const toggle = async (id, dispatchEnabled) => {
+    const res = await client.rpc(id, 'tools/call', {
+      name: 'ui_action', arguments: { action: 'ui_toggle_dispatch', params: { dispatchEnabled } },
+    });
+    assert.equal(res.result.structuredContent.state.config.dispatchEnabled, dispatchEnabled);
+  };
+  const lock = path.join(dataDir, 'sidecar.lock');
+  const owner = () => fs.existsSync(lock) && JSON.parse(fs.readFileSync(lock, 'utf8')).pid;
+  try {
+    await client.init();
+    const snapshot = await client.rpc(2, 'tools/call', { name: 'ui_get_state', arguments: {} });
+    assert.equal(snapshot.result.structuredContent.sidecar.running, false);
+    assert.equal(owner(), false);
+    await toggle(3, true);
+    const pid = await waitForCondition(() => isPidAlive(owner()) && owner(), { label: 'toggle on' });
+    await toggle(4, false);
+    assert.ok(isPidAlive(pid));
+    process.kill(pid, 'SIGKILL');
+    await waitForCondition(() => !isPidAlive(pid), { label: 'exit with dispatch disabled' });
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    db.setKv('codex_sidecar_attempt', null);
+    db.close();
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    assert.equal(owner(), pid, 'stale lock should not be reclaimed while disabled');
+    assert.ok(!isPidAlive(owner()));
+  } finally {
+    await client.close();
+    if (isPidAlive(owner())) process.kill(owner(), 'SIGTERM');
+    cleanupTempDir(home);
+  }
+});
+
+test('Codex panel health checks stay passive and concurrent explicit starts share one Sidecar', async () => {
+  const home = makeTempDir('gtd-codex-panel-');
+  const dataDir = path.join(home, 'data');
+  const mockGh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const startClient = (hostId) => startMcpStdioClient({
+    serverPath: path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs'),
+    dataDir,
+    extraEnv: { HOME: home, GTD_HOST_ID: hostId, GITHUB_TASK_DISPATCH_GH_BIN: mockGh },
+  });
+  const lock = path.join(dataDir, 'sidecar.lock');
+  const clients = [startClient('codex'), startClient('codex'), startClient('opencode')];
+  const check = async (client, id, params = {}) => (await client.rpc(id, 'tools/call', {
+    name: 'ui_action', arguments: { action: 'ui_check_health', params },
+  })).result;
+  try {
+    await Promise.all(clients.map((c) => c.init()));
+    const before = await check(clients[0], 2);
+    assert.equal(before.structuredContent.sidecar.running, false);
+    assert.equal(before.structuredContent.auth.ok, true);
+    assert.equal((await check(clients[2], 2, { startSidecar: true })).isError, true);
+    assert.equal(fs.existsSync(lock), false);
+
+    const together = await Promise.all(clients.slice(0, 2).map((c) => check(c, 3, { startSidecar: true })));
+    const { pid } = JSON.parse(fs.readFileSync(lock, 'utf8'));
+    assert.ok(isPidAlive(pid));
+    for (const response of [...together, await check(clients[0], 4, { startSidecar: true })]) {
+      assert.equal(response.structuredContent.sidecar.running, true);
+      assert.equal(response.structuredContent.state.sidecar.pid, pid);
+      assert.equal(response.structuredContent.state.config.dispatchEnabled, false);
+    }
+    assert.equal(fs.existsSync(path.join(dataDir, 'config.json')), false);
+  } finally {
+    await Promise.all(clients.map((c) => c.close()));
+    if (fs.existsSync(lock)) {
+      const { pid } = JSON.parse(fs.readFileSync(lock, 'utf8'));
+      if (isPidAlive(pid)) process.kill(pid, 'SIGTERM');
+      await waitForCondition(() => !isPidAlive(pid), { label: 'panel Sidecar stop' });
+    }
+    cleanupTempDir(home);
+  }
+});
 
 test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle without affecting Antigravity or OpenCode', async () => {
   const sidecarCtl = path.join(PROJECT_ROOT, 'adapters', 'codex', 'sidecar-ctl.mjs');
@@ -1763,9 +1530,10 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
   assert.match(readme, /chatgpt|codex/i);
   assert.match(readme, /CODEX_HOME/);
   assert.match(readme, /hosts\/codex/);
-  assert.match(readme, /GTD_CODEX_APP_SERVER_URL/);
-  assert.match(readme, /app-server\s+--listen\s+ws:\/\//);
-  assert.match(readme, /wss:\/\/|SSH/i);
+  assert.match(readme, /GITHUB_TASK_DISPATCH_CODEX_BIN/);
+  assert.match(readme, /app-server\s+--listen\s+stdio:\/\//);
+  assert.match(readme, /thread\/queue\/add/);
+  assert.doesNotMatch(readme, /GTD_CODEX_APP_SERVER_URL|app-server\s+--listen\s+wss?:/);
   assert.match(readme, /sidecar-ctl\.mjs/);
   assert.match(readme, /--uninstall/);
   assert.match(readme, /双开|同时开启|勿.*自动派发|do not enable auto.?dispatch/i);
@@ -1776,7 +1544,9 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
 
   // Zero business module imports & zero private auth/IPC file access
   const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\/|(^|\s)\/\/.*$/gm, '$1');
-  const adapterCode = stripComments(adapterSrc);
+  const stdioPath = path.join(path.dirname(adapterPath), 'codex-stdio.mjs');
+  const adapterCode = stripComments(adapterSrc + fs.readFileSync(stdioPath, 'utf8'));
+  assert.doesNotMatch(adapterCode, /WebSocket|wsFactory|node:net|node:http|GTD_CODEX_APP_SERVER_URL/);
   const forbiddenImportRe =
     /from\s+['"][^'"]*(paths\.mjs|config\.mjs|db\.mjs|operations\.mjs|dispatcher\.mjs|orchestrator\.mjs|channels\/)/;
   assert.equal(forbiddenImportRe.test(adapterCode), false, 'codex-adapter.mjs must not import business modules');
@@ -1805,6 +1575,9 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
   const tokenRe = /(xoxb|xapp|xoxe-1)-[0-9]{6,}/;
   const checkFiles = [
     adapterPath,
+    stdioPath,
+    path.join(PROJECT_ROOT, 'src', 'shared', 'host-delivery.mjs'),
+    path.join(PROJECT_ROOT, 'test', 'helpers', 'codex-stdio.mjs'),
     path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'index.mjs'),
     path.join(PROJECT_ROOT, 'scripts', 'install-local.mjs'),
     path.join(PROJECT_ROOT, 'README.md'),

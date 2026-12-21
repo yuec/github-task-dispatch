@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { executeDispatchTarget } from '../src/shared/dispatcher.mjs';
+import { drainChannelInbox } from '../src/shared/channels/index.mjs';
+import { buildChannelInboxSummary } from '../src/shared/operations.mjs';
+import { refreshHostDeliveries } from '../src/shared/host-delivery.mjs';
+import { codexAdapter, antigravityAdapter, validateHostAdapterContract } from '../src/shared/hosts/index.mjs';
+import { mockCodex } from './helpers/codex-stdio.mjs';
+
+function setup(t, mode) {
+  const cli = mockCodex(t, { mode });
+  const overrides = { GTD_HOST_ID: 'codex', ...cli.env };
+  for (const [key, value] of Object.entries(overrides)) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => old === undefined ? delete process.env[key] : process.env[key] = old);
+  }
+  const db = new DispatchDb(':memory:');
+  t.after(() => db.close());
+  const subscription = {
+    id: 'sub-test', repo: 'acme/app', unit: 'Control', role: 'control', enabled: true,
+    routeMode: 'per-role', conversationId: cli.id, cooldownSec: 0,
+    humanChannel: { enabled: true, provider: 'slack', channelId: 'channel-test' },
+  };
+  const cfg = { dispatchEnabled: true, notifyDesktop: false, subscriptions: [subscription] };
+  const enqueue = (key) => db.enqueueChannelInbox({
+    eventKey: 'ch:' + key, subscriptionId: subscription.id, provider: 'slack',
+    channelId: 'channel-test', messageId: key, prompt: 'prompt ' + key,
+    textPreview: 'message ' + key, matchedReason: 'mention',
+  }).row;
+  const drain = () => drainChannelInbox(db, cfg, {
+    fetchFn: async () => { throw new Error('Unexpected network call'); },
+  });
+  const deliver = (eventKey, force = false, trackOccupancy = false) => executeDispatchTarget(db, cfg, {
+    subscription, target: { ...subscription, status: 'ready' }, force,
+    item: { repo: subscription.repo, number: 7, title: 'test' },
+    promptOverride: 'test', trackOccupancy, eventKey,
+  });
+  return { cli, db, subscription, enqueue, drain, deliver };
+}
+
+test('coalesced channel messages track one queue receipt and reconcile in a single CLI, with no idle polling', async t => {
+  const { cli, db, enqueue, drain, subscription, deliver } = setup(t, 'busy');
+  const first = enqueue('one');
+  const last = enqueue('two');
+  const result = await drain();
+  assert.equal(result.lastDispatchResult.status, 'queued');
+  assert.equal(cli.requests('thread/queue/add').length, 1);
+  const deliveryId = result.lastDispatchResult.deliveryId;
+  assert.equal(db.listPendingDeliveries().length, 1);
+  assert.equal(db.resetChannelInboxForRetry({ id: first.id }), 0);
+  assert.equal((await drain()).launchedCount, 0);
+  assert.equal((await deliver(last.event_key, true)).status, 'already_processed');
+  const summary = buildChannelInboxSummary(db, new Set([subscription.id]));
+  assert.equal(summary.pendingCount, 2);
+  for (const row of [first, last]) {
+    assert.equal(db.getChannelInboxById(row.id).status, 'queued');
+    assert.equal(db.getDispatchByEventKey(row.event_key).delivery_id, deliveryId);
+  }
+  const task = await deliver('other-task');
+  assert.equal(cli.calls.length, 2);
+  cli.configure({
+    turns: [
+      { status: 'completed', items: [{ type: 'userMessage', clientId: deliveryId }] },
+      { status: 'failed', items: [{ type: 'userMessage', clientId: task.deliveryId }] },
+    ],
+  });
+  await refreshHostDeliveries(db, codexAdapter);
+  assert.equal(cli.calls.length, 3);
+  assert.equal(cli.requests('thread/turns/list').length, 3);
+  assert.equal(db.getDispatchByEventKey('other-task').status, 'failed');
+  assert.equal(db.listPendingRetries().length, 0);
+  for (const row of [first, last]) {
+    assert.equal(db.getChannelInboxById(row.id).status, 'sent');
+    assert.equal(db.getDispatchByEventKey(row.event_key).status, 'sent');
+  }
+  assert.deepEqual(db.listPendingDeliveries(), []);
+  await refreshHostDeliveries(db, codexAdapter);
+  assert.equal(cli.calls.length, 3);
+});
+
+test('a live direct turn is watched without querying again, and a late reaction cannot erase its failure', async t => {
+  const { cli, db, enqueue, drain } = setup(t);
+  cli.configure({ delay: 250, terminal: 'failed' });
+  const row = enqueue('direct');
+  const res = await drain();
+  assert.equal(res.lastDispatchResult.status, 'started');
+  assert.equal(db.getChannelInboxById(row.id).status, 'started');
+  await refreshHostDeliveries(db, codexAdapter);
+  assert.equal(cli.calls.length, 1);
+  for (let i = 0; i < 100 && db.getChannelInboxById(row.id).status === 'started'; i++) await delay(20);
+  db.markChannelAckReacted([row.id]);
+  const changed = db.getChannelInboxById(row.id);
+  assert.equal(changed.status, 'failed');
+  assert.match(changed.last_error, /处理失败/);
+  assert.equal(changed.ack_reacted, true);
+  assert.equal(changed.next_retry_at, 0);
+  assert.equal(db.getDispatchByEventKey(row.event_key).status, 'failed');
+  assert.equal((await drain()).launchedCount, 0);
+});
+
+test('ambiguous acknowledgements and missing receipts surface for review without resubmission', async t => {
+  const { cli, db, enqueue, drain, deliver } = setup(t, 'exitLate');
+  const msg = enqueue('ambiguous');
+  assert.equal((await drain()).failedCount, 1);
+  assert.equal(db.getChannelInboxById(msg.id).status, 'unconfirmed');
+  assert.equal(db.resetChannelInboxForRetry({ id: msg.id }), 0);
+  assert.equal((await deliver(msg.event_key, true)).status, 'already_processed');
+  assert.equal(cli.calls.length, 1);
+  cli.configure({ mode: 'busy' });
+  const next = enqueue('lost');
+  const { lastDispatchResult } = await drain();
+  await refreshHostDeliveries(db, codexAdapter, Date.now() + 601_000);
+  const review = db.getChannelInboxById(next.id);
+  assert.equal(review.status, 'unconfirmed');
+  assert.match(review.last_error, /检查原对话/);
+  db.settleDelivery(lastDispatchResult.deliveryId, 'sent', 'late');
+  assert.equal(db.getDispatchByEventKey(next.event_key).status, 'unconfirmed');
+  assert.equal(db.listDueChannelInbox({ nowMs: Date.now() + 999_000 }).length, 0);
+  assert.equal(db.listPendingDeliveries().length, 0);
+  assert.equal(cli.requests('thread/queue/add').length, 1);
+});
+
+test('a failed receipt releases only its slot and an explicit retry uses a fresh ID', async t => {
+  const { db, cli, deliver } = setup(t, 'busy');
+  const initial = await deliver('job', false, true);
+  assert.equal(db.listActiveOccupancy()[0].delivery_id, initial.deliveryId);
+  const turns = [{ status: 'failed', items: [{ type: 'userMessage', clientId: initial.deliveryId }] }];
+  cli.configure({ mode: 'busy', turns });
+  await refreshHostDeliveries(db, codexAdapter);
+  assert.equal(db.listActiveOccupancy().length, 0);
+  const retry = await deliver('job', true, true);
+  assert.equal(retry.status, 'queued');
+  assert.notEqual(retry.deliveryId, initial.deliveryId);
+  const newer = await deliver('other-job', false, true);
+  assert.equal(db.listActiveOccupancy().length, 1);
+  db.settleDelivery(retry.deliveryId, 'failed', 'late failure');
+  assert.equal(db.listActiveOccupancy()[0].delivery_id, newer.deliveryId);
+});
+
+test('receipt support is optional and existing dispatch history migrates in place', async t => {
+  assert.throws(() => validateHostAdapterContract({ ...codexAdapter, checkDeliveries: true }), /checkDeliveries/);
+  await refreshHostDeliveries({ listPendingDeliveries() { assert.fail('unexpected DB poll'); } }, antigravityAdapter);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-migrate-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'db');
+  const old = new DispatchDb(file);
+  old.claimDispatchEvent({ eventKey: 'keep', subscriptionId: 'sub', repo: 'acme/app', number: 1 });
+  old.updateDispatchStatus('keep', 'sent', { detail: 'legacy' });
+  old.conn.exec('DROP INDEX idx_dispatch_receipts; ALTER TABLE dispatch_log DROP COLUMN delivery_id; ALTER TABLE worker_occupancy DROP COLUMN delivery_id');
+  old.close();
+  const migrated = new DispatchDb(file);
+  t.after(() => migrated.close());
+  const row = migrated.getDispatchByEventKey('keep');
+  assert.equal(row.delivery_id, '');
+  assert.equal(row.detail, 'legacy');
+  assert.deepEqual(migrated.listPendingDeliveries(), []);
+});

@@ -1,0 +1,4 @@
+# Registers the native DeepSeek Harness sidebar bundle.
+- insert:
+    - id: github-task-dispatch
+      name: github-task-dispatch

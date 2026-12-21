@@ -1,0 +1,441 @@
+/* Both layouts use the same buttons, portraits, focus order and status text. */
+.gtd-office { container: team / inline-size; }
+.gtd-office-roster, .gtd-office-room {
+  display: flex;
+  flex-wrap: wrap;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+}
+.gtd-office-roster {
+  --seat: 50%;
+  padding: 3px;
+  background: var(--card);
+}
+.gtd-office-station {
+  width: var(--seat);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 5px;
+}
+.gtd-office-desk {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  line-height: 1.35;
+  padding: 2px 4px;
+  justify-content: flex-start;
+  gap: 8px;
+  border-radius: calc(var(--radius) - 2px);
+}
+.gtd-office-desk:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; box-shadow: none; }
+.gtd-office-portrait {
+  position: relative;
+  flex-shrink: 0;
+  width: clamp(41px, 12.5cqi, 52px);
+  aspect-ratio: 1;
+}
+.gtd-office-nameplate {
+  text-align: left;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--foreground);
+}
+.gtd-office-state {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.gtd-office-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted-foreground); }
+.gtd-office-dot[data-state="busy"] { background: #059669; }
+.gtd-office-dot[data-state="unbound"] { background: #d97706; }
+.gtd-office-dot[data-state="disabled"] { background: var(--border); }
+.gtd-office-desk[data-status="busy"] .gtd-office-state { color: #047857; font-weight: 600; }
+.gtd-office-desk[data-status="busy"] .gtd-office-state svg { fill: currentColor; }
+.gtd-office-desk[data-status="unbound"] .gtd-office-state { color: #a15c07; font-weight: 600; }
+.gtd-office-desk[data-status="disabled"] .gtd-office-person { filter: grayscale(1) opacity(.58); }
+.gtd-office-desk[data-status="unbound"] .gtd-office-person { filter: saturate(.45); }
+[data-theme="dark"] .gtd-office-desk[data-status="busy"] .gtd-office-state { color: #6ee7b7; }
+[data-theme="dark"] .gtd-office-desk[data-status="unbound"] .gtd-office-state { color: #fcd34d; }
+
+/* The room is opt-in. Extend only the floor when more desks are revealed. */
+.gtd-office-room {
+  --seat: 33.333%;
+  position: relative;
+  /* A queue in the first row can grow through the shared pool row. */
+  z-index: 2;
+  isolation: isolate;
+  justify-content: center;
+  row-gap: 5px;
+  padding: clamp(30px, 12cqi, 70px) 4px 10px;
+}
+.gtd-office-room::before, .gtd-office-room::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--gtd-office-room) center top / 100% min(75cqi, 420px) no-repeat;
+  opacity: .78;
+}
+.gtd-office-room::after {
+  top: min(74cqi, 418px);
+  background-position: center bottom;
+  background-size: 100% 150%;
+}
+[data-theme="dark"] .gtd-office-room::before,
+[data-theme="dark"] .gtd-office-room::after {
+  filter: brightness(.5) saturate(.7);
+}
+.gtd-office-room .gtd-office-station { padding: 0 3px; }
+.gtd-office-room .gtd-office-desk { padding: 0; flex-direction: column; gap: 0; }
+.gtd-office-room .gtd-office-desk:hover { background: color-mix(in srgb, var(--background) 30%, transparent); }
+.gtd-office-room .gtd-office-portrait { width: clamp(65px, 20cqi, 96px); max-width: 100%; }
+.gtd-office-room .gtd-office-nameplate {
+  margin-top: -2px;
+  min-width: min(80px, 100%);
+  text-align: center;
+  padding: 2px 6px;
+  background: var(--card);
+  border-radius: calc(var(--radius) - 2px);
+  box-shadow: 0 1px 3px #27190335;
+}
+.gtd-office-room .gtd-office-state { justify-content: center; }
+@container team (max-width: 285px) {
+  .gtd-office-room { --seat: 50%; }
+  .gtd-office-roster .gtd-office-desk { flex-direction: column; gap: 2px; }
+  .gtd-office-roster .gtd-office-nameplate { text-align: center; }
+  .gtd-office-roster .gtd-office-state { justify-content: center; }
+}
+@container team (min-width: 480px) {
+  .gtd-office-roster { --seat: 33.333%; }
+}
+@container team (min-width: 640px) {
+  .gtd-office-room { --seat: 25%; }
+  .gtd-office-room[data-seats="6"] { --seat: 33.333%; }
+}
+@container team (min-width: 790px) {
+  .gtd-office-room, .gtd-office-roster { --seat: 16.666%; justify-content: center; }
+}
+.gtd-office-room:is([data-seats="2"],[data-seats="4"]) { --seat: 44%; }
+
+/* The offline build adds whole-portrait GIFs only for motion-enabled desks.
+   Static states and reduced motion use the original 3 x 2 atlas. */
+.gtd-office-person {
+  position: absolute;
+  inset: 0;
+  background: var(--gtd-office-team) var(--frame) / 300% 200% no-repeat;
+}
+.gtd-office-person[data-portrait="0"] { --frame: 0 0; }
+.gtd-office-person[data-portrait="1"] { --frame: 50% 0; }
+.gtd-office-person[data-portrait="2"] { --frame: 100% 0; }
+.gtd-office-person[data-portrait="3"] { --frame: 0 100%; }
+.gtd-office-person[data-portrait="4"] { --frame: 50% 100%; }
+.gtd-office-person[data-portrait="5"] { --frame: 100% 100%; }
+
+@keyframes gtd-boss-work {
+  0%, 50%, 100% { transform: translate(0); }
+  22%, 72% { transform: translate(3%, -2%); }
+}
+.gtd-boss-portrait {
+  position: relative;
+  background: var(--gtd-office-boss) center / contain no-repeat;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gtd-boss-portrait::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: inherit;
+    clip-path: inset(55% 39% 28% 49%);
+    animation: gtd-boss-work 3.8s steps(2) infinite;
+  }
+}
+
+/* Bubbles reserve their own space so long task names cannot cover a desk. */
+.gtd-job-bubble { --ink: #1d4ed8; }
+[data-theme="dark"] .gtd-job-bubble { --ink: #93c5fd; }
+.gtd-desk-bubble {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 46px;
+  padding: 5px 7px;
+  font-size: 11px;
+  line-height: 1.25;
+  font-weight: 500;
+  text-align: left;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--ink) 26%, var(--border));
+  color: var(--ink);
+  background: color-mix(in srgb, var(--primary) 6%, var(--card));
+}
+.gtd-desk-bubble[data-blocked="true"] {
+  --ink: #92400e;
+  background: color-mix(in srgb, #f59e0b 9%, var(--card));
+}
+[data-theme="dark"] .gtd-desk-bubble[data-blocked="true"] { --ink: #fcd34d; }
+.gtd-desk-bubble::after {
+  content: "";
+  position: absolute;
+  bottom: -4px;
+  left: calc(var(--job-shift, 0px) + 23px);
+  width: 7px;
+  height: 7px;
+  background: inherit;
+  border-right: inherit;
+  border-bottom: inherit;
+  transform: rotate(45deg);
+}
+.gtd-office-room .gtd-desk-bubble::after { left: calc(var(--job-shift, 0px) + 50cqi - 4.5px); }
+.gtd-office-room .gtd-job-slot { max-width: 190px; }
+.gtd-office-room .gtd-desk-bubble { box-shadow: 0 1px 3px #27190326; }
+.gtd-desk-step { height: 100%; flex: 1; border-radius: 2px; background: var(--border); }
+.gtd-desk-step[data-step="done"] { background: #10b981; }
+.gtd-desk-step[data-step="active"] { background: var(--primary); }
+.gtd-desk-step[data-step="blocked"] { background: #d97706; }
+.gtd-desk-bubble.gtd-desk-waiting {
+  color: var(--foreground);
+  background: var(--muted);
+  border-color: var(--border);
+}
+.gtd-desk-bubble:hover, .gtd-desk-bubble:focus-within { border-color: var(--ring); }
+.gtd-office-extra, .gtd-pool-queue {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: calc(var(--radius) - 2px);
+  color: var(--foreground);
+  background: var(--muted);
+  border: 1px solid var(--border);
+  padding: 3px 7px;
+  height: auto;
+  max-width: 100%;
+  font-size: 11px;
+}
+
+.gtd-pool-queue {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 6px;
+  min-height: 28px;
+}
+@container team (max-width: 335px) {
+  .gtd-office-room .gtd-desk-bubble { font-size: 10px; padding: 4px; }
+}
+@container team (max-width: 285px) {
+  .gtd-desk-bubble::after { left: calc(var(--job-shift, 0px) + 50cqi - 4.5px); }
+}
+
+/* The bubble grows in place. The small action inside it opens details. */
+.gtd-job-slot {
+  container-type: inline-size;
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  height: 48px;
+  flex-shrink: 0;
+}
+.gtd-job-slot[data-kind="compact"] { height: 24px; }
+.gtd-job-slot[data-kind="pool"] { height: 28px; margin-bottom: 6px; }
+.gtd-job-slot > .gtd-job-bubble {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  min-height: 100%;
+  z-index: 1;
+  max-width: none;
+  width: 100%;
+  scroll-margin-block: 12px;
+}
+.gtd-job-slot > .gtd-job-bubble[data-anchor="top"] { top: 0; bottom: auto; }
+.gtd-job-trigger {
+  display: flex;
+  flex-direction: inherit;
+  align-items: inherit;
+  justify-content: inherit;
+  gap: inherit;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  padding: 0;
+  font: inherit;
+  text-align: inherit;
+  white-space: inherit;
+  color: inherit;
+  background: transparent;
+}
+/* Extend the trigger through the padding, keeping the scroll area and action usable. */
+.gtd-job-trigger::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.gtd-job-trigger:focus-visible { box-shadow: none; }
+.gtd-job-trigger:focus-visible::before { outline: 2px solid var(--ring); }
+.gtd-job-actions {
+  display: grid;
+  grid-template-rows: 0fr;
+  flex: none;
+  width: 100%;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.gtd-job-row {
+  display: flex;
+  align-items: center;
+  min-height: 0;
+  overflow: clip;
+  gap: 6px;
+}
+.gtd-job-row .gtd-job-meta {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.gtd-job-row .gtd-job-open {
+  position: relative;
+  margin-left: auto;
+  flex: none;
+  justify-content: flex-end;
+  min-width: 54px;
+  min-height: 26px;
+  gap: 1px;
+  padding-inline: 8px 2px;
+  color: color-mix(in srgb, var(--ink) 72%, var(--muted-foreground));
+  text-underline-offset: 3px;
+}
+.gtd-job-row .gtd-job-open:is(:hover, :focus-visible) { color: var(--ink); }
+.gtd-job-row .gtd-job-open:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.gtd-job-bubble[data-preview="true"] .gtd-job-actions {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+}
+.gtd-job-bubble[data-preview="true"] .gtd-job-open { pointer-events: auto; }
+@media (pointer: coarse) {
+  .gtd-job-row .gtd-job-open { min-height: 32px; padding-inline: 12px 4px; }
+}
+.gtd-job-head {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  justify-content: space-between;
+  gap: 3px;
+  width: 100%;
+}
+.gtd-job-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 0fr;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  text-align: left;
+  color: var(--muted-foreground);
+}
+.gtd-job-scroll {
+  position: relative;
+  display: block;
+  min-width: 0;
+  min-height: 1lh;
+  overflow: clip;
+  overflow-wrap: anywhere;
+}
+.gtd-job-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gtd-job-more {
+  display: block;
+  opacity: 0;
+  visibility: hidden;
+}
+.gtd-job-head .gtd-job-more { max-width: 0; }
+.gtd-job-bubble[data-preview="true"] .gtd-job-head .gtd-job-more { max-width: 50%; }
+.gtd-job-meta {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.gtd-pool-queue .gtd-job-head { width: auto; max-width: 56%; gap: 5px; }
+.gtd-pool-queue .gtd-job-head > :last-child { flex-shrink: 0; }
+.gtd-office-extra { flex-direction: column; gap: 0; }
+.gtd-office-extra:where([data-preview="false"]) .gtd-job-scroll { min-height: 0; }
+.gtd-job-slot > .gtd-job-bubble[data-preview="true"] {
+  z-index: 5;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 8px 10px;
+  max-height: var(--job-limit);
+  border-color: var(--ring);
+  box-shadow: 0 4px 16px #0f172a24;
+  white-space: normal;
+  text-align: left;
+}
+.gtd-job-bubble[data-preview="true"] .gtd-job-copy {
+  grid-template-rows: 1fr;
+  color: var(--foreground);
+}
+.gtd-job-bubble[data-preview="true"] .gtd-job-scroll {
+  overflow-x: hidden;
+  overflow-y: auto;
+  max-height: calc(var(--job-limit) - 84px);
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.gtd-job-bubble[data-preview="true"] .gtd-job-title { white-space: normal; }
+.gtd-job-bubble[data-preview="true"] .gtd-job-more { opacity: 1; visibility: visible; }
+.gtd-pool-queue[data-preview="false"] .gtd-job-actions { display: none; }
+.gtd-pool-queue[data-preview="true"] .gtd-job-trigger > svg { display: none; }
+.gtd-pool-queue[data-preview="true"] .gtd-job-head { max-width: none; width: 100%; justify-content: flex-start; }
+
+/* The same surface changes bounds. Its tip moves by the opposite amount
+   inside the bubble so it stays above the same desk throughout the motion. */
+@media (prefers-reduced-motion: no-preference) {
+  .gtd-job-bubble {
+    --grow-time: 175ms;
+    --grow-curve: cubic-bezier(.36, 0, .35, 1);
+  }
+  .gtd-job-bubble[data-preview="true"] {
+    --grow-time: 260ms;
+    --grow-curve: cubic-bezier(.2, .05, .18, 1);
+  }
+  .gtd-job-slot > .gtd-job-bubble {
+    transition-property: width, left, padding, gap, box-shadow, font-size, line-height, border-color, z-index;
+    transition-duration: var(--grow-time);
+    transition-timing-function: var(--grow-curve);
+  }
+  .gtd-job-bubble::after { transition: left var(--grow-time) var(--grow-curve); }
+  .gtd-job-open svg { transition: transform .15s ease-out; }
+  .gtd-job-open:is(:hover, :focus-visible) svg { transform: translateX(2px); }
+  .gtd-job-actions {
+    transition: grid-template-rows var(--grow-time) var(--grow-curve), opacity .1s ease, visibility 0s .1s;
+  }
+  /* Avoid a hidden hit target under the pointer as the preview grows. */
+  .gtd-job-bubble[data-preview="true"] .gtd-job-actions { transition-delay: 0s, 80ms, 80ms; }
+  .gtd-job-bubble:focus-within .gtd-job-actions { transition-delay: 0s; }
+  .gtd-job-copy { transition: grid-template-rows var(--grow-time) var(--grow-curve), color .16s ease; }
+  .gtd-job-more { transition: opacity .09s ease-in, max-width var(--grow-time) var(--grow-curve), visibility 0s .09s; }
+  .gtd-job-bubble[data-preview="true"] .gtd-job-more { transition: opacity .14s .07s ease-out, max-width var(--grow-time) var(--grow-curve); }
+}
