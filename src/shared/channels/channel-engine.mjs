@@ -1297,14 +1297,19 @@ export async function drainChannelInbox(
         };
         // The host may already have completed while the assistant status was pending.
         const receipt = dispatchResult?.deliveryId ? db.getDispatchByEventKey(primaryRow.event_key) : null;
-        if (receipt || dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
+        const isUnconfirmed =
+          dispatchResult?.status === 'unconfirmed' ||
+          receipt?.status === 'unconfirmed' ||
+          (dispatchResult?.status === 'already_processed' && dispatchResult?.previousStatus === 'unconfirmed');
+        if (receipt || isUnconfirmed || dispatchResult?.dispatched || dispatchResult?.status === 'already_processed') {
           if (entry.released) return;
-          const inboxStatus = receipt?.status || 'sent';
+          const inboxStatus = receipt?.status || (isUnconfirmed ? 'unconfirmed' : 'sent');
           const needsReview = inboxStatus === 'failed' || inboxStatus === 'unconfirmed';
+          const reviewDetail = receipt?.detail || dispatchResult?.detail || '';
           db.updateChannelInboxStatus(
             claimedIds,
             inboxStatus,
-            { lastError: needsReview ? receipt.detail : '', nextRetryAt: 0 },
+            { lastError: needsReview ? reviewDetail : '', nextRetryAt: 0 },
             finishNowMs
           );
 
@@ -1332,8 +1337,8 @@ export async function drainChannelInbox(
               extra.event_key,
               inboxStatus,
               {
-                deliveryId: receipt?.delivery_id,
-                detail: receipt?.detail || `coalesced into ${primaryRow.event_key}`,
+                deliveryId: receipt?.delivery_id || dispatchResult?.deliveryId,
+                detail: reviewDetail || `coalesced into ${primaryRow.event_key}`,
                 targetConversationId: dispatchResult.conversationId || '',
                 nextRetryAt: 0,
               },
@@ -1342,7 +1347,7 @@ export async function drainChannelInbox(
           }
 
           if (needsReview) {
-            lastDispatchResult = { ...dispatchResult, dispatched: false, status: inboxStatus, detail: receipt.detail };
+            lastDispatchResult = { ...dispatchResult, dispatched: false, status: inboxStatus, detail: reviewDetail };
             failedCount += claimedIds.length;
             await clearAssistantStatus();
             return;

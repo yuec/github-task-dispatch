@@ -7,7 +7,13 @@ import {
   isQuotaOrCapacityError,
   resolveActiveHostAdapter,
 } from './hosts/index.mjs';
-import { DELIVERY_DETAILS, trackHostDelivery } from './host-delivery.mjs';
+import {
+  DELIVERY_DETAILS,
+  classifyDeliveryError,
+  classifyDeliveryResult,
+  formatUnconfirmedDetail,
+  trackHostDelivery,
+} from './host-delivery.mjs';
 import { getRememberedRepoLocalPath } from './workspace.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 
@@ -189,12 +195,17 @@ export async function executeDispatchTarget(
   }
 
   const prevLog = db.getDispatchByEventKey(effectiveEventKey);
-  if (prevLog?.delivery_id && ['queued', 'started', 'unconfirmed'].includes(prevLog.status)) {
+  if (
+    prevLog &&
+    (prevLog.status === 'unconfirmed' ||
+      (prevLog.delivery_id && ['queued', 'started'].includes(prevLog.status)))
+  ) {
     return {
       dispatched: false,
       status: 'already_processed',
+      previousStatus: prevLog.status,
       detail: prevLog.detail,
-      deliveryId: prevLog.delivery_id,
+      deliveryId: prevLog.delivery_id || '',
       conversationId: prevLog.target_conversation_id,
       eventKey: effectiveEventKey,
     };
@@ -441,10 +452,12 @@ export async function executeDispatchTarget(
   // cli-session delivery modes: pool | per-role | ephemeral
   const attempts = [];
   let lastError = '';
+  let lastRetryable = true;
   let sentConvId = target.conversationId || '';
   let usedModel = '';
   let sentDetail = '';
   let delivery;
+  let unconfirmedResult = null;
 
   for (let i = 0; i < modelChain.length; i++) {
     const model = modelChain[i];
@@ -474,25 +487,100 @@ export async function executeDispatchTarget(
 
       const stdout = String(res?.stdout || '').trim();
       const stderr = String(res?.stderr || '').trim();
-      usedModel = model;
-      if (res?.deliveryId && Object.hasOwn(DELIVERY_DETAILS, res.status)) delivery = res;
-      sentDetail = delivery ? DELIVERY_DETAILS[delivery.status] : stdout || stderr || 'sent';
       if (routeMode === 'ephemeral' || target.isEphemeral) {
         const parsedId = String(res?.sessionId || '').trim() || parseNewConversationId(stdout);
         if (parsedId) sentConvId = parsedId;
       }
-      attempts.push({ model, ok: true });
+
+      const classified = classifyDeliveryResult(res, { stdout, stderr });
+      if (classified.outcome === 'unconfirmed') {
+        unconfirmedResult = {
+          model,
+          deliveryId: classified.deliveryId,
+          detail: classified.detail,
+          completion: res?.completion,
+        };
+        attempts.push({ model, ok: false, error: classified.detail });
+        break;
+      }
+
+      usedModel = model;
+      if (classified.hasReceipt || classified.status === 'failed') {
+        delivery = { ...res, status: classified.status, detail: classified.detail };
+      }
+      sentDetail = classified.detail;
+      attempts.push({
+        model,
+        ok: classified.accepted,
+        ...(classified.accepted ? {} : { error: sentDetail }),
+      });
       break;
     } catch (err) {
       const errText = String(err?.stderr || err?.message || err || '').trim();
-      lastError = errText;
+      const errClassification = classifyDeliveryError(err, errText);
+      if (routeMode === 'ephemeral' || target.isEphemeral) {
+        const errConvId = String(err?.sessionId || err?.conversationId || '').trim();
+        if (errConvId) sentConvId = errConvId;
+      }
       attempts.push({ model, ok: false, error: errText });
+
+      if (errClassification.outcome === 'unconfirmed') {
+        unconfirmedResult = {
+          model,
+          deliveryId: String(err?.deliveryId || '').trim(),
+          detail: formatUnconfirmedDetail(err?.detail || errText),
+          completion: err?.completion,
+        };
+        break;
+      }
+
+      lastError = errText;
+      lastRetryable = errClassification.retryable !== false;
       const hasMoreModels = i < modelChain.length - 1;
-      if (hasMoreModels && isQuotaOrCapacityError(errText)) {
+      if (hasMoreModels && errClassification.allowModelFallback) {
         continue;
       }
       break;
     }
+  }
+
+  if (unconfirmedResult) {
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'unconfirmed',
+      {
+        ...(unconfirmedResult.deliveryId ? { deliveryId: unconfirmedResult.deliveryId } : {}),
+        detail: unconfirmedResult.detail,
+        targetConversationId: sentConvId,
+        modelUsed: unconfirmedResult.model,
+        fallbackAttempts: attempts,
+        retryCount: 0,
+        nextRetryAt: 0,
+        promptPreview: prompt,
+      },
+      nowMs
+    );
+    if (unconfirmedResult.deliveryId && unconfirmedResult.completion) {
+      trackHostDelivery(db, {
+        deliveryId: unconfirmedResult.deliveryId,
+        completion: unconfirmedResult.completion,
+      });
+    }
+    return {
+      dispatched: false,
+      status: 'unconfirmed',
+      ...(unconfirmedResult.deliveryId ? { deliveryId: unconfirmedResult.deliveryId } : {}),
+      detail: unconfirmedResult.detail,
+      routeMode,
+      unit,
+      slot,
+      conversationId: sentConvId,
+      modelUsed: unconfirmedResult.model,
+      fallbackAttempts: attempts,
+      retryCount: 0,
+      nextRetryAt: 0,
+      eventKey: effectiveEventKey,
+    };
   }
 
   if (usedModel) {
@@ -518,7 +606,7 @@ export async function executeDispatchTarget(
       effectiveEventKey,
       status,
       {
-        deliveryId: delivery?.deliveryId,
+        ...(delivery?.deliveryId ? { deliveryId: delivery.deliveryId } : {}),
         detail: sentDetail,
         targetConversationId: sentConvId,
         modelUsed: usedModel,
@@ -547,7 +635,8 @@ export async function executeDispatchTarget(
     return {
       dispatched: accepted,
       status,
-      ...(delivery ? { deliveryId: delivery.deliveryId, detail: sentDetail } : {}),
+      ...(delivery?.deliveryId ? { deliveryId: delivery.deliveryId } : {}),
+      ...(delivery ? { detail: sentDetail } : {}),
       routeMode,
       unit,
       slot,
@@ -559,7 +648,7 @@ export async function executeDispatchTarget(
   }
 
   const retryInfo = scheduleFailedDispatchRetry(db, effectiveEventKey, lastError, {
-    retryable: scheduleRetry !== false,
+    retryable: scheduleRetry !== false && lastRetryable,
     targetConversationId: sentConvId,
     fallbackAttempts: attempts,
     nowMs,
