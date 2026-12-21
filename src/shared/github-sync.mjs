@@ -850,3 +850,79 @@ export async function checkFactoryConfigDrift(
 
   return { checked: true, hasUpdate, latestHash, latestSource };
 }
+
+function parseJsonOrHttpOutput(stdout = '') {
+  const text = String(stdout || '');
+  if (/^HTTP\/\d/i.test(text.trimStart())) {
+    return parseGhApiHttpOutput(text).data;
+  }
+  return text.trim() ? JSON.parse(text) : null;
+}
+
+/**
+ * Fetch fresh GitHub issue/PR metadata (including assignees) and comments for claim readback.
+ */
+export async function fetchIssueSnapshot(
+  repo,
+  number,
+  { execFn = execFileAsync, maxCommentPages = 10 } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!slug || !Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid repo or issue number: ${repo}#${number}`);
+  }
+  const { stdout: issueStdout } = await runGh(['api', `/repos/${slug}/issues/${num}`], { execFn });
+  const rawIssue = parseJsonOrHttpOutput(issueStdout);
+
+  let allComments = [];
+  for (let page = 1; page <= maxCommentPages; page += 1) {
+    const { stdout: commentsStdout } = await runGh(
+      ['api', `/repos/${slug}/issues/${num}/comments?per_page=100&page=${page}`],
+      { execFn }
+    );
+    const batch = parseJsonOrHttpOutput(commentsStdout);
+    if (!Array.isArray(batch) || batch.length === 0) break;
+    allComments = allComments.concat(batch);
+    if (batch.length < 100) break;
+  }
+
+  return {
+    rawIssue,
+    events: mapCommentsToEvents(allComments),
+  };
+}
+
+export async function addIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  const logins = (Array.isArray(assignees) ? assignees : [assignees])
+    .map((a) => String(a || '').trim().replace(/^@+/, ''))
+    .filter(Boolean);
+  if (!slug || !Number.isInteger(num) || num <= 0 || logins.length === 0) {
+    return null;
+  }
+  const args = ['api', '-X', 'POST', `/repos/${slug}/issues/${num}/assignees`];
+  for (const login of logins) {
+    args.push('-f', `assignees[]=${login}`);
+  }
+  const { stdout } = await runGh(args, { execFn });
+  return parseJsonOrHttpOutput(stdout);
+}
+
+export async function removeIssueAssignees(repo, number, assignees = [], { execFn = execFileAsync } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  const logins = (Array.isArray(assignees) ? assignees : [assignees])
+    .map((a) => String(a || '').trim().replace(/^@+/, ''))
+    .filter(Boolean);
+  if (!slug || !Number.isInteger(num) || num <= 0 || logins.length === 0) {
+    return null;
+  }
+  const args = ['api', '-X', 'DELETE', `/repos/${slug}/issues/${num}/assignees`];
+  for (const login of logins) {
+    args.push('-f', `assignees[]=${login}`);
+  }
+  const { stdout } = await runGh(args, { execFn });
+  return parseJsonOrHttpOutput(stdout);
+}

@@ -127,6 +127,9 @@ export interface TaskRowProps {
   queuedBusy?: boolean;
   dependencyState?: DependencyState;
   blockedByOpen?: BlockedByRef[];
+  assignees?: string[];
+  territoryMatched?: boolean | null;
+  territoryUnits?: string[];
   compact?: boolean;
   onInspect: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
@@ -150,6 +153,9 @@ export function TaskRow({
   queuedBusy = false,
   dependencyState = 'ready',
   blockedByOpen = [],
+  assignees = [],
+  territoryMatched = null,
+  territoryUnits = [],
   compact = false,
   onInspect,
   onOpenExternalUrl,
@@ -174,6 +180,13 @@ export function TaskRow({
   const stageName = STAGE_LABEL_MAP.get(stage) || '未贴阶段';
   const compactTime = formatCompactTimeAgo(updatedAtMs);
   const resolvedUrl = buildTaskGithubUrl(repo, number, kind, htmlUrl);
+  const assigneeList = Array.isArray(assignees) ? assignees.filter(Boolean) : [];
+  const territoryLabel =
+    territoryMatched === true
+      ? `命中领地${territoryUnits.length > 0 ? ` (${territoryUnits.join(', ')})` : ''}`
+      : territoryMatched === false
+        ? '非本领地'
+        : '';
 
   return (
     <div
@@ -250,6 +263,44 @@ export function TaskRow({
               排队中
             </Badge>
           )}
+
+          {assigneeList.length > 0 ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant={
+                    territoryMatched === true
+                      ? 'info'
+                      : territoryMatched === false
+                        ? 'secondary'
+                        : 'outline'
+                  }
+                  className="px-1.5 py-0 font-mono text-[10px]"
+                >
+                  @{assigneeList[0]}
+                  {assigneeList.length > 1 ? `+${assigneeList.length - 1}` : ''}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                Assignee: {assigneeList.map((a) => `@${a}`).join(', ')}
+                {territoryLabel ? ` | ${territoryLabel}` : ''}
+              </TooltipContent>
+            </Tooltip>
+          ) : territoryMatched !== null && territoryMatched !== undefined ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant={territoryMatched ? 'info' : 'secondary'}
+                  className="px-1.5 py-0 text-[10px]"
+                >
+                  {territoryMatched ? '未指派 | 命中领地' : '未指派 | 非本领地'}
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                未指派 Assignee{territoryLabel ? ` | ${territoryLabel}` : ''}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
 
           {hasHumanOverride && (
             <Tooltip>

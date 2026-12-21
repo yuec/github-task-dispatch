@@ -15,6 +15,7 @@ import type {
 import {
   resolveRepoAgentStates,
   resolveRepoSyncSummary,
+  resolveTaskTerritoryStatus,
 } from '@/lib/status';
 import {
   cn,
@@ -183,6 +184,7 @@ export function TasksView({
     (c: {
       stage?: string;
       labels?: string[];
+      assignees?: string[];
       hasHumanOverride?: boolean;
       isBlocked?: boolean;
     }) => {
@@ -228,6 +230,7 @@ export function TasksView({
       stage: string;
       priority: string;
       labels?: string[];
+      assignees?: string[];
       hasHumanOverride?: boolean;
       isBlocked?: boolean;
       hasLeases?: boolean;
@@ -247,7 +250,7 @@ export function TasksView({
 
       const q = query.trim().toLowerCase();
       if (q) {
-        const hay = `#${c.number} ${c.title} ${c.stage} ${c.priority} ${(c.labels || []).join(' ')}`.toLowerCase();
+        const hay = `#${c.number} ${c.title} ${c.stage} ${c.priority} ${(c.labels || []).join(' ')} ${(c.assignees || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -275,7 +278,7 @@ export function TasksView({
         if (simpleSeg === 'blocked' ? !isBlockedTask(t) : simpleSeg !== 'all' && t.kind !== simpleSeg) return false;
       }
       if (q) {
-        const hay = `#${t.number} ${t.title} ${t.stage} ${t.priority} ${t.labels.join(' ')}`.toLowerCase();
+        const hay = `#${t.number} ${t.title} ${t.stage} ${t.priority} ${t.labels.join(' ')} ${(t.assignees || []).join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -379,27 +382,33 @@ export function TasksView({
     </Tooltip>
   );
 
-  const renderTaskRow = (t: TaskItem) => (
-    <TaskRow
-      key={`${t.repo}#${t.number}`}
-      repo={t.repo}
-      number={t.number}
-      kind={t.kind}
-      title={t.title}
-      stage={t.stage}
-      priority={t.priority}
-      htmlUrl={t.html_url}
-      updatedAtMs={t.updated_at_ms}
-      hasHumanOverride={t.has_human_override}
-      activeLeases={t.active_leases}
-      isBestOf2={t.is_best_of_2}
-      hasWinner={t.has_winner}
-      dependencyState={t.dependencyState}
-      blockedByOpen={t.blockedByOpen}
-      onInspect={() => onInspectTask(t)}
-      onOpenExternalUrl={onOpenExternalUrl}
-    />
-  );
+  const renderTaskRow = (t: TaskItem) => {
+    const territory = resolveTaskTerritoryStatus(t, subscriptions);
+    return (
+      <TaskRow
+        key={`${t.repo}#${t.number}`}
+        repo={t.repo}
+        number={t.number}
+        kind={t.kind}
+        title={t.title}
+        stage={t.stage}
+        priority={t.priority}
+        htmlUrl={t.html_url}
+        updatedAtMs={t.updated_at_ms}
+        hasHumanOverride={t.has_human_override}
+        activeLeases={t.active_leases}
+        isBestOf2={t.is_best_of_2}
+        hasWinner={t.has_winner}
+        dependencyState={t.dependencyState}
+        blockedByOpen={t.blockedByOpen}
+        assignees={t.assignees}
+        territoryMatched={territory.matched}
+        territoryUnits={territory.matchedUnits}
+        onInspect={() => onInspectTask(t)}
+        onOpenExternalUrl={onOpenExternalUrl}
+      />
+    );
+  };
 
   return (
     <div className="flex min-w-0 flex-col">

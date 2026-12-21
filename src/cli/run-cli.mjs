@@ -84,6 +84,8 @@ const BOOLEAN_FLAGS = new Set([
   'dispatch-enabled',
   'notify-desktop',
   'match-all-open',
+  'unassigned-only',
+  'claim-readback',
   'help',
 ]);
 
@@ -97,6 +99,7 @@ const REPEATABLE_FLAGS = new Set([
   'all-labels',
   'any-labels',
   'exclude-labels',
+  'assignees',
 ]);
 
 const COMMAND_HELP = {
@@ -162,12 +165,12 @@ const COMMAND_HELP = {
   ].join('\n'),
   'role': [
     'role commands:',
-    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> ...] [--no-sync-labels]',
+    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> --assignees <a,b> --unassigned-only ...] [--no-sync-labels]',
     '  role remove --sub <subscriptionId>',
   ].join('\n'),
   'task': [
     'task commands:',
-    '  task list [--repo <r>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--query <q>] [--limit <n>]',
+    '  task list [--repo <r>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--assignee <login>] [--query <q>] [--limit <n>]',
     '  task read --repo <owner/repo> --number <n> [--refresh]',
     '  task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]',
     '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--dry-run]',
@@ -671,10 +674,14 @@ export async function runCli(
       const allLabels = getCsvArray(flags, 'all-labels');
       const anyLabels = getCsvArray(flags, 'any-labels');
       const excludeLabels = getCsvArray(flags, 'exclude-labels');
+      const assignees = getCsvArray(flags, 'assignees');
       const hasRules =
         allLabels !== undefined ||
         anyLabels !== undefined ||
         excludeLabels !== undefined ||
+        assignees !== undefined ||
+        flags['unassigned-only'] !== undefined ||
+        flags['claim-readback'] !== undefined ||
         flags['match-all-open'] !== undefined;
       const mergedRules = hasRules
         ? {
@@ -682,6 +689,13 @@ export async function runCli(
             ...(allLabels !== undefined ? { allLabels } : {}),
             ...(anyLabels !== undefined ? { anyLabels } : {}),
             ...(excludeLabels !== undefined ? { excludeLabels } : {}),
+            ...(assignees !== undefined ? { assignees } : {}),
+            ...(flags['unassigned-only'] !== undefined
+              ? { unassignedOnly: Boolean(flags['unassigned-only']) }
+              : {}),
+            ...(flags['claim-readback'] !== undefined
+              ? { claimReadback: Boolean(flags['claim-readback']) }
+              : {}),
             ...(flags['match-all-open'] !== undefined
               ? { matchAllOpen: Boolean(flags['match-all-open']) }
               : {}),
@@ -756,6 +770,7 @@ export async function runCli(
         priority: getStrFlag(flags, 'priority') || '',
         state: getStrFlag(flags, 'state') || 'open',
         kind: getStrFlag(flags, 'kind') || '',
+        assignee: getStrFlag(flags, 'assignee') || '',
         query: getStrFlag(flags, 'query') || '',
         limit: getNumFlag(flags, 'limit') || 100,
       });

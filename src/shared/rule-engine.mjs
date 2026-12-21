@@ -5,7 +5,63 @@ import {
 } from './factory-protocol.mjs';
 
 /**
- * Evaluate compound label + kind matcher for a subscription against an item.
+ * Extract deduplicated, lowercase GitHub assignee logins from an item.
+ */
+export function normalizeItemAssignees(item) {
+  let raw = item?.assignees;
+  if (raw === undefined && typeof item?.assignees_json === 'string') {
+    try {
+      raw = JSON.parse(item.assignees_json);
+    } catch {
+      raw = [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    const login = String(typeof entry === 'string' ? entry : entry?.login || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
+    if (!login || seen.has(login)) continue;
+    seen.add(login);
+    out.push(login);
+  }
+  return out;
+}
+
+/**
+ * Evaluate optional territory sharding filter (`rules.assignees` and `rules.unassignedOnly`).
+ * Union semantics when both are set: matches unassigned items OR items intersecting `rules.assignees`.
+ */
+export function matchesAssigneeRule(item, rules = {}) {
+  const rawAssignees = Array.isArray(rules?.assignees) ? rules.assignees : [];
+  const assignees = [];
+  const seen = new Set();
+  for (const a of rawAssignees) {
+    const clean = String(a || '').trim().replace(/^@+/, '').toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    assignees.push(clean);
+  }
+  const unassignedOnly = Boolean(rules?.unassignedOnly);
+  if (assignees.length === 0 && !unassignedOnly) {
+    return true;
+  }
+  const itemAssignees = normalizeItemAssignees(item);
+  if (itemAssignees.length === 0) {
+    return unassignedOnly;
+  }
+  if (assignees.length === 0) {
+    return false;
+  }
+  const allowed = new Set(assignees);
+  return itemAssignees.some((login) => allowed.has(login));
+}
+
+/**
+ * Evaluate compound label + kind + assignee territory matcher for a subscription against an item.
  */
 export function matchesLabelCompoundRule(item, rules = {}) {
   if (!item || item.state !== 'open') {
@@ -17,6 +73,10 @@ export function matchesLabelCompoundRule(item, rules = {}) {
     : ['issue'];
   const kind = item.kind === 'pr' ? 'pr' : 'issue';
   if (!itemKinds.includes(kind)) {
+    return false;
+  }
+
+  if (!matchesAssigneeRule(item, rules)) {
     return false;
   }
 
@@ -150,6 +210,8 @@ export function evaluateEventTriggers(
     : ['issue'];
   const kind = item.kind === 'pr' ? 'pr' : 'issue';
   if (!itemKinds.includes(kind)) return [];
+
+  if (!matchesAssigneeRule(item, subscription.rules)) return [];
 
   const labels = new Set(normalizeLabels(item.labels ?? item.labels_json));
   for (const ex of subscription.rules?.excludeLabels || []) {

@@ -86,6 +86,7 @@ export const DISPATCH_STATUS_META: Record<string, { label: string; variant: Badg
   notified: { label: '已通知', variant: 'secondary' },
   cooldown: { label: '冷却中', variant: 'secondary' },
   skipped: { label: '已跳过', variant: 'secondary' },
+  claim_backoff: { label: '认领退让', variant: 'warning' },
 };
 
 export function getDispatchStatusMeta(status: string): { label: string; variant: BadgeVariant } {
@@ -738,6 +739,83 @@ export function buildTaskGithubUrl(
   return '';
 }
 
+export function normalizeAssigneesFrontend(raw: unknown): string[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of list) {
+    const login = String(typeof entry === 'string' ? entry : (entry as { login?: string })?.login || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase();
+    if (!login || seen.has(login)) continue;
+    seen.add(login);
+    out.push(login);
+  }
+  return out;
+}
+
+export function hasTerritoryFilterFrontend(
+  rules: Partial<SubscriptionRulesConfig> | null | undefined
+): boolean {
+  if (!rules) return false;
+  return (Array.isArray(rules.assignees) && rules.assignees.length > 0) || Boolean(rules.unassignedOnly);
+}
+
+export function matchesAssigneeRuleFrontend(
+  item: (Partial<TaskItem> & { assignees_json?: unknown }) | null | undefined,
+  rules: Partial<SubscriptionRulesConfig> = {}
+): boolean {
+  const assignees = normalizeAssigneesFrontend(rules.assignees);
+  const unassignedOnly = Boolean(rules.unassignedOnly);
+  if (assignees.length === 0 && !unassignedOnly) {
+    return true;
+  }
+  const itemAssignees = normalizeAssigneesFrontend(item?.assignees ?? item?.assignees_json);
+  if (itemAssignees.length === 0) {
+    return unassignedOnly;
+  }
+  if (assignees.length === 0) {
+    return false;
+  }
+  const allowed = new Set(assignees);
+  return itemAssignees.some((login) => allowed.has(login));
+}
+
+export interface TaskTerritoryStatus {
+  shardingActive: boolean;
+  matched: boolean | null;
+  matchedUnits: string[];
+}
+
+export function resolveTaskTerritoryStatus(
+  item: (Partial<TaskItem> & { assignees_json?: unknown }) | null | undefined,
+  subscriptions: SubscriptionConfig[] = []
+): TaskTerritoryStatus {
+  const shardedSubs = (subscriptions || []).filter(
+    (s) => s && s.enabled !== false && hasTerritoryFilterFrontend(s.rules)
+  );
+  if (shardedSubs.length === 0) {
+    return { shardingActive: false, matched: null, matchedUnits: [] };
+  }
+  const matchedSubs = shardedSubs.filter((s) => matchesAssigneeRuleFrontend(item, s.rules));
+  return {
+    shardingActive: true,
+    matched: matchedSubs.length > 0,
+    matchedUnits: matchedSubs.map((s) => s.name || s.unit),
+  };
+}
+
 function matchesLabelCompoundRuleFrontend(
   item: Partial<TaskItem> | null | undefined,
   rules: Partial<SubscriptionRulesConfig> = {}
@@ -748,6 +826,8 @@ function matchesLabelCompoundRuleFrontend(
     Array.isArray(rules.itemKinds) && rules.itemKinds.length > 0 ? rules.itemKinds : ['issue'];
   const kind = item.kind === 'pr' ? 'pr' : 'issue';
   if (!itemKinds.includes(kind)) return false;
+
+  if (!matchesAssigneeRuleFrontend(item, rules)) return false;
 
   const labels = normalizeItemLabels(item.labels);
   const labelSet = new Set(labels);
@@ -895,6 +975,7 @@ export function resolveRepoAgentStates({
       htmlUrl: item?.html_url || '',
       stage,
       priority,
+      assignees: Array.isArray(item?.assignees) ? item.assignees : [],
       slot: String(occ.slot || 'default'),
       unit: String(occ.unit || ''),
       memberId: String(occ.member_id || ''),
@@ -1055,6 +1136,7 @@ export function resolveRepoAgentStates({
           stage,
           priority,
           priorityRank,
+          assignees: Array.isArray(item.assignees) ? item.assignees : [],
           queuedBusy,
           updatedAtMs: Number(item.updated_at_ms || 0),
           dependencyState: item.dependencyState || 'ready',

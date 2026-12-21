@@ -26,6 +26,9 @@ export interface SubscriptionRulesConfig {
   respectLeases: boolean;
   bestOf2Enabled: boolean;
   bestOf2Slots: string[];
+  assignees?: string[];
+  unassignedOnly?: boolean;
+  claimReadback?: boolean;
 }
 
 export interface HumanChannelConfig {
@@ -311,6 +314,7 @@ export interface TaskItem {
   author_login: string;
   html_url: string;
   labels: string[];
+  assignees?: string[];
   stage: string;
   priority: string;
   priority_rank: number;
@@ -573,6 +577,7 @@ export interface AgentActiveTask {
   htmlUrl: string;
   stage: string;
   priority: string;
+  assignees?: string[];
   slot: string;
   unit?: string;
   memberId?: string;
@@ -598,6 +603,7 @@ export interface AgentPendingTask {
   stage: string;
   priority: string;
   priorityRank: number;
+  assignees?: string[];
   queuedBusy: boolean;
   updatedAtMs: number;
   dependencyState?: DependencyState;

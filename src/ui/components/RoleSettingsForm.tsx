@@ -75,6 +75,9 @@ export function RoleSettingsForm({
   const [wakeAgentIdsDraft, setWakeAgentIdsDraft] = React.useState(() =>
     (sub.rules?.wakeAgentIds || []).join(', ')
   );
+  const [assigneesDraft, setAssigneesDraft] = React.useState(() =>
+    (sub.rules?.assignees || []).join(', ')
+  );
   const [memberCapsDrafts, setMemberCapsDrafts] = React.useState<Record<string, string>>(() =>
     Object.fromEntries(
       (sub.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
@@ -117,6 +120,7 @@ export function RoleSettingsForm({
       setAnyLabelsDraft((cloned.rules?.anyLabels || []).join(', '));
       setExcludeLabelsDraft((cloned.rules?.excludeLabels || []).join(', '));
       setWakeAgentIdsDraft((cloned.rules?.wakeAgentIds || []).join(', '));
+      setAssigneesDraft((cloned.rules?.assignees || []).join(', '));
       setMemberCapsDrafts(
         Object.fromEntries(
           (cloned.poolMembers || []).map((m) => [m.memberId, (m.capabilities || []).join(', ')])
@@ -263,6 +267,8 @@ export function RoleSettingsForm({
         anyLabels: splitCsv(anyLabelsDraft),
         excludeLabels: splitCsv(excludeLabelsDraft),
         wakeAgentIds: splitCsv(wakeAgentIdsDraft),
+        assignees: splitCsv(assigneesDraft).map((s) => s.replace(/^@+/, '').toLowerCase()),
+        unassignedOnly: Boolean(form.rules.unassignedOnly),
       },
       poolMembers: form.poolMembers.map((m) => {
         const latestMember = latestMembersById.get(m.memberId);
@@ -590,6 +596,47 @@ export function RoleSettingsForm({
               }
               className="font-mono"
             />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label htmlFor={`${formId}-assignees`}>负责 Assignee (领地分片)</Label>
+            <Input
+              id={`${formId}-assignees`}
+              value={assigneesDraft}
+              onChange={(e) => setAssigneesDraft(e.target.value)}
+              onBlur={() =>
+                setForm((prev) => ({
+                  ...prev,
+                  rules: {
+                    ...prev.rules,
+                    assignees: splitCsv(assigneesDraft).map((s) => s.replace(/^@+/, '').toLowerCase()),
+                  },
+                }))
+              }
+              placeholder="alice, bob (留空表示不按 Assignee 分片)"
+              className="font-mono"
+            />
+          </div>
+          <div className="flex items-end pb-1.5">
+            <Label
+              htmlFor={`${formId}-unassigned-only`}
+              className="inline-flex cursor-pointer items-center gap-1.5 font-normal"
+            >
+              <Checkbox
+                id={`${formId}-unassigned-only`}
+                aria-label="包含未指派任务 (unassignedOnly)"
+                checked={Boolean(form.rules.unassignedOnly)}
+                onCheckedChange={(checked) =>
+                  setForm({
+                    ...form,
+                    rules: { ...form.rules, unassignedOnly: Boolean(checked) },
+                  })
+                }
+              />
+              <span>包含未指派任务 (unassignedOnly)</span>
+            </Label>
           </div>
         </div>
 
