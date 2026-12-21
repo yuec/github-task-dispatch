@@ -63,6 +63,7 @@ function createWsServer() {
     res.end();
   });
   server.on('upgrade', (req, socket) => {
+    socket.on('error', () => {});
     const key = req.headers['sec-websocket-key'];
     if (!key) {
       socket.destroy();
