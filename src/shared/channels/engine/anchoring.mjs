@@ -1,0 +1,230 @@
+import { normalizeRepoSlug } from '../../config.mjs';
+
+const PR_LINKED_ISSUE_BODY_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)/gi;
+const PR_LINKED_ISSUE_TITLE_RE = /\(#(\d+)\)/g;
+
+/**
+ * Delete the persisted task-to-thread anchor row when the target Slack thread is missing.
+ */
+export function deleteTaskChannelThreadRow(db, { repo, number, subscriptionId }) {
+  if (!db) return;
+  if (typeof db.deleteTaskChannelThread === 'function') {
+    db.deleteTaskChannelThread({ repo, number, subscriptionId });
+    return;
+  }
+  try {
+    db.conn
+      ?.prepare('DELETE FROM task_channel_threads WHERE repo = ? AND number = ? AND subscription_id = ?')
+      .run(String(repo || '').trim(), Number(number), String(subscriptionId || '').trim());
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+/**
+ * Extract issue numbers referenced by a PR body or title.
+ */
+export function extractLinkedIssueNumbers(item) {
+  if (!item || item.kind !== 'pr') {
+    return [];
+  }
+  const selfNum = Number(item.number || 0);
+  const seen = new Set();
+  const out = [];
+
+  const pushMatch = (rawNum) => {
+    const num = Number(rawNum);
+    if (!Number.isSafeInteger(num) || num <= 0 || num === selfNum || seen.has(num)) {
+      return;
+    }
+    seen.add(num);
+    out.push(num);
+  };
+
+  const body = String(item.body || '');
+  for (const match of body.matchAll(PR_LINKED_ISSUE_BODY_RE)) {
+    pushMatch(match[1]);
+  }
+
+  if (out.length === 0) {
+    const title = String(item.title || '');
+    for (const match of title.matchAll(PR_LINKED_ISSUE_TITLE_RE)) {
+      pushMatch(match[1]);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Resolve the anchored Control channel thread for an Issue or PR, inheriting from linked Issues.
+ */
+export function resolveTaskThreadAnchor(
+  db,
+  { item = null, repo = '', number = 0, subscriptionId = '', provider = '', channelId = '' } = {}
+) {
+  const cleanRepo =
+    normalizeRepoSlug(repo || item?.repo || '') || String(repo || item?.repo || '').trim();
+  const num = Number(number || item?.number || 0);
+  if (!db || typeof db.getTaskChannelThread !== 'function' || !cleanRepo || !Number.isFinite(num) || num <= 0) {
+    return null;
+  }
+
+  const ownAnchor = db.getTaskChannelThread({
+    repo: cleanRepo,
+    number: num,
+    subscriptionId,
+    provider,
+    channelId,
+  });
+  if (ownAnchor?.thread_id) {
+    return {
+      ...ownAnchor,
+      inherited: false,
+      inheritedFromNumber: null,
+    };
+  }
+
+  const resolvedItem =
+    item && (!item.number || Number(item.number) === num)
+      ? item
+      : typeof db.getRepoItem === 'function'
+        ? db.getRepoItem(cleanRepo, num)
+        : null;
+  if (resolvedItem?.kind !== 'pr') {
+    return null;
+  }
+
+  const linkedNumbers = extractLinkedIssueNumbers({
+    ...resolvedItem,
+    number: Number(resolvedItem.number || num),
+  });
+  for (const linkedNum of linkedNumbers) {
+    const parentAnchor = db.getTaskChannelThread({
+      repo: cleanRepo,
+      number: linkedNum,
+      subscriptionId,
+      provider,
+      channelId,
+    });
+    if (parentAnchor?.thread_id) {
+      return {
+        ...parentAnchor,
+        inherited: true,
+        inheritedFromNumber: linkedNum,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Look up the task item anchored to a given channel thread, if any.
+ */
+export function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, channelId, threadId }) {
+  const cleanThread = String(threadId || '').trim();
+  if (!db || !cleanThread || typeof db.getTaskByChannelThread !== 'function') {
+    return null;
+  }
+  const anchor = db.getTaskByChannelThread({
+    subscriptionId,
+    provider: providerId,
+    channelId,
+    threadId: cleanThread,
+  });
+  if (!anchor) return null;
+  const item =
+    typeof db.getRepoItem === 'function' ? db.getRepoItem(anchor.repo, anchor.number) : null;
+  return {
+    repo: anchor.repo,
+    number: anchor.number,
+    title: item?.title || '',
+    stage: item?.stage || '',
+    html_url: item?.html_url || '',
+    threadId: anchor.thread_id || cleanThread,
+  };
+}
+
+/**
+ * Resolve pending file-upload thread anchors once polled messages arrive with their Slack file IDs.
+ */
+export function reconcilePendingThreadAnchors(db, { subscriptionId, providerId, channelId, messages = [] }) {
+  if (
+    !db ||
+    typeof db.getKv !== 'function' ||
+    typeof db.setKv !== 'function' ||
+    typeof db.upsertTaskChannelThread !== 'function' ||
+    !Array.isArray(messages) ||
+    messages.length === 0
+  ) {
+    return 0;
+  }
+  const raw = db.getKv('pending_thread_anchors', []);
+  if (!Array.isArray(raw) || raw.length === 0) return 0;
+
+  const byFileId = new Map();
+  for (const m of messages) {
+    if (!m?.messageId || !Array.isArray(m.attachments)) continue;
+    for (const att of m.attachments) {
+      const fid = String(att?.id || '').trim();
+      if (fid) {
+        byFileId.set(fid, m);
+      }
+    }
+  }
+  if (byFileId.size === 0) return 0;
+
+  const now = Date.now();
+  const maxAgeMs = 7 * 24 * 3600 * 1000;
+  let resolvedCount = 0;
+  let changed = false;
+  const remaining = [];
+
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') {
+      changed = true;
+      continue;
+    }
+    if (entry.createdAt && now - Number(entry.createdAt) > maxAgeMs) {
+      changed = true;
+      continue;
+    }
+    const matchesScope =
+      entry.subscriptionId === subscriptionId &&
+      entry.provider === providerId &&
+      (!channelId || !entry.channelId || entry.channelId === channelId);
+    if (matchesScope) {
+      let matchedMsg = null;
+      for (const fid of Array.isArray(entry.fileIds) ? entry.fileIds : []) {
+        const hit = byFileId.get(String(fid || '').trim());
+        if (hit) {
+          matchedMsg = hit;
+          break;
+        }
+      }
+      if (matchedMsg) {
+        const resolvedThread = String(matchedMsg.threadId || matchedMsg.messageId || '').trim();
+        if (resolvedThread && Number(entry.number) > 0 && entry.repo) {
+          db.upsertTaskChannelThread({
+            repo: entry.repo,
+            number: Number(entry.number),
+            subscriptionId: entry.subscriptionId,
+            provider: entry.provider,
+            channelId: matchedMsg.channelId || entry.channelId || channelId,
+            threadId: resolvedThread,
+          });
+          resolvedCount += 1;
+          changed = true;
+          continue;
+        }
+      }
+    }
+    remaining.push(entry);
+  }
+
+  if (changed) {
+    db.setKv('pending_thread_anchors', remaining.length > 0 ? remaining : null, now);
+  }
+  return resolvedCount;
+}
