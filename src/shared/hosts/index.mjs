@@ -11,11 +11,13 @@ registerHostAdapter(opencodeAdapter);
 
 export { antigravityAdapter, codexAdapter, deepseekHarnessAdapter, opencodeAdapter };
 export {
+  DEFAULT_HOST_ID,
   HOST_CAPABILITY_ENUMS,
   HostAdapterRegistry,
   REQUIRED_BASE_METHODS,
   getDefaultHostRegistry,
   getHostAdapter,
+  getHostAdapters,
   listHostAdapters,
   registerHostAdapter,
   resolveActiveHostAdapter,

@@ -47,7 +47,7 @@ import {
   syncSingleTask,
 } from './github-sync.mjs';
 import { runTickOnce } from './orchestrator.mjs';
-import { resolveActiveHostAdapter } from './hosts/index.mjs';
+import { getHostAdapters, resolveActiveHostAdapter } from './hosts/index.mjs';
 import { getConfigPath, getToolchainStatus } from './paths.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import {
@@ -185,6 +185,18 @@ export function normalizeHostAdapter(raw) {
   return val;
 }
 
+function listConversationEnvCandidates() {
+  const vars = new Set();
+  for (const adapter of getHostAdapters()) {
+    const envVar = String(adapter.getConversationEnvVar?.() || '').trim();
+    if (envVar) vars.add(envVar);
+  }
+  vars.add('CLAUDE_CODE_SESSION_ID');
+  vars.add('GTD_CONVERSATION_ID');
+  vars.add('MCP_CONVERSATION_ID');
+  return Array.from(vars);
+}
+
 export function detectHostConversationFromEnv(env = process.env) {
   const source = env && typeof env === 'object' ? env : {};
   let activeHost = null;
@@ -203,15 +215,24 @@ export function detectHostConversationFromEnv(env = process.env) {
       };
     }
   }
+  for (const adapter of getHostAdapters()) {
+    if (activeHost && adapter.id === activeHost.id) continue;
+    const adapterConvId = normalizeConversationId(adapter.detectSessionId(source) || '');
+    if (adapterConvId) {
+      return {
+        conversationId: adapterConvId,
+        host: adapter.id,
+        envVar: adapter.getConversationEnvVar(),
+      };
+    }
+  }
   const fallbackHost = normalizeHostAdapter(source.GTD_HOST || '') || 'mcp';
-  const candidates = [
-    ['ANTIGRAVITY_CONVERSATION_ID', 'antigravity'],
+  const fallbackCandidates = [
     ['CLAUDE_CODE_SESSION_ID', 'claude-code'],
-    ['CODEX_THREAD_ID', 'codex'],
     ['GTD_CONVERSATION_ID', fallbackHost],
     ['MCP_CONVERSATION_ID', fallbackHost],
   ];
-  for (const [envVar, host] of candidates) {
+  for (const [envVar, host] of fallbackCandidates) {
     const conversationId = normalizeConversationId(source[envVar] || '');
     if (conversationId) {
       return { conversationId, host, envVar };
@@ -1427,7 +1448,7 @@ export async function opBindConversation(
   const convId = mode === 'ephemeral' ? '' : normalizeConversationId(conversationId || '');
   if (mode !== 'ephemeral' && !convId) {
     throw new Error(
-      'Could not detect conversationId from host environment (ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / GTD_CONVERSATION_ID); pass --conversation explicitly or use --mode ephemeral.'
+      `Could not detect conversationId from host environment (${listConversationEnvCandidates().join(' / ')}); pass --conversation explicitly or use --mode ephemeral.`
     );
   }
   const targetConfigPath = configPath || getConfigPath();
@@ -1535,7 +1556,7 @@ export async function opIdentifyWindow(
   const convId = normalizeConversationId(conversationId || '');
   if (!convId) {
     throw new Error(
-      'Could not detect conversationId from host environment (ANTIGRAVITY_CONVERSATION_ID / CLAUDE_CODE_SESSION_ID / CODEX_THREAD_ID / GTD_CONVERSATION_ID); pass --conversation explicitly.'
+      `Could not detect conversationId from host environment (${listConversationEnvCandidates().join(' / ')}); pass --conversation explicitly.`
     );
   }
   const now = Date.now();

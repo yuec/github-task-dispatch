@@ -372,6 +372,11 @@ test('src/shared/hosts registry statically registers antigravity, ignores legacy
   assert.equal(typeof hosts.listHostAdapters, 'function');
   assert.equal(typeof hosts.resolveActiveHostAdapter, 'function');
 
+  assert.equal(registryMod.DEFAULT_HOST_ID, 'antigravity');
+  assert.equal(hosts.DEFAULT_HOST_ID, 'antigravity');
+  assert.equal(typeof hosts.getHostAdapters, 'function');
+  assert.ok(hosts.getHostAdapters().some((h) => h.id === 'antigravity'));
+
   // Default & explicit antigravity
   const defaultAdapter = hosts.resolveActiveHostAdapter({});
   assert.equal(defaultAdapter.id, 'antigravity');
@@ -445,6 +450,7 @@ test('all built-in host adapters satisfy the unified capability contract', async
 test('runtime host orchestration branches on capabilities instead of concrete host IDs', () => {
   const runtimeFiles = [
     'src/server/mcp-server.mjs',
+    'src/server/managed-sidecar.mjs',
     'src/server/codex-sidecar.mjs',
     'src/shared/paths.mjs',
     'src/shared/operations.mjs',
@@ -1643,6 +1649,48 @@ test('operations.mjs preserves multi-host env detection and opStatus returns hos
     else process.env.GITHUB_TASK_DISPATCH_GH_BIN = prevGh;
     cleanup();
   }
+
+  // Dynamic adapter registration drives both detectHostConversationFromEnv and error hints
+  const hostsMod = await import('../src/shared/hosts/index.mjs');
+  const opsMod = await import('../src/shared/operations.mjs');
+  const customAdapter = makeFakeAdapter({
+    id: 'dyn-host',
+    detectSessionId: (env = {}) => String(env.DYN_HOST_CONV_ID || '').trim(),
+    getConversationEnvVar: () => 'DYN_HOST_CONV_ID',
+  });
+  const defaultReg = hostsMod.getDefaultHostRegistry();
+  hostsMod.registerHostAdapter(customAdapter, defaultReg);
+  try {
+    assert.deepEqual(
+      detectHostConversationFromEnv({ DYN_HOST_CONV_ID: 'dyn-conv-42' }),
+      { conversationId: 'dyn-conv-42', host: 'dyn-host', envVar: 'DYN_HOST_CONV_ID' }
+    );
+    const { db: errDb, cleanup: errCleanup } = createTempDb();
+    try {
+      await assert.rejects(
+        () => opsMod.opIdentifyWindow(errDb, { conversationId: '' }),
+        /DYN_HOST_CONV_ID/
+      );
+      await assert.rejects(
+        () => opsMod.opBindConversation(errDb, normalizeConfig({ repos: [], subscriptions: [] }), { subscriptionId: 'sub-1' }),
+        /DYN_HOST_CONV_ID/
+      );
+    } finally {
+      errCleanup();
+    }
+  } finally {
+    defaultReg.adapters.delete('dyn-host');
+  }
+});
+
+test('managed-sidecar.mjs hosts watchManagedSidecar and codex-sidecar.mjs keeps compat re-exports', async () => {
+  const managed = await import('../src/server/managed-sidecar.mjs');
+  const compat = await import('../src/server/codex-sidecar.mjs');
+  assert.equal(typeof managed.watchManagedSidecar, 'function');
+  assert.equal(typeof managed.SIDECAR_BOOT_MS, 'number');
+  assert.equal(compat.watchManagedSidecar, managed.watchManagedSidecar);
+  assert.equal(compat.watchCodexSidecar, managed.watchManagedSidecar);
+  assert.equal(compat.SIDECAR_BOOT_MS, managed.SIDECAR_BOOT_MS);
 });
 
 test('factory-init.mjs injects cliCommand into playbooks instead of hardcoding ~/.gemini path', () => {
@@ -1750,6 +1798,27 @@ test('mcp-server.mjs exposes 5 tools <= 30 chars, hostInfo/hostRuntime, and pres
       await c.close();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  }
+
+  // Non-default active host still infers host from registered adapters' _meta extractors
+  const metaCrossDir = makeTempDir('gtd-mcp-crossmeta-');
+  const metaCrossClient = startMcpStdioClient({
+    dataDir: metaCrossDir,
+    extraEnv: { GTD_HOST_ID: 'codex' },
+  });
+  try {
+    await metaCrossClient.init();
+    const res = await metaCrossClient.rpc(2, 'tools/call', {
+      name: 'window_handshake',
+      arguments: { action: 'identify', nonce: 'nonce_cross_meta' },
+      _meta: { 'com.google.antigravity/conversationId': 'conv-cross-meta-1' },
+    });
+    assert.equal(res.result?.structuredContent?.ok, true);
+    assert.equal(res.result?.structuredContent?.host, 'antigravity');
+    assert.equal(res.result?.structuredContent?.identitySource, 'meta');
+  } finally {
+    await metaCrossClient.close();
+    fs.rmSync(metaCrossDir, { recursive: true, force: true });
   }
 
   // Unknown GTD_HOST_ID exits non-zero / refuses to start silently
@@ -1921,7 +1990,7 @@ test('UI components prioritize hostRuntime, gate cli-session options on pull-onl
   assert.ok(t1.includes('可用'), `Expected RepoSwitcher to render found=true status, got: ${t1}`);
   m1.unmount();
 
-  // 9b. RepoSwitcher falls back to legacy agentapi when hostRuntime is absent
+  // 9b. RepoSwitcher falls back to neutral host-runtime placeholder when hostRuntime is absent
   const legacyState = makeRepoSwitcherState();
   const m2 = await harness.mount(
     (props) => ui.createElement(ui.RepoSwitcher, props),
@@ -1936,7 +2005,9 @@ test('UI components prioritize hostRuntime, gate cli-session options on pull-onl
     { ui }
   );
   const t2 = m2.textOf();
-  assert.ok(t2.includes('agentapi'));
+  assert.ok(t2.includes('host-runtime'), `Expected neutral host-runtime fallback label, got: ${t2}`);
+  assert.equal(t2.includes('agentapi'), false, `RepoSwitcher must not fall back to agentapi, got: ${t2}`);
+  assert.equal(t2.includes('antigravity'), false, `RepoSwitcher must not fall back to antigravity, got: ${t2}`);
   assert.ok(t2.includes('可用'));
   m2.unmount();
 
@@ -2084,6 +2155,18 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     false,
     'mcp-server.mjs must not import src/shared/antigravity.mjs directly'
   );
+  assert.equal(
+    /from\s+['"]\.\/codex-sidecar\.mjs['"]/.test(mcpSrc),
+    false,
+    'mcp-server.mjs must import ./managed-sidecar.mjs instead of ./codex-sidecar.mjs'
+  );
+  const zRecordCalls = Array.from(mcpSrc.matchAll(/z\.record\(/g)).map((m) =>
+    mcpSrc.slice(m.index, m.index + 40)
+  );
+  assert.ok(zRecordCalls.length >= 5, `Expected at least 5 z.record calls in mcp-server.mjs, got ${zRecordCalls.length}`);
+  for (const call of zRecordCalls) {
+    assert.match(call, /^z\.record\(z\.string\(\),\s*z\./, `z.record must use two-argument form: ${call}`);
+  }
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(

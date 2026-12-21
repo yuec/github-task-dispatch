@@ -25,6 +25,7 @@ export const REQUIRED_BASE_METHODS = Object.freeze([
 ]);
 
 const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export const DEFAULT_HOST_ID = 'antigravity';
 
 /**
  * Validate a HostAdapter object against the orthogonal capability contract.
@@ -130,11 +131,15 @@ export class HostAdapterRegistry {
     }));
   }
 
+  listAdapters() {
+    return Array.from(this.adapters.values());
+  }
+
   resolveActive(env = process.env) {
     const source = env && typeof env === 'object' ? env : {};
     const rawHostId = source.GTD_HOST_ID;
     const trimmed = rawHostId === undefined || rawHostId === null ? '' : String(rawHostId).trim();
-    const targetId = trimmed ? trimmed.toLowerCase() : 'antigravity';
+    const targetId = trimmed ? trimmed.toLowerCase() : DEFAULT_HOST_ID;
     const registered = Array.from(this.adapters.keys());
 
     if (!HOST_ID_RE.test(targetId) || !this.adapters.has(targetId)) {
@@ -163,6 +168,10 @@ export function getHostAdapter(hostId, registry = defaultRegistry) {
 
 export function listHostAdapters(registry = defaultRegistry) {
   return registry.listMeta();
+}
+
+export function getHostAdapters(registry = defaultRegistry) {
+  return registry.listAdapters();
 }
 
 export function resolveActiveHostAdapter(env = process.env, registry = defaultRegistry) {
