@@ -221,6 +221,10 @@ test('ephemeral route creates new conversation via agentapi new-conversation and
     });
 
     assert.equal(capturedCmd[0], 'new-conversation');
+    const sepIdx = capturedCmd.indexOf('--');
+    assert.ok(sepIdx >= 1, 'Expected -- end-of-flags separator before prompt');
+    assert.equal(sepIdx, capturedCmd.length - 2);
+    assert.equal(capturedCmd[sepIdx + 1].startsWith('---\n'), true);
     assert.equal(res.status, 'sent');
     assert.equal(res.conversationId, '11111111-2222-3333-4444-555555555555');
     assert.equal(
@@ -230,6 +234,20 @@ test('ephemeral route creates new conversation via agentapi new-conversation and
   } finally {
     cleanup();
   }
+});
+
+test('antigravityAdapter terminates flags with -- before YAML frontmatter prompts in createSession and sendMessage', async () => {
+  const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
+  const calls = [];
+  const execFn = async (_bin, args) => {
+    calls.push(args);
+    return { stdout: JSON.stringify({ conversationId: 'conv-frontmatter-1' }), stderr: '' };
+  };
+  const prompt = '---\ngtd: task | to: Worker-A\n---\nHandle #99';
+  await antigravityAdapter.createSession({ prompt, model: 'pro', title: 'Issue 99', execFn });
+  await antigravityAdapter.sendMessage({ conversationId: 'conv-1', prompt, model: 'pro', execFn });
+  assert.deepEqual(calls[0], ['new-conversation', '--model=pro', '--title=Issue 99', '--', prompt]);
+  assert.deepEqual(calls[1], ['send-message', '--as-user', '--model=pro', '--', 'conv-1', prompt]);
 });
 
 test('prompt builder injects playbookPath, branch hint, human-override alert, and trailing ref without U+00B7', () => {

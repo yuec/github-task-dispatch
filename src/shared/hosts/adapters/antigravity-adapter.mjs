@@ -155,6 +155,7 @@ export const antigravityAdapter = Object.freeze({
       'new-conversation',
       ...modelFlags,
       ...(title ? [`--title=${title}`] : []),
+      '--',
       prompt,
     ];
     const res = await execHostCli(bin, args, { timeoutMs, execFn });
@@ -178,7 +179,7 @@ export const antigravityAdapter = Object.freeze({
     }
     const bin = this.getRuntimeStatus({ env }).bin;
     const modelFlags = model && model !== 'inherit' ? [`--model=${model}`] : [];
-    const args = ['send-message', '--as-user', ...modelFlags, conversationId, prompt];
+    const args = ['send-message', '--as-user', ...modelFlags, '--', conversationId, prompt];
     const res = await execHostCli(bin, args, { timeoutMs, execFn });
     return {
       stdout: res.stdout,
