@@ -1,10 +1,20 @@
-import { normalizeRepoSlug } from '../config.mjs';
+import { createDefaultConfig, loadConfig, normalizeGithubAccountId, normalizeRepoSlug } from '../config.mjs';
 import { attachDependencyStateToTasks } from '../dag.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
 import { extractItemSignals } from '../factory-protocol.mjs';
+import { createSanitizedGithubError, resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../github-sync.mjs';
 import { runTickOnce } from '../orchestrator.mjs';
+import { getConfigPath } from '../paths.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
+
+function loadConfigBestEffort(configPath = '') {
+  try {
+    return loadConfig(configPath || getConfigPath());
+  } catch {
+    return createDefaultConfig();
+  }
+}
 
 export async function performManualTrigger(
   db,
@@ -96,14 +106,25 @@ export function opListTasks(
   return { count: items.length, tasks: items };
 }
 
-export async function opReadTask(db, { repo, number, refresh = false }) {
+export async function opReadTask(
+  db,
+  { repo, number, refresh = false, cfg = null, configPath = '', secretsPath = '', execFn = null } = {}
+) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   if (!slug || !Number.isFinite(num) || num <= 0) {
     throw new Error('Valid --repo and --number are required');
   }
   if (refresh) {
-    await syncSingleTask(db, slug, num);
+    const effectiveCfg = cfg || loadConfigBestEffort(configPath);
+    const scoped = resolveScopedGithubAccountStrict(effectiveCfg, { repo: slug });
+    await syncSingleTask(db, slug, num, {
+      cfg: effectiveCfg,
+      configPath,
+      secretsPath,
+      ...(scoped?.id ? { accountId: scoped.id } : {}),
+      ...(execFn ? { execFn } : {}),
+    });
   }
   const rawItem = db.getRepoItem(slug, num);
   if (!rawItem) {
@@ -166,7 +187,22 @@ export function opReleaseSlot(
   return { released };
 }
 
-export async function opReplyTask(db, { repo, number, body, dryRun = false }) {
+export async function opReplyTask(
+  db,
+  {
+    repo,
+    number,
+    body,
+    dryRun = false,
+    subscriptionId = '',
+    memberId = '',
+    accountId = '',
+    cfg = null,
+    configPath = '',
+    secretsPath = '',
+    execFn = null,
+  }
+) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   const text = String(body || '').trim();
@@ -176,18 +212,65 @@ export async function opReplyTask(db, { repo, number, body, dryRun = false }) {
   if (!text) {
     throw new Error('Comment body cannot be empty');
   }
-  if (dryRun) {
-    return { dryRun: true, repo: slug, number: num, body: text };
+  const effectiveCfg = cfg || loadConfigBestEffort(configPath);
+  const explicitAccountId = normalizeGithubAccountId(accountId);
+  let resolvedAccount = null;
+  if (explicitAccountId) {
+    resolvedAccount =
+      (effectiveCfg.githubAccounts || []).find((a) => a && a.id === explicitAccountId) || null;
+    if (!resolvedAccount) {
+      throw createSanitizedGithubError(
+        `配置的 GitHub 账号 "${explicitAccountId}" 不存在或已删除`,
+        { code: 'github_account_auth_failed', accountId: explicitAccountId }
+      );
+    }
+  } else {
+    resolvedAccount = resolveScopedGithubAccountStrict(effectiveCfg, {
+      repo: slug,
+      subscription: subscriptionId || null,
+      member: memberId || null,
+    });
   }
-  const comment = await postGitHubComment(slug, num, text);
-  await syncSingleTask(db, slug, num);
-  return { posted: true, id: comment.id, html_url: comment.html_url };
+  if (dryRun) {
+    return {
+      dryRun: true,
+      repo: slug,
+      number: num,
+      body: text,
+      ...(resolvedAccount
+        ? { accountId: resolvedAccount.id, expectedLogin: resolvedAccount.login || '' }
+        : {}),
+    };
+  }
+  const authOpts = {
+    cfg: effectiveCfg,
+    configPath,
+    secretsPath,
+    ...(resolvedAccount?.id ? { accountId: resolvedAccount.id } : {}),
+    ...(execFn ? { execFn } : {}),
+  };
+  const comment = await postGitHubComment(slug, num, text, authOpts);
+  const actualAuthor = String(comment?.user?.login || '').trim().replace(/^@+/, '');
+  const expectedLogin = String(resolvedAccount?.login || '').trim().replace(/^@+/, '');
+  if (expectedLogin && actualAuthor && actualAuthor.toLowerCase() !== expectedLogin.toLowerCase()) {
+    throw createSanitizedGithubError(
+      `github_identity_mismatch: task reply author @${actualAuthor} != expected @${expectedLogin}`,
+      { code: 'github_identity_mismatch', accountId: resolvedAccount?.id || '' }
+    );
+  }
+  await syncSingleTask(db, slug, num, authOpts);
+  return {
+    posted: true,
+    id: comment.id,
+    html_url: comment.html_url,
+    ...(resolvedAccount ? { accountId: resolvedAccount.id, authorLogin: actualAuthor || expectedLogin } : {}),
+  };
 }
 
 export async function opSyncNow(
   db,
   cfg,
-  { repo = '', forceFull = false, evaluateOnly = false } = {}
+  { repo = '', forceFull = false, evaluateOnly = false, secretsPath = '', execFn = null } = {}
 ) {
   const rawRepo = String(repo || '').trim();
   if (rawRepo) {
@@ -197,10 +280,15 @@ export async function opSyncNow(
     }
     const targetRepo = cfg.repos.find((r) => r.repo === slug);
     if (!targetRepo) throw new Error(`Repo not configured: ${slug}`);
-    return syncRepo(db, targetRepo, { forceFull: Boolean(forceFull) });
+    return syncRepo(db, targetRepo, {
+      forceFull: Boolean(forceFull),
+      cfg,
+      secretsPath,
+      ...(execFn ? { execFn } : {}),
+    });
   }
   if (evaluateOnly) {
-    return runTickOnce(db, cfg, { skipSync: true });
+    return runTickOnce(db, cfg, { skipSync: true, secretsPath, ...(execFn ? { execFn } : {}) });
   }
-  return runTickOnce(db, cfg);
+  return runTickOnce(db, cfg, { secretsPath, ...(execFn ? { execFn } : {}) });
 }

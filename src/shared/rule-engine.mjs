@@ -225,7 +225,11 @@ export function evaluateEventTriggers(
     (subscription.rules?.watchMentions || []).map((s) => String(s).toLowerCase())
   );
   const allowSelfWakeMarkers = subscription.rules?.allowSelfWakeMarkers !== false;
-  const selfLower = String(selfLogin || '').trim().toLowerCase();
+  const selfLoginSet = new Set(
+    (Array.isArray(selfLogin) ? selfLogin : [selfLogin])
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
   const myUnitLower = String(subscription.unit || '').trim().toLowerCase();
 
   const triggers = [];
@@ -234,7 +238,7 @@ export function evaluateEventTriggers(
     const body = String(ev?.body || '');
     if (!body) continue;
     const authorLower = String(ev?.author_login || '').trim().toLowerCase();
-    const isSelfAuthor = Boolean(selfLower && authorLower === selfLower);
+    const isSelfAuthor = Boolean(authorLower && selfLoginSet.has(authorLower));
 
     // 1. Explicit HTML wake markers
     const markers = parseWakeMarkers(body);

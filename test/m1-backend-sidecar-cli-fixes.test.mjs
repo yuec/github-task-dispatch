@@ -27,6 +27,8 @@ import {
 import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
 import {
   checkFactoryConfigDrift,
+  getGhAuthCacheEntry,
+  setGhAuthCacheEntry,
   syncItemDetails,
   syncRepo,
 } from '../src/shared/github-sync.mjs';
@@ -354,7 +356,7 @@ test('P0-7: deleteSubscriptionData and replaceExisting preset/init purge dispatc
       labels: [],
       updated_at_ms: 1000,
     });
-    env.db.setKv('gh_auth_cache', { ok: true, login: 'alice', checkedAt: Date.now() });
+    setGhAuthCacheEntry(env.db, '', { ok: true, login: 'alice', checkedAt: Date.now() });
 
     const execCalls = [];
     const execFn = async () => {
@@ -1090,7 +1092,7 @@ test('P1-20g & P2-9 & P2-10: CLI validation, repo localPath memory, gh auth fall
     await runCli(['repo', 'upsert', '--repo', 'acme/r1', '--local-path', validRepoDir]);
     assert.equal(getRememberedRepoLocalPath(env.db, 'acme/r1'), validRepoDir);
 
-    // P1-20g: opApplyPreset falls back to checkGhAuth when gh_auth_cache is empty
+    // P1-20g: opApplyPreset falls back to checkGhAuth when gh_auth_cache_by_account is empty
     const presetRes = await opApplyPreset(env.db, loadConfig(env.cfgPath), {
       repo: 'acme/r1',
       preset: 'factory-v3',
@@ -1098,7 +1100,7 @@ test('P1-20g & P2-9 & P2-10: CLI validation, repo localPath memory, gh auth fall
       execFn: async () => ({ stdout: JSON.stringify({ login: 'octocat', name: 'Octo' }), stderr: '' }),
     });
     assert.equal(presetRes.subscriptions.length, 5);
-    assert.equal(env.db.getKv('gh_auth_cache', null)?.login, 'octocat');
+    assert.equal(getGhAuthCacheEntry(env.db)?.login, 'octocat');
 
     // P2-9: invalid --repo slug rejected in opListTasks and opReleaseSlot; empty filter rejected in opReleaseSlot
     assert.throws(() => opListTasks(env.db, { repo: 'not-a-slug' }), /Invalid repository slug/);

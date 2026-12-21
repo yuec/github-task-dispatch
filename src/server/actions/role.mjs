@@ -11,6 +11,7 @@ import {
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { applyRepoPreset } from '../../shared/factory-init.mjs';
+import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { listRepoLabels } from '../../shared/github-sync.mjs';
 import {
   ensureSubscriptionLabelsSynced,
@@ -37,7 +38,7 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
       const db = getSharedDb();
       const cfg = loadConfig();
       const slug = normalizeRepoSlug(args.repo);
-      const authLogin = await resolveAuthLogin(db);
+      const authLogin = await resolveAuthLogin(db, { cfg, repo: slug });
       const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, { extra });
       const { res, prevSubIds } = await withConfigLock(async () => {
         const currentCfg = loadConfig();
@@ -94,7 +95,9 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
       let labelSyncWarning = '';
       if (args?.syncMissingLabels !== false && subscription?.repo) {
         try {
-          const res = await ensureSubscriptionLabelsSynced(subscription.repo, subscription);
+          const res = await ensureSubscriptionLabelsSynced(subscription.repo, subscription, {
+            cfg: saved,
+          });
           if (!res?.skipped) {
             labelSyncResult = res;
           }
@@ -125,7 +128,12 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
         throw new Error(`Invalid repository slug: ${args.repo}`);
       }
       try {
-        const labels = await listRepoLabels(slug);
+        const cfg = loadConfig();
+        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+        const labels = await listRepoLabels(slug, {
+          cfg,
+          ...(scoped?.id ? { accountId: scoped.id } : {}),
+        });
         return jsonToolResponse({ repo: slug, labels, error: '' });
       } catch (err) {
         return jsonToolResponse({

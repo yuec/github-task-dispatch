@@ -7,6 +7,7 @@ import {
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { attachDependencyStateToTasks } from '../shared/dag.mjs';
+import { getGhAuthCacheEntry } from '../shared/github-sync.mjs';
 import {
   buildChannelRuntimeSnapshot,
   buildHostInfo,
@@ -166,7 +167,9 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     });
     db.reapExpiredOccupancy(nowMs);
     const sidecar = sidecarWatch.health(db, cfg, getSidecarHealth(db, { cfg }));
-    const auth = db.getKv('gh_auth_cache', null) || { ok: false, login: '', error: '' };
+    const auth = getGhAuthCacheEntry(db) || { ok: false, login: '', error: '' };
+    const githubAccountsAuth = db.getKv('gh_auth_cache_by_account', {}) || {};
+    const identityMismatches = db.getKv('github_identity_mismatches', {}) || {};
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
     const rawTasks = configuredRepos.size
       ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
@@ -284,6 +287,8 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       sidecarPause: readSidecarPauseState(db),
       unconfirmedDeliveries: readUnconfirmedDeliveries(db),
       auth,
+      githubAccountsAuth,
+      identityMismatches,
       hostInfo: buildHostInfo(hostAdapter),
       toolchain: getToolchainStatus(),
       syncStates,

@@ -9,8 +9,10 @@ import {
   buildIsolatedGhEnv,
   createSanitizedGithubError,
   extractGithubEnvCredentials,
+  normalizeScopedGithubAuthError,
   redactGithubSecrets,
   resolveGithubAccountEnv,
+  resolveScopedGithubAccountStrict,
   sanitizeGithubErrorMessage,
 } from './github-accounts.mjs';
 import { getConfigPath, resolveGhBin } from './paths.mjs';
@@ -108,6 +110,24 @@ function pickGhAuthOpts(opts = {}) {
     ...(opts.configPath ? { configPath: opts.configPath } : {}),
     ...(opts.secretsPath ? { secretsPath: opts.secretsPath } : {}),
   };
+}
+
+function resolveAuthOptsFromScope(ghOpts = {}, { repo = null, subscription = null, member = null } = {}) {
+  const base = pickGhAuthOpts(ghOpts);
+  if (base.resolvedEnv || base.accountId) {
+    return base;
+  }
+  if (base.cfg) {
+    const scoped = resolveScopedGithubAccountStrict(base.cfg, { repo, subscription, member });
+    if (scoped?.id) {
+      return { ...base, accountId: scoped.id };
+    }
+    return base;
+  }
+  if (repo && typeof repo === 'object' && String(repo.githubAccountId || '').trim()) {
+    return { ...base, accountId: String(repo.githubAccountId).trim() };
+  }
+  return base;
 }
 
 export async function runGh(
@@ -346,7 +366,7 @@ async function ghApiWithEtag(endpoint, etag = '', { execFn = execFileAsync, ...g
     args.push('-H', `If-None-Match: ${etag}`);
   }
   try {
-    const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+    const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts) });
     return parseGhApiHttpOutput(stdout);
   } catch (err) {
     const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
@@ -490,7 +510,7 @@ export async function fetchIssueBlockedBy(
       res = await ghApiWithEtag(
         `/repos/${repo}/issues/${num}/dependencies/blocked_by?per_page=100&page=${page}`,
         '',
-        { execFn, ...pickGhAuthOpts(ghOpts) }
+        { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo }) }
       );
     } catch (err) {
       if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
@@ -536,7 +556,7 @@ export async function syncIssueDependencies(
   number,
   { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo }) });
   if (!res.ok) {
     console.warn(`[github-sync] ${repo}#${number}: ${res.warning}`);
     return res;
@@ -551,7 +571,7 @@ export async function syncItemDetails(
   rawItem,
   { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false, ...ghOpts } = {}
 ) {
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
   const commentsRes = await ghApiWithEtag(
@@ -639,12 +659,13 @@ export async function syncRepo(
   repoConfig,
   { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false, skipDetails = false, ...ghOpts } = {}
 ) {
-  const authOpts = pickGhAuthOpts(ghOpts);
   const repo = repoConfig.repo;
   const syncState = db.getRepoSyncState(repo);
   const etagToSend = forceFull ? '' : syncState.etag || '';
+  let authOpts = pickGhAuthOpts(ghOpts);
 
   try {
+    authOpts = resolveAuthOptsFromScope(ghOpts, { repo: repoConfig });
     const res = await ghApiWithEtag(
       `/repos/${repo}/issues?state=open&per_page=100&sort=updated&direction=desc`,
       etagToSend,
@@ -806,6 +827,9 @@ export async function syncRepo(
             await syncSingleTask(db, repo, item.number, { nowMs, execFn, ...authOpts });
             detailFetched++;
           } catch (err) {
+            if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+              throw err;
+            }
             const errMsg = String(err?.stderr || err?.message || err || 'unknown error').trim();
             console.warn(
               `[github-sync] ${repo}#${item.number}: failed to refresh task details during reconciliation, keeping local open state: ${errMsg}`
@@ -842,18 +866,30 @@ export async function syncRepo(
       ...(reconcileWarning ? { reconcileWarning } : {}),
     };
   } catch (err) {
-    const errMsg = String(err?.stderr || err?.message || err || 'GitHub sync failed').trim();
+    const isAuthErr =
+      err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND';
+    const normalizedErr = isAuthErr ? normalizeScopedGithubAuthError(err, authOpts.accountId) : err;
+    const errMsg = String(normalizedErr?.stderr || normalizedErr?.message || normalizedErr || 'GitHub sync failed').trim();
+    const transient = isAuthErr ? false : isTransientGhError(errMsg);
     db.upsertRepoSyncState(
       repo,
       {
         last_poll_at: nowMs,
         last_error: errMsg,
-        last_error_transient: isTransientGhError(errMsg),
+        last_error_transient: transient,
         last_auth_login: authLogin || syncState.last_auth_login,
       },
       nowMs
     );
-    return { repo, error: errMsg, transient: isTransientGhError(errMsg) };
+    return {
+      repo,
+      error: errMsg,
+      transient,
+      ...(isAuthErr ? { code: 'github_account_auth_failed' } : {}),
+      ...(normalizedErr?.accountId || authOpts?.accountId
+        ? { accountId: normalizedErr?.accountId || authOpts?.accountId }
+        : {}),
+    };
   }
 }
 
@@ -863,7 +899,7 @@ export async function syncSingleTask(
   number,
   { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
   const { stdout } = await runGh([`api`, `/repos/${repo}/issues/${Number(number)}`], { execFn, ...authOpts });
   const raw = JSON.parse(stdout);
   const res = await syncItemDetails(db, repo, raw, {
@@ -888,9 +924,10 @@ export async function postGitHubComment(repo, number, body, { execFn = execFileA
   if (!cleanBody) {
     throw new Error('Comment body cannot be empty');
   }
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
   const { stdout } = await runGh(
     ['api', '-X', 'POST', `/repos/${repo}/issues/${Number(number)}/comments`, '-f', `body=${cleanBody}`],
-    { execFn, ...pickGhAuthOpts(ghOpts) }
+    { execFn, ...authOpts }
   );
   return JSON.parse(stdout);
 }
@@ -900,10 +937,11 @@ export async function fetchRemoteFactoryConfig(
   factoryConfigPath = 'factory/config.json',
   { execFn = execFileAsync, ...ghOpts } = {}
 ) {
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
   try {
     const { stdout } = await runGh(
       ['api', `/repos/${repo}/contents/${factoryConfigPath}`, '-H', 'Accept: application/vnd.github.raw'],
-      { execFn, ...pickGhAuthOpts(ghOpts) }
+      { execFn, ...authOpts }
     );
     return JSON.parse(stdout);
   } catch (err) {
@@ -925,7 +963,7 @@ export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync, 
     `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`,
     execFn,
     25_000,
-    pickGhAuthOpts(ghOpts)
+    resolveAuthOptsFromScope(ghOpts)
   );
   if (!Array.isArray(raw)) return [];
   return raw.map((r) => ({
@@ -944,7 +982,7 @@ export async function listRepoLabels(repo, { execFn = execFileAsync, ...ghOpts }
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: slug });
   const byLower = new Map();
   for (let page = 1; page <= 5; page++) {
     const { stdout } = await runGh(
@@ -979,10 +1017,11 @@ export async function fetchRemoteFactoryConfigMeta(
 ) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) return null;
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: slug });
   try {
     const { stdout } = await runGh(
       ['api', `/repos/${slug}/contents/${factoryConfigPath}`],
-      { execFn, timeout: 15_000, ...pickGhAuthOpts(ghOpts) }
+      { execFn, timeout: 15_000, ...authOpts }
     );
     const data = JSON.parse(stdout);
     const sha = String(data?.sha || '').trim();
@@ -1007,7 +1046,7 @@ export async function fetchRemoteFactoryConfigMeta(
 export async function checkFactoryConfigDrift(
   db,
   repoConfig,
-  { nowMs = Date.now(), execFn = execFileAsync, remoteCheckIntervalMs = 5 * 60_000 } = {}
+  { nowMs = Date.now(), execFn = execFileAsync, remoteCheckIntervalMs = 5 * 60_000, ...ghOpts } = {}
 ) {
   const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
   if (!db || !slug) {
@@ -1022,6 +1061,7 @@ export async function checkFactoryConfigDrift(
   const factoryRel = String(repoConfig?.factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
   const localPath = String(repoConfig?.localPath || '').trim();
   const localFile = localPath ? path.join(path.resolve(localPath), factoryRel) : '';
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: repoConfig });
 
   let checked = false;
   let latestHash = String(entry.latestHash || entry.lastImportedHash || '').trim();
@@ -1043,10 +1083,10 @@ export async function checkFactoryConfigDrift(
   } else if (nowMs - Number(entry.lastCheckedAt || 0) >= remoteCheckIntervalMs) {
     checked = true;
     try {
-      const meta = await fetchRemoteFactoryConfigMeta(slug, factoryRel, { execFn });
+      const meta = await fetchRemoteFactoryConfigMeta(slug, factoryRel, { execFn, ...authOpts });
       if (meta?.sha) {
         if (meta.sha !== lastCheckedRemoteSha || !latestHash) {
-          const remoteJson = await fetchRemoteFactoryConfig(slug, factoryRel, { execFn });
+          const remoteJson = await fetchRemoteFactoryConfig(slug, factoryRel, { execFn, ...authOpts });
           const hash = computeFactoryConfigHash(remoteJson);
           if (hash) {
             latestHash = hash;
@@ -1113,7 +1153,7 @@ export async function fetchIssueSnapshot(
   if (!slug || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid repo or issue number: ${repo}#${number}`);
   }
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: slug });
   const { stdout: issueStdout } = await runGh(['api', `/repos/${slug}/issues/${num}`], { execFn, ...authOpts });
   const rawIssue = parseJsonOrHttpOutput(issueStdout);
 
@@ -1148,7 +1188,7 @@ export async function addIssueAssignees(repo, number, assignees = [], { execFn =
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo: slug }) });
   return parseJsonOrHttpOutput(stdout);
 }
 
@@ -1165,6 +1205,51 @@ export async function removeIssueAssignees(repo, number, assignees = [], { execF
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo: slug }) });
   return parseJsonOrHttpOutput(stdout);
+}
+
+/**
+ * Add and/or remove labels on a GitHub issue/PR using the scoped account.
+ */
+export async function updateGithubItemLabels(
+  repo,
+  number,
+  { addLabels = [], removeLabels = [], execFn = execFileAsync, ...ghOpts } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!slug || !Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid repo or issue number: ${repo}#${number}`);
+  }
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: slug });
+  const toAdd = Array.from(new Set((Array.isArray(addLabels) ? addLabels : []).map((l) => String(l || '').trim()).filter(Boolean)));
+  const toRemove = Array.from(new Set((Array.isArray(removeLabels) ? removeLabels : []).map((l) => String(l || '').trim()).filter(Boolean)));
+
+  if (toAdd.length > 0) {
+    const args = ['api', '-X', 'POST', `/repos/${slug}/issues/${num}/labels`];
+    for (const label of toAdd) {
+      args.push('-f', `labels[]=${label}`);
+    }
+    await runGh(args, { execFn, ...authOpts });
+  }
+
+  for (const label of toRemove) {
+    try {
+      await runGh(
+        ['api', '-X', 'DELETE', `/repos/${slug}/issues/${num}/labels/${encodeURIComponent(label)}`],
+        { execFn, ...authOpts }
+      );
+    } catch (err) {
+      if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+        throw err;
+      }
+      const msg = String(err?.stderr || err?.message || err || '');
+      if (!/\b404\b|Label does not exist|Not Found/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+
+  return { ok: true, repo: slug, number: num, added: toAdd, removed: toRemove };
 }

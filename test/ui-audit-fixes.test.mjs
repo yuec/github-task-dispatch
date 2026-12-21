@@ -15,6 +15,7 @@ import {
   upsertChannelAccount,
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { getGhAuthCacheEntry } from '../src/shared/github-sync.mjs';
 import { getRememberedRepoLocalPath } from '../src/shared/workspace.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -544,7 +545,7 @@ test('M1: ui_save_repo validates localPath, clears on empty string, preserves fi
   }
 });
 
-test('M1: ui_check_health executes gh auth check, refreshes gh_auth_cache, returns sidecar/auth/state, and preserves 4 MCP tools & 3 prod deps', async () => {
+test('M1: ui_check_health executes gh auth check, refreshes gh_auth_cache_by_account, returns sidecar/auth/state, and preserves 5 MCP tools & 3 prod deps', async () => {
   const env = makeTempEnv('gtd-m1-health-');
   let client = null;
   try {
@@ -608,7 +609,7 @@ process.stdout.write('{}');
     assert.equal(okPayload.state.auth.login, 'octocat');
 
     const db1 = new DispatchDb(env.dbPath);
-    const cached1 = db1.getKv('gh_auth_cache', null);
+    const cached1 = getGhAuthCacheEntry(db1);
     assert.equal(cached1?.ok, true);
     assert.equal(cached1?.login, 'octocat');
     assert.ok(Number(cached1?.checkedAt) > 0);

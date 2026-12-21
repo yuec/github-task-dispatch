@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
 import { attachDependencyStateToTasks } from '../../shared/dag.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../../shared/github-sync.mjs';
 import { performManualTrigger } from '../../shared/operations.mjs';
 import { runTickOnce } from '../../shared/orchestrator.mjs';
@@ -18,11 +19,16 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     },
     async (args) => {
       const db = getSharedDb();
+      const cfg = loadConfig();
       const slug = normalizeRepoSlug(args.repo);
       const num = Number(args.number);
       const existing = db.getRepoItem(slug, num);
       if (args.refresh || !existing || !existing.events_synced_at) {
-        await syncSingleTask(db, slug, num);
+        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+        await syncSingleTask(db, slug, num, {
+          cfg,
+          ...(scoped?.id ? { accountId: scoped.id } : {}),
+        });
       }
       db.clearUnreadForItem(slug, num);
       const rawItem = db.getRepoItem(slug, num);
@@ -56,7 +62,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
         ? await syncRepo(
             db,
             cfg.repos.find((r) => r.repo === slug) || { repo: slug },
-            { forceFull: true }
+            { forceFull: true, cfg }
           )
         : await runTickOnce(db, cfg);
       const latestCfg = loadConfig();
@@ -146,11 +152,14 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     async (args, extra) => {
       const slug = normalizeRepoSlug(args.repo);
       const num = Number(args.number);
-      const comment = await postGitHubComment(slug, num, args.body);
+      const cfg = loadConfig();
+      const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+      const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}) };
+      const comment = await postGitHubComment(slug, num, args.body, ghOpts);
       const db = getSharedDb();
       let syncWarning = '';
       try {
-        await syncSingleTask(db, slug, num);
+        await syncSingleTask(db, slug, num, ghOpts);
       } catch (err) {
         syncWarning = String(err?.message || err || 'Sync after comment failed');
       }

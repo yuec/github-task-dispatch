@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getHostAdapters } from '../shared/hosts/index.mjs';
 import { normalizeConversationId, normalizeRepoSlug } from '../shared/config.mjs';
-import { checkGhAuth } from '../shared/github-sync.mjs';
+import { resolveScopedGithubAccountStrict } from '../shared/github-accounts.mjs';
+import { checkGhAuth, getGhAuthCacheEntry } from '../shared/github-sync.mjs';
 import {
   detectHostConversationFromEnv,
   detectWorkspaceContext as detectWorkspaceContextShared,
@@ -189,14 +190,27 @@ export function jsonToolResponse(payload, summaryText = '') {
   };
 }
 
-export async function resolveAuthLogin(db) {
-  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+export async function resolveAuthLogin(db, { cfg = null, repo = '' } = {}) {
+  if (cfg && repo) {
+    try {
+      const scoped = resolveScopedGithubAccountStrict(cfg, { repo });
+      if (scoped) {
+        const scopedAuth = await checkGhAuth({ db, cfg, accountId: scoped.id });
+        if (scopedAuth?.ok && scopedAuth.login) {
+          return scopedAuth.login;
+        }
+        return scoped.login || '';
+      }
+    } catch {
+      return '';
+    }
+  }
+  let authLogin = getGhAuthCacheEntry(db)?.login || '';
   if (!authLogin) {
     try {
-      const auth = await checkGhAuth();
+      const auth = await checkGhAuth({ db, nowMs: Date.now() });
       if (auth?.ok && auth.login) {
         authLogin = auth.login;
-        db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
       }
     } catch {
       // non-fatal

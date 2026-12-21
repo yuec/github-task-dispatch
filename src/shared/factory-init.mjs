@@ -20,9 +20,9 @@ import {
   MISSING_PROJECT_SCOPE_HINT,
   redactSensitiveText,
 } from './github-projects.mjs';
-import { listRepoLabels } from './github-sync.mjs';
+import { resolveScopedGithubAccountStrict } from './github-accounts.mjs';
+import { listRepoLabels, runGh } from './github-sync.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
-import { resolveGhBin } from './paths.mjs';
 import { importFactoryConfig } from './workspace.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -792,15 +792,13 @@ export function buildFactoryScaffoldFiles(repo, { authLogin = '', cliCommand = '
 
 export async function syncFactoryLabels(
   repo,
-  { labels = STANDARD_FACTORY_LABELS, execFn = execFileAsync } = {}
+  { labels = STANDARD_FACTORY_LABELS, execFn = execFileAsync, ...ghOpts } = {}
 ) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
   const list = Array.isArray(labels) ? labels : STANDARD_FACTORY_LABELS;
-  const ghBin = resolveGhBin();
-  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const results = new Array(list.length);
   let nextIdx = 0;
 
@@ -821,7 +819,7 @@ export async function syncFactoryLabels(
         '--force',
       ];
       try {
-        await runner(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        await runGh(args, { execFn, timeout: 15_000, ...ghOpts });
         results[idx] = { name: label.name, ok: true };
       } catch (err) {
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
@@ -850,7 +848,7 @@ export async function syncFactoryLabels(
  */
 export async function syncMissingRepoLabels(
   repo,
-  { labels = [], dryRun = false, execFn = execFileAsync } = {}
+  { labels = [], dryRun = false, execFn = execFileAsync, ...ghOpts } = {}
 ) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
@@ -873,7 +871,7 @@ export async function syncMissingRepoLabels(
     };
   }
 
-  const existing = await listRepoLabels(slug, { execFn });
+  const existing = await listRepoLabels(slug, { execFn, ...ghOpts });
   const existingSet = new Set(existing.map((l) => l.name.toLowerCase()));
   const skippedExisting = [];
   const missingLabels = [];
@@ -902,8 +900,6 @@ export async function syncMissingRepoLabels(
     };
   }
 
-  const ghBin = resolveGhBin();
-  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
   const results = new Array(missingLabels.length);
   let nextIdx = 0;
 
@@ -923,9 +919,12 @@ export async function syncMissingRepoLabels(
         label.description,
       ];
       try {
-        await runner(ghBin, args, { encoding: 'utf8', timeout: 15_000 });
+        await runGh(args, { execFn, timeout: 15_000, ...ghOpts });
         results[idx] = { name: label.name, ok: true, status: 'created' };
       } catch (err) {
+        if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+          throw err;
+        }
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
         if (/already exists/i.test(msg)) {
           results[idx] = { name: label.name, ok: true, status: 'skipped_existing' };
@@ -1136,10 +1135,18 @@ export async function initFactoryRepository(
   let labelResult = null;
   const warnings = [];
   if (syncLabels) {
-    labelResult = await syncFactoryLabels(slug, { execFn });
+    const repoObj = (baseCfg.repos || []).find((r) => r.repo === slug) || existingRepo || null;
+    const scoped = resolveScopedGithubAccountStrict(baseCfg, { repo: repoObj || slug });
+    labelResult = await syncFactoryLabels(slug, {
+      execFn,
+      ...(scoped?.id ? { accountId: scoped.id, cfg: baseCfg } : {}),
+    });
     if (labelResult.syncedCount === 0 && labelResult.failedCount > 0) {
-      const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';
-      throw new Error(`同步 GitHub 标签失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`);
+      const firstFailed = labelResult.results.find((r) => !r?.ok) || null;
+      const firstErr = firstFailed?.error || 'gh label create failed';
+      const err = new Error(`同步 GitHub 标签失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`);
+      if (firstFailed?.code) err.code = firstFailed.code;
+      throw err;
     }
     if (labelResult.failedCount > 0) {
       const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';
@@ -1231,6 +1238,8 @@ export async function initFactoryRepository(
         title: githubProjectTitle,
         existingProject: currentRepo?.githubProject || null,
         execFn,
+        cfg: nextCfg,
+        ...(currentRepo?.githubAccountId ? { accountId: currentRepo.githubAccountId } : {}),
       });
       if (projectRes?.ok && projectRes.project) {
         nextCfg = upsertRepo(nextCfg, {
@@ -1248,6 +1257,8 @@ export async function initFactoryRepository(
             mode: 'factory-v3',
             includeClosed: Boolean(includeClosedProjectItems),
             execFn,
+            cfg: nextCfg,
+            ...(currentRepo?.githubAccountId ? { accountId: currentRepo.githubAccountId } : {}),
           });
           if (Array.isArray(importResult?.warnings) && importResult.warnings.length > 0) {
             warnings.push(`部分任务同步到 GitHub 看板失败: ${importResult.warnings.slice(0, 3).join('; ')}`);

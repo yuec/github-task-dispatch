@@ -8,6 +8,10 @@ import {
   normalizeRepoSlug,
 } from '../config.mjs';
 import { evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../dag.mjs';
+import {
+  normalizeScopedGithubAuthError,
+  resolveScopedGithubAccountStrict,
+} from '../github-accounts.mjs';
 import { checkGhAuth } from '../github-sync.mjs';
 import {
   HOST_CAPABILITY_ENUMS,
@@ -181,11 +185,11 @@ export async function opStatus(
     repo = '',
     localConversations = null,
     dataDir = '',
+    secretsPath = '',
+    execFn = null,
   } = {}
 ) {
   const scopedSlug = resolveOptionalRepoSlug(repo);
-  const auth = await checkGhAuth();
-  db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
   const workspaceContext = await detectWorkspaceContext(db, { workspacePath, hostPaths });
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
@@ -196,6 +200,7 @@ export async function opStatus(
   const sidecarPause = readSidecarPauseState(db, dataDir);
 
   if (!scopedSlug) {
+    const auth = await checkGhAuth({ db, nowMs, force: true, ...(execFn ? { execFn } : {}) });
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
     const activeOccupancies = configuredRepos.size
       ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
@@ -236,6 +241,93 @@ export async function opStatus(
     (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
   );
   const canonicalRepo = matchedRepos[0]?.repo || matchedSubs[0]?.repo || scopedSlug;
+
+  let auth;
+  try {
+    const scopedRepoAccount = resolveScopedGithubAccountStrict(cfg, {
+      repo: matchedRepos[0] || canonicalRepo,
+    });
+    if (scopedRepoAccount) {
+      auth = await checkGhAuth({
+        db,
+        cfg,
+        secretsPath,
+        accountId: scopedRepoAccount.id,
+        nowMs,
+        ...(execFn ? { execFn } : {}),
+      });
+    } else {
+      auth = await checkGhAuth({ db, nowMs, force: true, ...(execFn ? { execFn } : {}) });
+    }
+  } catch (err) {
+    const normErr = normalizeScopedGithubAuthError(err);
+    auth = {
+      ok: false,
+      login: '',
+      name: '',
+      error: normErr.message,
+      code: 'github_account_auth_failed',
+      ...(normErr.accountId ? { accountId: normErr.accountId } : {}),
+    };
+  }
+
+  const scopedAccounts = [];
+  const checkedAccountIds = new Set();
+  for (const sub of matchedSubs) {
+    const targets = [
+      { scope: 'subscription', subscriptionId: sub.id, unit: sub.unit, member: null },
+      ...(sub.poolMembers || []).map((m) => ({
+        scope: 'member',
+        subscriptionId: sub.id,
+        unit: m.unit,
+        member: m,
+      })),
+    ];
+    for (const t of targets) {
+      const hasDirectId = t.member ? Boolean(t.member.githubAccountId) : Boolean(sub.githubAccountId);
+      if (!hasDirectId) continue;
+      try {
+        const acct = resolveScopedGithubAccountStrict(cfg, {
+          repo: matchedRepos[0] || canonicalRepo,
+          subscription: sub,
+          member: t.member,
+        });
+        if (acct && !checkedAccountIds.has(acct.id)) {
+          checkedAccountIds.add(acct.id);
+          const checkRes = await checkGhAuth({
+            db,
+            cfg,
+            secretsPath,
+            accountId: acct.id,
+            nowMs,
+            ...(execFn ? { execFn } : {}),
+          });
+          scopedAccounts.push({
+            scope: t.scope,
+            subscriptionId: t.subscriptionId,
+            unit: t.unit,
+            accountId: acct.id,
+            ok: Boolean(checkRes.ok),
+            login: checkRes.login || '',
+            error: checkRes.error || '',
+            ...(checkRes.code ? { code: checkRes.code } : {}),
+          });
+        }
+      } catch (err) {
+        const normErr = normalizeScopedGithubAuthError(err);
+        scopedAccounts.push({
+          scope: t.scope,
+          subscriptionId: t.subscriptionId,
+          unit: t.unit,
+          accountId: normErr.accountId || '',
+          ok: false,
+          login: '',
+          error: normErr.message,
+          code: 'github_account_auth_failed',
+        });
+      }
+    }
+  }
   const scopedCfg = {
     ...cfg,
     repos: matchedRepos,
@@ -356,6 +448,16 @@ export async function opStatus(
     nowMs,
   });
 
+  const identityMismatchesStore =
+    typeof db?.getKv === 'function' ? db.getKv('github_identity_mismatches', {}) : {};
+  const repoIdentityMismatches =
+    identityMismatchesStore &&
+    typeof identityMismatchesStore === 'object' &&
+    identityMismatchesStore[canonicalRepo] &&
+    typeof identityMismatchesStore[canonicalRepo] === 'object'
+      ? Object.values(identityMismatchesStore[canonicalRepo])
+      : [];
+
   return {
     version: getPluginVersion(),
     schemaVersion,
@@ -371,6 +473,8 @@ export async function opStatus(
     sidecarPause,
     unconfirmedDeliveries: readUnconfirmedDeliveries(db, canonicalRepo),
     auth,
+    ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),
+    ...(repoIdentityMismatches.length > 0 ? { identityMismatches: repoIdentityMismatches } : {}),
     hostInfo,
     toolchain: getToolchainStatus(),
     reposCount: matchedRepos.length,

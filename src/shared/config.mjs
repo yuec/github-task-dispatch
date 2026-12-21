@@ -1240,10 +1240,19 @@ export function resolveScopedGithubAccount(cfg, { repo = null, subscription = nu
   } else if (typeof repo === 'string' && repo.trim()) {
     const key = repo.trim();
     const slug = normalizeRepoSlug(key);
-    repoObj = repos.find((r) => r && (r.id === key || (slug && r.repo === slug) || r.repo === key)) || null;
+    const slugLower = slug.toLowerCase();
+    repoObj =
+      repos.find(
+        (r) =>
+          r &&
+          (r.id === key ||
+            (slug && (r.repo === slug || r.repo.toLowerCase() === slugLower)) ||
+            r.repo === key)
+      ) || null;
   } else if (!repo && subObj?.repo) {
     const slug = normalizeRepoSlug(subObj.repo);
-    repoObj = repos.find((r) => r && r.repo === slug) || null;
+    const slugLower = slug.toLowerCase();
+    repoObj = repos.find((r) => r && (r.repo === slug || r.repo.toLowerCase() === slugLower)) || null;
   }
 
   const memberAccountId = normalizeGithubAccountId(memberObj?.githubAccountId);

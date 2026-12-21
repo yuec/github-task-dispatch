@@ -14,6 +14,7 @@ import {
   formatUnconfirmedDetail,
   trackHostDelivery,
 } from './host-delivery.mjs';
+import { normalizeScopedGithubAuthError, resolveScopedGithubAccountStrict } from './github-accounts.mjs';
 import { getRememberedRepoLocalPath } from './workspace.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 
@@ -160,6 +161,20 @@ export async function executeDispatchTarget(
     eventKey ||
     `manual:${subscription.id}:${item.repo}#${item.number}:${slot}:${nowMs}:${Math.random().toString(36).slice(2, 6)}`;
 
+  let scopedAccount = null;
+  let scopedAuthErr = null;
+  if (cfg) {
+    try {
+      scopedAccount = resolveScopedGithubAccountStrict(cfg, {
+        repo: item.repo,
+        subscription,
+        member: target.memberId || unit,
+      });
+    } catch (err) {
+      scopedAuthErr = normalizeScopedGithubAuthError(err);
+    }
+  }
+
   const prompt = promptOverride
     ? String(promptOverride)
     : buildDispatchPrompt({
@@ -171,6 +186,8 @@ export async function executeDispatchTarget(
         triggerReason,
         eventKey: effectiveEventKey,
         summary,
+        cfg,
+        githubAccountId: scopedAccount?.id || '',
       });
 
   const modelChain = buildModelTryChain(
@@ -352,6 +369,35 @@ export async function executeDispatchTarget(
     notifyFn || ((t, b) => sendDesktopNotification(t, b, { execFn: runExec }));
 
   let preDispatchResult = null;
+  if (scopedAuthErr) {
+    const authDetail = `github_account_auth_failed: ${scopedAuthErr.message}`;
+    db.updateDispatchStatus(
+      effectiveEventKey,
+      'failed',
+      {
+        detail: authDetail,
+        unit,
+        slot,
+        routeMode,
+        promptPreview: prompt,
+        retryCount: 0,
+        nextRetryAt: 0,
+      },
+      nowMs
+    );
+    return {
+      dispatched: false,
+      status: 'failed',
+      code: 'github_account_auth_failed',
+      accountId: scopedAuthErr.accountId || '',
+      reason: authDetail,
+      detail: authDetail,
+      routeMode,
+      unit,
+      slot,
+      eventKey: effectiveEventKey,
+    };
+  }
   if (typeof beforeDispatch === 'function') {
     preDispatchResult = await beforeDispatch({
       subscription,
@@ -386,6 +432,10 @@ export async function executeDispatchTarget(
       return {
         dispatched: false,
         status: backoffStatus,
+        ...(preDispatchResult.code ? { code: preDispatchResult.code } : {}),
+        ...(preDispatchResult.accountId ? { accountId: preDispatchResult.accountId } : {}),
+        ...(preDispatchResult.expectedLogin ? { expectedLogin: preDispatchResult.expectedLogin } : {}),
+        ...(preDispatchResult.actualLogin ? { actualLogin: preDispatchResult.actualLogin } : {}),
         reason: backoffDetail,
         detail: backoffDetail,
         routeMode,

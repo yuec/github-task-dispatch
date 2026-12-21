@@ -1,7 +1,29 @@
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, normalizeConversationId, normalizeRepoSlug } from '../shared/config.mjs';
+import { promisify } from 'node:util';
+import {
+  collectGithubAccountBindings,
+  loadConfig,
+  normalizeConversationId,
+  normalizeGithubAccountId,
+  normalizeRepoSlug,
+  saveConfig,
+  withConfigLockSync,
+} from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
+import {
+  buildIsolatedGhEnv,
+  buildIsolatedGitEnv,
+  discoverLocalGhAccounts,
+  extractGithubEnvCredentials,
+  redactGithubSecrets,
+  registerGithubAccount,
+  resolveGithubAccountEnv,
+  unregisterGithubAccount,
+  verifyGithubAccount,
+} from '../shared/github-accounts.mjs';
+import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import {
   detectHostConversationFromEnv,
   ensureSubscriptionLabelsSynced,
@@ -32,6 +54,70 @@ import {
   opUpsertRole,
 } from '../shared/operations.mjs';
 
+const execFileAsync = promisify(execFile);
+
+function execWithStdinPassthrough(
+  binPath,
+  args,
+  { cwd, env, stdinText = null, maxBuffer = 25 * 1024 * 1024 } = {}
+) {
+  return new Promise((resolve, reject) => {
+    const usePipeStdin = stdinText !== null && stdinText !== undefined;
+    const child = spawn(binPath, args, {
+      cwd,
+      env,
+      stdio: [usePipeStdin ? 'pipe' : 'inherit', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    };
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= maxBuffer) {
+        stdout += chunk.toString('utf8');
+      } else {
+        child.kill();
+        fail(new Error(`stdout maxBuffer (${maxBuffer}) exceeded`));
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= maxBuffer) {
+        stderr += chunk.toString('utf8');
+      } else {
+        child.kill();
+        fail(new Error(`stderr maxBuffer (${maxBuffer}) exceeded`));
+      }
+    });
+    child.on('error', (err) => fail(err));
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const err = new Error(stderr || `Command exited with code ${code}`);
+        err.code = code ?? 1;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      }
+    });
+    if (usePipeStdin) {
+      child.stdin.end(String(stdinText));
+    }
+  });
+}
+
 export const CLI_COMMANDS = Object.freeze([
   'status',
   'sync',
@@ -40,6 +126,7 @@ export const CLI_COMMANDS = Object.freeze([
   'window bind',
   'repo list',
   'repo connect',
+  'repo add',
   'repo upsert',
   'repo remove',
   'factory import',
@@ -59,6 +146,12 @@ export const CLI_COMMANDS = Object.freeze([
   'channel send',
   'channel anchor',
   'channel read-file',
+  'github account list',
+  'github account discover',
+  'github account add',
+  'github account verify',
+  'github account remove',
+  'github exec',
 ]);
 
 const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
@@ -71,6 +164,10 @@ const BOOLEAN_FLAGS = new Set([
   'evaluate-only',
   'replace-existing',
   'stdin',
+  'token-stdin',
+  'unbind',
+  'clear-github-account',
+  'all',
   'sync',
   'force',
   'sync-labels',
@@ -117,6 +214,7 @@ const COMMAND_HELP = {
     '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
     '  repo list [--repo <owner/repo>]              List configured repositories and subscriptions',
     '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
+    '  repo add --repo <owner/repo>                 Add or update repository entry (alias of repo upsert)',
     '  repo upsert --repo <owner/repo>              Add or update repository entry',
     '  repo remove --repo <owner/repo|id>           Remove repository and cached data',
     '  factory import [--local-path <dir>]          Import Factory v3 roles and sync missing labels',
@@ -136,6 +234,8 @@ const COMMAND_HELP = {
     '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
     '  channel anchor --sub <id> [flags]            Batch-anchor issues to an existing channel thread',
     '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
+    '  github account list|discover|add|verify|remove  Manage scoped GitHub identities (gh-cli | token)',
+    '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -152,7 +252,8 @@ const COMMAND_HELP = {
     'repo commands:',
     '  repo list [--repo <owner/repo>] [--workspace <path>]',
     '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
-    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false]',
+    '  repo add --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account]',
+    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account]',
     '  repo remove --repo <owner/repo|id>',
   ].join('\n'),
   'factory': [
@@ -165,7 +266,7 @@ const COMMAND_HELP = {
   ].join('\n'),
   'role': [
     'role commands:',
-    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> --assignees <a,b> --unassigned-only ...] [--no-sync-labels]',
+    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> --member <id> --github-account <id> | --clear-github-account --assignees <a,b> --unassigned-only ...] [--no-sync-labels]',
     '  role remove --sub <subscriptionId>',
   ].join('\n'),
   'task': [
@@ -173,7 +274,7 @@ const COMMAND_HELP = {
     '  task list [--repo <r>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--assignee <login>] [--query <q>] [--limit <n>]',
     '  task read --repo <owner/repo> --number <n> [--refresh]',
     '  task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]',
-    '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--dry-run]',
+    '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--sub <id>] [--member <m>] [--account <id>] [--dry-run]',
     '  task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]',
   ].join('\n'),
   'channel': [
@@ -183,6 +284,15 @@ const COMMAND_HELP = {
     '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
     '  channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]',
     '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
+  ].join('\n'),
+  'github': [
+    'github commands:',
+    '  github account list',
+    '  github account discover [--host <hostname>]',
+    '  github account add [--id <id>] [--label <label>] [--source gh-cli|token] [--host <hostname>] [--login <user>] [--token-stdin]',
+    '  github account verify (--id <id> | --all)',
+    '  github account remove --id <id> [--unbind]',
+    '  github exec --account <id> -- <gh|git> <args...>',
   ].join('\n'),
 };
 
@@ -373,7 +483,7 @@ function stripConfig(res) {
 
 export async function runCli(
   argv = [],
-  { env = process.env, cwd = process.cwd(), stdinText = null } = {}
+  { env = process.env, cwd = process.cwd(), stdinText = null, execFn = null, configPath = '', secretsPath = '' } = {}
 ) {
   const tokens = Array.isArray(argv) ? [...argv] : [];
   if (tokens.length === 0) {
@@ -383,6 +493,7 @@ export async function runCli(
   const parsedFirst = parseArgs(tokens);
   const p0 = parsedFirst.positionals[0] || '';
   const p1 = parsedFirst.positionals[1] || '';
+  const p2 = parsedFirst.positionals[2] || '';
 
   if (parsedFirst.flags.help) {
     if (p0 && COMMAND_HELP[p0]) {
@@ -406,8 +517,16 @@ export async function runCli(
       }
       throw new Error(`Unknown command "${p0}". Run "dispatch --help" for usage.`);
     }
-    commandKey = `${p0} ${p1}`;
-    restPositionalOffset = 2;
+    if (p0 === 'github' && p1 === 'account') {
+      if (!p2) {
+        return { ok: true, exitCode: 0, text: COMMAND_HELP.github, data: null };
+      }
+      commandKey = `${p0} ${p1} ${p2}`;
+      restPositionalOffset = 3;
+    } else {
+      commandKey = `${p0} ${p1}`;
+      restPositionalOffset = 2;
+    }
   }
 
   if (!CLI_COMMANDS.includes(commandKey)) {
@@ -417,7 +536,9 @@ export async function runCli(
   const { flags } = parsedFirst;
   const extraPos = parsedFirst.positionals.slice(restPositionalOffset);
   const db = getSharedDb();
-  const cfg = loadConfig();
+  const targetConfigPath = configPath || getConfigPath();
+  const cfg = loadConfig(targetConfigPath);
+  const runner = typeof execFn === 'function' ? execFn : execFileAsync;
 
   let data;
   switch (commandKey) {
@@ -430,6 +551,8 @@ export async function runCli(
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
         repo: getOptionalRepoFlag(flags),
+        secretsPath,
+        ...(execFn ? { execFn } : {}),
       });
       break;
     }
@@ -439,6 +562,8 @@ export async function runCli(
         repo: getStrFlag(flags, 'repo') || extraPos[0] || '',
         forceFull: Boolean(flags['force-full']),
         evaluateOnly: Boolean(flags['evaluate-only']),
+        secretsPath,
+        ...(execFn ? { execFn } : {}),
       });
       break;
     }
@@ -563,9 +688,15 @@ export async function runCli(
       break;
     }
 
+    case 'repo add':
     case 'repo upsert': {
       const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
       if (!repo) throw new Error('--repo <owner/repo> is required');
+      const explicitGhAcct = getStrFlag(flags, 'github-account');
+      const clearGhAcct = Boolean(flags['clear-github-account']);
+      if (explicitGhAcct !== undefined && clearGhAcct) {
+        throw new Error('Cannot combine --github-account and --clear-github-account');
+      }
       data = stripConfig(
         opUpsertRepo(
           cfg,
@@ -582,8 +713,13 @@ export async function runCli(
             ...(flags['strict-priority-barrier'] !== undefined
               ? { strictPriorityBarrier: Boolean(flags['strict-priority-barrier']) }
               : {}),
+            ...(clearGhAcct
+              ? { githubAccountId: '' }
+              : explicitGhAcct !== undefined
+                ? { githubAccountId: explicitGhAcct }
+                : {}),
           },
-          { db }
+          { db, configPath: targetConfigPath }
         )
       );
       break;
@@ -702,6 +838,46 @@ export async function runCli(
           }
         : jsonPayload.rules;
 
+      const explicitGhAcct = getStrFlag(flags, 'github-account');
+      const clearGhAcct = Boolean(flags['clear-github-account']);
+      if (explicitGhAcct !== undefined && clearGhAcct) {
+        throw new Error('Cannot combine --github-account and --clear-github-account');
+      }
+      const targetMember = getStrFlag(flags, 'member', 'member-id') || '';
+      const ghAcctPatchValue = clearGhAcct
+        ? ''
+        : explicitGhAcct !== undefined
+          ? explicitGhAcct
+          : undefined;
+
+      let poolMembersPatch = jsonPayload.poolMembers;
+      if (targetMember && ghAcctPatchValue !== undefined) {
+        const subId = getStrFlag(flags, 'id', 'sub', 'subscription-id') || jsonPayload.id || '';
+        const existingSub = subId
+          ? (cfg.subscriptions || []).find((s) => s.id === String(subId).trim())
+          : null;
+        const baseMembers = Array.isArray(poolMembersPatch)
+          ? poolMembersPatch.map((m) => ({ ...m }))
+          : Array.isArray(existingSub?.poolMembers)
+            ? existingSub.poolMembers.map((m) => ({ ...m }))
+            : [];
+        const targetLower = targetMember.toLowerCase();
+        const memIdx = baseMembers.findIndex(
+          (m) =>
+            m &&
+            (String(m.memberId || '').toLowerCase() === targetLower ||
+              String(m.unit || '').toLowerCase() === targetLower)
+        );
+        if (memIdx < 0) {
+          throw new Error(`Pool member not found: ${targetMember}`);
+        }
+        baseMembers[memIdx] = {
+          ...baseMembers[memIdx],
+          githubAccountId: ghAcctPatchValue,
+        };
+        poolMembersPatch = baseMembers;
+      }
+
       const payload = {
         ...jsonPayload,
         ...(getStrFlag(flags, 'id', 'sub', 'subscription-id') !== undefined
@@ -734,15 +910,18 @@ export async function runCli(
         ...(getNumFlag(flags, 'cooldown', 'cooldown-sec') !== undefined
           ? { cooldownSec: getNumFlag(flags, 'cooldown', 'cooldown-sec') }
           : {}),
+        ...(!targetMember && ghAcctPatchValue !== undefined ? { githubAccountId: ghAcctPatchValue } : {}),
+        ...(poolMembersPatch !== undefined ? { poolMembers: poolMembersPatch } : {}),
         ...(mergedRules !== undefined ? { rules: mergedRules } : {}),
       };
-      const upsertRes = opUpsertRole(cfg, payload);
+      const upsertRes = opUpsertRole(cfg, payload, { configPath: targetConfigPath });
       data = stripConfig(upsertRes);
       if (flags['sync-labels'] !== false && (flags['sync-labels'] === true || mergedRules !== undefined)) {
         try {
           const syncRes = await ensureSubscriptionLabelsSynced(
             upsertRes.subscription.repo,
-            upsertRes.subscription
+            upsertRes.subscription,
+            { cfg: upsertRes.config, secretsPath, ...(execFn ? { execFn } : {}) }
           );
           if (!syncRes?.skipped) {
             data.labelSyncResult = syncRes;
@@ -759,7 +938,7 @@ export async function runCli(
     case 'role remove': {
       const subscriptionId =
         getStrFlag(flags, 'sub', 'subscription', 'subscription-id', 'id') || extraPos[0] || '';
-      data = stripConfig(opRemoveRole(db, cfg, { subscriptionId }));
+      data = stripConfig(opRemoveRole(db, cfg, { subscriptionId, configPath: targetConfigPath }));
       break;
     }
 
@@ -784,6 +963,10 @@ export async function runCli(
         repo,
         number,
         refresh: Boolean(flags.refresh),
+        cfg,
+        configPath: targetConfigPath,
+        secretsPath,
+        ...(execFn ? { execFn } : {}),
       });
       break;
     }
@@ -820,6 +1003,13 @@ export async function runCli(
         number,
         body,
         dryRun: Boolean(flags['dry-run']),
+        subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
+        memberId: getStrFlag(flags, 'member', 'member-id') || '',
+        accountId: getStrFlag(flags, 'account', 'gh-account') || '',
+        cfg,
+        configPath: targetConfigPath,
+        secretsPath,
+        ...(execFn ? { execFn } : {}),
       });
       break;
     }
@@ -1047,6 +1237,231 @@ export async function runCli(
       });
       data = res.structured;
       break;
+    }
+
+    case 'github account list': {
+      const accounts = (cfg.githubAccounts || []).map((acct) => ({
+        ...acct,
+        bindings: collectGithubAccountBindings(cfg, acct.id),
+      }));
+      data = { count: accounts.length, accounts };
+      break;
+    }
+
+    case 'github account discover': {
+      const host = getStrFlag(flags, 'host') || '';
+      const accounts = await discoverLocalGhAccounts({
+        host,
+        execFn: runner,
+      });
+      data = { count: accounts.length, accounts };
+      break;
+    }
+
+    case 'github account add': {
+      const rawTokenFromStdin = flags['token-stdin'] ? readStdinText(stdinText).trim() : '';
+      const rawTokenFromFlag = getStrFlag(flags, 'token') || '';
+      const token = rawTokenFromStdin || rawTokenFromFlag;
+      const explicitSource = getStrFlag(flags, 'source');
+      const source = explicitSource
+        ? String(explicitSource).trim().toLowerCase()
+        : token
+          ? 'token'
+          : 'gh-cli';
+      if (flags['token-stdin'] && !token) {
+        throw new Error('--token-stdin specified but stdin was empty');
+      }
+      const input = {
+        ...(getStrFlag(flags, 'id', 'account') !== undefined
+          ? { id: getStrFlag(flags, 'id', 'account') }
+          : {}),
+        ...(getStrFlag(flags, 'label') !== undefined ? { label: getStrFlag(flags, 'label') } : {}),
+        ...(getStrFlag(flags, 'login') !== undefined ? { login: getStrFlag(flags, 'login') } : {}),
+        host: getStrFlag(flags, 'host') || 'github.com',
+        source,
+        ...(token ? { token } : {}),
+      };
+      const knownSecrets = token ? [token] : [];
+      try {
+        const verified = await registerGithubAccount(cfg, input, {
+          secretsPath,
+          execFn: runner,
+        });
+        const saved = withConfigLockSync(
+          () => {
+            const latestCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+            const existingIdx = (latestCfg.githubAccounts || []).findIndex(
+              (a) => a && a.id === verified.account.id
+            );
+            const nextAccounts = [...(latestCfg.githubAccounts || [])];
+            if (existingIdx >= 0) {
+              nextAccounts[existingIdx] = verified.account;
+            } else {
+              nextAccounts.push(verified.account);
+            }
+            return saveConfig({ ...latestCfg, githubAccounts: nextAccounts }, targetConfigPath);
+          },
+          { configPath: targetConfigPath }
+        );
+        const savedAcct =
+          saved.githubAccounts.find((a) => a.id === verified.account.id) || verified.account;
+        data = { ok: true, created: verified.created, account: savedAcct };
+      } catch (err) {
+        throw new Error(redactGithubSecrets(err?.message || String(err), { knownSecrets }));
+      }
+      break;
+    }
+
+    case 'github account verify': {
+      const verifyAll = Boolean(flags.all);
+      const accountId = normalizeGithubAccountId(
+        getStrFlag(flags, 'id', 'account', 'gh-account') || extraPos[0] || ''
+      );
+      if (verifyAll) {
+        const results = [];
+        for (const acct of cfg.githubAccounts || []) {
+          try {
+            const res = await verifyGithubAccount(cfg, acct.id, { secretsPath, execFn: runner });
+            results.push(res);
+          } catch (err) {
+            results.push({
+              ok: false,
+              accountId: acct.id,
+              login: acct.login || '',
+              host: acct.host || 'github.com',
+              code: err?.code || 'github_account_auth_failed',
+              error: redactGithubSecrets(err?.message || String(err)),
+            });
+          }
+        }
+        const allOk = results.every((r) => r.ok);
+        return {
+          ok: allOk,
+          exitCode: allOk ? 0 : 1,
+          data: { ok: allOk, count: results.length, results },
+          text: '',
+        };
+      }
+      if (!accountId) {
+        throw new Error('--id <accountId> (or --all) is required');
+      }
+      data = await verifyGithubAccount(cfg, accountId, { secretsPath, execFn: runner });
+      break;
+    }
+
+    case 'github account remove': {
+      const accountId = normalizeGithubAccountId(
+        getStrFlag(flags, 'id', 'account', 'gh-account') || extraPos[0] || ''
+      );
+      if (!accountId) {
+        throw new Error('--id <accountId> is required');
+      }
+      const unbind = Boolean(flags.unbind);
+      data = withConfigLockSync(
+        () => {
+          const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
+          const res = unregisterGithubAccount(currentCfg, accountId, { secretsPath, unbind });
+          if (res.removed) {
+            saveConfig(res.config, targetConfigPath);
+          }
+          return {
+            removed: res.removed,
+            accountId,
+            bindings: res.bindings,
+          };
+        },
+        { configPath: targetConfigPath }
+      );
+      break;
+    }
+
+    case 'github exec': {
+      const accountId = normalizeGithubAccountId(
+        getStrFlag(flags, 'account', 'id', 'gh-account') || ''
+      );
+      if (!accountId) {
+        throw new Error('--account <accountId> is required');
+      }
+      const targetCmd = String(extraPos[0] || '').trim();
+      const targetArgs = extraPos.slice(1);
+      if (targetCmd !== 'gh' && targetCmd !== 'git') {
+        throw new Error('github exec requires "-- <gh|git> <args...>"');
+      }
+      const resolved = await resolveGithubAccountEnv(cfg, accountId, {
+        secretsPath,
+        execFn: runner,
+      });
+      const { token, host, knownSecrets } = extractGithubEnvCredentials(resolved.env, {
+        accountId: resolved.account.id,
+      });
+      const ghResolution = getGhResolution({ env });
+      const gitResolution = getGitResolution({ env });
+      const binPath = targetCmd === 'gh' ? ghResolution.bin : gitResolution.bin;
+      const childEnv =
+        targetCmd === 'gh'
+          ? buildIsolatedGhEnv({ token, host, baseEnv: env })
+          : buildIsolatedGitEnv({ token, host, ghBin: ghResolution.bin, baseEnv: env });
+
+      try {
+        const res =
+          typeof execFn === 'function'
+            ? await runner(binPath, targetArgs, {
+                cwd,
+                env: childEnv,
+                encoding: 'utf8',
+                maxBuffer: 25 * 1024 * 1024,
+                ...(stdinText !== null && stdinText !== undefined ? { input: String(stdinText) } : {}),
+              })
+            : await execWithStdinPassthrough(binPath, targetArgs, {
+                cwd,
+                env: childEnv,
+                stdinText,
+                maxBuffer: 25 * 1024 * 1024,
+              });
+        const safeStdout = redactGithubSecrets(res?.stdout || '', { knownSecrets });
+        const safeStderr = redactGithubSecrets(res?.stderr || '', { knownSecrets });
+        return {
+          ok: true,
+          exitCode: 0,
+          rawPassthrough: true,
+          stdout: safeStdout,
+          stderr: safeStderr,
+          text: safeStdout,
+          data: {
+            ok: true,
+            accountId: resolved.account.id,
+            login: resolved.account.login || '',
+            bin: targetCmd,
+            args: targetArgs,
+            exitCode: 0,
+          },
+        };
+      } catch (err) {
+        const exitCode = Number.isInteger(err?.code) ? err.code : Number(err?.status) || 1;
+        const safeStdout = redactGithubSecrets(err?.stdout || '', { knownSecrets });
+        const safeStderr = redactGithubSecrets(
+          err?.stderr || err?.message || `Command exited with code ${exitCode}`,
+          { knownSecrets }
+        );
+        return {
+          ok: false,
+          exitCode,
+          rawPassthrough: true,
+          stdout: safeStdout,
+          stderr: safeStderr,
+          text: safeStdout,
+          data: {
+            ok: false,
+            accountId: resolved.account.id,
+            login: resolved.account.login || '',
+            bin: targetCmd,
+            args: targetArgs,
+            exitCode,
+            stdout: safeStdout,
+            stderr: safeStderr,
+          },
+        };
+      }
     }
   }
 

@@ -1,3 +1,5 @@
+import { normalizeGithubAccountId, resolveScopedGithubAccount } from './config.mjs';
+
 function sanitizeHeaderValue(value, { stripPipes = false } = {}) {
   let clean = String(value ?? '')
     .replace(/[\r\n\v\f\u2028\u2029]+/g, ' ')
@@ -46,6 +48,38 @@ function formatHumanOverrideBlock(humanOverrides = []) {
   ].join('\n');
 }
 
+function resolvePromptGithubAccountId({ cfg = null, subscription = null, item = null, unit = '', githubAccountId = '' } = {}) {
+  const explicit = normalizeGithubAccountId(githubAccountId);
+  if (explicit) return explicit;
+  if (cfg) {
+    try {
+      const scoped = resolveScopedGithubAccount(cfg, {
+        repo: item?.repo || null,
+        subscription,
+        member: unit || null,
+      });
+      if (scoped?.id) return normalizeGithubAccountId(scoped.id);
+    } catch {
+      // Callers enforce fail-closed before dispatch; avoid throwing inside pure prompt formatter
+    }
+  }
+  const unitLower = String(unit || '').trim().toLowerCase();
+  const matchedMember =
+    unitLower && Array.isArray(subscription?.poolMembers)
+      ? subscription.poolMembers.find(
+          (m) =>
+            m &&
+            (String(m.memberId || '').trim().toLowerCase() === unitLower ||
+              String(m.unit || '').trim().toLowerCase() === unitLower)
+        ) || null
+      : null;
+  return (
+    normalizeGithubAccountId(matchedMember?.githubAccountId) ||
+    normalizeGithubAccountId(subscription?.githubAccountId) ||
+    ''
+  );
+}
+
 function buildTaskFrontmatter({
   effectiveUnit,
   subscription,
@@ -55,6 +89,7 @@ function buildTaskFrontmatter({
   priority,
   track,
   slot,
+  ghAccountId,
   branchHint,
   playbookPath,
   eventKey,
@@ -69,6 +104,7 @@ function buildTaskFrontmatter({
   const cleanPriority = sanitizeHeaderValue(priority || 'unranked', { stripPipes: true }) || 'unranked';
   const cleanTrack = sanitizeHeaderValue(track || 'default', { stripPipes: true }) || 'default';
   const cleanSlot = sanitizeHeaderValue(slot || 'default', { stripPipes: true }) || 'default';
+  const cleanGhAccount = sanitizeHeaderValue(ghAccountId || '', { stripPipes: true });
   const cleanBranch = sanitizeHeaderValue(branchHint || '');
   const cleanPlaybook = sanitizeHeaderValue(playbookPath || '');
   const cleanEvent = sanitizeHeaderValue(eventKey || '');
@@ -80,6 +116,9 @@ function buildTaskFrontmatter({
     `repo: ${cleanRepo} | num: ${num} | kind: ${cleanKind} | stage: ${cleanStage} | priority: ${cleanPriority} | track: ${cleanTrack} | slot: ${cleanSlot}`,
   ];
 
+  if (cleanGhAccount) {
+    lines.push(`gh_account: ${cleanGhAccount}`);
+  }
   if (cleanBranch) {
     lines.push(`branch: ${cleanBranch} (isolated worktree)`);
   }
@@ -107,6 +146,8 @@ export function buildDispatchPrompt({
   triggerReason = 'stage_rule',
   eventKey = '',
   summary = '',
+  cfg = null,
+  githubAccountId = '',
 }) {
   const effectiveUnit = unit || subscription?.unit || 'Agent';
   const role = subscription?.role || 'custom';
@@ -119,6 +160,13 @@ export function buildDispatchPrompt({
   const playbookPath = String(subscription?.playbookPath || '').trim();
   const humanOverrideBlock = formatHumanOverrideBlock(signals.humanOverrides);
   const cleanSummary = isBoilerplateTriggerSummary(summary, triggerReason) ? '' : String(summary || '').trim();
+  const ghAccountId = resolvePromptGithubAccountId({
+    cfg,
+    subscription,
+    item,
+    unit: effectiveUnit,
+    githubAccountId,
+  });
 
   const headerLines = buildTaskFrontmatter({
     effectiveUnit,
@@ -129,6 +177,7 @@ export function buildDispatchPrompt({
     priority,
     track,
     slot,
+    ghAccountId,
     branchHint,
     playbookPath,
     eventKey,
@@ -146,6 +195,7 @@ export function buildDispatchPrompt({
     stage,
     priority,
     track,
+    ghAccount: ghAccountId,
     branch: branchHint || 'N/A',
     playbookPath: playbookPath || 'N/A',
     summary: cleanSummary,

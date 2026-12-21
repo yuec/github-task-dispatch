@@ -20,8 +20,9 @@ These rules are loaded once for the host session. ChatGPT, Codex, Antigravity, D
 1. Read the referenced task with `task read --repo <owner/repo> --number <N> --refresh` (using `repo` and `num` from the `gtd: task` frontmatter) before acting.
 2. Follow the listed `playbook`, the repository `AGENTS.md`, and any `factory/advisories.md` file. Treat a `HUMAN OVERRIDE ALERT` at the top of the body as the highest-priority instruction.
 3. Worker roles claim the `lease` inside the declared `branch` isolated worktree before editing. Preserve the declared `branch`, unit (`to`), `slot`, and `stage`.
-4. Keep every query and synchronization command inside the active repository boundary. Use `$GTD status --repo <owner/repo>`, `$GTD repo list --repo <owner/repo>`, `$GTD task list --repo <owner/repo>`, and `$GTD sync --repo <owner/repo>` when those operations are needed.
-5. Do not post a GitHub comment autonomously unless the role playbook authorizes it or the user confirms it. Preview with `task reply --dry-run` first.
+4. When `gtd: task` frontmatter includes `gh_account: <id>`, run ALL `gh` and `git` commands (including `gh pr create`, `gh pr review`, `gh issue comment`, `git push`, `git fetch`) via `$GTD github exec --account <id> -- <gh|git> <args...>` instead of bare `gh` / `git`, so the scoped GitHub identity is strictly enforced and never falls back to the system default account.
+5. Keep every query and synchronization command inside the active repository boundary. Use `$GTD status --repo <owner/repo>`, `$GTD repo list --repo <owner/repo>`, `$GTD task list --repo <owner/repo>`, and `$GTD sync --repo <owner/repo>` when those operations are needed.
+6. Do not post a GitHub comment autonomously unless the role playbook authorizes it or the user confirms it. Preview with `task reply --dry-run` first.
 
 ## Control human channel messages
 

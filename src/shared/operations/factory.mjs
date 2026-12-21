@@ -3,6 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   loadConfig,
+  normalizeGithubAccountId,
   normalizeRepoSlug,
   removeSubscription,
   ROUTE_MODES,
@@ -21,7 +22,8 @@ import {
   collectDesiredLabelsForRepo,
   computeFactoryConfigHash,
 } from '../factory-protocol.mjs';
-import { checkGhAuth, listRepoLabels } from '../github-sync.mjs';
+import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
+import { checkGhAuth, getGhAuthCacheEntry, listRepoLabels } from '../github-sync.mjs';
 import { getConfigPath } from '../paths.mjs';
 import {
   recordFactoryConfigSyncBaseline,
@@ -43,6 +45,7 @@ const poolMemberSchema = z.object({
   capabilities: z.array(z.string()).optional(),
   maxConcurrent: z.number().optional(),
   enabled: z.boolean().optional(),
+  githubAccountId: z.string().optional(),
 });
 
 const roleSubscriptionInputSchema = z.object({
@@ -61,6 +64,7 @@ const roleSubscriptionInputSchema = z.object({
   playbookPath: z.string().optional(),
   promptTemplate: z.string().optional(),
   cooldownSec: z.number().optional(),
+  githubAccountId: z.string().optional(),
   rules: z
     .object({
       itemKinds: z.array(z.enum(['issue', 'pr'])).optional(),
@@ -121,6 +125,18 @@ export function opUpsertRole(cfg, args, { configPath = '' } = {}) {
         roleInput,
         { mergeExisting: Boolean(existing) }
       );
+      if (nextSub.githubAccountId) {
+        resolveScopedGithubAccountStrict(nextCfg, { repo: nextSub.repo, subscription: nextSub });
+      }
+      for (const m of nextSub.poolMembers || []) {
+        if (m.githubAccountId) {
+          resolveScopedGithubAccountStrict(nextCfg, {
+            repo: nextSub.repo,
+            subscription: nextSub,
+            member: m,
+          });
+        }
+      }
       const persisted = saveConfig(nextCfg, targetConfigPath);
       return { saved: persisted, subscription: nextSub };
     },
@@ -150,13 +166,28 @@ export function opRemoveRole(db, cfg, { subscriptionId, configPath = '' }) {
   return { removed, subscriptionId: cleanId, config: saved };
 }
 
-async function resolveAuthLoginWithFallback(db, { execFn } = {}) {
-  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+async function resolveAuthLoginWithFallback(db, { execFn, cfg = null, repo = '', secretsPath = '' } = {}) {
+  if (cfg && repo) {
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo });
+    if (scoped) {
+      const scopedAuth = await checkGhAuth({
+        db,
+        cfg,
+        secretsPath,
+        accountId: scoped.id,
+        ...(execFn ? { execFn } : {}),
+      });
+      if (scopedAuth?.ok && scopedAuth.login) {
+        return scopedAuth.login;
+      }
+      return scoped.login || '';
+    }
+  }
+  let authLogin = getGhAuthCacheEntry(db)?.login || '';
   if (!authLogin) {
-    const auth = await checkGhAuth(execFn ? { execFn } : undefined);
+    const auth = await checkGhAuth({ db, nowMs: Date.now(), ...(execFn ? { execFn } : {}) });
     if (auth?.ok && auth.login) {
       authLogin = auth.login;
-      db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
     }
   }
   return authLogin;
@@ -171,7 +202,7 @@ export async function opApplyPreset(
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
-  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn, cfg, repo: slug });
   const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
   const targetConfigPath = configPath || getConfigPath();
   const { res, prevSubIds } = await withConfigLock(
@@ -233,7 +264,7 @@ export async function opInitFactory(
     slug,
     { explicitLocalPath: localPath || '', hostPaths }
   );
-  const authLogin = await resolveAuthLoginWithFallback(db, { execFn });
+  const authLogin = await resolveAuthLoginWithFallback(db, { execFn, cfg, repo: slug });
   const targetConfigPath = configPath || getConfigPath();
 
   let res;
@@ -310,7 +341,7 @@ export async function opInitFactory(
 export async function ensureSubscriptionLabelsSynced(
   repo,
   subscription,
-  { execFn } = {}
+  { execFn, cfg = null, accountId = '', configPath = '', secretsPath = '' } = {}
 ) {
   const slug = normalizeRepoSlug(repo || subscription?.repo);
   if (!slug) {
@@ -335,19 +366,39 @@ export async function ensureSubscriptionLabelsSynced(
       results: [],
     };
   }
+  let resolvedAccountId = normalizeGithubAccountId(accountId);
+  if (!resolvedAccountId && cfg) {
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug, subscription });
+    resolvedAccountId = scoped?.id || '';
+  }
   return syncMissingRepoLabels(slug, {
     labels,
     dryRun: false,
+    ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+    ...(cfg ? { cfg } : {}),
+    ...(configPath ? { configPath } : {}),
+    ...(secretsPath ? { secretsPath } : {}),
     ...(execFn ? { execFn } : {}),
   });
 }
 
-export async function opListRepoLabels(repo, { execFn } = {}) {
+export async function opListRepoLabels(repo, { execFn, cfg = null, accountId = '', configPath = '', secretsPath = '' } = {}) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
-  const labels = await listRepoLabels(slug, execFn ? { execFn } : undefined);
+  let resolvedAccountId = normalizeGithubAccountId(accountId);
+  if (!resolvedAccountId && cfg) {
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+    resolvedAccountId = scoped?.id || '';
+  }
+  const labels = await listRepoLabels(slug, {
+    ...(resolvedAccountId ? { accountId: resolvedAccountId } : {}),
+    ...(cfg ? { cfg } : {}),
+    ...(configPath ? { configPath } : {}),
+    ...(secretsPath ? { secretsPath } : {}),
+    ...(execFn ? { execFn } : {}),
+  });
   return { repo: slug, labels };
 }
 
@@ -400,9 +451,13 @@ export async function opSyncLabels(
     includeStandard: Boolean(includeStandard),
   });
 
+  const scoped = resolveScopedGithubAccountStrict(currentCfg, { repo: repoEntry || slug });
+
   return syncMissingRepoLabels(slug, {
     labels: desired,
     dryRun: Boolean(dryRun),
+    cfg: currentCfg,
+    ...(scoped?.id ? { accountId: scoped.id } : {}),
     ...(execFn ? { execFn } : {}),
   });
 }
