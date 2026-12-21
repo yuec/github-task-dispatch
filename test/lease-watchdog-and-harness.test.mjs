@@ -713,6 +713,226 @@ test('evaluateAndDispatchRepo and runTickOnce honor cfg.leaseLivenessGraceSec wh
   }
 });
 
+test('pool session_dead handoff extracts nested conversationId accurately, releases stale Worker-B GitHub lease, and keeps worker_occupancy consistent', async () => {
+  const env = createIsolatedEnv('gtd-wd-pool-handoff-');
+  try {
+    const { db, dir, secretsPath } = env;
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      defaultOccupancyTtlMin: 45,
+      repos: [{ repo: 'acme/pool-repo', localPath: dir, enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:acme__pool-repo:worker-pool',
+          repo: 'acme/pool-repo',
+          name: 'Worker Pool',
+          unit: 'Worker',
+          role: 'worker',
+          enabled: true,
+          routeMode: 'pool',
+          cooldownSec: 0,
+          rules: {
+            itemKinds: ['issue'],
+            allLabels: ['stage:work'],
+            excludeLabels: ['stage:blocked'],
+            respectLeases: true,
+          },
+          poolMembers: [
+            {
+              memberId: 'worker-a',
+              unit: 'Worker-A',
+              windowMode: 'ephemeral',
+              conversationId: '',
+              modelFamily: 'gemini',
+              capabilities: ['fullstack'],
+              maxConcurrent: 1,
+              enabled: true,
+            },
+            {
+              memberId: 'worker-b',
+              unit: 'Worker-B',
+              windowMode: 'ephemeral',
+              conversationId: '',
+              modelFamily: 'claude-or-codex',
+              capabilities: ['fullstack'],
+              maxConcurrent: 1,
+              enabled: true,
+            },
+          ],
+        },
+      ],
+    });
+    const repoCfg = cfg.repos[0];
+    const t0 = Date.parse('2026-12-21T03:10:00.000Z');
+
+    // Occupy worker-a on another issue so #52 initially routes to Worker-B
+    db.upsertRepoItem(
+      {
+        repo: 'acme/pool-repo',
+        number: 51,
+        kind: 'issue',
+        title: 'First issue',
+        state: 'open',
+        labels: ['stage:work', 'P1'],
+        stage: 'stage:work',
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+    db.upsertRepoItem(
+      {
+        repo: 'acme/pool-repo',
+        number: 52,
+        kind: 'issue',
+        title: 'Pool handoff consistency',
+        state: 'open',
+        labels: ['stage:work', 'P2'],
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: t0 + 1000,
+      },
+      t0 + 1000
+    );
+
+    const workerAUuid51 = 'aaaaaaaa-1111-4111-8111-111111111151';
+    const workerBUuid52 = 'd4d7b4b5-af6a-4a3e-b2c8-facf4eb091ba';
+    const workerAUuid52 = '019d14c5-256a-4637-8f88-bb16f9246eb5';
+    const ghReleaseComments = [];
+    let newConvIndex = 0;
+    const convIds = [workerAUuid51, workerBUuid52, workerAUuid52];
+
+    const execFn = async (bin, args) => {
+      if (bin === 'gh' || args[0] === 'api') {
+        const bodyArg = args.find((a) => typeof a === 'string' && a.startsWith('body=')) || '';
+        const body = bodyArg.slice('body='.length);
+        ghReleaseComments.push(body);
+        return {
+          stdout: JSON.stringify({
+            id: 9000 + ghReleaseComments.length,
+            user: { login: 'octocat' },
+            created_at: new Date(t0 + 310_000).toISOString(),
+          }),
+          stderr: '',
+        };
+      }
+      const prompt = String(args.at(-1) || '');
+      const convId = convIds[newConvIndex++] || `conv-extra-${newConvIndex}`;
+      return {
+        stdout: JSON.stringify({
+          response: {
+            newConversation: {
+              prompt,
+              conversationId: convId,
+            },
+          },
+        }),
+        stderr: '',
+      };
+    };
+
+    // Tick 1: #51 -> Worker-A, #52 -> Worker-B
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0,
+      execFn,
+      secretsPath,
+    });
+    assert.equal(tick1.dispatched.length, 2);
+    const occ52Init = db.listActiveOccupancy({ repo: 'acme/pool-repo', number: 52, nowMs: t0 });
+    assert.equal(occ52Init.length, 1);
+    assert.equal(occ52Init[0].member_id, 'worker-b');
+    assert.equal(occ52Init[0].unit, 'Worker-B');
+    assert.equal(occ52Init[0].conversation_id, workerBUuid52);
+
+    // Worker-B acquires GitHub factory:lease for #52; Worker-A finishes #51
+    db.upsertRepoEvents('acme/pool-repo', 52, [
+      makeLeaseComment(
+        {
+          issue: 52,
+          slot: 'default',
+          unit: 'Worker-B',
+          nonce: 'a0aeb0e3',
+          acquiredAt: new Date(t0 + 29_000).toISOString(),
+          expiresAt: new Date(t0 + 46 * 60_000).toISOString(),
+          status: 'active',
+        },
+        7900312624
+      ),
+    ]);
+    db.upsertRepoItem(
+      {
+        ...db.getRepoItem('acme/pool-repo', 51),
+        labels: ['stage:judge', 'P1'],
+        stage: 'stage:judge',
+        updated_at_ms: t0 + 60_000,
+      },
+      t0 + 60_000
+    );
+
+    // Tick 2 while Worker-B is running: Worker-B occupancy MUST NOT be overwritten by Worker-A
+    const tick2 = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: t0 + 90_000,
+      execFn,
+      secretsPath,
+      localConversations: [{ id: workerBUuid52, runState: 'RUN_STATE_RUNNING' }],
+    });
+    assert.equal(tick2.dispatched.length, 0);
+    const occ52Running = db.listActiveOccupancy({
+      repo: 'acme/pool-repo',
+      number: 52,
+      nowMs: t0 + 90_000,
+    });
+    assert.equal(occ52Running.length, 1);
+    assert.equal(occ52Running[0].member_id, 'worker-b');
+    assert.equal(occ52Running[0].unit, 'Worker-B');
+    assert.equal(occ52Running[0].conversation_id, workerBUuid52);
+
+    // Worker-B goes IDLE past graceMs -> watchdog session_dead hands off to Worker-A
+    const tDead = t0 + 310_000;
+    const tickDead = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tDead,
+      execFn,
+      secretsPath,
+      localConversations: [
+        {
+          id: workerBUuid52,
+          runState: 'RUN_STATE_IDLE',
+          updateTime: new Date(t0 + 130_000).toISOString(),
+        },
+      ],
+    });
+    assert.equal(tickDead.dispatched.length, 1);
+    assert.equal(tickDead.dispatched[0].watchdogReason, 'session_dead');
+    assert.equal(tickDead.dispatched[0].unit, 'Worker-A');
+    assert.equal(tickDead.dispatched[0].conversationId, workerAUuid52);
+
+    // Regression assertions:
+    // 1. worker_occupancy MUST belong solely to Worker-A with Worker-A's NEW conversationId (not Worker-B's!)
+    const occ52After = db.listActiveOccupancy({
+      repo: 'acme/pool-repo',
+      number: 52,
+      nowMs: tDead,
+    });
+    assert.equal(occ52After.length, 1);
+    assert.equal(occ52After[0].member_id, 'worker-a');
+    assert.equal(occ52After[0].unit, 'Worker-A');
+    assert.equal(occ52After[0].conversation_id, workerAUuid52);
+
+    // 2. Worker-B's stale GitHub factory:lease MUST be released on GitHub & local active_leases
+    assert.equal(ghReleaseComments.length, 1);
+    assert.match(ghReleaseComments[0], /"unit":"Worker-B"/);
+    assert.match(ghReleaseComments[0], /"status":"released"/);
+    assert.match(ghReleaseComments[0], /"nonce":"a0aeb0e3"/);
+    const item52After = db.getRepoItem('acme/pool-repo', 52);
+    assert.deepEqual(item52After.active_leases, {});
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('createSidecarRunner snapshots localConversations into runTickFn and degrades safely on error', async () => {
   const env = createIsolatedEnv('gtd-wd-daemon-');
   try {
