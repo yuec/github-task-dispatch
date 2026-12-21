@@ -12,6 +12,7 @@ export interface PoolMemberConfig {
   capabilities: string[];
   maxConcurrent: number;
   enabled: boolean;
+  githubAccountId?: string;
 }
 
 export interface SubscriptionRulesConfig {
@@ -232,6 +233,7 @@ export interface SubscriptionConfig {
   rules: SubscriptionRulesConfig;
   poolMembers: PoolMemberConfig[];
   humanChannel?: HumanChannelConfig;
+  githubAccountId?: string;
 }
 
 export interface RepoGithubProjectConfig {
@@ -256,7 +258,59 @@ export interface RepoConfig {
   factoryConfigPath: string;
   allowSelfWakeMarkers: boolean;
   strictPriorityBarrier?: boolean;
+  githubAccountId?: string;
   githubProject?: RepoGithubProjectConfig;
+}
+
+export type GithubAccountSource = 'gh-cli' | 'token';
+
+export interface GithubAccountConfig {
+  id: string;
+  label: string;
+  login: string;
+  host: string;
+  source: GithubAccountSource;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface GithubAccountAuthEntry {
+  ok: boolean;
+  login: string;
+  name?: string;
+  error: string;
+  code?: string;
+  accountId?: string;
+  checkedAt?: number;
+}
+
+export interface DiscoveredGhAccount {
+  host: string;
+  login: string;
+  active?: boolean;
+  source: 'gh-cli';
+  scopes?: string[];
+  registeredAccountId?: string;
+}
+
+export interface IdentityMismatchEntry {
+  repo: string;
+  number: number;
+  kind: 'issue' | 'pr';
+  actionType: 'factory_lease' | 'pr_author' | 'judge_review' | 'judge_comment' | string;
+  entityUid: string;
+  slot?: string;
+  unit?: string;
+  role?: string;
+  subscriptionId?: string;
+  accountId: string;
+  expectedLogin: string;
+  actualLogin: string;
+  linkedIssueNumbers?: number[];
+  dedupKey: string;
+  message?: string;
+  detectedAt?: number;
+  blocked?: boolean;
 }
 
 export interface DispatcherConfig {
@@ -271,6 +325,7 @@ export interface DispatcherConfig {
   defaultOccupancyTtlMin: number;
   repos: RepoConfig[];
   subscriptions: SubscriptionConfig[];
+  githubAccounts?: GithubAccountConfig[];
   channelAccounts?: ChannelAccountConfig[];
   channelFactoryMeta?: {
     slack?: {
@@ -729,6 +784,8 @@ export interface AppState {
   sidecarPause?: { paused: boolean; lifecyclePaused: boolean };
   unconfirmedDeliveries?: number;
   auth: { ok: boolean; login: string; error: string };
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  identityMismatches?: Record<string, Record<string, IdentityMismatchEntry>>;
   hostInfo?: HostAdapterInfo;
   toolchain: {
     gh: { bin: string; found: boolean };

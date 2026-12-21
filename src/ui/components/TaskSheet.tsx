@@ -12,6 +12,10 @@ import {
 } from 'lucide-react';
 import type {
   DispatchLogItem,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
+  RepoConfig,
   SubscriptionConfig,
   TaskChannelThreadItem,
   TaskEvent,
@@ -19,7 +23,10 @@ import type {
 } from '@/types';
 import {
   computeTaskPipelineProgress,
+  filterMismatchesForTask,
   getDispatchStatusMeta,
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
   resolveTaskTerritoryStatus,
 } from '@/lib/status';
 import { formatTimeAgo } from '@/lib/utils';
@@ -61,6 +68,11 @@ interface TaskSheetProps {
   events: TaskEvent[];
   taskLogs: DispatchLogItem[];
   subscriptions: SubscriptionConfig[];
+  repoConfig?: RepoConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   triggerSubId: string;
   triggerSlot: string;
   dryRunResult: any;
@@ -84,6 +96,11 @@ export function TaskSheet({
   events,
   taskLogs,
   subscriptions,
+  repoConfig = null,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   triggerSubId,
   triggerSlot,
   dryRunResult,
@@ -123,6 +140,50 @@ export function TaskSheet({
   const assigneesList = Array.isArray(task?.assignees) ? task.assignees.filter(Boolean) : [];
   const territoryStatus = task ? resolveTaskTerritoryStatus(task, subscriptions) : null;
   const effectiveError = localError || errorMsg;
+  const taskMismatches = React.useMemo(
+    () =>
+      task
+        ? filterMismatchesForTask(listRepoIdentityMismatches(identityMismatches), task.number)
+        : [],
+    [identityMismatches, task?.number]
+  );
+  const targetSubForTask = React.useMemo(() => {
+    const byTrigger = subscriptions.find((s) => s.id === triggerSubId);
+    if (byTrigger) return byTrigger;
+    const primaryUnit = leaseEntries[0]?.[1]?.unit;
+    if (primaryUnit) {
+      const unitLower = String(primaryUnit).trim().toLowerCase();
+      const byLease = subscriptions.find(
+        (s) =>
+          s.unit.toLowerCase() === unitLower ||
+          (s.poolMembers || []).some((m) => m.unit.toLowerCase() === unitLower)
+      );
+      if (byLease) return byLease;
+    }
+    return subscriptions[0] || null;
+  }, [subscriptions, triggerSubId, leaseEntries]);
+  const targetMemberForTask = React.useMemo(() => {
+    const primaryUnit = leaseEntries[0]?.[1]?.unit;
+    if (!primaryUnit || !targetSubForTask) return null;
+    const unitLower = String(primaryUnit).trim().toLowerCase();
+    return (
+      (targetSubForTask.poolMembers || []).find((m) => m.unit.toLowerCase() === unitLower) || null
+    );
+  }, [targetSubForTask, leaseEntries]);
+  const effectiveIdentity = React.useMemo(
+    () =>
+      task
+        ? resolveEffectiveGithubAccount({
+            repoConfig,
+            subscription: targetSubForTask,
+            member: targetMemberForTask,
+            githubAccounts,
+            githubAccountsAuth,
+            defaultAuth,
+          })
+        : null,
+    [task, repoConfig, targetSubForTask, targetMemberForTask, githubAccounts, githubAccountsAuth, defaultAuth]
+  );
 
   const handleConfirmSend = async () => {
     const clean = replyText.trim();
@@ -151,6 +212,7 @@ export function TaskSheet({
                 </SheetTitle>
                 <SheetDescription>
                   {task?.repo} | {phase} | {task?.priority || '未分级'}
+                  {effectiveIdentity?.login ? ` | @${effectiveIdentity.login}` : ''}
                 </SheetDescription>
               </div>
 
@@ -230,6 +292,41 @@ export function TaskSheet({
 
                 <TabsContent value="details" className="flex min-h-0 flex-1 flex-col overflow-hidden">
                   <SheetBody className="space-y-3 text-xs">
+                    {taskMismatches.length > 0 && (
+                      <Alert variant="destructive">
+                        <ShieldAlert />
+                        <div>
+                          <AlertTitle>身份回读串号告警 ({taskMismatches.length})</AlertTitle>
+                          <AlertDescription className="space-y-0.5 text-[11px]">
+                            {taskMismatches.map((m) => (
+                              <div key={m.dedupKey} className="font-mono">
+                                {m.actionType}
+                                {m.unit ? ` (${m.unit})` : ''}: 预期 @{m.expectedLogin} | 实际 @
+                                {m.actualLogin}
+                              </div>
+                            ))}
+                            <div>
+                              请改用{' '}
+                              <code className="font-mono">
+                                $GTD github exec --account {taskMismatches[0].accountId} -- ...
+                              </code>{' '}
+                              重新提交后解除 stage:blocked。
+                            </div>
+                          </AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
+                    {effectiveIdentity?.authFailed && (
+                      <Alert variant="destructive">
+                        <AlertCircle />
+                        <div>
+                          <AlertTitle>目标 GitHub 账户鉴权失效</AlertTitle>
+                          <AlertDescription>{effectiveIdentity.error}</AlertDescription>
+                        </div>
+                      </Alert>
+                    )}
+
                     {task.has_human_override && (
                       <Alert variant="destructive">
                         <ShieldAlert />
@@ -326,6 +423,33 @@ export function TaskSheet({
                                 : '未命中当前订阅领地'}
                             </Badge>
                           )}
+                        </div>
+                      </div>
+                    )}
+
+                    {(effectiveIdentity?.login || effectiveIdentity?.accountId) && (
+                      <div className="space-y-1.5">
+                        <div className="text-xs font-medium text-muted-foreground">
+                          目标 GitHub 身份
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge
+                            variant={effectiveIdentity.authFailed ? 'destructive' : 'outline'}
+                            className="font-mono"
+                          >
+                            {effectiveIdentity.login
+                              ? `@${effectiveIdentity.login}`
+                              : effectiveIdentity.accountId}
+                          </Badge>
+                          <Badge variant="secondary">
+                            {effectiveIdentity.scope === 'member'
+                              ? '工位覆盖'
+                              : effectiveIdentity.scope === 'subscription'
+                                ? '角色覆盖'
+                                : effectiveIdentity.scope === 'repo'
+                                  ? '仓库绑定'
+                                  : '系统默认 gh'}
+                          </Badge>
                         </div>
                       </div>
                     )}
@@ -526,6 +650,10 @@ export function TaskSheet({
         open={dispatchOpen}
         task={task}
         subscriptions={subscriptions}
+        repoConfig={repoConfig}
+        githubAccounts={githubAccounts}
+        githubAccountsAuth={githubAccountsAuth}
+        defaultAuth={defaultAuth}
         triggerSubId={triggerSubId}
         triggerSlot={triggerSlot}
         dryRunResult={dryRunResult}

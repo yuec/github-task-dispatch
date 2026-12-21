@@ -50,6 +50,9 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
 9. **Multi-User Territory Sharding (`rules.assignees` / `rules.unassignedOnly`) & Readback Backoff**:
    - Supports optional per-subscription territory filtering by GitHub `assignees` (case-insensitive) and/or `unassignedOnly` (union semantics when both are set: matches unassigned items OR items intersecting `rules.assignees`; default empty matches all open items).
    - Performs optimistic `factory:lease` claim + immediate remote `assignees` and comment readback backoff when sharding or `claimReadback` is active, distinguishing concurrent instances by `subscriptionId` + `instanceId` + `nonce` (safe even under a shared GitHub login).
+10. **Scoped Single-Machine Multi-Account GitHub Isolation (`gh-cli` / `token`), `$GTD github exec` & Identity Readback Assertions**:
+   - Binds isolated GitHub accounts (`gh-cli` via `gh auth status` discovery or fine-grained PAT `token` in `0o600` `channel-secrets.json`) per repository, role subscription, or Worker Pool member (`poolMember -> subscription -> repo -> system default gh`).
+   - Fails closed (`github_account_auth_failed`) on missing/expired scoped credentials instead of falling back to default `gh`, injects `gh_account` in `gtd: task` frontmatter, executes isolated `gh`/`git` via `$GTD github exec`, and hard-audits `factory:lease`, PR author, and Judge review/comment identities (auto-blocking mismatches with `stage:blocked` and UI/Control alerts).
 
 ## Multi-User Territory Sharding & Dual-Layer Slack Topology (1-5 Developers)
 
@@ -73,6 +76,19 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
   - **Personal Layer (DM or `#ctrl-<repo>-<user>`)**: Bind each developer's personal `humanChannel` DM or private channel as needed for personal Worker/Control notifications without duplicating shared task threads.
 - **Stage 2 Escalation Thresholds (When to Outgrow Local Sidecar)**:
   - Consider centralizing orchestration (Stage 2) if you hit: **5+ active developers** contending frequently on shared unassigned queues, **single-controller offline bottlenecks** stalling `stage:merge-queue` / `stage:judge`, or hard requirements for **Slack-side RBAC / approval enforcement** beyond GitHub native Branch Protection.
+
+## Single-Machine Multi-Account Isolation & Security Boundaries
+
+当同一台开发机需要以多个 GitHub 身份运行不同角色（例如 Worker 账号提 PR，独立 Judge 账号审查并批准）时，可启用单机多账户作用域隔离：
+
+- **凭证来源 (`gh-cli` / `token`)**：
+  - `gh-cli`：在侧栏 **仓库设置 → GitHub 账户 → 一键发现并绑定 gh 账户**（或执行 `$GTD github account discover` / `add --source gh-cli`），动态读取本机 `gh auth token` 并通过 `GET /user` 校验 `login`。
+  - `token`：录入细粒度 PAT（提交后立即清空输入框，密文仅写入 `0o600` 权限的本地 `channel-secrets.json`，`config.json` 与 `ui_get_state` 零明文返回）。
+- **作用域优先级与 Fail-Closed**：严格按 `poolMember.githubAccountId -> subscription.githubAccountId -> repo.githubAccountId -> 系统默认 gh` 解析；已显式绑定账号若失效（`401`）或缺失，同步、派发与认领直接失败阻断，绝不静默回退到系统默认 `gh`。若仓库启用多账号策略且 `Judge` 与 `Worker` 解析到同一 `@login`，UI 会给出非阻断提示。
+- **子进程隔离与 `$GTD github exec`**：Sidecar 与调度器通过 `runGh` 为子进程注入独立 `GH_TOKEN` / `GH_ENTERPRISE_TOKEN` 与 `GH_HOST`；当 `gtd: task` frontmatter 携带 `gh_account: <id>` 时，Agent 必须通过 `$GTD github exec --account <id> -- <gh|git> ...` 执行所有 `gh`/`git` 操作（`git` 使用 `GIT_TERMINAL_PROMPT=0` 与临时 `GIT_CONFIG_COUNT` 凭据助手，不污染 `.git/config`）。
+- **身份回读硬断言**：每次同步与审计都会回读开放任务的 `factory:lease` 评论作者、PR 创建作者与 Judge Review / 验收评论作者，并与对应角色解析的 `@login` 严格比对；发生串号时自动打上 `stage:blocked` 标签、拦截后续验收与合入，并在 Control 频道与侧栏任务/工位 UI 中高亮告警。
+- **安全边界（重要）**：单机多账户隔离仅用于**防止同机多角色/多仓库协作时的误用串号**，**不能替代 OS 级强沙箱**（同机同一 OS 用户下的本地进程与 Agent 仍可访问同用户的本地配置文件或 keyring）。若处于不可信代码或零信任场景，请采用 #104 的 **Mode B（中心 Control+Judge + 开发者各自隔离机器/容器）** 或 **Mode C（全分片独立宿主机/容器）** 部署。
+- **后续可扩展性 (`source: "github-app"`)**：凭证解析层（`CREDENTIAL_SOURCE_HANDLERS`）已按 `source` 策略分发抽象，后续可直接扩展 `source: "github-app"`（GitHub App Installation Token 自动轮换），无需改动 `$GTD github exec` 与下游调度链路。
 
 ## Commands
 
@@ -131,7 +147,7 @@ ui_channel_action
 
 ## Configuration Data Directory
 
-Runtime config (`config.json`) and the SQLite database (`dispatch.db`) live outside Git in the host's data directory. Codex uses `~/.github-task-dispatch/hosts/codex`. Antigravity uses `~/.gemini/config/plugin-data/github-task-dispatch/` or `~/.gemini/antigravity/plugin_data/github-task-dispatch/`. Set `GITHUB_TASK_DISPATCH_DATA_DIR` to override the directory. GitHub authentication uses the local `gh` CLI. Slack credentials live in a separate local `channel-secrets.json` file with owner-only permissions on POSIX systems. Keep this file private.
+Runtime config (`config.json`) and the SQLite database (`dispatch.db`) live outside Git in the host's data directory. Codex uses `~/.github-task-dispatch/hosts/codex`. Antigravity uses `~/.gemini/config/plugin-data/github-task-dispatch/` or `~/.gemini/antigravity/plugin_data/github-task-dispatch/`. Set `GITHUB_TASK_DISPATCH_DATA_DIR` to override the directory. GitHub authentication uses the local `gh` CLI by default, and optionally scoped `gh-cli` / PAT (`token`) accounts configured per repo or role. GitHub PAT secrets and Slack credentials live in a separate local `channel-secrets.json` file with owner-only permissions on POSIX systems. Keep this file private.
 
 ### Slack workspace credentials
 

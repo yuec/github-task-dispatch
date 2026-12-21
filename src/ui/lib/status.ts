@@ -10,10 +10,14 @@ import type {
   ChannelInboxItem,
   ChannelRuntimeStatus,
   DispatchLogItem,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
   OccupancyItem,
   PipelineStepState,
   PoolMemberConfig,
   PoolMemberRuntimeState,
+  RepoConfig,
   RepoSyncSummary,
   SidecarHealth,
   SubscriptionConfig,
@@ -1250,4 +1254,265 @@ export function resolveRepoSyncSummary({
     activeAgentCount: enabledAgents.filter((a) => a.status === 'busy').length,
     totalAgentCount: enabledAgents.length,
   };
+}
+
+export interface EffectiveGithubAccountInfo {
+  accountId: string;
+  account: GithubAccountConfig | null;
+  login: string;
+  host: string;
+  scope: 'member' | 'subscription' | 'repo' | 'default';
+  missing: boolean;
+  auth: GithubAccountAuthEntry | null;
+  authFailed: boolean;
+  error: string;
+}
+
+export function resolveEffectiveGithubAccount({
+  repoConfig,
+  subscription,
+  member,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+}: {
+  repoConfig?: RepoConfig | null;
+  subscription?: SubscriptionConfig | null;
+  member?: PoolMemberConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string } | null;
+}): EffectiveGithubAccountInfo {
+  const memberId = String(member?.githubAccountId || '').trim();
+  const subId = String(subscription?.githubAccountId || '').trim();
+  const repoId = String(repoConfig?.githubAccountId || '').trim();
+  const scope: EffectiveGithubAccountInfo['scope'] = memberId
+    ? 'member'
+    : subId
+      ? 'subscription'
+      : repoId
+        ? 'repo'
+        : 'default';
+  const accountId = memberId || subId || repoId || '';
+
+  if (!accountId) {
+    const fallbackAuth = githubAccountsAuth?.default || defaultAuth || null;
+    const authFailed = Boolean(
+      fallbackAuth &&
+        fallbackAuth.ok === false &&
+        (String(fallbackAuth.error || '').trim() || Number(fallbackAuth.checkedAt || 0) > 0)
+    );
+    return {
+      accountId: '',
+      account: null,
+      login: String(fallbackAuth?.login || '').trim(),
+      host: 'github.com',
+      scope: 'default',
+      missing: false,
+      auth: fallbackAuth,
+      authFailed,
+      error: authFailed ? String(fallbackAuth?.error || '系统默认 gh 未登录或已失效') : '',
+    };
+  }
+
+  const account = (githubAccounts || []).find((a) => a && a.id === accountId) || null;
+  const auth = githubAccountsAuth?.[accountId] || null;
+  const missing = !account;
+  const authFailed = missing || auth?.ok === false;
+  const login = String(account?.login || auth?.login || '').trim();
+  const host = String(account?.host || 'github.com').trim() || 'github.com';
+  const error = missing
+    ? `配置的 GitHub 账号 "${accountId}" 不存在或已删除`
+    : auth?.ok === false
+      ? String(auth.error || `GitHub 账号 @${login || accountId} 鉴权失效`)
+      : '';
+
+  return {
+    accountId,
+    account,
+    login,
+    host,
+    scope,
+    missing,
+    auth,
+    authFailed,
+    error,
+  };
+}
+
+function isJudgeLikeRoleFrontend(sub: SubscriptionConfig): boolean {
+  if (!sub || sub.enabled === false) return false;
+  if (sub.role === 'judge') return true;
+  if (sub.role === 'custom') {
+    const all = Array.isArray(sub.rules?.allLabels) ? sub.rules.allLabels : [];
+    const any = Array.isArray(sub.rules?.anyLabels) ? sub.rules.anyLabels : [];
+    return all.includes('stage:judge') || any.includes('stage:judge');
+  }
+  return false;
+}
+
+function isWorkerLikeRoleFrontend(sub: SubscriptionConfig): boolean {
+  if (!sub || sub.enabled === false) return false;
+  return sub.role === 'worker' || sub.role === 'sensor';
+}
+
+export interface JudgeWorkerOverlapHint {
+  isMultiAccountRepo: boolean;
+  hasOverlap: boolean;
+  overlappingLogins: string[];
+  pairs: Array<{ judgeUnit: string; workerUnit: string; login: string }>;
+}
+
+export function detectJudgeWorkerSameLoginHint({
+  repoConfig,
+  subscriptions = [],
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+}: {
+  repoConfig?: RepoConfig | null;
+  subscriptions?: SubscriptionConfig[];
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string } | null;
+}): JudgeWorkerOverlapHint {
+  const enabledSubs = (subscriptions || []).filter((s) => s && s.enabled !== false);
+  const hasExplicitBinding =
+    Boolean(String(repoConfig?.githubAccountId || '').trim()) ||
+    enabledSubs.some(
+      (s) =>
+        Boolean(String(s.githubAccountId || '').trim()) ||
+        (s.poolMembers || []).some(
+          (m) => m && m.enabled !== false && Boolean(String(m.githubAccountId || '').trim())
+        )
+    );
+
+  const distinctKnownLogins = new Set<string>();
+  for (const a of githubAccounts || []) {
+    const login = String(a?.login || '').trim().toLowerCase();
+    if (login) distinctKnownLogins.add(login);
+  }
+  if (defaultAuth?.ok && defaultAuth.login) {
+    distinctKnownLogins.add(String(defaultAuth.login).trim().toLowerCase());
+  }
+
+  const isMultiAccountRepo =
+    hasExplicitBinding && ((githubAccounts || []).length >= 2 || distinctKnownLogins.size >= 2);
+  if (!isMultiAccountRepo) {
+    return {
+      isMultiAccountRepo: false,
+      hasOverlap: false,
+      overlappingLogins: [],
+      pairs: [],
+    };
+  }
+
+  const resolveTargetsForSubs = (subsList: SubscriptionConfig[]) => {
+    const out: Array<{ unit: string; login: string }> = [];
+    for (const sub of subsList) {
+      if (sub.routeMode === 'pool' && (sub.poolMembers || []).length > 0) {
+        for (const m of sub.poolMembers || []) {
+          if (!m || m.enabled === false) continue;
+          const eff = resolveEffectiveGithubAccount({
+            repoConfig,
+            subscription: sub,
+            member: m,
+            githubAccounts,
+            githubAccountsAuth,
+            defaultAuth,
+          });
+          if (eff.login) {
+            out.push({ unit: m.unit || sub.unit, login: eff.login });
+          }
+        }
+      } else {
+        const eff = resolveEffectiveGithubAccount({
+          repoConfig,
+          subscription: sub,
+          githubAccounts,
+          githubAccountsAuth,
+          defaultAuth,
+        });
+        if (eff.login) {
+          out.push({ unit: sub.unit || sub.name, login: eff.login });
+        }
+      }
+    }
+    return out;
+  };
+
+  const judgeTargets = resolveTargetsForSubs(enabledSubs.filter(isJudgeLikeRoleFrontend));
+  const workerTargets = resolveTargetsForSubs(enabledSubs.filter(isWorkerLikeRoleFrontend));
+
+  const pairs: Array<{ judgeUnit: string; workerUnit: string; login: string }> = [];
+  const loginSet = new Set<string>();
+  const displayLoginByLower = new Map<string, string>();
+
+  for (const j of judgeTargets) {
+    for (const w of workerTargets) {
+      const jl = j.login.toLowerCase();
+      if (jl && jl === w.login.toLowerCase()) {
+        pairs.push({ judgeUnit: j.unit, workerUnit: w.unit, login: j.login });
+        loginSet.add(jl);
+        if (!displayLoginByLower.has(jl)) {
+          displayLoginByLower.set(jl, j.login);
+        }
+      }
+    }
+  }
+
+  return {
+    isMultiAccountRepo: true,
+    hasOverlap: pairs.length > 0,
+    overlappingLogins: Array.from(loginSet).map((k) => displayLoginByLower.get(k) || k),
+    pairs,
+  };
+}
+
+export function listRepoIdentityMismatches(
+  identityMismatches: Record<string, Record<string, IdentityMismatchEntry>> | Record<string, IdentityMismatchEntry> | undefined,
+  repo = ''
+): IdentityMismatchEntry[] {
+  if (!identityMismatches || typeof identityMismatches !== 'object') return [];
+  if (repo) {
+    const repoBucket = (identityMismatches as Record<string, Record<string, IdentityMismatchEntry>>)[repo];
+    if (!repoBucket || typeof repoBucket !== 'object') return [];
+    return Object.values(repoBucket).filter((m): m is IdentityMismatchEntry => Boolean(m && m.number));
+  }
+  return Object.values(identityMismatches as Record<string, IdentityMismatchEntry>).filter(
+    (m): m is IdentityMismatchEntry => Boolean(m && m.number)
+  );
+}
+
+export function filterMismatchesForRole(
+  mismatches: IdentityMismatchEntry[],
+  sub?: SubscriptionConfig | null,
+  member?: PoolMemberConfig | null
+): IdentityMismatchEntry[] {
+  if (!Array.isArray(mismatches) || mismatches.length === 0 || !sub) return [];
+  const targetSubId = String(sub.id || '').trim();
+  const targetUnit = String(member?.unit || sub.unit || '').trim().toLowerCase();
+  const targetAccountId = String(member?.githubAccountId || sub.githubAccountId || '').trim();
+  return mismatches.filter((m) => {
+    if (member) {
+      const mUnit = String(m.unit || '').trim().toLowerCase();
+      if (targetUnit && mUnit && mUnit === targetUnit) return true;
+      if (targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
+      return false;
+    }
+    if (targetSubId && m.subscriptionId && m.subscriptionId === targetSubId) return true;
+    const mUnit = String(m.unit || '').trim().toLowerCase();
+    if (targetUnit && mUnit && mUnit === targetUnit) return true;
+    if (targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
+    return false;
+  });
+}
+
+export function filterMismatchesForTask(
+  mismatches: IdentityMismatchEntry[],
+  taskNumber: number
+): IdentityMismatchEntry[] {
+  if (!Array.isArray(mismatches) || mismatches.length === 0) return [];
+  const num = Number(taskNumber);
+  return mismatches.filter((m) => Number(m.number) === num);
 }

@@ -627,6 +627,11 @@ export function App() {
                   repo={activeRepo}
                   tasks={activeTasks}
                   subscriptions={activeSubs}
+                  repoConfig={activeRepoConfig}
+                  githubAccounts={state.config.githubAccounts || []}
+                  githubAccountsAuth={state.githubAccountsAuth || {}}
+                  defaultAuth={state.auth}
+                  identityMismatches={state.identityMismatches?.[activeRepo] || {}}
                   occupancies={activeOccupancies}
                   dispatchLogs={activeDispatchLogs}
                   inboxItems={activeInboxItems}
@@ -684,6 +689,10 @@ export function App() {
         workspaceLocalPath={
           state.workspaceContext?.repo === activeRepo ? state.workspaceContext.localPath : ''
         }
+        githubAccounts={state.config.githubAccounts || []}
+        githubAccountsAuth={state.githubAccountsAuth || {}}
+        defaultAuth={state.auth}
+        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onClose={() => repoOps.setRepoSettingsOpen(false)}
@@ -773,6 +782,11 @@ export function App() {
         open={teamSheetOpen}
         onOpenChange={setTeamSheetOpen}
         subscriptions={activeSubs}
+        repoConfig={activeRepoConfig}
+        githubAccounts={state.config.githubAccounts || []}
+        githubAccountsAuth={state.githubAccountsAuth || {}}
+        defaultAuth={state.auth}
+        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
         bindingWait={handshake.bindingWait}
         thisWindow={thisWindow}
         thisWindowHasRole={handshake.thisWindowHasRole}
@@ -796,6 +810,12 @@ export function App() {
       <RoleDetailSheet
         sub={roleMgr.detailSub}
         repos={activeRepo ? [activeRepo] : []}
+        repoConfig={activeRepoConfig}
+        allRepoSubs={activeSubs}
+        githubAccounts={state.config.githubAccounts || []}
+        githubAccountsAuth={state.githubAccountsAuth || {}}
+        defaultAuth={state.auth}
+        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={handshake.bindingWait}
@@ -828,6 +848,11 @@ export function App() {
         events={taskInspector.taskEvents}
         taskLogs={taskInspector.taskLogs}
         subscriptions={activeSubs}
+        repoConfig={activeRepoConfig}
+        githubAccounts={state.config.githubAccounts || []}
+        githubAccountsAuth={state.githubAccountsAuth || {}}
+        defaultAuth={state.auth}
+        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
         triggerSubId={taskInspector.triggerSubId}
         triggerSlot={taskInspector.triggerSlot}
         dryRunResult={taskInspector.dryRunResult}

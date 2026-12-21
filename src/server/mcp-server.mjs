@@ -17,6 +17,7 @@ import {
   setConversationRepoBinding,
 } from '../shared/operations.mjs';
 import { registerChannelActions } from './actions/channel.mjs';
+import { registerGithubAccountActions } from './actions/github-accounts.mjs';
 import { registerPaneActions } from './actions/pane.mjs';
 import { registerRepoActions } from './actions/repo.mjs';
 import { registerRoleActions } from './actions/role.mjs';
@@ -362,6 +363,7 @@ registerRepoActions(registerUiAction, actionContext);
 registerRoleActions(registerUiAction, actionContext);
 registerSidecarActions(registerUiAction, actionContext);
 registerChannelActions(registerUiAction, actionContext);
+registerGithubAccountActions(registerUiAction, actionContext);
 
 server.registerTool(
   'ui_get_state',

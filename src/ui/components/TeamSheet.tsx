@@ -5,13 +5,20 @@ import type {
   ChannelAccountConfig,
   ChannelCursorInfo,
   ChannelRuntimeStatus,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
+  RepoConfig,
   SubscriptionConfig,
 } from '@/types';
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
+  filterMismatchesForRole,
   getControlChannelHealth,
   getRoleReadiness,
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
@@ -44,6 +51,11 @@ interface TeamSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   subscriptions: SubscriptionConfig[];
+  repoConfig?: RepoConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   bindingWait: BindingWaitState | null;
   thisWindow: ThisWindowInfo;
   thisWindowHasRole: boolean;
@@ -70,6 +82,11 @@ export function TeamSheet({
   open,
   onOpenChange,
   subscriptions,
+  repoConfig = null,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   bindingWait,
   thisWindow,
   thisWindowHasRole,
@@ -85,6 +102,7 @@ export function TeamSheet({
   onOpenCreateCustom,
 }: TeamSheetProps) {
   const convId = thisWindow.convId;
+  const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
 
   const getWindowDestination = (sub: SubscriptionConfig, ready: number, total: number): string => {
     if (sub.routeMode === 'pool') {
@@ -141,6 +159,14 @@ export function TeamSheet({
                       : sub.conversationId === convId)
                 );
                 const destination = getWindowDestination(sub, readiness.ready, readiness.total);
+                const roleEff = resolveEffectiveGithubAccount({
+                  repoConfig,
+                  subscription: sub,
+                  githubAccounts,
+                  githubAccountsAuth,
+                  defaultAuth,
+                });
+                const roleMismatches = filterMismatchesForRole(repoMismatchList, sub);
 
                 return (
                   <Item
@@ -175,6 +201,19 @@ export function TeamSheet({
                           {readiness.state === 'binding' && <Spinner className="h-2.5 w-2.5" />}
                           <span>{readiness.label}</span>
                         </Badge>
+                        {roleEff.authFailed ? (
+                          <Badge variant="destructive" className="shrink-0">
+                            鉴权失效
+                          </Badge>
+                        ) : roleMismatches.length > 0 ? (
+                          <Badge variant="destructive" className="shrink-0">
+                            串号告警
+                          </Badge>
+                        ) : roleEff.login && (githubAccounts.length > 0 || roleEff.scope !== 'default') ? (
+                          <Badge variant="outline" className="shrink-0 font-mono">
+                            @{roleEff.login}
+                          </Badge>
+                        ) : null}
                       </ItemTitle>
 
                       <ItemDescription>

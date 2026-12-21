@@ -8,13 +8,28 @@ import {
   FolderOpen,
   Info,
   Kanban,
+  KeyRound,
   RefreshCw,
+  Search,
   Sparkles,
   Tag,
   Trash2,
+  UserCheck,
   Wrench,
 } from 'lucide-react';
-import type { AppState, RepoConfig, SubscriptionConfig } from '@/types';
+import type {
+  AppState,
+  DiscoveredGhAccount,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
+  RepoConfig,
+  SubscriptionConfig,
+} from '@/types';
+import {
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
+} from '@/lib/status';
 import { copyTextToClipboard, getRepoModeBadge, isFactoryConfiguredSubs } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
@@ -38,14 +53,27 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { useToast } from '@/components/ui/toaster';
+
+const DEFAULT_GH_SELECT_VALUE = '__default__';
 
 interface RepoSettingsDialogProps {
   open: boolean;
   repoConfig: RepoConfig | null;
   subscriptions: SubscriptionConfig[];
   workspaceLocalPath?: string;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onClose: () => void;
@@ -59,6 +87,10 @@ export function RepoSettingsDialog({
   repoConfig,
   subscriptions,
   workspaceLocalPath = '',
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   callUiTool,
   onStateUpdated,
   onClose,
@@ -71,6 +103,18 @@ export function RepoSettingsDialog({
   const [localPathInput, setLocalPathInput] = React.useState('');
   const [pickingDir, setPickingDir] = React.useState(false);
   const [savingPath, setSavingPath] = React.useState(false);
+  const [savingAccount, setSavingAccount] = React.useState(false);
+  const [discoveringAccounts, setDiscoveringAccounts] = React.useState(false);
+  const [discoveredAccounts, setDiscoveredAccounts] = React.useState<DiscoveredGhAccount[] | null>(
+    null
+  );
+  const [verifyingAccount, setVerifyingAccount] = React.useState(false);
+  const [removingAccount, setRemovingAccount] = React.useState(false);
+  const [patOpen, setPatOpen] = React.useState(false);
+  const [patToken, setPatToken] = React.useState('');
+  const [patHost, setPatHost] = React.useState('github.com');
+  const [patLabel, setPatLabel] = React.useState('');
+  const [savingPat, setSavingPat] = React.useState(false);
   const [switchingSimple, setSwitchingSimple] = React.useState(false);
   const [syncingLabels, setSyncingLabels] = React.useState(false);
   const [importingFactory, setImportingFactory] = React.useState(false);
@@ -82,8 +126,16 @@ export function RepoSettingsDialog({
   const [errorMsg, setErrorMsg] = React.useState('');
 
   React.useEffect(() => {
-    if (!open || !repoConfig) return;
+    if (!open || !repoConfig) {
+      setPatToken('');
+      return;
+    }
     setLocalPathInput(repoConfig.localPath || workspaceLocalPath || '');
+    setDiscoveredAccounts(null);
+    setPatOpen(false);
+    setPatToken('');
+    setPatHost('github.com');
+    setPatLabel('');
     setWorkflowTemplate(null);
     setCopiedWorkflow(false);
     setSettingUpProject(false);
@@ -100,6 +152,166 @@ export function RepoSettingsDialog({
     subscriptions.every((s) => s.rules.matchAllOpen);
   const trimmedInputPath = localPathInput.trim();
   const persistedPath = (repoConfig.localPath || '').trim();
+  const selectedAccountId = String(repoConfig.githubAccountId || '').trim();
+  const effectiveAccount = resolveEffectiveGithubAccount({
+    repoConfig,
+    githubAccounts,
+    githubAccountsAuth,
+    defaultAuth,
+  });
+  const repoMismatches = listRepoIdentityMismatches(identityMismatches);
+
+  const handleChangeRepoAccount = async (nextVal: string) => {
+    const nextAccountId = nextVal === DEFAULT_GH_SELECT_VALUE ? '' : nextVal;
+    if (nextAccountId === selectedAccountId) return;
+    setSavingAccount(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_save_repo', {
+        repo: repoConfig.repo,
+        githubAccountId: nextAccountId,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      const acct = githubAccounts.find((a) => a.id === nextAccountId);
+      toast(
+        nextAccountId
+          ? `已绑定 GitHub 账户 @${acct?.login || nextAccountId}`
+          : '已切换为系统默认 gh'
+      );
+    } catch (err: any) {
+      const msg = err?.message || '更新仓库 GitHub 账户失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '切换账户失败', description: msg });
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
+  const handleBindDiscoveredAccount = async (discovered: DiscoveredGhAccount) => {
+    setSavingAccount(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_add_github_account', {
+        source: 'gh-cli',
+        host: discovered.host || 'github.com',
+        login: discovered.login,
+        bindRepo: repoConfig.repo,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      setDiscoveredAccounts(null);
+      toast({
+        title: '已绑定本机 gh 账户',
+        description: `${repoConfig.repo} -> @${discovered.login}`,
+      });
+    } catch (err: any) {
+      const msg = err?.message || '绑定本机 gh 账户失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '绑定账户失败', description: msg });
+    } finally {
+      setSavingAccount(false);
+    }
+  };
+
+  const handleDiscoverGhAccounts = async () => {
+    setDiscoveringAccounts(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_discover_github_accounts', {});
+      const list: DiscoveredGhAccount[] = Array.isArray(res?.accounts) ? res.accounts : [];
+      if (list.length === 1) {
+        await handleBindDiscoveredAccount(list[0]);
+        return;
+      }
+      setDiscoveredAccounts(list);
+      if (list.length === 0) {
+        toast('未检测到本机 gh auth 已登录账户');
+      }
+    } catch (err: any) {
+      const msg = err?.message || '发现本机 gh 账户失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '发现账户失败', description: msg });
+    } finally {
+      setDiscoveringAccounts(false);
+    }
+  };
+
+  const handleSubmitPat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const tokenValue = patToken.trim();
+    if (!tokenValue) return;
+    setPatToken('');
+    setSavingPat(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_add_github_account', {
+        source: 'token',
+        host: patHost.trim() || 'github.com',
+        ...(patLabel.trim() ? { label: patLabel.trim() } : {}),
+        token: tokenValue,
+        bindRepo: repoConfig.repo,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      setPatOpen(false);
+      setPatLabel('');
+      setPatHost('github.com');
+      const login = res?.account?.login ? `@${res.account.login}` : 'PAT 账户';
+      toast({ title: 'GitHub PAT 已验证并绑定', description: `${repoConfig.repo} -> ${login}` });
+    } catch (err: any) {
+      const msg = err?.message || '验证并绑定 PAT 失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: 'PAT 绑定失败', description: msg });
+    } finally {
+      setSavingPat(false);
+    }
+  };
+
+  const handleVerifyBoundAccount = async () => {
+    if (!selectedAccountId) return;
+    setVerifyingAccount(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_verify_github_account', {
+        accountId: selectedAccountId,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.ok) {
+        toast({
+          title: 'GitHub 账户鉴权正常',
+          description: `@${res?.result?.login || effectiveAccount.login || selectedAccountId}`,
+        });
+      } else {
+        const msg = res?.result?.error || 'GitHub 账户鉴权失效';
+        setErrorMsg(msg);
+        toast({ variant: 'destructive', title: '鉴权失效', description: msg });
+      }
+    } catch (err: any) {
+      const msg = err?.message || '验证账户失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '验证失败', description: msg });
+    } finally {
+      setVerifyingAccount(false);
+    }
+  };
+
+  const handleRemoveBoundAccount = async () => {
+    if (!selectedAccountId) return;
+    setRemovingAccount(true);
+    setErrorMsg('');
+    try {
+      const res = await callUiTool('ui_remove_github_account', {
+        accountId: selectedAccountId,
+        unbind: true,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      toast('已移除 GitHub 账户并解除绑定');
+    } catch (err: any) {
+      const msg = err?.message || '移除 GitHub 账户失败';
+      setErrorMsg(msg);
+      toast({ variant: 'destructive', title: '移除失败', description: msg });
+    } finally {
+      setRemovingAccount(false);
+    }
+  };
 
   const handlePickDirectory = async () => {
     setPickingDir(true);
@@ -399,6 +611,231 @@ export function RepoSettingsDialog({
                 </Button>
               </div>
             </div>
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium">GitHub 账户</span>
+              {effectiveAccount.authFailed ? (
+                <Badge variant="destructive" className="shrink-0">
+                  {effectiveAccount.missing ? '账号缺失' : '鉴权失效'}
+                </Badge>
+              ) : effectiveAccount.account ? (
+                <Badge variant="success" className="shrink-0 font-mono">
+                  @{effectiveAccount.login} ({effectiveAccount.account.source === 'token' ? 'PAT' : 'gh-cli'})
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="shrink-0">
+                  系统默认 gh{effectiveAccount.login ? ` (@${effectiveAccount.login})` : ''}
+                </Badge>
+              )}
+            </div>
+
+            {effectiveAccount.authFailed && (
+              <Alert variant="destructive">
+                <AlertCircle />
+                <AlertDescription>{effectiveAccount.error}</AlertDescription>
+              </Alert>
+            )}
+
+            {repoMismatches.length > 0 && (
+              <Alert variant="destructive">
+                <AlertCircle />
+                <AlertDescription>
+                  检测到 {repoMismatches.length} 条身份回读串号告警（如 #{repoMismatches[0].number} 预期 @{repoMismatches[0].expectedLogin}，实际 @{repoMismatches[0].actualLogin}），受影响任务已标记 stage:blocked。
+                </AlertDescription>
+              </Alert>
+            )}
+
+            <Select
+              value={selectedAccountId || DEFAULT_GH_SELECT_VALUE}
+              disabled={savingAccount || verifyingAccount || removingAccount}
+              onValueChange={(val) => void handleChangeRepoAccount(val)}
+            >
+              <SelectTrigger aria-label="仓库 GitHub 账户">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={DEFAULT_GH_SELECT_VALUE}>
+                  系统默认 gh{defaultAuth?.login ? ` (@${defaultAuth.login})` : ''}
+                </SelectItem>
+                {githubAccounts.map((acct) => (
+                  <SelectItem key={acct.id} value={acct.id}>
+                    {acct.label || acct.login} (@{acct.login} |{' '}
+                    {acct.source === 'token' ? 'PAT' : 'gh-cli'}
+                    {acct.host && acct.host !== 'github.com' ? ` | ${acct.host}` : ''})
+                  </SelectItem>
+                ))}
+                {effectiveAccount.missing && selectedAccountId && (
+                  <SelectItem value={selectedAccountId}>
+                    缺失账号 ({selectedAccountId})
+                  </SelectItem>
+                )}
+              </SelectContent>
+            </Select>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={discoveringAccounts || savingAccount || savingPat}
+                onClick={() => void handleDiscoverGhAccounts()}
+              >
+                <Search className="h-3 w-3" />
+                <span>{discoveringAccounts ? '发现中...' : '一键发现并绑定 gh 账户'}</span>
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={savingPat}
+                onClick={() => {
+                  setPatOpen((v) => !v);
+                  if (patOpen) setPatToken('');
+                }}
+              >
+                <KeyRound className="h-3 w-3" />
+                <span>{patOpen ? '收起 PAT 录入' : '录入 PAT'}</span>
+              </Button>
+              {selectedAccountId && (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    disabled={verifyingAccount || removingAccount}
+                    onClick={() => void handleVerifyBoundAccount()}
+                  >
+                    <UserCheck className="h-3 w-3" />
+                    <span>{verifyingAccount ? '验证中...' : '验证'}</span>
+                  </Button>
+                  <AlertDialog>
+                    <AlertDialogTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        disabled={removingAccount || verifyingAccount}
+                        className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>移除</span>
+                      </Button>
+                    </AlertDialogTrigger>
+                    <AlertDialogContent>
+                      <AlertDialogHeader>
+                        <AlertDialogTitle>移除 GitHub 账户？</AlertDialogTitle>
+                        <AlertDialogDescription>
+                          将删除已保存的账户配置与本地密钥，并自动解除其在仓库和角色上的绑定。
+                        </AlertDialogDescription>
+                      </AlertDialogHeader>
+                      <AlertDialogFooter>
+                        <AlertDialogCancel>取消</AlertDialogCancel>
+                        <AlertDialogAction
+                          variant="destructive"
+                          onClick={() => void handleRemoveBoundAccount()}
+                        >
+                          确认移除
+                        </AlertDialogAction>
+                      </AlertDialogFooter>
+                    </AlertDialogContent>
+                  </AlertDialog>
+                </>
+              )}
+            </div>
+
+            {discoveredAccounts !== null && (
+              <div className="space-y-1.5 rounded border border-border bg-muted/30 p-2">
+                {discoveredAccounts.length === 0 ? (
+                  <div className="text-[11px] text-muted-foreground">
+                    未检测到本机 gh auth 已登录账户；可执行 <code className="font-mono">gh auth login</code> 后重试，或使用上方录入 PAT。
+                  </div>
+                ) : (
+                  <>
+                    <div className="text-[11px] text-muted-foreground">
+                      发现 {discoveredAccounts.length} 个本机 gh 账户，点击即可绑定到当前仓库:
+                    </div>
+                    <div className="space-y-1">
+                      {discoveredAccounts.map((d) => (
+                        <div
+                          key={`${d.host}:${d.login}`}
+                          className="flex items-center justify-between gap-2 rounded bg-background px-2 py-1"
+                        >
+                          <span className="min-w-0 truncate font-mono text-[11px]">
+                            @{d.login}
+                            {d.host && d.host !== 'github.com' ? ` (${d.host})` : ''}
+                            {d.active ? ' | 当前活跃' : ''}
+                          </span>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={savingAccount}
+                            onClick={() => void handleBindDiscoveredAccount(d)}
+                          >
+                            绑定
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            {patOpen && (
+              <form
+                onSubmit={(e) => void handleSubmitPat(e)}
+                className="space-y-1.5 rounded border border-border bg-muted/30 p-2"
+              >
+                <Input
+                  type="password"
+                  autoComplete="off"
+                  value={patToken}
+                  onChange={(e) => setPatToken(e.target.value)}
+                  placeholder="粘贴细粒度 PAT (提交后立即清空，永不回显)"
+                  aria-label="GitHub PAT Token"
+                  className="font-mono text-[11px]"
+                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <Input
+                    value={patHost}
+                    onChange={(e) => setPatHost(e.target.value)}
+                    placeholder="Host (默认 github.com)"
+                    aria-label="GitHub Host"
+                    className="font-mono text-[11px]"
+                  />
+                  <Input
+                    value={patLabel}
+                    onChange={(e) => setPatLabel(e.target.value)}
+                    placeholder="备注名称 (可选)"
+                    aria-label="账户备注名称"
+                    className="text-[11px]"
+                  />
+                </div>
+                <div className="flex justify-end gap-1.5">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setPatToken('');
+                      setPatOpen(false);
+                    }}
+                  >
+                    取消
+                  </Button>
+                  <Button
+                    type="submit"
+                    size="xs"
+                    disabled={savingPat || !patToken.trim()}
+                  >
+                    {savingPat ? '验证中...' : '验证并绑定'}
+                  </Button>
+                </div>
+              </form>
+            )}
           </div>
 
           <div className="space-y-2">

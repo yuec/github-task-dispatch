@@ -203,6 +203,7 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         enabled: z.boolean().optional(),
         allowSelfWakeMarkers: z.boolean().optional(),
         strictPriorityBarrier: z.boolean().optional(),
+        githubAccountId: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -216,6 +217,9 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
           ...args,
           ...localPathPatch,
         });
+        if (repo.githubAccountId) {
+          resolveScopedGithubAccountStrict(nextCfg, { repo });
+        }
         return { saved: saveConfig(nextCfg), savedRepo: repo };
       });
       if (savedRepo?.localPath) {

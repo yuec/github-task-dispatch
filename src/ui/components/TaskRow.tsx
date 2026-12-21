@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { CircleDot, ExternalLink, GitPullRequest, Lock } from 'lucide-react';
-import type { BlockedByRef, DependencyState, LeaseRecord } from '@/types';
+import type { BlockedByRef, DependencyState, IdentityMismatchEntry, LeaseRecord } from '@/types';
 import { buildTaskGithubUrl } from '@/lib/status';
 import {
   cn,
@@ -130,6 +130,7 @@ export interface TaskRowProps {
   assignees?: string[];
   territoryMatched?: boolean | null;
   territoryUnits?: string[];
+  identityMismatches?: IdentityMismatchEntry[];
   compact?: boolean;
   onInspect: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
@@ -156,6 +157,7 @@ export function TaskRow({
   assignees = [],
   territoryMatched = null,
   territoryUnits = [],
+  identityMismatches = [],
   compact = false,
   onInspect,
   onOpenExternalUrl,
@@ -181,6 +183,7 @@ export function TaskRow({
   const compactTime = formatCompactTimeAgo(updatedAtMs);
   const resolvedUrl = buildTaskGithubUrl(repo, number, kind, htmlUrl);
   const assigneeList = Array.isArray(assignees) ? assignees.filter(Boolean) : [];
+  const taskMismatches = Array.isArray(identityMismatches) ? identityMismatches : [];
   const territoryLabel =
     territoryMatched === true
       ? `命中领地${territoryUnits.length > 0 ? ` (${territoryUnits.join(', ')})` : ''}`
@@ -301,6 +304,21 @@ export function TaskRow({
               </TooltipContent>
             </Tooltip>
           ) : null}
+
+          {taskMismatches.length > 0 && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                  串号告警
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>
+                {taskMismatches
+                  .map((m) => `预期 @${m.expectedLogin} | 实际 @${m.actualLogin}`)
+                  .join(' ; ')}
+              </TooltipContent>
+            </Tooltip>
+          )}
 
           {hasHumanOverride && (
             <Tooltip>

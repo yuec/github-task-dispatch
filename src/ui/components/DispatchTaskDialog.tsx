@@ -1,6 +1,13 @@
 import * as React from 'react';
 import { AlertCircle, ChevronDown, ChevronRight, Play } from 'lucide-react';
-import type { SubscriptionConfig, TaskItem } from '@/types';
+import type {
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  RepoConfig,
+  SubscriptionConfig,
+  TaskItem,
+} from '@/types';
+import { resolveEffectiveGithubAccount } from '@/lib/status';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
@@ -26,6 +33,10 @@ interface DispatchTaskDialogProps {
   open: boolean;
   task: TaskItem | null;
   subscriptions: SubscriptionConfig[];
+  repoConfig?: RepoConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
   triggerSubId: string;
   triggerSlot: string;
   dryRunResult: any;
@@ -41,6 +52,10 @@ export function DispatchTaskDialog({
   open,
   task,
   subscriptions,
+  repoConfig = null,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
   triggerSubId,
   triggerSlot,
   dryRunResult,
@@ -79,6 +94,19 @@ export function DispatchTaskDialog({
   const selectedSub = React.useMemo(
     () => subscriptions.find((s) => s.id === triggerSubId) || null,
     [subscriptions, triggerSubId]
+  );
+  const selectedIdentity = React.useMemo(
+    () =>
+      selectedSub
+        ? resolveEffectiveGithubAccount({
+            repoConfig,
+            subscription: selectedSub,
+            githubAccounts,
+            githubAccountsAuth,
+            defaultAuth,
+          })
+        : null,
+    [selectedSub, repoConfig, githubAccounts, githubAccountsAuth, defaultAuth]
   );
   const poolSlotSuggestions = React.useMemo(() => {
     if (!selectedSub || selectedSub.routeMode !== 'pool') return [];
@@ -137,6 +165,18 @@ export function DispatchTaskDialog({
               <p className="text-[11px] text-amber-700 dark:text-amber-300">
                 当前角色已停用，仍可手动预览或触发派发。
               </p>
+            )}
+            {selectedIdentity && selectedIdentity.authFailed && (
+              <Alert variant="destructive">
+                <AlertCircle />
+                <AlertDescription>{selectedIdentity.error}</AlertDescription>
+              </Alert>
+            )}
+            {selectedIdentity && !selectedIdentity.authFailed && selectedIdentity.login && (
+              <div className="text-[11px] text-muted-foreground">
+                目标 GitHub 身份:{' '}
+                <span className="font-mono text-foreground">@{selectedIdentity.login}</span>
+              </div>
             )}
             {selectedSub?.routeMode === 'pool' && (
               <div className="space-y-1 text-[11px] text-muted-foreground">
