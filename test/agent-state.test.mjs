@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -27,7 +28,7 @@ function makeTempDir(prefix = 'gtd-agent-state-') {
   };
 }
 
-function startMcpStdioClient({ dataDir }) {
+function startMcpStdioClient({ dataDir, extraEnv = {} }) {
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   const child = spawn(process.execPath, [serverPath], {
     env: {
@@ -36,6 +37,7 @@ function startMcpStdioClient({ dataDir }) {
       GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
       GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
       ANTIGRAVITY_CONVERSATION_ID: 'conv-host-agent-state',
+      ...extraEnv,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -790,6 +792,396 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     assert.equal(summary.totalAgentCount, 5);
   } finally {
     await client.close();
+    env.cleanup();
+  }
+});
+
+test('buildAgentStatesForRepo distinguishes RUNNING vs IDLE within/beyond grace for livenessProbe=api and keeps livenessProbe=none unchanged', () => {
+  const repo = 'acme/liveness-repo';
+  const nowMs = 1_700_000_500_000;
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+  const sensorSub = subs.find((s) => s.role === 'sensor');
+
+  const tasks = [
+    {
+      repo,
+      number: 52,
+      kind: 'issue',
+      title: 'Fix race condition',
+      html_url: 'https://github.com/acme/liveness-repo/issues/52',
+      state: 'open',
+      labels: ['stage:work', 'P1', 'track:fast'],
+      stage: 'stage:work',
+      priority: 'P1',
+      priority_rank: 1,
+      track: 'track:fast',
+      updated_at_ms: nowMs - 300_000,
+    },
+    {
+      repo,
+      number: 53,
+      kind: 'issue',
+      title: 'Second worker task',
+      html_url: 'https://github.com/acme/liveness-repo/issues/53',
+      state: 'open',
+      labels: ['stage:work', 'P2', 'track:fast'],
+      stage: 'stage:work',
+      priority: 'P2',
+      priority_rank: 2,
+      track: 'track:fast',
+      updated_at_ms: nowMs - 200_000,
+    },
+    {
+      repo,
+      number: 54,
+      kind: 'issue',
+      title: 'Sensor acceptance test',
+      html_url: 'https://github.com/acme/liveness-repo/issues/54',
+      state: 'open',
+      labels: ['stage:sensor', 'P1', 'track:full'],
+      stage: 'stage:sensor',
+      priority: 'P1',
+      priority_rank: 1,
+      track: 'track:full',
+      updated_at_ms: nowMs - 250_000,
+    },
+  ];
+
+  const baseOccA = {
+    member_id: 'worker-a',
+    subscription_id: workerSub.id,
+    repo,
+    number: 52,
+    slot: 'default',
+    conversation_id: 'conv-wa-52',
+    unit: 'Worker-A',
+    acquired_at: nowMs - 300_000,
+    expires_at: nowMs + 2_400_000,
+    status: 'busy',
+  };
+
+  // 1) livenessProbe: 'api' + RUN_STATE_RUNNING -> busy, not stalled
+  const runningRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [baseOccA],
+    livenessProbe: 'api',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_RUNNING',
+        updateTime: new Date(nowMs - 5_000).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  const runWorker = runningRes.agents.find((a) => a.role === 'worker');
+  const runWorkerA = runWorker.memberStates.find((m) => m.unit === 'Worker-A');
+  assert.equal(runWorker.status, 'busy');
+  assert.equal(runWorkerA.status, 'busy');
+  assert.equal(runWorkerA.isStalled, false);
+  assert.equal(runWorkerA.activeTasks[0].liveness, 'running');
+  assert.equal(runWorkerA.activeTasks[0].isStalled, false);
+  assert.equal(runningRes.syncSummary.activeAgentCount, 1);
+
+  // 2) livenessProbe: 'api' + RUN_STATE_IDLE WITHIN default 120s grace -> still busy (idle_grace)
+  const graceRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [baseOccA],
+    livenessProbe: 'api',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_IDLE',
+        updateTime: new Date(nowMs - 30_000).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  const graceWorker = graceRes.agents.find((a) => a.role === 'worker');
+  const graceWorkerA = graceWorker.memberStates.find((m) => m.unit === 'Worker-A');
+  assert.equal(graceWorker.status, 'busy');
+  assert.equal(graceWorkerA.status, 'busy');
+  assert.equal(graceWorkerA.activeTasks[0].liveness, 'idle_grace');
+  assert.equal(graceWorkerA.activeTasks[0].isStalled, false);
+  assert.equal(graceRes.syncSummary.activeAgentCount, 1);
+
+  // 3) livenessProbe: 'api' + RUN_STATE_IDLE BEYOND 120s grace -> stalled, activeAgentCount=0
+  const idleUpdateAt = nowMs - 150_000;
+  const stalledRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [baseOccA],
+    livenessProbe: 'api',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_IDLE',
+        updateTime: new Date(idleUpdateAt).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  const stalledWorker = stalledRes.agents.find((a) => a.role === 'worker');
+  const stalledWorkerA = stalledWorker.memberStates.find((m) => m.unit === 'Worker-A');
+  assert.equal(stalledWorker.status, 'stalled');
+  assert.equal(stalledWorker.isStalled, true);
+  assert.equal(stalledWorker.busyCount, 0);
+  assert.equal(stalledWorker.stalledCount, 1);
+  assert.equal(stalledWorkerA.status, 'stalled');
+  assert.equal(stalledWorkerA.isStalled, true);
+  assert.equal(stalledWorkerA.lastActiveAt, idleUpdateAt);
+  assert.equal(stalledWorkerA.activeTasks[0].liveness, 'stalled');
+  assert.equal(stalledWorkerA.activeTasks[0].isStalled, true);
+  assert.equal(stalledWorkerA.activeTasks[0].lastActiveAt, idleUpdateAt);
+  assert.equal(stalledRes.syncSummary.activeAgentCount, 0);
+
+  // 4) Custom cfg.leaseLivenessGraceSec=30: 20s idle -> busy; 45s idle -> stalled
+  const customGraceInside = buildAgentStatesForRepo({
+    cfg: { leaseLivenessGraceSec: 30 },
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [{ ...baseOccA, acquired_at: nowMs - 60_000 }],
+    livenessProbe: 'api',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_IDLE',
+        updateTime: new Date(nowMs - 20_000).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  assert.equal(customGraceInside.agents.find((a) => a.role === 'worker').status, 'busy');
+
+  const customGraceOutside = buildAgentStatesForRepo({
+    cfg: { leaseLivenessGraceSec: 30 },
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [{ ...baseOccA, acquired_at: nowMs - 60_000 }],
+    livenessProbe: 'api',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_IDLE',
+        updateTime: new Date(nowMs - 45_000).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  assert.equal(customGraceOutside.agents.find((a) => a.role === 'worker').status, 'stalled');
+
+  // 5) Mixed pool (Worker-A stalled, Worker-B running) + non-pool ephemeral Sensor stalled
+  const mixedRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [
+      baseOccA,
+      {
+        member_id: 'worker-b',
+        subscription_id: workerSub.id,
+        repo,
+        number: 53,
+        slot: 'default',
+        conversation_id: 'conv-wb-53',
+        unit: 'Worker-B',
+        acquired_at: nowMs - 60_000,
+        expires_at: nowMs + 2_400_000,
+        status: 'busy',
+      },
+      {
+        member_id: `ephemeral:${sensorSub.id}`,
+        subscription_id: sensorSub.id,
+        repo,
+        number: 54,
+        slot: 'default',
+        conversation_id: 'conv-sensor-54',
+        unit: 'Sensor',
+        acquired_at: nowMs - 250_000,
+        expires_at: nowMs + 2_400_000,
+        status: 'busy',
+      },
+    ],
+    livenessProbe: 'api',
+    localConversations: [
+      { id: 'conv-wa-52', runState: 'RUN_STATE_IDLE', updateTime: new Date(idleUpdateAt).toISOString() },
+      { id: 'conv-wb-53', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs - 2_000).toISOString() },
+      { id: 'conv-sensor-54', runState: 'RUN_STATE_IDLE', updateTime: new Date(nowMs - 200_000).toISOString() },
+    ],
+    nowMs,
+  });
+  const mixedWorker = mixedRes.agents.find((a) => a.role === 'worker');
+  const mixedSensor = mixedRes.agents.find((a) => a.role === 'sensor');
+  assert.equal(mixedWorker.status, 'busy');
+  assert.equal(mixedWorker.busyCount, 1);
+  assert.equal(mixedWorker.stalledCount, 1);
+  assert.equal(mixedWorker.memberStates.find((m) => m.unit === 'Worker-A').status, 'stalled');
+  assert.equal(mixedWorker.memberStates.find((m) => m.unit === 'Worker-B').status, 'busy');
+  assert.equal(mixedSensor.status, 'stalled');
+  assert.equal(mixedSensor.activeTasks[0].isStalled, true);
+  assert.equal(mixedRes.syncSummary.activeAgentCount, 1);
+
+  // 6) livenessProbe: 'api' with empty/missing localConversations -> stays busy (no false positives)
+  const missingConvRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [baseOccA],
+    livenessProbe: 'api',
+    localConversations: [],
+    nowMs,
+  });
+  assert.equal(missingConvRes.agents.find((a) => a.role === 'worker').status, 'busy');
+  assert.equal(
+    missingConvRes.agents
+      .find((a) => a.role === 'worker')
+      .memberStates.find((m) => m.unit === 'Worker-A').activeTasks[0].isStalled,
+    false
+  );
+
+  // 7) livenessProbe: 'none' -> NEVER marks stalled even if localConversations is passed
+  const noneProbeRes = buildAgentStatesForRepo({
+    repo,
+    subscriptions: subs,
+    tasks,
+    occupancies: [baseOccA],
+    livenessProbe: 'none',
+    localConversations: [
+      {
+        id: 'conv-wa-52',
+        runState: 'RUN_STATE_IDLE',
+        updateTime: new Date(idleUpdateAt).toISOString(),
+      },
+    ],
+    nowMs,
+  });
+  const noneWorker = noneProbeRes.agents.find((a) => a.role === 'worker');
+  const noneWorkerA = noneWorker.memberStates.find((m) => m.unit === 'Worker-A');
+  assert.equal(noneWorker.status, 'busy');
+  assert.equal(noneWorkerA.status, 'busy');
+  assert.equal(noneWorkerA.isStalled, false);
+  assert.equal(noneWorkerA.activeTasks[0].liveness, 'unknown');
+  assert.equal(noneWorkerA.activeTasks[0].isStalled, false);
+  assert.equal(noneProbeRes.syncSummary.activeAgentCount, 1);
+});
+
+test('MCP ui_get_state reflects stalled worker when Antigravity ListConversations reports RUN_STATE_IDLE past grace and clears on ui_release_slot', async () => {
+  const env = makeTempDir('gtd-agent-liveness-mcp-');
+  const repo = 'acme/live-probe-repo';
+  const nowMs = Date.now();
+  const subs = buildPresetSubscriptions(repo, 'factory-v3');
+  const workerSub = subs.find((s) => s.role === 'worker');
+
+  const cfg = normalizeConfig({
+    repos: [{ repo, alias: 'live-probe-repo', enabled: true }],
+    subscriptions: subs,
+  });
+  saveConfig(cfg, env.cfgPath);
+
+  const db = new DispatchDb(env.dbPath);
+  db.upsertRepoItem({
+    repo,
+    number: 57,
+    kind: 'issue',
+    title: 'Stalled session detection',
+    state: 'open',
+    html_url: 'https://github.com/acme/live-probe-repo/issues/57',
+    labels: ['stage:work', 'P2', 'track:fast'],
+    stage: 'stage:work',
+    priority: 'P2',
+    priority_rank: 2,
+    track: 'track:fast',
+    updated_at_ms: nowMs - 300_000,
+  });
+  db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: workerSub.id,
+    repo,
+    number: 57,
+    slot: 'default',
+    conversationId: 'conv-stalled-57',
+    unit: 'Worker-A',
+    nowMs: nowMs - 300_000,
+    ttlMs: 45 * 60_000,
+  });
+  db.close();
+
+  const mockLs = http.createServer((req, res) => {
+    if (req.url === '/product.v1.ConversationService/ListConversations') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          conversations: [
+            {
+              id: 'conv-stalled-57',
+              annotations: { title: '[Worker-A] acme/live-probe-repo#57' },
+              state: {
+                runState: 'RUN_STATE_IDLE',
+                updateTime: new Date(nowMs - 240_000).toISOString(),
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const addr = mockLs.address();
+  const lsAddress = `127.0.0.1:${addr.port}`;
+
+  const client = startMcpStdioClient({
+    dataDir: env.dir,
+    extraEnv: {
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf-token',
+    },
+  });
+
+  try {
+    await client.init();
+    const res = await client.rpc(2, 'tools/call', {
+      name: 'ui_get_state',
+      arguments: {},
+    });
+    assert.equal(res.result?.isError, undefined);
+    const state = res.result?.structuredContent;
+    const worker = state.agentStates[repo].find((a) => a.role === 'worker');
+    const workerA = worker.memberStates.find((m) => m.unit === 'Worker-A');
+    assert.equal(worker.status, 'stalled');
+    assert.equal(workerA.status, 'stalled');
+    assert.equal(workerA.activeTasks[0].isStalled, true);
+    assert.equal(workerA.activeTasks[0].conversationRunState, 'RUN_STATE_IDLE');
+    assert.equal(state.syncSummary[repo].activeAgentCount, 0);
+
+    // Quick release via ui_release_slot returns state with Worker-A idle
+    const releaseRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_release_slot',
+        params: { repo, number: 57, memberId: 'worker-a', slot: 'default' },
+      },
+    });
+    assert.equal(releaseRes.result?.isError, undefined);
+    assert.equal(releaseRes.result?.structuredContent?.released, 1);
+    const afterState = releaseRes.result?.structuredContent?.state;
+    const afterWorker = afterState.agentStates[repo].find((a) => a.role === 'worker');
+    assert.equal(afterWorker.status, 'idle');
+    assert.equal(afterWorker.memberStates.find((m) => m.unit === 'Worker-A').status, 'idle');
+  } finally {
+    await client.close();
+    await new Promise((resolve) => mockLs.close(resolve));
     env.cleanup();
   }
 });

@@ -50,6 +50,7 @@ interface TasksViewProps {
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onOpenMessages?: () => void;
   onOpenActivity?: () => void;
+  onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onSyncNow: () => void;
 }
 
@@ -77,6 +78,7 @@ export function TasksView({
   onOpenExternalUrl,
   onOpenMessages,
   onOpenActivity,
+  onReleaseSlot,
   onSyncNow,
 }: TasksViewProps) {
   const [viewMode, setViewMode] = React.useState<TasksViewMode>('stations');
@@ -256,6 +258,17 @@ export function TasksView({
     ]
   );
 
+  const stalledAgentCount = React.useMemo(
+    () =>
+      resolvedAgentStates.filter(
+        (a) =>
+          a.enabled &&
+          (a.status === 'stalled' ||
+            a.memberStates.some((m) => m.enabled && m.status === 'stalled'))
+      ).length,
+    [resolvedAgentStates]
+  );
+
   const ghSyncText = resolvedSyncSummary.githubLastPollAt
     ? formatCompactTimeAgo(resolvedSyncSummary.githubLastPollAt)
     : '未同步';
@@ -300,6 +313,14 @@ export function TasksView({
           <span className="shrink-0 tabular-nums">
             {resolvedSyncSummary.activeAgentCount}/{resolvedSyncSummary.totalAgentCount} 忙碌
           </span>
+          {stalledAgentCount > 0 && (
+            <>
+              <span aria-hidden="true">|</span>
+              <span className="shrink-0 tabular-nums text-amber-700 dark:text-amber-300">
+                {stalledAgentCount} 停滞
+              </span>
+            </>
+          )}
         </div>
 
         <div
@@ -429,6 +450,7 @@ export function TasksView({
           onOpenExternalUrl={onOpenExternalUrl}
           onOpenMessages={onOpenMessages}
           onOpenActivity={onOpenActivity}
+          onReleaseSlot={onReleaseSlot}
           onSyncNow={onSyncNow}
         />
       ) : filteredTasks.length === 0 ? (
