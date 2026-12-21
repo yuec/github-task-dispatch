@@ -429,3 +429,104 @@ test('pool members in ephemeral windowMode dispatch via new-conversation without
     cleanup();
   }
 });
+
+test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subsequent ticks, and acquireOccupancy keeps slot exclusive', async () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const sub = {
+      ...makeWorkerPoolSub(),
+      id: 'sub:acme__app:worker-pool',
+      poolMembers: makeWorkerPoolSub().poolMembers.map((m) => ({
+        ...m,
+        windowMode: 'ephemeral',
+        conversationId: '',
+      })),
+    };
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/app', enabled: true }],
+      subscriptions: [sub],
+    });
+    const t0 = Date.parse('2026-12-21T03:00:00Z');
+    db.upsertRepoItem(
+      {
+        repo: 'acme/app',
+        number: 58,
+        kind: 'issue',
+        title: 'Lease exclusivity check',
+        state: 'open',
+        labels: ['stage:work', 'P2'],
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    // Worker-B holds active GitHub lease (even if local occupancy expired or was cleared)
+    const leaseB = {
+      issue: 58,
+      slot: 'default',
+      unit: 'Worker-B',
+      nonce: 'wb-58',
+      acquiredAt: new Date(t0).toISOString(),
+      expiresAt: new Date(t0 + 90 * 60_000).toISOString(),
+      status: 'active',
+    };
+    db.upsertRepoEvents('acme/app', 58, [
+      {
+        event_uid: 'comment:5801',
+        event_type: 'comment',
+        author_login: 'octocat',
+        body: `<!-- factory:lease ${JSON.stringify(leaseB)} -->`,
+        created_at_iso: leaseB.acquiredAt,
+        created_at_ms: t0,
+      },
+    ]);
+
+    let execCalls = 0;
+    const execFn = async () => {
+      execCalls += 1;
+      return { stdout: JSON.stringify({ conversationId: `conv-${execCalls}` }), stderr: '' };
+    };
+
+    const tick = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: t0 + 50 * 60_000,
+      execFn,
+    });
+    assert.equal(execCalls, 0);
+    assert.equal(tick.dispatched[0]?.status, 'skipped_leased');
+    assert.equal(tick.dispatched[0]?.unit, 'Worker-B');
+    assert.equal(db.listActiveOccupancy({ repo: 'acme/app', number: 58, nowMs: t0 + 50 * 60_000 }).length, 0);
+
+    // Slot exclusivity in acquireOccupancy: replacing worker-b with worker-a on same slot removes worker-b
+    db.acquireOccupancy({
+      memberId: 'worker-b',
+      subscriptionId: sub.id,
+      repo: 'acme/app',
+      number: 58,
+      slot: 'default',
+      conversationId: 'conv-wb',
+      unit: 'Worker-B',
+      nowMs: t0,
+    });
+    db.acquireOccupancy({
+      memberId: 'worker-a',
+      subscriptionId: sub.id,
+      repo: 'acme/app',
+      number: 58,
+      slot: 'default',
+      conversationId: 'conv-wa',
+      unit: 'Worker-A',
+      nowMs: t0 + 1000,
+    });
+    const occs = db.listActiveOccupancy({ repo: 'acme/app', number: 58, nowMs: t0 + 1000 });
+    assert.equal(occs.length, 1);
+    assert.equal(occs[0].member_id, 'worker-a');
+    assert.equal(occs[0].conversation_id, 'conv-wa');
+  } finally {
+    cleanup();
+  }
+});

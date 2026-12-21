@@ -203,7 +203,7 @@ The desktop app-server's `plugin/installed` response contained the same single e
 
 In the desktop app, both open panels displayed 30 repositories without alerts after a refresh. They shared one running Codex Sidecar. The checks left repository connections and auto-dispatch settings unchanged. Restart the desktop app to load updated MCP code in sessions that were already running during installation.
 
-The production dependency audit also reported a high-severity advisory for Zod 3.25.76, [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5). The installation change left dependency versions unchanged.
+The production dependency audit previously reported a high-severity advisory for Zod 3.25.76 ([GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)); this was resolved in PR #56 by upgrading `zod` to `^4.6.7`.
 
 </details>
 

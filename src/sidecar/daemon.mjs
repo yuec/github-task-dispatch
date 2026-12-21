@@ -1,4 +1,3 @@
-import { sidecarPaused } from '../shared/hosts/sidecar-launcher.mjs';
 import { refreshHostDeliveries } from '../shared/host-delivery.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,6 +6,7 @@ import {
   acquireManagedSidecarLock,
   releaseManagedSidecarLock,
   resolveActiveHostAdapter,
+  sidecarPaused,
 } from '../shared/hosts/index.mjs';
 import {
   ChannelSocketManager,

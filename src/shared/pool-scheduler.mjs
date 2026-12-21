@@ -250,11 +250,24 @@ export function selectDispatchTargets(
   const selectedIdsInCall = new Set();
   const lastDispatchedCache = new Map();
   for (const m of allMembers) {
-    const row = db.conn
-      .prepare(
-        `SELECT MAX(updated_at) AS last_at FROM dispatch_log WHERE subscription_id = ? AND target_conversation_id = ? AND status = 'sent'`
-      )
-      .get(subscription.id, m.conversationId || '__none__');
+    const unitName = String(m.unit || '').trim();
+    const row = m.conversationId
+      ? db.conn
+          .prepare(
+            `SELECT MAX(updated_at) AS last_at
+             FROM dispatch_log
+             WHERE subscription_id = ?
+               AND (target_conversation_id = ? OR (? != '' AND LOWER(unit) = LOWER(?)))
+               AND status = 'sent'`
+          )
+          .get(subscription.id, m.conversationId, unitName, unitName)
+      : db.conn
+          .prepare(
+            `SELECT MAX(updated_at) AS last_at
+             FROM dispatch_log
+             WHERE subscription_id = ? AND ? != '' AND LOWER(unit) = LOWER(?) AND status = 'sent'`
+          )
+          .get(subscription.id, unitName, unitName);
     lastDispatchedCache.set(m.memberId, Number(row?.last_at || 0));
   }
 

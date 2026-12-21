@@ -485,8 +485,66 @@ function jsonToolResponse(payload, summaryText = '') {
   };
 }
 
+const SESSIONS_SNAPSHOT_CACHE_TTL_MS = 2_500;
 const TITLE_CACHE_TTL_MS = 20_000;
 let convTitlesCacheAt = 0;
+let sessionsSnapshotCacheAt = 0;
+let sessionsSnapshotCache = [];
+let sessionsSnapshotInFlight = null;
+
+async function resolveHostSessionsSnapshot(db, { forceRefresh = false } = {}) {
+  if (hostAdapter.capabilities.livenessProbe !== 'api' || typeof hostAdapter.listSessions !== 'function') {
+    return [];
+  }
+  const nowMs = Date.now();
+  if (!forceRefresh && sessionsSnapshotCacheAt && nowMs - sessionsSnapshotCacheAt < SESSIONS_SNAPSHOT_CACHE_TTL_MS) {
+    return sessionsSnapshotCache;
+  }
+  if (sessionsSnapshotInFlight) {
+    return sessionsSnapshotInFlight;
+  }
+  sessionsSnapshotInFlight = (async () => {
+    try {
+      const res = await hostAdapter.listSessions({
+        pageSize: 50,
+        timeoutMs: 800,
+        env: process.env,
+        background: !forceRefresh,
+      });
+      const fetchedAt = Date.now();
+      sessionsSnapshotCacheAt = fetchedAt;
+      const list = Array.isArray(res?.sessions) ? res.sessions : [];
+      if (!res?.available) {
+        sessionsSnapshotCache = [];
+        return [];
+      }
+      sessionsSnapshotCache = list;
+      convTitlesCacheAt = fetchedAt;
+      if (db && list.length > 0) {
+        const persisted = db.getKv('conversation_titles', {}) || {};
+        let changed = false;
+        const merged = { ...persisted };
+        for (const c of list) {
+          if (c?.id && c?.title && merged[c.id] !== c.title) {
+            merged[c.id] = c.title;
+            changed = true;
+          }
+        }
+        if (changed) {
+          db.setKv('conversation_titles', merged, fetchedAt);
+        }
+      }
+      return list;
+    } catch {
+      sessionsSnapshotCache = [];
+      sessionsSnapshotCacheAt = Date.now();
+      return [];
+    } finally {
+      sessionsSnapshotInFlight = null;
+    }
+  })();
+  return sessionsSnapshotInFlight;
+}
 
 async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
   const persisted = db.getKv('conversation_titles', {}) || {};
@@ -497,28 +555,8 @@ async function resolveConversationTitles(db, { forceRefresh = false } = {}) {
   if (hostAdapter.capabilities.livenessProbe !== 'api' || typeof hostAdapter.listSessions !== 'function') {
     return persisted;
   }
-  try {
-    const res = await hostAdapter.listSessions({ pageSize: 50, timeoutMs: 800, env: process.env, background: !forceRefresh });
-    convTitlesCacheAt = nowMs;
-    const list = Array.isArray(res?.sessions) ? res.sessions : [];
-    if (!res?.available || list.length === 0) {
-      return persisted;
-    }
-    let changed = false;
-    const merged = { ...persisted };
-    for (const c of list) {
-      if (c?.id && c?.title && merged[c.id] !== c.title) {
-        merged[c.id] = c.title;
-        changed = true;
-      }
-    }
-    if (changed) {
-      db.setKv('conversation_titles', merged, nowMs);
-    }
-    return merged;
-  } catch {
-    return persisted;
-  }
+  await resolveHostSessionsSnapshot(db, { forceRefresh });
+  return db.getKv('conversation_titles', {}) || persisted;
 }
 
 const AVATAR_WARM_TTL_MS = 5 * 60_000;
@@ -653,6 +691,8 @@ function buildUiState(
     sessionRepo = '',
     identifiedSession = null,
     localConversations = null,
+    livenessProbe = hostAdapter.capabilities.livenessProbe,
+    livenessObservations = null,
   } = {}
 ) {
   const nowMs = Date.now();
@@ -727,8 +767,11 @@ function buildUiState(
     : [];
   const agentStates = {};
   const syncSummary = {};
+  const resolvedObservations =
+    livenessObservations ?? (db ? db.getKv('lease_liveness_observations', {}) : {}) ?? {};
   for (const r of cfg.repos || []) {
     const res = buildAgentStatesForRepo({
+      cfg,
       repo: r.repo,
       subscriptions: cfg.subscriptions || [],
       tasks,
@@ -741,6 +784,8 @@ function buildUiState(
       syncState: syncStates[r.repo],
       sidecar,
       localConversations: Array.isArray(localConversations) ? localConversations : [],
+      livenessProbe,
+      livenessObservations: resolvedObservations,
       nowMs,
     });
     agentStates[r.repo] = res.agents;
@@ -976,12 +1021,20 @@ async function buildStateForCall(db, cfg, extra, overrides = {}) {
       : currentConversationId
         ? resolveConversationRepo(db, cfg, currentConversationId, { workspaceContext })
         : '';
+  const localConversations =
+    overrides.localConversations !== undefined
+      ? overrides.localConversations
+      : await resolveHostSessionsSnapshot(db, {
+          forceRefresh: Boolean(overrides.forceRefreshSessions),
+        });
   return buildUiState(db, cfg, {
     ...overrides,
     workspaceContext,
     currentConversationId,
     sessionRepo,
     identifiedSession,
+    localConversations,
+    livenessProbe: overrides.livenessProbe ?? hostAdapter.capabilities.livenessProbe,
   });
 }
 

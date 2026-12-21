@@ -546,7 +546,9 @@ export interface TaskPipelineProgress {
   steps: TaskPipelineStep[];
 }
 
-export type AgentRuntimeStatus = 'busy' | 'idle' | 'unbound' | 'disabled';
+export type AgentRuntimeStatus = 'busy' | 'stalled' | 'idle' | 'unbound' | 'disabled';
+
+export type TaskLivenessState = 'running' | 'idle_grace' | 'stalled' | 'unknown';
 
 export interface AgentActiveTask {
   number: number;
@@ -561,6 +563,11 @@ export interface AgentActiveTask {
   conversationId?: string;
   acquiredAt: number;
   expiresAt: number;
+  liveness?: TaskLivenessState;
+  isStalled?: boolean;
+  conversationRunState?: string;
+  lastActiveAt?: number;
+  inactiveSinceAt?: number;
   progress: TaskPipelineProgress;
 }
 
@@ -589,6 +596,9 @@ export interface PoolMemberRuntimeState {
   enabled: boolean;
   status: AgentRuntimeStatus;
   conversationRunState?: string;
+  lastActiveAt?: number;
+  isStalled?: boolean;
+  stalledCount?: number;
   activeTasks: AgentActiveTask[];
 }
 
@@ -606,6 +616,9 @@ export interface AgentRoleState {
   status: AgentRuntimeStatus;
   conversationRunState?: string;
   isConversationActive?: boolean;
+  lastActiveAt?: number;
+  isStalled?: boolean;
+  stalledCount?: number;
   claimedInboxCount?: number;
   busyCount: number;
   idleCount: number;

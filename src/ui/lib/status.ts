@@ -927,6 +927,7 @@ export function resolveRepoAgentStates({
     let memberStates: PoolMemberRuntimeState[] = [];
     let status: AgentRoleState['status'] = 'idle';
     let busyCount = 0;
+    let stalledCount = 0;
     let idleCount = 0;
     let readyCount = 0;
     let totalMembers = 0;
@@ -1070,6 +1071,8 @@ export function resolveRepoAgentStates({
       conversationId: sub.conversationId || '',
       maxConcurrent: Number(sub.maxConcurrent || 1),
       status,
+      isStalled: false,
+      stalledCount,
       claimedInboxCount,
       busyCount,
       idleCount,

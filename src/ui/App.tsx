@@ -2324,6 +2324,7 @@ export function App() {
                   onInspectTask={(t) => void loadTaskDetails(t, false)}
                   onOpenTaskByNumber={openTaskByRepoAndNumber}
                   onOpenExternalUrl={openExternalUrl}
+                  onReleaseSlot={(args) => void handleReleaseSlot(args)}
                   onSyncNow={() => void handleSyncNow()}
                 />
               </div>

@@ -4978,6 +4978,274 @@ test('Team desks reveal large teams, search pending tasks directly and review mu
     view.unmount();
   } finally {
     browser.restore();
+  }
+});
+
+test('Workstation 15: Issue #57 stalled worker displays 停滞待确认, last active time, non-busy sprite, summary count, and quick release action', async () => {
+  const env = makeTempEnv('gtd-ws15-stalled-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const nowMs = Date.now();
+    const subs = makeFactorySubs(repo);
+    const tasks = [
+      makeTask({
+        repo,
+        number: 52,
+        title: 'Stalled worker task',
+        stage: 'stage:work',
+        priority: 'P1',
+        track: 'track:fast',
+      }),
+      makeTask({
+        repo,
+        number: 55,
+        title: 'Active sensor task',
+        stage: 'stage:sensor',
+        priority: 'P0',
+        track: 'track:full',
+      }),
+    ];
+
+    const agentStates = [
+      {
+        subscriptionId: subs[0].id,
+        repo,
+        unit: 'Control',
+        name: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        enabled: true,
+        model: 'pro',
+        conversationId: 'conv-ctrl',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[1].id,
+        repo,
+        unit: 'Planner',
+        name: 'Planner',
+        role: 'planner',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'pro',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[2].id,
+        repo,
+        unit: 'Sensor',
+        name: 'Sensor',
+        role: 'sensor',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'pro',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'busy',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 55,
+            kind: 'issue',
+            title: 'Active sensor task',
+            htmlUrl: `https://github.com/${repo}/issues/55`,
+            stage: 'stage:sensor',
+            priority: 'P0',
+            slot: 'default',
+            unit: 'Sensor',
+            memberId: `ephemeral:${subs[2].id}`,
+            conversationId: 'conv-sensor-55',
+            acquiredAt: nowMs - 60_000,
+            expiresAt: nowMs + 2_400_000,
+            liveness: 'running',
+            isStalled: false,
+            lastActiveAt: nowMs - 5_000,
+            progress: ui.StatusLib.computeTaskPipelineProgress(tasks[1]),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[3].id,
+        repo,
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 2,
+        status: 'stalled',
+        isStalled: true,
+        stalledCount: 1,
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 2,
+        totalMembers: 2,
+        memberStates: [
+          {
+            memberId: 'worker-a',
+            unit: 'Worker-A',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'gemini',
+            capabilities: ['cap:worker-a'],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'stalled',
+            isStalled: true,
+            lastActiveAt: nowMs - 5 * 60_000,
+            activeTasks: [
+              {
+                number: 52,
+                kind: 'issue',
+                title: 'Stalled worker task',
+                htmlUrl: `https://github.com/${repo}/issues/52`,
+                stage: 'stage:work',
+                priority: 'P1',
+                slot: 'default',
+                unit: 'Worker-A',
+                memberId: 'worker-a',
+                conversationId: 'conv-wa-52',
+                acquiredAt: nowMs - 7 * 60_000,
+                expiresAt: nowMs + 2_000_000,
+                liveness: 'stalled',
+                isStalled: true,
+                conversationRunState: 'RUN_STATE_IDLE',
+                lastActiveAt: nowMs - 5 * 60_000,
+                progress: ui.StatusLib.computeTaskPipelineProgress(tasks[0]),
+              },
+            ],
+          },
+          {
+            memberId: 'worker-b',
+            unit: 'Worker-B',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'claude-or-codex',
+            capabilities: ['cap:worker-b'],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'idle',
+            activeTasks: [],
+          },
+        ],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: subs[4].id,
+        repo,
+        unit: 'Judge',
+        name: 'Judge',
+        role: 'judge',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'pro',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'idle',
+        busyCount: 0,
+        idleCount: 1,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const releasedCalls = [];
+    const mounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TasksView, props)),
+      {
+        repo,
+        tasks,
+        subscriptions: subs,
+        agentStates,
+        syncSummary: {
+          githubLastPollAt: nowMs - 5_000,
+          sidecarLastTickAt: nowMs - 2_000,
+          sidecarRunning: true,
+          channelLastPollAt: 0,
+          activeAgentCount: 1,
+          totalAgentCount: 5,
+        },
+        onInspectTask: () => {},
+        onReleaseSlot: (args) => releasedCalls.push(args),
+        onSyncNow: () => {},
+      }
+    );
+
+    const fullText = mounted.textOf();
+    assert.ok(fullText.includes('1/5 忙碌'), 'Summary bar must show 1/5 忙碌 (excluding stalled worker)');
+    assert.ok(fullText.includes('1 停滞'), 'Summary bar must show 1 停滞');
+    assert.ok(fullText.includes('停滞待确认'), 'Must show 停滞待确认 badge for stalled worker');
+    assert.ok(fullText.includes('持有租约但会话已停滞'), 'Must show stalled notice');
+    assert.ok(fullText.includes('最后活跃'), 'Must show last active time');
+
+    // Verify Sensor sprite is busy while Worker-A sprite is non-busy
+    const workerSvgs = mounted.findAll(
+      (el) => el.tag === 'svg' && el.props?.['data-role'] === 'worker'
+    );
+    assert.ok(workerSvgs.length >= 1);
+    assert.ok(
+      workerSvgs.every((s) => s.props?.['data-busy'] === 'false'),
+      'Stalled Worker-A and idle Worker-B must not animate as busy'
+    );
+
+    const sensorSvgs = mounted.findAll(
+      (el) => el.tag === 'svg' && el.props?.['data-role'] === 'sensor'
+    );
+    assert.ok(sensorSvgs.some((s) => s.props?.['data-busy'] === 'true'));
+
+    // Quick release button triggers onReleaseSlot with exact occupancy parameters
+    const releaseBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('释放占用')
+    )[0];
+    assert.ok(releaseBtn, 'Must render 释放占用 button on stalled card');
+    mounted.clickElement(releaseBtn);
+    assert.deepEqual(releasedCalls, [
+      { repo, number: 52, memberId: 'worker-a', slot: 'default' },
+    ]);
+
+    mounted.unmount();
+  } finally {
     env.cleanup();
   }
 });

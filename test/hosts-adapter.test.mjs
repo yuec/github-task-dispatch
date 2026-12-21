@@ -527,6 +527,33 @@ test('cli-runtime.mjs provides execHostCli, resolveBinary with explicit env, out
   assert.equal(cli.extractSessionIdFromOutput('{"conversation_id":"conv-json-2"}'), 'conv-json-2');
   assert.equal(cli.extractSessionIdFromOutput('{"id":"conv-json-3"}'), 'conv-json-3');
   assert.equal(
+    cli.extractSessionIdFromOutput(
+      JSON.stringify({
+        response: {
+          id: 'wrapper-resp-id',
+          newConversation: {
+            prompt:
+              'Watchdog retry (conversation=d4d7b4b5-af6a-4a3e-b2c8-facf4eb091ba, runState=RUN_STATE_IDLE)',
+            conversationId: '019d14c5-256a-4637-8f88-bb16f9246eb5',
+          },
+        },
+      })
+    ),
+    '019d14c5-256a-4637-8f88-bb16f9246eb5'
+  );
+  assert.equal(
+    cli.extractSessionIdFromOutput(
+      JSON.stringify({
+        response: {
+          newConversation: {
+            prompt: 'conversation=d4d7b4b5-af6a-4a3e-b2c8-facf4eb091ba',
+          },
+        },
+      })
+    ),
+    ''
+  );
+  assert.equal(
     cli.extractSessionIdFromOutput('created 11111111-2222-3333-4444-555555555555 ok'),
     '11111111-2222-3333-4444-555555555555'
   );
@@ -697,6 +724,19 @@ test('sidecar-launcher.mjs enforces atomic lock, inode reclaim, backoff caps, is
     });
     assert.equal(deadAgain?.stopped ?? false, false);
     assert.equal(killed.length, 1);
+
+    // Pause markers stay independent (sidecar.paused vs sidecar.lifecycle.paused)
+    assert.equal(launcher.sidecarPaused(dirA), false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), false);
+    launcher.setSidecarPaused(dirA, true);
+    launcher.setSidecarLifecyclePaused(dirA, true);
+    assert.equal(launcher.sidecarPaused(dirA), true);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), true);
+    launcher.setSidecarPaused(dirA, false);
+    assert.equal(launcher.sidecarPaused(dirA), false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), true);
+    launcher.setSidecarLifecyclePaused(dirA, false);
+    assert.equal(launcher.sidecarLifecyclePaused(dirA), false);
   } finally {
     fs.rmSync(dirA, { recursive: true, force: true });
     fs.rmSync(dirB, { recursive: true, force: true });
@@ -773,6 +813,141 @@ test('panel-managed Sidecar owner leases stop only after the last plugin process
     assert.equal(launcher.listManagedSidecarOwners(dataDir, { isPidAliveFn }).length, 0);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, and host validation', async () => {
+  const ctl = await import('../src/shared/hosts/sidecar-ctl.mjs');
+  const launcher = await import('../src/shared/hosts/sidecar-launcher.mjs');
+  const tmpHome = makeTempDir('gtd-sc-ctl-home-');
+  const tmpData = makeTempDir('gtd-sc-ctl-data-');
+  try {
+    // Rejects native-sidecar (antigravity) and unknown host IDs
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'antigravity' }), /native-sidecar|cannot be controlled/i);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'unknown-host' }), /unknown host/i);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['--data-dir'], { hostId: 'opencode' }), /Missing value/);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status', '--bogus'], { hostId: 'codex' }), /Unknown argument/);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['restart'], { hostId: 'deepseek-harness' }), /Usage:/);
+
+    // Resolves default dataDir via each managed-child host adapter, env override, and tilde expansion
+    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+      const parsedDefault = ctl.parseSidecarCtlArgs(['status'], {
+        hostId,
+        env: {},
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedDefault.command, 'status');
+      assert.equal(parsedDefault.dataDir, path.join(tmpHome, '.github-task-dispatch', 'hosts', hostId));
+
+      const parsedEnv = ctl.parseSidecarCtlArgs(['start'], {
+        hostId,
+        env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/custom-env-dir' },
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedEnv.dataDir, path.join(tmpHome, 'custom-env-dir'));
+
+      const parsedCli = ctl.parseSidecarCtlArgs(['stop', `--data-dir=${tmpData}`], {
+        hostId,
+        env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/custom-env-dir' },
+        homeDir: tmpHome,
+      });
+      assert.equal(parsedCli.dataDir, path.resolve(tmpData));
+    }
+
+    // Thin proxy check on all 3 adapter entrypoints
+    for (const hostId of ['codex', 'deepseek-harness', 'opencode']) {
+      const wrapperSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'adapters', hostId, 'sidecar-ctl.mjs'), 'utf8');
+      assert.match(wrapperSrc, /src\/shared\/hosts\/sidecar-ctl\.mjs/);
+      assert.ok(wrapperSrc.split(/\r?\n/).length <= 20, `adapters/${hostId}/sidecar-ctl.mjs should be a thin proxy`);
+    }
+
+    // Consistent status schema and paused vs lifecycle.paused isolation across all 3 hosts
+    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+      const hostDir = path.join(tmpData, hostId);
+      fs.mkdirSync(hostDir, { recursive: true });
+      launcher.setSidecarLifecyclePaused(hostDir, true);
+
+      const stopRes = await ctl.runSidecarCtl({
+        hostId,
+        command: 'stop',
+        dataDir: hostDir,
+        stopSidecarFn: ({ dataDir }) => ({ stopped: false, reason: 'no_lock', dataDir }),
+      });
+      assert.equal(stopRes.ok, true);
+      assert.equal(stopRes.action, 'stop');
+      assert.equal(launcher.sidecarPaused(hostDir), true);
+      assert.equal(launcher.sidecarLifecyclePaused(hostDir), true);
+
+      const statusPaused = await ctl.runSidecarCtl({
+        hostId,
+        command: 'status',
+        dataDir: hostDir,
+      });
+      assert.deepEqual(Object.keys(statusPaused).sort(), [
+        'action',
+        'dataDir',
+        'lifecyclePaused',
+        'lockPath',
+        'ok',
+        'paused',
+        'pid',
+        'running',
+        'startedAt',
+      ]);
+      assert.equal(statusPaused.ok, true);
+      assert.equal(statusPaused.action, 'status');
+      assert.equal(statusPaused.running, false);
+      assert.equal(statusPaused.paused, true);
+      assert.equal(statusPaused.lifecyclePaused, true);
+      assert.equal(statusPaused.pid, null);
+      assert.equal(statusPaused.startedAt, null);
+      assert.equal(statusPaused.dataDir, path.resolve(hostDir));
+      assert.equal(statusPaused.lockPath, path.join(path.resolve(hostDir), 'sidecar.lock'));
+
+      const startRes = await ctl.runSidecarCtl({
+        hostId,
+        command: 'start',
+        dataDir: hostDir,
+        ensureRunningFn: async ({ dataDir }) => ({
+          started: true,
+          alreadyRunning: false,
+          pid: 4242,
+          lockPath: path.join(dataDir, 'sidecar.lock'),
+          dataDir,
+        }),
+      });
+      assert.equal(startRes.ok, true);
+      assert.equal(startRes.action, 'start');
+      assert.equal(launcher.sidecarPaused(hostDir), false);
+      assert.equal(launcher.sidecarLifecyclePaused(hostDir), true, `${hostId} start must not clear sidecar.lifecycle.paused`);
+
+      const statusCleared = await ctl.runSidecarCtl({
+        hostId,
+        command: 'status',
+        dataDir: hostDir,
+      });
+      assert.equal(statusCleared.paused, false);
+      assert.equal(statusCleared.lifecyclePaused, true);
+    }
+
+    // daemon.mjs exits immediately if sidecar.paused is present for managed-child host
+    const pausedDaemonDir = path.join(tmpData, 'daemon-paused');
+    fs.mkdirSync(pausedDaemonDir, { recursive: true });
+    launcher.setSidecarPaused(pausedDaemonDir, true);
+    const daemonPath = path.join(PROJECT_ROOT, 'src', 'sidecar', 'daemon.mjs');
+    execFileSync(process.execPath, [daemonPath], {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        GTD_HOST_ID: 'opencode',
+        GITHUB_TASK_DISPATCH_DATA_DIR: pausedDaemonDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(fs.existsSync(path.join(pausedDaemonDir, 'sidecar.lock')), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpData, { recursive: true, force: true });
   }
 });
 
@@ -988,6 +1163,245 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
     assert.equal(agyTc.hostRuntime?.found, agyTc.agentapi?.found);
   } finally {
     fs.rmSync(freshHome, { recursive: true, force: true });
+  }
+});
+
+test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, protected home, and dynamic /hosts/<otherId> dirs', async () => {
+  const hosts = await import('../src/shared/hosts/index.mjs');
+  const registryMod = await import('../src/shared/hosts/registry.mjs');
+
+  const home = makeTempDir('gtd-matrix-home-');
+  try {
+    const adapters = [
+      hosts.antigravityAdapter,
+      hosts.codexAdapter,
+      hosts.deepseekHarnessAdapter,
+      hosts.opencodeAdapter,
+    ];
+
+    const defaultDirs = Object.fromEntries(
+      adapters.map((adapter) => [adapter.id, adapter.resolveDataDir({ homeDir: home })])
+    );
+
+    const compatDirs = {
+      antigravity: [
+        path.join(home, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'config', 'plugin-data', 'github-task-dispatch'),
+        path.join(home, 'custom', 'github-task-dispatch'),
+        path.join(home, '.gemini-backup', 'github-task-dispatch'),
+        path.join(home, 'my-hosts', 'github-task-dispatch'),
+      ],
+      codex: [
+        path.join(home, '.github-task-dispatch', 'hosts', 'codex'),
+        path.join(home, 'github-task-dispatch-codex'),
+      ],
+      'deepseek-harness': [
+        path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
+        path.join(home, 'github-task-dispatch-deepseek-harness'),
+      ],
+      opencode: [
+        path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
+        path.join(home, 'github-task-dispatch-opencode'),
+      ],
+    };
+
+    const alwaysProtectedPaths = [
+      path.join(home, '.codex'),
+      path.join(home, '.codex', 'github-task-dispatch'),
+      path.join(home, '.codex', 'hosts', 'codex'),
+      path.join(home, '.codex', 'hosts', 'opencode'),
+      path.join(home, '.dsh'),
+      path.join(home, '.dsh', 'github-task-dispatch'),
+      path.join(home, '.dsh', 'hosts', 'deepseek-harness'),
+      path.join(home, '.opencode', 'github-task-dispatch'),
+      path.join(home, '.config', 'opencode', 'github-task-dispatch'),
+      path.join(home, '.config', 'opencode', 'hosts', 'opencode'),
+      path.join(home, '.local', 'share', 'opencode', 'github-task-dispatch'),
+      path.join(home, '.local', 'share', 'opencode', 'hosts', 'opencode'),
+    ];
+
+    const invalidInputs = [
+      '',
+      '   ',
+      '.',
+      '..',
+      '/',
+      null,
+      undefined,
+      123,
+      {},
+      '/tmp/github-task-dispatch\0evil',
+      '/tmp/github-task-dispatch\n',
+    ];
+
+    // 4x4 cross-host matrix + getDataDir PLUGIN_DATA guard
+    for (const adapter of adapters) {
+      // Accepts own default and compatible directories
+      assert.equal(
+        adapter.isOwnPluginDataDir(defaultDirs[adapter.id]),
+        true,
+        `${adapter.id} must accept its own default data dir`
+      );
+      for (const ownDir of compatDirs[adapter.id]) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(ownDir),
+          true,
+          `${adapter.id} must accept compatible dir: ${ownDir}`
+        );
+      }
+
+      // Rejects invalid / empty / control-char inputs
+      for (const badInput of invalidInputs) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(badInput),
+          false,
+          `${adapter.id} must reject invalid input: ${String(badInput)}`
+        );
+        assert.equal(
+          hosts.isSafeHostDataDir(adapter.id, badInput),
+          false,
+          `isSafeHostDataDir(${adapter.id}) must reject invalid input: ${String(badInput)}`
+        );
+      }
+
+      // Rejects protected home/config dirs (.codex, .dsh, .opencode, .config/opencode, .local/share/opencode)
+      for (const protectedPath of alwaysProtectedPaths) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(protectedPath),
+          false,
+          `${adapter.id} must reject protected path: ${protectedPath}`
+        );
+        assert.equal(
+          hosts.isSafeHostDataDir(adapter.id, protectedPath),
+          false,
+          `isSafeHostDataDir(${adapter.id}) must reject protected path: ${protectedPath}`
+        );
+      }
+
+      // Rejects .gemini for all non-Antigravity hosts, and rejects foreign /hosts/<otherId> even inside .gemini
+      const geminiPaths = [
+        path.join(home, '.gemini'),
+        path.join(home, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'config', 'plugin-data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'hosts', adapter.id),
+      ];
+      if (adapter.id !== 'antigravity') {
+        for (const gp of geminiPaths) {
+          assert.equal(
+            adapter.isOwnPluginDataDir(gp),
+            false,
+            `${adapter.id} must reject .gemini path: ${gp}`
+          );
+          assert.equal(
+            hosts.isSafeHostDataDir(adapter.id, gp),
+            false,
+            `isSafeHostDataDir(${adapter.id}) must reject .gemini path: ${gp}`
+          );
+        }
+      } else {
+        assert.equal(adapter.isOwnPluginDataDir(path.join(home, '.gemini')), false);
+        assert.equal(
+          adapter.isOwnPluginDataDir(path.join(home, '.gemini', 'hosts', 'codex')),
+          false,
+          'antigravity must reject .gemini/hosts/codex'
+        );
+      }
+
+      // Rejects all other 3 hosts' default, compat, and nested /hosts/<otherId> dirs
+      for (const other of adapters) {
+        if (other.id === adapter.id) continue;
+        const foreignCandidates = [
+          defaultDirs[other.id],
+          ...compatDirs[other.id],
+          path.join(home, '.github-task-dispatch', 'hosts', other.id, 'github-task-dispatch'),
+          path.join(home, '.github-task-dispatch', 'hosts', adapter.id, '..', other.id),
+        ];
+        for (const foreignDir of foreignCandidates) {
+          assert.equal(
+            adapter.isOwnPluginDataDir(foreignDir),
+            false,
+            `${adapter.id} must reject ${other.id} dir: ${foreignDir}`
+          );
+          assert.equal(
+            getDataDir({
+              homeDir: home,
+              env: { GTD_HOST_ID: adapter.id, PLUGIN_DATA: foreignDir },
+            }),
+            defaultDirs[adapter.id],
+            `getDataDir(${adapter.id}) must ignore foreign PLUGIN_DATA from ${other.id}: ${foreignDir}`
+          );
+        }
+      }
+    }
+
+    // Dynamic / simulated host adapter: automatically rejects unknown /hosts/<otherId> without editing blacklists
+    const isolatedRegistry = new registryMod.HostAdapterRegistry();
+    for (const adapter of adapters) {
+      isolatedRegistry.register(adapter);
+    }
+    const simAdapter = makeFakeAdapter({
+      id: 'sim-host',
+      resolveDataDir: ({ homeDir }) => path.join(homeDir, '.github-task-dispatch', 'hosts', 'sim-host'),
+      isOwnPluginDataDir: (candidatePath, pluginDirName) =>
+        hosts.isManagedHostPluginDataDir('sim-host', candidatePath, {
+          pluginDirName,
+          registry: isolatedRegistry,
+        }),
+    });
+    isolatedRegistry.register(simAdapter);
+
+    const simDefaultDir = simAdapter.resolveDataDir({ homeDir: home });
+    const unknownFutureDir = path.join(home, '.github-task-dispatch', 'hosts', 'future-host');
+    assert.equal(simAdapter.isOwnPluginDataDir(simDefaultDir), true);
+    assert.equal(simAdapter.isOwnPluginDataDir(unknownFutureDir), false);
+
+    for (const adapter of adapters) {
+      assert.equal(
+        adapter.isOwnPluginDataDir(simDefaultDir),
+        false,
+        `${adapter.id} must automatically reject /hosts/sim-host`
+      );
+      assert.equal(
+        adapter.isOwnPluginDataDir(path.join(simDefaultDir, 'github-task-dispatch')),
+        false,
+        `${adapter.id} must automatically reject /hosts/sim-host/github-task-dispatch`
+      );
+      assert.equal(
+        adapter.isOwnPluginDataDir(unknownFutureDir),
+        false,
+        `${adapter.id} must automatically reject unknown /hosts/future-host`
+      );
+      assert.equal(
+        hosts.isSafeHostDataDir(adapter.id, path.join(home, 'github-task-dispatch-sim-host'), {
+          registry: isolatedRegistry,
+        }),
+        false,
+        `isSafeHostDataDir(${adapter.id}) must reject registered sim-host compat dir`
+      );
+      assert.equal(
+        simAdapter.isOwnPluginDataDir(defaultDirs[adapter.id]),
+        false,
+        `sim-host must reject ${adapter.id} default dir`
+      );
+    }
+
+    // Static guard: all 4 built-in adapters delegate to data-dir-guard.mjs without inline blacklists
+    for (const adapterFile of [
+      'antigravity-adapter.mjs',
+      'codex-adapter.mjs',
+      'deepseek-harness-adapter.mjs',
+      'opencode-adapter.mjs',
+    ]) {
+      const src = fs.readFileSync(
+        path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', adapterFile),
+        'utf8'
+      );
+      assert.match(src, /data-dir-guard\.mjs/, `${adapterFile} must delegate to data-dir-guard.mjs`);
+      assert.equal(src.includes('.codex'), false, `${adapterFile} must not hardcode .codex blacklist`);
+      assert.equal(src.includes('.dsh'), false, `${adapterFile} must not hardcode .dsh blacklist`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 

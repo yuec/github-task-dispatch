@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Building2, ChevronDown, ChevronRight, ChevronUp, Coffee, Layers, LayoutGrid, Pause, Pin, Plug, Zap } from 'lucide-react';
+import { AlertTriangle, Building2, ChevronDown, ChevronRight, ChevronUp, Coffee, Layers, LayoutGrid, Pause, Pin, Plug, Zap } from 'lucide-react';
 import type {
   AgentActiveTask,
   AgentPendingTask,
@@ -24,6 +24,7 @@ export interface OfficeActions {
 
 const statusMeta = {
   busy: { label: '忙碌', Icon: Zap },
+  stalled: { label: '停滞待确认', Icon: AlertTriangle },
   idle: { label: '空闲', Icon: Coffee },
   unbound: { label: '待绑定', Icon: Plug },
   disabled: { label: '已停用', Icon: Pause },
@@ -37,7 +38,11 @@ function deskFor(agent: AgentRoleState, member?: PoolMemberRuntimeState, index =
   const tasks = member?.activeTasks ?? agent.activeTasks;
   const status: AgentRuntimeStatus = !agent.enabled || member?.enabled === false
     ? 'disabled'
-    : tasks.length ? 'busy' : member?.status ?? agent.status;
+    : tasks.length
+      ? tasks.every(t => t.isStalled)
+        ? 'stalled'
+        : 'busy'
+      : member?.status ?? agent.status;
   const name = member?.unit || agent.name || agent.unit;
   const portrait = member && agent.role === 'worker' ? 3 + index % 2 : portraits[agent.role];
   return { agent, member, status, name, tasks, portrait };
@@ -93,7 +98,7 @@ function deskAction(desk: Desk, props: OfficeProps) {
       };
     }
   }
-  if (status === 'busy') {
+  if (status === 'busy' || status === 'stalled') {
     if (tasks.length === 1) {
       return { label: '查看 #' + tasks[0].number + ' ' + tasks[0].title, open: () => props.onInspect(tasks[0].number) };
     }
@@ -236,14 +241,24 @@ function ActiveBubble({ task, name, office }: {
   name: string;
   office: OfficeProps;
 }) {
-  const held = needsAttention(task, office.blocked);
-  const stage = phaseText(task, office.blocked) || '执行中';
+  const held = needsAttention(task, office.blocked) || Boolean(task.isStalled);
+  const stage = task.isStalled ? '停滞待确认' : phaseText(task, office.blocked) || '执行中';
   const progress = task.progress;
-  const meta = [name, task.priority, task.acquiredAt ? '已耗时 ' + formatElapsedDuration(task.acquiredAt) : '']
+  const meta = [
+    name,
+    task.priority,
+    task.isStalled
+      ? task.lastActiveAt && task.lastActiveAt > 0
+        ? '最后活跃 ' + formatElapsedDuration(task.lastActiveAt) + '前'
+        : '会话已停滞'
+      : task.acquiredAt
+        ? '已耗时 ' + formatElapsedDuration(task.acquiredAt)
+        : '',
+  ]
     .filter(Boolean).join(' | ');
   return (
     <JobBubble kind="active" number={task.number} held={held} description={meta}
-      label={name + ' 正在处理 #' + task.number + ' ' + task.title + ' ' + stage}
+      label={name + (task.isStalled ? ' 停滞待确认 #' : ' 正在处理 #') + task.number + ' ' + task.title + ' ' + stage}
       onOpen={() => office.onInspect(task.number)}>
       {() => (
         <>

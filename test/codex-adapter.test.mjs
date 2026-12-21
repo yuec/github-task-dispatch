@@ -957,8 +957,25 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
     assert.equal(fs.readFileSync(userOcCfg, 'utf8'), '{"keep":"oc-config"}');
     assert.equal(fs.readFileSync(mockAgyDb, 'utf8'), 'keep-agy-db');
 
-    // Symlink node_modules for stdio MCP smoke check against installed mcp-server.mjs
+    // Symlink node_modules for stdio MCP smoke check & installed sidecar-ctl.mjs status check
     fs.symlinkSync(path.join(PROJECT_ROOT, 'node_modules'), path.join(tmpInstall, 'node_modules'));
+    const installedCtlStatus = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(tmpInstall, 'adapters', 'codex', 'sidecar-ctl.mjs'), 'status', '--data-dir', tmpData],
+        {
+          cwd: tmpInstall,
+          env: { ...process.env, HOME: tmpHome, GTD_HOST_ID: 'codex' },
+          encoding: 'utf8',
+        }
+      )
+    );
+    assert.equal(installedCtlStatus.ok, true);
+    assert.equal(installedCtlStatus.action, 'status');
+    assert.equal(installedCtlStatus.running, false);
+    assert.equal(installedCtlStatus.paused, false);
+    assert.equal(installedCtlStatus.dataDir, tmpData);
+
     const cxStubBin = writeStubExecutable(stubBinDir, 'codex', '#!/bin/sh\necho codex-cli 0.179.0\n');
     const client = startMcpStdioClient({
       serverPath: path.join(tmpInstall, 'src', 'server', 'mcp-server.mjs'),
@@ -1331,8 +1348,13 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
         { cwd: PROJECT_ROOT, env: ctlEnv, encoding: 'utf8' }
       )
     );
+    assert.equal(statusTilde.ok, true);
+    assert.equal(statusTilde.action, 'status');
     assert.equal(statusTilde.dataDir, cxData);
+    assert.equal(statusTilde.lockPath, lockPath);
     assert.equal(statusTilde.running, true);
+    assert.equal(statusTilde.paused, false);
+    assert.equal(statusTilde.lifecyclePaused, false);
     assert.equal(statusTilde.pid, cxDaemonPid);
 
     execFileSync(process.execPath, [sidecarCtl, 'start', '--data-dir', cxData], {
@@ -1349,13 +1371,17 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
     assert.equal(isPidAlive(mockAgyProc.pid), true);
     assert.equal(isPidAlive(mockOcProc.pid), true);
 
-    // 7b. Restart Codex daemon, stop cleanly, restart, then --uninstall
+    // 7b. Restart Codex daemon, stop cleanly (verifying sidecar.paused isolation), restart, then --uninstall
     execFileSync(process.execPath, [sidecarCtl, 'start', '--data-dir', cxData], {
       cwd: PROJECT_ROOT,
       env: ctlEnv,
       encoding: 'utf8',
     });
     cxDaemonPid = (await waitLock()).pid;
+    const lifecycleMarker = path.join(cxData, 'sidecar.lifecycle.paused');
+    const pausedMarker = path.join(cxData, 'sidecar.paused');
+    fs.writeFileSync(lifecycleMarker, '', { mode: 0o600 });
+
     execFileSync(process.execPath, [sidecarCtl, 'stop', '--data-dir', cxData], {
       cwd: PROJECT_ROOT,
       env: ctlEnv,
@@ -1363,12 +1389,17 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
     });
     await waitForCondition(() => !isPidAlive(cxDaemonPid), { label: 'Codex sidecar stop' });
     cxDaemonPid = null;
+    assert.equal(fs.existsSync(pausedMarker), true, 'Codex stop must write sidecar.paused');
+    assert.equal(fs.existsSync(lifecycleMarker), true, 'Codex stop must preserve sidecar.lifecycle.paused');
 
     execFileSync(process.execPath, [sidecarCtl, 'start', '--data-dir', cxData], {
       cwd: PROJECT_ROOT,
       env: ctlEnv,
       encoding: 'utf8',
     });
+    assert.equal(fs.existsSync(pausedMarker), false, 'Codex start must clear sidecar.paused');
+    assert.equal(fs.existsSync(lifecycleMarker), true, 'Codex start must NOT clear sidecar.lifecycle.paused');
+    fs.rmSync(lifecycleMarker, { force: true });
     cxDaemonPid = (await waitLock()).pid;
     fs.writeFileSync(path.join(cxInstall, 'bundle-marker.txt'), 'installed');
 
