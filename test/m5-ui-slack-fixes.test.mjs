@@ -2166,11 +2166,11 @@ test('M5.9 (P2-1, P2-2, P2-5, P2-6, P2-7, P2-8): join missing_scope, OAuth subsc
     assert.match(row5Dlg.textOf(), /Socket \| 15s/);
 
     // P2-8: ChannelComposer.appendFiles uses break (preserves earlier valid files)
-    const sharedSrc = fs.readFileSync(
-      path.join(PROJECT_ROOT, 'src/ui/components/ChannelMessageShared.tsx'),
+    const composerSrc = fs.readFileSync(
+      path.join(PROJECT_ROOT, 'src/ui/components/channel/ChannelComposer.tsx'),
       'utf8'
     );
-    assert.match(sharedSrc, /if\s*\(totalSize\s*>\s*MAX_PANEL_BYTES\)\s*\{[\s\S]*?break;\s*\}/);
+    assert.match(composerSrc, /if\s*\(totalSize\s*>\s*MAX_PANEL_BYTES\)\s*\{[\s\S]*?break;\s*\}/);
 
     ctlMounted.unmount();
     permMounted.unmount();
@@ -2567,6 +2567,10 @@ test('M5.10: static hygiene check (zero U+00B7 across M5 owned files and test)',
   const files = [
     'src/ui/components/ChannelMessagesView.tsx',
     'src/ui/components/ChannelMessageShared.tsx',
+    'src/ui/components/channel/formatters.ts',
+    'src/ui/components/channel/ChannelMessageRow.tsx',
+    'src/ui/components/channel/ChannelComposer.tsx',
+    'src/ui/components/channel/ChannelThreadSheet.tsx',
     'src/ui/components/slack/types.ts',
     'src/ui/components/slack/useSlackChannelController.ts',
     'src/ui/components/slack/SlackChannelDialog.tsx',
