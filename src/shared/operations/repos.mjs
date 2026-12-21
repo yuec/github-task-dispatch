@@ -268,6 +268,7 @@ export async function opImportFactory(
     syncMissingLabels = false,
     hostPaths = [],
     configPath = '',
+    secretsPath = '',
     execFn,
   } = {}
 ) {
@@ -314,9 +315,15 @@ export async function opImportFactory(
     }
     if (syncMissingLabels && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
       try {
+        const curCfg = res.config || (fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg);
+        const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo });
         res.labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
           labels: res.declaredLabels,
           dryRun: false,
+          cfg: curCfg,
+          ...(scoped?.id ? { accountId: scoped.id } : {}),
+          ...(targetConfigPath ? { configPath: targetConfigPath } : {}),
+          ...(secretsPath ? { secretsPath } : {}),
           execFn,
         });
       } catch (err) {

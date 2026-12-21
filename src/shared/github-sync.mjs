@@ -366,7 +366,7 @@ async function ghApiWithEtag(endpoint, etag = '', { execFn = execFileAsync, ...g
     args.push('-H', `If-None-Match: ${etag}`);
   }
   try {
-    const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+    const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts) });
     return parseGhApiHttpOutput(stdout);
   } catch (err) {
     const combined = `${err?.stdout || ''}\n${err?.stderr || ''}\n${err?.message || ''}`;
@@ -510,7 +510,7 @@ export async function fetchIssueBlockedBy(
       res = await ghApiWithEtag(
         `/repos/${repo}/issues/${num}/dependencies/blocked_by?per_page=100&page=${page}`,
         '',
-        { execFn, ...pickGhAuthOpts(ghOpts) }
+        { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo }) }
       );
     } catch (err) {
       if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
@@ -556,7 +556,7 @@ export async function syncIssueDependencies(
   number,
   { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo }) });
   if (!res.ok) {
     console.warn(`[github-sync] ${repo}#${number}: ${res.warning}`);
     return res;
@@ -571,7 +571,7 @@ export async function syncItemDetails(
   rawItem,
   { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false, ...ghOpts } = {}
 ) {
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
   const commentsRes = await ghApiWithEtag(
@@ -827,6 +827,9 @@ export async function syncRepo(
             await syncSingleTask(db, repo, item.number, { nowMs, execFn, ...authOpts });
             detailFetched++;
           } catch (err) {
+            if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+              throw err;
+            }
             const errMsg = String(err?.stderr || err?.message || err || 'unknown error').trim();
             console.warn(
               `[github-sync] ${repo}#${item.number}: failed to refresh task details during reconciliation, keeping local open state: ${errMsg}`
@@ -960,7 +963,7 @@ export async function listAccessibleRepos({ limit = 40, execFn = execFileAsync, 
     `/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=${perPage}`,
     execFn,
     25_000,
-    pickGhAuthOpts(ghOpts)
+    resolveAuthOptsFromScope(ghOpts)
   );
   if (!Array.isArray(raw)) return [];
   return raw.map((r) => ({
@@ -1150,7 +1153,7 @@ export async function fetchIssueSnapshot(
   if (!slug || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid repo or issue number: ${repo}#${number}`);
   }
-  const authOpts = pickGhAuthOpts(ghOpts);
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: slug });
   const { stdout: issueStdout } = await runGh(['api', `/repos/${slug}/issues/${num}`], { execFn, ...authOpts });
   const rawIssue = parseJsonOrHttpOutput(issueStdout);
 
@@ -1185,7 +1188,7 @@ export async function addIssueAssignees(repo, number, assignees = [], { execFn =
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo: slug }) });
   return parseJsonOrHttpOutput(stdout);
 }
 
@@ -1202,7 +1205,7 @@ export async function removeIssueAssignees(repo, number, assignees = [], { execF
   for (const login of logins) {
     args.push('-f', `assignees[]=${login}`);
   }
-  const { stdout } = await runGh(args, { execFn, ...pickGhAuthOpts(ghOpts) });
+  const { stdout } = await runGh(args, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo: slug }) });
   return parseJsonOrHttpOutput(stdout);
 }
 

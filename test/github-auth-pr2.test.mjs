@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
+import { runCli } from '../src/cli/run-cli.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import {
   createDefaultConfig,
@@ -15,21 +16,30 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import {
   buildIsolatedGitEnv,
   githubSecretKey,
+  parseGhAuthStatusOutput,
   registerGithubAccount,
 } from '../src/shared/github-accounts.mjs';
+import {
+  getGhAuthCacheEntry,
+  setGhAuthCacheEntry,
+  syncRepo,
+} from '../src/shared/github-sync.mjs';
 import {
   GITHUB_IDENTITY_MISMATCH_KV,
   hasAnyScopedGithubBinding,
 } from '../src/shared/identity-audit.mjs';
 import { claimAndVerifyLeaseWithReadback } from '../src/shared/lease-claim.mjs';
 import {
+  opApplyPreset,
+  opImportFactory,
+  opInitFactory,
   opReadTask,
   opReplyTask,
   opStatus,
   opUpsertRepo,
   opUpsertRole,
 } from '../src/shared/operations.mjs';
-import { runTickOnce } from '../src/shared/orchestrator.mjs';
+import { processDueRetries, runTickOnce } from '../src/shared/orchestrator.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -685,7 +695,7 @@ exit 0
 
     await execFileAsync(
       process.execPath,
-      [CLI_ENTRY, 'github', 'account', 'remove', '--id', 'ghacct:ci', '--force'],
+      [CLI_ENTRY, 'github', 'account', 'remove', '--id', 'ghacct:ci', '--unbind'],
       { env: cliEnv }
     );
     const listAfter = await execFileAsync(process.execPath, [CLI_ENTRY, 'github', 'account', 'list'], {
@@ -922,6 +932,250 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     } finally {
       unboundEnv.cleanup();
     }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, import label scope, retry identity mismatch, bound-only tick & stdin passthrough', async () => {
+  const env = makeTempEnv('gtd-gh-rework-');
+  try {
+    const nowMs = Date.parse('2026-12-21T16:10:00Z');
+    const seeded = seedTwoAccountSetup(env, { bindRepo: true });
+    const cfg = await seeded.initCfg();
+    saveConfig(cfg, env.cfgPath);
+
+    // 1. parseGhAuthStatusOutput uses normalizeGithubLogin (drops whitespace/leading-dash invalid logins)
+    const parsedAccounts = parseGhAuthStatusOutput([
+      'github.com',
+      '  ✓ Logged in to github.com account @valid-user (keyring)',
+      '  ✓ Logged in to github.com account -invalid-flag (keyring)',
+    ].join('\n'));
+    assert.deepEqual(
+      parsedAccounts.map((a) => a.login),
+      ['valid-user']
+    );
+
+    // 2. syncRepo reconciliation catch must fail-closed on github_account_auth_failed
+    env.db.upsertRepoItem(makeItem({ number: 50, state: 'open' }), nowMs);
+    const syncAuthFailExec = async (_bin, args) => {
+      const joined = args.join(' ');
+      if (joined.includes('/repos/acme/app/issues?state=open')) {
+        return { stdout: 'HTTP/1.1 200 OK\r\nETag: "e1"\r\n\r\n[]', stderr: '' };
+      }
+      if (joined.includes('/repos/acme/app/issues/50')) {
+        const err = new Error('HTTP 401 Bad credentials');
+        err.stderr = 'HTTP 401 Bad credentials';
+        throw err;
+      }
+      return { stdout: '[]', stderr: '' };
+    };
+    const reconcileRes = await syncRepo(env.db, cfg.repos[0], {
+      cfg,
+      secretsPath: env.secretsPath,
+      nowMs,
+      execFn: syncAuthFailExec,
+    });
+    assert.equal(reconcileRes.code, 'github_account_auth_failed');
+    assert.equal(reconcileRes.transient, false);
+    assert.ok(env.db.getRepoSyncState('acme/app').last_error.includes('401'));
+
+    // 3. opApplyPreset / opInitFactory must fail-closed when repo binds missing githubAccountId (never fall back to default cache)
+    setGhAuthCacheEntry(env.db, '', { ok: true, login: 'host-default-user', checkedAt: nowMs }, nowMs);
+    const brokenCfg = {
+      ...cfg,
+      repos: [{ repo: 'acme/app', localPath: env.dir, enabled: true, githubAccountId: 'ghacct:deleted' }],
+    };
+    await assert.rejects(
+      () => opApplyPreset(env.db, brokenCfg, { repo: 'acme/app', preset: 'simple', configPath: env.cfgPath }),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+    await assert.rejects(
+      () => opInitFactory(env.db, brokenCfg, { repo: 'acme/app', dryRun: true, configPath: env.cfgPath }),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+
+    // 4. opImportFactory forwards cfg and scoped accountId to syncMissingRepoLabels
+    const importDir = path.join(env.dir, 'import-repo');
+    fs.mkdirSync(path.join(importDir, 'factory'), { recursive: true });
+    fs.writeFileSync(
+      path.join(importDir, 'factory', 'config.json'),
+      JSON.stringify({
+        repo: 'acme/imported',
+        subscriptions: [
+          { id: 'worker', name: 'Worker', unit: 'Worker-A', role: 'worker', rules: { allLabels: ['stage:work'] } },
+        ],
+      }),
+      'utf8'
+    );
+    const seedImportedCfg = normalizeConfig({
+      ...cfg,
+      repos: [
+        ...cfg.repos,
+        { repo: 'acme/imported', localPath: importDir, enabled: true, githubAccountId: 'ghacct:repo' },
+      ],
+    });
+    saveConfig(seedImportedCfg, env.cfgPath);
+    const importLabelTokens = [];
+    const importExec = async (_bin, args, opts = {}) => {
+      const joined = args.join(' ');
+      if (joined.includes('/repos/acme/imported/labels')) {
+        importLabelTokens.push(opts?.env?.GH_TOKEN || '');
+        return { stdout: '[]', stderr: '' };
+      }
+      return { stdout: '{}', stderr: '' };
+    };
+    const importRes = await opImportFactory(env.db, seedImportedCfg, {
+      repo: 'acme/imported',
+      localPath: importDir,
+      syncMissingLabels: true,
+      configPath: env.cfgPath,
+      secretsPath: env.secretsPath,
+      execFn: importExec,
+    });
+    assert.equal(importRes.applied, true);
+    assert.equal(importRes.labelSyncWarning || '', '');
+    assert.ok(importLabelTokens.length > 0 && importLabelTokens.every((t) => t === seeded.repoToken));
+
+    // 5. processDueRetries detects github_identity_mismatch on claimAndVerifyLeaseWithReadback,
+    // records mismatch KV, marks stage:blocked locally & remotely, and avoids probing default auth when all repos bound
+    env.db.upsertRepoItem(
+      makeItem({ number: 66, labels: ['stage:work'], stage: 'stage:work' }),
+      nowMs
+    );
+    const retryEventKey = 'rule:sub:acme__app:worker:acme/app#66:e1';
+    env.db.claimDispatchEvent({
+      eventKey: retryEventKey,
+      subscriptionId: 'sub:acme__app:worker',
+      repo: 'acme/app',
+      number: 66,
+      unit: 'Worker-A',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 10_000,
+    });
+    env.db.updateDispatchStatus(
+      retryEventKey,
+      'failed',
+      { detail: 'transient error', retryCount: 1, nextRetryAt: nowMs - 1_000 },
+      nowMs - 10_000
+    );
+
+    let defaultUserProbeCount = 0;
+    const retryBlockedLabels = [];
+    const retryAlerts = [];
+    const retryExec = async (_bin, args, opts = {}) => {
+      const joined = args.join(' ');
+      const tok = opts?.env?.GH_TOKEN || '';
+      if (joined.includes('api user')) {
+        if (!tok) defaultUserProbeCount += 1;
+        if (tok === seeded.workerToken) return { stdout: JSON.stringify({ login: 'worker-bot' }), stderr: '' };
+        if (tok === seeded.repoToken) return { stdout: JSON.stringify({ login: 'repo-bot' }), stderr: '' };
+        return { stdout: JSON.stringify({ login: 'host-default' }), stderr: '' };
+      }
+      if (joined.includes('/issues/66/comments') && joined.includes('POST')) {
+        const bodyArg = args[args.indexOf('-f') + 1] || '';
+        return {
+          stdout: JSON.stringify({
+            id: 9966,
+            user: { login: 'rogue-bot' },
+            body: String(bodyArg).replace(/^body=/, ''),
+            created_at: '2026-12-21T16:10:00Z',
+          }),
+          stderr: '',
+        };
+      }
+      if (joined.includes('/issues/66/labels')) {
+        retryBlockedLabels.push(args);
+        return { stdout: '[]', stderr: '' };
+      }
+      if (joined.includes('/issues/66')) {
+        return {
+          stdout: JSON.stringify({
+            number: 66,
+            state: 'open',
+            user: { login: 'octocat' },
+            assignees: [],
+            labels: [{ name: 'stage:work' }],
+          }),
+          stderr: '',
+        };
+      }
+      return { stdout: '[]', stderr: '' };
+    };
+
+    const retryResults = await processDueRetries(env.db, cfg, {
+      nowMs,
+      execFn: retryExec,
+      notifyFn: async (title, text) => {
+        retryAlerts.push({ title, text });
+      },
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(retryResults[0]?.code, 'github_identity_mismatch');
+    assert.equal(env.db.getRepoItem('acme/app', 66).stage, 'stage:blocked');
+    assert.ok(
+      retryBlockedLabels.some((args) => args.includes('labels[]=stage:blocked')),
+      'processDueRetries must add stage:blocked on GitHub'
+    );
+    const retryMismatchKv = env.db.getKv(GITHUB_IDENTITY_MISMATCH_KV, null);
+    assert.ok(
+      Object.values(retryMismatchKv?.['acme/app'] || {}).some(
+        (m) => Number(m.number) === 66 && m.actionType === 'factory_lease'
+      ),
+      'processDueRetries must persist github_identity_mismatch alert'
+    );
+    assert.ok(retryAlerts.length > 0, 'processDueRetries must notify Control on identity mismatch');
+
+    // Clear default auth cache & verify runTickOnce with all repos bound does NOT probe default gh user
+    setGhAuthCacheEntry(env.db, '', null, nowMs);
+    defaultUserProbeCount = 0;
+    await runTickOnce(env.db, seedImportedCfg, {
+      nowMs: nowMs + 60_000,
+      execFn: retryExec,
+      includeChannels: false,
+      skipSync: true,
+      skipProjectSync: true,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(defaultUserProbeCount, 0, 'bound-only config must not probe host default gh account');
+
+    // 6. github exec passes stdin through to child process (e.g. gh --body-file -)
+    const stdinBin = path.join(env.dir, 'mock-gh-stdin.mjs');
+    writeExecutableScript(
+      stdinBin,
+      `#!/usr/bin/env node
+import fs from 'node:fs';
+const input = fs.readFileSync(0, 'utf8');
+process.stdout.write('STDIN:' + input);
+`
+    );
+    const execStdinStdout = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_ENTRY, 'github', 'exec', '--account', 'ghacct:worker', '--', 'gh', 'pr', 'create', '--body-file', '-'],
+        {
+          env: {
+            ...process.env,
+            GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+            GITHUB_TASK_DISPATCH_GH_BIN: stdinBin,
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }
+      );
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c.toString('utf8')));
+      child.stderr.on('data', (c) => (err += c.toString('utf8')));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) resolve(out);
+        else reject(new Error(`exit=${code}: ${err}`));
+      });
+      child.stdin.end('hello from pipe');
+    });
+    assert.equal(execStdinStdout, 'STDIN:hello from pipe');
   } finally {
     env.cleanup();
   }

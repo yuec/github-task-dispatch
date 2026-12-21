@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { getHostAdapters } from '../shared/hosts/index.mjs';
 import { normalizeConversationId, normalizeRepoSlug } from '../shared/config.mjs';
 import { resolveScopedGithubAccountStrict } from '../shared/github-accounts.mjs';
-import { checkGhAuth } from '../shared/github-sync.mjs';
+import { checkGhAuth, getGhAuthCacheEntry } from '../shared/github-sync.mjs';
 import {
   detectHostConversationFromEnv,
   detectWorkspaceContext as detectWorkspaceContextShared,
@@ -205,13 +205,12 @@ export async function resolveAuthLogin(db, { cfg = null, repo = '' } = {}) {
       return '';
     }
   }
-  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  let authLogin = getGhAuthCacheEntry(db)?.login || '';
   if (!authLogin) {
     try {
-      const auth = await checkGhAuth();
+      const auth = await checkGhAuth({ db, nowMs: Date.now() });
       if (auth?.ok && auth.login) {
         authLogin = auth.login;
-        db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
       }
     } catch {
       // non-fatal

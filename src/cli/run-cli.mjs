@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -55,6 +55,68 @@ import {
 } from '../shared/operations.mjs';
 
 const execFileAsync = promisify(execFile);
+
+function execWithStdinPassthrough(
+  binPath,
+  args,
+  { cwd, env, stdinText = null, maxBuffer = 25 * 1024 * 1024 } = {}
+) {
+  return new Promise((resolve, reject) => {
+    const usePipeStdin = stdinText !== null && stdinText !== undefined;
+    const child = spawn(binPath, args, {
+      cwd,
+      env,
+      stdio: [usePipeStdin ? 'pipe' : 'inherit', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      err.stdout = stdout;
+      err.stderr = stderr;
+      reject(err);
+    };
+    child.stdout.on('data', (chunk) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes <= maxBuffer) {
+        stdout += chunk.toString('utf8');
+      } else {
+        child.kill();
+        fail(new Error(`stdout maxBuffer (${maxBuffer}) exceeded`));
+      }
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes <= maxBuffer) {
+        stderr += chunk.toString('utf8');
+      } else {
+        child.kill();
+        fail(new Error(`stderr maxBuffer (${maxBuffer}) exceeded`));
+      }
+    });
+    child.on('error', (err) => fail(err));
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const err = new Error(stderr || `Command exited with code ${code}`);
+        err.code = code ?? 1;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      }
+    });
+    if (usePipeStdin) {
+      child.stdin.end(String(stdinText));
+    }
+  });
+}
 
 export const CLI_COMMANDS = Object.freeze([
   'status',
@@ -1341,12 +1403,21 @@ export async function runCli(
           : buildIsolatedGitEnv({ token, host, ghBin: ghResolution.bin, baseEnv: env });
 
       try {
-        const res = await runner(binPath, targetArgs, {
-          cwd,
-          env: childEnv,
-          encoding: 'utf8',
-          maxBuffer: 25 * 1024 * 1024,
-        });
+        const res =
+          typeof execFn === 'function'
+            ? await runner(binPath, targetArgs, {
+                cwd,
+                env: childEnv,
+                encoding: 'utf8',
+                maxBuffer: 25 * 1024 * 1024,
+                ...(stdinText !== null && stdinText !== undefined ? { input: String(stdinText) } : {}),
+              })
+            : await execWithStdinPassthrough(binPath, targetArgs, {
+                cwd,
+                env: childEnv,
+                stdinText,
+                maxBuffer: 25 * 1024 * 1024,
+              });
         const safeStdout = redactGithubSecrets(res?.stdout || '', { knownSecrets });
         const safeStderr = redactGithubSecrets(res?.stderr || '', { knownSecrets });
         return {

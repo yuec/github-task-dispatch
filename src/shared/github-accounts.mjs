@@ -359,7 +359,8 @@ export function parseGhAuthStatusOutput(rawText = '') {
     if (loginMatch) {
       flushCurrent();
       const host = normalizeGithubHost(loginMatch[1]) || currentHost || 'github.com';
-      const login = String(loginMatch[2] || '').trim().replace(/^@+/, '');
+      const login = normalizeGithubLogin(loginMatch[2] || '');
+      if (!login) continue;
       current = {
         host,
         login,

@@ -200,8 +200,7 @@ export async function opStatus(
   const sidecarPause = readSidecarPauseState(db, dataDir);
 
   if (!scopedSlug) {
-    const auth = await checkGhAuth(execFn ? { execFn } : undefined);
-    db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+    const auth = await checkGhAuth({ db, nowMs, force: true, ...(execFn ? { execFn } : {}) });
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
     const activeOccupancies = configuredRepos.size
       ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
@@ -258,8 +257,7 @@ export async function opStatus(
         ...(execFn ? { execFn } : {}),
       });
     } else {
-      auth = await checkGhAuth(execFn ? { execFn } : undefined);
-      db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
+      auth = await checkGhAuth({ db, nowMs, force: true, ...(execFn ? { execFn } : {}) });
     }
   } catch (err) {
     const normErr = normalizeScopedGithubAuthError(err);

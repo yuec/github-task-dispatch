@@ -20,6 +20,7 @@ import {
   MISSING_PROJECT_SCOPE_HINT,
   redactSensitiveText,
 } from './github-projects.mjs';
+import { resolveScopedGithubAccountStrict } from './github-accounts.mjs';
 import { listRepoLabels, runGh } from './github-sync.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { importFactoryConfig } from './workspace.mjs';
@@ -921,6 +922,9 @@ export async function syncMissingRepoLabels(
         await runGh(args, { execFn, timeout: 15_000, ...ghOpts });
         results[idx] = { name: label.name, ok: true, status: 'created' };
       } catch (err) {
+        if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
+          throw err;
+        }
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
         if (/already exists/i.test(msg)) {
           results[idx] = { name: label.name, ok: true, status: 'skipped_existing' };
@@ -1132,14 +1136,17 @@ export async function initFactoryRepository(
   const warnings = [];
   if (syncLabels) {
     const repoObj = (baseCfg.repos || []).find((r) => r.repo === slug) || existingRepo || null;
-    const scopedAccountId = repoObj?.githubAccountId || '';
+    const scoped = resolveScopedGithubAccountStrict(baseCfg, { repo: repoObj || slug });
     labelResult = await syncFactoryLabels(slug, {
       execFn,
-      ...(scopedAccountId ? { accountId: scopedAccountId, cfg: baseCfg } : {}),
+      ...(scoped?.id ? { accountId: scoped.id, cfg: baseCfg } : {}),
     });
     if (labelResult.syncedCount === 0 && labelResult.failedCount > 0) {
-      const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';
-      throw new Error(`同步 GitHub 标签失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`);
+      const firstFailed = labelResult.results.find((r) => !r?.ok) || null;
+      const firstErr = firstFailed?.error || 'gh label create failed';
+      const err = new Error(`同步 GitHub 标签失败（${labelResult.failedCount}/${labelResult.total}）: ${firstErr}`);
+      if (firstFailed?.code) err.code = firstFailed.code;
+      throw err;
     }
     if (labelResult.failedCount > 0) {
       const firstErr = labelResult.results.find((r) => !r?.ok)?.error || 'gh label create failed';

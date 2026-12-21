@@ -56,8 +56,7 @@ export function registerSidecarActions(
       const db = getSharedDb();
       if (startSidecar) await startManagedSidecar(db, true);
       const nowMs = Date.now();
-      const auth = await checkGhAuth();
-      db.setKv('gh_auth_cache', { ...auth, checkedAt: nowMs }, nowMs);
+      const auth = await checkGhAuth({ db, nowMs, force: true });
       const latestCfg = loadConfig();
       const githubAccountsAuth = {};
       for (const acct of latestCfg.githubAccounts || []) {
@@ -67,6 +66,7 @@ export function registerSidecarActions(
           cfg: latestCfg,
           accountId: acct.id,
           nowMs,
+          force: true,
         });
       }
       const sidecar = getSidecarHealth(db, { cfg: latestCfg });

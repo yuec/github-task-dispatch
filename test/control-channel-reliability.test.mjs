@@ -24,6 +24,7 @@ import {
   upsertChannelAccount,
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
+import { setGhAuthCacheEntry } from '../src/shared/github-sync.mjs';
 import { createSidecarRunner } from '../src/sidecar/daemon.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1096,7 +1097,7 @@ test('Reliability 7: MCP stdio exposes ui_channel_retry_inbox, ui_channel_dismis
   const cfg = makeControlConfig({ conversationId: '' }); // unbound so retry moves or reports waiting
   saveConfig(cfg, env.cfgPath);
   // Seed cached auth state in DB before running status check
-  env.db.setKv('gh_auth_cache', { ok: true, login: 'test-user', checkedAt: Date.now() }, Date.now());
+  setGhAuthCacheEntry(env.db, '', { ok: true, login: 'test-user', checkedAt: Date.now() }, Date.now());
 
   const ins1 = env.db.enqueueChannelInbox(
     {

@@ -1067,6 +1067,99 @@ async function emitControlDependencyAlert(
   };
 }
 
+async function handleClaimLeaseIdentityMismatch(
+  db,
+  cfg,
+  {
+    repo,
+    sub,
+    target,
+    item,
+    res,
+    eventKey,
+    allRepoItems = [],
+    itemsByNumber = null,
+    signalsByNumber = new Map(),
+    subs = null,
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+    fetchFn,
+    secretsPath = '',
+    identityAlerts = null,
+  } = {}
+) {
+  const blockNum = Number(item.number);
+  const effectiveSubs = Array.isArray(subs)
+    ? subs
+    : (cfg?.subscriptions || []).filter((s) => s && s.enabled !== false && s.repo === repo);
+  const itemList = Array.isArray(allRepoItems) && allRepoItems.length > 0 ? allRepoItems : [item];
+  const itemMap =
+    itemsByNumber instanceof Map
+      ? itemsByNumber
+      : new Map(itemList.map((it) => [Number(it.number), it]));
+
+  await recordGithubIdentityMismatches(
+    db,
+    cfg,
+    repo,
+    [
+      {
+        dedupKey: `factory_lease:${repo}#${blockNum}:${target?.slot || 'default'}:${res.claimNonce || eventKey}`,
+        repo,
+        number: blockNum,
+        kind: item.kind === 'pr' ? 'pr' : 'issue',
+        actionType: 'factory_lease',
+        entityUid: String(res.claimNonce || eventKey),
+        slot: String(target?.slot || 'default'),
+        unit: String(target?.unit || sub?.unit || ''),
+        role: String(sub?.role || ''),
+        subscriptionId: String(sub?.id || ''),
+        accountId: String(res.accountId || ''),
+        expectedLogin: String(res.expectedLogin || ''),
+        actualLogin: String(res.actualLogin || ''),
+      },
+    ],
+    {
+      allRepoItems: itemList,
+      itemsByNumber: itemMap,
+      signalsByNumber,
+      nowMs,
+      execFn,
+      secretsPath,
+      onAlert: async ({ mismatch, anchorItem, alertTitle, alertText }) => {
+        const entry = await emitControlDependencyAlert(db, cfg, effectiveSubs, {
+          repo,
+          kind: 'github_identity_mismatch',
+          alertKey: mismatch.dedupKey,
+          anchorItem,
+          alertTitle,
+          alertText,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          secretsPath,
+          extra: {
+            number: mismatch.number,
+            actionType: mismatch.actionType,
+            accountId: mismatch.accountId,
+            expectedLogin: mismatch.expectedLogin,
+            actualLogin: mismatch.actualLogin,
+            unit: mismatch.unit,
+            role: mismatch.role,
+          },
+        });
+        if (Array.isArray(identityAlerts)) {
+          identityAlerts.push(entry);
+        }
+        return entry;
+      },
+    }
+  );
+  return blockNum;
+}
+
 /**
  * Process all subscriptions for one repo against synced Layer 1 items/events,
  * returning dispatch results. Works identically in daemon ticks and unit/integration tests.
@@ -1325,13 +1418,25 @@ export async function evaluateAndDispatchRepo(
       }
 
       // Check explicit <!-- wake:<agentId>:<delivery> --> and @mention events
-      const scopedSelfLogin = resolveScopedLoginCached(db, cfg, {
+      const selfLogins = new Set();
+      const subSelfLogin = resolveScopedLoginCached(db, cfg, {
         repo: repoConfig,
         subscription: subForEval,
         defaultAuthLogin: authLogin,
       });
+      if (subSelfLogin) selfLogins.add(subSelfLogin);
+      for (const member of subForEval.poolMembers || []) {
+        if (!member || member.enabled === false) continue;
+        const memberLogin = resolveScopedLoginCached(db, cfg, {
+          repo: repoConfig,
+          subscription: subForEval,
+          member,
+          defaultAuthLogin: authLogin,
+        });
+        if (memberLogin) selfLogins.add(memberLogin);
+      }
       const evTriggers = evaluateEventTriggers(subForEval, item, events, {
-        selfLogin: scopedSelfLogin,
+        selfLogin: Array.from(selfLogins),
       });
       for (const trig of evTriggers) {
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
@@ -1513,64 +1618,25 @@ export async function evaluateAndDispatchRepo(
           `[github-auth] failed closed for ${repo}#${cand.item.number} (${res.accountId || res.unit}): ${res.reason || res.detail || res.code}`
         );
       } else if (res.code === 'github_identity_mismatch') {
-        const blockNum = Number(cand.item.number);
-        blockedIdentityNumbers.add(blockNum);
-        await recordGithubIdentityMismatches(
-          db,
-          cfg,
+        const blockNum = await handleClaimLeaseIdentityMismatch(db, cfg, {
           repo,
-          [
-            {
-              dedupKey: `factory_lease:${repo}#${blockNum}:${target.slot || 'default'}:${res.claimNonce || evKey}`,
-              repo,
-              number: blockNum,
-              kind: freshItem.kind === 'pr' ? 'pr' : 'issue',
-              actionType: 'factory_lease',
-              entityUid: String(res.claimNonce || evKey),
-              slot: String(target.slot || 'default'),
-              unit: String(target.unit || cand.subscription?.unit || ''),
-              role: String(cand.subscription?.role || ''),
-              subscriptionId: String(cand.subscription?.id || ''),
-              accountId: String(res.accountId || ''),
-              expectedLogin: String(res.expectedLogin || ''),
-              actualLogin: String(res.actualLogin || ''),
-            },
-          ],
-          {
-            allRepoItems,
-            itemsByNumber,
-            signalsByNumber,
-            nowMs,
-            execFn,
-            secretsPath,
-            onAlert: async ({ mismatch, anchorItem, alertTitle, alertText }) => {
-              const entry = await emitControlDependencyAlert(db, cfg, subsForEval, {
-                repo,
-                kind: 'github_identity_mismatch',
-                alertKey: mismatch.dedupKey,
-                anchorItem,
-                alertTitle,
-                alertText,
-                nowMs,
-                execFn,
-                notifyFn,
-                fetchFn,
-                secretsPath,
-                extra: {
-                  number: mismatch.number,
-                  actionType: mismatch.actionType,
-                  accountId: mismatch.accountId,
-                  expectedLogin: mismatch.expectedLogin,
-                  actualLogin: mismatch.actualLogin,
-                  unit: mismatch.unit,
-                  role: mismatch.role,
-                },
-              });
-              identityAlerts.push(entry);
-              return entry;
-            },
-          }
-        );
+          sub: cand.subscription,
+          target,
+          item: freshItem,
+          res,
+          eventKey: evKey,
+          allRepoItems,
+          itemsByNumber,
+          signalsByNumber,
+          subs: subsForEval,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          secretsPath,
+          identityAlerts,
+        });
+        blockedIdentityNumbers.add(blockNum);
       }
       if (
         res.dispatched === true ||
@@ -1781,6 +1847,7 @@ export async function processDueRetries(
     nowMs = Date.now(),
     execFn = null,
     notifyFn = null,
+    fetchFn,
     authLogin = '',
     instanceId = '',
     secretsPath = '',
@@ -1791,7 +1858,7 @@ export async function processDueRetries(
   const results = [];
   const resolvedInstanceId = resolveSidecarInstanceId(db, instanceId);
   const claimTtlMinutes = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45));
-  const mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
+  let mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
 
   for (const row of due) {
     if (String(row.event_key || '').startsWith('ch:') || Number(row.number || 0) <= 0) {
@@ -1885,7 +1952,28 @@ export async function processDueRetries(
       execFn,
       notifyFn,
     });
-    results.push({ eventKey: row.event_key, ...res });
+    if (res.code === 'github_account_auth_failed') {
+      console.warn(
+        `[github-auth] failed closed on retry for ${row.repo}#${row.number} (${res.accountId || target.unit}): ${res.reason || res.detail || res.code}`
+      );
+    } else if (res.code === 'github_identity_mismatch') {
+      await handleClaimLeaseIdentityMismatch(db, cfg, {
+        repo: row.repo,
+        sub,
+        target,
+        item,
+        res,
+        eventKey: row.event_key,
+        signalsByNumber: new Map([[Number(item.number), signals]]),
+        nowMs,
+        execFn,
+        notifyFn,
+        fetchFn,
+        secretsPath,
+      });
+      mismatchStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
+    }
+    results.push({ eventKey: row.event_key, repo: row.repo, number: row.number, ...res });
   }
 
   return results;
@@ -1972,14 +2060,16 @@ export async function runTickOnce(
     projectRateLimitBackoffMs = undefined,
   } = {}
 ) {
-  const auth = await resolveAuthCached(db, { nowMs, execFn });
   const enabledRepos = (cfg.repos || []).filter((r) => r.enabled !== false);
-  const syncResults = [];
-  const dispatchResults = [];
-  const projectSyncResults = [];
   const hasUnboundRepo =
     enabledRepos.length === 0 ||
     enabledRepos.some((r) => !String(r?.githubAccountId || '').trim());
+  const auth = hasUnboundRepo
+    ? await resolveAuthCached(db, { nowMs, execFn })
+    : { ok: true, login: '', name: '', error: '' };
+  const syncResults = [];
+  const dispatchResults = [];
+  const projectSyncResults = [];
   let lastError = '';
   let anyScopedAuthFailed = false;
 
@@ -2137,6 +2227,7 @@ export async function runTickOnce(
     nowMs,
     execFn,
     notifyFn,
+    fetchFn,
     authLogin: auth.login,
     secretsPath,
   });
@@ -2259,12 +2350,9 @@ async function verifyTargetScopedGithubAuth(
 }
 
 async function resolveAuthCached(db, { nowMs = Date.now(), execFn = null } = {}) {
-  const cached = db.getKv('gh_auth_cache', null);
-  if (cached && cached.ok && Number(cached.checkedAt || 0) + 5 * 60_000 > nowMs) {
-    return cached;
-  }
-  const fresh = await checkGhAuth(execFn ? { execFn } : undefined);
-  const record = { ...fresh, checkedAt: nowMs };
-  db.setKv('gh_auth_cache', record, nowMs);
-  return record;
+  return checkGhAuth({
+    db,
+    nowMs,
+    ...(execFn ? { execFn } : {}),
+  });
 }

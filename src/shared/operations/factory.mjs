@@ -23,7 +23,7 @@ import {
   computeFactoryConfigHash,
 } from '../factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
-import { checkGhAuth, listRepoLabels } from '../github-sync.mjs';
+import { checkGhAuth, getGhAuthCacheEntry, listRepoLabels } from '../github-sync.mjs';
 import { getConfigPath } from '../paths.mjs';
 import {
   recordFactoryConfigSyncBaseline,
@@ -168,31 +168,26 @@ export function opRemoveRole(db, cfg, { subscriptionId, configPath = '' }) {
 
 async function resolveAuthLoginWithFallback(db, { execFn, cfg = null, repo = '', secretsPath = '' } = {}) {
   if (cfg && repo) {
-    try {
-      const scoped = resolveScopedGithubAccountStrict(cfg, { repo });
-      if (scoped) {
-        const scopedAuth = await checkGhAuth({
-          db,
-          cfg,
-          secretsPath,
-          accountId: scoped.id,
-          ...(execFn ? { execFn } : {}),
-        });
-        if (scopedAuth?.ok && scopedAuth.login) {
-          return scopedAuth.login;
-        }
-        return scoped.login || '';
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo });
+    if (scoped) {
+      const scopedAuth = await checkGhAuth({
+        db,
+        cfg,
+        secretsPath,
+        accountId: scoped.id,
+        ...(execFn ? { execFn } : {}),
+      });
+      if (scopedAuth?.ok && scopedAuth.login) {
+        return scopedAuth.login;
       }
-    } catch {
-      // fall through only if unbound; if bound and missing, scoped auth fails cleanly elsewhere
+      return scoped.login || '';
     }
   }
-  let authLogin = db.getKv('gh_auth_cache', null)?.login || '';
+  let authLogin = getGhAuthCacheEntry(db)?.login || '';
   if (!authLogin) {
-    const auth = await checkGhAuth(execFn ? { execFn } : undefined);
+    const auth = await checkGhAuth({ db, nowMs: Date.now(), ...(execFn ? { execFn } : {}) });
     if (auth?.ok && auth.login) {
       authLogin = auth.login;
-      db.setKv('gh_auth_cache', { ...auth, checkedAt: Date.now() }, Date.now());
     }
   }
   return authLogin;
