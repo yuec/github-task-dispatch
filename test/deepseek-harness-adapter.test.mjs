@@ -1384,11 +1384,16 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
   }
 
   // Core orchestration files must remain host-agnostic (zero deepseek-harness hardcoding)
+  const opsSubmodules = fs
+    .readdirSync(path.join(PROJECT_ROOT, 'src', 'shared', 'operations'))
+    .filter((f) => f.endsWith('.mjs'))
+    .map((f) => path.posix.join('src/shared/operations', f));
   for (const coreRel of [
     'src/shared/dispatcher.mjs',
     'src/sidecar/daemon.mjs',
     'src/server/mcp-server.mjs',
     'src/shared/operations.mjs',
+    ...opsSubmodules,
     'src/shared/hosts/registry.mjs',
   ]) {
     const coreCode = stripComments(fs.readFileSync(path.join(PROJECT_ROOT, coreRel), 'utf8'));

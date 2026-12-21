@@ -480,12 +480,17 @@ test('all built-in host adapters satisfy the unified capability contract', async
 });
 
 test('runtime host orchestration branches on capabilities instead of concrete host IDs', () => {
+  const opsSubmodules = fs
+    .readdirSync(path.join(PROJECT_ROOT, 'src', 'shared', 'operations'))
+    .filter((f) => f.endsWith('.mjs'))
+    .map((f) => path.posix.join('src/shared/operations', f));
   const runtimeFiles = [
     'src/server/mcp-server.mjs',
     'src/server/managed-sidecar.mjs',
     'src/server/codex-sidecar.mjs',
     'src/shared/paths.mjs',
     'src/shared/operations.mjs',
+    ...opsSubmodules,
     'src/sidecar/daemon.mjs',
     'src/ui/App.tsx',
   ];
