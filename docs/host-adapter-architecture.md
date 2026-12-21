@@ -50,6 +50,8 @@ Control 频道消息由共享 `buildControlChannelPrompt()` 生成，正文只�
 | `lifecycleHooks` | `native-hook` / `none` | 描述宿主是否提供原生生命周期钩子 |
 | `sidecarHost` | `native-sidecar` / `managed-child` | 描述 Sidecar 的进程归属 |
 | `sidecarControl` | `native` / `panel-managed` / `external-managed` | 描述 Sidecar 由宿主原生、插件进程租约还是外部命令管理 |
+| `receiptProbe` | `api` / `none` | 判断宿主是否提供投递回执轮询 API (`checkDeliveries()`) |
+| `replyRelay` | `bridge-event` / `none` | 描述宿主是否通过原生桥接事件兜底回传助手回复 (`ui_channel_relay_assistant`) |
 
 ### 基础方法
 
@@ -68,7 +70,7 @@ Control 频道消息由共享 `buildControlChannelPrompt()` 生成，正文只�
 | `getToolchainExtras({ hostRuntime })` | 返回宿主额外工具链状态，例如 Antigravity 的 `agentapi` |
 | `getConversationEnvVar()` | 返回会话来源环境变量名，用于诊断和状态展示 |
 
-`cli-session` 还必须实现 `createSession()` 和 `sendMessage()`。`livenessProbe: api` 还必须实现 `listSessions()`。实现了回执恢复的宿主可以实现 `checkDeliveries()`。
+`cli-session` 还必须实现 `createSession()` 和 `sendMessage()`。`livenessProbe: api` 还必须实现 `listSessions()`。`receiptProbe: api` 还必须实现 `checkDeliveries()`。
 
 ## 内置宿主能力矩阵
 

@@ -54,6 +54,8 @@ const EXPECTED_CAPABILITIES = Object.freeze({
   lifecycleHooks: 'none',
   sidecarHost: 'managed-child',
   sidecarControl: 'panel-managed',
+  receiptProbe: 'none',
+  replyRelay: 'bridge-event',
 });
 
 const DSH_PREFERRED_PATHS = Object.freeze([

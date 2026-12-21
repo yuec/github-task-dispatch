@@ -350,6 +350,8 @@ export const opencodeAdapter = Object.freeze({
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'external-managed',
+    receiptProbe: 'none',
+    replyRelay: 'none',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {

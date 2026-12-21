@@ -146,7 +146,7 @@ export function trackHostDelivery(db, receipt) {
 
 // Run on the existing sidecar tick. No per-message timers or per-thread processes.
 export async function refreshHostDeliveries(db, adapter, nowMs = Date.now()) {
-  if (typeof adapter.checkDeliveries !== 'function') return;
+  if (adapter?.capabilities?.receiptProbe !== 'api' || typeof adapter?.checkDeliveries !== 'function') return;
   const pending = db.listPendingDeliveries().filter((row) => !watching.has(row.deliveryId));
   if (!pending.length) return;
   const results = await adapter.checkDeliveries(pending).catch(() => new Map());

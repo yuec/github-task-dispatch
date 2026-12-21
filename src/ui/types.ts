@@ -647,6 +647,8 @@ export interface HostAdapterCapabilities {
   lifecycleHooks: 'native-hook' | 'none';
   sidecarHost: 'native-sidecar' | 'managed-child';
   sidecarControl: 'native' | 'panel-managed' | 'external-managed';
+  receiptProbe: 'api' | 'none';
+  replyRelay: 'bridge-event' | 'none';
 }
 
 export interface HostAdapterInfo {

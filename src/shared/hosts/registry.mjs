@@ -7,6 +7,8 @@ export const HOST_CAPABILITY_ENUMS = Object.freeze({
   // Who owns the managed sidecar lifecycle. Runtime code should consume this
   // capability instead of branching on a concrete host identifier.
   sidecarControl: Object.freeze(['native', 'panel-managed', 'external-managed']),
+  receiptProbe: Object.freeze(['api', 'none']),
+  replyRelay: Object.freeze(['bridge-event', 'none']),
 });
 
 export const REQUIRED_BASE_METHODS = Object.freeze([
@@ -91,6 +93,14 @@ export function validateHostAdapterContract(adapter) {
     if (typeof adapter.listSessions !== 'function') {
       throw new Error(
         `HostAdapter "${normalizedId}" with livenessProbe="api" must implement listSessions()`
+      );
+    }
+  }
+
+  if (normalizedCaps.receiptProbe === 'api') {
+    if (typeof adapter.checkDeliveries !== 'function') {
+      throw new Error(
+        `HostAdapter "${normalizedId}" with receiptProbe="api" must implement checkDeliveries()`
       );
     }
   }

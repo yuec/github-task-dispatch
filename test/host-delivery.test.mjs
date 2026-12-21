@@ -150,7 +150,16 @@ test('a failed receipt releases only its slot and an explicit retry uses a fresh
 
 test('receipt support is optional and existing dispatch history migrates in place', async t => {
   assert.throws(() => validateHostAdapterContract({ ...codexAdapter, checkDeliveries: true }), /checkDeliveries/);
+  assert.throws(() => validateHostAdapterContract({ ...codexAdapter, checkDeliveries: undefined }), /checkDeliveries/);
   await refreshHostDeliveries({ listPendingDeliveries() { assert.fail('unexpected DB poll'); } }, antigravityAdapter);
+  await refreshHostDeliveries(
+    { listPendingDeliveries() { assert.fail('unexpected DB poll when receiptProbe is none'); } },
+    {
+      ...antigravityAdapter,
+      capabilities: { ...antigravityAdapter.capabilities, receiptProbe: 'none' },
+      checkDeliveries: async () => assert.fail('unexpected checkDeliveries call when receiptProbe is none'),
+    }
+  );
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-migrate-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'db');

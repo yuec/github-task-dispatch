@@ -21,6 +21,8 @@ export const deepseekHarnessAdapter = Object.freeze({
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'panel-managed',
+    receiptProbe: 'none',
+    replyRelay: 'bridge-event',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
