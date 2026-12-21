@@ -5249,3 +5249,124 @@ test('Workstation 15: Issue #57 stalled worker displays 停滞待确认, last ac
     env.cleanup();
   }
 });
+
+test('RoleStationsView adds title/Tooltip on truncated stalled notice and uses ephemeral:<subscriptionId> fallback memberId for non-pool roles', async () => {
+  const env = makeTempEnv('gtd-ui-stalled-ephem-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/ephem-stalled-repo';
+    const nowMs = Date.now();
+    const sensorSub = {
+      id: 'sub:acme__ephem-stalled-repo:sensor',
+      repo,
+      name: 'Sensor',
+      unit: 'Sensor',
+      role: 'sensor',
+      enabled: true,
+      routeMode: 'ephemeral',
+      model: 'pro',
+      conversationId: '',
+      maxConcurrent: 1,
+      rules: { itemKinds: ['issue'], allLabels: ['stage:sensor'] },
+      poolMembers: [],
+    };
+    const task = {
+      repo,
+      number: 88,
+      kind: 'issue',
+      title: 'Stalled sensor item',
+      html_url: `https://github.com/${repo}/issues/88`,
+      stage: 'stage:sensor',
+      priority: 'P1',
+      labels: ['stage:sensor', 'P1'],
+      updated_at_ms: nowMs - 10_000,
+      has_human_override: false,
+      active_leases: {},
+    };
+    const agentStates = [
+      {
+        subscriptionId: sensorSub.id,
+        repo,
+        unit: 'Sensor',
+        name: 'Sensor',
+        role: 'sensor',
+        routeMode: 'ephemeral',
+        enabled: true,
+        model: 'pro',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'stalled',
+        isStalled: true,
+        stalledCount: 1,
+        busyCount: 0,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 88,
+            kind: 'issue',
+            title: 'Stalled sensor item',
+            htmlUrl: `https://github.com/${repo}/issues/88`,
+            stage: 'stage:sensor',
+            priority: 'P1',
+            slot: 'default',
+            unit: 'Sensor',
+            memberId: '', // omit memberId to exercise RoleStationsView fallback
+            conversationId: 'conv-sensor-88',
+            acquiredAt: nowMs - 600_000,
+            expiresAt: nowMs + 1_800_000,
+            liveness: 'stalled',
+            isStalled: true,
+            lastActiveAt: 0,
+            progress: ui.StatusLib.computeTaskPipelineProgress(task),
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const releasedCalls = [];
+    const mounted = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, props)),
+      {
+        repo,
+        tasks: [task],
+        subscriptions: [sensorSub],
+        agentStates,
+        onInspectTask: () => {},
+        onReleaseSlot: (args) => releasedCalls.push(args),
+        onSyncNow: () => {},
+      }
+    );
+
+    // 1. Stalled notice truncated span exposes full text in title attribute
+    const stalledNotice = mounted.findAll(
+      (el) => el.props?.['data-stalled-notice'] === 'true'
+    )[0];
+    assert.ok(stalledNotice, 'Must render stalled notice banner');
+    const truncatedSpan = mounted.findAll(
+      (el) => el.tag === 'span' && typeof el.props?.className === 'string' && el.props.className.includes('truncate') && typeof el.props?.title === 'string' && el.props.title.includes('持有租约但会话已停滞'),
+      stalledNotice
+    )[0];
+    assert.ok(truncatedSpan, 'Truncated stalled notice span must carry full title attribute');
+    assert.match(truncatedSpan.props.title, /持有租约但会话已停滞 \| 请核查或释放占用/);
+
+    // 2. Non-pooled role fallback memberId must use ephemeral:<subscriptionId>
+    const releaseBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('释放占用')
+    )[0];
+    assert.ok(releaseBtn);
+    mounted.clickElement(releaseBtn);
+    assert.deepEqual(releasedCalls, [
+      { repo, number: 88, memberId: `ephemeral:${sensorSub.id}`, slot: 'default' },
+    ]);
+
+    mounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});

@@ -968,6 +968,21 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
       assert.equal(statusCleared.lifecyclePaused, true);
     }
 
+    // Shared resolveSidecarDataDir helper matches parseSidecarCtlArgs and runSidecarCtl
+    const codexAdapter = (await import('../src/shared/hosts/index.mjs')).codexAdapter;
+    assert.equal(
+      ctl.resolveSidecarDataDir(codexAdapter, { dataDir: '~/cli-dir', env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/env-dir' }, homeDir: tmpHome }),
+      path.join(tmpHome, 'cli-dir')
+    );
+    assert.equal(
+      ctl.resolveSidecarDataDir(codexAdapter, { dataDir: '', env: { GITHUB_TASK_DISPATCH_DATA_DIR: '~/env-dir' }, homeDir: tmpHome }),
+      path.join(tmpHome, 'env-dir')
+    );
+    assert.equal(
+      ctl.resolveSidecarDataDir(codexAdapter, { dataDir: '', env: {}, homeDir: tmpHome }),
+      path.join(tmpHome, '.github-task-dispatch', 'hosts', 'codex')
+    );
+
     // daemon.mjs exits immediately if sidecar.paused is present for managed-child host
     const pausedDaemonDir = path.join(tmpData, 'daemon-paused');
     fs.mkdirSync(pausedDaemonDir, { recursive: true });
@@ -983,6 +998,45 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
       encoding: 'utf8',
     });
     assert.equal(fs.existsSync(path.join(pausedDaemonDir, 'sidecar.lock')), false);
+
+    // daemon.mjs resolves host adapter BEFORE acquiring lock (invalid GTD_HOST_ID leaves no lock)
+    const invalidHostDir = path.join(tmpData, 'daemon-invalid-host');
+    fs.mkdirSync(invalidHostDir, { recursive: true });
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [daemonPath], {
+          cwd: PROJECT_ROOT,
+          env: {
+            ...process.env,
+            GTD_HOST_ID: 'unknown-host-x',
+            GITHUB_TASK_DISPATCH_DATA_DIR: invalidHostDir,
+          },
+          encoding: 'utf8',
+          stdio: 'pipe',
+        }),
+      /Unknown or unsupported GTD_HOST_ID/
+    );
+    assert.equal(fs.existsSync(path.join(invalidHostDir, 'sidecar.lock')), false);
+
+    // startDaemonProcess releases sidecar.lock if initialization throws after lock acquisition
+    const { startDaemonProcess } = await import('../src/sidecar/daemon.mjs');
+    const releasedHandles = [];
+    const fakeLock = { acquired: true, lockPath: path.join(invalidHostDir, 'sidecar.lock') };
+    assert.throws(
+      () =>
+        startDaemonProcess({
+          env: { GTD_HOST_ID: 'opencode' },
+          acquireLockFn: () => fakeLock,
+          releaseLockFn: (handle) => releasedHandles.push(handle),
+          isPausedFn: () => false,
+          getDataDirFn: () => invalidHostDir,
+          createRunnerFn: () => {
+            throw new Error('runner init boom');
+          },
+        }),
+      /runner init boom/
+    );
+    assert.deepEqual(releasedHandles, [fakeLock]);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpData, { recursive: true, force: true });

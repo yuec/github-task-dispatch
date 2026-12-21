@@ -8,8 +8,10 @@ import {
   DispatchDb,
   LATEST_SCHEMA_VERSION,
   SCHEMA_MIGRATIONS,
+  ensureColumn,
   runSchemaMigrations,
 } from '../src/shared/db.mjs';
+import { isSqliteBusyError } from '../src/shared/db/migrations.mjs';
 
 function makeTempDbPath(prefix = 'gtd-db-mig-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -349,6 +351,98 @@ test('runSchemaMigrations skips cleanly when a concurrent connection bumps user_
     assert.equal(res.toVersion, 1);
     assert.equal(res.applied[0].status, 'skipped_concurrent');
     assert.ok(getColumnNames(conn2, 't').includes('col1'));
+  } finally {
+    conn1.close();
+    conn2.close();
+    cleanup();
+  }
+});
+
+test('isSqliteBusyError matches extended SQLITE_BUSY_* errcodes (errcode & 0xff === 5) and rejects non-busy errcodes', () => {
+  assert.equal(isSqliteBusyError({ errcode: 5, message: 'database is locked' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 261, message: 'SQLITE_BUSY_RECOVERY' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 517, message: 'SQLITE_BUSY_SNAPSHOT' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 773, message: 'SQLITE_BUSY_TIMEOUT' }), true);
+  assert.equal(isSqliteBusyError({ errcode: 1, message: 'database is locked' }), false);
+  assert.equal(isSqliteBusyError({ errcode: 19, message: 'SQLITE_BUSY' }), false);
+  assert.equal(isSqliteBusyError(new Error('SQLITE_BUSY: retry')), true);
+  assert.equal(isSqliteBusyError(new Error('database is locked')), true);
+  assert.equal(isSqliteBusyError(new Error('syntax error')), false);
+  assert.equal(isSqliteBusyError(null), false);
+
+  const conn = new DatabaseSync(':memory:');
+  try {
+    conn.exec('CREATE TABLE ext_busy (id INTEGER PRIMARY KEY)');
+    let attempts = 0;
+    const res = runSchemaMigrations(
+      conn,
+      [
+        {
+          version: 1,
+          name: 'extended_busy_snapshot',
+          up(c) {
+            attempts += 1;
+            if (attempts === 1) {
+              const err = new Error('snapshot conflict');
+              err.errcode = 517; // SQLITE_BUSY_SNAPSHOT (5 | (2 << 8))
+              throw err;
+            }
+            c.exec('ALTER TABLE ext_busy ADD COLUMN note TEXT DEFAULT ""');
+          },
+        },
+      ],
+      { maxBusyRetries: 2, retryDelayMs: 1 }
+    );
+    assert.equal(attempts, 2);
+    assert.equal(res.toVersion, 1);
+    assert.ok(getColumnNames(conn, 'ext_busy').includes('note'));
+  } finally {
+    conn.close();
+  }
+});
+
+test('ensureColumn handles concurrent duplicate column name race directly and rethrows unrelated errors', () => {
+  const { dbPath, cleanup } = makeTempDbPath('gtd-ensure-col-');
+  const conn1 = new DatabaseSync(dbPath);
+  const conn2 = new DatabaseSync(dbPath);
+  try {
+    conn1.exec('PRAGMA journal_mode = WAL; CREATE TABLE items (id INTEGER PRIMARY KEY);');
+    let alterIntercepted = false;
+    const racingConn2 = {
+      prepare: (sql) => conn2.prepare(sql),
+      exec(sql) {
+        if (/ALTER TABLE items ADD COLUMN raced_col/i.test(sql)) {
+          alterIntercepted = true;
+          conn1.exec('ALTER TABLE items ADD COLUMN raced_col TEXT DEFAULT ""');
+        }
+        return conn2.exec(sql);
+      },
+    };
+
+    ensureColumn(racingConn2, 'items', 'raced_col', 'TEXT DEFAULT ""');
+    assert.equal(alterIntercepted, true);
+    assert.ok(getColumnNames(conn2, 'items').includes('raced_col'));
+
+    // Idempotent second call skips ALTER TABLE
+    let secondAlterCalled = false;
+    ensureColumn(
+      {
+        prepare: (sql) => conn2.prepare(sql),
+        exec: () => {
+          secondAlterCalled = true;
+        },
+      },
+      'items',
+      'raced_col',
+      'TEXT DEFAULT ""'
+    );
+    assert.equal(secondAlterCalled, false);
+
+    // Non-duplicate errors still propagate
+    assert.throws(
+      () => ensureColumn(conn2, 'nonexistent_table', 'col_x', 'TEXT'),
+      /no such table/i
+    );
   } finally {
     conn1.close();
     conn2.close();

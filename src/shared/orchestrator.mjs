@@ -458,8 +458,12 @@ async function handleWatchdogRecovery(
           commentRes = await postGitHubComment(repo, item.number, releaseBody, {
             ...(execFn ? { execFn } : {}),
           });
-        } catch {
+        } catch (err) {
           // Best-effort GitHub release: local occupancy & watchdog retry must still proceed
+          console.warn(
+            `[watchdog] failed to release GitHub lease on ${repo}#${item.number} (unit=${leaseUnit}, slot=${slot}, nonce=${nonce}):`,
+            err?.message || String(err || 'unknown error')
+          );
         }
         if (commentRes) {
           const releaseEvent = {

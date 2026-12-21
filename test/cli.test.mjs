@@ -77,6 +77,22 @@ test('getDataDir prefers explicit env, then Antigravity plugin_data when present
       ownPluginData
     );
 
+    // PLUGIN_DATA with trailing/leading/embedded control characters must be rejected BEFORE .trim()
+    for (const badPluginData of [
+      `${ownPluginData}\n`,
+      `${ownPluginData}\r`,
+      `${ownPluginData}\t`,
+      `${ownPluginData}\x0b`,
+      `\x00${ownPluginData}`,
+      `${ownPluginData}\x1b`,
+    ]) {
+      assert.equal(
+        getDataDir({ homeDir: home, env: { PLUGIN_DATA: badPluginData } }),
+        agyDir,
+        `PLUGIN_DATA containing control chars must be rejected before trim: ${JSON.stringify(badPluginData)}`
+      );
+    }
+
     // Foreign PLUGIN_DATA (e.g., another plugin injected in agent shell) MUST be ignored
     const foreignPluginData = path.join(agyParent, 'other-plugin');
     assert.equal(

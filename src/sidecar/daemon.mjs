@@ -975,49 +975,71 @@ export function createSidecarRunner({
   };
 }
 
+export function startDaemonProcess({
+  env = process.env,
+  resolveHostFn = resolveActiveHostAdapter,
+  acquireLockFn = acquireSidecarLock,
+  releaseLockFn = releaseSidecarLock,
+  isPausedFn = sidecarPaused,
+  getDataDirFn = getDataDir,
+  createRunnerFn = createSidecarRunner,
+  getDbFn = getSharedDb,
+  processObj = process,
+} = {}) {
+  const activeHost = resolveHostFn(env);
+  const daemonLock = acquireLockFn();
+  if (!daemonLock.acquired) {
+    processObj.exit(0);
+    return { started: false, reason: 'lock_not_acquired' };
+  }
+
+  try {
+    if (activeHost.capabilities.sidecarHost === 'managed-child' && isPausedFn(getDataDirFn())) {
+      releaseLockFn(daemonLock);
+      processObj.exit(0);
+      return { started: false, reason: 'paused' };
+    }
+
+    const runner = createRunnerFn({ hostAdapter: activeHost });
+
+    async function shutdown(signal) {
+      await runner.stop({
+        closeDb: true,
+        writeStoppedHeartbeat: true,
+        stoppedReason: signal,
+      });
+      releaseLockFn(daemonLock);
+      processObj.exit(0);
+    }
+
+    processObj.on('SIGINT', () => void shutdown('SIGINT'));
+    processObj.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+    const bootDb = getDbFn();
+    bootDb.setKv(
+      'sidecar_heartbeat',
+      {
+        pid: processObj.pid,
+        running: true,
+        status: 'starting',
+        lastTickAt: 0,
+        lastError: '',
+        updatedAt: Date.now(),
+      },
+      Date.now()
+    );
+
+    runner.start();
+    return { started: true, runner, daemonLock };
+  } catch (err) {
+    releaseLockFn(daemonLock);
+    throw err;
+  }
+}
+
 const isMainModule =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
-  const daemonLock = acquireSidecarLock();
-  if (!daemonLock.acquired) {
-    process.exit(0);
-  }
-
-  const activeHost = resolveActiveHostAdapter(process.env);
-  if (activeHost.capabilities.sidecarHost === 'managed-child' && sidecarPaused(getDataDir())) {
-    releaseSidecarLock(daemonLock);
-    process.exit(0);
-  }
-
-  const runner = createSidecarRunner();
-
-  async function shutdown(signal) {
-    await runner.stop({
-      closeDb: true,
-      writeStoppedHeartbeat: true,
-      stoppedReason: signal,
-    });
-    releaseSidecarLock(daemonLock);
-    process.exit(0);
-  }
-
-  process.on('SIGINT', () => void shutdown('SIGINT'));
-  process.on('SIGTERM', () => void shutdown('SIGTERM'));
-
-  const bootDb = getSharedDb();
-  bootDb.setKv(
-    'sidecar_heartbeat',
-    {
-      pid: process.pid,
-      running: true,
-      status: 'starting',
-      lastTickAt: 0,
-      lastError: '',
-      updatedAt: Date.now(),
-    },
-    Date.now()
-  );
-
-  runner.start();
+  startDaemonProcess();
 }

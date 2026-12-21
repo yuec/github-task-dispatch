@@ -933,6 +933,140 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
   }
 });
 
+test('handleWatchdogRecovery logs lightweight warning when GitHub lease release comment fails during session_dead handoff', async () => {
+  const env = createIsolatedEnv('gtd-wd-warn-');
+  const origWarn = console.warn;
+  const warnCalls = [];
+  console.warn = (...args) => warnCalls.push(args.map((a) => String(a)).join(' '));
+  try {
+    const { db, dir, secretsPath } = env;
+    const t0 = Date.parse('2026-12-19T02:00:00.000Z');
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/warn-repo', localPath: dir, enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:acme__warn-repo:worker-pool',
+          repo: 'acme/warn-repo',
+          name: 'Worker Pool',
+          unit: 'Worker',
+          role: 'worker',
+          enabled: true,
+          routeMode: 'pool',
+          cooldownSec: 0,
+          rules: {
+            itemKinds: ['issue'],
+            allLabels: ['stage:work'],
+            excludeLabels: ['stage:blocked'],
+            wakeAgentIds: ['worker'],
+            respectLeases: true,
+          },
+          poolMembers: [
+            {
+              memberId: 'worker-a',
+              unit: 'Worker-A',
+              windowMode: 'ephemeral',
+              modelFamily: 'gemini',
+              maxConcurrent: 1,
+              enabled: true,
+            },
+            {
+              memberId: 'worker-b',
+              unit: 'Worker-B',
+              windowMode: 'ephemeral',
+              modelFamily: 'claude-or-codex',
+              maxConcurrent: 1,
+              enabled: true,
+            },
+          ],
+        },
+      ],
+    });
+    const repoCfg = cfg.repos[0];
+    db.upsertRepoItem(
+      {
+        repo: 'acme/warn-repo',
+        number: 77,
+        kind: 'issue',
+        title: 'Watchdog warn test',
+        state: 'open',
+        labels: ['stage:work', 'P1'],
+        stage: 'stage:work',
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: t0,
+      },
+      t0
+    );
+
+    const oldConv = 'bbbbbbbb-1111-4111-8111-111111111177';
+    const newConv = 'aaaaaaaa-2222-4222-8222-222222222277';
+    let convSeq = 0;
+    const execFn = async (bin, args) => {
+      if (bin === 'gh' || args[0] === 'api') {
+        throw new Error('gh api timeout 502');
+      }
+      const prompt = String(args.at(-1) || '');
+      const conversationId = convSeq++ === 0 ? oldConv : newConv;
+      return {
+        stdout: JSON.stringify({ response: { newConversation: { prompt, conversationId } } }),
+        stderr: '',
+      };
+    };
+
+    // Tick 1 assigns Worker-A, then simulate Worker-A lease on GitHub
+    const tick1 = await evaluateAndDispatchRepo(db, cfg, repoCfg, { nowMs: t0, execFn, secretsPath });
+    assert.equal(tick1.dispatched.length, 1);
+    const firstUnit = tick1.dispatched[0].unit;
+    db.upsertRepoEvents('acme/warn-repo', 77, [
+      makeLeaseComment(
+        {
+          issue: 77,
+          slot: 'default',
+          unit: firstUnit,
+          nonce: 'warnnonce1',
+          acquiredAt: new Date(t0 + 10_000).toISOString(),
+          expiresAt: new Date(t0 + 46 * 60_000).toISOString(),
+          status: 'active',
+        },
+        7900999
+      ),
+    ]);
+
+    // First session dies -> hands off to sibling while gh comment fails
+    const tDead = t0 + 310_000;
+    const tickDead = await evaluateAndDispatchRepo(db, cfg, repoCfg, {
+      nowMs: tDead,
+      execFn,
+      secretsPath,
+      localConversations: [
+        {
+          id: oldConv,
+          runState: 'RUN_STATE_IDLE',
+          updateTime: new Date(t0 + 120_000).toISOString(),
+        },
+      ],
+    });
+    assert.equal(tickDead.dispatched.length, 1);
+    assert.equal(tickDead.dispatched[0].watchdogReason, 'session_dead');
+    assert.notEqual(tickDead.dispatched[0].unit, firstUnit);
+    assert.equal(tickDead.dispatched[0].conversationId, newConv);
+    assert.ok(
+      warnCalls.some(
+        (line) =>
+          line.includes('acme/warn-repo#77') &&
+          line.includes('warnnonce1') &&
+          line.includes('gh api timeout 502')
+      ),
+      `Expected lightweight warning log, got: ${JSON.stringify(warnCalls)}`
+    );
+  } finally {
+    console.warn = origWarn;
+    env.cleanup();
+  }
+});
+
 test('createSidecarRunner snapshots localConversations into runTickFn and degrades safely on error', async () => {
   const env = createIsolatedEnv('gtd-wd-daemon-');
   try {
