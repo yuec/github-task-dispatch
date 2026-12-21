@@ -120,7 +120,7 @@ export function isSafeHostDataDir(
 
 /**
  * Shared isOwnPluginDataDir() helper for isolated hosts storing data under
- * `.../hosts/<hostId>` (or compat `<pluginDirName>-<hostId>`).
+ * `.../hosts/<hostId>`.
  */
 export function isManagedHostPluginDataDir(
   hostId,
@@ -131,14 +131,7 @@ export function isManagedHostPluginDataDir(
     return false;
   }
   const normalizedHostId = typeof hostId === 'string' ? hostId.trim().toLowerCase() : '';
-  const cleanPluginDir =
-    typeof pluginDirName === 'string' && pluginDirName.trim()
-      ? pluginDirName.trim().toLowerCase()
-      : DEFAULT_PLUGIN_DIR_NAME;
   const parsed = normalizeHostDataPath(candidatePath);
   if (!parsed) return false;
-  return (
-    parsed.normalized.endsWith(`/hosts/${normalizedHostId}`) ||
-    parsed.basename === `${cleanPluginDir}-${normalizedHostId}`
-  );
+  return parsed.normalized.endsWith(`/hosts/${normalizedHostId}`);
 }

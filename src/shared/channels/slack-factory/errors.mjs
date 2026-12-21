@@ -99,8 +99,8 @@ export function isSlackAccountUnhealthy(accountId = '', runtimeStatus = null) {
   return TERMINAL_BOT_AUTH_ERR_RE.test(String(entry.lastError || ''));
 }
 
-// An absent legacy ID and a corrupt one must not be treated alike. Skip damaged
-// records when listing teams, but fail closed for user input and Slack replies.
+// Distinguish an absent workspace ID ('') from a malformed one (null) so callers
+// fail closed on corrupt metadata or invalid input while still allowing unscoped lookups.
 export function storedTeamId(value) {
   if (value != null && typeof value !== 'string') return null;
   const id = String(value ?? '').trim().toUpperCase();

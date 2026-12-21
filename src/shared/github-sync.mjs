@@ -566,19 +566,25 @@ export async function syncRepo(
     }
 
     // Reconcile items that were open locally only when complete open set was retrieved
+    let reconcileWarning = '';
     if (reachedEnd) {
       const localOpen = db.listRepoItems({ repo, state: 'open', limit: 600 });
       for (const item of localOpen) {
-        if (!seenOpenNumbers.has(Number(item.number))) {
-          if (!skipDetails) {
-            try {
-              await syncSingleTask(db, repo, item.number, { nowMs, execFn });
-              detailFetched++;
-              continue;
-            } catch {
-              // Preserve compatibility with mock execFn tests that only stub list/comment endpoints
+        if (seenOpenNumbers.has(Number(item.number))) continue;
+        if (!skipDetails) {
+          try {
+            await syncSingleTask(db, repo, item.number, { nowMs, execFn });
+            detailFetched++;
+          } catch (err) {
+            const errMsg = String(err?.stderr || err?.message || err || 'unknown error').trim();
+            console.warn(
+              `[github-sync] ${repo}#${item.number}: failed to refresh task details during reconciliation, keeping local open state: ${errMsg}`
+            );
+            if (!reconcileWarning) {
+              reconcileWarning = `Failed to verify #${item.number}: ${errMsg}`;
             }
           }
+        } else {
           db.upsertRepoItem({ ...item, state: 'closed' }, nowMs);
         }
       }
@@ -587,8 +593,8 @@ export async function syncRepo(
     db.upsertRepoSyncState(
       repo,
       {
-        // Keep etag empty on fast skipDetails pass so next full sync populates comment timelines
-        etag: skipDetails ? '' : res.etag || '',
+        // Keep etag empty on fast skipDetails pass or partial reconciliation failure so next full sync retries
+        etag: skipDetails || reconcileWarning ? '' : res.etag || '',
         last_poll_at: nowMs,
         last_error: '',
         last_error_transient: false,
@@ -603,6 +609,7 @@ export async function syncRepo(
       syncedCount: remoteItems.length,
       detailFetched,
       ...(dependencyWarning ? { dependencyWarning } : {}),
+      ...(reconcileWarning ? { reconcileWarning } : {}),
     };
   } catch (err) {
     const errMsg = String(err?.stderr || err?.message || err || 'GitHub sync failed').trim();

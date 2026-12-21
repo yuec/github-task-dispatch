@@ -487,7 +487,6 @@ test('runtime host orchestration branches on capabilities instead of concrete ho
   const runtimeFiles = [
     'src/server/mcp-server.mjs',
     'src/server/managed-sidecar.mjs',
-    'src/server/codex-sidecar.mjs',
     'src/shared/paths.mjs',
     'src/shared/operations.mjs',
     ...opsSubmodules,
@@ -1133,18 +1132,18 @@ test('antigravityAdapter satisfies contract, preserves 4-tier dataDir, scopes de
     else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
   }
 
-  // 4-tier resolveDataDir priority
+  // resolveDataDir always points to ~/.gemini/antigravity/plugin_data/<pluginDirName>
   const home = makeTempDir('gtd-agy-dir-');
   try {
     const agyParent = path.join(home, '.gemini', 'antigravity', 'plugin_data');
     const agyDir = path.join(agyParent, 'github-task-dispatch');
     const legacyDir = path.join(home, '.gemini', 'config', 'plugin-data', 'github-task-dispatch');
 
-    assert.equal(antigravityAdapter.resolveDataDir({ homeDir: home, env: {} }), legacyDir);
+    assert.equal(antigravityAdapter.resolveDataDir({ homeDir: home, env: {} }), agyDir);
 
     fs.mkdirSync(legacyDir, { recursive: true });
     fs.writeFileSync(path.join(legacyDir, 'config.json'), '{}');
-    assert.equal(antigravityAdapter.resolveDataDir({ homeDir: home, env: {} }), legacyDir);
+    assert.equal(antigravityAdapter.resolveDataDir({ homeDir: home, env: {} }), agyDir);
 
     fs.mkdirSync(agyDir, { recursive: true });
     fs.writeFileSync(path.join(agyDir, 'dispatch.db'), '');
@@ -1294,15 +1293,12 @@ test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, prote
       ],
       codex: [
         path.join(home, '.github-task-dispatch', 'hosts', 'codex'),
-        path.join(home, 'github-task-dispatch-codex'),
       ],
       'deepseek-harness': [
         path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
-        path.join(home, 'github-task-dispatch-deepseek-harness'),
       ],
       opencode: [
         path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
-        path.join(home, 'github-task-dispatch-opencode'),
       ],
     };
 
@@ -1454,6 +1450,7 @@ test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, prote
     const simDefaultDir = simAdapter.resolveDataDir({ homeDir: home });
     const unknownFutureDir = path.join(home, '.github-task-dispatch', 'hosts', 'future-host');
     assert.equal(simAdapter.isOwnPluginDataDir(simDefaultDir), true);
+    assert.equal(simAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-sim-host')), false);
     assert.equal(simAdapter.isOwnPluginDataDir(unknownFutureDir), false);
 
     for (const adapter of adapters) {
@@ -1784,14 +1781,11 @@ test('operations.mjs preserves multi-host env detection and opStatus returns hos
   }
 });
 
-test('managed-sidecar.mjs hosts watchManagedSidecar and codex-sidecar.mjs keeps compat re-exports', async () => {
+test('managed-sidecar.mjs hosts watchManagedSidecar and legacy codex-sidecar.mjs is removed', async () => {
   const managed = await import('../src/server/managed-sidecar.mjs');
-  const compat = await import('../src/server/codex-sidecar.mjs');
   assert.equal(typeof managed.watchManagedSidecar, 'function');
   assert.equal(typeof managed.SIDECAR_BOOT_MS, 'number');
-  assert.equal(compat.watchManagedSidecar, managed.watchManagedSidecar);
-  assert.equal(compat.watchCodexSidecar, managed.watchManagedSidecar);
-  assert.equal(compat.SIDECAR_BOOT_MS, managed.SIDECAR_BOOT_MS);
+  assert.equal(fs.existsSync(path.join(PROJECT_ROOT, 'src', 'server', 'codex-sidecar.mjs')), false);
 });
 
 test('factory-init.mjs injects cliCommand into playbooks instead of hardcoding ~/.gemini path', () => {
@@ -2276,7 +2270,6 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
 
   const serverDir = path.join(PROJECT_ROOT, 'src', 'server');
   const serverFiles = walk(serverDir);
-  const mcpSrc = fs.readFileSync(path.join(serverDir, 'mcp-server.mjs'), 'utf8');
   for (const file of serverFiles) {
     const src = fs.readFileSync(file, 'utf8');
     assert.equal(
@@ -2285,11 +2278,6 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
       `${path.relative(PROJECT_ROOT, file)} must not import src/shared/antigravity.mjs directly`
     );
   }
-  assert.equal(
-    /from\s+['"]\.\/codex-sidecar\.mjs['"]/.test(mcpSrc),
-    false,
-    'mcp-server.mjs must import ./managed-sidecar.mjs instead of ./codex-sidecar.mjs'
-  );
   const zRecordCalls = serverFiles.flatMap((file) => {
     const src = fs.readFileSync(file, 'utf8');
     return Array.from(src.matchAll(/z\.record\(/g)).map((m) => src.slice(m.index, m.index + 40));

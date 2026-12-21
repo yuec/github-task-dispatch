@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -11,14 +10,6 @@ import {
   isSafeHostDataDir,
   normalizeHostDataPath,
 } from '../data-dir-guard.mjs';
-
-function hasExistingData(dir) {
-  return (
-    fs.existsSync(path.join(dir, 'dispatch.db')) ||
-    fs.existsSync(path.join(dir, 'config.json')) ||
-    fs.existsSync(path.join(dir, 'channel-secrets.json'))
-  );
-}
 
 export const antigravityAdapter = Object.freeze({
   id: 'antigravity',
@@ -38,14 +29,7 @@ export const antigravityAdapter = Object.freeze({
     homeDir = os.homedir(),
     pluginDirName = DEFAULT_PLUGIN_DIR_NAME,
   } = {}) {
-    const agyPluginDataParent = path.join(homeDir, '.gemini', 'antigravity', 'plugin_data');
-    const agyDir = path.join(agyPluginDataParent, pluginDirName);
-    const legacyDir = path.join(homeDir, '.gemini', 'config', 'plugin-data', pluginDirName);
-
-    if (hasExistingData(agyDir)) return agyDir;
-    if (hasExistingData(legacyDir)) return legacyDir;
-    if (fs.existsSync(agyPluginDataParent)) return agyDir;
-    return legacyDir;
+    return path.join(homeDir, '.gemini', 'antigravity', 'plugin_data', pluginDirName);
   },
 
   isOwnPluginDataDir(candidatePath, pluginDirName = DEFAULT_PLUGIN_DIR_NAME) {

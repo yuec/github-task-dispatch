@@ -44,7 +44,7 @@ function runBin(args, { dataDir, env = {}, cwd = PROJECT_ROOT } = {}) {
   return stdout;
 }
 
-test('getDataDir prefers explicit env, then Antigravity plugin_data when present, then legacy plugin-data', () => {
+test('getDataDir prefers explicit env, then own PLUGIN_DATA, and defaults to Antigravity plugin_data', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-home-'));
   try {
     const agyParent = path.join(home, '.gemini', 'antigravity', 'plugin_data');
@@ -58,14 +58,13 @@ test('getDataDir prefers explicit env, then Antigravity plugin_data when present
       customDir
     );
 
-    // Without antigravity parent or existing data, falls back to legacyDir
-    assert.equal(getDataDir({ homeDir: home, env: {} }), legacyDir);
+    // Always resolves to Antigravity plugin_data even if legacy plugin-data has files
+    assert.equal(getDataDir({ homeDir: home, env: {} }), agyDir);
 
-    // When legacy has existing config and agy does not exist, keeps legacyDir
+    fs.mkdirSync(legacyDir, { recursive: true });
     fs.writeFileSync(path.join(legacyDir, 'config.json'), '{}');
-    assert.equal(getDataDir({ homeDir: home, env: {} }), legacyDir);
+    assert.equal(getDataDir({ homeDir: home, env: {} }), agyDir);
 
-    // When antigravity dir has data, it takes precedence over legacy
     fs.mkdirSync(agyDir, { recursive: true });
     fs.writeFileSync(path.join(agyDir, 'dispatch.db'), '');
     assert.equal(getDataDir({ homeDir: home, env: {} }), agyDir);

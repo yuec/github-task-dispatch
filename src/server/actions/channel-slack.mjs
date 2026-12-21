@@ -53,7 +53,6 @@ export function registerChannelSlackActions(registerUiAction, { stateRuntime }) 
         teamId: z.string().optional(),
         accountId: z.string().optional(),
         configRefreshToken: z.string().optional(),
-        configToken: z.string().optional(),
         oauthRedirectUri: z.string().optional(),
         clear: z.boolean().optional(),
       },
@@ -67,7 +66,6 @@ export function registerChannelSlackActions(registerUiAction, { stateRuntime }) 
         cfg,
         teamId: await resolveFactoryTarget(cfg, args),
         configRefreshToken: args?.configRefreshToken || '',
-        configToken: args?.configToken || '',
         oauthRedirectUri: args?.oauthRedirectUri,
         clear: Boolean(args?.clear),
       });

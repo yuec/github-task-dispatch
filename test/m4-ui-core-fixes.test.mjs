@@ -657,7 +657,6 @@ function makeAppState(overrides = {}) {
     workspaceContext: overrides.workspaceContext ?? null,
     conversationTitles: overrides.conversationTitles ?? {},
     lastBindEvent: null,
-    identifiedWindow: null,
     channelProviders: [],
     channelCursors: [],
     channelRuntimeStatus: {},

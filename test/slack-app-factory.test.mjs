@@ -237,6 +237,18 @@ test('Factory 4: saveSlackAppFactory & ensureFreshSlackConfigToken store 0o600 s
   const cfg = createDefaultConfig();
 
   try {
+    await assert.rejects(
+      () =>
+        saveSlackAppFactory({
+          db,
+          cfg,
+          configToken: 'xoxe-mock-access-only',
+          secretsPath: env.secretsPath,
+        }),
+      /Refresh Token/
+    );
+    assert.equal(getChannelSecret(SLACK_APP_FACTORY_SECRET_KEY, env.secretsPath), null);
+
     let rotateCalls = 0;
     const saved = await saveSlackAppFactory({
       db,
@@ -369,13 +381,7 @@ test('Factory 5: createSlackBotApp builds manifest, handles token_expired force 
     let manifestCallCount = 0;
     let rotateCount = 0;
 
-    await saveSlackAppFactory({
-      db,
-      cfg: createDefaultConfig(),
-      configToken: 'xoxe-mock-stale-cfg',
-      secretsPath: env.secretsPath,
-    });
-    // Also inject a refresh token so force-rotation retry can recover
+    // Inject a refresh token so force-rotation retry can recover
     await saveSlackAppFactory({
       db,
       cfg: createDefaultConfig(),

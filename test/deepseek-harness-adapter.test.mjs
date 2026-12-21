@@ -407,7 +407,7 @@ test('deepseekHarnessAdapter isolates dataDir from DSH_HOME and other hosts, res
     assert.equal(deepseekHarnessAdapter.isOwnPluginDataDir(`${expectedDir}${path.sep}`), true);
     assert.equal(
       deepseekHarnessAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-deepseek-harness')),
-      true
+      false
     );
 
     // isOwnPluginDataDir negative guards against empty, foreign host, and DSH_HOME paths

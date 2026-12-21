@@ -324,10 +324,10 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
     assert.notEqual(resolvedDir, opencodeAdapter.resolveDataDir({ homeDir: home }));
     assert.notEqual(resolvedDir, path.join(home, '.codex'));
 
-    // isOwnPluginDataDir positive & negative guards against .gemini, .codex, and hosts/opencode
+    // isOwnPluginDataDir positive & negative guards against .gemini, .codex, legacy suffixes, and hosts/opencode
     assert.equal(codexAdapter.isOwnPluginDataDir(expectedDir), true);
     assert.equal(codexAdapter.isOwnPluginDataDir(`${expectedDir}${path.sep}`), true);
-    assert.equal(codexAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-codex')), true);
+    assert.equal(codexAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-codex')), false);
     for (const foreign of [
       '',
       null,
