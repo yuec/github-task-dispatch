@@ -40,8 +40,8 @@ export function RepoSwitcher({
     (s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId
   );
   const runtimeStatus = state.toolchain.hostRuntime || {
-    id: state.hostInfo?.id || 'antigravity',
-    label: 'agentapi',
+    id: state.hostInfo?.id || 'unknown',
+    label: 'host-runtime',
     bin: state.toolchain.agentapi?.bin || '',
     found: Boolean(state.toolchain.agentapi?.found),
   };

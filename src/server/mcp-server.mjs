@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { SIDECAR_BOOT_MS, watchManagedSidecar } from './codex-sidecar.mjs';
+import { SIDECAR_BOOT_MS, watchManagedSidecar } from './managed-sidecar.mjs';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
 import {
   ensureManagedSidecarRunning,
+  getHostAdapters,
   registerManagedSidecarOwner,
   releaseManagedSidecarOwner,
   openInSystemBrowser,
@@ -348,10 +349,13 @@ function extractMetaConversationId(extra) {
   if (!meta) return '';
   const fromHost = normalizeConversationId(hostAdapter.extractMetaConversationId(meta) || '');
   if (fromHost) return fromHost;
+  for (const adapter of getHostAdapters()) {
+    if (adapter.id === hostAdapter.id) continue;
+    const fromAdapter = normalizeConversationId(adapter.extractMetaConversationId(meta) || '');
+    if (fromAdapter) return fromAdapter;
+  }
   const candidates = [
     meta.conversationId,
-    meta['com.google.antigravity/conversationId'],
-    meta['com.google.antigravity/message']?.conversationId,
     meta.threadId,
     meta.chatId,
     meta.sessionId,
@@ -1264,8 +1268,10 @@ server.registerTool(
     const inferHostFromMeta = (m) => {
       if (!m || typeof m !== 'object') return '';
       if (hostAdapter.extractMetaConversationId(m)) return hostAdapter.id;
-      if (m['com.google.antigravity/conversationId'] || m['com.google.antigravity/message']?.conversationId) {
-        return 'antigravity';
+      for (const adapter of getHostAdapters()) {
+        if (adapter.id !== hostAdapter.id && adapter.extractMetaConversationId(m)) {
+          return adapter.id;
+        }
       }
       return '';
     };
@@ -2257,7 +2263,7 @@ registerUiAction(
     title: 'UI Save Subscription',
     description: 'App-only subscription upsert with optional additive label sync.',
     inputSchema: {
-      subscription: z.record(z.any()),
+      subscription: z.record(z.string(), z.any()),
       syncMissingLabels: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
@@ -2738,7 +2744,7 @@ registerUiAction(
     inputSchema: {
       provider: z.string(),
       label: z.string().optional(),
-      credentials: z.record(z.string()).optional(),
+      credentials: z.record(z.string(), z.string()).optional(),
       accountRecordId: z.string().optional(),
       appId: z.string().optional(),
       installerUserId: z.string().optional(),
@@ -3382,7 +3388,7 @@ registerUiAction(
     description: 'App-only Control humanChannel updater.',
     inputSchema: {
       subscriptionId: z.string(),
-      humanChannel: z.record(z.any()),
+      humanChannel: z.record(z.string(), z.any()),
     },
     _meta: APP_ONLY_META,
   },
