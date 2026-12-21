@@ -14,11 +14,11 @@ const AGENT_RULES_PATH = path.join('rules', 'AGENTS.md');
 
 const FALLBACK_AGENT_RULES = `# GitHub Task Dispatch Agent Rules
 
-These rules are loaded once for the host session. Prompts starting with a YAML Frontmatter header (\`---\\ngtd: task ...\` or \`---\\ngtd: channel ...\`) or a Window Handshake header are active requests. Keep the message envelope unchanged and use the installed Skill or MCP tools for operations.
+These rules are loaded once for the host session. Prompts starting with a YAML Frontmatter header (\`---\\ngtd: handshake ...\`, \`---\\ngtd: task ...\`, or \`---\\ngtd: channel ...\`) are active requests. Keep the message envelope unchanged and use the installed Skill or MCP tools for operations.
 
 ## Window handshakes
 
-Use MCP window_handshake for [GitHub Task Dispatch Bind] and [GitHub Task Dispatch Identify]. Preserve the supplied subscriptionId, memberId, model, and nonce. Use the local dispatch-roles CLI only when the tool returns needsCliFallback.
+For \`gtd: handshake\` (\`action: identify\` or \`action: bind\`), call MCP \`window_handshake\` and map frontmatter \`action\`, \`sub\` (\`subscriptionId\`), \`member\` (\`memberId\`), \`model\`, \`fallback\` (\`fallbackModels\`), and \`nonce\` when supplied. Use the local dispatch-roles CLI only when the tool returns needsCliFallback.
 
 ## Dispatched GitHub tasks
 

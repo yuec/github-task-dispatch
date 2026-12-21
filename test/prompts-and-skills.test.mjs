@@ -535,18 +535,25 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
     'rules/AGENTS.md must not reference legacy dispatcher tools'
   );
   for (const header of [
-    '[GitHub Task Dispatch Bind]',
-    '[GitHub Task Dispatch Identify]',
+    'gtd: handshake',
     'gtd: task',
     'gtd: channel',
   ]) {
     assert.equal(rulesContent.includes(header), true, `rules/AGENTS.md missing ${header}`);
   }
+  assert.equal(rulesContent.includes('[GitHub Task Dispatch Bind]'), false);
+  assert.equal(rulesContent.includes('[GitHub Task Dispatch Identify]'), false);
   const fallbackRules = readAgentRules('/nonexistent-gtd-root');
-  for (const header of ['[GitHub Task Dispatch Bind]', '[GitHub Task Dispatch Identify]', 'gtd: task', 'gtd: channel']) {
+  for (const header of ['gtd: handshake', 'gtd: task', 'gtd: channel']) {
     assert.equal(fallbackRules.includes(header), true, `FALLBACK_AGENT_RULES missing ${header}`);
   }
+  assert.equal(fallbackRules.includes('[GitHub Task Dispatch Bind]'), false);
+  assert.equal(fallbackRules.includes('[GitHub Task Dispatch Identify]'), false);
   assert.equal(fallbackRules.includes('[GitHub Task Dispatch Channel ->'), false);
+  const rolesSkillContent = skillContents.find((s) => s.skillName === 'dispatch-roles')?.content || '';
+  assert.equal(rolesSkillContent.includes('gtd: handshake'), true, 'dispatch-roles missing gtd: handshake');
+  assert.equal(rolesSkillContent.includes('[GitHub Task Dispatch Bind]'), false);
+  assert.equal(rolesSkillContent.includes('[GitHub Task Dispatch Identify]'), false);
   assert.equal(rulesContent.includes('$GTD status --repo <owner/repo>'), true);
   assert.equal(rulesContent.includes('$GTD repo list --repo <owner/repo>'), true);
   assert.equal(rulesContent.includes('$GTD channel list --repo <owner/repo>'), true);

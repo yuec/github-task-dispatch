@@ -14,6 +14,58 @@ import {
 } from '@/lib/status';
 import { generatePaneNonce } from './useMcpSession';
 
+function sanitizeFrontmatterValue(value: unknown, { stripPipes = true } = {}): string {
+  let clean = String(value ?? '')
+    .replace(/[\r\n\v\f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (stripPipes) {
+    clean = clean.replace(/\|/g, '/').trim();
+  }
+  return clean;
+}
+
+/**
+ * Build the YAML Frontmatter prompt envelope for identifying the current conversation window.
+ */
+export function buildIdentifyHandshakePrompt(nonce: string): string {
+  const cleanNonce = sanitizeFrontmatterValue(nonce);
+  return [
+    '---',
+    'gtd: handshake | action: identify',
+    ...(cleanNonce ? [`nonce: ${cleanNonce}`] : []),
+    '---',
+    '请识别当前对话窗口并完成初始化（调用 window_handshake，不要发评论到 GitHub）。',
+  ].join('\n');
+}
+
+/**
+ * Build the YAML Frontmatter prompt envelope for binding the current conversation window to a role or worker member.
+ */
+export function buildBindHandshakePrompt(target: BindWindowTarget, nonce: string): string {
+  const cleanLabel =
+    sanitizeFrontmatterValue(target.label || target.subscriptionId || 'Role') || 'Role';
+  const cleanSub = sanitizeFrontmatterValue(target.subscriptionId);
+  const cleanMember = sanitizeFrontmatterValue(target.memberId || '');
+  const cleanModel = sanitizeFrontmatterValue(target.model || '');
+  const cleanFallbacks = Array.isArray(target.fallbackModels)
+    ? target.fallbackModels.map((m) => sanitizeFrontmatterValue(m)).filter(Boolean)
+    : [];
+  const cleanNonce = sanitizeFrontmatterValue(nonce);
+
+  return [
+    '---',
+    `gtd: handshake | action: bind | to: ${cleanLabel}`,
+    `sub: ${cleanSub}`,
+    ...(cleanMember ? [`member: ${cleanMember}`] : []),
+    ...(cleanModel ? [`model: ${cleanModel}`] : []),
+    ...(cleanFallbacks.length > 0 ? [`fallback: ${cleanFallbacks.join(',')}`] : []),
+    ...(cleanNonce ? [`nonce: ${cleanNonce}`] : []),
+    '---',
+    `请将当前对话绑定为 ${cleanLabel} 的接收窗口（调用 window_handshake，不要发评论到 GitHub）。`,
+  ].join('\n');
+}
+
 export interface UseWindowHandshakeParams {
   state: AppState | null;
   activeRepo: string;
@@ -405,10 +457,7 @@ export function useWindowHandshake({
     try {
       const nonce = generatePaneNonce();
       paneNonceRef.current = nonce;
-      const identifyText = [
-        '[GitHub Task Dispatch Identify] 请识别当前对话窗口。',
-        `请立即调用 MCP 工具 \`window_handshake\`（\`action="identify"\`, \`nonce=${JSON.stringify(nonce)}\`）完成当前对话初始化，完成后简短回复已识别即可（不要发评论到 GitHub）。`,
-      ].join('\n');
+      const identifyText = buildIdentifyHandshakePrompt(nonce);
       const sendRes = await app.sendMessage({
         role: 'user',
         content: [{ type: 'text', text: identifyText }],
@@ -444,20 +493,7 @@ export function useWindowHandshake({
         try {
           const nonce = paneNonceRef.current || generatePaneNonce();
           paneNonceRef.current = nonce;
-          const bindParams = [
-            '`action="bind"`',
-            `\`subscriptionId=${JSON.stringify(target.subscriptionId)}\``,
-            ...(target.memberId ? [`\`memberId=${JSON.stringify(target.memberId)}\``] : []),
-            ...(target.model ? [`\`model=${JSON.stringify(target.model)}\``] : []),
-            ...(target.fallbackModels?.length
-              ? [`\`fallbackModels=${JSON.stringify(target.fallbackModels)}\``]
-              : []),
-            `\`nonce=${JSON.stringify(nonce)}\``,
-          ].join(', ');
-          const handshakeText = [
-            `[GitHub Task Dispatch Bind] 请将当前对话绑定为 ${target.label} 的接收窗口。`,
-            `请立即调用 MCP 工具 \`window_handshake\`（${bindParams}）完成绑定，完成后简短回复已绑定即可（不要发评论到 GitHub）。`,
-          ].join('\n');
+          const handshakeText = buildBindHandshakePrompt(target, nonce);
           const sendRes = await app.sendMessage({
             role: 'user',
             content: [{ type: 'text', text: handshakeText }],

@@ -49,8 +49,8 @@ const MCP_SERVER_INSTRUCTIONS = [
   'GitHub Task Dispatch orchestrates Factory v3 role subscriptions, worker pools, and Slack control channels.',
   'The canonical GitHub Task Dispatch Agent Rules below are loaded once for this host session. Incoming messages use the compact shared envelope and do not repeat the reply contract.',
   readAgentRules(PLUGIN_ROOT),
-  'When a prompt starts with `[GitHub Task Dispatch Identify]`, call MCP tool `window_handshake({ action: "identify", nonce })` preserving any provided `nonce`, reply briefly confirming identification, and never post to GitHub.',
-  'When a prompt starts with `[GitHub Task Dispatch Bind]`, call MCP tool `window_handshake({ action: "bind", subscriptionId, memberId, model, nonce })` preserving provided parameters, reply briefly confirming binding, and never post to GitHub.',
+  'When a prompt starts with a `gtd: handshake` YAML Frontmatter header (`---\\ngtd: handshake | action: identify\\n...\\n---`), call MCP tool `window_handshake({ action: "identify", nonce })` preserving any provided `nonce`, reply briefly confirming identification, and never post to GitHub.',
+  'When a prompt starts with a `gtd: handshake` YAML Frontmatter header (`---\\ngtd: handshake | action: bind ...\\n...\\n---`), call MCP tool `window_handshake({ action: "bind", subscriptionId, memberId, model, fallbackModels, nonce })` mapping frontmatter `sub` -> `subscriptionId`, `member` -> `memberId`, `model` -> `model`, `fallback` -> `fallbackModels` (array), and `nonce` -> `nonce`, reply briefly confirming binding, and never post to GitHub.',
   'Only fall back to the local `dispatch-roles` CLI (`window identify` / `window bind`) if `window_handshake` returns `needsCliFallback: true`.',
 ].join(' ');
 
