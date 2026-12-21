@@ -169,3 +169,59 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     assert.ok(key in channelsIndex, `src/shared/channels/index.mjs must export ${key}`);
   }
 });
+
+test('slack-app-factory.mjs facade preserves all exports and slack-factory/*.mjs remain acyclic and clean', async () => {
+  const factoryMod = await import('../src/shared/channels/slack-app-factory.mjs');
+  const expectedExports = [
+    'CHANNEL_SCOPED_SLACK_ERROR_CODES',
+    'DEFAULT_SLACK_OAUTH_REDIRECT_URI',
+    'SLACK_APP_FACTORY_ERROR_KV',
+    'SLACK_APP_FACTORY_LOCK_KEY',
+    'SLACK_APP_FACTORY_SECRET_KEY',
+    'SLACK_PENDING_APP_PREFIX',
+    'SLACK_PENDING_BY_NAME_PREFIX',
+    'SLACK_SCOPE_USES',
+    'TERMINAL_REFRESH_ERRORS',
+    'addMissingSlackBotScopes',
+    'buildSlackOAuthAuthorizeUrl',
+    'computeSlackScopeGap',
+    'createSlackBotApp',
+    'createSlackOAuthSessionManager',
+    'discoverSlackBotAppId',
+    'discoverSlackBotAppIdResult',
+    'ensureFreshSlackConfigToken',
+    'exchangeSlackOAuthCode',
+    'findDuplicateSlackAccount',
+    'getSafeSlackAppFactorySummary',
+    'isChannelScopedSlackError',
+    'isRateLimitSlackError',
+    'isSlackAccountUnhealthy',
+    'isTerminalSlackRefreshError',
+    'listSlackFactoryRefreshTargets',
+    'resolveEffectiveOAuthRedirectUri',
+    'rotateSlackConfigToken',
+    'saveSlackAppFactory',
+    'slackFactoryKeys',
+    'slackTeamId',
+    'validateHttpsRedirectUri',
+    'validateSlackBotName',
+  ];
+  assert.deepEqual(Object.keys(factoryMod).sort(), expectedExports);
+
+  assertAcyclicAndClean(
+    path.join(ROOT, 'src/shared/channels/slack-factory'),
+    [
+      'config-token.mjs',
+      'errors.mjs',
+      'manifest.mjs',
+      'oauth.mjs',
+      'scopes.mjs',
+    ],
+    'src/shared/channels/slack-factory'
+  );
+
+  const channelsIndex = await import('../src/shared/channels/index.mjs');
+  for (const key of expectedExports) {
+    assert.ok(key in channelsIndex, `src/shared/channels/index.mjs must export ${key}`);
+  }
+});
