@@ -12,7 +12,7 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import { buildFactoryScaffoldFiles } from '../src/shared/factory-init.mjs';
 import { syncIssueDependencies, syncRepo } from '../src/shared/github-sync.mjs';
 import { opListTasks, opReadTask, opStatus } from '../src/shared/operations.mjs';
-import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
+import { evaluateAndDispatchRepo, processDueRetries } from '../src/shared/orchestrator.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
 import { setChannelSecret } from '../src/shared/channels/secret-store.mjs';
@@ -859,4 +859,286 @@ test('evaluateRepoDag handles cross-repo blockers and self-loops cleanly', () =>
   // Standalone evaluateRepoDagFromDb with null db degrades cleanly
   const emptyDag = evaluateRepoDagFromDb(null, 'acme/a', items);
   assert.equal(emptyDag.metaByNumber.get(1)?.dependencyState, 'ready');
+});
+
+test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on blocked or cyclic stage:work issues while still gating worker and stage:work custom subscriptions', async () => {
+  const env = makeTempEnv('gtd-dag-wake-role-');
+  try {
+    const repo = 'acme/dag-wake-role';
+    const cfg = makeRepoAndSubs(repo, { strictPriorityBarrier: true });
+
+    // Add planner, judge, sensor, custom (mention-only), and custom (stage:work) subscriptions
+    cfg.subscriptions.push(
+      {
+        id: `sub:${repo.replace('/', '__')}:planner`,
+        repo,
+        name: 'Planner',
+        unit: 'Planner',
+        role: 'planner',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-planner',
+        maxConcurrent: 1,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/planner.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: [],
+          anyLabels: ['stage:spec'],
+          excludeLabels: ['叫停'],
+          wakeAgentIds: ['planner'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:custom-mention`,
+        repo,
+        name: 'Security Advisor',
+        unit: 'Security',
+        role: 'custom',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-sec',
+        maxConcurrent: 1,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: '',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: [],
+          anyLabels: [],
+          excludeLabels: [],
+          wakeAgentIds: ['security'],
+          watchMentions: ['security'],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:custom-worker`,
+        repo,
+        name: 'Custom Frontend Worker',
+        unit: 'FrontendWorker',
+        role: 'custom',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-fe',
+        maxConcurrent: 1,
+        model: 'inherit',
+        fallbackModels: ['flash'],
+        playbookPath: '',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: ['stage:work', 'area:fe'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: [],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      }
+    );
+
+    // #1: P0 ready & running (creates strictPriorityBarrier rank 0)
+    // #2: P2 stage:work blocked by #1, receives <!-- wake:control:... --> and <!-- wake:planner:... -->
+    // #3: P2 stage:work in cycle with #4, receives <!-- wake:control:... --> and <!-- wake:security:... -->
+    // #5: P2 stage:work ready (NOT blocked), receives <!-- wake:control:... --> while P0 #1 is active (tests strictPriorityBarrier)
+    seedIssue(env.db, repo, 1, { stage: 'stage:work', priority: 'P0', priorityRank: 0, updatedAtMs: 1000 });
+    seedIssue(env.db, repo, 2, {
+      stage: 'stage:work',
+      priority: 'P2',
+      priorityRank: 2,
+      labels: ['stage:work', 'P2', 'track:fast', 'area:fe'],
+      updatedAtMs: 1001,
+    });
+    seedIssue(env.db, repo, 3, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1002 });
+    seedIssue(env.db, repo, 4, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1003 });
+    seedIssue(env.db, repo, 5, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1004 });
+
+    env.db.replaceIssueDependencies(repo, 2, [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(repo, 3, [{ blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(repo, 4, [{ blocked_by_repo: repo, blocked_by_number: 3, blocked_by_state: 'open' }], 1000);
+
+    env.db.upsertRepoEvents(repo, 2, [
+      {
+        event_uid: 'comment:wake-ctrl-2',
+        event_type: 'comment',
+        author_login: 'judge',
+        is_bot: false,
+        body: '<!-- wake:control:rework from=Judge -->\n请 Control 核查依赖阻塞',
+        created_at_iso: new Date(1500).toISOString(),
+        created_at_ms: 1500,
+      },
+      {
+        event_uid: 'comment:wake-plan-2',
+        event_type: 'comment',
+        author_login: 'judge',
+        is_bot: false,
+        body: '<!-- wake:planner:replan from=Judge -->\n请 Planner 评估前置拆分',
+        created_at_iso: new Date(1501).toISOString(),
+        created_at_ms: 1501,
+      },
+    ]);
+    env.db.upsertRepoEvents(repo, 3, [
+      {
+        event_uid: 'comment:wake-ctrl-3',
+        event_type: 'comment',
+        author_login: 'sensor',
+        is_bot: false,
+        body: '<!-- wake:control:cycle from=Sensor -->\n检测到循环依赖请解环',
+        created_at_iso: new Date(1502).toISOString(),
+        created_at_ms: 1502,
+      },
+      {
+        event_uid: 'comment:wake-sec-3',
+        event_type: 'comment',
+        author_login: 'alice',
+        is_bot: false,
+        body: '<!-- wake:security:review from=Alice -->\n顺便检查安全影响',
+        created_at_iso: new Date(1503).toISOString(),
+        created_at_ms: 1503,
+      },
+    ]);
+    env.db.upsertRepoEvents(repo, 5, [
+      {
+        event_uid: 'comment:wake-ctrl-5',
+        event_type: 'comment',
+        author_login: 'alice',
+        is_bot: false,
+        body: '<!-- wake:control:triage from=Alice -->\n低优先级任务在 barrier 下仍需唤醒 Control',
+        created_at_iso: new Date(1504).toISOString(),
+        created_at_ms: 1504,
+      },
+    ]);
+
+    let seq = 0;
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: `conv-wr-${++seq}` }), stderr: '' });
+    const tick = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 2000, execFn });
+
+    const sentBySubAndNum = tick.dispatched
+      .filter((d) => d.status === 'sent' || d.status === 'queued_busy')
+      .map((d) => `${d.subscriptionId.split(':').pop()}#${d.number}`);
+
+    // Control wakes on blocked #2, cyclic #3, and barrier-deferred #5 all fire; Planner on #2 and custom mention-only Security on #3 fire
+    assert.ok(sentBySubAndNum.includes('control#2'), `expected control#2 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('control#3'), `expected control#3 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('control#5'), `expected control#5 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('planner#2'), `expected planner#2 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('custom-mention#3'), `expected custom-mention#3 in ${sentBySubAndNum}`);
+
+    // Worker and stage:work-targeting custom subscription are still gated by DAG / strictPriorityBarrier
+    assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':control')), false);
+    assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':planner')), false);
+    assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':custom-mention')), false);
+    assert.equal(tick.deferredByPriorityBarrier.some((d) => d.subscriptionId.endsWith(':control')), false);
+
+    assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 2));
+    assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':custom-worker') && d.number === 2));
+    assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 3));
+    assert.ok(tick.deferredByPriorityBarrier.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 5));
+
+    // processDueRetries reuses isWorkCandidateForDagGate: Control retry on blocked #6 succeeds, Worker retry on blocked #6 stays deferred
+    seedIssue(env.db, repo, 6, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 2500 });
+    env.db.replaceIssueDependencies(repo, 6, [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 2500);
+
+    const ctrlSub = cfg.subscriptions.find((s) => s.role === 'control');
+    const workerSub = cfg.subscriptions.find((s) => s.role === 'worker');
+    env.db.releaseOccupancy({ subscriptionId: ctrlSub.id });
+    const ctrlRetryKey = `wake:${ctrlSub.id}:${repo}#6:retry-test`;
+    const workerRetryKey = `rule:${workerSub.id}:${repo}#6:retry-test`;
+
+    env.db.claimDispatchEvent({ eventKey: ctrlRetryKey, subscriptionId: ctrlSub.id, repo, number: 6, unit: 'Control', slot: 'default', nowMs: 3000 });
+    env.db.updateDispatchStatus(ctrlRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
+    env.db.claimDispatchEvent({ eventKey: workerRetryKey, subscriptionId: workerSub.id, repo, number: 6, unit: 'Worker-B', slot: 'default', nowMs: 3000 });
+    env.db.updateDispatchStatus(workerRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
+
+    const retried = await processDueRetries(env.db, cfg, { nowMs: 4000, execFn });
+    assert.deepEqual(
+      retried.map((r) => ({ eventKey: r.eventKey, status: r.status })),
+      [{ eventKey: ctrlRetryKey, status: 'sent' }]
+    );
+
+    // Once blocker #1 reaches stage:done, Worker retry on #6 proceeds!
+    seedIssue(env.db, repo, 1, { stage: 'stage:done', priority: 'P0', priorityRank: 0, updatedAtMs: 5000 });
+    const retriedAfterUnlock = await processDueRetries(env.db, cfg, { nowMs: 5000, execFn });
+    assert.deepEqual(
+      retriedAfterUnlock.map((r) => ({ eventKey: r.eventKey, status: r.status })),
+      [{ eventKey: workerRetryKey, status: 'sent' }]
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('syncRepo treats 403 rate-limit errors on blocked_by as transient instead of featureUnsupported', async () => {
+  const env = makeTempEnv('gtd-dag-ratelimit-');
+  try {
+    const repo = 'acme/dag-ratelimit';
+    const syncRes = await syncRepo(
+      env.db,
+      { repo, enabled: true },
+      {
+        nowMs: 1000,
+        forceFull: true,
+        execFn: async (_bin, args) => {
+          const url = args.find((a) => String(a).includes('/repos/')) || '';
+          if (url.includes('/issues?state=open')) {
+            return {
+              stdout: `HTTP/2 200 OK\r\n\r\n${JSON.stringify([
+                {
+                  number: 404,
+                  title: 'Issue 404',
+                  state: 'open',
+                  user: { login: 'alice' },
+                  labels: [{ name: 'stage:work' }],
+                  updated_at: '2026-12-21T01:00:00Z',
+                  html_url: `https://github.com/${repo}/issues/404`,
+                },
+                {
+                  number: 405,
+                  title: 'Issue 405',
+                  state: 'open',
+                  user: { login: 'alice' },
+                  labels: [{ name: 'stage:work' }],
+                  updated_at: '2026-12-21T01:00:00Z',
+                  html_url: `https://github.com/${repo}/issues/405`,
+                },
+              ])}`,
+              stderr: '',
+            };
+          }
+          if (url.includes('/comments')) {
+            return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+          }
+          if (url.includes('/dependencies/blocked_by')) {
+            const err = new Error('gh: HTTP 403 API rate limit exceeded');
+            err.stderr = 'HTTP 403: API rate limit exceeded';
+            throw err;
+          }
+          return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
+        },
+      }
+    );
+    assert.equal(syncRes.error, undefined);
+    assert.ok(syncRes.dependencyWarning && syncRes.dependencyWarning.includes('同步失败'));
+    assert.equal(syncRes.dependencyWarning.includes('不可用或权限不足'), false);
+  } finally {
+    env.cleanup();
+  }
 });

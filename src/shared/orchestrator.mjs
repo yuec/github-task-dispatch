@@ -794,9 +794,21 @@ async function handleWatchdogRecovery(
   });
 }
 
+const NON_WORKER_DAG_ROLES = new Set(['control', 'planner', 'sensor', 'judge']);
+
+function subscriptionTargetsStageWork(sub) {
+  const all = Array.isArray(sub?.rules?.allLabels) ? sub.rules.allLabels : [];
+  const any = Array.isArray(sub?.rules?.anyLabels) ? sub.rules.anyLabels : [];
+  return all.includes('stage:work') || any.includes('stage:work');
+}
+
 function isWorkCandidateForDagGate(cand) {
   if (!cand || !cand.item || cand.item.kind === 'pr') return false;
-  return cand.subscription?.role === 'worker' || cand.signals?.stage === 'stage:work';
+  const sub = cand.subscription || cand.sub;
+  const role = String(sub?.role || '').trim().toLowerCase();
+  if (role === 'worker') return true;
+  if (NON_WORKER_DAG_ROLES.has(role)) return false;
+  return cand.signals?.stage === 'stage:work' && subscriptionTargetsStageWork(sub);
 }
 
 function buildCycleAlertText(repo, cycle, itemsByNumber) {
@@ -1426,7 +1438,7 @@ export async function evaluateAndDispatchRepo(
     const isRunning = leaseUnits.length > 0 || occList.length > 0;
     if (!isRunning) continue;
 
-    const blockerSig = depMeta.blockedByOpen.map((b) => b.number).join(',');
+    const blockerSig = depMeta.blockedByOpen.map((b) => `${b.repo}#${b.number}`).join(',');
     const alertKey = `inflight:${repo}#${num}:${blockerSig}`;
     activeDagAlertKeys.add(alertKey);
     if (!repoDedupMap[alertKey]) {
@@ -1537,7 +1549,7 @@ export async function processDueRetries(
     }
     const events = db.listRepoEvents(row.repo, row.number);
     const signals = extractItemSignals(item, events, nowMs);
-    if (item.kind !== 'pr' && (sub.role === 'worker' || signals.stage === 'stage:work')) {
+    if (isWorkCandidateForDagGate({ subscription: sub, item, signals })) {
       const dag = evaluateRepoDagFromDb(db, row.repo);
       const depMeta = dag.metaByNumber.get(Number(item.number));
       if (depMeta && depMeta.dependencyState !== 'ready') {

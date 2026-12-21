@@ -212,14 +212,16 @@ function classifyDependencyApiFailure(err, status = 0) {
   const detail = String(err?.stderr || err?.message || err || '').trim();
   const httpMatch = detail.match(/HTTP(?:\s+|\/[\d.]+\s+)(\d{3})/i);
   const resolvedStatus = Number(status || (httpMatch ? httpMatch[1] : 0)) || 0;
+  const isRateLimit = /rate limit|secondary rate limit|abuse detection|HTTP\s+429/i.test(detail);
   const featureUnsupported =
-    resolvedStatus === 403 ||
-    resolvedStatus === 404 ||
-    resolvedStatus === 410 ||
-    /\b(?:403|404|410)\b|not found|forbidden|resource not accessible|does not have issues|unavailable|not supported/i.test(
-      detail
-    );
-  const transient = !featureUnsupported && isTransientGhError(detail);
+    !isRateLimit &&
+    (resolvedStatus === 403 ||
+      resolvedStatus === 404 ||
+      resolvedStatus === 410 ||
+      /not found|forbidden|resource not accessible|does not have issues|unavailable|not supported/i.test(
+        detail
+      ));
+  const transient = !featureUnsupported && (isRateLimit || isTransientGhError(detail));
   const warning = featureUnsupported
     ? `GitHub Issue Dependencies (blocked_by) 不可用或权限不足 (HTTP ${resolvedStatus || '404/403'})，已优雅降级跳过依赖同步`
     : `GitHub Issue Dependencies (blocked_by) 同步失败，已降级保留既有状态: ${detail || 'unknown error'}`;
@@ -288,9 +290,17 @@ export async function fetchIssueBlockedBy(
     }
   }
 
+  const truncated = !reachedEnd && allRaw.length > 0;
+  if (truncated) {
+    console.warn(
+      `[github-sync] ${repo}#${num}: blocked_by pagination reached maxPages=${maxPages}, results truncated at ${allRaw.length} edges`
+    );
+  }
+
   return {
     ok: true,
     degraded: false,
+    ...(truncated ? { truncated: true } : {}),
     items: mapBlockedByDependencies(allRaw, repo),
   };
 }
