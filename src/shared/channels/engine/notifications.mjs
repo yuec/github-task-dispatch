@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { selectActiveControlChannelSubs } from '../../config.mjs';
 import { extractItemSignals } from '../../factory-protocol.mjs';
+import { redactSensitiveText } from '../../github-projects.mjs';
 import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
 import { extractLinkedIssueNumbers, resolveTaskThreadAnchor } from './anchoring.mjs';
@@ -292,18 +293,54 @@ export async function pushControlEscalationsForRepo(
   return results;
 }
 
+function sanitizeSlackDiagnosticText(raw = '') {
+  return redactSensitiveText(String(raw || ''))
+    .replace(/https?:\/\/(?:files|downloads)\.slack\.com\/[^\s>|"']*/gi, '[REDACTED_URL]')
+    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatSlackFallbackReason(err) {
+  const parts = [];
+  const code = String(err?.slackError || '').trim();
+  if (code) {
+    parts.push(code);
+  }
+  const metaMsgs = Array.isArray(err?.slackMessages)
+    ? err.slackMessages
+    : Array.isArray(err?.responseMetadata?.messages)
+      ? err.responseMetadata.messages
+      : [];
+  const cleanedMeta = metaMsgs.map((m) => sanitizeSlackDiagnosticText(m)).filter(Boolean);
+  if (cleanedMeta.length > 0) {
+    parts.push(cleanedMeta.join('; '));
+  } else {
+    const cleanMsg = sanitizeSlackDiagnosticText(err?.message || '');
+    if (cleanMsg && cleanMsg !== code) {
+      parts.push(cleanMsg);
+    }
+  }
+  const combined = parts.join(': ').trim();
+  return combined.length > 300 ? `${combined.slice(0, 297)}...` : combined;
+}
+
 function isSlackBlockFallbackError(err) {
   const code = String(err?.slackError || '').trim();
-  if (
-    code === 'invalid_blocks' ||
-    code === 'invalid_blocks_format' ||
-    code === 'unknown_block_type' ||
-    code === 'invalid_arguments'
-  ) {
-    return true;
+  if (code) {
+    return (
+      code === 'invalid_blocks' ||
+      code === 'invalid_blocks_format' ||
+      code === 'unknown_block_type' ||
+      code === 'invalid_arguments'
+    );
   }
   const msg = String(err?.message || '').toLowerCase();
-  return msg.includes('invalid_blocks') || msg.includes('block');
+  return (
+    msg.includes('invalid_blocks') ||
+    msg.includes('unknown_block_type') ||
+    msg.includes('invalid_blocks_format')
+  );
 }
 
 function getLatestCleanEventExcerpt(events = []) {
@@ -374,39 +411,35 @@ export function buildTaskProgressCardPayload(item, signals = {}, events = []) {
   });
 
   const currentStep = stepEntries[activeIndex] || stepEntries[0];
-  const currentCardStatus =
-    stage === 'stage:done' ? 'complete' : stage === 'stage:blocked' ? 'error' : 'in_progress';
-
   const fallbackText = `[任务进度] ${kindLabel} ${repoSlug} #${num} | ${currentStep.label} (${stage}) | ${shortTitle}`;
 
   const primaryBlocks = [
     {
       type: 'plan',
       title: `${kindLabel} ${repoSlug} #${num}: ${shortTitle}`,
-      tasks: stepEntries.map((s) => ({
-        task_id: s.id,
-        title: s.label,
-        status: s.status,
-      })),
-    },
-    {
-      type: 'task_card',
-      task_id: `current-${currentStep.id}`,
-      title: `${currentStep.label} (${stage})${unitSummary ? ` - ${unitSummary}` : ''}`,
-      status: currentCardStatus,
-      ...(detailText
-        ? {
-            details: {
-              type: 'rich_text',
-              elements: [
-                {
-                  type: 'rich_text_section',
-                  elements: [{ type: 'text', text: detailText }],
-                },
-              ],
-            },
-          }
-        : {}),
+      tasks: stepEntries.map((s, idx) => {
+        const isCurrent = idx === activeIndex;
+        const taskTitle = isCurrent
+          ? `${s.label} (${stage})${unitSummary ? ` - ${unitSummary}` : ''}`
+          : s.label;
+        const taskObj = {
+          task_id: s.id,
+          title: taskTitle,
+          status: s.status,
+        };
+        if (isCurrent && detailText) {
+          taskObj.details = {
+            type: 'rich_text',
+            elements: [
+              {
+                type: 'rich_text_section',
+                elements: [{ type: 'text', text: detailText }],
+              },
+            ],
+          };
+        }
+        return taskObj;
+      }),
     },
   ];
 
@@ -417,28 +450,25 @@ export function buildTaskProgressCardPayload(item, signals = {}, events = []) {
     return '[ ]';
   };
 
+  const fallbackMetaText = [
+    `当前阶段: ${currentStep.label} (${stage})`,
+    unitSummary ? `执行者: ${unitSummary}` : '',
+    detailText ? `进展: ${detailText}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
   const fallbackBlocks = [
-    {
-      type: 'section',
-      text: {
-        type: 'mrkdwn',
-        text: `*${kindLabel} ${repoSlug} #${num}* - ${shortTitle}\n${stepEntries
-          .map((s) => `${statusMarker(s.status)} ${s.label}`)
-          .join(' | ')}`,
-      },
-    },
     {
       type: 'context',
       elements: [
         {
           type: 'mrkdwn',
           text: [
-            `当前阶段: ${currentStep.label} (${stage})`,
-            unitSummary ? `执行者: ${unitSummary}` : '',
-            detailText ? `进展: ${detailText}` : '',
-          ]
-            .filter(Boolean)
-            .join(' | '),
+            `*${kindLabel} ${repoSlug} #${num}* - ${shortTitle}`,
+            stepEntries.map((s) => `${statusMarker(s.status)} ${s.label}`).join(' | '),
+            fallbackMetaText,
+          ].join('\n'),
         },
       ],
     },
@@ -448,6 +478,7 @@ export function buildTaskProgressCardPayload(item, signals = {}, events = []) {
     .createHash('sha256')
     .update(
       JSON.stringify({
+        primaryFormat: 'plan_v2',
         repo: repoSlug,
         number: num,
         stage,
@@ -624,12 +655,14 @@ export async function syncControlProgressCardsForRepo(
 
       let res = null;
       let usedFallbackBlocks = false;
+      let fallbackReason = '';
       try {
         try {
           res = await dispatchCard(card.primaryBlocks);
         } catch (primaryErr) {
           if (isSlackBlockFallbackError(primaryErr)) {
             usedFallbackBlocks = true;
+            fallbackReason = formatSlackFallbackReason(primaryErr);
             res = await dispatchCard(card.fallbackBlocks);
           } else {
             throw primaryErr;
@@ -652,13 +685,21 @@ export async function syncControlProgressCardsForRepo(
           });
           continue;
         }
+        const safeErr = sanitizeSlackDiagnosticText(err?.message || err || 'Progress card sync failed');
+        const slackMessages = Array.isArray(err?.slackMessages)
+          ? err.slackMessages
+          : Array.isArray(err?.responseMetadata?.messages)
+            ? err.responseMetadata.messages.map((m) => sanitizeSlackDiagnosticText(m)).filter(Boolean)
+            : [];
         results.push({
           subscriptionId: sub.id,
           repo: itemRepo,
           number: num,
           stage: effectiveStage,
           status: 'failed',
-          error: String(err?.message || err || 'Progress card sync failed').trim(),
+          error: safeErr || 'Progress card sync failed',
+          ...(err?.slackError ? { slackError: String(err.slackError) } : {}),
+          ...(slackMessages.length > 0 ? { slackMessages } : {}),
         });
         continue;
       }
@@ -691,7 +732,11 @@ export async function syncControlProgressCardsForRepo(
             text: card.fallbackText,
             attachments: [],
             createdAtMs: nowMs,
-            raw: { source: 'progress_card' },
+            raw: {
+              source: 'progress_card',
+              usedFallbackBlocks,
+              ...(fallbackReason ? { fallbackReason } : {}),
+            },
           },
         ]);
       }
@@ -729,6 +774,7 @@ export async function syncControlProgressCardsForRepo(
         threadId: anchor.thread_id,
         messageId: persistedMsgId,
         usedFallbackBlocks,
+        fallbackReason,
         stateHash: card.stateHash,
       });
     }
