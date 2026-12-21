@@ -2120,6 +2120,10 @@ test('DeepSeek Harness panel-managed Sidecar auto-starts, respects manual stop/p
     );
     assert.equal(aliveHealth.sidecar.running, true);
     assert.equal(aliveHealth.state.hostInfo.capabilities.sidecarControl, 'panel-managed');
+    assert.equal(typeof aliveHealth.schemaVersion, 'number');
+    assert.deepEqual(aliveHealth.sidecarPause, { paused: false, lifecyclePaused: false });
+    assert.equal(aliveHealth.unconfirmedDeliveries, 0);
+    assert.deepEqual(aliveHealth.state.hostInfo.capabilities, EXPECTED_CAPABILITIES);
 
     // Manual stop writes sidecar.paused so a newly opened MCP client does not auto-restart it.
     execFileSync(process.execPath, [sidecarCtlPath, 'stop', '--data-dir', dataDir], {
@@ -2139,6 +2143,8 @@ test('DeepSeek Harness panel-managed Sidecar auto-starts, respects manual stop/p
     const pausedHealth = await health(reopenedClient, 2);
     assert.equal(pausedHealth.state.sidecar.running, false);
     assert.equal(pausedHealth.state.sidecar.status, 'paused');
+    assert.deepEqual(pausedHealth.sidecarPause, { paused: true, lifecyclePaused: false });
+    assert.deepEqual(pausedHealth.state.sidecarPause, { paused: true, lifecyclePaused: false });
 
     // ui_check_health({ startSidecar: true }) clears sidecar.paused and starts a new Sidecar.
     const resumed = await health(reopenedClient, 3, { startSidecar: true });
@@ -2163,5 +2169,264 @@ test('DeepSeek Harness panel-managed Sidecar auto-starts, respects manual stop/p
       });
     }
     cleanupTempDir(home);
+  }
+});
+
+test('DeepSeek native bridge enforces loopback Origin/Host checks and returns semantic 400/413/403 responses', async () => {
+  const tmpDir = makeTempDir('gtd-dsh-bridge-sec-');
+  const dataDir = path.join(tmpDir, 'data');
+  const appHtmlPath = path.join(tmpDir, 'app.html');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(appHtmlPath, '<!doctype html><html><body>ok</body></html>', 'utf8');
+
+  const http = await import('node:http');
+  const { createBridgeHandler, isLoopbackHostHeader, isLoopbackOriginHeader } = await import('../dsh/index.mjs');
+
+  assert.equal(isLoopbackHostHeader(undefined), true);
+  assert.equal(isLoopbackHostHeader('127.0.0.1:3080'), true);
+  assert.equal(isLoopbackHostHeader('localhost:3080'), true);
+  assert.equal(isLoopbackHostHeader('[::1]:3080'), true);
+  assert.equal(isLoopbackHostHeader('::1'), true);
+  assert.equal(isLoopbackHostHeader('evil.example:3080'), false);
+  assert.equal(isLoopbackHostHeader('127.0.0.1@evil.example'), false);
+  assert.equal(isLoopbackHostHeader(''), false);
+
+  assert.equal(isLoopbackOriginHeader(undefined), true);
+  assert.equal(isLoopbackOriginHeader('http://127.0.0.1:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://localhost:3080'), true);
+  assert.equal(isLoopbackOriginHeader('http://[::1]:3080'), true);
+  assert.equal(isLoopbackOriginHeader('https://evil.example'), false);
+  assert.equal(isLoopbackOriginHeader('http://localhost.evil.example'), false);
+  assert.equal(isLoopbackOriginHeader('null'), false);
+  assert.equal(isLoopbackOriginHeader('file://'), false);
+
+  const calls = [];
+  const handler = createBridgeHandler({
+    appHtmlPath,
+    bridge: {
+      async call(message) {
+        calls.push(message);
+        if (message?.method === 'explode') {
+          throw new Error('bridge boom');
+        }
+        return { jsonrpc: '2.0', id: message?.id, result: { ok: true, echo: message?.method || '' } };
+      },
+    },
+  });
+
+  const server = http.createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const rawRequest = ({ method = 'GET', reqPath = '/github-task-dispatch/api/app', headers = {}, body = null }) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method,
+          path: reqPath,
+          headers,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        }
+      );
+      req.on('error', reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  try {
+    // 1. Cross-site Origin & non-loopback Host rejected with 403
+    for (const badOrigin of [
+      'https://evil.example',
+      'http://localhost.evil.example:3080',
+      'http://127.0.0.1.nip.io:3080',
+      'null',
+      'file://',
+    ]) {
+      const resGet = await rawRequest({
+        method: 'GET',
+        reqPath: '/github-task-dispatch/api/app',
+        headers: { host: `127.0.0.1:${port}`, origin: badOrigin },
+      });
+      assert.equal(resGet.status, 403, `GET /app must reject Origin ${badOrigin}`);
+      assert.equal(JSON.parse(resGet.text).ok, false);
+
+      const resPost = await rawRequest({
+        method: 'POST',
+        reqPath: '/github-task-dispatch/api/call',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: badOrigin,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ui/initialize' }),
+      });
+      assert.equal(resPost.status, 403, `POST /call must reject Origin ${badOrigin}`);
+    }
+
+    for (const badHost of ['evil.example:3080', '192.168.1.5:3080', 'localhost.evil.example', '127.0.0.1@evil.example']) {
+      const res = await rawRequest({
+        method: 'GET',
+        reqPath: '/github-task-dispatch/api/app',
+        headers: { host: badHost },
+      });
+      assert.equal(res.status, 403, `Must reject Host ${badHost}`);
+    }
+    assert.equal(calls.length, 0);
+
+    // 2. Valid loopback origins & missing Origin same-host requests succeed
+    for (const origin of [
+      undefined,
+      `http://127.0.0.1:${port}`,
+      `http://localhost:${port}`,
+      `http://[::1]:${port}`,
+    ]) {
+      const headers = {
+        host: `localhost:${port}`,
+        'content-type': 'application/json',
+        ...(origin ? { origin } : {}),
+      };
+      const res = await rawRequest({
+        method: 'POST',
+        reqPath: '/github-task-dispatch/api/call',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ui/initialize' }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(JSON.parse(res.text).result.ok, true);
+    }
+
+    const appRes = await rawRequest({
+      method: 'GET',
+      reqPath: '/github-task-dispatch/api/app',
+      headers: { host: `127.0.0.1:${port}` },
+    });
+    assert.equal(appRes.status, 200);
+    assert.match(appRes.text, /<body>ok<\/body>/);
+
+    // 3. Semantic 400 (non-JSON Content-Type, malformed JSON, non-object JSON) & 413 (oversized body)
+    const badCt = await rawRequest({
+      method: 'POST',
+      reqPath: '/github-task-dispatch/api/call',
+      headers: { host: `127.0.0.1:${port}`, 'content-type': 'text/plain' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ui/initialize' }),
+    });
+    assert.equal(badCt.status, 400);
+
+    const badJson = await rawRequest({
+      method: 'POST',
+      reqPath: '/github-task-dispatch/api/call',
+      headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: '{invalid json',
+    });
+    assert.equal(badJson.status, 400);
+
+    const nonObjectJson = await rawRequest({
+      method: 'POST',
+      reqPath: '/github-task-dispatch/api/call',
+      headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: JSON.stringify(['not', 'an', 'object']),
+    });
+    assert.equal(nonObjectJson.status, 400);
+
+    const oversized = await rawRequest({
+      method: 'POST',
+      reqPath: '/github-task-dispatch/api/call',
+      headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 12, pad: 'x'.repeat(520 * 1024) }),
+    });
+    assert.equal(oversized.status, 413);
+
+    // 4. Bridge invocation errors still map to JSON-RPC 200 error payload
+    const rpcErr = await rawRequest({
+      method: 'POST',
+      reqPath: '/github-task-dispatch/api/call',
+      headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'explode' }),
+    });
+    assert.equal(rpcErr.status, 200);
+    assert.equal(JSON.parse(rpcErr.text).error.message, 'bridge boom');
+
+    // 5. Verify apply(ctx) wires the hardened handler under isolated dataDir
+    const applyOut = runIsolatedNode(
+      `
+      import assert from 'node:assert/strict';
+      import { Readable } from 'node:stream';
+      import { apply } from './dsh/index.mjs';
+
+      let registered = null;
+      const dispose = apply({
+        webServer: {
+          register(entry) {
+            registered = entry;
+            return () => {};
+          },
+        },
+        connection: {},
+        systemPrompt: {
+          getSectionOrder: () => 2000,
+          section: () => () => {},
+        },
+        effect(fn) {
+          fn();
+        },
+      });
+      assert.equal(registered?.auth, 'anonymous');
+      assert.equal(registered?.path, '/github-task-dispatch/api');
+
+      const invoke = async ({ method, url, headers, body = '' }) => {
+        const req = Readable.from(body ? [Buffer.from(body)] : []);
+        req.method = method;
+        req.url = url;
+        req.headers = headers;
+        let status = 0;
+        let out = '';
+        const res = {
+          writeHead(code) { status = code; },
+          end(chunk) { out = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || ''); },
+        };
+        await registered.handler(req, res);
+        return { status, body: out };
+      };
+
+      const rejected = await invoke({
+        method: 'POST',
+        url: '/github-task-dispatch/api/call',
+        headers: { host: '127.0.0.1:3080', origin: 'https://evil.example', 'content-type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(rejected.status, 403);
+
+      const allowed = await invoke({
+        method: 'POST',
+        url: '/github-task-dispatch/api/call',
+        headers: { host: '127.0.0.1:3080', origin: 'http://localhost:3080', 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ui/initialize' }),
+      });
+      assert.equal(allowed.status, 200);
+      assert.equal(JSON.parse(allowed.body).result.hostInfo.name, 'DeepSeek Harness');
+
+      dispose();
+      console.log('OK');
+      `,
+      { env: { GITHUB_TASK_DISPATCH_DATA_DIR: dataDir } }
+    );
+    assert.equal(applyOut.trim(), 'OK');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    cleanupTempDir(tmpDir);
   }
 });

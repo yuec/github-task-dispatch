@@ -47,8 +47,14 @@ import {
   syncSingleTask,
 } from './github-sync.mjs';
 import { runTickOnce } from './orchestrator.mjs';
-import { getHostAdapters, resolveActiveHostAdapter } from './hosts/index.mjs';
-import { getConfigPath, getToolchainStatus } from './paths.mjs';
+import {
+  HOST_CAPABILITY_ENUMS,
+  getHostAdapters,
+  resolveActiveHostAdapter,
+  sidecarLifecyclePaused,
+  sidecarPaused,
+} from './hosts/index.mjs';
+import { getConfigPath, getDataDir, getToolchainStatus } from './paths.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import {
   connectRepoSmart,
@@ -727,10 +733,105 @@ export async function performManualTrigger(
   return results.length === 1 ? results[0] : { ...results[0], results };
 }
 
+export function readSchemaVersion(db) {
+  if (!db) return 0;
+  if (typeof db.getSchemaVersion === 'function') {
+    try {
+      const version = Number(db.getSchemaVersion());
+      return Number.isInteger(version) && version >= 0 ? version : 0;
+    } catch {
+      return 0;
+    }
+  }
+  try {
+    const row = db.conn?.prepare?.('PRAGMA user_version')?.get?.();
+    const version = Number(row?.user_version ?? 0);
+    return Number.isInteger(version) && version >= 0 ? version : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function readUnconfirmedDeliveries(db, repo = '') {
+  if (!db) return 0;
+  const cleanRepo = String(repo || '').trim();
+  if (typeof db.countUnconfirmedDeliveries === 'function') {
+    try {
+      const count = Number(db.countUnconfirmedDeliveries({ repo: cleanRepo }));
+      return Number.isFinite(count) && count >= 0 ? count : 0;
+    } catch {
+      return 0;
+    }
+  }
+  try {
+    const row = cleanRepo
+      ? db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND repo = ?`)?.get?.(cleanRepo)
+      : db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed'`)?.get?.();
+    const count = Number(row?.cnt ?? 0);
+    return Number.isFinite(count) && count >= 0 ? count : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function resolveStatusDataDir(db, explicitDataDir = '') {
+  const explicit = String(explicitDataDir || '').trim();
+  if (explicit) return path.resolve(explicit);
+  const dbPath = String(db?.dbPath || '').trim();
+  if (dbPath && dbPath !== ':memory:') {
+    return path.dirname(path.resolve(dbPath));
+  }
+  try {
+    return getDataDir();
+  } catch {
+    return '';
+  }
+}
+
+export function readSidecarPauseState(db, explicitDataDir = '') {
+  const dataDir = resolveStatusDataDir(db, explicitDataDir);
+  if (!dataDir) {
+    return { paused: false, lifecyclePaused: false };
+  }
+  return {
+    paused: sidecarPaused(dataDir),
+    lifecyclePaused: sidecarLifecyclePaused(dataDir),
+  };
+}
+
+export function buildHostInfo(hostAdapter) {
+  const capabilities = {};
+  const rawCaps = hostAdapter?.capabilities && typeof hostAdapter.capabilities === 'object'
+    ? hostAdapter.capabilities
+    : {};
+  for (const key of Object.keys(HOST_CAPABILITY_ENUMS)) {
+    if (Object.prototype.hasOwnProperty.call(rawCaps, key)) {
+      capabilities[key] = rawCaps[key];
+    }
+  }
+  for (const [key, value] of Object.entries(rawCaps)) {
+    if (!Object.prototype.hasOwnProperty.call(capabilities, key)) {
+      capabilities[key] = value;
+    }
+  }
+  return {
+    id: hostAdapter.id,
+    name: hostAdapter.name,
+    capabilities,
+  };
+}
+
 export async function opStatus(
   db,
   cfg,
-  { currentConversationId = '', workspacePath = '', hostPaths = [], repo = '', localConversations = null } = {}
+  {
+    currentConversationId = '',
+    workspacePath = '',
+    hostPaths = [],
+    repo = '',
+    localConversations = null,
+    dataDir = '',
+  } = {}
 ) {
   const scopedSlug = resolveOptionalRepoSlug(repo);
   const auth = await checkGhAuth();
@@ -740,11 +841,9 @@ export async function opStatus(
   db.reapExpiredOccupancy(nowMs);
 
   const hostAdapter = resolveActiveHostAdapter(process.env);
-  const hostInfo = {
-    id: hostAdapter.id,
-    name: hostAdapter.name,
-    capabilities: { ...hostAdapter.capabilities },
-  };
+  const hostInfo = buildHostInfo(hostAdapter);
+  const schemaVersion = readSchemaVersion(db);
+  const sidecarPause = readSidecarPauseState(db, dataDir);
 
   if (!scopedSlug) {
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
@@ -758,6 +857,7 @@ export async function opStatus(
 
     return {
       version: getPluginVersion(),
+      schemaVersion,
       dispatchEnabled: cfg.dispatchEnabled,
       pollIntervalSec: cfg.pollIntervalSec,
       channelPollIntervalSec: cfg.channelPollIntervalSec,
@@ -766,6 +866,8 @@ export async function opStatus(
       currentConversationId: normalizeConversationId(currentConversationId),
       workspaceContext,
       sidecar: getSidecarHealth(db, { cfg }),
+      sidecarPause,
+      unconfirmedDeliveries: readUnconfirmedDeliveries(db),
       auth,
       hostInfo,
       toolchain: getToolchainStatus(),
@@ -893,6 +995,7 @@ export async function opStatus(
 
   return {
     version: getPluginVersion(),
+    schemaVersion,
     repo: canonicalRepo,
     dispatchEnabled: cfg.dispatchEnabled,
     pollIntervalSec: cfg.pollIntervalSec,
@@ -902,6 +1005,8 @@ export async function opStatus(
     currentConversationId: normalizeConversationId(currentConversationId),
     workspaceContext: scopedWorkspaceContext,
     sidecar,
+    sidecarPause,
+    unconfirmedDeliveries: readUnconfirmedDeliveries(db, canonicalRepo),
     auth,
     hostInfo,
     toolchain: getToolchainStatus(),

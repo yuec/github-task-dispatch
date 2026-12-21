@@ -17,6 +17,82 @@ const DATA_DIR = String(process.env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim() 
 const MCP_SERVER = path.join(ROOT, 'src', 'server', 'mcp-server.mjs');
 const APP_HTML = path.join(ROOT, 'dist', 'app.html');
 const ROUTE_PREFIX = '/github-task-dispatch/api';
+const MAX_BODY_BYTES = 512 * 1024;
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+class BridgeHttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function getHeader(headers, name) {
+  if (!headers || typeof headers !== 'object') return undefined;
+  const lower = name.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(headers, lower)) return headers[lower];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+export function isLoopbackHostHeader(rawHost) {
+  if (rawHost === undefined) return true;
+  if (Array.isArray(rawHost)) return false;
+  const host = String(rawHost).trim();
+  if (!host || /[\s/@?#\\]/.test(host)) return false;
+  if (host === '::1') return true;
+  try {
+    const parsed = new URL(`http://${host}`);
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      return false;
+    }
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function isLoopbackOriginHeader(rawOrigin) {
+  if (rawOrigin === undefined) return true;
+  if (Array.isArray(rawOrigin)) return false;
+  const origin = String(rawOrigin).trim();
+  if (!origin || origin.toLowerCase() === 'null') return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      return false;
+    }
+    return LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function validateLoopbackRequest(req) {
+  const headers = req?.headers && typeof req.headers === 'object' ? req.headers : {};
+  if (!isLoopbackHostHeader(getHeader(headers, 'host'))) {
+    return { ok: false, error: 'forbidden host' };
+  }
+  if (!isLoopbackOriginHeader(getHeader(headers, 'origin'))) {
+    return { ok: false, error: 'forbidden origin' };
+  }
+  return { ok: true };
+}
+
+function validateJsonContentType(headers) {
+  const rawCt = getHeader(headers, 'content-type');
+  if (rawCt === undefined) return;
+  if (Array.isArray(rawCt)) {
+    throw new BridgeHttpError(400, 'invalid content-type');
+  }
+  const mediaType = String(rawCt).split(';')[0].trim().toLowerCase();
+  if (!mediaType || (mediaType !== 'application/json' && !mediaType.endsWith('+json'))) {
+    throw new BridgeHttpError(400, 'content-type must be application/json');
+  }
+}
 
 function writeJson(res, status, value) {
   const body = JSON.stringify(value);
@@ -29,16 +105,35 @@ function writeJson(res, status, value) {
 }
 
 async function readBody(req) {
+  const rawLen = getHeader(req?.headers, 'content-length');
+  if (rawLen !== undefined) {
+    const len = Number(Array.isArray(rawLen) ? rawLen[0] : rawLen);
+    if (Number.isFinite(len) && len > MAX_BODY_BYTES) {
+      throw new BridgeHttpError(413, 'request body too large');
+    }
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of req) {
-    const buf = Buffer.from(chunk);
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > 512 * 1024) throw new Error('request body too large');
+    if (size > MAX_BODY_BYTES) {
+      throw new BridgeHttpError(413, 'request body too large');
+    }
     chunks.push(buf);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new BridgeHttpError(400, 'invalid json body');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new BridgeHttpError(400, 'json body must be an object');
+  }
+  return parsed;
 }
 
 function responseFor(id, result, error) {
@@ -171,6 +266,62 @@ function createMcpBridge(sidecarResetPromise) {
   return { call, close };
 }
 
+export function createBridgeHandler({ bridge, appHtmlPath = APP_HTML, routePrefix = ROUTE_PREFIX } = {}) {
+  return async (req, res) => {
+    const sourceCheck = validateLoopbackRequest(req);
+    if (!sourceCheck.ok) {
+      writeJson(res, 403, { ok: false, error: sourceCheck.error });
+      return;
+    }
+
+    let requestUrl;
+    try {
+      requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    } catch {
+      writeJson(res, 400, { ok: false, error: 'invalid request url' });
+      return;
+    }
+    if (!requestUrl.pathname.startsWith(routePrefix)) {
+      writeJson(res, 404, { ok: false, error: 'not found' });
+      return;
+    }
+
+    const suffix = requestUrl.pathname.slice(routePrefix.length);
+    if (suffix === '/app' && req.method === 'GET') {
+      if (!fs.existsSync(appHtmlPath)) {
+        writeJson(res, 503, { ok: false, error: 'dist/app.html is missing' });
+        return;
+      }
+      const body = fs.readFileSync(appHtmlPath);
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': body.byteLength,
+      });
+      res.end(body);
+      return;
+    }
+    if (suffix === '/call' && req.method === 'POST') {
+      let message;
+      try {
+        validateJsonContentType(req.headers);
+        message = await readBody(req);
+      } catch (error) {
+        const status = error instanceof BridgeHttpError ? error.status : 400;
+        writeJson(res, status, { ok: false, error: error?.message || 'invalid request body' });
+        return;
+      }
+      try {
+        writeJson(res, 200, await bridge.call(message));
+      } catch (error) {
+        writeJson(res, 200, responseFor(message?.id, undefined, error));
+      }
+      return;
+    }
+    writeJson(res, 404, { ok: false, error: 'not found' });
+  };
+}
+
 export const inject = ['webServer', 'connection', 'systemPrompt'];
 
 export function apply(ctx) {
@@ -192,34 +343,7 @@ export function apply(ctx) {
     });
   }
 
-  const handler = async (req, res) => {
-    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const suffix = requestUrl.pathname.slice(ROUTE_PREFIX.length);
-    if (suffix === '/app' && req.method === 'GET') {
-      if (!fs.existsSync(APP_HTML)) {
-        writeJson(res, 503, { ok: false, error: 'dist/app.html is missing' });
-        return;
-      }
-      const body = fs.readFileSync(APP_HTML);
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'cache-control': 'no-store',
-        'content-length': body.byteLength,
-      });
-      res.end(body);
-      return;
-    }
-    if (suffix === '/call' && req.method === 'POST') {
-      const message = await readBody(req);
-      try {
-        writeJson(res, 200, await bridge.call(message));
-      } catch (error) {
-        writeJson(res, 200, responseFor(message?.id, undefined, error));
-      }
-      return;
-    }
-    writeJson(res, 404, { ok: false, error: 'not found' });
-  };
+  const handler = createBridgeHandler({ bridge });
 
   ctx.effect(
     // DeepSeek Harness v0.2.2+ removed the legacy connection rejection helper.

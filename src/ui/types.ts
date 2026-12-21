@@ -696,6 +696,9 @@ export interface AppState {
   };
   channelOAuthStatus?: SlackOAuthStatus | null;
   sidecar: SidecarHealth;
+  schemaVersion?: number;
+  sidecarPause?: { paused: boolean; lifecyclePaused: boolean };
+  unconfirmedDeliveries?: number;
   auth: { ok: boolean; login: string; error: string };
   hostInfo?: HostAdapterInfo;
   toolchain: {

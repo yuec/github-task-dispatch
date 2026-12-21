@@ -1630,6 +1630,18 @@ export class DispatchDb {
     return Number(row?.cnt || 0);
   }
 
+  countUnconfirmedDeliveries({ repo = '' } = {}) {
+    const cleanRepo = String(repo || '').trim();
+    const row = cleanRepo
+      ? this.conn
+          .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND repo = ?`)
+          .get(cleanRepo)
+      : this.conn
+          .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed'`)
+          .get();
+    return Number(row?.cnt || 0);
+  }
+
   listDispatchLogs({ subscriptionId = '', repo = '', number = null, limit = 80 } = {}) {
     const where = [];
     const params = [];
