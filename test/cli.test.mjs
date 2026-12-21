@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { CLI_COMMANDS, runCli } from '../src/cli/run-cli.mjs';
 import { setChannelSecret } from '../src/shared/channels/index.mjs';
 import { createDefaultConfig, loadConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
-import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
+import { DispatchDb, LATEST_SCHEMA_VERSION, closeSharedDb } from '../src/shared/db.mjs';
 import { getDataDir } from '../src/shared/paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -765,6 +765,116 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     assert.match(repoHelp.text, /repo list \[--repo <owner\/repo>\]/);
     const channelHelp = await runCli(['channel', '--help']);
     assert.match(channelHelp.text, /channel list \[--repo <owner\/repo>\]/);
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDeliveries, and full hostInfo capabilities without leaking secrets', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-diag-'));
+  try {
+    let cfg = createDefaultConfig();
+    cfg.dispatchEnabled = true;
+    cfg.repos = [
+      {
+        id: 'repo:owner/repo-a',
+        repo: 'owner/repo-a',
+        alias: 'repo-a',
+        localPath: '',
+        enabled: true,
+        factoryConfigPath: 'factory/config.json',
+        allowSelfWakeMarkers: true,
+      },
+      {
+        id: 'repo:owner/repo-b',
+        repo: 'owner/repo-b',
+        alias: 'repo-b',
+        localPath: '',
+        enabled: true,
+        factoryConfigPath: 'factory/config.json',
+        allowSelfWakeMarkers: true,
+      },
+    ];
+    cfg = upsertChannelAccount(cfg, {
+      id: 'acct-diag',
+      provider: 'slack',
+      accountId: 'U_BOT',
+      botId: 'B_BOT',
+      accountName: 'diag-bot',
+      scopes: ['channels:read', 'chat:write'],
+    }).config;
+    saveConfig(cfg, path.join(dataDir, 'config.json'));
+    setChannelSecret('acct-diag', { botToken: 'xoxb-mock-diag-secret' }, path.join(dataDir, 'channel-secrets.json'));
+
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    assert.equal(db.getSchemaVersion(), LATEST_SCHEMA_VERSION);
+    db.claimDispatchEvent({
+      eventKey: 'evt-unconfirmed-a1',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      repo: 'owner/repo-a',
+      number: 1,
+      unit: 'Worker-A',
+    });
+    db.updateDispatchStatus('evt-unconfirmed-a1', 'unconfirmed', { detail: 'receipt timeout' });
+    db.claimDispatchEvent({
+      eventKey: 'evt-unconfirmed-b1',
+      subscriptionId: 'sub:owner__repo-b:worker',
+      repo: 'owner/repo-b',
+      number: 2,
+      unit: 'Worker-B',
+    });
+    db.updateDispatchStatus('evt-unconfirmed-b1', 'unconfirmed', { detail: 'receipt timeout b' });
+    db.claimDispatchEvent({
+      eventKey: 'evt-unconfirmed-b2',
+      subscriptionId: 'sub:owner__repo-b:worker',
+      repo: 'owner/repo-b',
+      number: 3,
+      unit: 'Worker-B',
+    });
+    db.updateDispatchStatus('evt-unconfirmed-b2', 'unconfirmed', { detail: 'receipt timeout b2' });
+    db.claimDispatchEvent({
+      eventKey: 'evt-sent-a2',
+      subscriptionId: 'sub:owner__repo-a:worker',
+      repo: 'owner/repo-a',
+      number: 4,
+      unit: 'Worker-A',
+    });
+    db.updateDispatchStatus('evt-sent-a2', 'sent', {});
+    db.close();
+
+    fs.writeFileSync(path.join(dataDir, 'sidecar.paused'), '', { mode: 0o600 });
+
+    const globalRaw = runBin(['status'], { dataDir });
+    assert.equal(globalRaw.includes('xoxb-mock-diag-secret'), false);
+    const globalStatus = JSON.parse(globalRaw);
+    assert.equal(globalStatus.schemaVersion, LATEST_SCHEMA_VERSION);
+    assert.deepEqual(globalStatus.sidecarPause, { paused: true, lifecyclePaused: false });
+    assert.equal(globalStatus.unconfirmedDeliveries, 3);
+    assert.deepEqual(Object.keys(globalStatus.hostInfo?.capabilities || {}).sort(), [
+      'dispatchTransport',
+      'lifecycleHooks',
+      'livenessProbe',
+      'sidecarControl',
+      'sidecarHost',
+      'uiSurface',
+    ]);
+
+    fs.writeFileSync(path.join(dataDir, 'sidecar.lifecycle.paused'), '', { mode: 0o600 });
+    const scopedRaw = runBin(['status', '--repo', 'owner/repo-a'], { dataDir });
+    assert.equal(scopedRaw.includes('xoxb-mock-diag-secret'), false);
+    assert.equal(scopedRaw.includes('owner/repo-b'), false);
+    const scopedStatus = JSON.parse(scopedRaw);
+    assert.equal(scopedStatus.schemaVersion, LATEST_SCHEMA_VERSION);
+    assert.deepEqual(scopedStatus.sidecarPause, { paused: true, lifecyclePaused: true });
+    assert.equal(scopedStatus.unconfirmedDeliveries, 1);
+    assert.deepEqual(Object.keys(scopedStatus.hostInfo?.capabilities || {}).sort(), [
+      'dispatchTransport',
+      'lifecycleHooks',
+      'livenessProbe',
+      'sidecarControl',
+      'sidecarHost',
+      'uiSurface',
+    ]);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

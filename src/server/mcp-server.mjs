@@ -96,6 +96,7 @@ import {
 } from '../shared/github-sync.mjs';
 import {
   buildChannelRuntimeSnapshot,
+  buildHostInfo,
   clearConversationRepoBinding,
   clearConversationRepoBindingsForRepo,
   detectHostConversationFromEnv,
@@ -111,6 +112,9 @@ import {
   opIdentifyWindow,
   opSyncLabels,
   performManualTrigger,
+  readSchemaVersion,
+  readSidecarPauseState,
+  readUnconfirmedDeliveries,
   resolveConversationRepo,
   resolveLocalPathForRepo as resolveLocalPathForRepoShared,
   setConversationRepoBinding,
@@ -798,6 +802,7 @@ function buildUiState(
 
   return {
     version: getPluginVersion(),
+    schemaVersion: readSchemaVersion(db),
     config: cfg,
     currentConversationId,
     workspaceContext,
@@ -820,12 +825,10 @@ function buildUiState(
     },
     channelOAuthStatus: slackOAuthManager.getStatus(),
     sidecar,
+    sidecarPause: readSidecarPauseState(db),
+    unconfirmedDeliveries: readUnconfirmedDeliveries(db),
     auth,
-    hostInfo: {
-      id: hostAdapter.id,
-      name: hostAdapter.name,
-      capabilities: { ...hostAdapter.capabilities },
-    },
+    hostInfo: buildHostInfo(hostAdapter),
     toolchain: getToolchainStatus(),
     syncStates,
     tasks,
@@ -2727,7 +2730,10 @@ registerUiAction(
     const sidecar = getSidecarHealth(db, { cfg: latestCfg });
     const conversationTitles = await resolveConversationTitles(db);
     return jsonToolResponse({
+      schemaVersion: readSchemaVersion(db),
       sidecar,
+      sidecarPause: readSidecarPauseState(db),
+      unconfirmedDeliveries: readUnconfirmedDeliveries(db),
       auth,
       state: await buildStateForCall(db, latestCfg, extra, { conversationTitles }),
     });
