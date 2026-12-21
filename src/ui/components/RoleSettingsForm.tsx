@@ -1,14 +1,24 @@
 import * as React from 'react';
-import { AlertCircle, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Plus, RefreshCw, Tag, Trash2 } from 'lucide-react';
 import type {
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
   HostAdapterInfo,
+  IdentityMismatchEntry,
   PoolMemberConfig,
+  RepoConfig,
   RepoLabelInfo,
   RouteMode,
   SubscriptionConfig,
 } from '@/types';
+import {
+  detectJudgeWorkerSameLoginHint,
+  filterMismatchesForRole,
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
+} from '@/lib/status';
 import { splitCsv } from '@/lib/utils';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -36,9 +46,17 @@ import { Separator } from '@/components/ui/separator';
 import { SheetBody, SheetFooter } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 
+const INHERIT_GH_SELECT_VALUE = '__inherit__';
+
 interface RoleSettingsFormProps {
   sub: SubscriptionConfig;
   repos: string[];
+  repoConfig?: RepoConfig | null;
+  allRepoSubs?: SubscriptionConfig[];
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   hostInfo?: HostAdapterInfo;
   repoLabels?: RepoLabelInfo[];
   loadingRepoLabels?: boolean;
@@ -50,6 +68,12 @@ interface RoleSettingsFormProps {
 export function RoleSettingsForm({
   sub,
   repos,
+  repoConfig = null,
+  allRepoSubs,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   hostInfo,
   repoLabels = [],
   loadingRepoLabels = false,
@@ -383,6 +407,75 @@ export function RoleSettingsForm({
     }
   };
 
+  const effectiveAccount = resolveEffectiveGithubAccount({
+    repoConfig,
+    subscription: form,
+    githubAccounts,
+    githubAccountsAuth,
+    defaultAuth,
+  });
+  const repoFallbackAccount = resolveEffectiveGithubAccount({
+    repoConfig,
+    githubAccounts,
+    githubAccountsAuth,
+    defaultAuth,
+  });
+  const repoFallbackLabel = repoFallbackAccount.account
+    ? `@${repoFallbackAccount.login}`
+    : `系统默认 gh${repoFallbackAccount.login ? ` (@${repoFallbackAccount.login})` : ''}`;
+  const repoMismatchList = React.useMemo(
+    () => listRepoIdentityMismatches(identityMismatches),
+    [identityMismatches]
+  );
+  const roleMismatches = React.useMemo(
+    () => filterMismatchesForRole(repoMismatchList, form),
+    [repoMismatchList, form]
+  );
+  const memberAuthFailures = React.useMemo(
+    () =>
+      (form.poolMembers || [])
+        .map((m) => ({
+          member: m,
+          eff: resolveEffectiveGithubAccount({
+            repoConfig,
+            subscription: form,
+            member: m,
+            githubAccounts,
+            githubAccountsAuth,
+            defaultAuth,
+          }),
+        }))
+        .filter((item) => item.member.enabled !== false && item.eff.authFailed),
+    [form, repoConfig, githubAccounts, githubAccountsAuth, defaultAuth]
+  );
+  const effectiveRepoSubs = React.useMemo(() => {
+    const base = Array.isArray(allRepoSubs) && allRepoSubs.length > 0 ? allRepoSubs : [sub];
+    const hasCurrent = base.some((s) => s.id === form.id && Boolean(form.id));
+    if (hasCurrent) {
+      return base.map((s) => (s.id === form.id ? form : s));
+    }
+    return [...base.filter((s) => s.id !== sub.id), form];
+  }, [allRepoSubs, sub, form]);
+  const judgeWorkerOverlap = React.useMemo(
+    () =>
+      detectJudgeWorkerSameLoginHint({
+        repoConfig,
+        subscriptions: effectiveRepoSubs,
+        githubAccounts,
+        githubAccountsAuth,
+        defaultAuth,
+      }),
+    [repoConfig, effectiveRepoSubs, githubAccounts, githubAccountsAuth, defaultAuth]
+  );
+  const showJudgeWorkerOverlapHint =
+    judgeWorkerOverlap.hasOverlap &&
+    (form.role === 'worker' ||
+      form.role === 'sensor' ||
+      form.role === 'judge' ||
+      (form.role === 'custom' &&
+        ((form.rules?.allLabels || []).includes('stage:judge') ||
+          (form.rules?.anyLabels || []).includes('stage:judge'))));
+
   return (
     <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
       <SheetBody className="space-y-3 text-xs">
@@ -390,6 +483,52 @@ export function RoleSettingsForm({
           <Alert variant="destructive">
             <AlertCircle />
             <AlertDescription>{errorMsg}</AlertDescription>
+          </Alert>
+        )}
+        {(effectiveAccount.authFailed || memberAuthFailures.length > 0) && (
+          <Alert variant="destructive">
+            <AlertCircle />
+            <div>
+              <AlertTitle>GitHub 账户鉴权失效</AlertTitle>
+              <AlertDescription className="space-y-0.5 text-[11px]">
+                {effectiveAccount.authFailed && <div>{effectiveAccount.error}</div>}
+                {memberAuthFailures.map(({ member, eff }) => (
+                  <div key={member.memberId}>
+                    {member.unit}: {eff.error}
+                  </div>
+                ))}
+              </AlertDescription>
+            </div>
+          </Alert>
+        )}
+        {roleMismatches.length > 0 && (
+          <Alert variant="destructive">
+            <AlertTriangle />
+            <div>
+              <AlertTitle>身份回读串号告警 ({roleMismatches.length})</AlertTitle>
+              <AlertDescription className="space-y-0.5 text-[11px]">
+                {roleMismatches.slice(0, 3).map((m) => (
+                  <div key={m.dedupKey} className="font-mono">
+                    #{m.number} ({m.actionType}) 预期 @{m.expectedLogin} | 实际 @{m.actualLogin}
+                  </div>
+                ))}
+              </AlertDescription>
+            </div>
+          </Alert>
+        )}
+        {showJudgeWorkerOverlapHint && (
+          <Alert variant="warning">
+            <AlertTriangle />
+            <div>
+              <AlertTitle>多账号同号提示</AlertTitle>
+              <AlertDescription className="text-[11px]">
+                Judge 与 Worker 当前均解析到{' '}
+                <span className="font-mono">
+                  {judgeWorkerOverlap.overlappingLogins.map((l) => `@${l}`).join(', ')}
+                </span>
+                ，GitHub 不允许同账号审批自己的 PR；建议为 Judge 或 Worker 绑定独立 GitHub 账户。
+              </AlertDescription>
+            </div>
           </Alert>
         )}
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
@@ -522,14 +661,60 @@ export function RoleSettingsForm({
           </div>
         </div>
 
-        <div className="space-y-1">
-          <Label>Playbook 路径 (可选)</Label>
-          <Input
-            value={form.playbookPath}
-            onChange={(e) => setForm({ ...form, playbookPath: e.target.value })}
-            placeholder="factory/playbooks/worker.md"
-            className="font-mono"
-          />
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label>Playbook 路径 (可选)</Label>
+            <Input
+              value={form.playbookPath}
+              onChange={(e) => setForm({ ...form, playbookPath: e.target.value })}
+              placeholder="factory/playbooks/worker.md"
+              className="font-mono"
+            />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-1.5">
+              <Label htmlFor={`${formId}-github-account`}>GitHub 账户</Label>
+              {effectiveAccount.authFailed ? (
+                <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                  {effectiveAccount.missing ? '账号缺失' : '鉴权失效'}
+                </Badge>
+              ) : effectiveAccount.login ? (
+                <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
+                  @{effectiveAccount.login}
+                </Badge>
+              ) : null}
+            </div>
+            <Select
+              value={form.githubAccountId || INHERIT_GH_SELECT_VALUE}
+              onValueChange={(val) =>
+                setForm({
+                  ...form,
+                  githubAccountId: val === INHERIT_GH_SELECT_VALUE ? '' : val,
+                })
+              }
+            >
+              <SelectTrigger id={`${formId}-github-account`} aria-label="角色 GitHub 账户">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={INHERIT_GH_SELECT_VALUE}>
+                  继承仓库账号 ({repoFallbackLabel})
+                </SelectItem>
+                {githubAccounts.map((acct) => (
+                  <SelectItem key={acct.id} value={acct.id}>
+                    {acct.label || acct.login} (@{acct.login} |{' '}
+                    {acct.source === 'token' ? 'PAT' : 'gh-cli'})
+                  </SelectItem>
+                ))}
+                {form.githubAccountId &&
+                  !githubAccounts.some((a) => a.id === form.githubAccountId) && (
+                    <SelectItem value={form.githubAccountId}>
+                      缺失账号 ({form.githubAccountId})
+                    </SelectItem>
+                  )}
+              </SelectContent>
+            </Select>
+          </div>
         </div>
 
         <Separator />
@@ -866,7 +1051,20 @@ export function RoleSettingsForm({
               </Button>
             </div>
 
-            {form.poolMembers.map((m, idx) => (
+            {form.poolMembers.map((m, idx) => {
+              const memberEff = resolveEffectiveGithubAccount({
+                repoConfig,
+                subscription: form,
+                member: m,
+                githubAccounts,
+                githubAccountsAuth,
+                defaultAuth,
+              });
+              const memberMismatches = filterMismatchesForRole(repoMismatchList, form, m);
+              const subFallbackLabel = effectiveAccount.account
+                ? `@${effectiveAccount.login}`
+                : `继承仓库 (${repoFallbackLabel})`;
+              return (
               <div
                 key={m.memberId}
                 className="space-y-1.5 rounded-md border border-border bg-muted/30 p-2"
@@ -956,8 +1154,55 @@ export function RoleSettingsForm({
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Select
+                    value={m.githubAccountId || INHERIT_GH_SELECT_VALUE}
+                    onValueChange={(val) =>
+                      updateMember(idx, {
+                        githubAccountId: val === INHERIT_GH_SELECT_VALUE ? '' : val,
+                      })
+                    }
+                  >
+                    <SelectTrigger
+                      aria-label={`${m.unit} GitHub 账户`}
+                      className="h-7 min-w-0 flex-1 text-[11px]"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value={INHERIT_GH_SELECT_VALUE}>
+                        继承角色/仓库 ({subFallbackLabel})
+                      </SelectItem>
+                      {githubAccounts.map((acct) => (
+                        <SelectItem key={acct.id} value={acct.id}>
+                          {acct.label || acct.login} (@{acct.login})
+                        </SelectItem>
+                      ))}
+                      {m.githubAccountId &&
+                        !githubAccounts.some((a) => a.id === m.githubAccountId) && (
+                          <SelectItem value={m.githubAccountId}>
+                            缺失账号 ({m.githubAccountId})
+                          </SelectItem>
+                        )}
+                    </SelectContent>
+                  </Select>
+                  {memberEff.authFailed ? (
+                    <Badge variant="destructive" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      鉴权失效
+                    </Badge>
+                  ) : memberMismatches.length > 0 ? (
+                    <Badge variant="destructive" className="shrink-0 px-1.5 py-0 text-[10px]">
+                      串号告警
+                    </Badge>
+                  ) : memberEff.login ? (
+                    <Badge variant="outline" className="shrink-0 px-1.5 py-0 font-mono text-[10px]">
+                      @{memberEff.login}
+                    </Badge>
+                  ) : null}
+                </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </SheetBody>

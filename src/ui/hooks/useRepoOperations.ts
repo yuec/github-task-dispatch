@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
+import { resolveEffectiveGithubAccount } from '@/lib/status';
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
@@ -302,6 +303,51 @@ export function useRepoOperations({
 
   let healthIssue = '';
   if (state) {
+    const activeRepoConfig = activeRepo
+      ? (state.config?.repos || []).find((r) => r.repo === activeRepo) || null
+      : null;
+    const activeSubs = activeRepo
+      ? (state.config?.subscriptions || []).filter((s) => s.repo === activeRepo && s.enabled !== false)
+      : [];
+    const githubAccounts = state.config?.githubAccounts || [];
+    const githubAccountsAuth = state.githubAccountsAuth || {};
+    const activeRepoEffective = resolveEffectiveGithubAccount({
+      repoConfig: activeRepoConfig,
+      githubAccounts,
+      githubAccountsAuth,
+      defaultAuth: state.auth,
+    });
+    let scopedRoleAuthError = '';
+    for (const sub of activeSubs) {
+      const subEff = resolveEffectiveGithubAccount({
+        repoConfig: activeRepoConfig,
+        subscription: sub,
+        githubAccounts,
+        githubAccountsAuth,
+        defaultAuth: state.auth,
+      });
+      if (sub.githubAccountId && subEff.authFailed) {
+        scopedRoleAuthError = `${sub.name || sub.unit}: ${subEff.error}`;
+        break;
+      }
+      for (const m of sub.poolMembers || []) {
+        if (m.enabled === false || !m.githubAccountId) continue;
+        const memEff = resolveEffectiveGithubAccount({
+          repoConfig: activeRepoConfig,
+          subscription: sub,
+          member: m,
+          githubAccounts,
+          githubAccountsAuth,
+          defaultAuth: state.auth,
+        });
+        if (memEff.authFailed) {
+          scopedRoleAuthError = `${m.unit}: ${memEff.error}`;
+          break;
+        }
+      }
+      if (scopedRoleAuthError) break;
+    }
+
     if (sidecarStarting) healthIssue = '正在启动 Sidecar…';
     else if (sidecarPaused) healthIssue = 'Sidecar 已手动停止，自动恢复已暂停';
     else if (sidecarOptional) healthIssue = 'Sidecar 未运行，仍可手动操作';
@@ -312,8 +358,14 @@ export function useRepoOperations({
         state.sidecar.status === 'retrying'
           ? 'Sidecar 暂未就绪，将自动重试'
           : 'Sidecar 未运行，自动派发暂不可用';
+    } else if (activeRepoConfig?.githubAccountId) {
+      healthIssue = activeRepoEffective.authFailed
+        ? activeRepoEffective.error
+        : scopedRoleAuthError;
     } else {
-      healthIssue = state.auth.ok ? '' : state.auth.error || 'GitHub CLI 登录状态待检查';
+      healthIssue = state.auth.ok
+        ? scopedRoleAuthError
+        : state.auth.error || 'GitHub CLI 登录状态待检查';
     }
   }
 

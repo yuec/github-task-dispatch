@@ -12,7 +12,11 @@ import type {
   AgentActiveTask,
   AgentPendingTask,
   AgentRoleState,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
   PoolMemberRuntimeState,
+  RepoConfig,
   RoleKind,
   SubscriptionConfig,
   TaskItem,
@@ -20,6 +24,9 @@ import type {
 } from '@/types';
 import {
   buildTaskGithubUrl,
+  filterMismatchesForRole,
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
   resolveTaskTerritoryStatus,
   resolveUnmatchedOpenTasks,
@@ -53,6 +60,11 @@ export interface RoleStationsViewProps {
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
+  repoConfig?: RepoConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   agentStates: AgentRoleState[];
   channelAccountAvatars?: Record<string, string>;
   hasActiveFilter?: boolean;
@@ -434,6 +446,11 @@ export function RoleStationsView({
   repo,
   tasks,
   subscriptions,
+  repoConfig = null,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   agentStates,
   channelAccountAvatars = {},
   hasActiveFilter = false,
@@ -469,6 +486,10 @@ export function RoleStationsView({
   const subById = React.useMemo(
     () => new Map(subscriptions.map((s) => [s.id, s])),
     [subscriptions]
+  );
+  const repoMismatchList = React.useMemo(
+    () => listRepoIdentityMismatches(identityMismatches),
+    [identityMismatches]
   );
 
   const inspectByNumber = React.useCallback(
@@ -604,6 +625,17 @@ export function RoleStationsView({
   ) => {
     const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
     const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
+    const sub = subById.get(agent.subscriptionId);
+    const memberCfg = sub?.poolMembers?.find((m) => m.memberId === member.memberId) || null;
+    const memberEff = resolveEffectiveGithubAccount({
+      repoConfig,
+      subscription: sub,
+      member: memberCfg,
+      githubAccounts,
+      githubAccountsAuth,
+      defaultAuth,
+    });
+    const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, memberCfg);
 
     return (
       <div
@@ -630,6 +662,19 @@ export function RoleStationsView({
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
+            {memberEff.authFailed ? (
+              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                鉴权失效
+              </Badge>
+            ) : memberMismatches.length > 0 ? (
+              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+                串号告警
+              </Badge>
+            ) : memberEff.login && (githubAccounts.length > 0 || memberEff.scope !== 'default') ? (
+              <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
+                @{memberEff.login}
+              </Badge>
+            ) : null}
             <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
           </div>
         </div>
@@ -687,16 +732,30 @@ export function RoleStationsView({
         const statusInfo =
           STATUS_BADGE_MAP[member.enabled ? member.status : 'disabled'] || STATUS_BADGE_MAP.idle;
         const isUnbound = member.enabled && member.status === 'unbound';
+        const sub = subById.get(agent.subscriptionId);
+        const memberCfg = sub?.poolMembers?.find((m) => m.memberId === member.memberId) || null;
+        const memberEff = resolveEffectiveGithubAccount({
+          repoConfig,
+          subscription: sub,
+          member: memberCfg,
+          githubAccounts,
+          githubAccountsAuth,
+          defaultAuth,
+        });
+        const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, memberCfg);
+        const hasGhAlert = memberEff.authFailed || memberMismatches.length > 0;
         return (
           <span
             key={memberKey}
             className={cn(
               'inline-flex items-center gap-1 rounded-md border px-1.5 py-0 text-[10px] leading-none',
-              isUnbound
-                ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                : member.enabled
-                  ? 'border-border/70 bg-muted/40 text-muted-foreground'
-                  : 'border-border/50 bg-transparent text-muted-foreground/60'
+              hasGhAlert
+                ? 'border-destructive/50 bg-destructive/10 text-destructive'
+                : isUnbound
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : member.enabled
+                    ? 'border-border/70 bg-muted/40 text-muted-foreground'
+                    : 'border-border/50 bg-transparent text-muted-foreground/60'
             )}
           >
             <RoleWorkstationSvg
@@ -708,15 +767,26 @@ export function RoleStationsView({
             <span
               className={cn(
                 'h-1.5 w-1.5 shrink-0 rounded-full',
-                isUnbound
-                  ? 'bg-amber-500'
-                  : member.enabled
-                    ? 'bg-emerald-500/75'
-                    : 'bg-muted-foreground/35'
+                hasGhAlert
+                  ? 'bg-destructive'
+                  : isUnbound
+                    ? 'bg-amber-500'
+                    : member.enabled
+                      ? 'bg-emerald-500/75'
+                      : 'bg-muted-foreground/35'
               )}
             />
             <span className="font-medium text-foreground/85">{member.unit}</span>
-            <span>{statusInfo.label}</span>
+            {memberEff.login && (githubAccounts.length > 0 || memberEff.scope !== 'default') && (
+              <span className="font-mono text-[10px]">@{memberEff.login}</span>
+            )}
+            <span>
+              {memberEff.authFailed
+                ? '鉴权失效'
+                : memberMismatches.length > 0
+                  ? '串号告警'
+                  : statusInfo.label}
+            </span>
           </span>
         );
       })}
@@ -827,6 +897,7 @@ export function RoleStationsView({
   ) => {
     const {
       agent,
+      sub,
       isPool,
       visiblePending,
       hasControlInbox,
@@ -834,6 +905,14 @@ export function RoleStationsView({
       statusInfo,
       botAvatar,
     } = item;
+    const roleEff = resolveEffectiveGithubAccount({
+      repoConfig,
+      subscription: sub,
+      githubAccounts,
+      githubAccountsAuth,
+      defaultAuth,
+    });
+    const roleMismatches = filterMismatchesForRole(repoMismatchList, sub);
 
     return (
       <button
@@ -873,6 +952,19 @@ export function RoleStationsView({
               className={!agent.enabled ? 'opacity-45' : undefined}
             />
           )}
+          {roleEff.authFailed ? (
+            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+              鉴权失效
+            </Badge>
+          ) : roleMismatches.length > 0 ? (
+            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
+              串号告警
+            </Badge>
+          ) : !isPool && roleEff.login && (githubAccounts.length > 0 || roleEff.scope !== 'default') ? (
+            <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
+              @{roleEff.login}
+            </Badge>
+          ) : null}
           {visiblePending.length > 0 ? (
             <span className="tabular-nums text-[11px] text-muted-foreground">
               {visiblePending.length} 待办
@@ -893,6 +985,26 @@ export function RoleStationsView({
 
   return (
     <div className="flex min-w-0 flex-col gap-2 p-2.5">
+      {repoMismatchList.length > 0 && (
+        <Alert variant="destructive" className="items-center justify-between gap-2 py-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <AlertDescription className="min-w-0 truncate font-medium">
+              身份回读串号告警 ({repoMismatchList.length}): #{repoMismatchList[0].number} 预期 @
+              {repoMismatchList[0].expectedLogin} | 实际 @{repoMismatchList[0].actualLogin}
+            </AlertDescription>
+          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            className="shrink-0"
+            onClick={() => inspectByNumber(repoMismatchList[0].number)}
+          >
+            查看 #{repoMismatchList[0].number}
+          </Button>
+        </Alert>
+      )}
       {showOffice && blockedTasks.length > 0 && (
         <Button
           variant="ghost"

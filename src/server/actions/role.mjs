@@ -89,6 +89,18 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
         const { config: nextCfg, subscription: nextSub } = upsertSubscription(cfg, args.subscription, {
           ensureUniqueId: !args.subscription?.id,
         });
+        if (nextSub.githubAccountId) {
+          resolveScopedGithubAccountStrict(nextCfg, { repo: nextSub.repo, subscription: nextSub });
+        }
+        for (const m of nextSub.poolMembers || []) {
+          if (m.githubAccountId) {
+            resolveScopedGithubAccountStrict(nextCfg, {
+              repo: nextSub.repo,
+              subscription: nextSub,
+              member: m,
+            });
+          }
+        }
         return { saved: saveConfig(nextCfg), subscription: nextSub };
       });
       let labelSyncResult = null;

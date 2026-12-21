@@ -168,9 +168,26 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     db.reapExpiredOccupancy(nowMs);
     const sidecar = sidecarWatch.health(db, cfg, getSidecarHealth(db, { cfg }));
     const auth = getGhAuthCacheEntry(db) || { ok: false, login: '', error: '' };
-    const githubAccountsAuth = db.getKv('gh_auth_cache_by_account', {}) || {};
-    const identityMismatches = db.getKv('github_identity_mismatches', {}) || {};
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+    const configuredAccountIds = new Set((cfg.githubAccounts || []).map((a) => a.id));
+    const rawGithubAccountsAuth = db.getKv('gh_auth_cache_by_account', {}) || {};
+    const githubAccountsAuth = {};
+    if (rawGithubAccountsAuth && typeof rawGithubAccountsAuth === 'object') {
+      for (const [key, entry] of Object.entries(rawGithubAccountsAuth)) {
+        if ((key === 'default' || configuredAccountIds.has(key)) && entry && typeof entry === 'object') {
+          githubAccountsAuth[key] = entry;
+        }
+      }
+    }
+    const rawIdentityMismatches = db.getKv('github_identity_mismatches', {}) || {};
+    const identityMismatches = {};
+    if (rawIdentityMismatches && typeof rawIdentityMismatches === 'object') {
+      for (const repoSlug of configuredRepos) {
+        if (rawIdentityMismatches[repoSlug] && typeof rawIdentityMismatches[repoSlug] === 'object') {
+          identityMismatches[repoSlug] = rawIdentityMismatches[repoSlug];
+        }
+      }
+    }
     const rawTasks = configuredRepos.size
       ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
       : [];

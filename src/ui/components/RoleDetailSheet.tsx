@@ -1,24 +1,32 @@
 import * as React from 'react';
-import { Cpu, MessageCircle, Monitor } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Cpu, MessageCircle, Monitor } from 'lucide-react';
 import type {
   BindingWaitState,
   BindWindowTarget,
   ChannelAccountConfig,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
   HostAdapterInfo,
+  IdentityMismatchEntry,
   OccupancyItem,
+  RepoConfig,
   RepoLabelInfo,
   SubscriptionConfig,
 } from '@/types';
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
+  filterMismatchesForRole,
   getRoleReadiness,
+  listRepoIdentityMismatches,
+  resolveEffectiveGithubAccount,
   resolveRoleBotAccount,
   resolveRoleBotAvatar,
 } from '@/lib/status';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -54,6 +62,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 interface RoleDetailSheetProps {
   sub: SubscriptionConfig | null;
   repos: string[];
+  repoConfig?: RepoConfig | null;
+  allRepoSubs?: SubscriptionConfig[];
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   occupancies: OccupancyItem[];
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
@@ -77,6 +91,12 @@ interface RoleDetailSheetProps {
 export function RoleDetailSheet({
   sub,
   repos,
+  repoConfig = null,
+  allRepoSubs,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   occupancies,
   conversationTitles,
   bindingWait,
@@ -101,6 +121,17 @@ export function RoleDetailSheet({
   const isNewRole = Boolean(sub && !sub.id);
   const readiness = sub ? getRoleReadiness(sub, bindingWait) : null;
   const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
+  const roleEffectiveAccount = sub
+    ? resolveEffectiveGithubAccount({
+        repoConfig,
+        subscription: sub,
+        githubAccounts,
+        githubAccountsAuth,
+        defaultAuth,
+      })
+    : null;
+  const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
+  const roleMismatches = sub ? filterMismatchesForRole(repoMismatchList, sub) : [];
 
   const getWindowTitle = (convId?: string) => {
     if (!convId) return '';
@@ -120,6 +151,15 @@ export function RoleDetailSheet({
                 {readiness.label}
               </Badge>
             )}
+            {!isNewRole && roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
+              <Badge variant="destructive" className="shrink-0">
+                鉴权失效
+              </Badge>
+            ) : roleEffectiveAccount.login ? (
+              <Badge variant="outline" className="shrink-0 font-mono">
+                @{roleEffectiveAccount.login}
+              </Badge>
+            ) : null)}
           </div>
           <SheetDescription>
             {isNewRole
@@ -132,6 +172,12 @@ export function RoleDetailSheet({
           <RoleSettingsForm
             sub={sub}
             repos={repos}
+            repoConfig={repoConfig}
+            allRepoSubs={allRepoSubs}
+            githubAccounts={githubAccounts}
+            githubAccountsAuth={githubAccountsAuth}
+            defaultAuth={defaultAuth}
+            identityMismatches={identityMismatches}
             hostInfo={hostInfo}
             repoLabels={repoLabels}
             loadingRepoLabels={loadingRepoLabels}
@@ -154,6 +200,30 @@ export function RoleDetailSheet({
 
             <TabsContent value="overview" className="flex flex-1 flex-col overflow-hidden">
               <SheetBody className="space-y-4 text-xs">
+                {roleEffectiveAccount?.authFailed && (
+                  <Alert variant="destructive">
+                    <AlertCircle />
+                    <div>
+                      <AlertTitle>GitHub 账户鉴权失效</AlertTitle>
+                      <AlertDescription>{roleEffectiveAccount.error}</AlertDescription>
+                    </div>
+                  </Alert>
+                )}
+                {roleMismatches.length > 0 && (
+                  <Alert variant="destructive">
+                    <AlertTriangle />
+                    <div>
+                      <AlertTitle>身份回读串号告警 ({roleMismatches.length})</AlertTitle>
+                      <AlertDescription className="space-y-0.5 font-mono text-[11px]">
+                        {roleMismatches.slice(0, 3).map((m) => (
+                          <div key={m.dedupKey}>
+                            #{m.number} ({m.actionType}) 预期 @{m.expectedLogin} | 实际 @{m.actualLogin}
+                          </div>
+                        ))}
+                      </AlertDescription>
+                    </div>
+                  </Alert>
+                )}
                 {/* Section 1: Receive Window */}
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">接收窗口</div>
@@ -171,6 +241,15 @@ export function RoleDetailSheet({
                         const isBoundMember = Boolean(m.conversationId);
                         const needsBind =
                           m.enabled !== false && !isEphemMember && !isBoundMember;
+                        const memberEff = resolveEffectiveGithubAccount({
+                          repoConfig,
+                          subscription: sub,
+                          member: m,
+                          githubAccounts,
+                          githubAccountsAuth,
+                          defaultAuth,
+                        });
+                        const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, m);
 
                         return (
                           <Item key={m.memberId} className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
@@ -180,6 +259,19 @@ export function RoleDetailSheet({
                             <ItemContent>
                               <ItemTitle className="flex-wrap">
                                 <span className="truncate">{m.unit}</span>
+                                {memberEff.authFailed ? (
+                                  <Badge variant="destructive" className="shrink-0">
+                                    鉴权失效
+                                  </Badge>
+                                ) : memberMismatches.length > 0 ? (
+                                  <Badge variant="destructive" className="shrink-0">
+                                    串号告警
+                                  </Badge>
+                                ) : memberEff.login ? (
+                                  <Badge variant="outline" className="shrink-0 font-mono">
+                                    @{memberEff.login}
+                                  </Badge>
+                                ) : null}
                                 {thisWindowConvId && m.conversationId === thisWindowConvId && (
                                   <Badge variant="info" className="shrink-0">
                                     本窗口
@@ -451,6 +543,12 @@ export function RoleDetailSheet({
               <RoleSettingsForm
                 sub={sub}
                 repos={repos}
+                repoConfig={repoConfig}
+                allRepoSubs={allRepoSubs}
+                githubAccounts={githubAccounts}
+                githubAccountsAuth={githubAccountsAuth}
+                defaultAuth={defaultAuth}
+                identityMismatches={identityMismatches}
                 hostInfo={hostInfo}
                 repoLabels={repoLabels}
                 loadingRepoLabels={loadingRepoLabels}

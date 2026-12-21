@@ -6,13 +6,19 @@ import type {
   ChannelInboxItem,
   ChannelRuntimeStatus,
   DispatchLogItem,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  IdentityMismatchEntry,
   OccupancyItem,
+  RepoConfig,
   RepoSyncSummary,
   SidecarHealth,
   SubscriptionConfig,
   TaskItem,
 } from '@/types';
 import {
+  filterMismatchesForTask,
+  listRepoIdentityMismatches,
   resolveRepoAgentStates,
   resolveRepoSyncSummary,
   resolveTaskTerritoryStatus,
@@ -38,6 +44,11 @@ interface TasksViewProps {
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
+  repoConfig?: RepoConfig | null;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
   occupancies?: OccupancyItem[];
   dispatchLogs?: DispatchLogItem[];
   inboxItems?: ChannelInboxItem[];
@@ -131,6 +142,11 @@ export function TasksView({
   repo,
   tasks,
   subscriptions,
+  repoConfig = null,
+  githubAccounts = [],
+  githubAccountsAuth = {},
+  defaultAuth,
+  identityMismatches = {},
   occupancies = [],
   dispatchLogs = [],
   inboxItems = [],
@@ -382,6 +398,11 @@ export function TasksView({
     </Tooltip>
   );
 
+  const repoMismatchList = React.useMemo(
+    () => listRepoIdentityMismatches(identityMismatches),
+    [identityMismatches]
+  );
+
   const renderTaskRow = (t: TaskItem) => {
     const territory = resolveTaskTerritoryStatus(t, subscriptions);
     return (
@@ -404,6 +425,7 @@ export function TasksView({
         assignees={t.assignees}
         territoryMatched={territory.matched}
         territoryUnits={territory.matchedUnits}
+        identityMismatches={filterMismatchesForTask(repoMismatchList, t.number)}
         onInspect={() => onInspectTask(t)}
         onOpenExternalUrl={onOpenExternalUrl}
       />
@@ -571,6 +593,11 @@ export function TasksView({
             repo={repo}
             tasks={tasks}
             subscriptions={subscriptions}
+            repoConfig={repoConfig}
+            githubAccounts={githubAccounts}
+            githubAccountsAuth={githubAccountsAuth}
+            defaultAuth={defaultAuth}
+            identityMismatches={identityMismatches}
             agentStates={resolvedAgentStates}
             channelAccountAvatars={channelAccountAvatars}
             hasActiveFilter={hasActiveFilter}
