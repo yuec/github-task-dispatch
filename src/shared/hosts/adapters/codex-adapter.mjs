@@ -51,6 +51,8 @@ export const codexAdapter = Object.freeze({
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'panel-managed',
+    receiptProbe: 'api',
+    replyRelay: 'none',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {

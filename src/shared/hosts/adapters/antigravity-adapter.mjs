@@ -30,6 +30,8 @@ export const antigravityAdapter = Object.freeze({
     lifecycleHooks: 'native-hook',
     sidecarHost: 'native-sidecar',
     sidecarControl: 'native',
+    receiptProbe: 'none',
+    replyRelay: 'none',
   }),
 
   resolveDataDir({

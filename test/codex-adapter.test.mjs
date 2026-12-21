@@ -274,6 +274,8 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'panel-managed',
+    receiptProbe: 'api',
+    replyRelay: 'none',
   });
 
   // Static registration in src/shared/hosts/index.mjs

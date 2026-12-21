@@ -19,7 +19,10 @@ import {
   getSidecarLockPath,
   releaseSidecarLock,
 } from '../src/sidecar/daemon.mjs';
-import { assertHostAdapterContract } from './helpers/host-contract.mjs';
+import {
+  assertHostAdapterContract,
+  assertHostAdapterManifestConsistency,
+} from './helpers/host-contract.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -52,6 +55,8 @@ function makeFakeAdapter(overrides = {}) {
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'external-managed',
+    receiptProbe: 'none',
+    replyRelay: 'none',
   };
   const capabilities = { ...baseCaps, ...(overrides.capabilities || {}) };
   const adapter = {
@@ -95,6 +100,11 @@ function makeFakeAdapter(overrides = {}) {
     ...(capabilities.livenessProbe === 'api'
       ? {
           listSessions: async () => ({ available: true, sessions: [] }),
+        }
+      : {}),
+    ...(capabilities.receiptProbe === 'api'
+      ? {
+          checkDeliveries: async () => new Map(),
         }
       : {}),
     ...overrides,
@@ -339,8 +349,17 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
   assert.throws(() => assertHostAdapterContract(makeFakeAdapter({ id: '../evil' })));
   assert.throws(() => assertHostAdapterContract(makeFakeAdapter({ id: 'UpperCase' })));
 
-  // Invalid capability enums across all 5 orthogonal axes
-  for (const capKey of ['dispatchTransport', 'livenessProbe', 'uiSurface', 'lifecycleHooks', 'sidecarHost', 'sidecarControl']) {
+  // Invalid capability enums across all 8 orthogonal axes
+  for (const capKey of [
+    'dispatchTransport',
+    'livenessProbe',
+    'uiSurface',
+    'lifecycleHooks',
+    'sidecarHost',
+    'sidecarControl',
+    'receiptProbe',
+    'replyRelay',
+  ]) {
     assert.throws(
       () => assertHostAdapterContract(makeFakeAdapter({ capabilities: { [capKey]: 'bogus-value' } })),
       `Expected invalid ${capKey} to fail contract assertion`
@@ -359,6 +378,13 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
   const noList = makeFakeAdapter({ capabilities: { livenessProbe: 'api' } });
   delete noList.listSessions;
   assert.throws(() => assertHostAdapterContract(noList));
+
+  const noCheckDeliveries = makeFakeAdapter({ capabilities: { receiptProbe: 'api' } });
+  delete noCheckDeliveries.checkDeliveries;
+  assert.throws(() => assertHostAdapterContract(noCheckDeliveries));
+
+  const badCheckDeliveries = makeFakeAdapter({ capabilities: { receiptProbe: 'none' }, checkDeliveries: 'nope' });
+  assert.throws(() => assertHostAdapterContract(badCheckDeliveries));
 });
 
 test('src/shared/hosts registry statically registers antigravity, ignores legacy GTD_HOST, and rejects unknown GTD_HOST_ID', async () => {
@@ -417,6 +443,10 @@ test('src/shared/hosts registry statically registers antigravity, ignores legacy
 
 test('all built-in host adapters satisfy the unified capability contract', async () => {
   const hosts = await import('../src/shared/hosts/index.mjs');
+  assert.equal(Object.keys(hosts.HOST_CAPABILITY_ENUMS).length, 8);
+  assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.receiptProbe, ['api', 'none']);
+  assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.replyRelay, ['bridge-event', 'none']);
+
   const adapters = [
     hosts.antigravityAdapter,
     hosts.codexAdapter,
@@ -424,10 +454,10 @@ test('all built-in host adapters satisfy the unified capability contract', async
     hosts.opencodeAdapter,
   ];
   const expected = new Map([
-    ['antigravity', { sidecarControl: 'native', defaultView: '' }],
-    ['codex', { sidecarControl: 'panel-managed', defaultView: 'board' }],
-    ['deepseek-harness', { sidecarControl: 'panel-managed', defaultView: '' }],
-    ['opencode', { sidecarControl: 'external-managed', defaultView: '' }],
+    ['antigravity', { sidecarControl: 'native', receiptProbe: 'none', replyRelay: 'none', defaultView: '' }],
+    ['codex', { sidecarControl: 'panel-managed', receiptProbe: 'api', replyRelay: 'none', defaultView: 'board' }],
+    ['deepseek-harness', { sidecarControl: 'panel-managed', receiptProbe: 'none', replyRelay: 'bridge-event', defaultView: '' }],
+    ['opencode', { sidecarControl: 'external-managed', receiptProbe: 'none', replyRelay: 'none', defaultView: '' }],
   ]);
 
   assert.equal(new Set(adapters.map((adapter) => adapter.id)).size, adapters.length);
@@ -436,6 +466,8 @@ test('all built-in host adapters satisfy the unified capability contract', async
     const expectedAdapter = expected.get(adapter.id);
     assert.ok(expectedAdapter, `Missing expectations for ${adapter.id}`);
     assert.equal(adapter.capabilities.sidecarControl, expectedAdapter.sidecarControl);
+    assert.equal(adapter.capabilities.receiptProbe, expectedAdapter.receiptProbe);
+    assert.equal(adapter.capabilities.replyRelay, expectedAdapter.replyRelay);
     assert.equal(adapter.getDefaultView(), expectedAdapter.defaultView);
     assert.deepEqual(
       adapter.getToolchainExtras({ hostRuntime: { bin: '/bin/test', found: true, source: 'test' } }),
@@ -972,6 +1004,8 @@ test('antigravityAdapter satisfies contract, preserves 4-tier dataDir, scopes de
     lifecycleHooks: 'native-hook',
     sidecarHost: 'native-sidecar',
     sidecarControl: 'native',
+    receiptProbe: 'none',
+    replyRelay: 'none',
   });
 
   // Only ANTIGRAVITY_CONVERSATION_ID is matched
@@ -1108,6 +1142,8 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
             lifecycleHooks: 'none',
             sidecarHost: 'managed-child',
             sidecarControl: 'external-managed',
+            receiptProbe: 'none',
+            replyRelay: 'none',
           },
           resolveDataDir: ({ homeDir }) => path.join(homeDir, '.custom-x', 'github-task-dispatch'),
           isOwnPluginDataDir: (p) => Boolean(p) && path.basename(path.resolve(String(p))).toLowerCase() === 'github-task-dispatch',
@@ -1469,6 +1505,8 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         lifecycleHooks: 'none',
         sidecarHost: 'managed-child',
         sidecarControl: 'external-managed',
+        receiptProbe: 'none',
+        replyRelay: 'none',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.fake-cli', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -1546,6 +1584,8 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         lifecycleHooks: 'none',
         sidecarHost: 'managed-child',
         sidecarControl: 'external-managed',
+        receiptProbe: 'none',
+        replyRelay: 'none',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.pull-host', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -1642,6 +1682,8 @@ test('operations.mjs preserves multi-host env detection and opStatus returns hos
     const status = await opStatus(db, cfg);
     assert.equal(status.hostInfo?.id, 'antigravity');
     assert.ok(status.hostInfo?.capabilities);
+    assert.equal(status.hostInfo.capabilities.receiptProbe, 'none');
+    assert.equal(status.hostInfo.capabilities.replyRelay, 'none');
     assert.equal(status.toolchain?.hostRuntime?.id, 'antigravity');
     assert.equal(typeof status.toolchain?.agentapi?.found, 'boolean');
   } finally {
@@ -1732,6 +1774,8 @@ test('mcp-server.mjs exposes 5 tools <= 30 chars, hostInfo/hostRuntime, and pres
     const state = stateRes.result?.structuredContent;
     assert.equal(state?.hostInfo?.id, 'antigravity');
     assert.ok(state?.hostInfo?.capabilities);
+    assert.equal(state?.hostInfo?.capabilities?.receiptProbe, 'none');
+    assert.equal(state?.hostInfo?.capabilities?.replyRelay, 'none');
     assert.equal(state?.toolchain?.hostRuntime?.id, 'antigravity');
     assert.equal(typeof state?.toolchain?.agentapi?.found, 'boolean');
 
@@ -2087,15 +2131,37 @@ test('UI components prioritize hostRuntime, gate cli-session options on pull-onl
 // 10. Thin installer descriptor & scripts/install-local.mjs --host validation
 // ---------------------------------------------------------------------------
 
-test('adapters/antigravity/adapter.json exists and scripts/install-local.mjs rejects invalid --host before touching target dir', () => {
+test('adapters/antigravity/adapter.json exists, all adapter.json manifests match registered adapters, and install-local.mjs rejects invalid --host before touching target dir', async () => {
+  const hosts = await import('../src/shared/hosts/index.mjs');
   const manifestPath = path.join(PROJECT_ROOT, 'adapters', 'antigravity', 'adapter.json');
   assert.equal(fs.existsSync(manifestPath), true, 'Expected adapters/antigravity/adapter.json to exist');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(manifest.id, 'antigravity');
+  assert.equal(manifest.sidecarHost, 'native-sidecar');
+  assert.equal(manifest.defaultDataDir, '~/.gemini/antigravity/plugin_data/github-task-dispatch');
   assert.ok(typeof manifest.defaultInstallDir === 'string' && manifest.defaultInstallDir.length > 0);
   assert.ok(Array.isArray(manifest.includeItems) && manifest.includeItems.length > 0);
   assert.ok(Array.isArray(manifest.cleanDirs) && manifest.cleanDirs.length > 0);
   assert.ok(Array.isArray(manifest.executableItems) && manifest.executableItems.length > 0);
+
+  const registeredAdapters = hosts.getHostAdapters();
+  const adaptersRoot = path.join(PROJECT_ROOT, 'adapters');
+  const manifestDirs = fs
+    .readdirSync(adaptersRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  assert.deepEqual(
+    manifestDirs,
+    registeredAdapters.map((a) => a.id).sort(),
+    'adapters/* directories must match registered HostAdapters 1:1'
+  );
+  for (const adapter of registeredAdapters) {
+    const adapterManifest = JSON.parse(
+      fs.readFileSync(path.join(adaptersRoot, adapter.id, 'adapter.json'), 'utf8')
+    );
+    assertHostAdapterManifestConsistency(adapterManifest, adapter);
+  }
 
   const installScript = path.join(PROJECT_ROOT, 'scripts', 'install-local.mjs');
   for (const args of [['--host'], ['--host', 'unknown-host'], ['--host', '../evil']]) {

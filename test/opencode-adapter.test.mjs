@@ -242,6 +242,8 @@ test('opencodeAdapter satisfies host contract and is statically registered in ho
     lifecycleHooks: 'none',
     sidecarHost: 'managed-child',
     sidecarControl: 'external-managed',
+    receiptProbe: 'none',
+    replyRelay: 'none',
   });
 
   // Static registration in src/shared/hosts/index.mjs

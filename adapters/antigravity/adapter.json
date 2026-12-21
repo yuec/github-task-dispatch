@@ -1,7 +1,9 @@
 {
   "id": "antigravity",
   "name": "Antigravity",
+  "sidecarHost": "native-sidecar",
   "defaultInstallDir": "~/.gemini/config/plugins/github-task-dispatch",
+  "defaultDataDir": "~/.gemini/antigravity/plugin_data/github-task-dispatch",
   "includeItems": [
     "plugin.json",
     "mcp_config.json",
