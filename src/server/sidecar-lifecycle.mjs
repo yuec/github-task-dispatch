@@ -40,6 +40,7 @@ export function createManagedSidecarLifecycle({ hostAdapter, pluginRoot }) {
     const deadline = Date.now() + SIDECAR_BOOT_MS;
     const cfg = loadConfig();
     do {
+      if (sidecarLifecycleReleased) return;
       const owner = readSidecarLockMetadata(lockPath);
       const health = getSidecarHealth(db, { cfg });
       if (owner?.pid && health.running && health.pid === owner.pid) return;

@@ -471,6 +471,7 @@ process.on('SIGINT', handleExit);
 process.on('SIGTERM', handleExit);
 process.on('exit', () => {
   sidecarLifecycle.releaseManagedSidecarLifecycle();
+  sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();
 });
 
