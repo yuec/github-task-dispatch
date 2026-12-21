@@ -345,3 +345,100 @@ export function upsertGithubProjectMirror(conn, entry = {}, nowMs = Date.now()) 
     );
   return getGithubProjectMirror(conn, cleanRepo, num);
 }
+
+// ---------- Issue Dependencies (blocked_by) ----------
+export function replaceIssueDependencies(
+  conn,
+  repo,
+  issueNumber,
+  blockers = [],
+  nowMs = Date.now()
+) {
+  const cleanRepo = String(repo || '').trim();
+  const num = Number(issueNumber);
+  if (!cleanRepo || !Number.isInteger(num) || num <= 0) {
+    return 0;
+  }
+
+  const normalized = [];
+  const seen = new Set();
+  for (const b of Array.isArray(blockers) ? blockers : []) {
+    if (!b || typeof b !== 'object') continue;
+    const bNum = Number(b.blocked_by_number ?? b.number);
+    if (!Number.isInteger(bNum) || bNum <= 0) continue;
+    const bRepo = String(b.blocked_by_repo || b.repo || cleanRepo).trim() || cleanRepo;
+    const dedupKey = `${bRepo.toLowerCase()}#${bNum}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    normalized.push({
+      blocked_by_repo: bRepo,
+      blocked_by_number: bNum,
+      blocked_by_state:
+        String(b.blocked_by_state ?? b.state ?? 'open').trim().toLowerCase() === 'closed'
+          ? 'closed'
+          : 'open',
+      blocked_by_stage: String(b.blocked_by_stage ?? b.stage ?? '').trim(),
+      blocked_by_title: String(b.blocked_by_title ?? b.title ?? ''),
+      blocked_by_html_url: String(b.blocked_by_html_url ?? b.html_url ?? '').trim(),
+    });
+  }
+
+  const ts = Number(nowMs) || Date.now();
+  const insertStmt = conn.prepare(
+    `INSERT INTO issue_dependencies (
+       repo, issue_number, blocked_by_repo, blocked_by_number,
+       blocked_by_state, blocked_by_stage, blocked_by_title,
+       blocked_by_html_url, synced_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(repo, issue_number, blocked_by_repo, blocked_by_number) DO UPDATE SET
+       blocked_by_state = excluded.blocked_by_state,
+       blocked_by_stage = excluded.blocked_by_stage,
+       blocked_by_title = excluded.blocked_by_title,
+       blocked_by_html_url = excluded.blocked_by_html_url,
+       synced_at = excluded.synced_at`
+  );
+
+  conn.exec('BEGIN IMMEDIATE');
+  try {
+    conn
+      .prepare('DELETE FROM issue_dependencies WHERE repo = ? AND issue_number = ?')
+      .run(cleanRepo, num);
+
+    for (const row of normalized) {
+      insertStmt.run(
+        cleanRepo,
+        num,
+        row.blocked_by_repo,
+        row.blocked_by_number,
+        row.blocked_by_state,
+        row.blocked_by_stage,
+        row.blocked_by_title,
+        row.blocked_by_html_url,
+        ts
+      );
+    }
+    conn.exec('COMMIT');
+  } catch (err) {
+    conn.exec('ROLLBACK');
+    throw err;
+  }
+  return normalized.length;
+}
+
+export function listIssueDependencies(conn, { repo = '', issueNumber = null } = {}) {
+  const cleanRepo = String(repo || '').trim();
+  const num = issueNumber !== null && issueNumber !== undefined ? Number(issueNumber) : null;
+  const where = [];
+  const params = [];
+  if (cleanRepo) {
+    where.push('repo = ?');
+    params.push(cleanRepo);
+  }
+  if (num !== null && Number.isInteger(num) && num > 0) {
+    where.push('issue_number = ?');
+    params.push(num);
+  }
+  const sql = `SELECT * FROM issue_dependencies${where.length ? ` WHERE ${where.join(' AND ')}` : ''}
+    ORDER BY issue_number ASC, blocked_by_number ASC`;
+  return conn.prepare(sql).all(...params);
+}

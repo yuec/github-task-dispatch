@@ -179,7 +179,7 @@ test('runTickOnce respects dispatchEnabled=false safety default and executes ful
             stderr: '',
           };
         }
-        if (args.includes('-i') && args[2].includes('/comments')) {
+        if (args.includes('-i') && (args[2].includes('/comments') || args[2].includes('/dependencies/blocked_by'))) {
           return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
         }
       }

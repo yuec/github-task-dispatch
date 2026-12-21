@@ -165,11 +165,166 @@ function mapReviewsToEvents(reviews = []) {
     }));
 }
 
+function extractBlockerRepo(raw, fallbackRepo) {
+  const fullName = normalizeRepoSlug(raw?.repository?.full_name || '');
+  if (fullName) return fullName;
+
+  const repoUrl = String(raw?.repository_url || '').trim();
+  if (repoUrl) {
+    const stripped = repoUrl.replace(/^https?:\/\/[^/]+\/repos\//i, '');
+    const fromRepoUrl = normalizeRepoSlug(stripped);
+    if (fromRepoUrl) return fromRepoUrl;
+  }
+
+  const htmlUrl = String(raw?.html_url || '').trim();
+  const m = htmlUrl.match(/^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/(?:issues|pull)\//i);
+  if (m) {
+    const fromHtml = normalizeRepoSlug(m[1]);
+    if (fromHtml) return fromHtml;
+  }
+
+  return fallbackRepo;
+}
+
+function mapBlockedByDependencies(items = [], fallbackRepo = '') {
+  const out = [];
+  for (const raw of Array.isArray(items) ? items : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const num = Number(raw.number);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    const blockerRepo = extractBlockerRepo(raw, fallbackRepo);
+    const signals = extractItemSignals(raw, []);
+    out.push({
+      blocked_by_repo: blockerRepo,
+      blocked_by_number: num,
+      blocked_by_state:
+        String(raw.state || 'open').trim().toLowerCase() === 'closed' ? 'closed' : 'open',
+      blocked_by_stage: signals.stage || '',
+      blocked_by_title: String(raw.title || ''),
+      blocked_by_html_url:
+        String(raw.html_url || '').trim() || `https://github.com/${blockerRepo}/issues/${num}`,
+    });
+  }
+  return out;
+}
+
+function classifyDependencyApiFailure(err, status = 0) {
+  const detail = String(err?.stderr || err?.message || err || '').trim();
+  const httpMatch = detail.match(/HTTP(?:\s+|\/[\d.]+\s+)(\d{3})/i);
+  const resolvedStatus = Number(status || (httpMatch ? httpMatch[1] : 0)) || 0;
+  const isRateLimit = /rate limit|secondary rate limit|abuse detection|HTTP\s+429/i.test(detail);
+  const featureUnsupported =
+    !isRateLimit &&
+    (resolvedStatus === 403 ||
+      resolvedStatus === 404 ||
+      resolvedStatus === 410 ||
+      /not found|forbidden|resource not accessible|does not have issues|unavailable|not supported/i.test(
+        detail
+      ));
+  const transient = !featureUnsupported && (isRateLimit || isTransientGhError(detail));
+  const warning = featureUnsupported
+    ? `GitHub Issue Dependencies (blocked_by) 不可用或权限不足 (HTTP ${resolvedStatus || '404/403'})，已优雅降级跳过依赖同步`
+    : `GitHub Issue Dependencies (blocked_by) 同步失败，已降级保留既有状态: ${detail || 'unknown error'}`;
+  return {
+    status: resolvedStatus,
+    featureUnsupported,
+    transient,
+    warning,
+  };
+}
+
+function updateRepoDependencyWarning(db, repo, warning, nowMs = Date.now()) {
+  if (!db || typeof db.getKv !== 'function' || typeof db.setKv !== 'function') return;
+  const store = db.getKv('repo_dependency_warnings', {});
+  const next = store && typeof store === 'object' ? { ...store } : {};
+  if (warning) {
+    next[repo] = { warning, updatedAt: nowMs };
+  } else if (Object.prototype.hasOwnProperty.call(next, repo)) {
+    delete next[repo];
+  } else {
+    return;
+  }
+  db.setKv('repo_dependency_warnings', next, nowMs);
+}
+
+/**
+ * Fetch GitHub native `blocked_by` issue dependencies with pagination and graceful 404/403 degradation.
+ */
+export async function fetchIssueBlockedBy(
+  repo,
+  number,
+  { execFn = execFileAsync, maxPages = 10 } = {}
+) {
+  const num = Number(number);
+  if (!repo || !Number.isInteger(num) || num <= 0) {
+    return { ok: true, degraded: false, items: [] };
+  }
+
+  let allRaw = [];
+  let reachedEnd = false;
+  for (let page = 1; page <= maxPages && !reachedEnd; page++) {
+    let res;
+    try {
+      res = await ghApiWithEtag(
+        `/repos/${repo}/issues/${num}/dependencies/blocked_by?per_page=100&page=${page}`,
+        '',
+        { execFn }
+      );
+    } catch (err) {
+      const failure = classifyDependencyApiFailure(err);
+      return { ok: false, degraded: true, ...failure, items: [] };
+    }
+
+    if (res.status >= 400 || !Array.isArray(res.data)) {
+      const msg =
+        typeof res.data === 'object' && res.data?.message
+          ? `HTTP ${res.status}: ${res.data.message}`
+          : `HTTP ${res.status || 500}`;
+      const failure = classifyDependencyApiFailure(new Error(msg), res.status);
+      return { ok: false, degraded: true, ...failure, items: [] };
+    }
+
+    allRaw = allRaw.concat(res.data);
+    if (res.data.length < 100) {
+      reachedEnd = true;
+    }
+  }
+
+  const truncated = !reachedEnd && allRaw.length > 0;
+  if (truncated) {
+    console.warn(
+      `[github-sync] ${repo}#${num}: blocked_by pagination reached maxPages=${maxPages}, results truncated at ${allRaw.length} edges`
+    );
+  }
+
+  return {
+    ok: true,
+    degraded: false,
+    ...(truncated ? { truncated: true } : {}),
+    items: mapBlockedByDependencies(allRaw, repo),
+  };
+}
+
+export async function syncIssueDependencies(
+  db,
+  repo,
+  number,
+  { nowMs = Date.now(), execFn = execFileAsync } = {}
+) {
+  const res = await fetchIssueBlockedBy(repo, number, { execFn });
+  if (!res.ok) {
+    console.warn(`[github-sync] ${repo}#${number}: ${res.warning}`);
+    return res;
+  }
+  const count = db.replaceIssueDependencies(repo, number, res.items, nowMs);
+  return { ok: true, degraded: false, count, items: res.items };
+}
+
 export async function syncItemDetails(
   db,
   repo,
   rawItem,
-  { nowMs = Date.now(), execFn = execFileAsync } = {}
+  { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false } = {}
 ) {
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
@@ -242,7 +397,12 @@ export async function syncItemDetails(
     nowMs
   );
 
-  return { item: saved, events: allEvents, signals };
+  let dependencySync = null;
+  if (syncDependencies && kind === 'issue') {
+    dependencySync = await syncIssueDependencies(db, repo, number, { nowMs, execFn });
+  }
+
+  return { item: saved, events: allEvents, signals, ...(dependencySync ? { dependencySync } : {}) };
 }
 
 export async function syncRepo(
@@ -370,6 +530,41 @@ export async function syncRepo(
       await Promise.all(workers);
     }
 
+    let dependencyWarning = '';
+    if (!skipDetails) {
+      const openIssueNumbers = remoteItems
+        .filter((raw) => raw && !(raw.pull_request || raw.kind === 'pr'))
+        .map((raw) => Number(raw.number))
+        .filter((num) => Number.isInteger(num) && num > 0);
+      if (openIssueNumbers.length > 0) {
+        let depIdx = 0;
+        let stopFeatureUnsupported = false;
+        let depSuccessCount = 0;
+        const depWorkers = Array.from({ length: Math.min(8, openIssueNumbers.length) }, async () => {
+          while (depIdx < openIssueNumbers.length && !stopFeatureUnsupported) {
+            const num = openIssueNumbers[depIdx++];
+            const depRes = await syncIssueDependencies(db, repo, num, { nowMs, execFn });
+            if (depRes.ok) {
+              depSuccessCount++;
+            } else {
+              if (!dependencyWarning) {
+                dependencyWarning = depRes.warning || '';
+              }
+              if (depRes.featureUnsupported) {
+                stopFeatureUnsupported = true;
+              }
+            }
+          }
+        });
+        await Promise.all(depWorkers);
+        if (dependencyWarning) {
+          updateRepoDependencyWarning(db, repo, dependencyWarning, nowMs);
+        } else if (depSuccessCount > 0) {
+          updateRepoDependencyWarning(db, repo, '', nowMs);
+        }
+      }
+    }
+
     // Reconcile items that were open locally only when complete open set was retrieved
     if (reachedEnd) {
       const localOpen = db.listRepoItems({ repo, state: 'open', limit: 600 });
@@ -407,6 +602,7 @@ export async function syncRepo(
       notModified: false,
       syncedCount: remoteItems.length,
       detailFetched,
+      ...(dependencyWarning ? { dependencyWarning } : {}),
     };
   } catch (err) {
     const errMsg = String(err?.stderr || err?.message || err || 'GitHub sync failed').trim();
@@ -432,7 +628,20 @@ export async function syncSingleTask(
 ) {
   const { stdout } = await runGh([`api`, `/repos/${repo}/issues/${Number(number)}`], { execFn });
   const raw = JSON.parse(stdout);
-  return syncItemDetails(db, repo, raw, { nowMs, execFn });
+  const res = await syncItemDetails(db, repo, raw, {
+    nowMs,
+    execFn,
+    syncDependencies: true,
+  });
+  if (res.dependencySync) {
+    updateRepoDependencyWarning(
+      db,
+      repo,
+      res.dependencySync.ok ? '' : res.dependencySync.warning || '',
+      nowMs
+    );
+  }
+  return res;
 }
 
 export async function postGitHubComment(repo, number, body, { execFn = execFileAsync } = {}) {

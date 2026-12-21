@@ -7,6 +7,7 @@ import {
   normalizeConversationId,
   normalizeRepoSlug,
 } from '../config.mjs';
+import { evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../dag.mjs';
 import { checkGhAuth } from '../github-sync.mjs';
 import {
   HOST_CAPABILITY_ENUMS,
@@ -290,6 +291,18 @@ export async function opStatus(
   const tasks = configuredRepos.size
     ? db.listRepoItems({ repo: canonicalRepo, limit: 250 })
     : [];
+  const dag = configuredRepos.size
+    ? evaluateRepoDagFromDb(db, canonicalRepo, tasks)
+    : { summary: { readyCount: 0, blockedCount: 0, cycleCount: 0, cycles: [], blockedTasks: [], cycleTasks: [] } };
+  const depWarningsStore = typeof db.getKv === 'function' ? db.getKv('repo_dependency_warnings', {}) : {};
+  const depWarningEntry = depWarningsStore && typeof depWarningsStore === 'object'
+    ? depWarningsStore[canonicalRepo]
+    : null;
+  const dependencySummary = {
+    ...dag.summary,
+    strictPriorityBarrier: resolveStrictPriorityBarrier(cfg, matchedRepos[0] || null),
+    ...(depWarningEntry?.warning ? { warning: depWarningEntry.warning } : {}),
+  };
   const dispatchLogsForAgents = configuredRepos.size
     ? db.listDispatchLogs({ repo: canonicalRepo, limit: 120 })
     : [];
@@ -324,6 +337,7 @@ export async function opStatus(
     }
   }
   const agentStateRes = buildAgentStatesForRepo({
+    db,
     cfg,
     repo: canonicalRepo,
     subscriptions: matchedSubs,
@@ -366,5 +380,6 @@ export async function opStatus(
     syncState,
     agentStates: agentStateRes.agents,
     syncSummary: agentStateRes.syncSummary,
+    dependencySummary,
   };
 }

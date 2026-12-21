@@ -23,8 +23,10 @@ import {
   getRepoItem,
   getRepoSyncState,
   listGithubProjectMirrors,
+  listIssueDependencies,
   listRepoEvents,
   listRepoItems,
+  replaceIssueDependencies,
   upsertGithubProjectMirror,
   upsertRepoEvents,
   upsertRepoItem,
@@ -402,6 +404,8 @@ export class DispatchDb {
       this.conn.prepare('DELETE FROM repos_sync_state WHERE repo = ?').run(slug);
       const itemsRes = this.conn.prepare('DELETE FROM repo_items WHERE repo = ?').run(slug);
       const eventsRes = this.conn.prepare('DELETE FROM repo_events WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM issue_dependencies WHERE repo = ?').run(slug);
+      this.conn.prepare('DELETE FROM github_project_mirrors WHERE repo = ?').run(slug);
       this.conn.prepare('DELETE FROM subscription_items WHERE repo = ?').run(slug);
       this.conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
       const occRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
@@ -682,6 +686,15 @@ export class DispatchDb {
 
   upsertGithubProjectMirror(entry = {}, nowMs = Date.now()) {
     return upsertGithubProjectMirror(this.conn, entry, nowMs);
+  }
+
+  // ---------- Issue Dependencies ----------
+  replaceIssueDependencies(repo, issueNumber, blockers = [], nowMs = Date.now()) {
+    return replaceIssueDependencies(this.conn, repo, issueNumber, blockers, nowMs);
+  }
+
+  listIssueDependencies({ repo = '', issueNumber = null } = {}) {
+    return listIssueDependencies(this.conn, { repo, issueNumber });
   }
 }
 

@@ -803,6 +803,8 @@ export function RoleStationsView({
         isBestOf2={matched?.is_best_of_2}
         hasWinner={matched?.has_winner}
         queuedBusy={pt.queuedBusy}
+        dependencyState={pt.dependencyState ?? matched?.dependencyState}
+        blockedByOpen={pt.blockedByOpen ?? matched?.blockedByOpen}
         onInspect={() => inspectByNumber(pt.number)}
         onOpenExternalUrl={onOpenExternalUrl}
       />
@@ -1097,6 +1099,8 @@ export function RoleStationsView({
                 activeLeases={t.active_leases}
                 isBestOf2={t.is_best_of_2}
                 hasWinner={t.has_winner}
+                dependencyState={t.dependencyState}
+                blockedByOpen={t.blockedByOpen}
                 compact
                 onInspect={() => onInspectTask(t)}
                 onOpenExternalUrl={onOpenExternalUrl}

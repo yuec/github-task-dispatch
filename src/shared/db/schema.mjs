@@ -287,6 +287,23 @@ export const BASELINE_SCHEMA_SQL = `
   );
   CREATE INDEX IF NOT EXISTS idx_github_project_mirrors_repo
     ON github_project_mirrors (repo, project_id, updated_at);
+
+  CREATE TABLE IF NOT EXISTS issue_dependencies (
+    repo TEXT NOT NULL,
+    issue_number INTEGER NOT NULL,
+    blocked_by_repo TEXT NOT NULL,
+    blocked_by_number INTEGER NOT NULL,
+    blocked_by_state TEXT DEFAULT 'open',
+    blocked_by_stage TEXT DEFAULT '',
+    blocked_by_title TEXT DEFAULT '',
+    blocked_by_html_url TEXT DEFAULT '',
+    synced_at INTEGER DEFAULT 0,
+    PRIMARY KEY (repo, issue_number, blocked_by_repo, blocked_by_number)
+  );
+  CREATE INDEX IF NOT EXISTS idx_issue_dependencies_lookup
+    ON issue_dependencies (repo, issue_number);
+  CREATE INDEX IF NOT EXISTS idx_issue_dependencies_blocker
+    ON issue_dependencies (blocked_by_repo, blocked_by_number);
 `;
 
 export function initBaselineSchema(conn) {

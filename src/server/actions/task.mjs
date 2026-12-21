@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
+import { attachDependencyStateToTasks } from '../../shared/dag.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../../shared/github-sync.mjs';
 import { performManualTrigger } from '../../shared/operations.mjs';
@@ -24,7 +25,8 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
         await syncSingleTask(db, slug, num);
       }
       db.clearUnreadForItem(slug, num);
-      const item = db.getRepoItem(slug, num);
+      const rawItem = db.getRepoItem(slug, num);
+      const item = rawItem ? attachDependencyStateToTasks(db, [rawItem])[0] : null;
       const events = db.listRepoEvents(slug, num);
       const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 30 });
       return jsonToolResponse({ item, events, dispatchLogs: logs });
@@ -152,14 +154,15 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       } catch (err) {
         syncWarning = String(err?.message || err || 'Sync after comment failed');
       }
-      const item = db.getRepoItem(slug, num);
-      const events = db.listRepoEvents(slug, num);
+      const rawPostItem = db.getRepoItem(slug, num);
+      const item = rawPostItem ? attachDependencyStateToTasks(db, [rawPostItem])[0] : null;
+      const postEvents = db.listRepoEvents(slug, num);
       const latestCfg = loadConfig();
       return jsonToolResponse({
         posted: true,
         commentId: comment.id,
         item,
-        events,
+        events: postEvents,
         syncWarning,
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
       });

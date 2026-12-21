@@ -185,6 +185,9 @@ export function normalizeRepoConfig(raw = {}) {
     enabled: raw.enabled !== false,
     factoryConfigPath: String(raw.factoryConfigPath || 'factory/config.json').trim(),
     allowSelfWakeMarkers: raw.allowSelfWakeMarkers !== false,
+    ...(typeof raw.strictPriorityBarrier === 'boolean'
+      ? { strictPriorityBarrier: raw.strictPriorityBarrier }
+      : {}),
     githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
@@ -240,6 +243,7 @@ export function createDefaultConfig() {
   return {
     version: 1,
     dispatchEnabled: false,
+    strictPriorityBarrier: false,
     pollIntervalSec: 30,
     channelPollIntervalSec: 3,
     defaultModel: 'inherit',
@@ -295,6 +299,7 @@ export function normalizeConfig(raw = {}) {
   return {
     version: 1,
     dispatchEnabled: Boolean(raw.dispatchEnabled ?? base.dispatchEnabled),
+    strictPriorityBarrier: Boolean(raw.strictPriorityBarrier ?? base.strictPriorityBarrier),
     pollIntervalSec: Math.max(10, Math.min(3600, Number(raw.pollIntervalSec ?? base.pollIntervalSec))),
     channelPollIntervalSec,
     defaultModel: String(raw.defaultModel || base.defaultModel).trim() || 'inherit',

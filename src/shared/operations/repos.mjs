@@ -353,6 +353,9 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
         {
           ...currentCfg,
           ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
+          ...(args.strictPriorityBarrier !== undefined
+            ? { strictPriorityBarrier: Boolean(args.strictPriorityBarrier) }
+            : {}),
           ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
           ...(args.channelPollIntervalSec !== undefined
             ? { channelPollIntervalSec: args.channelPollIntervalSec }
@@ -373,6 +376,7 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
   );
   return {
     dispatchEnabled: saved.dispatchEnabled,
+    strictPriorityBarrier: saved.strictPriorityBarrier,
     pollIntervalSec: saved.pollIntervalSec,
     channelPollIntervalSec: saved.channelPollIntervalSec,
     defaultModel: saved.defaultModel,

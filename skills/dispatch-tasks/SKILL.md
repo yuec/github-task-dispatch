@@ -7,12 +7,16 @@ description: List, inspect, preview, manually dispatch, comment on, or release G
 
 Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` to operate on cached and live GitHub Issues/PRs, Factory v3 stages, and Worker pool slots:
 
-- `task list` (`$GTD task list [--repo <owner/repo>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--query <q>] [--limit <n>]`) - Query cached GitHub Issues & PRs ordered by priority (`P0`-`P3`) and stage.
-- `task read` (`$GTD task read --repo <owner/repo> --number <n> [--refresh]`) - Read full Issue/PR body, labels, active `factory:lease` locks, human overrides, complete timeline, and dispatch logs. Pass `--refresh` before acting on a dispatched task.
+- `task list` (`$GTD task list [--repo <owner/repo>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--query <q>] [--limit <n>]`) - Query cached GitHub Issues & PRs ordered by priority (`P0`-`P3`) and stage, including readonly `dependencyState` (`ready` / `blocked` / `cycle`) and `blockedByOpen`.
+- `task read` (`$GTD task read --repo <owner/repo> --number <n> [--refresh]`) - Read full Issue/PR body, labels, active `factory:lease` locks, human overrides, readonly `dependencyState` / `blockedByOpen`, complete timeline, and dispatch logs. Pass `--refresh` before acting on a dispatched task.
 - `task trigger` (`$GTD task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]`) - Preview (`--dry-run`) or manually trigger dispatch to verify target window, model fallback chain, and rendered prompt.
 - `task reply` (`$GTD task reply --repo <owner/repo> --number <n> (--body "..." | --body-file <path> | --stdin) [--dry-run]`) - Post a comment on an Issue or PR. Preview first with `--dry-run`; never post autonomously unless the role SOP explicitly authorizes it or the user confirms.
 - `task release-slot` (`$GTD task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]`) - Release stale local Worker occupancy slots when a Worker finishes early, aborts, or gets stuck.
-- `sync` (`$GTD sync [--repo <owner/repo>] [--force-full] [--evaluate-only]`) - Pull fresh GitHub state immediately for one or all repositories and optionally evaluate dispatch rules.
+- `sync` (`$GTD sync [--repo <owner/repo>] [--force-full] [--evaluate-only]`) - Pull fresh GitHub state (including native `blocked_by` dependencies) immediately for one or all repositories and optionally evaluate dispatch rules.
+
+## DAG Dependencies & Ready Queue
+
+- When splitting or ordering tasks, prefer GitHub native `blocked_by` (`gh issue edit <N> --add-blocked-by <M>`) instead of custom body comments, and label unambiguous ready slices directly with `stage:work` so the DAG Ready Queue auto-dispatches them once all upstream blockers are closed or marked `stage:done`.
 
 ## Single-Repo Context Boundary
 

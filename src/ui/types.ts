@@ -252,12 +252,14 @@ export interface RepoConfig {
   enabled: boolean;
   factoryConfigPath: string;
   allowSelfWakeMarkers: boolean;
+  strictPriorityBarrier?: boolean;
   githubProject?: RepoGithubProjectConfig;
 }
 
 export interface DispatcherConfig {
   version: number;
   dispatchEnabled: boolean;
+  strictPriorityBarrier?: boolean;
   pollIntervalSec: number;
   channelPollIntervalSec?: number;
   defaultModel: string;
@@ -286,6 +288,17 @@ export interface LeaseRecord {
   status?: string;
 }
 
+export type DependencyState = 'ready' | 'blocked' | 'cycle';
+
+export interface BlockedByRef {
+  repo?: string;
+  number: number;
+  title?: string;
+  state?: string;
+  stage?: string;
+  htmlUrl?: string;
+}
+
 export interface TaskItem {
   repo: string;
   number: number;
@@ -306,6 +319,9 @@ export interface TaskItem {
   has_winner: boolean;
   has_human_override: boolean;
   active_leases: Record<string, LeaseRecord>;
+  dependencyState?: DependencyState;
+  blockedByOpen?: BlockedByRef[];
+  cyclePeers?: number[];
   updated_at_iso: string;
   updated_at_ms: number;
 }
@@ -568,6 +584,9 @@ export interface AgentActiveTask {
   conversationRunState?: string;
   lastActiveAt?: number;
   inactiveSinceAt?: number;
+  dependencyState?: DependencyState;
+  blockedByOpen?: BlockedByRef[];
+  cyclePeers?: number[];
   progress: TaskPipelineProgress;
 }
 
@@ -581,6 +600,9 @@ export interface AgentPendingTask {
   priorityRank: number;
   queuedBusy: boolean;
   updatedAtMs: number;
+  dependencyState?: DependencyState;
+  blockedByOpen?: BlockedByRef[];
+  cyclePeers?: number[];
   progress: TaskPipelineProgress;
 }
 

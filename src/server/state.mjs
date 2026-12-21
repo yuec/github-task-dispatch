@@ -6,6 +6,7 @@ import {
   getSafeSlackAppFactorySummary,
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
+import { attachDependencyStateToTasks } from '../shared/dag.mjs';
 import {
   buildChannelRuntimeSnapshot,
   buildHostInfo,
@@ -167,9 +168,10 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const sidecar = sidecarWatch.health(db, cfg, getSidecarHealth(db, { cfg }));
     const auth = db.getKv('gh_auth_cache', null) || { ok: false, login: '', error: '' };
     const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
-    const tasks = configuredRepos.size
+    const rawTasks = configuredRepos.size
       ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
       : [];
+    const tasks = attachDependencyStateToTasks(db, rawTasks);
     const occupancies = configuredRepos.size
       ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
       : [];
@@ -233,6 +235,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       livenessObservations ?? (db ? db.getKv('lease_liveness_observations', {}) : {}) ?? {};
     for (const r of cfg.repos || []) {
       const res = buildAgentStatesForRepo({
+        db,
         cfg,
         repo: r.repo,
         subscriptions: cfg.subscriptions || [],
