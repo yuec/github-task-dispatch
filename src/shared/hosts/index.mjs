@@ -31,6 +31,14 @@ export {
   validateExternalHttpUrl,
 } from './cli-runtime.mjs';
 export {
+  DEFAULT_PLUGIN_DIR_NAME,
+  PROTECTED_HOST_HOME_SEGMENTS,
+  PROTECTED_HOST_SUBPATHS,
+  isManagedHostPluginDataDir,
+  isSafeHostDataDir,
+  normalizeHostDataPath,
+} from './data-dir-guard.mjs';
+export {
   acquireManagedSidecarLock,
   computeBackoffDelayMs,
   ensureManagedSidecarRunning,

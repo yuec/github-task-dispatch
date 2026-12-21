@@ -1009,6 +1009,245 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
   }
 });
 
+test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, protected home, and dynamic /hosts/<otherId> dirs', async () => {
+  const hosts = await import('../src/shared/hosts/index.mjs');
+  const registryMod = await import('../src/shared/hosts/registry.mjs');
+
+  const home = makeTempDir('gtd-matrix-home-');
+  try {
+    const adapters = [
+      hosts.antigravityAdapter,
+      hosts.codexAdapter,
+      hosts.deepseekHarnessAdapter,
+      hosts.opencodeAdapter,
+    ];
+
+    const defaultDirs = Object.fromEntries(
+      adapters.map((adapter) => [adapter.id, adapter.resolveDataDir({ homeDir: home })])
+    );
+
+    const compatDirs = {
+      antigravity: [
+        path.join(home, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'config', 'plugin-data', 'github-task-dispatch'),
+        path.join(home, 'custom', 'github-task-dispatch'),
+        path.join(home, '.gemini-backup', 'github-task-dispatch'),
+        path.join(home, 'my-hosts', 'github-task-dispatch'),
+      ],
+      codex: [
+        path.join(home, '.github-task-dispatch', 'hosts', 'codex'),
+        path.join(home, 'github-task-dispatch-codex'),
+      ],
+      'deepseek-harness': [
+        path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
+        path.join(home, 'github-task-dispatch-deepseek-harness'),
+      ],
+      opencode: [
+        path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
+        path.join(home, 'github-task-dispatch-opencode'),
+      ],
+    };
+
+    const alwaysProtectedPaths = [
+      path.join(home, '.codex'),
+      path.join(home, '.codex', 'github-task-dispatch'),
+      path.join(home, '.codex', 'hosts', 'codex'),
+      path.join(home, '.codex', 'hosts', 'opencode'),
+      path.join(home, '.dsh'),
+      path.join(home, '.dsh', 'github-task-dispatch'),
+      path.join(home, '.dsh', 'hosts', 'deepseek-harness'),
+      path.join(home, '.opencode', 'github-task-dispatch'),
+      path.join(home, '.config', 'opencode', 'github-task-dispatch'),
+      path.join(home, '.config', 'opencode', 'hosts', 'opencode'),
+      path.join(home, '.local', 'share', 'opencode', 'github-task-dispatch'),
+      path.join(home, '.local', 'share', 'opencode', 'hosts', 'opencode'),
+    ];
+
+    const invalidInputs = [
+      '',
+      '   ',
+      '.',
+      '..',
+      '/',
+      null,
+      undefined,
+      123,
+      {},
+      '/tmp/github-task-dispatch\0evil',
+      '/tmp/github-task-dispatch\n',
+    ];
+
+    // 4x4 cross-host matrix + getDataDir PLUGIN_DATA guard
+    for (const adapter of adapters) {
+      // Accepts own default and compatible directories
+      assert.equal(
+        adapter.isOwnPluginDataDir(defaultDirs[adapter.id]),
+        true,
+        `${adapter.id} must accept its own default data dir`
+      );
+      for (const ownDir of compatDirs[adapter.id]) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(ownDir),
+          true,
+          `${adapter.id} must accept compatible dir: ${ownDir}`
+        );
+      }
+
+      // Rejects invalid / empty / control-char inputs
+      for (const badInput of invalidInputs) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(badInput),
+          false,
+          `${adapter.id} must reject invalid input: ${String(badInput)}`
+        );
+        assert.equal(
+          hosts.isSafeHostDataDir(adapter.id, badInput),
+          false,
+          `isSafeHostDataDir(${adapter.id}) must reject invalid input: ${String(badInput)}`
+        );
+      }
+
+      // Rejects protected home/config dirs (.codex, .dsh, .opencode, .config/opencode, .local/share/opencode)
+      for (const protectedPath of alwaysProtectedPaths) {
+        assert.equal(
+          adapter.isOwnPluginDataDir(protectedPath),
+          false,
+          `${adapter.id} must reject protected path: ${protectedPath}`
+        );
+        assert.equal(
+          hosts.isSafeHostDataDir(adapter.id, protectedPath),
+          false,
+          `isSafeHostDataDir(${adapter.id}) must reject protected path: ${protectedPath}`
+        );
+      }
+
+      // Rejects .gemini for all non-Antigravity hosts, and rejects foreign /hosts/<otherId> even inside .gemini
+      const geminiPaths = [
+        path.join(home, '.gemini'),
+        path.join(home, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'config', 'plugin-data', 'github-task-dispatch'),
+        path.join(home, '.gemini', 'hosts', adapter.id),
+      ];
+      if (adapter.id !== 'antigravity') {
+        for (const gp of geminiPaths) {
+          assert.equal(
+            adapter.isOwnPluginDataDir(gp),
+            false,
+            `${adapter.id} must reject .gemini path: ${gp}`
+          );
+          assert.equal(
+            hosts.isSafeHostDataDir(adapter.id, gp),
+            false,
+            `isSafeHostDataDir(${adapter.id}) must reject .gemini path: ${gp}`
+          );
+        }
+      } else {
+        assert.equal(adapter.isOwnPluginDataDir(path.join(home, '.gemini')), false);
+        assert.equal(
+          adapter.isOwnPluginDataDir(path.join(home, '.gemini', 'hosts', 'codex')),
+          false,
+          'antigravity must reject .gemini/hosts/codex'
+        );
+      }
+
+      // Rejects all other 3 hosts' default, compat, and nested /hosts/<otherId> dirs
+      for (const other of adapters) {
+        if (other.id === adapter.id) continue;
+        const foreignCandidates = [
+          defaultDirs[other.id],
+          ...compatDirs[other.id],
+          path.join(home, '.github-task-dispatch', 'hosts', other.id, 'github-task-dispatch'),
+          path.join(home, '.github-task-dispatch', 'hosts', adapter.id, '..', other.id),
+        ];
+        for (const foreignDir of foreignCandidates) {
+          assert.equal(
+            adapter.isOwnPluginDataDir(foreignDir),
+            false,
+            `${adapter.id} must reject ${other.id} dir: ${foreignDir}`
+          );
+          assert.equal(
+            getDataDir({
+              homeDir: home,
+              env: { GTD_HOST_ID: adapter.id, PLUGIN_DATA: foreignDir },
+            }),
+            defaultDirs[adapter.id],
+            `getDataDir(${adapter.id}) must ignore foreign PLUGIN_DATA from ${other.id}: ${foreignDir}`
+          );
+        }
+      }
+    }
+
+    // Dynamic / simulated host adapter: automatically rejects unknown /hosts/<otherId> without editing blacklists
+    const isolatedRegistry = new registryMod.HostAdapterRegistry();
+    for (const adapter of adapters) {
+      isolatedRegistry.register(adapter);
+    }
+    const simAdapter = makeFakeAdapter({
+      id: 'sim-host',
+      resolveDataDir: ({ homeDir }) => path.join(homeDir, '.github-task-dispatch', 'hosts', 'sim-host'),
+      isOwnPluginDataDir: (candidatePath, pluginDirName) =>
+        hosts.isManagedHostPluginDataDir('sim-host', candidatePath, {
+          pluginDirName,
+          registry: isolatedRegistry,
+        }),
+    });
+    isolatedRegistry.register(simAdapter);
+
+    const simDefaultDir = simAdapter.resolveDataDir({ homeDir: home });
+    const unknownFutureDir = path.join(home, '.github-task-dispatch', 'hosts', 'future-host');
+    assert.equal(simAdapter.isOwnPluginDataDir(simDefaultDir), true);
+    assert.equal(simAdapter.isOwnPluginDataDir(unknownFutureDir), false);
+
+    for (const adapter of adapters) {
+      assert.equal(
+        adapter.isOwnPluginDataDir(simDefaultDir),
+        false,
+        `${adapter.id} must automatically reject /hosts/sim-host`
+      );
+      assert.equal(
+        adapter.isOwnPluginDataDir(path.join(simDefaultDir, 'github-task-dispatch')),
+        false,
+        `${adapter.id} must automatically reject /hosts/sim-host/github-task-dispatch`
+      );
+      assert.equal(
+        adapter.isOwnPluginDataDir(unknownFutureDir),
+        false,
+        `${adapter.id} must automatically reject unknown /hosts/future-host`
+      );
+      assert.equal(
+        hosts.isSafeHostDataDir(adapter.id, path.join(home, 'github-task-dispatch-sim-host'), {
+          registry: isolatedRegistry,
+        }),
+        false,
+        `isSafeHostDataDir(${adapter.id}) must reject registered sim-host compat dir`
+      );
+      assert.equal(
+        simAdapter.isOwnPluginDataDir(defaultDirs[adapter.id]),
+        false,
+        `sim-host must reject ${adapter.id} default dir`
+      );
+    }
+
+    // Static guard: all 4 built-in adapters delegate to data-dir-guard.mjs without inline blacklists
+    for (const adapterFile of [
+      'antigravity-adapter.mjs',
+      'codex-adapter.mjs',
+      'deepseek-harness-adapter.mjs',
+      'opencode-adapter.mjs',
+    ]) {
+      const src = fs.readFileSync(
+        path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', adapterFile),
+        'utf8'
+      );
+      assert.match(src, /data-dir-guard\.mjs/, `${adapterFile} must delegate to data-dir-guard.mjs`);
+      assert.equal(src.includes('.codex'), false, `${adapterFile} must not hardcode .codex blacklist`);
+      assert.equal(src.includes('.dsh'), false, `${adapterFile} must not hardcode .dsh blacklist`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 5. dispatcher.mjs delegation & pull-only degradation
 // ---------------------------------------------------------------------------

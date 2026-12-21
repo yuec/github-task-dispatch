@@ -6,8 +6,11 @@ import {
   extractSessionIdFromOutput,
   resolveBinary,
 } from '../cli-runtime.mjs';
-
-const DEFAULT_PLUGIN_DIR_NAME = 'github-task-dispatch';
+import {
+  DEFAULT_PLUGIN_DIR_NAME,
+  isSafeHostDataDir,
+  normalizeHostDataPath,
+} from '../data-dir-guard.mjs';
 
 function hasExistingData(dir) {
   return (
@@ -43,9 +46,15 @@ export const antigravityAdapter = Object.freeze({
   },
 
   isOwnPluginDataDir(candidatePath, pluginDirName = DEFAULT_PLUGIN_DIR_NAME) {
-    const trimmed = String(candidatePath || '').trim();
-    if (!trimmed) return false;
-    return path.basename(path.resolve(trimmed)).toLowerCase() === pluginDirName;
+    if (!isSafeHostDataDir('antigravity', candidatePath, { pluginDirName })) {
+      return false;
+    }
+    const cleanPluginDir =
+      typeof pluginDirName === 'string' && pluginDirName.trim()
+        ? pluginDirName.trim().toLowerCase()
+        : DEFAULT_PLUGIN_DIR_NAME;
+    const parsed = normalizeHostDataPath(candidatePath);
+    return Boolean(parsed && parsed.basename === cleanPluginDir);
   },
 
   getRuntimeStatus({ homeDir = os.homedir(), env = process.env } = {}) {

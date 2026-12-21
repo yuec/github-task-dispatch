@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { resolveBinary } from '../cli-runtime.mjs';
+import { DEFAULT_PLUGIN_DIR_NAME, isManagedHostPluginDataDir } from '../data-dir-guard.mjs';
 
 const DEFAULT_HOST_DATA_SUBDIR = path.join('.github-task-dispatch', 'hosts', 'deepseek-harness');
 const DEFAULT_CLI_COMMAND = 'node ~/.github-task-dispatch/installs/deepseek-harness/bin/dispatch.mjs';
@@ -25,33 +26,8 @@ export const deepseekHarnessAdapter = Object.freeze({
     return path.join(homeDir, DEFAULT_HOST_DATA_SUBDIR);
   },
 
-  isOwnPluginDataDir(candidatePath) {
-    const trimmed = String(candidatePath || '').trim();
-    if (!trimmed) return false;
-
-    const resolved = path.resolve(trimmed);
-    const normalized = resolved.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    // Never accept Antigravity (.gemini), Codex (.codex), DeepSeek Harness home (.dsh),
-    // or other hosts' data directories.
-    if (
-      normalized.includes('/.gemini/') ||
-      normalized.endsWith('/.gemini') ||
-      normalized.includes('/.codex/') ||
-      normalized.endsWith('/.codex') ||
-      normalized.includes('/.dsh/') ||
-      normalized.endsWith('/.dsh') ||
-      normalized.includes('/hosts/opencode/') ||
-      normalized.endsWith('/hosts/opencode') ||
-      normalized.includes('/hosts/codex/') ||
-      normalized.endsWith('/hosts/codex')
-    ) {
-      return false;
-    }
-
-    return (
-      normalized.endsWith('/hosts/deepseek-harness') ||
-      path.basename(resolved).toLowerCase() === 'github-task-dispatch-deepseek-harness'
-    );
+  isOwnPluginDataDir(candidatePath, pluginDirName = DEFAULT_PLUGIN_DIR_NAME) {
+    return isManagedHostPluginDataDir('deepseek-harness', candidatePath, { pluginDirName });
   },
 
   getRuntimeStatus({ env = process.env } = {}) {
