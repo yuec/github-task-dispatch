@@ -1182,6 +1182,65 @@ test('Codex plugin lifecycle stops the last managed Sidecar and starts a clean p
   }
 });
 
+test('Codex plugin lifecycle releases startup lock on early exit and reclaims dead-owner startup locks on reload', async () => {
+  const home = makeTempDir('gtd-codex-lock-release-');
+  const dataDir = path.join(home, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ dispatchEnabled: true, notifyDesktop: false }));
+  const gh = writeStubExecutable(home, 'gh', '#!/bin/sh\necho \'{"login":"octocat"}\'\n');
+  const serverPath = path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs');
+  const connect = () => startMcpStdioClient({
+    serverPath,
+    dataDir,
+    extraEnv: {
+      HOME: home,
+      GTD_HOST_ID: 'codex',
+      GTD_NO_SIDECAR_AUTOSTART: '0',
+      GITHUB_TASK_DISPATCH_GH_BIN: gh,
+    },
+  });
+  const lock = path.join(dataDir, 'sidecar.lock');
+  const pid = () => fs.existsSync(lock) && JSON.parse(fs.readFileSync(lock, 'utf8')).pid;
+  let first = null;
+  let second = null;
+  try {
+    // Close immediately when sidecar.lock appears (while startManagedSidecar may still be polling for heartbeat).
+    first = connect();
+    await first.init();
+    const firstPid = await waitForCondition(() => isPidAlive(pid()) && pid(), { intervalMs: 10, label: 'early-close first sidecar' });
+    await first.close();
+    await waitForCondition(() => !isPidAlive(firstPid), { label: 'early-close first sidecar stop' });
+
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    try {
+      const locks = db.conn.prepare("SELECT lock_key FROM distributed_locks WHERE lock_key = 'codex-sidecar-start'").all();
+      assert.equal(locks.length, 0, 'SIGTERM shutdown must release codex-sidecar-start lock');
+      // Verify releaseDeadOwnerLock guards live PIDs and non-PID owners, and reclaims dead PIDs.
+      assert.equal(db.tryAcquireLock('k-live', `${process.pid}:live`, 30_000), true);
+      assert.equal(db.releaseDeadOwnerLock('k-live', isPidAlive), false);
+      assert.equal(db.tryAcquireLock('k-plain', 'external-holder', 30_000), true);
+      assert.equal(db.releaseDeadOwnerLock('k-plain', isPidAlive), false);
+      assert.equal(db.tryAcquireLock('codex-sidecar-start', '99999999:dead-owner', 30_000), true);
+    } finally {
+      db.close();
+    }
+
+    second = connect();
+    await second.init();
+    const secondPid = await waitForCondition(() => isPidAlive(pid()) && pid(), { label: 'reload after early close and dead-owner lock' });
+    assert.notEqual(secondPid, firstPid);
+  } finally {
+    await second?.close();
+    await first?.close();
+    const owner = pid();
+    if (isPidAlive(owner)) {
+      process.kill(owner, 'SIGTERM');
+      await waitForCondition(() => !isPidAlive(owner), { label: 'Codex lock release cleanup' });
+    }
+    cleanupTempDir(home);
+  }
+});
+
 test('Codex supervises only with dispatch enabled and reacts to a live toggle', async () => {
   const home = makeTempDir('gtd-codex-toggle-');
   const dataDir = path.join(home, 'data');

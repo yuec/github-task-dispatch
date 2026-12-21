@@ -13,6 +13,7 @@ import {
   getKv,
   hasLiveActivePaneOwner,
   registerActivePaneOwner,
+  releaseDeadOwnerLock,
   releaseLock,
   setKv,
   tryAcquireLock,
@@ -165,6 +166,10 @@ export class DispatchDb {
 
   releaseLock(lockKey, ownerId) {
     return releaseLock(this.conn, lockKey, ownerId);
+  }
+
+  releaseDeadOwnerLock(lockKey, isPidAliveFn) {
+    return releaseDeadOwnerLock(this.conn, lockKey, isPidAliveFn);
   }
 
   // ---------- Active Pane Ownership ----------

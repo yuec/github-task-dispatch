@@ -27,23 +27,30 @@ export function watchManagedSidecar(host, start) {
   const attemptKey = `${host.id}_sidecar_attempt`;
   const lockKey = `${host.id}-sidecar-start`;
   let pending = false;
+  let closed = false;
+  let activeLockOwner = '';
   let lastFailure = 0;
   let timer;
 
   async function check() {
-    if (!enabled || pending) return;
+    if (!enabled || pending || closed) return;
     pending = true;
     try {
       const dir = getDataDir();
       const alive = () => isProcessAlive(readSidecarLockMetadata(path.join(dir, 'sidecar.lock'))?.pid);
       if (alive() || isSidecarPaused(dir) || !loadConfig().dispatchEnabled) return;
       const db = getSharedDb();
-      const owner = randomUUID();
-      if (!db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS)) return;
+      const owner = `${process.pid}:${randomUUID()}`;
+      let acquired = db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS);
+      if (!acquired && db.releaseDeadOwnerLock?.(lockKey, isProcessAlive)) {
+        acquired = db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS);
+      }
+      if (!acquired) return;
+      activeLockOwner = owner;
       try {
         const now = Date.now();
         const prev = db.getKv(attemptKey);
-        if (alive() || isSidecarPaused(dir) || !loadConfig().dispatchEnabled) return;
+        if (closed || alive() || isSidecarPaused(dir) || !loadConfig().dispatchEnabled) return;
         if (prev && now >= prev.at && now < prev.retryAt) return;
         // A quick crash after a valid first heartbeat still counts toward backoff.
         const failures = prev && now >= prev.at && now - prev.at < 60_000 ? prev.failures + 1 : 0;
@@ -51,6 +58,7 @@ export function watchManagedSidecar(host, start) {
         db.setKv(attemptKey, { at: now, failures, retryAt: now + delay });
         await start(db);
       } finally {
+        if (activeLockOwner === owner) activeLockOwner = '';
         db.releaseLock(lockKey, owner);
       }
     } catch (err) {
@@ -80,7 +88,7 @@ export function watchManagedSidecar(host, start) {
   }
 
   function begin() {
-    if (!enabled || timer) return;
+    if (!enabled || closed || timer) return;
     void check();
     timer = setInterval(check, CHECK_MS);
     timer.unref();
@@ -88,11 +96,28 @@ export function watchManagedSidecar(host, start) {
 
   function resetBackoff() {
     try {
-      getSharedDb().setKv(attemptKey, null);
+      const db = getSharedDb();
+      db.setKv(attemptKey, null);
+      db.releaseDeadOwnerLock?.(lockKey, isProcessAlive);
     } catch {
       // A fresh plugin process can still start once the shared database opens.
     }
   }
 
-  return { begin, check, health, resetBackoff, close: () => clearInterval(timer) };
+  function close() {
+    closed = true;
+    clearInterval(timer);
+    timer = undefined;
+    if (activeLockOwner) {
+      const ownerToRelease = activeLockOwner;
+      activeLockOwner = '';
+      try {
+        getSharedDb().releaseLock(lockKey, ownerToRelease);
+      } catch {
+        // Best-effort cleanup during shutdown; lock TTL remains as fallback.
+      }
+    }
+  }
+
+  return { begin, check, health, resetBackoff, close };
 }

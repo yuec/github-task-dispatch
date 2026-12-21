@@ -73,6 +73,38 @@ export function releaseLock(conn, lockKey, ownerId) {
     .run(key, owner);
 }
 
+/**
+ * Release a distributed lock only when its ownerId carries a `<pid>:` prefix whose process has exited.
+ */
+export function releaseDeadOwnerLock(conn, lockKey, isPidAliveFn) {
+  const key = String(lockKey || '').trim();
+  if (!key || typeof isPidAliveFn !== 'function') return false;
+
+  conn.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = conn
+      .prepare('SELECT owner_id FROM distributed_locks WHERE lock_key = ?')
+      .get(key);
+    const match = /^(\d+):/.exec(String(existing?.owner_id || ''));
+    if (!match || isPidAliveFn(Number(match[1]))) {
+      conn.exec('ROLLBACK');
+      return false;
+    }
+    const res = conn
+      .prepare('DELETE FROM distributed_locks WHERE lock_key = ? AND owner_id = ?')
+      .run(key, existing.owner_id);
+    conn.exec('COMMIT');
+    return res.changes > 0;
+  } catch (err) {
+    try {
+      conn.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
 // ---------- Active Pane Ownership ----------
 export function registerActivePaneOwner(conn, repo, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
   if (!repo || !paneId) return;
