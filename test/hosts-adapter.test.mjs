@@ -2149,21 +2149,27 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     assert.equal(forbiddenRe.test(content), false, `${path.relative(PROJECT_ROOT, file)} must not import business modules`);
   }
 
-  const mcpSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs'), 'utf8');
-  assert.equal(
-    /from\s+['"][^'"]*antigravity\.mjs['"]/.test(mcpSrc),
-    false,
-    'mcp-server.mjs must not import src/shared/antigravity.mjs directly'
-  );
+  const serverDir = path.join(PROJECT_ROOT, 'src', 'server');
+  const serverFiles = walk(serverDir);
+  const mcpSrc = fs.readFileSync(path.join(serverDir, 'mcp-server.mjs'), 'utf8');
+  for (const file of serverFiles) {
+    const src = fs.readFileSync(file, 'utf8');
+    assert.equal(
+      /from\s+['"][^'"]*antigravity\.mjs['"]/.test(src),
+      false,
+      `${path.relative(PROJECT_ROOT, file)} must not import src/shared/antigravity.mjs directly`
+    );
+  }
   assert.equal(
     /from\s+['"]\.\/codex-sidecar\.mjs['"]/.test(mcpSrc),
     false,
     'mcp-server.mjs must import ./managed-sidecar.mjs instead of ./codex-sidecar.mjs'
   );
-  const zRecordCalls = Array.from(mcpSrc.matchAll(/z\.record\(/g)).map((m) =>
-    mcpSrc.slice(m.index, m.index + 40)
-  );
-  assert.ok(zRecordCalls.length >= 5, `Expected at least 5 z.record calls in mcp-server.mjs, got ${zRecordCalls.length}`);
+  const zRecordCalls = serverFiles.flatMap((file) => {
+    const src = fs.readFileSync(file, 'utf8');
+    return Array.from(src.matchAll(/z\.record\(/g)).map((m) => src.slice(m.index, m.index + 40));
+  });
+  assert.ok(zRecordCalls.length >= 5, `Expected at least 5 z.record calls in src/server, got ${zRecordCalls.length}`);
   for (const call of zRecordCalls) {
     assert.match(call, /^z\.record\(z\.string\(\),\s*z\./, `z.record must use two-argument form: ${call}`);
   }

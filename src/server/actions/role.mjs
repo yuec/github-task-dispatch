@@ -1,0 +1,297 @@
+import { z } from 'zod';
+import { drainChannelInbox } from '../../shared/channels/index.mjs';
+import {
+  bindConversation,
+  loadConfig,
+  normalizeRepoSlug,
+  removeSubscription,
+  saveConfig,
+  upsertSubscription,
+  withConfigLock,
+} from '../../shared/config.mjs';
+import { getSharedDb } from '../../shared/db.mjs';
+import { applyRepoPreset } from '../../shared/factory-init.mjs';
+import { listRepoLabels } from '../../shared/github-sync.mjs';
+import {
+  ensureSubscriptionLabelsSynced,
+  opFactoryLabelWorkflowTemplate,
+  opSyncLabels,
+  setConversationRepoBinding,
+} from '../../shared/operations.mjs';
+import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
+
+export function registerRoleActions(registerUiAction, { stateRuntime }) {
+  registerUiAction(
+    'ui_apply_preset',
+    {
+      title: 'UI Apply Role Preset',
+      description: 'App-only role preset template applier.',
+      inputSchema: {
+        repo: z.string(),
+        preset: z.enum(['simple', 'factory-v3']),
+        replaceExisting: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      const slug = normalizeRepoSlug(args.repo);
+      const authLogin = await resolveAuthLogin(db);
+      const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, { extra });
+      const { res, prevSubIds } = await withConfigLock(async () => {
+        const currentCfg = loadConfig();
+        const oldSubIds = (currentCfg.subscriptions || [])
+          .filter((s) => s.repo === slug)
+          .map((s) => s.id);
+        const applied = applyRepoPreset(currentCfg, {
+          repo: args.repo,
+          preset: args.preset,
+          localPath,
+          authLogin,
+          replaceExisting: Boolean(args.replaceExisting),
+        });
+        return { res: applied, prevSubIds: oldSubIds };
+      });
+      if (args.replaceExisting) {
+        for (const oldSubId of prevSubIds) {
+          db.deleteSubscriptionData(oldSubId);
+        }
+      }
+      const latestCfg = loadConfig();
+      return jsonToolResponse({
+        presetResult: {
+          preset: res.preset,
+          repo: res.repo,
+          subscriptions: res.subscriptions,
+        },
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_save_subscription',
+    {
+      title: 'UI Save Subscription',
+      description: 'App-only subscription upsert with optional additive label sync.',
+      inputSchema: {
+        subscription: z.record(z.string(), z.any()),
+        syncMissingLabels: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const { saved, subscription } = await withConfigLock(async () => {
+        const cfg = loadConfig();
+        const { config: nextCfg, subscription: nextSub } = upsertSubscription(cfg, args.subscription, {
+          ensureUniqueId: !args.subscription?.id,
+        });
+        return { saved: saveConfig(nextCfg), subscription: nextSub };
+      });
+      let labelSyncResult = null;
+      let labelSyncWarning = '';
+      if (args?.syncMissingLabels !== false && subscription?.repo) {
+        try {
+          const res = await ensureSubscriptionLabelsSynced(subscription.repo, subscription);
+          if (!res?.skipped) {
+            labelSyncResult = res;
+          }
+        } catch (err) {
+          labelSyncWarning = String(err?.stderr || err?.message || err || '自动补齐 GitHub 标签失败').trim();
+        }
+      }
+      return jsonToolResponse({
+        subscription,
+        labelSyncResult,
+        labelSyncWarning,
+        state: await stateRuntime.buildStateForCall(db, saved, extra),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_list_repo_labels',
+    {
+      title: 'UI List Repository Labels',
+      description: 'App-only repository GitHub labels fetcher for rule autocomplete.',
+      inputSchema: { repo: z.string() },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const slug = normalizeRepoSlug(args.repo);
+      if (!slug) {
+        throw new Error(`Invalid repository slug: ${args.repo}`);
+      }
+      try {
+        const labels = await listRepoLabels(slug);
+        return jsonToolResponse({ repo: slug, labels, error: '' });
+      } catch (err) {
+        return jsonToolResponse({
+          repo: slug,
+          labels: [],
+          error: String(err?.stderr || err?.message || err || '获取仓库标签失败').trim(),
+        });
+      }
+    }
+  );
+
+  registerUiAction(
+    'ui_sync_repo_labels',
+    {
+      title: 'UI Sync Repository Missing Labels',
+      description: 'App-only additive sync for missing workflow and role labels.',
+      inputSchema: {
+        repo: z.string(),
+        labels: z.array(z.string()).optional(),
+        includeStandard: z.boolean().optional(),
+        dryRun: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      const labelSyncResult = await opSyncLabels(db, cfg, {
+        repo: args.repo,
+        labels: args.labels || [],
+        includeStandard: Boolean(args.includeStandard),
+        dryRun: Boolean(args.dryRun),
+      });
+      const latestCfg = loadConfig();
+      return jsonToolResponse({
+        labelSyncResult,
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_get_label_workflow_template',
+    {
+      title: 'UI Get Label Sync Workflow Template',
+      description: 'App-only generator for optional GitHub Actions additive label-sync YAML.',
+      inputSchema: { repo: z.string().optional() },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const cfg = loadConfig();
+      const slug = args?.repo ? normalizeRepoSlug(args.repo) : '';
+      const repoEntry = slug ? (cfg.repos || []).find((r) => r.repo === slug) : null;
+      return jsonToolResponse(
+        opFactoryLabelWorkflowTemplate({
+          factoryConfigPath: repoEntry?.factoryConfigPath || 'factory/config.json',
+        })
+      );
+    }
+  );
+
+  registerUiAction(
+    'ui_delete_subscription',
+    {
+      title: 'UI Delete Subscription',
+      description: 'App-only subscription delete.',
+      inputSchema: { subscriptionId: z.string() },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const { saved, removed } = await withConfigLock(async () => {
+        const cfg = loadConfig();
+        const res = removeSubscription(cfg, args.subscriptionId);
+        return {
+          saved: res.removed ? saveConfig(res.config) : cfg,
+          removed: res.removed,
+        };
+      });
+      if (removed) {
+        db.deleteSubscriptionData(args.subscriptionId);
+      }
+      return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
+    }
+  );
+
+  registerUiAction(
+    'ui_bind_conversation',
+    {
+      title: 'UI Bind Conversation',
+      description: 'App-only window binding or ephemeral mode switch helper.',
+      inputSchema: {
+        subscriptionId: z.string(),
+        memberId: z.string().optional(),
+        conversationId: z.string().optional(),
+        windowMode: z.enum(['bound', 'ephemeral']).optional(),
+        model: z.string().optional(),
+        fallbackModels: z.array(z.string()).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
+      const workspaceContext = await stateRuntime.detectWorkspaceContext(db, {
+        extra,
+        conversationId: callerConvId,
+        allowGlobalFallback: false,
+      });
+      const windowMode = args?.windowMode || '';
+      const convId =
+        windowMode === 'ephemeral'
+          ? ''
+          : stateRuntime.extractCallConversationId(extra, args.conversationId) ||
+            (!args?.conversationId ? callerConvId : '');
+      if (windowMode !== 'ephemeral' && !convId) {
+        throw new Error('No conversationId available to bind');
+      }
+      const { saved, res } = await withConfigLock(async () => {
+        const cfg = loadConfig();
+        const bound = bindConversation(cfg, {
+          subscriptionId: args.subscriptionId,
+          memberId: args.memberId || '',
+          conversationId: convId,
+          windowMode,
+          model: args.model,
+          fallbackModels: args.fallbackModels,
+        });
+        return { saved: saveConfig(bound.config), res: bound };
+      });
+      const boundAt = Date.now();
+      db.setKv(
+        'last_bind_event',
+        {
+          subscriptionId: res.subscription.id,
+          memberId: res.member?.memberId || '',
+          conversationId: convId,
+          windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
+          boundAt,
+        },
+        boundAt
+      );
+      if (windowMode !== 'ephemeral' && convId) {
+        setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs: boundAt });
+        if (!args?.conversationId) {
+          db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
+        }
+      }
+      if (
+        saved.dispatchEnabled === true &&
+        res.subscription.role === 'control' &&
+        (windowMode === 'ephemeral' || Boolean(convId))
+      ) {
+        await drainChannelInbox(db, saved, { subscriptionId: res.subscription.id }).catch(() => {});
+      }
+      const latestCfg = loadConfig();
+      const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+      return jsonToolResponse({
+        boundConversationId: convId,
+        displaced: res.displaced || [],
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
+          currentConversationId: callerConvId,
+          workspaceContext,
+          conversationTitles,
+        }),
+      });
+    }
+  );
+}
