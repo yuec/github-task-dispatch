@@ -19,17 +19,25 @@ import {
   evaluateRepoDagFromDb,
   resolveStrictPriorityBarrier,
 } from './dag.mjs';
-import { extractItemSignals, parseLeaseRecords } from './factory-protocol.mjs';
+import { extractItemSignals, normalizeLabels, parseLeaseRecords } from './factory-protocol.mjs';
 import {
   normalizeScopedGithubAuthError,
   resolveScopedGithubAccountStrict,
 } from './github-accounts.mjs';
 import { syncRepoGithubProject } from './github-projects.mjs';
-import { checkGhAuth, getGhAuthCacheEntry, postGitHubComment, syncRepo } from './github-sync.mjs';
+import {
+  checkGhAuth,
+  getGhAuthCacheEntry,
+  postGitHubComment,
+  syncRepo,
+  updateGithubItemLabels,
+} from './github-sync.mjs';
 import {
   enforceGithubIdentityAudit,
   GITHUB_IDENTITY_MISMATCH_KV,
+  markItemBlockedLocally,
   recordGithubIdentityMismatches,
+  STAGE_LABELS_TO_CLEAR_ON_BLOCK,
 } from './identity-audit.mjs';
 import {
   claimAndVerifyLeaseWithReadback,
@@ -48,6 +56,8 @@ import {
   getPriorityRank,
   matchesAssigneeRule,
   matchesLabelCompoundRule,
+  recordReworkCircuitBreak,
+  resetReworkCounter,
   sortCandidatesByPriority,
 } from './rule-engine.mjs';
 
@@ -1163,6 +1173,213 @@ async function handleClaimLeaseIdentityMismatch(
   return blockNum;
 }
 
+async function handleReworkCircuitBreak(
+  db,
+  cfg,
+  subs,
+  {
+    repoConfig,
+    sub,
+    item,
+    signals,
+    transition,
+    allRepoItems = [],
+    itemsByNumber = null,
+    signalsByNumber = new Map(),
+    nowMs = Date.now(),
+    execFn = null,
+    notifyFn = null,
+    fetchFn,
+    secretsPath = '',
+    circuitBreaks = [],
+    circuitBreakEscalations = [],
+  } = {}
+) {
+  const repo = item.repo;
+  const num = Number(item.number);
+  const unit = String(sub.unit || sub.role || 'Worker').trim();
+
+  db.releaseOccupancy({ subscriptionId: sub.id, repo, number: num });
+  db.upsertSubscriptionItem(
+    sub.id,
+    repo,
+    num,
+    {
+      pending_dispatch: 0,
+      last_dispatch_action: 'rework_limit_exceeded',
+      increment_unread: 1,
+    },
+    nowMs
+  );
+  db.supersedeLeaseWatchdog({ repo, number: num, subscriptionId: sub.id }, nowMs);
+
+  const { claimed } = recordReworkCircuitBreak(db, sub, item, transition, nowMs);
+  if (!claimed) {
+    return null;
+  }
+
+  let scopedAccount = null;
+  let accountResolveError = '';
+  try {
+    scopedAccount = resolveScopedGithubAccountStrict(cfg, {
+      repo: repoConfig,
+      subscription: sub,
+    });
+  } catch (err) {
+    accountResolveError = String(err?.message || err || 'scoped github account resolution failed').trim();
+    console.warn(
+      `[rework-circuit-breaker] failed to resolve scoped GitHub account for ${repo}#${num} (${sub.id}):`,
+      accountResolveError
+    );
+  }
+
+  const ghOpts = {
+    cfg,
+    secretsPath,
+    ...(scopedAccount?.id ? { accountId: scopedAccount.id } : {}),
+    ...(execFn ? { execFn } : {}),
+  };
+
+  let labelUpdateOk = false;
+  let labelUpdateError = accountResolveError;
+  if (!accountResolveError) {
+    try {
+      await updateGithubItemLabels(repo, num, {
+        addLabels: ['stage:blocked'],
+        removeLabels: STAGE_LABELS_TO_CLEAR_ON_BLOCK,
+        ...ghOpts,
+      });
+      labelUpdateOk = true;
+    } catch (err) {
+      labelUpdateError = String(err?.message || err || 'gh label update failed').trim();
+      console.warn(
+        `[rework-circuit-breaker] failed to add stage:blocked label on ${repo}#${num} (${sub.id}):`,
+        labelUpdateError
+      );
+    }
+  }
+
+  const { savedItem, updatedSignals } = markItemBlockedLocally(db, item, signals, nowMs);
+  if (itemsByNumber instanceof Map) {
+    itemsByNumber.set(num, savedItem);
+  }
+  const idx = allRepoItems.findIndex((it) => Number(it.number) === num);
+  if (idx >= 0) {
+    allRepoItems[idx] = savedItem;
+  }
+  signalsByNumber.set(num, updatedSignals);
+
+  if (labelUpdateOk) {
+    db.setLabelEpoch(
+      sub.id,
+      repo,
+      num,
+      'circuit_break_blocked',
+      { isActive: true, epoch: transition.epoch },
+      nowMs
+    );
+  }
+
+  const kindLabel = item.kind === 'pr' ? 'PR' : 'Issue';
+  const alertTitle = `[返工熔断告警] ${repo} #${num}`;
+  const alertLines = [
+    `[返工熔断告警] ${kindLabel} ${repo} #${num} 已触发 maxRework 硬熔断`,
+    `标题: ${item.title || `#${num}`}`,
+    `角色/订阅: ${unit} (${sub.id})`,
+    `原因: rework_limit_exceeded（返工 ${transition.reworkCount} 次 > 上限 ${transition.maxRework} 次, epoch=e${transition.epoch}），已停止自动派发并${labelUpdateOk ? '标记 stage:blocked' : '在本地标记阻塞（远端标签同步失败，请人工检查）'}。`,
+    `恢复说明: 请人工定位根因并处理后，执行 "task release-slot --repo ${repo} --number ${num} --reset-rework"（或移除 stage:blocked 并切回目标 stage 标签）以重新入队。`,
+  ];
+  if (labelUpdateError) {
+    alertLines.push(`标签告警: ${labelUpdateError}`);
+  }
+  if (item.html_url) {
+    alertLines.push(`链接: ${item.html_url}`);
+  }
+  const alertText = alertLines.join('\n');
+
+  let commentPosted = false;
+  let commentError = '';
+  if (!accountResolveError) {
+    const commentBody = [
+      `【Factory 熔断器】${unit} 返工轮次达到上限（\`reworkCount=${transition.reworkCount} > maxRework=${transition.maxRework}\`, \`epoch=e${transition.epoch}\`），已触发 \`rework_limit_exceeded\` 硬熔断并转入 \`stage:blocked\`，等待人工介入。`,
+      '',
+      '- **触发事件**: `' + transition.eventKey + '`',
+      '- **恢复步骤**: 请先核查历次 `rc:*` 归因标签或需求拆分粒度并解决阻塞；处理完毕后执行 `task release-slot --repo ' + repo + ' --number ' + num + ' --reset-rework`（或移除 `stage:blocked` 并切换回目标 `stage:*` 标签）即可恢复自动调度。',
+      ...(labelUpdateError ? [`- **标签同步告警**: \`${labelUpdateError}\``] : []),
+    ].join('\n');
+    try {
+      await postGitHubComment(repo, num, commentBody, ghOpts);
+      commentPosted = true;
+    } catch (err) {
+      commentError = String(err?.message || err || 'gh comment failed').trim();
+      console.warn(
+        `[rework-circuit-breaker] failed to post circuit-break comment on ${repo}#${num} (${sub.id}):`,
+        commentError
+      );
+    }
+  }
+
+  db.updateDispatchStatus(
+    transition.eventKey,
+    'circuit_broken',
+    {
+      detail: labelUpdateError
+        ? `返工熔断 (${transition.reworkCount}/${transition.maxRework}); stage:blocked 远端补打失败: ${labelUpdateError}`
+        : `返工熔断 (${transition.reworkCount}/${transition.maxRework}); 已补打 stage:blocked`,
+      nextRetryAt: 0,
+      promptPreview: alertText,
+    },
+    nowMs
+  );
+
+  const alertEntry = await emitControlDependencyAlert(db, cfg, subs, {
+    repo,
+    kind: 'rework_limit_exceeded',
+    alertKey: `rework:${sub.id}:${repo}#${num}:e${transition.epoch}`,
+    anchorItem: savedItem,
+    alertTitle,
+    alertText,
+    nowMs,
+    execFn,
+    notifyFn,
+    fetchFn,
+    secretsPath,
+    extra: {
+      number: num,
+      subscriptionId: sub.id,
+      unit,
+      epoch: transition.epoch,
+      reworkCount: transition.reworkCount,
+      maxRework: transition.maxRework,
+      eventKey: transition.eventKey,
+      labelUpdateOk,
+      ...(labelUpdateError ? { labelUpdateError } : {}),
+      commentPosted,
+      ...(commentError ? { commentError } : {}),
+    },
+  });
+  circuitBreakEscalations.push(alertEntry);
+
+  const resultEntry = {
+    subscriptionId: sub.id,
+    repo,
+    number: num,
+    unit,
+    epoch: transition.epoch,
+    reworkCount: transition.reworkCount,
+    maxRework: transition.maxRework,
+    reason: transition.reason,
+    eventKey: transition.eventKey,
+    status: 'circuit_broken',
+    labelUpdateOk,
+    ...(labelUpdateError ? { labelUpdateError } : {}),
+    commentPosted,
+    ...(commentError ? { commentError } : {}),
+  };
+  circuitBreaks.push(resultEntry);
+  return resultEntry;
+}
+
 /**
  * Process all subscriptions for one repo against synced Layer 1 items/events,
  * returning dispatch results. Works identically in daemon ticks and unit/integration tests.
@@ -1194,6 +1411,7 @@ export async function evaluateAndDispatchRepo(
       escalations: [],
       progressUpdates: [],
       watchdog: [],
+      circuitBreaks: [],
       dependencyAlerts: [],
       deferredByDependency: [],
       deferredByPriorityBarrier: [],
@@ -1311,6 +1529,8 @@ export async function evaluateAndDispatchRepo(
   const dispatched = [];
   const candidates = [];
   const watchdogTasks = [];
+  const circuitBreaks = [];
+  const circuitBreakEscalations = [];
 
   for (const subForEval of subsForEval) {
     const sub = subForEval;
@@ -1327,9 +1547,41 @@ export async function evaluateAndDispatchRepo(
     for (const item of allRepoItems) {
       const events = eventsByNumber.get(item.number) || [];
       const signals = signalsByNumber.get(item.number) || {};
+      const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
+      const cbBlocked = db.getLabelEpoch(sub.id, repo, item.number, 'circuit_break_blocked');
+      if (Boolean(cbBlocked?.is_active) && !itemLabels.has('stage:blocked')) {
+        resetReworkCounter(db, {
+          subscriptionId: sub.id,
+          repo,
+          number: item.number,
+          nowMs,
+        });
+      }
+
       const transition = evaluateLabelTransition(db, subForEval, item, nowMs, {
         commitEnter: false,
       });
+
+      if (transition.circuitBroken) {
+        await handleReworkCircuitBreak(db, cfg, subsForEval, {
+          repoConfig,
+          sub: subForEval,
+          item,
+          signals,
+          transition,
+          allRepoItems,
+          itemsByNumber,
+          signalsByNumber,
+          nowMs,
+          execFn,
+          notifyFn,
+          fetchFn,
+          secretsPath,
+          circuitBreaks,
+          circuitBreakEscalations,
+        });
+        continue;
+      }
 
       if (transition.exited || item.state !== 'open') {
         // Task left stage or closed: free worker occupancy immediately!
@@ -1337,6 +1589,13 @@ export async function evaluateAndDispatchRepo(
         db.upsertSubscriptionItem(sub.id, repo, item.number, { pending_dispatch: 0 }, nowMs);
         db.supersedeLeaseWatchdog({ repo, number: item.number, subscriptionId: sub.id }, nowMs);
         continue;
+      }
+
+      if (transition.active && transition.eventKey) {
+        const currentEpochLog = db.getDispatchByEventKey(transition.eventKey);
+        if (currentEpochLog?.status === 'circuit_broken') {
+          continue;
+        }
       }
 
       if (transition.triggered) {
@@ -1438,8 +1697,15 @@ export async function evaluateAndDispatchRepo(
         });
         if (memberLogin) selfLogins.add(memberLogin);
       }
+      const reworkBaseRow = db.getLabelEpoch(
+        subForEval.id,
+        repo,
+        item.number,
+        'stage_rule_rework_base'
+      );
       const evTriggers = evaluateEventTriggers(subForEval, item, events, {
         selfLogin: Array.from(selfLogins),
+        minCreatedAtMs: Number(reworkBaseRow?.last_transition_at || 0),
       });
       for (const trig of evTriggers) {
         if (db.hasProcessedDispatchForPrefix(trig.eventKey)) {
@@ -1811,6 +2077,7 @@ export async function evaluateAndDispatchRepo(
   const combinedEscalations = [
     ...escalations,
     ...watchdogEscalations,
+    ...circuitBreakEscalations,
     ...dependencyAlerts,
     ...identityAlerts,
   ];
@@ -1831,6 +2098,7 @@ export async function evaluateAndDispatchRepo(
     escalations: combinedEscalations,
     progressUpdates,
     watchdog: watchdogResults,
+    circuitBreaks,
     dependencySummary: dag.summary,
     dependencyAlerts,
     identityMismatches: identityAudit.mismatches,

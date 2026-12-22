@@ -7,6 +7,7 @@ import { postGitHubComment, syncRepo, syncSingleTask } from '../github-sync.mjs'
 import { runTickOnce } from '../orchestrator.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { selectDispatchTargets } from '../pool-scheduler.mjs';
+import { resetReworkCounter } from '../rule-engine.mjs';
 
 function loadConfigBestEffort(configPath = '') {
   try {
@@ -161,7 +162,16 @@ export async function opTriggerTask(
 
 export function opReleaseSlot(
   db,
-  { repo = '', number, subscriptionId = '', memberId = '', slot = '' } = {}
+  {
+    repo = '',
+    number,
+    subscriptionId = '',
+    memberId = '',
+    slot = '',
+    resetRework = false,
+    cfg = null,
+    nowMs = Date.now(),
+  } = {}
 ) {
   const rawRepo = String(repo || '').trim();
   const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
@@ -184,7 +194,88 @@ export function opReleaseSlot(
     memberId: cleanMember,
     slot: cleanSlot,
   });
+  if (resetRework) {
+    const resetRes = opResetRework(db, cfg, {
+      repo: slug,
+      number,
+      subscriptionId: cleanSub,
+      nowMs,
+    });
+    return {
+      ok: true,
+      released,
+      resetRework: true,
+      repo: resetRes.repo,
+      number: resetRes.number,
+      resetSubscriptions: resetRes.resetSubscriptions,
+    };
+  }
   return { released };
+}
+
+export function opResetRework(
+  db,
+  cfg,
+  { repo = '', number, subscriptionId = '', nowMs = Date.now() } = {}
+) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!slug || !Number.isInteger(num) || num <= 0) {
+    throw new Error('Valid --repo and --number are required');
+  }
+  const cleanSub = String(subscriptionId || '').trim();
+  const targetSubIds = new Set();
+  if (cleanSub) {
+    targetSubIds.add(cleanSub);
+  } else {
+    for (const s of cfg?.subscriptions || []) {
+      if (s && s.repo === slug && String(s.role || '').toLowerCase() !== 'control') {
+        targetSubIds.add(s.id);
+      }
+    }
+    const rows = db?.conn
+      ? db.conn
+          .prepare('SELECT DISTINCT subscription_id FROM label_epochs WHERE repo = ? AND number = ?')
+          .all(slug, num)
+      : [];
+    for (const r of rows) {
+      if (r?.subscription_id) {
+        const subObj = (cfg?.subscriptions || []).find((s) => s && s.id === r.subscription_id);
+        if (!subObj || String(subObj.role || '').toLowerCase() !== 'control') {
+          targetSubIds.add(r.subscription_id);
+        }
+      }
+    }
+  }
+
+  const resetSubscriptions = [];
+  for (const subId of targetSubIds) {
+    resetSubscriptions.push(
+      resetReworkCounter(db, {
+        subscriptionId: subId,
+        repo: slug,
+        number: num,
+        nowMs,
+      })
+    );
+    db.upsertSubscriptionItem(
+      subId,
+      slug,
+      num,
+      {
+        pending_dispatch: 0,
+        last_dispatch_action: 'rework_counter_reset',
+      },
+      nowMs
+    );
+  }
+
+  return {
+    ok: true,
+    repo: slug,
+    number: num,
+    resetSubscriptions,
+  };
 }
 
 export async function opReplyTask(

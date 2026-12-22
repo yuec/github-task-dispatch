@@ -499,10 +499,19 @@ function mergeTerritoryRules(rawRole, prevSub) {
       : typeof prevSub?.rules?.claimReadback === 'boolean'
         ? prevSub.rules.claimReadback
         : undefined;
+  const rawMaxRework = rawRules.maxRework ?? rawRole?.maxRework ?? prevSub?.rules?.maxRework;
+  const parsedMaxRework = Number(rawMaxRework);
+  const hasMaxRework =
+    rawMaxRework !== undefined &&
+    rawMaxRework !== null &&
+    rawMaxRework !== '' &&
+    Number.isInteger(parsedMaxRework) &&
+    parsedMaxRework > 0;
   return {
     assignees,
     unassignedOnly,
     ...(typeof claimReadback === 'boolean' ? { claimReadback } : {}),
+    ...(hasMaxRework ? { maxRework: parsedMaxRework } : {}),
   };
 }
 

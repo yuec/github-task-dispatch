@@ -91,6 +91,7 @@ export const DISPATCH_STATUS_META: Record<string, { label: string; variant: Badg
   cooldown: { label: '冷却中', variant: 'secondary' },
   skipped: { label: '已跳过', variant: 'secondary' },
   claim_backoff: { label: '认领退让', variant: 'warning' },
+  circuit_broken: { label: '返工熔断', variant: 'destructive' },
 };
 
 export function getDispatchStatusMeta(status: string): { label: string; variant: BadgeVariant } {

@@ -151,6 +151,13 @@ export function normalizeSubscriptionRules(raw = {}) {
     (k) => k === 'issue' || k === 'pr'
   );
   const bestOf2Slots = normalizeStringArray(raw.bestOf2Slots);
+  const parsedMaxRework = Number(raw.maxRework);
+  const hasMaxRework =
+    raw.maxRework !== undefined &&
+    raw.maxRework !== null &&
+    raw.maxRework !== '' &&
+    Number.isInteger(parsedMaxRework) &&
+    parsedMaxRework > 0;
   return {
     itemKinds: itemKindsRaw.length > 0 ? itemKindsRaw : ['issue'],
     matchAllOpen: Boolean(raw.matchAllOpen),
@@ -166,6 +173,7 @@ export function normalizeSubscriptionRules(raw = {}) {
     assignees: normalizeHandleArray(raw.assignees),
     unassignedOnly: Boolean(raw.unassignedOnly),
     ...(typeof raw.claimReadback === 'boolean' ? { claimReadback: raw.claimReadback } : {}),
+    ...(hasMaxRework ? { maxRework: parsedMaxRework } : {}),
   };
 }
 

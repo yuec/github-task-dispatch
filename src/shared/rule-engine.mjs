@@ -4,6 +4,134 @@ import {
   PRIORITY_ORDER,
 } from './factory-protocol.mjs';
 
+export const DEFAULT_MAX_REWORK = 3;
+export const DEFAULT_MAX_REWORK_ROLES = new Set(['worker', 'judge', 'sensor']);
+
+/**
+ * Resolve effective maxRework limit for a subscription:
+ * - `control` is never circuit-broken by rework count (returns null)
+ * - `subscription.rules?.maxRework` positive integer overrides default
+ * - `worker` / `judge` / `sensor` default to DEFAULT_MAX_REWORK (3)
+ */
+export function resolveSubscriptionMaxRework(subscription) {
+  const role = String(subscription?.role || '').trim().toLowerCase();
+  if (role === 'control') {
+    return null;
+  }
+  const raw = subscription?.rules?.maxRework;
+  if (raw !== undefined && raw !== null && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  if (DEFAULT_MAX_REWORK_ROLES.has(role)) {
+    return DEFAULT_MAX_REWORK;
+  }
+  return null;
+}
+
+/**
+ * Persist circuit-breaker activation in label_epochs (is_active=1) and dispatch_log (status='circuit_broken').
+ * Returns `{ claimed: boolean }` where `claimed` is true on first recording of `eventKey`.
+ */
+export function recordReworkCircuitBreak(
+  db,
+  subscription,
+  item,
+  { epoch, reworkCount, maxRework, eventKey },
+  nowMs = Date.now()
+) {
+  const nextEpoch = Number(epoch || 0);
+  const subId = subscription.id;
+  const repo = item.repo;
+  const number = Number(item.number);
+
+  db.setLabelEpoch(
+    subId,
+    repo,
+    number,
+    'stage_rule',
+    { isActive: true, epoch: nextEpoch },
+    nowMs
+  );
+
+  let claimed = false;
+  if (typeof db.claimDispatchEvent === 'function' && typeof db.updateDispatchStatus === 'function') {
+    const detail = `返工轮次达到上限 (${reworkCount}/${maxRework})，触发 maxRework 硬熔断`;
+    claimed = db.claimDispatchEvent({
+      eventKey,
+      subscriptionId: subId,
+      repo,
+      number,
+      unit: String(subscription.unit || ''),
+      slot: 'default',
+      routeMode: String(subscription.routeMode || ''),
+      ruleReason: 'rework_limit_exceeded',
+      modelRequested: String(subscription.model || 'inherit'),
+      promptPreview: detail,
+      nowMs,
+    });
+    const existing = claimed || (typeof db.getDispatchByEventKey === 'function' && db.getDispatchByEventKey(eventKey));
+    if (existing) {
+      db.updateDispatchStatus(
+        eventKey,
+        'circuit_broken',
+        {
+          detail,
+          nextRetryAt: 0,
+          promptPreview: detail,
+        },
+        nowMs
+      );
+    }
+  }
+
+  return { claimed };
+}
+
+/**
+ * Reset rework baseline for a subscription+item while keeping `stage_rule.epoch` monotonic
+ * so resumed dispatches get fresh `eventKey`s without colliding with prior dispatch_log rows.
+ */
+export function resetReworkCounter(
+  db,
+  { subscriptionId, repo, number, nowMs = Date.now() } = {}
+) {
+  const prev = db.getLabelEpoch(subscriptionId, repo, number, 'stage_rule');
+  const currentEpoch = Number(prev?.epoch || 0);
+  db.setLabelEpoch(
+    subscriptionId,
+    repo,
+    number,
+    'stage_rule',
+    { isActive: false, epoch: currentEpoch },
+    nowMs
+  );
+  db.setLabelEpoch(
+    subscriptionId,
+    repo,
+    number,
+    'stage_rule_rework_base',
+    { isActive: false, epoch: currentEpoch },
+    nowMs
+  );
+  db.setLabelEpoch(
+    subscriptionId,
+    repo,
+    number,
+    'circuit_break_blocked',
+    { isActive: false, epoch: currentEpoch },
+    nowMs
+  );
+  return {
+    subscriptionId,
+    repo,
+    number: Number(number),
+    resetBaselineEpoch: currentEpoch,
+  };
+}
+
 /**
  * Extract deduplicated, lowercase GitHub assignee logins from an item.
  */
@@ -114,7 +242,8 @@ export function matchesLabelCompoundRule(item, rules = {}) {
 
 /**
  * Stateful label epoch evaluation:
- * Handles enter (is_active 0 -> 1, epoch=1), exit (1 -> 0), and rework re-entry (0 -> 1, epoch=2).
+ * Handles enter (is_active 0 -> 1, epoch=1), exit (1 -> 0), rework re-entry (0 -> 1, epoch=2),
+ * and fail-closed maxRework circuit breaker when reworkCount > maxRework.
  */
 export function evaluateLabelTransition(
   db,
@@ -130,6 +259,40 @@ export function evaluateLabelTransition(
 
   if (matches && !prevActive) {
     const nextEpoch = prevEpoch + 1;
+    const baseRow = db.getLabelEpoch(
+      subscription.id,
+      item.repo,
+      item.number,
+      'stage_rule_rework_base'
+    );
+    const baseEpoch = Number(baseRow?.epoch || 0);
+    const effectiveRunEpoch = Math.max(1, nextEpoch - baseEpoch);
+    const reworkCount = Math.max(0, effectiveRunEpoch - 1);
+    const maxRework = resolveSubscriptionMaxRework(subscription);
+    const eventKey = `rule:${subscription.id}:${item.repo}#${item.number}:e${nextEpoch}`;
+
+    if (maxRework !== null && reworkCount > maxRework) {
+      if (commitEnter) {
+        recordReworkCircuitBreak(
+          db,
+          subscription,
+          item,
+          { epoch: nextEpoch, reworkCount, maxRework, eventKey },
+          nowMs
+        );
+      }
+      return {
+        triggered: false,
+        circuitBroken: true,
+        exited: false,
+        epoch: nextEpoch,
+        reworkCount,
+        maxRework,
+        reason: 'rework_limit_exceeded',
+        eventKey,
+      };
+    }
+
     if (commitEnter) {
       db.setLabelEpoch(
         subscription.id,
@@ -142,10 +305,13 @@ export function evaluateLabelTransition(
     }
     return {
       triggered: true,
+      circuitBroken: false,
       exited: false,
       epoch: nextEpoch,
+      reworkCount,
+      maxRework,
       reason: prevEpoch > 0 ? 'stage_reentry' : 'stage_enter',
-      eventKey: `rule:${subscription.id}:${item.repo}#${item.number}:e${nextEpoch}`,
+      eventKey,
     };
   }
 
@@ -160,6 +326,7 @@ export function evaluateLabelTransition(
     );
     return {
       triggered: false,
+      circuitBroken: false,
       exited: true,
       epoch: prevEpoch,
       reason: 'stage_exit',
@@ -169,6 +336,7 @@ export function evaluateLabelTransition(
 
   return {
     triggered: false,
+    circuitBroken: false,
     exited: false,
     epoch: prevEpoch,
     active: matches,
@@ -202,7 +370,7 @@ export function evaluateEventTriggers(
   subscription,
   item,
   events = [],
-  { selfLogin = '' } = {}
+  { selfLogin = '', minCreatedAtMs = 0 } = {}
 ) {
   if (!item || item.state !== 'open') return [];
   const itemKinds = Array.isArray(subscription.rules?.itemKinds) && subscription.rules.itemKinds.length > 0
@@ -233,8 +401,12 @@ export function evaluateEventTriggers(
   const myUnitLower = String(subscription.unit || '').trim().toLowerCase();
 
   const triggers = [];
+  const minCreatedAt = Number(minCreatedAtMs || 0);
 
   for (const ev of events) {
+    if (minCreatedAt > 0 && Number(ev?.created_at_ms || 0) <= minCreatedAt) {
+      continue;
+    }
     const body = String(ev?.body || '');
     if (!body) continue;
     const authorLower = String(ev?.author_login || '').trim().toLowerCase();
