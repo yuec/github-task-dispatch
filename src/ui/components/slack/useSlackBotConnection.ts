@@ -298,6 +298,18 @@ export function useSlackBotConnection(params: UseSlackBotConnectionParams) {
   setErrorRef.current = setError;
 
   const processOAuthPollResult = React.useCallback((scopedStatus: SlackOAuthStatus) => {
+    if (scopedStatus.authKind === 'user') {
+      if (scopedStatus.status === 'succeeded') {
+        showNoticeRef.current(
+          'general',
+          `已授权个人 Slack 身份: ${scopedStatus.displayName || scopedStatus.userId || '个人账号'}`
+        );
+      } else if (scopedStatus.status === 'failed' || scopedStatus.status === 'expired') {
+        setErrorRef.current('general', scopedStatus.error || '个人 Slack 授权未完成，请重试');
+      }
+      return;
+    }
+
     const isScopeUpgrade = Boolean(scopedStatus.existingAccountRecordId);
     const activeArea = resolveActiveFeedbackArea(
       viewRef.current,

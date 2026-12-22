@@ -5,6 +5,7 @@ export const SLACK_APP_FACTORY_LOCK_KEY = 'slack_app_factory_refresh_lock';
 export const SLACK_APP_FACTORY_ERROR_KV = 'slack_app_factory_error';
 export const SLACK_PENDING_APP_PREFIX = 'pending_slack_app:';
 export const SLACK_PENDING_BY_NAME_PREFIX = 'pending_slack_app_name:';
+export const SLACK_USER_AUTH_PREFIX = 'slack_user:';
 
 export const TERMINAL_REFRESH_ERRORS = new Set([
   'invalid_grant',
@@ -121,6 +122,12 @@ export function slackFactoryKeys(teamId) {
     lock: SLACK_APP_FACTORY_LOCK_KEY + suffix,
     error: SLACK_APP_FACTORY_ERROR_KV + suffix,
   };
+}
+
+export function slackUserSecretKey(teamId = '') {
+  const id = slackTeamId(teamId);
+  if (!id) throw new Error('无效的 Slack 工作区 ID');
+  return `${SLACK_USER_AUTH_PREFIX}${id}`;
 }
 
 export function assertTeam(expected, actual) {

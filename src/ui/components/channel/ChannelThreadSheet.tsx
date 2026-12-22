@@ -15,7 +15,9 @@ import type {
   ChannelMessageItem,
   ChannelRuntimeStatus,
   ChannelUserItem,
+  SlackOAuthStatus,
   SlackScopeGap,
+  SlackUserAuthMeta,
 } from '@/types';
 import { getConnectionRecoveryAction } from '@/lib/status';
 import { cn, formatElapsedDuration } from '@/lib/utils';
@@ -35,6 +37,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
+import { useToast } from '@/components/ui/toaster';
 import { ChannelComposer } from './ChannelComposer';
 import { ChannelMessageRow } from './ChannelMessageRow';
 
@@ -61,12 +65,15 @@ export interface ChannelThreadSheetProps {
   selfBotAvatarUrl?: string;
   knownUsers: ChannelUserItem[];
   scopeGap?: SlackScopeGap | null;
+  userAuth?: SlackUserAuthMeta | null;
+  oauthStatus?: SlackOAuthStatus | null;
   taskContext?: ChannelThreadTaskContext | null;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
   onEnsurePreviews: (msgs: ChannelMessageItem[]) => void;
   onOpenTask?: (repo: string, number: number) => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onOpenChannelSettings?: (focus?: SlackDialogFocus) => void;
   onOpenActivity?: () => void;
   onBindSubscription?: (subscriptionId: string) => void;
@@ -93,12 +100,15 @@ export function ChannelThreadSheet({
   selfBotAvatarUrl = '',
   knownUsers: fallbackUsers,
   scopeGap = null,
+  userAuth = null,
+  oauthStatus = null,
   taskContext = null,
   previews,
   onLoadAttachment,
   onPreviewImage,
   onEnsurePreviews,
   onOpenTask,
+  onOpenExternalUrl,
   onOpenChannelSettings,
   onOpenActivity,
   onBindSubscription,
@@ -106,12 +116,14 @@ export function ChannelThreadSheet({
   onChannelHealthSync,
   callUiTool,
 }: ChannelThreadSheetProps) {
+  const { toast } = useToast();
   const { messages, setNewest, earlier } = useMessageHistory({
     subscriptionId: open ? subscriptionId : '', channelId, threadId, limit: 100,
   }, callUiTool);
   const [users, setUsers] = React.useState<ChannelUserItem[]>(fallbackUsers);
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [openingPermalink, setOpeningPermalink] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
   const [prefill, setPrefill] = React.useState<{ text: string; token: number }>({
     text: '',
@@ -287,6 +299,39 @@ export function ChannelThreadSheet({
       }
     : undefined;
 
+  const handleOpenInSlack = async () => {
+    if (!subscriptionId || !channelId || !threadId || openingPermalink) return;
+    setOpeningPermalink(true);
+    try {
+      const res = await callUiTool('ui_channel_get_permalink', {
+        subscriptionId,
+        channelId,
+        messageId: threadId,
+      });
+      if (res?.ok && res?.permalink) {
+        if (onOpenExternalUrl) {
+          await onOpenExternalUrl(String(res.permalink));
+        } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+          window.open(String(res.permalink), '_blank', 'noopener,noreferrer');
+        }
+        return;
+      }
+      toast({
+        variant: 'destructive',
+        title: '无法打开 Slack 线程',
+        description: String(res?.error || '获取 Slack 原生链接失败'),
+      });
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: '无法打开 Slack 线程',
+        description: String(err?.message || '获取 Slack 原生链接失败'),
+      });
+    } finally {
+      setOpeningPermalink(false);
+    }
+  };
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent variant="thread">
@@ -306,6 +351,23 @@ export function ChannelThreadSheet({
               </SheetDescription>
             </div>
             <div className="flex shrink-0 items-center gap-1">
+              {subscriptionId && channelId && threadId && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={openingPermalink}
+                  onClick={() => void handleOpenInSlack()}
+                  title="在 Slack 中打开此线程"
+                >
+                  {openingPermalink ? (
+                    <Spinner className="h-3 w-3" />
+                  ) : (
+                    <ArrowUpRight className="h-3 w-3" />
+                  )}
+                  <span>在 Slack 打开</span>
+                </Button>
+              )}
               {linkedTask && onOpenTask && (
                 <Button
                   type="button"
@@ -470,10 +532,13 @@ export function ChannelThreadSheet({
               knownUsers={users}
               openTasks={[]}
               scopeGap={scopeGap}
+              userAuth={userAuth}
+              oauthStatus={oauthStatus}
               prefillText={prefill.text}
               prefillToken={prefill.token}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
+              onOpenExternalUrl={onOpenExternalUrl}
               onOpenChannelSettings={onOpenChannelSettings}
               onSent={(res) => {
                 if (res?.state && onStateUpdated) onStateUpdated(res.state as AppState);

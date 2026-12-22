@@ -122,9 +122,23 @@ export interface SlackScopeGap {
   uses: string[];
 }
 
+export interface SlackUserAuthMeta {
+  authorized: boolean;
+  userId: string;
+  userName?: string;
+  displayName: string;
+  teamId: string;
+  teamName?: string;
+  scopes: string[];
+  appId?: string;
+  updatedAt?: number;
+}
+
 export interface SlackOAuthStatus {
   status: 'idle' | 'waiting' | 'exchanging' | 'succeeded' | 'failed' | 'expired' | 'cancelled' | string;
+  authKind?: 'bot' | 'user';
   subscriptionId?: string;
+  teamId?: string;
   appId: string;
   botName: string;
   label: string;
@@ -138,6 +152,8 @@ export interface SlackOAuthStatus {
   existingAccountRecordId?: string;
   accountName: string;
   workspaceName: string;
+  userId?: string;
+  displayName?: string;
   expiresAt: number;
   updatedAt: number;
 }
@@ -777,6 +793,9 @@ export interface AppState {
   taskChannelThreads?: TaskChannelThreadItem[];
   channelAppFactory?: {
     slack?: SlackAppFactorySummary;
+  };
+  channelUserAuth?: {
+    slack?: Record<string, SlackUserAuthMeta>;
   };
   channelOAuthStatus?: SlackOAuthStatus | null;
   sidecar: SidecarHealth;

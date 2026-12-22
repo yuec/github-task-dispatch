@@ -16,6 +16,8 @@ export const SLACK_BOT_SCOPES = [
   'assistant:write',
 ];
 
+export const SLACK_USER_SCOPES = ['chat:write', 'files:write'];
+
 export const SLACK_SOCKET_BOT_EVENTS = [
   'message.channels',
   'message.groups',
@@ -48,6 +50,7 @@ export function buildSlackAppManifest({
     ...(cleanRedirect ? { redirect_urls: [cleanRedirect] } : {}),
     scopes: {
       bot: [...SLACK_BOT_SCOPES],
+      user: [...SLACK_USER_SCOPES],
     },
   };
 

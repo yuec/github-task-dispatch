@@ -8,6 +8,7 @@ import type {
   SlackAppFactorySummary,
   SlackOAuthStatus,
   SlackScopeGap,
+  SlackUserAuthMeta,
   SubscriptionConfig,
 } from '@/types';
 
@@ -93,6 +94,7 @@ export interface SlackChannelDialogProps {
   accountAvatars?: Record<string, string>;
   appFactory?: SlackAppFactorySummary | null;
   channelScopeGaps?: Record<string, SlackScopeGap>;
+  channelUserAuth?: Record<string, SlackUserAuthMeta>;
   initialOAuthStatus?: SlackOAuthStatus | null;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;

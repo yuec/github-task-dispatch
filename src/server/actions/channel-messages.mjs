@@ -3,10 +3,12 @@ import {
   MAX_OUTGOING_FILES,
   computeSlackScopeGap,
   decodePanelFiles,
+  deleteChannelSecret,
   fetchSlackAvatarDataUrl,
   getChannelProvider,
   getChannelSecret,
   isAllowedSlackAvatarUrl,
+  isChannelScopedSlackError,
   isSlackAccountUnhealthy,
   lacksFileWriteScope,
   readCachedAvatarDataUrl,
@@ -14,6 +16,8 @@ import {
   readControlChannelHistory,
   relayAssistantChannelReply,
   sendControlChannelMessage,
+  slackTeamId,
+  slackUserSecretKey,
 } from '../../shared/channels/index.mjs';
 import { loadConfig } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
@@ -24,6 +28,26 @@ import {
   safeChannelText,
 } from '../channel-runtime.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
+
+const SHARED_CHANNEL_ERROR_CODES = new Set([
+  'channel_not_found',
+  'is_archived',
+  'channel_not_in_workspace',
+  'missing_channel',
+]);
+const SHARED_CHANNEL_ERROR_MSG_RE =
+  /\b(channel_not_found|is_archived|channel_not_in_workspace|missing_channel)\b|未找到目标 Slack 频道|目标 Slack 频道已归档/i;
+
+function isSharedChannelLevelError(err, slackErrCode = '') {
+  const code = String(slackErrCode || err?.slackError || '')
+    .trim()
+    .toLowerCase();
+  if (code && SHARED_CHANNEL_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const msg = String(err?.message || err || '').trim();
+  return SHARED_CHANNEL_ERROR_MSG_RE.test(msg);
+}
 
 export function registerChannelMessageActions(registerUiAction, { stateRuntime }) {
   registerUiAction(
@@ -347,6 +371,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         conversationId: callerConvId,
         allowGlobalFallback: false,
       });
+      const sendSource = extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent';
       let res;
       try {
         res = await sendControlChannelMessage(db, cfg, {
@@ -360,9 +385,67 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           // Calls from the rendered panel carry the pane identify nonce and are
           // human UI sends. A host assistant invoking this app-only workflow has
           // no pane nonce and must use the shared assistant completion path.
-          source: extra?._gtdIdentifyNonce ? 'ui_sent' : 'agent_sent',
+          source: sendSource,
         });
       } catch (err) {
+        if (sendSource === 'ui_sent') {
+          const slackErrCode = String(err?.slackError || '').trim();
+          const isTerminalUserTokenErr = [
+            'invalid_auth',
+            'token_revoked',
+            'not_authed',
+            'account_inactive',
+          ].includes(slackErrCode);
+          if (err?.needsUserAuth || isTerminalUserTokenErr || slackErrCode === 'missing_scope') {
+            if (isTerminalUserTokenErr) {
+              const acct = (cfg.channelAccounts || []).find(
+                (a) => a.id === sub?.humanChannel?.accountId
+              );
+              const botSecret = sub?.humanChannel?.accountId
+                ? getChannelSecret(sub.humanChannel.accountId)
+                : null;
+              const tid = slackTeamId(acct?.workspaceId || botSecret?.teamId || '');
+              if (tid) {
+                deleteChannelSecret(slackUserSecretKey(tid));
+              }
+            }
+            const latestCfg = loadConfig();
+            return jsonToolResponse({
+              ok: false,
+              needsUserAuth: true,
+              ...(slackErrCode ? { slackError: slackErrCode } : {}),
+              error:
+                slackErrCode === 'missing_scope'
+                  ? '个人 Slack 授权缺少 chat:write 或 files:write 权限，请重新授权个人 Slack 账号'
+                  : err?.needsUserAuth
+                    ? err.message
+                    : '个人 Slack 授权已失效或被撤销，请重新授权个人 Slack 账号',
+              state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+            });
+          }
+          if (isChannelScopedSlackError(err, slackErrCode) && isSharedChannelLevelError(err, slackErrCode)) {
+            const rec = recordLiveSlackError(db, cfg, {
+              sub,
+              channelId: args.channelId || sub?.humanChannel?.channelId || '',
+              err,
+            });
+            const latestCfg = loadConfig();
+            return jsonToolResponse({
+              ok: false,
+              slackError: rec.slackError || slackErrCode,
+              errorScope: 'channel',
+              error: rec.errMsg || err?.message || String(err),
+              state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+            });
+          }
+          const latestCfg = loadConfig();
+          return jsonToolResponse({
+            ok: false,
+            ...(slackErrCode ? { slackError: slackErrCode } : {}),
+            error: err?.message || String(err),
+            state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+          });
+        }
         if (lacksFileWriteScope(files, err)) {
           const latestCfg = loadConfig();
           return jsonToolResponse({
@@ -391,8 +474,17 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         throw err;
       }
 
+      if (res && res.ok === false) {
+        const latestCfg = loadConfig();
+        return jsonToolResponse({
+          ...res,
+          ok: false,
+          state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
+        });
+      }
+
       const acctId = sub?.humanChannel?.accountId || '';
-      if (acctId) {
+      if (acctId && sendSource !== 'ui_sent') {
         const rt = db.getKv('channel_runtime_status', {});
         const chId = res?.channelId || args.channelId || sub?.humanChannel?.channelId || '';
         if (!isSlackAccountUnhealthy(acctId, rt)) {
@@ -504,6 +596,73 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           });
         }
         throw err;
+      }
+    }
+  );
+
+  registerUiAction(
+    'ui_channel_get_permalink',
+    {
+      title: 'UI Get Control Channel Message Permalink',
+      description:
+        'App-only helper to resolve a native Slack permalink URL for a channel thread or message via chat.getPermalink.',
+      inputSchema: {
+        subscriptionId: z.string().min(1),
+        channelId: z.string().optional(),
+        messageId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args) => {
+      const cfg = loadConfig();
+      const sub = (cfg.subscriptions || []).find((s) => s.id === String(args.subscriptionId || '').trim());
+      if (!sub) {
+        return jsonToolResponse({ ok: false, error: `未找到角色订阅：${args.subscriptionId}` });
+      }
+      const ch = sub.humanChannel;
+      if (!ch?.enabled || !ch.provider || !ch.accountId) {
+        return jsonToolResponse({ ok: false, error: `角色「${sub.name}」尚未启用外部沟通渠道` });
+      }
+      const targetChannel = String(args.channelId || ch.channelId || '').trim();
+      const targetMessageId = String(args.messageId || '').trim();
+      const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId) || null;
+      const provider = getChannelProvider(ch.provider);
+      const secret = getChannelSecret(ch.accountId);
+      if (!targetChannel) {
+        return jsonToolResponse({ ok: false, error: '目标频道 ID 为空' });
+      }
+      if (!targetMessageId) {
+        const teamId = slackTeamId(account?.workspaceId || '');
+        if (!teamId) {
+          return jsonToolResponse({ ok: false, error: '缺少线程 ID 或工作区标识，无法生成 Slack 外链' });
+        }
+        return jsonToolResponse({
+          ok: true,
+          channelId: targetChannel,
+          messageId: '',
+          permalink: `https://app.slack.com/client/${encodeURIComponent(teamId)}/${encodeURIComponent(targetChannel)}`,
+        });
+      }
+      if (!provider || typeof provider.getMessagePermalink !== 'function' || !secret?.botToken) {
+        return jsonToolResponse({ ok: false, error: '当前渠道不支持获取原生消息外链或缺少 Bot 凭证' });
+      }
+      try {
+        const res = await provider.getMessagePermalink(secret, {
+          channelId: targetChannel,
+          messageId: targetMessageId,
+        });
+        return jsonToolResponse({
+          ok: true,
+          channelId: res.channelId,
+          messageId: res.messageId,
+          permalink: res.permalink,
+        });
+      } catch (err) {
+        return jsonToolResponse({
+          ok: false,
+          slackError: String(err?.slackError || '').trim(),
+          error: err?.message || String(err),
+        });
       }
     }
   );

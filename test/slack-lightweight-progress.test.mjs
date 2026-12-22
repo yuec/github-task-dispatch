@@ -432,7 +432,7 @@ test('assistant:write status: sets processing once on inbound dispatch, clears o
       subscriptionId: sub.id,
       threadId: '1700000100.000300',
       text: 'DeepSeek 已完成回传',
-      source: 'ui_sent',
+      source: 'agent_sent',
       fetchFn: mockFetch,
       secretsPath: env.secretsPath,
     });

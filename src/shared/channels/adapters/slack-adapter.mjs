@@ -6,16 +6,19 @@ import {
   joinSlackConversation,
   listSlackConversations,
   verifySlackCredentials,
+  verifySlackUserCredentials,
 } from './slack/conversations.mjs';
 import {
   SLACK_APP_LEVEL_SCOPES,
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
+  SLACK_USER_SCOPES,
   buildSlackAppCreateUrl,
   normalizeSlackControlChannelName,
 } from './slack/manifest.mjs';
 import {
   addSlackReaction,
+  getSlackMessagePermalink,
   openSlackSocketConnection,
   removeSlackReaction,
   sendSlackMessage,
@@ -27,10 +30,14 @@ export {
   SLACK_APP_LEVEL_SCOPES,
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
+  SLACK_USER_SCOPES,
   buildSlackAppCreateUrl,
   buildSlackAppManifest,
   normalizeSlackControlChannelName,
 } from './slack/manifest.mjs';
+
+export { getSlackMessagePermalink } from './slack/messaging.mjs';
+export { verifySlackUserCredentials } from './slack/conversations.mjs';
 
 export { compareSlackTs, slackApiCall } from './slack/client.mjs';
 
@@ -83,6 +90,7 @@ export const slackAdapter = {
     createAppUrl: buildSlackAppCreateUrl({ socketMode: false }),
     socketCreateAppUrl: buildSlackAppCreateUrl({ socketMode: true }),
     requiredBotScopes: [...SLACK_BOT_SCOPES],
+    requiredUserScopes: [...SLACK_USER_SCOPES],
     appLevelScopes: [...SLACK_APP_LEVEL_SCOPES],
     socketBotEvents: [...SLACK_SOCKET_BOT_EVENTS],
     steps: [
@@ -98,6 +106,7 @@ export const slackAdapter = {
   },
 
   verifyCredentials: verifySlackCredentials,
+  verifyUserCredentials: verifySlackUserCredentials,
   listConversations: listSlackConversations,
   ensurePrivateChannel: ensureSlackPrivateChannel,
   fetchMessages: fetchSlackMessages,
@@ -105,6 +114,7 @@ export const slackAdapter = {
   joinConversation: joinSlackConversation,
   sendMessage: sendSlackMessage,
   updateMessage: updateSlackMessage,
+  getMessagePermalink: getSlackMessagePermalink,
   setAssistantStatus: setSlackAssistantStatus,
   addReaction: addSlackReaction,
   removeReaction: removeSlackReaction,

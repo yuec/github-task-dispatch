@@ -875,8 +875,18 @@ test('P1-4 & P3-3: ChannelMessagesView surfaces assistant:write info banner with
     const ui = await loadSliceDUiHarness(env.dir);
     const sub = makeSub();
     const acct = makeAccount({
+      workspaceId: 'T_SLICE_D',
       scopes: ['channels:read', 'channels:history', 'chat:write', 'files:read', 'files:write'],
     });
+    const authorizedUserMap = {
+      T_SLICE_D: {
+        authorized: true,
+        userId: 'U_SLICE_D',
+        displayName: 'Alice',
+        teamId: 'T_SLICE_D',
+        scopes: ['chat:write', 'files:write'],
+      },
+    };
     const settingsCalls = [];
 
     // 1. Only assistant:write missing -> lightweight info Alert + 补齐权限 CTA + no duplicate 立即从 Slack 同步 button
@@ -888,6 +898,7 @@ test('P1-4 & P3-3: ChannelMessagesView surfaces assistant:write info banner with
         controlSubscriptionId: sub.id,
         channelAccounts: [acct],
         channelAccountAvatars: {},
+        channelUserAuth: authorizedUserMap,
         channelScopeGaps: {
           [acct.id]: {
             missing: ['assistant:write'],
@@ -933,9 +944,10 @@ test('P1-4 & P3-3: ChannelMessagesView surfaces assistant:write info banner with
       repo: 'acme/app',
       subscriptions: [sub],
       controlSubscriptionId: sub.id,
-      channelAccounts: [acct],
-      channelAccountAvatars: {},
-      channelScopeGaps: {
+        channelAccounts: [acct],
+        channelAccountAvatars: {},
+        channelUserAuth: authorizedUserMap,
+        channelScopeGaps: {
         [acct.id]: {
           missing: ['files:read', 'assistant:write'],
           uses: ['读取消息图片与附件', '显示轻量思考与处理状态'],
@@ -1267,6 +1279,13 @@ test('P1-6(4), P2-8 & P3-3: ChannelComposer handles catch sendError with inline 
         repo: 'acme/app',
         knownUsers: [],
         openTasks,
+        userAuth: {
+          authorized: true,
+          userId: 'U_CTRL_HUMAN',
+          displayName: 'Alice',
+          teamId: 'T_CTRL',
+          scopes: ['chat:write', 'files:write'],
+        },
         callUiTool: async (name, args) => {
           if (name === 'ui_channel_send_message') {
             sendPayloads.push(args);

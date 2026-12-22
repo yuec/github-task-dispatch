@@ -4612,6 +4612,13 @@ test('M5.23: ChannelComposer & ChannelMessagesView surface live Slack send/refre
         repo: 'acme/live',
         knownUsers: [],
         openTasks: [],
+        userAuth: {
+          authorized: true,
+          userId: 'U_LIVE_HUMAN',
+          displayName: 'Alice',
+          teamId: 'T_LIVE',
+          scopes: ['chat:write', 'files:write'],
+        },
         callUiTool: async (name) => {
           if (name === 'ui_channel_send_message') {
             return {

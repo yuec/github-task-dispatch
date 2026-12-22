@@ -79,6 +79,7 @@ export {
   SLACK_BOT_SCOPES,
   SLACK_SOCKET_BOT_EVENTS,
   SLACK_APP_LEVEL_SCOPES,
+  SLACK_USER_SCOPES,
   buildSlackAppCreateUrl,
   buildSlackAppManifest,
   cleanSlackMessageText,
@@ -87,6 +88,7 @@ export {
   extractSlackMentionUserIds,
   fetchSlackBotAvatarUrl,
   formatSlackOutgoingMentions,
+  getSlackMessagePermalink,
   normalizeSlackControlChannelName,
   normalizeSlackMsg,
   normalizeSlackUser,
@@ -95,6 +97,7 @@ export {
   slackAdapter,
   slackApiCall,
   syncSlackWorkspaceUsers,
+  verifySlackUserCredentials,
 } from './adapters/slack-adapter.mjs';
 
 export {
@@ -116,6 +119,7 @@ export {
   SLACK_PENDING_APP_PREFIX,
   SLACK_PENDING_BY_NAME_PREFIX,
   SLACK_SCOPE_USES,
+  SLACK_USER_AUTH_PREFIX,
   TERMINAL_REFRESH_ERRORS,
   addMissingSlackBotScopes,
   buildSlackOAuthAuthorizeUrl,
@@ -128,9 +132,11 @@ export {
   exchangeSlackOAuthCode,
   findDuplicateSlackAccount,
   getSafeSlackAppFactorySummary,
+  getSafeSlackUserAuthSummary,
   listSlackFactoryRefreshTargets,
   slackFactoryKeys,
   slackTeamId,
+  slackUserSecretKey,
   isChannelScopedSlackError,
   isRateLimitSlackError,
   isSlackAccountUnhealthy,

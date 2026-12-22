@@ -14,6 +14,7 @@ import {
   readCachedAvatarDataUrl,
   setChannelSecret,
   slackTeamId,
+  slackUserSecretKey,
   syncSlackWorkspaceUsers,
 } from '../shared/channels/index.mjs';
 import {
@@ -344,9 +345,11 @@ export function getDeskPreview(db, cfg, repo) {
 
 export const slackOAuthManager = createSlackOAuthSessionManager({
   onAuthorized: async ({
+    authKind = 'bot',
     accessToken,
     botUserId,
     installerUserId,
+    authedUser,
     appId,
     clientId,
     clientSecret,
@@ -361,6 +364,64 @@ export const slackOAuthManager = createSlackOAuthSessionManager({
     if (!provider) {
       throw new Error('Slack 渠道适配器未注册');
     }
+
+    if (authKind === 'user') {
+      const userToken = String(authedUser?.accessToken || '').trim();
+      if (!userToken) {
+        throw new Error('Slack OAuth 未返回个人 User Token');
+      }
+      const verifiedUser = await provider.verifyUserCredentials({ userToken });
+      const resolvedTeamId = slackTeamId(verifiedUser.teamId || teamId);
+      if (!resolvedTeamId) {
+        throw new Error('Slack auth.test 未返回工作区 ID');
+      }
+      if (teamId && slackTeamId(teamId) !== resolvedTeamId) {
+        throw new Error('Slack 个人授权工作区与目标工作区不符');
+      }
+      const db = getSharedDb();
+      const cleanExistingId = String(existingAccountRecordId || '').trim();
+      const cachedUser =
+        cleanExistingId && typeof db?.getChannelUser === 'function'
+          ? db.getChannelUser(cleanExistingId, verifiedUser.userId)
+          : null;
+      const displayName = String(
+        cachedUser?.display_name ||
+          cachedUser?.real_name ||
+          verifiedUser.displayName ||
+          verifiedUser.userName ||
+          verifiedUser.userId
+      ).trim();
+      const grantedScopes =
+        Array.isArray(verifiedUser.scopes) && verifiedUser.scopes.length > 0
+          ? verifiedUser.scopes
+          : Array.isArray(authedUser?.scope)
+            ? authedUser.scope
+            : [];
+      const resolvedTeamName = String(verifiedUser.teamName || teamName || '').trim();
+      const cleanAppId = String(appId || '').trim();
+
+      setChannelSecret(slackUserSecretKey(resolvedTeamId), {
+        userToken,
+        userId: verifiedUser.userId,
+        userName: verifiedUser.userName,
+        displayName,
+        teamId: resolvedTeamId,
+        teamName: resolvedTeamName,
+        scopes: grantedScopes,
+        ...(cleanAppId ? { appId: cleanAppId } : {}),
+      });
+
+      return {
+        authKind: 'user',
+        teamId: resolvedTeamId,
+        workspaceName: resolvedTeamName,
+        userId: verifiedUser.userId,
+        userName: verifiedUser.userName,
+        displayName,
+        appId: cleanAppId,
+      };
+    }
+
     const verified = await provider.verifyCredentials({ botToken: accessToken });
     if (teamId && slackTeamId(verified.workspaceId) !== slackTeamId(teamId)) {
       throw new Error('Slack Bot 工作区与授权工作区不符，已保留原绑定');

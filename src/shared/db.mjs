@@ -564,8 +564,8 @@ export class DispatchDb {
     return dismissChannelInboxForSubscription(this.conn, subscriptionId, nowMs);
   }
 
-  upsertChannelMessages(subscriptionId, provider, channelId, messages = []) {
-    return upsertChannelMessages(this.conn, subscriptionId, provider, channelId, messages);
+  upsertChannelMessages(subscriptionId, provider, channelId, messages = [], options = {}) {
+    return upsertChannelMessages(this.conn, subscriptionId, provider, channelId, messages, options);
   }
 
   listChannelMessages(opts = {}) {
