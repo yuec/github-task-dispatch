@@ -365,8 +365,9 @@ export async function resolveHostProjectId({
       });
       if (res?.available && Array.isArray(res.sessions)) {
         const matched = res.sessions.find((s) => s?.id === convId);
-        const fromSession = String(matched?.projectId || '').trim();
-        if (fromSession) return fromSession;
+        if (matched) {
+          return String(matched.projectId || '').trim();
+        }
       }
     } catch {
       // ignore and fall back to env detection
@@ -375,7 +376,7 @@ export async function resolveHostProjectId({
 
   if (typeof adapter.detectProjectId === 'function') {
     const envConvId = normalizeConversationId(adapter.detectSessionId?.(env) || '');
-    if (!convId || !envConvId || envConvId === convId) {
+    if (!convId || (envConvId && envConvId === convId)) {
       const fromEnv = String(adapter.detectProjectId(env) || '').trim();
       if (fromEnv) return fromEnv;
     }

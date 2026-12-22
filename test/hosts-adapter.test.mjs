@@ -124,6 +124,7 @@ function runIsolatedNode(code, { env = {} } = {}) {
     'GITHUB_TASK_DISPATCH_DATA_DIR',
     'GITHUB_TASK_DISPATCH_INSTALL_DIR',
     'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_PROJECT_ID',
     'ANTIGRAVITY_LS_ADDRESS',
     'ANTIGRAVITY_CSRF_TOKEN',
     'CLAUDE_CODE_SESSION_ID',
@@ -160,6 +161,7 @@ function startMcpStdioClient({ dataDir, extraEnv = {} }) {
     'GTD_HOST_ID',
     'GTD_HOST',
     'ANTIGRAVITY_CONVERSATION_ID',
+    'ANTIGRAVITY_PROJECT_ID',
     'ANTIGRAVITY_LS_ADDRESS',
     'ANTIGRAVITY_CSRF_TOKEN',
     'CLAUDE_CODE_SESSION_ID',
@@ -2436,6 +2438,53 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
     });
     assert.equal(resolvedFromLs, 'proj-exact-from-ls');
 
+    // Regression: when listSessions() hits conversationId with empty projectId, do not fall back to env projectId
+    const resolvedEmptyFromLs = await resolveHostProjectId({
+      hostAdapter: antigravityAdapter,
+      conversationId: 'conv-ungrouped-1',
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234',
+        ANTIGRAVITY_CSRF_TOKEN: 'tok',
+        ANTIGRAVITY_CONVERSATION_ID: 'conv-ungrouped-1',
+        ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default',
+      },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [{ id: 'conv-ungrouped-1', metadata: { projectId: '' } }],
+        }),
+      }),
+    });
+    assert.equal(resolvedEmptyFromLs, '');
+
+    // Regression: when conversationId is non-empty and env lacks matching ANTIGRAVITY_CONVERSATION_ID,
+    // never fall back to host env ANTIGRAVITY_PROJECT_ID (whether listSessions is unavailable or misses convId)
+    const resolvedWhenLsUnavailable = await resolveHostProjectId({
+      hostAdapter: antigravityAdapter,
+      conversationId: 'conv-target-3',
+      env: {
+        ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default',
+      },
+    });
+    assert.equal(resolvedWhenLsUnavailable, '');
+
+    const resolvedWhenLsMissesConv = await resolveHostProjectId({
+      hostAdapter: antigravityAdapter,
+      conversationId: 'conv-target-4',
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234',
+        ANTIGRAVITY_CSRF_TOKEN: 'tok',
+        ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default',
+      },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [{ id: 'conv-other', metadata: { projectId: 'proj-other' } }],
+        }),
+      }),
+    });
+    assert.equal(resolvedWhenLsMissesConv, '');
+
     // opBindConversation, opIdentifyWindow, and CLI repo upsert --project-id / --clear-project-id
     const { db, dir: dataDir, cleanup } = createTempDb();
     const { closeSharedDb } = await import('../src/shared/db.mjs');
@@ -2454,6 +2503,17 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
       });
       assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-bind-1');
 
+      // Regression: opBindConversation with non-empty conversationId and missing ANTIGRAVITY_CONVERSATION_ID
+      // must NOT overwrite existing repo.hostProjectId with host default ANTIGRAVITY_PROJECT_ID
+      await opBindConversation(db, loadConfig(cfgPath), {
+        subscriptionId: 'sub:acme__app:control',
+        conversationId: 'conv-cli-bind-2',
+        host: 'antigravity',
+        env: { ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default-should-not-overwrite' },
+        configPath: cfgPath,
+      });
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-bind-1');
+
       const gitRepoDir = path.join(repoDir, 'git-ws');
       fs.mkdirSync(gitRepoDir, { recursive: true });
       execFileSync('git', ['init'], { cwd: gitRepoDir, stdio: 'ignore' });
@@ -2461,6 +2521,17 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
         cwd: gitRepoDir,
         stdio: 'ignore',
       });
+
+      // Regression: opIdentifyWindow without matching ANTIGRAVITY_CONVERSATION_ID must NOT overwrite hostProjectId
+      await opIdentifyWindow(db, {
+        conversationId: 'conv-id-win-no-env-conv',
+        workspacePath: gitRepoDir,
+        host: 'antigravity',
+        env: { ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default-should-not-overwrite' },
+        configPath: cfgPath,
+      });
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-bind-1');
+
       await opIdentifyWindow(db, {
         conversationId: 'conv-id-win-1',
         workspacePath: gitRepoDir,
@@ -2469,6 +2540,55 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
         configPath: cfgPath,
       });
       assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-identify-2');
+
+      // MCP window_handshake handler smoke test:
+      // 1) _meta convId without matching env ANTIGRAVITY_CONVERSATION_ID must NOT pollute repo.hostProjectId
+      // 2) matching env ANTIGRAVITY_CONVERSATION_ID + ANTIGRAVITY_PROJECT_ID persists repo.hostProjectId
+      const mcpClientMismatch = startMcpStdioClient({
+        dataDir,
+        extraEnv: {
+          ANTIGRAVITY_PROJECT_ID: 'proj-mcp-default-should-not-pollute',
+        },
+      });
+      try {
+        await mcpClientMismatch.init();
+        const hsMismatch = await mcpClientMismatch.rpc(2, 'tools/call', {
+          name: 'window_handshake',
+          arguments: {
+            action: 'bind',
+            subscriptionId: 'sub:acme__app:control',
+            workspacePath: gitRepoDir,
+          },
+          _meta: { 'com.google.antigravity/conversationId': 'conv-mcp-meta-1' },
+        });
+        assert.equal(hsMismatch.result?.structuredContent?.ok, true);
+        assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-identify-2');
+      } finally {
+        await mcpClientMismatch.close();
+      }
+
+      const mcpClientMatch = startMcpStdioClient({
+        dataDir,
+        extraEnv: {
+          ANTIGRAVITY_CONVERSATION_ID: 'conv-mcp-match-1',
+          ANTIGRAVITY_PROJECT_ID: 'proj-mcp-exact-4',
+        },
+      });
+      try {
+        await mcpClientMatch.init();
+        const hsMatch = await mcpClientMatch.rpc(2, 'tools/call', {
+          name: 'window_handshake',
+          arguments: {
+            action: 'identify',
+            workspacePath: gitRepoDir,
+          },
+        });
+        assert.equal(hsMatch.result?.structuredContent?.ok, true);
+        assert.equal(hsMatch.result?.structuredContent?.hostProjectId, 'proj-mcp-exact-4');
+        assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-mcp-exact-4');
+      } finally {
+        await mcpClientMatch.close();
+      }
 
       await runCli(
         ['repo', 'upsert', '--repo', 'acme/app', '--project-id', 'proj-cli-explicit-3'],
