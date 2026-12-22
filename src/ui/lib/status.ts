@@ -1494,16 +1494,15 @@ export function filterMismatchesForRole(
   const targetUnit = String(member?.unit || sub.unit || '').trim().toLowerCase();
   const targetAccountId = String(member?.githubAccountId || sub.githubAccountId || '').trim();
   return mismatches.filter((m) => {
+    const mUnit = String(m.unit || '').trim().toLowerCase();
     if (member) {
-      const mUnit = String(m.unit || '').trim().toLowerCase();
       if (targetUnit && mUnit && mUnit === targetUnit) return true;
-      if (targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
+      if (!mUnit && targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
       return false;
     }
     if (targetSubId && m.subscriptionId && m.subscriptionId === targetSubId) return true;
-    const mUnit = String(m.unit || '').trim().toLowerCase();
     if (targetUnit && mUnit && mUnit === targetUnit) return true;
-    if (targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
+    if (!mUnit && targetAccountId && m.accountId && m.accountId === targetAccountId) return true;
     return false;
   });
 }

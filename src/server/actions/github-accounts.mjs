@@ -111,6 +111,9 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
       if (args?.bindRepo && !bindSlug) {
         throw new Error(`Invalid repository slug: ${args.bindRepo}`);
       }
+      if (bindSlug && !(cfg.repos || []).some((r) => r.repo === bindSlug)) {
+        throw new Error(`Repository not configured: ${bindSlug}`);
+      }
 
       try {
         const verified = await registerGithubAccount(cfg, {
@@ -124,6 +127,9 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
 
         const { saved, account } = await withConfigLock(async () => {
           const latestCfg = loadConfig();
+          if (bindSlug && !(latestCfg.repos || []).some((r) => r.repo === bindSlug)) {
+            throw new Error(`Repository not configured: ${bindSlug}`);
+          }
           const { config: withAcct, account: upserted } = upsertGithubAccount(latestCfg, {
             id: verified.account.id,
             label: verified.account.label,
@@ -132,7 +138,7 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
             source: verified.account.source,
           });
           let finalCfg = withAcct;
-          if (bindSlug && (withAcct.repos || []).some((r) => r.repo === bindSlug)) {
+          if (bindSlug) {
             finalCfg = upsertRepo(withAcct, {
               repo: bindSlug,
               githubAccountId: upserted.id,
@@ -214,21 +220,9 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
       }
       const exists = (cfg.githubAccounts || []).some((a) => a && a.id === cleanId);
       if (!exists) {
-        const missingRes = {
-          ok: false,
-          login: '',
-          name: '',
-          error: `配置的 GitHub 账号 "${cleanId}" 不存在或已删除`,
-          code: 'github_account_auth_failed',
-          accountId: cleanId,
-          checkedAt: nowMs,
-        };
-        setGhAuthCacheEntry(db, cleanId, missingRes, nowMs);
-        return jsonToolResponse({
-          ok: false,
-          result: missingRes,
-          state: await stateRuntime.buildStateForCall(db, cfg, extra),
-        });
+        const err = new Error(`配置的 GitHub 账号 "${cleanId}" 不存在或已删除`);
+        err.code = 'github_account_auth_failed';
+        throw err;
       }
 
       const result = await checkGhAuth({

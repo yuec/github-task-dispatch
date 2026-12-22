@@ -57,6 +57,9 @@ export function hasAnyScopedGithubBinding(cfg, repoConfig, subs = null) {
   return false;
 }
 
+const VERDICT_MARKER_RE =
+  /<!--\s*(?:factory:verdict|judge:verdict|verdict|factory:judge)\b(?:\s*:|\s+[^>]*-->|\s*-->)/i;
+
 function extractCommentUnitMarker(body = '') {
   const text = String(body || '').trim();
   if (!text) return '';
@@ -69,6 +72,62 @@ function extractCommentUnitMarker(body = '') {
     if (m.fromUnit) return String(m.fromUnit).trim();
   }
   return '';
+}
+
+function hasJudgeVerdictOrWakeSignature(body = '', judgeSub = null) {
+  const text = String(body || '');
+  if (!text) return false;
+  if (VERDICT_MARKER_RE.test(text)) return true;
+  const markers = parseWakeMarkers(text);
+  if (markers.length === 0) return false;
+  const judgeWakeIds = new Set(
+    (Array.isArray(judgeSub?.rules?.wakeAgentIds) && judgeSub.rules.wakeAgentIds.length > 0
+      ? judgeSub.rules.wakeAgentIds
+      : ['judge']
+    )
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  return markers.some((m) => {
+    if (m.fromUnit) {
+      return unitBelongsToSubscription(judgeSub, m.fromUnit);
+    }
+    return Boolean(m.agentId && !judgeWakeIds.has(m.agentId));
+  });
+}
+
+function findMatchingJudgeDispatchLog(ev, judgeSub, dispatchLogs = []) {
+  if (!ev || !Array.isArray(dispatchLogs) || dispatchLogs.length === 0) return null;
+  const body = String(ev?.body || '');
+  const meta = ev?.metadata && typeof ev.metadata === 'object' ? ev.metadata : {};
+  const metaConvId = String(meta.targetConversationId || meta.conversationId || '').trim();
+  const metaDeliveryId = String(meta.deliveryId || '').trim();
+  const metaEventKey = String(meta.dispatchEventKey || meta.eventKey || '').trim();
+  const metaSubId = String(meta.subscriptionId || '').trim();
+  const metaUnit = String(meta.unit || '').trim();
+
+  for (const log of dispatchLogs) {
+    if (!log) continue;
+    const convId = String(log.target_conversation_id || '').trim();
+    const deliveryId = String(log.delivery_id || '').trim();
+    const eventKey = String(log.event_key || '').trim();
+
+    if (metaEventKey && eventKey && metaEventKey === eventKey) return log;
+    if (metaDeliveryId && deliveryId && metaDeliveryId === deliveryId) return log;
+    if (metaConvId && convId && metaConvId === convId) return log;
+    if (eventKey && body.includes(eventKey)) return log;
+    if (deliveryId && deliveryId.length >= 4 && body.includes(deliveryId)) return log;
+    if (convId && convId.length >= 6 && body.includes(convId)) return log;
+  }
+
+  if (
+    (metaSubId && metaSubId === judgeSub?.id) ||
+    (metaUnit && unitBelongsToSubscription(judgeSub, metaUnit))
+  ) {
+    return dispatchLogs[0];
+  }
+
+  return null;
 }
 
 function findMatchingMember(sub, unitOrMember = '') {
@@ -336,23 +395,32 @@ export function detectGithubIdentityMismatchesForRepo(
           continue;
         }
 
-        if (ev.event_type !== 'review') continue;
-        if (!hasJudgeDispatch && !inJudgeStage) continue;
+        const hasVerdictOrWake = hasJudgeVerdictOrWakeSignature(body, judgeSub);
+        const matchedDispatchLog = findMatchingJudgeDispatchLog(ev, judgeSub, dispatchLogs);
+        if (!hasVerdictOrWake && !matchedDispatchLog) continue;
+        if (hasVerdictOrWake && !matchedDispatchLog && !hasJudgeDispatch && !inJudgeStage) continue;
 
         const evMs = Number(ev.created_at_ms || 0);
-        if (hasJudgeDispatch && Number.isFinite(earliestJudgeDispatchAtMs) && earliestJudgeDispatchAtMs > 0 && evMs > 0 && evMs < earliestJudgeDispatchAtMs) {
+        if (
+          !matchedDispatchLog &&
+          hasJudgeDispatch &&
+          Number.isFinite(earliestJudgeDispatchAtMs) &&
+          earliestJudgeDispatchAtMs > 0 &&
+          evMs > 0 &&
+          evMs < earliestJudgeDispatchAtMs
+        ) {
           continue;
         }
 
         const expectedCandidates = [];
-        if (dispatchLogs.length > 0) {
-          const latestLog = dispatchLogs[0];
+        const targetLog = matchedDispatchLog || (dispatchLogs.length > 0 ? dispatchLogs[0] : null);
+        if (targetLog) {
           const exp = resolveExpectedAccount(cfg, {
             repo: repoConfig,
             subscription: judgeSub,
-            member: latestLog.unit || null,
+            member: targetLog.unit || null,
           });
-          if (exp) expectedCandidates.push({ ...exp, unit: latestLog.unit || judgeSub.unit });
+          if (exp) expectedCandidates.push({ ...exp, unit: targetLog.unit || judgeSub.unit });
         } else if (judgeSub.routeMode === 'pool' && Array.isArray(judgeSub.poolMembers) && judgeSub.poolMembers.length > 0) {
           for (const m of judgeSub.poolMembers) {
             const exp = resolveExpectedAccount(cfg, {
@@ -381,8 +449,8 @@ export function detectGithubIdentityMismatchesForRepo(
             repo,
             number: num,
             kind,
-            actionType: 'judge_review',
-            entityUid: String(ev.event_uid || `review:${num}`),
+            actionType: ev.event_type === 'review' ? 'judge_review' : 'judge_comment',
+            entityUid: String(ev.event_uid || `${ev.event_type || 'event'}:${num}`),
             unit: String(primary.unit || judgeSub.unit || '').trim(),
             role: judgeSub.role,
             subscriptionId: judgeSub.id,

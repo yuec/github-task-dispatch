@@ -823,7 +823,12 @@ export async function syncFactoryLabels(
         results[idx] = { name: label.name, ok: true };
       } catch (err) {
         const msg = String(err?.stderr || err?.message || err || 'gh label create failed').trim();
-        results[idx] = { name: label.name, ok: false, error: msg };
+        results[idx] = {
+          name: label.name,
+          ok: false,
+          error: msg,
+          ...(err?.code ? { code: err.code } : {}),
+        };
       }
     }
   };

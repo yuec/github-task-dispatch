@@ -554,7 +554,7 @@ export { TaskSheet } from '@/components/TaskSheet';
 export { TaskRow } from '@/components/TaskRow';
 export { TeamSheet } from '@/components/TeamSheet';
 export { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
-export { detectJudgeWorkerSameLoginHint, resolveEffectiveGithubAccount } from '@/lib/status';
+export { detectJudgeWorkerSameLoginHint, filterMismatchesForRole, resolveEffectiveGithubAccount } from '@/lib/status';
 `,
     'utf8'
   );
@@ -851,6 +851,38 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
     const verifyJson = JSON.parse(verifyRes.result.content[0].text);
     assert.equal(verifyJson.ok, true);
     assert.equal(verifyJson.result.login, 'pat-judge');
+
+    // 8b. Fail-closed checks: ui_add_github_account rejects unconfigured bindRepo; ui_verify_github_account rejects missing accountId without polluting KV
+    const badBindAdd = await client.rpc(14, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_add_github_account',
+        params: {
+          source: 'gh-cli',
+          login: 'cli-worker',
+          host: 'github.com',
+          bindRepo: 'acme/not-configured',
+        },
+      },
+    });
+    assert.equal(Boolean(badBindAdd.result?.isError || badBindAdd.error), true);
+    assert.match(JSON.stringify(badBindAdd), /Repository not configured/i);
+
+    const missingVerify = await client.rpc(15, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_verify_github_account',
+        params: { accountId: 'ghacct:nonexistent-verify' },
+      },
+    });
+    assert.equal(Boolean(missingVerify.result?.isError || missingVerify.error), true);
+    const verifyDb = new DispatchDb(env.dbPath);
+    try {
+      const authKv = verifyDb.getKv('gh_auth_cache_by_account', {}) || {};
+      assert.equal('ghacct:nonexistent-verify' in authKv, false);
+    } finally {
+      verifyDb.close();
+    }
 
     // 9. Remove bound account: fails without unbind, succeeds with unbind=true
     const removeBlocked = await client.rpc(12, 'tools/call', {
@@ -1410,5 +1442,280 @@ test('Docs & static hygiene: README.md and skills/dispatch-roles/SKILL.md cover 
     assert.ok(doc.includes('OS'), 'Docs must state OS-level sandbox boundary');
     assert.ok(doc.includes('#104'), 'Docs must reference #104 Mode B/C for zero-trust isolation');
     assert.equal(doc.includes('\u00B7'), false, 'Docs must contain zero U+00B7');
+  }
+});
+
+test('PR #114 UI closures: RoleStationsView pending drawer TaskRow mismatches, filterMismatchesForRole unit scoping, and RoleSettingsForm missing account label', async () => {
+  const env = makeTempEnv('gtd-pr114-ui-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+
+    // 1. Item 2: filterMismatchesForRole does NOT cross-light siblings sharing the same githubAccountId when m.unit is explicit
+    const sharedWorkerSub = {
+      id: 'sub:acme__app:worker',
+      repo: 'acme/app',
+      name: 'Worker Pool',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'pool',
+      conversationId: '',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      playbookPath: '',
+      promptTemplate: '',
+      cooldownSec: 20,
+      githubAccountId: 'ghacct:shared',
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:work'],
+        anyLabels: [],
+        excludeLabels: [],
+        wakeAgentIds: ['worker'],
+        watchMentions: [],
+        allowSelfWakeMarkers: true,
+        respectLeases: true,
+        bestOf2Enabled: false,
+        bestOf2Slots: ['candidate-a', 'candidate-b'],
+      },
+      poolMembers: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+          githubAccountId: 'ghacct:shared',
+        },
+        {
+          memberId: 'worker-b',
+          unit: 'Worker-B',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+          githubAccountId: 'ghacct:shared',
+        },
+      ],
+    };
+    const sharedJudgeSub = {
+      ...sharedWorkerSub,
+      id: 'sub:acme__app:judge',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      routeMode: 'ephemeral',
+      poolMembers: [],
+      githubAccountId: 'ghacct:shared',
+    };
+    const unitScopedMismatch = {
+      repo: 'acme/app',
+      number: 55,
+      kind: 'pr',
+      actionType: 'factory_lease',
+      entityUid: 'lease:55',
+      unit: 'Worker-A',
+      role: 'worker',
+      subscriptionId: sharedWorkerSub.id,
+      accountId: 'ghacct:shared',
+      expectedLogin: 'shared-bot',
+      actualLogin: 'rogue-bot',
+      dedupKey: '55:factory_lease:lease:55:shared-bot:rogue-bot',
+    };
+    const unattributedMismatch = {
+      repo: 'acme/app',
+      number: 56,
+      kind: 'pr',
+      actionType: 'pr_author',
+      entityUid: 'pr:56',
+      accountId: 'ghacct:shared',
+      expectedLogin: 'shared-bot',
+      actualLogin: 'rogue-bot',
+      dedupKey: '56:pr_author:pr:56:shared-bot:rogue-bot',
+    };
+
+    assert.equal(
+      ui.filterMismatchesForRole([unitScopedMismatch], sharedWorkerSub, sharedWorkerSub.poolMembers[0]).length,
+      1,
+      'Matching unit Worker-A must be flagged'
+    );
+    assert.equal(
+      ui.filterMismatchesForRole([unitScopedMismatch], sharedWorkerSub, sharedWorkerSub.poolMembers[1]).length,
+      0,
+      'Sibling Worker-B sharing accountId must NOT be lit up when m.unit=Worker-A'
+    );
+    assert.equal(
+      ui.filterMismatchesForRole([unitScopedMismatch], sharedJudgeSub).length,
+      0,
+      'Judge sharing accountId must NOT be lit up when m.unit=Worker-A'
+    );
+    assert.equal(
+      ui.filterMismatchesForRole([unattributedMismatch], sharedWorkerSub, sharedWorkerSub.poolMembers[1]).length,
+      1,
+      'When !m.unit, fallback to accountId still works'
+    );
+
+    // 2. Item 3: RoleSettingsForm subFallbackLabel shows missing account status when role binds a deleted githubAccountId
+    const missingRoleSub = {
+      ...sharedWorkerSub,
+      githubAccountId: 'ghacct:deleted-role',
+      poolMembers: [{ ...sharedWorkerSub.poolMembers[0], githubAccountId: '' }],
+    };
+    const formMounted = ui.__mount(
+      (p) => ui.createElement(ui.RoleSettingsForm, p),
+      {
+        sub: missingRoleSub,
+        repos: ['acme/app'],
+        repoConfig: {
+          id: 'repo:acme/app',
+          repo: 'acme/app',
+          alias: 'app',
+          localPath: '/tmp/app',
+          enabled: true,
+          factoryConfigPath: 'factory/config.json',
+          allowSelfWakeMarkers: true,
+          githubAccountId: 'ghacct:repo-ok',
+        },
+        allRepoSubs: [missingRoleSub],
+        githubAccounts: [
+          { id: 'ghacct:repo-ok', label: 'Repo Bot', login: 'repo-bot', host: 'github.com', source: 'token' },
+        ],
+        githubAccountsAuth: { 'ghacct:repo-ok': { ok: true, login: 'repo-bot', error: '' } },
+        onSave: async () => {},
+        onDelete: async () => {},
+      }
+    );
+    try {
+      const formText = formMounted.textOf();
+      assert.ok(formText.includes('继承角色/仓库 (缺失账号 (ghacct:deleted-role))'));
+      assert.equal(formText.includes('继承仓库 (@repo-bot)'), false);
+    } finally {
+      formMounted.unmount();
+    }
+
+    // 3. Item 1: RoleStationsView pending drawer TaskRow receives identityMismatches and renders 串号告警 badge
+    const pendingTask = {
+      repo: 'acme/app',
+      number: 71,
+      kind: 'pr',
+      title: 'Pending PR with mismatch',
+      body: '',
+      state: 'open',
+      is_draft: false,
+      is_merged: false,
+      author_login: 'rogue',
+      html_url: 'https://github.com/acme/app/pull/71',
+      labels: ['stage:judge', 'P1'],
+      stage: 'stage:judge',
+      priority: 'P1',
+      priority_rank: 1,
+      track: 'track:fast',
+      is_best_of_2: false,
+      has_winner: false,
+      has_human_override: false,
+      active_leases: {},
+      updated_at_iso: '2026-12-22T00:00:00Z',
+      updated_at_ms: Date.now(),
+    };
+    const stationsMounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo: 'acme/app',
+        tasks: [pendingTask],
+        subscriptions: [sharedJudgeSub],
+        repoConfig: {
+          id: 'repo:acme/app',
+          repo: 'acme/app',
+          alias: 'app',
+          localPath: '/tmp/app',
+          enabled: true,
+          factoryConfigPath: 'factory/config.json',
+          allowSelfWakeMarkers: true,
+          githubAccountId: 'ghacct:shared',
+        },
+        githubAccounts: [
+          { id: 'ghacct:shared', label: 'Shared Bot', login: 'shared-bot', host: 'github.com', source: 'token' },
+        ],
+        githubAccountsAuth: { 'ghacct:shared': { ok: true, login: 'shared-bot', error: '' } },
+        identityMismatches: {
+          '71:judge_review:review:71:shared-bot:rogue': {
+            repo: 'acme/app',
+            number: 71,
+            kind: 'pr',
+            actionType: 'judge_review',
+            entityUid: 'review:71',
+            unit: 'Judge',
+            role: 'judge',
+            subscriptionId: sharedJudgeSub.id,
+            accountId: 'ghacct:shared',
+            expectedLogin: 'shared-bot',
+            actualLogin: 'rogue',
+            dedupKey: '71:judge_review:review:71:shared-bot:rogue',
+          },
+        },
+        agentStates: [
+          {
+            subscriptionId: sharedJudgeSub.id,
+            repo: 'acme/app',
+            unit: 'Judge',
+            name: 'Judge',
+            role: 'judge',
+            routeMode: 'ephemeral',
+            enabled: true,
+            model: 'pro',
+            conversationId: '',
+            maxConcurrent: 1,
+            status: 'idle',
+            isStalled: false,
+            activeTasks: [],
+            pendingTasks: [
+              {
+                number: 71,
+                kind: 'pr',
+                title: 'Pending PR with mismatch',
+                htmlUrl: 'https://github.com/acme/app/pull/71',
+                stage: 'stage:judge',
+                priority: 'P1',
+                assignees: [],
+                updatedAtMs: Date.now(),
+              },
+            ],
+            pendingInboxCount: 0,
+            memberStates: [],
+          },
+        ],
+        onInspectTask: () => {},
+        onSyncNow: () => {},
+      }
+    );
+    try {
+      const roleHeaderBtn = stationsMounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-haspopup'] === 'dialog'
+      )[0];
+      assert.ok(roleHeaderBtn, 'Role header button must open pending drawer');
+      stationsMounted.clickElement(roleHeaderBtn);
+      const sheetContent = stationsMounted.findAll(
+        (el) => el.props?.['data-stub-content'] === '1'
+      )[0];
+      assert.ok(sheetContent, 'Pending drawer SheetContent must render');
+      assert.ok(
+        stationsMounted.textOf(sheetContent).includes('串号告警'),
+        'Pending drawer TaskRow must render 串号告警 badge'
+      );
+    } finally {
+      stationsMounted.unmount();
+    }
+  } finally {
+    env.cleanup();
   }
 });

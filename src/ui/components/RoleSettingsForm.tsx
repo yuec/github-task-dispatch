@@ -422,7 +422,9 @@ export function RoleSettingsForm({
   });
   const repoFallbackLabel = repoFallbackAccount.account
     ? `@${repoFallbackAccount.login}`
-    : `系统默认 gh${repoFallbackAccount.login ? ` (@${repoFallbackAccount.login})` : ''}`;
+    : repoFallbackAccount.missing && repoFallbackAccount.accountId
+      ? `缺失账号 (${repoFallbackAccount.accountId})`
+      : `系统默认 gh${repoFallbackAccount.login ? ` (@${repoFallbackAccount.login})` : ''}`;
   const repoMismatchList = React.useMemo(
     () => listRepoIdentityMismatches(identityMismatches),
     [identityMismatches]
@@ -1063,7 +1065,9 @@ export function RoleSettingsForm({
               const memberMismatches = filterMismatchesForRole(repoMismatchList, form, m);
               const subFallbackLabel = effectiveAccount.account
                 ? `@${effectiveAccount.login}`
-                : `继承仓库 (${repoFallbackLabel})`;
+                : effectiveAccount.missing && effectiveAccount.accountId
+                  ? `缺失账号 (${effectiveAccount.accountId})`
+                  : `继承仓库 (${repoFallbackLabel})`;
               return (
               <div
                 key={m.memberId}

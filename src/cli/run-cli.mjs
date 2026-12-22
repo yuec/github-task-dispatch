@@ -112,7 +112,12 @@ function execWithStdinPassthrough(
         reject(err);
       }
     });
-    if (usePipeStdin) {
+    if (usePipeStdin && child.stdin) {
+      child.stdin.on('error', (err) => {
+        if (err?.code !== 'EPIPE') {
+          fail(err);
+        }
+      });
       child.stdin.end(String(stdinText));
     }
   });
