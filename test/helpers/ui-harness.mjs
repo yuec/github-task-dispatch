@@ -28,7 +28,20 @@ import * as React from 'react';
 
 function renderSlotOrTag(Tag, { asChild, children, ...props }, ref) {
   if (asChild && React.isValidElement(children)) {
-    return React.cloneElement(children, { ...props, ref });
+    const childOnClick = children.props?.onClick;
+    const propOnClick = props.onClick;
+    const mergedOnClick =
+      childOnClick && propOnClick
+        ? (e) => {
+            childOnClick(e);
+            propOnClick(e);
+          }
+        : propOnClick || childOnClick;
+    return React.cloneElement(children, {
+      ...props,
+      ...(mergedOnClick ? { onClick: mergedOnClick } : {}),
+      ref,
+    });
   }
   return React.createElement(Tag, { ...props, ref }, children);
 }

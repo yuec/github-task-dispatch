@@ -60,6 +60,8 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
@@ -77,6 +79,10 @@ interface TaskSheetProps {
   triggerSlot: string;
   dryRunResult: any;
   busy: boolean;
+  taskLoading?: boolean;
+  taskRefreshing?: boolean;
+  isPlaceholder?: boolean;
+  hasLoadedDetails?: boolean;
   errorMsg?: string;
   dispatchError?: string;
   anchoredThread?: TaskChannelThreadItem | null;
@@ -105,6 +111,10 @@ export function TaskSheet({
   triggerSlot,
   dryRunResult,
   busy,
+  taskLoading = false,
+  taskRefreshing = false,
+  isPlaceholder = false,
+  hasLoadedDetails = true,
   errorMsg = '',
   dispatchError = '',
   anchoredThread = null,
@@ -140,6 +150,14 @@ export function TaskSheet({
   const assigneesList = Array.isArray(task?.assignees) ? task.assignees.filter(Boolean) : [];
   const territoryStatus = task ? resolveTaskTerritoryStatus(task, subscriptions) : null;
   const effectiveError = localError || errorMsg;
+  const isUnloadedPlaceholder = Boolean(task && isPlaceholder);
+  const isLoadingOrRefreshing = Boolean(taskLoading || taskRefreshing);
+  const isTimelineLoading = Boolean(isLoadingOrRefreshing && !hasLoadedDetails);
+  const handleRefresh = () => {
+    if (!task) return;
+    setLocalError('');
+    onRefreshTask(task);
+  };
   const taskMismatches = React.useMemo(
     () =>
       task
@@ -206,14 +224,44 @@ export function TaskSheet({
           <SheetHeader>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1 space-y-1">
-                <SheetTitle className="flex min-w-0 items-start gap-1.5 leading-snug">
-                  <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{task?.title}</span>
-                </SheetTitle>
-                <SheetDescription>
-                  {task?.repo} | {phase} | {task?.priority || '未分级'}
-                  {effectiveIdentity?.login ? ` | @${effectiveIdentity.login}` : ''}
-                </SheetDescription>
+                {taskLoading ? (
+                  <>
+                    <SheetTitle asChild className="flex min-w-0 items-center gap-1.5 leading-snug">
+                      <div>
+                        <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
+                        <Skeleton className="h-4 w-48 max-w-full" />
+                      </div>
+                    </SheetTitle>
+                    <SheetDescription asChild>
+                      <div className="pt-0.5">
+                        <Skeleton className="h-3.5 w-56 max-w-full" />
+                      </div>
+                    </SheetDescription>
+                  </>
+                ) : (
+                  <>
+                    <SheetTitle className="flex min-w-0 items-start gap-1.5 leading-snug">
+                      <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
+                      {isUnloadedPlaceholder ? (
+                        <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+                          {effectiveError ? '加载任务详情失败' : '正在准备任务详情...'}
+                        </span>
+                      ) : (
+                        <span className="min-w-0 [overflow-wrap:anywhere]">{task?.title}</span>
+                      )}
+                    </SheetTitle>
+                    <SheetDescription>
+                      {isUnloadedPlaceholder ? (
+                        task?.repo
+                      ) : (
+                        <>
+                          {task?.repo} | {phase} | {task?.priority || '未分级'}
+                          {effectiveIdentity?.login ? ` | @${effectiveIdentity.login}` : ''}
+                        </>
+                      )}
+                    </SheetDescription>
+                  </>
+                )}
               </div>
 
               {task && (
@@ -235,11 +283,13 @@ export function TaskSheet({
                       <Button
                         variant="ghost"
                         size="icon"
-                        disabled={busy}
-                        onClick={() => onRefreshTask(task)}
+                        disabled={busy || isLoadingOrRefreshing}
+                        onClick={handleRefresh}
                         aria-label="刷新任务详情"
                       >
-                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${isLoadingOrRefreshing ? 'animate-spin' : ''}`}
+                        />
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent>刷新任务详情</TooltipContent>
@@ -276,7 +326,24 @@ export function TaskSheet({
                 <div className="px-4 pt-2">
                   <Alert variant="destructive">
                     <AlertCircle />
-                    <AlertDescription>{effectiveError}</AlertDescription>
+                    <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                      <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">
+                        {effectiveError}
+                      </AlertDescription>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        disabled={busy || isLoadingOrRefreshing}
+                        onClick={handleRefresh}
+                        className="shrink-0 bg-background text-foreground"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${isLoadingOrRefreshing ? 'animate-spin' : ''}`}
+                        />
+                        <span>重试</span>
+                      </Button>
+                    </div>
                   </Alert>
                 </div>
               )}
@@ -287,7 +354,21 @@ export function TaskSheet({
               >
                 <TabsList>
                   <TabsTrigger value="details">详情</TabsTrigger>
-                  <TabsTrigger value="timeline">动态 ({events.length})</TabsTrigger>
+                  <TabsTrigger value="timeline">
+                    {isTimelineLoading ? (
+                      <>
+                        <span>动态</span>
+                        <Spinner className="h-3 w-3" />
+                      </>
+                    ) : isLoadingOrRefreshing ? (
+                      <>
+                        <span>动态 ({events.length})</span>
+                        <Spinner className="h-3 w-3" />
+                      </>
+                    ) : (
+                      `动态 (${events.length})`
+                    )}
+                  </TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="details" className="flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -395,13 +476,36 @@ export function TaskSheet({
                     <div className="space-y-1.5">
                       <div className="text-xs font-medium text-muted-foreground">正文描述</div>
                       <Card className="overflow-x-hidden bg-muted/30 p-3 shadow-none">
-                        <MarkdownContent
-                          content={task.body || ''}
-                          onOpenExternalUrl={onOpenExternalUrl}
-                          emptyFallback="(无正文描述)"
-                        />
+                        {taskLoading ? (
+                          <div className="space-y-2" aria-label="正在加载任务正文">
+                            <Skeleton className="h-3.5 w-full" />
+                            <Skeleton className="h-3.5 w-5/6" />
+                            <Skeleton className="h-3.5 w-2/3" />
+                          </div>
+                        ) : isUnloadedPlaceholder ? (
+                          <div className="text-muted-foreground">
+                            未能获取任务正文，请点击上方重试
+                          </div>
+                        ) : (
+                          <MarkdownContent
+                            content={task.body || ''}
+                            onOpenExternalUrl={onOpenExternalUrl}
+                            emptyFallback="(无正文描述)"
+                          />
+                        )}
                       </Card>
                     </div>
+
+                    {taskLoading && (
+                      <div className="space-y-1.5" aria-label="正在加载任务标签">
+                        <Skeleton className="h-3 w-16" />
+                        <div className="flex flex-wrap gap-1.5">
+                          <Skeleton className="h-5 w-16 rounded-full" />
+                          <Skeleton className="h-5 w-20 rounded-full" />
+                          <Skeleton className="h-5 w-14 rounded-full" />
+                        </div>
+                      </div>
+                    )}
 
                     {(assigneesList.length > 0 || territoryStatus?.shardingActive) && (
                       <div className="space-y-1.5">
@@ -427,7 +531,7 @@ export function TaskSheet({
                       </div>
                     )}
 
-                    {(effectiveIdentity?.login || effectiveIdentity?.accountId) && (
+                    {!taskLoading && !isUnloadedPlaceholder && (effectiveIdentity?.login || effectiveIdentity?.accountId) && (
                       <div className="space-y-1.5">
                         <div className="text-xs font-medium text-muted-foreground">
                           目标 GitHub 身份
@@ -473,11 +577,23 @@ export function TaskSheet({
                   <SheetBody className="space-y-4 text-xs">
                     {/* Comments */}
                     <div className="space-y-1.5">
-                      <div className="text-xs font-medium text-muted-foreground">
-                        时间线评论 ({events.length})
+                      <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                        <span>
+                          {isTimelineLoading ? '时间线评论' : `时间线评论 (${events.length})`}
+                        </span>
+                        {isLoadingOrRefreshing && <Spinner className="h-3 w-3" />}
                       </div>
-                      {events.length === 0 ? (
-                        <EmptyState title="暂无评论记录" className="py-5" />
+                      {isTimelineLoading || (isLoadingOrRefreshing && events.length === 0) ? (
+                        <div className="space-y-2 py-1" aria-label="正在加载动态">
+                          <Skeleton className="h-14 w-full" />
+                          <Skeleton className="h-14 w-full" />
+                        </div>
+                      ) : events.length === 0 ? (
+                        effectiveError ? (
+                          <EmptyState title="动态加载失败，请点击重试" className="py-5" />
+                        ) : (
+                          <EmptyState title="暂无评论记录" className="py-5" />
+                        )
                       ) : (
                         <ItemGroup>
                           {events.map((ev) => (
@@ -603,7 +719,7 @@ export function TaskSheet({
                             <Button
                               size="sm"
                               variant="outline"
-                              disabled={!replyText.trim() || busy}
+                              disabled={!replyText.trim() || busy || isUnloadedPlaceholder}
                             >
                               <Send className="h-3 w-3" />
                               <span>发送评论</span>
@@ -633,6 +749,7 @@ export function TaskSheet({
               <SheetFooter>
                 <Button
                   size="sm"
+                  disabled={busy || isUnloadedPlaceholder}
                   onClick={() => {
                     onClearDispatchError?.();
                     setDispatchOpen(true);

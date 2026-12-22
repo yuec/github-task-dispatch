@@ -50,21 +50,34 @@ export function useTaskInspector({
   const [dryRunResult, setDryRunResult] = React.useState<any>(null);
   const [taskError, setTaskError] = React.useState<string>('');
   const [dispatchError, setDispatchError] = React.useState<string>('');
+  const [taskLoading, setTaskLoading] = React.useState<boolean>(false);
+  const [taskRefreshing, setTaskRefreshing] = React.useState<boolean>(false);
+  const [isTaskPlaceholder, setIsTaskPlaceholder] = React.useState<boolean>(false);
+  const [hasLoadedTaskDetails, setHasLoadedTaskDetails] = React.useState<boolean>(false);
 
   const taskReadReqIdRef = React.useRef(0);
   const inspectedTaskKeyRef = React.useRef<{ repo: string; number: number } | null>(null);
   inspectedTaskKeyRef.current = inspectedTaskKey;
+  const isTaskPlaceholderRef = React.useRef(false);
+  isTaskPlaceholderRef.current = isTaskPlaceholder;
   const setErrorMsgRef = React.useRef(setErrorMsg);
   setErrorMsgRef.current = setErrorMsg;
 
-  const inspectedTask = React.useMemo(() => {
+  const matchedActiveTask = React.useMemo(() => {
     if (!inspectedTaskKey || inspectedTaskKey.repo !== activeRepo) return null;
     return (
       activeTasks.find(
         (t) => t.repo === inspectedTaskKey.repo && t.number === inspectedTaskKey.number
-      ) || fallbackTask
+      ) || null
     );
-  }, [inspectedTaskKey, activeRepo, activeTasks, fallbackTask]);
+  }, [inspectedTaskKey, activeRepo, activeTasks]);
+
+  const inspectedTask = React.useMemo(() => {
+    if (!inspectedTaskKey || inspectedTaskKey.repo !== activeRepo) return null;
+    return matchedActiveTask || fallbackTask;
+  }, [inspectedTaskKey, activeRepo, matchedActiveTask, fallbackTask]);
+
+  const effectiveIsPlaceholder = Boolean(inspectedTask && isTaskPlaceholder && !matchedActiveTask);
 
   const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
     if (!inspectedTask) return null;
@@ -83,15 +96,28 @@ export function useTaskInspector({
   }, [inspectedTask, state?.taskChannelThreads, activeReadyChannelSubs]);
 
   const loadTaskDetails = React.useCallback(
-    async (task: TaskItem, refresh = false) => {
+    async (task: TaskItem, refresh = false, opts?: { isPlaceholder?: boolean }) => {
       const reqId = ++taskReadReqIdRef.current;
       const prevKey = inspectedTaskKeyRef.current;
-      const isSameTask =
-        prevKey && prevKey.repo === task.repo && Number(prevKey.number) === Number(task.number);
+      const isSameTask = Boolean(
+        prevKey && prevKey.repo === task.repo && Number(prevKey.number) === Number(task.number)
+      );
+      const nextIsPlaceholder =
+        opts?.isPlaceholder !== undefined
+          ? opts.isPlaceholder
+          : isSameTask
+            ? isTaskPlaceholderRef.current
+            : false;
+
       if (!isSameTask) {
         setTaskEvents([]);
         setTaskLogs([]);
+        setHasLoadedTaskDetails(false);
       }
+      setIsTaskPlaceholder(nextIsPlaceholder);
+      isTaskPlaceholderRef.current = nextIsPlaceholder;
+      setTaskLoading(nextIsPlaceholder);
+      setTaskRefreshing(!nextIsPlaceholder);
       setTaskError('');
       setDispatchError('');
       setInspectedTaskKey({ repo: task.repo, number: task.number });
@@ -111,6 +137,9 @@ export function useTaskInspector({
         if (reqId !== taskReadReqIdRef.current) return;
         const nextItem = res?.item || res?.task;
         if (nextItem) setFallbackTask(nextItem);
+        setIsTaskPlaceholder(false);
+        isTaskPlaceholderRef.current = false;
+        setHasLoadedTaskDetails(true);
         setTaskEvents(Array.isArray(res?.events) ? res.events : []);
         const nextLogs = res?.dispatchLogs || res?.logs;
         setTaskLogs(Array.isArray(nextLogs) ? nextLogs : []);
@@ -119,6 +148,11 @@ export function useTaskInspector({
         const msg = err?.message || '读取任务详情失败';
         setTaskError(msg);
         toast({ variant: 'destructive', title: '读取失败', description: msg });
+      } finally {
+        if (reqId === taskReadReqIdRef.current) {
+          setTaskLoading(false);
+          setTaskRefreshing(false);
+        }
       }
     },
     [activeSubs, callUiTool, toast]
@@ -152,7 +186,7 @@ export function useTaskInspector({
         updated_at_iso: '',
         updated_at_ms: 0,
       };
-      void loadTaskDetails(targetTask, !existing);
+      void loadTaskDetails(targetTask, !existing, { isPlaceholder: !existing });
     },
     [state?.tasks, loadTaskDetails]
   );
@@ -239,7 +273,12 @@ export function useTaskInspector({
           body,
         });
         if (res?.state) applyNextState(res.state as AppState);
-        if (res?.item) setFallbackTask(res.item as TaskItem);
+        if (res?.item) {
+          setFallbackTask(res.item as TaskItem);
+          setIsTaskPlaceholder(false);
+          isTaskPlaceholderRef.current = false;
+          setHasLoadedTaskDetails(true);
+        }
         if (Array.isArray(res?.events)) setTaskEvents(res.events as TaskEvent[]);
         if (Array.isArray(res?.dispatchLogs)) setTaskLogs(res.dispatchLogs as DispatchLogItem[]);
         if (res?.syncWarning) {
@@ -264,7 +303,7 @@ export function useTaskInspector({
     [inspectedTask, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
-  const closeTaskSheet = () => {
+  const clearTaskSelectionState = () => {
     taskReadReqIdRef.current += 1;
     setInspectedTaskKey(null);
     setFallbackTask(null);
@@ -273,11 +312,19 @@ export function useTaskInspector({
     setDryRunResult(null);
     setTaskError('');
     setDispatchError('');
+    setTaskLoading(false);
+    setTaskRefreshing(false);
+    setIsTaskPlaceholder(false);
+    isTaskPlaceholderRef.current = false;
+    setHasLoadedTaskDetails(false);
+  };
+
+  const closeTaskSheet = () => {
+    clearTaskSelectionState();
   };
 
   const resetTaskSelection = () => {
-    setInspectedTaskKey(null);
-    setFallbackTask(null);
+    clearTaskSelectionState();
   };
 
   const handleTriggerSubChange = (id: string) => {
@@ -302,6 +349,10 @@ export function useTaskInspector({
     dryRunResult,
     taskError,
     dispatchError,
+    taskLoading,
+    taskRefreshing,
+    isTaskPlaceholder: effectiveIsPlaceholder,
+    hasLoadedTaskDetails,
     setDispatchError,
     loadTaskDetails,
     openTaskByRepoAndNumber,

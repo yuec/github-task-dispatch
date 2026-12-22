@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { RadioCard, RadioGroup } from '@/components/ui/radio-group';
+import { Spinner } from '@/components/ui/spinner';
 
 interface LocalConvItem {
   id: string;
@@ -45,6 +46,7 @@ export function WindowBindDialog({
 }: WindowBindDialogProps) {
   const [choice, setChoice] = React.useState<'current' | 'existing' | 'ephemeral'>('current');
   const [loading, setLoading] = React.useState(false);
+  const [listLoaded, setListLoaded] = React.useState(false);
   const [listError, setListError] = React.useState('');
   const [available, setAvailable] = React.useState(false);
   const [convs, setConvs] = React.useState<LocalConvItem[]>([]);
@@ -72,11 +74,13 @@ export function WindowBindDialog({
       }
       setAvailable(Boolean(res?.available));
       setConvs(Array.isArray(res?.conversations) ? res.conversations : []);
+      setListLoaded(true);
     } catch (err: any) {
       if (seq !== listReqSeqRef.current) return;
       setAvailable(false);
       setConvs([]);
       setListError(err?.message || '读取对话列表失败');
+      setListLoaded(true);
     } finally {
       if (seq === listReqSeqRef.current) {
         setLoading(false);
@@ -87,6 +91,11 @@ export function WindowBindDialog({
   React.useEffect(() => {
     if (!target) {
       listReqSeqRef.current += 1;
+      setLoading(false);
+      setListLoaded(false);
+      setListError('');
+      setAvailable(false);
+      setConvs([]);
       return;
     }
     const isEphemDefault = target.currentMode === 'ephemeral' && !target.currentConvId;
@@ -99,6 +108,10 @@ export function WindowBindDialog({
     setShowManual(false);
     setManualId('');
     setErrorMsg('');
+    setListLoaded(false);
+    setListError('');
+    setAvailable(false);
+    setConvs([]);
     void loadConversations();
     return () => {
       listReqSeqRef.current += 1;
@@ -205,9 +218,9 @@ export function WindowBindDialog({
                       className="space-y-2 pt-1"
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {loading ? (
+                      {loading || (!listLoaded && !listError) ? (
                         <div className="flex items-center justify-center gap-2 rounded-md border border-dashed py-4 text-xs text-muted-foreground">
-                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          <Spinner className="h-3.5 w-3.5" />
                           <span>正在读取对话列表...</span>
                         </div>
                       ) : listError ? (
@@ -310,11 +323,12 @@ export function WindowBindDialog({
         )}
 
         <DialogFooter>
-          <Button variant="outline" size="sm" onClick={onClose}>
+          <Button variant="outline" size="sm" disabled={busyAction} onClick={onClose}>
             取消
           </Button>
           <Button size="sm" disabled={!canConfirm} onClick={() => void handleConfirm()}>
-            {busyAction ? '保存中...' : '确认'}
+            {busyAction && <Spinner className="h-3.5 w-3.5" />}
+            <span>{busyAction ? '保存中...' : '确认'}</span>
           </Button>
         </DialogFooter>
       </DialogContent>

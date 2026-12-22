@@ -63,6 +63,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
+import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
 
 const DEFAULT_GH_SELECT_VALUE = '__default__';
@@ -110,6 +111,7 @@ export function RepoSettingsDialog({
   const [pickingDir, setPickingDir] = React.useState(false);
   const [savingPath, setSavingPath] = React.useState(false);
   const [savingAccount, setSavingAccount] = React.useState(false);
+  const [bindingDiscoveredKey, setBindingDiscoveredKey] = React.useState('');
   const [discoveringAccounts, setDiscoveringAccounts] = React.useState(false);
   const [discoveredAccounts, setDiscoveredAccounts] = React.useState<DiscoveredGhAccount[] | null>(
     null
@@ -232,7 +234,9 @@ export function RepoSettingsDialog({
   };
 
   const handleBindDiscoveredAccount = async (discovered: DiscoveredGhAccount) => {
+    const key = `${discovered.host}:${discovered.login}`;
     setSavingAccount(true);
+    setBindingDiscoveredKey(key);
     setErrorMsg('');
     try {
       const res = await callUiTool('ui_add_github_account', {
@@ -253,6 +257,7 @@ export function RepoSettingsDialog({
       toast({ variant: 'destructive', title: '绑定账户失败', description: msg });
     } finally {
       setSavingAccount(false);
+      setBindingDiscoveredKey('');
     }
   };
 
@@ -642,7 +647,7 @@ export function RepoSettingsDialog({
                   aria-label="选择本地目录"
                   className="shrink-0"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" />
+                  {pickingDir ? <Spinner className="h-3.5 w-3.5" /> : <FolderOpen className="h-3.5 w-3.5" />}
                 </Button>
                 <Button
                   type="button"
@@ -651,7 +656,8 @@ export function RepoSettingsDialog({
                   onClick={() => void handleSaveLocalPath()}
                   className="shrink-0"
                 >
-                  {savingPath ? '保存中...' : '保存路径'}
+                  {savingPath && <Spinner className="h-3.5 w-3.5" />}
+                  <span>{savingPath ? '保存中...' : '保存路径'}</span>
                 </Button>
               </div>
             </div>
@@ -726,7 +732,7 @@ export function RepoSettingsDialog({
                 disabled={discoveringAccounts || savingAccount || savingPat}
                 onClick={() => void handleDiscoverGhAccounts()}
               >
-                <Search className="h-3 w-3" />
+                {discoveringAccounts ? <Spinner className="h-3 w-3" /> : <Search className="h-3 w-3" />}
                 <span>{discoveringAccounts ? '发现中...' : '一键发现并绑定 gh 账户'}</span>
               </Button>
               <Button
@@ -751,7 +757,7 @@ export function RepoSettingsDialog({
                     disabled={verifyingAccount || removingAccount}
                     onClick={() => void handleVerifyBoundAccount()}
                   >
-                    <UserCheck className="h-3 w-3" />
+                    {verifyingAccount ? <Spinner className="h-3 w-3" /> : <UserCheck className="h-3 w-3" />}
                     <span>{verifyingAccount ? '验证中...' : '验证'}</span>
                   </Button>
                   <AlertDialog>
@@ -763,8 +769,8 @@ export function RepoSettingsDialog({
                         disabled={removingAccount || verifyingAccount}
                         className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                       >
-                        <Trash2 className="h-3 w-3" />
-                        <span>移除</span>
+                        {removingAccount ? <Spinner className="h-3 w-3" /> : <Trash2 className="h-3 w-3" />}
+                        <span>{removingAccount ? '移除中...' : '移除'}</span>
                       </Button>
                     </AlertDialogTrigger>
                     <AlertDialogContent>
@@ -778,6 +784,7 @@ export function RepoSettingsDialog({
                         <AlertDialogCancel>取消</AlertDialogCancel>
                         <AlertDialogAction
                           variant="destructive"
+                          disabled={removingAccount}
                           onClick={() => void handleRemoveBoundAccount()}
                         >
                           确认移除
@@ -818,7 +825,12 @@ export function RepoSettingsDialog({
                             disabled={savingAccount}
                             onClick={() => void handleBindDiscoveredAccount(d)}
                           >
-                            绑定
+                            {bindingDiscoveredKey === `${d.host}:${d.login}` && (
+                              <Spinner className="h-3 w-3" />
+                            )}
+                            <span>
+                              {bindingDiscoveredKey === `${d.host}:${d.login}` ? '绑定中...' : '绑定'}
+                            </span>
                           </Button>
                         </div>
                       ))}
@@ -863,6 +875,7 @@ export function RepoSettingsDialog({
                     type="button"
                     variant="ghost"
                     size="xs"
+                    disabled={savingPat}
                     onClick={() => {
                       setPatToken('');
                       setPatOpen(false);
@@ -875,7 +888,8 @@ export function RepoSettingsDialog({
                     size="xs"
                     disabled={savingPat || !patToken.trim()}
                   >
-                    {savingPat ? '验证中...' : '验证并绑定'}
+                    {savingPat && <Spinner className="h-3 w-3" />}
+                    <span>{savingPat ? '验证中...' : '验证并绑定'}</span>
                   </Button>
                 </div>
               </form>
@@ -926,7 +940,11 @@ export function RepoSettingsDialog({
                       disabled={switchingSimple}
                       className="shrink-0"
                     >
-                      <Sparkles className="h-3.5 w-3.5" />
+                      {switchingSimple ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
                       <span>{switchingSimple ? '切换中...' : '切回极简模式'}</span>
                     </Button>
                   </AlertDialogTrigger>
@@ -954,7 +972,11 @@ export function RepoSettingsDialog({
                   onClick={() => void handleSwitchSimple()}
                   className="shrink-0"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
+                  {switchingSimple ? (
+                    <Spinner className="h-3.5 w-3.5" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
                   <span>{switchingSimple ? '切换中...' : '切换为极简模式'}</span>
                 </Button>
               )}
@@ -975,7 +997,7 @@ export function RepoSettingsDialog({
                   disabled={syncingLabels || importingFactory}
                   onClick={() => void handleSyncLabels()}
                 >
-                  <Tag className="h-3 w-3" />
+                  {syncingLabels ? <Spinner className="h-3 w-3" /> : <Tag className="h-3 w-3" />}
                   <span>{syncingLabels ? '同步中...' : '同步缺失标签'}</span>
                 </Button>
                 <Button
@@ -995,8 +1017,10 @@ export function RepoSettingsDialog({
                   disabled={loadingWorkflow}
                   onClick={() => void handleToggleWorkflowTemplate()}
                 >
-                  <FileCode2 className="h-3 w-3" />
-                  <span>{workflowTemplate ? '收起 CI 模板' : '导出 CI 同步模板'}</span>
+                  {loadingWorkflow ? <Spinner className="h-3 w-3" /> : <FileCode2 className="h-3 w-3" />}
+                  <span>
+                    {loadingWorkflow ? '加载中...' : workflowTemplate ? '收起 CI 模板' : '导出 CI 同步模板'}
+                  </span>
                 </Button>
               </div>
               {workflowTemplate && (
@@ -1054,7 +1078,7 @@ export function RepoSettingsDialog({
                   disabled={settingUpProject}
                   onClick={() => void handleSetupGithubProject()}
                 >
-                  <Kanban className="h-3 w-3" />
+                  {settingUpProject ? <Spinner className="h-3 w-3" /> : <Kanban className="h-3 w-3" />}
                   <span>{settingUpProject ? '同步中...' : '创建 / 同步 GitHub 看板'}</span>
                 </Button>
                 {hasLinkedProject && githubProject?.url && (
@@ -1073,7 +1097,10 @@ export function RepoSettingsDialog({
             <div className="space-y-2 rounded-lg border border-border p-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium">临时会话结束后</span>
-                <span className="text-[10px] text-muted-foreground">全局策略</span>
+                <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                  {savingCleanup && <Spinner className="h-3 w-3" />}
+                  <span>{savingCleanup ? '保存中...' : '全局策略'}</span>
+                </span>
               </div>
               <Select
                 value={effectiveCleanupMode}
@@ -1132,8 +1159,8 @@ export function RepoSettingsDialog({
                   disabled={deleting}
                   className="shrink-0 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  <span>移除仓库</span>
+                  {deleting ? <Spinner className="h-3.5 w-3.5" /> : <Trash2 className="h-3.5 w-3.5" />}
+                  <span>{deleting ? '移除中...' : '移除仓库'}</span>
                 </Button>
               </AlertDialogTrigger>
               <AlertDialogContent>
