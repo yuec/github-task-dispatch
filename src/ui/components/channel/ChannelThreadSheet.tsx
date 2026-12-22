@@ -2,9 +2,11 @@ import * as React from 'react';
 import {
   AlertCircle,
   ArrowUpRight,
+  Clock,
   MessageSquare,
   RefreshCw,
 } from 'lucide-react';
+import type { BossTodoCategory } from '@/lib/boss-todos';
 import type {
   AppState,
   ChannelAttachmentItem,
@@ -16,7 +18,7 @@ import type {
   SlackScopeGap,
 } from '@/types';
 import { getConnectionRecoveryAction } from '@/lib/status';
-import { cn } from '@/lib/utils';
+import { cn, formatElapsedDuration } from '@/lib/utils';
 import { useMessageHistory } from '@/components/MessageHistory';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -36,6 +38,18 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { ChannelComposer } from './ChannelComposer';
 import { ChannelMessageRow } from './ChannelMessageRow';
 
+export interface ChannelThreadTaskContext {
+  repo?: string;
+  number?: number;
+  kind?: 'issue' | 'pr';
+  title?: string;
+  stage?: string;
+  category?: BossTodoCategory;
+  statusLabel?: string;
+  waitingSinceMs?: number;
+  onOpenTask?: (repo: string, number: number) => void;
+}
+
 export interface ChannelThreadSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -47,6 +61,7 @@ export interface ChannelThreadSheetProps {
   selfBotAvatarUrl?: string;
   knownUsers: ChannelUserItem[];
   scopeGap?: SlackScopeGap | null;
+  taskContext?: ChannelThreadTaskContext | null;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -78,6 +93,7 @@ export function ChannelThreadSheet({
   selfBotAvatarUrl = '',
   knownUsers: fallbackUsers,
   scopeGap = null,
+  taskContext = null,
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -97,6 +113,14 @@ export function ChannelThreadSheet({
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [errorMsg, setErrorMsg] = React.useState('');
+  const [prefill, setPrefill] = React.useState<{ text: string; token: number }>({
+    text: '',
+    token: 0,
+  });
+
+  React.useEffect(() => {
+    setPrefill({ text: '', token: 0 });
+  }, [open, subscriptionId, channelId, threadId]);
 
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const initialSyncedRef = React.useRef<string>('');
@@ -227,6 +251,28 @@ export function ChannelThreadSheet({
     [messages]
   );
 
+  const contextNumber = taskContext?.number ?? linkedTask?.number;
+  const contextRepo = taskContext?.repo || linkedTask?.repo || repo;
+  const contextTitle = taskContext?.title || linkedTask?.title || '';
+  const openTaskHandler = taskContext?.onOpenTask || onOpenTask;
+  const waitingText =
+    taskContext?.waitingSinceMs && taskContext.waitingSinceMs > 0
+      ? formatElapsedDuration(taskContext.waitingSinceMs)
+      : '';
+  const isHumanGateContext =
+    taskContext?.category === 'approval' || taskContext?.stage === 'stage:human-gate';
+  const isBlockedContext =
+    taskContext?.category === 'blocked' || taskContext?.stage === 'stage:blocked';
+  const quickReplies = React.useMemo(() => {
+    if (isHumanGateContext) {
+      return ['同意推进', '暂缓，补充说明：', '打回返工：'];
+    }
+    if (isBlockedContext) {
+      return ['已解除阻塞，继续推进', '暂缓，补充说明：', '打回返工：'];
+    }
+    return [];
+  }, [isHumanGateContext, isBlockedContext]);
+
   const handleOpenActivityFromThread = onOpenActivity
     ? () => {
         onOpenChange(false);
@@ -284,6 +330,52 @@ export function ChannelThreadSheet({
             </div>
           </div>
         </SheetHeader>
+
+        {taskContext && (
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px]">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              {contextNumber ? (
+                <span className="shrink-0 font-mono font-semibold text-foreground">
+                  #{contextNumber}
+                </span>
+              ) : null}
+              {taskContext.statusLabel && (
+                <Badge
+                  variant={
+                    isHumanGateContext
+                      ? 'destructive'
+                      : taskContext.category === 'delivery'
+                        ? 'destructive'
+                        : 'warning'
+                  }
+                  className="shrink-0"
+                >
+                  {taskContext.statusLabel}
+                </Badge>
+              )}
+              {contextTitle && (
+                <span className="min-w-0 flex-1 truncate text-foreground">{contextTitle}</span>
+              )}
+              {waitingText && (
+                <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] tabular-nums text-muted-foreground">
+                  <Clock className="h-2.5 w-2.5" />
+                  <span>已等 {waitingText}</span>
+                </span>
+              )}
+            </div>
+            {contextNumber && openTaskHandler && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                className="h-6 shrink-0 px-2 text-[10px]"
+                onClick={() => openTaskHandler(contextRepo, contextNumber)}
+              >
+                查看详情
+              </Button>
+            )}
+          </div>
+        )}
 
         <SheetBody data-history-feed="" className="min-h-0 flex-1 overflow-y-auto p-3">
           {earlier}
@@ -349,25 +441,48 @@ export function ChannelThreadSheet({
         </SheetBody>
 
         {subscriptionId && channelId && threadId && (
-          <ChannelComposer
-            key={`${subscriptionId}::${channelId}::${threadId}`}
-            subscriptionId={subscriptionId}
-            channelId={channelId}
-            threadId={threadId}
-            repo={repo}
-            knownUsers={users}
-            openTasks={[]}
-            scopeGap={scopeGap}
-            callUiTool={callUiTool}
-            onStateUpdated={onStateUpdated}
-            onOpenChannelSettings={onOpenChannelSettings}
-            onSent={(res) => {
-              if (res?.state && onStateUpdated) onStateUpdated(res.state as AppState);
-              void fetchThread(false).then(() => {
-                requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ block: 'end' }));
-              });
-            }}
-          />
+          <>
+            {quickReplies.length > 0 && (
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-t border-border/60 bg-muted/20 px-3 py-1.5">
+                <span className="shrink-0 text-[10px] text-muted-foreground">快捷回复</span>
+                {quickReplies.map((phrase) => (
+                  <Button
+                    key={phrase}
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() =>
+                      setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }))
+                    }
+                  >
+                    {phrase}
+                  </Button>
+                ))}
+              </div>
+            )}
+            <ChannelComposer
+              key={`${subscriptionId}::${channelId}::${threadId}`}
+              subscriptionId={subscriptionId}
+              channelId={channelId}
+              threadId={threadId}
+              repo={repo}
+              knownUsers={users}
+              openTasks={[]}
+              scopeGap={scopeGap}
+              prefillText={prefill.text}
+              prefillToken={prefill.token}
+              callUiTool={callUiTool}
+              onStateUpdated={onStateUpdated}
+              onOpenChannelSettings={onOpenChannelSettings}
+              onSent={(res) => {
+                if (res?.state && onStateUpdated) onStateUpdated(res.state as AppState);
+                void fetchThread(false).then(() => {
+                  requestAnimationFrame(() => bottomRef.current?.scrollIntoView({ block: 'end' }));
+                });
+              }}
+            />
+          </>
         )}
       </SheetContent>
     </Sheet>

@@ -1,0 +1,1548 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function makeTempEnv(prefix = 'gtd-boss-inbox-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  return {
+    dir,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function createRadixInlineStubPlugin() {
+  const inlineStubModule = `
+import * as React from 'react';
+
+function renderSlotOrTag(Tag, { asChild, children, ...props }, ref) {
+  if (asChild && React.isValidElement(children)) {
+    return React.cloneElement(children, { ...props, ref });
+  }
+  return React.createElement(Tag, { ...props, ref }, children);
+}
+
+const makeEl = (Tag, extraProps = {}) =>
+  React.forwardRef((props, ref) => renderSlotOrTag(Tag, { ...extraProps, ...props }, ref));
+
+const DialogValueCtx = React.createContext({ onOpenChange: () => {}, open: true, isTabs: false });
+const CollapsibleCtx = React.createContext({ onOpenChange: () => {}, open: false });
+
+const CollapsibleRoot = ({ open, defaultOpen, onOpenChange, children, ...rest }) => {
+  const [internalOpen, setInternalOpen] = React.useState(Boolean(defaultOpen));
+  const isOpen = open !== undefined ? Boolean(open) : internalOpen;
+  const handleChange = (next) => {
+    if (open === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
+  };
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    CollapsibleCtx.Provider,
+    { value: { onOpenChange: handleChange, open: isOpen } },
+    React.createElement('div', { 'data-stub-collapsible': '1', ...rest }, content)
+  );
+};
+
+const BaseRoot = ({ open, onOpenChange, value, defaultValue, onValueChange, checked, onCheckedChange, disabled, decorative: _dec, children, ...rest }) => {
+  if (open === false) return null;
+  if (checked !== undefined || onCheckedChange !== undefined) {
+    return React.createElement('button', {
+      type: 'button',
+      role: 'switch',
+      'aria-checked': Boolean(checked),
+      disabled: Boolean(disabled),
+      onClick: () => !disabled && onCheckedChange?.(!checked),
+      ...rest,
+    }, children);
+  }
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    DialogValueCtx.Provider,
+    {
+      value: {
+        onOpenChange: onOpenChange || (() => {}),
+        open: open !== false,
+        value: value ?? defaultValue,
+        onValueChange,
+        isTabs: value !== undefined || defaultValue !== undefined,
+      },
+    },
+    React.createElement('div', { 'data-stub-root': '1', ...(value !== undefined ? { 'data-value': value } : {}), ...rest }, content)
+  );
+};
+const OpenableRoot = ({ open, onOpenChange, children, ...rest }) => {
+  const content = typeof children === 'function' ? children() : children;
+  return React.createElement(
+    DialogValueCtx.Provider,
+    { value: { onOpenChange: onOpenChange || (() => {}), open: Boolean(open), isTabs: false } },
+    React.createElement('div', { 'data-stub-openable': '1', ...rest }, content)
+  );
+};
+export const Provider = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Portal = ({ children }) => React.createElement(React.Fragment, null, children);
+export const Overlay = makeEl('div', { 'data-stub-overlay': '1' });
+export const Content = React.forwardRef(({ children, forceMount, value, onOpenAutoFocus, onCloseAutoFocus, onEscapeKeyDown, onPointerDownOutside, onInteractOutside, sideOffset, align, side, position, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  if (ctx?.isTabs && value !== undefined) {
+    const isActive = ctx.value === value;
+    if (!forceMount && !isActive) return null;
+    return React.createElement('div', { 'data-stub-content': '1', 'data-state': isActive ? 'active' : 'inactive', ...props, ref }, children);
+  }
+  if (ctx?.open === false) return null;
+  return React.createElement('div', { 'data-stub-content': '1', ...props, ref }, children);
+});
+export const Trigger = React.forwardRef((props, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const extraProps =
+    !props.asChild && props.value !== undefined
+      ? {
+          'data-value': props.value,
+          onClick: (e) => {
+            props.onClick?.(e);
+            ctx.onValueChange?.(props.value);
+          },
+        }
+      : {};
+  return renderSlotOrTag(
+    'button',
+    { type: 'button', 'data-stub-trigger': '1', ...props, ...extraProps },
+    ref
+  );
+});
+export const Close = React.forwardRef(({ onClick, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  return renderSlotOrTag(
+    'button',
+    {
+      type: 'button',
+      'data-stub-close': '1',
+      ...props,
+      onClick: (e) => {
+        onClick?.(e);
+        ctx.onOpenChange?.(false);
+      },
+    },
+    ref
+  );
+});
+export const CollapsibleTrigger = React.forwardRef(({ onClick, ...props }, ref) => {
+  const ctx = React.useContext(CollapsibleCtx);
+  return renderSlotOrTag(
+    'button',
+    {
+      type: 'button',
+      'data-stub-trigger': '1',
+      ...props,
+      onClick: (e) => {
+        onClick?.(e);
+        ctx.onOpenChange?.(!ctx.open);
+      },
+    },
+    ref
+  );
+});
+export const CollapsibleContent = React.forwardRef(({ children, ...props }, ref) => {
+  const ctx = React.useContext(CollapsibleCtx);
+  if (!ctx.open) return null;
+  return React.createElement('div', { 'data-stub-collapsible-content': '1', ...props, ref }, children);
+});
+export const Title = makeEl('h2');
+export const Description = makeEl('p');
+export const Header = makeEl('div');
+export const Footer = makeEl('div');
+export const Action = makeEl('button', { type: 'button' });
+export const Cancel = makeEl('button', { type: 'button' });
+export const Anchor = makeEl('div');
+export const List = makeEl('div', { role: 'tablist' });
+export const Group = makeEl('div');
+export const Label = makeEl('div');
+export const Separator = React.forwardRef(({ decorative, ...props }, ref) =>
+  React.createElement('hr', { ...props, ref })
+);
+export const Icon = makeEl('span');
+export const Viewport = makeEl('div');
+export const Value = ({ placeholder, children }) => React.createElement('span', null, children ?? placeholder ?? '');
+export const ItemText = makeEl('span');
+export const ItemIndicator = makeEl('span');
+export const Indicator = makeEl('span');
+export const Thumb = makeEl('span');
+export const Slot = makeEl('span');
+export const Item = React.forwardRef(({ value, disabled, onSelect, onClick, children, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  const handleClick = (e) => {
+    onClick?.(e);
+    onSelect?.(e);
+    if (value !== undefined) ctx.onValueChange?.(value);
+  };
+  return React.createElement(
+    'button',
+    { type: 'button', disabled, 'data-value': value, onClick: handleClick, ...props, ref },
+    children
+  );
+});
+`;
+
+  const radixPackages = new Set([
+    '@radix-ui/react-alert-dialog',
+    '@radix-ui/react-collapsible',
+    '@radix-ui/react-dialog',
+    '@radix-ui/react-dropdown-menu',
+    '@radix-ui/react-popover',
+    '@radix-ui/react-radio-group',
+    '@radix-ui/react-select',
+    '@radix-ui/react-separator',
+    '@radix-ui/react-slot',
+    '@radix-ui/react-switch',
+    '@radix-ui/react-tabs',
+    '@radix-ui/react-tooltip',
+  ]);
+
+  return {
+    name: 'radix-inline-stub',
+    setup(build) {
+      build.onResolve({ filter: /^@radix-ui\/react-/ }, (args) => {
+        if (radixPackages.has(args.path)) {
+          return { path: args.path, namespace: 'radix-inline-stub' };
+        }
+        return null;
+      });
+      build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, (args) => ({
+        contents:
+          args.path === '@radix-ui/react-collapsible'
+            ? `${inlineStubModule}\nexport { CollapsibleRoot as Root };`
+            : args.path === '@radix-ui/react-popover' || args.path === '@radix-ui/react-tooltip'
+              ? `${inlineStubModule}\nexport { OpenableRoot as Root };`
+              : `${inlineStubModule}\nexport { BaseRoot as Root };`,
+        loader: 'js',
+      }));
+    },
+  };
+}
+
+async function loadBossUiHarness(tempDir) {
+  const reactShimPath = path.join(tempDir, 'react-shim.mjs');
+  const entryPath = path.join(tempDir, 'entry.ts');
+  const outPath = path.join(tempDir, 'bundle.mjs');
+
+  fs.writeFileSync(
+    reactShimPath,
+    `
+export const Fragment = Symbol.for('react.fragment');
+const ELEMENT_TYPE = Symbol.for('react.transitional.element');
+
+let currentCtx = null;
+let rootState = null;
+
+function areDepsEqual(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+export function createElement(type, props, ...children) {
+  const finalProps = { ...(props || {}) };
+  if (children.length === 1) finalProps.children = children[0];
+  else if (children.length > 1) finalProps.children = children;
+  return { $$typeof: ELEMENT_TYPE, type, props: finalProps, key: finalProps.key ?? null };
+}
+
+export function isValidElement(node) {
+  return Boolean(node && typeof node === 'object' && node.$$typeof === ELEMENT_TYPE);
+}
+
+export function cloneElement(el, extraProps = {}, ...children) {
+  if (!isValidElement(el)) return el;
+  const merged = { ...el.props, ...extraProps };
+  if (children.length === 1) merged.children = children[0];
+  else if (children.length > 1) merged.children = children;
+  return { ...el, props: merged };
+}
+
+export function forwardRef(renderFn) {
+  const comp = (props) => renderFn(props, props?.ref ?? null);
+  comp.__isForwardRef = true;
+  return comp;
+}
+
+export function memo(Comp) {
+  return Comp;
+}
+
+export function createContext(defaultValue) {
+  const ctx = { _currentValue: defaultValue };
+  ctx.Provider = ({ value, children }) => ({
+    $$typeof: ELEMENT_TYPE,
+    type: '__CONTEXT_PROVIDER__',
+    props: { ctx, value, children },
+    key: null,
+  });
+  return ctx;
+}
+
+export function useContext(ctx) {
+  return ctx?._currentValue;
+}
+
+export function useState(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = typeof initial === 'function' ? initial() : initial;
+  }
+  const setState = (updater) => {
+    const prev = c.hooks[idx];
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (!Object.is(prev, next)) {
+      c.hooks[idx] = next;
+      if (rootState) rootState.dirty = true;
+    }
+  };
+  return [c.hooks[idx], useMemo(() => setState, [])];
+}
+
+export function useRef(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) {
+    c.hooks[idx] = { current: initial };
+  }
+  return c.hooks[idx];
+}
+
+export function useMemo(factory, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (prev && areDepsEqual(prev.deps, deps)) {
+    return prev.value;
+  }
+  const value = factory();
+  c.hooks[idx] = { deps, value };
+  return value;
+}
+
+export function useCallback(fn, deps) {
+  return useMemo(() => fn, deps);
+}
+
+export function useEffect(effect, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (!prev || !deps || !areDepsEqual(prev.deps, deps)) {
+    const rec = { deps, cleanup: prev?.cleanup || null, effect };
+    c.hooks[idx] = rec;
+    if (rootState) {
+      rootState.pendingEffects.push(rec);
+    }
+  }
+}
+
+export function useId() {
+  const ref = useRef(null);
+  if (!ref.current) ref.current = 'id-' + Math.random().toString(36).slice(2, 8);
+  return ref.current;
+}
+
+export const Children = {
+  toArray(children) {
+    if (children === null || children === undefined || typeof children === 'boolean') return [];
+    return Array.isArray(children) ? children.flat(Infinity) : [children];
+  },
+};
+
+export function __mount(Component, initialProps = {}) {
+  const instances = new Map();
+  let currentProps = initialProps;
+  const state = { dirty: false, pendingEffects: [] };
+
+  function renderNode(node, pathKey, parentDom = null) {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) {
+      return node.map((child, i) => renderNode(child, pathKey + '.' + i, parentDom));
+    }
+    if (!isValidElement(node)) return null;
+
+    if (node.type === Fragment) {
+      return renderNode(node.props?.children, pathKey + '.frag', parentDom);
+    }
+
+    if (node.type === '__CONTEXT_PROVIDER__') {
+      const { ctx, value, children } = node.props;
+      const prevVal = ctx._currentValue;
+      ctx._currentValue = value;
+      try {
+        return renderNode(children, pathKey + '.ctx', parentDom);
+      } finally {
+        ctx._currentValue = prevVal;
+      }
+    }
+
+    if (typeof node.type === 'function') {
+      const key = node.key !== null ? pathKey + ':' + String(node.key) : pathKey;
+      let inst = instances.get(key);
+      if (!inst || inst.type !== node.type) {
+        inst = { type: node.type, hooks: [], hookIdx: 0 };
+        instances.set(key, inst);
+      }
+      inst.hookIdx = 0;
+      const prevCtx = currentCtx;
+      currentCtx = inst;
+      let rendered;
+      try {
+        rendered = node.type(node.props);
+      } finally {
+        currentCtx = prevCtx;
+      }
+      return renderNode(rendered, key + '>', parentDom);
+    }
+
+    const domEl = {
+      tag: String(node.type),
+      props: { ...(node.props || {}) },
+      parent: parentDom,
+      children: [],
+    };
+    domEl.children = toFlatChildren(renderNode(node.props?.children, pathKey + '/' + domEl.tag, domEl));
+    return domEl;
+  }
+
+  function toFlatChildren(val) {
+    if (val === null || val === undefined) return [];
+    if (Array.isArray(val)) return val.flatMap(toFlatChildren);
+    return [val];
+  }
+
+  function flushEffects() {
+    let rounds = 0;
+    while (state.pendingEffects.length > 0 && rounds < 20) {
+      rounds++;
+      const queue = state.pendingEffects.splice(0, state.pendingEffects.length);
+      for (const rec of queue) {
+        if (typeof rec.cleanup === 'function') {
+          try { rec.cleanup(); } catch {}
+        }
+        rec.cleanup = rec.effect();
+      }
+      if (state.dirty) {
+        renderNow();
+      }
+    }
+  }
+
+  let tree = null;
+  function renderNow() {
+    rootState = state;
+    state.dirty = false;
+    tree = renderNode(createElement(Component, currentProps), 'root', null);
+  }
+
+  function settle() {
+    if (state.dirty) renderNow();
+    flushEffects();
+    if (state.dirty) {
+      renderNow();
+      flushEffects();
+    }
+  }
+
+  function update(nextProps) {
+    currentProps = nextProps;
+    renderNow();
+    flushEffects();
+    return api;
+  }
+
+  function findAll(predicate, node = tree, out = []) {
+    if (!node || typeof node === 'string') return out;
+    if (Array.isArray(node)) {
+      for (const c of node) findAll(predicate, c, out);
+      return out;
+    }
+    if (predicate(node)) out.push(node);
+    for (const c of node.children || []) findAll(predicate, c, out);
+    return out;
+  }
+
+  function textOf(node = tree) {
+    if (node === null || node === undefined) return '';
+    if (typeof node === 'string') return node;
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    return (node.children || []).map(textOf).join('');
+  }
+
+  function clickElement(el, extraEvent = {}) {
+    let stopped = false;
+    let cur = el;
+    const event = {
+      ...extraEvent,
+      target: extraEvent.target || { closest: () => null },
+      currentTarget: el,
+      preventDefault() {},
+      stopPropagation() { stopped = true; },
+    };
+    while (cur) {
+      if (typeof cur.props?.onClick === 'function') {
+        cur.props.onClick(event);
+      }
+      if (stopped) break;
+      cur = cur.parent;
+    }
+    settle();
+    return { stopped };
+  }
+
+  function changeValue(el, value) {
+    el.props?.onChange?.({ target: { value } });
+    settle();
+  }
+
+  renderNow();
+  flushEffects();
+
+  const api = {
+    get tree() { return tree; },
+    renderNow,
+    flushEffects,
+    settle: async (waitMs = 0) => {
+      if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+      settle();
+    },
+    update,
+    findAll,
+    textOf,
+    clickElement,
+    changeValue,
+    unmount() {
+      for (const inst of instances.values()) {
+        for (const h of inst.hooks) {
+          if (h && typeof h.cleanup === 'function') {
+            try { h.cleanup(); } catch {}
+          }
+        }
+      }
+    },
+  };
+  return api;
+}
+
+export default {
+  Fragment,
+  createElement,
+  isValidElement,
+  cloneElement,
+  forwardRef,
+  memo,
+  createContext,
+  useContext,
+  useState,
+  useRef,
+  useMemo,
+  useCallback,
+  useEffect,
+  useId,
+  Children,
+};
+`,
+    'utf8'
+  );
+
+  const jsxRuntimeSrc = `
+import { Fragment, createElement } from 'react';
+export { Fragment };
+export function jsx(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export function jsxs(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export const jsxDEV = jsx;
+`;
+
+  const extAppsSrc = `
+export const __mockAppControl = {
+  toolHandler: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+  sendMessageHandler: async () => ({ isError: false }),
+  openLinkHandler: async () => ({ isError: false }),
+  hostContext: undefined,
+  hostCapabilities: { message: {} },
+  lastApp: null,
+};
+export class App {
+  constructor() {
+    this.ontoolresult = null;
+    this.onhostcontextchanged = null;
+    this.onerror = null;
+    __mockAppControl.lastApp = this;
+  }
+  async connect() {}
+  getHostContext() { return __mockAppControl.hostContext; }
+  getHostCapabilities() { return __mockAppControl.hostCapabilities; }
+  async callServerTool(req) {
+    return __mockAppControl.toolHandler(req);
+  }
+  async sendMessage(msg) {
+    return __mockAppControl.sendMessageHandler(msg);
+  }
+  async openLink(arg) {
+    return __mockAppControl.openLinkHandler(arg);
+  }
+}
+export function applyDocumentTheme() {}
+export function applyHostFonts() {}
+export function applyHostStyleVariables() {}
+`;
+
+  fs.writeFileSync(
+    entryPath,
+    `
+export { __mount, createElement } from 'react';
+export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
+export { ToastProvider, useToast } from '@/components/ui/toaster';
+export { TooltipProvider } from '@/components/ui/tooltip';
+export { App } from '@/App';
+export { BossDesk } from '@/components/BossDesk';
+export { BossInboxSheet } from '@/components/BossInboxSheet';
+export { ChannelThreadSheet } from '@/components/ChannelMessageShared';
+export * as BossTodosLib from '@/lib/boss-todos';
+`,
+    'utf8'
+  );
+
+  const reactShimSrc = fs.readFileSync(reactShimPath, 'utf8');
+  const shimAliasPlugin = {
+    name: 'react-and-ext-apps-shim',
+    setup(build) {
+      build.onResolve({ filter: /^react$/ }, () => ({
+        path: 'react-shim',
+        namespace: 'test-react-shim',
+      }));
+      build.onResolve({ filter: /^react\/jsx-runtime$|^react\/jsx-dev-runtime$/ }, () => ({
+        path: 'jsx-runtime-shim',
+        namespace: 'test-jsx-runtime',
+      }));
+      build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
+        path: 'ext-apps-shim',
+        namespace: 'test-ext-apps',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-react-shim' }, () => ({
+        contents: reactShimSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-jsx-runtime' }, () => ({
+        contents: jsxRuntimeSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-ext-apps' }, () => ({
+        contents: extAppsSrc,
+        loader: 'js',
+      }));
+    },
+  };
+
+  await esbuild.build({
+    entryPoints: [entryPath],
+    outfile: outPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node22'],
+    jsx: 'automatic',
+    tsconfig: path.join(PROJECT_ROOT, 'tsconfig.json'),
+    alias: { '@': path.join(PROJECT_ROOT, 'src', 'ui') },
+    plugins: [shimAliasPlugin, createRadixInlineStubPlugin()],
+    define: { __GTD_VERSION__: '"1.0.0"' },
+  });
+
+  return import(pathToFileURL(outPath).href);
+}
+
+function setupMockBrowserEnv() {
+  const prevWindow = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const listeners = new Map();
+  const store = new Map();
+  const doc = {
+    hidden: false,
+    visibilityState: 'visible',
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+  };
+  globalThis.document = doc;
+  globalThis.window = {
+    localStorage: {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+    open: () => null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  globalThis.requestAnimationFrame = (cb) => {
+    cb();
+    return 1;
+  };
+  return {
+    restore() {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+      else globalThis.requestAnimationFrame = prevRaf;
+    },
+  };
+}
+
+function wrapProviders(ui, child) {
+  return ui.createElement(
+    ui.ToastProvider,
+    null,
+    ui.createElement(ui.TooltipProvider, null, child)
+  );
+}
+
+function makeTask(repo, number, overrides = {}) {
+  return {
+    repo,
+    number,
+    kind: overrides.kind || 'issue',
+    title: overrides.title || `Task #${number}`,
+    body: overrides.body || '',
+    state: overrides.state || 'open',
+    is_draft: Boolean(overrides.is_draft),
+    is_merged: Boolean(overrides.is_merged),
+    author_login: overrides.author_login || 'alice',
+    html_url: `https://github.com/${repo}/${overrides.kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+    labels: overrides.labels || [overrides.stage || 'stage:work', overrides.priority || 'P2'],
+    assignees: overrides.assignees || [],
+    stage: overrides.stage ?? 'stage:work',
+    priority: overrides.priority ?? 'P2',
+    priority_rank: overrides.priority_rank ?? 2,
+    track: overrides.track || 'track:fast',
+    is_best_of_2: false,
+    has_winner: false,
+    has_human_override: Boolean(overrides.has_human_override),
+    active_leases: overrides.active_leases || {},
+    updated_at_iso: overrides.updated_at_iso || '',
+    updated_at_ms: overrides.updated_at_ms ?? 1_700_000_000_000,
+  };
+}
+
+function makeSub(repo, unit, role, overrides = {}) {
+  const slug = repo.replace('/', '__');
+  return {
+    id: overrides.id || `sub:${slug}:${unit.toLowerCase()}`,
+    repo,
+    name: overrides.name || unit,
+    description: `${unit} role`,
+    unit,
+    role,
+    enabled: overrides.enabled !== false,
+    routeMode: overrides.routeMode || 'per-role',
+    conversationId: overrides.conversationId ?? '',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: ['flash'],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 0,
+    rules: {
+      itemKinds: ['issue'],
+      matchAllOpen: false,
+      allLabels: [],
+      anyLabels: [],
+      excludeLabels: [],
+      wakeAgentIds: [],
+      watchMentions: [],
+      allowSelfWakeMarkers: true,
+      respectLeases: false,
+      bestOf2Enabled: false,
+      bestOf2Slots: [],
+      ...(overrides.rules || {}),
+    },
+    poolMembers: overrides.poolMembers || [],
+    ...(overrides.humanChannel ? { humanChannel: overrides.humanChannel } : {}),
+  };
+}
+
+function makeFactorySubs(repo = 'acme/app') {
+  return [
+    makeSub(repo, 'Control', 'control', {
+      id: `sub:${repo.replace('/', '__')}:control`,
+      routeMode: 'per-role',
+      conversationId: 'conv-ctrl',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        anyLabels: ['stage:spec', 'stage:human-gate', 'stage:blocked', 'stage:merge-queue'],
+        excludeLabels: ['叫停'],
+      },
+    }),
+    makeSub(repo, 'Planner', 'planner', {
+      routeMode: 'ephemeral',
+      rules: { itemKinds: ['issue'], allLabels: ['stage:plan'] },
+    }),
+    makeSub(repo, 'Sensor', 'sensor', {
+      routeMode: 'ephemeral',
+      rules: { itemKinds: ['issue'], allLabels: ['stage:sensor'] },
+    }),
+    makeSub(repo, 'Worker', 'worker', {
+      id: `sub:${repo.replace('/', '__')}:worker-pool`,
+      name: 'Worker Pool',
+      routeMode: 'pool',
+      rules: { itemKinds: ['issue'], allLabels: ['stage:work'] },
+      poolMembers: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: ['flash'],
+          modelFamily: 'gemini',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-b',
+          unit: 'Worker-B',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: ['flash'],
+          modelFamily: 'claude',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    }),
+    makeSub(repo, 'Judge', 'judge', {
+      routeMode: 'ephemeral',
+      rules: { itemKinds: ['issue', 'pr'], allLabels: ['stage:judge'] },
+    }),
+  ];
+}
+
+test('boss-todos.ts: categorizes, sorts, deduplicates PR+Issue, isolates activeRepo, and de-noises done/normal tasks', async () => {
+  const env = makeTempEnv('gtd-boss-todos-unit-');
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const { buildBossTodos } = ui.BossTodosLib;
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const otherSubs = makeFactorySubs('acme/other');
+
+    const now = 1_750_000_000_000;
+    const tasks = [
+      // Should enter: approval P2
+      makeTask(repo, 10, {
+        stage: 'stage:human-gate',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Approve deployment gate',
+        updated_at_ms: now - 12 * 60_000,
+      }),
+      // Should enter: approval P0 (sorts first)
+      makeTask(repo, 11, {
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        title: 'Critical security approval',
+        updated_at_ms: now - 5 * 60_000,
+      }),
+      // Should enter: blocked issue #20 + PR #21 referencing #20 in body (must dedup into 1)
+      makeTask(repo, 20, {
+        kind: 'issue',
+        stage: 'stage:blocked',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked parent issue',
+        updated_at_ms: now - 30 * 60_000,
+      }),
+      makeTask(repo, 21, {
+        kind: 'pr',
+        stage: 'stage:blocked',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Fix parent issue',
+        body: 'Closes #20',
+        updated_at_ms: now - 10 * 60_000,
+      }),
+      // Should enter: PR #31 + Issue #30 linked via shared threadId (must dedup into 1, preserving approval + thread)
+      makeTask(repo, 30, {
+        kind: 'issue',
+        stage: 'stage:blocked',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Thread-linked parent issue',
+        updated_at_ms: now - 25 * 60_000,
+      }),
+      makeTask(repo, 31, {
+        kind: 'pr',
+        stage: 'stage:human-gate',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'PR ready for human gate',
+        updated_at_ms: now - 15 * 60_000,
+      }),
+      // De-noise: normal active stages
+      makeTask(repo, 40, { stage: 'stage:work', title: 'Normal work' }),
+      makeTask(repo, 41, { stage: 'stage:judge', title: 'Normal judge' }),
+      makeTask(repo, 42, { stage: 'stage:plan', title: 'Normal plan' }),
+      // De-noise: stage:done & closed
+      makeTask(repo, 50, { stage: 'stage:done', labels: ['stage:done', 'stage:human-gate'], title: 'Already done' }),
+      makeTask(repo, 51, { state: 'closed', stage: 'stage:blocked', title: 'Closed blocked' }),
+      // De-noise: other repo
+      makeTask('acme/other', 99, { stage: 'stage:human-gate', priority: 'P0', title: 'Other repo gate' }),
+      // Open task #60 hit by stalled agent + identity mismatch
+      makeTask(repo, 60, { stage: 'stage:work', priority: 'P1', priority_rank: 1, title: 'Stalled and mismatched' }),
+    ];
+
+    const agentStates = [
+      {
+        subscriptionId: 'sub:acme__app:worker-pool',
+        repo,
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 2,
+        status: 'stalled',
+        busyCount: 1,
+        idleCount: 1,
+        readyCount: 2,
+        totalMembers: 2,
+        memberStates: [
+          {
+            memberId: 'worker-a',
+            unit: 'Worker-A',
+            windowMode: 'ephemeral',
+            conversationId: '',
+            model: 'inherit',
+            modelFamily: 'gemini',
+            capabilities: [],
+            maxConcurrent: 1,
+            enabled: true,
+            status: 'stalled',
+            isStalled: true,
+            activeTasks: [
+              {
+                number: 60,
+                kind: 'issue',
+                title: 'Stalled and mismatched',
+                htmlUrl: '',
+                stage: 'stage:work',
+                priority: 'P1',
+                slot: 'default',
+                unit: 'Worker-A',
+                acquiredAt: now - 40 * 60_000,
+                inactiveSinceAt: now - 20 * 60_000,
+                expiresAt: now + 10 * 60_000,
+                isStalled: true,
+                progress: { stepIndex: 1, totalSteps: 4, currentStage: 'stage:work', stageLabel: '实施', isBlocked: false, steps: [] },
+              },
+              // Closed #51 should remain de-noised even if listed in activeTasks
+              {
+                number: 51,
+                kind: 'issue',
+                title: 'Closed blocked',
+                htmlUrl: '',
+                stage: 'stage:blocked',
+                priority: 'P0',
+                slot: 'default',
+                acquiredAt: now - 50 * 60_000,
+                expiresAt: now,
+                isStalled: true,
+                progress: { stepIndex: 1, totalSteps: 4, currentStage: 'stage:blocked', stageLabel: '阻塞', isBlocked: true, steps: [] },
+              },
+            ],
+          },
+        ],
+        activeTasks: [],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+      {
+        subscriptionId: 'sub:acme__other:worker-pool',
+        repo: 'acme/other',
+        unit: 'Worker',
+        name: 'Worker Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'stalled',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 1,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 88,
+            kind: 'issue',
+            title: 'Other repo stalled',
+            htmlUrl: '',
+            stage: 'stage:work',
+            priority: 'P0',
+            slot: 'default',
+            acquiredAt: now - 60_000,
+            expiresAt: now + 60_000,
+            isStalled: true,
+            progress: { stepIndex: 1, totalSteps: 4, currentStage: 'stage:work', stageLabel: '实施', isBlocked: false, steps: [] },
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const identityMismatches = {
+      'acme/app': {
+        '60:lease': {
+          repo: 'acme/app',
+          number: 60,
+          kind: 'issue',
+          actionType: 'factory_lease',
+          entityUid: '60:lease',
+          accountId: 'gh-1',
+          expectedLogin: 'bot-a',
+          actualLogin: 'user-x',
+          dedupKey: '60:lease',
+          detectedAt: now - 35 * 60_000,
+        },
+      },
+      'acme/other': {
+        '99:lease': {
+          repo: 'acme/other',
+          number: 99,
+          kind: 'issue',
+          actionType: 'factory_lease',
+          entityUid: '99:lease',
+          accountId: 'gh-2',
+          expectedLogin: 'bot-b',
+          actualLogin: 'user-y',
+          dedupKey: '99:lease',
+          detectedAt: now - 60_000,
+        },
+      },
+    };
+
+    const taskChannelThreads = [
+      {
+        repo,
+        number: 11,
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        thread_id: '1700.11',
+        created_at: now - 5 * 60_000,
+        updated_at: now - 5 * 60_000,
+      },
+      // Stale thread from old channel C_OLD must NOT be attached
+      {
+        repo,
+        number: 10,
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_OLD',
+        thread_id: '1700.old',
+        created_at: now - 10 * 60_000,
+        updated_at: now - 10 * 60_000,
+      },
+      // Shared threadId linking Issue #30 and PR #31
+      {
+        repo,
+        number: 30,
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        thread_id: '1700.30',
+        created_at: now - 25 * 60_000,
+        updated_at: now - 25 * 60_000,
+      },
+      {
+        repo,
+        number: 31,
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        thread_id: '1700.30',
+        created_at: now - 15 * 60_000,
+        updated_at: now - 15 * 60_000,
+      },
+    ];
+
+    const channelInboxItems = [
+      {
+        id: 1,
+        event_key: 'e1',
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.200',
+        thread_id: '1700.200',
+        sender_id: 'U1',
+        sender_name: 'Boss',
+        text_preview: 'Please check delivery failure',
+        matched_reason: 'all',
+        status: 'failed',
+        retry_count: 3,
+        max_retries: 3,
+        next_retry_at: 0,
+        last_error: 'timeout',
+        ack_reacted: true,
+        created_at: now - 8 * 60_000,
+        updated_at: now - 2 * 60_000,
+      },
+      // Normal pending item must NOT enter boss todos
+      {
+        id: 2,
+        event_key: 'e2',
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.201',
+        thread_id: '1700.201',
+        sender_id: 'U1',
+        sender_name: 'Boss',
+        text_preview: 'Pending queue item',
+        matched_reason: 'all',
+        status: 'pending',
+        retry_count: 0,
+        max_retries: 3,
+        next_retry_at: 0,
+        last_error: '',
+        ack_reacted: false,
+        created_at: now - 1 * 60_000,
+        updated_at: now - 1 * 60_000,
+      },
+      // Other repo delivery item must NOT enter
+      {
+        id: 3,
+        event_key: 'e3',
+        subscription_id: 'sub:acme__other:control',
+        provider: 'slack',
+        channel_id: 'C_OTHER',
+        message_id: '1700.202',
+        thread_id: '',
+        sender_id: 'U2',
+        sender_name: 'Other',
+        text_preview: 'Other repo failed',
+        matched_reason: 'all',
+        status: 'failed',
+        retry_count: 1,
+        max_retries: 3,
+        next_retry_at: 0,
+        last_error: 'err',
+        ack_reacted: false,
+        created_at: now - 10 * 60_000,
+        updated_at: now - 10 * 60_000,
+      },
+    ];
+
+    const todos = buildBossTodos({
+      repo,
+      tasks,
+      subscriptions: [...subs, ...otherSubs],
+      agentStates,
+      taskChannelThreads,
+      identityMismatches,
+      channelInboxItems,
+    });
+
+    // Expected 6 items:
+    // 1. #11 (approval, P0, has thread 1700.11)
+    // 2. #31/#30 aggregated (approval, P2, waited 25m -> earlier than #10's 12m, has thread 1700.30)
+    // 3. #10 (approval, P2, waited 12m, stale C_OLD thread -> thread null)
+    // 4. #20/#21 aggregated (blocked, P1, waited 30m)
+    // 5. #60 (blocked: stalled + identity-mismatch, P1, waited 35m -> wait: 35m < 30m, so #60 waited LONGER than #20 -> #60 comes BEFORE #20!)
+    // 6. delivery #1 (delivery)
+    assert.equal(todos.length, 6, `Expected 6 aggregated todos, got ${todos.length}: ${JSON.stringify(todos.map(t => t.id))}`);
+
+    assert.equal(todos[0].category, 'approval');
+    assert.equal(todos[0].number, 11);
+    assert.equal(todos[0].thread?.threadId, '1700.11');
+
+    assert.equal(todos[1].category, 'approval');
+    assert.deepEqual(todos[1].relatedNumbers, [30, 31]);
+    assert.equal(todos[1].thread?.threadId, '1700.30');
+    assert.equal(todos[1].waitingSinceMs, now - 25 * 60_000);
+
+    assert.equal(todos[2].category, 'approval');
+    assert.equal(todos[2].number, 10);
+    assert.equal(todos[2].thread, null, 'Stale thread on C_OLD must not attach');
+
+    assert.equal(todos[3].category, 'blocked');
+    assert.equal(todos[3].number, 60);
+    assert.ok(todos[3].sourceKinds.includes('stalled'));
+    assert.ok(todos[3].sourceKinds.includes('identity-mismatch'));
+    assert.equal(todos[3].waitingSinceMs, now - 35 * 60_000);
+
+    assert.equal(todos[4].category, 'blocked');
+    assert.deepEqual(todos[4].relatedNumbers, [20, 21]);
+    assert.equal(todos[4].waitingSinceMs, now - 30 * 60_000);
+
+    assert.equal(todos[5].category, 'delivery');
+    assert.equal(todos[5].inboxItemId, 1);
+    assert.equal(todos[5].thread?.threadId, '1700.200');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread jump, quick-reply prefill without auto-send, TaskSheet fallback, and live fadeout', async () => {
+  const env = makeTempEnv('gtd-boss-inbox-ui-');
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const now = Date.now();
+
+    let currentTasks = [
+      makeTask(repo, 118, {
+        stage: 'stage:human-gate',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Approve boss inbox design',
+        updated_at_ms: now - 12 * 60_000,
+      }),
+      makeTask(repo, 119, {
+        stage: 'stage:blocked',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Blocked task without thread',
+        updated_at_ms: now - 6 * 60_000,
+      }),
+      makeTask(repo, 120, {
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Active worker task',
+        updated_at_ms: now - 3 * 60_000,
+      }),
+    ];
+
+    const buildState = () => ({
+      version: '1.0.0',
+      currentConversationId: 'conv-ctrl',
+      sessionRepo: repo,
+      workspaceContext: { localPath: '/tmp/app', repo, hasFactoryConfig: false, factoryConfigPath: '' },
+      config: {
+        version: 3,
+        dispatchEnabled: true,
+        pollIntervalSec: 10,
+        channelPollIntervalSec: 3,
+        defaultModel: 'inherit',
+        defaultFallbackModels: ['flash'],
+        notifyDesktop: false,
+        defaultOccupancyTtlMin: 30,
+        repos: [
+          {
+            id: 'repo:acme/app',
+            repo,
+            alias: 'app',
+            localPath: '/tmp/app',
+            enabled: true,
+            factoryConfigPath: '',
+            allowSelfWakeMarkers: true,
+          },
+        ],
+        subscriptions: subs,
+        channelAccounts: [
+          {
+            id: 'acct-1',
+            provider: 'slack',
+            label: 'CtrlBot',
+            workspaceId: 'T1',
+            workspaceName: 'TestWS',
+            accountId: 'U_BOT',
+            botId: 'B_BOT',
+            accountName: 'CtrlBot',
+            scopes: ['channels:history', 'chat:write'],
+            tokenMask: 'xoxb-***',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      },
+      channelProviders: [],
+      channelCursors: [],
+      channelRuntimeStatus: {},
+      channelScopeGaps: {},
+      channelAccountAvatars: {},
+      channelPreview: {
+        repo,
+        subscriptionId: 'sub:acme__app:control',
+        accountId: 'acct-1',
+        channelId: 'C_CTRL',
+        sender: 'CtrlBot',
+        text: 'Latest channel message',
+        isReply: false,
+        createdAtMs: now - 60_000,
+      },
+      channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 0, items: [] },
+      taskChannelThreads: [
+        {
+          repo,
+          number: 118,
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          thread_id: '1700.118',
+          created_at: now - 12 * 60_000,
+          updated_at: now - 12 * 60_000,
+        },
+      ],
+      sidecar: { running: true, status: 'running', lastTickAt: now, lastError: '', updatedAt: now, stale: false },
+      auth: { ok: true, login: 'octocat', error: '' },
+      toolchain: {
+        gh: { bin: 'gh', found: true },
+        git: { bin: 'git', found: true },
+        agentapi: { bin: 'agentapi', found: true },
+      },
+      syncStates: { [repo]: { repo, last_poll_at: now, last_error: '' } },
+      tasks: currentTasks,
+      occupancies: [],
+      dispatchLogs: [],
+    });
+
+    const sendMessageCalls = [];
+    const listMessageCalls = [];
+    const readTaskCalls = [];
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return { content: [{ type: 'text', text: JSON.stringify(buildState()) }] };
+      }
+      if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+        listMessageCalls.push(args.params);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                messages: [
+                  {
+                    subscription_id: 'sub:acme__app:control',
+                    provider: 'slack',
+                    channel_id: 'C_CTRL',
+                    message_id: '1700.118',
+                    thread_id: '1700.118',
+                    sender_id: 'B_BOT',
+                    sender_name: 'CtrlBot',
+                    bot_id: 'B_BOT',
+                    is_bot: true,
+                    isSelfBot: true,
+                    direction: 'outbound',
+                    text: 'Task #118 needs human approval before merge.',
+                    created_at_ms: now - 12 * 60_000,
+                    replyCount: 0,
+                    latestReplyAtMs: 0,
+                    linkedTask: { repo, number: 118, kind: 'issue', title: 'Approve boss inbox design', state: 'open' },
+                    inboxStatus: '',
+                    inboxId: null,
+                    inboxError: '',
+                    attachments: [],
+                  },
+                ],
+                knownUsers: [],
+              }),
+            },
+          ],
+        };
+      }
+      if (name === 'ui_channel_action' && args?.action === 'ui_channel_send_message') {
+        sendMessageCalls.push(args.params);
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, state: buildState() }) }] };
+      }
+      if (name === 'ui_action' && args?.action === 'ui_read_task') {
+        readTaskCalls.push(args.params);
+        const t = currentTasks.find((item) => item.number === args.params?.number) || currentTasks[0];
+        return { content: [{ type: 'text', text: JSON.stringify({ task: t, events: [], logs: [] }) }] };
+      }
+      return { content: [{ type: 'text', text: '{}' }] };
+    };
+
+    const mounted = ui.__mount(
+      () => wrapProviders(ui, ui.createElement(ui.App, null)),
+      {}
+    );
+
+    try {
+      await mounted.settle(30);
+
+      // 1. BossDesk sits above TeamOffice (6 seats in 3x2 room), and stays visible when TeamOffice collapses or switches to 阶段列表
+      const officeRoom = mounted.findAll((el) => String(el.props?.className || '').includes('gtd-office-room'))[0];
+      assert.ok(officeRoom, 'TeamOffice room should render');
+      assert.equal(officeRoom.props?.['data-seats'], 6, 'TeamOffice must remain 6 workstations');
+
+      const bossText = mounted.textOf();
+      assert.ok(bossText.includes('2 项待我处理'), 'BossDesk should display 2 项待我处理');
+      assert.ok(bossText.includes('#118 Approve boss inbox design'), 'BossDesk should preview top urgent #118');
+      assert.ok(bossText.includes('待办 (2)'), 'BossDesk should show 待办 (2) button');
+
+      // Collapse 团队工位 -> BossDesk still visible
+      const teamToggleBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')
+      )[0];
+      assert.ok(teamToggleBtn);
+      mounted.clickElement(teamToggleBtn);
+      assert.ok(mounted.textOf().includes('2 项待我处理'), 'BossDesk must stay visible when TeamOffice collapses');
+
+      // Switch to 阶段列表 -> BossDesk still visible
+      const stageListBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '阶段列表'
+      )[0];
+      assert.ok(stageListBtn);
+      mounted.clickElement(stageListBtn);
+      assert.ok(mounted.textOf().includes('2 项待我处理'), 'BossDesk must stay visible in 阶段列表 view');
+
+      // 2. Click top todo on BossDesk (#118 has thread) -> opens ChannelThreadSheet with context bar + quick replies
+      const topTodoBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('#118 Approve boss inbox design')
+      )[0];
+      assert.ok(topTodoBtn);
+      mounted.clickElement(topTodoBtn);
+      await mounted.settle(30);
+
+      assert.ok(
+        listMessageCalls.some((c) => c.threadId === '1700.118'),
+        'Clicking #118 todo must load thread 1700.118 in ChannelThreadSheet'
+      );
+      const threadText = mounted.textOf();
+      assert.ok(threadText.includes('Task #118 needs human approval before merge.'), 'Should show thread context messages');
+      assert.ok(threadText.includes('需人工审批'), 'Should show task context status bar');
+      assert.ok(threadText.includes('查看详情'), 'Should show 查看详情 button in task context bar');
+
+      // Click quick reply chip '同意推进' -> fills textarea ONLY, does NOT send
+      const approveChip = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '同意推进'
+      )[0];
+      assert.ok(approveChip, 'Quick reply chip 同意推进 should render');
+      mounted.clickElement(approveChip);
+      assert.equal(sendMessageCalls.length, 0, 'Clicking quick reply chip must NOT auto-send message');
+
+      const composerTextarea = mounted.findAll((el) => el.tag === 'textarea')[0];
+      assert.ok(composerTextarea);
+      assert.equal(composerTextarea.props?.value, '同意推进', 'Quick reply chip should fill ChannelComposer textarea');
+
+      // Clicking a second chip after user edits draft preserves user draft
+      mounted.changeValue(composerTextarea, '补充上下文：已核对测试结果');
+      const holdChip = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '暂缓，补充说明：'
+      )[0];
+      assert.ok(holdChip);
+      mounted.clickElement(holdChip);
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'textarea')[0].props?.value,
+        '补充上下文：已核对测试结果\n暂缓，补充说明：',
+        'Quick reply chip must preserve edited user draft'
+      );
+      assert.equal(sendMessageCalls.length, 0, 'Quick reply chip must never auto-send');
+
+      // Click 查看详情 inside ChannelThreadSheet -> closes thread sheet and opens TaskSheet for #118
+      const detailBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '查看详情'
+      )[0];
+      assert.ok(detailBtn);
+      mounted.clickElement(detailBtn);
+      await mounted.settle(20);
+      assert.ok(readTaskCalls.some((c) => c.number === 118), '查看详情 must open TaskSheet for #118');
+
+      // Close TaskSheet
+      const closeBtns = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭');
+      for (const btn of closeBtns) mounted.clickElement(btn);
+
+      // 3. Open BossInboxSheet via 待办 (2), filter tabs, and click #119 (no thread) -> opens TaskSheet
+      const inboxBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 (2)')
+      )[0];
+      assert.ok(inboxBtn);
+      mounted.clickElement(inboxBtn);
+      const inboxSheet = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('老板待办收件箱')
+      )[0];
+      assert.ok(inboxSheet, 'BossInboxSheet should open');
+
+      const blockedTab = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞 (1)')
+      )[0];
+      assert.ok(blockedTab);
+      mounted.clickElement(blockedTab);
+      const inboxSheetAfterTab = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('老板待办收件箱')
+      )[0];
+      assert.ok(mounted.textOf(inboxSheetAfterTab).includes('#119'), 'Blocked tab should show #119');
+      assert.equal(mounted.textOf(inboxSheetAfterTab).includes('#118'), false, 'Blocked tab must filter out approval #118');
+
+      const item119 = mounted.findAll(
+        (el) => el.props?.role === 'button' && mounted.textOf(el).includes('#119')
+      )[0];
+      assert.ok(item119);
+      mounted.clickElement(item119);
+      await mounted.settle(20);
+      assert.ok(readTaskCalls.some((c) => c.number === 119), 'Clicking no-thread todo #119 must open TaskSheet');
+
+      // Close TaskSheet
+      for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+        mounted.clickElement(btn);
+      }
+
+      // 4. Live update resolves todos -> BossDesk transitions to peaceful 无待办
+      currentTasks = [
+        makeTask(repo, 118, { stage: 'stage:done', state: 'closed', title: 'Approve boss inbox design' }),
+        makeTask(repo, 119, { stage: 'stage:work', title: 'Resumed work' }),
+      ];
+      ui.__mockAppControl.lastApp.ontoolresult({
+        content: [{ type: 'text', text: JSON.stringify(buildState()) }],
+      });
+      await mounted.settle(20);
+
+      assert.ok(mounted.textOf().includes('无待办'), 'BossDesk must transition to 无待办 once todos resolve');
+      assert.ok(mounted.textOf().includes('Latest channel message'), 'BossDesk should show latest channel message when no todos');
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
+});
