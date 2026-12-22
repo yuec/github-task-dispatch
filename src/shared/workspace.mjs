@@ -497,6 +497,7 @@ export async function importFactoryConfig(
   const mergedRepo = {
     ...parsed.repo,
     localPath: parsed.repo.localPath || existingRepo?.localPath || '',
+    hostProjectId: parsed.repo.hostProjectId || existingRepo?.hostProjectId || '',
     alias:
       existingRepo?.alias && existingRepo.alias !== defaultAlias
         ? existingRepo.alias

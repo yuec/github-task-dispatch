@@ -236,6 +236,108 @@ test('ephemeral route creates new conversation via agentapi new-conversation and
   }
 });
 
+test('executeDispatchTarget passes repoPath and projectId to antigravityAdapter and opencodeAdapter in ephemeral mode', async () => {
+  const { db, cleanup } = createTempDb();
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-dispatch-repo-'));
+  const prevHost = process.env.GTD_HOST_ID;
+  const prevOcUrl = process.env.OPENCODE_SERVER_URL;
+  const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+  try {
+    const cfg = normalizeConfig({
+      dispatchEnabled: true,
+      notifyDesktop: false,
+      repos: [{ repo: 'acme/app', localPath: repoDir, hostProjectId: 'proj-acme-116', enabled: true }],
+    });
+    const sub = {
+      id: 'sub:ephem-contract',
+      repo: 'acme/app',
+      unit: 'Worker-A',
+      role: 'worker',
+      routeMode: 'ephemeral',
+      model: 'inherit',
+      fallbackModels: [],
+      cooldownSec: 0,
+    };
+    const item = {
+      repo: 'acme/app',
+      number: 116,
+      kind: 'issue',
+      title: 'Standardize createSession contract',
+      state: 'open',
+      html_url: 'https://github.com/acme/app/issues/116',
+      labels: ['stage:work'],
+    };
+
+    // 1. Antigravity ephemeral dispatch forwards repoPath -> cwd and hostProjectId -> ANTIGRAVITY_PROJECT_ID
+    delete process.env.GTD_HOST_ID;
+    const agyCalls = [];
+    const agyRes = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'ephemeral',
+        unit: 'Worker-A',
+        memberId: 'ephemeral:sub:ephem-contract',
+        isEphemeral: true,
+        model: 'inherit',
+      },
+      item,
+      eventKey: 'ephem:contract:agy',
+      execFn: async (bin, args, opts) => {
+        agyCalls.push({ bin, args, opts });
+        return { stdout: JSON.stringify({ conversationId: 'conv-agy-116' }), stderr: '' };
+      },
+    });
+    assert.equal(agyRes.status, 'sent');
+    assert.equal(agyCalls.length, 1);
+    assert.equal(agyCalls[0].opts.cwd, repoDir);
+    assert.equal(agyCalls[0].opts.env.ANTIGRAVITY_PROJECT_ID, 'proj-acme-116');
+
+    // 2. OpenCode ephemeral dispatch forwards repoPath -> sessionPayload.location.directory
+    process.env.GTD_HOST_ID = 'opencode';
+    process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
+    process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
+    const ocCalls = [];
+    const ocRes = await executeDispatchTarget(db, cfg, {
+      subscription: sub,
+      target: {
+        status: 'ready',
+        slot: 'default',
+        routeMode: 'ephemeral',
+        unit: 'Worker-A',
+        memberId: 'ephemeral:sub:ephem-contract',
+        isEphemeral: true,
+        model: 'inherit',
+      },
+      item,
+      eventKey: 'ephem:contract:oc',
+      execFn: async (bin, args) => {
+        ocCalls.push({ bin, args });
+        if (args.includes('/api/session')) {
+          return { stdout: JSON.stringify({ data: { id: 'ses_oc_contract_116' } }), stderr: '' };
+        }
+        return { stdout: JSON.stringify({ data: { id: 'msg_116' } }), stderr: '' };
+      },
+    });
+    assert.equal(ocRes.status, 'sent');
+    assert.equal(ocCalls.length, 2);
+    const createDataIdx = ocCalls[0].args.indexOf('--data');
+    assert.ok(createDataIdx >= 0);
+    const createPayload = JSON.parse(ocCalls[0].args[createDataIdx + 1]);
+    assert.deepEqual(createPayload.location, { directory: repoDir });
+  } finally {
+    if (prevHost === undefined) delete process.env.GTD_HOST_ID;
+    else process.env.GTD_HOST_ID = prevHost;
+    if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
+    else process.env.OPENCODE_SERVER_URL = prevOcUrl;
+    if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+    else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
 test('antigravityAdapter terminates flags with -- before YAML frontmatter prompts in createSession and sendMessage', async () => {
   const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
   const calls = [];

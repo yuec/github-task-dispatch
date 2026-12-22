@@ -19,9 +19,10 @@ import {
   opSyncLabels,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
+import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 
-export function registerRoleActions(registerUiAction, { stateRuntime }) {
+export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntime }) {
   registerUiAction(
     'ui_apply_preset',
     {
@@ -264,6 +265,10 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
       if (windowMode !== 'ephemeral' && !convId) {
         throw new Error('No conversationId available to bind');
       }
+      const detectedProjectId =
+        windowMode !== 'ephemeral' && convId
+          ? await resolveHostProjectId({ hostAdapter, conversationId: convId, env: process.env })
+          : '';
       const { saved, res } = await withConfigLock(async () => {
         const cfg = loadConfig();
         const bound = bindConversation(cfg, {
@@ -273,6 +278,7 @@ export function registerRoleActions(registerUiAction, { stateRuntime }) {
           windowMode,
           model: args.model,
           fallbackModels: args.fallbackModels,
+          ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
         });
         return { saved: saveConfig(bound.config), res: bound };
       });

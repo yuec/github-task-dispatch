@@ -6,9 +6,10 @@ import {
   normalizeConversationId,
   normalizeRepoSlug,
   saveConfig,
+  upsertRepo,
   withConfigLock,
 } from '../config.mjs';
-import { getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
+import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
 
@@ -323,6 +324,96 @@ export function resolveConversationRepo(db, cfg, conversationId, { workspaceCont
   return '';
 }
 
+function resolveProjectHostAdapter(hostAdapter = null, host = '', env = process.env) {
+  if (hostAdapter) return hostAdapter;
+  const cleanHost = normalizeHostAdapter(host);
+  if (cleanHost) {
+    const byId = getHostAdapter(cleanHost);
+    if (byId) return byId;
+  }
+  try {
+    return resolveActiveHostAdapter(env);
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveHostProjectId({
+  hostAdapter = null,
+  host = '',
+  conversationId = '',
+  env = process.env,
+  fetchFn,
+  execFn,
+} = {}) {
+  const adapter = resolveProjectHostAdapter(hostAdapter, host, env);
+  if (!adapter) return '';
+  const convId = normalizeConversationId(conversationId);
+
+  if (
+    convId &&
+    adapter.capabilities?.livenessProbe === 'api' &&
+    typeof adapter.listSessions === 'function'
+  ) {
+    try {
+      const res = await adapter.listSessions({
+        pageSize: 100,
+        timeoutMs: 1500,
+        env,
+        ...(fetchFn ? { fetchFn } : {}),
+        ...(execFn ? { execFn } : {}),
+      });
+      if (res?.available && Array.isArray(res.sessions)) {
+        const matched = res.sessions.find((s) => s?.id === convId);
+        if (matched) {
+          return String(matched.projectId || '').trim();
+        }
+      }
+    } catch {
+      // ignore and fall back to env detection
+    }
+  }
+
+  if (typeof adapter.detectProjectId === 'function') {
+    const envConvId = normalizeConversationId(adapter.detectSessionId?.(env) || '');
+    if (!convId || (envConvId && envConvId === convId)) {
+      const fromEnv = String(adapter.detectProjectId(env) || '').trim();
+      if (fromEnv) return fromEnv;
+    }
+  }
+
+  return '';
+}
+
+export async function persistRepoHostProjectId(
+  repoSlug,
+  projectId,
+  { configPath = '' } = {}
+) {
+  const slug = normalizeRepoSlug(repoSlug);
+  const cleanProjectId = String(projectId || '').trim();
+  if (!slug || !cleanProjectId) return false;
+  const targetConfigPath = configPath || getConfigPath();
+  if (!fs.existsSync(targetConfigPath)) return false;
+
+  return withConfigLock(
+    () => {
+      const currentCfg = loadConfig(targetConfigPath);
+      const existingRepo = (currentCfg.repos || []).find((r) => r.repo === slug);
+      if (!existingRepo || existingRepo.hostProjectId === cleanProjectId) {
+        return false;
+      }
+      const { config: nextCfg } = upsertRepo(currentCfg, {
+        repo: existingRepo.repo,
+        hostProjectId: cleanProjectId,
+      });
+      saveConfig(nextCfg, targetConfigPath);
+      return true;
+    },
+    { configPath: targetConfigPath }
+  );
+}
+
 export async function opBindConversation(
   db,
   cfg,
@@ -337,6 +428,8 @@ export async function opBindConversation(
     workspacePath = '',
     hostPaths = [],
     host = '',
+    hostAdapter = null,
+    env = process.env,
     configPath = '',
   }
 ) {
@@ -348,6 +441,10 @@ export async function opBindConversation(
       `Could not detect conversationId from host environment (${listConversationEnvCandidates().join(' / ')}); pass --conversation explicitly or use --mode ephemeral.`
     );
   }
+  const detectedProjectId =
+    mode !== 'ephemeral' && convId
+      ? await resolveHostProjectId({ hostAdapter, host: cleanHost, conversationId: convId, env })
+      : '';
   const targetConfigPath = configPath || getConfigPath();
   const res = await withConfigLock(
     () => {
@@ -359,6 +456,7 @@ export async function opBindConversation(
         windowMode: mode,
         model,
         fallbackModels,
+        ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
       });
       saveConfig(bound.config, targetConfigPath);
       return bound;
@@ -447,7 +545,16 @@ export async function opBindConversation(
 
 export async function opIdentifyWindow(
   db,
-  { conversationId = '', nonce = '', workspacePath = '', hostPaths = [], host = '' } = {}
+  {
+    conversationId = '',
+    nonce = '',
+    workspacePath = '',
+    hostPaths = [],
+    host = '',
+    hostAdapter = null,
+    env = process.env,
+    configPath = '',
+  } = {}
 ) {
   const cleanHost = normalizeHostAdapter(host);
   const convId = normalizeConversationId(conversationId || '');
@@ -514,10 +621,32 @@ export async function opIdentifyWindow(
       { nowMs: now }
     );
   }
+  const targetConfigPath = configPath || getConfigPath();
+  let detectedProjectId = '';
+  if (fs.existsSync(targetConfigPath)) {
+    const currentCfg = loadConfig(targetConfigPath);
+    const targetRepo = resolveConversationRepo(db, currentCfg, convId, {
+      workspaceContext: effectiveWs,
+    });
+    if (targetRepo) {
+      detectedProjectId = await resolveHostProjectId({
+        hostAdapter,
+        host: cleanHost,
+        conversationId: convId,
+        env,
+      });
+      if (detectedProjectId) {
+        await persistRepoHostProjectId(targetRepo, detectedProjectId, {
+          configPath: targetConfigPath,
+        });
+      }
+    }
+  }
   return {
     conversationId: convId,
     ...(cleanNonce ? { nonce: cleanNonce } : {}),
     ...(cleanHost ? { host: cleanHost } : {}),
     ...(effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
+    ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
   };
 }

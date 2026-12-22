@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -83,6 +84,11 @@ export const antigravityAdapter = Object.freeze({
     return String(sourceEnv.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   },
 
+  detectProjectId(env = process.env) {
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    return String(sourceEnv.ANTIGRAVITY_PROJECT_ID || '').trim();
+  },
+
   extractMetaConversationId(meta) {
     if (!meta || typeof meta !== 'object') return '';
     const direct = meta['com.google.antigravity/conversationId'];
@@ -129,11 +135,14 @@ export const antigravityAdapter = Object.freeze({
     prompt,
     model = 'inherit',
     title = '',
+    repoPath = '',
+    projectId = '',
     env = process.env,
     execFn = null,
     timeoutMs = 30_000,
   } = {}) {
-    const bin = this.getRuntimeStatus({ env }).bin;
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
     const modelFlags = model && model !== 'inherit' ? [`--model=${model}`] : [];
     const args = [
       'new-conversation',
@@ -142,7 +151,37 @@ export const antigravityAdapter = Object.freeze({
       '--',
       prompt,
     ];
-    const res = await execHostCli(bin, args, { timeoutMs, execFn });
+    const childEnv = { ...sourceEnv };
+    for (const key of [
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'ANTIGRAVITY_ROOT_CONVERSATION_ID',
+      'ANTIGRAVITY_SOURCE_METADATA',
+      'ANTIGRAVITY_TRAJECTORY_ID',
+      'ANTIGRAVITY_PROJECT_ID',
+    ]) {
+      delete childEnv[key];
+    }
+    const cleanProjectId = String(projectId || '').trim();
+    if (cleanProjectId) {
+      childEnv.ANTIGRAVITY_PROJECT_ID = cleanProjectId;
+    }
+    const cleanRepoPath = String(repoPath || '').trim();
+    let effectiveCwd = '';
+    if (cleanRepoPath) {
+      try {
+        if (fs.existsSync(cleanRepoPath) && fs.statSync(cleanRepoPath).isDirectory()) {
+          effectiveCwd = cleanRepoPath;
+        }
+      } catch {
+        effectiveCwd = '';
+      }
+    }
+    const res = await execHostCli(bin, args, {
+      timeoutMs,
+      env: childEnv,
+      ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
+      execFn,
+    });
     return {
       stdout: res.stdout,
       stderr: res.stderr,

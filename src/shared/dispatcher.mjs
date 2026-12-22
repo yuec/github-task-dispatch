@@ -584,11 +584,12 @@ export async function executeDispatchTarget(
       };
       let res;
       if (routeMode === 'ephemeral' || target.isEphemeral) {
+        const repoCfg = cfg?.repos?.find((r) => r.repo === item.repo) || null;
         res = await hostAdapter.createSession({
           ...invocation,
           title: `[${unit}] ${item.repo}#${item.number}`,
-          repoPath: cfg?.repos?.find((r) => r.repo === item.repo)?.localPath ||
-            getRememberedRepoLocalPath(db, item.repo),
+          repoPath: repoCfg?.localPath || getRememberedRepoLocalPath(db, item.repo),
+          projectId: repoCfg?.hostProjectId || '',
         });
       } else {
         if (!sentConvId) {
