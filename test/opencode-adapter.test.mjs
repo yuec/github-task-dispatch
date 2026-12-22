@@ -1835,4 +1835,69 @@ test('opencodeAdapter getSessionStatus, archiveSession, and deleteSession call v
     }),
     { ok: true, status: 'busy', runState: 'RUNNING', archived: false }
   );
+
+  // Fail-closed when /api/session/active fails with timeout / 5xx, while 404/501 degrades cleanly
+  calls.length = 0;
+  const active500Exec = async (_bin, args) => {
+    calls.push(args);
+    const apiIdx = args.indexOf('api');
+    const apiPath = args[apiIdx + 2];
+    if (apiPath === '/api/session/active') {
+      throw Object.assign(new Error('500 Internal Server Error'), { stderr: '500 Internal Server Error' });
+    }
+    return { stdout: JSON.stringify({ data: { id: 'ses_idle_2' } }), stderr: '' };
+  };
+  const failClosedArchive = await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_2', env, execFn: active500Exec });
+  assert.equal(failClosedArchive.ok, false);
+  assert.equal(failClosedArchive.status, 'error');
+  const failClosedDelete = await opencodeAdapter.deleteSession({ sessionId: 'ses_idle_2', env, execFn: active500Exec });
+  assert.equal(failClosedDelete.ok, false);
+  assert.equal(failClosedDelete.status, 'error');
+  assert.equal(calls.some((a) => a.includes('PATCH') || a.includes('DELETE')), false);
+
+  const active404Exec = async (_bin, args) => {
+    const apiIdx = args.indexOf('api');
+    const method = args[apiIdx + 1];
+    const apiPath = args[apiIdx + 2];
+    if (method === 'GET' && apiPath === '/api/session/active') {
+      throw Object.assign(new Error('404 Not Found'), { stderr: '404 Not Found' });
+    }
+    return { stdout: '', stderr: '' };
+  };
+  assert.deepEqual(
+    await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_2', env, execFn: active404Exec }),
+    { ok: true, status: 'archived' }
+  );
+
+  const active501Exec = async (_bin, args) => {
+    const apiIdx = args.indexOf('api');
+    const method = args[apiIdx + 1];
+    const apiPath = args[apiIdx + 2];
+    if (method === 'GET' && apiPath === '/api/session/active') {
+      throw Object.assign(new Error('501 Not Implemented'), { stderr: '501 Not Implemented' });
+    }
+    return { stdout: '', stderr: '' };
+  };
+  assert.deepEqual(
+    await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_2', env, execFn: active501Exec }),
+    { ok: true, status: 'archived' }
+  );
+
+  // Generic "command not found" / "host not found" on /api/session/active must fail closed (not treated as 404)
+  calls.length = 0;
+  for (const errText of ['command not found: opencode-cli', 'host not found']) {
+    const nonRouteErrExec = async (_bin, args) => {
+      calls.push(args);
+      const apiIdx = args.indexOf('api');
+      const apiPath = args[apiIdx + 2];
+      if (apiPath === '/api/session/active') {
+        throw Object.assign(new Error(errText), { stderr: errText });
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const res = await opencodeAdapter.deleteSession({ sessionId: 'ses_idle_2', env, execFn: nonRouteErrExec });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'error');
+  }
+  assert.equal(calls.some((a) => a.includes('DELETE')), false);
 });

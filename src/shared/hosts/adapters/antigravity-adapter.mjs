@@ -277,11 +277,11 @@ export const antigravityAdapter = Object.freeze({
       const conv = res.data?.conversation || res.data || {};
       const runState = String(conv?.state?.runState || '').trim();
       const archived = Boolean(conv?.annotations?.archived);
+      if (runState === 'RUN_STATE_RUNNING' || runState === 'RUNNING') {
+        return { ok: true, status: 'busy', runState, archived };
+      }
       if (archived) {
         return { ok: true, status: 'archived', runState, archived: true };
-      }
-      if (runState === 'RUN_STATE_RUNNING' || runState === 'RUNNING') {
-        return { ok: true, status: 'busy', runState, archived: false };
       }
       return { ok: true, status: 'idle', runState, archived: false };
     } catch (err) {

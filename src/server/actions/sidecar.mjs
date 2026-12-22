@@ -1,7 +1,14 @@
 import { z } from 'zod';
-import { loadConfig, saveConfig, withConfigLock } from '../../shared/config.mjs';
+import {
+  applyGlobalConfigPatch,
+  EPHEMERAL_SESSION_CLEANUP_MODES,
+  loadConfig,
+  saveConfig,
+  withConfigLock,
+} from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
+import { syncEphemeralDeleteBaseline } from '../../shared/orchestrator.mjs';
 import {
   getSidecarHealth,
   readSchemaVersion,
@@ -14,6 +21,22 @@ export function registerSidecarActions(
   registerUiAction,
   { sidecarWatch, startManagedSidecar, stateRuntime }
 ) {
+  const handleSaveGlobalConfig = async (args, extra) => {
+    const db = getSharedDb();
+    const nowMs = Date.now();
+    const saved = await withConfigLock(async () => {
+      const cfg = loadConfig();
+      return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
+    });
+    syncEphemeralDeleteBaseline(db, saved, {
+      nowMs,
+      cutoffMs: saved.ephemeralSessionCleanupUpdatedAt,
+      includeCutoffEquality: true,
+    });
+    if (args.dispatchEnabled === true) void sidecarWatch.check();
+    return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
+  };
+
   registerUiAction(
     'ui_toggle_dispatch',
     {
@@ -23,25 +46,32 @@ export function registerSidecarActions(
         dispatchEnabled: z.boolean().optional(),
         pollIntervalSec: z.number().optional(),
         channelPollIntervalSec: z.number().optional(),
+        ephemeralSessionCleanup: z.enum(EPHEMERAL_SESSION_CLEANUP_MODES).optional(),
       },
       _meta: APP_ONLY_META,
     },
-    async (args, extra) => {
-      const db = getSharedDb();
-      const saved = await withConfigLock(async () => {
-        const cfg = loadConfig();
-        return saveConfig({
-          ...cfg,
-          ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
-          ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
-          ...(args.channelPollIntervalSec !== undefined
-            ? { channelPollIntervalSec: args.channelPollIntervalSec }
-            : {}),
-        });
-      });
-      if (args.dispatchEnabled === true) void sidecarWatch.check();
-      return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
-    }
+    handleSaveGlobalConfig
+  );
+
+  registerUiAction(
+    'ui_save_config',
+    {
+      title: 'UI Save Global Config',
+      description: 'App-only global configuration persistence.',
+      inputSchema: {
+        dispatchEnabled: z.boolean().optional(),
+        strictPriorityBarrier: z.boolean().optional(),
+        pollIntervalSec: z.number().optional(),
+        channelPollIntervalSec: z.number().optional(),
+        defaultModel: z.string().optional(),
+        defaultFallbackModels: z.array(z.string()).optional(),
+        notifyDesktop: z.boolean().optional(),
+        defaultOccupancyTtlMin: z.number().optional(),
+        ephemeralSessionCleanup: z.enum(EPHEMERAL_SESSION_CLEANUP_MODES).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    handleSaveGlobalConfig
   );
 
   registerUiAction(

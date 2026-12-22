@@ -785,7 +785,7 @@ export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } =
     .prepare(
       `SELECT DISTINCT TRIM(target_conversation_id) AS conversation_id
        FROM dispatch_log
-       WHERE route_mode != 'ephemeral' AND TRIM(target_conversation_id) != ''`
+       WHERE COALESCE(route_mode, '') != 'ephemeral' AND TRIM(target_conversation_id) != ''`
     )
     .all();
   const nonEphemeralIds = new Set(

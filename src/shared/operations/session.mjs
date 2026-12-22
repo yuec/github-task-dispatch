@@ -669,7 +669,7 @@ export async function opIdentifyWindow(
 
 export const SESSION_CLEANUP_MODES = ['archive', 'delete'];
 
-function collectProtectedSessionIds(db, cfg, { nowMs = Date.now() } = {}) {
+export function collectProtectedSessionIds(db, cfg, { nowMs = Date.now() } = {}) {
   const protectedIds = new Set();
   for (const sub of cfg?.subscriptions || []) {
     const subConv = String(sub?.conversationId || '').trim();

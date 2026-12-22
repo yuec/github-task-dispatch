@@ -828,6 +828,8 @@ export function App() {
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
         identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+        ephemeralSessionCleanup={state.config.ephemeralSessionCleanup}
+        hostInfo={state.hostInfo}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onClose={() => repoOps.setRepoSettingsOpen(false)}
