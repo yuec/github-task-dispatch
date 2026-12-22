@@ -6,6 +6,29 @@ import { getConfigPath } from './paths.mjs';
 export const ROUTE_MODES = ['pool', 'per-role', 'ephemeral', 'active-pane', 'notify-only'];
 export const ROLES = ['control', 'planner', 'sensor', 'worker', 'judge', 'custom'];
 export const GITHUB_ACCOUNT_SOURCES = ['gh-cli', 'token'];
+export const EPHEMERAL_SESSION_CLEANUP_MODES = ['archive', 'keep', 'delete'];
+export const DEFAULT_EPHEMERAL_SESSION_CLEANUP = 'archive';
+
+export function normalizeEphemeralSessionCleanup(
+  raw,
+  { fallback = DEFAULT_EPHEMERAL_SESSION_CLEANUP } = {}
+) {
+  if (raw === undefined) {
+    return fallback;
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `Invalid ephemeralSessionCleanup "${String(raw)}" (must be one of: ${EPHEMERAL_SESSION_CLEANUP_MODES.join(', ')})`
+    );
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!EPHEMERAL_SESSION_CLEANUP_MODES.includes(normalized)) {
+    throw new Error(
+      `Invalid ephemeralSessionCleanup "${raw}" (must be one of: ${EPHEMERAL_SESSION_CLEANUP_MODES.join(', ')})`
+    );
+  }
+  return normalized;
+}
 
 export function normalizeGithubAccountId(raw = '') {
   return String(raw ?? '').trim();
@@ -335,6 +358,7 @@ export function createDefaultConfig() {
     defaultFallbackModels: [],
     notifyDesktop: true,
     defaultOccupancyTtlMin: 45,
+    ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
     repos: [],
     subscriptions: [],
     githubAccounts: [],
@@ -404,6 +428,9 @@ export function normalizeConfig(raw = {}) {
       5,
       Math.min(480, Number(raw.defaultOccupancyTtlMin ?? base.defaultOccupancyTtlMin))
     ),
+    ephemeralSessionCleanup: normalizeEphemeralSessionCleanup(raw.ephemeralSessionCleanup, {
+      fallback: base.ephemeralSessionCleanup,
+    }),
     repos,
     subscriptions,
     githubAccounts,

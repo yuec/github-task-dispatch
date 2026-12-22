@@ -352,6 +352,7 @@ export const opencodeAdapter = Object.freeze({
     sidecarControl: 'external-managed',
     receiptProbe: 'none',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
@@ -608,4 +609,162 @@ export const opencodeAdapter = Object.freeze({
       return { available: false, sessions: [] };
     }
   },
+
+  async getSessionStatus({
+    sessionId,
+    env = process.env,
+    execFn = null,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId || !SESSION_ID_RE.test(cleanId)) {
+      return { ok: false, status: 'error', error: `Invalid OpenCode session ID: "${cleanId}"` };
+    }
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    let connection;
+    try {
+      connection = await requireServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    } catch (err) {
+      return { ok: false, status: 'error', error: String(err?.message || 'OpenCode server unavailable') };
+    }
+    try {
+      const res = await execHostCli(
+        bin,
+        buildApiArgs(connection, ['api', 'GET', `/api/session/${cleanId}`]),
+        { timeoutMs, env: sourceEnv, execFn }
+      );
+      const parsed = parseJsonObject(res.stdout);
+      const item = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+      if (!item || !String(item?.id || '').trim()) {
+        return { ok: true, status: 'not_found' };
+      }
+      const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+      const runState = mapRunState(item, activeMap);
+      if (activeMap?.[cleanId]?.type === 'running') {
+        return { ok: true, status: 'busy', runState: 'RUNNING', archived: false };
+      }
+      const archived = Number(item?.time?.archived) > 0 || item?.archived === true;
+      if (archived) {
+        return { ok: true, status: 'archived', runState, archived: true };
+      }
+      return { ok: true, status: 'idle', runState, archived: false };
+    } catch (err) {
+      return classifyOpenCodeCleanupError(err);
+    }
+  },
+
+  async archiveSession({
+    sessionId,
+    env = process.env,
+    execFn = null,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId || !SESSION_ID_RE.test(cleanId)) {
+      return { ok: false, status: 'error', error: `Invalid OpenCode session ID: "${cleanId}"` };
+    }
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    let connection;
+    try {
+      connection = await requireServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    } catch (err) {
+      return { ok: false, status: 'error', error: String(err?.message || 'OpenCode server unavailable') };
+    }
+    const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+    if (activeMap?.[cleanId]?.type === 'running') {
+      return { ok: false, status: 'busy', error: 'OpenCode session is currently running' };
+    }
+    try {
+      await execHostCli(
+        bin,
+        buildApiArgs(connection, [
+          'api',
+          'PATCH',
+          `/api/session/${cleanId}`,
+          '--data',
+          JSON.stringify({ archived: true }),
+        ]),
+        { timeoutMs, env: sourceEnv, execFn }
+      );
+      return { ok: true, status: 'archived' };
+    } catch (err) {
+      return classifyOpenCodeCleanupError(err);
+    }
+  },
+
+  async deleteSession({
+    sessionId,
+    env = process.env,
+    execFn = null,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId || !SESSION_ID_RE.test(cleanId)) {
+      return { ok: false, status: 'error', error: `Invalid OpenCode session ID: "${cleanId}"` };
+    }
+    const sourceEnv = env && typeof env === 'object' ? env : {};
+    const bin = this.getRuntimeStatus({ env: sourceEnv }).bin;
+    let connection;
+    try {
+      connection = await requireServerConnection({ bin, env: sourceEnv, execFn, timeoutMs });
+    } catch (err) {
+      return { ok: false, status: 'error', error: String(err?.message || 'OpenCode server unavailable') };
+    }
+    const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+    if (activeMap?.[cleanId]?.type === 'running') {
+      return { ok: false, status: 'busy', error: 'OpenCode session is currently running' };
+    }
+    try {
+      await execHostCli(
+        bin,
+        buildApiArgs(connection, ['api', 'DELETE', `/api/session/${cleanId}`]),
+        { timeoutMs, env: sourceEnv, execFn }
+      );
+      return { ok: true, status: 'deleted' };
+    } catch (err) {
+      return classifyOpenCodeCleanupError(err);
+    }
+  },
 });
+
+async function fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env, execFn }) {
+  try {
+    const activeRes = await execHostCli(
+      bin,
+      buildApiArgs(connection, ['api', 'GET', '/api/session/active']),
+      { timeoutMs, env, execFn }
+    );
+    const activeParsed = parseJsonObject(activeRes.stdout);
+    if (
+      activeParsed?.data &&
+      typeof activeParsed.data === 'object' &&
+      !Array.isArray(activeParsed.data)
+    ) {
+      return activeParsed.data;
+    }
+  } catch {
+    // ignore active probe failure so single-endpoint cleanup still works
+  }
+  return {};
+}
+
+function classifyOpenCodeCleanupError(err) {
+  const stderr = String(err?.stderr || '').trim();
+  const stdout = String(err?.stdout || '').trim();
+  const message = sanitizeCliErrorMessage(String(err?.message || '').trim());
+  const scanText = [stderr, stdout, message].filter(Boolean).join(' ');
+  const httpStatus = extractHttpStatus(err, scanText);
+  const rawDetail = stderr || stdout || message || 'OpenCode session cleanup failed';
+  if (httpStatus === 404 || /\b(session not found|not found|does not exist)\b|SessionNotFoundError/i.test(scanText)) {
+    return { ok: true, status: 'not_found' };
+  }
+  if (httpStatus === 501 || /\b(not implemented|unsupported)\b/i.test(scanText)) {
+    return { ok: false, status: 'unsupported', error: rawDetail };
+  }
+  if ([409, 423].includes(httpStatus) || /\b(busy|running|active|in.?progress|conflict)\b|SessionBusyError/i.test(scanText)) {
+    return { ok: false, status: 'busy', error: rawDetail };
+  }
+  return { ok: false, status: 'error', error: rawDetail };
+}

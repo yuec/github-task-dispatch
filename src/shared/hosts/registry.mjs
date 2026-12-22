@@ -9,6 +9,7 @@ export const HOST_CAPABILITY_ENUMS = Object.freeze({
   sidecarControl: Object.freeze(['native', 'panel-managed', 'external-managed']),
   receiptProbe: Object.freeze(['api', 'none']),
   replyRelay: Object.freeze(['bridge-event', 'none']),
+  sessionCleanup: Object.freeze(['archive-and-delete', 'archive-only', 'none']),
 });
 
 export const REQUIRED_BASE_METHODS = Object.freeze([
@@ -102,6 +103,30 @@ export function validateHostAdapterContract(adapter) {
       throw new Error(
         `HostAdapter "${normalizedId}" with receiptProbe="api" must implement checkDeliveries()`
       );
+    }
+  }
+
+  for (const methodName of ['archiveSession', 'deleteSession', 'getSessionStatus']) {
+    if (adapter[methodName] !== undefined && typeof adapter[methodName] !== 'function') {
+      throw new Error(`HostAdapter "${normalizedId}" ${methodName} must be a function`);
+    }
+  }
+
+  if (normalizedCaps.sessionCleanup === 'archive-and-delete') {
+    for (const methodName of ['archiveSession', 'deleteSession', 'getSessionStatus']) {
+      if (typeof adapter[methodName] !== 'function') {
+        throw new Error(
+          `HostAdapter "${normalizedId}" with sessionCleanup="archive-and-delete" must implement ${methodName}()`
+        );
+      }
+    }
+  } else if (normalizedCaps.sessionCleanup === 'archive-only') {
+    for (const methodName of ['archiveSession', 'getSessionStatus']) {
+      if (typeof adapter[methodName] !== 'function') {
+        throw new Error(
+          `HostAdapter "${normalizedId}" with sessionCleanup="archive-only" must implement ${methodName}()`
+        );
+      }
     }
   }
 

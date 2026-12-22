@@ -24,6 +24,7 @@ export const antigravityAdapter = Object.freeze({
     sidecarControl: 'native',
     receiptProbe: 'none',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   }),
 
   resolveDataDir({
@@ -216,37 +217,16 @@ export const antigravityAdapter = Object.freeze({
     timeoutMs = 2000,
     env = process.env,
   } = {}) {
-    const sourceEnv = env && typeof env === 'object' ? env : {};
-    const lsAddr = String(sourceEnv.ANTIGRAVITY_LS_ADDRESS || '').trim();
-    const csrf = String(sourceEnv.ANTIGRAVITY_CSRF_TOKEN || '').trim();
-    if (!lsAddr || !csrf || typeof fetchFn !== 'function') {
-      return { available: false, sessions: [] };
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
     try {
-      const res = await fetchFn(
-        `http://${lsAddr}/product.v1.ConversationService/ListConversations`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Connect-Protocol-Version': '1',
-            'x-antigravity-csrf-token': csrf,
-          },
-          body: JSON.stringify({ pageSize, includeArchived: false }),
-          signal: controller.signal,
-        }
+      const res = await callConversationService(
+        'ListConversations',
+        { pageSize, includeArchived: false },
+        { fetchFn, timeoutMs, env }
       );
-
-      if (!res.ok) {
+      if (!res.available || !res.ok) {
         return { available: false, sessions: [] };
       }
-
-      const data = await res.json();
-      const list = Array.isArray(data?.conversations) ? data.conversations : [];
+      const list = Array.isArray(res.data?.conversations) ? res.data.conversations : [];
       const mapped = list
         .map((c) => {
           const id = String(c?.id || c?.conversationId || '').trim();
@@ -269,8 +249,198 @@ export const antigravityAdapter = Object.freeze({
       return { available: true, sessions: mapped };
     } catch {
       return { available: false, sessions: [] };
-    } finally {
-      clearTimeout(timer);
+    }
+  },
+
+  async getSessionStatus({
+    sessionId,
+    env = process.env,
+    fetchFn = globalThis.fetch,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) {
+      return { ok: false, status: 'error', error: 'Missing sessionId' };
+    }
+    try {
+      const res = await callConversationService(
+        'GetConversation',
+        { conversationId: cleanId },
+        { fetchFn, timeoutMs, env }
+      );
+      if (!res.available) {
+        return { ok: false, status: 'error', error: res.error };
+      }
+      if (!res.ok) {
+        return classifyConversationServiceError(res);
+      }
+      const conv = res.data?.conversation || res.data || {};
+      const runState = String(conv?.state?.runState || '').trim();
+      const archived = Boolean(conv?.annotations?.archived);
+      if (archived) {
+        return { ok: true, status: 'archived', runState, archived: true };
+      }
+      if (runState === 'RUN_STATE_RUNNING' || runState === 'RUNNING') {
+        return { ok: true, status: 'busy', runState, archived: false };
+      }
+      return { ok: true, status: 'idle', runState, archived: false };
+    } catch (err) {
+      return classifyConversationServiceException(err);
+    }
+  },
+
+  async archiveSession({
+    sessionId,
+    env = process.env,
+    fetchFn = globalThis.fetch,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) {
+      return { ok: false, status: 'error', error: 'Missing sessionId' };
+    }
+    try {
+      const res = await callConversationService(
+        'UpdateConversation',
+        { conversationId: cleanId, annotations: { archived: true } },
+        { fetchFn, timeoutMs, env }
+      );
+      if (!res.available) {
+        return { ok: false, status: 'error', error: res.error };
+      }
+      if (!res.ok) {
+        return classifyConversationServiceError(res);
+      }
+      return { ok: true, status: 'archived' };
+    } catch (err) {
+      return classifyConversationServiceException(err);
+    }
+  },
+
+  async deleteSession({
+    sessionId,
+    env = process.env,
+    fetchFn = globalThis.fetch,
+    timeoutMs = 5000,
+  } = {}) {
+    const cleanId = String(sessionId || '').trim();
+    if (!cleanId) {
+      return { ok: false, status: 'error', error: 'Missing sessionId' };
+    }
+    try {
+      const res = await callConversationService(
+        'DeleteConversation',
+        { conversationId: cleanId },
+        { fetchFn, timeoutMs, env }
+      );
+      if (!res.available) {
+        return { ok: false, status: 'error', error: res.error };
+      }
+      if (!res.ok) {
+        return classifyConversationServiceError(res);
+      }
+      return { ok: true, status: 'deleted' };
+    } catch (err) {
+      return classifyConversationServiceException(err);
     }
   },
 });
+
+async function callConversationService(
+  method,
+  payload,
+  { fetchFn = globalThis.fetch, timeoutMs = 5000, env = process.env } = {}
+) {
+  const sourceEnv = env && typeof env === 'object' ? env : {};
+  const lsAddr = String(sourceEnv.ANTIGRAVITY_LS_ADDRESS || '').trim();
+  const csrf = String(sourceEnv.ANTIGRAVITY_CSRF_TOKEN || '').trim();
+  if (!lsAddr || !csrf || typeof fetchFn !== 'function') {
+    return {
+      available: false,
+      ok: false,
+      httpStatus: 0,
+      data: null,
+      rawText: '',
+      error: 'Antigravity Language Server is unavailable',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(
+      `http://${lsAddr}/product.v1.ConversationService/${method}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify(payload ?? {}),
+        signal: controller.signal,
+      }
+    );
+    let rawText = '';
+    let data = null;
+    if (typeof res.text === 'function') {
+      rawText = await res.text();
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = null;
+        }
+      }
+    } else if (typeof res.json === 'function') {
+      data = await res.json().catch(() => null);
+    }
+    return {
+      available: true,
+      ok: Boolean(res.ok),
+      httpStatus: Number(res.status || 0),
+      data,
+      rawText,
+      error: '',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function classifyConversationServiceError(res) {
+  const rpcCode = String(res?.data?.code || '').trim().toLowerCase();
+  const msg = String(res?.data?.message || res?.rawText || `HTTP ${res?.httpStatus || 0}`).trim();
+  if (
+    res?.httpStatus === 404 ||
+    rpcCode === 'not_found' ||
+    /\b(not found|does not exist|no such conversation)\b/i.test(msg)
+  ) {
+    return { ok: true, status: 'not_found' };
+  }
+  if (
+    res?.httpStatus === 501 ||
+    rpcCode === 'unimplemented' ||
+    /\b(unimplemented|not implemented|unsupported)\b/i.test(msg)
+  ) {
+    return { ok: false, status: 'unsupported', error: msg };
+  }
+  if (
+    res?.httpStatus === 409 ||
+    res?.httpStatus === 423 ||
+    rpcCode === 'failed_precondition' ||
+    rpcCode === 'aborted' ||
+    /\b(busy|running|active|subagent|in.?progress|occupied)\b/i.test(msg)
+  ) {
+    return { ok: false, status: 'busy', error: msg };
+  }
+  return { ok: false, status: 'error', error: msg };
+}
+
+function classifyConversationServiceException(err) {
+  const msg =
+    err?.name === 'AbortError'
+      ? 'Antigravity request timed out'
+      : String(err?.message || err || 'Antigravity request failed').trim();
+  return { ok: false, status: 'error', error: msg };
+}

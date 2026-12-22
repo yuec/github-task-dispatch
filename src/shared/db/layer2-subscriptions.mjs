@@ -778,6 +778,55 @@ export function listDispatchLogs(conn, { subscriptionId = '', repo = '', number 
     }));
 }
 
+export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } = {}) {
+  const cleanRepo = String(repo || '').trim();
+  const max = Math.max(1, Math.min(2000, Number(limit) || 500));
+  const nonEphemeralRows = conn
+    .prepare(
+      `SELECT DISTINCT TRIM(target_conversation_id) AS conversation_id
+       FROM dispatch_log
+       WHERE route_mode != 'ephemeral' AND TRIM(target_conversation_id) != ''`
+    )
+    .all();
+  const nonEphemeralIds = new Set(
+    nonEphemeralRows.map((r) => String(r?.conversation_id || '').trim()).filter(Boolean)
+  );
+
+  const where = ["route_mode = 'ephemeral'", "TRIM(target_conversation_id) != ''"];
+  const params = [];
+  if (cleanRepo) {
+    where.push('LOWER(repo) = LOWER(?)');
+    params.push(cleanRepo);
+  }
+  const rows = conn
+    .prepare(
+      `SELECT * FROM dispatch_log
+       WHERE ${where.join(' AND ')}
+       ORDER BY updated_at DESC, id DESC`
+    )
+    .all(...params);
+
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const convId = String(row?.target_conversation_id || '').trim();
+    if (!convId || seen.has(convId) || nonEphemeralIds.has(convId)) continue;
+    seen.add(convId);
+    out.push({
+      conversationId: convId,
+      repo: String(row.repo || ''),
+      subscriptionId: String(row.subscription_id || ''),
+      unit: String(row.unit || ''),
+      slot: String(row.slot || 'default'),
+      number: Number(row.number || 0),
+      dispatchStatus: String(row.status || ''),
+      updatedAt: Number(row.updated_at || 0),
+    });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 // ---------- Lease Watchdog Log ----------
 export function hasLeaseWatchdogHandled(conn, dedupKey) {
   const cleanKey = String(dedupKey || '').trim();

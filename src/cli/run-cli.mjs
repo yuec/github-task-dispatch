@@ -33,6 +33,7 @@ import {
   opChannelRead,
   opChannelReadFile,
   opChannelSend,
+  opCleanupSessions,
   opConnectRepo,
   opFactoryLabelWorkflowTemplate,
   opIdentifyWindow,
@@ -129,6 +130,7 @@ export const CLI_COMMANDS = Object.freeze([
   'config update',
   'window identify',
   'window bind',
+  'sessions cleanup',
   'repo list',
   'repo connect',
   'repo add',
@@ -220,6 +222,7 @@ const COMMAND_HELP = {
     '  config update [flags]                        Update dispatchEnabled, polling intervals, and default models',
     '  window identify [--conversation <id>]        Register current chat window (auto-reads host env)',
     '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
+    '  sessions cleanup [--repo <r>] [flags]        Archive or delete finished ephemeral sessions',
     '  repo list [--repo <owner/repo>]              List configured repositories and subscriptions',
     '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
     '  repo add --repo <owner/repo>                 Add or update repository entry (alias of repo upsert)',
@@ -249,12 +252,16 @@ const COMMAND_HELP = {
   ].join('\n'),
   'config': [
     'config commands:',
-    '  config update --dispatch-enabled <true|false> --strict-priority-barrier <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min>',
+    '  config update --dispatch-enabled <true|false> --strict-priority-barrier <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min> --ephemeral-session-cleanup <archive|keep|delete>',
   ].join('\n'),
   'window': [
     'window commands:',
     '  window identify [--conversation <id>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
     '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
+  ].join('\n'),
+  'sessions': [
+    'sessions commands:',
+    '  sessions cleanup [--repo <owner/repo>] [--mode archive|delete] [--dry-run] [--host <adapter>]',
   ].join('\n'),
   'repo': [
     'repo commands:',
@@ -616,7 +623,16 @@ export async function runCli(
               ),
             }
           : {}),
-      });
+        ...(getStrFlag(flags, 'ephemeral-session-cleanup', 'ephemeral-cleanup') !== undefined
+          ? {
+              ephemeralSessionCleanup: getStrFlag(
+                flags,
+                'ephemeral-session-cleanup',
+                'ephemeral-cleanup'
+              ),
+            }
+          : {}),
+      }, { configPath: targetConfigPath });
       break;
     }
 
@@ -676,6 +692,18 @@ export async function runCli(
         host: getStrFlag(flags, 'host') || detectedEnv.host,
         env,
         configPath: targetConfigPath,
+      });
+      break;
+    }
+
+    case 'sessions cleanup': {
+      data = await opCleanupSessions(db, cfg, {
+        repo: getOptionalRepoFlag(flags),
+        mode: getStrFlag(flags, 'mode') ?? 'archive',
+        dryRun: Boolean(flags['dry-run']),
+        host: getStrFlag(flags, 'host') || '',
+        env,
+        ...(execFn ? { execFn } : {}),
       });
       break;
     }

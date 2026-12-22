@@ -23,6 +23,7 @@ export const deepseekHarnessAdapter = Object.freeze({
     sidecarControl: 'panel-managed',
     receiptProbe: 'none',
     replyRelay: 'bridge-event',
+    sessionCleanup: 'none',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
@@ -103,5 +104,29 @@ export const deepseekHarnessAdapter = Object.freeze({
 
   getConversationEnvVar() {
     return 'DSH_SESSION_ID';
+  },
+
+  async getSessionStatus() {
+    return {
+      ok: false,
+      status: 'unsupported',
+      error: 'DeepSeek Harness does not provide a local session cleanup API',
+    };
+  },
+
+  async archiveSession() {
+    return {
+      ok: false,
+      status: 'unsupported',
+      error: 'DeepSeek Harness does not provide a local session cleanup API',
+    };
+  },
+
+  async deleteSession() {
+    return {
+      ok: false,
+      status: 'unsupported',
+      error: 'DeepSeek Harness does not provide a local session cleanup API',
+    };
   },
 });

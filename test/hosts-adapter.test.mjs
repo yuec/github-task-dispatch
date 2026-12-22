@@ -57,6 +57,7 @@ function makeFakeAdapter(overrides = {}) {
     sidecarControl: 'external-managed',
     receiptProbe: 'none',
     replyRelay: 'none',
+    sessionCleanup: 'none',
   };
   const capabilities = { ...baseCaps, ...(overrides.capabilities || {}) };
   const adapter = {
@@ -351,7 +352,7 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
   assert.throws(() => assertHostAdapterContract(makeFakeAdapter({ id: '../evil' })));
   assert.throws(() => assertHostAdapterContract(makeFakeAdapter({ id: 'UpperCase' })));
 
-  // Invalid capability enums across all 8 orthogonal axes
+  // Invalid capability enums across all 9 orthogonal axes
   for (const capKey of [
     'dispatchTransport',
     'livenessProbe',
@@ -361,6 +362,7 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
     'sidecarControl',
     'receiptProbe',
     'replyRelay',
+    'sessionCleanup',
   ]) {
     assert.throws(
       () => assertHostAdapterContract(makeFakeAdapter({ capabilities: { [capKey]: 'bogus-value' } })),
@@ -387,6 +389,37 @@ test('assertHostAdapterContract accepts valid adapters and rejects invalid ids, 
 
   const badCheckDeliveries = makeFakeAdapter({ capabilities: { receiptProbe: 'none' }, checkDeliveries: 'nope' });
   assert.throws(() => assertHostAdapterContract(badCheckDeliveries));
+
+  const noArchive = makeFakeAdapter({
+    capabilities: { sessionCleanup: 'archive-and-delete' },
+    deleteSession: async () => ({ ok: true, status: 'deleted' }),
+    getSessionStatus: async () => ({ ok: true, status: 'idle' }),
+  });
+  assert.throws(() => assertHostAdapterContract(noArchive));
+
+  const noDelete = makeFakeAdapter({
+    capabilities: { sessionCleanup: 'archive-and-delete' },
+    archiveSession: async () => ({ ok: true, status: 'archived' }),
+    getSessionStatus: async () => ({ ok: true, status: 'idle' }),
+  });
+  assert.throws(() => assertHostAdapterContract(noDelete));
+
+  const archiveOnlyMissingStatus = makeFakeAdapter({
+    capabilities: { sessionCleanup: 'archive-only' },
+    archiveSession: async () => ({ ok: true, status: 'archived' }),
+  });
+  assert.throws(() => assertHostAdapterContract(archiveOnlyMissingStatus));
+
+  assert.equal(
+    assertHostAdapterContract(
+      makeFakeAdapter({
+        capabilities: { sessionCleanup: 'archive-only' },
+        archiveSession: async () => ({ ok: true, status: 'archived' }),
+        getSessionStatus: async () => ({ ok: true, status: 'idle' }),
+      })
+    ),
+    true
+  );
 });
 
 test('src/shared/hosts registry statically registers antigravity, ignores legacy GTD_HOST, and rejects unknown GTD_HOST_ID', async () => {
@@ -445,9 +478,10 @@ test('src/shared/hosts registry statically registers antigravity, ignores legacy
 
 test('all built-in host adapters satisfy the unified capability contract', async () => {
   const hosts = await import('../src/shared/hosts/index.mjs');
-  assert.equal(Object.keys(hosts.HOST_CAPABILITY_ENUMS).length, 8);
+  assert.equal(Object.keys(hosts.HOST_CAPABILITY_ENUMS).length, 9);
   assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.receiptProbe, ['api', 'none']);
   assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.replyRelay, ['bridge-event', 'none']);
+  assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.sessionCleanup, ['archive-and-delete', 'archive-only', 'none']);
 
   const adapters = [
     hosts.antigravityAdapter,
@@ -456,10 +490,10 @@ test('all built-in host adapters satisfy the unified capability contract', async
     hosts.opencodeAdapter,
   ];
   const expected = new Map([
-    ['antigravity', { sidecarControl: 'native', receiptProbe: 'none', replyRelay: 'none', defaultView: '' }],
-    ['codex', { sidecarControl: 'panel-managed', receiptProbe: 'api', replyRelay: 'none', defaultView: 'board' }],
-    ['deepseek-harness', { sidecarControl: 'panel-managed', receiptProbe: 'none', replyRelay: 'bridge-event', defaultView: '' }],
-    ['opencode', { sidecarControl: 'external-managed', receiptProbe: 'none', replyRelay: 'none', defaultView: '' }],
+    ['antigravity', { sidecarControl: 'native', receiptProbe: 'none', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: '' }],
+    ['codex', { sidecarControl: 'panel-managed', receiptProbe: 'api', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: 'board' }],
+    ['deepseek-harness', { sidecarControl: 'panel-managed', receiptProbe: 'none', replyRelay: 'bridge-event', sessionCleanup: 'none', defaultView: '' }],
+    ['opencode', { sidecarControl: 'external-managed', receiptProbe: 'none', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: '' }],
   ]);
 
   assert.equal(new Set(adapters.map((adapter) => adapter.id)).size, adapters.length);
@@ -470,6 +504,7 @@ test('all built-in host adapters satisfy the unified capability contract', async
     assert.equal(adapter.capabilities.sidecarControl, expectedAdapter.sidecarControl);
     assert.equal(adapter.capabilities.receiptProbe, expectedAdapter.receiptProbe);
     assert.equal(adapter.capabilities.replyRelay, expectedAdapter.replyRelay);
+    assert.equal(adapter.capabilities.sessionCleanup, expectedAdapter.sessionCleanup);
     assert.equal(adapter.getDefaultView(), expectedAdapter.defaultView);
     assert.deepEqual(
       adapter.getToolchainExtras({ hostRuntime: { bin: '/bin/test', found: true, source: 'test' } }),
@@ -1066,6 +1101,7 @@ test('antigravityAdapter satisfies contract, preserves 4-tier dataDir, scopes de
     sidecarControl: 'native',
     receiptProbe: 'none',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   });
 
   // Only ANTIGRAVITY_CONVERSATION_ID is matched
@@ -1204,6 +1240,7 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
             sidecarControl: 'external-managed',
             receiptProbe: 'none',
             replyRelay: 'none',
+            sessionCleanup: 'none',
           },
           resolveDataDir: ({ homeDir }) => path.join(homeDir, '.custom-x', 'github-task-dispatch'),
           isOwnPluginDataDir: (p) => Boolean(p) && path.basename(path.resolve(String(p))).toLowerCase() === 'github-task-dispatch',
@@ -1565,6 +1602,7 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         sidecarControl: 'external-managed',
         receiptProbe: 'none',
         replyRelay: 'none',
+        sessionCleanup: 'none',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.fake-cli', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -1644,6 +1682,7 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         sidecarControl: 'external-managed',
         receiptProbe: 'none',
         replyRelay: 'none',
+        sessionCleanup: 'none',
       },
       resolveDataDir: ({ homeDir }) => path.join(homeDir, '.pull-host', 'github-task-dispatch'),
       isOwnPluginDataDir: () => false,
@@ -2295,7 +2334,7 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     ['@modelcontextprotocol/ext-apps', '@modelcontextprotocol/sdk', 'zod']
   );
 
-  assert.equal(CLI_COMMANDS.length, 33);
+  assert.equal(CLI_COMMANDS.length, 34);
 
   // Zero U+00B7 in src/ and new test files
   const middleDot = '\u00b7';
@@ -2969,4 +3008,118 @@ test('workspace-hook, MCP explicit projectId without LS env, and Sidecar Tick ex
     cleanup();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('antigravityAdapter getSessionStatus, archiveSession, and deleteSession cover success, 404 idempotency, busy, and unavailable states', async () => {
+  const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
+  const lsEnv = {
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41999',
+    ANTIGRAVITY_CSRF_TOKEN: 'csrf-cleanup-test',
+  };
+
+  // Missing LS env -> error (never fake success)
+  assert.deepEqual(
+    await antigravityAdapter.archiveSession({ sessionId: 'conv-1', env: {}, fetchFn: async () => ({ ok: true }) }),
+    { ok: false, status: 'error', error: 'Antigravity Language Server is unavailable' }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.deleteSession({ sessionId: '', env: lsEnv, fetchFn: async () => ({ ok: true }) }),
+    { ok: false, status: 'error', error: 'Missing sessionId' }
+  );
+
+  // getSessionStatus -> running / archived / idle / 404
+  const seenCalls = [];
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(init.body);
+    seenCalls.push({ url, headers: init.headers, body });
+    if (url.endsWith('/GetConversation')) {
+      if (body.conversationId === 'conv-running') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ conversation: { id: 'conv-running', state: { runState: 'RUN_STATE_RUNNING' } } }),
+        };
+      }
+      if (body.conversationId === 'conv-archived') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ conversation: { id: 'conv-archived', annotations: { archived: true }, state: { runState: 'RUN_STATE_IDLE' } } }),
+        };
+      }
+      if (body.conversationId === 'conv-missing') {
+        return { ok: false, status: 404, text: async () => JSON.stringify({ code: 'not_found', message: 'conversation not found' }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversation: { id: body.conversationId, state: { runState: 'RUN_STATE_IDLE' } } }),
+      };
+    }
+    if (url.endsWith('/UpdateConversation')) {
+      if (body.conversationId === 'conv-missing') {
+        return { ok: false, status: 404, text: async () => JSON.stringify({ code: 'not_found', message: 'not found' }) };
+      }
+      if (body.conversationId === 'conv-busy') {
+        return { ok: false, status: 409, text: async () => JSON.stringify({ code: 'failed_precondition', message: 'subagent still running' }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+    if (url.endsWith('/DeleteConversation')) {
+      if (body.conversationId === 'conv-missing') {
+        return { ok: false, status: 404, text: async () => JSON.stringify({ code: 'not_found', message: 'not found' }) };
+      }
+      if (body.conversationId === 'conv-busy') {
+        return { ok: false, status: 409, text: async () => JSON.stringify({ code: 'aborted', message: 'conversation active' }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    }
+    return { ok: false, status: 500, text: async () => 'unexpected' };
+  };
+
+  assert.deepEqual(
+    await antigravityAdapter.getSessionStatus({ sessionId: 'conv-running', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'busy', runState: 'RUN_STATE_RUNNING', archived: false }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.getSessionStatus({ sessionId: 'conv-archived', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'archived', runState: 'RUN_STATE_IDLE', archived: true }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.getSessionStatus({ sessionId: 'conv-idle', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'idle', runState: 'RUN_STATE_IDLE', archived: false }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.getSessionStatus({ sessionId: 'conv-missing', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'not_found' }
+  );
+
+  // archiveSession & deleteSession
+  assert.deepEqual(
+    await antigravityAdapter.archiveSession({ sessionId: 'conv-idle', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'archived' }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.archiveSession({ sessionId: 'conv-missing', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'not_found' }
+  );
+  const busyArchive = await antigravityAdapter.archiveSession({ sessionId: 'conv-busy', env: lsEnv, fetchFn: mockFetch });
+  assert.equal(busyArchive.ok, false);
+  assert.equal(busyArchive.status, 'busy');
+
+  assert.deepEqual(
+    await antigravityAdapter.deleteSession({ sessionId: 'conv-idle', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'deleted' }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.deleteSession({ sessionId: 'conv-missing', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'not_found' }
+  );
+  const busyDelete = await antigravityAdapter.deleteSession({ sessionId: 'conv-busy', env: lsEnv, fetchFn: mockFetch });
+  assert.equal(busyDelete.ok, false);
+  assert.equal(busyDelete.status, 'busy');
+
+  const updateCall = seenCalls.find((c) => c.url.endsWith('/UpdateConversation'));
+  assert.deepEqual(updateCall?.body, { conversationId: 'conv-idle', annotations: { archived: true } });
+  assert.equal(updateCall?.headers?.['x-antigravity-csrf-token'], 'csrf-cleanup-test');
 });

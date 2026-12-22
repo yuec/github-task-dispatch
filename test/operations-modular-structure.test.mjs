@@ -44,7 +44,7 @@ function assertAcyclicAndClean(dirPath, expectedFiles, label) {
   }
 }
 
-test('operations.mjs facade preserves all 50 exports and operations/*.mjs remain acyclic and clean', async () => {
+test('operations.mjs facade preserves all 51 exports and operations/*.mjs remain acyclic and clean', async () => {
   const opsMod = await import('../src/shared/operations.mjs');
   const expectedExports = [
     'buildChannelInboxSummary',
@@ -68,6 +68,7 @@ test('operations.mjs facade preserves all 50 exports and operations/*.mjs remain
     'opChannelRead',
     'opChannelReadFile',
     'opChannelSend',
+    'opCleanupSessions',
     'opConnectRepo',
     'opFactoryLabelWorkflowTemplate',
     'opIdentifyWindow',

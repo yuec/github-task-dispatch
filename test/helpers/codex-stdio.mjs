@@ -33,6 +33,23 @@ function fixtureMain() {
       case 'thread/list':
         if (mode === 'list_error') return fail('locked');
         return ok({ data: cfg.sessions, nextCursor: null });
+      case 'thread/read':
+        if (cfg.readNotFound || mode === 'readNotFound') return fail('thread not found', -32600);
+        if (cfg.readUnsupported || mode === 'readUnsupported') return fail('method not found', -32601);
+        if (cfg.readThread) return ok({ thread: cfg.readThread });
+        return ok({ thread: { id: threadId, status: { type: 'idle' } } });
+      case 'thread/archive':
+        if (cfg.archiveUnsupported || mode === 'archiveUnsupported') return fail('method not found', -32601);
+        if (cfg.archiveBusy || mode === 'archiveBusy') return fail('thread has active worker', -32600);
+        if (cfg.archiveNotFound || mode === 'archiveNotFound') return fail('thread not found', -32600);
+        if (cfg.archiveError || mode === 'archiveError') return fail('internal failure', -32000);
+        return ok({});
+      case 'thread/delete':
+        if (cfg.deleteUnsupported || mode === 'deleteUnsupported') return fail('method not found', -32601);
+        if (cfg.deleteBusy || mode === 'deleteBusy') return fail('thread has active worker', -32600);
+        if (cfg.deleteNotFound || mode === 'deleteNotFound') return fail('thread not found', -32600);
+        if (cfg.deleteError || mode === 'deleteError') return fail('internal failure', -32000);
+        return ok({});
       case 'thread/start':
         return ok({ thread: { id: mode === 'badId' ? 'oops' : cfg.id } });
       case 'thread/name/set':

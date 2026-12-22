@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { CLI_COMMANDS, runCli } from '../src/cli/run-cli.mjs';
 import { setChannelSecret } from '../src/shared/channels/index.mjs';
-import { createDefaultConfig, loadConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
+import { createDefaultConfig, loadConfig, normalizeConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb, LATEST_SCHEMA_VERSION, closeSharedDb } from '../src/shared/db.mjs';
 import { getDataDir } from '../src/shared/paths.mjs';
 
@@ -493,7 +494,8 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
 
     const removeRepoRes = JSON.parse(runBin(['repo', 'remove', '--repo', 'acme/cli-repo'], { dataDir }));
     assert.equal(removeRepoRes.removed, true);
-    assert.equal(CLI_COMMANDS.length, 33);
+    assert.equal(CLI_COMMANDS.length, 34);
+    assert.equal(CLI_COMMANDS.includes('sessions cleanup'), true);
     assert.equal(CLI_COMMANDS.includes('channel anchor'), true);
     assert.equal(CLI_COMMANDS.includes('factory sync-labels'), true);
     assert.equal(CLI_COMMANDS.includes('factory label-workflow-template'), true);
@@ -967,6 +969,7 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
       'livenessProbe',
       'receiptProbe',
       'replyRelay',
+      'sessionCleanup',
       'sidecarControl',
       'sidecarHost',
       'uiSurface',
@@ -986,11 +989,306 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
       'livenessProbe',
       'receiptProbe',
       'replyRelay',
+      'sessionCleanup',
       'sidecarControl',
       'sidecarHost',
       'uiSurface',
     ]);
   } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('ephemeralSessionCleanup config defaults to archive, supports archive/keep/delete, and strictly rejects invalid values', () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-cleanup-cfg-'));
+  try {
+    const def = createDefaultConfig();
+    assert.equal(def.ephemeralSessionCleanup, 'archive');
+
+    const cfgPath = path.join(dataDir, 'config.json');
+    // Legacy config without key defaults cleanly to 'archive'
+    fs.writeFileSync(cfgPath, JSON.stringify({ version: 1, repos: [], subscriptions: [] }), 'utf8');
+    assert.equal(loadConfig(cfgPath).ephemeralSessionCleanup, 'archive');
+
+    for (const valid of ['archive', 'keep', 'delete']) {
+      const norm = normalizeConfig({ ephemeralSessionCleanup: valid });
+      assert.equal(norm.ephemeralSessionCleanup, valid);
+    }
+
+    for (const invalid of ['bogus', 'auto', '', null, 123, true]) {
+      assert.throws(
+        () => normalizeConfig({ ephemeralSessionCleanup: invalid }),
+        /Invalid ephemeralSessionCleanup/i
+      );
+    }
+
+    const updatedDelete = JSON.parse(
+      runBin(['config', 'update', '--ephemeral-session-cleanup', 'delete'], { dataDir })
+    );
+    assert.equal(updatedDelete.ephemeralSessionCleanup, 'delete');
+    assert.equal(loadConfig(cfgPath).ephemeralSessionCleanup, 'delete');
+
+    const updatedKeep = JSON.parse(
+      runBin(['config', 'update', '--ephemeral-session-cleanup', 'keep'], { dataDir })
+    );
+    assert.equal(updatedKeep.ephemeralSessionCleanup, 'keep');
+
+    assert.throws(
+      () => runBin(['config', 'update', '--ephemeral-session-cleanup', 'invalid-mode'], { dataDir }),
+      /Invalid ephemeralSessionCleanup|status 1/i
+    );
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/active sessions, guards dry-run, and executes archive/delete/unsupported', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-sessions-cleanup-'));
+  const lsRequests = [];
+  const mockLs = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      lsRequests.push({ url: req.url, body: parsed });
+      if (
+        req.url === '/product.v1.ConversationService/UpdateConversation' ||
+        req.url === '/product.v1.ConversationService/DeleteConversation'
+      ) {
+        if (parsed.conversationId === 'conv-ephem-gone') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'not_found', message: 'not found' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const addr = mockLs.address();
+  const lsAddress = `127.0.0.1:${addr.port}`;
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  closeSharedDb();
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+
+  try {
+    const cfgPath = path.join(dataDir, 'config.json');
+    let cfg = createDefaultConfig();
+    cfg.ephemeralSessionCleanup = 'delete'; // Verify CLI still defaults to archive unless --mode delete is explicit
+    cfg.repos = [
+      { id: 'repo:acme/alpha', repo: 'acme/alpha', alias: 'alpha', localPath: '', enabled: true },
+      { id: 'repo:acme/beta', repo: 'acme/beta', alias: 'beta', localPath: '', enabled: true },
+    ];
+    cfg.subscriptions = [
+      {
+        id: 'sub:acme__alpha:control',
+        repo: 'acme/alpha',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        routeMode: 'per-role',
+        conversationId: 'conv-bound-control',
+      },
+      {
+        id: 'sub:acme__alpha:judge',
+        repo: 'acme/alpha',
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        routeMode: 'per-role',
+        conversationId: 'conv-bound-per-role',
+      },
+      {
+        id: 'sub:acme__alpha:pool',
+        repo: 'acme/alpha',
+        name: 'Pool',
+        unit: 'Worker-Pool',
+        role: 'worker',
+        routeMode: 'pool',
+        poolMembers: [
+          { memberId: 'worker-a', unit: 'Worker-A', windowMode: 'bound', conversationId: 'conv-bound-pool' },
+          { memberId: 'worker-b', unit: 'Worker-B', windowMode: 'ephemeral', conversationId: '' },
+        ],
+      },
+    ];
+    saveConfig(cfg, cfgPath);
+
+    const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
+    const nowMs = Date.now();
+    // 1. Eligible ephemeral sessions in acme/alpha
+    db.claimDispatchEvent({
+      eventKey: 'evt-ephem-1',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 10,
+      unit: 'Worker-B',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      nowMs: nowMs - 60_000,
+    });
+    db.updateDispatchStatus('evt-ephem-1', 'sent', { targetConversationId: 'conv-ephem-alpha-1' }, nowMs - 60_000);
+
+    // Duplicate dispatch_log row for same conversationId -> deduplicated
+    db.claimDispatchEvent({
+      eventKey: 'evt-ephem-1b',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 10,
+      unit: 'Worker-B',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      nowMs: nowMs - 55_000,
+    });
+    db.updateDispatchStatus('evt-ephem-1b', 'sent', { targetConversationId: 'conv-ephem-alpha-1' }, nowMs - 55_000);
+
+    // Already-deleted 404 ephemeral session in acme/alpha
+    db.claimDispatchEvent({
+      eventKey: 'evt-ephem-gone',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 11,
+      unit: 'Worker-B',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      nowMs: nowMs - 50_000,
+    });
+    db.updateDispatchStatus('evt-ephem-gone', 'sent', { targetConversationId: 'conv-ephem-gone' }, nowMs - 50_000);
+
+    // 2. Ephemeral session in acme/beta
+    db.claimDispatchEvent({
+      eventKey: 'evt-ephem-beta',
+      subscriptionId: 'sub:acme__beta:worker',
+      repo: 'acme/beta',
+      number: 20,
+      unit: 'Worker-A',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      nowMs: nowMs - 40_000,
+    });
+    db.updateDispatchStatus('evt-ephem-beta', 'sent', { targetConversationId: 'conv-ephem-beta-1' }, nowMs - 40_000);
+
+    // 3. Protected: active occupancy ephemeral session
+    db.claimDispatchEvent({
+      eventKey: 'evt-ephem-occ',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 12,
+      unit: 'Worker-B',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      nowMs: nowMs - 10_000,
+    });
+    db.updateDispatchStatus('evt-ephem-occ', 'sent', { targetConversationId: 'conv-ephem-active-occ' }, nowMs - 10_000);
+    db.acquireOccupancy({
+      memberId: 'worker-b',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 12,
+      slot: 'default',
+      conversationId: 'conv-ephem-active-occ',
+      unit: 'Worker-B',
+      ttlMs: 30 * 60_000,
+      nowMs,
+    });
+
+    // 4. Protected: bound sessions (Control, per-role, pool) & non-ephemeral logs
+    db.claimDispatchEvent({
+      eventKey: 'evt-bound-ctrl',
+      subscriptionId: 'sub:acme__alpha:control',
+      repo: 'acme/alpha',
+      number: 1,
+      unit: 'Control',
+      routeMode: 'per-role',
+      nowMs,
+    });
+    db.updateDispatchStatus('evt-bound-ctrl', 'sent', { targetConversationId: 'conv-bound-control' }, nowMs);
+    db.claimDispatchEvent({
+      eventKey: 'evt-bound-pool-logged-ephem',
+      subscriptionId: 'sub:acme__alpha:pool',
+      repo: 'acme/alpha',
+      number: 2,
+      unit: 'Worker-A',
+      routeMode: 'ephemeral',
+      nowMs,
+    });
+    db.updateDispatchStatus('evt-bound-pool-logged-ephem', 'sent', { targetConversationId: 'conv-bound-pool' }, nowMs);
+    db.close();
+
+    const agyEnv = {
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'cli-csrf-1',
+    };
+
+    // --dry-run must NOT call archive/delete and must exclude all bound & active-occupancy sessions
+    const dryRes = await runCli(['sessions', 'cleanup', '--dry-run'], { env: agyEnv, configPath: cfgPath });
+    assert.equal(dryRes.data.ok, true);
+    assert.equal(dryRes.data.dryRun, true);
+    assert.equal(dryRes.data.mode, 'archive');
+    assert.equal(lsRequests.length, 0);
+    const dryIds = dryRes.data.candidates.map((c) => c.conversationId).sort();
+    assert.deepEqual(dryIds, ['conv-ephem-alpha-1', 'conv-ephem-beta-1', 'conv-ephem-gone']);
+    assert.equal(dryIds.includes('conv-bound-control'), false);
+    assert.equal(dryIds.includes('conv-bound-per-role'), false);
+    assert.equal(dryIds.includes('conv-bound-pool'), false);
+    assert.equal(dryIds.includes('conv-ephem-active-occ'), false);
+
+    // --repo scoping + default archive (even though config ephemeralSessionCleanup === 'delete')
+    const archRes = await runCli(['sessions', 'cleanup', '--repo', 'acme/alpha'], { env: agyEnv, configPath: cfgPath });
+    assert.equal(archRes.data.ok, true);
+    assert.equal(archRes.data.mode, 'archive');
+    assert.equal(archRes.data.cleanedCount, 1);
+    assert.equal(archRes.data.notFoundCount, 1);
+    assert.equal(
+      lsRequests.every((r) => r.url === '/product.v1.ConversationService/UpdateConversation'),
+      true
+    );
+    assert.deepEqual(
+      lsRequests.map((r) => r.body.conversationId).sort(),
+      ['conv-ephem-alpha-1', 'conv-ephem-gone']
+    );
+
+    // Explicit --mode delete calls DeleteConversation
+    lsRequests.length = 0;
+    const delRes = await runCli(['sessions', 'cleanup', '--repo', 'acme/beta', '--mode', 'delete'], {
+      env: agyEnv,
+      configPath: cfgPath,
+    });
+    assert.equal(delRes.data.ok, true);
+    assert.equal(delRes.data.mode, 'delete');
+    assert.equal(delRes.data.cleanedCount, 1);
+    assert.equal(lsRequests.length, 1);
+    assert.equal(lsRequests[0].url, '/product.v1.ConversationService/DeleteConversation');
+    assert.equal(lsRequests[0].body.conversationId, 'conv-ephem-beta-1');
+
+    // DeepSeek Harness reports unsupported honestly
+    const dshRes = await runCli(['sessions', 'cleanup', '--repo', 'acme/beta'], {
+      env: { GITHUB_TASK_DISPATCH_DATA_DIR: dataDir, GTD_HOST_ID: 'deepseek-harness' },
+      configPath: cfgPath,
+    });
+    assert.equal(dshRes.data.ok, false);
+    assert.equal(dshRes.data.unsupportedCount, 1);
+    assert.equal(dshRes.data.results[0].status, 'unsupported');
+
+    // Invalid --mode rejected
+    await assert.rejects(
+      () => runCli(['sessions', 'cleanup', '--mode', 'keep'], { env: agyEnv, configPath: cfgPath }),
+      /Invalid cleanup mode/i
+    );
+    await assert.rejects(
+      () => runCli(['sessions', 'cleanup', '--mode', ''], { env: agyEnv, configPath: cfgPath }),
+      /Invalid cleanup mode/i
+    );
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    await new Promise((resolve) => mockLs.close(resolve));
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
