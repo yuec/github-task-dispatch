@@ -248,13 +248,19 @@ export async function dispatchInboundChannelMessage({
         )
       : false;
 
-  db.upsertChannelMessages(subscription.id, provider.id, targetChannel, [
-    {
-      ...msg,
-      channelId: targetChannel,
-      direction: 'inbound',
-    },
-  ]);
+  db.upsertChannelMessages(
+    subscription.id,
+    provider.id,
+    targetChannel,
+    [
+      {
+        ...msg,
+        channelId: targetChannel,
+        direction: 'inbound',
+      },
+    ],
+    { clearPendingEcho: true }
+  );
 
   const advanceCursorSafely = () => {
     if (!updateCursor) return false;

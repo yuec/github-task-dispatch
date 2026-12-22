@@ -1023,8 +1023,9 @@ export function App() {
               (a) => a.id === targetSub.humanChannel?.accountId
             ) || null
           : null;
-        const targetUserAuth = targetAccount?.workspaceId
-          ? state.channelUserAuth?.slack?.[targetAccount.workspaceId] || null
+        const normalizedTeamId = targetAccount?.workspaceId?.trim().toUpperCase() || '';
+        const targetUserAuth = normalizedTeamId
+          ? state.channelUserAuth?.slack?.[normalizedTeamId] || null
           : null;
         const liveTodo = bossThreadTarget
           ? bossTodos.find((t) => t.id === bossThreadTarget.todoId) || null

@@ -254,6 +254,7 @@ export async function sendControlChannelMessage(
         createdAtMs: Date.now(),
         raw: {
           source: String(source || 'agent_sent'),
+          ...(isUiHumanSend ? { pendingEcho: true } : {}),
           ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
         },
       },

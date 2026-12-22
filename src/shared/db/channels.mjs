@@ -168,6 +168,7 @@ export function getChannelThreadLatestMap(conn, subscriptionId, provider, channe
       `SELECT thread_id, MAX(message_id) AS latest_ts
        FROM channel_messages
        WHERE subscription_id = ? AND provider = ? AND channel_id = ? AND thread_id <> ''
+         AND (NOT json_valid(raw_json) OR COALESCE(json_extract(raw_json, '$.pendingEcho'), 0) = 0)
        GROUP BY thread_id`
     )
     .all(subscriptionId, provider, channelId);
@@ -569,8 +570,37 @@ export function dismissChannelInboxForSubscription(conn, subscriptionId, nowMs =
 }
 
 // ---------- Channel Messages ----------
-export function upsertChannelMessages(conn, subscriptionId, provider, channelId, messages = []) {
+export function upsertChannelMessages(
+  conn,
+  subscriptionId,
+  provider,
+  channelId,
+  messages = [],
+  { clearPendingEcho = false } = {}
+) {
   if (!Array.isArray(messages) || messages.length === 0) return 0;
+  const mergedSourceExpr = `CASE
+    WHEN json_valid(channel_messages.raw_json)
+      AND json_valid(excluded.raw_json)
+      AND json_extract(channel_messages.raw_json, '$.source') IS NOT NULL
+      AND json_extract(channel_messages.raw_json, '$.source') <> ''
+      AND (json_extract(excluded.raw_json, '$.source') IS NULL OR json_extract(excluded.raw_json, '$.source') = '')
+    THEN json_set(excluded.raw_json, '$.source', json_extract(channel_messages.raw_json, '$.source'))
+    ELSE excluded.raw_json
+  END`;
+  const rawJsonExpr = clearPendingEcho
+    ? `CASE
+         WHEN json_valid(${mergedSourceExpr}) THEN json_remove(${mergedSourceExpr}, '$.pendingEcho')
+         ELSE ${mergedSourceExpr}
+       END`
+    : `CASE
+         WHEN json_valid(channel_messages.raw_json)
+           AND json_valid(excluded.raw_json)
+           AND json_extract(channel_messages.raw_json, '$.pendingEcho') = 1
+           AND json_extract(excluded.raw_json, '$.pendingEcho') IS NULL
+         THEN json_set(${mergedSourceExpr}, '$.pendingEcho', json('true'))
+         ELSE ${mergedSourceExpr}
+       END`;
   const stmt = conn.prepare(
     `INSERT INTO channel_messages (
        subscription_id, provider, channel_id, message_id, thread_id,
@@ -579,15 +609,7 @@ export function upsertChannelMessages(conn, subscriptionId, provider, channelId,
      ON CONFLICT(subscription_id, provider, channel_id, message_id) DO UPDATE SET
        sender_name = excluded.sender_name,
        text = excluded.text,
-       raw_json = CASE
-         WHEN json_valid(channel_messages.raw_json)
-           AND json_valid(excluded.raw_json)
-           AND json_extract(channel_messages.raw_json, '$.source') IS NOT NULL
-           AND json_extract(channel_messages.raw_json, '$.source') <> ''
-           AND (json_extract(excluded.raw_json, '$.source') IS NULL OR json_extract(excluded.raw_json, '$.source') = '')
-         THEN json_set(excluded.raw_json, '$.source', json_extract(channel_messages.raw_json, '$.source'))
-         ELSE excluded.raw_json
-       END,
+       raw_json = ${rawJsonExpr},
        attachments_json = CASE
          WHEN excluded.attachments_json <> '[]' THEN excluded.attachments_json
          ELSE channel_messages.attachments_json

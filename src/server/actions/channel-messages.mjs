@@ -29,6 +29,26 @@ import {
 } from '../channel-runtime.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
+const SHARED_CHANNEL_ERROR_CODES = new Set([
+  'channel_not_found',
+  'is_archived',
+  'channel_not_in_workspace',
+  'missing_channel',
+]);
+const SHARED_CHANNEL_ERROR_MSG_RE =
+  /\b(channel_not_found|is_archived|channel_not_in_workspace|missing_channel)\b|未找到目标 Slack 频道|目标 Slack 频道已归档/i;
+
+function isSharedChannelLevelError(err, slackErrCode = '') {
+  const code = String(slackErrCode || err?.slackError || '')
+    .trim()
+    .toLowerCase();
+  if (code && SHARED_CHANNEL_ERROR_CODES.has(code)) {
+    return true;
+  }
+  const msg = String(err?.message || err || '').trim();
+  return SHARED_CHANNEL_ERROR_MSG_RE.test(msg);
+}
+
 export function registerChannelMessageActions(registerUiAction, { stateRuntime }) {
   registerUiAction(
     'ui_channel_list_messages',
@@ -381,7 +401,10 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
               const acct = (cfg.channelAccounts || []).find(
                 (a) => a.id === sub?.humanChannel?.accountId
               );
-              const tid = slackTeamId(acct?.workspaceId || '');
+              const botSecret = sub?.humanChannel?.accountId
+                ? getChannelSecret(sub.humanChannel.accountId)
+                : null;
+              const tid = slackTeamId(acct?.workspaceId || botSecret?.teamId || '');
               if (tid) {
                 deleteChannelSecret(slackUserSecretKey(tid));
               }
@@ -400,7 +423,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
               state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
             });
           }
-          if (isChannelScopedSlackError(err, slackErrCode)) {
+          if (isChannelScopedSlackError(err, slackErrCode) && isSharedChannelLevelError(err, slackErrCode)) {
             const rec = recordLiveSlackError(db, cfg, {
               sub,
               channelId: args.channelId || sub?.humanChannel?.channelId || '',
@@ -461,7 +484,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
       }
 
       const acctId = sub?.humanChannel?.accountId || '';
-      if (acctId) {
+      if (acctId && sendSource !== 'ui_sent') {
         const rt = db.getKv('channel_runtime_status', {});
         const chId = res?.channelId || args.channelId || sub?.humanChannel?.channelId || '';
         if (!isSlackAccountUnhealthy(acctId, rt)) {

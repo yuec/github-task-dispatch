@@ -966,8 +966,9 @@ export function ChannelMessagesView({
         const selectedAcct = selectedSub.humanChannel?.accountId
           ? channelAccounts.find((a) => a.id === selectedSub.humanChannel?.accountId) || null
           : null;
-        const selectedUserAuth = selectedAcct?.workspaceId
-          ? channelUserAuth[selectedAcct.workspaceId] || null
+        const selectedTeamId = selectedAcct?.workspaceId?.trim().toUpperCase() || '';
+        const selectedUserAuth = selectedTeamId
+          ? channelUserAuth[selectedTeamId] || null
           : null;
         return (
           <ChannelComposer
@@ -1003,8 +1004,9 @@ export function ChannelMessagesView({
         const threadAcct = threadSub.humanChannel?.accountId
           ? channelAccounts.find((a) => a.id === threadSub.humanChannel?.accountId) || null
           : null;
-        const threadUserAuth = threadAcct?.workspaceId
-          ? channelUserAuth[threadAcct.workspaceId] || null
+        const threadTeamId = threadAcct?.workspaceId?.trim().toUpperCase() || '';
+        const threadUserAuth = threadTeamId
+          ? channelUserAuth[threadTeamId] || null
           : null;
         const matchedTodo = activeThread
           ? bossTodos.find(

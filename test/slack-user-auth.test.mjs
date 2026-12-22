@@ -19,6 +19,7 @@ import {
   getSafeSlackUserAuthSummary,
   getSlackMessagePermalink,
   pollControlChannels,
+  readControlChannelHistory,
   relayAssistantChannelReply,
   sendControlChannelMessage,
   setChannelSecret,
@@ -1323,4 +1324,337 @@ test('UI: ChannelThreadSheet external link, ChannelComposer unauthorized/authori
   assert.equal(disconnectCalls.length, 1);
   assert.equal(disconnectCalls[0].teamId, 'T_1');
   dlgMounted.unmount();
+});
+
+test('Polling: ui_sent thread reply with real Slack parent-only conversations.history (reply_count/latest_reply) still polls conversations.replies and enqueues after UI refresh', async () => {
+  const env = makeTempEnv('gtd-ui-sent-parent-history-');
+  try {
+    const cfg = makeControlSetup(env, { includeUserAuth: true });
+    let repliesCallCount = 0;
+    const mockFetch = async (url, init) => {
+      const method = new URL(String(url)).pathname.split('/').pop();
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      if (method === 'chat.postMessage') {
+        return makeSlackJson({
+          ok: true,
+          channel: body.channel,
+          ts: '1700.201',
+          message: { thread_ts: body.thread_ts || '' },
+        });
+      }
+      if (method === 'conversations.history') {
+        return makeSlackJson({
+          ok: true,
+          messages: [
+            {
+              type: 'message',
+              user: 'U_HUMAN_ME',
+              text: '@control Initial prompt',
+              ts: '1700.200',
+              reply_count: 1,
+              latest_reply: '1700.201',
+            },
+          ],
+          has_more: false,
+        });
+      }
+      if (method === 'conversations.replies') {
+        repliesCallCount++;
+        return makeSlackJson({
+          ok: true,
+          messages: [
+            {
+              type: 'message',
+              user: 'U_HUMAN_ME',
+              text: '@control Initial prompt',
+              ts: '1700.200',
+            },
+            {
+              type: 'message',
+              user: 'U_HUMAN_ME',
+              text: '<@U_BOT> Follow up from sidebar',
+              ts: '1700.201',
+              thread_ts: '1700.200',
+            },
+          ],
+          has_more: false,
+        });
+      }
+      if (method === 'users.info') {
+        return makeSlackJson({
+          ok: true,
+          user: { id: 'U_HUMAN_ME', name: 'alice', profile: { display_name: 'Alice Zhang' } },
+        });
+      }
+      throw new Error(`Unexpected Slack API call: ${url}`);
+    };
+
+    env.db.upsertChannelCursor('sub:acme__app:control', 'slack', 'C_CTRL', {
+      cursor: '1700.200',
+      seededCursor: '1700.200',
+      nowMs: Date.now(),
+    });
+    env.db.upsertChannelMessages('sub:acme__app:control', 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.200',
+        threadId: '',
+        channelId: 'C_CTRL',
+        senderId: 'U_HUMAN_ME',
+        senderName: 'Alice Zhang',
+        isBot: false,
+        direction: 'inbound',
+        text: '@control Initial prompt',
+        createdAtMs: 1700_000,
+      },
+    ]);
+
+    const sentRes = await sendControlChannelMessage(env.db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      threadId: '1700.200',
+      text: '@control-bot Follow up from sidebar',
+      source: 'ui_sent',
+      fetchFn: mockFetch,
+      sleepFn: async () => {},
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(sentRes.ok, true);
+    assert.equal(sentRes.messageId, '1700.201');
+
+    // Even if the UI refreshes thread history before polling runs, pendingEcho must remain set
+    await readControlChannelHistory(env.db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_CTRL',
+      threadId: '1700.200',
+      refresh: true,
+      fetchFn: mockFetch,
+      secretsPath: env.secretsPath,
+    });
+    assert.deepEqual(
+      env.db.getChannelThreadLatestMap('sub:acme__app:control', 'slack', 'C_CTRL'),
+      {},
+      'Pending-echo ui_sent thread reply must be excluded from getChannelThreadLatestMap before poll'
+    );
+
+    repliesCallCount = 0;
+    const poll1 = await pollControlChannels(env.db, cfg, {
+      fetchFn: mockFetch,
+      sleepFn: async () => {},
+      secretsPath: env.secretsPath,
+      skipInboxDrain: true,
+    });
+    assert.equal(repliesCallCount, 1, 'Polling must call conversations.replies for ui_sent thread reply');
+    assert.equal(poll1[0].enqueuedCount, 1);
+    const inboxItem = env.db.getChannelInboxByEventKey(
+      'ch:slack:sub:acme__app:control:C_CTRL:1700.201'
+    );
+    assert.ok(inboxItem, 'ui_sent reply must enqueue into channel_inbox under parent-only history');
+
+    // After poll echo consumption, source='ui_sent' stays preserved and pendingEcho is cleared
+    const postRows = env.db.listChannelMessages({
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      threadId: '1700.200',
+      limit: 20,
+    });
+    const postRow = postRows.find((r) => r.message_id === '1700.201');
+    assert.equal(postRow?.raw?.source, 'ui_sent');
+    assert.equal(postRow?.raw?.pendingEcho, undefined);
+    assert.deepEqual(
+      env.db.getChannelThreadLatestMap('sub:acme__app:control', 'slack', 'C_CTRL'),
+      { '1700.200': '1700.201' }
+    );
+
+    // Subsequent poll must not redundantly call conversations.replies
+    const poll2 = await pollControlChannels(env.db, cfg, {
+      fetchFn: mockFetch,
+      sleepFn: async () => {},
+      secretsPath: env.secretsPath,
+      skipInboxDrain: true,
+    });
+    assert.equal(repliesCallCount, 1);
+    assert.equal(poll2[0].enqueuedCount, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('MCP stdio: ui_sent errors/successes stay isolated from Bot runtime/cursor health and terminal user error cleans secret via botSecret.teamId', async () => {
+  const env = makeTempEnv('gtd-ui-sent-isolation-');
+  const preloadPath = path.join(env.dir, 'preload-slack.mjs');
+  const modePath = path.join(env.dir, 'mode.txt');
+  fs.writeFileSync(modePath, 'not_in_channel');
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const modePath = ${JSON.stringify(modePath)};
+    function jsonRes(obj) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        json: async () => obj,
+      };
+    }
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/chat.postMessage')) {
+        const mode = fs.readFileSync(modePath, 'utf8').trim();
+        if (mode === 'not_in_channel') {
+          return jsonRes({ ok: false, error: 'not_in_channel' });
+        }
+        if (mode === 'invalid_auth') {
+          return jsonRes({ ok: false, error: 'invalid_auth' });
+        }
+        const body = JSON.parse(String(init?.body || '{}'));
+        return jsonRes({
+          ok: true,
+          channel: body.channel,
+          ts: '1700.601',
+          message: { thread_ts: body.thread_ts || '' },
+        });
+      }
+      return jsonRes({ ok: true });
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push({ repo: 'acme/iso', alias: 'iso', enabled: true });
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-iso',
+    provider: 'slack',
+    workspaceId: '',
+    workspaceName: 'IsoTeam',
+    accountId: 'U_BOT_ISO',
+    botId: 'B_BOT_ISO',
+    accountName: 'iso-bot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  cfg.subscriptions.push({
+    id: 'sub:acme__iso:control',
+    repo: 'acme/iso',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    enabled: true,
+    humanChannel: {
+      enabled: true,
+      provider: 'slack',
+      accountId: 'acct-iso',
+      channelId: 'C_ISO_1',
+    },
+  });
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-iso', { botToken: 'xoxb-iso-bot', teamId: 'T_ISO_FALLBACK' }, env.secretsPath);
+  setChannelSecret(
+    slackUserSecretKey('T_ISO_FALLBACK'),
+    {
+      userToken: 'xoxp-iso-user',
+      userId: 'U_ISO_HUMAN',
+      userName: 'alice',
+      displayName: 'Alice Iso',
+      teamId: 'T_ISO_FALLBACK',
+      scopes: ['chat:write', 'files:write'],
+    },
+    env.secretsPath
+  );
+  env.db.setKv('identify_nonces', {
+    'nonce-iso-1': {
+      nonce: 'nonce-iso-1',
+      conversationId: 'conv-iso-1',
+      repo: 'acme/iso',
+      identifiedAt: Date.now(),
+    },
+  });
+  env.db.upsertChannelCursor('sub:acme__iso:control', 'slack', 'C_ISO_1', {
+    cursor: '1700.100',
+    lastError: 'existing_bot_cursor_error',
+    nowMs: Date.now(),
+  });
+  env.db.setKv('channel_runtime_status', {
+    'acct-iso': {
+      accountId: 'acct-iso',
+      provider: 'slack',
+      transportMode: 'polling',
+      status: 'error',
+      lastError: 'existing_bot_runtime_error',
+      updatedAt: Date.now(),
+    },
+  });
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Personal not_in_channel error during ui_sent must NOT overwrite Bot cursor or runtime error
+    const errRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: 'nonce-iso-1',
+        params: {
+          subscriptionId: 'sub:acme__iso:control',
+          threadId: '1700.100',
+          text: 'User not in channel',
+        },
+      },
+    });
+    assert.equal(errRes.result?.structuredContent?.ok, false);
+    assert.equal(errRes.result?.structuredContent?.slackError, 'not_in_channel');
+    assert.equal(
+      env.db.getChannelCursor('sub:acme__iso:control', 'slack', 'C_ISO_1').last_error,
+      'existing_bot_cursor_error'
+    );
+    assert.equal(
+      env.db.getKv('channel_runtime_status', {})['acct-iso']?.lastError,
+      'existing_bot_runtime_error'
+    );
+
+    // 2. Successful ui_sent must NOT clear Bot runtime or cursor error
+    fs.writeFileSync(modePath, 'ok');
+    const okRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: 'nonce-iso-1',
+        params: {
+          subscriptionId: 'sub:acme__iso:control',
+          threadId: '1700.100',
+          text: 'User message succeeded',
+        },
+      },
+    });
+    assert.equal(okRes.result?.structuredContent?.ok, true);
+    assert.equal(
+      env.db.getChannelCursor('sub:acme__iso:control', 'slack', 'C_ISO_1').last_error,
+      'existing_bot_cursor_error'
+    );
+    assert.equal(
+      env.db.getKv('channel_runtime_status', {})['acct-iso']?.lastError,
+      'existing_bot_runtime_error'
+    );
+
+    // 3. Terminal invalid_auth during ui_sent deletes user secret even when acct.workspaceId is empty (uses botSecret.teamId)
+    fs.writeFileSync(modePath, 'invalid_auth');
+    const termRes = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_send_message',
+        identifyNonce: 'nonce-iso-1',
+        params: {
+          subscriptionId: 'sub:acme__iso:control',
+          threadId: '1700.100',
+          text: 'User token revoked',
+        },
+      },
+    });
+    assert.equal(termRes.result?.structuredContent?.ok, false);
+    assert.equal(termRes.result?.structuredContent?.needsUserAuth, true);
+    assert.equal(getChannelSecret(slackUserSecretKey('T_ISO_FALLBACK'), env.secretsPath), null);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
 });

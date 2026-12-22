@@ -749,7 +749,7 @@ export function ChannelComposer({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={sending || (!text.trim() && pendingFiles.length === 0)}
+                disabled={!canSend}
                 onClick={() => void handleSend()}
               >
                 <RefreshCw className="h-3 w-3" />
