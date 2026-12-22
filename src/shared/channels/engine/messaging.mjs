@@ -7,6 +7,7 @@ import {
 import { readOutgoingFiles } from '../outgoing-files.mjs';
 import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
+import { slackTeamId, slackUserSecretKey } from '../slack-app-factory.mjs';
 import {
   deleteTaskChannelThreadRow,
   reconcilePendingThreadAnchors,
@@ -128,6 +129,25 @@ export async function sendControlChannelMessage(
     }
   }
 
+  const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
+  const isUiHumanSend = String(source || 'agent_sent') === 'ui_sent';
+  let userAuth = null;
+  if (isUiHumanSend && provider.id === 'slack') {
+    const teamId = slackTeamId(account?.workspaceId || secret?.teamId || '');
+    userAuth = teamId ? getChannelSecret(slackUserSecretKey(teamId), secretsPath) : null;
+    if (!userAuth?.userToken || !userAuth?.userId) {
+      return {
+        ok: false,
+        needsUserAuth: true,
+        provider: provider.id,
+        ...(subRepo ? { repo: subRepo } : {}),
+        channelId: targetChannel,
+        threadId: effectiveThreadId,
+        error: '尚未授权个人 Slack 身份，请先授权个人 Slack 账号或前往 Slack 回复',
+      };
+    }
+  }
+
   if (dryRun) {
     return {
       dryRun: true,
@@ -156,14 +176,20 @@ export async function sendControlChannelMessage(
       ? db.listChannelUsers(ch.accountId, { includeBots: true })
       : [];
 
+  const sendCredentials =
+    isUiHumanSend && provider.id === 'slack'
+      ? { ...secret, userToken: userAuth.userToken }
+      : secret;
+
   let sent;
   try {
-    sent = await provider.sendMessage(secret, {
+    sent = await provider.sendMessage(sendCredentials, {
       channelId: targetChannel,
       text: cleanText,
       threadId: effectiveThreadId,
       knownUsers,
       files: outgoingFiles,
+      ...(isUiHumanSend ? { asUser: true } : {}),
       pollDelaysMs,
       allowLocalTestServer,
       allowedHosts,
@@ -181,12 +207,13 @@ export async function sendControlChannelMessage(
       threadFromExistingAnchor = false;
       isInheritedAnchor = false;
       anchorSourceNumber = num;
-      sent = await provider.sendMessage(secret, {
+      sent = await provider.sendMessage(sendCredentials, {
         channelId: targetChannel,
         text: cleanText,
         threadId: '',
         knownUsers,
         files: outgoingFiles,
+        ...(isUiHumanSend ? { asUser: true } : {}),
         pollDelaysMs,
         allowLocalTestServer,
         allowedHosts,
@@ -204,18 +231,24 @@ export async function sendControlChannelMessage(
   const anchorThreadId =
     num > 0 ? String(sent.threadId || effectiveThreadId || sent.messageId || '').trim() : '';
 
-  const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
   if (db && sent?.messageId) {
+    const senderId = isUiHumanSend
+      ? String(userAuth?.userId || '').trim()
+      : account?.accountId || 'bot';
+    const senderName = isUiHumanSend
+      ? String(userAuth?.displayName || userAuth?.userName || userAuth?.userId || '我').trim()
+      : account?.accountName || sub.unit;
+    const botId = isUiHumanSend ? '' : account?.botId || '';
     db.upsertChannelMessages(sub.id, provider.id, resolvedChannel, [
       {
         messageId: sent.messageId,
         threadId: resolvedThreadId,
         channelId: resolvedChannel,
-        senderId: account?.accountId || 'bot',
-        senderName: account?.accountName || sub.unit,
-        botId: account?.botId || '',
-        isBot: true,
-        direction: 'outbound',
+        senderId,
+        senderName,
+        botId,
+        isBot: !isUiHumanSend,
+        direction: isUiHumanSend ? 'inbound' : 'outbound',
         text: cleanText,
         attachments: resolvedAttachments,
         createdAtMs: Date.now(),
@@ -266,7 +299,7 @@ export async function sendControlChannelMessage(
   }
 
   const clearThreadId = String(resolvedThreadId || anchorThreadId || effectiveThreadId || '').trim();
-  const isAgentReply = ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(source || 'agent_sent'));
+  const isAgentReply = ['agent_sent', 'assistant_relay'].includes(String(source || 'agent_sent'));
   if (clearThreadId && isAgentReply) {
     const threadKey = makeAssistantThreadKey({
       subscriptionId: sub.id,
@@ -381,7 +414,7 @@ export async function relayAssistantChannelReply(
       }).find((item) =>
         item?.is_bot &&
         item?.direction === 'outbound' &&
-        ['agent_sent', 'assistant_relay', 'ui_sent'].includes(String(item?.raw?.source || ''))
+        ['agent_sent', 'assistant_relay'].includes(String(item?.raw?.source || ''))
       )
     : null;
   if (existing) {

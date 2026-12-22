@@ -778,6 +778,8 @@ export function App() {
                 channelAccounts={state.config.channelAccounts || []}
                 channelAccountAvatars={state.channelAccountAvatars || {}}
                 channelScopeGaps={state.channelScopeGaps || {}}
+                channelUserAuth={state.channelUserAuth?.slack || {}}
+                channelOAuthStatus={state.channelOAuthStatus || null}
                 channelCursors={state.channelCursors || []}
                 channelRuntimeStatus={state.channelRuntimeStatus || {}}
                 inboxItems={activeInboxItems}
@@ -850,6 +852,7 @@ export function App() {
         accountAvatars={state.channelAccountAvatars || {}}
         appFactory={state.channelAppFactory?.slack || null}
         channelScopeGaps={state.channelScopeGaps || {}}
+        channelUserAuth={state.channelUserAuth?.slack || {}}
         initialOAuthStatus={state.channelOAuthStatus || null}
         channelCursors={state.channelCursors || []}
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
@@ -1020,6 +1023,9 @@ export function App() {
               (a) => a.id === targetSub.humanChannel?.accountId
             ) || null
           : null;
+        const targetUserAuth = targetAccount?.workspaceId
+          ? state.channelUserAuth?.slack?.[targetAccount.workspaceId] || null
+          : null;
         const liveTodo = bossThreadTarget
           ? bossTodos.find((t) => t.id === bossThreadTarget.todoId) || null
           : null;
@@ -1057,11 +1063,14 @@ export function App() {
             scopeGap={
               targetAccount ? state.channelScopeGaps?.[targetAccount.id] || null : null
             }
+            userAuth={targetUserAuth}
+            oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}
             onPreviewImage={bossAttachments.openPreviewImage}
             onEnsurePreviews={bossAttachments.ensurePreviews}
+            onOpenExternalUrl={openExternalUrl}
             onOpenTask={(r, num) => {
               setBossThreadTarget(null);
               taskInspector.openTaskByRepoAndNumber(r, num);

@@ -48,6 +48,52 @@ export async function verifySlackCredentials(credentials = {}, opts = {}) {
 }
 
 /**
+ * Verify a personal Slack User OAuth token (`xoxp-...`) via `auth.test` and reject Bot tokens.
+ */
+export async function verifySlackUserCredentials(credentials = {}, opts = {}) {
+  const userToken = String(credentials.userToken || '').trim();
+  if (!userToken) {
+    throw new Error('Slack User Token 不能为空');
+  }
+  let scopes = [];
+  const res = await slackApiCall(
+    'auth.test',
+    userToken,
+    {},
+    {
+      httpMethod: 'POST',
+      fetchFn: opts.fetchFn,
+      sleepFn: opts.sleepFn,
+      onHeaders: (headers) => {
+        const granted = headers?.get?.('x-oauth-scopes') || '';
+        if (granted) {
+          scopes = granted
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+        }
+      },
+    }
+  );
+
+  if (!res?.user_id) {
+    throw new Error('Slack auth.test 未返回有效的 user_id');
+  }
+  if (res?.bot_id) {
+    throw new Error('需要个人 Slack User Token，不能使用 Bot Token');
+  }
+
+  return {
+    userId: String(res.user_id || '').trim(),
+    userName: String(res.user || '').trim(),
+    displayName: String(res.user || '').trim(),
+    teamId: String(res.team_id || '').trim(),
+    teamName: String(res.team || '').trim(),
+    scopes,
+  };
+}
+
+/**
  * List visible Slack public/private channels and DMs with graceful `missing_scope` degradation.
  */
 export async function listSlackConversations(credentials = {}, opts = {}) {

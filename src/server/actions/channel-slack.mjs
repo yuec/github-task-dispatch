@@ -1,18 +1,22 @@
 import { z } from 'zod';
 import {
+  SLACK_USER_SCOPES,
   addMissingSlackBotScopes,
   computeSlackScopeGap,
   createSlackBotApp,
+  deleteChannelSecret,
   discoverSlackBotAppIdResult,
   findDuplicateSlackAccount,
   getChannelSecret,
   getSafeSlackAppFactorySummary,
+  getSafeSlackUserAuthSummary,
   isSlackAccountUnhealthy,
   isTerminalSlackRefreshError,
   resolveEffectiveOAuthRedirectUri,
   saveSlackAppFactory,
   setChannelSecret,
   slackTeamId,
+  slackUserSecretKey,
 } from '../../shared/channels/index.mjs';
 import {
   loadConfig,
@@ -525,6 +529,207 @@ export function registerChannelSlackActions(registerUiAction, { stateRuntime }) 
       return jsonToolResponse({
         oauthStatus,
         state: await stateRuntime.buildStateForCall(db, cfg, extra),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_channel_start_user_oauth',
+    {
+      title: 'UI Start Personal Slack User OAuth',
+      description:
+        'App-only tool to authorize a personal Slack user token (user_scope) without modifying existing Bot credentials.',
+      inputSchema: {
+        subscriptionId: z.string().optional(),
+        accountId: z.string().optional(),
+        teamId: z.string().optional(),
+        autoOpenBrowser: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      const cleanSubId = String(args?.subscriptionId || '').trim();
+      const sub = cleanSubId
+        ? (cfg.subscriptions || []).find((s) => s.id === cleanSubId) || null
+        : null;
+      const targetAcctId = String(args?.accountId || sub?.humanChannel?.accountId || '').trim();
+      const acct = targetAcctId
+        ? (cfg.channelAccounts || []).find((a) => a.id === targetAcctId && a.provider === 'slack') ||
+          null
+        : (cfg.channelAccounts || []).find((a) => a.provider === 'slack') || null;
+
+      const resolvedTeamId =
+        slackTeamId(args?.teamId) ||
+        slackTeamId(acct?.workspaceId) ||
+        (await resolveFactoryTarget(cfg, {
+          teamId: args?.teamId,
+          accountId: acct?.id,
+          subscriptionId: cleanSubId,
+        }).catch(() => ''));
+
+      const secret = acct ? getChannelSecret(acct.id) || {} : {};
+      const appId = String(acct?.appId || secret.appId || '').trim();
+      const clientId = String(secret.clientId || '').trim();
+      const clientSecret = String(secret.clientSecret || '').trim();
+      const factorySummary = getSafeSlackAppFactorySummary({
+        db,
+        cfg,
+        teamId: resolvedTeamId,
+      });
+
+      if (!clientId || !clientSecret) {
+        return jsonToolResponse({
+          ok: false,
+          authKind: 'user',
+          mode: 'missing_credentials',
+          factoryMissing: !factorySummary.configured,
+          teamId: resolvedTeamId,
+          error: factorySummary.configured
+            ? '当前 Bot 为手动创建，缺少 OAuth Client 凭证，请点击「去 Slack 此线程回复」前往 Slack 回复，或在渠道设置中使用一键创建 Bot。'
+            : '当前 Bot 为手动创建且未配置工作区 App Factory，请点击「去 Slack 此线程回复」前往 Slack 回复，或先在渠道设置连接工作区 Factory。',
+          state: await stateRuntime.buildStateForCall(db, cfg, extra),
+        });
+      }
+
+      const redirectUri = resolveEffectiveOAuthRedirectUri({ cfg });
+      if (!redirectUri) {
+        return jsonToolResponse({
+          ok: false,
+          authKind: 'user',
+          mode: 'manual_redirect',
+          factoryMissing: !factorySummary.configured,
+          teamId: resolvedTeamId,
+          error:
+            '当前 OAuth 回调地址已设置为手动模式，请先在渠道高级设置恢复默认回调地址，或直接前往 Slack 回复。',
+          state: await stateRuntime.buildStateForCall(db, cfg, extra),
+        });
+      }
+
+      if (factorySummary.configured && appId) {
+        try {
+          await addMissingSlackBotScopes({
+            db,
+            teamId: factorySummary.teamId || resolvedTeamId,
+            appId,
+            redirectUri,
+          });
+        } catch (err) {
+          if (isTerminalSlackRefreshError(err) || err?.slackError === 'token_expired') {
+            return buildFactoryReauthResponse(
+              {
+                db,
+                cfg: loadConfig(),
+                extra,
+                err,
+                fields: {
+                  ok: false,
+                  authKind: 'user',
+                  teamId: resolvedTeamId,
+                  appId,
+                },
+              },
+              stateRuntime
+            );
+          }
+          // If the Slack App already has user_scope & redirectUri configured, continue to OAuth
+        }
+      }
+
+      const oauthStatus = await slackOAuthManager.start({
+        authKind: 'user',
+        teamId: resolvedTeamId,
+        clientId,
+        clientSecret,
+        appId,
+        botName: acct?.accountName || acct?.label || 'Control',
+        label: acct?.label || '',
+        subscriptionId: cleanSubId,
+        existingAccountRecordId: acct?.id || '',
+        redirectUri,
+        botScopes: [],
+        userScopes: SLACK_USER_SCOPES,
+      });
+
+      const targetUrl = oauthStatus?.authorizeUrl || '';
+      const browserOpened =
+        args?.autoOpenBrowser === true &&
+        targetUrl &&
+        process.env.GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN !== '1'
+          ? await openInSystemBrowser(targetUrl)
+          : false;
+
+      return jsonToolResponse({
+        ok: true,
+        mode: 'oauth',
+        authKind: 'user',
+        teamId: resolvedTeamId,
+        oauthStatus,
+        browserOpened: Boolean(browserOpened),
+        state: await stateRuntime.buildStateForCall(db, loadConfig(), extra),
+      });
+    }
+  );
+
+  registerUiAction(
+    'ui_channel_disconnect_user_oauth',
+    {
+      title: 'UI Disconnect Personal Slack User Auth',
+      description: 'App-only tool to revoke/remove the saved personal Slack User Token for a workspace.',
+      inputSchema: {
+        teamId: z.string().optional(),
+        accountId: z.string().optional(),
+        subscriptionId: z.string().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      const cleanSubId = String(args?.subscriptionId || '').trim();
+      const sub = cleanSubId
+        ? (cfg.subscriptions || []).find((s) => s.id === cleanSubId) || null
+        : null;
+      const targetAcctId = String(args?.accountId || sub?.humanChannel?.accountId || '').trim();
+      const acct = targetAcctId
+        ? (cfg.channelAccounts || []).find((a) => a.id === targetAcctId && a.provider === 'slack') ||
+          null
+        : null;
+
+      let resolvedTeamId = slackTeamId(args?.teamId) || slackTeamId(acct?.workspaceId);
+      if (!resolvedTeamId) {
+        resolvedTeamId = await resolveFactoryTarget(cfg, {
+          teamId: args?.teamId,
+          accountId: acct?.id,
+          subscriptionId: cleanSubId,
+        }).catch(() => '');
+      }
+      if (!resolvedTeamId) {
+        const knownTeams = Object.keys(getSafeSlackUserAuthSummary());
+        if (knownTeams.length === 1) {
+          resolvedTeamId = knownTeams[0];
+        }
+      }
+
+      let removed = false;
+      if (resolvedTeamId) {
+        removed = deleteChannelSecret(slackUserSecretKey(resolvedTeamId));
+      }
+      const activeOAuth = slackOAuthManager.getStatus();
+      if (
+        activeOAuth?.authKind === 'user' &&
+        (activeOAuth.status === 'waiting' || activeOAuth.status === 'exchanging') &&
+        (!resolvedTeamId || !activeOAuth.teamId || activeOAuth.teamId === resolvedTeamId)
+      ) {
+        slackOAuthManager.cancel();
+      }
+
+      return jsonToolResponse({
+        ok: true,
+        removed,
+        teamId: resolvedTeamId,
+        state: await stateRuntime.buildStateForCall(db, loadConfig(), extra),
       });
     }
   );

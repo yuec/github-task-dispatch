@@ -19,7 +19,9 @@ import type {
   ChannelMessageItem,
   ChannelRuntimeStatus,
   ChannelUserItem,
+  SlackOAuthStatus,
   SlackScopeGap,
+  SlackUserAuthMeta,
   SubscriptionConfig,
   TaskItem,
 } from '@/types';
@@ -87,6 +89,8 @@ interface ChannelMessagesViewProps {
   channelAccounts: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   channelScopeGaps: Record<string, SlackScopeGap>;
+  channelUserAuth?: Record<string, SlackUserAuthMeta>;
+  channelOAuthStatus?: SlackOAuthStatus | null;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   inboxItems: ChannelInboxItem[];
@@ -113,6 +117,8 @@ export function ChannelMessagesView({
   channelAccounts,
   channelAccountAvatars = {},
   channelScopeGaps,
+  channelUserAuth = {},
+  channelOAuthStatus = null,
   channelCursors = [],
   channelRuntimeStatus = {},
   inboxItems,
@@ -956,30 +962,50 @@ export function ChannelMessagesView({
       </div>
 
       {/* Bottom Sticky Composer */}
-      {effectiveChannelId && (
-        <ChannelComposer
-          key={`${selectedSub.id}::${effectiveChannelId}::`}
-          subscriptionId={selectedSub.id}
-          channelId={effectiveChannelId}
-          repo={repo}
-          knownUsers={knownUsers}
-          openTasks={openTasks}
-          scopeGap={effectiveScopeGap}
-          callUiTool={callUiTool}
-          onStateUpdated={onStateUpdated}
-          onOpenChannelSettings={(focus) =>
-            onOpenChannelSettings(selectedSub.id, focus ?? 'permissions')
-          }
-          onSent={(res) => {
-            if (res?.state) onStateUpdated(res.state as AppState);
-            wasNearBottomRef.current = true;
-            void loadMessages(false, false);
-          }}
-        />
-      )}
+      {effectiveChannelId && (() => {
+        const selectedAcct = selectedSub.humanChannel?.accountId
+          ? channelAccounts.find((a) => a.id === selectedSub.humanChannel?.accountId) || null
+          : null;
+        const selectedUserAuth = selectedAcct?.workspaceId
+          ? channelUserAuth[selectedAcct.workspaceId] || null
+          : null;
+        return (
+          <ChannelComposer
+            key={`${selectedSub.id}::${effectiveChannelId}::`}
+            subscriptionId={selectedSub.id}
+            channelId={effectiveChannelId}
+            repo={repo}
+            knownUsers={knownUsers}
+            openTasks={openTasks}
+            scopeGap={effectiveScopeGap}
+            userAuth={selectedUserAuth}
+            oauthStatus={channelOAuthStatus}
+            callUiTool={callUiTool}
+            onStateUpdated={onStateUpdated}
+            onOpenExternalUrl={onOpenExternalUrl}
+            onOpenChannelSettings={(focus) =>
+              onOpenChannelSettings(selectedSub.id, focus ?? 'permissions')
+            }
+            onSent={(res) => {
+              if (res?.state) onStateUpdated(res.state as AppState);
+              wasNearBottomRef.current = true;
+              void loadMessages(false, false);
+            }}
+          />
+        );
+      })()}
 
       {/* Thread Sheet */}
       {(() => {
+        const threadSub = activeThread
+          ? subscriptions.find((s) => s.id === activeThread.subscriptionId) || selectedSub
+          : selectedSub;
+        const threadAcct = threadSub.humanChannel?.accountId
+          ? channelAccounts.find((a) => a.id === threadSub.humanChannel?.accountId) || null
+          : null;
+        const threadUserAuth = threadAcct?.workspaceId
+          ? channelUserAuth[threadAcct.workspaceId] || null
+          : null;
         const matchedTodo = activeThread
           ? bossTodos.find(
               (t) =>
@@ -1017,11 +1043,14 @@ export function ChannelMessagesView({
             selfBotAvatarUrl={selfBotAvatarUrl}
             knownUsers={knownUsers}
             scopeGap={effectiveScopeGap}
+            userAuth={threadUserAuth}
+            oauthStatus={channelOAuthStatus}
             taskContext={threadTaskContext}
             previews={previews}
             onLoadAttachment={handleLoadAttachment}
             onPreviewImage={openPreviewImage}
             onEnsurePreviews={ensurePreviews}
+            onOpenExternalUrl={onOpenExternalUrl}
             onOpenTask={(r, num) => {
               setActiveThread(null);
               onOpenTask(r, num);

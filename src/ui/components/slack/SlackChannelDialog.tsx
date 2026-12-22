@@ -224,6 +224,7 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
               {!ctl.stagedAccountId && <IssueRow ctl={ctl} />}
 
               {ctl.oauthWaiting &&
+                ctl.oauthStatus?.authKind !== 'user' &&
                 !ctl.oauthStatus?.existingAccountRecordId &&
                 ctl.editing !== 'bot' && (
                   <Alert variant="info" className="items-center py-2">
@@ -352,7 +353,74 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                   </div>
                 </Item>
 
-                {/* Row 5: 高级 */}
+                {/* Row 5: 个人 Slack 身份 */}
+                <div>
+                  <Item>
+                    <div className="min-w-0 flex-1">
+                      <div className="font-medium text-foreground">个人 Slack 身份</div>
+                      <div className="truncate text-[11px] text-muted-foreground">
+                        {ctl.workspaceUserAuth?.authorized
+                          ? `${ctl.workspaceUserAuth.displayName || ctl.workspaceUserAuth.userId}${ctl.workspaceUserAuth.userName ? ` (@${ctl.workspaceUserAuth.userName})` : ''} | ${ctl.workspaceUserAuth.userId}`
+                          : '未授权个人账号（仅影响侧栏直接发送消息）'}
+                      </div>
+                    </div>
+                    <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                      {ctl.oauthWaiting && ctl.oauthStatus?.authKind === 'user' ? (
+                        <>
+                          <Spinner className="h-3.5 w-3.5" />
+                          <span className="text-[11px] text-muted-foreground">等待授权...</span>
+                          {ctl.oauthStatus?.authorizeUrl && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="link"
+                              className="h-auto p-0 text-[11px]"
+                              onClick={() => void ctl.openExternalUrl(ctl.oauthStatus!.authorizeUrl)}
+                            >
+                              重新打开
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => void ctl.handleCancelOAuth()}
+                          >
+                            取消
+                          </Button>
+                        </>
+                      ) : ctl.workspaceUserAuth?.authorized ? (
+                        <>
+                          <Badge variant="success" className="text-[10px]">
+                            已授权
+                          </Badge>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={ctl.userAuthBusy}
+                            onClick={() => void ctl.handleDisconnectUserOAuth()}
+                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          >
+                            撤销授权
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={ctl.userAuthBusy || !ctl.selectedAccount}
+                          onClick={() => void ctl.handleStartUserOAuth()}
+                        >
+                          授权个人账号
+                        </Button>
+                      )}
+                    </div>
+                  </Item>
+                </div>
+
+                {/* Row 6: 高级 */}
                 <div>
                   <Item onClick={() => toggleRow('advanced')}>
                     <span className="font-medium text-foreground">高级</span>

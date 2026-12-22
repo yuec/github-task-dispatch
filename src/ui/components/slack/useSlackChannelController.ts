@@ -53,6 +53,7 @@ export function useSlackChannelController({
   accountAvatars = {},
   appFactory: factoryCatalog = null,
   channelScopeGaps = {},
+  channelUserAuth = {},
   initialOAuthStatus = null,
   channelCursors = [],
   channelRuntimeStatus = {},
@@ -799,6 +800,61 @@ export function useSlackChannelController({
     [subscription, channelCursors, channelRuntimeStatus, accounts]
   );
 
+  const [userAuthBusy, setUserAuthBusy] = React.useState(false);
+  const resolvedUserAuthTeamId =
+    selectedAccount?.workspaceId?.trim().toUpperCase() || boundTeam || factoryTeamId || '';
+  const workspaceUserAuth = resolvedUserAuthTeamId
+    ? channelUserAuth[resolvedUserAuthTeamId] || null
+    : null;
+
+  const handleStartUserOAuth = async () => {
+    if (userAuthBusy) return;
+    setUserAuthBusy(true);
+    setError('general', '');
+    try {
+      const res = await callUiTool('ui_channel_start_user_oauth', {
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(selectedAccount?.id ? { accountId: selectedAccount.id } : {}),
+        ...(resolvedUserAuthTeamId ? { teamId: resolvedUserAuthTeamId } : {}),
+        autoOpenBrowser: true,
+      });
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.mode === 'oauth' && res?.oauthStatus) {
+        setOauthStatus(res.oauthStatus as SlackOAuthStatus);
+        if (!res.browserOpened && res.oauthStatus?.authorizeUrl) {
+          await openExternalUrl(String(res.oauthStatus.authorizeUrl));
+        }
+        return;
+      }
+      if (res?.ok === false) {
+        setError('general', String(res.error || res.errorMessage || '启动个人 Slack 授权失败'));
+      }
+    } catch (err: any) {
+      setError('general', String(err?.message || '启动个人 Slack 授权失败'));
+    } finally {
+      setUserAuthBusy(false);
+    }
+  };
+
+  const handleDisconnectUserOAuth = async () => {
+    if (userAuthBusy) return;
+    setUserAuthBusy(true);
+    setError('general', '');
+    try {
+      const res = await callUiTool('ui_channel_disconnect_user_oauth', {
+        ...(subscriptionId ? { subscriptionId } : {}),
+        ...(selectedAccount?.id ? { accountId: selectedAccount.id } : {}),
+        ...(resolvedUserAuthTeamId ? { teamId: resolvedUserAuthTeamId } : {}),
+      });
+      if (res?.state) onStateUpdated(res.state);
+      showNotice('general', '已撤销当前工作区的个人 Slack 授权');
+    } catch (err: any) {
+      setError('general', String(err?.message || '撤销个人 Slack 授权失败'));
+    } finally {
+      setUserAuthBusy(false);
+    }
+  };
+
   const topIssue: SlackTopIssue | null = React.useMemo(
     () =>
       computeTopIssue({
@@ -989,6 +1045,10 @@ export function useSlackChannelController({
     handleEnable,
     handleDisconnect,
     handleTestSend,
+    workspaceUserAuth,
+    userAuthBusy,
+    handleStartUserOAuth,
+    handleDisconnectUserOAuth,
   };
 }
 

@@ -1,4 +1,4 @@
-import { SLACK_BOT_SCOPES } from '../adapters/slack-adapter.mjs';
+import { SLACK_BOT_SCOPES, SLACK_USER_SCOPES } from '../adapters/slack-adapter.mjs';
 import { defaultSleep } from './errors.mjs';
 import { validateHttpsRedirectUri } from './oauth.mjs';
 import { readFactories, resolveFactoryTeam, slackConfigTokenCall } from './config-token.mjs';
@@ -38,6 +38,7 @@ export async function addMissingSlackBotScopes({
   appId,
   teamId = '',
   targetScopes = SLACK_BOT_SCOPES,
+  targetUserScopes = SLACK_USER_SCOPES,
   redirectUri = '',
   secretsPath = '',
   fetchFn = globalThis.fetch,
@@ -67,15 +68,24 @@ export async function addMissingSlackBotScopes({
     throw new Error('Slack 应用 Manifest 未包含 Bot scopes 列表');
   }
   const missing = targetScopes.filter((s) => !have.includes(s));
+  const haveUser = Array.isArray(manifest?.oauth_config?.scopes?.user)
+    ? manifest.oauth_config.scopes.user
+    : [];
+  const missingUser = (Array.isArray(targetUserScopes) ? targetUserScopes : []).filter(
+    (s) => !haveUser.includes(s)
+  );
   const existingUrls = Array.isArray(manifest.oauth_config.redirect_urls)
     ? manifest.oauth_config.redirect_urls
     : [];
   const needsRedirect = Boolean(cleanRedirect) && !existingUrls.includes(cleanRedirect);
-  if (missing.length === 0 && !needsRedirect) {
-    return { updated: false, addedScopes: [], manifest };
+  if (missing.length === 0 && missingUser.length === 0 && !needsRedirect) {
+    return { updated: false, addedScopes: [], addedUserScopes: [], manifest };
   }
   if (missing.length > 0) {
     manifest.oauth_config.scopes.bot = [...have, ...missing];
+  }
+  if (missingUser.length > 0) {
+    manifest.oauth_config.scopes.user = [...haveUser, ...missingUser];
   }
   const finalScopes = manifest.oauth_config.scopes.bot;
   if (finalScopes.includes('assistant:write')) {
@@ -104,5 +114,5 @@ export async function addMissingSlackBotScopes({
     sleepFn,
     timeoutMs,
   });
-  return { updated: true, addedScopes: missing, manifest };
+  return { updated: true, addedScopes: missing, addedUserScopes: missingUser, manifest };
 }

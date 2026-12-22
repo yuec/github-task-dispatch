@@ -4,6 +4,7 @@ import {
   listChannelProviders,
   readCachedAvatarDataUrl,
   getSafeSlackAppFactorySummary,
+  getSafeSlackUserAuthSummary,
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { attachDependencyStateToTasks } from '../shared/dag.mjs';
@@ -298,6 +299,9 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       taskChannelThreads,
       channelAppFactory: {
         slack: getSafeSlackAppFactorySummary({ db, cfg }),
+      },
+      channelUserAuth: {
+        slack: getSafeSlackUserAuthSummary(),
       },
       channelOAuthStatus: slackOAuthManager.getStatus(),
       sidecar,

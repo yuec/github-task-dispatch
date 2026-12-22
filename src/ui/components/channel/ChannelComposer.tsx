@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
   AtSign,
   FileText,
   Hash,
@@ -8,13 +9,16 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type {
   AppState,
   ChannelUserItem,
   PendingOutgoingFile,
+  SlackOAuthStatus,
   SlackScopeGap,
+  SlackUserAuthMeta,
   TaskItem,
 } from '@/types';
 import { getConnectionRecoveryAction } from '@/lib/status';
@@ -41,6 +45,8 @@ export interface ChannelComposerProps {
   knownUsers: ChannelUserItem[];
   openTasks: TaskItem[];
   scopeGap?: SlackScopeGap | null;
+  userAuth?: SlackUserAuthMeta | null;
+  oauthStatus?: SlackOAuthStatus | null;
   placeholder?: string;
   autoFocus?: boolean;
   prefillText?: string;
@@ -48,6 +54,7 @@ export interface ChannelComposerProps {
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
   onStateUpdated?: (next: AppState) => void;
+  onOpenExternalUrl?: (url: string) => Promise<boolean> | void;
   onOpenChannelSettings?: (focus?: SlackDialogFocus) => void;
 }
 
@@ -59,6 +66,8 @@ export function ChannelComposer({
   knownUsers,
   openTasks,
   scopeGap = null,
+  userAuth = null,
+  oauthStatus = null,
   placeholder,
   autoFocus = false,
   prefillText = '',
@@ -66,6 +75,7 @@ export function ChannelComposer({
   callUiTool,
   onSent,
   onStateUpdated,
+  onOpenExternalUrl,
   onOpenChannelSettings,
 }: ChannelComposerProps) {
   const { toast } = useToast();
@@ -77,6 +87,11 @@ export function ChannelComposer({
   const [issuePickerQuery, setIssuePickerQuery] = React.useState('');
   const [missingScopeError, setMissingScopeError] = React.useState('');
   const [sendError, setSendError] = React.useState('');
+  const [userAuthError, setUserAuthError] = React.useState('');
+  const [userAuthMissingCreds, setUserAuthMissingCreds] = React.useState(false);
+  const [startingUserOAuth, setStartingUserOAuth] = React.useState(false);
+  const [openingSlackLink, setOpeningSlackLink] = React.useState(false);
+  const [localUserOAuth, setLocalUserOAuth] = React.useState<SlackOAuthStatus | null>(null);
   const [dragOver, setDragOver] = React.useState(false);
 
   const [mentionQuery, setMentionQuery] = React.useState('');
@@ -135,9 +150,158 @@ export function ChannelComposer({
     );
   }, [openTasks, issuePickerQuery]);
 
+  const isUserAuthorized = Boolean(userAuth?.authorized);
+  const effectiveUserOAuth =
+    localUserOAuth && localUserOAuth.authKind === 'user'
+      ? localUserOAuth
+      : oauthStatus &&
+          oauthStatus.authKind === 'user' &&
+          (!oauthStatus.subscriptionId || oauthStatus.subscriptionId === subscriptionId)
+        ? oauthStatus
+        : null;
+  const isWaitingUserOAuth =
+    effectiveUserOAuth?.status === 'waiting' || effectiveUserOAuth?.status === 'exchanging';
+
+  React.useEffect(() => {
+    if (isUserAuthorized) {
+      setLocalUserOAuth(null);
+      setUserAuthError('');
+      setUserAuthMissingCreds(false);
+    }
+  }, [isUserAuthorized]);
+
+  React.useEffect(() => {
+    if (!isWaitingUserOAuth) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await callUiTool('ui_channel_oauth_status', { action: 'status' });
+        if (cancelled) return;
+        if (res?.state && onStateUpdated) onStateUpdated(res.state as AppState);
+        const nextStatus = res?.oauthStatus as SlackOAuthStatus | undefined;
+        if (!nextStatus || nextStatus.authKind !== 'user') {
+          setLocalUserOAuth(null);
+          return;
+        }
+        setLocalUserOAuth(nextStatus);
+        if (nextStatus.status === 'succeeded') {
+          setLocalUserOAuth(null);
+          setUserAuthError('');
+          setUserAuthMissingCreds(false);
+          toast({
+            title: '个人 Slack 账号已授权',
+            description: `当前将以 ${nextStatus.displayName || nextStatus.userId || '个人身份'} 发送消息`,
+          });
+        } else if (nextStatus.status === 'failed' || nextStatus.status === 'expired') {
+          setLocalUserOAuth(null);
+          setUserAuthError(nextStatus.error || '个人 Slack 授权未完成，请重试');
+        }
+      } catch {
+        // ignore transient polling error
+      }
+    };
+    const timer = setInterval(() => void poll(), 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isWaitingUserOAuth, callUiTool, onStateUpdated, toast]);
+
   const missingFilesWriteScope = Boolean(
-    scopeGap?.missing?.includes('files:write') && pendingFiles.length > 0
+    isUserAuthorized &&
+      pendingFiles.length > 0 &&
+      Array.isArray(userAuth?.scopes) &&
+      userAuth.scopes.length > 0 &&
+      !userAuth.scopes.includes('files:write')
   );
+
+  const openUrlSafely = React.useCallback(
+    async (url: string) => {
+      if (!url) return;
+      if (onOpenExternalUrl) {
+        await onOpenExternalUrl(url);
+      } else if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [onOpenExternalUrl]
+  );
+
+  const handleStartUserOAuth = async () => {
+    if (startingUserOAuth) return;
+    setStartingUserOAuth(true);
+    setUserAuthError('');
+    setUserAuthMissingCreds(false);
+    try {
+      const res = await callUiTool('ui_channel_start_user_oauth', {
+        subscriptionId,
+        autoOpenBrowser: true,
+      });
+      if (res?.state && onStateUpdated) {
+        onStateUpdated(res.state as AppState);
+      }
+      if (res?.mode === 'oauth' && res?.oauthStatus) {
+        setLocalUserOAuth(res.oauthStatus as SlackOAuthStatus);
+        if (!res.browserOpened && res.oauthStatus?.authorizeUrl && onOpenExternalUrl) {
+          await openUrlSafely(String(res.oauthStatus.authorizeUrl));
+        }
+        return;
+      }
+      if (res?.ok === false) {
+        setUserAuthError(
+          String(res.error || res.errorMessage || '无法启动个人 Slack 授权，请前往 Slack 回复')
+        );
+        setUserAuthMissingCreds(
+          Boolean(res.mode === 'missing_credentials' || res.mode === 'factory_reauth_required')
+        );
+      }
+    } catch (err: any) {
+      setUserAuthError(String(err?.message || '启动个人 Slack 授权失败'));
+    } finally {
+      setStartingUserOAuth(false);
+    }
+  };
+
+  const handleCancelUserOAuth = async () => {
+    try {
+      const res = await callUiTool('ui_channel_oauth_status', { action: 'cancel' });
+      setLocalUserOAuth(null);
+      if (res?.state && onStateUpdated) {
+        onStateUpdated(res.state as AppState);
+      }
+    } catch {
+      setLocalUserOAuth(null);
+    }
+  };
+
+  const handleOpenInSlackFromComposer = async () => {
+    if (openingSlackLink) return;
+    setOpeningSlackLink(true);
+    try {
+      const res = await callUiTool('ui_channel_get_permalink', {
+        subscriptionId,
+        channelId,
+        ...(threadId ? { messageId: threadId } : {}),
+      });
+      if (res?.ok && res?.permalink) {
+        await openUrlSafely(String(res.permalink));
+        return;
+      }
+      toast({
+        variant: 'destructive',
+        title: '无法打开 Slack',
+        description: String(res?.error || '获取 Slack 原生链接失败'),
+      });
+    } catch (err: any) {
+      toast({
+        variant: 'destructive',
+        title: '无法打开 Slack',
+        description: String(err?.message || '获取 Slack 原生链接失败'),
+      });
+    } finally {
+      setOpeningSlackLink(false);
+    }
+  };
 
   const mentionCandidates = React.useMemo(() => {
     const q = mentionQuery.trim().toLowerCase();
@@ -338,7 +502,7 @@ export function ChannelComposer({
 
   const handleSend = async () => {
     const cleanText = text.trim();
-    if ((!cleanText && pendingFiles.length === 0) || sending) return;
+    if (!isUserAuthorized || (!cleanText && pendingFiles.length === 0) || sending) return;
     setSending(true);
     setMissingScopeError('');
     setSendError('');
@@ -358,6 +522,15 @@ export function ChannelComposer({
         payload.files = pendingFiles.map((f) => ({ name: f.name, data: f.base64 }));
       }
       const res = await callUiTool('ui_channel_send_message', payload);
+      if (res?.needsUserAuth) {
+        if (res?.state && onStateUpdated) {
+          onStateUpdated(res.state as AppState);
+        }
+        setUserAuthError(
+          String(res.error || '尚未授权个人 Slack 身份，请先授权个人 Slack 账号或前往 Slack 回复')
+        );
+        return;
+      }
       if (res?.missingScope) {
         if (res?.state && onStateUpdated) {
           onStateUpdated(res.state as AppState);
@@ -407,7 +580,8 @@ export function ChannelComposer({
     }
   };
 
-  const canSend = (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
+  const canSend =
+    isUserAuthorized && (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
 
   return (
     <div
@@ -431,23 +605,121 @@ export function ChannelComposer({
         }
       }}
     >
+      {!isUserAuthorized && (
+        <Alert variant="warning" className="mb-2 py-2">
+          <ShieldAlert />
+          <AlertDescription className="space-y-1.5 opacity-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-foreground">尚未授权个人 Slack 身份</span>
+              <span className="text-[11px] text-muted-foreground">
+                为避免冒用 Bot 身份发送，需授权个人账号或前往 Slack 回复
+              </span>
+            </div>
+            {userAuthError && (
+              <div className="text-[11px] text-destructive">{userAuthError}</div>
+            )}
+            {isWaitingUserOAuth ? (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+                <span className="inline-flex items-center gap-1.5 text-foreground">
+                  <Spinner className="h-3 w-3" />
+                  <span>正在等待浏览器完成个人 Slack 授权...</span>
+                </span>
+                {effectiveUserOAuth?.authorizeUrl && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="link"
+                    className="h-auto p-0 text-[11px]"
+                    onClick={() => void openUrlSafely(effectiveUserOAuth.authorizeUrl)}
+                  >
+                    未弹出？重新打开
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => void handleCancelUserOAuth()}
+                >
+                  取消
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  disabled={startingUserOAuth}
+                  onClick={() => void handleStartUserOAuth()}
+                >
+                  {startingUserOAuth ? (
+                    <>
+                      <Spinner className="h-3 w-3" />
+                      <span>启动授权中...</span>
+                    </>
+                  ) : (
+                    <span>授权个人 Slack 账号</span>
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={openingSlackLink}
+                  onClick={() => void handleOpenInSlackFromComposer()}
+                >
+                  {openingSlackLink ? (
+                    <Spinner className="h-3 w-3" />
+                  ) : (
+                    <ArrowUpRight className="h-3 w-3" />
+                  )}
+                  <span>{threadId ? '去 Slack 此线程回复' : '去 Slack 频道回复'}</span>
+                </Button>
+                {userAuthMissingCreds && onOpenChannelSettings && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onOpenChannelSettings('advanced')}
+                  >
+                    前往渠道设置
+                  </Button>
+                )}
+              </div>
+            )}
+          </AlertDescription>
+        </Alert>
+      )}
+
       {(missingScopeError || missingFilesWriteScope) && (
         <Alert variant="warning" className="mb-2 py-2">
           <ShieldAlert />
           <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
             <span>
               {missingScopeError ||
-                '当前 Bot 尚未授予 files:write 权限，发送图片/文件需先补齐权限'}
+                '当前个人 Slack 授权缺少 files:write 权限，发送图片或文件需重新授权'}
             </span>
-            {onOpenChannelSettings && (
+            {missingFilesWriteScope ? (
               <Button
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => onOpenChannelSettings('permissions')}
+                disabled={startingUserOAuth}
+                onClick={() => void handleStartUserOAuth()}
               >
-                去补齐权限
+                重新授权个人账号
               </Button>
+            ) : (
+              onOpenChannelSettings && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => onOpenChannelSettings('permissions')}
+                >
+                  去补齐权限
+                </Button>
+              )
             )}
           </AlertDescription>
         </Alert>
@@ -746,6 +1018,18 @@ export function ChannelComposer({
                 <span className="hidden text-[10px] text-muted-foreground sm:inline">
                   Enter 发送 | Shift+Enter 换行
                 </span>
+                {isUserAuthorized && (
+                  <Badge
+                    variant="outline"
+                    className="h-5 gap-1 px-1.5 text-[10px] font-normal text-muted-foreground"
+                    title={`当前以个人身份 ${userAuth?.displayName || userAuth?.userName || userAuth?.userId} 发送`}
+                  >
+                    <UserCheck className="h-2.5 w-2.5 text-emerald-600" />
+                    <span className="max-w-[110px] truncate">
+                      {userAuth?.displayName || userAuth?.userName || userAuth?.userId}
+                    </span>
+                  </Badge>
+                )}
               </div>
 
               <Button type="button" size="xs" disabled={!canSend} onClick={() => void handleSend()}>

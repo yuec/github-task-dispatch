@@ -5,6 +5,7 @@ export {
   SLACK_APP_FACTORY_SECRET_KEY,
   SLACK_PENDING_APP_PREFIX,
   SLACK_PENDING_BY_NAME_PREFIX,
+  SLACK_USER_AUTH_PREFIX,
   TERMINAL_REFRESH_ERRORS,
   isChannelScopedSlackError,
   isRateLimitSlackError,
@@ -12,6 +13,7 @@ export {
   isTerminalSlackRefreshError,
   slackFactoryKeys,
   slackTeamId,
+  slackUserSecretKey,
 } from './slack-factory/errors.mjs';
 
 export {
@@ -19,6 +21,7 @@ export {
   buildSlackOAuthAuthorizeUrl,
   createSlackOAuthSessionManager,
   exchangeSlackOAuthCode,
+  getSafeSlackUserAuthSummary,
   resolveEffectiveOAuthRedirectUri,
   validateHttpsRedirectUri,
 } from './slack-factory/oauth.mjs';

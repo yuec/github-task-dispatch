@@ -14,6 +14,7 @@ export async function sendSlackMessage(
     blocks = null,
     knownUsers = [],
     files = [],
+    asUser = false,
     pollDelaysMs = [0, 500, 1000, 1500, 2000, 3000],
     uploadTimeoutMs = 120_000,
     allowLocalTestServer = false,
@@ -23,6 +24,14 @@ export async function sendSlackMessage(
   } = {}
 ) {
   const botToken = String(credentials.botToken || '').trim();
+  const userToken = String(credentials.userToken || '').trim();
+  const authToken = asUser ? userToken : botToken;
+  if (asUser && !authToken) {
+    const err = new Error('尚未授权个人 Slack 身份，无法以个人身份发送消息');
+    err.code = 'SLACK_USER_AUTH_REQUIRED';
+    err.needsUserAuth = true;
+    throw err;
+  }
   const cleanChannel = String(channelId || '').trim();
   const rawText = String(text || '').trim();
   const fileList = Array.isArray(files)
@@ -70,7 +79,7 @@ export async function sendSlackMessage(
         fileList.map(async ({ name, bytes }) => {
           const slot = await slackApiCall(
             'files.getUploadURLExternal',
-            botToken,
+            authToken,
             { filename: name, length: bytes.length },
             { httpMethod: 'POST', form: true, fetchFn, sleepFn }
           );
@@ -102,7 +111,7 @@ export async function sendSlackMessage(
         sharePayload.thread_ts = cleanThread;
       }
 
-      await slackApiCall('files.completeUploadExternal', botToken, sharePayload, {
+      await slackApiCall('files.completeUploadExternal', authToken, sharePayload, {
         httpMethod: 'POST',
         timeoutMs: 30_000,
         fetchFn,
@@ -119,10 +128,11 @@ export async function sendSlackMessage(
       Array.isArray(pollDelaysMs) && pollDelaysMs.length > 0
         ? pollDelaysMs
         : [0, 500, 1000, 1500, 2000, 3000];
+    const readInfoToken = (asUser && botToken) || authToken;
     const readFileInfo = (fileId) =>
       slackApiCall(
         'files.info',
-        botToken,
+        readInfoToken,
         { file: fileId },
         { httpMethod: 'GET', retries: 0, fetchFn, sleepFn }
       ).then((res) => res?.file);
@@ -182,7 +192,7 @@ export async function sendSlackMessage(
     body.blocks = blocks;
   }
 
-  const res = await slackApiCall('chat.postMessage', botToken, body, {
+  const res = await slackApiCall('chat.postMessage', authToken, body, {
     httpMethod: 'POST',
     fetchFn,
     sleepFn,
@@ -433,5 +443,53 @@ export async function openSlackSocketConnection(credentials = {}, opts = {}) {
   return {
     url: wsUrl,
     raw: res,
+  };
+}
+
+/**
+ * Retrieve a native Slack permalink URL for a channel message or thread root via `chat.getPermalink`.
+ */
+export async function getSlackMessagePermalink(
+  credentials = {},
+  { channelId, messageId, fetchFn = globalThis.fetch, sleepFn = defaultSleep } = {}
+) {
+  const botToken = String(credentials.botToken || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanTs = String(messageId || '').trim();
+  if (!cleanChannel) throw new Error('Slack channelId 不能为空');
+  if (!cleanTs) throw new Error('Slack messageId 不能为空');
+
+  const res = await slackApiCall(
+    'chat.getPermalink',
+    botToken,
+    {
+      channel: cleanChannel,
+      message_ts: cleanTs,
+    },
+    {
+      httpMethod: 'GET',
+      retries: 1,
+      fetchFn,
+      sleepFn,
+    }
+  );
+  const permalink = String(res?.permalink || '').trim();
+  if (!permalink) {
+    throw new Error('Slack chat.getPermalink 未返回有效外链');
+  }
+  let parsed;
+  try {
+    parsed = new URL(permalink);
+  } catch {
+    throw new Error('Slack chat.getPermalink 返回了格式无效的外链');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'slack:') {
+    throw new Error('Slack chat.getPermalink 返回了不受支持的链接协议');
+  }
+  return {
+    ok: true,
+    channelId: String(res?.channel || cleanChannel),
+    messageId: cleanTs,
+    permalink: parsed.toString(),
   };
 }

@@ -755,7 +755,7 @@ export function createRadixInlineStubPlugin() {
         return null;
       });
       build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, (args) => {
-        if (args.path === '@radix-ui/react-collapsible') {
+        if (args.path === '@radix-ui/react-collapsible' || args.path === '@radix-ui/react-popover') {
           return {
             contents: `${RADIX_STUB_BODY}\nexport { OpenableRoot as Root };`,
             loader: 'js',

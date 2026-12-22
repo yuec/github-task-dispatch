@@ -2040,23 +2040,51 @@ test('assistant relay sends one Slack reply and deduplicates an existing bot thr
       botId: 'B_BOT',
       isBot: true,
       direction: 'outbound',
-      text: '已通过 UI 发送。',
+      text: '已通过 agent_sent 发送。',
       createdAtMs: Date.now(),
-      raw: { source: 'ui_sent' },
+      raw: { source: 'agent_sent' },
     }]);
-    const uiSentDuplicate = await relayAssistantChannelReply(db, cfg, {
+    const agentSentDuplicate = await relayAssistantChannelReply(db, cfg, {
       subscriptionId: 'sub:acme__app:control',
       provider: 'slack',
       channelId: 'C_ENG',
       threadId: '1700000005.000000',
-      text: 'UI 发送后不应再次回传。',
-      replyKey: 'deepseek:ui-sent-dedupe:1700000005.000000',
+      text: 'agent_sent 发送后不应再次回传。',
+      replyKey: 'deepseek:agent-sent-dedupe:1700000005.000000',
       fetchFn,
       sleepFn: async () => {},
       secretsPath,
     });
-    assert.equal(uiSentDuplicate.duplicate, true);
+    assert.equal(agentSentDuplicate.duplicate, true);
     assert.equal(posted.filter((body) => body.channel).length, 1);
+
+    // Human UI send (ui_sent) must NOT suppress subsequent assistant relay in the same thread
+    db.upsertChannelMessages('sub:acme__app:control', 'slack', 'C_ENG', [{
+      messageId: '1700000006.000001',
+      threadId: '1700000006.000000',
+      channelId: 'C_ENG',
+      senderId: 'U_HUMAN',
+      senderName: 'Alice',
+      botId: '',
+      isBot: false,
+      direction: 'inbound',
+      text: '人类在侧栏发送的追问',
+      createdAtMs: Date.now(),
+      raw: { source: 'ui_sent' },
+    }]);
+    const afterHumanUiSent = await relayAssistantChannelReply(db, cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      provider: 'slack',
+      channelId: 'C_ENG',
+      threadId: '1700000006.000000',
+      text: 'Control 正常回传此线程。',
+      replyKey: 'deepseek:ui-sent-not-deduped:1700000006.000000',
+      fetchFn,
+      sleepFn: async () => {},
+      secretsPath,
+    });
+    assert.equal(afterHumanUiSent.duplicate, false);
+    assert.equal(posted.filter((body) => body.channel).length, 2);
 
     const stored = db.listChannelMessages({
       subscriptionId: 'sub:acme__app:control',

@@ -95,6 +95,7 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     'SLACK_APP_LEVEL_SCOPES',
     'SLACK_BOT_SCOPES',
     'SLACK_SOCKET_BOT_EVENTS',
+    'SLACK_USER_SCOPES',
     'buildSlackAppCreateUrl',
     'buildSlackAppManifest',
     'cleanSlackMessageText',
@@ -103,6 +104,7 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     'extractSlackMentionUserIds',
     'fetchSlackBotAvatarUrl',
     'formatSlackOutgoingMentions',
+    'getSlackMessagePermalink',
     'normalizeSlackControlChannelName',
     'normalizeSlackMsg',
     'normalizeSlackUser',
@@ -111,6 +113,7 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     'slackAdapter',
     'slackApiCall',
     'syncSlackWorkspaceUsers',
+    'verifySlackUserCredentials',
   ];
   assert.deepEqual(Object.keys(slackMod).sort(), expectedExports);
 
@@ -123,6 +126,7 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     'ensurePrivateChannel',
     'fetchMessages',
     'fetchThread',
+    'getMessagePermalink',
     'id',
     'joinConversation',
     'listConversations',
@@ -136,6 +140,7 @@ test('slack-adapter.mjs facade preserves all exports and slack/*.mjs remain acyc
     'status',
     'updateMessage',
     'verifyCredentials',
+    'verifyUserCredentials',
   ];
   assert.deepEqual(Object.keys(slackMod.slackAdapter).sort(), expectedAdapterKeys);
 
@@ -181,6 +186,7 @@ test('slack-app-factory.mjs facade preserves all exports and slack-factory/*.mjs
     'SLACK_PENDING_APP_PREFIX',
     'SLACK_PENDING_BY_NAME_PREFIX',
     'SLACK_SCOPE_USES',
+    'SLACK_USER_AUTH_PREFIX',
     'TERMINAL_REFRESH_ERRORS',
     'addMissingSlackBotScopes',
     'buildSlackOAuthAuthorizeUrl',
@@ -193,6 +199,7 @@ test('slack-app-factory.mjs facade preserves all exports and slack-factory/*.mjs
     'exchangeSlackOAuthCode',
     'findDuplicateSlackAccount',
     'getSafeSlackAppFactorySummary',
+    'getSafeSlackUserAuthSummary',
     'isChannelScopedSlackError',
     'isRateLimitSlackError',
     'isSlackAccountUnhealthy',
@@ -203,6 +210,7 @@ test('slack-app-factory.mjs facade preserves all exports and slack-factory/*.mjs
     'saveSlackAppFactory',
     'slackFactoryKeys',
     'slackTeamId',
+    'slackUserSecretKey',
     'validateHttpsRedirectUri',
     'validateSlackBotName',
   ];

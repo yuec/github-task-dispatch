@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { SLACK_BOT_SCOPES } from '../adapters/slack-adapter.mjs';
-import { SLACK_API_BASE, assertTeam, slackTeamId } from './errors.mjs';
+import { SLACK_BOT_SCOPES, SLACK_USER_SCOPES } from '../adapters/slack-adapter.mjs';
+import { loadChannelSecrets } from '../secret-store.mjs';
+import { SLACK_API_BASE, SLACK_USER_AUTH_PREFIX, assertTeam, slackTeamId, storedTeamId } from './errors.mjs';
 
 export const DEFAULT_SLACK_OAUTH_REDIRECT_URI =
   'https://yuec.github.io/github-task-dispatch/oauth-callback.html';
@@ -83,24 +84,34 @@ export async function exchangeSlackOAuthCode({
   }
 
   const data = await res.json();
-  if (!data?.ok || !data?.access_token) {
+  const botAccessToken = String(data?.access_token || '').trim();
+  const authedUserToken = String(data?.authed_user?.access_token || '').trim();
+  if (!data?.ok || (!botAccessToken && !authedUserToken)) {
     const codeStr = String(data?.error || 'unknown_error');
-    const err = new Error(`Slack OAuth 换取 Bot Token 失败: ${codeStr}`);
+    const err = new Error(`Slack OAuth 换取凭证失败: ${codeStr}`);
     err.slackError = codeStr;
     throw err;
   }
 
+  const parseScopeList = (raw) =>
+    String(raw || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   return {
-    accessToken: String(data.access_token || '').trim(),
+    accessToken: botAccessToken,
     botUserId: String(data.bot_user_id || '').trim(),
     installerUserId: String(data.authed_user?.id || '').trim(),
+    authedUser: {
+      id: String(data.authed_user?.id || '').trim(),
+      accessToken: authedUserToken,
+      scope: parseScopeList(data.authed_user?.scope),
+    },
     appId: String(data.app_id || '').trim(),
     teamId: String(data.team?.id || '').trim(),
     teamName: String(data.team?.name || '').trim(),
-    scope: String(data.scope || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    scope: parseScopeList(data.scope),
   };
 }
 
@@ -208,20 +219,66 @@ export function buildSlackOAuthAuthorizeUrl({
   redirectUri,
   state,
   botScopes = SLACK_BOT_SCOPES,
+  userScopes = [],
 } = {}) {
   const url = new URL('https://slack.com/oauth/v2/authorize');
   url.searchParams.set('client_id', String(clientId || '').trim());
-  url.searchParams.set('scope', (Array.isArray(botScopes) ? botScopes : SLACK_BOT_SCOPES).join(','));
+  const cleanBotScopes = (Array.isArray(botScopes) ? botScopes : SLACK_BOT_SCOPES)
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  const cleanUserScopes = (Array.isArray(userScopes) ? userScopes : [])
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
+  if (cleanBotScopes.length > 0) {
+    url.searchParams.set('scope', cleanBotScopes.join(','));
+  }
+  if (cleanUserScopes.length > 0) {
+    url.searchParams.set('user_scope', cleanUserScopes.join(','));
+  }
+  if (cleanBotScopes.length === 0 && cleanUserScopes.length === 0) {
+    throw new Error('Slack OAuth 授权缺少 scope 或 user_scope');
+  }
   url.searchParams.set('redirect_uri', String(redirectUri || '').trim());
   url.searchParams.set('state', String(state || '').trim());
   if (teamId) url.searchParams.set('team', slackTeamId(teamId));
   return url.toString();
 }
 
+export function getSafeSlackUserAuthSummary(secretsPath = '') {
+  const all = loadChannelSecrets(secretsPath);
+  const byTeam = {};
+  for (const [key, record] of Object.entries(all)) {
+    if (!key.startsWith(SLACK_USER_AUTH_PREFIX)) continue;
+    if (!record || typeof record !== 'object') continue;
+    const rawTeam = key.slice(SLACK_USER_AUTH_PREFIX.length);
+    const teamId = storedTeamId(record.teamId || rawTeam);
+    if (!teamId) continue;
+    const userId = String(record.userId || '').trim();
+    const hasToken = Boolean(String(record.userToken || '').trim());
+    if (!hasToken || !userId) continue;
+    byTeam[teamId] = {
+      authorized: true,
+      userId,
+      userName: String(record.userName || '').trim(),
+      displayName: String(record.displayName || record.userName || userId).trim(),
+      teamId,
+      teamName: String(record.teamName || '').trim(),
+      scopes: Array.isArray(record.scopes)
+        ? record.scopes.map((s) => String(s || '').trim()).filter(Boolean)
+        : [],
+      appId: String(record.appId || '').trim(),
+      updatedAt: Number(record.updatedAt || 0),
+    };
+  }
+  return byTeam;
+}
+
 export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   let session = {
     status: 'idle',
+    authKind: 'bot',
     subscriptionId: '',
+    teamId: '',
     appId: '',
     botName: '',
     label: '',
@@ -236,6 +293,8 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     accountName: '',
     workspaceName: '',
     installerUserId: '',
+    userId: '',
+    displayName: '',
     expiresAt: 0,
     updatedAt: 0,
   };
@@ -301,6 +360,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
   }
 
   async function start({
+    authKind = 'bot',
     teamId = '',
     clientId,
     clientSecret,
@@ -310,17 +370,30 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
     socketMode = false,
     subscriptionId = '',
     existingAccountRecordId = '',
+    botScopes,
+    userScopes,
     redirectUri,
     preferredPort = 0,
     timeoutMs = 5 * 60 * 1000,
     fetchFn = globalThis.fetch,
   } = {}) {
+    const cleanAuthKind = authKind === 'user' ? 'user' : 'bot';
     const cleanClientId = String(clientId || '').trim();
     const cleanClientSecret = String(clientSecret || '').trim();
     const validatedRedirect = validateHttpsRedirectUri(redirectUri);
     const cleanRedirect = validatedRedirect === 'manual' ? '' : validatedRedirect;
     const cleanExistingId = String(existingAccountRecordId || '').trim();
     const cleanSubId = String(subscriptionId || '').trim();
+    const resolvedBotScopes = Array.isArray(botScopes)
+      ? botScopes
+      : cleanAuthKind === 'user'
+        ? []
+        : SLACK_BOT_SCOPES;
+    const resolvedUserScopes = Array.isArray(userScopes)
+      ? userScopes
+      : cleanAuthKind === 'user'
+        ? SLACK_USER_SCOPES
+        : [];
     if (!cleanClientId || !cleanClientSecret || !cleanRedirect) {
       throw new Error('启动本地 OAuth 授权服务缺少 clientId / clientSecret / redirectUri');
     }
@@ -434,9 +507,17 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           if (appId && tokenData.appId && tokenData.appId !== appId) {
             throw new Error('授权返回的 Slack App 与目标应用不符');
           }
+          if (cleanAuthKind === 'user' && !tokenData.authedUser?.accessToken) {
+            throw new Error('Slack OAuth 未返回个人 User Token，请确认应用已配置个人权限 (user_scope)');
+          }
+          if (cleanAuthKind === 'bot' && !tokenData.accessToken) {
+            throw new Error('Slack OAuth 未返回 Bot Token');
+          }
           const saved = onAuthorized
             ? await onAuthorized({
                 ...tokenData,
+                authKind: cleanAuthKind,
+                teamId: tokenData.teamId || String(teamId || '').trim(),
                 appId: tokenData.appId || String(appId || '').trim(),
                 clientId: cleanClientId,
                 clientSecret: cleanClientSecret,
@@ -447,9 +528,13 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
                 existingAccountRecordId: cleanExistingId,
               })
             : {
+                authKind: cleanAuthKind,
+                teamId: tokenData.teamId || String(teamId || '').trim(),
                 accountRecordId: '',
                 accountName: botName,
                 workspaceName: tokenData.teamName,
+                userId: tokenData.authedUser?.id || '',
+                displayName: tokenData.authedUser?.id || '',
                 appId: tokenData.appId || appId,
               };
 
@@ -468,12 +553,16 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           session = {
             ...session,
             status: 'succeeded',
+            authKind: cleanAuthKind,
             error: '',
+            teamId: String(saved?.teamId || tokenData.teamId || teamId || '').trim(),
             appId: saved?.appId || tokenData.appId || String(appId || '').trim(),
             accountRecordId: String(saved?.accountRecordId || ''),
             accountName: String(saved?.accountName || botName || ''),
             workspaceName: String(saved?.workspaceName || tokenData.teamName || ''),
             installerUserId: String(saved?.installerUserId || tokenData.installerUserId || ''),
+            userId: String(saved?.userId || tokenData.authedUser?.id || ''),
+            displayName: String(saved?.displayName || saved?.userName || tokenData.authedUser?.id || ''),
             updatedAt: Date.now(),
           };
 
@@ -481,8 +570,11 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           res.end(
             renderCallbackHtml({
               ok: true,
-              title: 'Slack Bot 授权成功',
-              detail: '已自动保存 Bot 凭证并绑定到 Control，请关闭本页面并返回 Antigravity 选择目标频道。',
+              title: cleanAuthKind === 'user' ? 'Slack 个人身份授权成功' : 'Slack Bot 授权成功',
+              detail:
+                cleanAuthKind === 'user'
+                  ? '已安全保存您的个人 Slack 授权，请关闭本页面并返回 Antigravity 继续回复消息。'
+                  : '已自动保存 Bot 凭证并绑定到 Control，请关闭本页面并返回 Antigravity 选择目标频道。',
             })
           );
         } catch (err) {
@@ -498,7 +590,7 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
           res.end(
             renderCallbackHtml({
               ok: false,
-              title: '换取 Bot Token 失败',
+              title: cleanAuthKind === 'user' ? '换取个人 Slack 授权失败' : '换取 Bot Token 失败',
               detail: err?.message || '请返回 Antigravity 重新发起授权。',
             })
           );
@@ -564,12 +656,16 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
       clientId: cleanClientId,
       redirectUri: cleanRedirect,
       state: expectedState,
+      botScopes: resolvedBotScopes,
+      userScopes: resolvedUserScopes,
     });
 
     const now = Date.now();
     session = {
       status: 'waiting',
+      authKind: cleanAuthKind,
       subscriptionId: cleanSubId,
+      teamId: slackTeamId(teamId),
       appId: String(appId || '').trim(),
       botName: String(botName || 'Control').trim(),
       label: String(label || '').trim(),
@@ -583,6 +679,9 @@ export function createSlackOAuthSessionManager({ onAuthorized } = {}) {
       accountRecordId: cleanExistingId,
       accountName: '',
       workspaceName: '',
+      installerUserId: '',
+      userId: '',
+      displayName: '',
       expiresAt: now + timeoutMs,
       updatedAt: now,
     };
