@@ -26,8 +26,10 @@ import {
 } from '../src/shared/github-sync.mjs';
 import {
   GITHUB_IDENTITY_MISMATCH_KV,
+  detectGithubIdentityMismatchesForRepo,
   hasAnyScopedGithubBinding,
 } from '../src/shared/identity-audit.mjs';
+import { initFactoryRepository, syncFactoryLabels } from '../src/shared/factory-init.mjs';
 import { claimAndVerifyLeaseWithReadback } from '../src/shared/lease-claim.mjs';
 import {
   opApplyPreset,
@@ -1177,6 +1179,262 @@ process.stdout.write('STDIN:' + input);
     });
     assert.equal(execStdinStdout, 'STDIN:hello from pipe');
   } finally {
+    env.cleanup();
+  }
+});
+
+test('PR #114 closures: syncFactoryLabels/initFactoryRepository code passthrough, EPIPE-safe stdin passthrough, and stage:judge external review scoping', async () => {
+  const env = makeTempEnv('gtd-gh-pr114-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  try {
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+    const nowMs = Date.parse('2026-12-22T01:00:00Z');
+    const seeded = seedTwoAccountSetup(env, { bindRepo: true });
+    const cfg = await seeded.initCfg();
+    saveConfig(cfg, env.cfgPath);
+
+    // 1. Item 5: syncFactoryLabels preserves err.code on results[idx], and initFactoryRepository rethrows with err.code
+    const authFailExec = async () => {
+      const err = new Error('GitHub account "ghacct:repo" authentication failed (401)');
+      err.code = 'github_account_auth_failed';
+      throw err;
+    };
+    const labelRes = await syncFactoryLabels('acme/app', {
+      labels: [{ name: 'stage:work', color: '10B981', description: 'work' }],
+      execFn: authFailExec,
+    });
+    assert.equal(labelRes.failedCount, 1);
+    assert.equal(labelRes.results[0].code, 'github_account_auth_failed');
+
+    await assert.rejects(
+      () =>
+        initFactoryRepository(cfg, {
+          repo: 'acme/app',
+          localPath: env.dir,
+          syncLabels: true,
+          writeScaffold: false,
+          applySubscriptions: false,
+          configPath: env.cfgPath,
+          execFn: authFailExec,
+        }),
+      (err) => err?.code === 'github_account_auth_failed'
+    );
+
+    // 2. Item 6: execWithStdinPassthrough handles EPIPE cleanly when child exits early without draining stdin
+    const fakeBinDir = path.join(env.dir, 'bin-epipe');
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    writeExecutableScript(
+      path.join(fakeBinDir, 'gh'),
+      `#!/bin/sh
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+  printf '{"login":"worker-bot"}\\n'
+  exit 0
+fi
+printf 'early-exit\\n'
+exit 0
+`
+    );
+    const largeInput = 'x'.repeat(512 * 1024);
+    const epipeStdout = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [CLI_ENTRY, 'github', 'exec', '--account', 'ghacct:worker', '--', 'gh', 'issue', 'view', '1'],
+        {
+          env: {
+            ...process.env,
+            GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+            GITHUB_TASK_DISPATCH_GH_BIN: path.join(fakeBinDir, 'gh'),
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }
+      );
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c.toString('utf8')));
+      child.stderr.on('data', (c) => (err += c.toString('utf8')));
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) resolve(out);
+        else reject(new Error(`exit=${code}: ${err}`));
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(largeInput);
+    });
+    assert.equal(epipeStdout.trim(), 'early-exit');
+
+    // 3. Item 7: stage:judge external maintainer ordinary PR Reviews do NOT false-trigger stage:blocked,
+    //    while signed / verdict / wake / dispatch-matched reviews by wrong author ARE strictly blocked
+    const pr40 = makeItem({
+      number: 40,
+      kind: 'pr',
+      is_pr: 1,
+      title: 'External maintainer review should not block',
+      body: 'Standalone PR',
+      author_login: 'external-contributor',
+      labels: ['stage:judge'],
+      stage: 'stage:judge',
+      html_url: 'https://github.com/acme/app/pull/40',
+    });
+    env.db.upsertRepoItem(pr40, nowMs);
+
+    // Record a Judge dispatch on PR #40 with session/delivery identifiers
+    const judgeEventKey = 'rule:sub:acme__app:judge:acme/app#40:e1';
+    env.db.claimDispatchEvent({
+      eventKey: judgeEventKey,
+      subscriptionId: 'sub:acme__app:judge',
+      repo: 'acme/app',
+      number: 40,
+      unit: 'Judge',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 30_000,
+    });
+    env.db.updateDispatchStatus(
+      judgeEventKey,
+      'sent',
+      {
+        targetConversationId: 'conv-judge-session-40',
+        deliveryId: 'deliv-judge-40',
+      },
+      nowMs - 30_000
+    );
+
+    // Ordinary external maintainer reviews + inbound wake:judge comment -> ZERO mismatches!
+    env.db.upsertRepoEvents('acme/app', 40, [
+      {
+        event_uid: 'review:4001',
+        event_type: 'review',
+        author_login: 'external-maintainer',
+        review_state: 'COMMENTED',
+        body: 'Looks clean overall, one small naming question.',
+        created_at_iso: '2026-12-22T01:00:10Z',
+        created_at_ms: nowMs + 10_000,
+      },
+      {
+        event_uid: 'review:4002',
+        event_type: 'review',
+        author_login: 'another-reviewer',
+        review_state: 'APPROVED',
+        body: '',
+        created_at_iso: '2026-12-22T01:00:15Z',
+        created_at_ms: nowMs + 15_000,
+      },
+      {
+        event_uid: 'comment:4003',
+        event_type: 'comment',
+        author_login: 'worker-bot',
+        body: '<!-- wake:judge:ready -->\nReady for Judge review.',
+        created_at_iso: '2026-12-22T01:00:20Z',
+        created_at_ms: nowMs + 20_000,
+      },
+      // Valid Judge review by expected judge-bot
+      {
+        event_uid: 'review:4004',
+        event_type: 'review',
+        author_login: 'judge-bot',
+        review_state: 'APPROVED',
+        body: '【Judge】审核结论：PASS',
+        created_at_iso: '2026-12-22T01:00:25Z',
+        created_at_ms: nowMs + 25_000,
+      },
+    ]);
+
+    const cleanMismatches = detectGithubIdentityMismatchesForRepo(env.db, cfg, cfg.repos[0], {
+      allRepoItems: [pr40],
+    });
+    assert.deepEqual(cleanMismatches, []);
+
+    // Now test strict blocking when review/comment has factory signature or matches dispatch session/target under wrong author
+    const pr41 = makeItem({
+      number: 41,
+      kind: 'pr',
+      is_pr: 1,
+      title: 'Signed or dispatch-matched wrong-author reviews must block',
+      body: 'Standalone PR',
+      author_login: 'external-contributor',
+      labels: ['stage:judge'],
+      stage: 'stage:judge',
+      html_url: 'https://github.com/acme/app/pull/41',
+    });
+    env.db.upsertRepoItem(pr41, nowMs);
+    const judgeEventKey41 = 'rule:sub:acme__app:judge:acme/app#41:e1';
+    env.db.claimDispatchEvent({
+      eventKey: judgeEventKey41,
+      subscriptionId: 'sub:acme__app:judge',
+      repo: 'acme/app',
+      number: 41,
+      unit: 'Judge',
+      slot: 'default',
+      routeMode: 'ephemeral',
+      ruleReason: 'stage_enter',
+      nowMs: nowMs - 20_000,
+    });
+    env.db.updateDispatchStatus(
+      judgeEventKey41,
+      'sent',
+      {
+        targetConversationId: 'conv-judge-session-41',
+        deliveryId: 'deliv-judge-41',
+      },
+      nowMs - 20_000
+    );
+
+    env.db.upsertRepoEvents('acme/app', 41, [
+      // Signed with 【Judge】 by wrong author
+      {
+        event_uid: 'review:4101',
+        event_type: 'review',
+        author_login: 'worker-bot',
+        review_state: 'APPROVED',
+        body: '【Judge】LGTM',
+        created_at_iso: '2026-12-22T01:00:10Z',
+        created_at_ms: nowMs + 10_000,
+      },
+      // Verdict marker without 【Judge】 by wrong author
+      {
+        event_uid: 'review:4102',
+        event_type: 'review',
+        author_login: 'worker-bot',
+        review_state: 'REQUEST_CHANGES',
+        body: '<!-- factory:verdict FAIL -->\nNeeds fixes',
+        created_at_iso: '2026-12-22T01:00:15Z',
+        created_at_ms: nowMs + 15_000,
+      },
+      // Downstream wake marker without 【Judge】 by wrong author
+      {
+        event_uid: 'review:4103',
+        event_type: 'review',
+        author_login: 'worker-bot',
+        review_state: 'COMMENTED',
+        body: '<!-- wake:worker:rework -->\nPlease add test',
+        created_at_iso: '2026-12-22T01:00:20Z',
+        created_at_ms: nowMs + 20_000,
+      },
+      // Unsigned review matching recorded dispatch session ID
+      {
+        event_uid: 'review:4104',
+        event_type: 'review',
+        author_login: 'worker-bot',
+        review_state: 'COMMENTED',
+        body: 'Session ref: conv-judge-session-41',
+        created_at_iso: '2026-12-22T01:00:25Z',
+        created_at_ms: nowMs + 25_000,
+      },
+    ]);
+
+    const strictMismatches = detectGithubIdentityMismatchesForRepo(env.db, cfg, cfg.repos[0], {
+      allRepoItems: [pr41],
+    });
+    assert.equal(strictMismatches.length, 4);
+    assert.deepEqual(
+      strictMismatches.map((m) => m.entityUid).sort(),
+      ['review:4101', 'review:4102', 'review:4103', 'review:4104']
+    );
+    assert.ok(strictMismatches.every((m) => m.actionType === 'judge_review' && m.actualLogin === 'worker-bot'));
+  } finally {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
     env.cleanup();
   }
 });

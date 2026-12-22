@@ -25,6 +25,7 @@ import type {
 import {
   buildTaskGithubUrl,
   filterMismatchesForRole,
+  filterMismatchesForTask,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
@@ -884,6 +885,7 @@ export function RoleStationsView({
         assignees={itemAssignees}
         territoryMatched={territory.matched}
         territoryUnits={territory.matchedUnits}
+        identityMismatches={filterMismatchesForTask(repoMismatchList, pt.number)}
         onInspect={() => inspectByNumber(pt.number)}
         onOpenExternalUrl={onOpenExternalUrl}
       />
@@ -1227,6 +1229,7 @@ export function RoleStationsView({
                   assignees={t.assignees}
                   territoryMatched={territory.matched}
                   territoryUnits={territory.matchedUnits}
+                  identityMismatches={filterMismatchesForTask(repoMismatchList, t.number)}
                   compact
                   onInspect={() => onInspectTask(t)}
                   onOpenExternalUrl={onOpenExternalUrl}
