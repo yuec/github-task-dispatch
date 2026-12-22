@@ -715,8 +715,10 @@ export function createSidecarRunner({
         nextDelayMs = getGithubDelayMs(cfg);
         await refreshHostDeliveries(db, activeHostAdapter, nowFn()).catch(() => {});
         let conversationsSnapshot = Array.isArray(localConversations) ? localConversations : null;
+        let conversationsFetched = Array.isArray(localConversations);
         if (!conversationsSnapshot) {
           if (typeof listLocalConversationsFn === 'function') {
+            conversationsFetched = true;
             try {
               const convRes = await listLocalConversationsFn({ fetchFn, pageSize: 100 });
               conversationsSnapshot = Array.isArray(convRes)
@@ -733,6 +735,7 @@ export function createSidecarRunner({
             activeHostAdapter?.capabilities?.livenessProbe === 'api' &&
             typeof activeHostAdapter.listSessions === 'function'
           ) {
+            conversationsFetched = true;
             try {
               const sessionRes = await activeHostAdapter.listSessions({
                 background: true,
@@ -760,6 +763,9 @@ export function createSidecarRunner({
           execFn,
           notifyFn,
           localConversations: conversationsSnapshot || [],
+          localConversationsFetched: conversationsFetched,
+          hostAdapter: activeHostAdapter,
+          configPath: effectiveConfigPath,
           ...(livenessGraceMs !== undefined ? { livenessGraceMs } : {}),
         });
         for (const repoCfg of cfg?.repos || []) {

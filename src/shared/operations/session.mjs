@@ -388,7 +388,7 @@ export async function resolveHostProjectId({
 export async function persistRepoHostProjectId(
   repoSlug,
   projectId,
-  { configPath = '' } = {}
+  { configPath = '', onlyIfEmpty = false } = {}
 ) {
   const slug = normalizeRepoSlug(repoSlug);
   const cleanProjectId = String(projectId || '').trim();
@@ -401,6 +401,9 @@ export async function persistRepoHostProjectId(
       const currentCfg = loadConfig(targetConfigPath);
       const existingRepo = (currentCfg.repos || []).find((r) => r.repo === slug);
       if (!existingRepo || existingRepo.hostProjectId === cleanProjectId) {
+        return false;
+      }
+      if (onlyIfEmpty && String(existingRepo.hostProjectId || '').trim()) {
         return false;
       }
       const { config: nextCfg } = upsertRepo(currentCfg, {
@@ -421,6 +424,7 @@ export async function opBindConversation(
     subscriptionId,
     memberId = '',
     conversationId = '',
+    projectId = '',
     windowMode = '',
     model,
     fallbackModels,
@@ -441,9 +445,11 @@ export async function opBindConversation(
       `Could not detect conversationId from host environment (${listConversationEnvCandidates().join(' / ')}); pass --conversation explicitly or use --mode ephemeral.`
     );
   }
+  const explicitProjectId = String(projectId || '').trim();
   const detectedProjectId =
     mode !== 'ephemeral' && convId
-      ? await resolveHostProjectId({ hostAdapter, host: cleanHost, conversationId: convId, env })
+      ? explicitProjectId ||
+        (await resolveHostProjectId({ hostAdapter, host: cleanHost, conversationId: convId, env }))
       : '';
   const targetConfigPath = configPath || getConfigPath();
   const res = await withConfigLock(
@@ -456,13 +462,17 @@ export async function opBindConversation(
         windowMode: mode,
         model,
         fallbackModels,
-        ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
       });
       saveConfig(bound.config, targetConfigPath);
       return bound;
     },
     { configPath: targetConfigPath }
   );
+  if (mode !== 'ephemeral' && convId && detectedProjectId) {
+    await persistRepoHostProjectId(res.subscription.repo, detectedProjectId, {
+      configPath: targetConfigPath,
+    });
+  }
   const nowMs = Date.now();
   db.setKv(
     'last_bind_event',
@@ -539,6 +549,7 @@ export async function opBindConversation(
     windowMode: mode || res.member?.windowMode || res.subscription.routeMode,
     conversationId: convId,
     ...(cleanHost ? { host: cleanHost } : {}),
+    ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
     displaced: res.displaced || [],
   };
 }
@@ -547,6 +558,7 @@ export async function opIdentifyWindow(
   db,
   {
     conversationId = '',
+    projectId = '',
     nonce = '',
     workspacePath = '',
     hostPaths = [],
@@ -621,6 +633,7 @@ export async function opIdentifyWindow(
       { nowMs: now }
     );
   }
+  const explicitProjectId = String(projectId || '').trim();
   const targetConfigPath = configPath || getConfigPath();
   let detectedProjectId = '';
   if (fs.existsSync(targetConfigPath)) {
@@ -629,12 +642,14 @@ export async function opIdentifyWindow(
       workspaceContext: effectiveWs,
     });
     if (targetRepo) {
-      detectedProjectId = await resolveHostProjectId({
-        hostAdapter,
-        host: cleanHost,
-        conversationId: convId,
-        env,
-      });
+      detectedProjectId =
+        explicitProjectId ||
+        (await resolveHostProjectId({
+          hostAdapter,
+          host: cleanHost,
+          conversationId: convId,
+          env,
+        }));
       if (detectedProjectId) {
         await persistRepoHostProjectId(targetRepo, detectedProjectId, {
           configPath: targetConfigPath,

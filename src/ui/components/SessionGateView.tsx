@@ -1,4 +1,5 @@
-import { AlertCircle, FolderGit2, Radar, ShieldCheck } from 'lucide-react';
+import { AlertCircle, FolderGit2, Radar, RefreshCw, ShieldCheck } from 'lucide-react';
+import { cn } from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
@@ -7,16 +8,22 @@ import { Spinner } from '@/components/ui/spinner';
 interface SessionGateViewProps {
   mode: 'needs_identify' | 'global_isolated';
   identifying?: boolean;
+  canRecheck?: boolean;
+  rechecking?: boolean;
   errorMsg?: string;
   onIdentify?: () => void;
+  onRecheck?: () => void;
   onCancelIdentify?: () => void;
 }
 
 export function SessionGateView({
   mode,
   identifying = false,
+  canRecheck = false,
+  rechecking = false,
   errorMsg = '',
   onIdentify,
+  onRecheck,
   onCancelIdentify,
 }: SessionGateViewProps) {
   if (mode === 'global_isolated') {
@@ -54,6 +61,31 @@ export function SessionGateView({
               {onCancelIdentify && (
                 <Button type="button" size="sm" variant="ghost" onClick={onCancelIdentify}>
                   取消
+                </Button>
+              )}
+            </div>
+          ) : canRecheck ? (
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                onClick={onIdentify}
+                className="gap-1.5"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                <span>识别当前对话</span>
+              </Button>
+              {onRecheck && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={rechecking}
+                  onClick={onRecheck}
+                  className="gap-1.5"
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', rechecking && 'animate-spin')} />
+                  <span>{rechecking ? '检查中...' : '重新检查状态'}</span>
                 </Button>
               )}
             </div>
