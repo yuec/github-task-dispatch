@@ -121,6 +121,8 @@ test('isAllowedSlackAvatarUrl permits Slack CDN hosts and blocks unsafe URLs', (
   assert.equal(isAllowedSlackAvatarUrl('https://127.0.0.1/avatar.png'), false);
   assert.equal(isAllowedSlackAvatarUrl('https://169.254.169.254/latest/meta-data/'), false);
   assert.equal(isAllowedSlackAvatarUrl('https://evil.example.com/avatar.png'), false);
+  assert.equal(isAllowedSlackAvatarUrl('https://i0.wp.com/evil.png'), false);
+  assert.equal(isAllowedSlackAvatarUrl('https://i0.wp.com/a.slack-edge.com/df10d/ava.png'), false);
   assert.equal(isAllowedSlackAvatarUrl('javascript:alert(1)'), false);
   assert.equal(isAllowedSlackAvatarUrl(`data:image/png;base64,${SAMPLE_PNG_BASE64}`), false);
   assert.equal(isAllowedSlackAvatarUrl(''), false);
@@ -229,6 +231,136 @@ test('fetchSlackAvatarDataUrl caches PNG on disk (0o600), hits cache, and enforc
     });
     assert.ok(!blocked);
     assert.equal(touchedEvil, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('fetchSlackAvatarDataUrl unwraps Gravatar 302 through WordPress Photon safely without widening allowlist', async () => {
+  const env = makeTempEnv('gtd-avatar-gravatar-');
+  try {
+    // 1. Gravatar with d= fallback URL redirecting 302 -> i0.wp.com unwraps to d= direct URL and caches (0o600).
+    const fallbackDirectUrl = 'https://a.slack-edge.com/df10d/img/avatars/ava_0001-72.png';
+    const gravatarWithD = `https://secure.gravatar.com/avatar/mockuserhash?s=72&d=${encodeURIComponent(fallbackDirectUrl)}`;
+    const visitedWithD = [];
+    const dataUrlWithD = await fetchSlackAvatarDataUrl(gravatarWithD, {
+      dataDir: env.dir,
+      fetchFn: async (target) => {
+        const u = String(target);
+        visitedWithD.push(u);
+        if (u === gravatarWithD) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://i0.wp.com/a.slack-edge.com/df10d/img/avatars/ava_0001-72.png?ssl=1' },
+          });
+        }
+        if (u === fallbackDirectUrl) {
+          return new Response(SAMPLE_PNG_BUFFER, {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          });
+        }
+        throw new Error(`Unexpected fetch target: ${u}`);
+      },
+    });
+    assert.match(String(dataUrlWithD || ''), /^data:image\/png;base64,/);
+    assert.deepEqual(visitedWithD, [gravatarWithD, fallbackDirectUrl]);
+    assert.equal(readCachedAvatarDataUrl(gravatarWithD, { dataDir: env.dir }), dataUrlWithD);
+
+    const cacheDir = getAvatarCacheDir(env.dir);
+    const cachedFiles = fs.readdirSync(cacheDir).filter((f) => !f.startsWith('tmp'));
+    assert.equal(cachedFiles.length, 1);
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(path.join(cacheDir, cachedFiles[0])).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+
+    // 2. Gravatar without d= param redirecting 302 -> i[0-3].wp.com/<slack-edge-host>/<path> unwraps to https://<host>/<path>.
+    const gravatarNoD = 'https://secure.gravatar.com/avatar/nodparamhash?s=72';
+    const expectedDirectNoD = 'https://a.slack-edge.com/df10d/img/avatars/ava_0002-72.png?ssl=1';
+    const visitedNoD = [];
+    const dataUrlNoD = await fetchSlackAvatarDataUrl(gravatarNoD, {
+      dataDir: env.dir,
+      fetchFn: async (target) => {
+        const u = String(target);
+        visitedNoD.push(u);
+        if (u === gravatarNoD) {
+          return new Response(null, {
+            status: 302,
+            headers: { location: 'https://i2.wp.com/a.slack-edge.com/df10d/img/avatars/ava_0002-72.png?ssl=1' },
+          });
+        }
+        if (u === expectedDirectNoD) {
+          return new Response(SAMPLE_PNG_BUFFER, {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          });
+        }
+        throw new Error(`Unexpected fetch target: ${u}`);
+      },
+    });
+    assert.match(String(dataUrlNoD || ''), /^data:image\/png;base64,/);
+    assert.deepEqual(visitedNoD, [gravatarNoD, expectedDirectNoD]);
+
+    // 3. Direct custom Gravatar returning 200 image/* keeps working without redirects.
+    const customGravatar = 'https://secure.gravatar.com/avatar/customhash?s=72&d=identicon';
+    const customRes = await fetchSlackAvatarDataUrl(customGravatar, {
+      dataDir: env.dir,
+      fetchFn: async (target) => {
+        assert.equal(String(target), customGravatar);
+        return new Response(SAMPLE_PNG_BUFFER, {
+          status: 200,
+          headers: { 'content-type': 'image/png' },
+        });
+      },
+    });
+    assert.match(String(customRes || ''), /^data:image\/png;base64,/);
+
+    // 4. Reject i0.wp.com/evil.example.com/... and d=https://evil.example.com/... and internal IPs.
+    const blockedCases = [
+      {
+        url: 'https://secure.gravatar.com/avatar/evil1?s=72',
+        location: 'https://i0.wp.com/evil.example.com/steal.png',
+      },
+      {
+        url: `https://secure.gravatar.com/avatar/evil2?s=72&d=${encodeURIComponent('https://evil.example.com/steal.png')}`,
+        location: 'https://i0.wp.com/evil.example.com/steal.png',
+      },
+      {
+        url: `https://secure.gravatar.com/avatar/evil3?s=72&d=${encodeURIComponent('https://evil.example.com/steal.png')}`,
+        location: 'https://evil.example.com/steal.png',
+      },
+      {
+        url: 'https://secure.gravatar.com/avatar/evil4?s=72',
+        location: 'https://i0.wp.com/169.254.169.254/latest/meta-data/',
+      },
+      {
+        url: 'https://secure.gravatar.com/avatar/evil5?s=72',
+        location: 'https://i0.wp.com/a.slack-edge.com@evil.example.com/steal.png',
+      },
+      {
+        url: 'https://avatars.slack-edge.com/2026-01-01/non_gravatar_photon.png',
+        location: 'https://i0.wp.com/a.slack-edge.com/df10d/ava.png',
+      },
+    ];
+    for (const c of blockedCases) {
+      let extraFetch = false;
+      const res = await fetchSlackAvatarDataUrl(c.url, {
+        dataDir: env.dir,
+        fetchFn: async (target) => {
+          if (String(target) === c.url) {
+            return new Response(null, { status: 302, headers: { location: c.location } });
+          }
+          extraFetch = true;
+          return new Response(SAMPLE_PNG_BUFFER, {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          });
+        },
+      });
+      assert.equal(res, '', `Expected blocked result for ${c.url} -> ${c.location}`);
+      assert.equal(extraFetch, false, `Must not fetch disallowed redirect target for ${c.location}`);
+    }
   } finally {
     env.cleanup();
   }
