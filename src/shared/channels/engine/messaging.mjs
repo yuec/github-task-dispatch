@@ -39,6 +39,35 @@ function assertSubscriptionRepoMatches(sub, explicitRepo) {
   return normalizedSub || normalizedExplicit;
 }
 
+export const MAX_QUICK_REPLIES = 4;
+export const MAX_QUICK_REPLY_LENGTH = 60;
+
+/**
+ * Normalize structured quick-reply options (trim, single-line, <= 60 chars, dedupe, max 4).
+ */
+export function normalizeQuickReplies(
+  options,
+  { maxCount = MAX_QUICK_REPLIES, maxLength = MAX_QUICK_REPLY_LENGTH } = {}
+) {
+  if (!Array.isArray(options) || options.length === 0) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of options) {
+    const clean = String(item ?? '')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) continue;
+    const chars = Array.from(clean);
+    const clipped = (chars.length > maxLength ? chars.slice(0, maxLength).join('') : clean).trim();
+    if (!clipped || seen.has(clipped)) continue;
+    seen.add(clipped);
+    out.push(clipped);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
 /**
  * Send a message (and optional files) to a Control channel or task-anchored thread.
  */
@@ -58,6 +87,7 @@ export async function sendControlChannelMessage(
     threadFromAnchor = false,
     files = [],
     filePaths = [],
+    options = [],
     pollDelaysMs,
     allowLocalTestServer = false,
     allowedHosts = [],
@@ -131,6 +161,7 @@ export async function sendControlChannelMessage(
 
   const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
   const isUiHumanSend = String(source || 'agent_sent') === 'ui_sent';
+  const quickReplies = isUiHumanSend ? [] : normalizeQuickReplies(options);
   let userAuth = null;
   if (isUiHumanSend && provider.id === 'slack') {
     const teamId = slackTeamId(account?.workspaceId || secret?.teamId || '');
@@ -167,6 +198,7 @@ export async function sendControlChannelMessage(
             anchoredThreadId: effectiveThreadId,
           }
         : {}),
+      ...(quickReplies.length > 0 ? { quickReplies } : {}),
       text: cleanText,
     };
   }
@@ -256,6 +288,7 @@ export async function sendControlChannelMessage(
           source: String(source || 'agent_sent'),
           ...(isUiHumanSend ? { pendingEcho: true } : {}),
           ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
+          ...(quickReplies.length > 0 ? { quickReplies } : {}),
         },
       },
     ]);
@@ -350,6 +383,7 @@ export async function sendControlChannelMessage(
     messageId: sent.messageId || '',
     threadId: resolvedThreadId,
     attachments: resolvedAttachments,
+    ...(quickReplies.length > 0 ? { quickReplies } : {}),
     ...(num > 0
       ? {
           repo: resolvedRepo,

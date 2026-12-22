@@ -52,6 +52,8 @@ export {
   sendControlChannelMessage,
 } from './channel-engine.mjs';
 
+export { normalizeQuickReplies } from './engine/messaging.mjs';
+
 export {
   isControlChannelPrompt,
   parseControlChannelRef,

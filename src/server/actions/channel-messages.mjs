@@ -11,6 +11,7 @@ import {
   isChannelScopedSlackError,
   isSlackAccountUnhealthy,
   lacksFileWriteScope,
+  normalizeQuickReplies,
   readCachedAvatarDataUrl,
   readControlChannelAttachment,
   readControlChannelHistory,
@@ -248,6 +249,11 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         const isSelfBot = rowSelfFlag(row);
         const rawAvatar = resolveSenderRawAvatarUrl(row, isSelfBot);
         const senderAvatarDataUrl = (rawAvatar && avatarDataByUrl.get(rawAvatar)) || '';
+        const quickReplies =
+          row.is_bot && Array.isArray(row.raw?.quickReplies)
+            ? normalizeQuickReplies(row.raw.quickReplies.map((opt) => safeChannelText(opt)))
+            : [];
+        const source = String(row.raw?.source || '').trim();
 
         return {
           subscription_id: row.subscription_id,
@@ -271,6 +277,8 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           inboxId: inboxItem ? Number(inboxItem.id) : null,
           inboxError: inboxItem?.last_error || '',
           attachments,
+          ...(quickReplies.length > 0 ? { quickReplies } : {}),
+          ...(source ? { source } : {}),
         };
       });
 

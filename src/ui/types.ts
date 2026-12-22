@@ -505,6 +505,12 @@ export interface ChannelMessageItem {
   inboxId: number | null;
   inboxError: string;
   attachments: ChannelAttachmentItem[];
+  quickReplies?: string[];
+  source?: string;
+  raw?: {
+    source?: string;
+    quickReplies?: string[];
+  };
 }
 
 export interface ChannelUserItem {

@@ -41,6 +41,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
 import { ChannelComposer } from './ChannelComposer';
 import { ChannelMessageRow } from './ChannelMessageRow';
+import { deriveThreadQuickReplies } from './quick-replies';
 
 export interface ChannelThreadTaskContext {
   repo?: string;
@@ -273,17 +274,10 @@ export function ChannelThreadSheet({
       : '';
   const isHumanGateContext =
     taskContext?.category === 'approval' || taskContext?.stage === 'stage:human-gate';
-  const isBlockedContext =
-    taskContext?.category === 'blocked' || taskContext?.stage === 'stage:blocked';
-  const quickReplies = React.useMemo(() => {
-    if (isHumanGateContext) {
-      return ['同意推进', '暂缓，补充说明：', '打回返工：'];
-    }
-    if (isBlockedContext) {
-      return ['已解除阻塞，继续推进', '暂缓，补充说明：', '打回返工：'];
-    }
-    return [];
-  }, [isHumanGateContext, isBlockedContext]);
+  const quickReplies = React.useMemo(
+    () => deriveThreadQuickReplies({ messages, taskContext }),
+    [messages, taskContext]
+  );
 
   const handleOpenActivityFromThread = onOpenActivity
     ? () => {
@@ -513,7 +507,8 @@ export function ChannelThreadSheet({
                     type="button"
                     size="xs"
                     variant="outline"
-                    className="h-6 px-2 text-[11px]"
+                    title={phrase}
+                    className="h-6 max-w-full truncate px-2 text-[11px]"
                     onClick={() =>
                       setPrefill((prev) => ({ text: phrase, token: prev.token + 1 }))
                     }

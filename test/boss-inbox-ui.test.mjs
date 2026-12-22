@@ -1452,28 +1452,28 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       assert.ok(threadText.includes('需人工审批'), 'Should show task context status bar');
       assert.ok(threadText.includes('查看详情'), 'Should show 查看详情 button in task context bar');
 
-      // Click quick reply chip '同意推进' -> fills textarea ONLY, does NOT send
+      // Click quick reply chip '按当前建议推进' -> fills textarea ONLY, does NOT send
       const approveChip = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '同意推进'
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '按当前建议推进'
       )[0];
-      assert.ok(approveChip, 'Quick reply chip 同意推进 should render');
+      assert.ok(approveChip, 'Quick reply chip 按当前建议推进 should render');
       mounted.clickElement(approveChip);
       assert.equal(sendMessageCalls.length, 0, 'Clicking quick reply chip must NOT auto-send message');
 
       const composerTextarea = mounted.findAll((el) => el.tag === 'textarea')[0];
       assert.ok(composerTextarea);
-      assert.equal(composerTextarea.props?.value, '同意推进', 'Quick reply chip should fill ChannelComposer textarea');
+      assert.equal(composerTextarea.props?.value, '按当前建议推进', 'Quick reply chip should fill ChannelComposer textarea');
 
       // Clicking a second chip after user edits draft preserves user draft
       mounted.changeValue(composerTextarea, '补充上下文：已核对测试结果');
       const holdChip = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '暂缓，补充说明：'
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '补充说明：'
       )[0];
       assert.ok(holdChip);
       mounted.clickElement(holdChip);
       assert.equal(
         mounted.findAll((el) => el.tag === 'textarea')[0].props?.value,
-        '补充上下文：已核对测试结果\n暂缓，补充说明：',
+        '补充上下文：已核对测试结果\n补充说明：',
         'Quick reply chip must preserve edited user draft'
       );
       assert.equal(sendMessageCalls.length, 0, 'Quick reply chip must never auto-send');
