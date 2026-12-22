@@ -492,6 +492,17 @@ test('codexAdapter starts one stdio CLI, preserves policies, filters notificatio
   assert.equal(cli.requests('thread/start').at(-1).params.model, undefined);
   assert.equal(cli.requests('turn/start').at(-1).params.model, undefined);
 
+  const viaRepoPath = await codexAdapter.createSession({
+    title: 'RepoPath contract',
+    prompt,
+    repoPath: '/tmp/acme-repopath',
+    projectId: 'proj-ignored-by-codex',
+    env,
+  });
+  assert.equal(viaRepoPath.sessionId, cli.id);
+  assert.equal(await viaRepoPath.completion, 'sent');
+  assert.deepEqual(cli.requests('thread/start').at(-1).params, { cwd: '/tmp/acme-repopath' });
+
   cli.configure({ mode: 'approval', delay: 30 });
   const sent = await codexAdapter.sendMessage({ conversationId: resumeId, prompt, model: 'gpt-6.2-sol', env });
   assert.equal(sent.stderr, '');

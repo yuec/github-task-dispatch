@@ -263,6 +263,7 @@ export function normalizeRepoConfig(raw = {}) {
       ? { strictPriorityBarrier: raw.strictPriorityBarrier }
       : {}),
     githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
+    hostProjectId: String(raw.hostProjectId || '').trim(),
     githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
@@ -861,7 +862,15 @@ export function removeSubscription(cfg, subscriptionId) {
 
 export function bindConversation(
   cfg,
-  { subscriptionId, memberId = '', conversationId = '', windowMode = '', model, fallbackModels }
+  {
+    subscriptionId,
+    memberId = '',
+    conversationId = '',
+    windowMode = '',
+    model,
+    fallbackModels,
+    hostProjectId,
+  }
 ) {
   const next = normalizeConfig(cfg);
   const sub = next.subscriptions.find((s) => s.id === String(subscriptionId || '').trim());
@@ -874,6 +883,16 @@ export function bindConversation(
   if (targetMode !== 'ephemeral' && !cleanConvId) {
     throw new Error('Invalid conversationId');
   }
+
+  const cleanHostProjectId = String(hostProjectId || '').trim();
+  const applyBoundHostProjectId = () => {
+    if (targetMode !== 'ephemeral' && cleanConvId && cleanHostProjectId) {
+      const repoEntry = next.repos.find((r) => r.repo === sub.repo);
+      if (repoEntry) {
+        repoEntry.hostProjectId = cleanHostProjectId;
+      }
+    }
+  };
 
   const hasModel = model !== undefined && model !== null;
   const cleanModel = hasModel ? normalizeModelDeclaration(model, { allowEmpty: false }) : '';
@@ -935,6 +954,7 @@ export function bindConversation(
     }
     if (hasModel) member.model = cleanModel;
     if (hasFallbackModels) member.fallbackModels = cleanFallbackModels;
+    applyBoundHostProjectId();
     return { config: next, subscription: sub, member, displaced };
   }
 
@@ -974,6 +994,7 @@ export function bindConversation(
   }
   if (hasModel) sub.model = cleanModel;
   if (hasFallbackModels) sub.fallbackModels = cleanFallbackModels;
+  applyBoundHostProjectId();
   return { config: next, subscription: sub, member: null, displaced };
 }
 

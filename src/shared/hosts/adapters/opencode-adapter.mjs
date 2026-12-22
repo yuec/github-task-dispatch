@@ -428,7 +428,7 @@ export const opencodeAdapter = Object.freeze({
     prompt,
     model = 'inherit',
     title = '',
-    cwd = '',
+    repoPath = '',
     env = process.env,
     execFn = null,
     timeoutMs = 30_000,
@@ -444,8 +444,8 @@ export const opencodeAdapter = Object.freeze({
     const modelRef = parseOpenCodeModelRef(model);
     if (modelRef) sessionPayload.model = modelRef;
 
-    const cleanCwd = String(cwd || '').trim();
-    if (cleanCwd) sessionPayload.location = { directory: cleanCwd };
+    const cleanRepoPath = String(repoPath || '').trim();
+    if (cleanRepoPath) sessionPayload.location = { directory: cleanRepoPath };
 
     let createRes;
     try {

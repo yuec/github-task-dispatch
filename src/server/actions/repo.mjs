@@ -27,6 +27,10 @@ import {
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
 import {
+  persistRepoHostProjectId,
+  resolveHostProjectId,
+} from '../../shared/operations/session.mjs';
+import {
   connectRepoSmart,
   importFactoryConfig,
   pickLocalDirectory,
@@ -65,7 +69,7 @@ function listRepoItemsForProjectSync(db, repoSlug, { includeClosed = false, maxC
   return [...openItems, ...closedItems];
 }
 
-export function registerRepoActions(registerUiAction, { stateRuntime }) {
+export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntime }) {
   registerUiAction(
     'ui_connect_repo',
     {
@@ -101,6 +105,14 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
         if (callerConvId) {
           setConversationRepoBinding(db, callerConvId, res.repo.repo);
+          const detectedProjectId = await resolveHostProjectId({
+            hostAdapter,
+            conversationId: callerConvId,
+            env: process.env,
+          });
+          if (detectedProjectId) {
+            await persistRepoHostProjectId(res.repo.repo, detectedProjectId);
+          }
         }
       }
       const latestCfg = loadConfig();
@@ -292,9 +304,18 @@ export function registerRepoActions(registerUiAction, { stateRuntime }) {
         throw new Error('No conversationId available to bind repository');
       }
       setConversationRepoBinding(db, convId, canonicalSlug);
+      const detectedProjectId = await resolveHostProjectId({
+        hostAdapter,
+        conversationId: convId,
+        env: process.env,
+      });
+      const updatedProjectId = detectedProjectId
+        ? await persistRepoHostProjectId(canonicalSlug, detectedProjectId)
+        : false;
+      const latestCfg = updatedProjectId ? loadConfig() : cfg;
       return jsonToolResponse({
         sessionRepo: canonicalSlug,
-        state: await stateRuntime.buildStateForCall(db, cfg, extra, {
+        state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
           currentConversationId: convId,
           sessionRepo: canonicalSlug,
           identifyNonce,

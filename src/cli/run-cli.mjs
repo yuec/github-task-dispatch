@@ -172,6 +172,7 @@ const BOOLEAN_FLAGS = new Set([
   'token-stdin',
   'unbind',
   'clear-github-account',
+  'clear-project-id',
   'all',
   'sync',
   'force',
@@ -257,8 +258,8 @@ const COMMAND_HELP = {
     'repo commands:',
     '  repo list [--repo <owner/repo>] [--workspace <path>]',
     '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
-    '  repo add --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account]',
-    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account]',
+    '  repo add --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
+    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
     '  repo remove --repo <owner/repo|id>',
   ].join('\n'),
   'factory': [
@@ -635,6 +636,8 @@ export async function runCli(
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
         host: getStrFlag(flags, 'host') || detectedEnv.host,
+        env,
+        configPath: targetConfigPath,
       });
       break;
     }
@@ -669,6 +672,8 @@ export async function runCli(
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
         host: getStrFlag(flags, 'host') || detectedEnv.host,
+        env,
+        configPath: targetConfigPath,
       });
       break;
     }
@@ -702,6 +707,11 @@ export async function runCli(
       if (explicitGhAcct !== undefined && clearGhAcct) {
         throw new Error('Cannot combine --github-account and --clear-github-account');
       }
+      const explicitProjectId = getStrFlag(flags, 'project-id', 'host-project-id');
+      const clearProjectId = Boolean(flags['clear-project-id']);
+      if (explicitProjectId !== undefined && clearProjectId) {
+        throw new Error('Cannot combine --project-id and --clear-project-id');
+      }
       data = stripConfig(
         opUpsertRepo(
           cfg,
@@ -722,6 +732,11 @@ export async function runCli(
               ? { githubAccountId: '' }
               : explicitGhAcct !== undefined
                 ? { githubAccountId: explicitGhAcct }
+                : {}),
+            ...(clearProjectId
+              ? { hostProjectId: '' }
+              : explicitProjectId !== undefined
+                ? { hostProjectId: explicitProjectId }
                 : {}),
           },
           { db, configPath: targetConfigPath }

@@ -419,13 +419,13 @@ test('opencodeAdapter parses provider/model[#variant], isolates dataDir, and kee
 test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract and reject unsafe or offline calls', async () => {
   const { opencodeAdapter } = await import('../src/shared/hosts/adapters/opencode-adapter.mjs');
 
-  // 3a. createSession with OPENCODE_SERVER_URL (trailing slash stripped), provider/model#variant, cwd, no wildcard permissions
+  // 3a. createSession with OPENCODE_SERVER_URL (trailing slash stripped), provider/model#variant, repoPath, no wildcard permissions
   const createCalls = [];
   const created = await opencodeAdapter.createSession({
     prompt: 'Implement phase 1',
     model: 'anthropic/claude-sonnet-4-5#high',
     title: '[Worker-A] acme/app#43',
-    cwd: '/tmp/acme-app',
+    repoPath: '/tmp/acme-app',
     env: { OPENCODE_SERVER_URL: 'http://127.0.0.1:4096/', GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli' },
     execFn: async (bin, args) => {
       createCalls.push({ bin, parsed: parseApiCall(args), args });
@@ -461,12 +461,13 @@ test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract 
   assert.equal(createCalls[1].parsed.apiPath, '/api/session/ses_0123456789abcdef0123456789/prompt');
   assert.deepEqual(createCalls[1].parsed.data, { text: 'Implement phase 1', delivery: 'queue' });
 
-  // 3b. Bare Antigravity aliases (inherit/pro/flash) are ignored on createSession
+  // 3b. Bare Antigravity aliases (inherit/pro/flash) are ignored on createSession, and legacy cwd is not used
   for (const alias of ['inherit', 'pro', 'flash']) {
     const aliasCalls = [];
     await opencodeAdapter.createSession({
       prompt: 'Alias check',
       model: alias,
+      cwd: '/tmp/should-be-ignored',
       env: { GTD_OPENCODE_SERVER_URL: 'http://127.0.0.1:4097', GITHUB_TASK_DISPATCH_OPENCODE_BIN: '/bin/opencode-cli' },
       execFn: async (_bin, args) => {
         aliasCalls.push(parseApiCall(args));
@@ -475,6 +476,7 @@ test('opencodeAdapter createSession and sendMessage follow OpenAPI CLI contract 
     });
     assert.equal(aliasCalls[0].server, 'http://127.0.0.1:4097');
     assert.equal(aliasCalls[0].data?.model, undefined, `Alias "${alias}" must not be sent as Model.Ref`);
+    assert.equal(aliasCalls[0].data?.location, undefined, 'createSession must only honor standard repoPath');
   }
 
   // 3c. Service discovery via `service status` when no server URL env is set (omits --server so opencode-cli uses its own service.json auth)

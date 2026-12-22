@@ -2316,3 +2316,182 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     assert.equal(txt.includes(middleDot), false, `${path.relative(PROJECT_ROOT, file)} must not contain U+00B7`);
   }
 });
+
+test('antigravityAdapter.createSession isolates parent env, injects target projectId, sets cwd, and handshake/CLI persist hostProjectId', async () => {
+  const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
+  const { bindConversation, loadConfig, saveConfig, upsertRepo } = await import('../src/shared/config.mjs');
+  const { opBindConversation, opIdentifyWindow, resolveHostProjectId } = await import('../src/shared/operations/session.mjs');
+  const { runCli } = await import('../src/cli/run-cli.mjs');
+
+  assert.equal(antigravityAdapter.detectProjectId({ ANTIGRAVITY_PROJECT_ID: '  proj-xyz  ' }), 'proj-xyz');
+  assert.equal(antigravityAdapter.detectProjectId({}), '');
+
+  const repoDir = makeTempDir('gtd-agy-repo-');
+  const prevParentProj = process.env.ANTIGRAVITY_PROJECT_ID;
+  const prevParentConv = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  process.env.ANTIGRAVITY_PROJECT_ID = 'proj-parent-should-not-leak';
+  process.env.ANTIGRAVITY_CONVERSATION_ID = 'conv-parent-should-not-leak';
+
+  try {
+    const parentEnvSnapshot = {
+      PATH: process.env.PATH || '',
+      ANTIGRAVITY_CONVERSATION_ID: 'conv-parent-1',
+      ANTIGRAVITY_ROOT_CONVERSATION_ID: 'conv-root-1',
+      ANTIGRAVITY_SOURCE_METADATA: '{"parent":"meta"}',
+      ANTIGRAVITY_TRAJECTORY_ID: 'traj-1',
+      ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-default',
+      CUSTOM_KEEP_VAR: 'keep-me',
+    };
+
+    const calls = [];
+    await antigravityAdapter.createSession({
+      prompt: 'Work on #116',
+      model: 'pro',
+      title: '[Worker-A] yuec/github-task-dispatch#116',
+      repoPath: repoDir,
+      projectId: 'proj-target-116',
+      env: parentEnvSnapshot,
+      execFn: async (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        return { stdout: JSON.stringify({ conversationId: 'conv-new-1' }), stderr: '' };
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].opts.cwd, repoDir);
+    assert.equal(calls[0].opts.env.ANTIGRAVITY_PROJECT_ID, 'proj-target-116');
+    assert.equal(calls[0].opts.env.CUSTOM_KEEP_VAR, 'keep-me');
+    for (const strippedKey of [
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'ANTIGRAVITY_ROOT_CONVERSATION_ID',
+      'ANTIGRAVITY_SOURCE_METADATA',
+      'ANTIGRAVITY_TRAJECTORY_ID',
+    ]) {
+      assert.equal(calls[0].opts.env[strippedKey], undefined, `${strippedKey} must be stripped`);
+    }
+    // Never mutate parent process.env or input env snapshot
+    assert.equal(process.env.ANTIGRAVITY_PROJECT_ID, 'proj-parent-should-not-leak');
+    assert.equal(process.env.ANTIGRAVITY_CONVERSATION_ID, 'conv-parent-should-not-leak');
+    assert.equal(parentEnvSnapshot.ANTIGRAVITY_PROJECT_ID, 'proj-sidecar-default');
+    assert.equal(parentEnvSnapshot.ANTIGRAVITY_CONVERSATION_ID, 'conv-parent-1');
+
+    // Without projectId, parent ANTIGRAVITY_PROJECT_ID must not pass through; non-existent repoPath omits cwd
+    await antigravityAdapter.createSession({
+      prompt: 'No project id',
+      repoPath: path.join(repoDir, 'does-not-exist'),
+      env: parentEnvSnapshot,
+      execFn: async (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        return { stdout: JSON.stringify({ conversationId: 'conv-new-2' }), stderr: '' };
+      },
+    });
+    assert.equal(calls[1].opts.cwd, undefined);
+    assert.equal(calls[1].opts.env.ANTIGRAVITY_PROJECT_ID, undefined);
+    assert.equal(calls[1].opts.env.ANTIGRAVITY_CONVERSATION_ID, undefined);
+
+    // Config & bindConversation & handshake/CLI persistence of hostProjectId
+    let cfg = normalizeConfig({
+      repos: [{ repo: 'acme/app', localPath: repoDir, hostProjectId: '  proj-initial  ', enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:acme__app:control',
+          repo: 'acme/app',
+          unit: 'Control',
+          role: 'control',
+          routeMode: 'per-role',
+        },
+      ],
+    });
+    assert.equal(cfg.repos[0].hostProjectId, 'proj-initial');
+
+    cfg = upsertRepo(cfg, { repo: 'acme/app', alias: 'app-renamed' }).config;
+    assert.equal(cfg.repos[0].hostProjectId, 'proj-initial');
+
+    const boundCfg = bindConversation(cfg, {
+      subscriptionId: 'sub:acme__app:control',
+      conversationId: 'conv-bind-1',
+      hostProjectId: 'proj-from-bind',
+    }).config;
+    assert.equal(boundCfg.repos[0].hostProjectId, 'proj-from-bind');
+
+    // resolveHostProjectId prefers listSessions() for matching conversationId over mismatched env projectId
+    const resolvedFromLs = await resolveHostProjectId({
+      hostAdapter: antigravityAdapter,
+      conversationId: 'conv-target-2',
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234',
+        ANTIGRAVITY_CSRF_TOKEN: 'tok',
+        ANTIGRAVITY_CONVERSATION_ID: 'conv-other',
+        ANTIGRAVITY_PROJECT_ID: 'proj-other',
+      },
+      fetchFn: async () => ({
+        ok: true,
+        json: async () => ({
+          conversations: [
+            { id: 'conv-other', metadata: { projectId: 'proj-other' } },
+            { id: 'conv-target-2', metadata: { projectId: 'proj-exact-from-ls' } },
+          ],
+        }),
+      }),
+    });
+    assert.equal(resolvedFromLs, 'proj-exact-from-ls');
+
+    // opBindConversation, opIdentifyWindow, and CLI repo upsert --project-id / --clear-project-id
+    const { db, dir: dataDir, cleanup } = createTempDb();
+    const { closeSharedDb } = await import('../src/shared/db.mjs');
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+    try {
+      const cfgPath = path.join(dataDir, 'config.json');
+      saveConfig(cfg, cfgPath);
+
+      await opBindConversation(db, cfg, {
+        subscriptionId: 'sub:acme__app:control',
+        conversationId: 'conv-cli-bind-1',
+        host: 'antigravity',
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-cli-bind-1', ANTIGRAVITY_PROJECT_ID: 'proj-env-bind-1' },
+        configPath: cfgPath,
+      });
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-bind-1');
+
+      const gitRepoDir = path.join(repoDir, 'git-ws');
+      fs.mkdirSync(gitRepoDir, { recursive: true });
+      execFileSync('git', ['init'], { cwd: gitRepoDir, stdio: 'ignore' });
+      execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/app.git'], {
+        cwd: gitRepoDir,
+        stdio: 'ignore',
+      });
+      await opIdentifyWindow(db, {
+        conversationId: 'conv-id-win-1',
+        workspacePath: gitRepoDir,
+        host: 'antigravity',
+        env: { ANTIGRAVITY_CONVERSATION_ID: 'conv-id-win-1', ANTIGRAVITY_PROJECT_ID: 'proj-env-identify-2' },
+        configPath: cfgPath,
+      });
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-env-identify-2');
+
+      await runCli(
+        ['repo', 'upsert', '--repo', 'acme/app', '--project-id', 'proj-cli-explicit-3'],
+        { configPath: cfgPath }
+      );
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, 'proj-cli-explicit-3');
+
+      await runCli(
+        ['repo', 'upsert', '--repo', 'acme/app', '--clear-project-id'],
+        { configPath: cfgPath }
+      );
+      assert.equal(loadConfig(cfgPath).repos[0].hostProjectId, '');
+    } finally {
+      closeSharedDb();
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+      cleanup();
+    }
+  } finally {
+    if (prevParentProj === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+    else process.env.ANTIGRAVITY_PROJECT_ID = prevParentProj;
+    if (prevParentConv === undefined) delete process.env.ANTIGRAVITY_CONVERSATION_ID;
+    else process.env.ANTIGRAVITY_CONVERSATION_ID = prevParentConv;
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

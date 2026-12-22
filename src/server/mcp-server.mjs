@@ -302,6 +302,8 @@ server.registerTool(
         workspacePath: args?.workspacePath || '',
         hostPaths,
         host: detectedHost,
+        hostAdapter,
+        env: process.env,
       });
       return jsonToolResponse(
         {
@@ -321,6 +323,8 @@ server.registerTool(
       workspacePath: args?.workspacePath || '',
       hostPaths,
       host: detectedHost,
+      hostAdapter,
+      env: process.env,
     });
     return jsonToolResponse(
       {
