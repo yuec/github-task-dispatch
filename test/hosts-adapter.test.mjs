@@ -2615,3 +2615,358 @@ test('antigravityAdapter.createSession isolates parent env, injects target proje
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test('workspace-hook, MCP explicit projectId without LS env, and Sidecar Tick exact hostProjectId backfill', async () => {
+  const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
+  const { executeWorkspaceHook } = await import('../scripts/workspace-hook.mjs');
+  const { loadConfig, saveConfig } = await import('../src/shared/config.mjs');
+  const { runTickOnce } = await import('../src/shared/orchestrator.mjs');
+  const { createSidecarRunner } = await import('../src/sidecar/daemon.mjs');
+  const { closeSharedDb } = await import('../src/shared/db.mjs');
+
+  const tmpRoot = makeTempDir('gtd-projid-e2e-');
+  const repoADir = path.join(tmpRoot, 'repo-a');
+  const repoBDir = path.join(tmpRoot, 'repo-b');
+  const repoCDir = path.join(tmpRoot, 'repo-c');
+  for (const [dir, slug] of [
+    [repoADir, 'acme/repo-a'],
+    [repoBDir, 'acme/repo-b'],
+    [repoCDir, 'acme/repo-c'],
+  ]) {
+    fs.mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${slug}.git`], {
+      cwd: dir,
+      stdio: 'ignore',
+    });
+  }
+
+  const { db, dir: dataDir, cleanup } = createTempDb();
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
+
+  try {
+    // 1. workspace-hook.mjs PreToolUse injects projectId for direct window_handshake and call_mcp_tool
+    const directPayloadRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-hook-p1',
+        projectId: 'proj-from-payload',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'mcp_github-task-dispatch_dispatch_window_handshake',
+          args: { action: 'identify', nonce: 'pane_p1' },
+        },
+      }),
+      fallbackCwd: repoADir,
+      db,
+      env: { ANTIGRAVITY_PROJECT_ID: 'proj-from-env-fallback' },
+    });
+    assert.deepEqual(directPayloadRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        conversationId: 'conv-hook-p1',
+        workspacePath: repoADir,
+        projectId: 'proj-from-payload',
+      },
+    });
+
+    const lazyEnvRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-hook-p2',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: 'github-task-dispatch_dispatch',
+            ToolName: 'window_handshake',
+            Arguments: { action: 'bind', subscriptionId: 'sub:acme__repo-a:control' },
+          },
+        },
+      }),
+      fallbackCwd: repoADir,
+      db,
+      env: { ANTIGRAVITY_PROJECT_ID: 'proj-from-env-fallback' },
+    });
+    assert.deepEqual(lazyEnvRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        Arguments: {
+          action: 'bind',
+          subscriptionId: 'sub:acme__repo-a:control',
+          conversationId: 'conv-hook-p2',
+          workspacePath: repoADir,
+          projectId: 'proj-from-env-fallback',
+        },
+      },
+    });
+
+    // open_task_dispatch must NOT receive projectId overwrite
+    const openToolRes = await executeWorkspaceHook({
+      rawStdin: JSON.stringify({
+        hookEventName: 'PreToolUse',
+        conversationId: 'conv-hook-p3',
+        projectId: 'proj-open-skip',
+        workspacePaths: [repoADir],
+        toolCall: {
+          name: 'mcp_github-task-dispatch_dispatch_open_task_dispatch',
+          args: {},
+        },
+      }),
+      fallbackCwd: repoADir,
+      db,
+      env: {},
+    });
+    assert.deepEqual(openToolRes.hookOutput, {
+      decision: 'allow',
+      overwrite: {
+        conversationId: 'conv-hook-p3',
+        workspacePath: repoADir,
+      },
+    });
+
+    // 2. MCP subprocess WITHOUT ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN / ANTIGRAVITY_PROJECT_ID
+    //    persists repo.hostProjectId when explicit projectId is passed to window_handshake
+    const cfgPath = path.join(dataDir, 'config.json');
+    saveConfig(
+      normalizeConfig({
+        dispatchEnabled: false,
+        repos: [
+          { repo: 'acme/repo-a', localPath: repoADir, enabled: true, hostProjectId: '' },
+          { repo: 'acme/repo-b', localPath: repoBDir, enabled: true, hostProjectId: '' },
+          { repo: 'acme/repo-c', localPath: repoCDir, enabled: true, hostProjectId: 'proj-c-existing' },
+        ],
+        subscriptions: [
+          {
+            id: 'sub:acme__repo-a:control',
+            repo: 'acme/repo-a',
+            unit: 'Control-A',
+            role: 'control',
+            routeMode: 'per-role',
+            conversationId: '',
+          },
+          {
+            id: 'sub:acme__repo-b:worker-pool',
+            repo: 'acme/repo-b',
+            unit: 'Worker',
+            role: 'worker',
+            routeMode: 'pool',
+            poolMembers: [
+              { memberId: 'worker-ephemeral', unit: 'Worker-E', windowMode: 'ephemeral', conversationId: 'conv-ephem-ignored' },
+              { memberId: 'worker-bound', unit: 'Worker-B', windowMode: 'bound', conversationId: 'conv-b-bound-1' },
+            ],
+          },
+          {
+            id: 'sub:acme__repo-c:control',
+            repo: 'acme/repo-c',
+            unit: 'Control-C',
+            role: 'control',
+            routeMode: 'per-role',
+            conversationId: 'conv-c-bound-1',
+          },
+        ],
+      }),
+      cfgPath
+    );
+
+    const mcpNoLsClient = startMcpStdioClient({
+      dataDir,
+      extraEnv: {
+        ANTIGRAVITY_LS_ADDRESS: '',
+        ANTIGRAVITY_CSRF_TOKEN: '',
+        ANTIGRAVITY_PROJECT_ID: '',
+        ANTIGRAVITY_CONVERSATION_ID: '',
+      },
+    });
+    try {
+      await mcpNoLsClient.init();
+      const idRes = await mcpNoLsClient.rpc(2, 'tools/call', {
+        name: 'window_handshake',
+        arguments: {
+          action: 'identify',
+          conversationId: 'conv-mcp-nols-1',
+          workspacePath: repoADir,
+          projectId: 'proj-mcp-explicit-id-1',
+          host: 'antigravity',
+        },
+      });
+      assert.equal(idRes.result?.structuredContent?.ok, true);
+      assert.equal(idRes.result?.structuredContent?.hostProjectId, 'proj-mcp-explicit-id-1');
+      assert.equal(
+        loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/repo-a')?.hostProjectId,
+        'proj-mcp-explicit-id-1'
+      );
+
+      const bindRes = await mcpNoLsClient.rpc(3, 'tools/call', {
+        name: 'window_handshake',
+        arguments: {
+          action: 'bind',
+          subscriptionId: 'sub:acme__repo-a:control',
+          conversationId: 'conv-mcp-nols-2',
+          workspacePath: repoADir,
+          projectId: 'proj-mcp-explicit-bind-2',
+          host: 'antigravity',
+        },
+      });
+      assert.equal(bindRes.result?.structuredContent?.ok, true);
+      assert.equal(bindRes.result?.structuredContent?.hostProjectId, 'proj-mcp-explicit-bind-2');
+      assert.equal(
+        loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/repo-a')?.hostProjectId,
+        'proj-mcp-explicit-bind-2'
+      );
+      // Other repos untouched
+      assert.equal(loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/repo-b')?.hostProjectId, '');
+      assert.equal(
+        loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/repo-c')?.hostProjectId,
+        'proj-c-existing'
+      );
+    } finally {
+      await mcpNoLsClient.close();
+    }
+
+    // 3. Sidecar Tick (runTickOnce) backfills repo.hostProjectId strictly by exact bound conversationId:
+    //    - Reset repo-a hostProjectId='', keep conv-mcp-nols-2 bound on Control-A
+    //    - repo-b bound pool member conv-b-bound-1 matches LS session -> backfilled to proj-b-exact
+    //    - repo-c already has proj-c-existing -> MUST NOT be overwritten even if LS session has proj-c-other
+    //    - Sidecar env ANTIGRAVITY_PROJECT_ID='proj-sidecar-poison' MUST NEVER leak into unmatched repo-d
+    const repoDDir = path.join(tmpRoot, 'repo-d');
+    fs.mkdirSync(repoDDir, { recursive: true });
+    const cfgForTick = normalizeConfig({
+      dispatchEnabled: false,
+      repos: [
+        { repo: 'acme/repo-a', localPath: repoADir, enabled: true, hostProjectId: '' },
+        { repo: 'acme/repo-b', localPath: repoBDir, enabled: true, hostProjectId: '' },
+        { repo: 'acme/repo-c', localPath: repoCDir, enabled: true, hostProjectId: 'proj-c-existing' },
+        { repo: 'acme/repo-d', localPath: repoDDir, enabled: true, hostProjectId: '' },
+      ],
+      subscriptions: [
+        {
+          id: 'sub:acme__repo-a:control',
+          repo: 'acme/repo-a',
+          unit: 'Control-A',
+          role: 'control',
+          routeMode: 'per-role',
+          conversationId: 'conv-mcp-nols-2',
+        },
+        {
+          id: 'sub:acme__repo-b:worker-pool',
+          repo: 'acme/repo-b',
+          unit: 'Worker',
+          role: 'worker',
+          routeMode: 'pool',
+          poolMembers: [
+            { memberId: 'worker-e', unit: 'Worker-E', windowMode: 'ephemeral', conversationId: 'conv-ephem-should-ignore' },
+            { memberId: 'worker-b', unit: 'Worker-B', windowMode: 'bound', conversationId: 'conv-b-bound-1' },
+          ],
+        },
+        {
+          id: 'sub:acme__repo-c:control',
+          repo: 'acme/repo-c',
+          unit: 'Control-C',
+          role: 'control',
+          routeMode: 'per-role',
+          conversationId: 'conv-c-bound-1',
+        },
+        {
+          id: 'sub:acme__repo-d:control',
+          repo: 'acme/repo-d',
+          unit: 'Control-D',
+          role: 'control',
+          routeMode: 'per-role',
+          conversationId: 'conv-d-missing-from-ls',
+        },
+      ],
+    });
+    saveConfig(cfgForTick, cfgPath);
+
+    let listSessionsCalls = 0;
+    const mockListFetch = async () => {
+      listSessionsCalls += 1;
+      return {
+        ok: true,
+        json: async () => ({
+          conversations: [
+            { id: 'conv-mcp-nols-2', metadata: { projectId: 'proj-a-backfilled' } },
+            { id: 'conv-ephem-should-ignore', metadata: { projectId: 'proj-ephem-poison' } },
+            { id: 'conv-b-bound-1', metadata: { projectId: 'proj-b-backfilled' } },
+            { id: 'conv-c-bound-1', metadata: { projectId: 'proj-c-should-not-overwrite' } },
+            { id: 'conv-unrelated-other', metadata: { projectId: 'proj-unrelated-poison' } },
+          ],
+        }),
+      };
+    };
+
+    const tickRes = await runTickOnce(db, cfgForTick, {
+      skipSync: true,
+      skipProjectSync: true,
+      includeChannels: false,
+      configPath: cfgPath,
+      fetchFn: mockListFetch,
+      env: {
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41234',
+        ANTIGRAVITY_CSRF_TOKEN: 'tok-tick-1',
+        ANTIGRAVITY_PROJECT_ID: 'proj-sidecar-poison',
+      },
+    });
+    assert.equal(listSessionsCalls, 1, 'runTickOnce must query listSessions at most once across multiple repos');
+    assert.equal(tickRes.backfilledHostProjectIds.length, 2);
+    const cfgAfterTick = loadConfig(cfgPath);
+    assert.equal(cfgAfterTick.repos.find((r) => r.repo === 'acme/repo-a')?.hostProjectId, 'proj-a-backfilled');
+    assert.equal(cfgAfterTick.repos.find((r) => r.repo === 'acme/repo-b')?.hostProjectId, 'proj-b-backfilled');
+    assert.equal(cfgAfterTick.repos.find((r) => r.repo === 'acme/repo-c')?.hostProjectId, 'proj-c-existing');
+    assert.equal(cfgAfterTick.repos.find((r) => r.repo === 'acme/repo-d')?.hostProjectId, '');
+
+    // When localConversations snapshot is already provided (as in createSidecarRunner), ZERO extra listSessions calls occur
+    saveConfig(cfgForTick, cfgPath);
+    listSessionsCalls = 0;
+    const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const prevProj = process.env.ANTIGRAVITY_PROJECT_ID;
+    process.env.ANTIGRAVITY_LS_ADDRESS = '127.0.0.1:41234';
+    process.env.ANTIGRAVITY_CSRF_TOKEN = 'tok-daemon-1';
+    process.env.ANTIGRAVITY_PROJECT_ID = 'proj-sidecar-env-poison';
+    try {
+      const runner = createSidecarRunner({
+        configPath: cfgPath,
+        loadConfigFn: () => loadConfig(cfgPath),
+        getDbFn: () => db,
+        closeDbFn: () => {},
+        configWatchIntervalMs: 0,
+        sleepWatchIntervalMs: 0,
+        fetchFn: mockListFetch,
+        hostAdapter: antigravityAdapter,
+        runTickFn: (d, c, opts) =>
+          runTickOnce(d, c, {
+            ...opts,
+            skipSync: true,
+            skipProjectSync: true,
+            includeChannels: false,
+          }),
+        unrefTimers: true,
+      });
+      runner.start();
+      await new Promise((r) => setTimeout(r, 60));
+      await runner.stop();
+      assert.equal(listSessionsCalls, 1, 'createSidecarRunner + runTickOnce must reuse single listSessions snapshot per tick');
+      const cfgAfterDaemon = loadConfig(cfgPath);
+      assert.equal(cfgAfterDaemon.repos.find((r) => r.repo === 'acme/repo-a')?.hostProjectId, 'proj-a-backfilled');
+      assert.equal(cfgAfterDaemon.repos.find((r) => r.repo === 'acme/repo-b')?.hostProjectId, 'proj-b-backfilled');
+      assert.equal(cfgAfterDaemon.repos.find((r) => r.repo === 'acme/repo-c')?.hostProjectId, 'proj-c-existing');
+      assert.equal(cfgAfterDaemon.repos.find((r) => r.repo === 'acme/repo-d')?.hostProjectId, '');
+    } finally {
+      if (prevAddr === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+      else process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
+      if (prevCsrf === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+      else process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+      if (prevProj === undefined) delete process.env.ANTIGRAVITY_PROJECT_ID;
+      else process.env.ANTIGRAVITY_PROJECT_ID = prevProj;
+    }
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    cleanup();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

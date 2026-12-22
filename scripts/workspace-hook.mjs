@@ -4,7 +4,7 @@ import { closeSharedDb, getSharedDb } from '../src/shared/db.mjs';
 import { recordConversationWorkspace } from '../src/shared/operations.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../src/shared/workspace.mjs';
 
-export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd()) {
+export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd(), env = process.env) {
   let payload = {};
   const trimmed = String(rawStdin || '').trim();
   if (trimmed) {
@@ -15,6 +15,7 @@ export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd()) {
     }
   }
   const conversationId = String(payload?.conversationId || '').trim();
+  const projectId = String(payload?.projectId || env?.ANTIGRAVITY_PROJECT_ID || '').trim();
   const hookEventName = String(payload?.hookEventName || '').trim();
   const toolCall = payload?.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall : null;
   const explicitPaths = Array.from(
@@ -32,13 +33,19 @@ export function extractHookPayload(rawStdin = '', fallbackCwd = process.cwd()) {
     : fallbackCwd && String(fallbackCwd).trim()
       ? [String(fallbackCwd).trim()]
       : [];
-  return { conversationId, hookEventName, toolCall, candidatePaths };
+  return { conversationId, projectId, hookEventName, toolCall, candidatePaths };
 }
 
-export async function executeWorkspaceHook({ rawStdin = '', fallbackCwd = process.cwd(), db = null } = {}) {
-  const { conversationId, hookEventName, toolCall, candidatePaths } = extractHookPayload(
+export async function executeWorkspaceHook({
+  rawStdin = '',
+  fallbackCwd = process.cwd(),
+  db = null,
+  env = process.env,
+} = {}) {
+  const { conversationId, projectId, hookEventName, toolCall, candidatePaths } = extractHookPayload(
     rawStdin,
-    fallbackCwd
+    fallbackCwd,
+    env
   );
   let primaryInfo = null;
   let targetDb = null;
@@ -99,6 +106,14 @@ export async function executeWorkspaceHook({ rawStdin = '', fallbackCwd = proces
           nextInner.workspacePath = effectiveWorkspacePath;
           mutated = true;
         }
+        if (
+          lazyTool === 'window_handshake' &&
+          !String(nextInner.projectId || '').trim() &&
+          projectId
+        ) {
+          nextInner.projectId = projectId;
+          mutated = true;
+        }
         hookOutput = mutated
           ? { decision: 'allow', overwrite: { Arguments: nextInner } }
           : { decision: 'allow' };
@@ -116,6 +131,13 @@ export async function executeWorkspaceHook({ rawStdin = '', fallbackCwd = proces
       }
       if (!String(toolArgs.workspacePath || '').trim() && effectiveWorkspacePath) {
         overwrite.workspacePath = effectiveWorkspacePath;
+      }
+      if (
+        toolName.endsWith('window_handshake') &&
+        !String(toolArgs.projectId || '').trim() &&
+        projectId
+      ) {
+        overwrite.projectId = projectId;
       }
       hookOutput = Object.keys(overwrite).length > 0
         ? { decision: 'allow', overwrite }

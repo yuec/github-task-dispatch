@@ -37,6 +37,9 @@ import {
   resolveSidecarInstanceId,
   shouldUseClaimReadback,
 } from './lease-claim.mjs';
+import { normalizeConversationId } from './config.mjs';
+import { resolveActiveHostAdapter } from './hosts/index.mjs';
+import { persistRepoHostProjectId } from './operations/session.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
@@ -2031,6 +2034,153 @@ async function notifyProjectSyncWarning(
   }
 }
 
+function collectBoundRepoConversationIds(cfg, repoSlug) {
+  const controlIds = [];
+  const perRoleIds = [];
+  const poolMemberIds = [];
+  const seen = new Set();
+  const pushUnique = (target, rawId) => {
+    const convId = normalizeConversationId(rawId);
+    if (!convId || seen.has(convId)) return;
+    seen.add(convId);
+    target.push(convId);
+  };
+
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub || sub.enabled === false || sub.repo !== repoSlug) continue;
+    const mode = String(sub.routeMode || '').trim();
+    if (mode === 'pool') {
+      for (const member of Array.isArray(sub.poolMembers) ? sub.poolMembers : []) {
+        if (!member || member.enabled === false || member.windowMode === 'ephemeral') continue;
+        pushUnique(poolMemberIds, member.conversationId);
+      }
+      continue;
+    }
+    if (mode === 'ephemeral' || mode === 'notify-only') continue;
+    if (mode === 'per-role' || sub.role === 'control') {
+      pushUnique(sub.role === 'control' ? controlIds : perRoleIds, sub.conversationId);
+    }
+  }
+
+  return [...controlIds, ...perRoleIds, ...poolMemberIds];
+}
+
+async function backfillMissingRepoHostProjectIds(
+  cfg,
+  {
+    enabledRepos = [],
+    localConversations = undefined,
+    localConversationsFetched = false,
+    hostAdapter = null,
+    env = process.env,
+    fetchFn,
+    configPath = '',
+  } = {}
+) {
+  const pendingTargets = [];
+  for (const repoCfg of enabledRepos) {
+    if (!repoCfg || String(repoCfg.hostProjectId || '').trim()) continue;
+    const boundConvIds = collectBoundRepoConversationIds(cfg, repoCfg.repo);
+    if (boundConvIds.length > 0) {
+      pendingTargets.push({ repoCfg, boundConvIds });
+    }
+  }
+  const initialSnapshot = Array.isArray(localConversations) ? localConversations : [];
+  if (pendingTargets.length === 0) {
+    return {
+      sessionsSnapshot: initialSnapshot,
+      backfilled: [],
+      effectiveProjectIdByRepo: new Map(),
+    };
+  }
+
+  let sessionsSnapshot = initialSnapshot;
+  const hasSnapshot =
+    localConversationsFetched === true ||
+    (Array.isArray(localConversations) && localConversations.length > 0);
+
+  if (!hasSnapshot) {
+    let effectiveAdapter = hostAdapter;
+    if (!effectiveAdapter) {
+      try {
+        effectiveAdapter = resolveActiveHostAdapter(env);
+      } catch {
+        effectiveAdapter = null;
+      }
+    }
+    const canProbeApi =
+      effectiveAdapter?.capabilities?.livenessProbe === 'api' &&
+      typeof effectiveAdapter?.listSessions === 'function' &&
+      (typeof effectiveAdapter?.isActiveInEnv !== 'function' || effectiveAdapter.isActiveInEnv(env));
+    if (canProbeApi) {
+      try {
+        const res = await effectiveAdapter.listSessions({
+          background: true,
+          pageSize: 100,
+          timeoutMs: 1500,
+          env,
+          ...(fetchFn ? { fetchFn } : {}),
+        });
+        if (res?.available && Array.isArray(res.sessions)) {
+          sessionsSnapshot = res.sessions;
+        }
+      } catch {
+        // Non-fatal: retry on next tick
+      }
+    }
+  }
+
+  if (sessionsSnapshot.length === 0) {
+    return {
+      sessionsSnapshot,
+      backfilled: [],
+      effectiveProjectIdByRepo: new Map(),
+    };
+  }
+
+  const projectIdByConvId = new Map();
+  for (const sess of sessionsSnapshot) {
+    const id = normalizeConversationId(sess?.id || sess?.conversationId || '');
+    const projId = String(sess?.projectId || '').trim();
+    if (id && projId && !projectIdByConvId.has(id)) {
+      projectIdByConvId.set(id, projId);
+    }
+  }
+
+  const backfilled = [];
+  const effectiveProjectIdByRepo = new Map();
+  for (const { repoCfg, boundConvIds } of pendingTargets) {
+    if (String(repoCfg.hostProjectId || '').trim()) continue;
+    let matchedProjectId = '';
+    let matchedConvId = '';
+    for (const convId of boundConvIds) {
+      const projId = projectIdByConvId.get(convId);
+      if (projId) {
+        matchedProjectId = projId;
+        matchedConvId = convId;
+        break;
+      }
+    }
+    if (!matchedProjectId) continue;
+
+    const persisted = await persistRepoHostProjectId(repoCfg.repo, matchedProjectId, {
+      configPath,
+      onlyIfEmpty: true,
+    });
+    if (persisted) {
+      effectiveProjectIdByRepo.set(repoCfg.repo, matchedProjectId);
+      backfilled.push({
+        repo: repoCfg.repo,
+        conversationId: matchedConvId,
+        hostProjectId: matchedProjectId,
+        persisted,
+      });
+    }
+  }
+
+  return { sessionsSnapshot, backfilled, effectiveProjectIdByRepo };
+}
+
 /**
  * Full orchestrator cycle used by the Sidecar daemon:
  * 1. Check gh auth (cached);
@@ -2053,7 +2203,11 @@ export async function runTickOnce(
     includeChannels = true,
     fetchFn,
     secretsPath = '',
-    localConversations = [],
+    localConversations = undefined,
+    localConversationsFetched = false,
+    hostAdapter = null,
+    env = process.env,
+    configPath = '',
     livenessGraceMs = undefined,
     maxLeaseRetries = undefined,
     projectScopeBackoffMs = undefined,
@@ -2061,6 +2215,16 @@ export async function runTickOnce(
   } = {}
 ) {
   const enabledRepos = (cfg.repos || []).filter((r) => r.enabled !== false);
+  const backfillRes = await backfillMissingRepoHostProjectIds(cfg, {
+    enabledRepos,
+    localConversations,
+    localConversationsFetched,
+    hostAdapter,
+    env,
+    fetchFn,
+    configPath,
+  });
+  const effectiveLocalConversations = backfillRes.sessionsSnapshot;
   const hasUnboundRepo =
     enabledRepos.length === 0 ||
     enabledRepos.some((r) => !String(r?.githubAccountId || '').trim());
@@ -2077,7 +2241,11 @@ export async function runTickOnce(
     lastError = auth.error || 'GitHub CLI not authenticated';
   }
 
-  for (const repoCfg of enabledRepos) {
+  for (const rawRepoCfg of enabledRepos) {
+    const backfilledProjectId = backfillRes.effectiveProjectIdByRepo.get(rawRepoCfg.repo);
+    const repoCfg = backfilledProjectId
+      ? { ...rawRepoCfg, hostProjectId: backfilledProjectId }
+      : rawRepoCfg;
     let repoAccount = null;
     let repoAuthOk = auth.ok;
     let repoAuthLogin = auth.login || '';
@@ -2161,7 +2329,7 @@ export async function runTickOnce(
       notifyFn,
       fetchFn,
       secretsPath,
-      localConversations,
+      localConversations: effectiveLocalConversations,
       livenessGraceMs,
       maxLeaseRetries,
     });
@@ -2277,6 +2445,7 @@ export async function runTickOnce(
     retryResults,
     channelResults,
     activeOccupancies,
+    backfilledHostProjectIds: backfillRes.backfilled,
     lastError,
   };
 }

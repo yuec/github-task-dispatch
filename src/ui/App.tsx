@@ -320,8 +320,18 @@ export function App() {
   };
 
   const showRepoWorkspace = Boolean(activeRepo) && !repoOps.changingRepo;
+  const isNeedsIdentifyGate =
+    !showRepoWorkspace && !thisWindow.convId && !isNativeSidebar && canMessageConversation;
+  const shouldIdentifyRecoveryPoll =
+    Boolean(state) &&
+    isNeedsIdentifyGate &&
+    Boolean(handshake.pendingIdentifyNonce) &&
+    !handshake.identifyWait &&
+    !handshake.bindingWait;
   const shouldLivePoll =
-    Boolean(state) && showRepoWorkspace && !handshake.bindingWait && !handshake.identifyWait;
+    Boolean(state) &&
+    ((showRepoWorkspace && !handshake.bindingWait && !handshake.identifyWait) ||
+      shouldIdentifyRecoveryPoll);
 
   useWorkspacePolling({
     state,
@@ -634,8 +644,11 @@ export function App() {
           <SessionGateView
             mode={canMessageConversation ? 'needs_identify' : 'global_isolated'}
             identifying={Boolean(handshake.identifyWait)}
+            canRecheck={Boolean(handshake.pendingIdentifyNonce)}
+            rechecking={handshake.recheckingIdentify}
             errorMsg={errorMsg}
             onIdentify={() => void handshake.startIdentifyWindow()}
+            onRecheck={() => void handshake.recheckIdentifyWindow()}
             onCancelIdentify={() => handshake.setIdentifyWait(null)}
           />
         ) : repoOps.showConnectView ? (

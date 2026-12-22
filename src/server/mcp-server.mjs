@@ -186,6 +186,7 @@ server.registerTool(
       model: z.string().optional().describe('Optional model declaration copied from the role binding.'),
       fallbackModels: z.array(z.string()).optional().describe('Optional fallback models copied from the role binding.'),
       conversationId: z.string().optional().describe('Optional explicit host conversation/thread ID.'),
+      projectId: z.string().optional().describe('Optional host project ID injected by lifecycle hooks or caller.'),
       workspacePath: z.string().optional().describe('Optional local workspace directory path.'),
       host: z
         .string()
@@ -296,6 +297,7 @@ server.registerTool(
         subscriptionId,
         memberId: String(args?.memberId || '').trim(),
         conversationId: convId,
+        projectId: String(args?.projectId || '').trim(),
         nonce: cleanNonce,
         model: args?.model,
         fallbackModels: args?.fallbackModels,
@@ -319,6 +321,7 @@ server.registerTool(
 
     const res = await opIdentifyWindow(db, {
       conversationId: convId,
+      projectId: String(args?.projectId || '').trim(),
       nonce: cleanNonce,
       workspacePath: args?.workspacePath || '',
       hostPaths,
