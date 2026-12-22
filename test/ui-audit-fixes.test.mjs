@@ -2487,14 +2487,14 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
     mounted.renderNow();
     mounted.flushEffects();
 
-    // 1. Boss desk badge shows descriptive label '1 待处理' (not bare '1')
-    const messagesTrigger = mounted.findAll(
-      (el) => el.tag === 'button' && el.props?.value === 'messages'
+    // 1. Boss desk badge shows descriptive label '1 项待我处理' (not bare '1')
+    const deskButton = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('老板席')
     )[0];
-    assert.ok(messagesTrigger, 'Boss desk button should render');
+    assert.ok(deskButton, 'Boss desk button should render');
     assert.ok(
-      mounted.textOf(messagesTrigger).includes('1 待处理'),
-      `Expected '1 待处理' in the desk preview, got: ${mounted.textOf(messagesTrigger)}`
+      mounted.textOf(deskButton).includes('1 项待我处理'),
+      `Expected '1 项待我处理' in the desk preview, got: ${mounted.textOf(deskButton)}`
     );
 
     // 2. Top health banner renders 重新检查 button and calls ui_check_health

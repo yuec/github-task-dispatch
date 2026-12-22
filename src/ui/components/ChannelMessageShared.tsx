@@ -4,4 +4,8 @@ export type { ChannelMessageRowProps } from './channel/ChannelMessageRow';
 export { ChannelComposer } from './channel/ChannelComposer';
 export type { ChannelComposerProps } from './channel/ChannelComposer';
 export { ChannelThreadSheet } from './channel/ChannelThreadSheet';
-export type { ChannelThreadSheetProps } from './channel/ChannelThreadSheet';
+export type {
+  ChannelThreadSheetProps,
+  ChannelThreadTaskContext,
+} from './channel/ChannelThreadSheet';
+export { useChannelAttachments } from './channel/useChannelAttachments';

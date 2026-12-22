@@ -43,6 +43,8 @@ export interface ChannelComposerProps {
   scopeGap?: SlackScopeGap | null;
   placeholder?: string;
   autoFocus?: boolean;
+  prefillText?: string;
+  prefillToken?: number;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
   onStateUpdated?: (next: AppState) => void;
@@ -59,6 +61,8 @@ export function ChannelComposer({
   scopeGap = null,
   placeholder,
   autoFocus = false,
+  prefillText = '',
+  prefillToken = 0,
   callUiTool,
   onSent,
   onStateUpdated,
@@ -85,6 +89,32 @@ export function ChannelComposer({
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const pendingFilesRef = React.useRef<PendingOutgoingFile[]>([]);
   pendingFilesRef.current = pendingFiles;
+  const lastPrefillTokenRef = React.useRef<number>(0);
+  const lastPrefillTextRef = React.useRef<string>('');
+
+  React.useEffect(() => {
+    if (!prefillToken || prefillToken === lastPrefillTokenRef.current) return;
+    lastPrefillTokenRef.current = prefillToken;
+    if (!prefillText) return;
+    let nextLen = prefillText.length;
+    setText((prev) => {
+      const nextValue =
+        !prev.trim() || prev === lastPrefillTextRef.current
+          ? prefillText
+          : `${prev.trimEnd()}\n${prefillText}`;
+      nextLen = nextValue.length;
+      return nextValue;
+    });
+    lastPrefillTextRef.current = prefillText;
+    setMentionOpen(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus?.();
+        el.setSelectionRange?.(nextLen, nextLen);
+      }
+    });
+  }, [prefillToken, prefillText]);
 
   React.useEffect(() => {
     return () => {

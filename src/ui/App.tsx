@@ -2,6 +2,11 @@ import * as React from 'react';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import type { AppState, BindWindowTarget } from '@/types';
 import {
+  buildBossTodos,
+  getBossTodoStatusLabel,
+  type BossTodoItem,
+} from '@/lib/boss-todos';
+import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   computeSetupProgress,
@@ -11,6 +16,12 @@ import {
 import { cn } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
+import { BossInboxSheet } from '@/components/BossInboxSheet';
+import {
+  ChannelThreadSheet,
+  useChannelAttachments,
+  type ChannelThreadTaskContext,
+} from '@/components/ChannelMessageShared';
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoView } from '@/components/ConnectRepoView';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
@@ -49,6 +60,15 @@ export function App() {
   const [humanChannelFocus, setHumanChannelFocus] = React.useState<SlackDialogFocus>('');
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
   const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [bossInboxOpen, setBossInboxOpen] = React.useState(false);
+  const [bossThreadTarget, setBossThreadTarget] = React.useState<{
+    todoId: string;
+    subscriptionId: string;
+    channelId: string;
+    channelName: string;
+    threadId: string;
+    fallbackContext: Omit<ChannelThreadTaskContext, 'onOpenTask'>;
+  } | null>(null);
   const [officeScene, setOfficeScene] = React.useState(true);
   const [requestedThread, setRequestedThread] = React.useState<{
     subscriptionId: string;
@@ -177,6 +197,41 @@ export function App() {
     [activeSubs]
   );
 
+  const activeAgentStates = React.useMemo(
+    () => (state ? extractRepoAgentStates(state, activeRepo) : undefined),
+    [state, activeRepo]
+  );
+
+  const bossTodos = React.useMemo(
+    () =>
+      activeRepo
+        ? buildBossTodos({
+            repo: activeRepo,
+            tasks: activeTasks,
+            subscriptions: activeSubs,
+            agentStates: activeAgentStates,
+            taskChannelThreads: state?.taskChannelThreads || [],
+            identityMismatches: state?.identityMismatches?.[activeRepo] || {},
+            channelInboxItems: activeInboxItems,
+          })
+        : [],
+    [
+      activeRepo,
+      activeTasks,
+      activeSubs,
+      activeAgentStates,
+      state?.taskChannelThreads,
+      state?.identityMismatches,
+      activeInboxItems,
+    ]
+  );
+
+  const bossAttachments = useChannelAttachments({
+    defaultSubscriptionId: bossThreadTarget?.subscriptionId || activeChannelSubs[0]?.id || '',
+    callUiTool,
+    toast,
+  });
+
   const humanChannelSub = React.useMemo(() => {
     if (!humanChannelSubId) return null;
     return activeSubs.find((s) => s.id === humanChannelSubId) || null;
@@ -256,6 +311,8 @@ export function App() {
     taskInspector.resetTaskSelection();
     setTeamSheetOpen(false);
     setActivitySheetOpen(false);
+    setBossInboxOpen(false);
+    setBossThreadTarget(null);
     handshake.setBindTarget(null);
     handshake.setBindPaneUnavailable(false);
     setRequestedThread(null);
@@ -304,6 +361,69 @@ export function App() {
       setHistoryOpen(false);
     }
   }, [activeChannelSubs.length, historyOpen]);
+
+  React.useEffect(() => {
+    if (!bossThreadTarget) return;
+    const valid = activeChannelSubs.some(
+      (s) =>
+        s.id === bossThreadTarget.subscriptionId &&
+        s.humanChannel?.channelId === bossThreadTarget.channelId
+    );
+    if (!valid) {
+      setBossThreadTarget(null);
+    }
+  }, [bossThreadTarget, activeChannelSubs]);
+
+  const openBossChannel = React.useCallback(() => {
+    const primarySub = activeChannelSubs[0];
+    if (!primarySub) return;
+    setBossInboxOpen(false);
+    if (primarySub.humanChannel?.channelId) {
+      setHistoryOpen(true);
+    } else {
+      openHumanChannel(primarySub.id, 'channel');
+    }
+  }, [activeChannelSubs, openHumanChannel]);
+
+  const openBossTodo = React.useCallback(
+    (todo: BossTodoItem) => {
+      setBossInboxOpen(false);
+      if (todo.thread?.subscriptionId && todo.thread?.channelId && todo.thread?.threadId) {
+        setBossThreadTarget({
+          todoId: todo.id,
+          subscriptionId: todo.thread.subscriptionId,
+          channelId: todo.thread.channelId,
+          channelName: todo.thread.channelName || todo.thread.channelId,
+          threadId: todo.thread.threadId,
+          fallbackContext: {
+            repo: todo.repo,
+            number: todo.number,
+            kind: todo.kind,
+            title: todo.title,
+            category: todo.category,
+            stage: todo.sourceKinds.includes('human-gate')
+              ? 'stage:human-gate'
+              : todo.sourceKinds.includes('blocked')
+                ? 'stage:blocked'
+                : undefined,
+            statusLabel: getBossTodoStatusLabel(todo),
+            waitingSinceMs: todo.waitingSinceMs,
+          },
+        });
+        return;
+      }
+      if (todo.category === 'delivery') {
+        setActivitySheetOpen(true);
+        return;
+      }
+      if (todo.number) {
+        taskInspector.openTaskByRepoAndNumber(todo.repo, todo.number);
+        return;
+      }
+      setActivitySheetOpen(true);
+    },
+    [taskInspector]
+  );
 
   const officeActions = {
     scene: officeScene,
@@ -606,16 +726,15 @@ export function App() {
               className={historyOpen ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
               hidden={historyOpen}
             >
-              {activeChannelSubs.length > 0 && (
+              {(activeChannelSubs.length > 0 || bossTodos.length > 0) && (
                 <BossDesk
-                  subscription={activeChannelSubs[0]}
+                  subscription={activeChannelSubs[0] || null}
                   preview={state.channelPreview}
                   inbox={activeInboxItems}
-                  onOpen={() =>
-                    activeChannelSubs[0].humanChannel?.channelId
-                      ? setHistoryOpen(true)
-                      : openHumanChannel(activeChannelSubs[0].id, 'channel')
-                  }
+                  todos={bossTodos}
+                  onOpenChannel={openBossChannel}
+                  onOpenInbox={() => setBossInboxOpen(true)}
+                  onOpenTodo={openBossTodo}
                 />
               )}
               <div data-board-scroll="" className="min-h-0 flex-1 overflow-y-auto">
@@ -640,7 +759,7 @@ export function App() {
                   channelCursors={state.channelCursors}
                   channelRuntimeStatus={state.channelRuntimeStatus}
                   channelAccountAvatars={state.channelAccountAvatars || {}}
-                  agentStates={extractRepoAgentStates(state, activeRepo)}
+                  agentStates={activeAgentStates}
                   syncSummary={extractRepoSyncSummary(state, activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
                   onInspectTask={(t) => void taskInspector.loadTaskDetails(t, false)}
@@ -663,6 +782,7 @@ export function App() {
                 channelRuntimeStatus={state.channelRuntimeStatus || {}}
                 inboxItems={activeInboxItems}
                 tasks={activeTasks}
+                bossTodos={bossTodos}
                 active
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
@@ -878,6 +998,95 @@ export function App() {
         onPostComment={taskInspector.handlePostComment}
         onClearDispatchError={() => taskInspector.setDispatchError('')}
       />
+
+      {/* Boss Todo Inbox Sheet */}
+      <BossInboxSheet
+        open={bossInboxOpen}
+        onOpenChange={setBossInboxOpen}
+        repo={activeRepo}
+        todos={bossTodos}
+        onOpenTodo={openBossTodo}
+        onOpenChannel={openBossChannel}
+        hasChannel={activeChannelSubs.length > 0}
+      />
+
+      {/* Direct Thread Sheet from BossDesk / BossInboxSheet */}
+      {(() => {
+        const targetSub = bossThreadTarget
+          ? activeChannelSubs.find((s) => s.id === bossThreadTarget.subscriptionId) || null
+          : null;
+        const targetAccount = targetSub?.humanChannel?.accountId
+          ? (state.config.channelAccounts || []).find(
+              (a) => a.id === targetSub.humanChannel?.accountId
+            ) || null
+          : null;
+        const liveTodo = bossThreadTarget
+          ? bossTodos.find((t) => t.id === bossThreadTarget.todoId) || null
+          : null;
+        const taskContext: ChannelThreadTaskContext | null = bossThreadTarget
+          ? liveTodo
+            ? {
+                repo: liveTodo.repo,
+                number: liveTodo.number,
+                kind: liveTodo.kind,
+                title: liveTodo.title,
+                category: liveTodo.category,
+                stage: liveTodo.sourceKinds.includes('human-gate')
+                  ? 'stage:human-gate'
+                  : liveTodo.sourceKinds.includes('blocked')
+                    ? 'stage:blocked'
+                    : undefined,
+                statusLabel: getBossTodoStatusLabel(liveTodo),
+                waitingSinceMs: liveTodo.waitingSinceMs,
+              }
+            : bossThreadTarget.fallbackContext
+          : null;
+        return (
+          <ChannelThreadSheet
+            open={Boolean(bossThreadTarget)}
+            onOpenChange={(open) => !open && setBossThreadTarget(null)}
+            subscriptionId={bossThreadTarget?.subscriptionId || ''}
+            channelId={bossThreadTarget?.channelId || ''}
+            channelName={bossThreadTarget?.channelName || ''}
+            threadId={bossThreadTarget?.threadId || ''}
+            repo={activeRepo}
+            selfBotAvatarUrl={
+              targetAccount ? state.channelAccountAvatars?.[targetAccount.id] || '' : ''
+            }
+            knownUsers={[]}
+            scopeGap={
+              targetAccount ? state.channelScopeGaps?.[targetAccount.id] || null : null
+            }
+            taskContext={taskContext}
+            previews={bossAttachments.previews}
+            onLoadAttachment={bossAttachments.handleLoadAttachment}
+            onPreviewImage={bossAttachments.openPreviewImage}
+            onEnsurePreviews={bossAttachments.ensurePreviews}
+            onOpenTask={(r, num) => {
+              setBossThreadTarget(null);
+              taskInspector.openTaskByRepoAndNumber(r, num);
+            }}
+            onOpenChannelSettings={(focus) => {
+              if (bossThreadTarget?.subscriptionId) {
+                openHumanChannel(bossThreadTarget.subscriptionId, focus ?? 'permissions');
+              }
+            }}
+            onOpenActivity={() => {
+              setBossThreadTarget(null);
+              setActivitySheetOpen(true);
+            }}
+            onBindSubscription={(subId) => {
+              setBossThreadTarget(null);
+              handshake.openBindForSubscription(subId);
+            }}
+            onStateUpdated={applyNextState}
+            onChannelHealthSync={handleChannelHealthSync}
+            callUiTool={callUiTool}
+          />
+        );
+      })()}
+
+      {bossAttachments.lightboxDialog}
     </div>
   );
 }
