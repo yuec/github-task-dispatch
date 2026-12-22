@@ -588,18 +588,27 @@ export function upsertChannelMessages(
     THEN json_set(excluded.raw_json, '$.source', json_extract(channel_messages.raw_json, '$.source'))
     ELSE excluded.raw_json
   END`;
+  const mergedMetaExpr = `CASE
+    WHEN json_valid(channel_messages.raw_json)
+      AND json_valid(${mergedSourceExpr})
+      AND json_type(channel_messages.raw_json, '$.quickReplies') = 'array'
+      AND json_array_length(json_extract(channel_messages.raw_json, '$.quickReplies')) > 0
+      AND json_extract(excluded.raw_json, '$.quickReplies') IS NULL
+    THEN json_set(${mergedSourceExpr}, '$.quickReplies', json(json_extract(channel_messages.raw_json, '$.quickReplies')))
+    ELSE ${mergedSourceExpr}
+  END`;
   const rawJsonExpr = clearPendingEcho
     ? `CASE
-         WHEN json_valid(${mergedSourceExpr}) THEN json_remove(${mergedSourceExpr}, '$.pendingEcho')
-         ELSE ${mergedSourceExpr}
+         WHEN json_valid(${mergedMetaExpr}) THEN json_remove(${mergedMetaExpr}, '$.pendingEcho')
+         ELSE ${mergedMetaExpr}
        END`
     : `CASE
          WHEN json_valid(channel_messages.raw_json)
            AND json_valid(excluded.raw_json)
            AND json_extract(channel_messages.raw_json, '$.pendingEcho') = 1
            AND json_extract(excluded.raw_json, '$.pendingEcho') IS NULL
-         THEN json_set(${mergedSourceExpr}, '$.pendingEcho', json('true'))
-         ELSE ${mergedSourceExpr}
+         THEN json_set(${mergedMetaExpr}, '$.pendingEcho', json('true'))
+         ELSE ${mergedMetaExpr}
        END`;
   const stmt = conn.prepare(
     `INSERT INTO channel_messages (

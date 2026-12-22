@@ -142,6 +142,7 @@ export async function opChannelSend(
     subscriptionId,
     text = '',
     filePaths = [],
+    options = [],
     channelId = '',
     threadId = '',
     repo = '',
@@ -166,6 +167,7 @@ export async function opChannelSend(
       repo: repo || '',
       issueNumber: issueNumber ?? null,
       files,
+      options: Array.isArray(options) ? options : [],
       dryRun: Boolean(dryRun),
     });
   } catch (err) {

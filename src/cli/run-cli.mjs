@@ -195,6 +195,7 @@ const BOOLEAN_FLAGS = new Set([
 const REPEATABLE_FLAGS = new Set([
   'file',
   'files',
+  'option',
   'issues',
   'issue-numbers',
   'labels',
@@ -287,7 +288,7 @@ const COMMAND_HELP = {
     'channel commands:',
     '  channel list [--repo <owner/repo>]',
     '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
-    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
+    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--option <text>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
     '  channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]',
     '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
   ].join('\n'),
@@ -1079,6 +1080,7 @@ export async function runCli(
       const singleFiles = Array.isArray(flags.file) ? flags.file.map(String) : [];
       const csvFiles = getCsvArray(flags, 'files') || [];
       const filePaths = [...singleFiles, ...csvFiles];
+      const options = Array.isArray(flags.option) ? flags.option.map(String) : [];
       const explicitRepo = getOptionalRepoFlag(flags);
       const hasIssuesFlag = flags.issues !== undefined || flags['issue-numbers'] !== undefined;
       const issueNumbers = parseIssueNumbersFlags(flags, { required: false });
@@ -1089,6 +1091,7 @@ export async function runCli(
         subscriptionId,
         text,
         filePaths,
+        options,
         channelId: getStrFlag(flags, 'channel', 'channel-id') || '',
         threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
         repo: explicitRepo,
