@@ -7,6 +7,7 @@ export {
   SLACK_PENDING_BY_NAME_PREFIX,
   SLACK_USER_AUTH_PREFIX,
   TERMINAL_REFRESH_ERRORS,
+  assertTeam,
   isChannelScopedSlackError,
   isRateLimitSlackError,
   isSlackAccountUnhealthy,

@@ -23,7 +23,8 @@ import type {
 } from '@/types';
 import { getConnectionRecoveryAction } from '@/lib/status';
 import { cn } from '@/lib/utils';
-import type { SlackDialogFocus } from '@/components/slack/types';
+import type { SlackDialogFocus, SlackUserAuthGuideInfo } from '@/components/slack/types';
+import { SlackUserAuthGuide } from '@/components/slack/SlackUserAuthGuide';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -88,7 +89,7 @@ export function ChannelComposer({
   const [missingScopeError, setMissingScopeError] = React.useState('');
   const [sendError, setSendError] = React.useState('');
   const [userAuthError, setUserAuthError] = React.useState('');
-  const [userAuthMissingCreds, setUserAuthMissingCreds] = React.useState(false);
+  const [userAuthGuide, setUserAuthGuide] = React.useState<SlackUserAuthGuideInfo | null>(null);
   const [startingUserOAuth, setStartingUserOAuth] = React.useState(false);
   const [openingSlackLink, setOpeningSlackLink] = React.useState(false);
   const [localUserOAuth, setLocalUserOAuth] = React.useState<SlackOAuthStatus | null>(null);
@@ -163,10 +164,16 @@ export function ChannelComposer({
     effectiveUserOAuth?.status === 'waiting' || effectiveUserOAuth?.status === 'exchanging';
 
   React.useEffect(() => {
+    setUserAuthGuide(null);
+    setUserAuthError('');
+    setLocalUserOAuth(null);
+  }, [subscriptionId]);
+
+  React.useEffect(() => {
     if (isUserAuthorized) {
       setLocalUserOAuth(null);
       setUserAuthError('');
-      setUserAuthMissingCreds(false);
+      setUserAuthGuide(null);
     }
   }, [isUserAuthorized]);
 
@@ -187,7 +194,7 @@ export function ChannelComposer({
         if (nextStatus.status === 'succeeded') {
           setLocalUserOAuth(null);
           setUserAuthError('');
-          setUserAuthMissingCreds(false);
+          setUserAuthGuide(null);
           toast({
             title: '个人 Slack 账号已授权',
             description: `当前将以 ${nextStatus.displayName || nextStatus.userId || '个人身份'} 发送消息`,
@@ -231,7 +238,7 @@ export function ChannelComposer({
     if (startingUserOAuth) return;
     setStartingUserOAuth(true);
     setUserAuthError('');
-    setUserAuthMissingCreds(false);
+    setUserAuthGuide(null);
     try {
       const res = await callUiTool('ui_channel_start_user_oauth', {
         subscriptionId,
@@ -247,12 +254,21 @@ export function ChannelComposer({
         }
         return;
       }
+      if (res?.ok === false && res?.mode === 'missing_credentials') {
+        setUserAuthGuide({
+          appId: String(res.appId || ''),
+          teamId: String(res.teamId || ''),
+          factoryConfigured: Boolean(res.factoryConfigured),
+          scopesUpdated: Boolean(res.scopesUpdated),
+          installPageUrl: String(res.installPageUrl || ''),
+          generalPageUrl: String(res.generalPageUrl || ''),
+          error: String(res.error || ''),
+        });
+        return;
+      }
       if (res?.ok === false) {
         setUserAuthError(
-          String(res.error || res.errorMessage || '无法启动个人 Slack 授权，请前往 Slack 回复')
-        );
-        setUserAuthMissingCreds(
-          Boolean(res.mode === 'missing_credentials' || res.mode === 'factory_reauth_required')
+          String(res.error || res.errorMessage || '无法启动个人 Slack 授权，请检查渠道配置')
         );
       }
     } catch (err: any) {
@@ -610,10 +626,16 @@ export function ChannelComposer({
           <ShieldAlert />
           <AlertDescription className="space-y-1.5 opacity-100">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-medium text-foreground">尚未授权个人 Slack 身份</span>
-              <span className="text-[11px] text-muted-foreground">
-                为避免冒用 Bot 身份发送，需授权个人账号或前往 Slack 回复
+              <span className="font-medium text-foreground">
+                {userAuthGuide && !isWaitingUserOAuth
+                  ? '完成个人 Slack 身份授权'
+                  : '尚未授权个人 Slack 身份'}
               </span>
+              {!(userAuthGuide && !isWaitingUserOAuth) && (
+                <span className="text-[11px] text-muted-foreground">
+                  为避免冒用 Bot 身份发送，需授权个人账号或前往 Slack 回复
+                </span>
+              )}
             </div>
             {userAuthError && (
               <div className="text-[11px] text-destructive">{userAuthError}</div>
@@ -644,6 +666,48 @@ export function ChannelComposer({
                   取消
                 </Button>
               </div>
+            ) : userAuthGuide ? (
+              <SlackUserAuthGuide
+                subscriptionId={subscriptionId}
+                teamId={userAuthGuide.teamId || ''}
+                guide={userAuthGuide}
+                callUiTool={callUiTool}
+                onStateUpdated={onStateUpdated}
+                onOpenExternalUrl={openUrlSafely}
+                onAuthorized={(res) => {
+                  setUserAuthGuide(null);
+                  setUserAuthError('');
+                  toast({
+                    title: '个人 Slack 账号已授权',
+                    description:
+                      res?.warning ||
+                      `当前将以 ${res?.displayName || res?.userId || '个人身份'} 发送消息`,
+                  });
+                }}
+                onOAuthStarted={(nextOAuth) => {
+                  setUserAuthGuide(null);
+                  setUserAuthError('');
+                  setLocalUserOAuth(nextOAuth);
+                }}
+                onDismiss={() => setUserAuthGuide(null)}
+                fallbackAction={
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="link"
+                    disabled={openingSlackLink}
+                    className="h-auto p-0 text-[11px] font-normal text-muted-foreground"
+                    onClick={() => void handleOpenInSlackFromComposer()}
+                  >
+                    {openingSlackLink ? (
+                      <Spinner className="h-3 w-3" />
+                    ) : (
+                      <span>改为去 Slack 回复</span>
+                    )}
+                    <ArrowUpRight className="h-3 w-3" />
+                  </Button>
+                }
+              />
             ) : (
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                 <Button
@@ -675,16 +739,6 @@ export function ChannelComposer({
                   )}
                   <span>{threadId ? '去 Slack 此线程回复' : '去 Slack 频道回复'}</span>
                 </Button>
-                {userAuthMissingCreds && onOpenChannelSettings && (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => onOpenChannelSettings('advanced')}
-                  >
-                    前往渠道设置
-                  </Button>
-                )}
               </div>
             )}
           </AlertDescription>

@@ -15,6 +15,7 @@ import type {
   SlackErrorArea,
   SlackSettingsRow,
   SlackTopIssue,
+  SlackUserAuthGuideInfo,
   UpgradeAppMissing,
   UpgradeFactoryReauth,
   UpgradeManualApp,
@@ -801,16 +802,28 @@ export function useSlackChannelController({
   );
 
   const [userAuthBusy, setUserAuthBusy] = React.useState(false);
+  const [userAuthGuide, setUserAuthGuide] = React.useState<SlackUserAuthGuideInfo | null>(null);
   const resolvedUserAuthTeamId =
     selectedAccount?.workspaceId?.trim().toUpperCase() || boundTeam || factoryTeamId || '';
   const workspaceUserAuth = resolvedUserAuthTeamId
     ? channelUserAuth[resolvedUserAuthTeamId] || null
     : null;
 
+  React.useEffect(() => {
+    setUserAuthGuide(null);
+  }, [subscriptionId, selectedAccount?.id]);
+
+  React.useEffect(() => {
+    if (workspaceUserAuth?.authorized) {
+      setUserAuthGuide(null);
+    }
+  }, [workspaceUserAuth?.authorized]);
+
   const handleStartUserOAuth = async () => {
     if (userAuthBusy) return;
     setUserAuthBusy(true);
     setError('general', '');
+    setUserAuthGuide(null);
     try {
       const res = await callUiTool('ui_channel_start_user_oauth', {
         ...(subscriptionId ? { subscriptionId } : {}),
@@ -826,6 +839,18 @@ export function useSlackChannelController({
         }
         return;
       }
+      if (res?.ok === false && res?.mode === 'missing_credentials') {
+        setUserAuthGuide({
+          appId: String(res.appId || ''),
+          teamId: String(res.teamId || resolvedUserAuthTeamId || ''),
+          factoryConfigured: Boolean(res.factoryConfigured),
+          scopesUpdated: Boolean(res.scopesUpdated),
+          installPageUrl: String(res.installPageUrl || ''),
+          generalPageUrl: String(res.generalPageUrl || ''),
+          error: String(res.error || ''),
+        });
+        return;
+      }
       if (res?.ok === false) {
         setError('general', String(res.error || res.errorMessage || '启动个人 Slack 授权失败'));
       }
@@ -836,10 +861,27 @@ export function useSlackChannelController({
     }
   };
 
+  const handleUserTokenAuthorized = (res: any) => {
+    setUserAuthGuide(null);
+    setError('general', '');
+    showNotice(
+      'general',
+      res?.warning ||
+        `已授权个人 Slack 身份: ${res?.displayName || res?.userId || '个人账号'}`
+    );
+  };
+
+  const handleUserOAuthStarted = (nextOAuth: SlackOAuthStatus) => {
+    setUserAuthGuide(null);
+    setError('general', '');
+    setOauthStatus(nextOAuth);
+  };
+
   const handleDisconnectUserOAuth = async () => {
     if (userAuthBusy) return;
     setUserAuthBusy(true);
     setError('general', '');
+    setUserAuthGuide(null);
     try {
       const res = await callUiTool('ui_channel_disconnect_user_oauth', {
         ...(subscriptionId ? { subscriptionId } : {}),
@@ -1047,7 +1089,11 @@ export function useSlackChannelController({
     handleTestSend,
     workspaceUserAuth,
     userAuthBusy,
+    userAuthGuide,
+    setUserAuthGuide,
     handleStartUserOAuth,
+    handleUserTokenAuthorized,
+    handleUserOAuthStarted,
     handleDisconnectUserOAuth,
   };
 }
