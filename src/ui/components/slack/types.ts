@@ -86,6 +86,16 @@ export interface AccountBindingEntry {
   channelName: string;
 }
 
+export interface SlackUserAuthGuideInfo {
+  appId?: string;
+  teamId?: string;
+  factoryConfigured?: boolean;
+  scopesUpdated?: boolean;
+  installPageUrl?: string;
+  generalPageUrl?: string;
+  error?: string;
+}
+
 export interface SlackChannelDialogProps {
   subscription: SubscriptionConfig | null;
   allSubscriptions?: SubscriptionConfig[];

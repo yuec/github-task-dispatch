@@ -1658,3 +1658,710 @@ test('MCP stdio: ui_sent errors/successes stay isolated from Bot runtime/cursor 
     env.cleanup();
   }
 });
+
+test('MCP stdio: missing_credentials structured guide (with/without Factory), ui_channel_save_user_token validations, and ui_channel_save_oauth_client chained OAuth', async () => {
+  const env = makeTempEnv('gtd-user-auth-guide-');
+  const preloadPath = path.join(env.dir, 'preload-slack.mjs');
+  const logPath = path.join(env.dir, 'calls.jsonl');
+  fs.writeFileSync(
+    preloadPath,
+    `
+    import fs from 'node:fs';
+    const logPath = ${JSON.stringify(logPath)};
+    function jsonRes(obj, headers = {}) {
+      const m = new Map(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: (k) => m.get(String(k || '').toLowerCase()) || null },
+        json: async () => obj,
+      };
+    }
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const auth = String(init?.headers?.Authorization || init?.headers?.authorization || '');
+      const bodyStr = String(init?.body || '');
+      fs.appendFileSync(logPath, JSON.stringify({ url: u, auth, body: bodyStr }) + '\\n');
+
+      if (u.endsWith('/tooling.tokens.rotate')) {
+        return jsonRes({
+          ok: true,
+          token: 'xoxe.xoxp-mock-rotated-access',
+          refresh_token: 'xoxe-1-mock-rotated-refresh',
+          team_id: 'T_MAN_APP',
+          exp: Math.floor(Date.now() / 1000) + 3600,
+        });
+      }
+      if (u.endsWith('/apps.manifest.export')) {
+        return jsonRes({
+          ok: true,
+          manifest: {
+            display_information: { name: 'ManualApp' },
+            oauth_config: {
+              redirect_urls: ['https://yuec.github.io/github-task-dispatch/oauth-callback.html'],
+              scopes: { bot: ${JSON.stringify(SLACK_BOT_SCOPES)}, user: [] },
+            },
+          },
+        });
+      }
+      if (u.endsWith('/apps.manifest.update')) {
+        return jsonRes({ ok: true });
+      }
+      if (u.endsWith('/oauth.v2.access')) {
+        return jsonRes({
+          ok: true,
+          app_id: 'A_MANUAL_WITH_APPID',
+          team: { id: 'T_MAN_APP', name: 'ManualAppTeam' },
+          authed_user: {
+            id: 'U_CHAINED_USER',
+            scope: 'chat:write,files:write',
+            access_token: 'xoxp-mock-chained-oauth-user',
+          },
+        });
+      }
+      if (u.endsWith('/auth.test')) {
+        if (auth.includes('xoxp-mock-bot-impersonator')) {
+          return jsonRes(
+            {
+              ok: true,
+              user_id: 'U_BOT_IMP',
+              bot_id: 'B_IMP',
+              user: 'bot-impersonator',
+              team_id: 'T_MAN_APP',
+              team: 'ManualAppTeam',
+            },
+            { 'x-oauth-scopes': 'chat:write,files:write' }
+          );
+        }
+        if (auth.includes('xoxp-mock-wrong-ws')) {
+          return jsonRes(
+            {
+              ok: true,
+              user_id: 'U_OTHER',
+              user: 'other',
+              team_id: 'T_OTHER_WS',
+              team: 'OtherWS',
+            },
+            { 'x-oauth-scopes': 'chat:write,files:write' }
+          );
+        }
+        if (auth.includes('xoxp-mock-no-chat-write')) {
+          return jsonRes(
+            {
+              ok: true,
+              user_id: 'U_NO_CHAT',
+              user: 'nochat',
+              team_id: 'T_MAN_APP',
+              team: 'ManualAppTeam',
+            },
+            { 'x-oauth-scopes': 'identify,files:write' }
+          );
+        }
+        if (auth.includes('xoxp-mock-text-only')) {
+          return jsonRes(
+            {
+              ok: true,
+              user_id: 'U_TEXT_ONLY',
+              user: 'textonly',
+              team_id: 'T_MAN_APP',
+              team: 'ManualAppTeam',
+            },
+            { 'x-oauth-scopes': 'chat:write' }
+          );
+        }
+        if (auth.includes('xoxp-mock-direct-user') || auth.includes('xoxp-mock-chained-oauth-user')) {
+          return jsonRes(
+            {
+              ok: true,
+              user_id: 'U_DIRECT_ALICE',
+              user: 'alice',
+              team_id: 'T_MAN_APP',
+              team: 'ManualAppTeam',
+            },
+            { 'x-oauth-scopes': 'chat:write,files:write' }
+          );
+        }
+      }
+      return jsonRes({ ok: true });
+    };
+    `
+  );
+
+  let cfg = createDefaultConfig();
+  cfg.repos.push(
+    { repo: 'acme/noapp', alias: 'noapp', enabled: true },
+    { repo: 'acme/withapp', alias: 'withapp', enabled: true }
+  );
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-no-appid',
+    provider: 'slack',
+    workspaceId: 'T_NO_APP',
+    workspaceName: 'NoAppTeam',
+    accountId: 'U_BOT_NOAPP',
+    botId: 'B_BOT_NOAPP',
+    accountName: 'noapp-bot',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  cfg = upsertChannelAccount(cfg, {
+    id: 'acct-with-appid',
+    provider: 'slack',
+    workspaceId: 'T_MAN_APP',
+    workspaceName: 'ManualAppTeam',
+    accountId: 'U_BOT_APP',
+    botId: 'B_BOT_APP',
+    appId: 'A_MANUAL_WITH_APPID',
+    accountName: 'withapp-bot',
+    transportMode: 'socket',
+    scopes: [...SLACK_BOT_SCOPES],
+  }).config;
+  cfg.subscriptions.push(
+    {
+      id: 'sub:acme__noapp:control',
+      repo: 'acme/noapp',
+      name: 'Control NoApp',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-no-appid',
+        channelId: 'C_NOAPP_1',
+      },
+    },
+    {
+      id: 'sub:acme__withapp:control',
+      repo: 'acme/withapp',
+      name: 'Control WithApp',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-with-appid',
+        channelId: 'C_WITHAPP_1',
+      },
+    }
+  );
+  saveConfig(cfg, env.cfgPath);
+  setChannelSecret('acct-no-appid', { botToken: 'xoxb-mock-noapp-bot' }, env.secretsPath);
+  setChannelSecret(
+    'acct-with-appid',
+    {
+      botToken: 'xoxb-mock-withapp-bot',
+      appToken: 'xapp-mock-withapp-socket',
+      appId: 'A_MANUAL_WITH_APPID',
+    },
+    env.secretsPath
+  );
+  // Configure App Factory only for T_MAN_APP
+  setChannelSecret(
+    `${SLACK_APP_FACTORY_SECRET_KEY}:T_MAN_APP`,
+    {
+      configRefreshToken: 'xoxe-1-mock-factory-refresh',
+      teamId: 'T_MAN_APP',
+      teamName: 'ManualAppTeam',
+    },
+    env.secretsPath
+  );
+
+  const client = startMcpStdioClient({ dataDir: env.dir, preloadPath });
+  try {
+    await client.init();
+
+    // 1. Missing credentials without appId and without Factory -> fallback URLs, no hardcoded thread-reply prompt
+    const noAppRes = await client.rpc(2, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_start_user_oauth',
+        params: { subscriptionId: 'sub:acme__noapp:control' },
+      },
+    });
+    const noAppPayload = noAppRes.result?.structuredContent;
+    assert.equal(noAppPayload.ok, false);
+    assert.equal(noAppPayload.authKind, 'user');
+    assert.equal(noAppPayload.mode, 'missing_credentials');
+    assert.equal(noAppPayload.appId, '');
+    assert.equal(noAppPayload.teamId, 'T_NO_APP');
+    assert.equal(noAppPayload.factoryConfigured, false);
+    assert.equal(noAppPayload.factoryMissing, true);
+    assert.equal(noAppPayload.scopesUpdated, false);
+    assert.equal(noAppPayload.installPageUrl, 'https://api.slack.com/apps');
+    assert.equal(noAppPayload.generalPageUrl, 'https://api.slack.com/apps');
+    assert.equal(String(noAppPayload.error || '').includes('去 Slack 此线程回复'), false);
+
+    // 2. Missing credentials with appId AND Factory -> pre-patches user scopes and returns app-specific URLs
+    const withAppRes = await client.rpc(3, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_start_user_oauth',
+        params: { subscriptionId: 'sub:acme__withapp:control' },
+      },
+    });
+    const withAppPayload = withAppRes.result?.structuredContent;
+    assert.equal(withAppPayload.ok, false);
+    assert.equal(withAppPayload.mode, 'missing_credentials');
+    assert.equal(withAppPayload.appId, 'A_MANUAL_WITH_APPID');
+    assert.equal(withAppPayload.teamId, 'T_MAN_APP');
+    assert.equal(withAppPayload.factoryConfigured, true);
+    assert.equal(withAppPayload.scopesUpdated, true);
+    assert.equal(
+      withAppPayload.installPageUrl,
+      'https://api.slack.com/apps/A_MANUAL_WITH_APPID/oauth'
+    );
+    assert.equal(
+      withAppPayload.generalPageUrl,
+      'https://api.slack.com/apps/A_MANUAL_WITH_APPID/general'
+    );
+
+    // 3. ui_channel_save_user_token rejects xoxb- Bot Token, bot_id impersonator, workspace mismatch, and missing chat:write
+    const rejectXoxb = await client.rpc(4, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxb-not-a-user-token' },
+      },
+    });
+    assert.equal(rejectXoxb.result?.structuredContent?.ok, false);
+    assert.match(rejectXoxb.result?.structuredContent?.error || '', /xoxp-/);
+
+    const rejectBotId = await client.rpc(5, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxp-mock-bot-impersonator' },
+      },
+    });
+    assert.equal(rejectBotId.result?.structuredContent?.ok, false);
+    assert.match(rejectBotId.result?.structuredContent?.error || '', /Bot Token/);
+
+    const rejectMismatch = await client.rpc(6, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxp-mock-wrong-ws' },
+      },
+    });
+    assert.equal(rejectMismatch.result?.structuredContent?.ok, false);
+    assert.equal(rejectMismatch.result?.structuredContent?.errorCode, 'SLACK_WORKSPACE_MISMATCH');
+    assert.equal(getChannelSecret(slackUserSecretKey('T_OTHER_WS'), env.secretsPath), null);
+
+    const rejectNoChatWrite = await client.rpc(7, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxp-mock-no-chat-write' },
+      },
+    });
+    assert.equal(rejectNoChatWrite.result?.structuredContent?.ok, false);
+    assert.match(rejectNoChatWrite.result?.structuredContent?.error || '', /chat:write/);
+    assert.equal(getChannelSecret(slackUserSecretKey('T_MAN_APP'), env.secretsPath), null);
+
+    // 4. Missing files:write saves with warning and does not block text messaging
+    const textOnlyRes = await client.rpc(8, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxp-mock-text-only' },
+      },
+    });
+    assert.equal(textOnlyRes.result?.structuredContent?.ok, true);
+    assert.deepEqual(textOnlyRes.result?.structuredContent?.missingOptionalScopes, ['files:write']);
+    assert.match(textOnlyRes.result?.structuredContent?.warning || '', /files:write/);
+
+    // 5. Full valid xoxp- saves per-workspace secret (0o600), exposes sanitized AppState, and leaves botToken/appToken intact
+    const saveDirectRes = await client.rpc(9, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_user_token',
+        params: { subscriptionId: 'sub:acme__withapp:control', userToken: 'xoxp-mock-direct-user' },
+      },
+    });
+    const saveDirectPayload = saveDirectRes.result?.structuredContent;
+    assert.equal(saveDirectPayload.ok, true);
+    assert.equal(saveDirectPayload.teamId, 'T_MAN_APP');
+    assert.equal(saveDirectPayload.userId, 'U_DIRECT_ALICE');
+    assert.equal(saveDirectPayload.state?.channelUserAuth?.slack?.T_MAN_APP?.authorized, true);
+    assert.equal(
+      JSON.stringify(saveDirectPayload).includes('xoxp-mock-direct-user'),
+      false,
+      'Must never expose userToken in response or AppState'
+    );
+    const savedUserSecret = getChannelSecret(slackUserSecretKey('T_MAN_APP'), env.secretsPath);
+    assert.equal(savedUserSecret?.userToken, 'xoxp-mock-direct-user');
+    assert.equal(fs.statSync(env.secretsPath).mode & 0o777, 0o600);
+    const botSecretAfterUserSave = getChannelSecret('acct-with-appid', env.secretsPath);
+    assert.equal(botSecretAfterUserSave?.botToken, 'xoxb-mock-withapp-bot');
+    assert.equal(botSecretAfterUserSave?.appToken, 'xapp-mock-withapp-socket');
+
+    // 6. ui_channel_save_oauth_client saves clientId/clientSecret while preserving botToken/appToken and launches user OAuth in one call
+    const saveClientRes = await client.rpc(10, 'tools/call', {
+      name: 'ui_channel_action',
+      arguments: {
+        action: 'ui_channel_save_oauth_client',
+        params: {
+          subscriptionId: 'sub:acme__withapp:control',
+          clientId: 'C_SAVED_99',
+          clientSecret: 'S_SAVED_SECRET_99',
+          autoOpenBrowser: false,
+        },
+      },
+    });
+    const saveClientPayload = saveClientRes.result?.structuredContent;
+    assert.equal(saveClientPayload.ok, true);
+    assert.equal(saveClientPayload.clientSaved, true);
+    assert.equal(saveClientPayload.mode, 'oauth');
+    assert.equal(saveClientPayload.authKind, 'user');
+    assert.equal(saveClientPayload.oauthStatus?.authKind, 'user');
+    assert.equal(saveClientPayload.oauthStatus?.status, 'waiting');
+    assert.equal(
+      JSON.stringify(saveClientPayload).includes('S_SAVED_SECRET_99'),
+      false,
+      'Must never expose clientSecret in response'
+    );
+
+    const authUrl = new URL(saveClientPayload.oauthStatus.authorizeUrl);
+    assert.equal(authUrl.searchParams.get('client_id'), 'C_SAVED_99');
+    assert.equal(authUrl.searchParams.get('scope'), null);
+    assert.equal(authUrl.searchParams.get('user_scope'), 'chat:write,files:write');
+
+    const botSecretAfterClient = getChannelSecret('acct-with-appid', env.secretsPath);
+    assert.equal(botSecretAfterClient?.clientId, 'C_SAVED_99');
+    assert.equal(botSecretAfterClient?.clientSecret, 'S_SAVED_SECRET_99');
+    assert.equal(botSecretAfterClient?.botToken, 'xoxb-mock-withapp-bot');
+    assert.equal(botSecretAfterClient?.appToken, 'xapp-mock-withapp-socket');
+
+    // Complete OAuth callback
+    const cbRes = await fetch(
+      `${saveClientPayload.oauthStatus.localCallbackUrl}?code=chained_code&state=${encodeURIComponent(
+        authUrl.searchParams.get('state')
+      )}`
+    );
+    assert.equal(cbRes.status, 200);
+    assert.equal(
+      getChannelSecret(slackUserSecretKey('T_MAN_APP'), env.secretsPath)?.userToken,
+      'xoxp-mock-chained-oauth-user'
+    );
+  } finally {
+    await client.close();
+    const logs = fs
+      .readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const manifestUpdates = logs.filter((l) => l.url.endsWith('/apps.manifest.update'));
+    assert.ok(manifestUpdates.length >= 1, 'Factory should pre-patch user scopes on manifest');
+    const updatedManifest = JSON.parse(
+      JSON.parse(manifestUpdates[0].body).manifest
+    );
+    assert.deepEqual(updatedManifest.oauth_config.scopes.user, ['chat:write', 'files:write']);
+    env.cleanup();
+  }
+});
+
+test('UI: SlackChannelDialog & ChannelComposer inline SlackUserAuthGuide on missing_credentials (xoxp paste + Client ID/Secret OAuth + primary/secondary copy separation)', async (t) => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  t.after(() => {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  });
+  const harness = createUiTestHarness(t, { prefix: 'gtd-user-auth-guide-ui-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { ToastProvider, useToast } from '@/components/ui/toaster';
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { ChannelComposer } from '@/components/ChannelMessageShared';
+      export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+    `,
+  });
+
+  const wrapProviders = (child) =>
+    ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, child));
+
+  const flushUi = async (mounted) => {
+    await new Promise((r) => setTimeout(r, 20));
+    mounted.settle();
+  };
+
+  // 1. SlackChannelDialog: missing_credentials opens inline SlackUserAuthGuide under Row 5 without "去 Slack 此线程回复"
+  const dlgCalls = [];
+  const dlgOpenedUrls = [];
+  const dlgMounted = await harness.mount(
+    (props) => wrapProviders(ui.createElement(ui.SlackChannelDialog, props)),
+    {
+      subscription: {
+        id: 'sub:acme__app:control',
+        repo: 'acme/app',
+        name: 'Control',
+        unit: 'Control',
+        role: 'control',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-ctrl',
+        maxConcurrent: 1,
+        model: 'inherit',
+        fallbackModels: [],
+        playbookPath: '',
+        promptTemplate: '',
+        cooldownSec: 15,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: [],
+          anyLabels: [],
+          excludeLabels: [],
+          wakeAgentIds: [],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+          bestOf2Enabled: false,
+          bestOf2Slots: [],
+        },
+        poolMembers: [],
+        humanChannel: {
+          enabled: true,
+          provider: 'slack',
+          accountId: 'acct-1',
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-app',
+          triggerMode: 'mention',
+          triggerKeywords: [],
+          notifyOnEscalation: true,
+          ackReaction: true,
+          maxAutomatedHops: 8,
+        },
+      },
+      providers: [{ id: 'slack', name: 'Slack', status: 'available', description: '', capabilities: {}, credentialFields: [] }],
+      accounts: [
+        {
+          id: 'acct-1',
+          provider: 'slack',
+          label: 'Control Bot',
+          workspaceId: 'T_1',
+          workspaceName: 'AcmeWS',
+          accountId: 'U_BOT',
+          botId: 'B_BOT',
+          appId: 'A_MANUAL_1',
+          accountName: 'control-bot',
+          scopes: [...SLACK_BOT_SCOPES],
+          tokenMask: 'xoxb-***',
+        },
+      ],
+      channelUserAuth: {},
+      onOpenExternalUrl: async (url) => {
+        dlgOpenedUrls.push(url);
+        return true;
+      },
+      callUiTool: async (name, args) => {
+        dlgCalls.push({ name, args });
+        if (name === 'ui_channel_list_targets') {
+          return { channels: [] };
+        }
+        if (name === 'ui_channel_start_user_oauth') {
+          return {
+            ok: false,
+            authKind: 'user',
+            mode: 'missing_credentials',
+            appId: 'A_MANUAL_1',
+            teamId: 'T_1',
+            factoryConfigured: false,
+            scopesUpdated: false,
+            installPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/oauth',
+            generalPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/general',
+            error: '当前 Bot 缺少 OAuth Client 凭证',
+          };
+        }
+        if (name === 'ui_channel_save_user_token') {
+          return {
+            ok: true,
+            teamId: 'T_1',
+            userId: 'U_ALICE',
+            displayName: 'Alice Zhang',
+            scopes: ['chat:write', 'files:write'],
+          };
+        }
+        if (name === 'ui_channel_save_oauth_client') {
+          return {
+            ok: true,
+            mode: 'oauth',
+            authKind: 'user',
+            clientSaved: true,
+            browserOpened: true,
+            oauthStatus: {
+              status: 'waiting',
+              authKind: 'user',
+              subscriptionId: 'sub:acme__app:control',
+              teamId: 'T_1',
+              appId: 'A_MANUAL_1',
+              authorizeUrl: 'https://slack.com/oauth/v2/authorize?user_scope=chat:write,files:write',
+            },
+          };
+        }
+        return {};
+      },
+      onStateUpdated: () => {},
+      onClose: () => {},
+      onSaved: () => {},
+    },
+    { ui }
+  );
+  await flushUi(dlgMounted);
+
+  const authBtn = dlgMounted.findAll(
+    (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('授权个人账号')
+  )[0];
+  assert.ok(authBtn);
+  dlgMounted.clickElement(authBtn);
+  await flushUi(dlgMounted);
+
+  const dlgGuideText = dlgMounted.textOf();
+  assert.equal(dlgGuideText.includes('去 Slack 此线程回复'), false, 'SlackChannelDialog must never mention 去 Slack 此线程回复');
+  assert.ok(dlgGuideText.includes('打开 Slack 应用 OAuth 页面'));
+  assert.ok(dlgGuideText.includes('验证并完成授权'));
+  assert.ok(dlgGuideText.includes('改为补填 Client ID / Secret 自动授权'));
+
+  // Click open OAuth page button
+  const openOAuthPageBtn = dlgMounted.findAll(
+    (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('打开 Slack 应用 OAuth 页面')
+  )[0];
+  dlgMounted.clickElement(openOAuthPageBtn);
+  await flushUi(dlgMounted);
+  assert.equal(dlgOpenedUrls[0], 'https://api.slack.com/apps/A_MANUAL_1/oauth');
+
+  // Paste xoxp- token and submit
+  const tokenInput = dlgMounted.findAll(
+    (el) => el.tag === 'input' && el.props?.placeholder === 'xoxp-...'
+  )[0];
+  assert.ok(tokenInput);
+  dlgMounted.changeValue(tokenInput, 'xoxp-mock-ui-user-token');
+  const submitTokenBtn = dlgMounted.findAll(
+    (el) => el.tag === 'button' && dlgMounted.textOf(el).includes('验证并完成授权')
+  )[0];
+  dlgMounted.clickElement(submitTokenBtn);
+  await flushUi(dlgMounted);
+
+  assert.ok(
+    dlgCalls.some(
+      (c) =>
+        c.name === 'ui_channel_save_user_token' &&
+        c.args?.userToken === 'xoxp-mock-ui-user-token' &&
+        c.args?.teamId === 'T_1'
+    )
+  );
+  dlgMounted.unmount();
+
+  // 2. ChannelComposer: before clicking shows dual buttons; after missing_credentials expands guide, separates copy, and supports Client ID/Secret OAuth
+  const composerCalls = [];
+  const composerMounted = await harness.mount(
+    (props) => wrapProviders(ui.createElement(ui.ChannelComposer, props)),
+    {
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_CTRL',
+      threadId: '1700.100',
+      repo: 'acme/app',
+      knownUsers: [],
+      openTasks: [],
+      userAuth: null,
+      callUiTool: async (name, args) => {
+        composerCalls.push({ name, args });
+        if (name === 'ui_channel_start_user_oauth') {
+          return {
+            ok: false,
+            authKind: 'user',
+            mode: 'missing_credentials',
+            appId: 'A_MANUAL_1',
+            teamId: 'T_1',
+            factoryConfigured: true,
+            scopesUpdated: true,
+            installPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/oauth',
+            generalPageUrl: 'https://api.slack.com/apps/A_MANUAL_1/general',
+            error: '当前 Bot 缺少 OAuth Client 凭证',
+          };
+        }
+        if (name === 'ui_channel_save_oauth_client') {
+          return {
+            ok: true,
+            mode: 'oauth',
+            authKind: 'user',
+            clientSaved: true,
+            browserOpened: true,
+            oauthStatus: {
+              status: 'waiting',
+              authKind: 'user',
+              subscriptionId: 'sub:acme__app:control',
+              teamId: 'T_1',
+              appId: 'A_MANUAL_1',
+              authorizeUrl: 'https://slack.com/oauth/v2/authorize?user_scope=chat:write,files:write',
+            },
+          };
+        }
+        if (name === 'ui_channel_oauth_status') {
+          return { oauthStatus: { status: 'waiting', authKind: 'user', subscriptionId: 'sub:acme__app:control' } };
+        }
+        return { ok: true };
+      },
+      onSent: () => {},
+    },
+    { ui }
+  );
+  await flushUi(composerMounted);
+
+  const preText = composerMounted.textOf();
+  assert.ok(preText.includes('授权个人 Slack 账号'));
+  assert.ok(preText.includes('去 Slack 此线程回复'));
+
+  const composerStartBtn = composerMounted.findAll(
+    (el) => el.tag === 'button' && composerMounted.textOf(el).includes('授权个人 Slack 账号')
+  )[0];
+  composerMounted.clickElement(composerStartBtn);
+  await flushUi(composerMounted);
+
+  const guideText = composerMounted.textOf();
+  assert.ok(guideText.includes('完成个人 Slack 身份授权'));
+  assert.ok(guideText.includes('已通过 App Factory 为该应用自动补齐'));
+  assert.ok(guideText.includes('改为去 Slack 回复'));
+  assert.equal(
+    guideText.includes('需授权个人账号或前往 Slack 回复'),
+    false,
+    'Expanded guide must not repeat the main prompt recommending external Slack reply'
+  );
+
+  // Expand collapsible Client ID / Secret section and submit
+  const expandClientBtn = composerMounted.findAll(
+    (el) => el.tag === 'button' && composerMounted.textOf(el).includes('改为补填 Client ID / Secret 自动授权')
+  )[0];
+  assert.ok(expandClientBtn);
+  composerMounted.clickElement(expandClientBtn);
+  await flushUi(composerMounted);
+
+  const clientIdInput = composerMounted.findAll(
+    (el) => el.tag === 'input' && el.props?.placeholder === '填入 Client ID'
+  )[0];
+  const clientSecretInput = composerMounted.findAll(
+    (el) => el.tag === 'input' && el.props?.placeholder === '填入 Client Secret'
+  )[0];
+  assert.ok(clientIdInput && clientSecretInput);
+  composerMounted.changeValue(clientIdInput, 'C_UI_99');
+  composerMounted.changeValue(clientSecretInput, 'S_UI_SECRET');
+  const saveClientBtn = composerMounted.findAll(
+    (el) => el.tag === 'button' && composerMounted.textOf(el).includes('保存并立即授权')
+  )[0];
+  composerMounted.clickElement(saveClientBtn);
+  await flushUi(composerMounted);
+
+  assert.ok(
+    composerCalls.some(
+      (c) =>
+        c.name === 'ui_channel_save_oauth_client' &&
+        c.args?.clientId === 'C_UI_99' &&
+        c.args?.clientSecret === 'S_UI_SECRET'
+    )
+  );
+  assert.ok(
+    composerMounted.textOf().includes('正在等待浏览器完成个人 Slack 授权'),
+    'Saving Client ID/Secret must immediately enter waiting OAuth state'
+  );
+  composerMounted.unmount();
+});

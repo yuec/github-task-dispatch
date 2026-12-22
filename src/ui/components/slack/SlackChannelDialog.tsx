@@ -34,6 +34,7 @@ import { ChannelPickStep } from './ChannelPickStep';
 import { IssueRow } from './IssueRow';
 import { PermissionsUpgradeView } from './PermissionsUpgradeView';
 import { RulesFields } from './RulesFields';
+import { SlackUserAuthGuide } from './SlackUserAuthGuide';
 import type { SlackChannelDialogProps, SlackSettingsRow } from './types';
 import { clampChannelPollInterval, useSlackChannelController } from './useSlackChannelController';
 
@@ -413,11 +414,36 @@ export function SlackChannelDialog(props: SlackChannelDialogProps) {
                           disabled={ctl.userAuthBusy || !ctl.selectedAccount}
                           onClick={() => void ctl.handleStartUserOAuth()}
                         >
-                          授权个人账号
+                          {ctl.userAuthBusy ? (
+                            <>
+                              <Spinner className="h-3 w-3" />
+                              <span>检查凭证...</span>
+                            </>
+                          ) : (
+                            '授权个人账号'
+                          )}
                         </Button>
                       )}
                     </div>
                   </Item>
+                  {!ctl.workspaceUserAuth?.authorized &&
+                    !(ctl.oauthWaiting && ctl.oauthStatus?.authKind === 'user') &&
+                    ctl.userAuthGuide && (
+                      <div className="border-t border-border bg-muted/10 p-3">
+                        <SlackUserAuthGuide
+                          subscriptionId={ctl.subscription?.id || ''}
+                          accountId={ctl.selectedAccount?.id || ''}
+                          teamId={ctl.userAuthGuide.teamId || ''}
+                          guide={ctl.userAuthGuide}
+                          callUiTool={props.callUiTool}
+                          onStateUpdated={props.onStateUpdated}
+                          onOpenExternalUrl={ctl.openExternalUrl}
+                          onAuthorized={ctl.handleUserTokenAuthorized}
+                          onOAuthStarted={ctl.handleUserOAuthStarted}
+                          onDismiss={() => ctl.setUserAuthGuide(null)}
+                        />
+                      </div>
+                    )}
                 </div>
 
                 {/* Row 6: 高级 */}

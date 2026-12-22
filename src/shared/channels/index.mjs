@@ -122,6 +122,7 @@ export {
   SLACK_USER_AUTH_PREFIX,
   TERMINAL_REFRESH_ERRORS,
   addMissingSlackBotScopes,
+  assertTeam,
   buildSlackOAuthAuthorizeUrl,
   computeSlackScopeGap,
   createSlackBotApp,
