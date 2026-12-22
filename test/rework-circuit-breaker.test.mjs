@@ -450,6 +450,9 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(plannerMd, /blocked_by/);
   assert.match(plannerMd, /Challenger/);
   assert.match(plannerMd, /Judge/);
+  assert.match(plannerMd, /禁止挂 `stage:blocked`/);
+  assert.match(plannerMd, /stage:work.*stage:sensor/);
+  assert.match(plannerMd, /cycle.*破环/);
 
   // Control: aligned threshold + rework_limit_exceeded / maxRework human decision flow
   assert.match(controlMd, /track:fast/);
@@ -458,6 +461,10 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(controlMd, /rework_limit_exceeded/);
   assert.match(controlMd, /maxRework/);
   assert.match(controlMd, /stage:blocked/);
+  assert.match(controlMd, /blocked_by/);
+  assert.match(controlMd, /禁止挂 `stage:blocked`/);
+  assert.match(controlMd, /立即摘除 `stage:blocked`/);
+  assert.match(controlMd, /cycle.*破环/);
   assert.match(controlMd, /task release-slot .*--reset-rework/);
 
   // Judge: adversarial layering, rc:* upstream routing, maxRework hint

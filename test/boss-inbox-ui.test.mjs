@@ -740,6 +740,9 @@ function makeTask(repo, number, overrides = {}) {
     has_winner: false,
     has_human_override: Boolean(overrides.has_human_override),
     active_leases: overrides.active_leases || {},
+    ...(overrides.dependencyState ? { dependencyState: overrides.dependencyState } : {}),
+    ...(overrides.blockedByOpen ? { blockedByOpen: overrides.blockedByOpen } : {}),
+    ...(overrides.cyclePeers ? { cyclePeers: overrides.cyclePeers } : {}),
     updated_at_iso: overrides.updated_at_iso || '',
     updated_at_ms: overrides.updated_at_ms ?? 1_700_000_000_000,
   };
@@ -1222,6 +1225,108 @@ test('boss-todos.ts: categorizes, sorts, deduplicates PR+Issue, isolates activeR
     assert.equal(todos[5].category, 'delivery');
     assert.equal(todos[5].inboxItemId, 1);
     assert.equal(todos[5].thread?.threadId, '1700.200');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('boss-todos.ts: enforces single semantics for stage:blocked vs blocked_by and surfaces cycle dependencies', async () => {
+  const env = makeTempEnv('gtd-boss-todos-cycle-');
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const { buildBossTodos, getBossTodoStatusLabel } = ui.BossTodosLib;
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const now = 1_750_000_000_000;
+
+    const tasks = [
+      // Pure dependency waiting (stage:work + dependencyState: 'blocked') must NOT enter boss todos
+      makeTask(repo, 201, {
+        stage: 'stage:work',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Waiting on upstream dependency',
+        dependencyState: 'blocked',
+        blockedByOpen: [{ number: 200, title: 'Upstream PR', state: 'open', stage: 'stage:work' }],
+        updated_at_ms: now - 30 * 60_000,
+      }),
+      // Real human/external block (stage:blocked even with dependencyState: 'blocked') MUST enter boss todos (no silent swallow)
+      makeTask(repo, 202, {
+        stage: 'stage:blocked',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked by missing credentials and upstream',
+        dependencyState: 'blocked',
+        blockedByOpen: [{ number: 200, title: 'Upstream PR', state: 'open', stage: 'stage:work' }],
+        updated_at_ms: now - 25 * 60_000,
+      }),
+      // Dependency cycle with cyclePeers MUST enter boss todos
+      makeTask(repo, 203, {
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Cycle with peers',
+        dependencyState: 'cycle',
+        cyclePeers: [204, 205],
+        updated_at_ms: now - 20 * 60_000,
+      }),
+      // Dependency cycle without cyclePeers MUST enter boss todos with base reason
+      makeTask(repo, 204, {
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Cycle without peers list',
+        dependencyState: 'cycle',
+        cyclePeers: [],
+        updated_at_ms: now - 15 * 60_000,
+      }),
+      // Closed or stage:done cycle tasks MUST still be excluded
+      makeTask(repo, 205, {
+        stage: 'stage:done',
+        labels: ['stage:done'],
+        dependencyState: 'cycle',
+        cyclePeers: [203],
+        title: 'Done cycle task',
+      }),
+      makeTask(repo, 206, {
+        state: 'closed',
+        stage: 'stage:work',
+        dependencyState: 'cycle',
+        cyclePeers: [203],
+        title: 'Closed cycle task',
+      }),
+    ];
+
+    const todos = buildBossTodos({ repo, tasks, subscriptions: subs });
+    assert.deepEqual(
+      todos.map((t) => t.number),
+      [202, 203, 204],
+      'Pure dependency waiting (#201) and closed/done cycles (#205/#206) must stay excluded while #202/#203/#204 enter'
+    );
+
+    const todo202 = todos.find((t) => t.number === 202);
+    assert.equal(todo202?.category, 'blocked');
+    assert.ok(todo202?.sourceKinds.includes('blocked'));
+    assert.equal(getBossTodoStatusLabel(todo202), '阻塞');
+
+    const todo203 = todos.find((t) => t.number === 203);
+    assert.equal(todo203?.category, 'blocked');
+    assert.deepEqual(todo203?.sourceKinds, ['cycle']);
+    assert.equal(getBossTodoStatusLabel(todo203), '循环依赖');
+    assert.ok(todo203?.reason.includes('循环依赖'), 'Cycle todo reason must describe cycle');
+    assert.ok(todo203?.reason.includes('#204') && todo203?.reason.includes('#205'), 'Cycle todo reason must list cyclePeers');
+
+    const todo204 = todos.find((t) => t.number === 204);
+    assert.equal(todo204?.category, 'blocked');
+    assert.deepEqual(todo204?.sourceKinds, ['cycle']);
+    assert.equal(getBossTodoStatusLabel(todo204), '循环依赖');
+    assert.equal(todo204?.reason, '存在循环依赖，需人工破环');
+
+    // Status label precedence when cycle coexists with higher-priority kinds
+    assert.equal(getBossTodoStatusLabel({ ...todo203, sourceKinds: ['blocked', 'cycle'] }), '阻塞');
+    assert.equal(getBossTodoStatusLabel({ ...todo203, sourceKinds: ['stalled', 'cycle'] }), '停滞待确认');
+    assert.equal(getBossTodoStatusLabel({ ...todo203, sourceKinds: ['identity-mismatch', 'cycle'] }), '串号告警');
+    assert.equal(getBossTodoStatusLabel({ ...todo203, category: 'approval', sourceKinds: ['human-gate', 'cycle'] }), '需人工审批');
   } finally {
     env.cleanup();
   }
