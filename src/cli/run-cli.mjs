@@ -24,6 +24,7 @@ import {
   verifyGithubAccount,
 } from '../shared/github-accounts.mjs';
 import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
+import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
 import {
   detectHostConversationFromEnv,
   ensureSubscriptionLabelsSynced,
@@ -584,6 +585,7 @@ export async function runCli(
     }
 
     case 'config update': {
+      const nowMs = Date.now();
       data = opUpdateConfig(cfg, {
         ...(flags['dispatch-enabled'] !== undefined ? { dispatchEnabled: Boolean(flags['dispatch-enabled']) } : {}),
         ...(flags['strict-priority-barrier'] !== undefined
@@ -632,7 +634,12 @@ export async function runCli(
               ),
             }
           : {}),
-      }, { configPath: targetConfigPath });
+      }, { configPath: targetConfigPath, nowMs });
+      syncEphemeralDeleteBaseline(db, { ...cfg, ...data }, {
+        nowMs,
+        cutoffMs: data.ephemeralSessionCleanupUpdatedAt,
+        includeCutoffEquality: true,
+      });
       break;
     }
 

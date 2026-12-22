@@ -1868,4 +1868,36 @@ test('opencodeAdapter getSessionStatus, archiveSession, and deleteSession call v
     await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_2', env, execFn: active404Exec }),
     { ok: true, status: 'archived' }
   );
+
+  const active501Exec = async (_bin, args) => {
+    const apiIdx = args.indexOf('api');
+    const method = args[apiIdx + 1];
+    const apiPath = args[apiIdx + 2];
+    if (method === 'GET' && apiPath === '/api/session/active') {
+      throw Object.assign(new Error('501 Not Implemented'), { stderr: '501 Not Implemented' });
+    }
+    return { stdout: '', stderr: '' };
+  };
+  assert.deepEqual(
+    await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_2', env, execFn: active501Exec }),
+    { ok: true, status: 'archived' }
+  );
+
+  // Generic "command not found" / "host not found" on /api/session/active must fail closed (not treated as 404)
+  calls.length = 0;
+  for (const errText of ['command not found: opencode-cli', 'host not found']) {
+    const nonRouteErrExec = async (_bin, args) => {
+      calls.push(args);
+      const apiIdx = args.indexOf('api');
+      const apiPath = args[apiIdx + 2];
+      if (apiPath === '/api/session/active') {
+        throw Object.assign(new Error(errText), { stderr: errText });
+      }
+      return { stdout: '', stderr: '' };
+    };
+    const res = await opencodeAdapter.deleteSession({ sessionId: 'ses_idle_2', env, execFn: nonRouteErrExec });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'error');
+  }
+  assert.equal(calls.some((a) => a.includes('DELETE')), false);
 });

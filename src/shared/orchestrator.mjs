@@ -2788,6 +2788,104 @@ function isItemTerminalForSubscription(item, sub) {
   return !matchesLabelCompoundRule(item, sub.rules);
 }
 
+function computeEphemeralDeleteFinishedAtMs(db, entry, item) {
+  const epochRow =
+    entry?.subscriptionId && entry?.repo && Number(entry?.number) > 0
+      ? db.getLabelEpoch(entry.subscriptionId, entry.repo, entry.number, 'stage_rule')
+      : null;
+  const labelExitedAtMs =
+    epochRow &&
+    !Number(epochRow.is_active) &&
+    Number(epochRow.last_transition_at || 0) >= Number(entry?.updatedAt || 0)
+      ? Number(epochRow.last_transition_at)
+      : 0;
+  // Never let post-closure item.updated_at_ms refreshes (e.g. comments or label edits on a closed issue)
+  // override a known stage-exit timestamp.
+  if (labelExitedAtMs > 0) {
+    return Math.max(Number(entry?.updatedAt || 0), labelExitedAtMs);
+  }
+  return Math.max(Number(entry?.updatedAt || 0), Number(item?.updated_at_ms || 0));
+}
+
+/**
+ * Snapshot pre-cutoff historical terminal ephemeral sessions into `kv_store` when entering
+ * `delete` mode so later `item.updated_at_ms` bumps on old issues cannot re-qualify them.
+ */
+export function syncEphemeralDeleteBaseline(
+  db,
+  cfg,
+  { nowMs = Date.now(), cutoffMs = 0, includeCutoffEquality = false } = {}
+) {
+  let mode;
+  try {
+    mode = normalizeEphemeralSessionCleanup(cfg?.ephemeralSessionCleanup, {
+      fallback: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+    });
+  } catch {
+    mode = DEFAULT_EPHEMERAL_SESSION_CLEANUP;
+  }
+
+  if (mode !== 'delete') {
+    if (db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
+      db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, null, nowMs);
+    }
+    return { cutoffMs: 0, baselineIds: [] };
+  }
+
+  const configuredUpdatedAt = Number(cutoffMs || cfg?.ephemeralSessionCleanupUpdatedAt || 0);
+  const stored = db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null);
+  let deleteCutoffMs = 0;
+  if (Number.isFinite(configuredUpdatedAt) && configuredUpdatedAt > 0) {
+    deleteCutoffMs = Math.floor(configuredUpdatedAt);
+  } else {
+    const storedTs = Number(stored?.cutoffMs || 0);
+    deleteCutoffMs =
+      Number.isFinite(storedTs) && storedTs > 0 ? Math.floor(storedTs) : Math.floor(nowMs);
+  }
+
+  if (
+    stored &&
+    Number(stored.cutoffMs || 0) === deleteCutoffMs &&
+    Array.isArray(stored.baselineIds)
+  ) {
+    return {
+      cutoffMs: deleteCutoffMs,
+      baselineIds: stored.baselineIds.map((id) => normalizeConversationId(id)).filter(Boolean),
+    };
+  }
+
+  const subById = new Map((cfg?.subscriptions || []).filter(Boolean).map((s) => [s.id, s]));
+  const rawSessions =
+    typeof db.listEphemeralDispatchSessions === 'function'
+      ? db.listEphemeralDispatchSessions({ limit: 2000 })
+      : [];
+  const baselineIds = [];
+  const seen = new Set();
+  for (const entry of rawSessions) {
+    const sessionId = normalizeConversationId(entry?.conversationId || '');
+    if (!sessionId || seen.has(sessionId)) continue;
+    const item = entry.repo && entry.number > 0 ? db.getRepoItem(entry.repo, entry.number) : null;
+    const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
+    if (!isItemTerminalForSubscription(item, sub)) continue;
+    const finishedAtMs = computeEphemeralDeleteFinishedAtMs(db, entry, item);
+    const isHistorical = includeCutoffEquality
+      ? finishedAtMs <= deleteCutoffMs
+      : finishedAtMs < deleteCutoffMs;
+    if (isHistorical) {
+      seen.add(sessionId);
+      baselineIds.push(sessionId);
+      if (baselineIds.length >= MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES) break;
+    }
+  }
+
+  db.setKv(
+    EPHEMERAL_DELETE_CUTOFF_KV,
+    { cutoffMs: deleteCutoffMs, updatedAt: nowMs, baselineIds },
+    nowMs
+  );
+  return { cutoffMs: deleteCutoffMs, baselineIds };
+}
+
 /**
  * Safely archive or delete finished ephemeral sessions at the end of a Sidecar tick.
  */
@@ -2880,20 +2978,12 @@ export async function cleanupFinishedEphemeralSessions(
   }
 
   let deleteCutoffMs = 0;
+  let baselineSet = new Set();
+  let baselineChanged = false;
   if (mode === 'delete') {
-    const configuredUpdatedAt = Number(cfg?.ephemeralSessionCleanupUpdatedAt || 0);
-    if (Number.isFinite(configuredUpdatedAt) && configuredUpdatedAt > 0) {
-      deleteCutoffMs = Math.floor(configuredUpdatedAt);
-    } else {
-      const storedCutoff = db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null);
-      const storedTs = Number(storedCutoff?.cutoffMs || 0);
-      if (Number.isFinite(storedTs) && storedTs > 0) {
-        deleteCutoffMs = Math.floor(storedTs);
-      } else {
-        deleteCutoffMs = Math.floor(nowMs);
-        db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, { cutoffMs: deleteCutoffMs, updatedAt: nowMs }, nowMs);
-      }
-    }
+    const baseline = syncEphemeralDeleteBaseline(db, cfg, { nowMs });
+    deleteCutoffMs = baseline.cutoffMs;
+    baselineSet = new Set(baseline.baselineIds);
   }
 
   const rawSessions =
@@ -2938,7 +3028,7 @@ export async function cleanupFinishedEphemeralSessions(
       prevRecord &&
       (prevRecord.status === 'deleted' ||
         prevRecord.status === 'not_found' ||
-        (mode === 'archive' && prevRecord.status === 'archived'))
+        prevRecord.status === 'archived')
     ) {
       continue;
     }
@@ -2954,22 +3044,13 @@ export async function cleanupFinishedEphemeralSessions(
     }
 
     if (mode === 'delete') {
-      const epochRow =
-        entry.subscriptionId && entry.repo && entry.number > 0
-          ? db.getLabelEpoch(entry.subscriptionId, entry.repo, entry.number, 'stage_rule')
-          : null;
-      const labelExitedAtMs =
-        epochRow &&
-        !Number(epochRow.is_active) &&
-        Number(epochRow.last_transition_at || 0) >= Number(entry.updatedAt || 0)
-          ? Number(epochRow.last_transition_at)
-          : 0;
-      const finishedAtMs = Math.max(
-        Number(entry.updatedAt || 0),
-        Number(item?.updated_at_ms || 0),
-        labelExitedAtMs
-      );
+      if (baselineSet.has(sessionId)) {
+        continue;
+      }
+      const finishedAtMs = computeEphemeralDeleteFinishedAtMs(db, entry, item);
       if (finishedAtMs < deleteCutoffMs) {
+        baselineSet.add(sessionId);
+        baselineChanged = true;
         continue;
       }
     }
@@ -3133,6 +3214,14 @@ export async function cleanupFinishedEphemeralSessions(
 
   if (storeChanged) {
     db.setKv(EPHEMERAL_CLEANUP_LOG_KV, trimEphemeralCleanupStore(cleanupStore), nowMs);
+  }
+  if (baselineChanged && mode === 'delete' && deleteCutoffMs > 0) {
+    const trimmedBaseline = Array.from(baselineSet).slice(-MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES);
+    db.setKv(
+      EPHEMERAL_DELETE_CUTOFF_KV,
+      { cutoffMs: deleteCutoffMs, updatedAt: nowMs, baselineIds: trimmedBaseline },
+      nowMs
+    );
   }
 
   return {

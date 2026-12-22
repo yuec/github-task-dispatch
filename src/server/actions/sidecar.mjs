@@ -8,6 +8,7 @@ import {
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
+import { syncEphemeralDeleteBaseline } from '../../shared/orchestrator.mjs';
 import {
   getSidecarHealth,
   readSchemaVersion,
@@ -22,9 +23,15 @@ export function registerSidecarActions(
 ) {
   const handleSaveGlobalConfig = async (args, extra) => {
     const db = getSharedDb();
+    const nowMs = Date.now();
     const saved = await withConfigLock(async () => {
       const cfg = loadConfig();
-      return saveConfig(applyGlobalConfigPatch(cfg, args));
+      return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
+    });
+    syncEphemeralDeleteBaseline(db, saved, {
+      nowMs,
+      cutoffMs: saved.ephemeralSessionCleanupUpdatedAt,
+      includeCutoffEquality: true,
     });
     if (args.dispatchEnabled === true) void sidecarWatch.check();
     return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });

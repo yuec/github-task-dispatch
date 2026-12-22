@@ -53,7 +53,7 @@ function extractHttpStatus(err, text = '') {
   const leadingMatch = String(text).match(/^\s*([45]\d{2})\b/);
   if (leadingMatch) return Number(leadingMatch[1]);
   const namedMatch = String(text).match(
-    /\b(400|401|403|404|408|409|422|429|500|502|503|504)\s+(?:bad request|unauthorized|forbidden|not found|request timeout|conflict|unprocessable|too many requests|rate limit|resource_exhausted|internal server error|bad gateway|service unavailable|gateway timeout)\b/i
+    /\b(400|401|403|404|408|409|422|429|500|501|502|503|504)\s+(?:bad request|unauthorized|forbidden|not found|request timeout|conflict|unprocessable|too many requests|rate limit|resource_exhausted|internal server error|not implemented|bad gateway|service unavailable|gateway timeout)\b/i
   );
   return namedMatch ? Number(namedMatch[1]) : 0;
 }
@@ -761,11 +761,7 @@ async function fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env, execFn 
     const message = sanitizeCliErrorMessage(String(err?.message || '').trim());
     const scanText = [stderr, stdout, message].filter(Boolean).join(' ');
     const httpStatus = extractHttpStatus(err, scanText);
-    if (
-      httpStatus === 404 ||
-      httpStatus === 501 ||
-      /\b(not found|not implemented|unsupported)\b/i.test(scanText)
-    ) {
+    if (httpStatus === 404 || httpStatus === 501) {
       return { ok: true, activeMap: {}, endpointMissing: true };
     }
     return {

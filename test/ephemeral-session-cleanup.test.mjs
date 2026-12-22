@@ -12,7 +12,7 @@ import {
 } from '../src/shared/config.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { deepseekHarnessAdapter } from '../src/shared/hosts/index.mjs';
-import { cleanupFinishedEphemeralSessions, runTickOnce } from '../src/shared/orchestrator.mjs';
+import { cleanupFinishedEphemeralSessions, runTickOnce, syncEphemeralDeleteBaseline } from '../src/shared/orchestrator.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -355,8 +355,9 @@ test('delete mode never deletes historical sessions before ephemeralSessionClean
     seedItem(env.db, { number: 202, state: 'open', labels: ['stage:work'], stage: 'stage:work', updatedAtMs: tSwitch - 10_000 });
     seedDispatch(env.db, { eventKey: 'ev-202', number: 202, conversationId: 'conv-inflight-finished-after', nowMs: tSwitch - 10_000 });
     env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 202, 'stage_rule', { isActive: true, epoch: 1 }, tSwitch - 10_000);
-    // Simulate task leaving stage:work -> stage:judge after tSwitch
+    // Simulate task leaving stage:work -> stage:judge after tSwitch (advancing label_epochs like rule-engine.mjs)
     seedItem(env.db, { number: 202, state: 'open', labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: tSwitch + 5_000 });
+    env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 202, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch + 5_000);
 
     // Dispatched & closed AFTER tSwitch -> MUST be deleted
     seedItem(env.db, { number: 203, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch + 8_000 });
@@ -395,6 +396,84 @@ test('delete mode never deletes historical sessions before ephemeralSessionClean
     } finally {
       envFallback.cleanup();
     }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('delete mode never deletes historical sessions after post-switch issue comments (keep->delete and archive->delete)', async () => {
+  const env = makeTempEnv('gtd-cleanup-delete-hist-guard-');
+  try {
+    const t0 = 1_700_150_000_000;
+    const tSwitch = t0 + 100_000;
+    const mock = makeMockAdapter();
+
+    // Step 1 (at t0, before switch): archive mode archives conv-archived-hist
+    const cfgArchive = makeBaseCfg({ ephemeralSessionCleanup: 'archive' });
+    seedItem(env.db, { number: 213, state: 'closed', labels: [], stage: '', updatedAtMs: t0 });
+    seedDispatch(env.db, { eventKey: 'ev-213', number: 213, conversationId: 'conv-archived-hist', nowMs: t0 - 5_000 });
+
+    const archTick = await runTickOnce(env.db, cfgArchive, {
+      nowMs: t0 + 10_000,
+      skipSync: true,
+      skipProjectSync: true,
+      includeChannels: false,
+      hostAdapter: mock.adapter,
+    });
+    assert.equal(archTick.sessionCleanup.cleanedCount, 1);
+    assert.deepEqual(
+      mock.calls.filter((c) => c.op === 'archive').map((c) => c.sessionId),
+      ['conv-archived-hist']
+    );
+
+    // Step 2 (at tSwitch): user switches to delete mode
+    const cfgKeepToDelete = makeBaseCfg({
+      ephemeralSessionCleanup: 'delete',
+      ephemeralSessionCleanupUpdatedAt: tSwitch,
+    });
+
+    // Historical closed issue #211 with label_epochs exited BEFORE tSwitch
+    seedItem(env.db, { number: 211, state: 'closed', labels: ['stage:done'], stage: 'stage:done', updatedAtMs: tSwitch - 40_000 });
+    seedDispatch(env.db, { eventKey: 'ev-211', number: 211, conversationId: 'conv-keep-hist-epoch', nowMs: tSwitch - 60_000 });
+    env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 211, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch - 50_000);
+
+    // Historical closed issue #212 WITHOUT label_epochs (dispatchEnabled === false), closed before tSwitch
+    seedItem(env.db, { number: 212, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch - 30_000 });
+    seedDispatch(env.db, { eventKey: 'ev-212', number: 212, conversationId: 'conv-keep-hist-baseline', nowMs: tSwitch - 35_000 });
+
+    // Snapshot baseline at switch moment (like ui_save_config / config update)
+    syncEphemeralDeleteBaseline(env.db, cfgKeepToDelete, {
+      nowMs: tSwitch,
+      cutoffMs: tSwitch,
+      includeCutoffEquality: true,
+    });
+
+    // Step 3 (after tSwitch): comments arrive on #211, #212, #213 bumping updated_at_ms >= tSwitch
+    mock.calls.length = 0;
+    seedItem(env.db, { number: 211, state: 'closed', labels: ['stage:done'], stage: 'stage:done', updatedAtMs: tSwitch + 5_000 });
+    seedItem(env.db, { number: 212, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch + 6_000 });
+    seedItem(env.db, { number: 213, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch + 7_000 });
+
+    // Also add 1 genuinely new session dispatched & finished after tSwitch -> only this one should be deleted
+    seedItem(env.db, { number: 214, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch + 8_000 });
+    seedDispatch(env.db, { eventKey: 'ev-214', number: 214, conversationId: 'conv-newly-finished-214', nowMs: tSwitch + 4_000 });
+
+    const delTick = await runTickOnce(env.db, cfgKeepToDelete, {
+      nowMs: tSwitch + 10_000,
+      skipSync: true,
+      skipProjectSync: true,
+      includeChannels: false,
+      hostAdapter: mock.adapter,
+    });
+    assert.equal(delTick.sessionCleanup.mode, 'delete');
+    assert.equal(delTick.sessionCleanup.cleanedCount, 1);
+    assert.deepEqual(
+      mock.calls.filter((c) => c.op === 'delete').map((c) => c.sessionId),
+      ['conv-newly-finished-214']
+    );
+    assert.equal(mock.calls.some((c) => c.sessionId === 'conv-keep-hist-epoch'), false);
+    assert.equal(mock.calls.some((c) => c.sessionId === 'conv-keep-hist-baseline'), false);
+    assert.equal(mock.calls.some((c) => c.sessionId === 'conv-archived-hist'), false);
   } finally {
     env.cleanup();
   }
