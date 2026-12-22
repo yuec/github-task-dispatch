@@ -877,6 +877,7 @@ export function App() {
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
         channelPollIntervalSec={state.config.channelPollIntervalSec || 3}
         ephemeralSessionCleanup={state.config.ephemeralSessionCleanup}
+        globalConfig={state.config}
         hostInfo={state.hostInfo}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}

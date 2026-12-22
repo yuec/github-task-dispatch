@@ -539,6 +539,147 @@ test('App integration routes AppHeader 设置 and Slack direct triggers through 
   mounted.unmount();
 });
 
+test('SessionScheduleTab renders 6 global running params, validates invalid values locally, and persists via ui_save_config', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-settings-params-' });
+  const ui = await harness.loadBundle({
+    exports: [
+      `export { ToastProvider } from '@/components/ui/toaster';`,
+      `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      `export { SettingsDialog } from '@/components/settings/SettingsDialog';`,
+    ],
+  });
+
+  let currentGlobal = {
+    ...createDefaultConfig(),
+    pollIntervalSec: 30,
+    channelPollIntervalSec: 3,
+    strictPriorityBarrier: false,
+    defaultOccupancyTtlMin: 45,
+    defaultModel: 'inherit',
+    defaultFallbackModels: ['flash'],
+    notifyDesktop: true,
+  };
+  const saveCalls = [];
+  const makeProps = () => ({
+    open: true,
+    defaultTab: 'session',
+    repoConfig: null,
+    subscriptions: [],
+    globalConfig: currentGlobal,
+    channelPollIntervalSec: currentGlobal.channelPollIntervalSec,
+    ephemeralSessionCleanup: currentGlobal.ephemeralSessionCleanup,
+    callUiTool: async (name, args) => {
+      saveCalls.push({ name, args });
+      if (name === 'ui_save_config') {
+        currentGlobal = { ...currentGlobal, ...args };
+        return { state: { config: currentGlobal } };
+      }
+      return {};
+    },
+    onStateUpdated: (next) => {
+      if (next?.config) currentGlobal = next.config;
+    },
+    onClose: () => {},
+    onOpenFactoryInit: () => {},
+    onDeleteRepo: async () => {},
+  });
+
+  const mounted = await harness.mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    makeProps()
+  );
+
+  const txt = mounted.textOf();
+  for (const label of [
+    'GitHub 轮询周期（秒）',
+    '外部渠道轮询周期（秒）',
+    '槽位占用超时 TTL（分钟）',
+    '全局默认模型',
+    '全局回退模型链（逗号分隔）',
+    '严格优先级栅栏',
+    '桌面通知',
+  ]) {
+    assert.ok(txt.includes(label), `Missing label: ${label}`);
+  }
+
+  const inputs = mounted.findAll((el) => el.tag === 'input');
+  assert.equal(inputs[0].props.value, '30');
+  assert.equal(inputs[1].props.value, '3');
+  assert.equal(inputs[2].props.value, '45');
+  assert.equal(inputs[3].props.value, 'inherit');
+  assert.equal(inputs[4].props.value, 'flash');
+
+  // 1. Invalid values -> inline validation errors, ZERO ui_save_config calls
+  mounted.changeValue(inputs[0], '5');
+  mounted.changeValue(inputs[1], '1');
+  mounted.changeValue(inputs[2], '999');
+  mounted.changeValue(inputs[3], 'bad model!');
+  mounted.changeValue(inputs[4], 'flash, bad@model!');
+  mounted.settle();
+
+  const form = mounted.findAll((el) => el.tag === 'form')[0];
+  assert.ok(form);
+  mounted.submitForm(form);
+  await new Promise((r) => setTimeout(r, 15));
+  mounted.settle();
+
+  assert.equal(saveCalls.length, 0, 'Invalid values must not call ui_save_config');
+  const errTxt = mounted.textOf();
+  assert.ok(errTxt.includes('GitHub 轮询周期（秒）需为 10-3600 之间的整数'));
+  assert.ok(errTxt.includes('外部渠道轮询周期（秒）需为 3-300 之间的整数'));
+  assert.ok(errTxt.includes('槽位占用超时 TTL（分钟）需为 5-480 之间的整数'));
+  assert.ok(errTxt.includes('全局默认模型格式无效'));
+  assert.ok(errTxt.includes('回退模型链包含无效模型名称'));
+
+  // 2. Valid values -> persists via ui_save_config
+  const inputs2 = mounted.findAll((el) => el.tag === 'input');
+  mounted.changeValue(inputs2[0], '60');
+  mounted.changeValue(inputs2[1], '10');
+  mounted.changeValue(inputs2[2], '120');
+  mounted.changeValue(inputs2[3], 'pro');
+  mounted.changeValue(inputs2[4], 'flash, flash_lite');
+  mounted.settle();
+
+  const form2 = mounted.findAll((el) => el.tag === 'form')[0];
+  mounted.submitForm(form2);
+  await new Promise((r) => setTimeout(r, 20));
+  mounted.settle();
+
+  assert.deepEqual(saveCalls[0], {
+    name: 'ui_save_config',
+    args: {
+      pollIntervalSec: 60,
+      channelPollIntervalSec: 10,
+      defaultOccupancyTtlMin: 120,
+      defaultModel: 'pro',
+      defaultFallbackModels: ['flash', 'flash_lite'],
+    },
+  });
+
+  // 3. Switches (strictPriorityBarrier & notifyDesktop) persist via ui_save_config
+  const switches = mounted.findAll((el) => el.props?.role === 'switch');
+  assert.equal(switches.length, 2);
+  mounted.clickElement(switches[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  mounted.clickElement(switches[1]);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.deepEqual(saveCalls[1], {
+    name: 'ui_save_config',
+    args: { strictPriorityBarrier: true },
+  });
+  assert.deepEqual(saveCalls[2], {
+    name: 'ui_save_config',
+    args: { notifyDesktop: false },
+  });
+  mounted.unmount();
+});
+
 test('static hygiene gate: 3 prod deps, zero U+00B7 in settings center files and dist/app.html', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
@@ -547,6 +688,9 @@ test('static hygiene gate: 3 prod deps, zero U+00B7 in settings center files and
     'zod',
   ]);
   const files = [
+    'src/server/actions/sidecar.mjs',
+    'src/shared/config.mjs',
+    'src/shared/global-config-rules.mjs',
     'src/ui/App.tsx',
     'src/ui/components/AppHeader.tsx',
     'src/ui/components/RepoSwitcher.tsx',
@@ -568,5 +712,8 @@ test('static hygiene gate: 3 prod deps, zero U+00B7 in settings center files and
     const content = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
     assert.equal(content.includes('\u00b7'), false, `${rel} must not contain U+00B7`);
     assert.equal(/(xoxb|xapp|xoxe-1)-[0-9]{6,}/.test(content), false, `${rel} must not contain tokens`);
+    if (rel.startsWith('src/')) {
+      assert.equal(content.includes('ui_toggle_dispatch'), false, `${rel} must not contain removed ui_toggle_dispatch`);
+    }
   }
 });

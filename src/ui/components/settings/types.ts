@@ -5,6 +5,7 @@ import type {
   ChannelCursorInfo,
   ChannelProviderMeta,
   ChannelRuntimeStatus,
+  DispatcherConfig,
   EphemeralSessionCleanupMode,
   GithubAccountAuthEntry,
   GithubAccountConfig,
@@ -54,6 +55,7 @@ export interface SettingsDialogProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelPollIntervalSec?: number;
   ephemeralSessionCleanup?: EphemeralSessionCleanupMode;
+  globalConfig?: Partial<DispatcherConfig>;
   hostInfo?: HostAdapterInfo;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;

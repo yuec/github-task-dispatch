@@ -10,6 +10,7 @@ import type {
 } from '@/types';
 import { getControlChannelHealth } from '@/lib/status';
 import { splitCsv } from '@/lib/utils';
+import { GLOBAL_CONFIG_LIMITS } from '../../../shared/global-config-rules.mjs';
 import type {
   AccountBindingEntry,
   SlackDialogFocus,
@@ -35,10 +36,11 @@ export const EMPTY_ERRORS: Record<SlackErrorArea, string> = {
   general: '',
 };
 
-export function clampChannelPollInterval(val: string | number, fallback = 3): number {
+export function clampChannelPollInterval(val: string | number, fallback = GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.default): number {
+  const { min, max } = GLOBAL_CONFIG_LIMITS.channelPollIntervalSec;
   const n = Number(val);
-  if (!Number.isFinite(n)) return Math.max(3, Math.min(300, Math.round(fallback)));
-  return Math.max(3, Math.min(300, Math.round(n)));
+  if (!Number.isFinite(n)) return Math.max(min, Math.min(max, Math.round(fallback)));
+  return Math.max(min, Math.min(max, Math.round(n)));
 }
 
 export function previewControlChannelName(repo = ''): string {

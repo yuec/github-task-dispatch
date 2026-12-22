@@ -1263,7 +1263,7 @@ test('Codex supervises only with dispatch enabled and reacts to a live toggle', 
   });
   const toggle = async (id, dispatchEnabled) => {
     const res = await client.rpc(id, 'tools/call', {
-      name: 'ui_action', arguments: { action: 'ui_toggle_dispatch', params: { dispatchEnabled } },
+      name: 'ui_action', arguments: { action: 'ui_save_config', params: { dispatchEnabled } },
     });
     assert.equal(res.result.structuredContent.state.config.dispatchEnabled, dispatchEnabled);
   };
