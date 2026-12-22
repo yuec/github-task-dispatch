@@ -16,6 +16,73 @@ export const AVATAR_ALLOWED_MIME = new Set([
 const MAX_REDIRECT_HOPS = 3;
 const memoryAvatarCache = new Map();
 
+function isGravatarHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'gravatar.com' || host.endsWith('.gravatar.com');
+}
+
+function isSlackEdgeHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return host === 'slack-edge.com' || host.endsWith('.slack-edge.com');
+}
+
+function isWordPressPhotonUrl(parsed) {
+  if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    return false;
+  }
+  return /^i[0-3]\.wp\.com$/i.test(parsed.hostname);
+}
+
+/**
+ * Unwrap Gravatar 3xx redirects through WordPress Photon (i[0-3].wp.com) back
+ * to an allowlisted direct avatar URL without widening isAllowedSlackAvatarUrl.
+ */
+function resolveGravatarPhotonRedirect(currentUrl, nextUrl) {
+  let currentParsed;
+  let nextParsed;
+  try {
+    currentParsed = new URL(currentUrl);
+    nextParsed = new URL(nextUrl);
+  } catch {
+    return nextUrl;
+  }
+
+  if (!isGravatarHost(currentParsed.hostname) || !isWordPressPhotonUrl(nextParsed)) {
+    return nextUrl;
+  }
+
+  const fallbackParam = (currentParsed.searchParams.get('d') || '').trim();
+  if (fallbackParam && isAllowedSlackAvatarUrl(fallbackParam)) {
+    try {
+      return new URL(fallbackParam).toString();
+    } catch {
+      // ignore invalid URL and fall through to Photon path unwrap
+    }
+  }
+
+  const trimmedPath = nextParsed.pathname.replace(/^\/+/, '');
+  const slashIdx = trimmedPath.indexOf('/');
+  if (slashIdx > 0) {
+    const targetHost = trimmedPath.slice(0, slashIdx).toLowerCase();
+    const targetPath = trimmedPath.slice(slashIdx);
+    if (isSlackEdgeHost(targetHost)) {
+      try {
+        const candidateParsed = new URL(`https://${targetHost}${targetPath}${nextParsed.search}`);
+        if (
+          candidateParsed.hostname.toLowerCase() === targetHost &&
+          isAllowedSlackAvatarUrl(candidateParsed.toString())
+        ) {
+          return candidateParsed.toString();
+        }
+      } catch {
+        return nextUrl;
+      }
+    }
+  }
+
+  return nextUrl;
+}
+
 export function isAllowedSlackAvatarUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
@@ -23,14 +90,7 @@ export function isAllowedSlackAvatarUrl(rawUrl) {
     if (parsed.username || parsed.password) return false;
     const host = parsed.hostname.toLowerCase();
     if (!host) return false;
-    return (
-      host === 'slack-edge.com' ||
-      host.endsWith('.slack-edge.com') ||
-      host === 'slack.com' ||
-      host.endsWith('.slack.com') ||
-      host === 'gravatar.com' ||
-      host.endsWith('.gravatar.com')
-    );
+    return isSlackEdgeHost(host) || host === 'slack.com' || host.endsWith('.slack.com') || isGravatarHost(host);
   } catch {
     return false;
   }
@@ -136,7 +196,8 @@ export async function fetchSlackAvatarDataUrl(
       if (status >= 300 && status < 400) {
         const loc = res.headers?.get?.('location') || '';
         if (!loc || hop === MAX_REDIRECT_HOPS) return '';
-        currentUrl = new URL(loc, currentUrl).toString();
+        const nextUrl = new URL(loc, currentUrl).toString();
+        currentUrl = resolveGravatarPhotonRedirect(currentUrl, nextUrl);
         continue;
       }
       break;
