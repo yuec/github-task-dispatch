@@ -359,6 +359,7 @@ export function createDefaultConfig() {
     notifyDesktop: true,
     defaultOccupancyTtlMin: 45,
     ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+    ephemeralSessionCleanupUpdatedAt: 0,
     repos: [],
     subscriptions: [],
     githubAccounts: [],
@@ -415,6 +416,12 @@ export function normalizeConfig(raw = {}) {
     ? Math.max(3, Math.min(300, Math.round(rawChanSec)))
     : base.channelPollIntervalSec;
 
+  const rawCleanupUpdatedAt = Number(raw.ephemeralSessionCleanupUpdatedAt);
+  const ephemeralSessionCleanupUpdatedAt =
+    Number.isFinite(rawCleanupUpdatedAt) && rawCleanupUpdatedAt > 0
+      ? Math.floor(rawCleanupUpdatedAt)
+      : 0;
+
   return {
     version: 1,
     dispatchEnabled: Boolean(raw.dispatchEnabled ?? base.dispatchEnabled),
@@ -431,12 +438,56 @@ export function normalizeConfig(raw = {}) {
     ephemeralSessionCleanup: normalizeEphemeralSessionCleanup(raw.ephemeralSessionCleanup, {
       fallback: base.ephemeralSessionCleanup,
     }),
+    ephemeralSessionCleanupUpdatedAt,
     repos,
     subscriptions,
     githubAccounts,
     channelAccounts,
     channelFactoryMeta: normalizeChannelFactoryMeta(raw.channelFactoryMeta),
   };
+}
+
+export function applyGlobalConfigPatch(currentCfg, patch = {}, { nowMs = Date.now() } = {}) {
+  const base = currentCfg && typeof currentCfg === 'object' ? currentCfg : createDefaultConfig();
+  const next = {
+    ...base,
+    ...(patch.dispatchEnabled !== undefined ? { dispatchEnabled: Boolean(patch.dispatchEnabled) } : {}),
+    ...(patch.strictPriorityBarrier !== undefined
+      ? { strictPriorityBarrier: Boolean(patch.strictPriorityBarrier) }
+      : {}),
+    ...(patch.pollIntervalSec !== undefined ? { pollIntervalSec: patch.pollIntervalSec } : {}),
+    ...(patch.channelPollIntervalSec !== undefined
+      ? { channelPollIntervalSec: patch.channelPollIntervalSec }
+      : {}),
+    ...(patch.defaultModel !== undefined ? { defaultModel: patch.defaultModel } : {}),
+    ...(patch.defaultFallbackModels !== undefined
+      ? { defaultFallbackModels: patch.defaultFallbackModels }
+      : {}),
+    ...(patch.notifyDesktop !== undefined ? { notifyDesktop: patch.notifyDesktop } : {}),
+    ...(patch.defaultOccupancyTtlMin !== undefined
+      ? { defaultOccupancyTtlMin: patch.defaultOccupancyTtlMin }
+      : {}),
+  };
+
+  if (patch.ephemeralSessionCleanup !== undefined) {
+    const nextMode = normalizeEphemeralSessionCleanup(patch.ephemeralSessionCleanup);
+    const prevMode = normalizeEphemeralSessionCleanup(base.ephemeralSessionCleanup, {
+      fallback: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+    });
+    const prevUpdatedAt = Number(base.ephemeralSessionCleanupUpdatedAt || 0);
+    const explicitTs = Number(patch.ephemeralSessionCleanupUpdatedAt);
+    next.ephemeralSessionCleanup = nextMode;
+    next.ephemeralSessionCleanupUpdatedAt =
+      Number.isFinite(explicitTs) && explicitTs > 0
+        ? Math.floor(explicitTs)
+        : nextMode !== prevMode || prevUpdatedAt <= 0
+          ? Math.floor(nowMs)
+          : prevUpdatedAt;
+  } else if (patch.ephemeralSessionCleanupUpdatedAt !== undefined) {
+    next.ephemeralSessionCleanupUpdatedAt = patch.ephemeralSessionCleanupUpdatedAt;
+  }
+
+  return normalizeConfig(next);
 }
 
 function isPidAliveForLock(pid) {

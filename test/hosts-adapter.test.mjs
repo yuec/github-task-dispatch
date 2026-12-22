@@ -3040,6 +3040,13 @@ test('antigravityAdapter getSessionStatus, archiveSession, and deleteSession cov
           text: async () => JSON.stringify({ conversation: { id: 'conv-running', state: { runState: 'RUN_STATE_RUNNING' } } }),
         };
       }
+      if (body.conversationId === 'conv-running-archived') {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ conversation: { id: 'conv-running-archived', annotations: { archived: true }, state: { runState: 'RUN_STATE_RUNNING' } } }),
+        };
+      }
       if (body.conversationId === 'conv-archived') {
         return {
           ok: true,
@@ -3080,6 +3087,10 @@ test('antigravityAdapter getSessionStatus, archiveSession, and deleteSession cov
   assert.deepEqual(
     await antigravityAdapter.getSessionStatus({ sessionId: 'conv-running', env: lsEnv, fetchFn: mockFetch }),
     { ok: true, status: 'busy', runState: 'RUN_STATE_RUNNING', archived: false }
+  );
+  assert.deepEqual(
+    await antigravityAdapter.getSessionStatus({ sessionId: 'conv-running-archived', env: lsEnv, fetchFn: mockFetch }),
+    { ok: true, status: 'busy', runState: 'RUN_STATE_RUNNING', archived: true }
   );
   assert.deepEqual(
     await antigravityAdapter.getSessionStatus({ sessionId: 'conv-archived', env: lsEnv, fetchFn: mockFetch }),

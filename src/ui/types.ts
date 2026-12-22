@@ -1,5 +1,6 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
+export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -340,6 +341,8 @@ export interface DispatcherConfig {
   defaultFallbackModels: string[];
   notifyDesktop: boolean;
   defaultOccupancyTtlMin: number;
+  ephemeralSessionCleanup?: EphemeralSessionCleanupMode;
+  ephemeralSessionCleanupUpdatedAt?: number;
   repos: RepoConfig[];
   subscriptions: SubscriptionConfig[];
   githubAccounts?: GithubAccountConfig[];
@@ -755,6 +758,7 @@ export interface HostAdapterCapabilities {
   sidecarControl: 'native' | 'panel-managed' | 'external-managed';
   receiptProbe: 'api' | 'none';
   replyRelay: 'bridge-event' | 'none';
+  sessionCleanup?: 'archive-and-delete' | 'archive-only' | 'none';
 }
 
 export interface HostAdapterInfo {

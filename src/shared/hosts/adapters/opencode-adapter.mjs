@@ -639,7 +639,11 @@ export const opencodeAdapter = Object.freeze({
       if (!item || !String(item?.id || '').trim()) {
         return { ok: true, status: 'not_found' };
       }
-      const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+      const activeProbe = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+      if (!activeProbe.ok) {
+        return { ok: false, status: activeProbe.status || 'error', error: activeProbe.error };
+      }
+      const activeMap = activeProbe.activeMap;
       const runState = mapRunState(item, activeMap);
       if (activeMap?.[cleanId]?.type === 'running') {
         return { ok: true, status: 'busy', runState: 'RUNNING', archived: false };
@@ -672,8 +676,11 @@ export const opencodeAdapter = Object.freeze({
     } catch (err) {
       return { ok: false, status: 'error', error: String(err?.message || 'OpenCode server unavailable') };
     }
-    const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
-    if (activeMap?.[cleanId]?.type === 'running') {
+    const activeProbe = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+    if (!activeProbe.ok) {
+      return { ok: false, status: activeProbe.status || 'error', error: activeProbe.error };
+    }
+    if (activeProbe.activeMap?.[cleanId]?.type === 'running') {
       return { ok: false, status: 'busy', error: 'OpenCode session is currently running' };
     }
     try {
@@ -712,8 +719,11 @@ export const opencodeAdapter = Object.freeze({
     } catch (err) {
       return { ok: false, status: 'error', error: String(err?.message || 'OpenCode server unavailable') };
     }
-    const activeMap = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
-    if (activeMap?.[cleanId]?.type === 'running') {
+    const activeProbe = await fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env: sourceEnv, execFn });
+    if (!activeProbe.ok) {
+      return { ok: false, status: activeProbe.status || 'error', error: activeProbe.error };
+    }
+    if (activeProbe.activeMap?.[cleanId]?.type === 'running') {
       return { ok: false, status: 'busy', error: 'OpenCode session is currently running' };
     }
     try {
@@ -742,12 +752,28 @@ async function fetchOpenCodeActiveMap({ bin, connection, timeoutMs, env, execFn 
       typeof activeParsed.data === 'object' &&
       !Array.isArray(activeParsed.data)
     ) {
-      return activeParsed.data;
+      return { ok: true, activeMap: activeParsed.data };
     }
-  } catch {
-    // ignore active probe failure so single-endpoint cleanup still works
+    return { ok: false, status: 'error', error: 'Invalid response from /api/session/active' };
+  } catch (err) {
+    const stderr = String(err?.stderr || '').trim();
+    const stdout = String(err?.stdout || '').trim();
+    const message = sanitizeCliErrorMessage(String(err?.message || '').trim());
+    const scanText = [stderr, stdout, message].filter(Boolean).join(' ');
+    const httpStatus = extractHttpStatus(err, scanText);
+    if (
+      httpStatus === 404 ||
+      httpStatus === 501 ||
+      /\b(not found|not implemented|unsupported)\b/i.test(scanText)
+    ) {
+      return { ok: true, activeMap: {}, endpointMissing: true };
+    }
+    return {
+      ok: false,
+      status: 'error',
+      error: stderr || stdout || message || 'OpenCode active session probe failed',
+    };
   }
-  return {};
 }
 
 function classifyOpenCodeCleanupError(err) {

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import {
+  applyGlobalConfigPatch,
   loadConfig,
   normalizeConversationId,
   normalizeRepoSlug,
@@ -355,36 +356,12 @@ export async function opConnectRepo(
   );
 }
 
-export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
+export function opUpdateConfig(cfg, args, { configPath = '', nowMs = Date.now() } = {}) {
   const targetConfigPath = configPath || getConfigPath();
   const saved = withConfigLockSync(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
-      return saveConfig(
-        {
-          ...currentCfg,
-          ...(args.dispatchEnabled !== undefined ? { dispatchEnabled: args.dispatchEnabled } : {}),
-          ...(args.strictPriorityBarrier !== undefined
-            ? { strictPriorityBarrier: Boolean(args.strictPriorityBarrier) }
-            : {}),
-          ...(args.pollIntervalSec !== undefined ? { pollIntervalSec: args.pollIntervalSec } : {}),
-          ...(args.channelPollIntervalSec !== undefined
-            ? { channelPollIntervalSec: args.channelPollIntervalSec }
-            : {}),
-          ...(args.defaultModel !== undefined ? { defaultModel: args.defaultModel } : {}),
-          ...(args.defaultFallbackModels !== undefined
-            ? { defaultFallbackModels: args.defaultFallbackModels }
-            : {}),
-          ...(args.notifyDesktop !== undefined ? { notifyDesktop: args.notifyDesktop } : {}),
-          ...(args.defaultOccupancyTtlMin !== undefined
-            ? { defaultOccupancyTtlMin: args.defaultOccupancyTtlMin }
-            : {}),
-          ...(args.ephemeralSessionCleanup !== undefined
-            ? { ephemeralSessionCleanup: args.ephemeralSessionCleanup }
-            : {}),
-        },
-        targetConfigPath
-      );
+      return saveConfig(applyGlobalConfigPatch(currentCfg, args, { nowMs }), targetConfigPath);
     },
     { configPath: targetConfigPath }
   );
@@ -398,5 +375,6 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
     notifyDesktop: saved.notifyDesktop,
     defaultOccupancyTtlMin: saved.defaultOccupancyTtlMin,
     ephemeralSessionCleanup: saved.ephemeralSessionCleanup,
+    ephemeralSessionCleanupUpdatedAt: saved.ephemeralSessionCleanupUpdatedAt,
   };
 }

@@ -45,9 +45,13 @@ import {
   resolveSidecarInstanceId,
   shouldUseClaimReadback,
 } from './lease-claim.mjs';
-import { normalizeConversationId } from './config.mjs';
+import {
+  DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+  normalizeConversationId,
+  normalizeEphemeralSessionCleanup,
+} from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
-import { persistRepoHostProjectId } from './operations/session.mjs';
+import { collectProtectedSessionIds, persistRepoHostProjectId } from './operations/session.mjs';
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
@@ -65,6 +69,10 @@ export { DEFAULT_LIVENESS_GRACE_MS };
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
+const EPHEMERAL_CLEANUP_LOG_KV = 'ephemeral_session_cleanups';
+const EPHEMERAL_DELETE_CUTOFF_KV = 'ephemeral_session_delete_cutoff';
+const MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES = 2000;
+const DEFAULT_EPHEMERAL_CLEANUP_BATCH = 20;
 
 function buildSlotEventKey(baseEventKey, slot, multiSlot = false) {
   if (!multiSlot && (!slot || slot === 'default')) {
@@ -2685,6 +2693,43 @@ export async function runTickOnce(
           notifyFn,
           secretsPath,
         });
+
+  let sessionCleanup = {
+    skipped: true,
+    reason: 'not_run',
+    mode: cfg?.ephemeralSessionCleanup || DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+    capability: 'none',
+    processed: 0,
+    cleanedCount: 0,
+    notFoundCount: 0,
+    busyCount: 0,
+    unsupportedCount: 0,
+    errorCount: 0,
+    results: [],
+  };
+  try {
+    sessionCleanup = await cleanupFinishedEphemeralSessions(db, cfg, {
+      nowMs,
+      hostAdapter,
+      localConversations: effectiveLocalConversations,
+      env,
+      fetchFn,
+      execFn,
+    });
+  } catch (cleanupErr) {
+    console.warn(
+      '[session-cleanup] unexpected error:',
+      cleanupErr?.message || String(cleanupErr || 'unknown error')
+    );
+    sessionCleanup = {
+      ...sessionCleanup,
+      skipped: false,
+      reason: 'error',
+      errorCount: 1,
+      error: String(cleanupErr?.message || cleanupErr || 'unknown error'),
+    };
+  }
+
   const activeOccupancies = db.listActiveOccupancy({ nowMs }).length;
   const effectiveAuthOk = (hasUnboundRepo ? auth.ok : true) && !anyScopedAuthFailed;
 
@@ -2714,7 +2759,394 @@ export async function runTickOnce(
     channelResults,
     activeOccupancies,
     backfilledHostProjectIds: backfillRes.backfilled,
+    sessionCleanup,
     lastError,
+  };
+}
+
+function trimEphemeralCleanupStore(store, maxEntries = MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES) {
+  const entries = Object.entries(store || {}).filter(([, val]) => val && typeof val === 'object');
+  if (entries.length <= maxEntries) return Object.fromEntries(entries);
+  entries.sort((a, b) => Number(b[1]?.cleanedAt || 0) - Number(a[1]?.cleanedAt || 0));
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+function isItemTerminalForSubscription(item, sub) {
+  if (!item) return false;
+  const labels = new Set(normalizeLabels(item.labels ?? item.labels_json));
+  if (
+    item.state !== 'open' ||
+    Boolean(item.is_merged) ||
+    item.stage === 'stage:done' ||
+    labels.has('stage:done')
+  ) {
+    return true;
+  }
+  if (!sub || sub.enabled === false) {
+    return true;
+  }
+  return !matchesLabelCompoundRule(item, sub.rules);
+}
+
+/**
+ * Safely archive or delete finished ephemeral sessions at the end of a Sidecar tick.
+ */
+export async function cleanupFinishedEphemeralSessions(
+  db,
+  cfg,
+  {
+    nowMs = Date.now(),
+    hostAdapter = null,
+    localConversations = undefined,
+    env = process.env,
+    fetchFn,
+    execFn = null,
+    timeoutMs = 5000,
+    maxPerTick = DEFAULT_EPHEMERAL_CLEANUP_BATCH,
+  } = {}
+) {
+  let mode;
+  try {
+    mode = normalizeEphemeralSessionCleanup(cfg?.ephemeralSessionCleanup, {
+      fallback: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+    });
+  } catch {
+    mode = DEFAULT_EPHEMERAL_SESSION_CLEANUP;
+  }
+
+  const baseSummary = {
+    skipped: false,
+    reason: '',
+    mode,
+    capability: 'none',
+    processed: 0,
+    cleanedCount: 0,
+    notFoundCount: 0,
+    busyCount: 0,
+    unsupportedCount: 0,
+    errorCount: 0,
+    results: [],
+  };
+
+  if (mode !== 'delete' && db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
+    db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, null, nowMs);
+  }
+
+  if (mode === 'keep') {
+    return { ...baseSummary, skipped: true, reason: 'keep_policy' };
+  }
+
+  let adapter = hostAdapter;
+  if (!adapter) {
+    try {
+      adapter = resolveActiveHostAdapter(env);
+    } catch {
+      adapter = null;
+    }
+  }
+  const capability = adapter?.capabilities?.sessionCleanup || 'none';
+  if (!adapter || capability === 'none') {
+    return { ...baseSummary, skipped: true, reason: 'unsupported_host', capability };
+  }
+
+  if (!hostAdapter && typeof adapter.isActiveInEnv === 'function' && !adapter.isActiveInEnv(env)) {
+    return { ...baseSummary, skipped: true, reason: 'host_inactive', capability };
+  }
+
+  if (mode === 'delete' && (capability !== 'archive-and-delete' || typeof adapter.deleteSession !== 'function')) {
+    console.warn(
+      `[session-cleanup] host "${adapter.id}" does not support deleteSession (capability=${capability}); skipping auto-delete`
+    );
+    return {
+      ...baseSummary,
+      skipped: true,
+      reason: 'unsupported_delete',
+      capability,
+      unsupportedCount: 1,
+    };
+  }
+
+  if (mode === 'archive' && typeof adapter.archiveSession !== 'function') {
+    console.warn(
+      `[session-cleanup] host "${adapter.id}" does not support archiveSession (capability=${capability}); skipping auto-archive`
+    );
+    return {
+      ...baseSummary,
+      skipped: true,
+      reason: 'unsupported_archive',
+      capability,
+      unsupportedCount: 1,
+    };
+  }
+
+  let deleteCutoffMs = 0;
+  if (mode === 'delete') {
+    const configuredUpdatedAt = Number(cfg?.ephemeralSessionCleanupUpdatedAt || 0);
+    if (Number.isFinite(configuredUpdatedAt) && configuredUpdatedAt > 0) {
+      deleteCutoffMs = Math.floor(configuredUpdatedAt);
+    } else {
+      const storedCutoff = db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null);
+      const storedTs = Number(storedCutoff?.cutoffMs || 0);
+      if (Number.isFinite(storedTs) && storedTs > 0) {
+        deleteCutoffMs = Math.floor(storedTs);
+      } else {
+        deleteCutoffMs = Math.floor(nowMs);
+        db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, { cutoffMs: deleteCutoffMs, updatedAt: nowMs }, nowMs);
+      }
+    }
+  }
+
+  const rawSessions =
+    typeof db.listEphemeralDispatchSessions === 'function'
+      ? db.listEphemeralDispatchSessions({ limit: 500 })
+      : [];
+  if (rawSessions.length === 0) {
+    return { ...baseSummary, skipped: true, reason: 'no_candidates', capability };
+  }
+
+  const protectedIds = collectProtectedSessionIds(db, cfg, { nowMs });
+  const subById = new Map((cfg?.subscriptions || []).filter(Boolean).map((s) => [s.id, s]));
+  const convById = new Map();
+  for (const conv of Array.isArray(localConversations) ? localConversations : []) {
+    const id = normalizeConversationId(conv?.id || conv?.conversationId || '');
+    if (id) convById.set(id, conv);
+  }
+
+  const prevCleanupStore = db.getKv(EPHEMERAL_CLEANUP_LOG_KV, {});
+  const cleanupStore =
+    prevCleanupStore && typeof prevCleanupStore === 'object' && !Array.isArray(prevCleanupStore)
+      ? { ...prevCleanupStore }
+      : {};
+  let storeChanged = false;
+
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(maxPerTick) || DEFAULT_EPHEMERAL_CLEANUP_BATCH)));
+  const results = [];
+  let processed = 0;
+  let cleanedCount = 0;
+  let notFoundCount = 0;
+  let busyCount = 0;
+  let unsupportedCount = 0;
+  let errorCount = 0;
+
+  for (const entry of rawSessions) {
+    if (processed >= limit) break;
+    const sessionId = normalizeConversationId(entry?.conversationId || '');
+    if (!sessionId) continue;
+
+    const prevRecord = cleanupStore[sessionId];
+    if (
+      prevRecord &&
+      (prevRecord.status === 'deleted' ||
+        prevRecord.status === 'not_found' ||
+        (mode === 'archive' && prevRecord.status === 'archived'))
+    ) {
+      continue;
+    }
+
+    if (protectedIds.has(sessionId)) {
+      continue;
+    }
+
+    const item = entry.repo && entry.number > 0 ? db.getRepoItem(entry.repo, entry.number) : null;
+    const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
+    if (!isItemTerminalForSubscription(item, sub)) {
+      continue;
+    }
+
+    if (mode === 'delete') {
+      const epochRow =
+        entry.subscriptionId && entry.repo && entry.number > 0
+          ? db.getLabelEpoch(entry.subscriptionId, entry.repo, entry.number, 'stage_rule')
+          : null;
+      const labelExitedAtMs =
+        epochRow &&
+        !Number(epochRow.is_active) &&
+        Number(epochRow.last_transition_at || 0) >= Number(entry.updatedAt || 0)
+          ? Number(epochRow.last_transition_at)
+          : 0;
+      const finishedAtMs = Math.max(
+        Number(entry.updatedAt || 0),
+        Number(item?.updated_at_ms || 0),
+        labelExitedAtMs
+      );
+      if (finishedAtMs < deleteCutoffMs) {
+        continue;
+      }
+    }
+
+    processed += 1;
+
+    const snapConv = convById.get(sessionId);
+    if (snapConv && isConversationRunStateBusy(snapConv.runState)) {
+      busyCount += 1;
+      results.push({ conversationId: sessionId, status: 'busy', ok: false, phase: 'snapshot' });
+      continue;
+    }
+
+    if (typeof adapter.getSessionStatus !== 'function') {
+      unsupportedCount += 1;
+      console.warn(`[session-cleanup] host "${adapter.id}" missing getSessionStatus; skipping`);
+      results.push({ conversationId: sessionId, status: 'unsupported', ok: false, phase: 'status' });
+      break;
+    }
+
+    const statusRes = await adapter.getSessionStatus({
+      sessionId,
+      env,
+      ...(fetchFn ? { fetchFn } : {}),
+      ...(execFn ? { execFn } : {}),
+      timeoutMs,
+    });
+    const probeStatus = String(statusRes?.status || (statusRes?.ok ? 'idle' : 'error'));
+    if (probeStatus === 'busy') {
+      busyCount += 1;
+      results.push({ conversationId: sessionId, status: 'busy', ok: false, phase: 'status' });
+      continue;
+    }
+    if (probeStatus === 'not_found') {
+      notFoundCount += 1;
+      cleanupStore[sessionId] = {
+        status: 'not_found',
+        mode,
+        repo: entry.repo,
+        number: entry.number,
+        cleanedAt: nowMs,
+      };
+      storeChanged = true;
+      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: 'status' });
+      continue;
+    }
+    if (probeStatus === 'archived' && mode === 'archive') {
+      cleanedCount += 1;
+      cleanupStore[sessionId] = {
+        status: 'archived',
+        mode,
+        repo: entry.repo,
+        number: entry.number,
+        cleanedAt: nowMs,
+      };
+      storeChanged = true;
+      results.push({ conversationId: sessionId, status: 'archived', ok: true, phase: 'status' });
+      continue;
+    }
+    if (probeStatus === 'unsupported') {
+      unsupportedCount += 1;
+      console.warn(
+        `[session-cleanup] host "${adapter.id}" getSessionStatus unsupported for ${sessionId}: ${statusRes?.error || 'unsupported'}`
+      );
+      results.push({
+        conversationId: sessionId,
+        status: 'unsupported',
+        ok: false,
+        phase: 'status',
+        error: statusRes?.error || '',
+      });
+      break;
+    }
+    if (probeStatus === 'error' || !statusRes?.ok) {
+      errorCount += 1;
+      console.warn(
+        `[session-cleanup] getSessionStatus failed for ${sessionId} (${adapter.id}): ${statusRes?.error || probeStatus}`
+      );
+      results.push({
+        conversationId: sessionId,
+        status: 'error',
+        ok: false,
+        phase: 'status',
+        error: statusRes?.error || '',
+      });
+      continue;
+    }
+
+    const actionRes =
+      mode === 'delete'
+        ? await adapter.deleteSession({
+            sessionId,
+            env,
+            ...(fetchFn ? { fetchFn } : {}),
+            ...(execFn ? { execFn } : {}),
+            timeoutMs,
+          })
+        : await adapter.archiveSession({
+            sessionId,
+            env,
+            ...(fetchFn ? { fetchFn } : {}),
+            ...(execFn ? { execFn } : {}),
+            timeoutMs,
+          });
+
+    const actionStatus = String(
+      actionRes?.status || (actionRes?.ok ? (mode === 'delete' ? 'deleted' : 'archived') : 'error')
+    );
+    if (actionStatus === 'archived' || actionStatus === 'deleted') {
+      cleanedCount += 1;
+      cleanupStore[sessionId] = {
+        status: actionStatus,
+        mode,
+        repo: entry.repo,
+        number: entry.number,
+        cleanedAt: nowMs,
+      };
+      storeChanged = true;
+      results.push({ conversationId: sessionId, status: actionStatus, ok: true, phase: mode });
+    } else if (actionStatus === 'not_found') {
+      notFoundCount += 1;
+      cleanupStore[sessionId] = {
+        status: 'not_found',
+        mode,
+        repo: entry.repo,
+        number: entry.number,
+        cleanedAt: nowMs,
+      };
+      storeChanged = true;
+      results.push({ conversationId: sessionId, status: 'not_found', ok: true, phase: mode });
+    } else if (actionStatus === 'busy') {
+      busyCount += 1;
+      results.push({ conversationId: sessionId, status: 'busy', ok: false, phase: mode });
+    } else if (actionStatus === 'unsupported') {
+      unsupportedCount += 1;
+      console.warn(
+        `[session-cleanup] host "${adapter.id}" ${mode} unsupported for ${sessionId}: ${actionRes?.error || 'unsupported'}`
+      );
+      results.push({
+        conversationId: sessionId,
+        status: 'unsupported',
+        ok: false,
+        phase: mode,
+        error: actionRes?.error || '',
+      });
+      break;
+    } else {
+      errorCount += 1;
+      console.warn(
+        `[session-cleanup] ${mode} failed for ${sessionId} (${adapter.id}): ${actionRes?.error || actionStatus}`
+      );
+      results.push({
+        conversationId: sessionId,
+        status: 'error',
+        ok: false,
+        phase: mode,
+        error: actionRes?.error || '',
+      });
+    }
+  }
+
+  if (storeChanged) {
+    db.setKv(EPHEMERAL_CLEANUP_LOG_KV, trimEphemeralCleanupStore(cleanupStore), nowMs);
+  }
+
+  return {
+    skipped: false,
+    reason: '',
+    mode,
+    capability,
+    processed,
+    cleanedCount,
+    notFoundCount,
+    busyCount,
+    unsupportedCount,
+    errorCount,
+    results,
   };
 }
 
