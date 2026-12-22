@@ -10,7 +10,7 @@ import type {
   CreatedManualApp,
   FallbackFromChannelState,
   NameTakenState,
-  SlackChannelDialogProps,
+  SlackChannelPanelProps,
   SlackDialogFocus,
   SlackErrorArea,
   SlackSettingsRow,
@@ -65,7 +65,7 @@ export function useSlackChannelController({
   onOpenExternalUrl,
   onClose,
   onSaved,
-}: SlackChannelDialogProps) {
+}: SlackChannelPanelProps) {
   const [view, setView] = React.useState<'setup' | 'manage' | 'permissions'>('setup');
   const [setupStep, setSetupStep] = React.useState<0 | 1>(0);
   const [editing, setEditing] = React.useState<SlackSettingsRow | null>(null);

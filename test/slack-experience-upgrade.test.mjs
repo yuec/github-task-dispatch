@@ -1738,10 +1738,10 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
   assert.ok(slackFiles.length >= 7);
 
   const byName = Object.fromEntries(slackFiles.map((f) => [f.name, f.content]));
-  assert.ok(byName['SlackChannelDialog.tsx'].includes('连接机器人'));
-  assert.ok(byName['SlackChannelDialog.tsx'].includes('频道与规则'));
-  assert.equal(byName['SlackChannelDialog.tsx'].includes('仅本地对话'), false);
-  assert.equal(byName['SlackChannelDialog.tsx'].includes('保存修改'), false);
+  assert.ok(byName['SlackChannelPanel.tsx'].includes('连接机器人'));
+  assert.ok(byName['SlackChannelPanel.tsx'].includes('频道与规则'));
+  assert.equal(byName['SlackChannelPanel.tsx'].includes('仅本地对话'), false);
+  assert.equal(byName['SlackChannelPanel.tsx'].includes('保存修改'), false);
 
   assert.equal(byName['BotConnectStep.tsx'].includes('Socket Mode'), false);
   assert.ok(byName['AdvancedSettings.tsx'].includes('Socket Mode'));

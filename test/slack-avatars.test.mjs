@@ -713,9 +713,9 @@ test('UI renders Slack avatar support, Bot ID markers, mention disambiguation, a
   const checks = [
     ['src/ui/components/RoleAvatar.tsx', 'imageUrl'],
     ['src/ui/components/slack/BotIdentityCard.tsx', 'Bot ID'],
-    ['src/ui/components/slack/SlackChannelDialog.tsx', 'BotIdentityCard'],
-    ['src/ui/components/slack/SlackChannelDialog.tsx', '补齐 Slack Bot 权限'],
-    ['src/ui/components/slack/SlackChannelDialog.tsx', 'PermissionsUpgradeView'],
+    ['src/ui/components/slack/SlackChannelPanel.tsx', 'BotIdentityCard'],
+    ['src/ui/components/slack/SlackChannelPanel.tsx', '补齐 Slack Bot 权限'],
+    ['src/ui/components/slack/SlackChannelPanel.tsx', 'PermissionsUpgradeView'],
     ['src/ui/components/slack/PermissionsUpgradeView.tsx', '当前缺少以下 Slack 权限'],
     ['src/ui/components/slack/PermissionsUpgradeView.tsx', '处理步骤'],
     ['src/ui/components/slack/useSlackChannelController.ts', "initialFocus === 'permissions'"],

@@ -23,6 +23,61 @@ const RADIX_PACKAGES = new Set([
   '@radix-ui/react-tooltip',
 ]);
 
+const RADIX_TABS_BODY = `
+import * as React from 'react';
+const TabsCtx = React.createContext({ value: '', onValueChange: () => {} });
+export const Root = ({ value, defaultValue, onValueChange, children, ...rest }) => {
+  const [inner, setInner] = React.useState(defaultValue ?? '');
+  const active = value !== undefined ? value : inner;
+  const handleChange = (next) => {
+    if (value === undefined) setInner(next);
+    onValueChange?.(next);
+  };
+  return React.createElement(
+    TabsCtx.Provider,
+    { value: { value: active, onValueChange: handleChange } },
+    React.createElement('div', { 'data-stub-root': '1', 'data-value': active, ...rest }, children)
+  );
+};
+export const List = React.forwardRef(({ children, ...props }, ref) =>
+  React.createElement('div', { role: 'tablist', ...props, ref }, children)
+);
+export const Trigger = React.forwardRef(({ value, disabled, onClick, children, ...props }, ref) => {
+  const ctx = React.useContext(TabsCtx);
+  const isActive = ctx.value === value;
+  return React.createElement(
+    'button',
+    {
+      type: 'button',
+      role: 'tab',
+      value,
+      disabled: Boolean(disabled),
+      'aria-selected': isActive,
+      'data-state': isActive ? 'active' : 'inactive',
+      'data-value': value,
+      'data-stub-trigger': '1',
+      onClick: (e) => {
+        if (disabled) return;
+        onClick?.(e);
+        if (value !== undefined) ctx.onValueChange?.(value);
+      },
+      ...props,
+      ref,
+    },
+    children
+  );
+});
+export const Content = React.forwardRef(({ value, forceMount, children, ...props }, ref) => {
+  const ctx = React.useContext(TabsCtx);
+  if (!forceMount && value !== undefined && ctx.value !== value) return null;
+  return React.createElement(
+    'div',
+    { role: 'tabpanel', 'data-stub-content': '1', 'data-value': value, ...props, ref },
+    children
+  );
+});
+`;
+
 const RADIX_STUB_BODY = `
 import * as React from 'react';
 
@@ -96,7 +151,22 @@ export const Trigger = React.forwardRef(({ asChild, children, onClick, ...props 
   };
   return renderSlotOrTag('button', { type: 'button', 'data-stub-trigger': '1', asChild, children, ...props, onClick: handleClick }, ref);
 });
-export const Close = makeEl('button', { type: 'button', 'data-stub-close': '1' });
+export const Close = React.forwardRef(({ onClick, ...props }, ref) => {
+  const ctx = React.useContext(DialogValueCtx);
+  return renderSlotOrTag(
+    'button',
+    {
+      type: 'button',
+      'data-stub-close': '1',
+      ...props,
+      onClick: (e) => {
+        onClick?.(e);
+        ctx?.onOpenChange?.(false);
+      },
+    },
+    ref
+  );
+});
 export const CollapsibleTrigger = Trigger;
 export const CollapsibleContent = React.forwardRef(({ children, ...props }, ref) => {
   const ctx = React.useContext(DialogValueCtx);
@@ -768,6 +838,12 @@ export function createRadixInlineStubPlugin() {
         return null;
       });
       build.onLoad({ filter: /.*/, namespace: 'radix-inline-stub' }, (args) => {
+        if (args.path === '@radix-ui/react-tabs') {
+          return {
+            contents: RADIX_TABS_BODY,
+            loader: 'js',
+          };
+        }
         if (args.path === '@radix-ui/react-collapsible' || args.path === '@radix-ui/react-popover') {
           return {
             contents: `${RADIX_STUB_BODY}\nexport { OpenableRoot as Root };`,

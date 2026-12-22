@@ -1020,7 +1020,7 @@ test('UI: ChannelThreadSheet external link, ChannelComposer unauthorized/authori
       export { ToastProvider, useToast } from '@/components/ui/toaster';
       export { TooltipProvider } from '@/components/ui/tooltip';
       export { ChannelComposer, ChannelThreadSheet } from '@/components/ChannelMessageShared';
-      export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+      export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
     `,
   });
 
@@ -1225,7 +1225,7 @@ test('UI: ChannelThreadSheet external link, ChannelComposer unauthorized/authori
   // 3. SlackChannelDialog displays 个人 Slack 身份 and allows revoking authorization
   const disconnectCalls = [];
   const dlgMounted = await harness.mount(
-    (props) => wrapProviders(ui.createElement(ui.SlackChannelDialog, props)),
+    (props) => wrapProviders(ui.createElement(ui.SlackChannelPanel, props)),
     {
       subscription: {
         id: 'sub:acme__app:control',
@@ -2073,7 +2073,7 @@ test('UI: SlackChannelDialog & ChannelComposer inline SlackUserAuthGuide on miss
       export { ToastProvider, useToast } from '@/components/ui/toaster';
       export { TooltipProvider } from '@/components/ui/tooltip';
       export { ChannelComposer } from '@/components/ChannelMessageShared';
-      export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+      export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
     `,
   });
 
@@ -2089,7 +2089,7 @@ test('UI: SlackChannelDialog & ChannelComposer inline SlackUserAuthGuide on miss
   const dlgCalls = [];
   const dlgOpenedUrls = [];
   const dlgMounted = await harness.mount(
-    (props) => wrapProviders(ui.createElement(ui.SlackChannelDialog, props)),
+    (props) => wrapProviders(ui.createElement(ui.SlackChannelPanel, props)),
     {
       subscription: {
         id: 'sub:acme__app:control',

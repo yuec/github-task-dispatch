@@ -545,7 +545,7 @@ export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
 export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { App } from '@/App';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { RoleSettingsForm } from '@/components/RoleSettingsForm';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { RoleStationsView } from '@/components/RoleStationsView';
@@ -918,7 +918,7 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
   }
 });
 
-test('RepoSettingsDialog: one-click gh discovery/binding, PAT entry clears input & never echoes, and auth/mismatch alerts', async () => {
+test('SettingsDialog (账户与渠道 tab): one-click gh discovery/binding, PAT entry clears input & never echoes, and auth/mismatch alerts', async () => {
   const env = makeTempEnv('gtd-pr3-repo-dlg-');
   try {
     const ui = await loadUiHarness(env.dir);
@@ -980,6 +980,7 @@ test('RepoSettingsDialog: one-click gh discovery/binding, PAT entry clears input
 
     const props = {
       open: true,
+      defaultTab: 'accounts',
       repoConfig,
       subscriptions: [],
       githubAccounts,
@@ -1014,7 +1015,7 @@ test('RepoSettingsDialog: one-click gh discovery/binding, PAT entry clears input
         ui.createElement(
           ui.ToastProvider,
           null,
-          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RepoSettingsDialog, p))
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
         ),
       props
     );

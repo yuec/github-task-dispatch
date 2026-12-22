@@ -1035,7 +1035,7 @@ export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
 export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { RoleSettingsForm } from '@/components/RoleSettingsForm';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { App } from '@/App';
 `,
     'utf8'
@@ -1212,17 +1212,18 @@ test('UI components support missing label preview, chip insert, RepoSettingsDial
     assert.equal(savedCalls[0].sub.rules.allLabels.includes('stage:security-new'), true);
     formMount.unmount();
 
-    // 2. RepoSettingsDialog sync buttons & workflow template preview
+    // 2. SettingsDialog (常规与仓库 tab) sync buttons & workflow template preview
     const dialogToolCalls = [];
     const dialogMount = ui.__mount(
       (props) =>
         ui.createElement(
           ui.ToastProvider,
           null,
-          ui.createElement(ui.RepoSettingsDialog, props)
+          ui.createElement(ui.SettingsDialog, props)
         ),
       {
         open: true,
+        defaultTab: 'repo',
         repoConfig: {
           id: 'repo:acme/hybrid',
           repo: 'acme/hybrid',

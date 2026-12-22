@@ -2118,7 +2118,6 @@ test('UI components prioritize hostRuntime, gate cli-session options on pull-onl
       activeRepo: 'acme/app',
       activeSubs: modernState.config.subscriptions,
       busy: false,
-      onOpenRepoSettings: () => {},
       onSyncNow: () => {},
     },
     { ui }
@@ -2137,7 +2136,6 @@ test('UI components prioritize hostRuntime, gate cli-session options on pull-onl
       activeRepo: 'acme/app',
       activeSubs: legacyState.config.subscriptions,
       busy: false,
-      onOpenRepoSettings: () => {},
       onSyncNow: () => {},
     },
     { ui }

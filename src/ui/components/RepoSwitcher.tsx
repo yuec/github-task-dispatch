@@ -1,4 +1,4 @@
-import { ArrowLeftRight, ChevronDown, FolderGit2, RefreshCw, Settings2 } from 'lucide-react';
+import { ArrowLeftRight, ChevronDown, FolderGit2, RefreshCw } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
 import { getChannelRuntimeBadge, getControlChannelHealth } from '@/lib/status';
 import { formatTimeAgo, getRepoModeBadge } from '@/lib/utils';
@@ -18,7 +18,6 @@ interface RepoSwitcherProps {
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
   busy: boolean;
-  onOpenRepoSettings: () => void;
   onChangeRepo?: () => void;
   onSyncNow: () => void;
 }
@@ -28,7 +27,6 @@ export function RepoSwitcher({
   activeRepo,
   activeSubs,
   busy,
-  onOpenRepoSettings,
   onChangeRepo,
   onSyncNow,
 }: RepoSwitcherProps) {
@@ -69,10 +67,6 @@ export function RepoSwitcher({
           </Badge>
         </div>
 
-        <DropdownMenuItem onClick={onOpenRepoSettings}>
-          <Settings2 className="h-3.5 w-3.5 text-muted-foreground" />
-          <span>仓库设置...</span>
-        </DropdownMenuItem>
         {onChangeRepo && (
           <DropdownMenuItem disabled={busy} onClick={onChangeRepo}>
             <ArrowLeftRight className="h-3.5 w-3.5 text-muted-foreground" />

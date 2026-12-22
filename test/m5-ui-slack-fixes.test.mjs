@@ -588,7 +588,7 @@ export { __mount, __unmountAll, createElement } from 'react';
 export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
 export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
-export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
 export { BotConnectStep } from '@/components/slack/BotConnectStep';
 export { ChannelPickStep } from '@/components/slack/ChannelPickStep';
 export { RulesFields } from '@/components/slack/RulesFields';
@@ -953,7 +953,7 @@ test('M5.2 (P1-4): OAuth polling and handleSaveManualAccount route errors/notice
     };
 
     const mounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: makeSub('sub:acme__app:control', {
           humanChannel: {
@@ -1211,7 +1211,7 @@ test('M5.4 (P1-6): unknown scopes (account.scopes=[]) shows 权限状态未知 w
     const acctEmptyScopes = makeAccount('acct-empty-scopes', { scopes: [] });
 
     const mounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -1265,7 +1265,7 @@ test('M5.5 (P1-7 & F44): Bot switch staging/rollback, isRecommendedEnabled stric
     let failConfigure = false;
 
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -1441,7 +1441,7 @@ test('M5.5 (P1-7 & F44): Bot switch staging/rollback, isRecommendedEnabled stric
 
     // 4. setup Step 2 blocks 启用 when channelId is unverified stale channel
     const setupMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: makeSub('sub:acme__app:setup', {
           humanChannel: {
@@ -1663,7 +1663,7 @@ test('M5.7 (P1-9): applyConfig serializes queue, rolls back on error, RulesField
     let rejectNextSave = false;
 
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -2150,7 +2150,7 @@ test('M5.9 (P2-1, P2-2, P2-5, P2-6, P2-7, P2-8): join missing_scope, OAuth subsc
       },
     });
     const row5Dlg = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: subConfigured,
         providers: [SLACK_PROVIDER_META],
@@ -2252,7 +2252,7 @@ test('M5.11 (P1-9 & F44 Gate 2 fixes): selectChannel rolls back all channel/trig
     // 2. Cancelling invite selection after name_taken -> custom rename clears pendingInviteChannelName
     const createCalls = [];
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -2352,7 +2352,7 @@ test('M5.12: SelectViewport uses min-h, empty targets disable Select and show /i
     // (a) + (b) Empty initial targets after advancing from Step 1 -> autoSuffix creation of ctrl-app-2
     const createCalls = [];
     const mounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -2509,7 +2509,7 @@ test('M5.12: SelectViewport uses min-h, empty targets disable Select and show /i
     // (d) When targets already contain joined private #ctrl-app-2, top card offers "启用 #ctrl-app-2" and selects directly without calling ui_channel_create_target
     let reusedCreateCalls = 0;
     const reuseMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -2573,7 +2573,7 @@ test('M5.10: static hygiene check (zero U+00B7 across M5 owned files and test)',
     'src/ui/components/channel/ChannelThreadSheet.tsx',
     'src/ui/components/slack/types.ts',
     'src/ui/components/slack/useSlackChannelController.ts',
-    'src/ui/components/slack/SlackChannelDialog.tsx',
+    'src/ui/components/slack/SlackChannelPanel.tsx',
     'src/ui/components/slack/BotConnectStep.tsx',
     'src/ui/components/slack/ChannelPickStep.tsx',
     'src/ui/components/slack/RulesFields.tsx',
@@ -3351,7 +3351,7 @@ test('M5.16: BotConnectStep, AdvancedSettings, and SlackChannelDialog render aut
       updatedAt: 1000,
     };
     const dlgSocket = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -3387,7 +3387,7 @@ test('M5.16: BotConnectStep, AdvancedSettings, and SlackChannelDialog render aut
       },
     });
     const dlgPolling = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: subPolling,
         providers: [SLACK_PROVIDER_META],
@@ -3983,7 +3983,7 @@ test('M5.20: SlackChannelDialog setup Step 2 blocks 启用 for unjoined public c
     const createTargetCalls = [];
 
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -4125,7 +4125,7 @@ test('M5.21: SlackChannelDialog Manage stagedAccountId guard blocks 完成 close
 
     let closeCalls = 0;
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -4300,7 +4300,7 @@ test('M5.22: handleDeleteAccount clears local channel state, stagedAccountId hid
 
     // 1. In Manage dialog with unhealthy DeadOldBot, staging acctNew hides IssueRow; 取消切换 restores it
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         providers: [SLACK_PROVIDER_META],
@@ -4535,7 +4535,7 @@ test('M5.22: Shared-Bot UI lists bound repos in BotConnectStep delete warning, s
       ...overrides,
     });
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       makeDlgProps()
     );
     await dlgMounted.settle(20);
