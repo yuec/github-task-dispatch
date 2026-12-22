@@ -543,7 +543,7 @@ export { AppHeader } from '@/components/AppHeader';
 export { ConnectRepoView } from '@/components/ConnectRepoView';
 export { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
 export { FactoryInitDialog } from '@/components/FactoryInitDialog';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { RoleSettingsForm } from '@/components/RoleSettingsForm';
 export { TaskSheet } from '@/components/TaskSheet';
 export { WindowBindDialog } from '@/components/WindowBindDialog';
@@ -1474,7 +1474,7 @@ test('P1-16 & P2-4: WindowBindDialog and RepoSettingsDialog stay open with inlin
     await new Promise((r) => setTimeout(r, 30));
     appMounted.settle();
 
-    const settingsBtn = appMounted.findAll((el) => el.tag === 'button' && appMounted.textOf(el).includes('仓库设置'))[0];
+    const settingsBtn = appMounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '设置')[0];
     assert.ok(settingsBtn);
     appMounted.clickElement(settingsBtn);
 
@@ -1484,10 +1484,10 @@ test('P1-16 & P2-4: WindowBindDialog and RepoSettingsDialog stay open with inlin
     await new Promise((r) => setTimeout(r, 20));
     appMounted.settle();
 
-    assert.ok(appMounted.textOf().includes('仓库设置'), 'RepoSettingsDialog must stay open on delete failure');
+    assert.ok(appMounted.textOf().includes('设置中心'), 'SettingsDialog must stay open on delete failure');
     assert.ok(
       appMounted.findAll((el) => el.props?.role === 'alert').some((a) => appMounted.textOf(a).includes('delete repo blocked')),
-      'RepoSettingsDialog must render inline error Alert when handleDeleteRepo rejects'
+      'SettingsDialog must render inline error Alert when handleDeleteRepo rejects'
     );
     appMounted.unmount();
   } finally {
@@ -1758,7 +1758,8 @@ test('Static hygiene: zero U+00B7 middle-dot in all M4 owned files and test file
     'src/ui/components/DispatchTaskDialog.tsx',
     'src/ui/components/FactoryInitDialog.tsx',
     'src/ui/components/NextStepCard.tsx',
-    'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/settings/SettingsDialog.tsx',
+    'src/ui/components/settings/RepoGeneralTab.tsx',
     'src/ui/components/RepoSwitcher.tsx',
     'src/ui/components/RoleSettingsForm.tsx',
     'src/ui/components/SessionGateView.tsx',

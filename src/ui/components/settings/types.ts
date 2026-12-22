@@ -1,0 +1,69 @@
+import type * as React from 'react';
+import type {
+  AppState,
+  ChannelAccountConfig,
+  ChannelCursorInfo,
+  ChannelProviderMeta,
+  ChannelRuntimeStatus,
+  EphemeralSessionCleanupMode,
+  GithubAccountAuthEntry,
+  GithubAccountConfig,
+  HostAdapterInfo,
+  IdentityMismatchEntry,
+  RepoConfig,
+  SlackAppFactorySummary,
+  SlackOAuthStatus,
+  SlackScopeGap,
+  SlackUserAuthMeta,
+  SubscriptionConfig,
+} from '@/types';
+import type { SlackDialogFocus } from '@/components/slack/types';
+
+export type SettingsTabId = 'repo' | 'accounts' | 'session';
+
+export interface OpenSettingsOptions {
+  tab?: SettingsTabId;
+  focus?: SlackDialogFocus;
+  channelSubId?: string;
+}
+
+export interface SettingsDialogProps {
+  open: boolean;
+  activeTab?: SettingsTabId;
+  defaultTab?: SettingsTabId;
+  onTabChange?: (tab: SettingsTabId) => void;
+  channelSubId?: string;
+  channelFocus?: SlackDialogFocus;
+  channelFocusKey?: number;
+  repoConfig: RepoConfig | null;
+  subscriptions: SubscriptionConfig[];
+  allSubscriptions?: SubscriptionConfig[];
+  workspaceLocalPath?: string;
+  githubAccounts?: GithubAccountConfig[];
+  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
+  defaultAuth?: { ok: boolean; login: string; error: string };
+  identityMismatches?: Record<string, IdentityMismatchEntry>;
+  channelProviders?: ChannelProviderMeta[];
+  channelAccounts?: ChannelAccountConfig[];
+  channelAccountAvatars?: Record<string, string>;
+  channelAppFactory?: SlackAppFactorySummary | null;
+  channelScopeGaps?: Record<string, SlackScopeGap>;
+  channelUserAuth?: Record<string, SlackUserAuthMeta>;
+  channelOAuthStatus?: SlackOAuthStatus | null;
+  channelCursors?: ChannelCursorInfo[];
+  channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
+  channelPollIntervalSec?: number;
+  ephemeralSessionCleanup?: EphemeralSessionCleanupMode;
+  hostInfo?: HostAdapterInfo;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onStateUpdated: (next: AppState) => void;
+  onClose: () => void;
+  onOpenFactoryInit: (repo: string) => void;
+  onDeleteRepo: (repo: string) => Promise<void>;
+  onOpenExternalUrl?: (url: string) => void | Promise<boolean>;
+  onChannelSaved?: (summary: string) => void;
+}
+
+export interface SettingsBeforeCloseRef {
+  current: (() => boolean | Promise<boolean>) | null;
+}

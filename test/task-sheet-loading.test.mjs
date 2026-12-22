@@ -718,13 +718,13 @@ test('WindowBindDialog does not flash empty state before ui_list_conversations r
   await new Promise((r) => setTimeout(r, 15));
 });
 
-test('RepoSettingsDialog shows Spinner + disabled feedback across async action buttons', async (t) => {
+test('SettingsDialog shows Spinner + disabled feedback across async action buttons', async (t) => {
   const harness = createUiTestHarness(t, { prefix: 'gtd-reposettings-spin-' });
   const ui = await harness.loadBundle({
     exports: [
       `export { ToastProvider } from '@/components/ui/toaster';`,
       `export { TooltipProvider } from '@/components/ui/tooltip';`,
-      `export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';`,
+      `export { SettingsDialog } from '@/components/settings/SettingsDialog';`,
     ],
   });
 
@@ -748,10 +748,11 @@ test('RepoSettingsDialog shows Spinner + disabled feedback across async action b
       ui.createElement(
         ui.ToastProvider,
         null,
-        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RepoSettingsDialog, p))
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
       ),
     {
       open: true,
+      defaultTab: 'accounts',
       repoConfig,
       subscriptions: [makeSub('acme/alpha', 'Control', 'control')],
       callUiTool: async (name) => {
@@ -774,7 +775,7 @@ test('RepoSettingsDialog shows Spinner + disabled feedback across async action b
   const hasSpinner = (btn) =>
     mounted.findAll((c) => String(c.props?.className || '').includes('animate-spin'), btn).length > 0;
 
-  // 1. Discover gh accounts
+  // 1. Discover gh accounts (on accounts tab)
   mounted.clickElement(findButtonWithText('一键发现并绑定 gh 账户'));
   mounted.settle();
   const discoveringBtn = findButtonWithText('发现中...');
@@ -785,6 +786,12 @@ test('RepoSettingsDialog shows Spinner + disabled feedback across async action b
   await new Promise((r) => setTimeout(r, 15));
   mounted.settle();
   assert.ok(findButtonWithText('一键发现并绑定 gh 账户'));
+
+  // Switch to repo tab for labels/workflow/project actions
+  const repoTabBtn = mounted.findAll((el) => el.props?.role === 'tab' && mounted.textOf(el).includes('常规与仓库'))[0];
+  assert.ok(repoTabBtn);
+  mounted.clickElement(repoTabBtn);
+  mounted.settle();
 
   // 2. Sync labels
   mounted.clickElement(findButtonWithText('同步缺失标签'));
@@ -835,7 +842,9 @@ test('static hygiene: zero U+00B7 middle-dot in modified files and dist/app.html
     'src/ui/hooks/useTaskInspector.ts',
     'src/ui/components/TaskSheet.tsx',
     'src/ui/components/WindowBindDialog.tsx',
-    'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/settings/SettingsDialog.tsx',
+    'src/ui/components/settings/RepoGeneralTab.tsx',
+    'src/ui/components/settings/AccountsAndChannelsTab.tsx',
     'src/ui/components/ui/spinner.tsx',
     'src/ui/App.tsx',
     'test/task-sheet-loading.test.mjs',

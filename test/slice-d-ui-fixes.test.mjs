@@ -739,7 +739,7 @@ export {
 } from '@/components/slack/IssueRow';
 export { PermissionsUpgradeView } from '@/components/slack/PermissionsUpgradeView';
 export { RulesFields } from '@/components/slack/RulesFields';
-export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
 export { useSlackChannelController } from '@/components/slack/useSlackChannelController';
 `,
     'utf8'
@@ -1710,7 +1710,7 @@ test('P3-1 & P3-3: Slack Alert/Button primitives, shared manual fallback helpers
 
     // 4. SlackChannelDialog Manage Row 4 Switch & RulesFields Switch have Label htmlFor + aria-label
     const dlgMounted = ui.__mount(
-      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelDialog, props)),
+      (props) => wrapProviders(ui, ui.createElement(ui.SlackChannelPanel, props)),
       {
         subscription: sub,
         allSubscriptions: [sub],
@@ -1782,7 +1782,7 @@ test('Static hygiene & Slice D boundaries: zero U+00B7, no duplicate copyTextToC
     'src/ui/components/slack/IssueRow.tsx',
     'src/ui/components/slack/PermissionsUpgradeView.tsx',
     'src/ui/components/slack/RulesFields.tsx',
-    'src/ui/components/slack/SlackChannelDialog.tsx',
+    'src/ui/components/slack/SlackChannelPanel.tsx',
     'src/ui/components/slack/useSlackChannelController.ts',
     'test/slice-d-ui-fixes.test.mjs',
   ];

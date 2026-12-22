@@ -38,7 +38,7 @@ export function ModeSetupView({
           为 <span className="font-mono">{repo}</span> 选择协作模式
         </h2>
         <p className="text-xs text-muted-foreground">
-          选择一套适配当前仓库的工作流，后续随时可在顶栏「仓库设置」调整。
+          选择一套适配当前仓库的工作流，后续随时可在顶栏「设置」调整。
         </p>
       </div>
 

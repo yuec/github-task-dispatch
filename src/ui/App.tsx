@@ -25,12 +25,12 @@ import {
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoView } from '@/components/ConnectRepoView';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
-import { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { IdentityBar } from '@/components/IdentityBar';
 import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
-import { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+import { SettingsDialog } from '@/components/settings/SettingsDialog';
+import type { OpenSettingsOptions, SettingsTabId } from '@/components/settings/types';
 import { RoleDetailSheet } from '@/components/RoleDetailSheet';
 import { SessionGateView } from '@/components/SessionGateView';
 import { TaskSheet } from '@/components/TaskSheet';
@@ -56,8 +56,19 @@ export function App() {
   // Sheet, dialog & main view layout state
   const [teamSheetOpen, setTeamSheetOpen] = React.useState<boolean>(false);
   const [activitySheetOpen, setActivitySheetOpen] = React.useState<boolean>(false);
-  const [humanChannelSubId, setHumanChannelSubId] = React.useState<string>('');
-  const [humanChannelFocus, setHumanChannelFocus] = React.useState<SlackDialogFocus>('');
+  const [settingsState, setSettingsState] = React.useState<{
+    open: boolean;
+    tab: SettingsTabId;
+    focus: SlackDialogFocus;
+    channelSubId: string;
+    focusEpoch: number;
+  }>({
+    open: false,
+    tab: 'repo',
+    focus: '',
+    channelSubId: '',
+    focusEpoch: 0,
+  });
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [bossInboxOpen, setBossInboxOpen] = React.useState(false);
@@ -76,9 +87,31 @@ export function App() {
     threadId: string;
   } | null>(null);
 
-  const openHumanChannel = React.useCallback((subId: string, focus: SlackDialogFocus = '') => {
-    setHumanChannelSubId(subId);
-    setHumanChannelFocus(focus);
+  const hasActiveRepoRef = React.useRef<boolean>(false);
+  const openSettings = React.useCallback((opts: OpenSettingsOptions = {}) => {
+    const hasRepo = hasActiveRepoRef.current;
+    const requestedTab = opts.tab;
+    const resolvedTab: SettingsTabId =
+      requestedTab === 'repo' && !hasRepo
+        ? 'session'
+        : requestedTab || (hasRepo ? 'repo' : 'session');
+    setSettingsState((prev) => ({
+      open: true,
+      tab: resolvedTab,
+      focus: opts.focus ?? '',
+      channelSubId: opts.channelSubId ?? '',
+      focusEpoch: prev.focusEpoch + 1,
+    }));
+  }, []);
+
+  const closeSettings = React.useCallback(() => {
+    setSettingsState((prev) => ({
+      open: false,
+      tab: 'repo',
+      focus: '',
+      channelSubId: '',
+      focusEpoch: prev.focusEpoch,
+    }));
   }, []);
 
   const openRoleDetailByIdRef = React.useRef<(subId: string) => void>(() => {});
@@ -232,11 +265,6 @@ export function App() {
     toast,
   });
 
-  const humanChannelSub = React.useMemo(() => {
-    if (!humanChannelSubId) return null;
-    return activeSubs.find((s) => s.id === humanChannelSubId) || null;
-  }, [humanChannelSubId, activeSubs]);
-
   const roleMgr = useRoleManager({
     state,
     activeRepo,
@@ -306,8 +334,7 @@ export function App() {
 
   resetForRepoChangeRef.current = () => {
     roleMgr.closeRoleDetail();
-    setHumanChannelSubId('');
-    setHumanChannelFocus('');
+    closeSettings();
     taskInspector.resetTaskSelection();
     setTeamSheetOpen(false);
     setActivitySheetOpen(false);
@@ -320,6 +347,7 @@ export function App() {
   };
 
   const showRepoWorkspace = Boolean(activeRepo) && !repoOps.changingRepo;
+  hasActiveRepoRef.current = showRepoWorkspace && Boolean(activeRepoConfig);
   const isNeedsIdentifyGate =
     !showRepoWorkspace && !thisWindow.convId && !isNativeSidebar && canMessageConversation;
   const shouldIdentifyRecoveryPoll =
@@ -361,7 +389,7 @@ export function App() {
       repoOps.setConnectError('');
       repoOps.setGhReposError('');
       resetForRepoChangeRef.current();
-      repoOps.setRepoSettingsOpen(false);
+      closeSettings();
       setHistoryOpen(false);
     }
   }, [activeRepo]);
@@ -391,9 +419,9 @@ export function App() {
     if (primarySub.humanChannel?.channelId) {
       setHistoryOpen(true);
     } else {
-      openHumanChannel(primarySub.id, 'channel');
+      openSettings({ tab: 'accounts', channelSubId: primarySub.id, focus: 'channel' });
     }
-  }, [activeChannelSubs, openHumanChannel]);
+  }, [activeChannelSubs, openSettings]);
 
   const openBossTodo = React.useCallback(
     (todo: BossTodoItem) => {
@@ -504,7 +532,7 @@ export function App() {
           setupProgress.nextAction?.kind === 'enable_dispatch'
         }
         alertCount={alertCount}
-        onOpenRepoSettings={() => repoOps.setRepoSettingsOpen(true)}
+        onOpenSettings={() => openSettings()}
         onChangeRepo={thisWindow.convId ? () => repoOps.handleChangeConversationRepo() : undefined}
         onToggleDispatch={repoOps.handleToggleDispatch}
         onSyncNow={repoOps.handleSyncNow}
@@ -526,7 +554,7 @@ export function App() {
           onSwitchRole={handshake.handleSwitchThisWindowRole}
           onUnbind={handshake.handleUnbind}
           onOpenRoleDetail={roleMgr.openRoleDetail}
-          onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
+          onOpenHumanChannel={(sub) => openSettings({ tab: 'accounts', channelSubId: sub.id })}
           onOpenTeam={() => setTeamSheetOpen(true)}
         />
       )}
@@ -805,7 +833,9 @@ export function App() {
                 onConsumeRequestedThread={() => setRequestedThread(null)}
                 callUiTool={callUiTool}
                 onOpenTask={taskInspector.openTaskByRepoAndNumber}
-                onOpenChannelSettings={openHumanChannel}
+                onOpenChannelSettings={(subId, focus = '') =>
+                  openSettings({ tab: 'accounts', channelSubId: subId, focus })
+                }
                 onOpenActivity={() => setActivitySheetOpen(true)}
                 onBindSubscription={handshake.openBindForSubscription}
                 onStateUpdated={applyNextState}
@@ -816,26 +846,45 @@ export function App() {
         )}
       </main>
 
-      {/* Repo Settings Dialog */}
-      <RepoSettingsDialog
-        open={repoOps.repoSettingsOpen}
-        repoConfig={activeRepoConfig}
-        subscriptions={activeSubs}
+      {/* Unified Settings Center Dialog */}
+      <SettingsDialog
+        open={settingsState.open}
+        activeTab={settingsState.tab}
+        onTabChange={(tab) => setSettingsState((prev) => ({ ...prev, tab }))}
+        channelSubId={settingsState.channelSubId}
+        channelFocus={settingsState.focus}
+        channelFocusKey={settingsState.focusEpoch}
+        repoConfig={showRepoWorkspace ? activeRepoConfig : null}
+        subscriptions={showRepoWorkspace ? activeSubs : []}
+        allSubscriptions={state.config.subscriptions || []}
         workspaceLocalPath={
-          state.workspaceContext?.repo === activeRepo ? state.workspaceContext.localPath : ''
+          showRepoWorkspace && state.workspaceContext?.repo === activeRepo
+            ? state.workspaceContext.localPath
+            : ''
         }
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
-        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+        identityMismatches={showRepoWorkspace ? state.identityMismatches?.[activeRepo] || {} : {}}
+        channelProviders={state.channelProviders || []}
+        channelAccounts={state.config.channelAccounts || []}
+        channelAccountAvatars={state.channelAccountAvatars || {}}
+        channelAppFactory={state.channelAppFactory?.slack || null}
+        channelScopeGaps={state.channelScopeGaps || {}}
+        channelUserAuth={state.channelUserAuth?.slack || {}}
+        channelOAuthStatus={state.channelOAuthStatus || null}
+        channelCursors={state.channelCursors || []}
+        channelRuntimeStatus={state.channelRuntimeStatus || {}}
+        channelPollIntervalSec={state.config.channelPollIntervalSec || 3}
         ephemeralSessionCleanup={state.config.ephemeralSessionCleanup}
         hostInfo={state.hostInfo}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
-        onClose={() => repoOps.setRepoSettingsOpen(false)}
+        onClose={closeSettings}
         onOpenFactoryInit={(repo) => setFactoryInitRepo(repo)}
         onDeleteRepo={repoOps.handleDeleteRepo}
         onOpenExternalUrl={openExternalUrl}
+        onChannelSaved={(summary) => toast({ title: '渠道配置已更新', description: summary })}
       />
 
       {/* Window Bind Dialog */}
@@ -856,31 +905,6 @@ export function App() {
           handshake.handleSwitchWindowMode(target, 'bound', convId, convTitle || '')
         }
         onSwitchEphemeral={(target) => handshake.handleSwitchWindowMode(target, 'ephemeral')}
-      />
-
-      {/* Control Human Channel Dialog */}
-      <SlackChannelDialog
-        subscription={humanChannelSub}
-        allSubscriptions={state.config.subscriptions || []}
-        providers={state.channelProviders || []}
-        accounts={state.config.channelAccounts || []}
-        accountAvatars={state.channelAccountAvatars || {}}
-        appFactory={state.channelAppFactory?.slack || null}
-        channelScopeGaps={state.channelScopeGaps || {}}
-        channelUserAuth={state.channelUserAuth?.slack || {}}
-        initialOAuthStatus={state.channelOAuthStatus || null}
-        channelCursors={state.channelCursors || []}
-        channelRuntimeStatus={state.channelRuntimeStatus || {}}
-        channelPollIntervalSec={state.config.channelPollIntervalSec || 3}
-        focus={humanChannelFocus}
-        callUiTool={callUiTool}
-        onStateUpdated={applyNextState}
-        onOpenExternalUrl={openExternalUrl}
-        onClose={() => {
-          setHumanChannelSubId('');
-          setHumanChannelFocus('');
-        }}
-        onSaved={(summary) => toast({ title: '渠道配置已更新', description: summary })}
       />
 
       {/* Factory v3 Init Wizard Dialog */}
@@ -940,7 +964,7 @@ export function App() {
         }
         onOpenBindDialog={handshake.openBindDialog}
         onOpenRoleDetail={roleMgr.openRoleDetail}
-        onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
+        onOpenHumanChannel={(sub) => openSettings({ tab: 'accounts', channelSubId: sub.id })}
         onOpenCreateCustom={roleMgr.openCreateCustomRole}
       />
 
@@ -975,7 +999,7 @@ export function App() {
         onClose={roleMgr.closeRoleDetail}
         onOpenBindDialog={handshake.openBindDialog}
         onUnbind={handshake.handleUnbind}
-        onOpenHumanChannel={(sub) => openHumanChannel(sub.id)}
+        onOpenHumanChannel={(sub) => openSettings({ tab: 'accounts', channelSubId: sub.id })}
         onSaveSub={roleMgr.handleSaveSub}
         onDeleteSub={roleMgr.handleDeleteSub}
       />
@@ -1097,7 +1121,11 @@ export function App() {
             }}
             onOpenChannelSettings={(focus) => {
               if (bossThreadTarget?.subscriptionId) {
-                openHumanChannel(bossThreadTarget.subscriptionId, focus ?? 'permissions');
+                openSettings({
+                  tab: 'accounts',
+                  channelSubId: bossThreadTarget.subscriptionId,
+                  focus: focus ?? 'permissions',
+                });
               }
             }}
             onOpenActivity={() => {

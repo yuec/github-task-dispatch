@@ -768,7 +768,7 @@ async function loadSsrUiModule(tempDir) {
 export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { BotConnectStep } from '@/components/slack/BotConnectStep';
-export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
 export { IdentityBar } from '@/components/IdentityBar';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { TeamSheet } from '@/components/TeamSheet';
@@ -777,7 +777,7 @@ export { ChannelMessagesView } from '@/components/ChannelMessagesView';
 export { ChannelMessageRow, ChannelThreadSheet } from '@/components/ChannelMessageShared';
 export { ActivityView } from '@/components/ActivityView';
 export { ActivitySheet } from '@/components/ActivitySheet';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { WindowBindDialog } from '@/components/WindowBindDialog';
 export { buildRoleBindTarget, buildMemberBindTarget } from '@/lib/status';
 `,
@@ -1180,7 +1180,7 @@ export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
 export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { BotConnectStep } from '@/components/slack/BotConnectStep';
-export { SlackChannelDialog } from '@/components/slack/SlackChannelDialog';
+export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
 export { useSlackChannelController } from '@/components/slack/useSlackChannelController';
 export { IdentityBar } from '@/components/IdentityBar';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
@@ -1190,7 +1190,7 @@ export { ChannelMessagesView } from '@/components/ChannelMessagesView';
 export { ChannelMessageRow, ChannelThreadSheet } from '@/components/ChannelMessageShared';
 export { ActivityView } from '@/components/ActivityView';
 export { ActivitySheet } from '@/components/ActivitySheet';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { WindowBindDialog } from '@/components/WindowBindDialog';
 export { App } from '@/App';
 export { buildRoleBindTarget, buildMemberBindTarget } from '@/lib/status';
@@ -1404,11 +1404,11 @@ test('M2 R1-1 & R3-10: BotConnectStep delete stops propagation and SlackChannelD
     );
     assert.equal(botConnectSrc.includes('Socket Mode'), false);
 
-    // R3-10: SlackChannelDialog manage view collapses 'bot' when re-clicking selected account
+    // R3-10: SlackChannelPanel manage view collapses 'bot' when re-clicking selected account
     let appliedConfigs = [];
     const dialogMounted = ui.__mount(
       (props) =>
-        ui.createElement(ui.SlackChannelDialog, props),
+        ui.createElement(ui.SlackChannelPanel, props),
       {
         subscription: fx.controlSub,
         providers: [
@@ -1599,8 +1599,9 @@ test('M2 R2-5: RepoSettingsDialog renders editable localPath input, 保存路径
       React.createElement(
         ssr.ToastProvider,
         null,
-        React.createElement(ssr.RepoSettingsDialog, {
+        React.createElement(ssr.SettingsDialog, {
           open: true,
+          defaultTab: 'repo',
           repoConfig,
           subscriptions: [factorySub],
           workspaceLocalPath: '/tmp/ws-alpha',
@@ -1622,8 +1623,9 @@ test('M2 R2-5: RepoSettingsDialog renders editable localPath input, 保存路径
       React.createElement(
         ssr.ToastProvider,
         null,
-        React.createElement(ssr.RepoSettingsDialog, {
+        React.createElement(ssr.SettingsDialog, {
           open: true,
+          defaultTab: 'repo',
           repoConfig: { ...repoConfig, localPath: '/tmp/ws-alpha' },
           subscriptions: [simpleSub],
           workspaceLocalPath: '',
@@ -1645,10 +1647,11 @@ test('M2 R2-5: RepoSettingsDialog renders editable localPath input, 保存路径
         ui.createElement(
           ui.ToastProvider,
           null,
-          ui.createElement(ui.RepoSettingsDialog, props)
+          ui.createElement(ui.SettingsDialog, props)
         ),
       {
         open: true,
+        defaultTab: 'repo',
         repoConfig,
         subscriptions: [factorySub],
         workspaceLocalPath: '/tmp/ws-alpha',

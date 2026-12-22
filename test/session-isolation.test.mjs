@@ -594,7 +594,7 @@ export { Checkbox } from '@/components/ui/checkbox';
 export { BotIdentityCard } from '@/components/slack/BotIdentityCard';
 export { ConnectRepoView } from '@/components/ConnectRepoView';
 export { NextStepCard } from '@/components/NextStepCard';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { RepoSwitcher } from '@/components/RepoSwitcher';
 export { SessionGateView } from '@/components/SessionGateView';
 export { TasksView } from '@/components/TasksView';
@@ -1540,8 +1540,9 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
           ui.createElement(
             ui.TooltipProvider,
             null,
-            ui.createElement(ui.RepoSettingsDialog, {
+            ui.createElement(ui.SettingsDialog, {
               open: true,
+              defaultTab: 'repo',
               repoConfig: repos[0],
               subscriptions: [subA],
               workspaceLocalPath: '/tmp/a',

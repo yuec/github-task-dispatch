@@ -988,7 +988,7 @@ test('UI dialogs support optional GitHub Projects toggle in FactoryInitDialog an
       `export { ToastProvider } from '@/components/ui/toaster';`,
       `export { TooltipProvider } from '@/components/ui/tooltip';`,
       `export { FactoryInitDialog } from '@/components/FactoryInitDialog';`,
-      `export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';`,
+      `export { SettingsDialog } from '@/components/settings/SettingsDialog';`,
     ],
   });
 
@@ -1060,7 +1060,7 @@ test('UI dialogs support optional GitHub Projects toggle in FactoryInitDialog an
   assert.equal(confirmCall?.args?.createGithubProject, true);
   assert.ok(successSummary.includes('#19'));
 
-  // 2. RepoSettingsDialog: handles missing scope gracefully, then renders #number + 打开 GitHub 看板 when linked
+  // 2. SettingsDialog: handles missing scope gracefully, then renders #number + 打开 GitHub 看板 when linked
   let returnMissingScope = true;
   const openedUrls = [];
   const baseRepo = {
@@ -1079,10 +1079,11 @@ test('UI dialogs support optional GitHub Projects toggle in FactoryInitDialog an
       mod.createElement(
         mod.ToastProvider,
         null,
-        mod.createElement(mod.TooltipProvider, null, mod.createElement(mod.RepoSettingsDialog, props))
+        mod.createElement(mod.TooltipProvider, null, mod.createElement(mod.SettingsDialog, props))
       ),
     {
       open: true,
+      defaultTab: 'repo',
       repoConfig: currentRepo,
       subscriptions: [],
       callUiTool: async (name) => {
@@ -1187,7 +1188,8 @@ test('Static hygiene: zero U+00B7, zero real tokens, and 3 production dependenci
     'src/server/mcp-server.mjs',
     'src/ui/types.ts',
     'src/ui/components/FactoryInitDialog.tsx',
-    'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/settings/SettingsDialog.tsx',
+    'src/ui/components/settings/RepoGeneralTab.tsx',
     'src/ui/App.tsx',
     'test/github-projects.test.mjs',
   ];

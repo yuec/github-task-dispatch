@@ -1,3 +1,4 @@
+import type * as React from 'react';
 import type {
   AppState,
   ChannelAccountConfig,
@@ -96,7 +97,7 @@ export interface SlackUserAuthGuideInfo {
   error?: string;
 }
 
-export interface SlackChannelDialogProps {
+export interface SlackChannelPanelProps {
   subscription: SubscriptionConfig | null;
   allSubscriptions?: SubscriptionConfig[];
   providers: ChannelProviderMeta[];
@@ -110,6 +111,7 @@ export interface SlackChannelDialogProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelPollIntervalSec?: number;
   focus?: SlackDialogFocus;
+  beforeCloseRef?: React.MutableRefObject<(() => boolean | Promise<boolean>) | null>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (nextState: AppState) => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean> | void;

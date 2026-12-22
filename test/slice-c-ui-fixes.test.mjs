@@ -718,7 +718,7 @@ export { App } from '@/App';
 export { AppHeader } from '@/components/AppHeader';
 export { ConnectRepoView } from '@/components/ConnectRepoView';
 export { FactoryInitDialog } from '@/components/FactoryInitDialog';
-export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';
+export { SettingsDialog } from '@/components/settings/SettingsDialog';
 export { copyTextToClipboard } from '@/lib/utils';
 `,
     'utf8'
@@ -1014,7 +1014,7 @@ test('P1-5: copyTextToClipboard supports Clipboard API, execCommand fallback, er
       const { toasts } = ui.useToast();
       seenToasts.length = 0;
       seenToasts.push(...toasts);
-      return ui.createElement(ui.RepoSettingsDialog, props);
+      return ui.createElement(ui.SettingsDialog, props);
     }
 
     const mounted = ui.__mount(
@@ -1026,6 +1026,7 @@ test('P1-5: copyTextToClipboard supports Clipboard API, execCommand fallback, er
         ),
       {
         open: true,
+        defaultTab: 'repo',
         repoConfig: {
           id: 'repo:acme/alpha',
           repo: 'acme/alpha',
@@ -1463,9 +1464,9 @@ test('P2-7: App suppresses top error banner for modal errors, clears errorMsg on
       )[0];
       if (closeSheetBtn) mounted.clickElement(closeSheetBtn);
 
-      // 3. RepoSettingsDialog delete failure must NOT populate top errorMsg banner
+      // 3. SettingsDialog delete failure must NOT populate top errorMsg banner
       const settingsBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('仓库设置')
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '设置'
       )[0];
       mounted.clickElement(settingsBtn);
       const confirmDeleteBtn = mounted.findAll(
@@ -1564,7 +1565,7 @@ test('P2-9: RepoSettingsDialog reports partial label sync failures when failedCo
       const { toasts } = ui.useToast();
       seenToasts.length = 0;
       seenToasts.push(...toasts);
-      return ui.createElement(ui.RepoSettingsDialog, props);
+      return ui.createElement(ui.SettingsDialog, props);
     }
 
     const mounted = ui.__mount(
@@ -1576,6 +1577,7 @@ test('P2-9: RepoSettingsDialog reports partial label sync failures when failedCo
         ),
       {
         open: true,
+        defaultTab: 'repo',
         repoConfig: {
           id: 'repo:acme/alpha',
           repo: 'acme/alpha',
@@ -1900,7 +1902,7 @@ test('P3-1, P3-2 & P3-3: AppHeader and RepoSettingsDialog enforce 360px min-w-0 
         activeSubs: [makeSub('acme/very-long-repository-name', 'Control', 'control')],
         busyMsg: '同步中...',
         alertCount: 0,
-        onOpenRepoSettings: () => {},
+        onOpenSettings: () => {},
         onChangeRepo: () => {},
         onToggleDispatch: () => {},
         onSyncNow: () => {},
@@ -1936,10 +1938,11 @@ test('P3-1, P3-2 & P3-3: AppHeader and RepoSettingsDialog enforce 360px min-w-0 
         ui.createElement(
           ui.ToastProvider,
           null,
-          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RepoSettingsDialog, props))
+          ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, props))
         ),
       {
         open: true,
+        defaultTab: 'repo',
         repoConfig: {
           id: 'repo:acme/alpha',
           repo: 'acme/alpha',
@@ -1993,7 +1996,8 @@ test('Static hygiene & dependencies: zero U+00B7 in Slice C files/dist and 3 pro
     'src/ui/components/AppHeader.tsx',
     'src/ui/components/ConnectRepoView.tsx',
     'src/ui/components/FactoryInitDialog.tsx',
-    'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/settings/SettingsDialog.tsx',
+    'src/ui/components/settings/RepoGeneralTab.tsx',
     'src/ui/lib/utils.ts',
     'test/slice-c-ui-fixes.test.mjs',
     'dist/app.html',

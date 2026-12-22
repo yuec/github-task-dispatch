@@ -42,7 +42,6 @@ export function useRepoOperations({
   toast,
 }: UseRepoOperationsParams) {
   const [changingRepo, setChangingRepo] = React.useState<boolean>(false);
-  const [repoSettingsOpen, setRepoSettingsOpen] = React.useState<boolean>(false);
   const [ghRepos, setGhRepos] = React.useState<GithubRepoSummary[]>([]);
   const [ghReposStatus, setGhReposStatus] = React.useState<'idle' | 'loading' | 'done' | 'error'>(
     'idle'
@@ -151,7 +150,6 @@ export function useRepoOperations({
     setErrorMsgRef.current('');
     setConnectError('');
     onResetTransientRef.current();
-    setRepoSettingsOpen(false);
     setChangingRepo(true);
   }, [thisWindowConvId]);
 
@@ -235,7 +233,6 @@ export function useRepoOperations({
         const res = await callUiTool('ui_delete_repo', { repo });
         if (res?.state) applyNextState(res.state as AppState);
         setChangingRepo(false);
-        setRepoSettingsOpen(false);
         toast({ title: '已移除仓库接入', description: repo });
       } catch (err: any) {
         const msg = err?.message || '移除仓库失败';
@@ -372,8 +369,6 @@ export function useRepoOperations({
   return {
     changingRepo,
     setChangingRepo,
-    repoSettingsOpen,
-    setRepoSettingsOpen,
     ghRepos,
     ghReposLoading,
     ghReposError,

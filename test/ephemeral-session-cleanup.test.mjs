@@ -640,13 +640,13 @@ test('MCP ui_save_config & ui_toggle_dispatch persist ephemeralSessionCleanup an
   }
 });
 
-test('RepoSettingsDialog renders 3-state ephemeralSessionCleanup selector, delete warning, and unsupported host notice', async (t) => {
+test('SettingsDialog (会话与调度 tab) renders 3-state ephemeralSessionCleanup selector, delete warning, and unsupported host notice', async (t) => {
   const harness = createUiTestHarness(t, { prefix: 'gtd-cleanup-ui-' });
   const ui = await harness.loadBundle({
     exports: [
       `export { ToastProvider } from '@/components/ui/toaster';`,
       `export { TooltipProvider } from '@/components/ui/tooltip';`,
-      `export { RepoSettingsDialog } from '@/components/RepoSettingsDialog';`,
+      `export { SettingsDialog } from '@/components/settings/SettingsDialog';`,
     ],
   });
 
@@ -664,6 +664,7 @@ test('RepoSettingsDialog renders 3-state ephemeralSessionCleanup selector, delet
   let currentCleanup = 'archive';
   const makeProps = (overrides = {}) => ({
     open: true,
+    defaultTab: 'session',
     repoConfig,
     subscriptions: [],
     ephemeralSessionCleanup: currentCleanup,
@@ -705,7 +706,7 @@ test('RepoSettingsDialog renders 3-state ephemeralSessionCleanup selector, delet
       ui.createElement(
         ui.ToastProvider,
         null,
-        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RepoSettingsDialog, p))
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
       ),
     makeProps()
   );
@@ -782,7 +783,8 @@ test('static hygiene gate: 3 prod deps, zero U+00B7 in changed files and dist/ap
     'src/server/actions/sidecar.mjs',
     'src/ui/types.ts',
     'src/ui/App.tsx',
-    'src/ui/components/RepoSettingsDialog.tsx',
+    'src/ui/components/settings/SettingsDialog.tsx',
+    'src/ui/components/settings/SessionScheduleTab.tsx',
     'test/ephemeral-session-cleanup.test.mjs',
     'dist/app.html',
   ];
