@@ -81,6 +81,7 @@ const roleSubscriptionInputSchema = z.object({
       assignees: z.array(z.string()).optional(),
       unassignedOnly: z.boolean().optional(),
       claimReadback: z.boolean().optional(),
+      maxRework: z.number().int().positive().optional(),
     })
     .optional(),
   poolMembers: z.array(poolMemberSchema).optional(),

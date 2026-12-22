@@ -30,6 +30,7 @@ export interface SubscriptionRulesConfig {
   assignees?: string[];
   unassignedOnly?: boolean;
   claimReadback?: boolean;
+  maxRework?: number;
 }
 
 export interface HumanChannelConfig {

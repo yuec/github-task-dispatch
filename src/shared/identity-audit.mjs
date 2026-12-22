@@ -10,7 +10,7 @@ import { updateGithubItemLabels } from './github-sync.mjs';
 
 export const GITHUB_IDENTITY_MISMATCH_KV = 'github_identity_mismatches';
 
-const STAGE_LABELS_TO_CLEAR_ON_BLOCK = [
+export const STAGE_LABELS_TO_CLEAR_ON_BLOCK = [
   'stage:spec',
   'stage:plan',
   'stage:sensor',
@@ -486,7 +486,7 @@ function buildIdentityMismatchAlertText(m) {
   };
 }
 
-function markItemBlockedLocally(db, item, signals, nowMs) {
+export function markItemBlockedLocally(db, item, signals, nowMs) {
   const prevLabels = Array.isArray(signals?.labels)
     ? signals.labels
     : Array.isArray(item?.labels)

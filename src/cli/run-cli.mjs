@@ -189,6 +189,7 @@ const BOOLEAN_FLAGS = new Set([
   'match-all-open',
   'unassigned-only',
   'claim-readback',
+  'reset-rework',
   'help',
 ]);
 
@@ -235,7 +236,7 @@ const COMMAND_HELP = {
     '  task read --repo <r> --number <n>            Read full issue/PR body, signals, and timeline',
     '  task trigger --repo <r> --number <n>         Manually trigger or --dry-run task dispatch',
     '  task reply --repo <r> --number <n> --body    Post issue/PR comment (supports --dry-run)',
-    '  task release-slot [flags]                    Release local Worker occupancy slots',
+    '  task release-slot [flags]                    Release local Worker occupancy slots (or --reset-rework)',
     '  channel list [--repo <owner/repo>]           List registered channel providers, accounts, and bindings',
     '  channel read --sub <id> [flags]              Read channel or thread messages',
     '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
@@ -282,7 +283,7 @@ const COMMAND_HELP = {
     '  task read --repo <owner/repo> --number <n> [--refresh]',
     '  task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]',
     '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--sub <id>] [--member <m>] [--account <id>] [--dry-run]',
-    '  task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]',
+    '  task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>] [--reset-rework]',
   ].join('\n'),
   'channel': [
     'channel commands:',
@@ -1042,6 +1043,8 @@ export async function runCli(
         subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
         memberId: getStrFlag(flags, 'member', 'member-id') || '',
         slot: getStrFlag(flags, 'slot') || '',
+        resetRework: Boolean(flags['reset-rework']),
+        cfg,
       });
       break;
     }

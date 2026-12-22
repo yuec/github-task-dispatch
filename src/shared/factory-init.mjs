@@ -280,13 +280,21 @@ function renderControlPlaybook(repo, cliCommand) {
 - 标签命中：\`stage:spec\` / \`stage:human-gate\` / \`stage:blocked\` / \`stage:merge-queue\`
 - 显式唤醒：\`<!-- wake:control:... -->\`
 
+## 准入与拆单阈值
+
+- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
+- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
+
 ## 标准动作
 
 1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
 2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
 3. 针对不同阶段执行处置：
-   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单；若存在前后置代码/契约依赖，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <N> --add-blocked-by <前置单号>\`）建立依赖边，并对已拆清、无高风险歧义的任务直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单（或先到 \`stage:plan\`）。
-   - \`stage:blocked\`：定位阻塞原因；若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边，否则向人类提交简洁决策卡片；可自动解除则清理阻碍并流转回对应 stage。
+   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单；按上述阈值决定直派 \`stage:work\`（\`track:fast\`）或先过 \`stage:plan\`；若存在前后置代码/契约依赖，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <N> --add-blocked-by <前置单号>\`）建立依赖边。
+   - \`stage:blocked\`：定位阻塞原因；
+     - 若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边；
+     - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
+     - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
    - \`stage:human-gate\` / \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，通知人类或推进合入并标记 \`stage:done\`。
 `;
 }
@@ -301,16 +309,21 @@ function renderPlannerPlaybook(repo, cliCommand) {
 - 标签命中：\`stage:plan\`（且未标记 \`stage:blocked\` / \`叫停\`）
 - 显式唤醒：\`<!-- wake:planner:... -->\`
 
+## 准入与拆单阈值
+
+- **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可不拆单直接推进到 \`stage:work\`。
+- **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制在 \`stage:plan\` 按 Vertical Slicing + Contract-First 拆成 2-3 张可独立落地的子单，并用 GitHub 原生 \`blocked_by\` 串联。
+
 ## 标准动作
 
 1. 执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 阅读原始需求与设计文档。
 2. 明确本切片修改边界（避免多人改同一热区文件）、数据库或接口契约影响以及回滚风险。
-3. **前置挑战者对抗（Challenger）**：对 \`track:full\`、拆单数 >= 2 或高风险需求，定稿前先拉只读 Challenger 子代理从需求口径歧义、迁移/并发扩散风险、反向边界用例、过度设计或多余交互步骤四个视角挑刺，并将取舍结论记入方案后再流转。
-4. 为拆出的每个开发子单补充：
-   - 优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）
-   - 通道标签（\`track:fast\` 或 \`track:full\`）
-   - 正向/反向/边界验收例（至少各 1 条）
-   - 依赖顺序：若子单之间存在代码或契约先后关系，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释）。
+3. **对抗分层（Challenger + Judge 轻量规格挑刺）**：对 \`track:full\`、跨 3 层大单或拆单数 >= 2 的需求，定稿前先拉只读 Challenger 子代理从需求口径歧义、迁移/并发扩散风险、反向边界用例、过度设计或多余交互步骤四个视角挑刺；并在 \`stage:plan\` 完成时复用 \`Judge\` 做一次轻量规格挑刺（不新增角色），将取舍结论记入方案后再流转。
+4. 为拆出的每张子单固化 **4 要素** 与基础标签：
+   - **热区文件清单**：明确本子单允许改动的文件边界与不碰的共享模块
+   - **Non-Goals**：显式声明本期不做项，防止范围蔓延
+   - **可独立验收闭环**：含优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）、通道标签（\`track:fast\` 或 \`track:full\`）及正向/反向/边界验收例（至少各 1 条）
+   - **\`blocked_by\`**：若子单之间存在代码或契约先后关系，使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释；无前置依赖时显式标注 \`blocked_by: 无\`）
 5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
 `;
 }
@@ -367,6 +380,11 @@ function renderJudgePlaybook(repo) {
 - 标签命中：\`stage:judge\`（且未标记 \`stage:blocked\` / \`叫停\`）
 - 显式唤醒：\`<!-- wake:judge:... -->\`
 
+## 对抗分层
+
+- **\`stage:judge\` 代码验收（必做独立对抗）**：所有待验收 PR/任务必须执行完整的独立对抗审查（Diff 核验、边界测试复跑、Critic 摩擦检查）。
+- **\`stage:plan\` 轻量规格挑刺（仅大单复用）**：仅对 \`track:full\` 或跨 3 层大单在 \`stage:plan\` 完成时复用 \`Judge\` 做一次轻量规格挑刺（不新增角色，仅检查拆单 4 要素、契约接口与边界歧义）。
+
 ## 核验清单
 
 1. 阅读关联 Issue 的验收条件、\`factory/advisories.md\` 及 PR 全量 Diff。
@@ -375,9 +393,13 @@ function renderJudgePlaybook(repo) {
    - 无未解释的跳测/降级断言，未引入敏感信息或调试残留
    - CI 或本地复验日志真实可追溯（不采信未复测的口头声称）
    - **评论家审查（Critic）**：检查是否引入多余的用户点击步骤、同屏多路径困惑、重复造轮子的 UI 原语或无收益的工程复杂度，高摩擦问题直接计入阻断打回项
-3. 输出结构化评审意见：
-   - 全部通过：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
-   - 存在缺陷：明确列出阻断项、补打对应归因标签（\`rc:*\`）并打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒）。
+3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
+   - **全部通过**：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
+   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项、贴上主因 \`rc:*\` 标签并流转至对应上游 stage：
+     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒）
+     - \`rc:spec\` -> 打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
+     - \`rc:split\` -> 打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
+4. **\`maxRework\` 熔断提示**：系统对 \`worker\` / \`judge\` / \`sensor\` 默认启用 \`maxRework = 3\`（允许 \`e1\` 初派 + 最多 \`3\` 轮返工 \`e2/e3/e4\`；第 \`e5\` 次重入将触发 \`rework_limit_exceeded\` 硬熔断并自动标记 \`stage:blocked\`）。打回时务必一次性列清全部阻断项并分流至正确上游，避免无效乒乓返工。
 `;
 }
 

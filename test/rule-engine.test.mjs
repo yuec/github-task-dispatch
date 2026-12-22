@@ -5,9 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { DispatchDb } from '../src/shared/db.mjs';
 import {
+  DEFAULT_MAX_REWORK,
   evaluateEventTriggers,
   evaluateLabelTransition,
   matchesLabelCompoundRule,
+  resetReworkCounter,
   sortCandidatesByPriority,
 } from '../src/shared/rule-engine.mjs';
 
@@ -217,4 +219,133 @@ test('matchAllOpen matches label-less open items by itemKinds while respecting e
   assert.equal(matchesLabelCompoundRule({ kind: 'pr', state: 'open', labels: [] }, reviewerRule), true);
   assert.equal(matchesLabelCompoundRule({ kind: 'issue', state: 'open', labels: [] }, reviewerRule), false);
   assert.equal(matchesLabelCompoundRule({ kind: 'pr', state: 'open', labels: ['wip'] }, reviewerRule), false);
+});
+
+test('maxRework defaults to 3 for worker/judge/sensor, trips on e5, and stays active without re-triggering', () => {
+  assert.equal(DEFAULT_MAX_REWORK, 3);
+  for (const [role, stage] of [
+    ['worker', 'stage:work'],
+    ['judge', 'stage:judge'],
+    ['sensor', 'stage:sensor'],
+  ]) {
+    const { db, cleanup } = createTempDb();
+    try {
+      const sub = {
+        id: `sub:acme__repo:${role}`,
+        unit: role.toUpperCase(),
+        role,
+        routeMode: 'ephemeral',
+        model: 'inherit',
+        rules: {
+          itemKinds: ['issue'],
+          allLabels: [stage],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked'],
+        },
+      };
+      const baseItem = { repo: 'acme/repo', number: 88, kind: 'issue', state: 'open' };
+
+      // e1 (initial) + e2, e3, e4 (3 reworks) all trigger cleanly
+      for (let epoch = 1; epoch <= 4; epoch++) {
+        const enter = evaluateLabelTransition(db, sub, { ...baseItem, labels: [stage] }, epoch * 1000);
+        assert.equal(enter.triggered, true, `${role} e${epoch} should trigger`);
+        assert.equal(enter.circuitBroken, false);
+        assert.equal(enter.epoch, epoch);
+        assert.equal(enter.reworkCount, epoch - 1);
+        assert.equal(enter.reason, epoch === 1 ? 'stage_enter' : 'stage_reentry');
+
+        const exit = evaluateLabelTransition(db, sub, { ...baseItem, labels: ['stage:other'] }, epoch * 1000 + 500);
+        assert.equal(exit.exited, true);
+      }
+
+      // e5 (4th rework -> reworkCount = 4 > 3) trips circuit breaker fail-closed
+      const broken = evaluateLabelTransition(db, sub, { ...baseItem, labels: [stage] }, 5000);
+      assert.equal(broken.triggered, false);
+      assert.equal(broken.circuitBroken, true);
+      assert.equal(broken.epoch, 5);
+      assert.equal(broken.reworkCount, 4);
+      assert.equal(broken.maxRework, 3);
+      assert.equal(broken.reason, 'rework_limit_exceeded');
+      assert.equal(broken.eventKey, `rule:${sub.id}:acme/repo#88:e5`);
+
+      // label_epochs is marked active=1 and dispatch_log records circuit_broken
+      const epochRow = db.getLabelEpoch(sub.id, 'acme/repo', 88, 'stage_rule');
+      assert.equal(epochRow.is_active, 1);
+      assert.equal(epochRow.epoch, 5);
+      const logRow = db.getDispatchByEventKey(broken.eventKey);
+      assert.ok(logRow);
+      assert.equal(logRow.status, 'circuit_broken');
+      assert.equal(logRow.rule_reason, 'rework_limit_exceeded');
+
+      // Subsequent poll tick while still matching does NOT re-trigger circuitBroken
+      const steady = evaluateLabelTransition(db, sub, { ...baseItem, labels: [stage] }, 6000);
+      assert.equal(steady.triggered, false);
+      assert.equal(steady.circuitBroken, false);
+      assert.equal(steady.reason, 'still_active');
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+test('control role is exempt from maxRework and custom rules.maxRework overrides threshold', () => {
+  const { db, cleanup } = createTempDb();
+  try {
+    const controlSub = {
+      id: 'sub:acme__repo:control',
+      unit: 'Control',
+      role: 'control',
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: [],
+        anyLabels: ['stage:blocked'],
+        excludeLabels: ['叫停'],
+        maxRework: 1, // even if set on control, control remains exempt
+      },
+    };
+    const item = { repo: 'acme/repo', number: 91, kind: 'issue', state: 'open' };
+    for (let epoch = 1; epoch <= 7; epoch++) {
+      const enter = evaluateLabelTransition(db, controlSub, { ...item, labels: ['stage:blocked'] }, epoch * 1000);
+      assert.equal(enter.triggered, true, `control e${epoch} must not circuit-break`);
+      assert.equal(enter.circuitBroken, false);
+      const exit = evaluateLabelTransition(db, controlSub, { ...item, labels: ['stage:work'] }, epoch * 1000 + 500);
+      assert.equal(exit.exited, true);
+    }
+
+    // Custom maxRework = 2 allows e1, e2, e3 and breaks on e4
+    const customWorker = {
+      id: 'sub:acme__repo:worker-custom',
+      unit: 'Worker',
+      role: 'worker',
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:work'],
+        anyLabels: [],
+        excludeLabels: ['stage:blocked'],
+        maxRework: 2,
+      },
+    };
+    for (let epoch = 1; epoch <= 3; epoch++) {
+      const enter = evaluateLabelTransition(db, customWorker, { ...item, labels: ['stage:work'] }, epoch * 1000);
+      assert.equal(enter.triggered, true);
+      evaluateLabelTransition(db, customWorker, { ...item, labels: ['stage:judge'] }, epoch * 1000 + 500);
+    }
+    const broken = evaluateLabelTransition(db, customWorker, { ...item, labels: ['stage:work'] }, 4000);
+    assert.equal(broken.triggered, false);
+    assert.equal(broken.circuitBroken, true);
+    assert.equal(broken.epoch, 4);
+    assert.equal(broken.reworkCount, 3);
+    assert.equal(broken.maxRework, 2);
+
+    // Explicit reset allows fresh e5 dispatch (monotonic eventKey, reworkCount=0)
+    resetReworkCounter(db, { subscriptionId: customWorker.id, repo: 'acme/repo', number: 91, nowMs: 4500 });
+    const resumed = evaluateLabelTransition(db, customWorker, { ...item, labels: ['stage:work'] }, 5000);
+    assert.equal(resumed.triggered, true);
+    assert.equal(resumed.circuitBroken, false);
+    assert.equal(resumed.epoch, 5);
+    assert.equal(resumed.reworkCount, 0);
+    assert.equal(resumed.eventKey, `rule:${customWorker.id}:acme/repo#91:e5`);
+  } finally {
+    cleanup();
+  }
 });
