@@ -276,6 +276,7 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
     sidecarControl: 'panel-managed',
     receiptProbe: 'api',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   });
 
   // Static registration in src/shared/hosts/index.mjs
@@ -1633,14 +1634,14 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
     assert.equal(sidecarCtlCode.includes(forbiddenDir), false, `sidecar-ctl.mjs must never reference ${forbiddenDir}`);
   }
 
-  // Production dependencies strictly 3 & CLI command count strictly 33
+  // Production dependencies strictly 3 & CLI command count strictly 34
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
     '@modelcontextprotocol/ext-apps',
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 33);
+  assert.equal(CLI_COMMANDS.length, 34);
 
   // Zero U+00B7 and zero real token fixtures across Phase 2 files
   const middleDot = '\u00b7';
@@ -1670,4 +1671,91 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
     assert.equal(txt.includes(middleDot), false, `${path.relative(PROJECT_ROOT, file)} must not contain U+00B7`);
     assert.equal(tokenRe.test(txt), false, `${path.relative(PROJECT_ROOT, file)} must not contain real token patterns`);
   }
+});
+
+test('codexAdapter getSessionStatus, archiveSession, and deleteSession map thread/read, thread/archive, thread/delete, -32601, -32600, and not_found', async (t) => {
+  const { codexAdapter } = await import('../src/shared/hosts/adapters/codex-adapter.mjs');
+  const cli = mockCodex(t);
+  const threadId = cli.id;
+
+  // Invalid thread ID rejected before spawning CLI
+  const invalidRes = await codexAdapter.archiveSession({ sessionId: 'not-a-uuid', env: cli.env });
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.status, 'error');
+  assert.equal(cli.calls.length, 0);
+
+  // Normal archive & delete
+  assert.deepEqual(await codexAdapter.archiveSession({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'archived',
+  });
+  assert.deepEqual(await codexAdapter.deleteSession({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'deleted',
+  });
+  assert.equal(cli.requests('thread/archive')[0]?.params?.threadId, threadId);
+  assert.equal(cli.requests('thread/delete')[0]?.params?.threadId, threadId);
+
+  // getSessionStatus variants
+  cli.configure({ readThread: { id: threadId, status: { type: 'active', activeFlags: [] } } });
+  assert.deepEqual(await codexAdapter.getSessionStatus({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'busy',
+    runState: 'RUNNING',
+    archived: false,
+  });
+  cli.configure({ readThread: { id: threadId, status: { type: 'idle' }, archived: true } });
+  assert.deepEqual(await codexAdapter.getSessionStatus({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'archived',
+    runState: 'IDLE',
+    archived: true,
+  });
+  cli.configure({ readNotFound: true });
+  assert.deepEqual(await codexAdapter.getSessionStatus({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'not_found',
+  });
+
+  // -32601 -> unsupported (and never leak secret-canary)
+  cli.configure({ archiveUnsupported: true, deleteUnsupported: true });
+  const unsupArchive = await codexAdapter.archiveSession({ sessionId: threadId, env: cli.env });
+  assert.equal(unsupArchive.ok, false);
+  assert.equal(unsupArchive.status, 'unsupported');
+  assert.equal(unsupArchive.error.includes('secret-canary'), false);
+
+  const unsupDelete = await codexAdapter.deleteSession({ sessionId: threadId, env: cli.env });
+  assert.equal(unsupDelete.ok, false);
+  assert.equal(unsupDelete.status, 'unsupported');
+  assert.equal(unsupDelete.error.includes('secret-canary'), false);
+
+  // -32600 active internal worker -> busy (and never leak secret-canary)
+  cli.configure({ archiveBusy: true, deleteBusy: true });
+  const busyArchive = await codexAdapter.archiveSession({ sessionId: threadId, env: cli.env });
+  assert.equal(busyArchive.ok, false);
+  assert.equal(busyArchive.status, 'busy');
+  assert.equal(busyArchive.error.includes('secret-canary'), false);
+
+  const busyDelete = await codexAdapter.deleteSession({ sessionId: threadId, env: cli.env });
+  assert.equal(busyDelete.ok, false);
+  assert.equal(busyDelete.status, 'busy');
+  assert.equal(busyDelete.error.includes('secret-canary'), false);
+
+  // not found -> idempotent not_found
+  cli.configure({ archiveNotFound: true, deleteNotFound: true });
+  assert.deepEqual(await codexAdapter.archiveSession({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'not_found',
+  });
+  assert.deepEqual(await codexAdapter.deleteSession({ sessionId: threadId, env: cli.env }), {
+    ok: true,
+    status: 'not_found',
+  });
+
+  // Unexpected RPC error -> error (never swallowed)
+  cli.configure({ archiveError: true });
+  const errRes = await codexAdapter.archiveSession({ sessionId: threadId, env: cli.env });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.status, 'error');
+  assert.equal(errRes.error.includes('secret-canary'), false);
 });

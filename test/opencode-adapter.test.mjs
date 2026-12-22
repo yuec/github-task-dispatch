@@ -244,6 +244,7 @@ test('opencodeAdapter satisfies host contract and is statically registered in ho
     sidecarControl: 'external-managed',
     receiptProbe: 'none',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   });
 
   // Static registration in src/shared/hosts/index.mjs
@@ -1683,14 +1684,14 @@ test('README documents OpenCode lifecycle and static gates stay clean', () => {
   assert.equal(forbiddenImportRe.test(adapterSrc), false, 'opencode-adapter.mjs must not import business modules');
   assert.equal(adapterSrc.includes('service.json'), false, 'opencode-adapter.mjs must never read service.json');
 
-  // Production dependencies strictly 3 & CLI command count strictly 33
+  // Production dependencies strictly 3 & CLI command count strictly 34
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
     '@modelcontextprotocol/ext-apps',
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 33);
+  assert.equal(CLI_COMMANDS.length, 34);
 
   // Zero U+00B7 and zero real token fixtures across Phase 1 files
   const middleDot = '\u00b7';
@@ -1717,4 +1718,121 @@ test('README documents OpenCode lifecycle and static gates stay clean', () => {
     assert.equal(txt.includes(middleDot), false, `${path.relative(PROJECT_ROOT, file)} must not contain U+00B7`);
     assert.equal(tokenRe.test(txt), false, `${path.relative(PROJECT_ROOT, file)} must not contain real token patterns`);
   }
+});
+
+test('opencodeAdapter getSessionStatus, archiveSession, and deleteSession call verified /api/session/:id endpoints and guard running/404/offline states', async () => {
+  const { opencodeAdapter } = await import('../src/shared/hosts/adapters/opencode-adapter.mjs');
+  const env = { OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' };
+
+  // Invalid ID rejected
+  const invalidRes = await opencodeAdapter.archiveSession({ sessionId: 'bad-id', env, execFn: async () => ({}) });
+  assert.equal(invalidRes.ok, false);
+  assert.equal(invalidRes.status, 'error');
+
+  // Offline server -> error
+  const offlineRes = await opencodeAdapter.archiveSession({
+    sessionId: 'ses_1234',
+    env: {},
+    execFn: async (_bin, args) => {
+      if (args.includes('service')) return { stdout: 'stopped', stderr: '' };
+      throw new Error('unexpected');
+    },
+  });
+  assert.equal(offlineRes.ok, false);
+  assert.equal(offlineRes.status, 'error');
+
+  const calls = [];
+  const makeExec = ({ active = {}, sessionObj = null, patchErr = null, deleteErr = null, getErr = null } = {}) =>
+    async (_bin, args) => {
+      calls.push(args);
+      const apiIdx = args.indexOf('api');
+      const method = args[apiIdx + 1];
+      const apiPath = args[apiIdx + 2];
+      if (method === 'GET' && apiPath === '/api/session/active') {
+        return { stdout: JSON.stringify({ data: active }), stderr: '' };
+      }
+      if (method === 'GET' && apiPath.startsWith('/api/session/ses_')) {
+        if (getErr) throw getErr;
+        return { stdout: JSON.stringify({ data: sessionObj }), stderr: '' };
+      }
+      if (method === 'PATCH' && apiPath.startsWith('/api/session/ses_')) {
+        if (patchErr) throw patchErr;
+        return { stdout: '', stderr: '' };
+      }
+      if (method === 'DELETE' && apiPath.startsWith('/api/session/ses_')) {
+        if (deleteErr) throw deleteErr;
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected call: ${args.join(' ')}`);
+    };
+
+  // Normal archive & delete
+  assert.deepEqual(
+    await opencodeAdapter.archiveSession({ sessionId: 'ses_idle_1', env, execFn: makeExec() }),
+    { ok: true, status: 'archived' }
+  );
+  const patchCall = calls.find((a) => a.includes('PATCH'));
+  assert.ok(patchCall);
+  assert.equal(patchCall[patchCall.indexOf('--data') + 1], JSON.stringify({ archived: true }));
+
+  assert.deepEqual(
+    await opencodeAdapter.deleteSession({ sessionId: 'ses_idle_1', env, execFn: makeExec() }),
+    { ok: true, status: 'deleted' }
+  );
+
+  // Running session refuses archive & delete without calling PATCH/DELETE
+  calls.length = 0;
+  const runningExec = makeExec({ active: { ses_run_1: { type: 'running' } } });
+  const busyArch = await opencodeAdapter.archiveSession({ sessionId: 'ses_run_1', env, execFn: runningExec });
+  assert.equal(busyArch.ok, false);
+  assert.equal(busyArch.status, 'busy');
+  const busyDel = await opencodeAdapter.deleteSession({ sessionId: 'ses_run_1', env, execFn: runningExec });
+  assert.equal(busyDel.ok, false);
+  assert.equal(busyDel.status, 'busy');
+  assert.equal(calls.some((a) => a.includes('PATCH') || a.includes('DELETE')), false);
+
+  // 404 -> idempotent not_found
+  const err404 = Object.assign(new Error('404 Not Found'), { stderr: '404 Not Found: session not found' });
+  assert.deepEqual(
+    await opencodeAdapter.archiveSession({ sessionId: 'ses_gone', env, execFn: makeExec({ patchErr: err404 }) }),
+    { ok: true, status: 'not_found' }
+  );
+  assert.deepEqual(
+    await opencodeAdapter.deleteSession({ sessionId: 'ses_gone', env, execFn: makeExec({ deleteErr: err404 }) }),
+    { ok: true, status: 'not_found' }
+  );
+  assert.deepEqual(
+    await opencodeAdapter.getSessionStatus({ sessionId: 'ses_gone', env, execFn: makeExec({ getErr: err404 }) }),
+    { ok: true, status: 'not_found' }
+  );
+  const tagNotFound = Object.assign(new Error('failed'), { stderr: '{"_tag":"SessionNotFoundError"}' });
+  assert.deepEqual(
+    await opencodeAdapter.deleteSession({ sessionId: 'ses_gone', env, execFn: makeExec({ deleteErr: tagNotFound }) }),
+    { ok: true, status: 'not_found' }
+  );
+  const tagBusy = Object.assign(new Error('failed'), { stderr: '{"_tag":"SessionBusyError"}' });
+  const tagBusyRes = await opencodeAdapter.archiveSession({ sessionId: 'ses_busy', env, execFn: makeExec({ patchErr: tagBusy }) });
+  assert.equal(tagBusyRes.ok, false);
+  assert.equal(tagBusyRes.status, 'busy');
+
+  // getSessionStatus states
+  assert.deepEqual(
+    await opencodeAdapter.getSessionStatus({
+      sessionId: 'ses_arch_1',
+      env,
+      execFn: makeExec({ sessionObj: { id: 'ses_arch_1', time: { archived: 1700000000 } } }),
+    }),
+    { ok: true, status: 'archived', runState: 'IDLE', archived: true }
+  );
+  assert.deepEqual(
+    await opencodeAdapter.getSessionStatus({
+      sessionId: 'ses_run_2',
+      env,
+      execFn: makeExec({
+        active: { ses_run_2: { type: 'running' } },
+        sessionObj: { id: 'ses_run_2', time: { created: 1700000000 } },
+      }),
+    }),
+    { ok: true, status: 'busy', runState: 'RUNNING', archived: false }
+  );
 });

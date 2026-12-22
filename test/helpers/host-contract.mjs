@@ -12,6 +12,7 @@ export const HOST_CAPABILITY_ENUMS = Object.freeze({
   sidecarControl: Object.freeze(['native', 'panel-managed', 'external-managed']),
   receiptProbe: Object.freeze(['api', 'none']),
   replyRelay: Object.freeze(['bridge-event', 'none']),
+  sessionCleanup: Object.freeze(['archive-and-delete', 'archive-only', 'none']),
 });
 
 export const REQUIRED_BASE_METHODS = Object.freeze([
@@ -105,6 +106,34 @@ export function assertHostAdapterContract(adapter) {
       'function',
       `HostAdapter "${adapter.id}" checkDeliveries must be a function when defined`
     );
+  }
+
+  for (const methodName of ['archiveSession', 'deleteSession', 'getSessionStatus']) {
+    if (adapter[methodName] !== undefined) {
+      assert.equal(
+        typeof adapter[methodName],
+        'function',
+        `HostAdapter "${adapter.id}" ${methodName} must be a function when defined`
+      );
+    }
+  }
+
+  if (caps.sessionCleanup === 'archive-and-delete') {
+    for (const methodName of ['archiveSession', 'deleteSession', 'getSessionStatus']) {
+      assert.equal(
+        typeof adapter[methodName],
+        'function',
+        `HostAdapter "${adapter.id}" with sessionCleanup="archive-and-delete" must implement ${methodName}()`
+      );
+    }
+  } else if (caps.sessionCleanup === 'archive-only') {
+    for (const methodName of ['archiveSession', 'getSessionStatus']) {
+      assert.equal(
+        typeof adapter[methodName],
+        'function',
+        `HostAdapter "${adapter.id}" with sessionCleanup="archive-only" must implement ${methodName}()`
+      );
+    }
   }
 
   return true;

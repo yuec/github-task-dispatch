@@ -9,6 +9,7 @@ import {
   upsertRepo,
   withConfigLock,
 } from '../config.mjs';
+import { PANE_OWNER_TTL_MS } from '../db.mjs';
 import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
@@ -663,5 +664,204 @@ export async function opIdentifyWindow(
     ...(cleanHost ? { host: cleanHost } : {}),
     ...(effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
     ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
+  };
+}
+
+export const SESSION_CLEANUP_MODES = ['archive', 'delete'];
+
+function collectProtectedSessionIds(db, cfg, { nowMs = Date.now() } = {}) {
+  const protectedIds = new Set();
+  for (const sub of cfg?.subscriptions || []) {
+    const subConv = String(sub?.conversationId || '').trim();
+    if (subConv) protectedIds.add(subConv);
+    for (const member of sub?.poolMembers || []) {
+      const memConv = String(member?.conversationId || '').trim();
+      if (memConv) protectedIds.add(memConv);
+    }
+  }
+  for (const occ of db.listActiveOccupancy({ nowMs })) {
+    const occConv = String(occ?.conversation_id || '').trim();
+    if (occConv) protectedIds.add(occConv);
+  }
+  const owners = db.getKv('active_pane_owners', null);
+  if (owners && typeof owners === 'object' && !Array.isArray(owners)) {
+    for (const owner of Object.values(owners)) {
+      const ownerConv = String(owner?.conversationId || '').trim();
+      const updatedAt = Number(owner?.updatedAt || 0);
+      if (ownerConv && updatedAt + PANE_OWNER_TTL_MS > nowMs) {
+        protectedIds.add(ownerConv);
+      }
+    }
+  }
+  return protectedIds;
+}
+
+export async function opCleanupSessions(
+  db,
+  cfg,
+  {
+    repo = '',
+    mode = 'archive',
+    dryRun = false,
+    host = '',
+    hostAdapter = null,
+    env = process.env,
+    fetchFn,
+    execFn,
+    timeoutMs = 10_000,
+    nowMs = Date.now(),
+  } = {}
+) {
+  const rawRepo = String(repo || '').trim();
+  let scopedSlug = '';
+  if (rawRepo) {
+    scopedSlug = normalizeRepoSlug(rawRepo);
+    if (!scopedSlug) {
+      throw new Error(`Invalid repository slug: ${rawRepo}`);
+    }
+  }
+
+  const cleanMode = String(mode ?? 'archive').trim().toLowerCase();
+  if (!SESSION_CLEANUP_MODES.includes(cleanMode)) {
+    throw new Error(
+      `Invalid cleanup mode "${mode}" (must be one of: ${SESSION_CLEANUP_MODES.join(', ')})`
+    );
+  }
+
+  let adapter = hostAdapter;
+  if (!adapter) {
+    const cleanHost = normalizeHostAdapter(host);
+    if (host && !cleanHost) {
+      throw new Error(`Unknown or unsupported host adapter "${host}"`);
+    }
+    if (cleanHost) {
+      adapter = getHostAdapter(cleanHost);
+      if (!adapter) {
+        throw new Error(`Unknown or unsupported host adapter "${host}"`);
+      }
+    } else {
+      adapter = resolveActiveHostAdapter(env);
+    }
+  }
+
+  const capability = adapter.capabilities?.sessionCleanup || 'none';
+  const protectedIds = collectProtectedSessionIds(db, cfg, { nowMs });
+  const rawSessions = db.listEphemeralDispatchSessions({ repo: scopedSlug });
+
+  const candidates = [];
+  let excludedCount = 0;
+  for (const entry of rawSessions) {
+    if (protectedIds.has(entry.conversationId)) {
+      excludedCount += 1;
+      continue;
+    }
+    candidates.push(entry);
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      mode: cleanMode,
+      repo: scopedSlug,
+      host: adapter.id,
+      capability,
+      candidateCount: candidates.length,
+      excludedCount,
+      candidates,
+      results: [],
+    };
+  }
+
+  const results = [];
+  let cleanedCount = 0;
+  let notFoundCount = 0;
+  let busyCount = 0;
+  let unsupportedCount = 0;
+  let errorCount = 0;
+
+  for (const candidate of candidates) {
+    let outcome;
+    if (cleanMode === 'archive') {
+      if (typeof adapter.archiveSession === 'function') {
+        outcome = await adapter.archiveSession({
+          sessionId: candidate.conversationId,
+          env,
+          ...(fetchFn ? { fetchFn } : {}),
+          ...(execFn ? { execFn } : {}),
+          timeoutMs,
+        });
+      } else {
+        outcome = {
+          ok: false,
+          status: 'unsupported',
+          error: `Host "${adapter.id}" does not support session archiving`,
+        };
+      }
+    } else if (
+      capability === 'archive-only' ||
+      typeof adapter.deleteSession !== 'function'
+    ) {
+      if (capability === 'none' && typeof adapter.deleteSession === 'function') {
+        outcome = await adapter.deleteSession({
+          sessionId: candidate.conversationId,
+          env,
+          ...(fetchFn ? { fetchFn } : {}),
+          ...(execFn ? { execFn } : {}),
+          timeoutMs,
+        });
+      } else {
+        outcome = {
+          ok: false,
+          status: 'unsupported',
+          error: `Host "${adapter.id}" does not support session deletion`,
+        };
+      }
+    } else {
+      outcome = await adapter.deleteSession({
+        sessionId: candidate.conversationId,
+        env,
+        ...(fetchFn ? { fetchFn } : {}),
+        ...(execFn ? { execFn } : {}),
+        timeoutMs,
+      });
+    }
+
+    const status = String(outcome?.status || (outcome?.ok ? (cleanMode === 'delete' ? 'deleted' : 'archived') : 'error'));
+    if (status === 'archived' || status === 'deleted') cleanedCount += 1;
+    else if (status === 'not_found') notFoundCount += 1;
+    else if (status === 'busy') busyCount += 1;
+    else if (status === 'unsupported') unsupportedCount += 1;
+    else errorCount += 1;
+
+    results.push({
+      conversationId: candidate.conversationId,
+      repo: candidate.repo,
+      subscriptionId: candidate.subscriptionId,
+      unit: candidate.unit,
+      slot: candidate.slot,
+      number: candidate.number,
+      ok: Boolean(outcome?.ok),
+      status,
+      ...(outcome?.error ? { error: outcome.error } : {}),
+    });
+  }
+
+  return {
+    ok: errorCount === 0 && unsupportedCount === 0,
+    dryRun: false,
+    mode: cleanMode,
+    repo: scopedSlug,
+    host: adapter.id,
+    capability,
+    candidateCount: candidates.length,
+    excludedCount,
+    cleanedCount,
+    notFoundCount,
+    busyCount,
+    unsupportedCount,
+    errorCount,
+    candidates,
+    results,
   };
 }

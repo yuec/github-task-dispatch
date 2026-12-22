@@ -76,14 +76,32 @@ export async function withCodexStdio({ bin, env, timeoutMs = 30_000 }, run) {
       if (message.error) {
         // Do not propagate raw server messages (may include prompts or credentials).
         const text = String(message.error.message || '');
-        const busy = method === 'thread/resume' &&
-          text.includes(`thread ${params.threadId} already has an active writer`);
-        const hint = busy ? '目标对话已由桌面端占用'
-          : message.error.code === -32601 ? '本机 Codex 不支持该接口'
+        const rpcCode = Number(message.error.code);
+        const unsupported = rpcCode === -32601;
+        const notFound = !unsupported && /\b(not found|no rollout|unknown thread|does not exist)\b/i.test(text);
+        const busy =
+          (method === 'thread/resume' &&
+            text.includes(`thread ${params.threadId} already has an active writer`)) ||
+          (!notFound &&
+            rpcCode === -32600 &&
+            (['thread/archive', 'thread/delete'].includes(method) ||
+              /\b(active|busy|running|writer|worker|subagent|loaded|in.?progress)\b/i.test(text)));
+        const hint = unsupported ? '本机 Codex 不支持该接口'
+          : busy
+            ? method === 'thread/resume'
+              ? '目标对话已由桌面端占用'
+              : '目标对话或内部 worker 正在运行'
+          : notFound ? '目标对话不存在'
           : isQuotaOrCapacityError(text) ? 'model quota or capacity exceeded'
           : /unauthorized|not logged in|401/i.test(text) ? '请检查 Codex 登录状态'
           : '本机调用失败';
-        throw Object.assign(new Error(`Codex ${method}: ${hint}`), { rejected: true, busy });
+        throw Object.assign(new Error(`Codex ${method}: ${hint}`), {
+          rejected: true,
+          busy,
+          unsupported,
+          notFound,
+          ...(Number.isFinite(rpcCode) ? { rpcCode } : {}),
+        });
       }
       return message.result;
     }

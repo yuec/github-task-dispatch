@@ -379,6 +379,9 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
           ...(args.defaultOccupancyTtlMin !== undefined
             ? { defaultOccupancyTtlMin: args.defaultOccupancyTtlMin }
             : {}),
+          ...(args.ephemeralSessionCleanup !== undefined
+            ? { ephemeralSessionCleanup: args.ephemeralSessionCleanup }
+            : {}),
         },
         targetConfigPath
       );
@@ -394,5 +397,6 @@ export function opUpdateConfig(cfg, args, { configPath = '' } = {}) {
     defaultFallbackModels: saved.defaultFallbackModels,
     notifyDesktop: saved.notifyDesktop,
     defaultOccupancyTtlMin: saved.defaultOccupancyTtlMin,
+    ephemeralSessionCleanup: saved.ephemeralSessionCleanup,
   };
 }

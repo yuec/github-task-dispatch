@@ -8,6 +8,7 @@ export {
   normalizeHostAdapter,
   normalizeIdentifyNonce,
   opBindConversation,
+  opCleanupSessions,
   opIdentifyWindow,
   recordConversationWorkspace,
   recordIdentifyNonce,

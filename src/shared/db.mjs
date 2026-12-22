@@ -52,6 +52,7 @@ import {
   hasProcessedDispatchForPrefix,
   listActiveOccupancy,
   listDispatchLogs,
+  listEphemeralDispatchSessions,
   listLeaseWatchdogLogs,
   listPendingDeliveries,
   listPendingPaneDispatches,
@@ -378,6 +379,10 @@ export class DispatchDb {
 
   listDispatchLogs({ subscriptionId = '', repo = '', number = null, limit = 80 } = {}) {
     return listDispatchLogs(this.conn, { subscriptionId, repo, number, limit });
+  }
+
+  listEphemeralDispatchSessions({ repo = '', limit = 500 } = {}) {
+    return listEphemeralDispatchSessions(this.conn, { repo, limit });
   }
 
   // ---------- Cross-Domain Purge ----------

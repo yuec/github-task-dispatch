@@ -56,6 +56,7 @@ const EXPECTED_CAPABILITIES = Object.freeze({
   sidecarControl: 'panel-managed',
   receiptProbe: 'none',
   replyRelay: 'bridge-event',
+  sessionCleanup: 'none',
 });
 
 const DSH_PREFERRED_PATHS = Object.freeze([
@@ -1404,14 +1405,14 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
     );
   }
 
-  // Production dependencies strictly 3 & CLI command count strictly 33
+  // Production dependencies strictly 3 & CLI command count strictly 34
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
     '@modelcontextprotocol/ext-apps',
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 33);
+  assert.equal(CLI_COMMANDS.length, 34);
 
   // Zero U+00B7 and zero real token fixtures across Phase 3 files
   const middleDot = '\u00b7';
@@ -2475,5 +2476,17 @@ test('DeepSeek native bridge enforces loopback Origin/Host checks and returns se
   } finally {
     await new Promise((resolve) => server.close(resolve));
     cleanupTempDir(tmpDir);
+  }
+});
+
+test('deepseekHarnessAdapter declares sessionCleanup=none and returns unsupported honestly for all cleanup calls', async () => {
+  const { deepseekHarnessAdapter } = await import('../src/shared/hosts/adapters/deepseek-harness-adapter.mjs');
+  assert.equal(deepseekHarnessAdapter.capabilities.sessionCleanup, 'none');
+
+  for (const method of ['getSessionStatus', 'archiveSession', 'deleteSession']) {
+    const res = await deepseekHarnessAdapter[method]({ sessionId: 'dsh-sess-1' });
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'unsupported');
+    assert.ok(typeof res.error === 'string' && res.error.length > 0);
   }
 });

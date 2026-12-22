@@ -53,6 +53,7 @@ export const codexAdapter = Object.freeze({
     sidecarControl: 'panel-managed',
     receiptProbe: 'api',
     replyRelay: 'none',
+    sessionCleanup: 'archive-and-delete',
   }),
 
   resolveDataDir({ homeDir = os.homedir() } = {}) {
@@ -182,7 +183,76 @@ export const codexAdapter = Object.freeze({
       return results;
     });
   },
+
+  async getSessionStatus({ sessionId, env = process.env, timeoutMs = 8000 } = {}) {
+    const threadId = String(sessionId || '').trim();
+    if (!UUID_RE.test(threadId)) {
+      return { ok: false, status: 'error', error: 'Invalid Codex thread ID (expected UUID)' };
+    }
+    try {
+      return await withCodexStdio(runtime(env, timeoutMs), async ({ request }) => {
+        const result = await request('thread/read', { threadId, includeTurns: false });
+        const thread = result?.thread;
+        if (!thread || !thread.id) {
+          return { ok: true, status: 'not_found' };
+        }
+        const runState = mapThreadRunState(thread);
+        if (thread.status?.type === 'active') {
+          return { ok: true, status: 'busy', runState, archived: Boolean(thread.archived) };
+        }
+        if (thread.archived) {
+          return { ok: true, status: 'archived', runState, archived: true };
+        }
+        return { ok: true, status: 'idle', runState, archived: false };
+      });
+    } catch (err) {
+      return classifyCodexCleanupError(err);
+    }
+  },
+
+  async archiveSession({ sessionId, env = process.env, timeoutMs = 8000 } = {}) {
+    const threadId = String(sessionId || '').trim();
+    if (!UUID_RE.test(threadId)) {
+      return { ok: false, status: 'error', error: 'Invalid Codex thread ID (expected UUID)' };
+    }
+    try {
+      return await withCodexStdio(runtime(env, timeoutMs), async ({ request }) => {
+        await request('thread/archive', { threadId });
+        return { ok: true, status: 'archived' };
+      });
+    } catch (err) {
+      return classifyCodexCleanupError(err);
+    }
+  },
+
+  async deleteSession({ sessionId, env = process.env, timeoutMs = 8000 } = {}) {
+    const threadId = String(sessionId || '').trim();
+    if (!UUID_RE.test(threadId)) {
+      return { ok: false, status: 'error', error: 'Invalid Codex thread ID (expected UUID)' };
+    }
+    try {
+      return await withCodexStdio(runtime(env, timeoutMs), async ({ request }) => {
+        await request('thread/delete', { threadId });
+        return { ok: true, status: 'deleted' };
+      });
+    } catch (err) {
+      return classifyCodexCleanupError(err);
+    }
+  },
 });
+
+function classifyCodexCleanupError(err) {
+  if (err?.notFound) {
+    return { ok: true, status: 'not_found' };
+  }
+  if (err?.unsupported || err?.rpcCode === -32601) {
+    return { ok: false, status: 'unsupported', error: String(err?.message || 'Codex unsupported method') };
+  }
+  if (err?.busy || err?.rpcCode === -32600) {
+    return { ok: false, status: 'busy', error: String(err?.message || 'Codex thread is busy') };
+  }
+  return { ok: false, status: 'error', error: String(err?.message || err || 'Codex cleanup failed') };
+}
 
 function runtime(env, timeoutMs) {
   const { bin, found } = codexAdapter.getRuntimeStatus({ env });
