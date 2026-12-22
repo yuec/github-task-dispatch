@@ -285,6 +285,12 @@ function renderControlPlaybook(repo, cliCommand) {
 - **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
 - **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
 
+## 依赖与阻塞单一语义
+
+- **纯等待前置依赖（禁止挂 \`stage:blocked\`）**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。
+- **人工拍板后立即摘除 \`stage:blocked\`**：一旦人类拍板“按前置顺序等待”，Control 须立即摘除 \`stage:blocked\`，保持目标阶段 + 原生 \`blocked_by\`。
+- **真实阻塞与 \`cycle\` 破环**：\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
+
 ## 标准动作
 
 1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
@@ -325,6 +331,7 @@ function renderPlannerPlaybook(repo, cliCommand) {
    - **可独立验收闭环**：含优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）、通道标签（\`track:fast\` 或 \`track:full\`）及正向/反向/边界验收例（至少各 1 条）
    - **\`blocked_by\`**：若子单之间存在代码或契约先后关系，使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释；无前置依赖时显式标注 \`blocked_by: 无\`）
 5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
+   - **依赖与阻塞单一语义**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
 `;
 }
 

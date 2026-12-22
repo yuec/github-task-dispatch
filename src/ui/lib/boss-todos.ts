@@ -13,6 +13,7 @@ export type BossTodoCategory = 'approval' | 'blocked' | 'delivery';
 export type BossTodoSourceKind =
   | 'human-gate'
   | 'blocked'
+  | 'cycle'
   | 'stalled'
   | 'identity-mismatch'
   | 'delivery';
@@ -311,7 +312,7 @@ export function buildBossTodos({
     return draft;
   };
 
-  // 1. Scan open tasks for stage:human-gate and stage:blocked / 叫停
+  // 1. Scan open tasks for stage:human-gate, stage:blocked / 叫停, and dependencyState === 'cycle'
   for (const task of repoTasks) {
     if (isClosedOrDoneTask(task)) continue;
     const labels = normalizeLabels(task.labels);
@@ -319,8 +320,9 @@ export function buildBossTodos({
     const isHumanGate = stage === 'stage:human-gate' || labels.includes('stage:human-gate');
     const isBlocked =
       stage === 'stage:blocked' || labels.includes('stage:blocked') || labels.includes('叫停');
+    const isCycle = task.dependencyState === 'cycle';
 
-    if (!isHumanGate && !isBlocked) continue;
+    if (!isHumanGate && !isBlocked && !isCycle) continue;
 
     const taskTs = resolveTaskTimestampMs(task);
     const draft = ensureDraft(Number(task.number), { waitingSinceMs: taskTs });
@@ -338,6 +340,17 @@ export function buildBossTodos({
       }
       addSourceKind(draft.sourceKinds, 'blocked');
       addReason(draft.reasons, labels.includes('叫停') ? '任务已叫停' : '任务处于阻塞状态');
+    }
+    if (isCycle) {
+      addSourceKind(draft.sourceKinds, 'cycle');
+      const peers = Array.isArray(task.cyclePeers)
+        ? task.cyclePeers.filter((n) => Number.isFinite(Number(n)) && Number(n) > 0)
+        : [];
+      const cycleReason =
+        peers.length > 0
+          ? `存在循环依赖，需人工破环（涉及 ${peers.map((n) => `#${n}`).join('、')}）`
+          : '存在循环依赖，需人工破环';
+      addReason(draft.reasons, cycleReason);
     }
   }
 
@@ -590,6 +603,15 @@ export function getBossTodoStatusLabel(todo: BossTodoItem): string {
   }
   if (todo.sourceKinds.includes('stalled') && !todo.sourceKinds.includes('blocked')) {
     return '停滞待确认';
+  }
+  if (
+    todo.sourceKinds.includes('cycle') &&
+    !todo.sourceKinds.includes('blocked') &&
+    !todo.sourceKinds.includes('human-gate') &&
+    !todo.sourceKinds.includes('identity-mismatch') &&
+    !todo.sourceKinds.includes('stalled')
+  ) {
+    return '循环依赖';
   }
   return '阻塞';
 }
