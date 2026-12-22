@@ -995,6 +995,10 @@ export function App() {
         triggerSlot={taskInspector.triggerSlot}
         dryRunResult={taskInspector.dryRunResult}
         busy={Boolean(busyMsg)}
+        taskLoading={taskInspector.taskLoading}
+        taskRefreshing={taskInspector.taskRefreshing}
+        isPlaceholder={taskInspector.isTaskPlaceholder}
+        hasLoadedDetails={taskInspector.hasLoadedTaskDetails}
         errorMsg={taskInspector.taskError}
         dispatchError={taskInspector.dispatchError}
         anchoredThread={taskInspector.inspectedTaskThread}
