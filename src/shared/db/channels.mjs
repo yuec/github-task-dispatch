@@ -1445,7 +1445,7 @@ export function getLatestExplicitDecisionAtForThread(
     const hasStructuredOptions =
       Array.isArray(raw.quickReplies) &&
       raw.quickReplies.length > 0 &&
-      (msgStage === 'stage:human-gate' || (qrBaselineMs > 0 && ts > qrBaselineMs));
+      (msgStage === 'stage:human-gate' || (!msgStage && qrBaselineMs > 0 && ts > qrBaselineMs));
 
     if (!isEscalationHumanGate && !isExplicitDecisionFlag && !hasStructuredOptions) {
       continue;

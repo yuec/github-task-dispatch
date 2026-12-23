@@ -252,6 +252,7 @@ export async function sendControlChannelMessage(
       ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),
       ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
       ...(quickReplies.length > 0 ? { quickReplies } : {}),
+      ...(Boolean(decisionRequest) ? { decisionRequest: true } : {}),
       text: outboundText,
     };
   }

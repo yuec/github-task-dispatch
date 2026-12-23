@@ -159,7 +159,6 @@ export async function sendControlDecisionNotification(
         channelId: originChannelId,
         threadId: originThreadId,
         updateAnchor: false,
-        originThreadId,
         repo,
         issueNumber: num,
         stage,
@@ -391,8 +390,8 @@ export async function pushControlEscalationsForRepo(
           channelId: sub.humanChannel.channelId,
         });
 
+        let committedPrimary = false;
         try {
-          let committedPrimary = false;
           const res = await sendControlDecisionNotification(db, cfg, {
             subscription: sub,
             channelId: sub.humanChannel.channelId,
@@ -467,7 +466,9 @@ export async function pushControlEscalationsForRepo(
           });
         } catch (err) {
           const detail = String(err?.message || err || 'Escalation push failed').trim();
-          db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          if (!committedPrimary) {
+            db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          }
           results.push({
             subscriptionId: sub.id,
             repo: itemRepo,

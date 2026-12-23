@@ -193,6 +193,8 @@ const BOOLEAN_FLAGS = new Set([
   'unassigned-only',
   'claim-readback',
   'reset-rework',
+  'decision',
+  'approval',
   'help',
 ]);
 
@@ -297,7 +299,7 @@ const COMMAND_HELP = {
     'channel commands:',
     '  channel list [--repo <owner/repo>]',
     '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
-    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--option <text>...] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
+    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--option <text>...] [--decision | --approval] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
     '  channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]',
     '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
   ].join('\n'),

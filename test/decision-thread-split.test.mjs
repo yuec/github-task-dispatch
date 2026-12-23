@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { runCli } from '../src/cli/run-cli.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import {
   drainChannelInbox,
@@ -12,7 +13,7 @@ import {
   sendControlChannelMessage,
   setChannelSecret,
 } from '../src/shared/channels/index.mjs';
-import { createDefaultConfig, upsertChannelAccount } from '../src/shared/config.mjs';
+import { createDefaultConfig, saveConfig, upsertChannelAccount } from '../src/shared/config.mjs';
 import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { opChannelSend } from '../src/shared/operations/channels.mjs';
 import { evaluateAndDispatchRepo } from '../src/shared/orchestrator.mjs';
@@ -274,6 +275,98 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
       db.getTaskChannelThread({ repo, number: 101, subscriptionId: sub.id })?.thread_id,
       '1700.101'
     );
+
+    // stage:blocked on 1:1 exclusive thread also stays in 1700.101 without splitting
+    db.upsertRepoItem({
+      ...db.getRepoItem(repo, 101),
+      stage: 'stage:blocked',
+      labels: ['stage:blocked'],
+      updated_at_iso: '2026-12-23T01:05:00Z',
+    });
+    const resBlocked = await pushControlEscalationsForRepo(db, cfg, cfg.repos[0], {
+      nowMs: 20_000,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(resBlocked.length, 1);
+    assert.equal(resBlocked[0].status, 'sent');
+    assert.equal(resBlocked[0].splitApplied, false);
+    assert.equal(resBlocked[0].threadId, '1700.101');
+    assert.equal(posted.length, 2);
+    assert.equal(posted[1].thread_ts, '1700.101');
+    assert.equal(
+      db.getTaskChannelThread({ repo, number: 101, subscriptionId: sub.id })?.thread_id,
+      '1700.101'
+    );
+
+    // DAG alert (inflight_dependency_added) on a 1:1 exclusive thread also stays in its 1:1 thread
+    db.upsertRepoItem({
+      repo,
+      number: 102,
+      kind: 'issue',
+      title: 'Single 1:1 DAG issue',
+      state: 'open',
+      stage: 'stage:work',
+      labels: ['stage:work', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+    });
+    db.upsertRepoItem({
+      repo,
+      number: 103,
+      kind: 'issue',
+      title: 'Open blocker 103',
+      state: 'open',
+      stage: 'stage:spec',
+      labels: ['stage:spec', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+    });
+    db.upsertTaskChannelThread({
+      repo,
+      number: 102,
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      threadId: '1700.102',
+    });
+    let execSeq = 0;
+    const execFn = async () => ({
+      stdout: JSON.stringify({ conversationId: `conv-1to1-${++execSeq}` }),
+      stderr: '',
+    });
+    const tickStart = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 30_000,
+      execFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tickStart.dispatched.some((d) => d.number === 102 && d.status === 'sent'), true);
+    const postsBeforeDag = posted.length;
+
+    db.replaceIssueDependencies(
+      repo,
+      102,
+      [{ blocked_by_repo: repo, blocked_by_number: 103, blocked_by_state: 'open', blocked_by_title: 'Open blocker 103' }],
+      31_000
+    );
+    const tickDag = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
+      nowMs: 31_000,
+      execFn,
+      fetchFn,
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tickDag.dependencyAlerts.length, 1);
+    assert.equal(tickDag.dependencyAlerts[0].kind, 'inflight_dependency_added');
+    assert.equal(Boolean(tickDag.dependencyAlerts[0].splitApplied), false);
+    assert.equal(tickDag.dependencyAlerts[0].threadId, '1700.102');
+    const dagPosts = posted.slice(postsBeforeDag);
+    assert.equal(dagPosts.length, 1);
+    assert.equal(dagPosts[0].thread_ts, '1700.102');
+    assert.equal(
+      db.getTaskChannelThread({ repo, number: 102, subscriptionId: sub.id })?.thread_id,
+      '1700.102'
+    );
   } finally {
     env.cleanup();
   }
@@ -385,7 +478,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     assert.match(posted[1].text, /^\[决策已分流\] Issue #101/);
     assert.match(posted[1].text, /https:\/\/acme\.slack\.com\/archives\/C_CTRL\/p17005001/);
 
-    // Verify metadata originThreadId stored on new 1:1 message
+    // Verify metadata originThreadId stored on new 1:1 message, and NOT on decision_split_notice
     const storedPrimary = db.getChannelMessage({
       subscriptionId: sub.id,
       provider: 'slack',
@@ -394,6 +487,14 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     });
     assert.equal(storedPrimary?.raw?.originThreadId, sharedThread);
     assert.equal(storedPrimary?.raw?.issueNumber, 101);
+    const storedNotice = db.getChannelMessage({
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      messageId: esc1[0].splitNoticeMessageId,
+    });
+    assert.equal(storedNotice?.raw?.source, 'decision_split_notice');
+    assert.equal(storedNotice?.raw?.originThreadId, undefined);
 
     // Anchor isolation: ONLY #101 updated; #102 and #103 remain on sharedThread
     assert.equal(
@@ -1107,10 +1208,179 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
       assert.equal(sent.ok, true);
       const anchor = db.getTaskChannelThread({ repo, number: 501, subscriptionId: sub.id });
       assert.ok(Number(anchor?.decision_baseline_at || 0) >= T3);
+
+      // Explicitly staged stage:blocked message with --option must NOT advance stage:human-gate baseline
+      const blockedCreatedAt = Number(anchor?.decision_baseline_at || 0) + 500;
+      await sendControlChannelMessage(db, cfg, {
+        subscriptionId: sub.id,
+        channelId: 'C_CTRL',
+        threadId: '1700.501',
+        repo,
+        issueNumber: 501,
+        source: 'agent_sent',
+        stage: 'stage:blocked',
+        options: ['补充阻塞原因'],
+        text: '阻塞选项不应推进 human-gate 基线',
+        nowMs: blockedCreatedAt,
+        secretsPath: env.secretsPath,
+      });
+      const explicitDecisionTs = db.getLatestExplicitDecisionAtForThread({
+        subscriptionId: sub.id,
+        provider: 'slack',
+        channelId: 'C_CTRL',
+        threadId: '1700.501',
+        targetIssueNumber: 501,
+        allowQuickRepliesAfterMs: T2,
+      });
+      assert.notEqual(explicitDecisionTs, blockedCreatedAt);
     } finally {
       globalThis.fetch = origFetch;
     }
   } finally {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  }
+});
+
+test('runCli channel send parses --decision and --approval as boolean flags without swallowing flags or bypassing --dry-run', async () => {
+  const env = makeTempEnv('gtd-cli-decision-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  closeSharedDb();
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  const cfgPath = path.join(env.dir, 'config.json');
+
+  const origFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  let seq = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    fetchCalls += 1;
+    const u = String(url);
+    if (u.includes('chat.postMessage')) {
+      seq += 1;
+      const body = JSON.parse(String(init.body || '{}'));
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          channel: body.channel,
+          ts: `1700.600.${seq}`,
+          message: { ts: `1700.600.${seq}`, thread_ts: body.thread_ts || '' },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected fetch URL: ${u}`);
+  };
+
+  try {
+    const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app');
+    saveConfig(cfg, cfgPath);
+    const db = new DispatchDb(env.dbPath);
+    const repo = 'acme/app';
+
+    db.upsertRepoItem({
+      repo,
+      number: 701,
+      kind: 'issue',
+      title: 'CLI boolean flag test',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: 1_000,
+    });
+    db.upsertTaskChannelThread(
+      { repo, number: 701, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.701' },
+      1_000
+    );
+
+    // 1. --decision before --text with --dry-run must NOT swallow --text and must NOT call fetch
+    const dryBeforeText = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--decision', '--text', '请审批发布', '--dry-run'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(dryBeforeText.data.dryRun, true);
+    assert.equal(dryBeforeText.data.decisionRequest, true);
+    assert.equal(dryBeforeText.data.text, '请审批发布');
+    assert.equal(fetchCalls, 0);
+
+    // 2. --decision immediately before --dry-run must NOT swallow --dry-run and must NOT send live message
+    const dryTrailing = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请审批发布', '--decision', '--dry-run'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(dryTrailing.data.dryRun, true);
+    assert.equal(dryTrailing.data.decisionRequest, true);
+    assert.equal(fetchCalls, 0);
+
+    // 3. --decision=false must parse as false (no decisionRequest, no baseline advance)
+    const dryFalse = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--decision=false', '--dry-run'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(dryFalse.data.dryRun, true);
+    assert.equal(dryFalse.data.decisionRequest, undefined);
+    assert.equal(fetchCalls, 0);
+
+    const liveFalse = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--decision=false'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(liveFalse.data.ok, true);
+    assert.equal(fetchCalls, 1);
+    const anchorAfterFalse = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    assert.equal(Number(anchorAfterFalse?.decision_baseline_at || 0), 0);
+    const msgAfterFalse = db.getChannelMessage({
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      messageId: liveFalse.data.messageId,
+    });
+    assert.equal(Boolean(msgAfterFalse?.raw?.decisionRequest), false);
+
+    // 4. --decision at end (no value) succeeds and advances decision_baseline_at
+    const liveDecision = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请拍板发布', '--decision'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(liveDecision.data.ok, true);
+    assert.equal(fetchCalls, 2);
+    const anchorAfterDecision = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    const baselineAfterDecision = Number(anchorAfterDecision?.decision_baseline_at || 0);
+    assert.ok(baselineAfterDecision > 0);
+    const msgAfterDecision = db.getChannelMessage({
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      messageId: liveDecision.data.messageId,
+    });
+    assert.equal(msgAfterDecision?.raw?.decisionRequest, true);
+
+    // 5. --approval works identically in both dry-run and live send
+    const dryApproval = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--approval', '--text', '请审批 PR', '--dry-run'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(dryApproval.data.dryRun, true);
+    assert.equal(dryApproval.data.decisionRequest, true);
+    assert.equal(fetchCalls, 2);
+
+    const liveApproval = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请审批 PR', '--approval'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(liveApproval.data.ok, true);
+    assert.equal(fetchCalls, 3);
+    const msgAfterApproval = db.getChannelMessage({
+      subscriptionId: sub.id,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      messageId: liveApproval.data.messageId,
+    });
+    assert.equal(msgAfterApproval?.raw?.decisionRequest, true);
+    const anchorAfterApproval = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    assert.ok(Number(anchorAfterApproval?.decision_baseline_at || 0) >= baselineAfterDecision);
+  } finally {
+    globalThis.fetch = origFetch;
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
     env.cleanup();

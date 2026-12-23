@@ -1033,8 +1033,8 @@ async function emitControlDependencyAlert(
       nowMs,
     });
     if (claimedEsc) {
+      let committedPrimary = false;
       try {
-        let committedPrimary = false;
         const sentRes = await sendControlDecisionNotification(db, cfg, {
           subscription: controlSub,
           channelId: controlSub.humanChannel.channelId,
@@ -1096,13 +1096,15 @@ async function emitControlDependencyAlert(
         }
         splitNoticeMessageId = String(sentRes.splitNoticeMessageId || '').trim();
       } catch (err) {
-        slackStatus = 'failed';
-        db.updateEscalationPushStatus(
-          escDedupKey,
-          'failed',
-          { detail: String(err?.message || err || 'DAG Control alert send failed') },
-          nowMs
-        );
+        if (!committedPrimary) {
+          slackStatus = 'failed';
+          db.updateEscalationPushStatus(
+            escDedupKey,
+            'failed',
+            { detail: String(err?.message || err || 'DAG Control alert send failed') },
+            nowMs
+          );
+        }
       }
     }
   }
