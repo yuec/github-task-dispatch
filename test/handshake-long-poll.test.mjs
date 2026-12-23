@@ -1,0 +1,501 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS,
+  MAX_HANDSHAKE_WAIT_TIMEOUT_MS,
+  cancelAllActiveHandshakeWaits,
+  createHandshakeWaitCoordinator,
+  resolveHandshakeWaitTimeoutMs,
+} from '../src/server/actions/handshake-wait.mjs';
+import { createDefaultConfig, saveConfig, upsertRepo, upsertSubscription } from '../src/shared/config.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import {
+  HANDSHAKE_EVENT_NAME,
+  HANDSHAKE_SIGNAL_FILENAME,
+  emitHandshakeSignal,
+  getHandshakeWatcherStats,
+  handshakeEmitter,
+  watchHandshakeSignals,
+} from '../src/shared/handshake-events.mjs';
+import { opBindConversation, opIdentifyWindow } from '../src/shared/operations/session.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+function makeTempHandshakeEnv(prefix = 'gtd-handshake-lp-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const dbPath = path.join(dir, 'dispatch.db');
+  const cfgPath = path.join(dir, 'config.json');
+  const db = new DispatchDb(dbPath);
+  let cfg = createDefaultConfig();
+  cfg = upsertRepo(cfg, {
+    repo: 'acme/demo',
+    alias: 'demo',
+    localPath: '/tmp/acme-demo',
+    enabled: true,
+  }).config;
+  const subRes = upsertSubscription(cfg, {
+    id: 'sub:acme__demo:control',
+    repo: 'acme/demo',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    conversationId: '',
+    model: 'inherit',
+    enabled: true,
+  });
+  cfg = subRes.config;
+  saveConfig(cfg, cfgPath);
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+
+  return {
+    dir,
+    dbPath,
+    cfgPath,
+    db,
+    subId: subRes.subscription.id,
+    cleanup() {
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+      try {
+        db.close();
+      } catch (err) {
+        assert.ok(err);
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function makeMockStateRuntime() {
+  return {
+    extractCallConversationId: (extra, argConvId = '') =>
+      String(argConvId || extra?._meta?.conversationId || '').trim(),
+    resolveConversationTitles: async () => ({}),
+    buildStateForCall: async (_db, cfg, _extra, overrides = {}) => ({
+      config: cfg,
+      currentConversationId: overrides.currentConversationId || '',
+      identifiedSession: overrides.identifiedSession || null,
+      lastBindEvent: _db.getKv('last_bind_event', null),
+      conversationTitles: overrides.conversationTitles || {},
+    }),
+  };
+}
+
+function startMcpStdioClient({ dataDir, extraEnv = {} }) {
+  const proc = spawn(process.execPath, [path.join(PROJECT_ROOT, 'src/server/mcp-server.mjs')], {
+    cwd: PROJECT_ROOT,
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GTD_HOST: 'claude',
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let buf = '';
+  let stderr = '';
+  const pending = new Map();
+
+  proc.stdout.setEncoding('utf8');
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk;
+    while (true) {
+      const idx = buf.indexOf('\n');
+      if (idx < 0) break;
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve } = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+  proc.stderr.setEncoding('utf8');
+  proc.stderr.on('data', (chunk) => {
+    stderr += chunk;
+  });
+
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`MCP RPC timeout on ${method}: ${stderr}`));
+      }, 15_000);
+      pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+      });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  return {
+    rpc,
+    async init() {
+      const res = await rpc(1, 'initialize', {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'handshake-test', version: '1.0.0' },
+      });
+      proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+      return res;
+    },
+    async close() {
+      if (!proc.killed && proc.exitCode === null) {
+        try {
+          proc.kill('SIGTERM');
+        } catch (err) {
+          if (err?.code !== 'ESRCH') throw err;
+        }
+      }
+      await new Promise((resolve) => {
+        const t = setTimeout(resolve, 1000);
+        proc.once('exit', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    },
+  };
+}
+
+test('Handshake wait 1: pre-emitted identify/bind events hit SQLite immediately without hanging', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-early-');
+  try {
+    const coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+    });
+
+    await opIdentifyWindow(env.db, {
+      conversationId: 'conv-early-id',
+      nonce: 'pane_early_1',
+      configPath: env.cfgPath,
+    });
+    assert.equal(fs.existsSync(path.join(env.dir, HANDSHAKE_SIGNAL_FILENAME)), true);
+
+    const t0 = Date.now();
+    const idRes = await coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_early_1',
+      waitTimeoutMs: 20_000,
+    });
+    const elapsed = Date.now() - t0;
+    const idPayload = idRes.structuredContent;
+    assert.equal(idPayload.matched, true);
+    assert.equal(idPayload.timedOut, false);
+    assert.equal(idPayload.conversationId, 'conv-early-id');
+    assert.equal(idPayload.state.currentConversationId, 'conv-early-id');
+    assert.ok(elapsed < 250, `Pre-recorded identify must resolve immediately, took ${elapsed}ms`);
+
+    const bindStart = Date.now();
+    await opBindConversation(env.db, JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')), {
+      subscriptionId: env.subId,
+      conversationId: 'conv-early-bind',
+      windowMode: 'bound',
+      configPath: env.cfgPath,
+    });
+    const bindRes = await coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      prevConvId: '',
+      startedAt: bindStart,
+      waitTimeoutMs: 20_000,
+    });
+    const bindPayload = bindRes.structuredContent;
+    assert.equal(bindPayload.matched, true);
+    assert.equal(bindPayload.timedOut, false);
+    assert.equal(bindPayload.conversationId, 'conv-early-bind');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 2: in-process EventEmitter wakes identify and bind waits in milliseconds', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-emitter-');
+  try {
+    const coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+      // Disable fs.watch inside this test to prove in-process EventEmitter alone wakes immediately.
+      watchSignalsFn: ({ db, onSignal }) =>
+        watchHandshakeSignals({ db, onSignal, fsWatchFn: null }),
+    });
+
+    const t0 = Date.now();
+    const idWaitPromise = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_inproc_1',
+      waitTimeoutMs: 20_000,
+    });
+    assert.equal(coordinator.hasActiveWait(), true);
+    assert.equal(handshakeEmitter.listenerCount(HANDSHAKE_EVENT_NAME), 1);
+
+    setTimeout(() => {
+      void opIdentifyWindow(env.db, {
+        conversationId: 'conv-inproc-id',
+        nonce: 'pane_inproc_1',
+        configPath: env.cfgPath,
+      });
+    }, 20);
+
+    const idRes = await idWaitPromise;
+    const idElapsed = Date.now() - t0;
+    assert.equal(idRes.structuredContent.matched, true);
+    assert.equal(idRes.structuredContent.conversationId, 'conv-inproc-id');
+    assert.ok(idElapsed < 500, `In-process EventEmitter wake took ${idElapsed}ms`);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    const bindStart = Date.now();
+    const bindWaitPromise = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      prevConvId: '',
+      startedAt: bindStart,
+      waitTimeoutMs: 20_000,
+    });
+    setTimeout(() => {
+      void opBindConversation(env.db, JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')), {
+        subscriptionId: env.subId,
+        conversationId: 'conv-inproc-bind',
+        windowMode: 'bound',
+        configPath: env.cfgPath,
+      });
+    }, 20);
+
+    const bindRes = await bindWaitPromise;
+    assert.equal(bindRes.structuredContent.matched, true);
+    assert.equal(bindRes.structuredContent.conversationId, 'conv-inproc-bind');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 3: cross-process atomic .handshake.seq update wakes stdio MCP ui_wait_handshake', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-xproc-');
+  const client = startMcpStdioClient({ dataDir: env.dir });
+  try {
+    await client.init();
+
+    // Verify strict 5 MCP tools and <= 30 char names
+    const listRes = await client.rpc(2, 'tools/list', {});
+    const toolNames = (listRes.result?.tools || []).map((t) => t.name).sort();
+    assert.deepEqual(toolNames, [
+      'open_task_dispatch',
+      'ui_action',
+      'ui_channel_action',
+      'ui_get_state',
+      'window_handshake',
+    ]);
+    for (const name of toolNames) {
+      assert.ok(name.length <= 30, `MCP tool name too long: ${name}`);
+    }
+
+    const t0 = Date.now();
+    const waitPromise = client.rpc(3, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_wait_handshake',
+        params: {
+          action: 'identify',
+          nonce: 'pane_cross_proc_1',
+          waitTimeoutMs: 20_000,
+        },
+      },
+    });
+
+    // Give MCP server a brief moment to enter ui_wait_handshake and arm fs.watch on dataDir
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Execute CLI identify in a separate child process so only .handshake.seq triggers wake-up
+    const cliCode = await new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        [
+          path.join(PROJECT_ROOT, 'bin/dispatch.mjs'),
+          'window',
+          'identify',
+          '--conversation',
+          'conv-cross-proc-1',
+          '--nonce',
+          'pane_cross_proc_1',
+        ],
+        {
+          cwd: PROJECT_ROOT,
+          env: {
+            ...process.env,
+            GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      );
+      let stderr = '';
+      child.stderr.on('data', (d) => {
+        stderr += d.toString();
+      });
+      child.on('error', reject);
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(`CLI exited with ${code}: ${stderr}`));
+        else resolve(code);
+      });
+    });
+    assert.equal(cliCode, 0);
+
+    const waitRes = await waitPromise;
+    const elapsed = Date.now() - t0;
+    const payload = waitRes.result?.structuredContent;
+    assert.equal(payload?.matched, true);
+    assert.equal(payload?.timedOut, false);
+    assert.equal(payload?.conversationId, 'conv-cross-proc-1');
+    assert.equal(payload?.state?.currentConversationId, 'conv-cross-proc-1');
+    assert.ok(elapsed < 5000, `Cross-process .handshake.seq wake took ${elapsed}ms`);
+  } finally {
+    await client.close();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 4: waitTimeoutMs expiry re-checks SQLite to converge even if fs.watch drops events, and clamps max timeout', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-timeout-');
+  try {
+    assert.equal(resolveHandshakeWaitTimeoutMs(undefined), DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS);
+    assert.equal(resolveHandshakeWaitTimeoutMs(999_999), MAX_HANDSHAKE_WAIT_TIMEOUT_MS);
+    assert.equal(resolveHandshakeWaitTimeoutMs(-5), 0);
+
+    const coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+      // Simulate dropped fs.watch + missed EventEmitter signal
+      watchSignalsFn: () => ({ close: () => {}, isClosed: () => true }),
+    });
+
+    // 1. Natural timeout with still-missing SQLite record -> { matched: false, timedOut: true, state }
+    const missRes = await coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_miss_timeout',
+      waitTimeoutMs: 40,
+    });
+    assert.equal(missRes.structuredContent.matched, false);
+    assert.equal(missRes.structuredContent.timedOut, true);
+    assert.ok(missRes.structuredContent.state?.config);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // 2. DB updated silently (no signal emitted) before waitTimeoutMs expires -> final re-check converges!
+    const waitPromise = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_silent_db_1',
+      waitTimeoutMs: 80,
+    });
+    setTimeout(() => {
+      env.db.setKv(
+        'identify_nonces',
+        {
+          pane_silent_db_1: {
+            nonce: 'pane_silent_db_1',
+            conversationId: 'conv-silent-db',
+            identifiedAt: Date.now(),
+          },
+        },
+        Date.now()
+      );
+    }, 20);
+    const hitRes = await waitPromise;
+    assert.equal(hitRes.structuredContent.matched, true);
+    assert.equal(hitRes.structuredContent.timedOut, false);
+    assert.equal(hitRes.structuredContent.conversationId, 'conv-silent-db');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 5: single-active replacement, AbortSignal, and shutdown leave zero dangling listeners or watchers', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-cleanup-');
+  try {
+    const coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+    });
+
+    const wait1 = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_single_1',
+      waitTimeoutMs: 20_000,
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+
+    // Starting wait2 supersedes wait1 cleanly without leaking listeners/watchers
+    const ac2 = new AbortController();
+    const wait2 = coordinator.waitForHandshake(
+      {
+        action: 'identify',
+        nonce: 'pane_single_2',
+        waitTimeoutMs: 20_000,
+      },
+      { signal: ac2.signal }
+    );
+    const res1 = await wait1;
+    assert.equal(res1.structuredContent.matched, false);
+    assert.equal(res1.structuredContent.cancelled, true);
+    assert.equal(res1.structuredContent.reason, 'superseded');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+
+    // Abort wait2 -> drops to 0 listeners and 0 watchers immediately
+    ac2.abort();
+    const res2 = await wait2;
+    assert.equal(res2.structuredContent.matched, false);
+    assert.equal(res2.structuredContent.cancelled, true);
+    assert.equal(res2.structuredContent.reason, 'aborted');
+    assert.equal(coordinator.hasActiveWait(), false);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // Global server shutdown cleanup cancels any active wait cleanly
+    const wait3 = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      waitTimeoutMs: 20_000,
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    cancelAllActiveHandshakeWaits('shutdown');
+    const res3 = await wait3;
+    assert.equal(res3.structuredContent.cancelled, true);
+    assert.equal(res3.structuredContent.reason, 'shutdown');
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // Direct signal module sanity: emitHandshakeSignal works even for :memory: DB without throwing
+    const memDb = new DispatchDb(':memory:');
+    try {
+      const memSig = emitHandshakeSignal({ db: memDb, kind: 'identify', conversationId: 'conv-mem' });
+      assert.equal(memSig.emitted, true);
+    } finally {
+      memDb.close();
+    }
+  } finally {
+    env.cleanup();
+  }
+});

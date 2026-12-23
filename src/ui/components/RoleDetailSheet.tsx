@@ -71,6 +71,7 @@ interface RoleDetailSheetProps {
   occupancies: OccupancyItem[];
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
+  bindingSlow?: boolean;
   hostInfo?: HostAdapterInfo;
   thisWindowConvId?: string;
   channelAccounts?: ChannelAccountConfig[];
@@ -100,6 +101,7 @@ export function RoleDetailSheet({
   occupancies,
   conversationTitles,
   bindingWait,
+  bindingSlow = false,
   hostInfo,
   thisWindowConvId = '',
   channelAccounts = [],
@@ -292,7 +294,11 @@ export function RoleDetailSheet({
                                 {isBindingMember ? (
                                   <span className="inline-flex items-center gap-1">
                                     <Spinner className="h-3 w-3" />
-                                    <span>等待绑定完成...</span>
+                                    <span>
+                                      {bindingSlow
+                                        ? '当前模型耗时较长，完成后将自动刷新进入'
+                                        : '等待绑定完成...'}
+                                    </span>
                                   </span>
                                 ) : isBoundMember ? (
                                   `固定窗口: ${getWindowTitle(m.conversationId)}`
@@ -367,7 +373,11 @@ export function RoleDetailSheet({
                             {bindingWait?.subscriptionId === sub.id && !bindingWait.memberId ? (
                               <span className="inline-flex items-center gap-1">
                                 <Spinner className="h-3 w-3" />
-                                <span>等待当前对话完成绑定...</span>
+                                <span>
+                                  {bindingSlow
+                                    ? '当前模型耗时较长，完成后将自动刷新进入'
+                                    : '等待当前对话完成绑定...'}
+                                </span>
                               </span>
                             ) : sub.routeMode === 'per-role' && sub.conversationId ? (
                               getWindowTitle(sub.conversationId)

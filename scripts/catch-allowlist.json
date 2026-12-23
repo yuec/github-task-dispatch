@@ -439,8 +439,6 @@
     "comments": [
       "// Fall back to already fetched snapshot",
       "// Fall back to already fetched snapshot",
-      "// ignore transient poll errors while handshake completes",
-      "// ignore transient poll errors while identify completes",
       "// Fall through to sending a handshake message",
       "// Not inside an active conversation pane",
       "// Not inside an active conversation pane (e.g. New Conversation welcome screen)"

@@ -18,6 +18,7 @@ import {
 } from '../shared/operations.mjs';
 import { registerChannelActions } from './actions/channel.mjs';
 import { registerGithubAccountActions } from './actions/github-accounts.mjs';
+import { cancelAllActiveHandshakeWaits } from './actions/handshake-wait.mjs';
 import { registerPaneActions } from './actions/pane.mjs';
 import { registerRepoActions } from './actions/repo.mjs';
 import { registerRoleActions } from './actions/role.mjs';
@@ -469,6 +470,7 @@ server.registerTool(
 );
 
 function handleExit() {
+  cancelAllActiveHandshakeWaits('shutdown');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();
@@ -479,6 +481,7 @@ function handleExit() {
 process.on('SIGINT', handleExit);
 process.on('SIGTERM', handleExit);
 process.on('exit', () => {
+  cancelAllActiveHandshakeWaits('exit');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();

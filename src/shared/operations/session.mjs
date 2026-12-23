@@ -10,6 +10,7 @@ import {
   withConfigLock,
 } from '../config.mjs';
 import { PANE_OWNER_TTL_MS } from '../db.mjs';
+import { emitHandshakeSignal } from '../handshake-events.mjs';
 import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
@@ -536,6 +537,15 @@ export async function opBindConversation(
       );
     }
   }
+  emitHandshakeSignal({
+    db,
+    kind: 'bind',
+    action: 'bind',
+    subscriptionId: res.subscription.id,
+    memberId: res.member?.memberId || '',
+    conversationId: convId,
+    nonce: normalizeIdentifyNonce(nonce),
+  });
   if (
     res.config.dispatchEnabled === true &&
     res.subscription.role === 'control' &&
@@ -658,6 +668,13 @@ export async function opIdentifyWindow(
       }
     }
   }
+  emitHandshakeSignal({
+    db,
+    kind: 'identify',
+    action: 'identify',
+    conversationId: convId,
+    nonce: cleanNonce,
+  });
   return {
     conversationId: convId,
     ...(cleanNonce ? { nonce: cleanNonce } : {}),

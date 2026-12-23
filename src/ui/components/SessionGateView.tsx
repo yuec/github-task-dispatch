@@ -8,6 +8,7 @@ import { Spinner } from '@/components/ui/spinner';
 interface SessionGateViewProps {
   mode: 'needs_identify' | 'global_isolated';
   identifying?: boolean;
+  identifySlow?: boolean;
   canRecheck?: boolean;
   rechecking?: boolean;
   errorMsg?: string;
@@ -19,6 +20,7 @@ interface SessionGateViewProps {
 export function SessionGateView({
   mode,
   identifying = false,
+  identifySlow = false,
   canRecheck = false,
   rechecking = false,
   errorMsg = '',
@@ -53,15 +55,22 @@ export function SessionGateView({
         description="已开启会话隔离，仅展示当前对话所属的仓库与角色。点击下方按钮识别本对话后自动加载对应仓库。"
         action={
           identifying ? (
-            <div className="flex items-center gap-2">
-              <Button type="button" size="sm" disabled className="gap-1.5">
-                <Spinner className="h-3.5 w-3.5" />
-                <span>正在识别当前对话...</span>
-              </Button>
-              {onCancelIdentify && (
-                <Button type="button" size="sm" variant="ghost" onClick={onCancelIdentify}>
-                  取消
+            <div className="flex flex-col items-center gap-2">
+              <div className="flex items-center gap-2">
+                <Button type="button" size="sm" disabled className="gap-1.5">
+                  <Spinner className="h-3.5 w-3.5" />
+                  <span>正在识别当前对话...</span>
                 </Button>
+                {onCancelIdentify && (
+                  <Button type="button" size="sm" variant="ghost" onClick={onCancelIdentify}>
+                    取消
+                  </Button>
+                )}
+              </div>
+              {identifySlow && (
+                <p className="text-[11px] text-muted-foreground">
+                  当前模型耗时较长，完成后将自动刷新进入
+                </p>
               )}
             </div>
           ) : canRecheck ? (

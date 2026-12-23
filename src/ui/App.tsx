@@ -23,7 +23,7 @@ import {
   type ChannelThreadTaskContext,
 } from '@/components/ChannelMessageShared';
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
-import { ConnectRepoView } from '@/components/ConnectRepoView';
+import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { IdentityBar } from '@/components/IdentityBar';
@@ -354,6 +354,7 @@ export function App() {
     setBossThreadTarget(null);
     handshake.setBindTarget(null);
     handshake.setBindPaneUnavailable(false);
+    handshake.setBindingWait(null);
     setRequestedThread(null);
     setFactoryInitRepo('');
   };
@@ -591,6 +592,7 @@ export function App() {
           conversationTitles={state.conversationTitles || {}}
           bindingWait={handshake.bindingWait}
           identifying={Boolean(handshake.identifyWait)}
+          identifySlow={handshake.identifySlow}
           channelCursors={state.channelCursors || []}
           channelRuntimeStatus={state.channelRuntimeStatus || {}}
           channelAccounts={state.config.channelAccounts || []}
@@ -702,6 +704,7 @@ export function App() {
           subscriptions={activeSubs}
           dispatchEnabled={state.config.dispatchEnabled}
           bindingWait={handshake.bindingWait}
+          bindingSlow={handshake.bindingSlow}
           thisWindowHasRole={handshake.thisWindowHasRole}
           busy={Boolean(busyMsg)}
           onBindRole={(sub) => void handshake.startBindCurrentHandshake(buildRoleBindTarget(sub))}
@@ -717,6 +720,7 @@ export function App() {
           <SessionGateView
             mode={canMessageConversation ? 'needs_identify' : 'global_isolated'}
             identifying={Boolean(handshake.identifyWait)}
+            identifySlow={handshake.identifySlow}
             canRecheck={Boolean(handshake.pendingIdentifyNonce)}
             rechecking={handshake.recheckingIdentify}
             errorMsg={errorMsg}
@@ -743,56 +747,23 @@ export function App() {
                 />
               </div>
             </div>
-            <footer className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-muted/25 px-3 py-2 text-[11px]">
-              <span className="min-w-0 truncate text-muted-foreground">
-                当前对话:{' '}
-                {state.conversationTitles?.[thisWindow.convId] || thisWindow.convId.slice(0, 8)}
-              </span>
-              <div className="flex shrink-0 items-center gap-1">
-                {repoOps.changingRepo && activeRepo && (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => {
-                      setErrorMsg('');
-                      repoOps.setConnectError('');
-                      repoOps.setGhReposError('');
-                      repoOps.setChangingRepo(false);
-                    }}
-                    className="shrink-0"
-                  >
-                    返回 {activeRepo}
-                  </Button>
-                )}
-                {handshake.identifyWait ? (
-                  <>
-                    <Button type="button" size="xs" variant="ghost" disabled className="shrink-0">
-                      识别中...
-                    </Button>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      onClick={() => handshake.setIdentifyWait(null)}
-                      className="shrink-0"
-                    >
-                      取消
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => void handshake.startIdentifyWindow()}
-                    className="shrink-0"
-                  >
-                    重新识别
-                  </Button>
-                )}
-              </div>
-            </footer>
+            <ConnectRepoFooter
+              convTitle={
+                state.conversationTitles?.[thisWindow.convId] || thisWindow.convId.slice(0, 8)
+              }
+              changingRepo={repoOps.changingRepo}
+              activeRepo={activeRepo}
+              identifying={Boolean(handshake.identifyWait)}
+              identifySlow={handshake.identifySlow}
+              onReturnToRepo={() => {
+                setErrorMsg('');
+                repoOps.setConnectError('');
+                repoOps.setGhReposError('');
+                repoOps.setChangingRepo(false);
+              }}
+              onReidentify={() => void handshake.startIdentifyWindow()}
+              onCancelIdentify={() => handshake.setIdentifyWait(null)}
+            />
           </>
         ) : activeSubs.length === 0 ? (
           <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1036,6 +1007,7 @@ export function App() {
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={handshake.bindingWait}
+        bindingSlow={handshake.bindingSlow}
         hostInfo={state.hostInfo}
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}

@@ -51,6 +51,7 @@ interface IdentityBarProps {
   conversationTitles: Record<string, string>;
   bindingWait: BindingWaitState | null;
   identifying: boolean;
+  identifySlow?: boolean;
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccounts?: ChannelAccountConfig[];
@@ -85,6 +86,7 @@ export function IdentityBar({
   conversationTitles,
   bindingWait,
   identifying,
+  identifySlow = false,
   channelCursors = [],
   channelRuntimeStatus = {},
   channelAccounts = [],
@@ -317,7 +319,9 @@ export function IdentityBar({
                   尚未识别本窗口
                 </div>
                 <div className="mt-0.5 truncate text-[11px] leading-tight text-muted-foreground">
-                  点击自报身份
+                  {identifying && identifySlow
+                    ? '当前模型耗时较长，完成后将自动刷新进入'
+                    : '点击自报身份'}
                 </div>
               </div>
             </button>
