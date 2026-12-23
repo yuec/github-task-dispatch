@@ -52,6 +52,7 @@ export interface BossInboxSheetProps {
   repo: string;
   todos: BossTodoItem[];
   onOpenTodo: (todo: BossTodoItem) => void;
+  onOpenTask?: (repo: string, number: number) => void;
   onOpenChannel?: () => void;
   hasChannel?: boolean;
 }
@@ -62,6 +63,7 @@ export function BossInboxSheet({
   repo,
   todos,
   onOpenTodo,
+  onOpenTask,
   onOpenChannel,
   hasChannel = false,
 }: BossInboxSheetProps) {
@@ -91,6 +93,21 @@ export function BossInboxSheet({
     return todos;
   }, [tab, todos, approvalTodos, blockedTodos, deliveryTodos]);
 
+  const sharedThreadGroups = React.useMemo(() => {
+    const groups = new Map<string, BossTodoItem[]>();
+    for (const item of todos) {
+      if (!item.thread?.channelId || !item.thread?.threadId) continue;
+      const key = `${item.thread.channelId}::${item.thread.threadId}`;
+      const bucket = groups.get(key);
+      if (bucket) {
+        bucket.push(item);
+      } else {
+        groups.set(key, [item]);
+      }
+    }
+    return groups;
+  }, [todos]);
+
   const renderTodoItem = (todo: BossTodoItem) => {
     const statusLabel = getBossTodoStatusLabel(todo);
     const waiting = todo.waitingSinceMs > 0 ? formatElapsedDuration(todo.waitingSinceMs) : '';
@@ -98,6 +115,36 @@ export function BossInboxSheet({
       todo.relatedNumbers && todo.relatedNumbers.length > 1
         ? todo.relatedNumbers.filter((n) => n !== todo.number)
         : [];
+    const threadKey =
+      todo.thread?.channelId && todo.thread?.threadId
+        ? `${todo.thread.channelId}::${todo.thread.threadId}`
+        : '';
+    const threadGroup = threadKey ? sharedThreadGroups.get(threadKey) || [] : [];
+    const isSharedThread = threadGroup.length > 1;
+    const ownNumbers = new Set(
+      todo.relatedNumbers && todo.relatedNumbers.length > 0
+        ? todo.relatedNumbers
+        : todo.number
+          ? [todo.number]
+          : []
+    );
+    const sharedPeerNumbers = isSharedThread
+      ? Array.from(
+          new Set(
+            threadGroup
+              .filter((other) => other.id !== todo.id)
+              .flatMap((other) =>
+                other.relatedNumbers && other.relatedNumbers.length > 0
+                  ? other.relatedNumbers
+                  : other.number
+                    ? [other.number]
+                    : []
+              )
+          )
+        )
+          .filter((n) => !ownNumbers.has(n))
+          .sort((a, b) => a - b)
+      : [];
     const actionText = todo.thread
       ? '打开 Thread'
       : todo.category === 'delivery'
@@ -137,10 +184,22 @@ export function BossInboxSheet({
               </span>
             )}
             {todo.thread ? (
-              <Badge variant="info" className="px-1.5 py-0 text-[10px]">
-                <MessageSquare className="h-2.5 w-2.5" />
-                <span>Slack Thread</span>
-              </Badge>
+              <>
+                <Badge variant="info" className="px-1.5 py-0 text-[10px]">
+                  <MessageSquare className="h-2.5 w-2.5" />
+                  <span>Slack Thread</span>
+                </Badge>
+                {isSharedThread && (
+                  <Badge
+                    variant="outline"
+                    className="px-1.5 py-0 text-[10px] text-primary dark:text-blue-300"
+                  >
+                    {sharedPeerNumbers.length > 0
+                      ? `共享线程 | 同线程含 ${sharedPeerNumbers.map((n) => `#${n}`).join('、')}`
+                      : `共享线程 (${threadGroup.length})`}
+                  </Badge>
+                )}
+              </>
             ) : todo.category === 'delivery' ? (
               <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
                 活动与重试
@@ -153,6 +212,25 @@ export function BossInboxSheet({
           </ItemDescription>
         </ItemContent>
         <ItemActions>
+          {isSharedThread && todo.number && onOpenTask && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="shrink-0 px-1.5 text-[11px]"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenTask(todo.repo, todo.number!);
+                  }}
+                >
+                  <span>查看 #{todo.number}</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>直接打开 #{todo.number} 的 GitHub 任务详情</TooltipContent>
+            </Tooltip>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -171,7 +249,9 @@ export function BossInboxSheet({
             </TooltipTrigger>
             <TooltipContent>
               {todo.thread
-                ? '直达 Slack Thread 上下文并快速回复'
+                ? isSharedThread
+                  ? '打开共享 Slack Thread 上下文并快速回复'
+                  : '直达 Slack Thread 上下文并快速回复'
                 : todo.category === 'delivery'
                   ? '打开活动与重试视图处理投递异常'
                   : '打开任务详情查看时间线与评论'}

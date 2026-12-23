@@ -2468,3 +2468,542 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     env.cleanup();
   }
 });
+
+test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jump, header #N isolation, and distinct thread switching', async () => {
+  const env = makeTempEnv('gtd-boss-shared-thread-');
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const now = Date.now();
+
+    const currentTasks = [
+      makeTask(repo, 301, {
+        stage: 'stage:human-gate',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Task A approval on shared thread',
+        updated_at_ms: now - 20 * 60_000,
+      }),
+      makeTask(repo, 302, {
+        stage: 'stage:blocked',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Task B blocked on shared thread',
+        updated_at_ms: now - 15 * 60_000,
+      }),
+      makeTask(repo, 303, {
+        stage: 'stage:blocked',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Task C isolated thread',
+        updated_at_ms: now - 10 * 60_000,
+      }),
+    ];
+
+    const buildState = () => ({
+      version: '1.0.0',
+      currentConversationId: 'conv-ctrl',
+      sessionRepo: repo,
+      workspaceContext: { localPath: '/tmp/app', repo, hasFactoryConfig: false, factoryConfigPath: '' },
+      config: {
+        version: 3,
+        dispatchEnabled: true,
+        pollIntervalSec: 10,
+        channelPollIntervalSec: 3,
+        defaultModel: 'inherit',
+        defaultFallbackModels: ['flash'],
+        notifyDesktop: false,
+        defaultOccupancyTtlMin: 30,
+        repos: [
+          {
+            id: 'repo:acme/app',
+            repo,
+            alias: 'app',
+            localPath: '/tmp/app',
+            enabled: true,
+            factoryConfigPath: '',
+            allowSelfWakeMarkers: true,
+          },
+        ],
+        subscriptions: subs,
+        channelAccounts: [
+          {
+            id: 'acct-1',
+            provider: 'slack',
+            label: 'CtrlBot',
+            workspaceId: 'T1',
+            workspaceName: 'TestWS',
+            accountId: 'U_BOT',
+            botId: 'B_BOT',
+            accountName: 'CtrlBot',
+            scopes: ['channels:history', 'chat:write'],
+            tokenMask: 'xoxb-***',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      },
+      channelProviders: [],
+      channelCursors: [],
+      channelRuntimeStatus: {},
+      channelScopeGaps: {},
+      channelAccountAvatars: {},
+      channelPreview: null,
+      channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 0, items: [] },
+      taskChannelThreads: [
+        {
+          repo,
+          number: 301,
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          thread_id: '1700.300',
+          created_at: now - 20 * 60_000,
+          updated_at: now - 20 * 60_000,
+        },
+        {
+          repo,
+          number: 302,
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          thread_id: '1700.300',
+          created_at: now - 15 * 60_000,
+          updated_at: now - 15 * 60_000,
+        },
+        {
+          repo,
+          number: 303,
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          thread_id: '1700.303',
+          created_at: now - 10 * 60_000,
+          updated_at: now - 10 * 60_000,
+        },
+      ],
+      sidecar: { running: true, status: 'running', lastTickAt: now, lastError: '', updatedAt: now, stale: false },
+      auth: { ok: true, login: 'octocat', error: '' },
+      toolchain: {
+        gh: { bin: 'gh', found: true },
+        git: { bin: 'git', found: true },
+        agentapi: { bin: 'agentapi', found: true },
+      },
+      syncStates: { [repo]: { repo, last_poll_at: now, last_error: '' } },
+      tasks: currentTasks,
+      occupancies: [],
+      dispatchLogs: [],
+    });
+
+    const threadMessages = {
+      '1700.300': [
+        {
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          message_id: '1700.300',
+          thread_id: '1700.300',
+          sender_id: 'B_BOT',
+          sender_name: 'CtrlBot',
+          bot_id: 'B_BOT',
+          is_bot: true,
+          isSelfBot: true,
+          direction: 'outbound',
+          text: 'Shared thread root anchored to #301 and #302.',
+          created_at_ms: now - 20 * 60_000,
+          replyCount: 1,
+          latestReplyAtMs: now - 15 * 60_000,
+          linkedTask: { repo, number: 301, kind: 'issue', title: 'Task A approval on shared thread', state: 'open' },
+          inboxStatus: '',
+          inboxId: null,
+          inboxError: '',
+          attachments: [],
+        },
+      ],
+      '1700.303': [
+        {
+          subscription_id: 'sub:acme__app:control',
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          message_id: '1700.303',
+          thread_id: '1700.303',
+          sender_id: 'B_BOT',
+          sender_name: 'CtrlBot',
+          bot_id: 'B_BOT',
+          is_bot: true,
+          isSelfBot: true,
+          direction: 'outbound',
+          text: 'Isolated thread message for #303 only.',
+          created_at_ms: now - 10 * 60_000,
+          replyCount: 0,
+          latestReplyAtMs: 0,
+          linkedTask: { repo, number: 303, kind: 'issue', title: 'Task C isolated thread', state: 'open' },
+          inboxStatus: '',
+          inboxId: null,
+          inboxError: '',
+          attachments: [],
+        },
+      ],
+    };
+
+    const readTaskCalls = [];
+    const listMessageCalls = [];
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return { content: [{ type: 'text', text: JSON.stringify(buildState()) }] };
+      }
+      if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+        listMessageCalls.push(args.params);
+        const tid = args?.params?.threadId || '';
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                messages: threadMessages[tid] || [],
+                knownUsers: [],
+              }),
+            },
+          ],
+        };
+      }
+      if (name === 'ui_action' && args?.action === 'ui_read_task') {
+        readTaskCalls.push(args.params);
+        const t = currentTasks.find((item) => item.number === args.params?.number) || currentTasks[0];
+        return { content: [{ type: 'text', text: JSON.stringify({ task: t, events: [], logs: [] }) }] };
+      }
+      return { content: [{ type: 'text', text: '{}' }] };
+    };
+
+    const mounted = ui.__mount(
+      () => wrapProviders(ui, ui.createElement(ui.App, null)),
+      {}
+    );
+
+    const openInbox = () => {
+      const btn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 (3)')
+      )[0];
+      assert.ok(btn, '待办 (3) button should exist');
+      mounted.clickElement(btn);
+      const sheet = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('老板待办收件箱')
+      )[0];
+      assert.ok(sheet, 'BossInboxSheet should open');
+      return sheet;
+    };
+
+    const closeAllSheets = () => {
+      for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+        mounted.clickElement(btn);
+      }
+    };
+
+    try {
+      await mounted.settle(30);
+
+      // 1. Verify BossInboxSheet marks shared thread (#301 & #302) and keeps #303 clean
+      const inboxSheet = openInbox();
+      const todoRows = mounted.findAll(
+        (el) => el.props?.role === 'button',
+        inboxSheet
+      );
+      const row301 = todoRows.find((el) => mounted.textOf(el).includes('Task A approval on shared thread'));
+      const row302 = todoRows.find((el) => mounted.textOf(el).includes('Task B blocked on shared thread'));
+      const row303 = todoRows.find((el) => mounted.textOf(el).includes('Task C isolated thread'));
+      assert.ok(row301 && row302 && row303, 'All 3 todo rows should render');
+
+      const text301 = mounted.textOf(row301);
+      const text302 = mounted.textOf(row302);
+      const text303 = mounted.textOf(row303);
+
+      assert.ok(text301.includes('需人工审批'), '#301 must keep approval status');
+      assert.ok(text301.includes('共享线程'), '#301 must display shared-thread badge');
+      assert.ok(text301.includes('同线程含 #302'), '#301 must reference peer #302');
+      assert.ok(text301.includes('查看 #301'), '#301 must expose direct task detail button');
+
+      assert.ok(text302.includes('阻塞'), '#302 must keep blocked status');
+      assert.ok(text302.includes('共享线程'), '#302 must display shared-thread badge');
+      assert.ok(text302.includes('同线程含 #301'), '#302 must reference peer #301');
+      assert.ok(text302.includes('查看 #302'), '#302 must expose direct task detail button');
+
+      assert.equal(text303.includes('共享线程'), false, '#303 isolated thread must NOT show shared-thread badge');
+      assert.equal(text303.includes('查看 #303'), false, '#303 isolated thread must NOT add redundant task button');
+
+      // 2. Clicking 查看 #302 inside BossInboxSheet opens TaskSheet for #302 directly
+      const directBtn302 = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '查看 #302',
+        row302
+      )[0];
+      assert.ok(directBtn302, '查看 #302 button should exist');
+      mounted.clickElement(directBtn302);
+      await mounted.settle(20);
+      assert.equal(readTaskCalls.at(-1)?.number, 302, '查看 #302 must open TaskSheet for #302');
+      assert.equal(listMessageCalls.length, 0, '查看 #302 must not load ChannelThreadSheet');
+      closeAllSheets();
+
+      // 3. Open #302 thread -> header #N button AND context bar must show #302 (not #301 from linkedTask!)
+      openInbox();
+      const row302Again = mounted.findAll(
+        (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task B blocked on shared thread')
+      )[0];
+      const openThread302Btn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('打开 Thread'),
+        row302Again
+      )[0];
+      assert.ok(openThread302Btn);
+      mounted.clickElement(openThread302Btn);
+      await mounted.settle(30);
+
+      const threadSheet302 = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+      )[0];
+      assert.ok(threadSheet302, 'ChannelThreadSheet should open for #302');
+      const sheetText302 = mounted.textOf(threadSheet302);
+      assert.ok(sheetText302.includes('Shared thread root anchored to #301 and #302.'), 'Should load shared thread 1700.300');
+      const contextBar302 = mounted.findAll(
+        (el) =>
+          el.tag === 'div' &&
+          String(el.props?.className || '').includes('bg-muted/30') &&
+          mounted.textOf(el).includes('查看详情'),
+        threadSheet302
+      )[0];
+      assert.ok(contextBar302, 'Context bar should render');
+      assert.ok(mounted.textOf(contextBar302).includes('#302'), 'Context bar must show #302');
+      assert.ok(mounted.textOf(contextBar302).includes('Task B blocked on shared thread'), 'Context bar must show #302 title');
+      assert.equal(mounted.textOf(contextBar302).includes('Task A approval on shared thread'), false, 'Context bar must not leak #301 title');
+
+      const headerJump302 = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#302',
+        threadSheet302
+      )[0];
+      const headerJump301Wrong = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#301',
+        threadSheet302
+      )[0];
+      assert.ok(headerJump302, 'Top-right header #N button must display #302 from taskContext');
+      assert.equal(headerJump301Wrong, undefined, 'Top-right header #N button must NOT display #301 from first linkedTask');
+
+      mounted.clickElement(headerJump302);
+      await mounted.settle(20);
+      assert.equal(readTaskCalls.at(-1)?.number, 302, 'Clicking header #302 button must open Task #302');
+      closeAllSheets();
+
+      // 4. Open #301 on the same shared thread -> header #N button AND context bar show #301
+      openInbox();
+      const row301Again = mounted.findAll(
+        (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task A approval on shared thread')
+      )[0];
+      mounted.clickElement(row301Again);
+      await mounted.settle(30);
+
+      const threadSheet301 = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+      )[0];
+      assert.ok(threadSheet301);
+      assert.ok(mounted.textOf(threadSheet301).includes('Task A approval on shared thread'));
+      const headerJump301 = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#301',
+        threadSheet301
+      )[0];
+      assert.ok(headerJump301, 'Top-right header #N button must display #301 when #301 is selected');
+      mounted.clickElement(headerJump301);
+      await mounted.settle(20);
+      assert.equal(readTaskCalls.at(-1)?.number, 301, 'Clicking header #301 button must open Task #301');
+      closeAllSheets();
+
+      // 5. Alternate between distinct threads (#303 -> #302 -> #303) to verify useMessageHistory & taskContext isolation
+      openInbox();
+      mounted.clickElement(
+        mounted.findAll(
+          (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task C isolated thread')
+        )[0]
+      );
+      await mounted.settle(30);
+
+      const sheet303First = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+      )[0];
+      const textSheet303First = mounted.textOf(sheet303First);
+      assert.ok(textSheet303First.includes('Isolated thread message for #303 only.'));
+      assert.equal(textSheet303First.includes('Shared thread root anchored to #301 and #302.'), false);
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#303', sheet303First)[0]
+      );
+      closeAllSheets();
+
+      openInbox();
+      mounted.clickElement(
+        mounted.findAll(
+          (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task B blocked on shared thread')
+        )[0]
+      );
+      await mounted.settle(30);
+
+      const sheet302Second = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+      )[0];
+      const textSheet302Second = mounted.textOf(sheet302Second);
+      assert.ok(textSheet302Second.includes('Shared thread root anchored to #301 and #302.'));
+      assert.equal(textSheet302Second.includes('Isolated thread message for #303 only.'), false);
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#302', sheet302Second)[0]
+      );
+      closeAllSheets();
+
+      openInbox();
+      mounted.clickElement(
+        mounted.findAll(
+          (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task C isolated thread')
+        )[0]
+      );
+      await mounted.settle(30);
+
+      const sheet303Second = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('线程讨论')
+      )[0];
+      const textSheet303Second = mounted.textOf(sheet303Second);
+      assert.ok(textSheet303Second.includes('Isolated thread message for #303 only.'));
+      assert.equal(textSheet303Second.includes('Shared thread root anchored to #301 and #302.'), false);
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#303', sheet303Second)[0]
+      );
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
+});
+
+test('ChannelThreadSheet: header #N button prioritizes taskContext and falls back to linkedTask only when taskContext.number is absent', async () => {
+  const env = makeTempEnv('gtd-thread-sheet-jump-');
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const openedTasks = [];
+    const callUiTool = async (name) => {
+      if (name === 'ui_channel_list_messages') {
+        return {
+          messages: [
+            {
+              subscription_id: 'sub:acme__app:control',
+              provider: 'slack',
+              channel_id: 'C_CTRL',
+              message_id: '1700.500',
+              thread_id: '1700.500',
+              sender_id: 'B_BOT',
+              sender_name: 'CtrlBot',
+              bot_id: 'B_BOT',
+              is_bot: true,
+              isSelfBot: true,
+              direction: 'outbound',
+              text: 'Message linked to #501',
+              created_at_ms: 1000,
+              replyCount: 0,
+              latestReplyAtMs: 0,
+              linkedTask: { repo: 'acme/other', number: 501, kind: 'issue', title: 'Other Task', state: 'open' },
+              inboxStatus: '',
+              inboxId: null,
+              inboxError: '',
+              attachments: [],
+            },
+          ],
+          hasMore: false,
+          knownUsers: [],
+        };
+      }
+      return {};
+    };
+
+    // Case A: taskContext.number is set -> header #N uses taskContext (not linkedTask #501 / acme/other)
+    const mountedA = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelThreadSheet, props)),
+      {
+        open: true,
+        onOpenChange: () => {},
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app',
+        threadId: '1700.500',
+        repo: 'acme/app',
+        knownUsers: [],
+        taskContext: {
+          repo: 'acme/app',
+          number: 502,
+          kind: 'issue',
+          title: 'Context Task 502',
+          category: 'blocked',
+          statusLabel: '阻塞',
+        },
+        previews: {},
+        onLoadAttachment: () => {},
+        onPreviewImage: () => {},
+        onEnsurePreviews: () => {},
+        onOpenTask: (r, num) => openedTasks.push({ r, num }),
+        callUiTool,
+      }
+    );
+    try {
+      await mountedA.settle(20);
+      const btn502 = mountedA.findAll(
+        (el) => el.tag === 'button' && mountedA.textOf(el).trim() === '#502'
+      )[0];
+      assert.ok(btn502, 'Header jump button should show #502 from taskContext');
+      assert.equal(
+        mountedA.findAll((el) => el.tag === 'button' && mountedA.textOf(el).trim() === '#501').length,
+        0,
+        'Header jump button must not render #501 when taskContext.number is present'
+      );
+      mountedA.clickElement(btn502);
+      assert.deepEqual(openedTasks.at(-1), { r: 'acme/app', num: 502 });
+    } finally {
+      mountedA.unmount();
+    }
+
+    // Case B: taskContext has no number (delivery todo) -> falls back to linkedTask #501
+    const mountedB = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelThreadSheet, props)),
+      {
+        open: true,
+        onOpenChange: () => {},
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app',
+        threadId: '1700.500',
+        repo: 'acme/app',
+        knownUsers: [],
+        taskContext: {
+          repo: 'acme/app',
+          title: 'Delivery exception without number',
+          category: 'delivery',
+          statusLabel: '投递异常',
+        },
+        previews: {},
+        onLoadAttachment: () => {},
+        onPreviewImage: () => {},
+        onEnsurePreviews: () => {},
+        onOpenTask: (r, num) => openedTasks.push({ r, num }),
+        callUiTool,
+      }
+    );
+    try {
+      await mountedB.settle(20);
+      const btn501 = mountedB.findAll(
+        (el) => el.tag === 'button' && mountedB.textOf(el).trim() === '#501'
+      )[0];
+      assert.ok(btn501, 'Header jump button should fall back to linkedTask #501 when taskContext.number is absent');
+      mountedB.clickElement(btn501);
+      assert.deepEqual(openedTasks.at(-1), { r: 'acme/other', num: 501 });
+    } finally {
+      mountedB.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
+});

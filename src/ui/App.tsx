@@ -1053,6 +1053,10 @@ export function App() {
         repo={activeRepo}
         todos={bossTodos}
         onOpenTodo={openBossTodo}
+        onOpenTask={(r, num) => {
+          setBossInboxOpen(false);
+          taskInspector.openTaskByRepoAndNumber(r, num);
+        }}
         onOpenChannel={openBossChannel}
         hasChannel={activeChannelSubs.length > 0}
       />
