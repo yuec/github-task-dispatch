@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -7,6 +8,7 @@ import {
   parseLivenessTimestampMs,
   resolveLivenessGraceMs,
 } from './agent-state.mjs';
+import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { resolveTaskThreadAnchor, syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import {
   pollControlChannels,
@@ -56,6 +58,7 @@ import { collectProtectedSessionIds, persistRepoHostProjectId } from './operatio
 import { selectDispatchTargets } from './pool-scheduler.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
 import {
+  detectMisplacedPrWorkSignals,
   evaluateEventTriggers,
   evaluateLabelTransition,
   getPriorityRank,
@@ -70,6 +73,7 @@ export { DEFAULT_LIVENESS_GRACE_MS };
 export const DEFAULT_LEASE_MAX_RETRIES = 2;
 const LIVENESS_OBSERVATIONS_KV = 'lease_liveness_observations';
 const DAG_ALERT_DEDUP_KV = 'dag_alert_dedup';
+const PR_MISPLACED_WORK_ALERT_DEDUP_KV = 'pr_misplaced_work_alert_dedup';
 const EPHEMERAL_CLEANUP_LOG_KV = 'ephemeral_session_cleanups';
 const EPHEMERAL_DELETE_CUTOFF_KV = 'ephemeral_session_delete_cutoff';
 const MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES = 2000;
@@ -919,6 +923,42 @@ function buildInflightDependencyAlertText(repo, item, blockedByOpen, activeUnits
   };
 }
 
+function buildPrMisplacedWorkAlertText(repo, item, detection, linkedIssueNumbers = []) {
+  const prNum = Number(item.number);
+  const reasons = [];
+  if (detection.hasStageWorkLabel) {
+    reasons.push('标签 `stage:work`');
+  }
+  if (detection.misplacedWakeMarkers.length > 0) {
+    const wakeTags = Array.from(
+      new Set(
+        detection.misplacedWakeMarkers.map((m) => `<!-- wake:${m.agentId}:${m.delivery} -->`)
+      )
+    );
+    reasons.push(`未消费唤醒标记 ${wakeTags.join(', ')}`);
+  }
+
+  const linkedText =
+    linkedIssueNumbers.length > 0
+      ? linkedIssueNumbers.map((n) => `#${n}`).join(', ')
+      : '未识别到（请检查 PR 正文 Closes/Fixes/Resolves #N 或标题 (#N)）';
+  const targetIssueLabel =
+    linkedIssueNumbers.length > 0 ? `关联 Issue #${linkedIssueNumbers[0]}` : '对应关联 Issue';
+  const remediation = `请将 \`stage:work\` 与返工标记移至${targetIssueLabel}，并移除 PR #${prNum} 上的 \`stage:work\``;
+
+  return {
+    title: `[PR 错贴告警] ${repo} PR #${prNum}`,
+    text: [
+      `[PR 错贴告警] PR ${repo} #${prNum} 检测到错贴的工作流标记（未命中任何启用的 PR Worker 订阅，已拒绝静默丢弃或隐式转发）`,
+      `PR 标题: ${item.title || `#${prNum}`}`,
+      `错贴内容: ${reasons.join(' | ')}`,
+      `关联 Issue: ${linkedText}`,
+      `修复指引: ${remediation}（任务生命周期标签与返工唤醒一律以关联 Issue 为唯一真相源，PR 仅承载评审正文）。`,
+      ...(item.html_url ? [`链接: ${item.html_url}`] : []),
+    ].join('\n'),
+  };
+}
+
 async function emitControlDependencyAlert(
   db,
   cfg,
@@ -1422,6 +1462,7 @@ export async function evaluateAndDispatchRepo(
       watchdog: [],
       circuitBreaks: [],
       dependencyAlerts: [],
+      prMisplacedWorkAlerts: [],
       deferredByDependency: [],
       deferredByPriorityBarrier: [],
     };
@@ -2074,6 +2115,99 @@ export async function evaluateAndDispatchRepo(
     );
   }
 
+  // 3. Fail-loud alert when open PR carries stage:work or wake:worker/wake:coder with no matching PR worker subscription
+  const prMisplacedWorkAlerts = [];
+  const activePrMisplacedKeys = new Set();
+  const prMisplacedDedupStore = db.getKv(PR_MISPLACED_WORK_ALERT_DEDUP_KV, {});
+  const repoPrMisplacedDedupMap =
+    prMisplacedDedupStore &&
+    typeof prMisplacedDedupStore === 'object' &&
+    prMisplacedDedupStore[repo]
+      ? { ...prMisplacedDedupStore[repo] }
+      : {};
+
+  for (const item of allRepoItems) {
+    if (item.state !== 'open' || item.kind !== 'pr') continue;
+    const num = Number(item.number);
+    const events = eventsByNumber.get(num) || [];
+    const detection = detectMisplacedPrWorkSignals(item, events, subsForEval, {
+      isWakeConsumed: (ev, marker) =>
+        subsForEval.some((s) =>
+          db.hasProcessedDispatchForPrefix(
+            `wake:${s.id}:${repo}#${num}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`
+          )
+        ),
+    });
+    if (!detection) continue;
+
+    for (const key of detection.activeKeys) {
+      activePrMisplacedKeys.add(key);
+    }
+
+    const unalertedKeys = detection.activeKeys.filter((key) => !repoPrMisplacedDedupMap[key]);
+    if (unalertedKeys.length === 0) continue;
+
+    const linkedIssueNumbers = extractLinkedIssueNumbers(item);
+    const fingerprint = createHash('sha256')
+      .update([...unalertedKeys].sort().join('|'), 'utf8')
+      .digest('hex')
+      .slice(0, 12);
+    const alertKey = `pr_misplaced_work:${repo}#${num}:${fingerprint}`;
+    const { title, text } = buildPrMisplacedWorkAlertText(
+      repo,
+      item,
+      detection,
+      linkedIssueNumbers
+    );
+
+    const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+      repo,
+      kind: 'pr_misplaced_work',
+      alertKey,
+      anchorItem: item,
+      alertTitle: title,
+      alertText: text,
+      nowMs,
+      execFn,
+      notifyFn,
+      fetchFn,
+      secretsPath,
+      extra: {
+        number: num,
+        prNumber: num,
+        hasStageWorkLabel: detection.hasStageWorkLabel,
+        wakeMarkers: detection.misplacedWakeMarkers,
+        linkedIssueNumbers,
+        fingerprint,
+      },
+    });
+
+    for (const key of unalertedKeys) {
+      repoPrMisplacedDedupMap[key] = nowMs;
+    }
+    prMisplacedWorkAlerts.push(alertEntry);
+  }
+
+  let prMisplacedDedupChanged = prMisplacedWorkAlerts.length > 0;
+  for (const existingKey of Object.keys(repoPrMisplacedDedupMap)) {
+    if (!activePrMisplacedKeys.has(existingKey)) {
+      delete repoPrMisplacedDedupMap[existingKey];
+      prMisplacedDedupChanged = true;
+    }
+  }
+  if (prMisplacedDedupChanged) {
+    db.setKv(
+      PR_MISPLACED_WORK_ALERT_DEDUP_KV,
+      {
+        ...(prMisplacedDedupStore && typeof prMisplacedDedupStore === 'object'
+          ? prMisplacedDedupStore
+          : {}),
+        [repo]: repoPrMisplacedDedupMap,
+      },
+      nowMs
+    );
+  }
+
   const escalations = await pushControlEscalationsForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
@@ -2088,6 +2222,7 @@ export async function evaluateAndDispatchRepo(
     ...watchdogEscalations,
     ...circuitBreakEscalations,
     ...dependencyAlerts,
+    ...prMisplacedWorkAlerts,
     ...identityAlerts,
   ];
 
@@ -2110,6 +2245,7 @@ export async function evaluateAndDispatchRepo(
     circuitBreaks,
     dependencySummary: dag.summary,
     dependencyAlerts,
+    prMisplacedWorkAlerts,
     identityMismatches: identityAudit.mismatches,
     identityAlerts,
     deferredByDependency,
