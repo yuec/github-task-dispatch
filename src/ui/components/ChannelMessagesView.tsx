@@ -658,7 +658,6 @@ export function ChannelMessagesView({
                   className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
                   onClick={onBack}
                   aria-label="返回看板"
-                  autoFocus
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                 </Button>

@@ -1964,6 +1964,10 @@ test('Issue #156: ChannelMessagesView converges 3-layer toolbar into 2 layers wi
       header
     )[0];
     assert.ok(backBtn && extBtn && refreshBtn && settingsBtn, 'All 4 header icon buttons must exist with aria-labels');
+    assert.ok(
+      !backBtn.props?.autoFocus,
+      'Back icon button inside TooltipTrigger must not set autoFocus (prevents tooltip popup on mount)'
+    );
 
     // Bot info moved into tooltip rather than standalone inline badge
     assert.ok(
@@ -1975,6 +1979,16 @@ test('Issue #156: ChannelMessagesView converges 3-layer toolbar into 2 layers wi
       header
     );
     assert.equal(headerBadges.length, 0, 'Header must not render standalone 由 Bot 发送 badge');
+    const tooltipContents = mounted.findAll(
+      (el) => el.props?.['data-stub-content'] === '1',
+      header
+    );
+    assert.ok(
+      tooltipContents.some((el) =>
+        mounted.textOf(el).includes('#ctrl-app-very-long-channel-name | 由 AlphaBot 发送 (Bot: B_156)')
+      ),
+      'Single-channel TooltipContent must include full channel name and Bot identity'
+    );
 
     mounted.clickElement(backBtn);
     assert.equal(backClicks, 1);
