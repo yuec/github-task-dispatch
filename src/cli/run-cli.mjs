@@ -1134,6 +1134,7 @@ export async function runCli(
         threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
         repo: explicitRepo,
         issueNumber: primaryIssue,
+        decisionRequest: Boolean(flags.decision || flags.approval),
         dryRun,
       });
 

@@ -660,7 +660,7 @@ export async function drainChannelInbox(
             provider,
             items: claimedRows,
             anchoredTask,
-            replyToMessageId: coalescedReplyToId || anchoredTask?.replyToMessageId || '',
+            replyToMessageId: anchoredTask?.replyToMessageId || coalescedReplyToId || '',
           });
 
     const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));

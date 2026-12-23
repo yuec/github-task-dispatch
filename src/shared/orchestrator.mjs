@@ -14,6 +14,7 @@ import {
   pollControlChannels,
   pushControlEscalationsForRepo,
   sendControlChannelMessage,
+  sendControlDecisionNotification,
 } from './channels/index.mjs';
 import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs';
 import {
@@ -991,6 +992,9 @@ async function emitControlDependencyAlert(
   let slackChannelId = '';
   let slackThreadId = '';
   let slackMessageId = '';
+  let splitApplied = false;
+  let originThreadId = '';
+  let splitNoticeMessageId = '';
   let controlDispatchStatus = '';
 
   if (
@@ -1030,38 +1034,67 @@ async function emitControlDependencyAlert(
     });
     if (claimedEsc) {
       try {
-        const sentRes = await sendControlChannelMessage(db, cfg, {
-          subscriptionId: controlSub.id,
+        let committedPrimary = false;
+        const sentRes = await sendControlDecisionNotification(db, cfg, {
+          subscription: controlSub,
           channelId: controlSub.humanChannel.channelId,
-          threadId: anchor?.thread_id || '',
+          anchor,
           repo,
-          ...(resolvedIssueNumber > 0
-            ? { issueNumber: resolvedIssueNumber, ...(anchorItem ? { item: anchorItem } : {}) }
-            : {}),
-          anchorInherited: Boolean(anchor?.inherited),
-          anchorOwnerNumber: anchor?.inheritedFromNumber || resolvedIssueNumber,
-          threadFromAnchor: Boolean(anchor?.thread_id),
-          source: 'escalation_push',
+          issueNumber: resolvedIssueNumber,
+          item: anchorItem,
+          stage: kind,
+          allowSplit: resolvedIssueNumber > 0,
           text: alertText,
+          nowMs,
           fetchFn,
           secretsPath,
-        });
-        slackStatus = 'sent';
-        slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
-        slackThreadId = String(
-          sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
-        ).trim();
-        slackMessageId = sentRes.messageId || '';
-        db.updateEscalationPushStatus(
-          escDedupKey,
-          'sent',
-          {
-            channelId: slackChannelId,
-            threadId: slackThreadId,
-            messageId: slackMessageId,
+          onPrimarySent: (primaryRes, meta) => {
+            committedPrimary = true;
+            slackStatus = 'sent';
+            slackChannelId = primaryRes.channelId || controlSub.humanChannel.channelId;
+            slackThreadId = String(
+              meta?.finalThreadId ||
+                primaryRes.anchoredThreadId ||
+                primaryRes.threadId ||
+                primaryRes.messageId ||
+                ''
+            ).trim();
+            slackMessageId = primaryRes.messageId || '';
+            splitApplied = Boolean(meta?.splitApplied);
+            originThreadId = String(meta?.originThreadId || '').trim();
+            db.updateEscalationPushStatus(
+              escDedupKey,
+              'sent',
+              {
+                channelId: slackChannelId,
+                threadId: slackThreadId,
+                messageId: slackMessageId,
+              },
+              nowMs
+            );
           },
-          nowMs
-        );
+        });
+        if (!committedPrimary) {
+          slackStatus = 'sent';
+          slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
+          slackThreadId = String(
+            sentRes.finalThreadId || sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
+          ).trim();
+          slackMessageId = sentRes.messageId || '';
+          splitApplied = Boolean(sentRes.splitApplied);
+          originThreadId = String(sentRes.originThreadId || '').trim();
+          db.updateEscalationPushStatus(
+            escDedupKey,
+            'sent',
+            {
+              channelId: slackChannelId,
+              threadId: slackThreadId,
+              messageId: slackMessageId,
+            },
+            nowMs
+          );
+        }
+        splitNoticeMessageId = String(sentRes.splitNoticeMessageId || '').trim();
       } catch (err) {
         slackStatus = 'failed';
         db.updateEscalationPushStatus(
@@ -1133,6 +1166,8 @@ async function emitControlDependencyAlert(
     ...(slackChannelId ? { channelId: slackChannelId } : {}),
     ...(slackThreadId ? { threadId: slackThreadId } : {}),
     ...(slackMessageId ? { messageId: slackMessageId } : {}),
+    ...(splitApplied ? { splitApplied: true, originThreadId } : {}),
+    ...(splitNoticeMessageId ? { splitNoticeMessageId } : {}),
     ...extra,
   };
 }

@@ -120,6 +120,62 @@ export function resolveTaskThreadAnchor(
 }
 
 /**
+ * List all tasks anchored to a specific (subscriptionId, provider, channelId, threadId) thread.
+ */
+export function listTasksAnchoredToThread(
+  db,
+  { subscriptionId = '', provider = '', providerId = '', channelId = '', threadId = '' } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanProvider = String(provider || providerId || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanThread = String(threadId || '').trim();
+  if (!db || !cleanSub || !cleanChannel || !cleanThread) {
+    return [];
+  }
+  if (typeof db.listTasksAnchoredToThread === 'function') {
+    return db.listTasksAnchoredToThread({
+      subscriptionId: cleanSub,
+      provider: cleanProvider,
+      channelId: cleanChannel,
+      threadId: cleanThread,
+    });
+  }
+  if (typeof db.listTaskChannelThreads === 'function') {
+    return db
+      .listTaskChannelThreads({ subscriptionId: cleanSub, limit: 500 })
+      .filter(
+        (row) =>
+          row &&
+          row.channel_id === cleanChannel &&
+          row.thread_id === cleanThread &&
+          (!cleanProvider || row.provider === cleanProvider)
+      );
+  }
+  return [];
+}
+
+/**
+ * Return true when 2 or more distinct task numbers share the same anchored thread.
+ */
+export function isSharedTaskThread(
+  db,
+  { subscriptionId = '', provider = '', providerId = '', channelId = '', threadId = '' } = {}
+) {
+  const rows = listTasksAnchoredToThread(db, {
+    subscriptionId,
+    provider,
+    providerId,
+    channelId,
+    threadId,
+  });
+  const distinctNumbers = new Set(
+    rows.map((r) => Number(r?.number || 0)).filter((n) => Number.isFinite(n) && n > 0)
+  );
+  return distinctNumbers.size >= 2;
+}
+
+/**
  * Look up the task item anchored to a given channel thread, if any.
  */
 export function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, channelId, threadId }) {

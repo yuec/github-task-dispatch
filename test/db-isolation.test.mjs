@@ -223,7 +223,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
   ]) {
     assert.ok(key in dbMod, `src/shared/db.mjs must export ${key}`);
   }
-  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 6);
+  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 7);
   assert.equal(dbMod.PANE_OWNER_TTL_MS, 90_000);
   assert.equal(dbMod.PANE_CLAIM_TTL_MS, 60_000);
 

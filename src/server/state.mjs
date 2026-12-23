@@ -85,55 +85,92 @@ function subscriptionStrictlyRequiresHumanGate(sub, task) {
   );
 }
 
-function resolveHumanGateEnteredAt(db, { task, repoSubs, subMap, anchoredSubId = '' }) {
-  if (typeof db?.listLabelEpochsForItem !== 'function' || repoSubs.length === 0) {
-    return 0;
-  }
-  const repoSubIds = repoSubs.map((s) => s.id).filter(Boolean);
-  if (repoSubIds.length === 0) return 0;
-
-  const rows = db.listLabelEpochsForItem(task.repo, task.number, {
-    subscriptionIds: repoSubIds,
-    ruleKeys: ['escalation:stage:human-gate', 'stage_rule'],
-  });
-  if (!Array.isArray(rows) || rows.length === 0) return 0;
-
-  const escRows = rows.filter((r) => r.rule_key === 'escalation:stage:human-gate');
-  const activeEsc = pickPreferredEpochRow(
-    escRows.filter((r) => Boolean(r.is_active)),
-    subMap,
-    anchoredSubId
-  );
-  if (activeEsc) {
-    const ts = Number(activeEsc.last_transition_at || 0);
-    return Number.isFinite(ts) && ts > 0 ? ts : 0;
-  }
-
+function resolveHumanGateEnteredAt(
+  db,
+  { task, repoSubs, subMap, anchoredSubId = '', anchoredThread = null }
+) {
+  let epochEnteredAt = 0;
+  let hasActiveEsc = false;
   let lastEscExitAt = 0;
-  for (const r of escRows) {
-    if (!r.is_active && Number(r.epoch || 0) > 0) {
-      const ts = Number(r.last_transition_at || 0);
-      if (Number.isFinite(ts) && ts > lastEscExitAt) {
-        lastEscExitAt = ts;
+
+  if (typeof db?.listLabelEpochsForItem === 'function' && repoSubs.length > 0) {
+    const repoSubIds = repoSubs.map((s) => s.id).filter(Boolean);
+    if (repoSubIds.length > 0) {
+      const rows = db.listLabelEpochsForItem(task.repo, task.number, {
+        subscriptionIds: repoSubIds,
+        ruleKeys: ['escalation:stage:human-gate', 'stage_rule'],
+      });
+      if (Array.isArray(rows) && rows.length > 0) {
+        const escRows = rows.filter((r) => r.rule_key === 'escalation:stage:human-gate');
+        const activeEsc = pickPreferredEpochRow(
+          escRows.filter((r) => Boolean(r.is_active)),
+          subMap,
+          anchoredSubId
+        );
+        if (activeEsc) {
+          hasActiveEsc = true;
+          const ts = Number(activeEsc.last_transition_at || 0);
+          epochEnteredAt = Number.isFinite(ts) && ts > 0 ? ts : 0;
+        } else {
+          for (const r of escRows) {
+            if (!r.is_active && Number(r.epoch || 0) > 0) {
+              const ts = Number(r.last_transition_at || 0);
+              if (Number.isFinite(ts) && ts > lastEscExitAt) {
+                lastEscExitAt = ts;
+              }
+            }
+          }
+          const activeStageRules = rows.filter((r) => {
+            if (r.rule_key !== 'stage_rule' || !r.is_active) return false;
+            const ts = Number(r.last_transition_at || 0);
+            if (!Number.isFinite(ts) || ts <= 0) return false;
+            if (lastEscExitAt > 0 && ts <= lastEscExitAt) return false;
+            const sub = subMap.get(r.subscription_id);
+            return subscriptionStrictlyRequiresHumanGate(sub, task);
+          });
+          const chosenStageRule = pickPreferredEpochRow(activeStageRules, subMap, anchoredSubId);
+          if (chosenStageRule) {
+            const ts = Number(chosenStageRule.last_transition_at || 0);
+            epochEnteredAt = Number.isFinite(ts) && ts > 0 ? ts : 0;
+          }
+        }
       }
     }
   }
 
-  const activeStageRules = rows.filter((r) => {
-    if (r.rule_key !== 'stage_rule' || !r.is_active) return false;
-    const ts = Number(r.last_transition_at || 0);
-    if (!Number.isFinite(ts) || ts <= 0) return false;
-    if (lastEscExitAt > 0 && ts <= lastEscExitAt) return false;
-    const sub = subMap.get(r.subscription_id);
-    return subscriptionStrictlyRequiresHumanGate(sub, task);
-  });
-  const chosenStageRule = pickPreferredEpochRow(activeStageRules, subMap, anchoredSubId);
-  if (chosenStageRule) {
-    const ts = Number(chosenStageRule.last_transition_at || 0);
-    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  const minRoundTs = !hasActiveEsc && lastEscExitAt > 0 ? lastEscExitAt : 0;
+  let threadBaselineAt = 0;
+  if (
+    anchoredThread &&
+    !anchoredThread.inherited &&
+    Number(anchoredThread.number) === Number(task.number)
+  ) {
+    const rawBaseline = Number(anchoredThread.decision_baseline_at || 0);
+    if (Number.isFinite(rawBaseline) && rawBaseline > 0 && rawBaseline > minRoundTs) {
+      threadBaselineAt = rawBaseline;
+    }
   }
 
-  return 0;
+  let channelDecisionAt = 0;
+  if (
+    anchoredThread?.thread_id &&
+    typeof db?.getLatestExplicitDecisionAtForThread === 'function'
+  ) {
+    const rawChannelDecision = db.getLatestExplicitDecisionAtForThread({
+      subscriptionId: anchoredThread.subscription_id,
+      provider: anchoredThread.provider,
+      channelId: anchoredThread.channel_id,
+      threadId: anchoredThread.thread_id,
+      targetIssueNumber: task.number,
+      afterMs: minRoundTs,
+      allowQuickRepliesAfterMs: epochEnteredAt > 0 ? epochEnteredAt : 0,
+    });
+    if (Number.isFinite(rawChannelDecision) && rawChannelDecision > 0) {
+      channelDecisionAt = rawChannelDecision;
+    }
+  }
+
+  return Math.max(epochEnteredAt, threadBaselineAt, channelDecisionAt);
 }
 
 function resolveTaskAnchoredHumanChannelThread(db, task, repoSubs) {
@@ -187,6 +224,7 @@ function attachHumanGateStateToTasks(db, cfg, tasks = []) {
       repoSubs,
       subMap,
       anchoredSubId,
+      anchoredThread,
     });
     const lastHumanReplyAt =
       anchoredThread?.thread_id && typeof db?.getLatestHumanReplyAtForThread === 'function'

@@ -322,6 +322,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
             ? normalizeQuickReplies(row.raw.quickReplies.map((opt) => safeChannelText(opt)))
             : [];
         const source = String(row.raw?.source || '').trim();
+        const originThreadId = String(row.raw?.originThreadId || '').trim();
 
         return {
           subscription_id: row.subscription_id,
@@ -347,6 +348,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           attachments,
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
           ...(source ? { source } : {}),
+          ...(originThreadId ? { originThreadId } : {}),
           ...(explicitIssueNum > 0 ? { issueNumber: explicitIssueNum } : {}),
           ...(explicitTargetNum > 0 ? { targetIssueNumber: explicitTargetNum } : {}),
           ...(replyToMessageId ? { replyToMessageId } : {}),
