@@ -183,43 +183,13 @@ export function BossDesk({
       <div className="flex min-w-0 items-center gap-2">
         <span aria-hidden="true" className="gtd-boss-portrait size-[38px] shrink-0" />
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <div className="flex min-w-0 items-center justify-between gap-1.5">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <span className="shrink-0 text-[12px] font-semibold">老板席</span>
-              {channelStatusButton}
-              {!topTodo && inbox.length > 0 && (
-                <Badge className="shrink-0" variant="info">
-                  {inbox.length} 队列中
-                </Badge>
-              )}
-            </div>
-
-            {(topTodo || channelMessagesButton) && (
-              <div className="flex shrink-0 items-center gap-1">
-                {topTodo && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        className={cn(
-                          'h-6 shrink-0 rounded-full px-2 text-[11px] font-semibold shadow-none',
-                          isUrgent
-                            ? 'border-destructive/35 bg-destructive/15 text-destructive hover:bg-destructive/20'
-                            : 'border-amber-500/35 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300'
-                        )}
-                        onClick={onOpenInbox}
-                      >
-                        待办 {todos.length}
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>打开老板待办收件箱查看全部 {todos.length} 项待办</TooltipContent>
-                  </Tooltip>
-                )}
-
-                {channelMessagesButton}
-              </div>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="shrink-0 text-[12px] font-semibold">老板席</span>
+            {channelStatusButton}
+            {!topTodo && inbox.length > 0 && (
+              <Badge className="shrink-0" variant="info">
+                {inbox.length} 队列中
+              </Badge>
             )}
           </div>
 
@@ -289,6 +259,34 @@ export function BossDesk({
             </Tooltip>
           )}
         </div>
+
+        {(topTodo || channelMessagesButton) && (
+          <div data-slot="boss-desk-actions" className="flex shrink-0 items-center gap-1">
+            {topTodo && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className={cn(
+                      'h-6 shrink-0 rounded-full px-2 text-[11px] font-semibold shadow-none',
+                      isUrgent
+                        ? 'border-destructive/35 bg-destructive/15 text-destructive hover:bg-destructive/20'
+                        : 'border-amber-500/35 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300'
+                    )}
+                    onClick={onOpenInbox}
+                  >
+                    待办 {todos.length}
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>打开老板待办收件箱查看全部 {todos.length} 项待办</TooltipContent>
+              </Tooltip>
+            )}
+
+            {channelMessagesButton}
+          </div>
+        )}
       </div>
     </div>
   );

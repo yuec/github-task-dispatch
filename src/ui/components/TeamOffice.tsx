@@ -438,8 +438,8 @@ function MemberDesk({
               data-motion={status === 'busy' || status === 'idle' ? `${portrait}-${status}` : undefined}
             />
             {avatar && (
-              <span className="absolute -right-0.5 bottom-0 z-[2] rounded-full bg-background ring-1 ring-background">
-                <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="size-4" />
+              <span className="absolute -right-0.5 bottom-0 z-[2] inline-flex h-4 w-4 shrink-0 aspect-square items-center justify-center overflow-hidden rounded-full bg-background ring-1 ring-background">
+                <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="h-4 w-4" />
               </span>
             )}
           </span>

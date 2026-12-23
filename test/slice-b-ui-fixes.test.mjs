@@ -1363,8 +1363,205 @@ test('P1-6(3) & P3-2: ActivityView wraps action buttons on narrow view, renders 
   }
 });
 
+test('Issue #178: office warm glow has no hard ring, BossDesk right actions vertically center across two rows, and Bot badge uses 1:1 h-4 w-4 circle', async () => {
+  const officeCss = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'office.css'), 'utf8');
+  const glowBlocks = officeCss.match(/(?:\[data-theme="dark"\]\s*)?\.gtd-office-here-glow\s*\{[^}]*\}/g) || [];
+  assert.equal(glowBlocks.length, 2, 'Expected light and dark .gtd-office-here-glow CSS blocks');
+  assert.equal(officeCss.includes('0 0 0 1.5px'), false, '.gtd-office-here-glow must NOT use 0 0 0 1.5px hard ring');
+  for (const block of glowBlocks) {
+    assert.ok(block.includes('radial-gradient('), 'Glow block must use soft radial-gradient');
+    assert.equal(block.includes('box-shadow'), false, 'Glow block must NOT use box-shadow');
+    assert.equal(/\bborder\s*:/.test(block), false, 'Glow block must NOT use border');
+  }
+  assert.ok(glowBlocks[0].includes('z-index: 0;'), 'Glow must stay on z-index: 0 under person');
+
+  const env = makeTempEnv('gtd-issue-178-');
+  try {
+    const ui = await loadSliceBUiHarness(env.dir);
+    const controlSub = {
+      id: 'sub:ctrl',
+      repo: 'acme/alpha',
+      role: 'control',
+      name: 'Control',
+      routeMode: 'bound',
+      conversationId: 'conv-ctrl',
+      enabled: true,
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-slack',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-repo',
+      },
+    };
+    const channelAccounts = [
+      {
+        id: 'acct-slack',
+        provider: 'slack',
+        label: 'Bot',
+        workspaceId: 'T1',
+        workspaceName: 'WS',
+        accountId: 'U1',
+        botId: 'B1',
+        accountName: 'bot',
+        scopes: [],
+        tokenMask: 'xoxb-***',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+    const baseBossProps = {
+      subscription: controlSub,
+      preview: {
+        repo: 'acme/alpha',
+        subscriptionId: 'sub:ctrl',
+        provider: 'slack',
+        accountId: 'acct-slack',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-repo',
+        sender: 'Alice',
+        isReply: false,
+        text: 'Check status update',
+        createdAtMs: Date.now() - 9 * 60_000,
+      },
+      inbox: [],
+      todos: [],
+      channelCursors: [],
+      channelRuntimeStatus: {},
+      channelAccounts,
+      onOpenChannel: () => {},
+      onOpenChannelSettings: () => {},
+      onOpenInbox: () => {},
+      onOpenTodo: () => {},
+    };
+
+    const assertBossLayout = (mounted, expectTodo) => {
+      const rootRow = mounted.findAll(
+        (el) =>
+          el.tag === 'div' &&
+          String(el.props?.className || '').includes('flex min-w-0 items-center gap-2')
+      )[0];
+      assert.ok(rootRow, 'BossDesk must render outer flex min-w-0 items-center gap-2 container');
+      const directChildren = (rootRow.children || []).filter((c) => c && typeof c === 'object' && c.tag);
+      assert.equal(directChildren.length, 3, 'Outer row must have portrait, two-row body, and right actions column');
+      assert.ok(String(directChildren[0].props?.className || '').includes('gtd-boss-portrait'));
+      assert.ok(String(directChildren[1].props?.className || '').includes('flex-col'));
+      assert.equal(directChildren[2].props?.['data-slot'], 'boss-desk-actions');
+      assert.ok(
+        String(directChildren[2].props?.className || '').includes('items-center'),
+        'Right actions column must use items-center'
+      );
+      const actionsInsideBody = mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'boss-desk-actions',
+        directChildren[1]
+      );
+      assert.equal(actionsInsideBody.length, 0, 'Right actions column must NOT be nested inside two-row body');
+      const msgBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.value === 'messages',
+        directChildren[2]
+      )[0];
+      assert.ok(msgBtn, 'MessageSquare button must reside inside boss-desk-actions');
+      const bodyText = mounted.textOf(directChildren[1]);
+      assert.equal(bodyText.includes('无待办'), false, 'BossDesk must not show 无待办');
+      assert.equal(bodyText.includes('全部对话'), false, 'BossDesk must not show 全部对话 text link');
+      assert.equal(bodyText.includes('项待我处理'), false, 'BossDesk must not show duplicate 项待我处理');
+      if (expectTodo) {
+        assert.ok(mounted.textOf(directChildren[2]).includes('待办 1'), 'Todo state must show 待办 1 in boss-desk-actions');
+        assert.ok(bodyText.includes('已等'), 'Todo state must keep elapsed duration in second row');
+      } else {
+        assert.equal(mounted.textOf(directChildren[2]).includes('待办'), false, 'No-todo state must not show 待办 button');
+        assert.ok(bodyText.includes('9m'), 'No-todo state must keep 9m timestamp in second row');
+      }
+    };
+
+    const bossNoTodo = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.BossDesk, props)),
+      baseBossProps
+    );
+    assertBossLayout(bossNoTodo, false);
+    bossNoTodo.unmount();
+
+    const bossWithTodo = ui.__mount(
+      (props) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.BossDesk, props)),
+      {
+        ...baseBossProps,
+        todos: [
+          {
+            id: 'todo:blocked:101',
+            category: 'blocked',
+            number: 101,
+            title: 'chore(db): 清理过期字段（需确认）',
+            sourceKinds: ['blocked'],
+            waitingSinceMs: Date.now() - 3 * 3600_000,
+          },
+        ],
+      }
+    );
+    assertBossLayout(bossWithTodo, true);
+    bossWithTodo.unmount();
+
+    const agentStates = ui.resolveRepoAgentStates({
+      repo: 'acme/alpha',
+      subscriptions: [controlSub],
+      tasks: [],
+    });
+    const officeMounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.TeamOffice, {
+            agents: agentStates,
+            blocked: new Set(),
+            subscriptions: new Map([[controlSub.id, controlSub]]),
+            channelAccountAvatars: { 'acct-slack': 'https://example.com/bot.png' },
+            expanded: true,
+            onToggle: () => {},
+            onInspect: () => {},
+            onQueue: () => {},
+            thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
+            conversationTitles: { 'conv-ctrl': 'Control Window' },
+            onOpenTeam: () => {},
+            onIdentify: () => {},
+            onSwitchRole: () => {},
+            onUnbind: () => {},
+            onOpenHumanChannel: () => {},
+            onOpenRoleDetail: () => {},
+            onOpenBindDialog: () => {},
+          })
+        ),
+      {}
+    );
+
+    const botImg = officeMounted.findAll(
+      (el) => el.tag === 'img' && el.props?.src === 'https://example.com/bot.png'
+    )[0];
+    assert.ok(botImg, 'TeamOffice Control station must render Bot avatar image');
+    const avatarInner = botImg.parent;
+    const avatarOuter = avatarInner?.parent;
+    const badgeWrap = avatarOuter?.parent;
+    const badgeWrapCls = String(badgeWrap?.props?.className || '');
+    const avatarOuterCls = String(avatarOuter?.props?.className || '');
+    const avatarInnerCls = String(avatarInner?.props?.className || '');
+    assert.ok(badgeWrapCls.includes('h-4') && badgeWrapCls.includes('w-4'), 'Bot badge wrapper must enforce h-4 w-4');
+    assert.ok(badgeWrapCls.includes('aspect-square') && badgeWrapCls.includes('overflow-hidden') && badgeWrapCls.includes('rounded-full'));
+    assert.ok(avatarOuterCls.includes('h-4') && avatarOuterCls.includes('w-4'), 'RoleAvatar outer must resolve to h-4 w-4');
+    assert.equal(avatarOuterCls.includes('h-6'), false, 'RoleAvatar outer must not retain conflicting h-6');
+    assert.equal(avatarOuterCls.includes('w-6'), false, 'RoleAvatar outer must not retain conflicting w-6');
+    assert.equal(avatarOuterCls.includes('size-4'), false, 'TeamOffice must pass h-4 w-4 instead of size-4');
+    assert.ok(avatarInnerCls.includes('h-full') && avatarInnerCls.includes('w-full'), 'RoleAvatar inner circle must fill h-full w-full');
+    assert.equal(avatarInnerCls.includes('h-6'), false, 'RoleAvatar inner circle must not hardcode h-6');
+    assert.equal(avatarInnerCls.includes('w-6'), false, 'RoleAvatar inner circle must not hardcode w-6');
+    officeMounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('Static hygiene: zero U+00B7 middle-dot in all Slice B files and test file', () => {
   const files = [
+    'src/ui/office.css',
+    'src/ui/components/RoleAvatar.tsx',
     'src/ui/components/BossDesk.tsx',
     'src/ui/components/TeamOffice.tsx',
     'src/ui/components/TeamOfficeMenu.tsx',
