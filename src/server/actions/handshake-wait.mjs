@@ -279,6 +279,10 @@ export function createHandshakeWaitCoordinator({
               }
             },
           });
+          if (settled && signalWatcher) {
+            signalWatcher.close();
+            signalWatcher = null;
+          }
         } catch (err) {
           finish(makeErrorPayload(err));
           return;
