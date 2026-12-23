@@ -1,0 +1,593 @@
+{
+  "src/server/actions/channel-accounts.mjs": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal",
+      "// non-fatal",
+      "// Catch missing_scope (e.g. users:read) or transient sync errors without crashing",
+      "// fallback below"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/actions/channel-slack.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Best-effort pre-patch; still return missing_credentials guide so user can paste xoxp-"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/actions/repo.mjs": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/channel-runtime.mjs": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal best-effort warmup",
+      "// non-fatal; daemon or message polling retries user sync",
+      "// non-fatal"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/managed-sidecar.mjs": {
+    "empty": 0,
+    "comments": [
+      "// A fresh plugin process can still start once the shared database opens.",
+      "// Best-effort cleanup during shutdown; lock TTL remains as fallback."
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/mcp-utils.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore malformed file URI",
+      "// ignore if host does not support roots",
+      "// non-fatal"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/server/sidecar-lifecycle.mjs": {
+    "empty": 0,
+    "comments": [
+      "// A concurrent shutdown can remove the lock before the signal is sent.",
+      "// The follow-up wait below reports whether the process actually exited.",
+      "// Process teardown remains best effort. A later plugin start retries cleanup."
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/adapters/slack/attachments.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cancel failure",
+      "// ignore cancel error",
+      "// ignore"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/adapters/slack/conversations.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Leave updatedThreadWatermarks[parentTs] unset so next poll retries this thread"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/adapters/slack/users.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Fall back to users.info",
+      "// Best-effort only",
+      "// ignore non-fatal DB cache write error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/attachment-cache.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore on filesystems without POSIX permissions",
+      "// ignore on filesystems without POSIX permissions",
+      "// non-fatal",
+      "// best-effort cleanup",
+      "// ignore vanished file",
+      "// ignore delete failure",
+      "// ignore non-empty or permission error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/avatar-cache.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore invalid URL and fall through to Photon path unwrap",
+      "// ignore prune error",
+      "// ignore prune error",
+      "// ignore on filesystems without POSIX permissions",
+      "// ignore cleanup error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/engine/anchoring.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cleanup error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/engine/assistant-state.mjs": {
+    "empty": 0,
+    "comments": [
+      "// best-effort ack reaction must never fail delivery",
+      "// non-fatal KV tracking",
+      "// best-effort reaction removal must never fail delivery",
+      "// best-effort reaction add must never fail delivery"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/engine/coordinator.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore hook error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/engine/inbound.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore heartbeat error",
+      "// ignore callback error",
+      "// Guard against DB writes failing if shutdown raced with post-exec cleanup"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/engine/notifications.mjs": {
+    "empty": 0,
+    "comments": [
+      "// permalink lookup is best-effort",
+      "// split notice is best-effort after 1:1 thread creation & dedup commit"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/secret-store.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cleanup failure",
+      "// ignore cleanup error",
+      "// ignore on filesystems without POSIX permissions"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/slack-factory/config-token.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore read error",
+      "// ignore unlock error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/slack-factory/manifest.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore unlock failure"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/slack-factory/oauth.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore close error",
+      "// ignore",
+      "// ignore IPv6 fallback error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/channels/slack-socket.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore status callback errors",
+      "// ignore close errors",
+      "// ignore close errors",
+      "// ignore",
+      "// ignore",
+      "// ignore send failure on closing socket",
+      "// ignore",
+      "// non-fatal; regular tick will still catch up",
+      "// non-fatal notification error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/config.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore if already removed"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/db.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore double-close"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/db/channels.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore rollback error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/db/coordination.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore rollback error",
+      "// ignore rollback error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/db/layer2-subscriptions.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore rollback error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/db/migrations.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Ignore when SharedArrayBuffer is unavailable",
+      "// ignore rollback failure after aborted statement",
+      "// ignore secondary read error; rethrow original SQLITE_BUSY error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/dispatcher.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Best-effort lease cleanup on failed dispatch",
+      "// desktop notify failure must not abort",
+      "// desktop notify failure must not abort"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/factory-init.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore on filesystems that don't support chmod"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/factory-protocol.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Ignore malformed lease tags"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/github-projects.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Alert callback failures must never abort sync/dispatch loops"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/github-sync.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore local parse errors non-fatally",
+      "// ignore remote probe failures non-fatally"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/hosts/adapters/codex-adapter.mjs": {
+    "empty": 0,
+    "comments": [
+      "// A missing thread or a transient read failure is not a reason to resubmit."
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/hosts/cli-runtime.mjs": {
+    "empty": 0,
+    "comments": [
+      "// fallback regex match for non-JSON CLI output"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/hosts/sidecar-launcher.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore temp cleanup failure",
+      "// ignore close error",
+      "// ignore reclaim lock cleanup error",
+      "// remove corrupted lock if owned"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/lease-claim.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Best-effort GitHub lease release during backoff",
+      "// Best-effort assignee cleanup",
+      "// Non-fatal: lease CAS ownership already won"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/operations/factory.mjs": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal",
+      "// non-fatal"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/operations/repos.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore invalid path"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/operations/session.mjs": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal",
+      "// non-fatal",
+      "// non-fatal",
+      "// ignore and fall back to env detection"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/orchestrator.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore local factory/config.json parse errors",
+      "// notify failure must not abort watchdog",
+      "// notify failure must not abort tick",
+      "// Channel warning failure must never block dispatch or polling",
+      "// notify failure must not abort tick",
+      "// desktop notify failure must not abort tick",
+      "// Non-fatal: retry on next tick"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/prompt-builder.mjs": {
+    "empty": 0,
+    "comments": [
+      "// Callers enforce fail-closed before dispatch; avoid throwing inside pure prompt formatter"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/shared/workspace.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore permission/read errors",
+      "// non-fatal",
+      "// non-fatal",
+      "// ignore",
+      "// ignore invalid paths",
+      "// ref does not contain factory/config.json",
+      "// fallback to GitHub API below"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/sidecar/daemon.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore heartbeat refresh failure",
+      "// ignore runtime status cleanup error",
+      "// ignore DB user cache failure",
+      "// non-fatal config avatar save failure",
+      "// ignore DB logging error during channel tick recovery",
+      "// ignore logging error",
+      "// ignore config reload errors during watch",
+      "// ignore wakeup recovery error",
+      "// ignore claim release cleanup errors during shutdown",
+      "// ignore shutdown cleanup errors",
+      "// ignore db close errors"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/components/channel/ChannelComposer.tsx": {
+    "empty": 0,
+    "comments": [
+      "// ignore transient polling error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/components/settings/RepoGeneralTab.tsx": {
+    "empty": 0,
+    "comments": [
+      "// ignore in headless test environments"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/components/slack/BotIdentityCard.tsx": {
+    "empty": 0,
+    "comments": [
+      "// ignore clipboard errors; copiedBotId stays false"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/components/slack/useSlackChannelController.ts": {
+    "empty": 0,
+    "comments": [
+      "// ignore transient polling error"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/hooks/useMcpSession.ts": {
+    "empty": 0,
+    "comments": [
+      "// Fallback to MCP host openLink",
+      "// Fallback to window.open",
+      "// Fallback to clipboard copy",
+      "// Clipboard unavailable",
+      "// Ignore malformed tool result"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/hooks/useRoleManager.ts": {
+    "empty": 0,
+    "comments": [
+      "// non-fatal autocomplete fetch failure",
+      "// non-fatal"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/hooks/useWindowHandshake.ts": {
+    "empty": 0,
+    "comments": [
+      "// Fall back to already fetched snapshot",
+      "// Fall back to already fetched snapshot",
+      "// ignore transient poll errors while handshake completes",
+      "// ignore transient poll errors while identify completes",
+      "// Fall through to sending a handshake message",
+      "// Not inside an active conversation pane",
+      "// Not inside an active conversation pane (e.g. New Conversation welcome screen)"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/hooks/useWorkspacePolling.ts": {
+    "empty": 0,
+    "comments": [
+      "// Keep the claim for the next heartbeat. The server reclaims stale claims safely.",
+      "// A transient heartbeat failure must not interrupt the board.",
+      "// Silently ignore transient background poll errors"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "src/ui/lib/utils.ts": {
+    "empty": 0,
+    "comments": [
+      "// Fall through to execCommand fallback"
+    ],
+    "reason": "Legacy best-effort cleanup or non-fatal fallback catch block"
+  },
+  "test/channel-thread-anchoring.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore close errors"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/codex-adapter.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cleanup errors",
+      "// ignore",
+      "// ignore",
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/control-channel-reliability.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/control-channel-socket.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/deepseek-harness-adapter.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cleanup errors",
+      "// ignore",
+      "// ignore",
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/ephemeral-session-cleanup.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/helpers/ui-harness.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore timer cleanup errors",
+      "// ignore timer cleanup errors",
+      "// ignore unmount errors during cleanup",
+      "// ignore temp dir cleanup errors"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/hosts-adapter.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/m1-backend-sidecar-cli-fixes.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/m2-channels-slack-fixes.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore close errors"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/opencode-adapter.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore cleanup errors",
+      "// ignore",
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/session-isolation.test.mjs": {
+    "empty": 3,
+    "comments": [],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/shared-bot-hardening.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/slack-experience-upgrade.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore close errors"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/slack-sidebar-parity.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore",
+      "// ignore"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  },
+  "test/slack-user-auth.test.mjs": {
+    "empty": 0,
+    "comments": [
+      "// ignore close error"
+    ],
+    "reason": "Legacy test teardown/cleanup catch block"
+  }
+}

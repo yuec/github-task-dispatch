@@ -1,0 +1,38 @@
+{
+  "newFileMaxLines": 800,
+  "ratchetThreshold": 1000,
+  "files": {
+    "src/shared/orchestrator.mjs": 3634,
+    "src/shared/db/channels.mjs": 1630,
+    "src/cli/run-cli.mjs": 1533,
+    "src/ui/lib/status.ts": 1518,
+    "src/shared/config.mjs": 1435,
+    "src/shared/factory-init.mjs": 1381,
+    "src/ui/components/RoleStationsView.tsx": 1366,
+    "src/ui/components/MarkdownContent.tsx": 1320,
+    "src/shared/github-projects.mjs": 1289,
+    "src/ui/components/channel/ChannelComposer.tsx": 1283,
+    "src/ui/components/RoleSettingsForm.tsx": 1267,
+    "src/shared/github-sync.mjs": 1255,
+    "src/ui/App.tsx": 1223,
+    "src/ui/components/ChannelMessagesView.tsx": 1148,
+    "src/ui/components/slack/useSlackChannelController.ts": 1101,
+    "src/sidecar/daemon.mjs": 1051,
+    "src/server/actions/channel-slack.mjs": 1048,
+    "src/shared/db/layer2-subscriptions.mjs": 1024
+  },
+  "grandfatheredUnder1000": {
+    "src/shared/agent-state.mjs": 1000,
+    "src/shared/channels/engine/notifications.mjs": 1000,
+    "src/server/actions/channel-accounts.mjs": 1000,
+    "src/shared/channels/engine/inbound.mjs": 1000,
+    "src/shared/factory-protocol.mjs": 1000,
+    "src/shared/channels/adapters/slack/conversations.mjs": 1000,
+    "src/shared/channels/slack-socket.mjs": 1000,
+    "src/shared/operations/session.mjs": 1000,
+    "src/ui/types.ts": 1000,
+    "src/ui/components/TaskSheet.tsx": 1000,
+    "src/shared/channels/engine/messaging.mjs": 1000,
+    "src/ui/components/IdentityBar.tsx": 1000
+  }
+}

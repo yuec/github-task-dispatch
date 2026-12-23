@@ -301,13 +301,29 @@ function renderControlPlaybook(repo, cliCommand) {
 1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
 2. 遵循顶部的 \`HUMAN OVERRIDE ALERT\`（若存在）以及 \`factory/advisories.md\` 中的工程约束。
 3. 针对不同阶段执行处置：
-   - \`stage:spec\`：补充清晰边界、验收标准与回归测试清单；按上述阈值决定直派 \`stage:work\`（\`track:fast\`）或先过 \`stage:plan\`；若存在前后置代码/契约依赖，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <N> --add-blocked-by <前置单号>\`）建立依赖边。
+   - \`stage:spec\`：
+     - **规格定稿 3 栏**（定稿前必须固化）：
+       1. **本质根因**：明确问题所属数据模型 / 契约 / 状态机层，而非表面补丁；
+       2. **明确拒绝的偷懒/兜底方案（Anti-Goals）**：列出明确禁止的双轨兼容壳、启发式猜词、临时兜底等；
+       3. **允许改动的热区文件与规模预算**：限定触达源码文件清单与改动规模预算；
+     - **强制停下问人（Must-Ask）检查清单**：命中以下任一条件时，**禁止脑补直接流转 \`stage:work\`**，必须发结构化选项卡片到 Control 渠道（或标记 \`stage:human-gate\`）等待人类拍板：
+       1. 存在 \`>= 2\` 种合理但用户感知/成本差异显著的产品行为分叉（如默认策略、消退时机、交互入口合并）；
+       2. 涉及数据模型/存储迁移、跨仓契约、MCP 工具面（5 工具红线）或生产依赖（3 依赖红线）变更；
+       3. 涉及鉴权、凭证、权限 scope、隐私边界或不可逆操作（删除/强推/覆盖宿主现网目录）；
+       4. 需求表述含模糊动词且影响验收结果（如「优化」「合理」「顺便」「适当」），无法写出可自动验证的正/反向用例；
+       5. 发现既有实现存在真实架构 debt，必须在「小补丁」与「拆模块根治」之间取舍；
+       6. 与既有 \`AGENTS.md\` / \`factory/advisories.md\` 红线冲突。
+     - 通过上述检查并补充清晰边界、验收标准与回归测试清单后，按上述阈值决定直派 \`stage:work\`（\`track:fast\`）或先过 \`stage:plan\`；若存在前后置代码/契约依赖，优先使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <N> --add-blocked-by <前置单号>\`）建立依赖边。
    - \`stage:blocked\`：定位阻塞原因；
      - 若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边；
      - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
      - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
    - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`。
    - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`。
+
+## 模板升级同步提醒
+
+- 老仓库本地 \`factory/playbooks/\` 为未跟踪文件，插件升级内置手册模板后不会自动覆盖既有本地副本，需由维护者按需重新同步本地 \`factory/playbooks/\`（严禁在业务 PR 内修改或提交未跟踪 \`factory/\` 目录）。
 `;
 }
 
@@ -418,6 +434,12 @@ function renderJudgePlaybook(repo) {
    - 无未解释的跳测/降级断言，未引入敏感信息或调试残留
    - CI 或本地复验日志真实可追溯（不采信未复测的口头声称）
    - **评论家审查（Critic）**：检查是否引入多余的用户点击步骤、同屏多路径困惑、重复造轮子的 UI 原语或无收益的工程复杂度，高摩擦问题直接计入阻断打回项
+   - **反偷懒 & 反膨胀硬清单**（命中以下任一情况，即使 CI 全绿也直接贴 \`rc:code\` 或 \`rc:spec\` 打回）：
+     - 保留了未获 Spec 授权的双入口 / 双路径 / 兼容转发壳；
+     - 用正则猜文本/启发式猜测替代一等结构化字段；
+     - 引入静默吞错（仅注释空 \`catch\`、\`fallback\` 掩盖故障）或无依据的防御性代码；
+     - Diff 规模明显超出根因所需（如未拆分导致超阈值大文件净膨胀且无说明）；
+     - 擅自弱化/跳过断言以凑绿灯。
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
    - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
    - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
