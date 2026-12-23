@@ -544,16 +544,6 @@
     ],
     "reason": "Legacy test teardown/cleanup catch block"
   },
-  "test/opencode-adapter.test.mjs": {
-    "empty": 0,
-    "comments": [
-      "// ignore cleanup errors",
-      "// ignore",
-      "// ignore",
-      "// ignore"
-    ],
-    "reason": "Legacy test teardown/cleanup catch block"
-  },
   "test/session-isolation.test.mjs": {
     "empty": 3,
     "comments": [],

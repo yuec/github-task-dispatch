@@ -14,7 +14,7 @@ import {
   classifyDeliveryResult,
   refreshHostDeliveries,
 } from '../src/shared/host-delivery.mjs';
-import { codexAdapter, antigravityAdapter, validateHostAdapterContract } from '../src/shared/hosts/index.mjs';
+import { codexAdapter, antigravityAdapter, registerHostAdapter, validateHostAdapterContract } from '../src/shared/hosts/index.mjs';
 import { mockCodex } from './helpers/codex-stdio.mjs';
 
 function setup(t, mode) {
@@ -199,50 +199,44 @@ test('generic delivery classification contract protects unconfirmed results/erro
   assert.equal(quotaErr.outcome, DELIVERY_OUTCOMES.REJECTED);
   assert.equal(quotaErr.allowModelFallback, true);
 
-  // 2. End-to-end with OpenCode host where POST /prompt times out (no deliveryId) through channel-engine
+  // 2. End-to-end with a cli-session host returning unconfirmed (no deliveryId) through channel-engine
+  let cliCalls = 0;
+  registerHostAdapter({
+    ...antigravityAdapter,
+    id: 'test-ch-unconfirmed',
+    name: 'Test Channel Unconfirmed Host',
+    sendMessage: async () => {
+      cliCalls++;
+      return { status: 'unconfirmed', detail: 'Host CLI timed out / killed (SIGTERM)' };
+    },
+  });
   const prevHost = process.env.GTD_HOST_ID;
-  const prevOcUrl = process.env.OPENCODE_SERVER_URL;
-  const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
-  process.env.GTD_HOST_ID = 'opencode';
-  process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
-  process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
+  process.env.GTD_HOST_ID = 'test-ch-unconfirmed';
   t.after(() => {
     if (prevHost === undefined) delete process.env.GTD_HOST_ID;
     else process.env.GTD_HOST_ID = prevHost;
-    if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
-    else process.env.OPENCODE_SERVER_URL = prevOcUrl;
-    if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
-    else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
   });
 
   const db = new DispatchDb(':memory:');
   t.after(() => db.close());
   const subscription = {
-    id: 'sub-oc-ch', repo: 'acme/app', unit: 'Control', role: 'control', enabled: true,
-    routeMode: 'per-role', conversationId: 'ses_oc_ctrl_1', cooldownSec: 0,
-    model: 'openai/gpt-5.4', fallbackModels: ['openai/gpt-5.4-mini'],
+    id: 'sub-ch-unconfirmed', repo: 'acme/app', unit: 'Control', role: 'control', enabled: true,
+    routeMode: 'per-role', conversationId: 'ses_ch_ctrl_1', cooldownSec: 0,
+    model: 'pro', fallbackModels: ['flash'],
     humanChannel: { enabled: true, provider: 'slack', channelId: 'channel-test' },
   };
   const cfg = { dispatchEnabled: true, notifyDesktop: false, subscriptions: [subscription] };
   const row = db.enqueueChannelInbox({
-    eventKey: 'ch:oc-timeout-1', subscriptionId: subscription.id, provider: 'slack',
+    eventKey: 'ch:unconfirmed-timeout-1', subscriptionId: subscription.id, provider: 'slack',
     channelId: 'channel-test', messageId: 'm1', prompt: 'prompt m1',
     textPreview: 'message m1', matchedReason: 'mention',
   }).row;
 
-  let cliCalls = 0;
   const drainRes = await drainChannelInbox(db, cfg, {
     fetchFn: async () => { throw new Error('Unexpected network call'); },
-    execFn: async (_bin, args) => {
-      cliCalls++;
-      if (args.includes('/api/session/ses_oc_ctrl_1/prompt')) {
-        throw Object.assign(new Error('Host CLI timed out / killed (SIGTERM)'), { killed: true, signal: 'SIGTERM' });
-      }
-      return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
-    },
   });
 
-  assert.equal(cliCalls, 2); // /model + timed-out /prompt, NO fallbackModels retry
+  assert.equal(cliCalls, 1); // single sendMessage attempt, NO fallbackModels retry
   assert.equal(drainRes.failedCount, 1);
   assert.equal(drainRes.retriedCount, 0);
   assert.equal(drainRes.lastDispatchResult.status, 'unconfirmed');

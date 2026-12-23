@@ -11,8 +11,10 @@ import {
   parseNewConversationId,
 } from '../src/shared/dispatcher.mjs';
 import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
+import { antigravityAdapter, registerHostAdapter } from '../src/shared/hosts/index.mjs';
 import { processDueRetries } from '../src/shared/orchestrator.mjs';
 import { buildDispatchPrompt } from '../src/shared/prompt-builder.mjs';
+import { mockCodex } from './helpers/codex-stdio.mjs';
 
 function createTempDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-disp-test-'));
@@ -236,12 +238,11 @@ test('ephemeral route creates new conversation via agentapi new-conversation and
   }
 });
 
-test('executeDispatchTarget passes repoPath and projectId to antigravityAdapter and opencodeAdapter in ephemeral mode', async () => {
+test('executeDispatchTarget passes repoPath and projectId to antigravityAdapter and codexAdapter in ephemeral mode', async (t) => {
   const { db, cleanup } = createTempDb();
   const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-dispatch-repo-'));
   const prevHost = process.env.GTD_HOST_ID;
-  const prevOcUrl = process.env.OPENCODE_SERVER_URL;
-  const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
+  const prevCodexBin = process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
   try {
     const cfg = normalizeConfig({
       dispatchEnabled: true,
@@ -294,12 +295,11 @@ test('executeDispatchTarget passes repoPath and projectId to antigravityAdapter 
     assert.equal(agyCalls[0].opts.cwd, repoDir);
     assert.equal(agyCalls[0].opts.env.ANTIGRAVITY_PROJECT_ID, 'proj-acme-116');
 
-    // 2. OpenCode ephemeral dispatch forwards repoPath -> sessionPayload.location.directory
-    process.env.GTD_HOST_ID = 'opencode';
-    process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
-    process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
-    const ocCalls = [];
-    const ocRes = await executeDispatchTarget(db, cfg, {
+    // 2. Codex ephemeral dispatch forwards repoPath -> thread/start cwd
+    const codexCli = mockCodex(t, { mode: 'sync' });
+    process.env.GTD_HOST_ID = 'codex';
+    process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = codexCli.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
+    const cxRes = await executeDispatchTarget(db, cfg, {
       subscription: sub,
       target: {
         status: 'ready',
@@ -311,28 +311,17 @@ test('executeDispatchTarget passes repoPath and projectId to antigravityAdapter 
         model: 'inherit',
       },
       item,
-      eventKey: 'ephem:contract:oc',
-      execFn: async (bin, args) => {
-        ocCalls.push({ bin, args });
-        if (args.includes('/api/session')) {
-          return { stdout: JSON.stringify({ data: { id: 'ses_oc_contract_116' } }), stderr: '' };
-        }
-        return { stdout: JSON.stringify({ data: { id: 'msg_116' } }), stderr: '' };
-      },
+      eventKey: 'ephem:contract:codex',
     });
-    assert.equal(ocRes.status, 'sent');
-    assert.equal(ocCalls.length, 2);
-    const createDataIdx = ocCalls[0].args.indexOf('--data');
-    assert.ok(createDataIdx >= 0);
-    const createPayload = JSON.parse(ocCalls[0].args[createDataIdx + 1]);
-    assert.deepEqual(createPayload.location, { directory: repoDir });
+    assert.equal(cxRes.status, 'sent');
+    const threadStart = codexCli.requests('thread/start');
+    assert.equal(threadStart.length, 1);
+    assert.equal(threadStart[0].params.cwd, repoDir);
   } finally {
     if (prevHost === undefined) delete process.env.GTD_HOST_ID;
     else process.env.GTD_HOST_ID = prevHost;
-    if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
-    else process.env.OPENCODE_SERVER_URL = prevOcUrl;
-    if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
-    else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
+    if (prevCodexBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
+    else process.env.GITHUB_TASK_DISPATCH_CODEX_BIN = prevCodexBin;
     fs.rmSync(repoDir, { recursive: true, force: true });
     cleanup();
   }
@@ -516,13 +505,21 @@ test('dispatcher persists unconfirmed without fallbackModels or retry when adapt
     assert.equal(db.listActiveOccupancy().length, 0);
 
     // Case 3: Adapter directly returns status='unconfirmed' (without throwing and without deliveryId)
-    const prevHost = process.env.GTD_HOST_ID;
-    const prevOcUrl = process.env.OPENCODE_SERVER_URL;
-    const prevOcBin = process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
-    process.env.GTD_HOST_ID = 'opencode';
-    process.env.OPENCODE_SERVER_URL = 'http://127.0.0.1:4096';
-    process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = '/bin/opencode-cli';
     let directReturnPromptCalls = 0;
+    registerHostAdapter({
+      ...antigravityAdapter,
+      id: 'test-direct-unconfirmed',
+      name: 'Test Direct Unconfirmed Host',
+      sendMessage: async () => {
+        directReturnPromptCalls++;
+        return {
+          status: 'unconfirmed',
+          detail: 'HTTP 500 Internal Server Error: backend unavailable',
+        };
+      },
+    });
+    const prevHost = process.env.GTD_HOST_ID;
+    process.env.GTD_HOST_ID = 'test-direct-unconfirmed';
     try {
       const directRes = await executeDispatchTarget(db, cfg, {
         subscription: sub,
@@ -533,20 +530,11 @@ test('dispatcher persists unconfirmed without fallbackModels or retry when adapt
           unit: 'Worker-A',
           memberId: 'worker-a',
           conversationId: 'ses_direct_unconfirmed_1',
-          model: 'openai/p1',
-          fallbackModels: ['openai/p2'],
+          model: 'pro',
+          fallbackModels: ['flash'],
         },
         item,
         eventKey: 'rule:sub:worker:acme/app#164:direct-return',
-        execFn: async (_bin, args) => {
-          if (args.some((a) => String(a).endsWith('/prompt'))) {
-            directReturnPromptCalls++;
-            throw Object.assign(new Error('HTTP 500 Internal Server Error: backend unavailable'), {
-              stderr: 'HTTP 500 Internal Server Error: backend unavailable',
-            });
-          }
-          return { stdout: JSON.stringify({ data: { ok: true } }), stderr: '' };
-        },
       });
       assert.equal(directReturnPromptCalls, 1);
       assert.equal(directRes.dispatched, false);
@@ -557,10 +545,6 @@ test('dispatcher persists unconfirmed without fallbackModels or retry when adapt
     } finally {
       if (prevHost === undefined) delete process.env.GTD_HOST_ID;
       else process.env.GTD_HOST_ID = prevHost;
-      if (prevOcUrl === undefined) delete process.env.OPENCODE_SERVER_URL;
-      else process.env.OPENCODE_SERVER_URL = prevOcUrl;
-      if (prevOcBin === undefined) delete process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN;
-      else process.env.GITHUB_TASK_DISPATCH_OPENCODE_BIN = prevOcBin;
     }
   } finally {
     cleanup();

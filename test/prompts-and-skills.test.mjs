@@ -559,7 +559,9 @@ test('plugin splits into 5 valid scenario skills and rules/AGENTS.md covers all 
   assert.equal(rulesContent.includes('$GTD channel list --repo <owner/repo>'), true);
   assert.equal(rulesContent.includes('.gemini/config/plugins/github-task-dispatch'), false);
   assert.equal(rulesContent.includes('canonical rules are session-scoped'), true);
-  for (const host of ['codex', 'deepseek-harness', 'opencode']) {
+  assert.doesNotMatch(rulesContent, /opencode/i);
+  assert.equal(fs.existsSync(path.join(ROOT, 'adapters', 'opencode')), false);
+  for (const host of ['codex', 'deepseek-harness']) {
     const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'adapters', host, 'adapter.json'), 'utf8'));
     assert.equal(manifest.includeItems.includes('rules'), true, `${host} must bundle canonical Agent Rules`);
   }
