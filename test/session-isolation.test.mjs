@@ -599,7 +599,9 @@ export { RepoSwitcher } from '@/components/RepoSwitcher';
 export { SessionGateView } from '@/components/SessionGateView';
 export { TasksView } from '@/components/TasksView';
 export {
-  HANDSHAKE_WAIT_TIMEOUT_MS,
+  HANDSHAKE_SLOW_HINT_MS,
+  HANDSHAKE_SLOW_HINT_TEXT,
+  HANDSHAKE_WAIT_WINDOW_MS,
   buildIdentifyHandshakePrompt,
   buildBindHandshakePrompt,
 } from '@/hooks/useWindowHandshake';
@@ -1048,47 +1050,77 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
       return { isError: false };
     };
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
-      if (name === 'ui_get_state') {
+      const buildIdentifyPhaseState = (reqNonce = '') => {
         if (pollPhase === 'initial' || pollPhase === 'historical_poll' || pollPhase === 'foreign_nonce_poll') {
-          return toolJson(
-            makeBaseAppState({
-              config: { repos, subscriptions: [subA, subBReady] },
-              currentConversationId: '',
-              sessionRepo: '',
-              conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win' },
-              identifiedSession:
-                pollPhase === 'foreign_nonce_poll'
-                  ? {
-                      nonce: 'pane_other_999',
-                      conversationId: 'conv-other',
-                      repo: 'acme/repo-a',
-                      localPath: '/tmp/a',
-                      identifiedAt: Date.now() + 100,
-                    }
-                  : null,
-              identifiedWindow: {
-                conversationId: 'conv-other',
-                identifiedAt: Date.now() + 100,
-              },
-            })
-          );
-        }
-        return toolJson(
-          makeBaseAppState({
+          return makeBaseAppState({
             config: { repos, subscriptions: [subA, subBReady] },
-            currentConversationId: 'conv-b-new',
-            sessionRepo: 'acme/repo-b',
-            workspaceContext: { localPath: '/tmp/b', repo: 'acme/repo-b', hasFactoryConfig: false, factoryConfigPath: '' },
-            conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win', 'conv-b-new': 'My B Chat' },
-            identifiedSession: {
-              nonce: capturedNonce || args?.identifyNonce || '',
-              conversationId: 'conv-b-new',
-              repo: 'acme/repo-b',
-              localPath: '/tmp/b',
-              identifiedAt: Date.now(),
+            currentConversationId: '',
+            sessionRepo: '',
+            conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win' },
+            identifiedSession:
+              pollPhase === 'foreign_nonce_poll'
+                ? {
+                    nonce: 'pane_other_999',
+                    conversationId: 'conv-other',
+                    repo: 'acme/repo-a',
+                    localPath: '/tmp/a',
+                    identifiedAt: Date.now() + 100,
+                  }
+                : null,
+            identifiedWindow: {
+              conversationId: 'conv-other',
+              identifiedAt: Date.now() + 100,
             },
-          })
-        );
+          });
+        }
+        return makeBaseAppState({
+          config: { repos, subscriptions: [subA, subBReady] },
+          currentConversationId: 'conv-b-new',
+          sessionRepo: 'acme/repo-b',
+          workspaceContext: { localPath: '/tmp/b', repo: 'acme/repo-b', hasFactoryConfig: false, factoryConfigPath: '' },
+          conversationTitles: { 'conv-other': 'Other Session', 'conv-b-ctrl': 'B Control Win', 'conv-b-new': 'My B Chat' },
+          identifiedSession: {
+            nonce: capturedNonce || reqNonce || '',
+            conversationId: 'conv-b-new',
+            repo: 'acme/repo-b',
+            localPath: '/tmp/b',
+            identifiedAt: Date.now(),
+          },
+        });
+      };
+
+      if (name === 'ui_get_state') {
+        return toolJson(buildIdentifyPhaseState(args?.identifyNonce || ''));
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        const phaseState = buildIdentifyPhaseState(args?.params?.nonce || args?.identifyNonce || '');
+        if (pollPhase === 'matched_b') {
+          return toolJson({
+            matched: true,
+            timedOut: false,
+            cancelled: false,
+            action: 'identify',
+            conversationId: 'conv-b-new',
+            state: phaseState,
+          });
+        }
+        if (pollPhase === 'foreign_nonce_poll') {
+          return toolJson({
+            matched: true,
+            timedOut: false,
+            cancelled: false,
+            action: 'identify',
+            conversationId: 'conv-other',
+            state: phaseState,
+          });
+        }
+        return toolJson({
+          matched: false,
+          timedOut: true,
+          cancelled: false,
+          action: 'identify',
+          state: phaseState,
+        });
       }
       return toolJson({});
     };
@@ -1136,21 +1168,21 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
     assert.equal(identifyPrompt.includes('ANTIGRAVITY_CONVERSATION_ID'), false);
     assert.ok(capturedNonce.startsWith('pane_'));
 
-    // First poll returns historical identifiedWindow (before startedAt) -> must remain on gate!
+    // First long-poll window returns historical identifiedWindow (before startedAt) -> must remain on gate!
     pollPhase = 'historical_poll';
-    await new Promise((r) => setTimeout(r, 1300));
+    await new Promise((r) => setTimeout(r, 120));
     auxMounted.settle();
     assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore historical identifiedWindow from other session');
 
-    // Second poll returns a concurrent foreign nonce handshake -> must ALSO remain on gate!
+    // Second long-poll window returns a concurrent foreign nonce handshake -> must ALSO remain on gate!
     pollPhase = 'foreign_nonce_poll';
-    await new Promise((r) => setTimeout(r, 2100));
+    await new Promise((r) => setTimeout(r, 120));
     auxMounted.settle();
     assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore concurrent identifiedWindow with foreign nonce');
 
-    // Next poll returns matching nonce for conv-b-new -> unlocks ONLY acme/repo-b!
+    // Next long-poll window returns matching nonce for conv-b-new -> unlocks ONLY acme/repo-b!
     pollPhase = 'matched_b';
-    await new Promise((r) => setTimeout(r, 2100));
+    await new Promise((r) => setTimeout(r, 120));
     auxMounted.settle();
 
     const lockedText = auxMounted.textOf();
@@ -1669,30 +1701,40 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
       return { isError: false };
     };
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
-      if (name === 'ui_get_state') {
+      const buildReidentifyState = (reqNonce = '') => {
         if (reidentifyPhase) {
-          return toolJson(
-            makeBaseAppState({
-              config: { repos, subscriptions: [subA, subB] },
-              currentConversationId: 'conv-b',
-              sessionRepo: 'acme/repo-b',
-              identifiedSession: {
-                nonce: args?.identifyNonce || '',
-                conversationId: 'conv-b',
-                repo: 'acme/repo-b',
-                identifiedAt: Date.now(),
-              },
-            })
-          );
-        }
-        return toolJson(
-          makeBaseAppState({
+          return makeBaseAppState({
             config: { repos, subscriptions: [subA, subB] },
-            currentConversationId: 'conv-a',
-            sessionRepo: 'acme/repo-a',
-            initialFocus: { repo: 'acme/repo-a', subscriptionId: subA.id },
-          })
-        );
+            currentConversationId: 'conv-b',
+            sessionRepo: 'acme/repo-b',
+            identifiedSession: {
+              nonce: reqNonce,
+              conversationId: 'conv-b',
+              repo: 'acme/repo-b',
+              identifiedAt: Date.now(),
+            },
+          });
+        }
+        return makeBaseAppState({
+          config: { repos, subscriptions: [subA, subB] },
+          currentConversationId: 'conv-a',
+          sessionRepo: 'acme/repo-a',
+          initialFocus: { repo: 'acme/repo-a', subscriptionId: subA.id },
+        });
+      };
+      if (name === 'ui_get_state') {
+        return toolJson(buildReidentifyState(args?.identifyNonce || ''));
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        const reqNonce = args?.params?.nonce || args?.identifyNonce || '';
+        return toolJson({
+          matched: reidentifyPhase,
+          timedOut: !reidentifyPhase,
+          cancelled: false,
+          action: 'identify',
+          conversationId: reidentifyPhase ? 'conv-b' : '',
+          state: buildReidentifyState(reqNonce),
+        });
       }
       if (name === 'ui_action' && args?.action === 'ui_unbind_conversation_repo') {
         unbindCalls += 1;
@@ -1749,9 +1791,9 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     )[0];
     assert.ok(reIdBtn);
     appMounted.clickElement(reIdBtn);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 20));
     appMounted.settle();
-    await new Promise((r) => setTimeout(r, 1400));
+    await new Promise((r) => setTimeout(r, 60));
     appMounted.settle();
     assert.ok(appMounted.textOf().includes('acme/repo-b'));
     assert.equal(appMounted.textOf().includes('Control-A'), false, 'Old repo detail sheet must not leak into acme/repo-b');
@@ -1771,28 +1813,39 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
       return { isError: false };
     };
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
-      if (name === 'ui_get_state') {
+      const buildBindSyncState = (convIdOverride = '') => {
         const boundSub = { ...unboundSubA, conversationId: 'conv-bound-win' };
-        return toolJson(
-          makeBaseAppState({
-            config: {
-              repos: [repos[0]],
-              subscriptions: [bindCompleted ? boundSub : unboundSubA],
-            },
-            currentConversationId: args?.conversationId || '',
-            sessionRepo: 'acme/repo-a',
-            initialFocus: { repo: 'acme/repo-a' },
-            conversationTitles: { 'conv-bound-win': 'Bound Control Window' },
-            lastBindEvent: bindCompleted
-              ? {
-                  subscriptionId: unboundSubA.id,
-                  memberId: '',
-                  conversationId: 'conv-bound-win',
-                  boundAt: Date.now() + 10,
-                }
-              : null,
-          })
-        );
+        return makeBaseAppState({
+          config: {
+            repos: [repos[0]],
+            subscriptions: [bindCompleted ? boundSub : unboundSubA],
+          },
+          currentConversationId: convIdOverride,
+          sessionRepo: 'acme/repo-a',
+          initialFocus: { repo: 'acme/repo-a' },
+          conversationTitles: { 'conv-bound-win': 'Bound Control Window' },
+          lastBindEvent: bindCompleted
+            ? {
+                subscriptionId: unboundSubA.id,
+                memberId: '',
+                conversationId: 'conv-bound-win',
+                boundAt: Date.now() + 10,
+              }
+            : null,
+        });
+      };
+      if (name === 'ui_get_state') {
+        return toolJson(buildBindSyncState(args?.conversationId || ''));
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        return toolJson({
+          matched: bindCompleted,
+          timedOut: !bindCompleted,
+          cancelled: false,
+          action: 'bind',
+          conversationId: bindCompleted ? 'conv-bound-win' : '',
+          state: buildBindSyncState(args?.conversationId || ''),
+        });
       }
       return toolJson({});
     };
@@ -1815,9 +1868,9 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     )[0];
     assert.ok(bindStepBtn);
     bindSyncMounted.clickElement(bindStepBtn);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 20));
     bindSyncMounted.settle();
-    await new Promise((r) => setTimeout(r, 1400));
+    await new Promise((r) => setTimeout(r, 60));
     bindSyncMounted.settle();
     assert.equal(
       bindSyncMounted.textOf().includes('尚未识别本窗口'),
@@ -2394,7 +2447,7 @@ test('Session isolation 10: cross-host window_handshake MCP tool and initialize 
   }
 });
 
-test('Session isolation 11: slow-model 180s handshake timeout, post-timeout background recovery poll, retry short-circuit, and recheck button', async () => {
+test('Session isolation 11: event-driven long-poll handshake waits without 180s hard timeout, shows 30s gentle hint, handles cancel/disconnect retry, and completes bind', async () => {
   const env = makeTempEnv('gtd-slow-handshake-');
   const prevWin = globalThis.window;
   const prevDoc = globalThis.document;
@@ -2448,15 +2501,10 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
     timeouts.delete(id);
   };
 
-  const runHandshakeTimers = async () => {
+  const fireSlowHintTimers = async () => {
     for (const [id, entry] of Array.from(timeouts.entries())) {
-      if (entry.ms === 1200) {
+      if (entry.ms === 30_000) {
         timeouts.delete(id);
-        await entry.fn();
-      }
-    }
-    for (const entry of Array.from(intervals.values())) {
-      if (entry.ms === 2000) {
         await entry.fn();
       }
     }
@@ -2480,7 +2528,10 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
 
   try {
     const ui = await loadUiHarness(env.dir);
-    assert.equal(ui.HANDSHAKE_WAIT_TIMEOUT_MS, 180_000);
+    assert.equal(ui.HANDSHAKE_WAIT_TIMEOUT_MS, undefined, 'Legacy 180s hard timeout constant must be removed');
+    assert.equal(ui.HANDSHAKE_SLOW_HINT_MS, 30_000);
+    assert.equal(ui.HANDSHAKE_WAIT_WINDOW_MS, 20_000);
+    assert.equal(ui.HANDSHAKE_SLOW_HINT_TEXT, '当前模型耗时较长，完成后将自动刷新进入');
 
     const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
     const repos = [
@@ -2497,10 +2548,12 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
 
     const flushMicrotasks = () => new Promise((r) => prevSetTimeout(r, 15));
 
-    // --- 1. 180s timeout threshold + background recovery poll (paused when document.hidden) ---
+    // --- 1. Long-poll identify wait: no 2s interval, 30s gentle hint, waits past 180s, resolves via ui_wait_handshake ---
     let sentMessages = [];
     let persistedNonces = new Map();
     let stateGetCalls = [];
+    let waitCalls = [];
+    let pendingWaitResolver = null;
 
     ui.__mockAppControl.hostCapabilities = { message: {} };
     ui.__mockAppControl.hostContext = undefined;
@@ -2540,6 +2593,12 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
           })
         );
       }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          pendingWaitResolver = resolve;
+        });
+      }
       return toolJson({});
     };
 
@@ -2557,58 +2616,94 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
     await flushMicrotasks();
     mounted1.settle();
 
-    // Before first handshake: single primary button only (no 重新检查状态 yet)
     assert.ok(mounted1.textOf().includes('识别当前对话'));
-    assert.equal(mounted1.textOf().includes('重新检查状态'), false);
-
     const idBtn1 = mounted1.findAll(
       (el) => el.tag === 'button' && mounted1.textOf(el).includes('识别当前对话')
     )[0];
     mounted1.clickElement(idBtn1);
     await flushMicrotasks();
     mounted1.settle();
+
     assert.equal(sentMessages.length, 1);
-    const nonceMatch1 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m);
-    assert.ok(nonceMatch1);
-    const nonce1 = nonceMatch1[1];
-    assert.ok(mounted1.textOf().includes('正在识别当前对话'));
+    const nonce1 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
+    assert.equal(waitCalls.length, 1, 'Must immediately open ui_wait_handshake long-poll');
+    assert.equal(waitCalls[0].action, 'identify');
+    assert.equal(waitCalls[0].nonce, nonce1);
+    assert.equal(waitCalls[0].waitTimeoutMs, 20_000);
+    assert.equal(
+      Array.from(intervals.values()).some((entry) => entry.ms === 2000),
+      false,
+      'Must NOT register 2000ms short-poll interval during identifyWait'
+    );
 
-    // At 60s (> legacy 45s, < 180s): must STILL be identifying, NOT timed out
-    virtualNow += 60_000;
-    await runHandshakeTimers();
-    mounted1.settle();
-    assert.ok(mounted1.textOf().includes('正在识别当前对话'));
-    assert.equal(mounted1.textOf().includes('识别本窗口超时'), false);
-
-    // At 180s: times out, preserves nonce1, shows 重新检查状态 secondary button
-    virtualNow += 120_000;
-    await runHandshakeTimers();
-    mounted1.settle();
-    assert.ok(mounted1.textOf().includes('识别本窗口超时'));
-    assert.ok(mounted1.textOf().includes('识别当前对话'));
-    assert.ok(mounted1.textOf().includes('重新检查状态'));
-
-    // Background 4s recovery poll pauses while document.hidden === true
-    const callsBeforeHidden = stateGetCalls.length;
-    fakeDocument.hidden = true;
-    await runRecoveryPolls();
-    mounted1.settle();
-    assert.equal(stateGetCalls.length, callsBeforeHidden, 'Background recovery poll must pause when document.hidden is true');
-
-    // Late model completion writes nonce1 into DB; visible background poll auto-unlocks with 0 extra clicks
-    fakeDocument.hidden = false;
-    persistedNonces.set(nonce1, 'conv-late-1');
-    await runRecoveryPolls();
+    // First 20s long-poll window expires naturally -> re-hangs ui_wait_handshake cleanly
+    virtualNow += 20_000;
+    pendingWaitResolver(
+      toolJson({
+        matched: false,
+        timedOut: true,
+        cancelled: false,
+        action: 'identify',
+        state: makeBaseAppState({
+          config: { repos, subscriptions: [subA] },
+          currentConversationId: '',
+          sessionRepo: '',
+        }),
+      })
+    );
     await flushMicrotasks();
     mounted1.settle();
-    assert.ok(mounted1.textOf().includes('acme/repo-a'), 'Background recovery poll must auto-unlock workspace');
+    assert.equal(waitCalls.length, 2, 'Must re-hang ui_wait_handshake after timedOut window');
+    assert.ok(mounted1.textOf().includes('正在识别当前对话'));
+    assert.equal(mounted1.textOf().includes(ui.HANDSHAKE_SLOW_HINT_TEXT), false);
+
+    // At 30s: smooth transition to gentle hint without interrupting wait, destroying nonce, or showing error box
+    virtualNow += 10_000;
+    await fireSlowHintTimers();
+    mounted1.settle();
+    assert.ok(mounted1.textOf().includes('正在识别当前对话'));
+    assert.ok(mounted1.textOf().includes(ui.HANDSHAKE_SLOW_HINT_TEXT));
+    assert.equal(mounted1.textOf().includes('识别本窗口超时'), false);
+    assert.equal(mounted1.findAll((el) => el.props?.role === 'alert').length, 0);
+
+    // Even at 240s (> legacy 180s): still waiting cleanly; signal resolves ui_wait_handshake -> unlocks immediately
+    virtualNow += 210_000;
+    persistedNonces.set(nonce1, 'conv-late-longpoll');
+    pendingWaitResolver(
+      toolJson({
+        matched: true,
+        timedOut: false,
+        cancelled: false,
+        action: 'identify',
+        conversationId: 'conv-late-longpoll',
+        state: makeBaseAppState({
+          config: { repos, subscriptions: [subA] },
+          currentConversationId: 'conv-late-longpoll',
+          sessionRepo: 'acme/repo-a',
+          conversationTitles: { 'conv-late-longpoll': 'Slow Model Chat' },
+          identifiedSession: {
+            nonce: nonce1,
+            conversationId: 'conv-late-longpoll',
+            repo: 'acme/repo-a',
+            localPath: '/tmp/a',
+            identifiedAt: virtualNow,
+          },
+        }),
+      })
+    );
+    await flushMicrotasks();
+    mounted1.settle();
+    assert.ok(mounted1.textOf().includes('acme/repo-a'), 'Long-poll match must auto-enter repo workspace');
     assert.equal(mounted1.textOf().includes('未关联当前对话'), false);
-    assert.equal(sentMessages.length, 1, 'Auto-recovery must not send extra chat messages');
+    assert.equal(sentMessages.length, 1);
     mounted1.unmount();
 
-    // --- 2. Click retry (识别当前对话) after timeout short-circuits when nonce is already persisted ---
+    // --- 2. Manual cancel preserves nonce + background recovery / recheck / retry short-circuit ---
     sentMessages = [];
     persistedNonces = new Map();
+    waitCalls = [];
+    pendingWaitResolver = null;
+
     const mounted2 = track(
       ui.__mount(
         () =>
@@ -2629,29 +2724,67 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
     mounted2.clickElement(idBtn2);
     await flushMicrotasks();
     mounted2.settle();
-    assert.equal(sentMessages.length, 1);
     const nonce2 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
 
-    virtualNow += 180_000;
-    await runHandshakeTimers();
+    const cancelBtn2 = mounted2.findAll(
+      (el) => el.tag === 'button' && mounted2.textOf(el).trim() === '取消'
+    )[0];
+    assert.ok(cancelBtn2);
+    mounted2.clickElement(cancelBtn2);
+    await flushMicrotasks();
     mounted2.settle();
     assert.ok(mounted2.textOf().includes('重新检查状态'));
 
-    // Server records nonce2 right before user clicks retry
-    persistedNonces.set(nonce2, 'conv-late-retry');
-    const retryBtn2 = mounted2.findAll(
-      (el) => el.tag === 'button' && mounted2.textOf(el).includes('识别当前对话')
-    )[0];
-    mounted2.clickElement(retryBtn2);
+    // Background 4s recovery poll pauses while document.hidden === true, unlocks when visible
+    const callsBeforeHidden = stateGetCalls.length;
+    fakeDocument.hidden = true;
+    await runRecoveryPolls();
+    assert.equal(stateGetCalls.length, callsBeforeHidden, 'Background recovery poll must pause when hidden');
+    fakeDocument.hidden = false;
+    persistedNonces.set(nonce2, 'conv-cancel-recover');
+    await runRecoveryPolls();
     await flushMicrotasks();
     mounted2.settle();
-    assert.equal(sentMessages.length, 1, 'Retry must short-circuit with zero sendMessage when nonce is persisted');
     assert.ok(mounted2.textOf().includes('acme/repo-a'));
     mounted2.unmount();
 
-    // --- 3. Click 重新检查状态 (recheckIdentifyWindow) queries state without sending chat message ---
+    // --- 3. Real MCP disconnect/error stops wait, prompts retry, preserves nonce for recheck & retry short-circuit ---
     sentMessages = [];
     persistedNonces = new Map();
+    let rejectWaitCall = null;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        const nonce = String(args?.identifyNonce || '');
+        const convId = persistedNonces.get(nonce) || String(args?.conversationId || '');
+        if (convId) {
+          return toolJson(
+            makeBaseAppState({
+              config: { repos, subscriptions: [subA] },
+              currentConversationId: convId,
+              sessionRepo: 'acme/repo-a',
+              conversationTitles: { [convId]: 'Recovered Chat' },
+              identifiedSession: nonce
+                ? { nonce, conversationId: convId, repo: 'acme/repo-a', identifiedAt: virtualNow }
+                : null,
+            })
+          );
+        }
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: '',
+            sessionRepo: '',
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        return new Promise((_resolve, reject) => {
+          rejectWaitCall = reject;
+        });
+      }
+      return toolJson({});
+    };
+
     const mounted3 = track(
       ui.__mount(
         () =>
@@ -2674,69 +2807,36 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
     mounted3.settle();
     const nonce3 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
 
-    virtualNow += 180_000;
-    await runHandshakeTimers();
-    mounted3.settle();
-
-    const recheckBtnMiss = mounted3.findAll(
-      (el) => el.tag === 'button' && mounted3.textOf(el).includes('重新检查状态')
-    )[0];
-    assert.ok(recheckBtnMiss);
-    mounted3.clickElement(recheckBtnMiss);
+    rejectWaitCall(new Error('MCP transport closed'));
     await flushMicrotasks();
     mounted3.settle();
-    assert.equal(sentMessages.length, 1, 'Recheck must never send chat message');
+    assert.ok(mounted3.textOf().includes('识别等待中断'));
+    assert.ok(mounted3.textOf().includes('重新检查状态'));
+
+    const recheckMissBtn = mounted3.findAll(
+      (el) => el.tag === 'button' && mounted3.textOf(el).includes('重新检查状态')
+    )[0];
+    mounted3.clickElement(recheckMissBtn);
+    await flushMicrotasks();
+    mounted3.settle();
     assert.ok(mounted3.textOf().includes('尚未检测到识别结果'));
-    assert.ok(mounted3.textOf().includes('未关联当前对话'));
 
     persistedNonces.set(nonce3, 'conv-recheck-ok');
-    const recheckBtnHit = mounted3.findAll(
-      (el) => el.tag === 'button' && mounted3.textOf(el).includes('重新检查状态')
+    const retryBtn3 = mounted3.findAll(
+      (el) => el.tag === 'button' && mounted3.textOf(el).includes('识别当前对话')
     )[0];
-    mounted3.clickElement(recheckBtnHit);
+    mounted3.clickElement(retryBtn3);
     await flushMicrotasks();
     mounted3.settle();
-    assert.equal(sentMessages.length, 1, 'Recheck hit must never send chat message');
+    assert.equal(sentMessages.length, 1, 'Retry must short-circuit without extra sendMessage when nonce is persisted');
     assert.ok(mounted3.textOf().includes('acme/repo-a'));
     mounted3.unmount();
 
-    // --- 4. bindingWait also honors 180s timeout threshold (active at 60s, times out at 180s) ---
+    // --- 4. bindingWait uses ui_wait_handshake (no 2s interval), shows 30s gentle hint, completes past 180s ---
     sentMessages = [];
-    ui.__mockAppControl.toolHandler = async ({ name }) => {
-      if (name === 'ui_get_state') {
-        return toolJson(
-          makeBaseAppState({
-            config: { repos, subscriptions: [subA] },
-            currentConversationId: 'conv-bind-slow',
-            sessionRepo: 'acme/repo-a',
-            conversationTitles: { 'conv-bind-slow': 'Slow Bind Chat' },
-          })
-        );
-      }
-      return toolJson({});
-    };
-    const mounted4 = track(
-      ui.__mount(
-        () =>
-          ui.createElement(
-            ui.ToastProvider,
-            null,
-            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
-          ),
-        {}
-      )
-    );
-    await flushMicrotasks();
-    mounted4.settle();
-    const bindBtn = mounted4.findAll(
-      (el) => el.tag === 'button' && mounted4.textOf(el).includes('绑定本窗口')
-    )[0];
-    assert.ok(bindBtn);
-    // Force handshake path by clearing currentConversationId check? No: thisWindow.convId is set so bind directly;
-    // test bindingWait via unidentified window in NextStepCard when sessionRepo is set by workspaceContext:
-    mounted4.unmount();
-
-    ui.__mockAppControl.toolHandler = async ({ name }) => {
+    waitCalls = [];
+    pendingWaitResolver = null;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
       if (name === 'ui_get_state') {
         return toolJson(
           makeBaseAppState({
@@ -2751,6 +2851,12 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
             },
           })
         );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          pendingWaitResolver = resolve;
+        });
       }
       return toolJson({});
     };
@@ -2775,17 +2881,255 @@ test('Session isolation 11: slow-model 180s handshake timeout, post-timeout back
     await flushMicrotasks();
     mounted5.settle();
     assert.equal(sentMessages.length, 1);
+    assert.equal(waitCalls.length, 1);
+    assert.equal(waitCalls[0].action, 'bind');
+    assert.equal(waitCalls[0].subscriptionId, subA.id);
+    assert.equal(
+      Array.from(intervals.values()).some((entry) => entry.ms === 2000),
+      false,
+      'Must NOT register 2000ms short-poll interval during bindingWait'
+    );
 
-    virtualNow += 60_000;
-    await runHandshakeTimers();
+    virtualNow += 30_000;
+    await fireSlowHintTimers();
     mounted5.settle();
-    assert.equal(mounted5.textOf().includes('等待绑定超时'), false, 'bindingWait must NOT time out at 60s');
+    assert.ok(mounted5.textOf().includes(ui.HANDSHAKE_SLOW_HINT_TEXT));
+    assert.equal(mounted5.textOf().includes('等待绑定超时'), false);
 
-    virtualNow += 120_000;
-    await runHandshakeTimers();
+    virtualNow += 180_000;
+    pendingWaitResolver(
+      toolJson({
+        matched: true,
+        timedOut: false,
+        cancelled: false,
+        action: 'bind',
+        conversationId: 'conv-bind-longpoll',
+        state: makeBaseAppState({
+          config: { repos, subscriptions: [{ ...subA, conversationId: 'conv-bind-longpoll' }] },
+          currentConversationId: 'conv-bind-longpoll',
+          sessionRepo: 'acme/repo-a',
+          conversationTitles: { 'conv-bind-longpoll': 'Bound Slow Chat' },
+          lastBindEvent: {
+            subscriptionId: subA.id,
+            memberId: '',
+            conversationId: 'conv-bind-longpoll',
+            boundAt: virtualNow,
+          },
+        }),
+      })
+    );
+    await flushMicrotasks();
     mounted5.settle();
-    assert.ok(mounted5.textOf().includes('等待绑定超时'), 'bindingWait must time out at 180s');
+    assert.ok(mounted5.textOf().includes('窗口绑定成功'));
+    assert.equal(mounted5.textOf().includes('等待绑定超时'), false);
     mounted5.unmount();
+
+    // --- 5. Superseded identifyWait clears wait state, shows gentle toast, and resumes recovery polling ---
+    sentMessages = [];
+    persistedNonces = new Map();
+    waitCalls = [];
+    pendingWaitResolver = null;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        stateGetCalls.push(args || {});
+        const nonce = String(args?.identifyNonce || '');
+        const convId = persistedNonces.get(nonce) || String(args?.conversationId || '');
+        if (convId) {
+          return toolJson(
+            makeBaseAppState({
+              config: { repos, subscriptions: [subA] },
+              currentConversationId: convId,
+              sessionRepo: 'acme/repo-a',
+              conversationTitles: { [convId]: 'Superseded Recovered Chat' },
+              identifiedSession: nonce
+                ? { nonce, conversationId: convId, repo: 'acme/repo-a', identifiedAt: virtualNow }
+                : null,
+            })
+          );
+        }
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: '',
+            sessionRepo: '',
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          pendingWaitResolver = resolve;
+        });
+      }
+      return toolJson({});
+    };
+
+    const mounted6 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    mounted6.settle();
+
+    const idBtn6 = mounted6.findAll(
+      (el) => el.tag === 'button' && mounted6.textOf(el).includes('识别当前对话')
+    )[0];
+    mounted6.clickElement(idBtn6);
+    await flushMicrotasks();
+    mounted6.settle();
+    const nonce6 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
+    assert.ok(mounted6.textOf().includes('正在识别当前对话'));
+
+    pendingWaitResolver(
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'identify',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted6.settle();
+
+    assert.ok(mounted6.textOf().includes('识别等待已由新请求接管'));
+    assert.equal(mounted6.textOf().includes('正在识别当前对话'), false);
+    assert.ok(mounted6.textOf().includes('重新检查状态'));
+    assert.equal(mounted6.findAll((el) => el.props?.role === 'alert').length, 0);
+
+    persistedNonces.set(nonce6, 'conv-superseded-recover');
+    await runRecoveryPolls();
+    await flushMicrotasks();
+    mounted6.settle();
+    assert.ok(mounted6.textOf().includes('acme/repo-a'));
+    mounted6.unmount();
+
+    // --- 6. Single-window identify -> bind clears identifyWait; external superseded bindingWait clears wait & resumes live poll ---
+    sentMessages = [];
+    waitCalls = [];
+    const waitResolvers = [];
+    let pollStateCalls = 0;
+    let boundConvInServer = '';
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        pollStateCalls += 1;
+        return toolJson(
+          makeBaseAppState({
+            config: {
+              repos,
+              subscriptions: [boundConvInServer ? { ...subA, conversationId: boundConvInServer } : subA],
+            },
+            currentConversationId: '',
+            sessionRepo: 'acme/repo-a',
+            workspaceContext: {
+              localPath: '/tmp/a',
+              repo: 'acme/repo-a',
+              hasFactoryConfig: false,
+              factoryConfigPath: '',
+            },
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          waitResolvers.push(resolve);
+        });
+      }
+      return toolJson({});
+    };
+
+    const mounted7 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+
+    // Start identify from IdentityBar
+    const identityIdentifyBtn = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('识别本窗口')
+    )[0];
+    assert.ok(identityIdentifyBtn);
+    mounted7.clickElement(identityIdentifyBtn);
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.equal(waitCalls.length, 1);
+    assert.equal(waitCalls[0].action, 'identify');
+    assert.ok(mounted7.textOf().includes('识别中...'));
+
+    // Switch to bind in the same window via NextStepCard -> must clear identifyWait and open bind wait
+    const bindBtn7 = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('绑定本窗口')
+    )[0];
+    assert.ok(bindBtn7);
+    mounted7.clickElement(bindBtn7);
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.equal(waitCalls.length, 2);
+    assert.equal(waitCalls[1].action, 'bind');
+    assert.equal(mounted7.textOf().includes('识别中...'), false);
+    assert.ok(mounted7.textOf().includes('绑定中'));
+
+    // Late superseded response for the cleaned-up identify effect must be ignored (must NOT clear active bind wait)
+    waitResolvers[0](
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'identify',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.ok(mounted7.textOf().includes('绑定中'));
+    assert.equal(mounted7.textOf().includes('识别等待已由新请求接管'), false);
+
+    // External window supersedes the active bindingWait -> clears bindingWait, unlocks IdentityBar, and resumes live poll
+    waitResolvers[1](
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'bind',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+
+    assert.ok(mounted7.textOf().includes('绑定等待已由新请求接管'));
+    assert.equal(mounted7.textOf().includes('绑定中'), false);
+    const reenabledIdentifyBtn = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('识别本窗口')
+    )[0];
+    assert.ok(reenabledIdentifyBtn && !reenabledIdentifyBtn.props?.disabled);
+
+    const pollsBefore = pollStateCalls;
+    boundConvInServer = 'conv-after-superseded';
+    await runRecoveryPolls();
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.ok(pollStateCalls > pollsBefore, 'shouldLivePoll must resume after superseded wait clears');
+    mounted7.unmount();
   } finally {
     for (const m of mounts) {
       try { m.unmount(); } catch {}

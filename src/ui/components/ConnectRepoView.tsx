@@ -314,3 +314,77 @@ export function ConnectRepoView({
     </div>
   );
 }
+
+interface ConnectRepoFooterProps {
+  convTitle: string;
+  changingRepo: boolean;
+  activeRepo: string;
+  identifying: boolean;
+  identifySlow: boolean;
+  onReturnToRepo: () => void;
+  onReidentify: () => void;
+  onCancelIdentify: () => void;
+}
+
+export function ConnectRepoFooter({
+  convTitle,
+  changingRepo,
+  activeRepo,
+  identifying,
+  identifySlow,
+  onReturnToRepo,
+  onReidentify,
+  onCancelIdentify,
+}: ConnectRepoFooterProps) {
+  return (
+    <footer className="flex shrink-0 flex-col gap-1 border-t border-border bg-muted/25 px-3 py-2 text-[11px]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-muted-foreground">当前对话: {convTitle}</span>
+        <div className="flex shrink-0 items-center gap-1">
+          {changingRepo && activeRepo && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={onReturnToRepo}
+              className="shrink-0"
+            >
+              返回 {activeRepo}
+            </Button>
+          )}
+          {identifying ? (
+            <>
+              <Button type="button" size="xs" variant="ghost" disabled className="shrink-0">
+                识别中...
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={onCancelIdentify}
+                className="shrink-0"
+              >
+                取消
+              </Button>
+            </>
+          ) : (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={onReidentify}
+              className="shrink-0"
+            >
+              重新识别
+            </Button>
+          )}
+        </div>
+      </div>
+      {identifying && identifySlow && (
+        <p className="min-w-0 truncate text-[10px] text-muted-foreground">
+          当前模型耗时较长，完成后将自动刷新进入
+        </p>
+      )}
+    </footer>
+  );
+}

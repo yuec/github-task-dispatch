@@ -10,6 +10,7 @@ import {
   withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { emitHandshakeSignal } from '../../shared/handshake-events.mjs';
 import { applyRepoPreset } from '../../shared/factory-init.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { listRepoLabels } from '../../shared/github-sync.mjs';
@@ -21,8 +22,10 @@ import {
 } from '../../shared/operations.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
+import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
 
 export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntime }) {
+  const handshakeWaitCoordinator = createHandshakeWaitCoordinator({ stateRuntime });
   registerUiAction(
     'ui_apply_preset',
     {
@@ -300,6 +303,14 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
         }
       }
+      emitHandshakeSignal({
+        db,
+        kind: 'bind',
+        action: 'bind',
+        subscriptionId: res.subscription.id,
+        memberId: res.member?.memberId || '',
+        conversationId: convId,
+      });
       if (
         saved.dispatchEnabled === true &&
         res.subscription.role === 'control' &&
@@ -319,5 +330,24 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         }),
       });
     }
+  );
+
+  registerUiAction(
+    'ui_wait_handshake',
+    {
+      title: 'UI Wait Handshake',
+      description: 'App-only event-driven long-poll waiter for window identify and bind handshakes.',
+      inputSchema: {
+        action: z.enum(['identify', 'bind']),
+        nonce: z.string().optional(),
+        subscriptionId: z.string().optional(),
+        memberId: z.string().optional(),
+        prevConvId: z.string().optional(),
+        startedAt: z.number().optional(),
+        waitTimeoutMs: z.number().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    (args, extra) => handshakeWaitCoordinator.waitForHandshake(args, extra)
   );
 }

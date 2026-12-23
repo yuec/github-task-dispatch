@@ -147,11 +147,13 @@ function startMcpStdioClient({ serverPath, dataDir, extraEnv = {} }) {
   let stdoutBuf = '';
   let stderrBuf = '';
   const pending = new Map();
+  child.stderr.setEncoding('utf8');
   child.stderr.on('data', (chunk) => {
-    stderrBuf += chunk.toString('utf8');
+    stderrBuf += chunk;
   });
+  child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
-    stdoutBuf += chunk.toString('utf8');
+    stdoutBuf += chunk;
     let nl;
     while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
       const line = stdoutBuf.slice(0, nl).trim();

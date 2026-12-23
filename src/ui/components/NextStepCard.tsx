@@ -17,6 +17,7 @@ interface NextStepCardProps {
   subscriptions: SubscriptionConfig[];
   dispatchEnabled: boolean;
   bindingWait: BindingWaitState | null;
+  bindingSlow?: boolean;
   thisWindowHasRole: boolean;
   busy?: boolean;
   onBindRole: (sub: SubscriptionConfig) => void;
@@ -28,6 +29,7 @@ export function NextStepCard({
   subscriptions,
   dispatchEnabled,
   bindingWait,
+  bindingSlow = false,
   thisWindowHasRole,
   busy = false,
   onBindRole,
@@ -57,7 +59,9 @@ export function NextStepCard({
       <div className="flex min-w-0 flex-1 items-center gap-1.5">
         <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
         <span className="min-w-0 truncate">
-          还差 {action.remainingCount} 步：为 {action.label} 绑定窗口
+          {action.isBinding && bindingSlow
+            ? '当前模型耗时较长，完成后将自动刷新进入'
+            : `还差 ${action.remainingCount} 步：为 ${action.label} 绑定窗口`}
         </span>
       </div>
 

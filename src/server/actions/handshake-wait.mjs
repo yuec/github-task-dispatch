@@ -1,0 +1,316 @@
+import { loadConfig, normalizeConversationId } from '../../shared/config.mjs';
+import { getSharedDb } from '../../shared/db.mjs';
+import { watchHandshakeSignals } from '../../shared/handshake-events.mjs';
+import { getIdentifyNonceResult, normalizeIdentifyNonce } from '../../shared/operations/session.mjs';
+import { jsonToolResponse } from '../mcp-utils.mjs';
+
+export const DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS = 20_000;
+export const MAX_HANDSHAKE_WAIT_TIMEOUT_MS = 25_000;
+
+const registeredCoordinators = new Set();
+
+/**
+ * Clamp requested long-poll window duration to `[0, MAX_HANDSHAKE_WAIT_TIMEOUT_MS]`.
+ */
+export function resolveHandshakeWaitTimeoutMs(rawTimeout) {
+  if (rawTimeout === undefined || rawTimeout === null || !Number.isFinite(Number(rawTimeout))) {
+    return DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS;
+  }
+  return Math.max(0, Math.min(MAX_HANDSHAKE_WAIT_TIMEOUT_MS, Math.floor(Number(rawTimeout))));
+}
+
+/**
+ * Cancel all active handshake wait coordinators (used during MCP server shutdown).
+ */
+export function cancelAllActiveHandshakeWaits(reason = 'shutdown') {
+  for (const coordinator of registeredCoordinators) {
+    coordinator.cancelActiveWait(reason);
+  }
+}
+
+/**
+ * Create a single-active event-driven long-poll coordinator for `ui_wait_handshake`.
+ */
+export function createHandshakeWaitCoordinator({
+  stateRuntime,
+  getDb = getSharedDb,
+  getConfig = loadConfig,
+  watchSignalsFn = watchHandshakeSignals,
+} = {}) {
+  let activeWait = null;
+
+  const coordinator = {
+    hasActiveWait: () => Boolean(activeWait),
+    cancelActiveWait: (reason = 'cancelled') => {
+      if (activeWait) {
+        activeWait.cancel(reason);
+      }
+    },
+    async waitForHandshake(args = {}, extra = null) {
+      const action = args?.action === 'bind' ? 'bind' : 'identify';
+      const cleanNonce = normalizeIdentifyNonce(args?.nonce || '');
+      const stateNonce = cleanNonce || normalizeIdentifyNonce(extra?._gtdIdentifyNonce || '');
+      const subscriptionId = String(args?.subscriptionId || '').trim();
+      const memberId = String(args?.memberId || '').trim();
+      const prevConvId = normalizeConversationId(args?.prevConvId || '');
+      const startedAt = Number.isFinite(Number(args?.startedAt)) ? Number(args.startedAt) : 0;
+      const waitTimeoutMs = resolveHandshakeWaitTimeoutMs(args?.waitTimeoutMs);
+
+      if (action === 'identify' && !cleanNonce) {
+        throw new Error('nonce is required when action="identify"');
+      }
+      if (action === 'bind' && !subscriptionId) {
+        throw new Error('subscriptionId is required when action="bind"');
+      }
+
+      if (extra?.signal?.aborted) {
+        return jsonToolResponse({
+          matched: false,
+          timedOut: false,
+          cancelled: true,
+          reason: 'aborted',
+          action,
+          state: null,
+        });
+      }
+
+      // Enforce single active wait: cancel any previous in-flight waiter before starting a new one.
+      if (activeWait) {
+        activeWait.cancel('superseded');
+      }
+
+      const db = getDb();
+
+      const checkMatchSync = () => {
+        if (action === 'identify') {
+          const identifiedSession = getIdentifyNonceResult(db, cleanNonce);
+          const matchedConvId = normalizeConversationId(identifiedSession?.conversationId || '');
+          if (!matchedConvId) return null;
+          return {
+            action: 'identify',
+            conversationId: matchedConvId,
+            identifiedSession,
+            cfg: getConfig(),
+          };
+        }
+
+        const cfg = getConfig();
+        const lastBindEvent = db.getKv('last_bind_event', null);
+        const targetSub = (cfg.subscriptions || []).find((s) => s.id === subscriptionId);
+        const currentConvId = memberId
+          ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)?.conversationId || ''
+          : targetSub?.conversationId || '';
+        const matchedBindEvent = Boolean(
+          lastBindEvent &&
+            lastBindEvent.subscriptionId === subscriptionId &&
+            (lastBindEvent.memberId || '') === memberId &&
+            Number(lastBindEvent.boundAt || 0) >= startedAt &&
+            Boolean(lastBindEvent.conversationId)
+        );
+        if (!((currentConvId && currentConvId !== prevConvId) || matchedBindEvent)) {
+          return null;
+        }
+        const finalId = normalizeConversationId(
+          currentConvId || lastBindEvent?.conversationId || ''
+        );
+        return {
+          action: 'bind',
+          conversationId: finalId,
+          lastBindEvent,
+          cfg,
+        };
+      };
+
+      const buildMatchedPayload = async (match) => {
+        const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+        if (match.action === 'identify') {
+          const state = await stateRuntime.buildStateForCall(db, match.cfg, extra, {
+            currentConversationId: match.conversationId,
+            identifyNonce: cleanNonce,
+            identifiedSession: match.identifiedSession,
+            conversationTitles,
+          });
+          return {
+            matched: true,
+            timedOut: false,
+            cancelled: false,
+            action: 'identify',
+            conversationId: match.conversationId,
+            identifiedSession: match.identifiedSession,
+            state,
+          };
+        }
+
+        const callerConvId = stateRuntime.extractCallConversationId(extra);
+        const stateConvId = callerConvId || match.conversationId;
+        const state = await stateRuntime.buildStateForCall(db, match.cfg, extra, {
+          ...(stateConvId ? { currentConversationId: stateConvId } : {}),
+          ...(stateNonce ? { identifyNonce: stateNonce } : {}),
+          conversationTitles,
+        });
+        return {
+          matched: true,
+          timedOut: false,
+          cancelled: false,
+          action: 'bind',
+          conversationId: match.conversationId,
+          lastBindEvent: match.lastBindEvent,
+          state,
+        };
+      };
+
+      const buildTimeoutPayload = async () => {
+        const cfg = getConfig();
+        const conversationTitles = await stateRuntime.resolveConversationTitles(db);
+        const state = await stateRuntime.buildStateForCall(db, cfg, extra, {
+          ...(stateNonce ? { identifyNonce: stateNonce } : {}),
+          conversationTitles,
+        });
+        return {
+          matched: false,
+          timedOut: true,
+          cancelled: false,
+          action,
+          state,
+        };
+      };
+
+      const makeErrorPayload = (err) => ({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'error',
+        action,
+        error: String(err?.message || err || 'Handshake wait failed'),
+        state: null,
+      });
+
+      // Check SQLite truth source immediately before subscribing to avoid missed-signal races.
+      try {
+        const initialMatch = checkMatchSync();
+        if (initialMatch) {
+          return jsonToolResponse(await buildMatchedPayload(initialMatch));
+        }
+      } catch (err) {
+        return jsonToolResponse(makeErrorPayload(err));
+      }
+
+      return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        let signalWatcher = null;
+        const abortSignal = extra?.signal;
+
+        const cleanup = () => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (signalWatcher) {
+            signalWatcher.close();
+            signalWatcher = null;
+          }
+          if (abortSignal && typeof abortSignal.removeEventListener === 'function') {
+            abortSignal.removeEventListener('abort', onAbort);
+          }
+          if (activeWait === waitEntry) {
+            activeWait = null;
+          }
+        };
+
+        const finish = (payloadPromiseOrValue) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          Promise.resolve(payloadPromiseOrValue)
+            .then((payload) => resolve(jsonToolResponse(payload)))
+            .catch((err) => {
+              resolve(jsonToolResponse(makeErrorPayload(err)));
+            });
+        };
+
+        const tryCheckMatch = () => {
+          try {
+            return { ok: true, match: checkMatchSync() };
+          } catch (err) {
+            finish(makeErrorPayload(err));
+            return { ok: false, match: null };
+          }
+        };
+
+        const onAbort = () => {
+          finish({
+            matched: false,
+            timedOut: false,
+            cancelled: true,
+            reason: 'aborted',
+            action,
+            state: null,
+          });
+        };
+
+        const waitEntry = {
+          cancel: (reason = 'cancelled') => {
+            finish({
+              matched: false,
+              timedOut: false,
+              cancelled: true,
+              reason,
+              action,
+              state: null,
+            });
+          },
+        };
+        activeWait = waitEntry;
+
+        if (abortSignal && typeof abortSignal.addEventListener === 'function') {
+          abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        try {
+          signalWatcher = watchSignalsFn({
+            db,
+            onSignal: () => {
+              if (settled) return;
+              const { ok, match } = tryCheckMatch();
+              if (!ok) return;
+              if (match) {
+                finish(buildMatchedPayload(match));
+              }
+            },
+          });
+          if (settled && signalWatcher) {
+            signalWatcher.close();
+            signalWatcher = null;
+          }
+        } catch (err) {
+          finish(makeErrorPayload(err));
+          return;
+        }
+
+        const postCheck = tryCheckMatch();
+        if (!postCheck.ok || settled) {
+          return;
+        }
+        if (postCheck.match) {
+          finish(buildMatchedPayload(postCheck.match));
+          return;
+        }
+
+        timer = setTimeout(() => {
+          if (settled) return;
+          const { ok, match } = tryCheckMatch();
+          if (!ok) return;
+          if (match) {
+            finish(buildMatchedPayload(match));
+            return;
+          }
+          finish(buildTimeoutPayload());
+        }, waitTimeoutMs);
+      });
+    },
+  };
+
+  registeredCoordinators.add(coordinator);
+  return coordinator;
+}
