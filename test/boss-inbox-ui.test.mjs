@@ -3787,11 +3787,12 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
         mounted.clickElement(btn);
       }
 
-      // Open 频道 (ChannelMessagesView) and open a thread -> must hide TodoDetailNav
+      // Open 全部对话 (ChannelMessagesView) via compact MessageSquare icon button and open a thread -> must hide TodoDetailNav
       const channelBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('频道')
+        (el) => el.tag === 'button' && el.props?.value === 'messages'
       )[0];
-      assert.ok(channelBtn);
+      assert.ok(channelBtn, 'BossDesk MessageSquare channel button (value="messages") should exist');
+      assert.equal(channelBtn.props?.['aria-label'], '打开全部对话');
       mounted.clickElement(channelBtn);
       await mounted.settle(30);
       const threadReplyBtn = mounted.findAll(

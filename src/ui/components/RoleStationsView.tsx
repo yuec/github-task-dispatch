@@ -1,7 +1,6 @@
 import * as React from 'react';
 import {
   AlertTriangle,
-  CircleAlert,
   ChevronRight,
   Clock,
   ExternalLink,
@@ -56,7 +55,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 export interface RoleStationsViewProps {
   officeActions?: OfficeActions;
   blockedTasks?: TaskItem[];
-  onReviewBlocked?: () => void;
   onResetFilters?: () => void;
   repo: string;
   tasks: TaskItem[];
@@ -442,7 +440,6 @@ function ActiveWorkstationCard({
 export function RoleStationsView({
   officeActions,
   blockedTasks = [],
-  onReviewBlocked,
   onResetFilters,
   repo,
   tasks,
@@ -1006,20 +1003,6 @@ export function RoleStationsView({
             查看 #{repoMismatchList[0].number}
           </Button>
         </Alert>
-      )}
-      {showOffice && blockedTasks.length > 0 && (
-        <Button
-          variant="ghost"
-          className="h-auto min-h-[34px] w-full justify-start gap-2 bg-amber-500/10 px-2.5 text-[12px] text-amber-900 hover:bg-amber-500/20 hover:text-amber-950 dark:text-amber-200 dark:hover:text-amber-100"
-          onClick={() => blockedTasks.length > 1 && onReviewBlocked ? onReviewBlocked() : onInspectTask(blockedTasks[0])}
-        >
-          <CircleAlert className="size-4" />
-          <span className="shrink-0 font-semibold">{blockedTasks.length} 项阻塞</span>
-          <span className="min-w-0 truncate font-normal">
-            {blockedTasks.length > 1 && onReviewBlocked ? '查看全部阻塞任务' : '#' + blockedTasks[0].number + ' ' + blockedTasks[0].title}
-          </span>
-          <ChevronRight className="ml-auto size-4" />
-        </Button>
       )}
       {showOffice && (
         <TeamOffice

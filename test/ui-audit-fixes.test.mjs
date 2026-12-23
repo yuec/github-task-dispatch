@@ -769,7 +769,8 @@ export { ToastProvider } from '@/components/ui/toaster';
 export { TooltipProvider } from '@/components/ui/tooltip';
 export { BotConnectStep } from '@/components/slack/BotConnectStep';
 export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
-export { IdentityBar } from '@/components/IdentityBar';
+export { BossDesk } from '@/components/BossDesk';
+export { TeamOffice } from '@/components/TeamOffice';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { TeamSheet } from '@/components/TeamSheet';
 export { NextStepCard } from '@/components/NextStepCard';
@@ -1182,7 +1183,8 @@ export { TooltipProvider } from '@/components/ui/tooltip';
 export { BotConnectStep } from '@/components/slack/BotConnectStep';
 export { SlackChannelPanel } from '@/components/slack/SlackChannelPanel';
 export { useSlackChannelController } from '@/components/slack/useSlackChannelController';
-export { IdentityBar } from '@/components/IdentityBar';
+export { BossDesk } from '@/components/BossDesk';
+export { TeamOffice } from '@/components/TeamOffice';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { TeamSheet } from '@/components/TeamSheet';
 export { NextStepCard } from '@/components/NextStepCard';
@@ -1482,19 +1484,31 @@ test('M2 R1-1 & R3-10: BotConnectStep delete stops propagation and SlackChannelD
   }
 });
 
-test('M2 R1-2: IdentityBar splits Slack status button from role dropdown trigger and invokes onOpenHumanChannel independently', async () => {
-  const env = makeTempEnv('gtd-m2-idbar-');
+test('M2 R1-2: BossDesk splits Slack status button from todo/messages triggers and invokes onOpenChannelSettings vs onOpenChannel independently', async () => {
+  const env = makeTempEnv('gtd-m2-bossdesk-');
   try {
     const ssr = await loadSsrUiModule(env.dir);
     const ui = await loadInteractiveUiHarness(env.dir);
     const fx = makeUiTestFixtures();
 
+    const todoItem = {
+      id: 'todo:approval:101',
+      repo: 'acme/alpha',
+      category: 'approval',
+      number: 101,
+      kind: 'issue',
+      title: 'Approve deployment',
+      waitingSinceMs: Date.now() - 60_000,
+      sourceKinds: ['human-gate'],
+      inboxStatus: '',
+      thread: null,
+    };
+
     const baseProps = {
-      thisWindow: fx.thisWindow,
-      subscriptions: [fx.controlSub, fx.unboundRole],
-      conversationTitles: { 'conv-ctrl': 'Control Window' },
-      bindingWait: null,
-      identifying: false,
+      subscription: fx.controlSub,
+      preview: null,
+      inbox: [],
+      todos: [todoItem],
       channelCursors: [
         {
           subscription_id: fx.controlSub.id,
@@ -1522,53 +1536,74 @@ test('M2 R1-2: IdentityBar splits Slack status button from role dropdown trigger
         },
       },
       channelAccounts: [fx.account1],
-      channelAccountAvatars: {},
-      onIdentify: () => {},
-      onSwitchRole: () => {},
-      onUnbind: () => {},
-      onOpenRoleDetail: () => {},
-      onOpenHumanChannel: () => {},
-      onOpenTeam: () => {},
+      onOpenChannel: () => {},
+      onOpenChannelSettings: () => {},
+      onOpenInbox: () => {},
+      onOpenTodo: () => {},
     };
 
-    // 1. SSR HTML verification: Slack status button is an independent <button>, NOT nested inside another <button>
+    // 1. SSR HTML verification: Slack status button is an independent <button>, NOT nested inside another <button>, and left urgency bar is red
     const html = renderToStaticMarkup(
       React.createElement(
         ssr.TooltipProvider,
         null,
-        React.createElement(ssr.IdentityBar, baseProps)
+        React.createElement(ssr.BossDesk, baseProps)
       )
     );
     assert.ok(html.includes('Slack 异常'), 'Should render Slack 异常 pill');
-    const triggerMatch = html.match(/<button[^>]*data-stub-trigger="1"[^>]*>[\s\S]*?<\/button>/);
-    assert.ok(triggerMatch, 'DropdownMenuTrigger button should render');
-    assert.equal(
-      triggerMatch[0].includes('Slack 异常'),
-      false,
-      'Slack 异常 must NOT be nested inside DropdownMenuTrigger button'
-    );
+    assert.ok(html.includes('border-l-destructive'), 'Urgent approval todo should show red left stripe');
+    assert.ok(html.includes('aria-label="打开全部对话"'), 'Compact MessageSquare button should render');
+    assert.equal(html.includes('频道 ›'), false, 'Should not render legacy 频道 › text');
 
-    // 2. Interactive test: clicking Slack status button invokes onOpenHumanChannel(controlSub)
-    const openedSubs = [];
+    // 2. Interactive test: clicking Slack 异常 invokes onOpenChannelSettings; clicking healthy #ctrl-alpha invokes onOpenChannel
+    const openedSettings = [];
+    const openedChannels = [];
     const mounted = ui.__mount(
-      (props) => ui.createElement(ui.IdentityBar, props),
+      (props) =>
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.BossDesk, props)
+        ),
       {
         ...baseProps,
-        channelCursors: [],
-        channelRuntimeStatus: {},
-        onOpenHumanChannel: (sub) => openedSubs.push(sub.id),
+        onOpenChannel: () => openedChannels.push('channel'),
+        onOpenChannelSettings: (sub) => openedSettings.push(sub.id),
       }
     );
 
-    const statusBtn = mounted.findAll(
+    const errPillBtn = mounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        !el.props?.['data-stub-trigger'] &&
+        String(el.props?.['aria-label'] || '').includes('Slack 异常')
+    )[0];
+    assert.ok(errPillBtn, 'Error Slack pill should be an independent button');
+    mounted.clickElement(errPillBtn);
+    assert.deepEqual(openedSettings, [fx.controlSub.id]);
+
+    mounted.update({
+      ...baseProps,
+      channelCursors: [],
+      channelRuntimeStatus: {},
+      onOpenChannel: () => openedChannels.push('channel'),
+      onOpenChannelSettings: (sub) => openedSettings.push(sub.id),
+    });
+
+    const healthyStatusBtn = mounted.findAll(
+      (el) =>
+        el.tag === 'button' &&
         mounted.textOf(el).includes('#ctrl-alpha')
     )[0];
-    assert.ok(statusBtn, 'Healthy Slack channel pill should be an independent button');
-    mounted.clickElement(statusBtn);
-    assert.deepEqual(openedSubs, [fx.controlSub.id]);
+    assert.ok(healthyStatusBtn, 'Healthy Slack channel pill should be an independent button');
+    mounted.clickElement(healthyStatusBtn);
+    assert.deepEqual(openedChannels, ['channel']);
+
+    const msgIconBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.value === 'messages'
+    )[0];
+    assert.ok(msgIconBtn, 'Compact MessageSquare button should exist');
+    mounted.clickElement(msgIconBtn);
+    assert.deepEqual(openedChannels, ['channel', 'channel']);
     mounted.unmount();
   } finally {
     env.cleanup();
@@ -2491,13 +2526,13 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
     mounted.flushEffects();
 
     // 1. Boss desk badge shows descriptive label '1 项待我处理' (not bare '1')
-    const deskButton = mounted.findAll(
-      (el) => el.tag === 'button' && mounted.textOf(el).includes('老板席')
+    const bossDesk = mounted.findAll(
+      (el) => el.props?.['data-slot'] === 'boss-desk'
     )[0];
-    assert.ok(deskButton, 'Boss desk button should render');
+    assert.ok(bossDesk, 'Boss desk container should render');
     assert.ok(
-      mounted.textOf(deskButton).includes('1 项待我处理'),
-      `Expected '1 项待我处理' in the desk preview, got: ${mounted.textOf(deskButton)}`
+      mounted.textOf(bossDesk).includes('1 项待我处理'),
+      `Expected '1 项待我处理' in the desk preview, got: ${mounted.textOf(bossDesk)}`
     );
 
     // 2. Top health banner renders 重新检查 button and calls ui_check_health

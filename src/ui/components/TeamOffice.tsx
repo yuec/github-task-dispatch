@@ -1,5 +1,17 @@
 import * as React from 'react';
-import { AlertTriangle, Building2, ChevronDown, ChevronRight, ChevronUp, Coffee, Layers, LayoutGrid, Pause, Pin, Plug, Zap } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Coffee,
+  Layers,
+  Pause,
+  Pin,
+  Plug,
+  Users,
+  Zap,
+} from 'lucide-react';
 import type {
   AgentActiveTask,
   AgentPendingTask,
@@ -10,14 +22,28 @@ import type {
   RoleKind,
   SubscriptionConfig,
 } from '@/types';
-import { buildMemberBindTarget, buildRoleBindTarget, resolveRoleBotAvatar } from '@/lib/status';
+import {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  findWindowAssignments,
+  resolveRoleBotAvatar,
+  type ThisWindowInfo,
+} from '@/lib/status';
 import { formatElapsedDuration } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
+import { DeskConfirmDialogs, DeskMoreMenu } from '@/components/TeamOfficeMenu';
 import { Button } from '@/components/ui/button';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export interface OfficeActions {
-  scene: boolean;
-  onToggleScene: () => void;
+  thisWindow?: ThisWindowInfo;
+  conversationTitles?: Record<string, string>;
+  identifying?: boolean;
+  onOpenTeam?: () => void;
+  onIdentify?: () => void;
+  onSwitchRole?: (from: BindWindowTarget | null, to: BindWindowTarget) => Promise<void> | void;
+  onUnbind?: (target: BindWindowTarget) => Promise<void> | void;
+  onOpenHumanChannel?: (subscription: SubscriptionConfig) => void;
   onOpenRoleDetail: (subscription: SubscriptionConfig) => void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
 }
@@ -69,6 +95,14 @@ interface OfficeProps extends OfficeActions {
   onInspect: (number: number) => void;
   onQueue: (subscriptionId: string) => void;
   onActivity?: () => void;
+}
+
+interface DeskMenuHandlers {
+  currentTarget: BindWindowTarget | null;
+  working: boolean;
+  onRequestSwitch: (from: BindWindowTarget, to: BindWindowTarget) => void;
+  onDirectBind: (to: BindWindowTarget) => void;
+  onRequestUnbind: (target: BindWindowTarget) => void;
 }
 
 function needsAttention(task: Job, blocked: ReadonlySet<number>) {
@@ -331,112 +365,291 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
   );
 }
 
-
-function MemberDesk({ desk, office }: { desk: Desk; office: OfficeProps }) {
+function MemberDesk({
+  desk,
+  office,
+  menuHandlers,
+}: {
+  desk: Desk;
+  office: OfficeProps;
+  menuHandlers: DeskMenuHandlers;
+}) {
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
-  const detail = name + '，' + label + '，' + action.label;
-  const avatar = resolveRoleBotAvatar(office.subscriptions.get(agent.subscriptionId), office.channelAccountAvatars);
+  const sub = office.subscriptions.get(agent.subscriptionId);
+  const memberCfg =
+    member && sub ? sub.poolMembers?.find((m) => m.memberId === member.memberId) : undefined;
+  const isFixedMode = sub
+    ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
+    : false;
+  const isActiveRole = Boolean(sub && sub.enabled !== false && member?.enabled !== false);
+  const deskTarget: BindWindowTarget | null = sub
+    ? memberCfg
+      ? buildMemberBindTarget(sub, memberCfg)
+      : sub.routeMode !== 'pool'
+        ? buildRoleBindTarget(sub)
+        : null
+    : null;
+  const convId = office.thisWindow?.convId || '';
+  const deskConvId = member
+    ? memberCfg?.conversationId ?? member.conversationId ?? ''
+    : sub?.conversationId ?? agent.conversationId ?? '';
+  const isThisWindow = Boolean(
+    isFixedMode &&
+      convId &&
+      deskConvId &&
+      deskConvId === convId &&
+      (sub?.routeMode !== 'pool' || Boolean(member))
+  );
+
+  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + '，' + action.label;
+  const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
   const hasQueue = !member && (agent.pendingTasks.length > 0 || (agent.role === 'control' && agent.pendingInboxCount > 0));
   const queue = hasQueue && <PendingBubble agent={agent} compact={tasks.length > 0} office={office} />;
+
   return (
-    <div className="gtd-office-station">
+    <div
+      className="gtd-office-station"
+      data-this-window={isThisWindow ? 'true' : undefined}
+    >
       {queue}
       {tasks.map(task => (
         <ActiveBubble key={task.number + ':' + task.slot} task={task} name={name} office={office} />
       ))}
-      <Button type="button" variant="ghost"
-        data-desk={member?.memberId ?? agent.subscriptionId}
-        data-status={status} aria-label={detail}
-        aria-haspopup={action.open ? 'dialog' : undefined}
-        className="gtd-office-desk" disabled={!action.open} onClick={action.open}>
-        <span aria-hidden="true" className="gtd-office-portrait">
-          <span className="gtd-office-person" data-portrait={portrait}
-            data-motion={status === 'busy' || status === 'idle' ? `${portrait}-${status}` : undefined} />
-          {avatar && (
-            <span className="absolute -right-0.5 bottom-0 rounded-full bg-background ring-1 ring-background">
-              <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="size-4" />
-            </span>
-          )}
-        </span>
-        <span className="gtd-office-nameplate">
-          <span className="block max-w-full truncate font-semibold">{name}</span>
-          <span className="gtd-office-state">
-            <Icon aria-hidden="true" className="size-3" />
-            {status === 'busy' && !tasks.length ? (agent.claimedInboxCount ? '投递中' : '对话中') : label}
-            {tasks.length > 1 && <span>{tasks.length} 项</span>}
+      <div className="gtd-office-desk-wrap">
+        <Button
+          type="button"
+          variant="ghost"
+          data-desk={member?.memberId ?? agent.subscriptionId}
+          data-status={status}
+          data-this-window={isThisWindow ? 'true' : undefined}
+          aria-label={detail}
+          aria-haspopup={action.open ? 'dialog' : undefined}
+          className="gtd-office-desk"
+          disabled={!action.open}
+          onClick={action.open}
+        >
+          <span aria-hidden="true" className="gtd-office-portrait">
+            {isThisWindow && <span aria-hidden="true" className="gtd-office-here-glow" />}
+            <span
+              className="gtd-office-person"
+              data-portrait={portrait}
+              data-motion={status === 'busy' || status === 'idle' ? `${portrait}-${status}` : undefined}
+            />
+            {avatar && (
+              <span className="absolute -right-0.5 bottom-0 z-[2] rounded-full bg-background ring-1 ring-background">
+                <RoleAvatar role={agent.role} imageUrl={avatar} label={name} size="sm" className="size-4" />
+              </span>
+            )}
           </span>
-        </span>
-      </Button>
+          <span className="gtd-office-nameplate">
+            <span className="block max-w-full truncate font-semibold">{name}</span>
+            <span className="gtd-office-state">
+              {isThisWindow && (
+                <>
+                  <span className="gtd-office-here-tag">
+                    <span aria-hidden="true" className="gtd-office-here-dot" />
+                    <span>本窗</span>
+                  </span>
+                  <span aria-hidden="true" className="text-muted-foreground/50">|</span>
+                </>
+              )}
+              <Icon aria-hidden="true" className="size-3" />
+              {status === 'busy' && !tasks.length ? (agent.claimedInboxCount ? '投递中' : '对话中') : label}
+              {tasks.length > 1 && <span>{tasks.length} 项</span>}
+            </span>
+          </span>
+        </Button>
+
+        {sub && (
+          <DeskMoreMenu
+            name={name}
+            isUnbound={status === 'unbound'}
+            sub={sub}
+            deskTarget={deskTarget}
+            isThisWindow={isThisWindow}
+            isFixedMode={isFixedMode}
+            isActiveRole={isActiveRole}
+            convId={convId}
+            windowTitle={convId ? office.conversationTitles?.[convId] || '' : ''}
+            identifying={Boolean(office.identifying)}
+            currentTarget={menuHandlers.currentTarget}
+            working={menuHandlers.working}
+            onIdentify={office.onIdentify}
+            onOpenHumanChannel={office.onOpenHumanChannel}
+            onOpenRoleDetail={office.onOpenRoleDetail}
+            onOpenBindDialog={office.onOpenBindDialog}
+            onRequestSwitch={menuHandlers.onRequestSwitch}
+            onDirectBind={menuHandlers.onDirectBind}
+            onRequestUnbind={menuHandlers.onRequestUnbind}
+            hasUnbindHandler={Boolean(office.onUnbind)}
+          />
+        )}
+      </div>
     </div>
   );
 }
 
 export function TeamOffice(props: OfficeProps) {
-  const { agents, scene, expanded, onToggle } = props;
+  const { agents, expanded, onToggle } = props;
   const desks = React.useMemo(() => getOfficeDesks(agents), [agents]);
   const [showAll, setShowAll] = React.useState(false);
+  const [pendingSwitch, setPendingSwitch] = React.useState<{
+    from: BindWindowTarget;
+    to: BindWindowTarget;
+  } | null>(null);
+  const [pendingUnbind, setPendingUnbind] = React.useState<BindWindowTarget | null>(null);
+  const [working, setWorking] = React.useState(false);
+
   const visible = showAll ? desks : desks.slice(0, 6);
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
     .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
     .filter(item => item.count);
+
+  const pendingTeamCount = React.useMemo(() => {
+    let pending = 0;
+    for (const sub of props.subscriptions.values()) {
+      if (!sub.enabled) continue;
+      if (sub.routeMode === 'pool') {
+        for (const m of sub.poolMembers || []) {
+          if (m.enabled !== false && !m.conversationId && m.windowMode !== 'ephemeral') {
+            pending += 1;
+          }
+        }
+      } else if (sub.routeMode === 'per-role' && !sub.conversationId) {
+        pending += 1;
+      }
+    }
+    return pending;
+  }, [props.subscriptions]);
+
+  const currentTarget = React.useMemo(() => {
+    const convId = props.thisWindow?.convId || '';
+    if (!convId) return null;
+    const primary = findWindowAssignments(Array.from(props.subscriptions.values()), convId)[0];
+    if (!primary) return null;
+    return primary.member
+      ? buildMemberBindTarget(primary.sub, primary.member)
+      : buildRoleBindTarget(primary.sub);
+  }, [props.subscriptions, props.thisWindow?.convId]);
+
+  const menuHandlers: DeskMenuHandlers = {
+    currentTarget,
+    working,
+    onRequestSwitch: (from, to) => setPendingSwitch({ from, to }),
+    onDirectBind: (to) => {
+      if (!props.onSwitchRole) return;
+      setWorking(true);
+      Promise.resolve(props.onSwitchRole(null, to)).finally(() => setWorking(false));
+    },
+    onRequestUnbind: (target) => setPendingUnbind(target),
+  };
+
   return (
-    <section className="gtd-office min-w-0" aria-label="团队工位">
-      <div className="flex items-center gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          className="h-auto min-h-[32px] min-w-0 flex-1 flex-wrap justify-start gap-x-2 gap-y-1 px-1 py-1 text-[12px]"
-          aria-expanded={expanded}
-          onClick={onToggle}
-        >
-          <span className="inline-flex items-center gap-1 font-semibold">
-            团队工位
-            {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-          </span>
-          <span className="inline-flex flex-wrap items-center gap-2 text-[11px] font-normal tabular-nums text-muted-foreground">
-            {counts.map(({ status, count }) => (
-              <span key={status} className="inline-flex items-center gap-1">
-                <span className="gtd-office-dot" data-state={status} />
-                {count} {statusMeta[status].label}
-              </span>
-            ))}
-          </span>
-        </Button>
-        {expanded && (
-          <Button type="button" variant="ghost" size="sm" className="shrink-0 gap-1 px-1.5 text-[11px] text-muted-foreground" onClick={props.onToggleScene}>
-            {scene ? <><LayoutGrid className="size-4" />紧凑工位</> : <><Building2 className="size-4" />办公室</>}
+    <>
+      <section className="gtd-office min-w-0" aria-label="团队工位">
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            className="h-auto min-h-[32px] min-w-0 flex-1 flex-wrap justify-start gap-x-2 gap-y-1 px-1 py-1 text-[12px]"
+            aria-expanded={expanded}
+            onClick={onToggle}
+          >
+            <span className="inline-flex items-center gap-1 font-semibold">
+              团队工位
+              {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+            </span>
+            <span className="inline-flex flex-wrap items-center gap-2 text-[11px] font-normal tabular-nums text-muted-foreground">
+              {counts.map(({ status, count }) => (
+                <span key={status} className="inline-flex items-center gap-1">
+                  <span className="gtd-office-dot" data-state={status} />
+                  {count} {statusMeta[status].label}
+                </span>
+              ))}
+            </span>
           </Button>
-        )}
-      </div>
-      {expanded && (
-        <JobGroup>
-          {agents.filter(a => a.routeMode === 'pool' && a.memberStates.length > 0).map(agent => {
-            // A lease can outlive the worker that held it. Keep its task reachable.
-            const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(t => t.number)));
-            return (
-              <React.Fragment key={agent.subscriptionId}>
-                <PendingBubble agent={agent} shared office={props} />
-                {agent.activeTasks.filter(t => !assigned.has(t.number)).map(task => (
-                  <ActiveBubble key={task.number + ':' + task.slot} task={task} name={agent.name} office={props} />
-                ))}
-              </React.Fragment>
-            );
-          })}
-          <div className={scene ? 'gtd-office-room' : 'gtd-office-roster'} data-seats={visible.length} role="group" aria-label="成员工位">
-            {visible.map(desk => (
-              <MemberDesk key={JSON.stringify([desk.agent.subscriptionId, desk.member?.memberId])} desk={desk} office={props} />
-            ))}
-          </div>
-          {desks.length > 6 && (
-            <Button variant="ghost" size="sm" className="mt-1 w-full text-muted-foreground" onClick={() => setShowAll(!showAll)}>
-              {showAll ? '仅显示前 6 个工位' : '再看 ' + (desks.length - 6) + ' 个工位'}
-              {showAll ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            </Button>
+          {props.onOpenTeam && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="relative h-7 shrink-0 gap-1 px-2 text-[11px] text-muted-foreground hover:text-foreground"
+                  onClick={props.onOpenTeam}
+                  aria-label={
+                    pendingTeamCount > 0 ? `管理团队（${pendingTeamCount} 个待绑定）` : '管理团队'
+                  }
+                >
+                  <Users className="size-3.5" />
+                  <span>管理团队</span>
+                  {pendingTeamCount > 0 && (
+                    <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
+                      {pendingTeamCount}
+                    </span>
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {pendingTeamCount > 0 ? `管理团队（${pendingTeamCount} 个待绑定）` : '管理团队'}
+              </TooltipContent>
+            </Tooltip>
           )}
-        </JobGroup>
-      )}
-    </section>
+        </div>
+        {expanded && (
+          <JobGroup>
+            {agents.filter(a => a.routeMode === 'pool' && a.memberStates.length > 0).map(agent => {
+              // A lease can outlive the worker that held it. Keep its task reachable.
+              const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(t => t.number)));
+              return (
+                <React.Fragment key={agent.subscriptionId}>
+                  <PendingBubble agent={agent} shared office={props} />
+                  {agent.activeTasks.filter(t => !assigned.has(t.number)).map(task => (
+                    <ActiveBubble key={task.number + ':' + task.slot} task={task} name={agent.name} office={props} />
+                  ))}
+                </React.Fragment>
+              );
+            })}
+            <div className="gtd-office-room" data-seats={visible.length} role="group" aria-label="成员工位">
+              {visible.map(desk => (
+                <MemberDesk
+                  key={JSON.stringify([desk.agent.subscriptionId, desk.member?.memberId])}
+                  desk={desk}
+                  office={props}
+                  menuHandlers={menuHandlers}
+                />
+              ))}
+            </div>
+            {desks.length > 6 && (
+              <Button variant="ghost" size="sm" className="mt-1 w-full text-muted-foreground" onClick={() => setShowAll(!showAll)}>
+                {showAll ? '仅显示前 6 个工位' : '再看 ' + (desks.length - 6) + ' 个工位'}
+                {showAll ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+              </Button>
+            )}
+          </JobGroup>
+        )}
+      </section>
+
+      <DeskConfirmDialogs
+        pendingSwitch={pendingSwitch}
+        pendingUnbind={pendingUnbind}
+        onClearSwitch={() => setPendingSwitch(null)}
+        onClearUnbind={() => setPendingUnbind(null)}
+        onConfirmSwitch={(pair) => {
+          setPendingSwitch(null);
+          if (!props.onSwitchRole) return;
+          setWorking(true);
+          Promise.resolve(props.onSwitchRole(pair.from, pair.to)).finally(() => setWorking(false));
+        }}
+        onConfirmUnbind={(target) => {
+          setPendingUnbind(null);
+          if (!props.onUnbind) return;
+          setWorking(true);
+          Promise.resolve(props.onUnbind(target)).finally(() => setWorking(false));
+        }}
+      />
+    </>
   );
 }

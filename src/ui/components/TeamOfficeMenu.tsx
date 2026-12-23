@@ -1,0 +1,244 @@
+import { MoreHorizontal } from 'lucide-react';
+import type { BindWindowTarget, SubscriptionConfig } from '@/types';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+
+export interface DeskMoreMenuProps {
+  name: string;
+  isUnbound: boolean;
+  sub: SubscriptionConfig;
+  deskTarget: BindWindowTarget | null;
+  isThisWindow: boolean;
+  isFixedMode: boolean;
+  isActiveRole: boolean;
+  convId: string;
+  windowTitle: string;
+  identifying: boolean;
+  currentTarget: BindWindowTarget | null;
+  working: boolean;
+  onIdentify?: () => void;
+  onOpenHumanChannel?: (subscription: SubscriptionConfig) => void;
+  onOpenRoleDetail: (subscription: SubscriptionConfig) => void;
+  onOpenBindDialog: (target: BindWindowTarget) => void;
+  onRequestSwitch: (from: BindWindowTarget, to: BindWindowTarget) => void;
+  onDirectBind: (to: BindWindowTarget) => void;
+  onRequestUnbind: (target: BindWindowTarget) => void;
+  hasUnbindHandler: boolean;
+}
+
+export function DeskMoreMenu({
+  name,
+  isUnbound,
+  sub,
+  deskTarget,
+  isThisWindow,
+  isFixedMode,
+  isActiveRole,
+  convId,
+  windowTitle,
+  identifying,
+  currentTarget,
+  working,
+  onIdentify,
+  onOpenHumanChannel,
+  onOpenRoleDetail,
+  onOpenBindDialog,
+  onRequestSwitch,
+  onDirectBind,
+  onRequestUnbind,
+  hasUnbindHandler,
+}: DeskMoreMenuProps) {
+  const shortId = convId ? convId.slice(0, 8) : '';
+  const canSwitch = Boolean(isFixedMode && isActiveRole && deskTarget);
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label={`${name} 操作菜单`}
+          className="gtd-office-more-btn h-5 w-5 rounded-full bg-background/85 text-muted-foreground hover:bg-background hover:text-foreground"
+        >
+          <MoreHorizontal className="size-3.5" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="bottom" align="end" sideOffset={4} className="w-56">
+        {isThisWindow ? (
+          <>
+            <DropdownMenuLabel className="space-y-0.5">
+              <div className="truncate font-semibold text-foreground">{name}</div>
+              <div className="truncate font-mono text-[10px] font-normal text-muted-foreground">
+                {windowTitle ? `${windowTitle} | ` : ''}窗口 {shortId}
+              </div>
+            </DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            {sub.role === 'control' && onOpenHumanChannel && (
+              <DropdownMenuItem onSelect={() => onOpenHumanChannel(sub)}>
+                外部沟通渠道设置
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem onSelect={() => onOpenRoleDetail(sub)}>
+              查看角色详情与设置
+            </DropdownMenuItem>
+            {onIdentify && (
+              <DropdownMenuItem disabled={identifying} onSelect={() => onIdentify()}>
+                {identifying ? '重新识别中...' : '重新识别本窗口'}
+              </DropdownMenuItem>
+            )}
+            {deskTarget && hasUnbindHandler && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  className="text-destructive focus:text-destructive"
+                  disabled={working}
+                  onSelect={() => onRequestUnbind(deskTarget)}
+                >
+                  解除本窗口绑定
+                </DropdownMenuItem>
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            {canSwitch && deskTarget && (
+              <>
+                {convId && currentTarget ? (
+                  <>
+                    <DropdownMenuItem
+                      disabled={working}
+                      onSelect={() => onRequestSwitch(currentTarget, deskTarget)}
+                    >
+                      {`切换本窗口为 ${name}`}
+                    </DropdownMenuItem>
+                    {isUnbound && (
+                      <DropdownMenuItem onSelect={() => onOpenBindDialog(deskTarget)}>
+                        绑定其他对话
+                      </DropdownMenuItem>
+                    )}
+                  </>
+                ) : convId && !currentTarget ? (
+                  <>
+                    <DropdownMenuItem
+                      disabled={working}
+                      onSelect={() => onDirectBind(deskTarget)}
+                    >
+                      {`绑定本窗口为 ${name}`}
+                    </DropdownMenuItem>
+                    {isUnbound && (
+                      <DropdownMenuItem onSelect={() => onOpenBindDialog(deskTarget)}>
+                        绑定其他对话
+                      </DropdownMenuItem>
+                    )}
+                  </>
+                ) : (
+                  <DropdownMenuItem onSelect={() => onOpenBindDialog(deskTarget)}>
+                    绑定其他对话
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuSeparator />
+              </>
+            )}
+            <DropdownMenuItem onSelect={() => onOpenRoleDetail(sub)}>
+              查看角色详情与设置
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function DeskConfirmDialogs({
+  pendingSwitch,
+  pendingUnbind,
+  onClearSwitch,
+  onClearUnbind,
+  onConfirmSwitch,
+  onConfirmUnbind,
+}: {
+  pendingSwitch: { from: BindWindowTarget; to: BindWindowTarget } | null;
+  pendingUnbind: BindWindowTarget | null;
+  onClearSwitch: () => void;
+  onClearUnbind: () => void;
+  onConfirmSwitch: (pair: { from: BindWindowTarget; to: BindWindowTarget }) => void;
+  onConfirmUnbind: (target: BindWindowTarget) => void;
+}) {
+  return (
+    <>
+      <AlertDialog
+        open={Boolean(pendingSwitch)}
+        onOpenChange={(open) => !open && onClearSwitch()}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>切换本窗口角色？</AlertDialogTitle>
+            <AlertDialogDescription>
+              本窗口将从「{pendingSwitch?.from.label}」切换为「{pendingSwitch?.to.label}」，「
+              {pendingSwitch?.from.label}」将变为待绑定
+              {pendingSwitch?.to.currentConvId
+                ? `，「${pendingSwitch?.to.label}」原绑定的窗口将被解除`
+                : ''}
+              。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                if (!pendingSwitch) return;
+                onConfirmSwitch(pendingSwitch);
+              }}
+            >
+              确认切换
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={Boolean(pendingUnbind)}
+        onOpenChange={(open) => !open && onClearUnbind()}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>解除本窗口绑定？</AlertDialogTitle>
+            <AlertDialogDescription>
+              解除后「{pendingUnbind?.label}」将变为待绑定状态，不再向当前对话派发新任务。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (!pendingUnbind) return;
+                onConfirmUnbind(pendingUnbind);
+              }}
+            >
+              确认解除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}

@@ -726,7 +726,7 @@ test('UI renders Slack avatar support, Bot ID markers, mention disambiguation, a
     ['src/ui/components/channel/ChannelMessageRow.tsx', '本插件'],
     ['src/ui/components/ChannelMessagesView.tsx', 'Bot:'],
     ['src/ui/components/RoleDetailSheet.tsx', 'Bot ID'],
-    ['src/ui/components/IdentityBar.tsx', 'resolveRoleBotAvatar'],
+    ['src/ui/components/TeamOffice.tsx', 'resolveRoleBotAvatar'],
   ];
   for (const [rel, needle] of checks) {
     const content = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');

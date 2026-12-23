@@ -1,17 +1,13 @@
-/* Both layouts use the same buttons, portraits, focus order and status text. */
+/* Pixel office room layout. Extend only the floor when more desks are revealed. */
 .gtd-office { container: team / inline-size; }
-.gtd-office-roster, .gtd-office-room {
+.gtd-office-room {
   display: flex;
   flex-wrap: wrap;
   border-radius: var(--radius);
   border: 1px solid var(--border);
 }
-.gtd-office-roster {
-  --seat: 50%;
-  padding: 3px;
-  background: var(--card);
-}
 .gtd-office-station {
+  position: relative;
   width: var(--seat);
   min-width: 0;
   display: flex;
@@ -20,6 +16,27 @@
   justify-content: flex-end;
   gap: 4px;
   padding: 5px;
+}
+.gtd-office-desk-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+.gtd-office-more-btn {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.gtd-office-desk-wrap:hover .gtd-office-more-btn,
+.gtd-office-desk-wrap:focus-within .gtd-office-more-btn,
+.gtd-office-more-btn[data-state="open"] {
+  opacity: 1;
+}
+@media (hover: none) {
+  .gtd-office-more-btn { opacity: 0.75; }
 }
 .gtd-office-desk {
   width: 100%;
@@ -37,6 +54,50 @@
   flex-shrink: 0;
   width: clamp(41px, 12.5cqi, 52px);
   aspect-ratio: 1;
+}
+.gtd-office-here-glow {
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 78%;
+  height: 28%;
+  transform: translateX(-50%);
+  border-radius: 9999px;
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, #f59e0b 46%, transparent) 0%,
+    color-mix(in srgb, #fbbf24 22%, transparent) 55%,
+    transparent 78%
+  );
+  box-shadow: 0 0 0 1px color-mix(in srgb, #f59e0b 38%, transparent);
+}
+[data-theme="dark"] .gtd-office-here-glow {
+  background: radial-gradient(
+    ellipse at center,
+    color-mix(in srgb, #fbbf24 42%, transparent) 0%,
+    color-mix(in srgb, #f59e0b 18%, transparent) 55%,
+    transparent 78%
+  );
+  box-shadow: 0 0 0 1px color-mix(in srgb, #fbbf24 35%, transparent);
+}
+.gtd-office-here-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 600;
+  color: #b45309;
+}
+[data-theme="dark"] .gtd-office-here-tag {
+  color: #fcd34d;
+}
+.gtd-office-here-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
 }
 .gtd-office-nameplate {
   text-align: left;
@@ -109,19 +170,13 @@
 .gtd-office-room .gtd-office-state { justify-content: center; }
 @container team (max-width: 285px) {
   .gtd-office-room { --seat: 50%; }
-  .gtd-office-roster .gtd-office-desk { flex-direction: column; gap: 2px; }
-  .gtd-office-roster .gtd-office-nameplate { text-align: center; }
-  .gtd-office-roster .gtd-office-state { justify-content: center; }
-}
-@container team (min-width: 480px) {
-  .gtd-office-roster { --seat: 33.333%; }
 }
 @container team (min-width: 640px) {
   .gtd-office-room { --seat: 25%; }
   .gtd-office-room[data-seats="6"] { --seat: 33.333%; }
 }
 @container team (min-width: 790px) {
-  .gtd-office-room, .gtd-office-roster { --seat: 16.666%; justify-content: center; }
+  .gtd-office-room { --seat: 16.666%; justify-content: center; }
 }
 .gtd-office-room:is([data-seats="2"],[data-seats="4"]) { --seat: 44%; }
 
@@ -130,6 +185,7 @@
 .gtd-office-person {
   position: absolute;
   inset: 0;
+  z-index: 1;
   background: var(--gtd-office-team) var(--frame) / 300% 200% no-repeat;
 }
 .gtd-office-person[data-portrait="0"] { --frame: 0 0; }

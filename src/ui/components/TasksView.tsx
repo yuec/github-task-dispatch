@@ -584,11 +584,6 @@ export function TasksView({
           <RoleStationsView
             officeActions={officeActions}
             blockedTasks={blockedTasks}
-            onReviewBlocked={() => {
-              if (isStageMode) setStageSeg('blocked');
-              else setSimpleSeg('blocked');
-              setViewMode('stages');
-            }}
             onResetFilters={resetFilters}
             repo={repo}
             tasks={tasks}

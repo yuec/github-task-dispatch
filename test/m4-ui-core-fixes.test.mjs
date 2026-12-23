@@ -955,7 +955,7 @@ test('P0-3: App.applyNextState preserves prev currentConversationId when action 
     await new Promise((r) => setTimeout(r, 30));
     mounted.settle();
 
-    assert.ok(mounted.textOf().includes('Window A'), 'Initial IdentityBar must show Window A');
+    assert.ok(mounted.textOf().includes('Window A'), 'Initial TeamOffice menu must show Window A');
 
     const sw = mounted.findAll((el) => el.props?.role === 'switch')[0];
     assert.ok(sw);
@@ -963,7 +963,7 @@ test('P0-3: App.applyNextState preserves prev currentConversationId when action 
     await new Promise((r) => setTimeout(r, 30));
     mounted.settle();
 
-    assert.ok(mounted.textOf().includes('Window A'), 'IdentityBar must preserve Window A after omitted currentConversationId');
+    assert.ok(mounted.textOf().includes('Window A'), 'TeamOffice menu must preserve Window A after omitted currentConversationId');
     assert.equal(mounted.textOf().includes('尚未识别本窗口'), false);
     mounted.unmount();
   } finally {
