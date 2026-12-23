@@ -2157,12 +2157,12 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       '#41 must fade out again after Slack inbound reply at T4 > T3'
     );
 
-    // Fallback: active stage_rule (no escalation row) + stale channel isolation (C_OLD ignored)
+    // Broad Control stage_rule (anyLabels includes stage:spec/stage:human-gate/...) must NOT be used as fallback + stale channel isolation (C_OLD ignored)
     db.upsertRepoItem({
       repo,
       number: 45,
       kind: 'issue',
-      title: 'Issue 45 stage_rule fallback & stale channel guard',
+      title: 'Issue 45 broad stage_rule fail-safe & stale channel guard',
       state: 'open',
       stage: 'stage:human-gate',
       labels: ['stage:human-gate'],
@@ -2193,8 +2193,272 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     ]);
     const state5 = stateRuntime.buildUiState(db, cfg, {});
     const task45 = state5.tasks.find((t) => t.repo === repo && t.number === 45);
-    assert.equal(task45?.humanGateEnteredAt, T1, 'stage_rule fallback must expose humanGateEnteredAt when no escalation exit precedes it');
+    assert.equal(task45?.humanGateEnteredAt, 0, 'Broad Control stage_rule must fail-safe to 0 when escalation:stage:human-gate is absent');
     assert.equal(task45?.lastHumanReplyAt, 0, 'Stale channel C_OLD thread must not leak lastHumanReplyAt');
+    const todos5 = buildBossTodos({
+      repo,
+      tasks: state5.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state5.taskChannelThreads,
+    });
+    assert.equal(todos5.find((t) => t.number === 45)?.category, 'approval', '#45 must stay in approval fail-safely');
+
+    // Regression Scenario A: stage:spec (T0) -> historical human clarification (T1) -> stage:human-gate (T2, no escalation row) must NOT falsely dismiss
+    db.upsertRepoItem({
+      repo,
+      number: 46,
+      kind: 'issue',
+      title: 'Issue 46 spec clarification before human-gate',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T2,
+    });
+    db.setLabelEpoch(controlSubId, repo, 46, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.upsertTaskChannelThread({
+      repo,
+      number: 46,
+      subscriptionId: controlSubId,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      threadId: '1700.46',
+    }, T0);
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.46.1',
+        threadId: '1700.46',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Clarified spec details',
+        createdAtMs: T1,
+        raw: {},
+      },
+    ]);
+    const state6 = stateRuntime.buildUiState(db, cfg, {});
+    const task46 = state6.tasks.find((t) => t.repo === repo && t.number === 46);
+    assert.equal(task46?.humanGateEnteredAt, 0, 'Scenario A: stage:spec stage_rule must NOT act as humanGateEnteredAt');
+    assert.equal(task46?.lastHumanReplyAt, T1);
+    const todos6 = buildBossTodos({
+      repo,
+      tasks: state6.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state6.taskChannelThreads,
+    });
+    assert.equal(todos6.find((t) => t.number === 46)?.category, 'approval', 'Scenario A: #46 must remain in approval despite prior spec reply');
+
+    // Regression Scenario C: custom Control subscription without stage:human-gate in rules must NEVER fall back to stage_rule
+    const customRepo = 'acme/custom-ctrl';
+    const customControlSub = makeSub(customRepo, 'Control', 'control', {
+      id: 'sub:acme__custom-ctrl:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-custom-ctrl',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_CUSTOM',
+        channelName: 'ctrl-custom',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        anyLabels: ['stage:spec', 'stage:blocked'],
+      },
+    });
+    // Dedicated stage:human-gate subscription (strictly requires stage:human-gate) + multi-sub thread alignment
+    const strictGateRepo = 'acme/strict-gate';
+    const strictControlSub = makeSub(strictGateRepo, 'Control', 'control', {
+      id: 'sub:acme__strict-gate:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-strict-ctrl',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_STRICT_CTRL',
+        channelName: 'ctrl-strict',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:human-gate'],
+      },
+    });
+    const strictSensorSub = makeSub(strictGateRepo, 'Sensor', 'sensor', {
+      id: 'sub:acme__strict-gate:sensor',
+      routeMode: 'ephemeral',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_STRICT_SENSOR',
+        channelName: 'sensor-strict',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:sensor'],
+      },
+    });
+    const extendedCfg = {
+      ...cfg,
+      repos: [
+        ...cfg.repos,
+        { id: `repo:${customRepo}`, repo: customRepo, alias: 'custom', localPath: '/tmp/custom', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: `repo:${strictGateRepo}`, repo: strictGateRepo, alias: 'strict', localPath: '/tmp/strict', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      ],
+      subscriptions: [...cfg.subscriptions, customControlSub, strictControlSub, strictSensorSub],
+    };
+
+    db.upsertRepoItem({
+      repo: customRepo,
+      number: 47,
+      kind: 'issue',
+      title: 'Issue 47 custom control without human-gate rule',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T2,
+    });
+    db.setLabelEpoch(customControlSub.id, customRepo, 47, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.upsertTaskChannelThread({
+      repo: customRepo,
+      number: 47,
+      subscriptionId: customControlSub.id,
+      provider: 'slack',
+      channelId: 'C_CUSTOM',
+      threadId: '1700.47',
+    }, T0);
+    db.upsertChannelMessages(customControlSub.id, 'slack', 'C_CUSTOM', [
+      {
+        messageId: '1700.47.1',
+        threadId: '1700.47',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Prior spec comment',
+        createdAtMs: T1,
+        raw: {},
+      },
+    ]);
+
+    db.upsertRepoItem({
+      repo: strictGateRepo,
+      number: 48,
+      kind: 'issue',
+      title: 'Issue 48 strict human-gate rule & control thread priority',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.setLabelEpoch(strictControlSub.id, strictGateRepo, 48, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 48,
+      subscriptionId: strictControlSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_CTRL',
+      threadId: '1700.48.ctrl',
+    }, T0);
+    // Sensor thread has NEWER updated_at than Control thread, but Control thread must win consistently in both state and UI
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 48,
+      subscriptionId: strictSensorSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_SENSOR',
+      threadId: '1700.48.sensor',
+    }, T2);
+    db.upsertChannelMessages(strictControlSub.id, 'slack', 'C_STRICT_CTRL', [
+      {
+        messageId: '1700.48.ctrl.1',
+        threadId: '1700.48.ctrl',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Approved on strict human-gate thread',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+
+    const state7 = stateRuntime.buildUiState(db, extendedCfg, {});
+    const task47 = state7.tasks.find((t) => t.repo === customRepo && t.number === 47);
+    assert.equal(task47?.humanGateEnteredAt, 0, 'Scenario C: control sub without stage:human-gate must NOT fall back to stage_rule');
+    const todosCustom = buildBossTodos({
+      repo: customRepo,
+      tasks: state7.tasks.filter((t) => t.repo === customRepo),
+      subscriptions: [customControlSub],
+      taskChannelThreads: state7.taskChannelThreads,
+    });
+    assert.equal(todosCustom.find((t) => t.number === 47)?.category, 'approval', 'Scenario C: #47 must stay in approval');
+
+    const task48 = state7.tasks.find((t) => t.repo === strictGateRepo && t.number === 48);
+    assert.equal(task48?.humanGateEnteredAt, T1, 'Dedicated stage:human-gate rule may fall back to active stage_rule');
+    assert.equal(task48?.lastHumanReplyAt, T2, 'Control thread must take precedence over newer sensor thread');
+    const todosStrict = buildBossTodos({
+      repo: strictGateRepo,
+      tasks: state7.tasks.filter((t) => t.repo === strictGateRepo),
+      subscriptions: [strictControlSub, strictSensorSub],
+      taskChannelThreads: state7.taskChannelThreads,
+    });
+    assert.equal(todosStrict.find((t) => t.number === 48), undefined, '#48 must fade out after T2 > T1 human reply on strict human-gate subscription');
+
+    // Verify UI resolveThreadForTask also prioritizes control over newer sensor thread when not yet dismissed
+    db.upsertRepoItem({
+      repo: strictGateRepo,
+      number: 49,
+      kind: 'issue',
+      title: 'Issue 49 control thread priority in boss todo',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 49,
+      subscriptionId: strictControlSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_CTRL',
+      threadId: '1700.49.ctrl',
+    }, T0);
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 49,
+      subscriptionId: strictSensorSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_SENSOR',
+      threadId: '1700.49.sensor',
+    }, T2);
+    const state8 = stateRuntime.buildUiState(db, extendedCfg, {});
+    const todosStrict8 = buildBossTodos({
+      repo: strictGateRepo,
+      tasks: state8.tasks.filter((t) => t.repo === strictGateRepo),
+      subscriptions: [strictControlSub, strictSensorSub],
+      taskChannelThreads: state8.taskChannelThreads,
+    });
+    const todo49 = todosStrict8.find((t) => t.number === 49);
+    assert.equal(todo49?.thread?.threadId, '1700.49.ctrl', 'buildBossTodos must also prioritize control thread over newer non-control thread');
 
     db.close();
   } finally {

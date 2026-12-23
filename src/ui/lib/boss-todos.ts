@@ -168,7 +168,12 @@ function resolveThreadForTask(
 ): BossTodoThreadRef | null {
   const matches = threads
     .filter((t) => t.repo === repo && Number(t.number) === taskNumber && Boolean(t.thread_id))
-    .sort((a, b) => Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0));
+    .sort((a, b) => {
+      const aIsControl = subMap.get(a.subscription_id)?.role === 'control' ? 1 : 0;
+      const bIsControl = subMap.get(b.subscription_id)?.role === 'control' ? 1 : 0;
+      if (bIsControl !== aIsControl) return bIsControl - aIsControl;
+      return Number(b.updated_at || b.created_at || 0) - Number(a.updated_at || a.created_at || 0);
+    });
   if (matches.length === 0) return null;
 
   for (const t of matches) {
