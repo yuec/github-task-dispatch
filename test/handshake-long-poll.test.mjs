@@ -450,12 +450,12 @@ test('Handshake wait 5: single-active replacement, AbortSignal, and shutdown lea
     });
     assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
 
-    // Starting wait2 supersedes wait1 cleanly without leaking listeners/watchers
+    // Starting wait2 with the same nonce supersedes wait1 cleanly without leaking listeners/watchers
     const ac2 = new AbortController();
     const wait2 = coordinator.waitForHandshake(
       {
         action: 'identify',
-        nonce: 'pane_single_2',
+        nonce: 'pane_single_1',
         waitTimeoutMs: 20_000,
       },
       { signal: ac2.signal }
@@ -475,17 +475,26 @@ test('Handshake wait 5: single-active replacement, AbortSignal, and shutdown lea
     assert.equal(coordinator.hasActiveWait(), false);
     assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
 
-    // Global server shutdown cleanup cancels any active wait cleanly
+    // Global server shutdown cleanup cancels all active waits across buckets cleanly
     const wait3 = coordinator.waitForHandshake({
       action: 'bind',
       subscriptionId: env.subId,
       waitTimeoutMs: 20_000,
     });
-    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    const wait4 = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_shutdown_2',
+      waitTimeoutMs: 20_000,
+    });
+    assert.equal(coordinator.getActiveWaitCount(), 2);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 2, watchers: 2 });
     cancelAllActiveHandshakeWaits('shutdown');
-    const res3 = await wait3;
+    const [res3, res4] = await Promise.all([wait3, wait4]);
     assert.equal(res3.structuredContent.cancelled, true);
     assert.equal(res3.structuredContent.reason, 'shutdown');
+    assert.equal(res4.structuredContent.cancelled, true);
+    assert.equal(res4.structuredContent.reason, 'shutdown');
+    assert.equal(coordinator.getActiveWaitCount(), 0);
     assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
 
     // Direct signal module sanity: emitHandshakeSignal works even for :memory: DB without throwing
@@ -649,6 +658,151 @@ test('Handshake wait 7: ui_bind_conversation in role actions writes last_bind_ev
   } finally {
     cancelAllActiveHandshakeWaits('test-cleanup');
     closeSharedDb();
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 8: bucketed concurrency isolates different nonces and identify/bind targets while superseding only matching keys', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-buckets-');
+  try {
+    let cfg = JSON.parse(fs.readFileSync(env.cfgPath, 'utf8'));
+    cfg = upsertSubscription(cfg, {
+      id: 'sub:acme__demo:worker-pool',
+      repo: 'acme/demo',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: [
+        { memberId: 'Worker-A', label: 'Worker-A', conversationId: '', windowMode: 'bound', enabled: true },
+        { memberId: 'Worker-B', label: 'Worker-B', conversationId: '', windowMode: 'bound', enabled: true },
+      ],
+      model: 'inherit',
+      enabled: true,
+    }).config;
+    saveConfig(cfg, env.cfgPath);
+
+    const coordinator = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')),
+    });
+
+    // 1. Concurrent identify waits with different nonces must not cancel each other
+    const idWaitA = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_bucket_a',
+      waitTimeoutMs: 20_000,
+    });
+    const idWaitB = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_bucket_b',
+      waitTimeoutMs: 20_000,
+    });
+    assert.equal(coordinator.getActiveWaitCount(), 2);
+    assert.equal(coordinator.hasActiveWait('identify:pane_bucket_a'), true);
+    assert.equal(coordinator.hasActiveWait('identify:pane_bucket_b'), true);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 2, watchers: 2 });
+
+    await opIdentifyWindow(env.db, {
+      conversationId: 'conv-bucket-b',
+      nonce: 'pane_bucket_b',
+      configPath: env.cfgPath,
+    });
+    const idResB = await idWaitB;
+    assert.equal(idResB.structuredContent.matched, true);
+    assert.equal(idResB.structuredContent.cancelled, false);
+    assert.equal(idResB.structuredContent.conversationId, 'conv-bucket-b');
+    assert.equal(coordinator.getActiveWaitCount(), 1);
+    assert.equal(coordinator.hasActiveWait('identify:pane_bucket_a'), true);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+
+    await opIdentifyWindow(env.db, {
+      conversationId: 'conv-bucket-a',
+      nonce: 'pane_bucket_a',
+      configPath: env.cfgPath,
+    });
+    const idResA = await idWaitA;
+    assert.equal(idResA.structuredContent.matched, true);
+    assert.equal(idResA.structuredContent.cancelled, false);
+    assert.equal(idResA.structuredContent.conversationId, 'conv-bucket-a');
+    assert.equal(coordinator.getActiveWaitCount(), 0);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // 2. Concurrent identify + bind(role) + bind(pool member) coexist; same bind key supersedes only that bucket
+    const bindStartedAt = Date.now();
+    const mixIdentifyWait = coordinator.waitForHandshake({
+      action: 'identify',
+      nonce: 'pane_bucket_mix',
+      waitTimeoutMs: 20_000,
+    });
+    const bindRoleWaitOld = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      prevConvId: '',
+      startedAt: bindStartedAt,
+      waitTimeoutMs: 20_000,
+    });
+    const bindMemberWait = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: 'sub:acme__demo:worker-pool',
+      memberId: 'Worker-A',
+      prevConvId: '',
+      startedAt: bindStartedAt,
+      waitTimeoutMs: 20_000,
+    });
+    assert.equal(coordinator.getActiveWaitCount(), 3);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 3, watchers: 3 });
+
+    // Replace ONLY bind:${env.subId}: with a newer request
+    const bindRoleWaitNew = coordinator.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      prevConvId: '',
+      startedAt: bindStartedAt,
+      waitTimeoutMs: 20_000,
+    });
+    const bindRoleOldRes = await bindRoleWaitOld;
+    assert.equal(bindRoleOldRes.structuredContent.matched, false);
+    assert.equal(bindRoleOldRes.structuredContent.cancelled, true);
+    assert.equal(bindRoleOldRes.structuredContent.reason, 'superseded');
+    assert.equal(coordinator.getActiveWaitCount(), 3);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 3, watchers: 3 });
+
+    // Remaining identify + bindRoleNew + bindMemberWait all resolve independently
+    await opIdentifyWindow(env.db, {
+      conversationId: 'conv-mix-id',
+      nonce: 'pane_bucket_mix',
+      configPath: env.cfgPath,
+    });
+    const mixIdRes = await mixIdentifyWait;
+    assert.equal(mixIdRes.structuredContent.matched, true);
+    assert.equal(mixIdRes.structuredContent.conversationId, 'conv-mix-id');
+
+    await opBindConversation(env.db, JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')), {
+      subscriptionId: env.subId,
+      conversationId: 'conv-role-bucket',
+      windowMode: 'bound',
+      configPath: env.cfgPath,
+    });
+    const bindRoleNewRes = await bindRoleWaitNew;
+    assert.equal(bindRoleNewRes.structuredContent.matched, true);
+    assert.equal(bindRoleNewRes.structuredContent.conversationId, 'conv-role-bucket');
+
+    await opBindConversation(env.db, JSON.parse(fs.readFileSync(env.cfgPath, 'utf8')), {
+      subscriptionId: 'sub:acme__demo:worker-pool',
+      memberId: 'Worker-A',
+      conversationId: 'conv-member-bucket',
+      windowMode: 'bound',
+      configPath: env.cfgPath,
+    });
+    const bindMemberRes = await bindMemberWait;
+    assert.equal(bindMemberRes.structuredContent.matched, true);
+    assert.equal(bindMemberRes.structuredContent.conversationId, 'conv-member-bucket');
+    assert.equal(coordinator.getActiveWaitCount(), 0);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    cancelAllActiveHandshakeWaits('test-cleanup');
     env.cleanup();
   }
 });

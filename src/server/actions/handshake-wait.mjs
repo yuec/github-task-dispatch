@@ -29,7 +29,17 @@ export function cancelAllActiveHandshakeWaits(reason = 'shutdown') {
 }
 
 /**
- * Create a single-active event-driven long-poll coordinator for `ui_wait_handshake`.
+ * Build the per-target bucket key for `ui_wait_handshake` concurrency control.
+ */
+export function buildHandshakeWaitKey({ action, nonce = '', subscriptionId = '', memberId = '' }) {
+  if (action === 'identify') {
+    return `identify:${normalizeIdentifyNonce(nonce)}`;
+  }
+  return `bind:${String(subscriptionId || '').trim()}:${String(memberId || '').trim()}`;
+}
+
+/**
+ * Create a per-key bucketed event-driven long-poll coordinator for `ui_wait_handshake`.
  */
 export function createHandshakeWaitCoordinator({
   stateRuntime,
@@ -37,13 +47,19 @@ export function createHandshakeWaitCoordinator({
   getConfig = loadConfig,
   watchSignalsFn = watchHandshakeSignals,
 } = {}) {
-  let activeWait = null;
+  const activeWaits = new Map();
 
   const coordinator = {
-    hasActiveWait: () => Boolean(activeWait),
-    cancelActiveWait: (reason = 'cancelled') => {
-      if (activeWait) {
-        activeWait.cancel(reason);
+    hasActiveWait: (waitKey = '') => (waitKey ? activeWaits.has(waitKey) : activeWaits.size > 0),
+    getActiveWaitCount: () => activeWaits.size,
+    cancelActiveWait: (reason = 'cancelled', waitKey = '') => {
+      if (waitKey) {
+        const entry = activeWaits.get(waitKey);
+        if (entry) entry.cancel(reason);
+        return;
+      }
+      for (const entry of [...activeWaits.values()]) {
+        entry.cancel(reason);
       }
     },
     async waitForHandshake(args = {}, extra = null) {
@@ -74,9 +90,17 @@ export function createHandshakeWaitCoordinator({
         });
       }
 
-      // Enforce single active wait: cancel any previous in-flight waiter before starting a new one.
-      if (activeWait) {
-        activeWait.cancel('superseded');
+      const waitKey = buildHandshakeWaitKey({
+        action,
+        nonce: cleanNonce,
+        subscriptionId,
+        memberId,
+      });
+
+      // Enforce single active wait per target bucket key without cancelling unrelated windows/targets.
+      const existingWait = activeWaits.get(waitKey);
+      if (existingWait) {
+        existingWait.cancel('superseded');
       }
 
       const db = getDb();
@@ -213,8 +237,8 @@ export function createHandshakeWaitCoordinator({
           if (abortSignal && typeof abortSignal.removeEventListener === 'function') {
             abortSignal.removeEventListener('abort', onAbort);
           }
-          if (activeWait === waitEntry) {
-            activeWait = null;
+          if (activeWaits.get(waitKey) === waitEntry) {
+            activeWaits.delete(waitKey);
           }
         };
 
@@ -261,7 +285,7 @@ export function createHandshakeWaitCoordinator({
             });
           },
         };
-        activeWait = waitEntry;
+        activeWaits.set(waitKey, waitEntry);
 
         if (abortSignal && typeof abortSignal.addEventListener === 'function') {
           abortSignal.addEventListener('abort', onAbort, { once: true });
