@@ -569,6 +569,19 @@ export function dismissChannelInboxForSubscription(conn, subscriptionId, nowMs =
   }
 }
 
+function buildPreserveRawScalarExpr(baseExpr, fieldName) {
+  const path = `$.${fieldName}`;
+  return `CASE
+    WHEN json_valid(channel_messages.raw_json)
+      AND json_valid(${baseExpr})
+      AND json_extract(channel_messages.raw_json, '${path}') IS NOT NULL
+      AND json_extract(channel_messages.raw_json, '${path}') <> ''
+      AND (json_extract(excluded.raw_json, '${path}') IS NULL OR json_extract(excluded.raw_json, '${path}') = '')
+    THEN json_set(${baseExpr}, '${path}', json_extract(channel_messages.raw_json, '${path}'))
+    ELSE ${baseExpr}
+  END`;
+}
+
 // ---------- Channel Messages ----------
 export function upsertChannelMessages(
   conn,
@@ -579,23 +592,18 @@ export function upsertChannelMessages(
   { clearPendingEcho = false } = {}
 ) {
   if (!Array.isArray(messages) || messages.length === 0) return 0;
-  const mergedSourceExpr = `CASE
-    WHEN json_valid(channel_messages.raw_json)
-      AND json_valid(excluded.raw_json)
-      AND json_extract(channel_messages.raw_json, '$.source') IS NOT NULL
-      AND json_extract(channel_messages.raw_json, '$.source') <> ''
-      AND (json_extract(excluded.raw_json, '$.source') IS NULL OR json_extract(excluded.raw_json, '$.source') = '')
-    THEN json_set(excluded.raw_json, '$.source', json_extract(channel_messages.raw_json, '$.source'))
-    ELSE excluded.raw_json
-  END`;
+  let mergedBaseExpr = 'excluded.raw_json';
+  for (const field of ['source', 'repo', 'issueNumber', 'targetIssueNumber', 'replyToMessageId', 'replyKey']) {
+    mergedBaseExpr = buildPreserveRawScalarExpr(mergedBaseExpr, field);
+  }
   const mergedMetaExpr = `CASE
     WHEN json_valid(channel_messages.raw_json)
-      AND json_valid(${mergedSourceExpr})
+      AND json_valid(${mergedBaseExpr})
       AND json_type(channel_messages.raw_json, '$.quickReplies') = 'array'
       AND json_array_length(json_extract(channel_messages.raw_json, '$.quickReplies')) > 0
       AND json_extract(excluded.raw_json, '$.quickReplies') IS NULL
-    THEN json_set(${mergedSourceExpr}, '$.quickReplies', json(json_extract(channel_messages.raw_json, '$.quickReplies')))
-    ELSE ${mergedSourceExpr}
+    THEN json_set(${mergedBaseExpr}, '$.quickReplies', json(json_extract(channel_messages.raw_json, '$.quickReplies')))
+    ELSE ${mergedBaseExpr}
   END`;
   const rawJsonExpr = clearPendingEcho
     ? `CASE
@@ -655,6 +663,44 @@ export function upsertChannelMessages(
     throw err;
   }
   return inserted;
+}
+
+export function getChannelMessage(
+  conn,
+  { subscriptionId, provider = '', channelId = '', messageId } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanProv = String(provider || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanMsgId = String(messageId || '').trim();
+  if (!cleanSub || !cleanMsgId) return null;
+
+  const where = ['subscription_id = ?', 'message_id = ?'];
+  const params = [cleanSub, cleanMsgId];
+  if (cleanProv) {
+    where.push('provider = ?');
+    params.push(cleanProv);
+  }
+  if (cleanChannel) {
+    where.push('channel_id = ?');
+    params.push(cleanChannel);
+  }
+
+  const row = conn
+    .prepare(
+      `SELECT * FROM channel_messages
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at_ms DESC
+       LIMIT 1`
+    )
+    .get(...params);
+  if (!row) return null;
+  return {
+    ...row,
+    is_bot: Boolean(row.is_bot),
+    raw: parseJsonSafe(row.raw_json, {}),
+    attachments: parseJsonSafe(row.attachments_json, []),
+  };
 }
 
 export function listChannelMessages(conn, opts = {}) {
@@ -1196,13 +1242,16 @@ export function hasControlBotParticipatedInThread(
 
 export function getLatestHumanReplyAtForThread(
   conn,
-  { subscriptionId, provider = '', channelId, threadId } = {}
+  { subscriptionId, provider = '', channelId, threadId, targetIssueNumber = null } = {}
 ) {
   const cleanSub = String(subscriptionId || '').trim();
   const cleanProv = String(provider || '').trim();
   const cleanChannel = String(channelId || '').trim();
   const cleanThread = String(threadId || '').trim();
   if (!cleanSub || !cleanChannel || !cleanThread) return 0;
+
+  const parsedTarget = Number(targetIssueNumber);
+  const targetNum = Number.isFinite(parsedTarget) && parsedTarget > 0 ? Math.trunc(parsedTarget) : 0;
 
   const where = [
     'subscription_id = ?',
@@ -1224,7 +1273,7 @@ export function getLatestHumanReplyAtForThread(
        FROM channel_messages
        WHERE ${where.join(' AND ')}
        ORDER BY created_at_ms DESC, message_id DESC
-       LIMIT 20`
+       LIMIT 100`
     )
     .all(...params);
 
@@ -1238,6 +1287,14 @@ export function getLatestHumanReplyAtForThread(
         raw.subtype === 'bot_message')
     ) {
       continue;
+    }
+    if (targetNum > 0) {
+      const rawTarget = Number(raw.targetIssueNumber);
+      const msgTargetNum =
+        Number.isFinite(rawTarget) && rawTarget > 0 ? Math.trunc(rawTarget) : 0;
+      if (msgTargetNum > 0 && msgTargetNum !== targetNum) {
+        continue;
+      }
     }
     const ts = Number(row.created_at_ms || 0);
     if (Number.isFinite(ts) && ts > 0) {

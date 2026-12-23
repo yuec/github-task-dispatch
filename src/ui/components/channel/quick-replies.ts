@@ -4,6 +4,7 @@ export const MAX_QUICK_REPLIES = 4;
 export const MAX_QUICK_REPLY_LENGTH = 60;
 
 export interface QuickReplyTaskContext {
+  number?: number;
   stage?: string;
   category?: string;
 }
@@ -11,6 +12,7 @@ export interface QuickReplyTaskContext {
 export interface DeriveThreadQuickRepliesInput {
   messages: ChannelMessageItem[];
   taskContext?: QuickReplyTaskContext | null;
+  targetIssueNumber?: number | null;
 }
 
 const PLACEHOLDER_OPTION_RE =
@@ -85,14 +87,51 @@ function isValidThreadMessage(msg: ChannelMessageItem | null | undefined): msg i
   return false;
 }
 
-function getLatestValidMessage(messages: ChannelMessageItem[]): ChannelMessageItem | null {
-  if (!Array.isArray(messages) || messages.length === 0) return null;
+function toPositiveIssueNum(val: unknown): number {
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+}
+
+function getBotMessageIssueNumber(msg: ChannelMessageItem): number {
+  return (
+    toPositiveIssueNum(msg.targetIssueNumber) ||
+    toPositiveIssueNum(msg.issueNumber) ||
+    toPositiveIssueNum(msg.raw?.targetIssueNumber) ||
+    toPositiveIssueNum(msg.raw?.issueNumber) ||
+    toPositiveIssueNum(msg.linkedTask?.number)
+  );
+}
+
+function getHumanExplicitIssueNumber(msg: ChannelMessageItem): number {
+  return (
+    toPositiveIssueNum(msg.targetIssueNumber) ||
+    toPositiveIssueNum(msg.issueNumber) ||
+    toPositiveIssueNum(msg.raw?.targetIssueNumber) ||
+    toPositiveIssueNum(msg.raw?.issueNumber)
+  );
+}
+
+function getSortedValidMessages(messages: ChannelMessageItem[]): ChannelMessageItem[] {
+  if (!Array.isArray(messages) || messages.length === 0) return [];
   const indexed = messages
     .filter(isValidThreadMessage)
     .map((msg, idx) => ({ msg, idx, ts: Number(msg.created_at_ms || 0) || 0 }));
-  if (indexed.length === 0) return null;
   indexed.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.idx - b.idx));
-  return indexed[indexed.length - 1].msg;
+  return indexed.map((entry) => entry.msg);
+}
+
+function getStructuredQuickReplies(msg: ChannelMessageItem): string[] {
+  const structured = Array.isArray(msg.quickReplies)
+    ? msg.quickReplies
+    : Array.isArray(msg.raw?.quickReplies)
+      ? msg.raw.quickReplies
+      : [];
+  return normalizeQuickReplyOptions(structured);
+}
+
+function getLatestValidMessage(messages: ChannelMessageItem[]): ChannelMessageItem | null {
+  const sorted = getSortedValidMessages(messages);
+  return sorted.length > 0 ? sorted[sorted.length - 1] : null;
 }
 
 function isHumanSentMessage(msg: ChannelMessageItem): boolean {
@@ -157,20 +196,34 @@ function extractPairedEnumeratedOptions(text: string): string[] {
 export function deriveThreadQuickReplies({
   messages,
   taskContext = null,
+  targetIssueNumber = null,
 }: DeriveThreadQuickRepliesInput): string[] {
-  const latest = getLatestValidMessage(messages);
+  const effectiveTargetNum =
+    toPositiveIssueNum(targetIssueNumber) || toPositiveIssueNum(taskContext?.number);
+
+  let scopedMessages = getSortedValidMessages(messages);
+  if (effectiveTargetNum > 0 && scopedMessages.length > 0) {
+    const hasTargetBotMsg = scopedMessages.some(
+      (m) => !isHumanSentMessage(m) && getBotMessageIssueNumber(m) === effectiveTargetNum
+    );
+    scopedMessages = scopedMessages.filter((m) => {
+      if (isHumanSentMessage(m)) {
+        const humanTarget = getHumanExplicitIssueNumber(m);
+        return humanTarget === 0 || humanTarget === effectiveTargetNum;
+      }
+      const botIssue = getBotMessageIssueNumber(m);
+      return hasTargetBotMsg ? botIssue === effectiveTargetNum : botIssue === 0;
+    });
+  }
+
+  const latest = scopedMessages.length > 0 ? scopedMessages[scopedMessages.length - 1] : null;
 
   if (latest) {
     if (isHumanSentMessage(latest)) {
       return [];
     }
 
-    const structured = Array.isArray(latest.quickReplies)
-      ? latest.quickReplies
-      : Array.isArray(latest.raw?.quickReplies)
-        ? latest.raw.quickReplies
-        : [];
-    const normalizedStructured = normalizeQuickReplyOptions(structured);
+    const normalizedStructured = getStructuredQuickReplies(latest);
     if (normalizedStructured.length > 0) {
       return normalizedStructured;
     }
@@ -189,6 +242,21 @@ export function deriveThreadQuickReplies({
 
       if (NO_DECISION_RE.test(text)) {
         return [];
+      }
+    }
+
+    if (effectiveTargetNum > 0) {
+      for (let i = scopedMessages.length - 2; i >= 0; i -= 1) {
+        const prev = scopedMessages[i];
+        if (isHumanSentMessage(prev)) break;
+        const prevText = String(prev.text || '').trim();
+        if (prevText && NO_DECISION_RE.test(prevText)) break;
+        if (getBotMessageIssueNumber(prev) === effectiveTargetNum) {
+          const prevStructured = getStructuredQuickReplies(prev);
+          if (prevStructured.length > 0) {
+            return prevStructured;
+          }
+        }
       }
     }
   }

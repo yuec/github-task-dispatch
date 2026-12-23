@@ -85,6 +85,7 @@ import {
   getChannelCursor,
   getChannelInboxByEventKey,
   getChannelInboxById,
+  getChannelMessage,
   getChannelThreadLatestMap,
   getChannelThreadReplyCounts,
   getChannelUser,
@@ -577,6 +578,10 @@ export class DispatchDb {
 
   upsertChannelMessages(subscriptionId, provider, channelId, messages = [], options = {}) {
     return upsertChannelMessages(this.conn, subscriptionId, provider, channelId, messages, options);
+  }
+
+  getChannelMessage(opts = {}) {
+    return getChannelMessage(this.conn, opts);
   }
 
   listChannelMessages(opts = {}) {

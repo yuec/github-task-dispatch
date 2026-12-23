@@ -20,7 +20,7 @@ import {
   slackTeamId,
   slackUserSecretKey,
 } from '../../shared/channels/index.mjs';
-import { loadConfig } from '../../shared/config.mjs';
+import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import {
   clearAccountRuntimeErrors,
@@ -216,20 +216,88 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           })
       );
 
+      const msgById = new Map();
+      for (const r of rows) {
+        if (r?.message_id) {
+          msgById.set(r.message_id, r);
+        }
+      }
+
+      const subRepo = String(sub.repo || '').trim();
+      const normalizedSubRepo = (normalizeRepoSlug(subRepo) || subRepo).toLowerCase();
+
+      const resolveRowExplicitIssue = (r) => {
+        const raw = r?.raw && typeof r.raw === 'object' ? r.raw : {};
+        const rawRepo = String(raw.repo || '').trim();
+        const normalizedRawRepo = (normalizeRepoSlug(rawRepo) || rawRepo).toLowerCase();
+        const isSameRepo = !normalizedRawRepo || !normalizedSubRepo || normalizedRawRepo === normalizedSubRepo;
+        if (!isSameRepo) {
+          return { explicitTargetNum: 0, explicitIssueNum: 0, explicitNum: 0 };
+        }
+        const rawTargetNum = Number(raw.targetIssueNumber);
+        const rawIssueNum = Number(raw.issueNumber);
+        const explicitTargetNum =
+          Number.isFinite(rawTargetNum) && rawTargetNum > 0 ? Math.trunc(rawTargetNum) : 0;
+        const explicitIssueNum =
+          Number.isFinite(rawIssueNum) && rawIssueNum > 0 ? Math.trunc(rawIssueNum) : 0;
+        return {
+          explicitTargetNum,
+          explicitIssueNum,
+          explicitNum: explicitTargetNum || explicitIssueNum,
+        };
+      };
+
       const messages = rows.map((row) => {
         const effectiveThreadKey = row.thread_id || row.message_id;
         const replyMeta = !row.thread_id ? replyCounts[row.message_id] || null : null;
-        const anchor = threadTaskMap.get(`${row.channel_id}::${effectiveThreadKey}`) || null;
+        const { explicitTargetNum, explicitIssueNum, explicitNum } = resolveRowExplicitIssue(row);
         let linkedTask = null;
-        if (anchor) {
-          const item = getCachedRepoItem(anchor.repo, anchor.number);
+        if (explicitNum > 0 && subRepo) {
+          const item = getCachedRepoItem(subRepo, explicitNum);
           linkedTask = {
-            repo: anchor.repo,
-            number: Number(anchor.number),
+            repo: subRepo,
+            number: explicitNum,
             kind: item?.kind || 'issue',
             title: item?.title || '',
             state: item?.state || '',
           };
+        } else {
+          const anchor = threadTaskMap.get(`${row.channel_id}::${effectiveThreadKey}`) || null;
+          if (anchor) {
+            const item = getCachedRepoItem(anchor.repo, anchor.number);
+            linkedTask = {
+              repo: anchor.repo,
+              number: Number(anchor.number),
+              kind: item?.kind || 'issue',
+              title: item?.title || '',
+              state: item?.state || '',
+            };
+          }
+        }
+        const replyToMessageId = String(row.raw?.replyToMessageId || '').trim();
+        let replyTo = null;
+        if (replyToMessageId) {
+          const parentRow =
+            msgById.get(replyToMessageId) ||
+            (typeof db.getChannelMessage === 'function'
+              ? db.getChannelMessage({
+                  subscriptionId: sub.id,
+                  provider: ch.provider,
+                  channelId: row.channel_id,
+                  messageId: replyToMessageId,
+                })
+              : null);
+          if (parentRow) {
+            const parentIssue = resolveRowExplicitIssue(parentRow).explicitNum;
+            const parentPreview = safeChannelText(parentRow.text).replace(/\s+/g, ' ').trim();
+            replyTo = {
+              messageId: replyToMessageId,
+              senderName: safeChannelText(parentRow.sender_name || parentRow.sender_id || 'unknown'),
+              textPreview:
+                parentPreview.length > 80 ? `${parentPreview.slice(0, 80)}...` : parentPreview,
+              ...(parentIssue > 0 ? { issueNumber: parentIssue } : {}),
+            };
+          }
         }
         const inboxItem = inboxMap.get(`${row.channel_id}::${row.message_id}`) || null;
         const attachments = Array.isArray(row.attachments)
@@ -279,6 +347,10 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           attachments,
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
           ...(source ? { source } : {}),
+          ...(explicitIssueNum > 0 ? { issueNumber: explicitIssueNum } : {}),
+          ...(explicitTargetNum > 0 ? { targetIssueNumber: explicitTargetNum } : {}),
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          ...(replyTo ? { replyTo } : {}),
         };
       });
 
@@ -361,6 +433,8 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
         text: z.string().optional(),
         repo: z.string().optional(),
         issueNumber: z.number().int().positive().optional(),
+        replyToMessageId: z.string().optional(),
+        targetIssueNumber: z.number().int().positive().optional(),
         files: z
           .array(z.object({ name: z.string(), data: z.string() }))
           .max(MAX_OUTGOING_FILES)
@@ -389,6 +463,8 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           text: args.text || '',
           repo: args.repo || '',
           issueNumber: args.issueNumber ?? null,
+          replyToMessageId: args.replyToMessageId || '',
+          targetIssueNumber: args.targetIssueNumber ?? null,
           files,
           // Calls from the rendered panel carry the pane identify nonce and are
           // human UI sends. A host assistant invoking this app-only workflow has

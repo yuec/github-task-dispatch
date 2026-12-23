@@ -195,6 +195,7 @@ function attachHumanGateStateToTasks(db, cfg, tasks = []) {
             provider: anchoredThread.provider,
             channelId: anchoredThread.channel_id,
             threadId: anchoredThread.thread_id,
+            targetIssueNumber: task.number,
           })
         : 0;
     return {
