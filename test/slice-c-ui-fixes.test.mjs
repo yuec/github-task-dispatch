@@ -1835,7 +1835,7 @@ test('P2-12: App preserves TasksView viewMode and filters when returning from �
 
       const backButton = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'tasks')[0];
       assert.ok(backButton);
-      assert.match(mounted.textOf(backButton), /返回看板/);
+      assert.equal(backButton.props?.['aria-label'], '返回看板');
       mounted.clickElement(backButton);
 
       const stageBtnAfterReturn = mounted.findAll(

@@ -2,7 +2,7 @@ import * as React from 'react';
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowUpRight,
+  ExternalLink,
   Info,
   MessageSquare,
   RefreshCw,
@@ -51,6 +51,7 @@ import {
 } from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/components/ui/toaster';
 
 const formatDateGroupLabel = (ms: number): string => {
@@ -633,34 +634,45 @@ export function ChannelMessagesView({
     );
   }
 
+  const channelDisplayLabel = hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接';
+  const botDisplayName = selectedAccount?.accountName || 'Bot';
+  const channelTooltipText = selectedBotId
+    ? `${channelDisplayLabel} | 由 ${botDisplayName} 发送 (Bot: ${selectedBotId})`
+    : channelDisplayLabel;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {onBack && (
-        <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-2 py-2">
-          <Button type="button" variant="ghost" value="tasks" size="sm" onClick={onBack} autoFocus>
-            <ArrowLeft className="size-4" />返回看板
-          </Button>
-          <h2 className="text-[13px] font-semibold">全部对话</h2>
-          {selectedSub.humanChannel?.provider === 'slack' && hasSelectedChannel && onOpenExternalUrl ? (
-            <Button type="button" variant="ghost" size="sm" className="gap-0.5 px-1 text-[11px] text-primary dark:text-blue-300"
-              title="查看 Slack 中有权访问的完整频道历史"
-              onClick={() => {
-                const target = new URL('https://slack.com/app_redirect');
-                target.searchParams.set('channel', effectiveChannelId);
-                if (selectedAccount?.workspaceId) target.searchParams.set('team', selectedAccount.workspaceId);
-                void onOpenExternalUrl(target.href);
-              }}>
-              在 Slack 打开<ArrowUpRight className="size-4" />
-            </Button>
-          ) : <span className="w-16" />}
-        </header>
-      )}
-      {/* Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border bg-muted/20 px-3 py-2">
-        <div className="flex w-full min-w-0 items-center gap-1.5">
+      <header
+        data-slot="channel-messages-header"
+        className="flex shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-border bg-muted/20 px-2.5 py-1.5"
+      >
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
+          {onBack && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  value="tasks"
+                  size="icon"
+                  className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                  onClick={onBack}
+                  aria-label="返回看板"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>返回看板</TooltipContent>
+            </Tooltip>
+          )}
+          <h2 className="shrink-0 whitespace-nowrap text-[13px] font-semibold">全部对话</h2>
           {channelSubs.length > 1 ? (
             <Select value={selectedSub.id} onValueChange={setSelectedSubId}>
-              <SelectTrigger className="h-7 min-w-0 max-w-[55%] text-xs">
+              <SelectTrigger
+                className="h-6 min-w-0 max-w-[170px] flex-1 gap-1 px-2 text-[11px]"
+                aria-label="切换订阅频道"
+                title={channelTooltipText}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -674,72 +686,111 @@ export function ChannelMessagesView({
               </SelectContent>
             </Select>
           ) : (
-            <Badge variant="outline" className="h-7 max-w-[55%] min-w-0 gap-1.5 px-2 text-xs font-medium">
-              {selfBotAvatarUrl ? (
-                <RoleAvatar
-                  role="control"
-                  size="sm"
-                  className="h-4 w-4 [&_span]:h-4 [&_span]:w-4"
-                  imageUrl={selfBotAvatarUrl}
-                  label={selectedAccount?.accountName || 'Bot'}
-                />
-              ) : (
-                <MessageSquare className="h-3 w-3 text-primary" />
-              )}
-              <span className="max-w-[140px] truncate">
-                {hasSelectedChannel ? `#${effectiveChannelName}` : 'Slack 已连接'}
-              </span>
-            </Badge>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge
+                  variant="outline"
+                  tabIndex={0}
+                  className="h-6 min-w-0 max-w-full shrink gap-1 px-1.5 text-[11px] font-normal"
+                >
+                  {selfBotAvatarUrl ? (
+                    <RoleAvatar
+                      role="control"
+                      size="sm"
+                      className="h-3.5 w-3.5 shrink-0 [&_span]:h-3.5 [&_span]:w-3.5"
+                      imageUrl={selfBotAvatarUrl}
+                      label={botDisplayName}
+                    />
+                  ) : (
+                    <MessageSquare className="h-3 w-3 shrink-0 text-primary" />
+                  )}
+                  <span className="min-w-0 truncate">{channelDisplayLabel}</span>
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent>{channelTooltipText}</TooltipContent>
+            </Tooltip>
           )}
-
-          {selectedBotId && (
-            <Badge
-              variant="secondary"
-              className="h-7 min-w-0 max-w-[42%] gap-1 px-2 text-[11px] font-normal text-muted-foreground"
-              title={`Bot: ${selectedBotId} | @${selectedAccount?.accountName || 'Bot'}${hasSelectedChannel && effectiveChannelName ? ` | #${effectiveChannelName}` : ''}`}
-            >
-              <span className="truncate">由 {selectedAccount?.accountName || 'Bot'} 发送</span>
-            </Badge>
-          )}
-          <Button
-            type="button"
-            size="icon"
-            variant="ghost"
-            className="ml-auto h-7 w-7 shrink-0"
-            onClick={() => onOpenChannelSettings(selectedSub.id, '')}
-            aria-label="Slack 渠道设置"
-            title="Slack 渠道设置"
-          >
-            <Settings2 className="h-3.5 w-3.5" />
-          </Button>
         </div>
-        {hasSelectedChannel && (
-          <div className="flex w-full items-center gap-1.5">
-            <div className="relative min-w-[140px] flex-1">
-              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                aria-label="搜索消息、发送人或回复"
-                placeholder="搜索消息、发送人或回复..."
-                className="h-7 pl-7 text-xs"
-              />
-            </div>
 
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={refreshing}
-              onClick={() => void loadMessages(true, false)}
-              title="从 Slack 同步最新消息"
-            >
-              <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} />
-              <span>刷新</span>
-            </Button>
+        <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
+          {selectedSub.humanChannel?.provider === 'slack' &&
+            hasSelectedChannel &&
+            onOpenExternalUrl && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7"
+                    onClick={() => {
+                      const target = new URL('https://slack.com/app_redirect');
+                      target.searchParams.set('channel', effectiveChannelId);
+                      if (selectedAccount?.workspaceId) {
+                        target.searchParams.set('team', selectedAccount.workspaceId);
+                      }
+                      void onOpenExternalUrl(target.href);
+                    }}
+                    aria-label="在 Slack 中打开此频道"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>在 Slack 中打开此频道</TooltipContent>
+              </Tooltip>
+            )}
+          {hasSelectedChannel && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="h-7 w-7"
+                  disabled={refreshing}
+                  onClick={() => void loadMessages(true, false)}
+                  aria-label="从 Slack 同步最新消息"
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>从 Slack 同步最新消息</TooltipContent>
+            </Tooltip>
+          )}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="h-7 w-7"
+                onClick={() => onOpenChannelSettings(selectedSub.id, '')}
+                aria-label="Slack 渠道设置"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>Slack 渠道设置</TooltipContent>
+          </Tooltip>
+        </div>
+      </header>
+      {hasSelectedChannel && (
+        <div
+          data-slot="channel-messages-search"
+          className="shrink-0 border-b border-border bg-muted/20 px-2.5 py-1.5"
+        >
+          <div className="relative w-full">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              aria-label="搜索消息、发送人或回复"
+              placeholder="搜索消息、发送人或回复..."
+              className="h-7 w-full pl-7 text-xs"
+            />
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       {/* Conditional warning banners */}
       {(Boolean(connectionErrorText) ||

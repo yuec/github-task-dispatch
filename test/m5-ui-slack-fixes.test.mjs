@@ -1874,7 +1874,7 @@ test('M5.8 (P1-10): monotonic request-ID guards, ChannelThreadSheet reset, syncW
     // Manual refresh warning must persist across background refresh=false poll!
     nextSyncWarning = 'slack_rate_limited';
     const refreshBtn = viewMounted.findAll(
-      (el) => el.tag === 'button' && viewMounted.textOf(el).includes('刷新')
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息'
     )[0];
     viewMounted.clickElement(refreshBtn);
     await viewMounted.settle(20);
@@ -3684,7 +3684,7 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     assert.match(appMounted.textOf(), /account_inactive/);
     assert.match(appMounted.textOf(), /更换或新建 Bot/);
     const backToBoard = appMounted.findAll(
-      el => el.tag === 'button' && appMounted.textOf(el).includes('返回看板')
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '返回看板'
     )[0];
     assert.ok(backToBoard);
     appMounted.clickElement(backToBoard);
@@ -4788,7 +4788,7 @@ test('M5.23: ChannelComposer & ChannelMessagesView surface live Slack send/refre
 
     // Click 刷新 encountering account_inactive -> updates to Bot recovery CTA and dedupes identical syncWarning
     const refreshBtn = msgMounted.findAll(
-      (el) => el.tag === 'button' && msgMounted.textOf(el).includes('刷新')
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息'
     )[0];
     msgMounted.clickElement(refreshBtn);
     await msgMounted.settle(20);
