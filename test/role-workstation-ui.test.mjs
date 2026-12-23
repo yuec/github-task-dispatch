@@ -4787,8 +4787,13 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     ];
     const calls = [];
     const officeActions = {
-      scene: false,
-      onToggleScene: () => calls.push('scene'),
+      thisWindow: { convId: control.conversationId, source: 'host', identifiedAt: 0 },
+      conversationTitles: { [control.conversationId]: 'Control Window' },
+      onOpenTeam: () => calls.push('team'),
+      onIdentify: () => calls.push('identify'),
+      onSwitchRole: (from, to) => calls.push(['switch', from?.label || null, to.label]),
+      onUnbind: t => calls.push(['unbind', t.label]),
+      onOpenHumanChannel: s => calls.push(['channel', s.id]),
       onOpenBindDialog: t => calls.push([t.subscriptionId, t.memberId]),
       onOpenRoleDetail: s => calls.push(s.id),
     };
@@ -4814,8 +4819,18 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     const deskMotions = () => view.findAll(el => el.props?.className === 'gtd-office-person')
       .map(el => el.props['data-motion']);
     assert.deepEqual(deskMotions(), ['0-idle', undefined, '2-idle', '3-busy', undefined, undefined]);
-    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-roster').length, 1);
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-room').length, 1);
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-roster').length, 0);
+    assert.equal(button('紧凑工位'), undefined);
+    assert.equal(button('办公室'), undefined);
+    assert.ok(button('管理团队'), '管理团队 button must render in TeamOffice header');
+    assert.ok(view.textOf(button('管理团队')).includes('2'), '管理团队 badge must show 2 unbound roles');
+    const thisWindowStation = view.findAll(el => el.props?.className === 'gtd-office-station' && el.props?.['data-this-window'] === 'true');
+    assert.equal(thisWindowStation.length, 1);
+    assert.ok(view.textOf(thisWindowStation[0]).includes('本窗'));
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-here-glow', thisWindowStation[0]).length, 1);
     assert.equal(view.textOf().includes('角色待办'), false);
+    assert.equal(button('1 项阻塞'), undefined, 'RoleStationsView must not render duplicate yellow blocked banner');
     const job = () => officeBubble(view, p => p['data-job'] === 11);
     const queue = () => officeBubble(view, p => p['aria-label']?.includes('Worker Pool 共享'));
     const enter = (bubble, pointerType = 'mouse') => {
@@ -4907,10 +4922,38 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     view.clickElement(desks()[1]);
     view.clickElement(desks()[2]);
     view.clickElement(desks()[5]);
-    view.clickElement(button('1 项阻塞'));
-    view.clickElement(button('办公室'));
-    assert.deepEqual(calls, [11, [pool.id, 'worker-b'], [planner.id, ''], sensor.id, judge.id, 12, 'scene']);
-    view.update({ ...props, officeActions: { ...officeActions, scene: true } });
+    view.clickElement(button('管理团队'));
+    assert.deepEqual(calls.splice(0), [11, [pool.id, 'worker-b'], [planner.id, ''], sensor.id, judge.id, 'team']);
+
+    // Verify ⋯ hover menus: Control (this window) vs Worker-B (other unbound) vs switch/unbind AlertDialogs
+    const controlMenu = view.findAll(el => el.props?.['aria-label'] === 'Control 操作菜单')[0]?.parent;
+    assert.ok(controlMenu, 'Control ⋯ menu must exist');
+    assert.ok(view.textOf(controlMenu).includes(control.conversationId.slice(0, 8)), 'This-window menu must show short window ID');
+    view.clickElement(view.findAll(el => el.tag === 'button' && view.textOf(el) === '外部沟通渠道设置', controlMenu)[0]);
+    view.clickElement(view.findAll(el => el.tag === 'button' && view.textOf(el) === '重新识别本窗口', controlMenu)[0]);
+    assert.deepEqual(calls.splice(0), [['channel', control.id], 'identify']);
+
+    view.clickElement(view.findAll(el => el.tag === 'button' && view.textOf(el) === '解除本窗口绑定', controlMenu)[0]);
+    const unbindConfirmBtn = view.findAll(el => el.tag === 'button' && view.textOf(el) === '确认解除')[0];
+    assert.ok(unbindConfirmBtn, 'Unbind must open AlertDialog confirmation');
+    view.clickElement(unbindConfirmBtn);
+    assert.deepEqual(calls.splice(0), [['unbind', 'Control']]);
+
+    const workerBMenu = view.findAll(el => el.props?.['aria-label'] === 'Worker-B 操作菜单')[0]?.parent;
+    assert.ok(workerBMenu, 'Worker-B pool member must mount independent ⋯ menu');
+    view.clickElement(view.findAll(el => el.tag === 'button' && view.textOf(el) === '切换本窗口为 Worker-B', workerBMenu)[0]);
+    const switchConfirmBtn = view.findAll(el => el.tag === 'button' && view.textOf(el) === '确认切换')[0];
+    assert.ok(switchConfirmBtn, 'Switch role must open AlertDialog confirmation');
+    view.clickElement(switchConfirmBtn);
+    assert.deepEqual(calls.splice(0), [['switch', 'Control', 'Worker-B']]);
+
+    // TaskSummary 阻塞 1 项 still expands blocked task #12 directly
+    view.clickElement(rollup()[2]);
+    const summarySection = view.findAll(el => el.props?.['aria-label'] === '任务总览')[0];
+    const summaryTask12 = view.findAll(el => el.tag === 'button' && view.textOf(el).includes('Task #12'), summarySection)[0];
+    assert.ok(summaryTask12);
+    view.clickElement(summaryTask12);
+    assert.deepEqual(calls.splice(0), [12]);
     assert.equal(view.findAll(el => el.props?.className === 'gtd-office-room').length, 1);
     assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
     view.clickElement(desks()[0]);
@@ -4919,7 +4962,7 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     view.clickElement(view.findAll(el => el.props?.['aria-label'] === '关闭')[0]);
     view.clickElement(button('团队工位'));
     assert.equal(desks().length, 0);
-    assert.ok(button('Task #11') && button('1 项阻塞') && button('Worker Pool'));
+    assert.ok(button('Task #11') && button('Worker Pool'));
     view.clickElement(button('团队工位'));
     view.update({ ...props, occupancies: [] });
     assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
@@ -4947,7 +4990,7 @@ test('Team desks reveal large teams, search pending tasks directly and review mu
     const opened = [];
     const props = {
       repo, tasks, subscriptions,
-      officeActions: { scene: false, onToggleScene() {}, onOpenBindDialog() {}, onOpenRoleDetail() {} },
+      officeActions: { onOpenBindDialog() {}, onOpenRoleDetail() {} },
       onInspectTask: item => opened.push(item.number),
       onSyncNow: () => assert.fail('Resetting filters must not start a sync'),
     };
@@ -4971,7 +5014,9 @@ test('Team desks reveal large teams, search pending tasks directly and review mu
     view.changeValue(input(), 'missing title');
     view.clickElement(button('清除筛选'));
     assert.equal(desks().length, 6);
-    view.clickElement(button('2 项阻塞'));
+    assert.equal(button('2 项阻塞'), undefined, 'Duplicate yellow blocked banner must not render');
+    view.clickElement(button('阶段列表'));
+    view.clickElement(button('阻塞 2'));
     assert.equal(button('阶段列表').props['aria-pressed'], true);
     assert.ok(button('Review access') && button('Waiting for approval'));
     assert.equal(button('Find this spec'), undefined);

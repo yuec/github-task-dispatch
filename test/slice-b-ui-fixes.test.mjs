@@ -515,7 +515,9 @@ export function jsxDEV(type, props, key) {
     `
 export { __mount, createElement } from 'react';
 export { TooltipProvider } from '@/components/ui/tooltip';
-export { IdentityBar } from '@/components/IdentityBar';
+export { BossDesk } from '@/components/BossDesk';
+export { TeamOffice } from '@/components/TeamOffice';
+export { resolveRepoAgentStates } from '@/lib/status';
 export { RoleSettingsForm } from '@/components/RoleSettingsForm';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { WindowBindDialog } from '@/components/WindowBindDialog';
@@ -883,8 +885,8 @@ test('P2-5: WindowBindDialog disables current RadioCard when currentPaneUnavaila
   }
 });
 
-test('P1-6(1) & P3-3: IdentityBar caps avatars & compacts Slack pill on narrow layout, filters disabled roles/members in menu, and aligns active-pane/notify-only badge copy', async () => {
-  const env = makeTempEnv('gtd-sliceb-idbar-');
+test('P1-6(1) & P3-3: BossDesk compacts Slack pill on narrow layout and TeamOffice hover menus filter disabled/active-pane/notify-only roles & mount per pool member', async () => {
+  const env = makeTempEnv('gtd-sliceb-office-');
   try {
     const ui = await loadSliceBUiHarness(env.dir);
 
@@ -935,6 +937,18 @@ test('P1-6(1) & P3-3: IdentityBar caps avatars & compacts Slack pill on narrow l
           enabled: true,
         },
         {
+          memberId: 'w-unbound',
+          unit: 'Worker-Unbound',
+          windowMode: 'bound',
+          conversationId: '',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
           memberId: 'w-disabled',
           unit: 'Worker-Disabled',
           windowMode: 'ephemeral',
@@ -948,123 +962,122 @@ test('P1-6(1) & P3-3: IdentityBar caps avatars & compacts Slack pill on narrow l
         },
       ],
     });
+    const subsList = [controlSub, plannerSub, sensorSub, notifySub, disabledRole, poolSub];
+    const channelAccounts = [
+      {
+        id: 'acc-1',
+        provider: 'slack',
+        label: 'Bot',
+        workspaceId: 'T1',
+        workspaceName: 'WS',
+        accountId: 'U1',
+        botId: 'B1',
+        accountName: 'bot',
+        scopes: [],
+        tokenMask: 'xoxb-***',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
 
-    const mounted = ui.__mount(
+    // 1. BossDesk compacts Slack pill classes for 360px
+    const bossMounted = ui.__mount(
       (props) =>
         ui.createElement(
           ui.TooltipProvider,
           null,
-          ui.createElement(ui.IdentityBar, props)
+          ui.createElement(ui.BossDesk, props)
         ),
       {
-        thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
-        subscriptions: [controlSub, plannerSub, sensorSub, notifySub, disabledRole, poolSub],
-        conversationTitles: { 'conv-ctrl': 'Control Window' },
-        bindingWait: null,
-        identifying: false,
-        channelAccounts: [
-          {
-            id: 'acc-1',
-            provider: 'slack',
-            label: 'Bot',
-            workspaceId: 'T1',
-            workspaceName: 'WS',
-            accountId: 'U1',
-            botId: 'B1',
-            accountName: 'bot',
-            scopes: [],
-            tokenMask: 'xoxb-***',
-            createdAt: 1,
-            updatedAt: 1,
-          },
-        ],
-        onIdentify: () => {},
-        onSwitchRole: () => {},
-        onUnbind: () => {},
-        onOpenRoleDetail: () => {},
-        onOpenHumanChannel: () => {},
-        onOpenTeam: () => {},
+        subscription: controlSub,
+        preview: null,
+        inbox: [],
+        todos: [],
+        channelCursors: [],
+        channelRuntimeStatus: {},
+        channelAccounts,
+        onOpenChannel: () => {},
+        onOpenChannelSettings: () => {},
+        onOpenInbox: () => {},
+        onOpenTodo: () => {},
       }
     );
 
-    // 1. Compact Slack pill classes for 360px
-    const slackPillBtn = mounted.findAll(
+    const slackPillBtn = bossMounted.findAll(
       (el) => el.tag === 'button' && String(el.props?.['aria-label'] || '').includes('Slack 渠道')
     )[0];
-    assert.ok(slackPillBtn, 'Slack pill button should exist');
-    const pillText = mounted.findAll(
-      (el) => el.tag === 'span' && mounted.textOf(el).includes('#ctrl-very-long-channel-name'),
+    assert.ok(slackPillBtn, 'BossDesk Slack pill button should exist');
+    const pillText = bossMounted.findAll(
+      (el) => el.tag === 'span' && bossMounted.textOf(el).includes('#ctrl-very-long-channel-name'),
       slackPillBtn
     )[0];
     assert.ok(pillText);
     assert.ok(String(pillText.props?.className || '').includes('max-w-[64px]'), 'Slack pill must cap width at 64px on 360px');
     assert.ok(String(pillText.props?.className || '').includes('sm:max-w-[96px]'), 'Slack pill must expand to 96px on sm+');
+    bossMounted.unmount();
 
-    // 2. Right avatar stack capped at 2 when Slack pill active (4 ready members -> 2 avatars + "+2")
-    const overflowBtn = mounted.findAll(
-      (el) => el.tag === 'button' && String(el.props?.title || '').includes('已就位成员')
-    )[0];
-    assert.ok(overflowBtn, 'Overflow badge should render when readyMembers > 2');
-    assert.equal(mounted.textOf(overflowBtn).trim(), '+2');
-
-    // 3. buildMenuGroups excludes disabled role & disabled pool member
-    const allText = mounted.textOf();
-    assert.equal(allText.includes('DisabledRole'), false, 'Disabled role must not appear in switch menu');
-    assert.equal(allText.includes('Worker-Disabled'), false, 'Disabled pool member must not appear in switch menu');
-
-    // 4. active-pane / notify-only Popover badges align with TeamSheet (侧栏认领 / 仅通知)
-    // Open Sensor's Popover to inspect its badge
-    const sensorAvatarBtn = mounted.findAll(
-      (el) => el.tag === 'button' && el.props?.['aria-label'] === 'Sensor'
-    )[0];
-    assert.ok(sensorAvatarBtn, 'Sensor avatar button should be in first 2 visible avatars');
-    mounted.clickElement(sensorAvatarBtn);
-    assert.ok(mounted.textOf().includes('侧栏认领'), 'active-pane Popover badge must say 侧栏认领');
-    assert.equal(mounted.textOf().includes('已就位'), false, 'active-pane Popover must not display 已就位');
-
-    // Open Planner's Popover to verify ephemeral still displays 已就位
-    const plannerAvatarBtn = mounted.findAll(
-      (el) => el.tag === 'button' && el.props?.['aria-label'] === 'Planner'
-    )[0];
-    assert.ok(plannerAvatarBtn);
-    mounted.clickElement(plannerAvatarBtn);
-    assert.ok(mounted.textOf().includes('已就位'), 'ephemeral Popover badge must say 已就位');
-
-    // When Slack pill is NOT enabled, cap increases from 2 to 3 so Notifier (3rd) is visible; open Notifier Popover
-    mounted.update({
-      thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
-      subscriptions: [
-        makeSub('acme/alpha', 'Control', 'control', { conversationId: 'conv-ctrl' }),
-        plannerSub,
-        sensorSub,
-        notifySub,
-        disabledRole,
-        poolSub,
-      ],
-      conversationTitles: { 'conv-ctrl': 'Control Window' },
-      bindingWait: null,
-      identifying: false,
-      channelAccounts: [],
-      onIdentify: () => {},
-      onSwitchRole: () => {},
-      onUnbind: () => {},
-      onOpenRoleDetail: () => {},
-      onOpenHumanChannel: () => {},
-      onOpenTeam: () => {},
+    // 2. TeamOffice renders 管理团队 badge, warm-glow 本窗 marker, and per-desk hover menus
+    const agentStates = ui.resolveRepoAgentStates({
+      repo: 'acme/alpha',
+      subscriptions: subsList,
+      tasks: [],
     });
-    const overflowNoPill = mounted.findAll(
-      (el) => el.tag === 'button' && String(el.props?.title || '').includes('已就位成员')
-    )[0];
-    assert.ok(overflowNoPill);
-    assert.equal(mounted.textOf(overflowNoPill).trim(), '+1', 'Without Slack pill, 4 ready members -> 3 avatars + +1');
+    const officeMounted = ui.__mount(
+      () =>
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.TeamOffice, {
+            agents: agentStates,
+            blocked: new Set(),
+            subscriptions: new Map(subsList.map((s) => [s.id, s])),
+            channelAccountAvatars: {},
+            expanded: true,
+            onToggle: () => {},
+            onInspect: () => {},
+            onQueue: () => {},
+            thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
+            conversationTitles: { 'conv-ctrl': 'Control Window' },
+            onOpenTeam: () => {},
+            onIdentify: () => {},
+            onSwitchRole: () => {},
+            onUnbind: () => {},
+            onOpenHumanChannel: () => {},
+            onOpenRoleDetail: () => {},
+            onOpenBindDialog: () => {},
+          })
+        ),
+      {}
+    );
 
-    const notifyAvatarBtn = mounted.findAll(
-      (el) => el.tag === 'button' && el.props?.['aria-label'] === 'Notifier'
+    const teamBtn = officeMounted.findAll(
+      (el) => el.tag === 'button' && String(el.props?.['aria-label'] || '').includes('管理团队')
     )[0];
-    assert.ok(notifyAvatarBtn, 'Notifier avatar button should be visible when cap is 3');
-    mounted.clickElement(notifyAvatarBtn);
-    assert.ok(mounted.textOf().includes('仅通知'), 'notify-only Popover badge must say 仅通知');
-    mounted.unmount();
+    assert.ok(teamBtn, '管理团队 button should exist in TeamOffice header');
+    assert.ok(officeMounted.textOf(teamBtn).includes('1'), '管理团队 badge must show 1 unbound member');
+
+    const ctrlStation = officeMounted.findAll(
+      (el) => el.props?.className === 'gtd-office-station' && el.props?.['data-this-window'] === 'true'
+    )[0];
+    assert.ok(ctrlStation, 'Control station must be marked data-this-window="true"');
+    assert.ok(officeMounted.textOf(ctrlStation).includes('本窗'));
+
+    // Expand remaining seats so Worker-Unbound & Worker-Disabled are mounted too
+    const showMoreBtn = officeMounted.findAll(
+      (el) => el.tag === 'button' && officeMounted.textOf(el).includes('再看')
+    )[0];
+    if (showMoreBtn) officeMounted.clickElement(showMoreBtn);
+
+    const allText = officeMounted.textOf();
+    assert.equal(allText.includes('切换本窗口为 DisabledRole'), false, 'Disabled role must not offer switch');
+    assert.equal(allText.includes('切换本窗口为 Worker-Disabled'), false, 'Disabled pool member must not offer switch');
+    assert.equal(allText.includes('切换本窗口为 Sensor'), false, 'active-pane role must not offer switch');
+    assert.equal(allText.includes('切换本窗口为 Notifier'), false, 'notify-only role must not offer switch');
+    assert.ok(allText.includes('切换本窗口为 Planner'), 'ephemeral role should offer switch');
+    assert.ok(allText.includes('切换本窗口为 Worker-A'), 'enabled pool member should offer switch');
+    assert.ok(allText.includes('绑定其他对话'), 'unbound pool member should offer 绑定其他对话');
+
+    officeMounted.unmount();
   } finally {
     env.cleanup();
   }
@@ -1349,7 +1362,9 @@ test('P1-6(3) & P3-2: ActivityView wraps action buttons on narrow view, renders 
 
 test('Static hygiene: zero U+00B7 middle-dot in all Slice B files and test file', () => {
   const files = [
-    'src/ui/components/IdentityBar.tsx',
+    'src/ui/components/BossDesk.tsx',
+    'src/ui/components/TeamOffice.tsx',
+    'src/ui/components/TeamOfficeMenu.tsx',
     'src/ui/components/RoleSettingsForm.tsx',
     'src/ui/components/RoleDetailSheet.tsx',
     'src/ui/components/WindowBindDialog.tsx',

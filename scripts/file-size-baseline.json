@@ -32,7 +32,6 @@
     "src/shared/operations/session.mjs": 1000,
     "src/ui/types.ts": 1000,
     "src/ui/components/TaskSheet.tsx": 1000,
-    "src/shared/channels/engine/messaging.mjs": 1000,
-    "src/ui/components/IdentityBar.tsx": 1000
+    "src/shared/channels/engine/messaging.mjs": 1000
   }
 }

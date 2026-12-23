@@ -1134,64 +1134,72 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
         ),
       {}
     );
-    await new Promise((r) => setTimeout(r, 30));
-    auxMounted.settle();
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      auxMounted.settle();
 
-    // U1: Shows clean isolation gate, zero repos/sessions leaked
-    const initialText = auxMounted.textOf();
-    assert.ok(initialText.includes('未关联当前对话'));
-    assert.ok(initialText.includes('识别当前对话'));
-    assert.equal(initialText.includes('acme/repo-a'), false);
-    assert.equal(initialText.includes('acme/repo-b'), false);
-    assert.equal(initialText.includes('Control-A'), false);
-    assert.equal(initialText.includes('conv-other'), false);
-    assert.equal(sentMessages.length, 0, 'Opening aux_pane must NOT auto-send messages');
+      // U1: Shows clean isolation gate, zero repos/sessions leaked
+      const initialText = auxMounted.textOf();
+      assert.ok(initialText.includes('未关联当前对话'));
+      assert.ok(initialText.includes('识别当前对话'));
+      assert.equal(initialText.includes('acme/repo-a'), false);
+      assert.equal(initialText.includes('acme/repo-b'), false);
+      assert.equal(initialText.includes('Control-A'), false);
+      assert.equal(initialText.includes('conv-other'), false);
+      assert.equal(sentMessages.length, 0, 'Opening aux_pane must NOT auto-send messages');
 
-    // U2: Click 识别当前对话 -> sends host-agnostic window_handshake command with nonce
-    const identifyBtn = auxMounted.findAll(
-      (el) => el.tag === 'button' && auxMounted.textOf(el).includes('识别当前对话')
-    )[0];
-    assert.ok(identifyBtn);
-    auxMounted.clickElement(identifyBtn);
-    await new Promise((r) => setTimeout(r, 20));
-    auxMounted.settle();
-    assert.equal(sentMessages.length, 1);
-    const identifyPrompt = sentMessages[0].content[0].text;
-    assert.match(
-      identifyPrompt,
-      /^---\ngtd: handshake \| action: identify\nnonce: pane_[a-z0-9_]+\n---\n请识别当前对话窗口并完成初始化（调用 window_handshake，不要发评论到 GitHub）。$/
-    );
-    assert.equal(identifyPrompt.includes('[GitHub Task Dispatch Identify]'), false);
-    assert.equal(parseControlChannelRef(identifyPrompt), null);
-    assert.equal(identifyPrompt.includes('Antigravity'), false);
-    assert.equal(identifyPrompt.includes('~/.gemini/'), false);
-    assert.equal(identifyPrompt.includes('ANTIGRAVITY_CONVERSATION_ID'), false);
-    assert.ok(capturedNonce.startsWith('pane_'));
+      // U2: Click 识别当前对话 -> sends host-agnostic window_handshake command with nonce
+      const identifyBtn = auxMounted.findAll(
+        (el) => el.tag === 'button' && auxMounted.textOf(el).includes('识别当前对话')
+      )[0];
+      assert.ok(identifyBtn);
+      auxMounted.clickElement(identifyBtn);
+      await new Promise((r) => setTimeout(r, 20));
+      auxMounted.settle();
+      assert.equal(sentMessages.length, 1);
+      const identifyPrompt = sentMessages[0].content[0].text;
+      assert.match(
+        identifyPrompt,
+        /^---\ngtd: handshake \| action: identify\nnonce: pane_[a-z0-9_]+\n---\n请识别当前对话窗口并完成初始化（调用 window_handshake，不要发评论到 GitHub）。$/
+      );
+      assert.equal(identifyPrompt.includes('[GitHub Task Dispatch Identify]'), false);
+      assert.equal(parseControlChannelRef(identifyPrompt), null);
+      assert.equal(identifyPrompt.includes('Antigravity'), false);
+      assert.equal(identifyPrompt.includes('~/.gemini/'), false);
+      assert.equal(identifyPrompt.includes('ANTIGRAVITY_CONVERSATION_ID'), false);
+      assert.ok(capturedNonce.startsWith('pane_'));
 
-    // First long-poll window returns historical identifiedWindow (before startedAt) -> must remain on gate!
-    pollPhase = 'historical_poll';
-    await new Promise((r) => setTimeout(r, 120));
-    auxMounted.settle();
-    assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore historical identifiedWindow from other session');
+      // First long-poll window returns historical identifiedWindow (before startedAt) -> must remain on gate!
+      pollPhase = 'historical_poll';
+      await new Promise((r) => setTimeout(r, 120));
+      auxMounted.settle();
+      assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore historical identifiedWindow from other session');
 
-    // Second long-poll window returns a concurrent foreign nonce handshake -> must ALSO remain on gate!
-    pollPhase = 'foreign_nonce_poll';
-    await new Promise((r) => setTimeout(r, 120));
-    auxMounted.settle();
-    assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore concurrent identifiedWindow with foreign nonce');
+      // Second long-poll window returns a concurrent foreign nonce handshake -> must ALSO remain on gate!
+      pollPhase = 'foreign_nonce_poll';
+      await new Promise((r) => setTimeout(r, 120));
+      auxMounted.settle();
+      assert.ok(auxMounted.textOf().includes('未关联当前对话'), 'Must ignore concurrent identifiedWindow with foreign nonce');
 
-    // Next long-poll window returns matching nonce for conv-b-new -> unlocks ONLY acme/repo-b!
-    pollPhase = 'matched_b';
-    await new Promise((r) => setTimeout(r, 120));
-    auxMounted.settle();
+      // Next long-poll window returns matching nonce for conv-b-new -> unlocks ONLY acme/repo-b!
+      pollPhase = 'matched_b';
+      await new Promise((r) => setTimeout(r, 120));
+      auxMounted.settle();
 
-    const lockedText = auxMounted.textOf();
-    assert.ok(lockedText.includes('acme/repo-b'));
-    assert.equal(lockedText.includes('acme/repo-a'), false, 'RepoSwitcher must not show other configured repos');
-    assert.equal(lockedText.includes('切换工作仓库'), false);
-    assert.equal(lockedText.includes('接入新仓库'), false);
-    assert.ok(lockedText.includes('本窗口未承担角色'), 'IdentityBar left must show unbound state for conv-b-new, not Control-A or Control-B');
-    auxMounted.unmount();
+      const lockedText = auxMounted.textOf();
+      assert.ok(lockedText.includes('acme/repo-b'));
+      assert.equal(lockedText.includes('acme/repo-a'), false, 'RepoSwitcher must not show other configured repos');
+      assert.equal(lockedText.includes('切换工作仓库'), false);
+      assert.equal(lockedText.includes('接入新仓库'), false);
+      assert.equal(
+        auxMounted.findAll((el) => el.props?.['data-this-window'] === 'true').length,
+        0,
+        'Unbound conv-b-new must not mark any TeamOffice desk as this-window'
+      );
+      assert.ok(lockedText.includes('绑定本窗口为 Control-B'), 'TeamOffice menu must offer 绑定本窗口为 Control-B for unbound identified window');
+    } finally {
+      auxMounted.unmount();
+    }
 
     // --- Case U3: Unconnected workspace repo after identify + existing repo link button ---
     let bindRepoCalls = [];
@@ -1799,7 +1807,7 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     assert.equal(appMounted.textOf().includes('Control-A'), false, 'Old repo detail sheet must not leak into acme/repo-b');
     appMounted.unmount();
 
-    // 5. P1-3: bindingWait without --nonce updates verified convId & IdentityBar out of 尚未识别本窗口
+    // 5. P1-3: bindingWait without --nonce updates verified convId & removes 尚未识别本窗口 banner
     let bindCompleted = false;
     let capturedBindPrompt = '';
     const unboundSubA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
@@ -1875,7 +1883,7 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
     assert.equal(
       bindSyncMounted.textOf().includes('尚未识别本窗口'),
       false,
-      'bindingWait completion must sync verified convId into IdentityBar'
+      'bindingWait completion must sync verified convId and dismiss unidentified banner'
     );
     assert.match(
       capturedBindPrompt,
@@ -1962,7 +1970,7 @@ test('Session isolation 6: UI fixes cover change-repo action, bindingWait conv s
   }
 });
 
-test('Session isolation 7: Toaster restores bottom-3 without bottom IdentityBar, caps stack at 1 toast, and IdentityBar sits at top with side="bottom"', async () => {
+test('Session isolation 7: Toaster restores bottom-3 without bottom IdentityBar, caps stack at 1 toast, and TeamOffice menu opens downward with side="bottom"', async () => {
   const env = makeTempEnv('gtd-toast-pos-');
   try {
     const ui = await loadUiHarness(env.dir);
@@ -2005,19 +2013,19 @@ test('Session isolation 7: Toaster restores bottom-3 without bottom IdentityBar,
       const region = mounted.findAll((el) => el.props?.['aria-live'] === 'polite')[0];
       assert.ok(region, 'Toaster region must be rendered');
       const cls = String(region.props?.className || '');
-      assert.ok(cls.includes('bottom-3'), `Expected bottom-3 when IdentityBar is at top, got: ${cls}`);
+      assert.ok(cls.includes('bottom-3'), `Expected bottom-3 when IdentityBar is removed, got: ${cls}`);
       assert.equal(/\bbottom-16\b/.test(cls), false, 'Must not retain bottom-16 spacing from bottom IdentityBar');
 
       const appSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'App.tsx'), 'utf8');
+      assert.equal(appSrc.includes('IdentityBar'), false, 'IdentityBar must be completely removed from App.tsx');
       const headerPos = appSrc.indexOf('<AppHeader');
-      const identityPos = appSrc.indexOf('<IdentityBar');
+      const identifyPos = appSrc.indexOf('aria-label="窗口识别提示"');
       const mainPos = appSrc.indexOf('<main className="flex min-h-0 flex-1 flex-col overflow-hidden">');
-      assert.ok(headerPos >= 0 && identityPos > headerPos && mainPos > identityPos, 'IdentityBar must be placed below AppHeader and above <main>');
+      assert.ok(headerPos >= 0 && identifyPos > headerPos && mainPos > identifyPos, 'Compact identify banner must be placed below AppHeader and above <main>');
 
-      const idBarSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'components', 'IdentityBar.tsx'), 'utf8');
-      assert.ok(idBarSrc.includes('border-b px-3 py-1.5'), 'IdentityBar must use border-b and py-1.5 at top');
-      assert.equal(idBarSrc.includes('side="top"'), false, 'IdentityBar menus and popovers must not open upward with side="top"');
-      assert.equal((idBarSrc.match(/side="bottom"/g) || []).length, 2, 'IdentityBar DropdownMenuContent and PopoverContent must use side="bottom"');
+      const menuSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'components', 'TeamOfficeMenu.tsx'), 'utf8');
+      assert.equal(menuSrc.includes('side="top"'), false, 'TeamOffice menus must not open upward with side="top"');
+      assert.ok(menuSrc.includes('side="bottom"'), 'TeamOffice DropdownMenuContent must use side="bottom"');
     } finally {
       mounted.unmount();
     }
@@ -3061,7 +3069,7 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     await flushMicrotasks();
     mounted7.settle();
 
-    // Start identify from IdentityBar
+    // Start identify from compact unidentified banner
     const identityIdentifyBtn = mounted7.findAll(
       (el) => el.tag === 'button' && mounted7.textOf(el).includes('识别本窗口')
     )[0];
@@ -3102,7 +3110,7 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     assert.ok(mounted7.textOf().includes('绑定中'));
     assert.equal(mounted7.textOf().includes('识别等待已由新请求接管'), false);
 
-    // External window supersedes the active bindingWait -> clears bindingWait, unlocks IdentityBar, and resumes live poll
+    // External window supersedes the active bindingWait -> clears bindingWait, unlocks identify banner, and resumes live poll
     waitResolvers[1](
       toolJson({
         matched: false,

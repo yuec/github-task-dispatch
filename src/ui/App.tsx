@@ -26,7 +26,6 @@ import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
-import { IdentityBar } from '@/components/IdentityBar';
 import { ModeSetupView } from '@/components/ModeSetupView';
 import { NextStepCard } from '@/components/NextStepCard';
 import { SettingsDialog } from '@/components/settings/SettingsDialog';
@@ -42,6 +41,7 @@ import { BossDesk } from '@/components/BossDesk';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
 import { useMcpSession } from '@/hooks/useMcpSession';
 import { useWorkspacePolling } from '@/hooks/useWorkspacePolling';
@@ -81,7 +81,6 @@ export function App() {
     threadId: string;
     fallbackContext: Omit<ChannelThreadTaskContext, 'onOpenTask'>;
   } | null>(null);
-  const [officeScene, setOfficeScene] = React.useState(true);
   const [requestedThread, setRequestedThread] = React.useState<{
     subscriptionId: string;
     channelId: string;
@@ -510,8 +509,15 @@ export function App() {
   );
 
   const officeActions = {
-    scene: officeScene,
-    onToggleScene: () => setOfficeScene((value) => !value),
+    thisWindow,
+    conversationTitles: state?.conversationTitles || {},
+    identifying: Boolean(handshake.identifyWait),
+    onOpenTeam: () => setTeamSheetOpen(true),
+    onIdentify: () => void handshake.startIdentifyWindow(),
+    onSwitchRole: handshake.handleSwitchThisWindowRole,
+    onUnbind: handshake.handleUnbind,
+    onOpenHumanChannel: (sub: (typeof activeSubs)[number]) =>
+      openSettings({ tab: 'accounts', channelSubId: sub.id }),
     onOpenRoleDetail: roleMgr.openRoleDetail,
     onOpenBindDialog: (target: BindWindowTarget) => handshake.openBindDialog(target),
   };
@@ -585,25 +591,34 @@ export function App() {
         onOpenActivity={() => setActivitySheetOpen(true)}
       />
 
-      {showRepoWorkspace && activeSubs.length > 0 && (
-        <IdentityBar
-          thisWindow={thisWindow}
-          subscriptions={activeSubs}
-          conversationTitles={state.conversationTitles || {}}
-          bindingWait={handshake.bindingWait}
-          identifying={Boolean(handshake.identifyWait)}
-          identifySlow={handshake.identifySlow}
-          channelCursors={state.channelCursors || []}
-          channelRuntimeStatus={state.channelRuntimeStatus || {}}
-          channelAccounts={state.config.channelAccounts || []}
-          channelAccountAvatars={state.channelAccountAvatars || {}}
-          onIdentify={() => void handshake.startIdentifyWindow()}
-          onSwitchRole={handshake.handleSwitchThisWindowRole}
-          onUnbind={handshake.handleUnbind}
-          onOpenRoleDetail={roleMgr.openRoleDetail}
-          onOpenHumanChannel={(sub) => openSettings({ tab: 'accounts', channelSubId: sub.id })}
-          onOpenTeam={() => setTeamSheetOpen(true)}
-        />
+      {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
+        <div
+          role="region"
+          aria-label="窗口识别提示"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/[0.06] px-3 py-1.5 text-[11px]"
+        >
+          <span className="min-w-0 truncate font-medium text-foreground">
+            {handshake.identifyWait && handshake.identifySlow
+              ? '尚未识别本窗口 | 当前模型耗时较长，完成后将自动刷新进入'
+              : '尚未识别本窗口'}
+          </span>
+          <Button
+            type="button"
+            size="xs"
+            disabled={Boolean(handshake.identifyWait)}
+            onClick={() => void handshake.startIdentifyWindow()}
+            className="shrink-0"
+          >
+            {handshake.identifyWait ? (
+              <>
+                <Spinner className="h-3 w-3" />
+                <span>识别中...</span>
+              </>
+            ) : (
+              '识别本窗口'
+            )}
+          </Button>
+        </div>
       )}
 
       {repoOps.healthIssue && (
@@ -789,7 +804,13 @@ export function App() {
                   preview={state.channelPreview}
                   inbox={activeInboxItems}
                   todos={bossTodos}
+                  channelCursors={state.channelCursors || []}
+                  channelRuntimeStatus={state.channelRuntimeStatus || {}}
+                  channelAccounts={state.config.channelAccounts || []}
                   onOpenChannel={openBossChannel}
+                  onOpenChannelSettings={(sub) =>
+                    openSettings({ tab: 'accounts', channelSubId: sub.id })
+                  }
                   onOpenInbox={() => setBossInboxOpen(true)}
                   onOpenTodo={openBossTodo}
                 />
