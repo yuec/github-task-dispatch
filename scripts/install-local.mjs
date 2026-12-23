@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +13,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SRC_ROOT = path.resolve(__dirname, '..');
 const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const BUILTIN_HOSTS = Object.freeze(['antigravity', 'codex', 'deepseek-harness']);
+const INSTALLED_MODE = 'installed';
+const EXPECTED_MCP_TOOL_COUNT = 5;
+const MAX_MCP_TOOL_NAME_LEN = 30;
+const SMOKE_TIMEOUT_MS = 15_000;
 const SCENARIO_SKILLS = ['dispatch-setup', 'dispatch-roles', 'dispatch-tasks', 'dispatch-channel', 'dispatch-diagnostics'];
 
 function parseArgs(argv) {
@@ -77,30 +82,50 @@ function loadHostManifest(hostId) {
   return manifest;
 }
 
-function expandHomePath(rawPath) {
+function resolveEffectiveHomeDir() {
+  const override = String(process.env.GITHUB_TASK_DISPATCH_HOME || '').trim();
+  return override ? path.resolve(override) : os.homedir();
+}
+
+function assertSafeTestHomeIsolation(homeDir) {
+  if (!process.env.NODE_TEST_CONTEXT) return;
+  let realHome = '';
+  try {
+    realHome = os.userInfo().homedir || '';
+  } catch {
+    realHome = '';
+  }
+  if (!realHome || canonicalExistingPath(homeDir) === canonicalExistingPath(realHome)) {
+    throw new Error(
+      'Refusing to run --host installed against live home directory during node --test without isolated HOME or GITHUB_TASK_DISPATCH_HOME'
+    );
+  }
+}
+
+function expandHomePath(rawPath, homeDir = resolveEffectiveHomeDir()) {
   const raw = String(rawPath || '').trim();
   if (!raw) return '';
-  if (raw === '~') return os.homedir();
+  if (raw === '~') return homeDir;
   if (raw.startsWith('~/') || raw.startsWith(`~${path.sep}`)) {
-    return path.join(os.homedir(), raw.slice(2));
+    return path.join(homeDir, raw.slice(2));
   }
   return path.resolve(raw);
 }
 
-function resolveInstallTarget(defaultInstallDir) {
+function resolveInstallTarget(defaultInstallDir, homeDir = resolveEffectiveHomeDir()) {
   if (process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR) {
     return path.resolve(process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR);
   }
-  return expandHomePath(defaultInstallDir);
+  return expandHomePath(defaultInstallDir, homeDir);
 }
 
-function resolveDataDirTarget(manifest) {
+function resolveDataDirTarget(manifest, homeDir = resolveEffectiveHomeDir()) {
   const override = String(process.env.GITHUB_TASK_DISPATCH_DATA_DIR || '').trim();
   if (override) {
     return path.resolve(override);
   }
   if (typeof manifest.defaultDataDir === 'string' && manifest.defaultDataDir.trim()) {
-    return expandHomePath(manifest.defaultDataDir);
+    return expandHomePath(manifest.defaultDataDir, homeDir);
   }
   return '';
 }
@@ -158,8 +183,8 @@ function copyRel(relPath, targetRoot) {
   fs.cpSync(src, dst, { recursive: true, force: true });
 }
 
-function runUninstall(hostId, manifest, targetRoot) {
-  const dataDir = resolveDataDirTarget(manifest);
+function runUninstall(hostId, manifest, targetRoot, homeDir = resolveEffectiveHomeDir()) {
+  const dataDir = resolveDataDirTarget(manifest, homeDir);
   assertSafeUninstallTarget(targetRoot, dataDir);
 
   if (manifest.sidecarHost === 'managed-child' && dataDir) {
@@ -178,7 +203,7 @@ function runUninstall(hostId, manifest, targetRoot) {
   }
 }
 
-function installBundle(manifest, targetRoot) {
+function installBundle(manifest, targetRoot, { homeDir = resolveEffectiveHomeDir() } = {}) {
   fs.mkdirSync(targetRoot, { recursive: true });
 
   // Clean managed subdirectories so stale files never accumulate
@@ -203,6 +228,7 @@ function installBundle(manifest, targetRoot) {
   // Install production runtime dependencies only (@modelcontextprotocol/sdk, zod, ext-apps)
   execFileSync('npm', ['ci', '--omit=dev'], {
     cwd: targetRoot,
+    env: { ...process.env, HOME: homeDir },
     stdio: 'inherit',
   });
 }
@@ -224,7 +250,7 @@ function renderInstalledSkills(hostId, targetRoot) {
   }
 }
 
-function registerDeepSeekBundle(targetRoot) {
+function registerDeepSeekBundle(targetRoot, homeDir = resolveEffectiveHomeDir()) {
   const profile = String(process.env.GITHUB_TASK_DISPATCH_DSH_PROFILE || 'desktop').trim() || 'desktop';
   const candidates = [
     String(process.env.GITHUB_TASK_DISPATCH_DSH_BIN || '').trim(),
@@ -234,51 +260,228 @@ function registerDeepSeekBundle(targetRoot) {
   const dsh = candidates.find((candidate) => candidate === 'dsh' || fs.existsSync(candidate));
   if (!dsh) return { registered: false, profile, reason: 'dsh-not-found' };
   try {
-    execFileSync(dsh, ['plugin', '--profile', profile, 'add', targetRoot], { stdio: 'inherit' });
+    execFileSync(dsh, ['plugin', '--profile', profile, 'add', targetRoot], {
+      env: { ...process.env, HOME: homeDir },
+      stdio: 'inherit',
+    });
     return { registered: true, profile, dsh };
   } catch (error) {
     return { registered: false, profile, dsh, reason: error?.code || 'dsh-plugin-add-failed' };
   }
 }
 
-async function main() {
-  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
-  const manifest = loadHostManifest(hostId);
-  const targetRoot = resolveInstallTarget(manifest.defaultInstallDir);
-  const dataDir = resolveDataDirTarget(manifest);
-  // An explicit non-default installation directory is an isolated bundle export.
-  const native = hostId === 'codex' && targetRoot === expandHomePath(manifest.defaultInstallDir);
+function assertBuiltAppHtml(rootDir = SRC_ROOT, label = 'source') {
+  const appHtmlPath = path.join(rootDir, 'dist', 'app.html');
+  if (!fs.existsSync(appHtmlPath)) {
+    throw new Error(
+      label === 'source'
+        ? 'dist/app.html not built yet. Run `npm run build` first.'
+        : `Missing dist/app.html in ${label} (${appHtmlPath})`
+    );
+  }
+  const st = fs.statSync(appHtmlPath);
+  if (!st.isFile() || st.size <= 0) {
+    throw new Error(`Invalid or empty dist/app.html in ${label} (${appHtmlPath})`);
+  }
+  return { appHtmlPath, size: st.size, mtimeIso: st.mtime.toISOString() };
+}
 
-  if (uninstall) {
-    if (native) {
-      assertSafeUninstallTarget(targetRoot, dataDir);
-      const { unregisterCodexPlugin } = await import('./codex-plugin.mjs');
-      unregisterCodexPlugin(targetRoot);
+async function runStdioMcpSmokeCheck({ hostId, bundleDir, homeDir, label = hostId }) {
+  const appHtmlInfo = assertBuiltAppHtml(bundleDir, label);
+  const serverPath = path.join(bundleDir, 'src', 'server', 'mcp-server.mjs');
+  if (!fs.existsSync(serverPath)) {
+    throw new Error(`Missing src/server/mcp-server.mjs in ${label} (${serverPath})`);
+  }
+
+  const smokeDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mcp-smoke-'));
+  let child = null;
+  let stderrBuf = '';
+  try {
+    const tools = await new Promise((resolve, reject) => {
+      let settled = false;
+      let stdoutBuf = '';
+      const pending = new Map();
+      const timeout = setTimeout(() => {
+        fail(new Error(`MCP smoke check timed out for ${label} (stderr: ${stderrBuf.trim() || 'none'})`));
+      }, SMOKE_TIMEOUT_MS);
+
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        for (const entry of pending.values()) {
+          clearTimeout(entry.timer);
+        }
+        pending.clear();
+        fn(value);
+      };
+
+      const fail = (err) => finish(reject, err);
+
+      child = spawn(process.execPath, [serverPath], {
+        cwd: bundleDir,
+        env: {
+          ...process.env,
+          HOME: homeDir,
+          GTD_HOST_ID: hostId,
+          GITHUB_TASK_DISPATCH_DATA_DIR: smokeDataDir,
+          GTD_NO_SIDECAR_AUTOSTART: '1',
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      child.once('error', (err) => {
+        fail(new Error(`Failed to spawn MCP server for ${label}: ${err?.message || err}`));
+      });
+      child.once('exit', (code, signal) => {
+        fail(
+          new Error(
+            `MCP server exited unexpectedly for ${label} (code=${code}, signal=${signal}, stderr=${stderrBuf.trim() || 'none'})`
+          )
+        );
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk) => {
+        stderrBuf += chunk;
+      });
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk;
+        let nl;
+        while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg.id && pending.has(msg.id)) {
+            const entry = pending.get(msg.id);
+            pending.delete(msg.id);
+            clearTimeout(entry.timer);
+            entry.resolve(msg);
+          }
+        }
+      });
+
+      const sendRpc = (id, method, params = {}) =>
+        new Promise((resRpc, rejRpc) => {
+          const timer = setTimeout(() => {
+            pending.delete(id);
+            rejRpc(new Error(`RPC timeout for ${method} on ${label} (stderr: ${stderrBuf.trim() || 'none'})`));
+          }, SMOKE_TIMEOUT_MS);
+          pending.set(id, { resolve: resRpc, timer });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+        });
+
+      (async () => {
+        const initRes = await sendRpc(1, 'initialize', {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'gtd-install-smoke', version: '1.0.0' },
+        });
+        if (initRes?.error) {
+          throw new Error(`MCP initialize error for ${label}: ${JSON.stringify(initRes.error)}`);
+        }
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+        const listRes = await sendRpc(2, 'tools/list', {});
+        if (listRes?.error) {
+          throw new Error(`MCP tools/list error for ${label}: ${JSON.stringify(listRes.error)}`);
+        }
+        finish(resolve, listRes?.result?.tools);
+      })().catch(fail);
+    });
+
+    if (!Array.isArray(tools) || tools.length !== EXPECTED_MCP_TOOL_COUNT) {
+      const names = Array.isArray(tools) ? tools.map((t) => t?.name).join(', ') : String(tools);
+      throw new Error(
+        `MCP smoke check failed for ${label}: expected ${EXPECTED_MCP_TOOL_COUNT} tools, got ${Array.isArray(tools) ? tools.length : 'invalid'} (${names})`
+      );
     }
-    runUninstall(hostId, manifest, targetRoot);
-    return;
-  }
 
-  if (!fs.existsSync(path.join(SRC_ROOT, 'dist', 'app.html'))) {
-    throw new Error('dist/app.html not built yet. Run `npm run build` first.');
-  }
+    let maxToolNameLength = 0;
+    const toolNames = [];
+    for (const tool of tools) {
+      const name = typeof tool?.name === 'string' ? tool.name : '';
+      if (!name) {
+        throw new Error(`MCP smoke check failed for ${label}: empty tool name`);
+      }
+      if (name.length > MAX_MCP_TOOL_NAME_LEN) {
+        throw new Error(
+          `MCP smoke check failed for ${label}: tool "${name}" exceeds ${MAX_MCP_TOOL_NAME_LEN} chars (${name.length})`
+        );
+      }
+      maxToolNameLength = Math.max(maxToolNameLength, name.length);
+      toolNames.push(name);
+    }
 
+    return {
+      label,
+      bundleDir,
+      appHtmlPath: appHtmlInfo.appHtmlPath,
+      appHtmlSize: appHtmlInfo.size,
+      toolCount: tools.length,
+      maxToolNameLength,
+      toolNames,
+    };
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.stdin.end();
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore teardown races on already exited process.
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // Ignore SIGKILL failure if already exited.
+          }
+          resolve();
+        }, 1500);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    fs.rmSync(smokeDataDir, { recursive: true, force: true });
+  }
+}
+
+async function installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir }) {
+  // An explicit non-default installation directory is an isolated bundle export.
+  const native = hostId === 'codex' && targetRoot === expandHomePath(manifest.defaultInstallDir, homeDir);
   const managedSidecar = manifest.sidecarHost === 'managed-child' && dataDir;
   if (managedSidecar) {
     setSidecarLifecyclePaused(dataDir, true);
     stopManagedSidecar({ dataDir });
   }
 
+  let cachePath = null;
   try {
     if (hostId === 'codex') {
       assertSafeUninstallTarget(targetRoot, dataDir);
       const { installCodexPlugin } = await import('./codex-plugin.mjs');
-      installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle });
+      const res = installCodexPlugin({
+        manifest,
+        targetRoot,
+        dataDir,
+        native,
+        installBundle: (m, dst) => installBundle(m, dst, { homeDir }),
+        homeDir,
+      });
+      cachePath = res?.cachePath || null;
     } else {
-      installBundle(manifest, targetRoot);
+      installBundle(manifest, targetRoot, { homeDir });
       renderInstalledSkills(hostId, targetRoot);
       if (hostId === 'deepseek-harness') {
-        const registration = registerDeepSeekBundle(targetRoot);
+        const registration = registerDeepSeekBundle(targetRoot, homeDir);
         if (registration.registered) {
           console.log(`Registered DeepSeek Harness native sidebar bundle in profile ${registration.profile}.`);
         } else {
@@ -332,6 +535,119 @@ async function main() {
       `  4. The native plugin now restarts the managed Sidecar with its lifecycle. If the panel reports a manual pause, resume it with: node ${sidecarCtlPath} start --data-dir ${dataDir}`
     );
   }
+
+  return { hostId, targetRoot, dataDir, native, cachePath };
+}
+
+async function runInstalledMode({ uninstall }) {
+  if (uninstall) {
+    throw new Error('Cannot combine --uninstall with --host installed');
+  }
+  if (String(process.env.GITHUB_TASK_DISPATCH_INSTALL_DIR || '').trim()) {
+    throw new Error(
+      'Cannot combine --host installed with single-target GITHUB_TASK_DISPATCH_INSTALL_DIR override'
+    );
+  }
+
+  assertBuiltAppHtml(SRC_ROOT, 'source');
+  const homeDir = resolveEffectiveHomeDir();
+  assertSafeTestHomeIsolation(homeDir);
+
+  const matched = [];
+  const skipped = [];
+  for (const hostId of BUILTIN_HOSTS) {
+    const manifest = loadHostManifest(hostId);
+    const targetRoot = expandHomePath(manifest.defaultInstallDir, homeDir);
+    const dataDir = expandHomePath(manifest.defaultDataDir, homeDir);
+    if (!fs.existsSync(targetRoot)) {
+      skipped.push({ hostId, targetRoot, reason: 'install directory does not exist' });
+      continue;
+    }
+    if (!fs.statSync(targetRoot).isDirectory()) {
+      throw new Error(`Install target for "${hostId}" exists but is not a directory: ${targetRoot}`);
+    }
+    matched.push({ hostId, manifest, targetRoot, dataDir });
+  }
+
+  if (matched.length === 0) {
+    console.log('Skipped hosts (0 installed):');
+    for (const item of skipped) {
+      console.log(`  - ${item.hostId}: ${item.targetRoot} (${item.reason})`);
+    }
+    throw new Error(
+      `No installed host bundles found under ${homeDir}. Run \`npm run install:local -- --host <antigravity|codex|deepseek-harness>\` first.`
+    );
+  }
+
+  const synced = [];
+  for (const entry of matched) {
+    const installRes = await installSingleHost({ ...entry, homeDir });
+    const smokeTargets = [{ label: entry.hostId, bundleDir: entry.targetRoot }];
+    if (
+      entry.hostId === 'codex' &&
+      installRes.cachePath &&
+      fs.existsSync(installRes.cachePath) &&
+      path.resolve(installRes.cachePath) !== path.resolve(entry.targetRoot)
+    ) {
+      smokeTargets.push({ label: `${entry.hostId} (plugin cache)`, bundleDir: installRes.cachePath });
+    }
+    const smokeResults = [];
+    for (const target of smokeTargets) {
+      const smoke = await runStdioMcpSmokeCheck({
+        hostId: entry.hostId,
+        bundleDir: target.bundleDir,
+        homeDir,
+        label: target.label,
+      });
+      smokeResults.push(smoke);
+    }
+    synced.push({ hostId: entry.hostId, targetRoot: entry.targetRoot, smokeResults });
+  }
+
+  console.log('\n=== Installed Host Sync Summary ===');
+  console.log(`Synced (${synced.length}):`);
+  for (const item of synced) {
+    for (const smoke of item.smokeResults) {
+      console.log(
+        `  - ${smoke.label}: ${smoke.bundleDir} [dist/app.html OK (${smoke.appHtmlSize} B), MCP tools=${smoke.toolCount}, maxNameLen=${smoke.maxToolNameLength}]`
+      );
+    }
+  }
+  console.log(`Skipped (${skipped.length}):`);
+  if (skipped.length === 0) {
+    console.log('  - none');
+  } else {
+    for (const item of skipped) {
+      console.log(`  - ${item.hostId}: ${item.targetRoot} (${item.reason})`);
+    }
+  }
+}
+
+async function main() {
+  const { hostId, uninstall } = parseArgs(process.argv.slice(2));
+  if (hostId === INSTALLED_MODE) {
+    await runInstalledMode({ uninstall });
+    return;
+  }
+
+  const homeDir = resolveEffectiveHomeDir();
+  const manifest = loadHostManifest(hostId);
+  const targetRoot = resolveInstallTarget(manifest.defaultInstallDir, homeDir);
+  const dataDir = resolveDataDirTarget(manifest, homeDir);
+  const native = hostId === 'codex' && targetRoot === expandHomePath(manifest.defaultInstallDir, homeDir);
+
+  if (uninstall) {
+    if (native) {
+      assertSafeUninstallTarget(targetRoot, dataDir);
+      const { unregisterCodexPlugin } = await import('./codex-plugin.mjs');
+      unregisterCodexPlugin(targetRoot, { homeDir });
+    }
+    runUninstall(hostId, manifest, targetRoot, homeDir);
+    return;
+  }
+
+  assertBuiltAppHtml(SRC_ROOT, 'source');
+  await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir });
 }
 
 try {

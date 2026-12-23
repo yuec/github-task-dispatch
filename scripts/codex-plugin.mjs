@@ -79,12 +79,17 @@ function buildCodexBundle(dir, { targetRoot, dataDir, native }) {
   }
 }
 
-function codex(...args) {
+function codex(args, { homeDir = os.homedir() } = {}) {
   const { bin } = codexAdapter.getRuntimeStatus();
   // Do not let a project-level config shadow the user's registration, or print
   // server configuration (which may contain other services' secrets) on failure.
   const output = execFileSync(bin, args, {
-    cwd: os.homedir(), encoding: 'utf8', stdio: 'pipe', timeout: 90_000, maxBuffer: 16 * 1024 * 1024,
+    cwd: homeDir,
+    env: { ...process.env, HOME: homeDir },
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 90_000,
+    maxBuffer: 16 * 1024 * 1024,
   });
   return args.includes('--json') ? JSON.parse(output) : output;
 }
@@ -103,9 +108,8 @@ function saveCatalog(file, previous, next) {
   }
 }
 
-function openCatalog(targetRoot) {
-  const home = os.homedir();
-  const file = path.join(home, '.agents/plugins/marketplace.json');
+function openCatalog(targetRoot, homeDir = os.homedir()) {
+  const file = path.join(homeDir, '.agents/plugins/marketplace.json');
   const raw = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
   const catalog = raw === null ? structuredClone(EMPTY_CATALOG) : JSON.parse(raw);
   if (!catalog?.name || !Array.isArray(catalog.plugins)) throw new Error(`Invalid marketplace: ${file}`);
@@ -113,15 +117,15 @@ function openCatalog(targetRoot) {
   const entry = matches[0];
   const source = typeof entry?.source === 'string' ? entry.source :
     entry?.source?.source === 'local' ? entry.source.path : null;
-  if (matches.length > 1 || (entry && (!source || path.resolve(home, source) !== targetRoot))) {
+  if (matches.length > 1 || (entry && (!source || path.resolve(homeDir, source) !== targetRoot))) {
     throw new Error(`Conflicting ${NAME} entry in ${file}. Existing plugin left untouched.`);
   }
   const id = NAME + '@' + catalog.name;
   return { file, raw, catalog, entry, id };
 }
 
-function getServer(targetRoot) {
-  const servers = codex('mcp', 'list', '--json');
+function getServer(targetRoot, homeDir = os.homedir()) {
+  const servers = codex(['mcp', 'list', '--json'], { homeDir });
   const script = path.join(targetRoot, SERVER);
   const matches = servers.filter(s => s.name === NAME || s.transport?.args?.includes(script));
   if (matches.length > 1 || (matches[0] && matches[0].name !== NAME)) {
@@ -130,7 +134,7 @@ function getServer(targetRoot) {
   const server = matches[0];
   // `mcp list` omits per-tool allowlists and denylists. Inspect those before
   // deciding whether a standalone entry can be safely migrated.
-  if (server && !server.transport?.env?.PLUGIN_ROOT) return codex('mcp', 'get', NAME, '--json');
+  if (server && !server.transport?.env?.PLUGIN_ROOT) return codex(['mcp', 'get', NAME, '--json'], { homeDir });
   return server;
 }
 
@@ -149,16 +153,16 @@ function isLegacyServer(server, targetRoot, dataDir) {
   return true;
 }
 
-function registerCodexPlugin(targetRoot, dataDir) {
-  const { file, raw, catalog, entry, id } = openCatalog(targetRoot);
-  const before = getServer(targetRoot);
+function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {}) {
+  const { file, raw, catalog, entry, id } = openCatalog(targetRoot, homeDir);
+  const before = getServer(targetRoot, homeDir);
   const migrate = isLegacyServer(before, targetRoot, dataDir);
   if (before && !migrate && !entry) throw new Error(`Another plugin already provides ${NAME}.`);
   let updated = raw;
   if (!entry) {
     catalog.plugins.push({
       name: NAME,
-      source: { source: 'local', path: './' + path.relative(os.homedir(), targetRoot).split(path.sep).join('/') },
+      source: { source: 'local', path: './' + path.relative(homeDir, targetRoot).split(path.sep).join('/') },
       policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
       category: 'Productivity',
     });
@@ -168,7 +172,7 @@ function registerCodexPlugin(targetRoot, dataDir) {
   let removed = false;
   let installed = false;
   try {
-    const result = codex('plugin', 'add', id, '--json');
+    const result = codex(['plugin', 'add', id, '--json'], { homeDir });
     installed = true;
     if (result.pluginId !== id || !result.installedPath) throw new Error('Unexpected Codex plugin install result.');
     const cache = result.installedPath;
@@ -176,17 +180,19 @@ function registerCodexPlugin(targetRoot, dataDir) {
       'plugin.json', 'mcp.json', 'assets/logo.svg', SERVER, 'bin/dispatch.mjs', 'dist/app.html',
       'src/shared/hosts/adapters/codex-adapter.mjs', 'src/shared/hosts/adapters/codex-stdio.mjs',
       'src/shared/host-delivery.mjs', 'src/shared/dispatcher.mjs',
+      'src/shared/handshake-events.mjs', 'src/server/actions/handshake-wait.mjs',
+      'src/shared/factory-spec-contract.mjs', 'src/cli/spec-sync.mjs', 'src/cli/playbook-sync.mjs',
       ...SKILLS.map(s => 'skills/' + s + '/SKILL.md'),
     ]) {
       if (!fs.readFileSync(path.join(cache, rel)).equals(fs.readFileSync(path.join(targetRoot, rel)))) {
         throw new Error(`Codex did not refresh ${rel}`);
       }
     }
-    if (migrate && isLegacyServer(getServer(targetRoot), targetRoot, dataDir)) {
-      codex('mcp', 'remove', NAME);
+    if (migrate && isLegacyServer(getServer(targetRoot, homeDir), targetRoot, dataDir)) {
+      codex(['mcp', 'remove', NAME], { homeDir });
       removed = true;
     }
-    const server = getServer(targetRoot);
+    const server = getServer(targetRoot, homeDir);
     const t = server?.transport;
     if (!server?.enabled || t?.env?.PLUGIN_ROOT !== cache || t?.args?.[0] !== path.join(cache, SERVER) ||
         t.env?.GTD_HOST_ID !== 'codex' || t.env.GITHUB_TASK_DISPATCH_DATA_DIR !== dataDir) {
@@ -194,22 +200,23 @@ function registerCodexPlugin(targetRoot, dataDir) {
     }
     console.log(`Installed ${id} with ${SKILLS.length} skills and one MCP server at ${cache}`);
     if (removed) console.log('Migrated the standalone GitHub Task Dispatch MCP registration.');
+    return cache;
   } catch (err) {
     if (removed) {
-      codex('mcp', 'add', NAME, '--env', 'GTD_HOST_ID=codex', '--env',
-        'GITHUB_TASK_DISPATCH_DATA_DIR=' + dataDir, '--', 'node', path.join(targetRoot, SERVER));
+      codex(['mcp', 'add', NAME, '--env', 'GTD_HOST_ID=codex', '--env',
+        'GITHUB_TASK_DISPATCH_DATA_DIR=' + dataDir, '--', 'node', path.join(targetRoot, SERVER)], { homeDir });
     }
-    if (installed && !entry) codex('plugin', 'remove', id, '--json');
+    if (installed && !entry) codex(['plugin', 'remove', id, '--json'], { homeDir });
     if (!entry) saveCatalog(file, updated, raw);
     throw err;
   }
 }
 
-export function installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle }) {
+export function installCodexPlugin({ manifest, targetRoot, dataDir, native, installBundle, homeDir = os.homedir() }) {
   if (!native) {
     installBundle(manifest, targetRoot);
     buildCodexBundle(targetRoot, { targetRoot, dataDir, native });
-    return;
+    return { cachePath: null };
   }
 
   // Codex copies the whole source directory. Stage only the declared files, and
@@ -225,28 +232,30 @@ export function installCodexPlugin({ manifest, targetRoot, dataDir, native, inst
   const temp = fs.mkdtempSync(path.join(parent, '.codex-install-'));
   const next = path.join(temp, 'new');
   const previous = path.join(temp, 'previous');
+  let cachePath = null;
   try {
     installBundle(manifest, next);
     buildCodexBundle(next, { targetRoot, dataDir, native });
     if (fs.existsSync(targetRoot)) fs.renameSync(targetRoot, previous);
     try {
       fs.renameSync(next, targetRoot);
-      registerCodexPlugin(targetRoot, dataDir);
+      cachePath = registerCodexPlugin(targetRoot, dataDir, { homeDir });
     } catch (err) {
       if (!fs.existsSync(next)) fs.renameSync(targetRoot, next);
       if (fs.existsSync(previous)) fs.renameSync(previous, targetRoot);
       throw err;
     }
     fs.rmSync(previous, { recursive: true, force: true });
+    return { cachePath };
   } finally {
     if (!fs.existsSync(previous)) fs.rmSync(temp, { recursive: true, force: true });
   }
 }
 
-export function unregisterCodexPlugin(targetRoot) {
-  const { file, raw, catalog, entry, id } = openCatalog(targetRoot);
+export function unregisterCodexPlugin(targetRoot, { homeDir = os.homedir() } = {}) {
+  const { file, raw, catalog, entry, id } = openCatalog(targetRoot, homeDir);
   if (!entry) return;
-  codex('plugin', 'remove', id, '--json');
+  codex(['plugin', 'remove', id, '--json'], { homeDir });
   catalog.plugins = catalog.plugins.filter(p => p !== entry);
   const empty = JSON.stringify(catalog) === JSON.stringify(EMPTY_CATALOG);
   saveCatalog(file, raw, empty ? null : JSON.stringify(catalog, null, 2) + '\n');

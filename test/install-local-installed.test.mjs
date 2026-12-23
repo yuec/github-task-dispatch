@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const INSTALL_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'install-local.mjs');
+
+const CODEX_STUB = `#!/usr/bin/env node
+const fs = require('node:fs');
+const home = process.env.HOME;
+const [group, op, id] = process.argv.slice(2);
+const source = home + '/.github-task-dispatch/installs/codex';
+const cache = home + '/codex-plugin-cache';
+const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+let result = {};
+if (group === 'plugin' && op === 'add') {
+  const market = read(home + '/.agents/plugins/marketplace.json');
+  if (id !== 'github-task-dispatch@' + market.name) process.exit(2);
+  fs.cpSync(source, cache, { recursive: true });
+  result = { pluginId: id, installedPath: cache };
+} else if (group === 'plugin' && op === 'remove') {
+  fs.rmSync(cache, { recursive: true, force: true });
+} else if (group === 'mcp' && op === 'list') {
+  result = [];
+  if (fs.existsSync(cache)) {
+    const [name, transport] = Object.entries(read(cache + '/mcp.json').mcpServers)[0];
+    transport.env.PLUGIN_ROOT = cache;
+    transport.args[0] = transport.args[0].replace('$' + '{PLUGIN_ROOT}', cache);
+    result.push({ name, enabled: true, transport });
+  }
+} else {
+  process.exit(3);
+}
+console.log(JSON.stringify(result));
+`;
+
+function createStubEnv(t) {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-installed-home-'));
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-installed-bin-'));
+  t.after(() => {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  });
+
+  // Stub npm so offline bundle install links repo node_modules for real MCP smoke checks.
+  const npmStub = path.join(binDir, 'npm');
+  fs.writeFileSync(
+    npmStub,
+    `#!/bin/sh
+if [ ! -e "$PWD/node_modules" ]; then
+  ln -s ${JSON.stringify(path.join(PROJECT_ROOT, 'node_modules'))} "$PWD/node_modules"
+fi
+exit 0
+`,
+    { mode: 0o755 }
+  );
+
+  const codexStub = path.join(binDir, 'codex-stub.cjs');
+  fs.writeFileSync(codexStub, CODEX_STUB, { mode: 0o755 });
+
+  const dshLog = path.join(tmpHome, 'dsh-invocations.log');
+  const dshStub = path.join(binDir, 'dsh-stub.sh');
+  fs.writeFileSync(
+    dshStub,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(dshLog)}
+exit 0
+`,
+    { mode: 0o755 }
+  );
+
+  const env = {
+    ...process.env,
+    HOME: tmpHome,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}`,
+    GITHUB_TASK_DISPATCH_CODEX_BIN: codexStub,
+    GITHUB_TASK_DISPATCH_DSH_BIN: dshStub,
+  };
+  delete env.GITHUB_TASK_DISPATCH_HOME;
+  delete env.GITHUB_TASK_DISPATCH_INSTALL_DIR;
+  delete env.GITHUB_TASK_DISPATCH_DATA_DIR;
+
+  return { tmpHome, binDir, env, dshLog };
+}
+
+function runInstall(scriptPath, args, env, cwd = PROJECT_ROOT) {
+  return execFileSync(process.execPath, [scriptPath, ...args], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+test('install:installed syncs installed hosts, skips missing hosts with reason, and passes 5-tool stdio MCP smoke (including Codex cache)', (t) => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
+  assert.equal(pkg.scripts['install:installed'], 'node scripts/install-local.mjs --host installed');
+  assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
+    '@modelcontextprotocol/ext-apps',
+    '@modelcontextprotocol/sdk',
+    'zod',
+  ]);
+
+  const { tmpHome, env, dshLog } = createStubEnv(t);
+  const agyDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'github-task-dispatch');
+  const codexDir = path.join(tmpHome, '.github-task-dispatch', 'installs', 'codex');
+  const dshDir = path.join(tmpHome, '.github-task-dispatch', 'installs', 'deepseek-harness');
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.mkdirSync(codexDir, { recursive: true });
+
+  const out = runInstall(INSTALL_SCRIPT, ['--host', 'installed'], env);
+
+  assert.match(out, /Synced \(2\):/);
+  assert.match(out, /Skipped \(1\):/);
+  assert.match(out, /antigravity: .*dist\/app\.html OK.*MCP tools=5, maxNameLen=18/);
+  assert.match(out, /codex: .*dist\/app\.html OK.*MCP tools=5, maxNameLen=18/);
+  assert.match(out, /codex \(plugin cache\): .*dist\/app\.html OK.*MCP tools=5, maxNameLen=18/);
+  assert.match(out, /deepseek-harness: .*install directory does not exist/);
+
+  // Verify ordering: Synced summary appears before Skipped summary, and antigravity before codex.
+  const agyIdx = out.indexOf('  - antigravity:');
+  const codexIdx = out.indexOf('  - codex:');
+  const cacheIdx = out.indexOf('  - codex (plugin cache):');
+  const skippedIdx = out.indexOf('Skipped (1):');
+  assert.ok(agyIdx >= 0 && codexIdx > agyIdx && cacheIdx > codexIdx && skippedIdx > cacheIdx);
+
+  // Uninstalled host must not be created or registered.
+  assert.equal(fs.existsSync(dshDir), false);
+  assert.equal(fs.existsSync(dshLog), false);
+
+  // Built dist/app.html is synced to both installed targets and Codex plugin cache.
+  const srcAppHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'dist', 'app.html'));
+  assert.ok(fs.readFileSync(path.join(agyDir, 'dist', 'app.html')).equals(srcAppHtml));
+  assert.ok(fs.readFileSync(path.join(codexDir, 'dist', 'app.html')).equals(srcAppHtml));
+  assert.ok(
+    fs.readFileSync(path.join(tmpHome, 'codex-plugin-cache', 'dist', 'app.html')).equals(srcAppHtml)
+  );
+});
+
+test('install:installed supports GITHUB_TASK_DISPATCH_HOME injection and rejects unsafe overrides/empty target set', (t) => {
+  const { tmpHome, env } = createStubEnv(t);
+
+  // 1. Reject combination with single-target GITHUB_TASK_DISPATCH_INSTALL_DIR before touching targets.
+  assert.throws(
+    () =>
+      runInstall(INSTALL_SCRIPT, ['--host', 'installed'], {
+        ...env,
+        GITHUB_TASK_DISPATCH_INSTALL_DIR: path.join(tmpHome, 'override'),
+      }),
+    /Cannot combine --host installed with single-target GITHUB_TASK_DISPATCH_INSTALL_DIR/i
+  );
+
+  // 2. Reject --uninstall combined with --host installed.
+  assert.throws(
+    () => runInstall(INSTALL_SCRIPT, ['--host', 'installed', '--uninstall'], env),
+    /Cannot combine --uninstall with --host installed/
+  );
+
+  // 3. Reject live user home when running under NODE_TEST_CONTEXT without isolation.
+  const liveHomeEnv = { ...env, HOME: os.userInfo().homedir, NODE_TEST_CONTEXT: '1' };
+  assert.throws(
+    () => runInstall(INSTALL_SCRIPT, ['--host', 'installed'], liveHomeEnv),
+    /Refusing to run --host installed against live home directory/
+  );
+
+  // 4. Fail-closed when 0 hosts are installed under isolated GITHUB_TASK_DISPATCH_HOME.
+  const altHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-alt-home-'));
+  t.after(() => fs.rmSync(altHome, { recursive: true, force: true }));
+  let zeroErr = null;
+  try {
+    runInstall(INSTALL_SCRIPT, ['--host', 'installed'], {
+      ...env,
+      GITHUB_TASK_DISPATCH_HOME: altHome,
+    });
+  } catch (err) {
+    zeroErr = err;
+  }
+  assert.ok(zeroErr, 'Expected non-zero exit when 0 hosts are installed');
+  const zeroOut = `${zeroErr.stdout || ''}\n${zeroErr.stderr || ''}`;
+  assert.match(zeroOut, /No installed host bundles found/);
+  assert.match(zeroOut, /antigravity[\s\S]*codex[\s\S]*deepseek-harness/);
+
+  // 5. GITHUB_TASK_DISPATCH_HOME works when deepseek-harness is installed.
+  const dshDir = path.join(altHome, '.github-task-dispatch', 'installs', 'deepseek-harness');
+  fs.mkdirSync(dshDir, { recursive: true });
+  const out = runInstall(INSTALL_SCRIPT, ['--host', 'installed'], {
+    ...env,
+    GITHUB_TASK_DISPATCH_HOME: altHome,
+  });
+  assert.match(out, /Synced \(1\):/);
+  assert.match(out, /deepseek-harness: .*MCP tools=5, maxNameLen=18/);
+  assert.match(out, /Skipped \(2\):/);
+});
+
+test('install:installed fails closed when MCP smoke check finds != 5 tools or tool name > 30 chars', (t) => {
+  const { tmpHome, env } = createStubEnv(t);
+  const fakeRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-fake-repo-'));
+  t.after(() => fs.rmSync(fakeRepo, { recursive: true, force: true }));
+
+  // Copy minimal files needed by install-local.mjs into fakeRepo.
+  for (const rel of [
+    'package.json',
+    'package-lock.json',
+    'README.md',
+    'plugin.json',
+    'mcp_config.json',
+    'hooks.json',
+    'assets',
+    'bin',
+    'rules',
+    'skills',
+    'sidecars',
+    'dist',
+    'adapters',
+    'scripts',
+    'src/shared',
+    'src/cli',
+    'src/sidecar',
+  ]) {
+    fs.cpSync(path.join(PROJECT_ROOT, rel), path.join(fakeRepo, rel), { recursive: true });
+  }
+  fs.mkdirSync(path.join(fakeRepo, 'src', 'server'), { recursive: true });
+
+  const agyDir = path.join(tmpHome, '.gemini', 'config', 'plugins', 'github-task-dispatch');
+  fs.mkdirSync(agyDir, { recursive: true });
+
+  const writeFakeMcpServer = (toolNames) => {
+    fs.writeFileSync(
+      path.join(fakeRepo, 'src', 'server', 'mcp-server.mjs'),
+      `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const tools = ${JSON.stringify(toolNames)}.map((name) => ({ name, inputSchema: { type: 'object' } }));
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'stub', version: '1.0.0' } },
+    }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools } }) + '\\n');
+  }
+});
+`
+    );
+  };
+
+  const fakeInstaller = path.join(fakeRepo, 'scripts', 'install-local.mjs');
+
+  // Case A: 6 tools -> must fail closed.
+  writeFakeMcpServer(['t1', 't2', 't3', 't4', 't5', 't6']);
+  assert.throws(
+    () => runInstall(fakeInstaller, ['--host', 'installed'], env, fakeRepo),
+    /expected 5 tools, got 6/
+  );
+
+  // Case B: 5 tools, but one exceeds 30 chars -> must fail closed.
+  writeFakeMcpServer(['t1', 't2', 't3', 't4', 'a_tool_name_exceeding_thirty_chars']);
+  assert.throws(
+    () => runInstall(fakeInstaller, ['--host', 'installed'], env, fakeRepo),
+    /exceeds 30 chars/
+  );
+
+  // Case C: Missing dist/app.html -> must fail closed.
+  fs.rmSync(path.join(fakeRepo, 'dist', 'app.html'));
+  assert.throws(
+    () => runInstall(fakeInstaller, ['--host', 'installed'], env, fakeRepo),
+    /dist\/app\.html not built yet/
+  );
+});
+
+test('three-host convergence docs and AGENTS.md §4 exclude OpenCode and document new capabilities', () => {
+  const docPaths = [
+    'AGENTS.md',
+    'README.md',
+    'docs/host-adapter-architecture.md',
+    'docs/control-channel-contract.md',
+  ];
+  for (const rel of docPaths) {
+    const text = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');
+    assert.equal(/\bopencode\b/i.test(text), false, `${rel} must not contain OpenCode references`);
+    assert.equal(text.includes('\u00b7'), false, `${rel} must not contain U+00B7 middle-dot`);
+  }
+
+  const agentsText = fs.readFileSync(path.join(PROJECT_ROOT, 'AGENTS.md'), 'utf8');
+  assert.match(agentsText, /git pull --ff-only origin main && npm run build && npm run install:installed/);
+  assert.match(agentsText, /GITHUB_TASK_DISPATCH_INSTALL_DIR/);
+
+  const archText = fs.readFileSync(path.join(PROJECT_ROOT, 'docs', 'host-adapter-architecture.md'), 'utf8');
+  assert.match(archText, /sessionCleanup/);
+  assert.match(archText, /archive-and-delete/);
+  assert.match(archText, /ui_wait_handshake/);
+  assert.match(archText, /Spec Contract/);
+  assert.match(archText, /factory sync-playbooks/);
+  assert.match(archText, /npm run install:installed/);
+
+  const contractText = fs.readFileSync(path.join(PROJECT_ROOT, 'docs', 'control-channel-contract.md'), 'utf8');
+  assert.match(contractText, /ui_wait_handshake/);
+  assert.match(contractText, /factory sync-playbooks/);
+  assert.match(contractText, /npm run install:installed/);
+
+  const readmeText = fs.readFileSync(path.join(PROJECT_ROOT, 'README.md'), 'utf8');
+  assert.match(readmeText, /sessionCleanup/);
+  assert.match(readmeText, /ui_wait_handshake/);
+  assert.match(readmeText, /Spec Contract/);
+  assert.match(readmeText, /factory sync-playbooks/);
+  assert.match(readmeText, /npm run install:installed/);
+});

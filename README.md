@@ -1,6 +1,6 @@
 # GitHub Task Dispatch
 
-> Role-aware GitHub task dispatcher, multi-coder worker pool scheduler, and Factory v3 Stage Kanban for Antigravity, [Codex](#chatgpt--codex-desktop), OpenCode and DeepSeek Harness.
+> Role-aware GitHub task dispatcher, multi-coder worker pool scheduler, and Factory v3 Stage Kanban for Antigravity, [Codex](#chatgpt--codex-desktop), and DeepSeek Harness.
 
 Built cleanly from scratch without legacy shared-session or single-label limitations.
 
@@ -45,8 +45,8 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
    - Supports optional `strictPriorityBarrier` (default `false` for maximum parallel throughput; when `true`, defers lower-priority `stage:work` dispatch while higher-priority tasks remain in `stage:work` / `stage:judge` / `stage:merge-queue`).
 5. **One-Click `factory/config.json` Import**: Reads local or remote `factory/config.json` to configure Control / Planner / Sensor / Worker Pool / Judge in seconds without losing existing `conversationId` bindings.
 6. **Single-Account & Multi-Account Support**: Configurable `allowSelfWakeMarkers` handles `<!-- wake:<agentId>:<delivery> -->` markers authored by bots or GitHub Actions under the same login while guarding against self-loops.
-7. **Role Playbooks & Model Fallback Cascade**: Injects role playbook paths, branch hints, and `<!-- factory:human-override -->` alerts; cascades across `fallbackModels` on quota/rate-limit errors (`429`).
-8. **Interactive MCP App Stage Kanban**: Single-file React UI (`dist/app.html`) powered by `@modelcontextprotocol/ext-apps` with adaptive Board view, readonly `dependencyState` / `blockedByOpen` badges, Task Timeline & Inspector (Dry-Run + confirmed GitHub reply), Worker Pool bindings, and Dispatch Health logs.
+7. **Role Playbooks, Spec Contract v1 & `factory sync-playbooks`**: Injects role playbook paths, branch hints, and `<!-- factory:human-override -->` alerts; cascades across `fallbackModels` on quota/rate-limit errors (`429`). Enforces [Spec Contract v1](src/shared/factory-spec-contract.mjs) via `$GTD task sync-spec` ([src/cli/spec-sync.mjs](src/cli/spec-sync.mjs)) with fail-closed `--attach` checks and `Spec-Rev: rN` bumps, and keeps local `factory/playbooks/*.md` synced via `$GTD factory sync-playbooks` ([src/cli/playbook-sync.mjs](src/cli/playbook-sync.mjs)).
+8. **Interactive MCP App Stage Kanban & Event-Driven Window Handshake (`ui_wait_handshake`)**: Single-file React UI (`dist/app.html`) powered by `@modelcontextprotocol/ext-apps` with adaptive Board view, readonly `dependencyState` / `blockedByOpen` badges, Task Timeline & Inspector (Dry-Run + confirmed GitHub reply), Worker Pool bindings, and Dispatch Health logs. Window identification/binding waits on bucketed `ui_wait_handshake` long-polling ([src/server/actions/handshake-wait.mjs](src/server/actions/handshake-wait.mjs) + [src/shared/handshake-events.mjs](src/shared/handshake-events.mjs) `.handshake.seq` cross-process wakeup) with automatic transient recheck/reconnect and `sessionCleanup` (`$GTD sessions cleanup`).
 9. **Multi-User Territory Sharding (`rules.assignees` / `rules.unassignedOnly`) & Readback Backoff**:
    - Supports optional per-subscription territory filtering by GitHub `assignees` (case-insensitive) and/or `unassignedOnly` (union semantics when both are set: matches unassigned items OR items intersecting `rules.assignees`; default empty matches all open items).
    - Performs optimistic `factory:lease` claim + immediate remote `assignees` and comment readback backoff when sharding or `claimReadback` is active, distinguishing concurrent instances by `subscriptionId` + `instanceId` + `nonce` (safe even under a shared GitHub login).
@@ -92,50 +92,49 @@ Built cleanly from scratch without legacy shared-session or single-label limitat
 
 ## Commands
 
-By default, `npm run install:local` installs for Antigravity. For [Codex](#chatgpt--codex-desktop), use `npm run install:local -- --host codex`.
+By default, `npm run install:local` installs for Antigravity. To sync all locally installed hosts in one command (with built-in 5-tool stdio MCP smoke verification), use `npm run install:installed`. For a specific host such as [Codex](#chatgpt--codex-desktop) or [DeepSeek Harness](#deepseek-harness-desktop-support-native-sidebar--pull-only), pass `-- --host <id>`.
 
 ```bash
 npm install
 npm run typecheck
 npm run build
 npm test
-npm run install:local
+npm run install:installed
 ```
 
-针对其他宿主可以显式指定适配器。
+针对单个宿主可以显式指定适配器：
 
 ```bash
+npm run install:local -- --host antigravity
 npm run install:local -- --host codex
 npm run install:local -- --host deepseek-harness
-npm run install:local -- --host opencode
 ```
 
 ## Unified Host Architecture
 
-运行时只使用一套共享核心和 `HostAdapter` 能力契约。核心代码依赖 `dispatchTransport`、`livenessProbe`、`uiSurface`、`sidecarHost` 和 `sidecarControl`，不按具体宿主 ID 分支。宿主适配器负责会话识别、运行时路径、投递方式、工具链信息和生命周期边界。DeepSeek 的原生侧栏桥接只转换宿主协议，不复制 Slack 或任务看板业务。
+运行时只使用一套共享核心和 `HostAdapter` 能力契约。核心代码依赖 `dispatchTransport`、`livenessProbe`、`uiSurface`、`sidecarHost`、`sidecarControl`、`receiptProbe`、`replyRelay` 和 `sessionCleanup`，不按具体宿主 ID 分支。宿主适配器负责会话识别、运行时路径、投递方式、工具链信息和生命周期边界。DeepSeek 的原生侧栏桥接只转换宿主协议，不复制 Slack 或任务看板业务。
 
-| 宿主 | 投递方式 | UI 入口 | Sidecar 管理 |
-| --- | --- | --- | --- |
-| Antigravity | `cli-session` | MCP Apps 侧栏 | 宿主原生 |
-| Codex | `cli-session` | MCP Apps 侧栏 | 插件生命周期 |
-| DeepSeek Harness | `pull-only` | 原生侧栏 | 插件生命周期 |
-| OpenCode | `cli-session` | 外部或无 | 外部命令 |
+| 宿主 | 投递方式 (`dispatchTransport`) | 存活检查 (`livenessProbe`) | UI 入口 (`uiSurface`) | Sidecar 管理 (`sidecarControl`) | 会话清理 (`sessionCleanup`) |
+| --- | --- | --- | --- | --- | --- |
+| Antigravity | `cli-session` | `api` | `mcp-apps-sidebar` | 宿主原生 (`native`) | `archive-and-delete` |
+| ChatGPT / Codex | `cli-session` | `api` | `mcp-apps-sidebar` | 插件生命周期 (`panel-managed`) | `archive-and-delete` |
+| DeepSeek Harness | `pull-only` | `none` | `native-sidebar` | 插件生命周期 (`panel-managed`) | `none` |
 
-详细契约、适配边界、DeepSeek 投递链路和新增宿主流程见 [Host Adapter Architecture](docs/host-adapter-architecture.md)。
+详细契约、适配边界、`ui_wait_handshake` 长轮询、DeepSeek 投递链路、Spec Contract / Playbook 同步和新增宿主流程见 [Host Adapter Architecture](docs/host-adapter-architecture.md)。
 
 ## Install, Restart and Acceptance
 
-安装或更新后，重新打开对应的插件入口。Codex 的最后一个 MCP 进程退出时会结束 managed-child Sidecar，新 MCP 进程会清理旧租约并启动当前 bundle。DeepSeek Harness 的原生插件生命周期会同步结束旧 Sidecar 并在新 MCP 连接建立后拉起新进程。反重力仍由宿主的原生 Sidecar 管理。只有手动停止 Sidecar 时才需要通过 `sidecar-ctl.mjs start` 恢复。
+安装或更新后，重新打开对应的插件入口。Codex 的最后一个 MCP 进程退出时会结束 managed-child Sidecar，新 MCP 进程会清理旧租约并启动当前 bundle。DeepSeek Harness 的原生插件生命周期会同步结束旧 Sidecar 并在新 MCP 连接建立后拉起新进程。Antigravity 仍由宿主的原生 Sidecar 管理。只有手动停止 Sidecar 时才需要通过 `sidecar-ctl.mjs start` 恢复。
 
 ```bash
 npm run typecheck
 npm run build
 npm test
-npm run install:local -- --host codex
-npm run install:local -- --host deepseek-harness
+node scripts/static-hygiene.mjs
+npm run install:installed
 ```
 
-验收时确认 Codex 和 DeepSeek 的 stdio `tools/list` 都只返回以下五个工具，且 Codex 只保留一个插件入口。
+`npm run install:installed`（即 `node scripts/install-local.mjs --host installed`）会自动探测本机已安装目录的端（`antigravity`、`codex`、`deepseek-harness`），跳过未安装端并打印原因，对已装端安装最新构建产物，并逐端（含 Codex 插件缓存目录）验证 `dist/app.html` 与 stdio MCP `tools/list` 仅返回以下五个工具（最长工具名 `<= 30` 字符），且 Codex 只保留一个插件入口：
 
 ```text
 open_task_dispatch
@@ -156,23 +155,6 @@ Enter a Slack App Configuration Refresh Token once per workspace when creating a
 - A bound bot selects its own workspace. A new project selects the sole available workspace automatically. If several are available, select the intended workspace by name and ID. Choose **添加其他工作区** to add a new one.
 - Automatic bot creation and permission upgrades use the selected workspace's credentials. Existing bots use their own bot tokens for channel messages. Each workspace refreshes independently. After revocation, update only the affected workspace. Clearing its configuration token leaves bot credentials, repository bindings and channels intact.
 - Existing configuration credentials with a workspace ID migrate on first use. An entry without a verified ID is never assigned to a known workspace by name or repository. If prompted, verify a fresh token for that workspace. The panel shows masked tokens only.
-
-## OpenCode Desktop Support (Isolated Lifecycle)
-
-OpenCode Desktop (`opencode-cli`) uses an isolated installation and data lifecycle completely separate from Antigravity:
-
-- **Install**: `node scripts/install-local.mjs --host opencode` installs into `~/.github-task-dispatch/installs/opencode` without touching `~/.config/opencode/` or `~/.gemini/`.
-- **Data Directory**: Isolated under `~/.github-task-dispatch/hosts/opencode` (`dispatch.db`, `config.json`, `sidecar.lock`).
-- **MCP Registration**: Register the MCP server manually using `adapters/opencode/opencode-mcp.template.json` (replace literal `~` with your expanded `$HOME` absolute path, because Node `spawn` and `path.resolve` do not expand `~`) or the `opencode-cli mcp add` command printed by the installer (with `GTD_HOST_ID=opencode` and `GITHUB_TASK_DISPATCH_DATA_DIR=~/.github-task-dispatch/hosts/opencode`). On macOS, if `opencode-cli` is not on `PATH`, invoke `/Applications/OpenCode.app/Contents/Resources/opencode-cli`.
-- **Auth & Lifecycle Notes**: By default, `opencodeAdapter` discovers the running OpenCode Desktop service via `opencode-cli service status` and invokes `opencode-cli api ...` without `--server` so the official CLI handles `service.json` authentication directly (never triggers `service.ensure` when `stopped`, though an unavoidable narrow TOCTOU window exists if OpenCode Desktop exits between `service status` and `api` since `opencode-cli v2.6.4` has no `--no-start` flag). If you explicitly set `OPENCODE_SERVER_URL` or `GTD_OPENCODE_SERVER_URL` to a password-protected server, also set `OPENCODE_PASSWORD` in the environment.
-- **Sidecar Lifecycle**: When `dispatchEnabled` is enabled, the native sidebar/MCP server automatically starts and recovers the `managed-child` Sidecar (and the panel banner provides a 1-click start CTA). Use `sidecar-ctl.mjs` to manually pause (`stop`), resume (`start`), or inspect (`status`) it independently:
-  ```bash
-  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs start
-  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs status
-  node ~/.github-task-dispatch/installs/opencode/adapters/opencode/sidecar-ctl.mjs stop
-  ```
-- **Uninstall**: `node scripts/install-local.mjs --host opencode --uninstall` stops the managed OpenCode Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/opencode` (`dispatch.db` and `config.json`).
-- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository in both Antigravity and OpenCode simultaneously (单仓库请勿同时开启双端自动派发), to prevent duplicate role triggers and competing leases.
 
 ## ChatGPT / Codex Desktop
 
@@ -264,7 +246,7 @@ The local stdio transport was verified separately in a temporary Codex profile. 
 - **Session routing**. GTD resumes a bound thread or creates a new one for an ephemeral task. Only an explicit active-writer conflict for that same thread allows `thread/queue/add` in the same process. This experimental API requires a compatible Codex CLI. If unavailable, update the CLI or release the thread before retrying. GTD never redirects a busy thread to another conversation or auto-approves interactive requests.
 - **Receipts**. An accepted turn is shown as 处理中 and a queued one as 已排队. The child exits after a direct turn ends or immediately after a queue acknowledgement. The existing Sidecar tick checks outstanding receipts in a batch. Idle polling launches no Codex process. An ambiguous submission or a missing receipt after 10 minutes is shown as 待确认. Check the original thread before taking further action. No automatic resend occurs in this state.
 - **Unified host contract**. Every host implements the same `HostAdapter` contract and declares orthogonal capabilities for transport, liveness, UI surface, lifecycle hooks and Sidecar ownership. Runtime code consumes those capabilities and adapter methods for the default view, toolchain extras and session source. Concrete host IDs remain in the adapter and installer boundaries.
-- **Host boundaries**. Adapters own the CLI or pull mechanism. A host can return a delivery ID, status and optional completion promise, and implement `checkDeliveries` for recovery. The shared dispatcher persists these receipts and deduplicates events. Antigravity uses `agentapi`, OpenCode uses its local server and DeepSeek Harness uses pull-only delivery. Update each installed bundle independently.
+- **Host boundaries**. Adapters own the CLI or pull mechanism. A host can return a delivery ID, status and optional completion promise, and implement `checkDeliveries` for recovery. The shared dispatcher persists these receipts and deduplicates events. Antigravity uses `agentapi`, Codex uses `codex app-server --listen stdio://`, and DeepSeek Harness uses pull-only delivery. Update each installed bundle independently (or via `npm run install:installed`).
 - **Upgrade an existing install**. Reinstalling updates the bundle and plugin cache, pauses and stops a managed Codex Sidecar, and leaves the data directory intact. Restart the desktop or reload the plugin so the new MCP process registers a fresh lifecycle owner. Existing panels may still show the previous tool list until they are reopened. Review old failed messages individually before retrying.
 - **Sidecar lifecycle**. Use the following commands to manage the Codex Sidecar independently.
   ```bash
@@ -273,13 +255,13 @@ The local stdio transport was verified separately in a temporary Codex profile. 
   node ~/.github-task-dispatch/installs/codex/adapters/codex/sidecar-ctl.mjs stop
   ```
 - **Uninstall**. `npm run install:local -- --host codex --uninstall` removes the native plugin and its marketplace entry, stops the managed Codex Sidecar and deletes the source bundle. It preserves `~/.github-task-dispatch/hosts/codex` including `dispatch.db` and `config.json`.
-- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, OpenCode, and Codex simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.
+- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, Codex, and DeepSeek Harness simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.
 
 ## DeepSeek Harness Desktop Support (Native Sidebar / Pull-Only)
 
 DeepSeek Harness Desktop (`dsh`) uses an isolated installation and data lifecycle and operates strictly in `pull-only` mode (`livenessProbe: 'none'`):
 
-- **Install**: `node scripts/install-local.mjs --host deepseek-harness` installs into `~/.github-task-dispatch/installs/deepseek-harness` without touching `~/.dsh/`, `~/.codex/`, `~/.config/opencode/`, or `~/.gemini/`.
+- **Install**: `node scripts/install-local.mjs --host deepseek-harness` installs into `~/.github-task-dispatch/installs/deepseek-harness` without touching `~/.dsh/`, `~/.codex/`, or `~/.gemini/`.
 - **Native right sidebar**: The installer also registers the bundle in the `desktop` profile when the DeepSeek Harness CLI is available. The session right sidebar shows a **GitHub Task Dispatch** tab and opens the same built `dist/app.html` used by the MCP Apps hosts. DSH stores the tab per session, while the panel iframe, MCP bridge, `conversationId`, and current session workspace path are recreated for the currently selected session. Switching sessions therefore gets an independent plugin instance and state scope. Repository resolution then follows the shared workspace detection path. A workspace without a Git remote remains unresolved instead of falling back to the first configured repository.
 - **Dual Directory Isolation (`DSH_HOME` vs `dataDir`)**: Never redirect `DSH_HOME` to the GTD data directory (`DSH_HOME` holds DeepSeek Harness's own credentials, profiles, and sessions under `~/.dsh`). Keep GTD state (`dispatch.db`, `config.json`, `sidecar.lock`) strictly isolated under `~/.github-task-dispatch/hosts/deepseek-harness` via `GITHUB_TASK_DISPATCH_DATA_DIR`.
 - **MCP Registration (`cordis.patch.yml`)**: Merge `config.servers.github-task-dispatch` from `adapters/deepseek-harness/deepseek-harness-mcp.template.yml` into your `mcp-manager` entry in `cordis.patch.yml` (expand `~` / `$HOME` to your absolute home path). Because Cordis patch replaces the whole `config` block, always merge into existing `servers` rather than overwriting other MCP servers. On macOS, if `dsh` is not on `PATH`, the bundled CLI is at `/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh`.
@@ -298,4 +280,4 @@ DeepSeek Harness Desktop (`dsh`) uses an isolated installation and data lifecycl
   ```
 - **Plugin lifecycle**: DeepSeek Harness registers a native plugin cleanup hook. Loading or reloading the plugin pauses and stops the previous managed Sidecar before the new MCP bridge releases the lifecycle pause. This guarantees that a restarted desktop does not reuse a daemon loaded from an older bundle. The manual `sidecar.paused` marker remains independent and is never cleared by plugin reload.
 - **Uninstall**: `node scripts/install-local.mjs --host deepseek-harness --uninstall` stops the managed DeepSeek Harness Sidecar and removes the install directory while preserving `~/.github-task-dispatch/hosts/deepseek-harness` (`dispatch.db` and `config.json`).
-- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, OpenCode, Codex, and DeepSeek Harness simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.
+- **Single-Repo Auto-Dispatch Warning**: Do not enable auto-dispatch (`dispatchEnabled`) for the same GitHub repository across Antigravity, Codex, and DeepSeek Harness simultaneously (单仓库请勿同时开启多端自动派发), to prevent duplicate role triggers and competing leases.

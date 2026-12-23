@@ -22,19 +22,33 @@ GitHub / Slack / SQLite / Dispatcher / Task Board / CLI
                  HostAdapter contract
           +--------------+---------------+
           |              |               |
-     Antigravity       Codex       DeepSeek / OpenCode
-       adapter       adapter          adapter
-          |              |               |
-    native hooks     Codex CLI       native or CLI bridge
+     Antigravity       Codex       DeepSeek Harness
+       adapter       adapter           adapter
+          |              |                |
+    native hooks     Codex CLI     native sidebar bridge
 ```
 
-共享核心位于 `src/shared`、`src/server/mcp-server.mjs`、`src/ui` 和 `bin/dispatch.mjs`。宿主契约位于 `src/shared/hosts/registry.mjs`。内置适配器位于 `src/shared/hosts/adapters`。宿主原生桥接位于对应的宿主目录，例如 DeepSeek Harness 的 `dsh`。
+共享核心位于 `src/shared`、`src/server/mcp-server.mjs`、`src/ui` 和 `bin/dispatch.mjs`。宿主契约位于 [src/shared/hosts/registry.mjs](../src/shared/hosts/registry.mjs)。内置适配器位于 `src/shared/hosts/adapters`。宿主原生桥接位于对应的宿主目录，例如 DeepSeek Harness 的 `dsh`。
 
 ## Agent Rules 和消息契约
 
-`rules/AGENTS.md` 在会话级加载一次。Antigravity 由插件规则入口加载，ChatGPT / Codex 和 OpenCode 同时从 bundle 与 MCP Server instructions 获取同一份文本，DeepSeek Harness 通过原生 `systemPrompt.section()` 注册同名规则章节。规则内容不包含宿主路径，Skill 安装器只在 bundle 生成阶段展开当前宿主的 CLI 路径。
+`rules/AGENTS.md` 在会话级加载一次。Antigravity 由插件规则入口加载，ChatGPT / Codex 同时从 bundle 与 MCP Server instructions 获取同一份文本，DeepSeek Harness 通过原生 `systemPrompt.section()` 注册同名规则章节。规则内容不包含宿主路径，Skill 安装器只在 bundle 生成阶段展开当前宿主的 CLI 路径。
 
 Control 频道消息由共享 `buildControlChannelPrompt()` 生成，采用置顶 YAML Frontmatter（`---\ngtd: channel ...`）+ `---` 硬边界，只包含路由元数据、任务/附件元数据与不可信正文。任务派发与窗口握手（`buildDispatchPrompt()` / `useWindowHandshake`）同样统一采用 `---\ngtd: task ...` 与 `---\ngtd: handshake ...` 置顶 YAML Frontmatter。回复契约已经在 Agent Rules 中声明，所以每条消息不再重复注入大段规则。宿主差异只存在于当前会话注入、完成事件观察和回传兜底。
+
+### 窗口握手长轮询 (`ui_wait_handshake`)
+
+UI 侧等待会话识别或角色绑定回执时，不再使用高频固定轮询，而是通过 `ui_action` 调用 [src/server/actions/handshake-wait.mjs](../src/server/actions/handshake-wait.mjs) 的 `ui_wait_handshake` 执行事件驱动长轮询（默认窗口 `DEFAULT_HANDSHAKE_WAIT_TIMEOUT_MS = 20_000`、上限 `25_000` ms）：
+
+- **按目标分桶互斥**：通过 `buildHandshakeWaitKey()` 将并发控制隔离到 `identify:<nonce>` 或 `bind:<subscriptionId>:<memberId>`，不同窗口或不同角色互不取消。
+- **跨进程信号唤醒**：CLI/hook 或 `window_handshake` 完成写入后，[src/shared/handshake-events.mjs](../src/shared/handshake-events.mjs) 原子更新数据目录下的 `.handshake.seq` 信号文件并触发内存事件，立即唤醒挂起的 `ui_wait_handshake` 请求。
+- **瞬断重检与重连**：长轮询窗口超时返回 `timedOut: true` 后前端平滑重挂，并在出现瞬断时结合一次立即重检兜底。
+
+## Spec Contract v1 与 Playbook 同步
+
+- **通用契约模板**：Control / Worker / Judge 的 `Spec Contract v1` 门禁与 4 张交付介质薄切面由 [src/shared/factory-spec-contract.mjs](../src/shared/factory-spec-contract.mjs) 统一生成，确保 `Spec-Rev: rN`、`AC-1..AC-n`、原生 `Artifacts` 附件与 `Traceability Table` 在多端间口径一致。
+- **Issue 规格同步 CLI**：通过 [src/cli/spec-sync.mjs](../src/cli/spec-sync.mjs)（`dispatch.mjs task sync-spec`）执行 `--attach` 敏感凭证 fail-closed 拦截、自动递增 `Spec-Rev: rX -> r(X+1)`，并在 `stage:work` / `stage:judge` 在途单上自动补发变更告警评论。
+- **本地 Playbook 同步 CLI**：通过 [src/cli/playbook-sync.mjs](../src/cli/playbook-sync.mjs)（`dispatch.mjs factory sync-playbooks`）对比本地未跟踪 `factory/playbooks/*.md` 与插件内置模板差异，传 `--apply` 幂等同步并保留原文件备份。
 
 ## HostAdapter 契约
 
@@ -52,6 +66,7 @@ Control 频道消息由共享 `buildControlChannelPrompt()` 生成，采用置�
 | `sidecarControl` | `native` / `panel-managed` / `external-managed` | 描述 Sidecar 由宿主原生、插件进程租约还是外部命令管理 |
 | `receiptProbe` | `api` / `none` | 判断宿主是否提供投递回执轮询 API (`checkDeliveries()`) |
 | `replyRelay` | `bridge-event` / `none` | 描述宿主是否通过原生桥接事件兜底回传助手回复 (`ui_channel_relay_assistant`) |
+| `sessionCleanup` | `archive-and-delete` / `archive-only` / `none` | 描述宿主是否支持归档或删除已结束的临时会话 (`ephemeral`) |
 
 ### 基础方法
 
@@ -70,16 +85,15 @@ Control 频道消息由共享 `buildControlChannelPrompt()` 生成，采用置�
 | `getToolchainExtras({ hostRuntime })` | 返回宿主额外工具链状态，例如 Antigravity 的 `agentapi` |
 | `getConversationEnvVar()` | 返回会话来源环境变量名，用于诊断和状态展示 |
 
-`cli-session` 还必须实现 `createSession()` 和 `sendMessage()`。`livenessProbe: api` 还必须实现 `listSessions()`。`receiptProbe: api` 还必须实现 `checkDeliveries()`。
+`cli-session` 还必须实现 `createSession()` 和 `sendMessage()`。`livenessProbe: api` 还必须实现 `listSessions()`。`receiptProbe: api` 还必须实现 `checkDeliveries()`。`sessionCleanup: archive-and-delete` 必须实现 `archiveSession()`、`deleteSession()` 和 `getSessionStatus()`；`sessionCleanup: archive-only` 必须实现 `archiveSession()` 和 `getSessionStatus()`。
 
 ## 内置宿主能力矩阵
 
-| 宿主 | 投递 | 存活检查 | UI | Sidecar 所有权 | 主要边界 |
-| --- | --- | --- | --- | --- | --- |
-| Antigravity | `cli-session` | `api` | MCP Apps 侧栏 | 原生 | `agentapi`、原生 hook、Antigravity 会话元数据 |
-| Codex | `cli-session` | `api` | MCP Apps 侧栏 | 插件生命周期 | Codex app-server stdio、thread 回执、最后一个插件进程释放 Sidecar |
-| DeepSeek Harness | `pull-only` | `none` | 原生侧栏 | 插件生命周期 | 插件清理钩子、`pending_pane`、原生当前会话注入、活动窗格心跳 |
-| OpenCode | `cli-session` | `api` | 外部或无 | 外部管理 | OpenCode service、API 会话和独立 Sidecar |
+| 宿主 | 投递 (`dispatchTransport`) | 存活检查 (`livenessProbe`) | UI (`uiSurface`) | Sidecar 所有权 (`sidecarControl`) | 会话清理 (`sessionCleanup`) | 主要边界 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Antigravity | `cli-session` | `api` | `mcp-apps-sidebar` | 原生 (`native`) | `archive-and-delete` | `agentapi`、原生 hook、Antigravity 会话元数据 |
+| ChatGPT / Codex | `cli-session` | `api` | `mcp-apps-sidebar` | 插件生命周期 (`panel-managed`) | `archive-and-delete` | Codex app-server stdio、thread 回执、最后一个插件进程释放 Sidecar |
+| DeepSeek Harness | `pull-only` | `none` | `native-sidebar` | 插件生命周期 (`panel-managed`) | `none` | 插件清理钩子 (`replyRelay: bridge-event`)、`pending_pane`、原生当前会话注入、活动窗格心跳 |
 
 矩阵由适配器能力字段驱动。运行时不应新增 `host.id === 'codex'` 或 `host.id === 'antigravity'` 之类的业务分支。宿主 ID 只允许出现在适配器自身的环境识别、静态注册、安装器选择和诊断元数据中。
 
@@ -117,29 +131,24 @@ npm test
 每个宿主使用独立的安装目录和数据目录。安装器会清理受管理的 bundle 目录，再复制当前构建产物。
 
 ```bash
-# Antigravity
+# 一键同步本机已装的全部宿主（自动探测 antigravity / codex / deepseek-harness 并逐端执行 5 工具 MCP 冒烟检查）
+npm run install:installed
+
+# 单独安装或更新指定端
 npm run install:local -- --host antigravity
-
-# Codex
 npm run install:local -- --host codex
-
-# DeepSeek Harness
 npm run install:local -- --host deepseek-harness
-
-# OpenCode
-npm run install:local -- --host opencode
 ```
 
-重复执行同一个命令是安全的。Codex 安装器会保留一个插件入口、一个 MCP Server 和五个 Skill。DeepSeek 安装器会更新 desktop profile 的原生侧栏 bundle，不会覆盖 `~/.dsh`。
+重复执行同一个命令是安全的。`npm run install:installed`（即 `node scripts/install-local.mjs --host installed`）会跳过本机未安装目录的端并清晰打印跳过原因，对所有命中端安装最新构建产物并逐端验证 `dist/app.html` 与 5 工具 stdio MCP `tools/list`（含 Codex 插件缓存目录）；若与单目录覆盖环境变量 `GITHUB_TASK_DISPATCH_INSTALL_DIR` 同时传入或 0 个端命中安装目录，则 fail-closed 报错退出。Codex 安装器会保留一个插件入口、一个 MCP Server 和五个 Skill。DeepSeek 安装器会更新 desktop profile 的原生侧栏 bundle，不会覆盖 `~/.dsh`。
 
 ### 安装目录
 
 | 宿主 | Bundle | 默认数据目录 |
 | --- | --- | --- |
 | Antigravity | `~/.gemini/config/plugins/github-task-dispatch` | `~/.gemini/antigravity/plugin_data/github-task-dispatch` 或旧目录 |
-| Codex | `~/.github-task-dispatch/installs/codex` | `~/.github-task-dispatch/hosts/codex` |
+| ChatGPT / Codex | `~/.github-task-dispatch/installs/codex` | `~/.github-task-dispatch/hosts/codex` |
 | DeepSeek Harness | `~/.github-task-dispatch/installs/deepseek-harness` | `~/.github-task-dispatch/hosts/deepseek-harness` |
-| OpenCode | `~/.github-task-dispatch/installs/opencode` | `~/.github-task-dispatch/hosts/opencode` |
 
 ## 重启和热更新
 
@@ -147,21 +156,22 @@ MCP Server 和宿主原生桥接在进程启动时加载。安装新 bundle 后�
 
 - Codex。重新打开右侧 New tab 或重启 ChatGPT / Codex Desktop。每个 MCP 进程注册一个 Sidecar owner lease，多个窗口共享同一个 Sidecar。最后一个 Codex 插件进程退出时释放租约、暂停并停止 Sidecar。新进程会清理已退出进程留下的租约，结束旧 Sidecar，再启动当前 bundle 的进程。
 - DeepSeek Harness。首次注册或更新原生侧栏后退出并重新打开 DeepSeek Harness。原生插件清理钩子会暂停并结束旧 Sidecar，新 MCP 桥接完成连接后解除生命周期暂停并由监控器启动新进程。当前侧栏会重新绑定当前会话。
-- OpenCode。重启 OpenCode Desktop 或其本地 service，再重新打开 MCP App。
 - Antigravity。重启宿主或重新加载插件会话，确保 MCP Server 和 hook 使用新的 bundle。
 
 Codex 和 DeepSeek Harness 的 `panel-managed` Sidecar 都跟随插件生命周期同步重启，并由共享监控器跨窗口复用。租约文件保存在各自数据目录的 `sidecar.owners` 下，只包含宿主标识、进程 ID、启动时间和随机租约标识。手动 `sidecar-ctl.mjs stop` 使用独立的 `sidecar.paused` 标记，不会被插件重载清除。
 
-Antigravity 保持 `native-sidecar` 边界。其 `sidecars/dispatcher/sidecar.json` 继续由宿主解释 `restart_policy: always`，插件代码不注册租约，也不主动停止该 Sidecar。OpenCode 继续由外部命令管理。这样四端共享 Sidecar 健康、锁和手动控制协议，同时保留各宿主真正拥有的进程生命周期。
+Antigravity 保持 `native-sidecar` 边界。其 `sidecars/dispatcher/sidecar.json` 继续由宿主解释 `restart_policy: always`，插件代码不注册租约，也不主动停止该 Sidecar。这样三端共享 Sidecar 健康、锁和手动控制协议，同时保留各宿主真正拥有的进程生命周期。
 
 ## 验收步骤
 
-### 1. 源码门禁
+### 1. 源码与同步门禁
 
 ```bash
 npm run typecheck
 npm run build
 npm test
+node scripts/static-hygiene.mjs
+npm run install:installed
 ```
 
 宿主契约专项测试可以单独运行。
@@ -170,11 +180,10 @@ npm test
 node --test --test-timeout=60000 \
   test/hosts-adapter.test.mjs \
   test/codex-adapter.test.mjs \
-  test/deepseek-harness-adapter.test.mjs \
-  test/opencode-adapter.test.mjs
+  test/deepseek-harness-adapter.test.mjs
 ```
 
-专项测试必须覆盖四个内置适配器、能力枚举、条件方法、安装 bundle 和运行时不按宿主 ID 分支的静态检查。
+专项测试必须覆盖三个内置适配器、能力枚举、条件方法、安装 bundle 和运行时不按宿主 ID 分支的静态检查。
 
 ### 2. 安装结果
 
