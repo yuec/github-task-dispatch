@@ -1478,6 +1478,9 @@ test('P2-8: ChannelMessagesView and ChannelThreadSheet pause 3s polling on docum
     const findAction = (label) => viewMounted.findAll(
       el => el.tag === 'button' && viewMounted.textOf(el).includes(label)
     )[0];
+    const findByAriaLabel = (label) => viewMounted.findAll(
+      el => el.tag === 'button' && el.props?.['aria-label'] === label
+    )[0];
     await findAction('加载更早的消息').props.onClick({ currentTarget: null });
     await viewMounted.flushAsync();
     assert.deepEqual(olderPageRequest.before, { createdAtMs: seedMsg.created_at_ms, messageId: seedMsg.message_id });
@@ -1489,7 +1492,7 @@ test('P2-8: ChannelMessagesView and ChannelThreadSheet pause 3s polling on docum
     assert.match(viewMounted.textOf(), /Earlier message.*hello/s);
     assert.equal(viewMounted.textOf().split('hello').length, 2, 'A poll must not duplicate messages');
     assert.equal(findAction('加载更早的消息'), undefined, 'A poll must preserve the end of the cache');
-    findAction('在 Slack 打开').props.onClick();
+    findByAriaLabel('在 Slack 中打开此频道').props.onClick();
     assert.equal(openedUrl, 'https://slack.com/app_redirect?channel=C_CTRL&team=T_EXAMPLE');
     viewMounted.unmount();
 
@@ -1815,4 +1818,235 @@ test('Static hygiene & Slice D boundaries: zero U+00B7, no duplicate copyTextToC
 
   const distHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'dist', 'app.html'), 'utf8');
   assert.equal(distHtml.includes('\u00b7'), false, 'dist/app.html must not contain U+00B7');
+});
+
+test('Issue #156: ChannelMessagesView converges 3-layer toolbar into 2 layers with single-row flex-nowrap icon header and full-width search bar', async () => {
+  const env = makeTempEnv('gtd-issue156-toolbar-');
+  const mockEnv = setupMockEnvironment();
+  try {
+    const ui = await loadSliceDUiHarness(env.dir);
+    const subA = makeSub({
+      id: 'sub:acme__app:control',
+      unit: 'Control',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app-very-long-channel-name',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 4,
+      },
+    });
+    const subB = makeSub({
+      id: 'sub:acme__app:ops',
+      unit: 'Ops',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_OPS',
+        channelName: 'ops-app',
+        triggerMode: 'mention',
+        triggerKeywords: [],
+        notifyOnEscalation: true,
+        maxAutomatedHops: 4,
+      },
+    });
+    const acct = makeAccount({
+      workspaceId: 'T_156',
+      accountName: 'AlphaBot',
+      botId: 'B_156',
+      scopes: ['channels:read', 'channels:history', 'chat:write', 'files:read', 'files:write'],
+    });
+
+    let resolveManualRefresh = null;
+    let backClicks = 0;
+    const openedUrls = [];
+    const settingsCalls = [];
+
+    const baseProps = {
+      repo: 'acme/app',
+      subscriptions: [subA],
+      controlSubscriptionId: subA.id,
+      channelAccounts: [acct],
+      channelAccountAvatars: {},
+      channelScopeGaps: {},
+      inboxItems: [],
+      tasks: [],
+      active: true,
+      onBack: () => {
+        backClicks += 1;
+      },
+      onOpenExternalUrl: async (url) => {
+        openedUrls.push(url);
+        return true;
+      },
+      callUiTool: async (_name, args) => {
+        if (args.refresh) {
+          return await new Promise((resolve) => {
+            resolveManualRefresh = () => resolve({ messages: [], knownUsers: [] });
+          });
+        }
+        return { messages: [], knownUsers: [] };
+      },
+      onOpenTask: () => {},
+      onOpenChannelSettings: (sid, focus) => settingsCalls.push({ sid, focus }),
+      onStateUpdated: () => {},
+    };
+
+    const mounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelMessagesView, props)),
+      baseProps
+    );
+    await mounted.flushAsync();
+
+    // 1. 3-layer toolbar converged into 2 layers: single-row flex-nowrap header + full-width search bar
+    const header = mounted.findAll(
+      (el) => el.tag === 'header' && el.props?.['data-slot'] === 'channel-messages-header'
+    )[0];
+    assert.ok(header, 'Expected single-row channel-messages-header');
+    assert.ok(
+      String(header.props?.className || '').includes('flex-nowrap'),
+      'Header must enforce flex-nowrap'
+    );
+    assert.equal(
+      String(header.props?.className || '').includes('flex-wrap'),
+      false,
+      'Header must not use flex-wrap'
+    );
+
+    const searchRow = mounted.findAll(
+      (el) => el.props?.['data-slot'] === 'channel-messages-search'
+    )[0];
+    assert.ok(searchRow, 'Expected dedicated search bar row');
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button', searchRow).length,
+      0,
+      'Search bar row must not contain refresh or other buttons'
+    );
+
+    // 2. No bulky text buttons (在 Slack 打开 / 返回看板 / 刷新) in rendered buttons
+    const allButtons = mounted.findAll((el) => el.tag === 'button');
+    assert.equal(
+      allButtons.some((b) => mounted.textOf(b).includes('在 Slack 打开')),
+      false,
+      'Must not render 在 Slack 打开 text button'
+    );
+    assert.equal(
+      allButtons.some((b) => mounted.textOf(b).includes('返回看板')),
+      false,
+      'Must not render 返回看板 text button'
+    );
+    assert.equal(
+      allButtons.some((b) => mounted.textOf(b).trim() === '刷新'),
+      false,
+      'Must not render standalone 刷新 text button'
+    );
+
+    // 3. Single-row header icon buttons with complete aria-labels and interactions
+    const backBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '返回看板',
+      header
+    )[0];
+    const extBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '在 Slack 中打开此频道',
+      header
+    )[0];
+    const refreshBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息',
+      header
+    )[0];
+    const settingsBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === 'Slack 渠道设置',
+      header
+    )[0];
+    assert.ok(backBtn && extBtn && refreshBtn && settingsBtn, 'All 4 header icon buttons must exist with aria-labels');
+
+    // Bot info moved into tooltip rather than standalone inline badge
+    assert.ok(
+      mounted.textOf(header).includes('#ctrl-app-very-long-channel-name'),
+      'Single-channel header shows truncated #channel badge'
+    );
+    const headerBadges = mounted.findAll(
+      (el) => el.tag === 'span' && mounted.textOf(el).includes('由 AlphaBot 发送'),
+      header
+    );
+    assert.equal(headerBadges.length, 0, 'Header must not render standalone 由 Bot 发送 badge');
+
+    mounted.clickElement(backBtn);
+    assert.equal(backClicks, 1);
+    mounted.clickElement(extBtn);
+    assert.deepEqual(openedUrls, ['https://slack.com/app_redirect?channel=C_CTRL&team=T_156']);
+    mounted.clickElement(settingsBtn);
+    assert.deepEqual(settingsCalls, [{ sid: subA.id, focus: '' }]);
+
+    // 4. Refreshing state disables refresh button and spins RefreshCw icon
+    mounted.clickElement(refreshBtn);
+    const spinningBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息',
+      header
+    )[0];
+    assert.equal(spinningBtn.props?.disabled, true, 'Refresh button must be disabled while refreshing');
+    const refreshSvgs = mounted.findAll((el) => el.tag === 'svg', spinningBtn);
+    assert.ok(
+      refreshSvgs.some((svg) => String(svg.props?.className || '').includes('animate-spin')),
+      'Refresh icon must spin while refreshing'
+    );
+    resolveManualRefresh?.();
+    await mounted.flushAsync();
+    const settledRefreshBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息'
+    )[0];
+    assert.equal(settledRefreshBtn.props?.disabled, false);
+
+    // 5. Omitting onBack still renders single-row header and right-side icon buttons cleanly
+    mounted.update({
+      ...baseProps,
+      onBack: undefined,
+    });
+    await mounted.flushAsync();
+    const standaloneHeader = mounted.findAll(
+      (el) => el.tag === 'header' && el.props?.['data-slot'] === 'channel-messages-header'
+    )[0];
+    assert.ok(standaloneHeader, 'Standalone mode without onBack must still render header');
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '返回看板', standaloneHeader).length,
+      0
+    );
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '从 Slack 同步最新消息', standaloneHeader).length,
+      1
+    );
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === 'Slack 渠道设置', standaloneHeader).length,
+      1
+    );
+
+    // 6. Multi-channel subscriptions render compact Select switcher inside single-row header
+    mounted.update({
+      ...baseProps,
+      subscriptions: [subA, subB],
+    });
+    await mounted.flushAsync();
+    const multiHeader = mounted.findAll(
+      (el) => el.tag === 'header' && el.props?.['data-slot'] === 'channel-messages-header'
+    )[0];
+    const switcher = mounted.findAll(
+      (el) => el.props?.['aria-label'] === '切换订阅频道',
+      multiHeader
+    )[0];
+    assert.ok(switcher, 'Multi-channel mode must keep compact Select channel switcher');
+    assert.ok(
+      String(switcher.props?.title || '').includes('由 AlphaBot 发送'),
+      'Multi-channel switcher retains Bot identity tooltip'
+    );
+
+    mounted.unmount();
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
 });
