@@ -291,6 +291,11 @@ function renderControlPlaybook(repo, cliCommand) {
 - **人工拍板后立即摘除 \`stage:blocked\`**：一旦人类拍板“按前置顺序等待”，Control 须立即摘除 \`stage:blocked\`，保持目标阶段 + 原生 \`blocked_by\`。
 - **真实阻塞与 \`cycle\` 破环**：\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
 
+## 状态机单一实体契约
+
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁仅在 PR 上打回 \`stage:work\`。
+- **PR 错贴告警处置**：若收到引擎发出的 PR 错贴 \`stage:work\` / \`wake:worker\` 告警（\`pr_misplaced_work\`），须将 \`stage:work\` 与返工标记移至关联 Issue，并移除 PR 上的 \`stage:work\`。
+
 ## 标准动作
 
 1. 先执行 \`${cliCommand} task read --repo "${repo}" --number <N> --refresh\` 读取完整上下文与历史时间线。
@@ -332,6 +337,10 @@ function renderPlannerPlaybook(repo, cliCommand) {
    - **\`blocked_by\`**：若子单之间存在代码或契约先后关系，使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释；无前置依赖时显式标注 \`blocked_by: 无\`）
 5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
    - **依赖与阻塞单一语义**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
+
+## 状态机单一实体契约
+
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文、CI 检查与合并状态，严禁在 PR 上流转或打回 \`stage:work\`。
 `;
 }
 
@@ -364,6 +373,10 @@ function renderWorkerPlaybook(repo) {
 - 标签命中：\`stage:work\`（且未标记 \`stage:blocked\` / \`叫停\`）
 - 双方案竞优：带 \`mode:best-of-2\` 时并行认领 \`candidate-a\` / \`candidate-b\` 槽位
 
+## 状态机单一实体契约
+
+- **唯一载体规则**：Worker 仅认领并流转 **Issue**（\`itemKinds: ['issue']\`）；任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**；PR 仅承载评审正文（须在正文关联 \`Closes #<N>\`）、CI 检查与合并状态，严禁在 PR 上贴 \`stage:work\`。
+
 ## 标准动作
 
 1. 先读取完整 Issue 与时间线，确认是否有 \`HUMAN OVERRIDE ALERT\`。
@@ -373,7 +386,7 @@ function renderWorkerPlaybook(repo) {
    \`\`\`
 3. 创建独立 worktree 与分支 \`work/issue-<N>\`（Best-of-2 用 \`work/issue-<N>-<slot>\`），严禁直接在 \`main\` 提交。
 4. 聚焦改动范围，补齐或更新测试并跑通全部校验（typecheck / build / test / lint），然后提交 PR（正文关联 \`Closes #<N>\` 及验证命令输出）。
-5. PR 就绪后流转到 \`stage:judge\` 并释放本地租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）。
+5. PR 就绪后将关联 Issue 流转到 \`stage:judge\` 并释放本地租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）。
 `;
 }
 
@@ -392,6 +405,10 @@ function renderJudgePlaybook(repo) {
 - **\`stage:judge\` 代码验收（必做独立对抗）**：所有待验收 PR/任务必须执行完整的独立对抗审查（Diff 核验、边界测试复跑、Critic 摩擦检查）。
 - **\`stage:plan\` 轻量规格挑刺（仅大单复用）**：仅对 \`track:full\` 或跨 3 层大单在 \`stage:plan\` 完成时复用 \`Judge\` 做一次轻量规格挑刺（不新增角色，仅检查拆单 4 要素、契约接口与边界歧义）。
 
+## 状态机单一实体契约
+
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\` 或贴 \`wake:worker\`**。
+
 ## 核验清单
 
 1. 阅读关联 Issue 的验收条件、\`factory/advisories.md\` 及 PR 全量 Diff。
@@ -402,10 +419,10 @@ function renderJudgePlaybook(repo) {
    - **评论家审查（Critic）**：检查是否引入多余的用户点击步骤、同屏多路径困惑、重复造轮子的 UI 原语或无收益的工程复杂度，高摩擦问题直接计入阻断打回项
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
    - **全部通过**：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
-   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项、贴上主因 \`rc:*\` 标签并流转至对应上游 stage：
-     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒）
-     - \`rc:spec\` -> 打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
-     - \`rc:split\` -> 打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
+   - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
+     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒，严禁仅在 PR 上贴 \`stage:work\`）
+     - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
+     - \`rc:split\` -> 在关联 Issue 上打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
 4. **\`maxRework\` 熔断提示**：系统对 \`worker\` / \`judge\` / \`sensor\` 默认启用 \`maxRework = 3\`（允许 \`e1\` 初派 + 最多 \`3\` 轮返工 \`e2/e3/e4\`；第 \`e5\` 次重入将触发 \`rework_limit_exceeded\` 硬熔断并自动标记 \`stage:blocked\`）。打回时务必一次性列清全部阻断项并分流至正确上游，避免无效乒乓返工。
 `;
 }

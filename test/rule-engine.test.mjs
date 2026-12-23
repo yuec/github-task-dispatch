@@ -6,6 +6,7 @@ import test from 'node:test';
 import { DispatchDb } from '../src/shared/db.mjs';
 import {
   DEFAULT_MAX_REWORK,
+  detectMisplacedPrWorkSignals,
   evaluateEventTriggers,
   evaluateLabelTransition,
   matchesLabelCompoundRule,
@@ -348,4 +349,107 @@ test('control role is exempt from maxRework and custom rules.maxRework overrides
   } finally {
     cleanup();
   }
+});
+
+test('detectMisplacedPrWorkSignals catches stage:work and wake:worker/wake:coder on open PRs while respecting custom pr itemKinds', () => {
+  const defaultSubs = [
+    {
+      id: 'sub:acme__repo:worker-pool',
+      role: 'worker',
+      enabled: true,
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:work'],
+        wakeAgentIds: ['worker'],
+      },
+    },
+    {
+      id: 'sub:acme__repo:judge',
+      role: 'judge',
+      enabled: true,
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        allLabels: ['stage:judge'],
+        wakeAgentIds: ['judge'],
+      },
+    },
+    {
+      id: 'sub:acme__repo:reviewer',
+      role: 'judge',
+      enabled: true,
+      rules: {
+        itemKinds: ['pr'],
+        matchAllOpen: true,
+        allLabels: [],
+        anyLabels: [],
+        wakeAgentIds: ['reviewer', 'judge'],
+      },
+    },
+  ];
+
+  // 1. Open PR with stage:work + wake:worker -> detected even though Reviewer matches PRs
+  const prWork = {
+    repo: 'acme/repo',
+    number: 145,
+    kind: 'pr',
+    state: 'open',
+    labels: ['stage:work', 'rc:code'],
+  };
+  const prEvents = [
+    {
+      event_uid: 'rev-1',
+      body: '<!-- wake:worker:rework from=Judge -->\n请修复测试',
+    },
+    {
+      event_uid: 'c-coder',
+      body: '<!-- wake:coder:retry from=Reviewer -->\n请补齐边界',
+    },
+  ];
+  const res = detectMisplacedPrWorkSignals(prWork, prEvents, defaultSubs);
+  assert.ok(res);
+  assert.equal(res.hasStageWorkLabel, true);
+  assert.equal(res.misplacedWakeMarkers.length, 2);
+  assert.deepEqual(
+    res.misplacedWakeMarkers.map((m) => `${m.eventUid}:${m.agentId}`),
+    ['c-coder:coder', 'rev-1:worker']
+  );
+
+  // 2. Closed PR -> null (no alert)
+  assert.equal(
+    detectMisplacedPrWorkSignals({ ...prWork, state: 'closed' }, prEvents, defaultSubs),
+    null
+  );
+
+  // 3. Issue (not PR) -> null (valid single-entity target)
+  assert.equal(
+    detectMisplacedPrWorkSignals({ ...prWork, kind: 'issue' }, prEvents, defaultSubs),
+    null
+  );
+
+  // 4. Consumed wake marker & self-authored from=Worker are ignored
+  const resConsumed = detectMisplacedPrWorkSignals(
+    { ...prWork, labels: [] },
+    [
+      { event_uid: 'rev-1', body: '<!-- wake:worker:rework from=Judge -->' },
+      { event_uid: 'self-1', body: '<!-- wake:worker:self from=Worker-A -->\n【Worker-A】自检' },
+    ],
+    defaultSubs,
+    { isWakeConsumed: (ev) => ev.event_uid === 'rev-1' }
+  );
+  assert.equal(resConsumed, null);
+
+  // 5. Custom worker subscription explicitly configured with itemKinds: ['issue', 'pr'] -> no false alarm
+  const customPrWorkerSubs = [
+    {
+      id: 'sub:acme__repo:worker-pool',
+      role: 'worker',
+      enabled: true,
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        allLabels: ['stage:work'],
+        wakeAgentIds: ['worker', 'coder'],
+      },
+    },
+  ];
+  assert.equal(detectMisplacedPrWorkSignals(prWork, prEvents, customPrWorkerSubs), null);
 });

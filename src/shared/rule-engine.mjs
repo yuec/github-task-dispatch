@@ -455,6 +455,161 @@ export function evaluateEventTriggers(
   return triggers;
 }
 
+const WORKER_WAKE_AGENT_IDS = new Set(['worker', 'coder']);
+
+function normalizeSubscriptionItemKinds(rawKinds) {
+  return Array.isArray(rawKinds) && rawKinds.length > 0 ? rawKinds : ['issue'];
+}
+
+function isSelfAuthoredWorkerWakeEvent(ev, marker) {
+  const fromUnit = String(marker?.fromUnit || '').trim().toLowerCase();
+  if (fromUnit === 'worker' || fromUnit.startsWith('worker-') || fromUnit === 'coder') {
+    return true;
+  }
+  const body = String(ev?.body || '').trim();
+  const prefixMatch = body.match(/^(?:<!--[\s\S]*?-->\s*)*【([^】]+)】/);
+  if (prefixMatch) {
+    const speaker = prefixMatch[1].trim().toLowerCase();
+    if (speaker === 'worker' || speaker.startsWith('worker-') || speaker === 'coder') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detect misplaced workflow signals on an open PR (`stage:work` label or unconsumed
+ * `<!-- wake:worker:... -->` / `<!-- wake:coder:... -->` markers) when no enabled
+ * subscription handles that signal for `itemKinds` containing `'pr'`.
+ */
+export function detectMisplacedPrWorkSignals(
+  item,
+  events = [],
+  subscriptions = [],
+  { isWakeConsumed = null } = {}
+) {
+  if (!item || item.state !== 'open' || item.kind !== 'pr') {
+    return null;
+  }
+
+  const repo = String(item.repo || '').trim();
+  const prNumber = Number(item.number || 0);
+  if (!repo || !Number.isInteger(prNumber) || prNumber <= 0) {
+    return null;
+  }
+
+  const enabledSubs = (Array.isArray(subscriptions) ? subscriptions : []).filter(
+    (s) => s && s.enabled !== false
+  );
+
+  const subscriptionHandlesStageWork = (sub) => {
+    const allLabels = Array.isArray(sub.rules?.allLabels) ? sub.rules.allLabels : [];
+    const anyLabels = Array.isArray(sub.rules?.anyLabels) ? sub.rules.anyLabels : [];
+    const isWorkerMatchAll =
+      String(sub.role || '').trim().toLowerCase() === 'worker' &&
+      Boolean(sub.rules?.matchAllOpen);
+    return (
+      allLabels.includes('stage:work') ||
+      anyLabels.includes('stage:work') ||
+      isWorkerMatchAll
+    );
+  };
+
+  const handlesPrStageWork = enabledSubs.some((sub) => {
+    const kinds = normalizeSubscriptionItemKinds(sub.rules?.itemKinds);
+    return kinds.includes('pr') && subscriptionHandlesStageWork(sub);
+  });
+
+  const hasIssueStageWorkSubscriber = enabledSubs.some((sub) => {
+    const kinds = normalizeSubscriptionItemKinds(sub.rules?.itemKinds);
+    return kinds.includes('issue') && !kinds.includes('pr') && subscriptionHandlesStageWork(sub);
+  });
+
+  const hasIssueOnlyWorkerSub = enabledSubs.some((sub) => {
+    const kinds = normalizeSubscriptionItemKinds(sub.rules?.itemKinds);
+    return (
+      String(sub.role || '').trim().toLowerCase() === 'worker' &&
+      kinds.includes('issue') &&
+      !kinds.includes('pr')
+    );
+  });
+
+  const prWakeHandledAgents = new Set();
+  const issueWakeHandledAgents = new Set();
+  for (const sub of enabledSubs) {
+    const kinds = normalizeSubscriptionItemKinds(sub.rules?.itemKinds);
+    const wakeIds = (sub.rules?.wakeAgentIds || [])
+      .map((id) => String(id || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (kinds.includes('pr')) {
+      for (const clean of wakeIds) prWakeHandledAgents.add(clean);
+    }
+    if (kinds.includes('issue') && !kinds.includes('pr')) {
+      for (const clean of wakeIds) issueWakeHandledAgents.add(clean);
+    }
+  }
+
+  const labels = normalizeLabels(item.labels ?? item.labels_json);
+  const hasStageWorkLabel =
+    labels.includes('stage:work') && !handlesPrStageWork && hasIssueStageWorkSubscriber;
+
+  const misplacedWakeMarkers = [];
+  const seenWakeKeys = new Set();
+  for (const ev of Array.isArray(events) ? events : []) {
+    const body = String(ev?.body || '');
+    if (!body) continue;
+    const eventUid = String(ev?.event_uid || ev?.id || '').trim();
+    if (!eventUid) continue;
+    const markers = parseWakeMarkers(body);
+    for (const marker of markers) {
+      const agentId = String(marker.agentId || '').trim().toLowerCase();
+      if (!WORKER_WAKE_AGENT_IDS.has(agentId)) continue;
+      if (prWakeHandledAgents.has(agentId)) continue;
+      if (!issueWakeHandledAgents.has(agentId) && !hasIssueOnlyWorkerSub) continue;
+      if (isSelfAuthoredWorkerWakeEvent(ev, marker)) continue;
+      if (typeof isWakeConsumed === 'function' && isWakeConsumed(ev, marker)) {
+        continue;
+      }
+      const wakeKey = `${eventUid}:${agentId}:${marker.delivery}`;
+      if (seenWakeKeys.has(wakeKey)) continue;
+      seenWakeKeys.add(wakeKey);
+      misplacedWakeMarkers.push({
+        eventUid,
+        agentId,
+        delivery: marker.delivery,
+        fromUnit: marker.fromUnit || '',
+        raw: marker.raw,
+      });
+    }
+  }
+
+  if (!hasStageWorkLabel && misplacedWakeMarkers.length === 0) {
+    return null;
+  }
+
+  misplacedWakeMarkers.sort((a, b) =>
+    `${a.eventUid}:${a.agentId}:${a.delivery}`.localeCompare(
+      `${b.eventUid}:${b.agentId}:${b.delivery}`
+    )
+  );
+
+  const activeKeys = [];
+  if (hasStageWorkLabel) {
+    activeKeys.push(`pr_misplaced_stage:${repo}#${prNumber}`);
+  }
+  for (const m of misplacedWakeMarkers) {
+    activeKeys.push(`pr_misplaced_wake:${repo}#${prNumber}:${m.eventUid}:${m.agentId}:${m.delivery}`);
+  }
+
+  return {
+    repo,
+    prNumber,
+    hasStageWorkLabel,
+    misplacedWakeMarkers,
+    activeKeys,
+  };
+}
+
 export function getPriorityRank(item) {
   const rank = Number(item?.priority_rank);
   if (Number.isFinite(rank) && rank >= 0 && rank <= 99) return rank;

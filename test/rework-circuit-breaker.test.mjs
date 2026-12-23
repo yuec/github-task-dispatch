@@ -10,6 +10,7 @@ import { DispatchDb } from '../src/shared/db.mjs';
 import {
   buildDefaultFactoryConfigJson,
   buildFactoryScaffoldFiles,
+  buildPresetSubscriptions,
 } from '../src/shared/factory-init.mjs';
 import { parseFactoryConfigToSubscriptions } from '../src/shared/factory-protocol.mjs';
 import { githubSecretKey } from '../src/shared/github-accounts.mjs';
@@ -435,7 +436,30 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
 
   const controlMd = files.find((f) => f.relPath === 'factory/playbooks/control.md')?.content || '';
   const plannerMd = files.find((f) => f.relPath === 'factory/playbooks/planner.md')?.content || '';
+  const workerMd = files.find((f) => f.relPath === 'factory/playbooks/worker.md')?.content || '';
   const judgeMd = files.find((f) => f.relPath === 'factory/playbooks/judge.md')?.content || '';
+
+  // Single-entity lifecycle contract across Control, Planner, Worker, Judge + itemKinds=['issue']
+  for (const [name, md] of [
+    ['control', controlMd],
+    ['planner', plannerMd],
+    ['worker', workerMd],
+    ['judge', judgeMd],
+  ]) {
+    assert.match(md, /唯一真相源/, `${name} playbook must state Issue is the single source of truth`);
+    assert.match(md, /stage:work/, `${name} playbook must mention stage:work rule`);
+    assert.match(md, /PR/, `${name} playbook must clarify PR role`);
+  }
+  assert.match(judgeMd, /严禁仅在 PR 上打回 `stage:work`/);
+  assert.match(judgeMd, /在关联 Issue 上打回 `stage:work`/);
+  assert.match(workerMd, /itemKinds:\s*\['issue'\]/);
+  assert.match(workerMd, /将关联 Issue 流转到 `stage:judge`/);
+
+  const simpleSubs = buildPresetSubscriptions(repo, 'simple', { authLogin: 'octo' });
+  const coderSub = simpleSubs.find((s) => s.unit === 'Coder');
+  assert.deepEqual(coderSub?.rules?.itemKinds, ['issue']);
+  const workerPoolSub = parsed.subscriptions.find((s) => s.role === 'worker');
+  assert.deepEqual(workerPoolSub?.rules?.itemKinds, ['issue']);
 
   // Planner: track:fast vs forced split threshold, 4 mandatory elements, adversarial layering
   assert.match(plannerMd, /track:fast/);
