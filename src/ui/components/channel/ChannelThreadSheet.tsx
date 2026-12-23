@@ -39,6 +39,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
+import { TodoDetailNav, type TodoDetailNavProps } from '@/components/TodoDetailNav';
 import { ChannelComposer } from './ChannelComposer';
 import { ChannelMessageRow } from './ChannelMessageRow';
 import { deriveThreadQuickReplies } from './quick-replies';
@@ -69,6 +70,7 @@ export interface ChannelThreadSheetProps {
   userAuth?: SlackUserAuthMeta | null;
   oauthStatus?: SlackOAuthStatus | null;
   taskContext?: ChannelThreadTaskContext | null;
+  todoNav?: TodoDetailNavProps | null;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -104,6 +106,7 @@ export function ChannelThreadSheet({
   userAuth = null,
   oauthStatus = null,
   taskContext = null,
+  todoNav = null,
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -133,7 +136,7 @@ export function ChannelThreadSheet({
 
   React.useEffect(() => {
     setPrefill({ text: '', token: 0 });
-  }, [open, subscriptionId, channelId, threadId]);
+  }, [open, subscriptionId, channelId, threadId, taskContext?.number]);
 
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
   const initialSyncedRef = React.useRef<string>('');
@@ -334,6 +337,7 @@ export function ChannelThreadSheet({
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent variant="thread">
+        {todoNav && <TodoDetailNav {...todoNav} className="px-3 pr-11" />}
         <SheetHeader>
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 space-y-0.5">
@@ -525,7 +529,7 @@ export function ChannelThreadSheet({
               </div>
             )}
             <ChannelComposer
-              key={`${subscriptionId}::${channelId}::${threadId}`}
+              key={`${subscriptionId}::${channelId}::${threadId}::${taskContext?.number ?? ''}`}
               subscriptionId={subscriptionId}
               channelId={channelId}
               threadId={threadId}

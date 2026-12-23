@@ -614,6 +614,7 @@ export { App } from '@/App';
 export { BossDesk } from '@/components/BossDesk';
 export { BossInboxSheet } from '@/components/BossInboxSheet';
 export { ChannelThreadSheet } from '@/components/ChannelMessageShared';
+export { TodoDetailNav } from '@/components/TodoDetailNav';
 export * as BossTodosLib from '@/lib/boss-todos';
 `,
     'utf8'
@@ -3001,6 +3002,663 @@ test('ChannelThreadSheet: header #N button prioritizes taskContext and falls bac
       assert.deepEqual(openedTasks.at(-1), { r: 'acme/other', num: 501 });
     } finally {
       mountedB.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
+});
+
+test('TodoDetailNav: stepper states, tooltip previews, single-item hiding, and dismissed fadeout navigation', async () => {
+  const env = makeTempEnv('gtd-todo-nav-unit-');
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+
+    const makeNavTodo = (id, title, number) => ({
+      id,
+      repo: 'acme/app',
+      category: number ? 'approval' : 'delivery',
+      categoryRank: number ? 0 : 2,
+      sourceKinds: [number ? 'human-gate' : 'delivery'],
+      priority: number ? 'P1' : '',
+      priorityRank: number ? 1 : 99,
+      ...(number !== undefined ? { number } : {}),
+      title,
+      reason: '需处理',
+      waitingSinceMs: 1000,
+      thread: {
+        subscriptionId: 'sub:acme__app:control',
+        provider: 'slack',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app',
+        threadId: `1700.${id}`,
+      },
+      subscriptionId: 'sub:acme__app:control',
+      channelId: 'C_CTRL',
+    });
+
+    const todos = [
+      makeNavTodo('t1', 'First approval task', 101),
+      makeNavTodo('t2', 'Delivery thread without number'),
+      makeNavTodo('t3', 'Last blocked task', 103),
+    ];
+
+    const collectTooltipTexts = (node, out = []) => {
+      if (!node || typeof node === 'string' || typeof node === 'number') return out;
+      if (Array.isArray(node)) {
+        for (const c of node) collectTooltipTexts(c, out);
+        return out;
+      }
+      if (node.props?.children !== undefined) {
+        if (typeof node.props.children === 'string') {
+          out.push(node.props.children);
+        }
+        collectTooltipTexts(node.props.children, out);
+      }
+      return out;
+    };
+
+    // 1. First item (1/3): prev disabled, next enabled, tooltip previews #N or title
+    const selected = [];
+    let backCount = 0;
+    const mounted = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.TodoDetailNav, props)),
+      {
+        todos,
+        currentTodoId: 't1',
+        onBackToList: () => {
+          backCount += 1;
+        },
+        onSelectTodo: (t) => selected.push(t.id),
+      }
+    );
+
+    try {
+      const backBtn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表'))[0];
+      assert.ok(backBtn, 'Back to list button must render');
+      mounted.clickElement(backBtn);
+      assert.equal(backCount, 1);
+
+      assert.ok(mounted.textOf().includes('1/3'), 'Should show 1/3 position');
+      const prevBtn = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办')[0];
+      const nextBtn = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办')[0];
+      assert.equal(Boolean(prevBtn.props?.disabled), true, 'First item must disable prev button');
+      assert.equal(Boolean(nextBtn.props?.disabled), false, 'First item must enable next button');
+      mounted.clickElement(nextBtn);
+      assert.equal(selected.at(-1), 't2');
+
+      const tipsAt1 = collectTooltipTexts(
+        ui.TodoDetailNav({
+          todos,
+          currentTodoId: 't1',
+          onBackToList: () => {},
+          onSelectTodo: () => {},
+        })
+      );
+      assert.ok(
+        tipsAt1.some((t) => String(t).includes('Delivery thread without number')),
+        'Next tooltip without number must preview title only'
+      );
+
+      // 2. Middle item (2/3): both enabled, prev tooltip previews #101, next tooltip previews #103
+      mounted.update({
+        todos,
+        currentTodoId: 't2',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.textOf().includes('2/3'), 'Should show 2/3 position');
+      const prevAt2 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办')[0];
+      const nextAt2 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办')[0];
+      assert.equal(Boolean(prevAt2.props?.disabled), false);
+      assert.equal(Boolean(nextAt2.props?.disabled), false);
+
+      const tipsAt2 = collectTooltipTexts(
+        ui.TodoDetailNav({
+          todos,
+          currentTodoId: 't2',
+          onBackToList: () => {},
+          onSelectTodo: () => {},
+        })
+      );
+      assert.ok(tipsAt2.some((t) => String(t).includes('#101 First approval task')));
+      assert.ok(tipsAt2.some((t) => String(t).includes('#103 Last blocked task')));
+
+      // 3. Last item (3/3): prev enabled, next disabled (no wrap-around)
+      mounted.update({
+        todos,
+        currentTodoId: 't3',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.textOf().includes('3/3'), 'Should show 3/3 position');
+      const prevAt3 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办')[0];
+      const nextAt3 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办')[0];
+      assert.equal(Boolean(prevAt3.props?.disabled), false);
+      assert.equal(Boolean(nextAt3.props?.disabled), true, 'Last item must disable next button');
+
+      // 4. Single item: hides stepper, keeps back button
+      mounted.update({
+        todos: [todos[0]],
+        currentTodoId: 't1',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表')).length === 1);
+      assert.equal(mounted.findAll((el) => el.props?.['aria-label'] === '上一条待办').length, 0);
+      assert.equal(mounted.findAll((el) => el.props?.['aria-label'] === '下一条待办').length, 0);
+
+      // 5. Dismissed (currentIndex === -1) with remaining items -> shows 已处理 | 剩余 2 项 + clickable next
+      mounted.update({
+        todos: [todos[1], todos[2]],
+        currentTodoId: 't1',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.textOf().includes('已处理 | 剩余 2 项'));
+      const dismissedNextBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办'
+      )[0];
+      assert.ok(dismissedNextBtn);
+      assert.equal(Boolean(dismissedNextBtn.props?.disabled), false);
+      mounted.clickElement(dismissedNextBtn);
+      assert.equal(selected.at(-1), 't2', 'Dismissed next button must jump to remaining first item');
+
+      // 6. Dismissed with 0 remaining items -> hides stepper, shows 已全部处理 + back button
+      mounted.update({
+        todos: [],
+        currentTodoId: 't1',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表')).length === 1);
+      assert.ok(mounted.textOf().includes('已全部处理'));
+      assert.equal(mounted.findAll((el) => el.props?.['aria-label'] === '下一条待办').length, 0);
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    env.cleanup();
+  }
+});
+
+test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-to-inbox, cross-sheet prev/next switching, pure delivery exclusion, fadeout jump, and non-todo entry hiding', async () => {
+  const env = makeTempEnv('gtd-todo-nav-e2e-');
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+
+    let currentTasks = [
+      makeTask(repo, 401, {
+        title: 'First approval thread',
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        humanGateEnteredAt: 1000,
+        lastHumanReplyAt: 0,
+        updated_at_ms: 1000,
+      }),
+      makeTask(repo, 402, {
+        title: 'Second blocked no thread',
+        stage: 'stage:blocked',
+        priority: 'P1',
+        priority_rank: 1,
+        updated_at_ms: 2000,
+      }),
+      makeTask(repo, 403, {
+        title: 'Third blocked thread',
+        stage: 'stage:blocked',
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: 3000,
+      }),
+      makeTask(repo, 404, {
+        title: 'Normal work task',
+        stage: 'stage:work',
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: 4000,
+      }),
+    ];
+
+    let currentInboxItems = [
+      {
+        id: 9001,
+        subscription_id: `sub:${repo.replace('/', '__')}:control`,
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.9001',
+        thread_id: '',
+        sender_id: 'U_BOSS',
+        sender_name: 'Boss',
+        text_preview: 'Pure delivery exception without thread',
+        status: 'failed',
+        last_error: 'socket timeout',
+        created_at: 5000,
+        updated_at: 5000,
+      },
+    ];
+
+    const taskThreads = [
+      {
+        repo,
+        number: 401,
+        subscription_id: `sub:${repo.replace('/', '__')}:control`,
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        thread_id: '1700.401',
+      },
+      {
+        repo,
+        number: 403,
+        subscription_id: `sub:${repo.replace('/', '__')}:control`,
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        thread_id: '1700.403',
+      },
+    ];
+
+    const threadMessages = {
+      '1700.401': [
+        {
+          subscription_id: `sub:${repo.replace('/', '__')}:control`,
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          message_id: '1700.401',
+          thread_id: '1700.401',
+          sender_id: 'B_BOT',
+          sender_name: 'CtrlBot',
+          bot_id: 'B_BOT',
+          is_bot: true,
+          isSelfBot: true,
+          direction: 'outbound',
+          text: 'Thread message for #401 only.',
+          created_at_ms: 1000,
+          replyCount: 0,
+          latestReplyAtMs: 0,
+          linkedTask: { repo, number: 401, kind: 'issue', title: 'First approval thread', state: 'open' },
+          inboxStatus: '',
+          inboxId: null,
+          inboxError: '',
+          attachments: [],
+        },
+      ],
+      '1700.403': [
+        {
+          subscription_id: `sub:${repo.replace('/', '__')}:control`,
+          provider: 'slack',
+          channel_id: 'C_CTRL',
+          message_id: '1700.403',
+          thread_id: '1700.403',
+          sender_id: 'B_BOT',
+          sender_name: 'CtrlBot',
+          bot_id: 'B_BOT',
+          is_bot: true,
+          isSelfBot: true,
+          direction: 'outbound',
+          text: 'Thread message for #403 only.',
+          created_at_ms: 3000,
+          replyCount: 0,
+          latestReplyAtMs: 0,
+          linkedTask: { repo, number: 403, kind: 'issue', title: 'Third blocked thread', state: 'open' },
+          inboxStatus: '',
+          inboxId: null,
+          inboxError: '',
+          attachments: [],
+        },
+      ],
+    };
+
+    const channelFeedMessages = [
+      {
+        subscription_id: `sub:${repo.replace('/', '__')}:control`,
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.499',
+        thread_id: '1700.499',
+        sender_id: 'U_BOSS',
+        sender_name: 'Boss',
+        bot_id: '',
+        is_bot: false,
+        isSelfBot: false,
+        direction: 'inbound',
+        text: 'General channel discussion',
+        created_at_ms: 4990,
+        replyCount: 1,
+        latestReplyAtMs: 4995,
+        linkedTask: null,
+        inboxStatus: '',
+        inboxId: null,
+        inboxError: '',
+        attachments: [],
+      },
+    ];
+
+    const now = Date.now();
+    const buildState = () => ({
+      version: '1.0.0',
+      currentConversationId: 'conv-ctrl',
+      sessionRepo: repo,
+      workspaceContext: { repo, localPath: '/tmp/acme-app', hasFactoryConfig: false, factoryConfigPath: '' },
+      conversationTitles: { 'conv-ctrl': 'Control' },
+      auth: { ok: true, login: 'alice', error: '' },
+      githubAccountsAuth: {},
+      identityMismatches: {},
+      config: {
+        version: 3,
+        dispatchEnabled: true,
+        pollIntervalSec: 10,
+        channelPollIntervalSec: 3,
+        defaultModel: 'inherit',
+        defaultFallbackModels: ['flash'],
+        notifyDesktop: false,
+        defaultOccupancyTtlMin: 30,
+        githubAccounts: [],
+        repos: [
+          {
+            id: `repo:${repo}`,
+            repo,
+            alias: 'app',
+            localPath: '/tmp/acme-app',
+            enabled: true,
+            factoryConfigPath: '',
+            allowSelfWakeMarkers: true,
+          },
+        ],
+        subscriptions: subs,
+        channelAccounts: [
+          {
+            id: 'acct-1',
+            provider: 'slack',
+            label: 'CtrlBot',
+            workspaceId: 'T_1',
+            workspaceName: 'Acme',
+            accountId: 'U_BOT',
+            botId: 'B_BOT',
+            accountName: 'CtrlBot',
+            scopes: ['channels:history', 'chat:write'],
+            tokenMask: 'xoxb-***',
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
+        ],
+      },
+      tasks: currentTasks,
+      occupancies: [],
+      dispatchLogs: [],
+      syncStates: { [repo]: { repo, last_poll_at: now, last_error: '' } },
+      sidecar: { running: true, status: 'running', lastTickAt: now, lastError: '', updatedAt: now, stale: false },
+      toolchain: {
+        gh: { bin: 'gh', found: true },
+        git: { bin: 'git', found: true },
+        agentapi: { bin: 'agentapi', found: true },
+      },
+      channelProviders: [{ id: 'slack', label: 'Slack', configured: true }],
+      channelAccountAvatars: {},
+      channelScopeGaps: {},
+      channelUserAuth: { slack: {} },
+      channelOAuthStatus: null,
+      channelCursors: [],
+      channelRuntimeStatus: {},
+      channelInboxSummary: { pendingCount: 0, waitingTargetCount: 0, failedCount: 1, items: currentInboxItems },
+      channelPreview: {
+        repo,
+        subscriptionId: `sub:${repo.replace('/', '__')}:control`,
+        accountId: 'acct-1',
+        channelId: 'C_CTRL',
+        sender: 'CtrlBot',
+        text: 'Latest channel message',
+        isReply: false,
+        createdAtMs: now - 60_000,
+      },
+      taskChannelThreads: taskThreads,
+    });
+
+    const readTaskCalls = [];
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return { content: [{ type: 'text', text: JSON.stringify(buildState()) }] };
+      }
+      if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+        const tid = args?.params?.threadId || '';
+        const messages = tid ? threadMessages[tid] || [] : channelFeedMessages;
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ messages, knownUsers: [] }) }],
+        };
+      }
+      if (name === 'ui_action' && args?.action === 'ui_read_task') {
+        readTaskCalls.push(args.params);
+        const t = currentTasks.find((item) => item.number === args.params?.number) || currentTasks[0];
+        return { content: [{ type: 'text', text: JSON.stringify({ task: t, events: [], logs: [] }) }] };
+      }
+      return { content: [{ type: 'text', text: '{}' }] };
+    };
+
+    const mounted = ui.__mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {});
+
+    const findSheetsWithText = (needle) =>
+      mounted.findAll(
+        (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes(needle)
+      );
+    const findTodoNav = (container) =>
+      mounted.findAll((el) => el.props?.['data-slot'] === 'todo-detail-nav', container);
+
+    try {
+      await mounted.settle(30);
+
+      // 1. Open #401 from BossDesk -> ChannelThreadSheet opens with TodoDetailNav 1/3 (pure delivery 9001 excluded!)
+      const topBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('#401 First approval thread')
+      )[0];
+      assert.ok(topBtn);
+      mounted.clickElement(topBtn);
+      await mounted.settle(30);
+
+      const sheet401 = findSheetsWithText('线程讨论')[0];
+      assert.ok(sheet401, 'ChannelThreadSheet must open for #401');
+      assert.ok(mounted.textOf(sheet401).includes('Thread message for #401 only.'));
+      const nav401 = findTodoNav(sheet401)[0];
+      assert.ok(nav401, 'TodoDetailNav must render in ChannelThreadSheet');
+      assert.ok(mounted.textOf(nav401).includes('待办列表'));
+      assert.ok(mounted.textOf(nav401).includes('1/3'), 'Pure delivery 9001 must not inflate count beyond 3');
+
+      const prev401 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', nav401)[0];
+      const next401 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办', nav401)[0];
+      assert.equal(Boolean(prev401.props?.disabled), true);
+      assert.equal(Boolean(next401.props?.disabled), false);
+
+      // Click next -> closes ChannelThreadSheet, opens TaskSheet for #402 (2/3)
+      mounted.clickElement(next401);
+      await mounted.settle(30);
+      assert.equal(findSheetsWithText('线程讨论').length, 0, 'ChannelThreadSheet must close when switching to TaskSheet todo');
+      const taskSheet402 = findSheetsWithText('Second blocked no thread')[0];
+      assert.ok(taskSheet402, 'TaskSheet must open for #402');
+      assert.equal(readTaskCalls.at(-1)?.number, 402);
+
+      const nav402 = findTodoNav(taskSheet402)[0];
+      assert.ok(nav402, 'TodoDetailNav must render in TaskSheet');
+      assert.ok(mounted.textOf(nav402).includes('2/3'));
+      const prev402 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', nav402)[0];
+      const next402 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办', nav402)[0];
+      assert.equal(Boolean(prev402.props?.disabled), false);
+      assert.equal(Boolean(next402.props?.disabled), false);
+
+      // Click next -> closes TaskSheet, opens ChannelThreadSheet for #403 (3/3), no #401 leakage
+      mounted.clickElement(next402);
+      await mounted.settle(30);
+      assert.equal(findSheetsWithText('Second blocked no thread').length, 0, 'TaskSheet must close when switching to ChannelThreadSheet');
+      const sheet403 = findSheetsWithText('线程讨论')[0];
+      assert.ok(sheet403, 'ChannelThreadSheet must open for #403');
+      const text403 = mounted.textOf(sheet403);
+      assert.ok(text403.includes('Thread message for #403 only.'));
+      assert.equal(text403.includes('Thread message for #401 only.'), false);
+
+      const nav403 = findTodoNav(sheet403)[0];
+      assert.ok(mounted.textOf(nav403).includes('3/3'));
+      const prev403 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', nav403)[0];
+      const next403 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办', nav403)[0];
+      assert.equal(Boolean(prev403.props?.disabled), false);
+      assert.equal(Boolean(next403.props?.disabled), true, 'Last todo must disable next button');
+
+      // Click prev twice: #403 -> #402 -> #401
+      mounted.clickElement(prev403);
+      await mounted.settle(30);
+      const backTo402 = findSheetsWithText('Second blocked no thread')[0];
+      assert.ok(backTo402);
+      mounted.clickElement(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', backTo402)[0]
+      );
+      await mounted.settle(30);
+      const backTo401 = findSheetsWithText('线程讨论')[0];
+      assert.ok(backTo401);
+      assert.ok(mounted.textOf(backTo401).includes('Thread message for #401 only.'));
+
+      // 2. From #401 ChannelThreadSheet click 查看详情 -> TaskSheet keeps TodoDetailNav!
+      const viewDetailBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '查看详情',
+        backTo401
+      )[0];
+      assert.ok(viewDetailBtn);
+      mounted.clickElement(viewDetailBtn);
+      await mounted.settle(30);
+      const detail401Sheet = findSheetsWithText('First approval thread')[0];
+      assert.ok(detail401Sheet);
+      const detail401Nav = findTodoNav(detail401Sheet)[0];
+      assert.ok(detail401Nav, 'Viewing task details from todo ChannelThreadSheet must preserve TodoDetailNav');
+      assert.ok(mounted.textOf(detail401Nav).includes('1/3'));
+
+      // Click ← 待办列表 -> closes TaskSheet and opens BossInboxSheet
+      const backToListBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表'),
+        detail401Nav
+      )[0];
+      mounted.clickElement(backToListBtn);
+      await mounted.settle(20);
+      assert.equal(findSheetsWithText('正文描述').length, 0, 'TaskSheet must close on back-to-list');
+      const inboxSheet = findSheetsWithText('老板待办收件箱')[0];
+      assert.ok(inboxSheet, 'Clicking 待办列表 must open BossInboxSheet');
+
+      // 3. Re-open #401 from BossInboxSheet, then live-fadeout #401 -> shows 已处理 | 剩余 2 项 and jumps to #402
+      const row401 = mounted.findAll(
+        (el) => el.props?.role === 'button' && mounted.textOf(el).includes('First approval thread'),
+        inboxSheet
+      )[0];
+      mounted.clickElement(row401);
+      await mounted.settle(30);
+      assert.ok(findSheetsWithText('线程讨论')[0]);
+
+      currentTasks = currentTasks.map((t) =>
+        t.number === 401 ? { ...t, lastHumanReplyAt: 2000 } : t
+      );
+      ui.__mockAppControl.lastApp.ontoolresult({
+        content: [{ type: 'text', text: JSON.stringify(buildState()) }],
+      });
+      await mounted.settle(20);
+
+      const fadedSheet401 = findSheetsWithText('线程讨论')[0];
+      assert.ok(fadedSheet401, 'ChannelThreadSheet stays open on live fadeout');
+      const fadedNav = findTodoNav(fadedSheet401)[0];
+      assert.ok(mounted.textOf(fadedNav).includes('已处理 | 剩余 2 项'));
+      const jumpNextBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办',
+        fadedNav
+      )[0];
+      assert.ok(jumpNextBtn);
+      mounted.clickElement(jumpNextBtn);
+      await mounted.settle(30);
+
+      // Jumped to #402 (now 1/2)
+      const jumped402 = findSheetsWithText('Second blocked no thread')[0];
+      assert.ok(jumped402, 'Dismissed next button must jump to remaining first item (#402)');
+      assert.ok(mounted.textOf(findTodoNav(jumped402)[0]).includes('1/2'));
+
+      // 4. Resolve #402 as well -> only 1 navigable todo (#403) left + pure delivery 9001 -> open #403 shows NO stepper
+      currentTasks = currentTasks.map((t) =>
+        t.number === 402 ? { ...t, stage: 'stage:work', labels: ['stage:work', 'P1'] } : t
+      );
+      ui.__mockAppControl.lastApp.ontoolresult({
+        content: [{ type: 'text', text: JSON.stringify(buildState()) }],
+      });
+      await mounted.settle(20);
+
+      const faded402Nav = findTodoNav(findSheetsWithText('Second blocked no thread')[0])[0];
+      assert.ok(mounted.textOf(faded402Nav).includes('已处理 | 剩余 1 项'));
+      mounted.clickElement(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办', faded402Nav)[0]
+      );
+      await mounted.settle(30);
+
+      const single403Sheet = findSheetsWithText('线程讨论')[0];
+      assert.ok(single403Sheet);
+      const single403Nav = findTodoNav(single403Sheet)[0];
+      assert.ok(mounted.textOf(single403Nav).includes('待办列表'));
+      assert.equal(
+        mounted.findAll((el) => el.props?.['aria-label'] === '上一条待办' || el.props?.['aria-label'] === '下一条待办', single403Nav).length,
+        0,
+        'Single navigable todo must not render stepper controls'
+      );
+
+      // Resolve #403 too -> shows 待办列表 + 已全部处理
+      currentTasks = currentTasks.map((t) =>
+        t.number === 403 ? { ...t, stage: 'stage:done', state: 'closed', labels: ['stage:done', 'P2'] } : t
+      );
+      ui.__mockAppControl.lastApp.ontoolresult({
+        content: [{ type: 'text', text: JSON.stringify(buildState()) }],
+      });
+      await mounted.settle(20);
+      const emptyFadeNav = findTodoNav(findSheetsWithText('线程讨论')[0])[0];
+      assert.ok(mounted.textOf(emptyFadeNav).includes('已全部处理'));
+      mounted.clickElement(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表'), emptyFadeNav)[0]
+      );
+      await mounted.settle(20);
+      const inboxAfterAll = findSheetsWithText('老板待办收件箱')[0];
+      assert.ok(inboxAfterAll);
+      for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+        mounted.clickElement(btn);
+      }
+
+      // 5. Non-todo entries (TasksView & ChannelMessagesView) must NOT render TodoDetailNav
+      const stageListBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '阶段列表'
+      )[0];
+      assert.ok(stageListBtn, '阶段列表 button should exist');
+      mounted.clickElement(stageListBtn);
+      const taskRow404 = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('Normal work task')
+      )[0];
+      assert.ok(taskRow404, 'Normal task #404 should appear in TasksView');
+      mounted.clickElement(taskRow404);
+      await mounted.settle(20);
+      const nonTodoTaskSheet = findSheetsWithText('Normal work task')[0];
+      assert.ok(nonTodoTaskSheet);
+      assert.equal(findTodoNav(nonTodoTaskSheet).length, 0, 'TaskSheet opened from board must hide TodoDetailNav');
+      for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
+        mounted.clickElement(btn);
+      }
+
+      // Open 频道 (ChannelMessagesView) and open a thread -> must hide TodoDetailNav
+      const channelBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('频道')
+      )[0];
+      assert.ok(channelBtn);
+      mounted.clickElement(channelBtn);
+      await mounted.settle(30);
+      const threadReplyBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('回复')
+      )[0];
+      assert.ok(threadReplyBtn, 'Channel message row should expose thread reply button');
+      mounted.clickElement(threadReplyBtn);
+      await mounted.settle(30);
+      const channelThreadSheet = findSheetsWithText('线程讨论')[0];
+      assert.ok(channelThreadSheet);
+      assert.equal(findTodoNav(channelThreadSheet).length, 0, 'ChannelThreadSheet opened from 全部频道对话 must hide TodoDetailNav');
+    } finally {
+      mounted.unmount();
     }
   } finally {
     mockEnv.restore();

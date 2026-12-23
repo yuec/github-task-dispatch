@@ -32,6 +32,7 @@ import {
 import { formatTimeAgo } from '@/lib/utils';
 import { DispatchTaskDialog } from '@/components/DispatchTaskDialog';
 import { MarkdownContent } from '@/components/MarkdownContent';
+import { TodoDetailNav, type TodoDetailNavProps } from '@/components/TodoDetailNav';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -86,6 +87,7 @@ interface TaskSheetProps {
   errorMsg?: string;
   dispatchError?: string;
   anchoredThread?: TaskChannelThreadItem | null;
+  todoNav?: TodoDetailNavProps | null;
   onChangeTriggerSubId: (id: string) => void;
   onChangeTriggerSlot: (slot: string) => void;
   onClose: () => void;
@@ -118,6 +120,7 @@ export function TaskSheet({
   errorMsg = '',
   dispatchError = '',
   anchoredThread = null,
+  todoNav = null,
   onChangeTriggerSubId,
   onChangeTriggerSlot,
   onClose,
@@ -221,6 +224,7 @@ export function TaskSheet({
     <>
       <Sheet open={Boolean(task)} onOpenChange={(open) => !open && onClose()}>
         <SheetContent className="max-w-xl">
+          {task && todoNav && <TodoDetailNav {...todoNav} className="pr-11" />}
           <SheetHeader>
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0 flex-1 space-y-1">
