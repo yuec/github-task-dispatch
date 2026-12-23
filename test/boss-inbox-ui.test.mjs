@@ -745,6 +745,7 @@ function makeTask(repo, number, overrides = {}) {
     ...(overrides.blockedByOpen ? { blockedByOpen: overrides.blockedByOpen } : {}),
     ...(overrides.cyclePeers ? { cyclePeers: overrides.cyclePeers } : {}),
     ...(overrides.humanGateEnteredAt !== undefined ? { humanGateEnteredAt: overrides.humanGateEnteredAt } : {}),
+    ...(overrides.blockedEnteredAt !== undefined ? { blockedEnteredAt: overrides.blockedEnteredAt } : {}),
     ...(overrides.lastHumanReplyAt !== undefined ? { lastHumanReplyAt: overrides.lastHumanReplyAt } : {}),
     updated_at_iso: overrides.updated_at_iso || '',
     updated_at_ms: overrides.updated_at_ms ?? 1_700_000_000_000,
@@ -3815,6 +3816,725 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
     }
   } finally {
     mockEnv.restore();
+    env.cleanup();
+  }
+});
+
+test('boss-todos.ts: epoch-based stage:blocked dismissal preserves co-existing blockers, 叫停, human-gate, missing epochs, and delivery', async () => {
+  const env = makeTempEnv('gtd-boss-blocked-todos-');
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const { buildBossTodos, getBossTodoStatusLabel } = ui.BossTodosLib;
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const T1 = 1_750_000_100_000;
+    const T2 = 1_750_000_200_000;
+    const T3 = 1_750_000_300_000;
+
+    const tasks = [
+      // #501: stage:blocked entered at T1, no reply yet -> stays in blocked
+      makeTask(repo, 501, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P1'],
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked awaiting reply',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: 0,
+      }),
+      // #502: stage:blocked entered at T1, stale reply T0 < T1 -> stays in blocked
+      makeTask(repo, 502, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P1'],
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked with stale reply',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T1 - 10_000,
+      }),
+      // #503: stage:blocked entered at T1, replied at T2 > T1 -> dismissed!
+      makeTask(repo, 503, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P0'],
+        priority: 'P0',
+        priority_rank: 0,
+        title: 'Blocked acknowledged by human',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #504: stage:blocked with blockedEnteredAt === 0 -> never falsely dismissed
+      makeTask(repo, 504, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Blocked missing epoch',
+        blockedEnteredAt: 0,
+        lastHumanReplyAt: T2,
+      }),
+      // #505: stage:blocked + 叫停, replied at T2 > T1 -> blocked label dismissed, 叫停 still keeps todo!
+      makeTask(repo, 505, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', '叫停', 'P1'],
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked and halted',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #506: stage:blocked + cycle, replied at T2 > T1 -> blocked dismissed, stays as cycle!
+      makeTask(repo, 506, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P2'],
+        dependencyState: 'cycle',
+        cyclePeers: [501],
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Blocked and cyclic',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #507: stage:blocked + stalled agentState, replied at T2 > T1 -> stays as stalled!
+      makeTask(repo, 507, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Blocked and stalled',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #508: stage:blocked + identity-mismatch, replied at T2 > T1 -> stays as identity-mismatch!
+      makeTask(repo, 508, {
+        stage: 'stage:blocked',
+        labels: ['stage:blocked', 'P2'],
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Blocked and identity mismatch',
+        blockedEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #509: stage:blocked (dismissed at T2 > T1) + unreplied stage:human-gate (entered at T3 > T2) -> stays as approval!
+      makeTask(repo, 509, {
+        stage: 'stage:human-gate',
+        labels: ['stage:human-gate', 'stage:blocked', 'P1'],
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Blocked dismissed but human-gate pending',
+        blockedEnteredAt: T1,
+        humanGateEnteredAt: T3,
+        lastHumanReplyAt: T2,
+      }),
+    ];
+
+    const agentStates = [
+      {
+        subscriptionId: 'sub:acme__app:worker',
+        repo,
+        unit: 'Worker-A',
+        name: 'Worker',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'stalled',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 0,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 507,
+            kind: 'issue',
+            title: 'Blocked and stalled',
+            htmlUrl: `https://github.com/${repo}/issues/507`,
+            stage: 'stage:blocked',
+            priority: 'P2',
+            slot: 'default',
+            unit: 'Worker-A',
+            acquiredAt: T1 - 60_000,
+            expiresAt: T1 + 600_000,
+            isStalled: true,
+            liveness: 'stalled',
+            inactiveSinceAt: T1 - 30_000,
+            progress: { stepIndex: 3, totalSteps: 5, currentStage: 'stage:blocked', stageLabel: '阻塞', isBlocked: true, steps: [] },
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const identityMismatches = {
+      [repo]: {
+        'issue:508': {
+          repo,
+          number: 508,
+          kind: 'issue',
+          actionType: 'factory_lease',
+          entityUid: 'issue:508',
+          accountId: 'gh-a',
+          expectedLogin: 'worker-bot',
+          actualLogin: 'other-bot',
+          dedupKey: 'mismatch:508',
+          detectedAt: T1,
+        },
+      },
+    };
+
+    const channelInboxItems = [
+      {
+        id: 951,
+        event_key: 'e951',
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.951',
+        thread_id: '1700.503',
+        sender_id: 'U_BOSS',
+        sender_name: 'Boss',
+        text_preview: 'Keep blocked until upstream fix lands',
+        matched_reason: 'thread',
+        status: 'failed',
+        retry_count: 3,
+        max_retries: 3,
+        next_retry_at: 0,
+        last_error: 'delivery error',
+        ack_reacted: false,
+        created_at: T2 + 5_000,
+        updated_at: T2 + 5_000,
+      },
+    ];
+
+    const todos = buildBossTodos({
+      repo,
+      tasks,
+      subscriptions: subs,
+      agentStates,
+      identityMismatches,
+      channelInboxItems,
+    });
+
+    const byNum = new Map(todos.filter((t) => t.number).map((t) => [t.number, t]));
+    assert.equal(byNum.get(501)?.category, 'blocked');
+    assert.deepEqual(byNum.get(501)?.sourceKinds, ['blocked']);
+    assert.equal(byNum.get(502)?.category, 'blocked');
+    assert.equal(byNum.get(503), undefined, '#503 stage:blocked must dismiss when lastHumanReplyAt > blockedEnteredAt');
+    assert.equal(byNum.get(504)?.category, 'blocked', '#504 with blockedEnteredAt === 0 must not dismiss');
+
+    const halted = byNum.get(505);
+    assert.ok(halted, '#505 must stay because of 叫停');
+    assert.equal(halted?.category, 'blocked');
+    assert.deepEqual(halted?.sourceKinds, ['blocked']);
+    assert.ok(halted?.reason.includes('任务已叫停'));
+
+    const cyclic = byNum.get(506);
+    assert.ok(cyclic, '#506 must stay because of cycle');
+    assert.deepEqual(cyclic?.sourceKinds, ['cycle']);
+    assert.equal(getBossTodoStatusLabel(cyclic), '循环依赖');
+
+    const stalled = byNum.get(507);
+    assert.ok(stalled, '#507 must stay because of stalled');
+    assert.deepEqual(stalled?.sourceKinds, ['stalled']);
+    assert.equal(getBossTodoStatusLabel(stalled), '停滞待确认');
+
+    const mismatch = byNum.get(508);
+    assert.ok(mismatch, '#508 must stay because of identity-mismatch');
+    assert.deepEqual(mismatch?.sourceKinds, ['identity-mismatch']);
+    assert.equal(getBossTodoStatusLabel(mismatch), '串号告警');
+
+    const gatePending = byNum.get(509);
+    assert.ok(gatePending, '#509 must stay because stage:human-gate is unreplied');
+    assert.equal(gatePending?.category, 'approval');
+    assert.deepEqual(gatePending?.sourceKinds, ['human-gate']);
+    assert.equal(getBossTodoStatusLabel(gatePending), '需人工审批');
+
+    assert.ok(todos.some((t) => t.id === 'delivery:951'), 'Delivery failure must remain visible');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismissal, shared-thread isolation, epoch/baseline re-entry, stage_rule guard, human-gate independence, and office/stage visibility', async () => {
+  const env = makeTempEnv('gtd-boss-blocked-srv-');
+  const uiEnv = makeTempEnv('gtd-boss-blocked-ui-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  const mockEnv = setupMockBrowserEnv();
+  try {
+    const ui = await loadBossUiHarness(uiEnv.dir);
+    const { buildBossTodos } = ui.BossTodosLib;
+    const { DispatchDb } = await import('../src/shared/db.mjs');
+    const { createStateRuntime } = await import('../src/server/state.mjs');
+    const { sendControlChannelMessage, setChannelSecret } = await import('../src/shared/channels/index.mjs');
+
+    const db = new DispatchDb(path.join(env.dir, 'state.sqlite'));
+    const secretsPath = path.join(env.dir, 'secrets.json');
+    setChannelSecret('acct-1', { botToken: 'xoxb-mock-blocked-token', appId: 'A_TEST', teamId: 'T1' }, secretsPath);
+    const repo = 'acme/app';
+    const strictRepo = 'acme/strict-blocked';
+    const controlSubId = 'sub:acme__app:control';
+    const subs = makeFactorySubs(repo);
+    const strictControlSub = makeSub(strictRepo, 'Control', 'control', {
+      id: 'sub:acme__strict-blocked:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-strict-blk',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_STRICT_BLK',
+        channelName: 'ctrl-strict-blk',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:blocked'],
+      },
+    });
+    const broadRepo = 'acme/broad-blocked';
+    const broadControlSub = makeSub(broadRepo, 'Control', 'control', {
+      id: 'sub:acme__broad-blocked:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-broad-blk',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_BROAD_BLK',
+        channelName: 'ctrl-broad-blk',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        anyLabels: ['stage:spec', 'stage:blocked'],
+      },
+    });
+
+    const cfg = {
+      version: 3,
+      dispatchEnabled: true,
+      pollIntervalSec: 10,
+      channelPollIntervalSec: 3,
+      defaultModel: 'inherit',
+      defaultFallbackModels: ['flash'],
+      notifyDesktop: false,
+      defaultOccupancyTtlMin: 30,
+      repos: [
+        { id: 'repo:acme/app', repo, alias: 'app', localPath: '/tmp/app', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: 'repo:acme/strict-blocked', repo: strictRepo, alias: 'strict-blk', localPath: '/tmp/strict-blk', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: 'repo:acme/broad-blocked', repo: broadRepo, alias: 'broad-blk', localPath: '/tmp/broad-blk', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      ],
+      subscriptions: [...subs, strictControlSub, broadControlSub],
+      channelAccounts: [
+        {
+          id: 'acct-1',
+          provider: 'slack',
+          label: 'CtrlBot',
+          workspaceId: 'T1',
+          workspaceName: 'TestWS',
+          accountId: 'U_BOT',
+          botId: 'B_BOT',
+          accountName: 'CtrlBot',
+          scopes: ['channels:history', 'chat:write'],
+          tokenMask: 'xoxb-***',
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ],
+    };
+
+    const stateRuntime = createStateRuntime({
+      hostAdapter: {
+        id: 'antigravity',
+        capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' },
+        parseConversationId: (v) => String(v || ''),
+      },
+      sidecarWatch: {
+        check: async () => ({}),
+        health: () => ({ running: true, status: 'running', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }),
+      },
+      slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+      server: null,
+    });
+
+    const T0 = 1_750_000_000_000;
+    const T1 = 1_750_000_100_000;
+    const T2 = 1_750_000_200_000;
+    const T3 = 1_750_000_300_000;
+    const T4 = 1_750_000_400_000;
+    const T5 = 1_750_000_500_000;
+
+    // #601 & #602 share thread 1700.600, both in stage:blocked at T1
+    db.upsertRepoItem({
+      repo,
+      number: 601,
+      kind: 'issue',
+      title: 'Shared thread blocked A',
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T1,
+    });
+    db.upsertRepoItem({
+      repo,
+      number: 602,
+      kind: 'issue',
+      title: 'Shared thread blocked B',
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread(
+      { repo, number: 601, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
+      T0
+    );
+    db.upsertTaskChannelThread(
+      { repo, number: 602, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
+      T0
+    );
+    db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, repo, 602, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+
+    // #603: independent 1:1 thread with BOTH escalation:stage:human-gate and escalation:stage:blocked
+    db.upsertRepoItem({
+      repo,
+      number: 603,
+      kind: 'issue',
+      title: 'Dual stage independent epochs',
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:human-gate', 'stage:blocked', 'P2'],
+      priority: 'P2',
+      priority_rank: 2,
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread(
+      { repo, number: 603, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.603' },
+      T0
+    );
+    db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+
+    // #604 (strict stage:blocked subscription) & #605 (broad Control subscription) with stage_rule only
+    db.upsertRepoItem({
+      repo: strictRepo,
+      number: 604,
+      kind: 'issue',
+      title: 'Strict blocked stage_rule',
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P2'],
+      updated_at_ms: T1,
+    });
+    db.setLabelEpoch(strictControlSub.id, strictRepo, 604, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.upsertTaskChannelThread(
+      { repo: strictRepo, number: 604, subscriptionId: strictControlSub.id, provider: 'slack', channelId: 'C_STRICT_BLK', threadId: '1700.604' },
+      T0
+    );
+    db.upsertChannelMessages(strictControlSub.id, 'slack', 'C_STRICT_BLK', [
+      {
+        messageId: '1700.604.1',
+        threadId: '1700.604',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Confirmed hold on strict blocked',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+
+    db.upsertRepoItem({
+      repo: broadRepo,
+      number: 605,
+      kind: 'issue',
+      title: 'Broad control stage_rule',
+      state: 'open',
+      stage: 'stage:blocked',
+      labels: ['stage:blocked', 'P2'],
+      updated_at_ms: T1,
+    });
+    db.setLabelEpoch(broadControlSub.id, broadRepo, 605, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.upsertTaskChannelThread(
+      { repo: broadRepo, number: 605, subscriptionId: broadControlSub.id, provider: 'slack', channelId: 'C_BROAD_BLK', threadId: '1700.605' },
+      T0
+    );
+    db.upsertChannelMessages(broadControlSub.id, 'slack', 'C_BROAD_BLK', [
+      {
+        messageId: '1700.605.1',
+        threadId: '1700.605',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Prior spec comment',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+
+    // Case 1: Unreplied stage:blocked stays in bossTodos and BossDesk 待办 (3)
+    const state1 = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo, currentConversationId: 'conv-ctrl' });
+    assert.equal(state1.tasks.find((t) => t.repo === repo && t.number === 601)?.blockedEnteredAt, T1);
+    assert.equal(state1.tasks.find((t) => t.repo === repo && t.number === 602)?.blockedEnteredAt, T1);
+    assert.equal(state1.tasks.find((t) => t.repo === strictRepo && t.number === 604)?.blockedEnteredAt, T1);
+    assert.equal(state1.tasks.find((t) => t.repo === broadRepo && t.number === 605)?.blockedEnteredAt, 0, 'Broad stage_rule must fail-safe to 0');
+
+    const todos1 = buildBossTodos({
+      repo,
+      tasks: state1.tasks,
+      subscriptions: cfg.subscriptions,
+      taskChannelThreads: state1.taskChannelThreads,
+    });
+    assert.deepEqual(todos1.map((t) => t.number).sort((a, b) => a - b), [601, 602, 603]);
+    assert.equal(
+      buildBossTodos({ repo: strictRepo, tasks: state1.tasks, subscriptions: cfg.subscriptions, taskChannelThreads: state1.taskChannelThreads }).length,
+      0,
+      'Strict stage:blocked rule dismissed by T2 > T1 reply'
+    );
+    assert.equal(
+      buildBossTodos({ repo: broadRepo, tasks: state1.tasks, subscriptions: cfg.subscriptions, taskChannelThreads: state1.taskChannelThreads }).length,
+      1,
+      'Broad Control stage_rule must remain in blocked todos fail-safely'
+    );
+
+    // Mount App to verify BossDesk 待办 (3), live fadeout to 待办 (2), and TasksView -> 阻塞 visibility
+    let currentState = state1;
+    ui.__mockAppControl.toolHandler = async ({ name }) => {
+      if (name === 'ui_get_state') {
+        return { content: [{ type: 'text', text: JSON.stringify(currentState) }] };
+      }
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+    };
+    const mounted = ui.__mount(
+      () => wrapProviders(ui, ui.createElement(ui.App, null)),
+      {}
+    );
+    try {
+      await mounted.settle(30);
+      assert.ok(mounted.textOf().includes('待办 (3)'), 'BossDesk must show 待办 (3) before replies');
+
+      // Case 2 + 3: ui_sent reply targeting #601 at T2 > T1 in shared thread 1700.600
+      // #601 fades out immediately, GitHub stage:blocked label untouched, #602 stays in todo!
+      db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+        {
+          messageId: '1700.600.2',
+          threadId: '1700.600',
+          senderId: 'U_BOSS',
+          senderName: 'Boss',
+          botId: '',
+          isBot: false,
+          direction: 'inbound',
+          text: '[#601] 继续保持锁定等待依赖修复',
+          createdAtMs: T2,
+          raw: { source: 'ui_sent', pendingEcho: true, targetIssueNumber: 601 },
+        },
+      ]);
+
+      const state2 = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo, currentConversationId: 'conv-ctrl' });
+      const todos2 = buildBossTodos({
+        repo,
+        tasks: state2.tasks,
+        subscriptions: cfg.subscriptions,
+        taskChannelThreads: state2.taskChannelThreads,
+      });
+      assert.equal(todos2.some((t) => t.number === 601), false, '#601 must fade out after targeted ui_sent reply');
+      assert.equal(todos2.some((t) => t.number === 602), true, 'Shared thread reply to #601 must NOT dismiss #602');
+      assert.equal(todos2.some((t) => t.number === 603), true, '#603 stays');
+      assert.ok(db.getRepoItem(repo, 601)?.labels.includes('stage:blocked'), 'GitHub stage:blocked label must stay untouched');
+
+      currentState = state2;
+      ui.__mockAppControl.lastApp.ontoolresult({
+        content: [{ type: 'text', text: JSON.stringify(state2) }],
+      });
+      await mounted.settle(20);
+      assert.ok(mounted.textOf().includes('待办 (2)'), 'BossDesk must drop to 待办 (2) after #601 fades out');
+
+      // Invariant: #601 remains visible in TasksView -> 阻塞
+      const stageListBtn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '阶段列表')[0];
+      assert.ok(stageListBtn);
+      mounted.clickElement(stageListBtn);
+      await mounted.settle(20);
+      const blockedTab = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞'))[0];
+      assert.ok(blockedTab, 'TasksView 阻塞 filter button must exist');
+      mounted.clickElement(blockedTab);
+      await mounted.settle(20);
+      assert.ok(
+        mounted.textOf().includes('Shared thread blocked A'),
+        '#601 must remain visible in TasksView 阻塞 filter even after boss-inbox dismissal'
+      );
+
+      // Case 4a: #601 exits and re-enters stage:blocked (epoch=2 at T3 > T2) -> immediately reappears!
+      db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: false, epoch: 1 }, T2 + 5_000);
+      db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: true, epoch: 2 }, T3);
+
+      // Case 4b: Reply to #602 at T2 + 2_000 -> #602 dismisses; then advance #602 decision_baseline_at to T4 -> #602 reappears!
+      db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+        {
+          messageId: '1700.600.3',
+          threadId: '1700.600',
+          senderId: 'U_BOSS',
+          senderName: 'Boss',
+          botId: '',
+          isBot: false,
+          direction: 'inbound',
+          text: '[#602] 暂缓处理',
+          createdAtMs: T2 + 2_000,
+          raw: { targetIssueNumber: 602 },
+        },
+      ]);
+      const stateBeforeBaseline = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+      const todosBeforeBaseline = buildBossTodos({
+        repo,
+        tasks: stateBeforeBaseline.tasks,
+        subscriptions: cfg.subscriptions,
+        taskChannelThreads: stateBeforeBaseline.taskChannelThreads,
+      });
+      assert.equal(todosBeforeBaseline.some((t) => t.number === 601), true, '#601 must reappear on epoch=2 at T3');
+      assert.equal(todosBeforeBaseline.some((t) => t.number === 602), false, '#602 dismissed at T2 + 2_000');
+
+      db.advanceTaskChannelDecisionBaseline({ repo, number: 602, subscriptionId: controlSubId, baselineAt: T4 });
+      const stateAfterBaseline = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+      assert.equal(stateAfterBaseline.tasks.find((t) => t.repo === repo && t.number === 602)?.blockedEnteredAt, T4);
+      const todosAfterBaseline = buildBossTodos({
+        repo,
+        tasks: stateAfterBaseline.tasks,
+        subscriptions: cfg.subscriptions,
+        taskChannelThreads: stateAfterBaseline.taskChannelThreads,
+      });
+      assert.equal(todosAfterBaseline.some((t) => t.number === 602), true, '#602 must reappear after advancing decision_baseline_at');
+
+      // Case 6: Independent escalation:stage:human-gate vs escalation:stage:blocked (zero cross-contamination)
+      // Reply to #603 at T2 -> both T1 timestamps dismissed.
+      // Then sendControlChannelMessage(escalation_push, stage:human-gate) at T3 (sets decision_baseline_at = T3!) + escalation:stage:human-gate epoch=2 at T3.
+      // Verify #603 humanGateEnteredAt === T3 (approval reappears), while blockedEnteredAt stays T1 (still dismissed)!
+      db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+        {
+          messageId: '1700.603.1',
+          threadId: '1700.603',
+          senderId: 'U_BOSS',
+          senderName: 'Boss',
+          botId: '',
+          isBot: false,
+          direction: 'inbound',
+          text: 'Confirmed #603',
+          createdAtMs: T2,
+          raw: {},
+        },
+      ]);
+      const origFetch = globalThis.fetch;
+      let postSeq = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        if (String(url).includes('chat.postMessage')) {
+          postSeq += 1;
+          const body = JSON.parse(String(init.body || '{}'));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              channel: body.channel,
+              ts: `1700.603.out.${postSeq}`,
+              message: { ts: `1700.603.out.${postSeq}`, thread_ts: body.thread_ts || '' },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      };
+      try {
+        await sendControlChannelMessage(db, cfg, {
+          subscriptionId: controlSubId,
+          channelId: 'C_CTRL',
+          threadId: '1700.603',
+          repo,
+          issueNumber: 603,
+          source: 'escalation_push',
+          stage: 'stage:human-gate',
+          text: 'Round 2 human-gate push',
+          nowMs: T3,
+          secretsPath,
+        });
+        db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
+
+        const stateDual = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+        const task603 = stateDual.tasks.find((t) => t.repo === repo && t.number === 603);
+        assert.equal(task603?.humanGateEnteredAt, T3, 'humanGateEnteredAt must advance to T3');
+        assert.equal(task603?.blockedEnteredAt, T1, 'blockedEnteredAt must stay T1 and NOT be polluted by stage:human-gate push/baseline');
+        const todosDual = buildBossTodos({
+          repo,
+          tasks: stateDual.tasks,
+          subscriptions: cfg.subscriptions,
+          taskChannelThreads: stateDual.taskChannelThreads,
+        });
+        const todo603 = todosDual.find((t) => t.number === 603);
+        assert.equal(todo603?.category, 'approval');
+        assert.deepEqual(todo603?.sourceKinds, ['human-gate'], 'Dismissed stage:blocked must stay dismissed while unreplied human-gate appears');
+
+        // Also verify stage:blocked --option message advances stage:blocked decision timestamp without polluting stage:human-gate
+        await sendControlChannelMessage(db, cfg, {
+          subscriptionId: controlSubId,
+          channelId: 'C_CTRL',
+          threadId: '1700.603',
+          repo,
+          issueNumber: 603,
+          source: 'agent_sent',
+          stage: 'stage:blocked',
+          options: ['继续锁定', '解除阻塞'],
+          text: '请确认阻塞处理方案',
+          nowMs: T5,
+          secretsPath,
+        });
+        assert.equal(
+          db.getLatestExplicitDecisionAtForThread({
+            subscriptionId: controlSubId,
+            provider: 'slack',
+            channelId: 'C_CTRL',
+            threadId: '1700.603',
+            targetIssueNumber: 603,
+            stage: 'stage:blocked',
+          }),
+          T5
+        );
+        assert.equal(
+          db.getLatestExplicitDecisionAtForThread({
+            subscriptionId: controlSubId,
+            provider: 'slack',
+            channelId: 'C_CTRL',
+            threadId: '1700.603',
+            targetIssueNumber: 603,
+            stage: 'stage:human-gate',
+          }),
+          T3
+        );
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    mockEnv.restore();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    uiEnv.cleanup();
     env.cleanup();
   }
 });

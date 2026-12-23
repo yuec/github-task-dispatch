@@ -402,6 +402,7 @@ export interface TaskItem {
   blockedByOpen?: BlockedByRef[];
   cyclePeers?: number[];
   humanGateEnteredAt?: number;
+  blockedEnteredAt?: number;
   lastHumanReplyAt?: number;
   updated_at_iso: string;
   updated_at_ms: number;
