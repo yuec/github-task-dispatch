@@ -39,7 +39,7 @@ export function renderJudgeSpecContractSection() {
 export function renderPlaybookUpgradeNoticeSection() {
   return `## 模板升级同步提醒
 
-- 老仓库本地未跟踪的 \`factory/playbooks/\` 不会随插件升级自动覆盖，需由维护者按需显式同步更新（配套预览/同步 CLI 见后续子单 \`3/3\`；严禁在业务 PR 内修改或提交未跟踪 \`factory/\` 目录）。`;
+- 老仓库本地未跟踪的 \`factory/playbooks/\` 不会随插件升级自动覆盖，需由维护者按需显式同步更新（配套预览/同步 CLI：\`dispatch.mjs factory sync-playbooks\`；严禁在业务 PR 内修改或提交未跟踪 \`factory/\` 目录）。`;
 }
 
 const SPEC_CONTRACT_RENDERERS = {
