@@ -93,7 +93,7 @@ UI 侧等待会话识别或角色绑定回执时，不再使用高频固定轮�
 | --- | --- | --- | --- | --- | --- | --- |
 | Antigravity | `cli-session` | `api` | `mcp-apps-sidebar` | 原生 (`native`) | `archive-and-delete` | `agentapi`、原生 hook、Antigravity 会话元数据 |
 | ChatGPT / Codex | `cli-session` | `api` | `mcp-apps-sidebar` | 插件生命周期 (`panel-managed`) | `archive-and-delete` | Codex app-server stdio、thread 回执、最后一个插件进程释放 Sidecar |
-| DeepSeek Harness | `pull-only` | `none` | `native-sidebar` | 插件生命周期 (`panel-managed`) | `none` | 插件清理钩子 (`replyRelay: bridge-event`)、`pending_pane`、原生当前会话注入、活动窗格心跳 |
+| DeepSeek Harness | `pull-only` | `none` | `native-sidebar` | 插件生命周期 (`panel-managed`) | `none` | 插件清理钩子、助手回复回传 (`replyRelay: bridge-event`)、`pending_pane`、原生当前会话注入、活动窗格心跳 |
 
 矩阵由适配器能力字段驱动。运行时不应新增 `host.id === 'codex'` 或 `host.id === 'antigravity'` 之类的业务分支。宿主 ID 只允许出现在适配器自身的环境识别、静态注册、安装器选择和诊断元数据中。
 

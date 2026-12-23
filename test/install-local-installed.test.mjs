@@ -269,11 +269,36 @@ rl.on('line', (line) => {
     /exceeds 30 chars/
   );
 
-  // Case C: Missing dist/app.html -> must fail closed.
+  // Case C: Missing dist/app.html in source -> must fail closed.
   fs.rmSync(path.join(fakeRepo, 'dist', 'app.html'));
   assert.throws(
     () => runInstall(fakeInstaller, ['--host', 'installed'], env, fakeRepo),
     /dist\/app\.html not built yet/
+  );
+});
+
+test('install:installed fails closed when target bundle or Codex plugin cache is missing dist/app.html', (t) => {
+  const { tmpHome, binDir, env } = createStubEnv(t);
+  const codexDir = path.join(tmpHome, '.github-task-dispatch', 'installs', 'codex');
+  fs.mkdirSync(codexDir, { recursive: true });
+
+  const brokenCacheCodexStub = path.join(binDir, 'codex-broken-cache-stub.cjs');
+  fs.writeFileSync(
+    brokenCacheCodexStub,
+    CODEX_STUB.replace(
+      'if (fs.existsSync(cache)) {',
+      "if (fs.existsSync(cache)) {\n    fs.rmSync(cache + '/dist/app.html', { force: true });"
+    ),
+    { mode: 0o755 }
+  );
+
+  assert.throws(
+    () =>
+      runInstall(INSTALL_SCRIPT, ['--host', 'installed'], {
+        ...env,
+        GITHUB_TASK_DISPATCH_CODEX_BIN: brokenCacheCodexStub,
+      }),
+    /Missing dist\/app\.html in codex \(plugin cache\)/
   );
 });
 
@@ -301,6 +326,12 @@ test('three-host convergence docs and AGENTS.md §4 exclude OpenCode and documen
   assert.match(archText, /Spec Contract/);
   assert.match(archText, /factory sync-playbooks/);
   assert.match(archText, /npm run install:installed/);
+  assert.equal(
+    archText.includes('插件清理钩子 (`replyRelay: bridge-event`)'),
+    false,
+    'docs/host-adapter-architecture.md must not label replyRelay: bridge-event as 插件清理钩子'
+  );
+  assert.match(archText, /插件清理钩子、助手回复回传 \(`replyRelay: bridge-event`\)/);
 
   const contractText = fs.readFileSync(path.join(PROJECT_ROOT, 'docs', 'control-channel-contract.md'), 'utf8');
   assert.match(contractText, /ui_wait_handshake/);
@@ -313,4 +344,17 @@ test('three-host convergence docs and AGENTS.md §4 exclude OpenCode and documen
   assert.match(readmeText, /Spec Contract/);
   assert.match(readmeText, /factory sync-playbooks/);
   assert.match(readmeText, /npm run install:installed/);
+  const handshakeSentence = readmeText
+    .split('\n')
+    .find((line) => line.includes('Window identification/binding waits on bucketed'));
+  assert.ok(handshakeSentence, 'README.md must document ui_wait_handshake');
+  assert.equal(
+    /ui_wait_handshake[^.]*sessionCleanup/.test(handshakeSentence),
+    false,
+    'README.md must not fold sessionCleanup into the ui_wait_handshake sentence'
+  );
+  assert.match(
+    handshakeSentence,
+    /Finished ephemeral sessions can be archived or deleted via `\$GTD sessions cleanup`[^.]*`sessionCleanup`/
+  );
 });

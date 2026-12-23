@@ -340,6 +340,10 @@ async function runStdioMcpSmokeCheck({ hostId, bundleDir, homeDir, label = hostI
           )
         );
       });
+      child.stdin.on('error', (err) => {
+        if (err?.code === 'EPIPE') return;
+        fail(new Error(`MCP server stdin error for ${label}: ${err?.message || err}`));
+      });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (chunk) => {
         stderrBuf += chunk;
