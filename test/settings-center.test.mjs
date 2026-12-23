@@ -577,7 +577,10 @@ test('SessionScheduleTab renders 6 global running params, validates invalid valu
       return {};
     },
     onStateUpdated: (next) => {
-      if (next?.config) currentGlobal = next.config;
+      if (next?.config) {
+        currentGlobal = next.config;
+        mounted.update(makeProps());
+      }
     },
     onClose: () => {},
     onOpenFactoryInit: () => {},
@@ -624,6 +627,11 @@ test('SessionScheduleTab renders 6 global running params, validates invalid valu
 
   const form = mounted.findAll((el) => el.tag === 'form')[0];
   assert.ok(form);
+  assert.equal(
+    Boolean(form.props.noValidate),
+    true,
+    'Params form must set noValidate so browser validation does not swallow custom errors'
+  );
   mounted.submitForm(form);
   await new Promise((r) => setTimeout(r, 15));
   mounted.settle();
@@ -636,13 +644,13 @@ test('SessionScheduleTab renders 6 global running params, validates invalid valu
   assert.ok(errTxt.includes('全局默认模型格式无效'));
   assert.ok(errTxt.includes('回退模型链包含无效模型名称'));
 
-  // 2. Valid values -> persists via ui_save_config
+  // 2. Valid normalized values ('060', 'flash,flash_lite') -> persists via ui_save_config & syncs normalized drafts
   const inputs2 = mounted.findAll((el) => el.tag === 'input');
-  mounted.changeValue(inputs2[0], '60');
+  mounted.changeValue(inputs2[0], '060');
   mounted.changeValue(inputs2[1], '10');
   mounted.changeValue(inputs2[2], '120');
   mounted.changeValue(inputs2[3], 'pro');
-  mounted.changeValue(inputs2[4], 'flash, flash_lite');
+  mounted.changeValue(inputs2[4], 'flash,flash_lite');
   mounted.settle();
 
   const form2 = mounted.findAll((el) => el.tag === 'form')[0];
@@ -660,6 +668,14 @@ test('SessionScheduleTab renders 6 global running params, validates invalid valu
       defaultFallbackModels: ['flash', 'flash_lite'],
     },
   });
+  const inputsAfterSave = mounted.findAll((el) => el.tag === 'input');
+  assert.equal(inputsAfterSave[0].props.value, '60');
+  assert.equal(inputsAfterSave[4].props.value, 'flash, flash_lite');
+  assert.equal(
+    mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '重置').length,
+    0,
+    'Reset button must disappear once normalized drafts match saved config'
+  );
 
   // 3. Switches (strictPriorityBarrier & notifyDesktop) persist via ui_save_config
   const switches = mounted.findAll((el) => el.props?.role === 'switch');

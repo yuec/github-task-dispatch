@@ -2815,7 +2815,13 @@ function computeEphemeralDeleteFinishedAtMs(db, entry, item) {
 export function syncEphemeralDeleteBaseline(
   db,
   cfg,
-  { nowMs = Date.now(), cutoffMs = 0, includeCutoffEquality = false, persist = true } = {}
+  {
+    nowMs = Date.now(),
+    cutoffMs = 0,
+    includeCutoffEquality = false,
+    persist = true,
+    ignoreStored = false,
+  } = {}
 ) {
   let mode;
   try {
@@ -2845,6 +2851,7 @@ export function syncEphemeralDeleteBaseline(
   }
 
   if (
+    !ignoreStored &&
     stored &&
     Number(stored.cutoffMs || 0) === deleteCutoffMs &&
     Array.isArray(stored.baselineIds)
@@ -3018,21 +3025,21 @@ export async function cleanupFinishedEphemeralSessions(
     };
   }
 
+  const isPolicyDelete = cfg?.ephemeralSessionCleanup === 'delete';
   let deleteCutoffMs = 0;
   let baselineSet = new Set();
   let baselineChanged = false;
   if (mode === 'delete') {
-    const isPolicyDelete = cfg?.ephemeralSessionCleanup === 'delete';
     const baselineCfg = isPolicyDelete
       ? cfg
       : {
           ...cfg,
           ephemeralSessionCleanup: 'delete',
-          ephemeralSessionCleanupUpdatedAt:
-            Number(cfg?.ephemeralSessionCleanupUpdatedAt || 0) || nowMs,
+          ephemeralSessionCleanupUpdatedAt: nowMs,
         };
     const baseline = syncEphemeralDeleteBaseline(db, baselineCfg, {
       nowMs,
+      ...(isPolicyDelete ? {} : { cutoffMs: nowMs, includeCutoffEquality: true, ignoreStored: true }),
       persist: !dryRun && isPolicyDelete,
     });
     deleteCutoffMs = baseline.cutoffMs;
@@ -3105,9 +3112,12 @@ export async function cleanupFinishedEphemeralSessions(
         continue;
       }
       const finishedAtMs = computeEphemeralDeleteFinishedAtMs(db, entry, item);
-      if (finishedAtMs < deleteCutoffMs) {
+      const isBeforeCutoff = isPolicyDelete
+        ? finishedAtMs < deleteCutoffMs
+        : finishedAtMs <= deleteCutoffMs;
+      if (isBeforeCutoff) {
         baselineSet.add(sessionId);
-        if (!dryRun) baselineChanged = true;
+        if (!dryRun && isPolicyDelete) baselineChanged = true;
         excludedCount += 1;
         baselineProtectedCount += 1;
         continue;

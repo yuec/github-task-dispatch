@@ -480,6 +480,62 @@ test('delete mode never deletes historical sessions after post-switch issue comm
   }
 });
 
+test('explicit mode: delete under non-delete policy never reuses stale ephemeralSessionCleanupUpdatedAt', async () => {
+  const env = makeTempEnv('gtd-cleanup-nondelete-guard-');
+  try {
+    const t1 = 1_700_250_000_000;
+    const t2 = t1 + 60_000;
+    const nowMs = t2 + 30_000;
+    const mock = makeMockAdapter();
+
+    // Policy switched to archive at T1, then a session finished later at T2 > T1 (and one at exact nowMs)
+    const cfgArchive = makeBaseCfg({
+      ephemeralSessionCleanup: 'archive',
+      ephemeralSessionCleanupUpdatedAt: t1,
+    });
+    seedItem(env.db, { number: 251, state: 'closed', labels: [], stage: '', updatedAtMs: t2 });
+    seedDispatch(env.db, {
+      eventKey: 'ev-251',
+      number: 251,
+      conversationId: 'conv-finished-after-t1',
+      nowMs: t2 - 5_000,
+    });
+    seedItem(env.db, { number: 252, state: 'closed', labels: [], stage: '', updatedAtMs: nowMs });
+    seedDispatch(env.db, {
+      eventKey: 'ev-252',
+      number: 252,
+      conversationId: 'conv-finished-at-now',
+      nowMs: nowMs - 5_000,
+    });
+
+    const dryRes = await cleanupFinishedEphemeralSessions(env.db, cfgArchive, {
+      nowMs,
+      hostAdapter: mock.adapter,
+      mode: 'delete',
+      dryRun: true,
+    });
+    assert.equal(dryRes.candidateCount, 0);
+    assert.equal(dryRes.excludedCount, 2);
+    assert.equal(dryRes.baselineProtectedCount, 2);
+    assert.equal(mock.calls.length, 0);
+
+    const execRes = await cleanupFinishedEphemeralSessions(env.db, cfgArchive, {
+      nowMs,
+      hostAdapter: mock.adapter,
+      mode: 'delete',
+      dryRun: false,
+    });
+    assert.equal(execRes.candidateCount, 0);
+    assert.equal(execRes.cleanedCount, 0);
+    assert.equal(execRes.excludedCount, 2);
+    assert.equal(execRes.baselineProtectedCount, 2);
+    assert.equal(mock.calls.length, 0);
+    assert.equal(env.db.getKv('ephemeral_session_delete_cutoff', null), null);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('cleanupFinishedEphemeralSessions handles unsupported and error hosts without blocking main tick', async () => {
   const env = makeTempEnv('gtd-cleanup-err-');
   try {
@@ -805,7 +861,10 @@ test('MCP ui_cleanup_ephemeral_sessions enforces repo scoping, dryRun, and basel
   const lsAddress = `127.0.0.1:${addr.port}`;
 
   const t0 = 1_700_300_000_000;
-  const cfg = makeBaseCfg({ ephemeralSessionCleanup: 'archive' });
+  const cfg = makeBaseCfg({
+    ephemeralSessionCleanup: 'archive',
+    ephemeralSessionCleanupUpdatedAt: t0 - 120_000,
+  });
   cfg.repos.push({ id: 'repo:acme/other', repo: 'acme/other', alias: 'other', localPath: '', enabled: true });
   saveConfig(cfg, env.cfgPath);
 
@@ -926,6 +985,19 @@ test('MCP ui_cleanup_ephemeral_sessions enforces repo scoping, dryRun, and basel
       lsRequests.some((r) => r.body.conversationId === 'conv-other-finished'),
       false
     );
+
+    // 2b. While still in archive policy, explicit mode: delete on acme/other MUST still protect conv-other-finished (T2 > T1)
+    const preSwitchDelPreview = await rpc(31, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_cleanup_ephemeral_sessions',
+        params: { repo: 'acme/other', mode: 'delete', dryRun: true },
+      },
+    });
+    assert.equal(preSwitchDelPreview.result?.isError, undefined);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.candidateCount, 0);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.excludedCount, 1);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.baselineProtectedCount, 1);
 
     // 3. Switch to delete mode -> historical acme/other finished session before switch MUST be protected by baseline!
     const switchDelRes = await rpc(4, 'tools/call', {
@@ -1152,6 +1224,56 @@ test('SettingsDialog (会话与调度 tab) previews & executes manual cleanup wi
     args: { repo: 'acme/app', mode: 'delete', dryRun: false },
   });
   assert.ok(mounted.textOf().includes('已完成永久删除：成功 2 个'));
+
+  // 3. Archive partial failure when unsupportedCount > 0 & errorCount === 0 renders destructive Alert
+  const partialMounted = await harness.mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    {
+      ...makeProps('archive'),
+      callUiTool: async (name, args) => {
+        if (name === 'ui_cleanup_ephemeral_sessions') {
+          if (args?.dryRun) {
+            return { ok: true, dryRun: true, mode: 'archive', repo: 'acme/app', candidateCount: 1, excludedCount: 0 };
+          }
+          return {
+            ok: false,
+            dryRun: false,
+            mode: 'archive',
+            repo: 'acme/app',
+            candidateCount: 1,
+            excludedCount: 0,
+            cleanedCount: 0,
+            unsupportedCount: 1,
+            errorCount: 0,
+          };
+        }
+        return {};
+      },
+    }
+  );
+  partialMounted.clickElement(
+    partialMounted.findAll((el) => el.tag === 'button' && partialMounted.textOf(el).includes('预览可归档/清理会话'))[0]
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  partialMounted.settle();
+  partialMounted.clickElement(
+    partialMounted.findAll((el) => el.tag === 'button' && partialMounted.textOf(el).includes('确认归档 (1)'))[0]
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  partialMounted.settle();
+  const partialTxt = partialMounted.textOf();
+  assert.ok(partialTxt.includes('归档部分失败：成功 0 个'));
+  assert.ok(partialTxt.includes('不支持 1'));
+  const alertEl = partialMounted.findAll((el) => el.props?.role === 'alert').find((el) => partialMounted.textOf(el).includes('归档部分失败'));
+  assert.ok(alertEl);
+  assert.ok(String(alertEl.props?.className || '').includes('destructive'));
+  partialMounted.unmount();
+
   mounted.unmount();
 });
 

@@ -209,6 +209,11 @@ export function SessionScheduleTab({
     try {
       const res = await callUiTool('ui_save_config', validation.parsed);
       if (res?.state) onStateUpdated(res.state);
+      setPollIntervalDraft(String(validation.parsed.pollIntervalSec));
+      setChannelPollDraft(String(validation.parsed.channelPollIntervalSec));
+      setOccupancyTtlDraft(String(validation.parsed.defaultOccupancyTtlMin));
+      setDefaultModelDraft(validation.parsed.defaultModel);
+      setFallbackModelsDraft((validation.parsed.defaultFallbackModels || []).join(', '));
       toast({
         title: '全局运行参数已保存',
         description: `GitHub ${validation.parsed.pollIntervalSec}s | 渠道 ${validation.parsed.channelPollIntervalSec}s | TTL ${validation.parsed.defaultOccupancyTtlMin}m`,
@@ -380,7 +385,7 @@ export function SessionScheduleTab({
       )}
 
       {/* 1. 全局运行参数（轮询、TTL、默认模型） */}
-      <form onSubmit={handleSaveParams} className="space-y-3 rounded-lg border border-border p-3">
+      <form noValidate onSubmit={handleSaveParams} className="space-y-3 rounded-lg border border-border p-3">
         <div className="flex items-center justify-between gap-2">
           <span className="font-medium">调度与默认模型</span>
           <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
@@ -760,26 +765,32 @@ export function SessionScheduleTab({
             </div>
           )}
 
-          {cleanupResult && (
-            <Alert variant={(cleanupResult.errorCount || 0) > 0 ? 'destructive' : 'info'}>
-              <CheckCircle2 />
-              <AlertDescription className="text-[11px]">
-                已完成{cleanupResult.mode === 'delete' ? '永久删除' : '归档'}：成功{' '}
-                {cleanupResult.cleanedCount || 0} 个
-                {(cleanupResult.notFoundCount || 0) > 0
-                  ? ` | 已不存在 ${cleanupResult.notFoundCount}`
-                  : ''}
-                {(cleanupResult.busyCount || 0) > 0
-                  ? ` | 运行中跳过 ${cleanupResult.busyCount}`
-                  : ''}
-                {(cleanupResult.unsupportedCount || 0) > 0
-                  ? ` | 不支持 ${cleanupResult.unsupportedCount}`
-                  : ''}
-                {(cleanupResult.errorCount || 0) > 0 ? ` | 失败 ${cleanupResult.errorCount}` : ''}
-                {` | 受保护排除 ${cleanupResult.excludedCount || 0}`}
-              </AlertDescription>
-            </Alert>
-          )}
+          {cleanupResult &&
+            (() => {
+              const hasIssues =
+                (cleanupResult.errorCount || 0) > 0 || (cleanupResult.unsupportedCount || 0) > 0;
+              const verb = cleanupResult.mode === 'delete' ? '永久删除' : '归档';
+              return (
+                <Alert variant={hasIssues ? 'destructive' : 'info'}>
+                  {hasIssues ? <AlertCircle /> : <CheckCircle2 />}
+                  <AlertDescription className="text-[11px]">
+                    {hasIssues ? `${verb}部分失败` : `已完成${verb}`}：成功{' '}
+                    {cleanupResult.cleanedCount || 0} 个
+                    {(cleanupResult.notFoundCount || 0) > 0
+                      ? ` | 已不存在 ${cleanupResult.notFoundCount}`
+                      : ''}
+                    {(cleanupResult.busyCount || 0) > 0
+                      ? ` | 运行中跳过 ${cleanupResult.busyCount}`
+                      : ''}
+                    {(cleanupResult.unsupportedCount || 0) > 0
+                      ? ` | 不支持 ${cleanupResult.unsupportedCount}`
+                      : ''}
+                    {(cleanupResult.errorCount || 0) > 0 ? ` | 失败 ${cleanupResult.errorCount}` : ''}
+                    {` | 受保护排除 ${cleanupResult.excludedCount || 0}`}
+                  </AlertDescription>
+                </Alert>
+              );
+            })()}
         </div>
       </div>
     </div>
