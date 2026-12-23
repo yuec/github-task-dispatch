@@ -488,6 +488,7 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(controlMd, /blocked_by/);
   assert.match(controlMd, /禁止挂 `stage:blocked`/);
   assert.match(controlMd, /立即摘除 `stage:blocked`/);
+  assert.match(controlMd, /立即在 GitHub 摘除 `stage:human-gate` 并流转至下一阶段/);
   assert.match(controlMd, /cycle.*破环/);
   assert.match(controlMd, /task release-slot .*--reset-rework/);
 
@@ -495,6 +496,7 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(judgeMd, /对抗分层/);
   assert.match(judgeMd, /stage:judge/);
   assert.match(judgeMd, /stage:plan/);
+  assert.match(judgeMd, /将关联 Issue 推进到 `stage:merge-queue`/);
   assert.match(judgeMd, /rc:code.*rc:ui.*rc:ci-ops.*stage:work/s);
   assert.match(judgeMd, /rc:spec.*stage:spec/s);
   assert.match(judgeMd, /rc:split.*stage:plan/s);

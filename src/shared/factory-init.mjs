@@ -306,7 +306,8 @@ function renderControlPlaybook(repo, cliCommand) {
      - 若收到循环依赖（\`cycle\`）或在途任务被补加前置边告警，核查并调整 GitHub \`blocked_by\` 依赖边；
      - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
      - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
-   - \`stage:human-gate\` / \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，通知人类或推进合入并标记 \`stage:done\`。
+   - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`。
+   - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`。
 `;
 }
 
@@ -418,7 +419,7 @@ function renderJudgePlaybook(repo) {
    - CI 或本地复验日志真实可追溯（不采信未复测的口头声称）
    - **评论家审查（Critic）**：检查是否引入多余的用户点击步骤、同屏多路径困惑、重复造轮子的 UI 原语或无收益的工程复杂度，高摩擦问题直接计入阻断打回项
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
-   - **全部通过**：签批意见并推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
+   - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
    - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
      - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒，严禁仅在 PR 上贴 \`stage:work\`）
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）

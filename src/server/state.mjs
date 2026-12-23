@@ -3,12 +3,14 @@ import {
   computeSlackScopeGap,
   listChannelProviders,
   readCachedAvatarDataUrl,
+  resolveTaskThreadAnchor,
   getSafeSlackAppFactorySummary,
   getSafeSlackUserAuthSummary,
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { attachDependencyStateToTasks } from '../shared/dag.mjs';
 import { getGhAuthCacheEntry } from '../shared/github-sync.mjs';
+import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
 import {
   buildChannelRuntimeSnapshot,
   buildHostInfo,
@@ -33,6 +35,175 @@ import {
 
 const SESSIONS_SNAPSHOT_CACHE_TTL_MS = 2_500;
 const TITLE_CACHE_TTL_MS = 20_000;
+
+function isTaskInHumanGate(task) {
+  if (!task || task.state !== 'open' || task.is_merged) return false;
+  if (String(task.stage || '').trim() === 'stage:human-gate') return true;
+  return Array.isArray(task.labels) && task.labels.includes('stage:human-gate');
+}
+
+function pickPreferredEpochRow(rows, subMap, anchoredSubId = '') {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  if (anchoredSubId) {
+    const anchored = rows.find((r) => r.subscription_id === anchoredSubId);
+    if (anchored) return anchored;
+  }
+  const control = rows.find((r) => subMap.get(r.subscription_id)?.role === 'control');
+  return control || rows[0];
+}
+
+function subscriptionStrictlyRequiresHumanGate(sub, task) {
+  if (!sub || sub.enabled === false) return false;
+  const rules = sub.rules;
+  if (!rules || typeof rules !== 'object') return false;
+
+  const excludeLabels = Array.isArray(rules.excludeLabels)
+    ? rules.excludeLabels.map((l) => String(l || '').trim()).filter(Boolean)
+    : [];
+  if (excludeLabels.includes('stage:human-gate')) return false;
+
+  const allLabels = Array.isArray(rules.allLabels)
+    ? rules.allLabels.map((l) => String(l || '').trim()).filter(Boolean)
+    : [];
+  const anyLabels = Array.isArray(rules.anyLabels)
+    ? rules.anyLabels.map((l) => String(l || '').trim()).filter(Boolean)
+    : [];
+
+  const requiresInAll = allLabels.includes('stage:human-gate');
+  const requiresInAny = anyLabels.length > 0 && anyLabels.every((l) => l === 'stage:human-gate');
+  if (!requiresInAll && !requiresInAny) return false;
+
+  const baseLabels = Array.isArray(task?.labels) ? task.labels : [];
+  const withGateLabels = baseLabels.includes('stage:human-gate')
+    ? baseLabels
+    : [...baseLabels, 'stage:human-gate'];
+  const withoutGateLabels = baseLabels.filter((l) => l !== 'stage:human-gate');
+
+  return (
+    matchesLabelCompoundRule({ ...task, state: 'open', labels: withGateLabels }, rules) &&
+    !matchesLabelCompoundRule({ ...task, state: 'open', labels: withoutGateLabels }, rules)
+  );
+}
+
+function resolveHumanGateEnteredAt(db, { task, repoSubs, subMap, anchoredSubId = '' }) {
+  if (typeof db?.listLabelEpochsForItem !== 'function' || repoSubs.length === 0) {
+    return 0;
+  }
+  const repoSubIds = repoSubs.map((s) => s.id).filter(Boolean);
+  if (repoSubIds.length === 0) return 0;
+
+  const rows = db.listLabelEpochsForItem(task.repo, task.number, {
+    subscriptionIds: repoSubIds,
+    ruleKeys: ['escalation:stage:human-gate', 'stage_rule'],
+  });
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+
+  const escRows = rows.filter((r) => r.rule_key === 'escalation:stage:human-gate');
+  const activeEsc = pickPreferredEpochRow(
+    escRows.filter((r) => Boolean(r.is_active)),
+    subMap,
+    anchoredSubId
+  );
+  if (activeEsc) {
+    const ts = Number(activeEsc.last_transition_at || 0);
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  }
+
+  let lastEscExitAt = 0;
+  for (const r of escRows) {
+    if (!r.is_active && Number(r.epoch || 0) > 0) {
+      const ts = Number(r.last_transition_at || 0);
+      if (Number.isFinite(ts) && ts > lastEscExitAt) {
+        lastEscExitAt = ts;
+      }
+    }
+  }
+
+  const activeStageRules = rows.filter((r) => {
+    if (r.rule_key !== 'stage_rule' || !r.is_active) return false;
+    const ts = Number(r.last_transition_at || 0);
+    if (!Number.isFinite(ts) || ts <= 0) return false;
+    if (lastEscExitAt > 0 && ts <= lastEscExitAt) return false;
+    const sub = subMap.get(r.subscription_id);
+    return subscriptionStrictlyRequiresHumanGate(sub, task);
+  });
+  const chosenStageRule = pickPreferredEpochRow(activeStageRules, subMap, anchoredSubId);
+  if (chosenStageRule) {
+    const ts = Number(chosenStageRule.last_transition_at || 0);
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  }
+
+  return 0;
+}
+
+function resolveTaskAnchoredHumanChannelThread(db, task, repoSubs) {
+  const channelSubs = repoSubs.filter((s) =>
+    Boolean(s?.humanChannel?.enabled !== false && s?.humanChannel?.provider && s?.humanChannel?.channelId)
+  );
+  const candidates = [];
+  for (const sub of channelSubs) {
+    const anchor = resolveTaskThreadAnchor(db, {
+      item: task,
+      repo: task.repo,
+      number: task.number,
+      subscriptionId: sub.id,
+      provider: sub.humanChannel.provider,
+      channelId: sub.humanChannel.channelId,
+    });
+    if (anchor?.thread_id && anchor.channel_id === sub.humanChannel.channelId) {
+      candidates.push({ sub, anchor });
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const roleDiff = Number(b.sub.role === 'control') - Number(a.sub.role === 'control');
+    if (roleDiff !== 0) return roleDiff;
+    return (
+      Number(b.anchor.updated_at || b.anchor.created_at || 0) -
+      Number(a.anchor.updated_at || a.anchor.created_at || 0)
+    );
+  });
+  return candidates[0].anchor;
+}
+
+function attachHumanGateStateToTasks(db, cfg, tasks = []) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return [];
+  const subsByRepo = new Map();
+  for (const sub of cfg?.subscriptions || []) {
+    if (!sub?.repo) continue;
+    const list = subsByRepo.get(sub.repo) || [];
+    list.push(sub);
+    subsByRepo.set(sub.repo, list);
+  }
+
+  return tasks.map((task) => {
+    if (!isTaskInHumanGate(task)) return task;
+    const repoSubs = subsByRepo.get(task.repo) || [];
+    const subMap = new Map(repoSubs.map((s) => [s.id, s]));
+    const anchoredThread = resolveTaskAnchoredHumanChannelThread(db, task, repoSubs);
+    const anchoredSubId = String(anchoredThread?.subscription_id || '').trim();
+    const humanGateEnteredAt = resolveHumanGateEnteredAt(db, {
+      task,
+      repoSubs,
+      subMap,
+      anchoredSubId,
+    });
+    const lastHumanReplyAt =
+      anchoredThread?.thread_id && typeof db?.getLatestHumanReplyAtForThread === 'function'
+        ? db.getLatestHumanReplyAtForThread({
+            subscriptionId: anchoredThread.subscription_id,
+            provider: anchoredThread.provider,
+            channelId: anchoredThread.channel_id,
+            threadId: anchoredThread.thread_id,
+          })
+        : 0;
+    return {
+      ...task,
+      humanGateEnteredAt,
+      lastHumanReplyAt,
+    };
+  });
+}
 
 export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManager, server }) {
   let convTitlesCacheAt = 0;
@@ -192,7 +363,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const rawTasks = configuredRepos.size
       ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
       : [];
-    const tasks = attachDependencyStateToTasks(db, rawTasks);
+    const tasks = attachHumanGateStateToTasks(db, cfg, attachDependencyStateToTasks(db, rawTasks));
     const occupancies = configuredRepos.size
       ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
       : [];

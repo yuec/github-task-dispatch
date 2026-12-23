@@ -743,6 +743,8 @@ function makeTask(repo, number, overrides = {}) {
     ...(overrides.dependencyState ? { dependencyState: overrides.dependencyState } : {}),
     ...(overrides.blockedByOpen ? { blockedByOpen: overrides.blockedByOpen } : {}),
     ...(overrides.cyclePeers ? { cyclePeers: overrides.cyclePeers } : {}),
+    ...(overrides.humanGateEnteredAt !== undefined ? { humanGateEnteredAt: overrides.humanGateEnteredAt } : {}),
+    ...(overrides.lastHumanReplyAt !== undefined ? { lastHumanReplyAt: overrides.lastHumanReplyAt } : {}),
     updated_at_iso: overrides.updated_at_iso || '',
     updated_at_ms: overrides.updated_at_ms ?? 1_700_000_000_000,
   };
@@ -1648,6 +1650,821 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
     }
   } finally {
     mockEnv.restore();
+    env.cleanup();
+  }
+});
+
+test('boss-todos.ts: epoch-based stage:human-gate dismissal preserves co-existing blockers, missing epochs/threads, and delivery exceptions', async () => {
+  const env = makeTempEnv('gtd-boss-hg-unit-');
+  try {
+    const ui = await loadBossUiHarness(env.dir);
+    const { buildBossTodos, getBossTodoStatusLabel } = ui.BossTodosLib;
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const T1 = 1_750_000_100_000;
+    const T2 = 1_750_000_200_000;
+
+    const tasks = [
+      // #301: human-gate entered at T1, no reply yet -> stays in approval
+      makeTask(repo, 301, {
+        stage: 'stage:human-gate',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Awaiting initial human reply',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: 0,
+      }),
+      // #302: human-gate entered at T1, historical reply at T0 < T1 -> stays in approval
+      makeTask(repo, 302, {
+        stage: 'stage:human-gate',
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Only stale historical reply',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: T1 - 10_000,
+      }),
+      // #303: human-gate entered at T1, human replied at T2 > T1 -> dismissed!
+      makeTask(repo, 303, {
+        stage: 'stage:human-gate',
+        priority: 'P0',
+        priority_rank: 0,
+        title: 'Approved by human reply',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #304: human-gate + 叫停, human replied at T2 > T1 -> human-gate removed, stays as blocked
+      makeTask(repo, 304, {
+        stage: 'stage:human-gate',
+        labels: ['stage:human-gate', '叫停'],
+        priority: 'P1',
+        priority_rank: 1,
+        title: 'Approved but halted',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #305: human-gate + cycle, human replied at T2 > T1 -> human-gate removed, stays as cycle
+      makeTask(repo, 305, {
+        stage: 'stage:human-gate',
+        labels: ['stage:human-gate'],
+        dependencyState: 'cycle',
+        cyclePeers: [306],
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Approved but cyclic',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+      // #306: human-gate with humanGateEnteredAt === 0 (no label_epochs row) -> never dismissed
+      makeTask(repo, 306, {
+        stage: 'stage:human-gate',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Missing epoch row',
+        humanGateEnteredAt: 0,
+        lastHumanReplyAt: T2,
+      }),
+      // #307: human-gate + stalled agentState, human replied at T2 > T1 -> stays as stalled
+      makeTask(repo, 307, {
+        stage: 'stage:human-gate',
+        priority: 'P2',
+        priority_rank: 2,
+        title: 'Approved but stalled',
+        humanGateEnteredAt: T1,
+        lastHumanReplyAt: T2,
+      }),
+    ];
+
+    const agentStates = [
+      {
+        subscriptionId: 'sub:acme__app:worker',
+        repo,
+        unit: 'Worker-A',
+        name: 'Worker',
+        role: 'worker',
+        routeMode: 'pool',
+        enabled: true,
+        model: 'inherit',
+        conversationId: '',
+        maxConcurrent: 1,
+        status: 'stalled',
+        busyCount: 1,
+        idleCount: 0,
+        readyCount: 0,
+        totalMembers: 1,
+        memberStates: [],
+        activeTasks: [
+          {
+            number: 307,
+            kind: 'issue',
+            title: 'Approved but stalled',
+            htmlUrl: `https://github.com/${repo}/issues/307`,
+            stage: 'stage:human-gate',
+            priority: 'P2',
+            slot: 'default',
+            unit: 'Worker-A',
+            acquiredAt: T1 - 60_000,
+            expiresAt: T1 + 600_000,
+            isStalled: true,
+            liveness: 'stalled',
+            inactiveSinceAt: T1 - 30_000,
+            progress: { stepIndex: 3, totalSteps: 5, currentStage: 'stage:human-gate', stageLabel: '人工门禁', isBlocked: true, steps: [] },
+          },
+        ],
+        pendingTasks: [],
+        pendingInboxCount: 0,
+        pendingCount: 0,
+      },
+    ];
+
+    const channelInboxItems = [
+      {
+        id: 901,
+        event_key: 'e901',
+        subscription_id: 'sub:acme__app:control',
+        provider: 'slack',
+        channel_id: 'C_CTRL',
+        message_id: '1700.901',
+        thread_id: '1700.303',
+        sender_id: 'U_BOSS',
+        sender_name: 'Boss',
+        text_preview: 'LGTM ship it',
+        matched_reason: 'thread',
+        status: 'failed',
+        retry_count: 3,
+        max_retries: 3,
+        next_retry_at: 0,
+        last_error: 'target offline',
+        ack_reacted: false,
+        created_at: T2,
+        updated_at: T2,
+      },
+    ];
+
+    const todos = buildBossTodos({
+      repo,
+      tasks,
+      subscriptions: subs,
+      agentStates,
+      channelInboxItems,
+    });
+
+    assert.equal(todos.find((t) => t.number === 303), undefined, '#303 must fade out after human reply > T1');
+
+    const t301 = todos.find((t) => t.number === 301);
+    assert.equal(t301?.category, 'approval');
+    assert.deepEqual(t301?.sourceKinds, ['human-gate']);
+
+    const t302 = todos.find((t) => t.number === 302);
+    assert.equal(t302?.category, 'approval');
+
+    const t306 = todos.find((t) => t.number === 306);
+    assert.equal(t306?.category, 'approval', '#306 without epoch row must stay in approval');
+
+    const t304 = todos.find((t) => t.number === 304);
+    assert.equal(t304?.category, 'blocked', '#304 must downgrade from approval to blocked');
+    assert.deepEqual(t304?.sourceKinds, ['blocked']);
+    assert.equal(getBossTodoStatusLabel(t304), '阻塞');
+
+    const t305 = todos.find((t) => t.number === 305);
+    assert.equal(t305?.category, 'blocked');
+    assert.deepEqual(t305?.sourceKinds, ['cycle']);
+    assert.equal(getBossTodoStatusLabel(t305), '循环依赖');
+
+    const t307 = todos.find((t) => t.number === 307);
+    assert.equal(t307?.category, 'blocked');
+    assert.deepEqual(t307?.sourceKinds, ['stalled']);
+    assert.equal(getBossTodoStatusLabel(t307), '停滞待确认');
+
+    const deliveryTodo = todos.find((t) => t.inboxItemId === 901);
+    assert.equal(deliveryTodo?.category, 'delivery');
+    assert.equal(getBossTodoStatusLabel(deliveryTodo), '投递异常');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, bot ignore, Slack/ui_sent reply dismiss, re-entry re-appears, PR inheritance, repo isolation)', async () => {
+  const env = makeTempEnv('gtd-boss-hg-server-');
+  const uiEnv = makeTempEnv('gtd-boss-hg-ui-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  try {
+    const ui = await loadBossUiHarness(uiEnv.dir);
+    const { buildBossTodos } = ui.BossTodosLib;
+    const { DispatchDb } = await import('../src/shared/db.mjs');
+    const { createStateRuntime } = await import('../src/server/state.mjs');
+
+    const db = new DispatchDb(path.join(env.dir, 'state.sqlite'));
+    const repo = 'acme/app';
+    const otherRepo = 'acme/other';
+    const controlSubId = 'sub:acme__app:control';
+    const otherControlSubId = 'sub:acme__other:control';
+    const subs = makeFactorySubs(repo);
+    const otherSubs = makeFactorySubs(otherRepo);
+
+    const cfg = {
+      version: 3,
+      dispatchEnabled: true,
+      pollIntervalSec: 10,
+      channelPollIntervalSec: 3,
+      defaultModel: 'inherit',
+      defaultFallbackModels: ['flash'],
+      notifyDesktop: false,
+      defaultOccupancyTtlMin: 30,
+      repos: [
+        { id: 'repo:acme/app', repo, alias: 'app', localPath: '/tmp/app', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: 'repo:acme/other', repo: otherRepo, alias: 'other', localPath: '/tmp/other', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      ],
+      subscriptions: [...subs, ...otherSubs],
+      channelAccounts: [],
+    };
+
+    const stateRuntime = createStateRuntime({
+      hostAdapter: {
+        id: 'antigravity',
+        capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' },
+        parseConversationId: (v) => String(v || ''),
+      },
+      sidecarWatch: {
+        check: async () => ({}),
+        health: () => ({ running: true, status: 'running', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }),
+      },
+      slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+      server: null,
+    });
+
+    const T0 = 1_750_000_000_000;
+    const T1 = 1_750_000_100_000;
+    const T2 = 1_750_000_200_000;
+    const T3 = 1_750_000_300_000;
+    const T4 = 1_750_000_400_000;
+
+    // Seed Issue #41 (stage:human-gate, anchored thread 1700.41)
+    db.upsertRepoItem({
+      repo,
+      number: 41,
+      kind: 'issue',
+      title: 'Issue 41 human gate',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread({
+      repo,
+      number: 41,
+      subscriptionId: controlSubId,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      threadId: '1700.41',
+    }, T0);
+
+    // Seed PR #42 linked to Issue #41 (inherits 1700.41)
+    db.upsertRepoItem({
+      repo,
+      number: 42,
+      kind: 'pr',
+      title: 'PR 42 (#41)',
+      body: 'Closes #41',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T1,
+    });
+
+    // Seed Issue #43 (stage:human-gate, NO label_epochs, NO thread) & #44 (epoch=e1, NO thread)
+    db.upsertRepoItem({
+      repo,
+      number: 43,
+      kind: 'issue',
+      title: 'Issue 43 no epoch',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P2'],
+      priority: 'P2',
+      priority_rank: 2,
+      updated_at_ms: T1,
+    });
+    db.upsertRepoItem({
+      repo,
+      number: 44,
+      kind: 'issue',
+      title: 'Issue 44 no thread',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P2'],
+      priority: 'P2',
+      priority_rank: 2,
+      updated_at_ms: T1,
+    });
+
+    // Seed otherRepo #41 with a newer human reply -> must NEVER leak into acme/app#41
+    db.upsertRepoItem({
+      repo: otherRepo,
+      number: 41,
+      kind: 'issue',
+      title: 'Other repo #41',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread({
+      repo: otherRepo,
+      number: 41,
+      subscriptionId: otherControlSubId,
+      provider: 'slack',
+      channelId: 'C_OTHER',
+      threadId: '1700.other41',
+    }, T0);
+    db.upsertChannelMessages(otherControlSubId, 'slack', 'C_OTHER', [
+      {
+        messageId: '1700.other41.1',
+        threadId: '1700.other41',
+        senderId: 'U_OTHER',
+        senderName: 'OtherHuman',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Other repo approval',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+
+    // Round 1 entry at T1 for #41, #42, #44
+    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, repo, 42, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, repo, 44, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+
+    // Seed pre-entry human message (T0 < T1) + post-entry Bot message (T1 + 5000, isBot=true)
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.41.0',
+        threadId: '1700.41',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Historical spec discussion',
+        createdAtMs: T0,
+        raw: {},
+      },
+      {
+        messageId: '1700.41',
+        threadId: '',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '[需要人工审批] Issue acme/app #41',
+        createdAtMs: T1,
+        raw: { source: 'escalation_push' },
+      },
+      {
+        messageId: '1700.41.bot',
+        threadId: '1700.41',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'inbound',
+        text: 'Bot follow-up summary',
+        createdAtMs: T1 + 5_000,
+        raw: { subtype: 'bot_message' },
+      },
+    ]);
+
+    // Check state before human reply
+    const state1 = stateRuntime.buildUiState(db, cfg, {});
+    const task41_1 = state1.tasks.find((t) => t.repo === repo && t.number === 41);
+    const task42_1 = state1.tasks.find((t) => t.repo === repo && t.number === 42);
+    const task43_1 = state1.tasks.find((t) => t.repo === repo && t.number === 43);
+    const task44_1 = state1.tasks.find((t) => t.repo === repo && t.number === 44);
+    assert.equal(task41_1?.humanGateEnteredAt, T1);
+    assert.equal(task41_1?.lastHumanReplyAt, T0);
+    assert.equal(task42_1?.humanGateEnteredAt, T1);
+    assert.equal(task42_1?.lastHumanReplyAt, T0, 'PR #42 must inherit Issue #41 thread human reply');
+    assert.equal(task43_1?.humanGateEnteredAt, 0);
+    assert.equal(task44_1?.lastHumanReplyAt, 0);
+
+    const todos1 = buildBossTodos({
+      repo,
+      tasks: state1.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state1.taskChannelThreads,
+    });
+    assert.ok(todos1.some((t) => t.relatedNumbers?.includes(41)), '#41/#42 must show in approval before reply');
+    assert.ok(todos1.some((t) => t.number === 43), '#43 must show in approval');
+    assert.ok(todos1.some((t) => t.number === 44), '#44 must show in approval');
+
+    // Human replies via personal User Token (ui_sent) in anchored thread at T2 > T1
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.41.2',
+        threadId: '1700.41',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: '同意，合并吧',
+        createdAtMs: T2,
+        raw: { source: 'ui_sent', pendingEcho: true },
+      },
+    ]);
+
+    const state2 = stateRuntime.buildUiState(db, cfg, {});
+    const task41_2 = state2.tasks.find((t) => t.repo === repo && t.number === 41);
+    const task42_2 = state2.tasks.find((t) => t.repo === repo && t.number === 42);
+    assert.equal(task41_2?.lastHumanReplyAt, T2);
+    assert.equal(task42_2?.lastHumanReplyAt, T2);
+
+    const todos2 = buildBossTodos({
+      repo,
+      tasks: state2.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state2.taskChannelThreads,
+    });
+    assert.equal(
+      todos2.some((t) => t.relatedNumbers?.includes(41) || t.number === 41 || t.number === 42),
+      false,
+      '#41 and linked PR #42 must immediately fade out after T2 > T1 ui_sent reply'
+    );
+    assert.ok(todos2.some((t) => t.number === 43), '#43 without label_epochs must stay');
+    assert.ok(todos2.some((t) => t.number === 44), '#44 without anchored thread must stay');
+
+    // Control exits stage:human-gate -> stage:merge-queue at T2 + 10s (stage_rule stays active from T1!)
+    db.setLabelEpoch(controlSubId, repo, 41, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: false, epoch: 1 }, T2 + 10_000);
+
+    // Before escalation pushes for round 2, stale stage_rule (T1 <= T2 + 10s) must NOT falsely dismiss round 2
+    const stateMid = stateRuntime.buildUiState(db, cfg, {});
+    assert.equal(
+      stateMid.tasks.find((t) => t.repo === repo && t.number === 41)?.humanGateEnteredAt,
+      0,
+      'Stale stage_rule older than last escalation exit must not be treated as new humanGateEnteredAt'
+    );
+
+    // Re-enter stage:human-gate at T3 > T2 (epoch=2, last_transition_at=T3)
+    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
+    const state3 = stateRuntime.buildUiState(db, cfg, {});
+    const task41_3 = state3.tasks.find((t) => t.repo === repo && t.number === 41);
+    assert.equal(task41_3?.humanGateEnteredAt, T3);
+    assert.equal(task41_3?.lastHumanReplyAt, T2);
+
+    const todos3 = buildBossTodos({
+      repo,
+      tasks: state3.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state3.taskChannelThreads,
+    });
+    const reappeared41 = todos3.find((t) => t.number === 41);
+    assert.ok(reappeared41, '#41 must re-appear in approval on new epoch T3 > T2');
+    assert.equal(reappeared41?.category, 'approval');
+
+    // Slack inbound reply (non-ui_sent) at T4 > T3 dismisses round 2
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.41.4',
+        threadId: '1700.41',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Second round approved from Slack',
+        createdAtMs: T4,
+        raw: {},
+      },
+    ]);
+    const state4 = stateRuntime.buildUiState(db, cfg, {});
+    const todos4 = buildBossTodos({
+      repo,
+      tasks: state4.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state4.taskChannelThreads,
+    });
+    assert.equal(
+      todos4.some((t) => t.number === 41),
+      false,
+      '#41 must fade out again after Slack inbound reply at T4 > T3'
+    );
+
+    // Broad Control stage_rule (anyLabels includes stage:spec/stage:human-gate/...) must NOT be used as fallback + stale channel isolation (C_OLD ignored)
+    db.upsertRepoItem({
+      repo,
+      number: 45,
+      kind: 'issue',
+      title: 'Issue 45 broad stage_rule fail-safe & stale channel guard',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.setLabelEpoch(controlSubId, repo, 45, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.upsertTaskChannelThread({
+      repo,
+      number: 45,
+      subscriptionId: controlSubId,
+      provider: 'slack',
+      channelId: 'C_OLD',
+      threadId: '1700.45.old',
+    }, T0);
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_OLD', [
+      {
+        messageId: '1700.45.old.1',
+        threadId: '1700.45.old',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Reply on stale channel',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+    const state5 = stateRuntime.buildUiState(db, cfg, {});
+    const task45 = state5.tasks.find((t) => t.repo === repo && t.number === 45);
+    assert.equal(task45?.humanGateEnteredAt, 0, 'Broad Control stage_rule must fail-safe to 0 when escalation:stage:human-gate is absent');
+    assert.equal(task45?.lastHumanReplyAt, 0, 'Stale channel C_OLD thread must not leak lastHumanReplyAt');
+    const todos5 = buildBossTodos({
+      repo,
+      tasks: state5.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state5.taskChannelThreads,
+    });
+    assert.equal(todos5.find((t) => t.number === 45)?.category, 'approval', '#45 must stay in approval fail-safely');
+
+    // Regression Scenario A: stage:spec (T0) -> historical human clarification (T1) -> stage:human-gate (T2, no escalation row) must NOT falsely dismiss
+    db.upsertRepoItem({
+      repo,
+      number: 46,
+      kind: 'issue',
+      title: 'Issue 46 spec clarification before human-gate',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate', 'P1'],
+      priority: 'P1',
+      priority_rank: 1,
+      updated_at_ms: T2,
+    });
+    db.setLabelEpoch(controlSubId, repo, 46, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.upsertTaskChannelThread({
+      repo,
+      number: 46,
+      subscriptionId: controlSubId,
+      provider: 'slack',
+      channelId: 'C_CTRL',
+      threadId: '1700.46',
+    }, T0);
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1700.46.1',
+        threadId: '1700.46',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Clarified spec details',
+        createdAtMs: T1,
+        raw: {},
+      },
+    ]);
+    const state6 = stateRuntime.buildUiState(db, cfg, {});
+    const task46 = state6.tasks.find((t) => t.repo === repo && t.number === 46);
+    assert.equal(task46?.humanGateEnteredAt, 0, 'Scenario A: stage:spec stage_rule must NOT act as humanGateEnteredAt');
+    assert.equal(task46?.lastHumanReplyAt, T1);
+    const todos6 = buildBossTodos({
+      repo,
+      tasks: state6.tasks.filter((t) => t.repo === repo),
+      subscriptions: subs,
+      taskChannelThreads: state6.taskChannelThreads,
+    });
+    assert.equal(todos6.find((t) => t.number === 46)?.category, 'approval', 'Scenario A: #46 must remain in approval despite prior spec reply');
+
+    // Regression Scenario C: custom Control subscription without stage:human-gate in rules must NEVER fall back to stage_rule
+    const customRepo = 'acme/custom-ctrl';
+    const customControlSub = makeSub(customRepo, 'Control', 'control', {
+      id: 'sub:acme__custom-ctrl:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-custom-ctrl',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_CUSTOM',
+        channelName: 'ctrl-custom',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue', 'pr'],
+        anyLabels: ['stage:spec', 'stage:blocked'],
+      },
+    });
+    // Dedicated stage:human-gate subscription (strictly requires stage:human-gate) + multi-sub thread alignment
+    const strictGateRepo = 'acme/strict-gate';
+    const strictControlSub = makeSub(strictGateRepo, 'Control', 'control', {
+      id: 'sub:acme__strict-gate:control',
+      routeMode: 'per-role',
+      conversationId: 'conv-strict-ctrl',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_STRICT_CTRL',
+        channelName: 'ctrl-strict',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:human-gate'],
+      },
+    });
+    const strictSensorSub = makeSub(strictGateRepo, 'Sensor', 'sensor', {
+      id: 'sub:acme__strict-gate:sensor',
+      routeMode: 'ephemeral',
+      humanChannel: {
+        enabled: true,
+        provider: 'slack',
+        accountId: 'acct-1',
+        channelId: 'C_STRICT_SENSOR',
+        channelName: 'sensor-strict',
+        triggerMode: 'all',
+        triggerKeywords: [],
+        notifyOnEscalation: false,
+        maxAutomatedHops: 8,
+      },
+      rules: {
+        itemKinds: ['issue'],
+        allLabels: ['stage:sensor'],
+      },
+    });
+    const extendedCfg = {
+      ...cfg,
+      repos: [
+        ...cfg.repos,
+        { id: `repo:${customRepo}`, repo: customRepo, alias: 'custom', localPath: '/tmp/custom', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+        { id: `repo:${strictGateRepo}`, repo: strictGateRepo, alias: 'strict', localPath: '/tmp/strict', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+      ],
+      subscriptions: [...cfg.subscriptions, customControlSub, strictControlSub, strictSensorSub],
+    };
+
+    db.upsertRepoItem({
+      repo: customRepo,
+      number: 47,
+      kind: 'issue',
+      title: 'Issue 47 custom control without human-gate rule',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T2,
+    });
+    db.setLabelEpoch(customControlSub.id, customRepo, 47, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.upsertTaskChannelThread({
+      repo: customRepo,
+      number: 47,
+      subscriptionId: customControlSub.id,
+      provider: 'slack',
+      channelId: 'C_CUSTOM',
+      threadId: '1700.47',
+    }, T0);
+    db.upsertChannelMessages(customControlSub.id, 'slack', 'C_CUSTOM', [
+      {
+        messageId: '1700.47.1',
+        threadId: '1700.47',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Prior spec comment',
+        createdAtMs: T1,
+        raw: {},
+      },
+    ]);
+
+    db.upsertRepoItem({
+      repo: strictGateRepo,
+      number: 48,
+      kind: 'issue',
+      title: 'Issue 48 strict human-gate rule & control thread priority',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.setLabelEpoch(strictControlSub.id, strictGateRepo, 48, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 48,
+      subscriptionId: strictControlSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_CTRL',
+      threadId: '1700.48.ctrl',
+    }, T0);
+    // Sensor thread has NEWER updated_at than Control thread, but Control thread must win consistently in both state and UI
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 48,
+      subscriptionId: strictSensorSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_SENSOR',
+      threadId: '1700.48.sensor',
+    }, T2);
+    db.upsertChannelMessages(strictControlSub.id, 'slack', 'C_STRICT_CTRL', [
+      {
+        messageId: '1700.48.ctrl.1',
+        threadId: '1700.48.ctrl',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: 'Approved on strict human-gate thread',
+        createdAtMs: T2,
+        raw: {},
+      },
+    ]);
+
+    const state7 = stateRuntime.buildUiState(db, extendedCfg, {});
+    const task47 = state7.tasks.find((t) => t.repo === customRepo && t.number === 47);
+    assert.equal(task47?.humanGateEnteredAt, 0, 'Scenario C: control sub without stage:human-gate must NOT fall back to stage_rule');
+    const todosCustom = buildBossTodos({
+      repo: customRepo,
+      tasks: state7.tasks.filter((t) => t.repo === customRepo),
+      subscriptions: [customControlSub],
+      taskChannelThreads: state7.taskChannelThreads,
+    });
+    assert.equal(todosCustom.find((t) => t.number === 47)?.category, 'approval', 'Scenario C: #47 must stay in approval');
+
+    const task48 = state7.tasks.find((t) => t.repo === strictGateRepo && t.number === 48);
+    assert.equal(task48?.humanGateEnteredAt, T1, 'Dedicated stage:human-gate rule may fall back to active stage_rule');
+    assert.equal(task48?.lastHumanReplyAt, T2, 'Control thread must take precedence over newer sensor thread');
+    const todosStrict = buildBossTodos({
+      repo: strictGateRepo,
+      tasks: state7.tasks.filter((t) => t.repo === strictGateRepo),
+      subscriptions: [strictControlSub, strictSensorSub],
+      taskChannelThreads: state7.taskChannelThreads,
+    });
+    assert.equal(todosStrict.find((t) => t.number === 48), undefined, '#48 must fade out after T2 > T1 human reply on strict human-gate subscription');
+
+    // Verify UI resolveThreadForTask also prioritizes control over newer sensor thread when not yet dismissed
+    db.upsertRepoItem({
+      repo: strictGateRepo,
+      number: 49,
+      kind: 'issue',
+      title: 'Issue 49 control thread priority in boss todo',
+      state: 'open',
+      stage: 'stage:human-gate',
+      labels: ['stage:human-gate'],
+      updated_at_ms: T1,
+    });
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 49,
+      subscriptionId: strictControlSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_CTRL',
+      threadId: '1700.49.ctrl',
+    }, T0);
+    db.upsertTaskChannelThread({
+      repo: strictGateRepo,
+      number: 49,
+      subscriptionId: strictSensorSub.id,
+      provider: 'slack',
+      channelId: 'C_STRICT_SENSOR',
+      threadId: '1700.49.sensor',
+    }, T2);
+    const state8 = stateRuntime.buildUiState(db, extendedCfg, {});
+    const todosStrict8 = buildBossTodos({
+      repo: strictGateRepo,
+      tasks: state8.tasks.filter((t) => t.repo === strictGateRepo),
+      subscriptions: [strictControlSub, strictSensorSub],
+      taskChannelThreads: state8.taskChannelThreads,
+    });
+    const todo49 = todosStrict8.find((t) => t.number === 49);
+    assert.equal(todo49?.thread?.threadId, '1700.49.ctrl', 'buildBossTodos must also prioritize control thread over newer non-control thread');
+
+    db.close();
+  } finally {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    uiEnv.cleanup();
     env.cleanup();
   }
 });
