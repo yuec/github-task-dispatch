@@ -491,6 +491,17 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(controlMd, /立即在 GitHub 摘除 `stage:human-gate` 并流转至下一阶段/);
   assert.match(controlMd, /cycle.*破环/);
   assert.match(controlMd, /task release-slot .*--reset-rework/);
+  // Control stage:spec 3-column spec, 6 Must-Ask items, and template upgrade sync reminder
+  assert.match(controlMd, /规格定稿 3 栏/);
+  assert.match(controlMd, /本质根因/);
+  assert.match(controlMd, /Anti-Goals/);
+  assert.match(controlMd, /热区文件与规模预算/);
+  assert.match(controlMd, /Must-Ask/);
+  assert.match(controlMd, /禁止脑补直接流转 `stage:work`/);
+  assert.match(controlMd, /5 工具红线/);
+  assert.match(controlMd, /3 依赖红线/);
+  assert.match(controlMd, /模板升级同步提醒/);
+  assert.match(controlMd, /factory\/playbooks\//);
 
   // Judge: adversarial layering, rc:* upstream routing, maxRework hint
   assert.match(judgeMd, /对抗分层/);
@@ -502,4 +513,11 @@ test('factory-init built-in templates keep 5 roles, enforce thresholds/4-element
   assert.match(judgeMd, /rc:split.*stage:plan/s);
   assert.match(judgeMd, /maxRework/);
   assert.match(judgeMd, /3.*轮/);
+  // Judge anti-slacking & anti-bloat hard checklist
+  assert.match(judgeMd, /反偷懒 & 反膨胀硬清单/);
+  assert.match(judgeMd, /双入口 \/ 双路径 \/ 兼容转发壳/);
+  assert.match(judgeMd, /正则猜文本/);
+  assert.match(judgeMd, /静默吞错/);
+  assert.match(judgeMd, /超阈值大文件净膨胀/);
+  assert.match(judgeMd, /弱化\/跳过断言/);
 });
