@@ -1,15 +1,13 @@
 import { antigravityAdapter } from './adapters/antigravity-adapter.mjs';
 import { codexAdapter } from './adapters/codex-adapter.mjs';
 import { deepseekHarnessAdapter } from './adapters/deepseek-harness-adapter.mjs';
-import { opencodeAdapter } from './adapters/opencode-adapter.mjs';
 import { registerHostAdapter } from './registry.mjs';
 
 registerHostAdapter(antigravityAdapter);
 registerHostAdapter(codexAdapter);
 registerHostAdapter(deepseekHarnessAdapter);
-registerHostAdapter(opencodeAdapter);
 
-export { antigravityAdapter, codexAdapter, deepseekHarnessAdapter, opencodeAdapter };
+export { antigravityAdapter, codexAdapter, deepseekHarnessAdapter };
 export {
   DEFAULT_HOST_ID,
   HOST_CAPABILITY_ENUMS,

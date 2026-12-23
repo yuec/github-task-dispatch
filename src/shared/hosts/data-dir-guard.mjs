@@ -3,12 +3,14 @@ import { getDefaultHostRegistry } from './registry.mjs';
 
 export const DEFAULT_PLUGIN_DIR_NAME = 'github-task-dispatch';
 
+// General protected host configuration directories retained as a cross-host write-safety guardrail.
 export const PROTECTED_HOST_HOME_SEGMENTS = Object.freeze([
   '.codex',
   '.dsh',
   '.opencode',
 ]);
 
+// General protected host config subpaths retained as a cross-host write-safety guardrail.
 export const PROTECTED_HOST_SUBPATHS = Object.freeze([
   Object.freeze(['.config', 'opencode']),
   Object.freeze(['.local', 'share', 'opencode']),

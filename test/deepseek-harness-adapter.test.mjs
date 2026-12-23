@@ -29,15 +29,12 @@ const CLEAN_ENV_KEYS = [
   'GITHUB_TASK_DISPATCH_INSTALL_DIR',
   'GITHUB_TASK_DISPATCH_DSH_BIN',
   'GITHUB_TASK_DISPATCH_CODEX_BIN',
-  'GITHUB_TASK_DISPATCH_OPENCODE_BIN',
   'DSH_HOME',
   'DSH_DESKTOP_NODE_EXECUTABLE',
   'DSH_WEB_URL',
   'DSH_SESSION_ID',
   'GTD_CODEX_APP_SERVER_URL',
   'GTD_CODEX_APP_SERVER_TOKEN',
-  'OPENCODE_SERVER_URL',
-  'GTD_OPENCODE_SERVER_URL',
   'ANTIGRAVITY_CONVERSATION_ID',
   'ANTIGRAVITY_LS_ADDRESS',
   'ANTIGRAVITY_CSRF_TOKEN',
@@ -369,7 +366,8 @@ test('deepseekHarnessAdapter satisfies host contract with pull-only capabilities
   assert.equal(hosts.deepseekHarnessAdapter?.id, 'deepseek-harness');
   assert.equal(hosts.getHostAdapter('deepseek-harness')?.id, 'deepseek-harness');
   const listed = hosts.listHostAdapters();
-  for (const hostId of ['antigravity', 'opencode', 'codex', 'deepseek-harness']) {
+  assert.equal(listed.some((h) => h.id === 'opencode'), false, 'listHostAdapters must omit opencode');
+  for (const hostId of ['antigravity', 'codex', 'deepseek-harness']) {
     assert.ok(listed.some((h) => h.id === hostId), `listHostAdapters must include ${hostId}`);
   }
   assert.equal(hosts.resolveActiveHostAdapter({}).id, 'antigravity');
@@ -388,7 +386,6 @@ test('deepseekHarnessAdapter isolates dataDir from DSH_HOME and other hosts, res
     '../src/shared/hosts/adapters/deepseek-harness-adapter.mjs'
   );
   const { antigravityAdapter } = await import('../src/shared/hosts/adapters/antigravity-adapter.mjs');
-  const { opencodeAdapter } = await import('../src/shared/hosts/adapters/opencode-adapter.mjs');
   const { codexAdapter } = await import('../src/shared/hosts/adapters/codex-adapter.mjs');
 
   const home = makeTempDir('gtd-dsh-home-');
@@ -399,7 +396,6 @@ test('deepseekHarnessAdapter isolates dataDir from DSH_HOME and other hosts, res
     const resolvedDir = deepseekHarnessAdapter.resolveDataDir({ homeDir: home });
     assert.equal(resolvedDir, expectedDir);
     assert.notEqual(resolvedDir, antigravityAdapter.resolveDataDir({ homeDir: home }));
-    assert.notEqual(resolvedDir, opencodeAdapter.resolveDataDir({ homeDir: home }));
     assert.notEqual(resolvedDir, codexAdapter.resolveDataDir({ homeDir: home }));
     assert.notEqual(resolvedDir, path.join(home, '.dsh'));
 
@@ -425,7 +421,6 @@ test('deepseekHarnessAdapter isolates dataDir from DSH_HOME and other hosts, res
       path.join(home, '.codex', 'hosts', 'deepseek-harness'),
       path.join(home, '.dsh'),
       path.join(home, '.dsh', 'hosts', 'deepseek-harness'),
-      path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
       path.join(home, '.github-task-dispatch', 'hosts', 'codex'),
       path.join(home, 'other-plugin'),
     ]) {
@@ -558,7 +553,6 @@ test('deepseekHarnessAdapter isolates dataDir from DSH_HOME and other hosts, res
       { DSH_HOME: path.join(home, '.dsh'), GTD_HOST_ID: 'antigravity' },
       { DSH_DESKTOP_NODE_EXECUTABLE: '   ', DSH_WEB_URL: '' },
       { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4096', ANTIGRAVITY_CSRF_TOKEN: 'tok' },
-      { OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' },
       { GTD_CODEX_APP_SERVER_URL: 'ws://127.0.0.1:49321' },
     ]) {
       assert.equal(
@@ -836,7 +830,6 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
     const userDshCreds = path.join(tmpHome, '.dsh', '.credentials.yaml');
     const userDshPatch = path.join(tmpHome, '.dsh', 'cordis.patch.yml');
     const userCodexCfg = path.join(tmpHome, '.codex', 'config.toml');
-    const userOcCfg = path.join(tmpHome, '.config', 'opencode', 'opencode.json');
     const mockAgyDb = path.join(
       tmpHome,
       '.gemini',
@@ -849,7 +842,6 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
       [userDshCreds, 'sentinel: dsh-creds\n'],
       [userDshPatch, '# keep-existing-patch\n'],
       [userCodexCfg, 'model = "keep"\n'],
-      [userOcCfg, '{"keep":"oc-config"}'],
       [mockAgyDb, 'keep-agy-db'],
     ]) {
       fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -941,7 +933,6 @@ test('adapters/deepseek-harness manifests are valid and install-local.mjs --host
     assert.equal(fs.readFileSync(userDshCreds, 'utf8'), 'sentinel: dsh-creds\n');
     assert.equal(fs.readFileSync(userDshPatch, 'utf8'), '# keep-existing-patch\n');
     assert.equal(fs.readFileSync(userCodexCfg, 'utf8'), 'model = "keep"\n');
-    assert.equal(fs.readFileSync(userOcCfg, 'utf8'), '{"keep":"oc-config"}');
     assert.equal(fs.readFileSync(mockAgyDb, 'utf8'), 'keep-agy-db');
 
     // Symlink node_modules for stdio MCP smoke check & installed sidecar-ctl.mjs status check
@@ -1039,27 +1030,23 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
   const tmpHome = makeTempDir('gtd-dsh-life-home-');
   const dshInstall = makeTempDir('gtd-dsh-life-install-');
   const dshData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'deepseek-harness');
-  const ocData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'opencode');
   const cxData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'codex');
   const agyData = path.join(tmpHome, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch');
   const userDshDir = path.join(tmpHome, '.dsh');
   const stubBinDir = makeTempDir('gtd-dsh-life-stub-');
   const mockAgyProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-  const mockOcProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   const mockCxProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   let dshDaemonPid = null;
   try {
-    for (const d of [dshData, ocData, cxData, agyData, userDshDir]) {
+    for (const d of [dshData, cxData, agyData, userDshDir]) {
       fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     }
     fs.writeFileSync(path.join(agyData, 'dispatch.db'), 'agy-sqlite-sentinel');
-    fs.writeFileSync(path.join(ocData, 'dispatch.db'), 'oc-sqlite-sentinel');
     fs.writeFileSync(path.join(cxData, 'dispatch.db'), 'cx-sqlite-sentinel');
     fs.writeFileSync(path.join(userDshDir, '.credentials.yaml'), 'dsh-creds-sentinel');
     fs.writeFileSync(path.join(userDshDir, 'cordis.patch.yml'), '# dsh-patch-sentinel\n');
     for (const [dataDir, proc] of [
       [agyData, mockAgyProc],
-      [ocData, mockOcProc],
       [cxData, mockCxProc],
     ]) {
       fs.writeFileSync(
@@ -1083,8 +1070,6 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
       'ANTIGRAVITY_LS_ADDRESS',
       'ANTIGRAVITY_CSRF_TOKEN',
       'PLUGIN_DATA',
-      'OPENCODE_SERVER_URL',
-      'GTD_OPENCODE_SERVER_URL',
       'GTD_CODEX_APP_SERVER_URL',
     ]) {
       delete ctlEnv[k];
@@ -1113,7 +1098,6 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
     const lockMeta = await waitLock();
     dshDaemonPid = lockMeta.pid;
     assert.notEqual(dshDaemonPid, mockAgyProc.pid);
-    assert.notEqual(dshDaemonPid, mockOcProc.pid);
     assert.notEqual(dshDaemonPid, mockCxProc.pid);
 
     const statusRunning = execFileSync(process.execPath, [sidecarCtl, 'status', '--data-dir', dshData], {
@@ -1152,7 +1136,6 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
     });
     dshDaemonPid = null;
     assert.equal(isPidAlive(mockAgyProc.pid), true);
-    assert.equal(isPidAlive(mockOcProc.pid), true);
     assert.equal(isPidAlive(mockCxProc.pid), true);
 
     // 5b. Restart -> stop cleanly (verifying sidecar.paused isolation) -> restart -> --uninstall
@@ -1213,10 +1196,8 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
     assert.equal(fs.readFileSync(path.join(dshData, 'preserve-sentinel.txt'), 'utf8'), 'dsh-data-keep');
     assert.equal(fs.existsSync(path.join(dshData, 'dispatch.db')), true, 'DSH SQLite DB must be preserved');
     assert.equal(isPidAlive(mockAgyProc.pid), true, 'Antigravity sidecar must stay alive');
-    assert.equal(isPidAlive(mockOcProc.pid), true, 'OpenCode sidecar must stay alive');
     assert.equal(isPidAlive(mockCxProc.pid), true, 'Codex sidecar must stay alive');
     assert.equal(fs.readFileSync(path.join(agyData, 'dispatch.db'), 'utf8'), 'agy-sqlite-sentinel');
-    assert.equal(fs.readFileSync(path.join(ocData, 'dispatch.db'), 'utf8'), 'oc-sqlite-sentinel');
     assert.equal(fs.readFileSync(path.join(cxData, 'dispatch.db'), 'utf8'), 'cx-sqlite-sentinel');
     assert.equal(
       fs.readFileSync(path.join(userDshDir, '.credentials.yaml'), 'utf8'),
@@ -1246,7 +1227,7 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
         // ignore
       }
     }
-    for (const proc of [mockAgyProc, mockOcProc, mockCxProc]) {
+    for (const proc of [mockAgyProc, mockCxProc]) {
       try {
         proc.kill('SIGKILL');
       } catch {
@@ -1376,7 +1357,7 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
   const sidecarCtlPath = path.join(PROJECT_ROOT, 'adapters', 'deepseek-harness', 'sidecar-ctl.mjs');
   assert.equal(fs.existsSync(sidecarCtlPath), true, 'Expected adapters/deepseek-harness/sidecar-ctl.mjs');
   const sidecarCtlCode = stripComments(fs.readFileSync(sidecarCtlPath, 'utf8'));
-  for (const forbiddenDir of ['.dsh', '.gemini', '.codex', 'hosts/opencode', 'hosts/codex']) {
+  for (const forbiddenDir of ['.dsh', '.gemini', '.codex', 'hosts/codex']) {
     assert.equal(
       sidecarCtlCode.includes(forbiddenDir),
       false,

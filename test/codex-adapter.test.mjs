@@ -25,11 +25,8 @@ const CLEAN_ENV_KEYS = [
   'GITHUB_TASK_DISPATCH_DATA_DIR',
   'GITHUB_TASK_DISPATCH_INSTALL_DIR',
   'GITHUB_TASK_DISPATCH_CODEX_BIN',
-  'GITHUB_TASK_DISPATCH_OPENCODE_BIN',
   'GTD_CODEX_APP_SERVER_URL',
   'GTD_CODEX_APP_SERVER_TOKEN',
-  'OPENCODE_SERVER_URL',
-  'GTD_OPENCODE_SERVER_URL',
   'ANTIGRAVITY_CONVERSATION_ID',
   'ANTIGRAVITY_LS_ADDRESS',
   'ANTIGRAVITY_CSRF_TOKEN',
@@ -286,7 +283,8 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
   assert.equal(hosts.getHostAdapter('codex')?.id, 'codex');
   const listed = hosts.listHostAdapters();
   assert.ok(listed.some((h) => h.id === 'antigravity'), 'listHostAdapters must keep antigravity');
-  assert.ok(listed.some((h) => h.id === 'opencode'), 'listHostAdapters must keep opencode');
+  assert.equal(listed.some((h) => h.id === 'opencode'), false, 'listHostAdapters must omit opencode');
+  assert.ok(listed.some((h) => h.id === 'deepseek-harness'), 'listHostAdapters must keep deepseek-harness');
   assert.ok(listed.some((h) => h.id === 'codex'), 'listHostAdapters must include codex');
   assert.equal(hosts.resolveActiveHostAdapter({}).id, 'antigravity');
   assert.equal(hosts.resolveActiveHostAdapter({ GTD_HOST_ID: 'codex' }).id, 'codex');
@@ -296,15 +294,15 @@ test('codexAdapter satisfies host contract and is statically registered in hosts
 // 2. CLI/model validation, path isolation, runtime status, honest stubs
 // ---------------------------------------------------------------------------
 
-test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/opencode, and detects CODEX_THREAD_ID', async () => {
+test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/other-hosts, and detects CODEX_THREAD_ID', async () => {
   const { codexAdapter, normalizeCodexModel } = await import(
     '../src/shared/hosts/adapters/codex-adapter.mjs'
   );
   const { antigravityAdapter } = await import(
     '../src/shared/hosts/adapters/antigravity-adapter.mjs'
   );
-  const { opencodeAdapter } = await import(
-    '../src/shared/hosts/adapters/opencode-adapter.mjs'
+  const { deepseekHarnessAdapter } = await import(
+    '../src/shared/hosts/adapters/deepseek-harness-adapter.mjs'
   );
 
   // normalizeCodexModel positive & ignored aliases
@@ -315,7 +313,7 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
     assert.equal(normalizeCodexModel(ignored), '', `Must ignore alias or empty model: ${String(ignored)}`);
   }
 
-  // dataDir isolation from Antigravity, OpenCode, and ~/.codex
+  // dataDir isolation from Antigravity, DeepSeek Harness, and ~/.codex
   const home = makeTempDir('gtd-cx-home-');
   const binDir = makeTempDir('gtd-cx-bin-');
   const prevBinLeak = process.env.GITHUB_TASK_DISPATCH_CODEX_BIN;
@@ -324,10 +322,10 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
     const resolvedDir = codexAdapter.resolveDataDir({ homeDir: home });
     assert.equal(resolvedDir, expectedDir);
     assert.notEqual(resolvedDir, antigravityAdapter.resolveDataDir({ homeDir: home }));
-    assert.notEqual(resolvedDir, opencodeAdapter.resolveDataDir({ homeDir: home }));
+    assert.notEqual(resolvedDir, deepseekHarnessAdapter.resolveDataDir({ homeDir: home }));
     assert.notEqual(resolvedDir, path.join(home, '.codex'));
 
-    // isOwnPluginDataDir positive & negative guards against .gemini, .codex, legacy suffixes, and hosts/opencode
+    // isOwnPluginDataDir positive & negative guards against .gemini, .codex, legacy suffixes, and other hosts
     assert.equal(codexAdapter.isOwnPluginDataDir(expectedDir), true);
     assert.equal(codexAdapter.isOwnPluginDataDir(`${expectedDir}${path.sep}`), true);
     assert.equal(codexAdapter.isOwnPluginDataDir(path.join(home, 'github-task-dispatch-codex')), false);
@@ -340,8 +338,8 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
       path.join(home, '.codex'),
       path.join(home, '.codex', 'sessions'),
       path.join(home, '.codex', 'hosts', 'codex'),
-      path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
-      path.join(home, 'github-task-dispatch-opencode'),
+      path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
+      path.join(home, 'github-task-dispatch-deepseek-harness'),
       path.join(home, 'other-plugin'),
     ]) {
       assert.equal(codexAdapter.isOwnPluginDataDir(foreign), false, `Must reject foreign path: ${foreign}`);
@@ -351,7 +349,7 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
     for (const foreignPluginData of [
       path.join(home, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch'),
       path.join(home, '.codex', 'hosts', 'codex'),
-      path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
+      path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
     ]) {
       assert.equal(
         getDataDir({
@@ -421,7 +419,7 @@ test('codexAdapter validates model slugs, isolates dataDir from .gemini/.codex/o
       codexAdapter.isActiveInEnv({ ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:4096', ANTIGRAVITY_CSRF_TOKEN: 'tok' }),
       false
     );
-    assert.equal(codexAdapter.isActiveInEnv({ OPENCODE_SERVER_URL: 'http://127.0.0.1:4096' }), false);
+    assert.equal(codexAdapter.isActiveInEnv({ DSH_WEB_URL: 'http://127.0.0.1:3080' }), false);
 
     // Session detection and the Codex conversation panel entrypoint
     assert.equal(
@@ -911,12 +909,12 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
   try {
     const userCodexCfg = path.join(tmpHome, '.codex', 'config.toml');
     const userCodexDb = path.join(tmpHome, '.codex', 'state_5.sqlite');
-    const userOcCfg = path.join(tmpHome, '.config', 'opencode', 'opencode.json');
+    const userDshPatch = path.join(tmpHome, '.dsh', 'cordis.patch.yml');
     const mockAgyDb = path.join(tmpHome, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch', 'dispatch.db');
     for (const [p, data] of [
       [userCodexCfg, 'model = "gpt-6.3-astra"\n'],
       [userCodexDb, 'keep-codex-db'],
-      [userOcCfg, '{"keep":"oc-config"}'],
+      [userDshPatch, '# keep-dsh-patch\n'],
       [mockAgyDb, 'keep-agy-db'],
     ]) {
       fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -967,10 +965,10 @@ test('adapters/codex manifests are valid and install-local.mjs --host codex inst
     assert.ok((fs.statSync(path.join(tmpInstall, 'bin', 'dispatch.mjs')).mode & 0o111) !== 0);
     assert.ok((fs.statSync(path.join(tmpInstall, 'adapters', 'codex', 'sidecar-ctl.mjs')).mode & 0o111) !== 0);
 
-    // User Codex / OpenCode / Antigravity sentinels untouched
+    // User Codex / DeepSeek Harness / Antigravity sentinels untouched
     assert.equal(fs.readFileSync(userCodexCfg, 'utf8'), 'model = "gpt-6.3-astra"\n');
     assert.equal(fs.readFileSync(userCodexDb, 'utf8'), 'keep-codex-db');
-    assert.equal(fs.readFileSync(userOcCfg, 'utf8'), '{"keep":"oc-config"}');
+    assert.equal(fs.readFileSync(userDshPatch, 'utf8'), '# keep-dsh-patch\n');
     assert.equal(fs.readFileSync(mockAgyDb, 'utf8'), 'keep-agy-db');
 
     // Symlink node_modules for stdio MCP smoke check & installed sidecar-ctl.mjs status check
@@ -1305,7 +1303,7 @@ test('Codex panel health checks stay passive and concurrent explicit starts shar
     extraEnv: { HOME: home, GTD_HOST_ID: hostId, GITHUB_TASK_DISPATCH_GH_BIN: mockGh },
   });
   const lock = path.join(dataDir, 'sidecar.lock');
-  const clients = [startClient('codex'), startClient('codex'), startClient('opencode')];
+  const clients = [startClient('codex'), startClient('codex'), startClient('antigravity')];
   const check = async (client, id, params = {}) => (await client.rpc(id, 'tools/call', {
     name: 'ui_action', arguments: { action: 'ui_check_health', params },
   })).result;
@@ -1337,7 +1335,7 @@ test('Codex panel health checks stay passive and concurrent explicit starts shar
   }
 });
 
-test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle without affecting Antigravity or OpenCode', async () => {
+test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle without affecting Antigravity or DeepSeek Harness', async () => {
   const sidecarCtl = path.join(PROJECT_ROOT, 'adapters', 'codex', 'sidecar-ctl.mjs');
   const installScript = path.join(PROJECT_ROOT, 'scripts', 'install-local.mjs');
   assert.equal(fs.existsSync(sidecarCtl), true, 'Expected adapters/codex/sidecar-ctl.mjs');
@@ -1345,19 +1343,19 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
   const tmpHome = makeTempDir('gtd-cx-life-home-');
   const cxInstall = makeTempDir('gtd-cx-life-install-');
   const cxData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'codex');
-  const ocData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'opencode');
+  const dshData = path.join(tmpHome, '.github-task-dispatch', 'hosts', 'deepseek-harness');
   const agyData = path.join(tmpHome, '.gemini', 'antigravity', 'plugin_data', 'github-task-dispatch');
   const userCodexDir = path.join(tmpHome, '.codex');
   const stubBinDir = makeTempDir('gtd-cx-life-stub-');
   const mockAgyProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
-  const mockOcProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  const mockDshProc = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
   let cxDaemonPid = null;
   try {
-    for (const d of [cxData, ocData, agyData, userCodexDir]) {
+    for (const d of [cxData, dshData, agyData, userCodexDir]) {
       fs.mkdirSync(d, { recursive: true, mode: 0o700 });
     }
     fs.writeFileSync(path.join(agyData, 'dispatch.db'), 'agy-sqlite-sentinel');
-    fs.writeFileSync(path.join(ocData, 'dispatch.db'), 'oc-sqlite-sentinel');
+    fs.writeFileSync(path.join(dshData, 'dispatch.db'), 'dsh-sqlite-sentinel');
     fs.writeFileSync(path.join(userCodexDir, 'config.toml'), 'codex-user-sentinel');
     fs.writeFileSync(
       path.join(agyData, 'sidecar.lock'),
@@ -1365,8 +1363,8 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
       { mode: 0o600 }
     );
     fs.writeFileSync(
-      path.join(ocData, 'sidecar.lock'),
-      JSON.stringify({ pid: mockOcProc.pid, startedAt: Date.now(), dataDir: ocData }),
+      path.join(dshData, 'sidecar.lock'),
+      JSON.stringify({ pid: mockDshProc.pid, startedAt: Date.now(), dataDir: dshData }),
       { mode: 0o600 }
     );
     fs.writeFileSync(path.join(cxData, 'preserve-sentinel.txt'), 'cx-data-keep');
@@ -1407,7 +1405,7 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
     const lockMeta = await waitLock();
     cxDaemonPid = lockMeta.pid;
     assert.notEqual(cxDaemonPid, mockAgyProc.pid);
-    assert.notEqual(cxDaemonPid, mockOcProc.pid);
+    assert.notEqual(cxDaemonPid, mockDshProc.pid);
 
     const statusRunning = execFileSync(process.execPath, [sidecarCtl, 'status', '--data-dir', cxData], {
       cwd: PROJECT_ROOT,
@@ -1444,7 +1442,7 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
     await waitForCondition(() => !isPidAlive(cxDaemonPid), { label: 'Codex sidecar crash' });
     cxDaemonPid = null;
     assert.equal(isPidAlive(mockAgyProc.pid), true);
-    assert.equal(isPidAlive(mockOcProc.pid), true);
+    assert.equal(isPidAlive(mockDshProc.pid), true);
 
     // 7b. Restart Codex daemon, stop cleanly (verifying sidecar.paused isolation), restart, then --uninstall
     execFileSync(process.execPath, [sidecarCtl, 'start', '--data-dir', cxData], {
@@ -1500,9 +1498,9 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
     assert.equal(fs.readFileSync(path.join(cxData, 'preserve-sentinel.txt'), 'utf8'), 'cx-data-keep');
     assert.equal(fs.existsSync(path.join(cxData, 'dispatch.db')), true, 'Codex SQLite DB must be preserved');
     assert.equal(isPidAlive(mockAgyProc.pid), true, 'Antigravity sidecar must stay alive');
-    assert.equal(isPidAlive(mockOcProc.pid), true, 'OpenCode sidecar must stay alive');
+    assert.equal(isPidAlive(mockDshProc.pid), true, 'DeepSeek Harness sidecar must stay alive');
     assert.equal(fs.readFileSync(path.join(agyData, 'dispatch.db'), 'utf8'), 'agy-sqlite-sentinel');
-    assert.equal(fs.readFileSync(path.join(ocData, 'dispatch.db'), 'utf8'), 'oc-sqlite-sentinel');
+    assert.equal(fs.readFileSync(path.join(dshData, 'dispatch.db'), 'utf8'), 'dsh-sqlite-sentinel');
     assert.equal(fs.readFileSync(path.join(userCodexDir, 'config.toml'), 'utf8'), 'codex-user-sentinel');
 
     // Idempotent second uninstall
@@ -1526,7 +1524,7 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage Codex lifecycle w
         }
       }
     }
-    for (const proc of [mockAgyProc, mockOcProc]) {
+    for (const proc of [mockAgyProc, mockDshProc]) {
       try {
         proc.kill('SIGKILL');
       } catch {
@@ -1632,7 +1630,7 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
   const sidecarCtlPath = path.join(PROJECT_ROOT, 'adapters', 'codex', 'sidecar-ctl.mjs');
   assert.equal(fs.existsSync(sidecarCtlPath), true, 'Expected adapters/codex/sidecar-ctl.mjs');
   const sidecarCtlCode = stripComments(fs.readFileSync(sidecarCtlPath, 'utf8'));
-  for (const forbiddenDir of ['.codex', '.gemini', 'hosts/opencode']) {
+  for (const forbiddenDir of ['.codex', '.gemini', 'hosts/deepseek-harness']) {
     assert.equal(sidecarCtlCode.includes(forbiddenDir), false, `sidecar-ctl.mjs must never reference ${forbiddenDir}`);
   }
 

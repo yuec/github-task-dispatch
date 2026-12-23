@@ -482,18 +482,29 @@ test('all built-in host adapters satisfy the unified capability contract', async
   assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.receiptProbe, ['api', 'none']);
   assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.replyRelay, ['bridge-event', 'none']);
   assert.deepEqual(hosts.HOST_CAPABILITY_ENUMS.sessionCleanup, ['archive-and-delete', 'archive-only', 'none']);
+  assert.ok(hosts.HOST_CAPABILITY_ENUMS.uiSurface.includes('external-or-none'));
+  assert.ok(hosts.HOST_CAPABILITY_ENUMS.sidecarControl.includes('external-managed'));
+
+  assert.equal(hosts.opencodeAdapter, undefined);
+  assert.equal(hosts.getHostAdapter('opencode'), null);
+  assert.deepEqual(
+    hosts.listHostAdapters().map((h) => h.id).sort(),
+    ['antigravity', 'codex', 'deepseek-harness']
+  );
+  assert.throws(
+    () => hosts.resolveActiveHostAdapter({ GTD_HOST_ID: 'opencode' }),
+    /(unknown|unsupported|antigravity)/i
+  );
 
   const adapters = [
     hosts.antigravityAdapter,
     hosts.codexAdapter,
     hosts.deepseekHarnessAdapter,
-    hosts.opencodeAdapter,
   ];
   const expected = new Map([
     ['antigravity', { sidecarControl: 'native', receiptProbe: 'none', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: '' }],
     ['codex', { sidecarControl: 'panel-managed', receiptProbe: 'api', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: 'board' }],
     ['deepseek-harness', { sidecarControl: 'panel-managed', receiptProbe: 'none', replyRelay: 'bridge-event', sessionCleanup: 'none', defaultView: '' }],
-    ['opencode', { sidecarControl: 'external-managed', receiptProbe: 'none', replyRelay: 'none', sessionCleanup: 'archive-and-delete', defaultView: '' }],
   ]);
 
   assert.equal(new Set(adapters.map((adapter) => adapter.id)).size, adapters.length);
@@ -904,12 +915,13 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
     // Rejects native-sidecar (antigravity) and unknown host IDs
     assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'antigravity' }), /native-sidecar|cannot be controlled/i);
     assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'unknown-host' }), /unknown host/i);
-    assert.throws(() => ctl.parseSidecarCtlArgs(['--data-dir'], { hostId: 'opencode' }), /Missing value/);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['status'], { hostId: 'opencode' }), /unknown host/i);
+    assert.throws(() => ctl.parseSidecarCtlArgs(['--data-dir'], { hostId: 'codex' }), /Missing value/);
     assert.throws(() => ctl.parseSidecarCtlArgs(['status', '--bogus'], { hostId: 'codex' }), /Unknown argument/);
     assert.throws(() => ctl.parseSidecarCtlArgs(['restart'], { hostId: 'deepseek-harness' }), /Usage:/);
 
     // Resolves default dataDir via each managed-child host adapter, env override, and tilde expansion
-    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+    for (const hostId of ['codex', 'deepseek-harness']) {
       const parsedDefault = ctl.parseSidecarCtlArgs(['status'], {
         hostId,
         env: {},
@@ -933,15 +945,15 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
       assert.equal(parsedCli.dataDir, path.resolve(tmpData));
     }
 
-    // Thin proxy check on all 3 adapter entrypoints
-    for (const hostId of ['codex', 'deepseek-harness', 'opencode']) {
+    // Thin proxy check on managed-child adapter entrypoints
+    for (const hostId of ['codex', 'deepseek-harness']) {
       const wrapperSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'adapters', hostId, 'sidecar-ctl.mjs'), 'utf8');
       assert.match(wrapperSrc, /src\/shared\/hosts\/sidecar-ctl\.mjs/);
       assert.ok(wrapperSrc.split(/\r?\n/).length <= 20, `adapters/${hostId}/sidecar-ctl.mjs should be a thin proxy`);
     }
 
-    // Consistent status schema and paused vs lifecycle.paused isolation across all 3 hosts
-    for (const hostId of ['codex', 'opencode', 'deepseek-harness']) {
+    // Consistent status schema and paused vs lifecycle.paused isolation across managed-child hosts
+    for (const hostId of ['codex', 'deepseek-harness']) {
       const hostDir = path.join(tmpData, hostId);
       fs.mkdirSync(hostDir, { recursive: true });
       launcher.setSidecarLifecyclePaused(hostDir, true);
@@ -1033,7 +1045,7 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
       cwd: PROJECT_ROOT,
       env: {
         ...process.env,
-        GTD_HOST_ID: 'opencode',
+        GTD_HOST_ID: 'codex',
         GITHUB_TASK_DISPATCH_DATA_DIR: pausedDaemonDir,
       },
       encoding: 'utf8',
@@ -1066,7 +1078,7 @@ test('shared sidecar-ctl.mjs unifies start/stop/status, pause marker isolation, 
     assert.throws(
       () =>
         startDaemonProcess({
-          env: { GTD_HOST_ID: 'opencode' },
+          env: { GTD_HOST_ID: 'codex' },
           acquireLockFn: () => fakeLock,
           releaseLockFn: (handle) => releasedHandles.push(handle),
           isPausedFn: () => false,
@@ -1305,7 +1317,7 @@ test('paths.mjs rejects unknown GTD_HOST_ID before mkdirSync, keeps NODE_TEST_CO
   }
 });
 
-test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, protected home, and dynamic /hosts/<otherId> dirs', async () => {
+test('isSafeHostDataDir and 3x3 cross-host matrix isolate default, compat, protected home, and dynamic /hosts/<otherId> dirs', async () => {
   const hosts = await import('../src/shared/hosts/index.mjs');
   const registryMod = await import('../src/shared/hosts/registry.mjs');
 
@@ -1315,7 +1327,6 @@ test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, prote
       hosts.antigravityAdapter,
       hosts.codexAdapter,
       hosts.deepseekHarnessAdapter,
-      hosts.opencodeAdapter,
     ];
 
     const defaultDirs = Object.fromEntries(
@@ -1335,9 +1346,6 @@ test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, prote
       ],
       'deepseek-harness': [
         path.join(home, '.github-task-dispatch', 'hosts', 'deepseek-harness'),
-      ],
-      opencode: [
-        path.join(home, '.github-task-dispatch', 'hosts', 'opencode'),
       ],
     };
 
@@ -1522,12 +1530,15 @@ test('isSafeHostDataDir and 4x4 cross-host matrix isolate default, compat, prote
       );
     }
 
-    // Static guard: all 4 built-in adapters delegate to data-dir-guard.mjs without inline blacklists
+    // Static guard: all 3 built-in adapters delegate to data-dir-guard.mjs without inline blacklists
+    assert.equal(
+      fs.existsSync(path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', 'opencode-adapter.mjs')),
+      false
+    );
     for (const adapterFile of [
       'antigravity-adapter.mjs',
       'codex-adapter.mjs',
       'deepseek-harness-adapter.mjs',
-      'opencode-adapter.mjs',
     ]) {
       const src = fs.readFileSync(
         path.join(PROJECT_ROOT, 'src', 'shared', 'hosts', 'adapters', adapterFile),
@@ -2245,6 +2256,11 @@ test('adapters/antigravity/adapter.json exists, all adapter.json manifests match
     .sort();
   assert.deepEqual(
     manifestDirs,
+    ['antigravity', 'codex', 'deepseek-harness'],
+    'adapters/* directories must match the 3 active HostAdapters 1:1'
+  );
+  assert.deepEqual(
+    manifestDirs,
     registeredAdapters.map((a) => a.id).sort(),
     'adapters/* directories must match registered HostAdapters 1:1'
   );
@@ -2256,7 +2272,7 @@ test('adapters/antigravity/adapter.json exists, all adapter.json manifests match
   }
 
   const installScript = path.join(PROJECT_ROOT, 'scripts', 'install-local.mjs');
-  for (const args of [['--host'], ['--host', 'unknown-host'], ['--host', '../evil']]) {
+  for (const args of [['--host'], ['--host', 'unknown-host'], ['--host', 'opencode'], ['--host', '../evil']]) {
     const tmpTarget = makeTempDir('gtd-install-reject-');
     const sentinel = path.join(tmpTarget, 'sentinel.txt');
     fs.writeFileSync(sentinel, 'keep');

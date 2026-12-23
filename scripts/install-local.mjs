@@ -287,8 +287,8 @@ async function main() {
       }
     }
   } finally {
-    // DeepSeek clears this marker after its native bridge connects. Codex and
-    // OpenCode can resume their existing panel-managed supervisors immediately.
+    // DeepSeek clears this marker after its native bridge connects. Codex can
+    // resume its existing panel-managed supervisor immediately.
     if (managedSidecar && hostId !== 'deepseek-harness') {
       setSidecarLifecyclePaused(dataDir, false);
     }
@@ -296,18 +296,7 @@ async function main() {
 
   console.log(`Installed clean production bundle (${hostId}) -> ${targetRoot}`);
 
-  if (hostId === 'opencode') {
-    const mcpServerPath = path.join(targetRoot, 'src', 'server', 'mcp-server.mjs');
-    const sidecarCtlPath = path.join(targetRoot, 'adapters', 'opencode', 'sidecar-ctl.mjs');
-    console.log('\nNext steps for OpenCode Desktop (global config untouched):');
-    console.log(
-      `  opencode-cli mcp add --global --env GTD_HOST_ID=opencode --env GITHUB_TASK_DISPATCH_DATA_DIR=${dataDir} github-task-dispatch -- node ${mcpServerPath}`
-    );
-    console.log(
-      '  (If opencode-cli is not on PATH on macOS, use /Applications/OpenCode.app/Contents/Resources/opencode-cli)'
-    );
-    console.log(`  node ${sidecarCtlPath} start --data-dir ${dataDir}`);
-  } else if (hostId === 'codex') {
+  if (hostId === 'codex') {
     const sidecarCtlPath = path.join(targetRoot, 'adapters', 'codex', 'sidecar-ctl.mjs');
     if (!native) {
       console.log('Export only. To use standalone MCP without the native plugin, run');

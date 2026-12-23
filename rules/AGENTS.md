@@ -1,6 +1,6 @@
 # GitHub Task Dispatch Agent Rules
 
-These rules are loaded once for the host session. ChatGPT, Codex, Antigravity, DeepSeek Harness and OpenCode use the same message envelopes and completion behavior. Host adapters only change how this file is loaded, how a message reaches the current session, and how completion is observed.
+These rules are loaded once for the host session. ChatGPT, Codex, Antigravity and DeepSeek Harness use the same message envelopes and completion behavior. Host adapters only change how this file is loaded, how a message reaches the current session, and how completion is observed.
 
 ## Standard message envelopes
 
@@ -32,7 +32,7 @@ Every message starting with a `gtd: channel` YAML Frontmatter header (`---\ngtd:
 2. Read the original channel or thread only when prior context is needed. `sub` uniquely determines the single repository and provider; keep all queries strictly inside that repository boundary and pass `--repo <owner/repo>` to `$GTD channel list --repo <owner/repo>`, `status`, `repo list`, `task list`, and `sync`.
 3. When frontmatter `files:` lists attachments, use `channel read-file` and inspect its returned `localPath`. Do not expose credentials or private download links.
 4. Send the final answer back to the same Control thread through the installed `channel send` workflow. Preserve `th` (`--thread`) and never create a new thread.
-5. A host-only reply is incomplete. The same rule applies to ChatGPT, Codex, Antigravity, DeepSeek Harness and OpenCode.
+5. A host-only reply is incomplete. The same rule applies to ChatGPT, Codex, Antigravity and DeepSeek Harness.
 
 ## Shared completion and security
 
