@@ -81,6 +81,8 @@ export async function sendControlChannelMessage(
     threadId = '',
     repo = '',
     issueNumber = null,
+    targetIssueNumber = null,
+    replyToMessageId = '',
     item = null,
     anchorInherited = false,
     anchorOwnerNumber = null,
@@ -134,7 +136,18 @@ export async function sendControlChannelMessage(
   const subRepo = assertSubscriptionRepoMatches(sub, repo);
   const parsedNum = Number(issueNumber);
   const num = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.trunc(parsedNum) : 0;
-  const resolvedRepo = num > 0 ? subRepo : '';
+  const parsedTargetNum = Number(targetIssueNumber);
+  const targetNum =
+    Number.isFinite(parsedTargetNum) && parsedTargetNum > 0 ? Math.trunc(parsedTargetNum) : 0;
+  const cleanReplyToMessageId = String(replyToMessageId || '').trim();
+  const resolvedRepo = num > 0 || targetNum > 0 ? subRepo : '';
+  const targetTag = targetNum > 0 ? `[#${targetNum}]` : '';
+  const outboundText =
+    targetNum > 0 && cleanText
+      ? cleanText.startsWith(targetTag)
+        ? cleanText
+        : `${targetTag} ${cleanText}`
+      : cleanText;
 
   let effectiveThreadId = String(threadId || '').trim();
   let threadFromExistingAnchor = Boolean(threadFromAnchor && effectiveThreadId);
@@ -198,8 +211,10 @@ export async function sendControlChannelMessage(
             anchoredThreadId: effectiveThreadId,
           }
         : {}),
+      ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),
+      ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
       ...(quickReplies.length > 0 ? { quickReplies } : {}),
-      text: cleanText,
+      text: outboundText,
     };
   }
 
@@ -217,7 +232,7 @@ export async function sendControlChannelMessage(
   try {
     sent = await provider.sendMessage(sendCredentials, {
       channelId: targetChannel,
-      text: cleanText,
+      text: outboundText,
       threadId: effectiveThreadId,
       knownUsers,
       files: outgoingFiles,
@@ -241,7 +256,7 @@ export async function sendControlChannelMessage(
       anchorSourceNumber = num;
       sent = await provider.sendMessage(sendCredentials, {
         channelId: targetChannel,
-        text: cleanText,
+        text: outboundText,
         threadId: '',
         knownUsers,
         files: outgoingFiles,
@@ -281,7 +296,7 @@ export async function sendControlChannelMessage(
         botId,
         isBot: !isUiHumanSend,
         direction: isUiHumanSend ? 'inbound' : 'outbound',
-        text: cleanText,
+        text: outboundText,
         attachments: resolvedAttachments,
         createdAtMs: Date.now(),
         raw: {
@@ -289,6 +304,10 @@ export async function sendControlChannelMessage(
           ...(isUiHumanSend ? { pendingEcho: true } : {}),
           ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
+          ...(resolvedRepo ? { repo: resolvedRepo } : {}),
+          ...(num > 0 ? { issueNumber: num } : {}),
+          ...(targetNum > 0 ? { targetIssueNumber: targetNum } : {}),
+          ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
         },
       },
     ]);
@@ -384,6 +403,8 @@ export async function sendControlChannelMessage(
     threadId: resolvedThreadId,
     attachments: resolvedAttachments,
     ...(quickReplies.length > 0 ? { quickReplies } : {}),
+    ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
+    ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),
     ...(num > 0
       ? {
           repo: resolvedRepo,
@@ -410,6 +431,10 @@ export async function relayAssistantChannelReply(
     threadId = '',
     messageId = '',
     text = '',
+    repo = '',
+    issueNumber = null,
+    targetIssueNumber = null,
+    replyToMessageId = '',
     replyKey = '',
     fetchFn,
     sleepFn,
@@ -480,6 +505,10 @@ export async function relayAssistantChannelReply(
     provider: configuredProvider,
     channelId: targetChannel,
     threadId: targetThread,
+    repo: repo || '',
+    issueNumber: issueNumber ?? null,
+    targetIssueNumber: targetIssueNumber ?? null,
+    replyToMessageId: replyToMessageId || '',
     text: cleanText,
     source: 'assistant_relay',
     replyKey,

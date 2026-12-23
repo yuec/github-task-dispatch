@@ -17,6 +17,7 @@ import type {
   ChannelCursorInfo,
   ChannelInboxItem,
   ChannelMessageItem,
+  ChannelReplyTarget,
   ChannelRuntimeStatus,
   ChannelUserItem,
   SlackOAuthStatus,
@@ -158,6 +159,7 @@ export function ChannelMessagesView({
     channelName: string;
     threadId: string;
   } | null>(null);
+  const [replyTarget, setReplyTarget] = React.useState<ChannelReplyTarget | null>(null);
 
   const feedScrollRef = React.useRef<HTMLDivElement | null>(null);
   const wasNearBottomRef = React.useRef<boolean>(true);
@@ -477,6 +479,7 @@ export function ChannelMessagesView({
 
   React.useEffect(() => {
     loadGenRef.current += 1;
+    setReplyTarget(null);
     if (!selectedSub) return;
     prevLastMsgIdRef.current = '';
     setSyncWarning('');
@@ -606,6 +609,22 @@ export function ChannelMessagesView({
       ),
     [effectiveScopeGap]
   );
+
+  const handleSelectReplyTarget = React.useCallback((msg: ChannelMessageItem) => {
+    const cleanText = String(msg.text || '').replace(/\s+/g, ' ').trim();
+    const textPreview = cleanText.length > 48 ? `${cleanText.slice(0, 48)}...` : cleanText;
+    const issueNum =
+      (msg.targetIssueNumber && msg.targetIssueNumber > 0 ? msg.targetIssueNumber : 0) ||
+      (msg.issueNumber && msg.issueNumber > 0 ? msg.issueNumber : 0) ||
+      (msg.linkedTask?.number && msg.linkedTask.number > 0 ? msg.linkedTask.number : 0);
+    setReplyTarget({
+      messageId: msg.message_id,
+      senderName: msg.sender_name || msg.sender_id || 'unknown',
+      textPreview: textPreview || (msg.attachments?.length ? '(附件)' : ''),
+      ...(issueNum > 0 ? { issueNumber: issueNum } : {}),
+      ...(msg.linkedTask?.repo ? { repo: msg.linkedTask.repo } : {}),
+    });
+  }, []);
 
   if (!selectedSub) {
     return (
@@ -992,6 +1011,7 @@ export function ChannelMessagesView({
                       onLoadAttachment={handleLoadAttachment}
                       onPreviewImage={openPreviewImage}
                       onOpenTask={onOpenTask}
+                      onReplyToMessage={handleSelectReplyTarget}
                       onOpenThread={(m) =>
                         setActiveThread({
                           subscriptionId: selectedSub.id,
@@ -1032,6 +1052,8 @@ export function ChannelMessagesView({
             scopeGap={effectiveScopeGap}
             userAuth={selectedUserAuth}
             oauthStatus={channelOAuthStatus}
+            replyTarget={replyTarget}
+            onClearReplyTarget={() => setReplyTarget(null)}
             callUiTool={callUiTool}
             onStateUpdated={onStateUpdated}
             onOpenExternalUrl={onOpenExternalUrl}

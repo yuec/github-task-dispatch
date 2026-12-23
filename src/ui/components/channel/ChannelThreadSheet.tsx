@@ -14,6 +14,7 @@ import type {
   ChannelAttachmentPreview,
   ChannelCursorInfo,
   ChannelMessageItem,
+  ChannelReplyTarget,
   ChannelRuntimeStatus,
   ChannelUserItem,
   SlackOAuthStatus,
@@ -135,9 +136,13 @@ export function ChannelThreadSheet({
     text: '',
     token: 0,
   });
+  const [replyTarget, setReplyTarget] = React.useState<ChannelReplyTarget | null>(null);
+  const [dismissedContextIssue, setDismissedContextIssue] = React.useState(false);
 
   React.useEffect(() => {
     setPrefill({ text: '', token: 0 });
+    setReplyTarget(null);
+    setDismissedContextIssue(false);
   }, [open, subscriptionId, channelId, threadId, taskContext?.number]);
 
   const bottomRef = React.useRef<HTMLDivElement | null>(null);
@@ -284,9 +289,40 @@ export function ChannelThreadSheet({
       : '';
   const isHumanGateContext =
     taskContext?.category === 'approval' || taskContext?.stage === 'stage:human-gate';
+  const activeTargetIssueNumber =
+    !dismissedContextIssue && taskContext?.number && taskContext.number > 0
+      ? taskContext.number
+      : undefined;
+  const quickReplyTargetIssueNumber = replyTarget?.issueNumber || activeTargetIssueNumber;
   const quickReplies = React.useMemo(
-    () => deriveThreadQuickReplies({ messages, taskContext }),
-    [messages, taskContext]
+    () =>
+      deriveThreadQuickReplies({
+        messages,
+        taskContext,
+        targetIssueNumber: quickReplyTargetIssueNumber,
+      }),
+    [messages, taskContext, quickReplyTargetIssueNumber]
+  );
+
+  const handleSelectReplyTarget = React.useCallback(
+    (msg: ChannelMessageItem) => {
+      const cleanText = String(msg.text || '').replace(/\s+/g, ' ').trim();
+      const textPreview = cleanText.length > 48 ? `${cleanText.slice(0, 48)}...` : cleanText;
+      const explicitIssue =
+        (msg.targetIssueNumber && msg.targetIssueNumber > 0 ? msg.targetIssueNumber : 0) ||
+        (msg.issueNumber && msg.issueNumber > 0 ? msg.issueNumber : 0) ||
+        (!taskContext?.number && msg.linkedTask?.number && msg.linkedTask.number > 0
+          ? msg.linkedTask.number
+          : 0);
+      setReplyTarget({
+        messageId: msg.message_id,
+        senderName: msg.sender_name || msg.sender_id || 'unknown',
+        textPreview: textPreview || (msg.attachments?.length ? '(附件)' : ''),
+        ...(explicitIssue > 0 ? { issueNumber: explicitIssue } : {}),
+        ...(msg.linkedTask?.repo ? { repo: msg.linkedTask.repo } : {}),
+      });
+    },
+    [taskContext?.number]
   );
 
   const handleOpenActivityFromThread = onOpenActivity
@@ -535,6 +571,7 @@ export function ChannelThreadSheet({
                   onLoadAttachment={onLoadAttachment}
                   onPreviewImage={onPreviewImage}
                   onOpenTask={onOpenTask}
+                  onReplyToMessage={handleSelectReplyTarget}
                   onOpenChannelSettings={
                     onOpenChannelSettings
                       ? () => onOpenChannelSettings('permissions')
@@ -586,6 +623,10 @@ export function ChannelThreadSheet({
               oauthStatus={oauthStatus}
               prefillText={prefill.text}
               prefillToken={prefill.token}
+              replyTarget={replyTarget}
+              onClearReplyTarget={() => setReplyTarget(null)}
+              targetIssueNumber={activeTargetIssueNumber}
+              onClearTargetIssue={() => setDismissedContextIssue(true)}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
               onOpenExternalUrl={onOpenExternalUrl}

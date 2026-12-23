@@ -25,6 +25,14 @@ function formatAnchoredTaskLine(anchoredTask) {
   return [`task: ${parts.join(' ')}`];
 }
 
+function formatReplyToLine(replyToMessageId, anchoredTask) {
+  const cleanReplyTo = sanitizeHeaderValue(
+    replyToMessageId || anchoredTask?.replyToMessageId || '',
+    { stripPipes: true }
+  );
+  return cleanReplyTo ? [`reply_to: ${cleanReplyTo}`] : [];
+}
+
 function formatAttachmentLines(attachments = []) {
   if (!Array.isArray(attachments) || attachments.length === 0) {
     return [];
@@ -49,6 +57,7 @@ function buildChannelFrontmatter({
   threadId,
   messageId,
   anchoredTask,
+  replyToMessageId = '',
   attachments,
 }) {
   const cleanUnit = sanitizeHeaderValue(unit || 'Control', { stripPipes: true }) || 'Control';
@@ -71,6 +80,7 @@ function buildChannelFrontmatter({
     `sub: ${cleanSub}`,
     chParts.join(' | '),
     ...formatAnchoredTaskLine(anchoredTask),
+    ...formatReplyToLine(replyToMessageId, anchoredTask),
     ...formatAttachmentLines(attachments),
     '---',
   ];
@@ -99,6 +109,8 @@ export function buildControlChannelPrompt({
       threadId: effectiveThread,
       messageId: msg.messageId,
       anchoredTask,
+      replyToMessageId:
+        msg?.raw?.replyToMessageId || msg?.replyToMessageId || anchoredTask?.replyToMessageId || '',
       attachments,
     }),
     bodyText,
@@ -112,6 +124,7 @@ export function buildCoalescedControlChannelPrompt({
   subscription,
   items = [],
   anchoredTask = null,
+  replyToMessageId = '',
 }) {
   if (!Array.isArray(items) || items.length === 0) {
     return '';
@@ -148,6 +161,7 @@ export function buildCoalescedControlChannelPrompt({
     threadId: effectiveThread,
     messageId: last.message_id,
     anchoredTask,
+    replyToMessageId: replyToMessageId || anchoredTask?.replyToMessageId || '',
     attachments: mergedAttachments,
   });
 

@@ -147,6 +147,90 @@ export function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, c
 }
 
 /**
+ * Resolve the target task for an inbound Control channel message.
+ * Priority:
+ * 1. Explicit structured `msg.raw.targetIssueNumber` (strictly bounded to subscription's repo).
+ * 2. Referenced message via `msg.raw.replyToMessageId` carrying structured `targetIssueNumber` or `issueNumber`.
+ * 3. Thread-level fallback `resolveAnchoredTaskForThread`.
+ */
+export function resolveInboundTargetTask(
+  db,
+  { subscription, providerId = '', channelId = '', threadId = '', msg = null, fallbackToThreadAnchor = true } = {}
+) {
+  const cleanSubId = String(subscription?.id || '').trim();
+  const subRepo = normalizeRepoSlug(subscription?.repo || '') || String(subscription?.repo || '').trim();
+  const cleanChannel = String(channelId || msg?.channelId || '').trim();
+  const cleanThread = String(threadId || msg?.threadId || msg?.messageId || '').trim();
+  const raw = msg?.raw && typeof msg.raw === 'object' ? msg.raw : {};
+  const cleanReplyToId = String(raw.replyToMessageId || msg?.replyToMessageId || '').trim();
+
+  const resolveSameRepoTask = (candidateRepo, candidateNum) => {
+    const num = Number(candidateNum);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const normalizedNum = Math.trunc(num);
+    const cleanCandidateRepo =
+      normalizeRepoSlug(candidateRepo || '') || String(candidateRepo || '').trim();
+    if (
+      cleanCandidateRepo &&
+      subRepo &&
+      cleanCandidateRepo.toLowerCase() !== subRepo.toLowerCase()
+    ) {
+      return null;
+    }
+    const targetRepo = subRepo || cleanCandidateRepo;
+    if (!targetRepo) return null;
+    const item =
+      typeof db?.getRepoItem === 'function' ? db.getRepoItem(targetRepo, normalizedNum) : null;
+    return {
+      repo: targetRepo,
+      number: normalizedNum,
+      title: item?.title || '',
+      stage: item?.stage || '',
+      html_url: item?.html_url || '',
+      threadId: cleanThread,
+      ...(cleanReplyToId ? { replyToMessageId: cleanReplyToId } : {}),
+    };
+  };
+
+  const explicitTarget = resolveSameRepoTask(raw.repo, raw.targetIssueNumber);
+  if (explicitTarget) {
+    return explicitTarget;
+  }
+
+  if (cleanReplyToId && cleanSubId && typeof db?.getChannelMessage === 'function') {
+    const parentMsg = db.getChannelMessage({
+      subscriptionId: cleanSubId,
+      provider: providerId,
+      channelId: cleanChannel,
+      messageId: cleanReplyToId,
+    });
+    const parentRaw = parentMsg?.raw && typeof parentMsg.raw === 'object' ? parentMsg.raw : null;
+    if (parentRaw) {
+      const parentTarget = resolveSameRepoTask(
+        parentRaw.repo,
+        parentRaw.targetIssueNumber || parentRaw.issueNumber
+      );
+      if (parentTarget) {
+        return parentTarget;
+      }
+    }
+  }
+
+  if (!fallbackToThreadAnchor) {
+    return null;
+  }
+
+  const anchored = resolveAnchoredTaskForThread(db, {
+    subscriptionId: cleanSubId,
+    providerId,
+    channelId: cleanChannel,
+    threadId: cleanThread,
+  });
+  if (!anchored) return null;
+  return cleanReplyToId ? { ...anchored, replyToMessageId: cleanReplyToId } : anchored;
+}
+
+/**
  * Resolve pending file-upload thread anchors once polled messages arrive with their Slack file IDs.
  */
 export function reconcilePendingThreadAnchors(db, { subscriptionId, providerId, channelId, messages = [] }) {

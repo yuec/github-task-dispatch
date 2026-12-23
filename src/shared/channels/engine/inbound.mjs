@@ -2,7 +2,7 @@ import { executeDispatchTarget } from '../../dispatcher.mjs';
 import { selectDispatchTargets } from '../../pool-scheduler.mjs';
 import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
-import { resolveAnchoredTaskForThread } from './anchoring.mjs';
+import { resolveAnchoredTaskForThread, resolveInboundTargetTask } from './anchoring.mjs';
 import {
   clearAssistantThreadStatus,
   makeAssistantThreadKey,
@@ -262,6 +262,17 @@ export async function dispatchInboundChannelMessage({
     { clearPendingEcho: true }
   );
 
+  const persistedMsg =
+    typeof db.getChannelMessage === 'function'
+      ? db.getChannelMessage({
+          subscriptionId: subscription.id,
+          provider: provider.id,
+          channelId: targetChannel,
+          messageId: msg.messageId,
+        })
+      : null;
+  const effectiveMsg = persistedMsg?.raw ? { ...msg, raw: persistedMsg.raw } : msg;
+
   const advanceCursorSafely = () => {
     if (!updateCursor) return false;
     const cursorRow = db.getChannelCursor(subscription.id, provider.id, targetChannel);
@@ -285,27 +296,28 @@ export async function dispatchInboundChannelMessage({
     return changed;
   };
 
-  const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
-  const anchoredTask = resolveAnchoredTaskForThread(db, {
-    subscriptionId: subscription.id,
+  const effectiveThread = String(effectiveMsg.threadId || effectiveMsg.messageId || '').trim();
+  const anchoredTask = resolveInboundTargetTask(db, {
+    subscription,
     providerId: provider.id,
     channelId: targetChannel,
     threadId: effectiveThread,
+    msg: effectiveMsg,
   });
 
-  const evalRes = evaluateInboundChannelMessage(subscription, account, msg, {
+  const evalRes = evaluateInboundChannelMessage(subscription, account, effectiveMsg, {
     trailingBotCount,
     automatedUserIds,
     automatedBotIds,
     isControlThreadParticipant,
   });
   if (evalRes.blocked) {
-    const blockedEventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${msg.messageId}`;
+    const blockedEventKey = `ch:${provider.id}:${subscription.id}:${targetChannel}:${effectiveMsg.messageId}`;
     const prompt = buildControlChannelPrompt({
       subscription,
       account,
       provider,
-      msg,
+      msg: effectiveMsg,
       anchoredTask,
     });
     const ins = db.enqueueChannelInbox(
@@ -385,7 +397,7 @@ export async function dispatchInboundChannelMessage({
     subscription,
     account,
     provider,
-    msg,
+    msg: effectiveMsg,
     anchoredTask,
   });
 
@@ -595,15 +607,50 @@ export async function drainChannelInbox(
     const claimedRows = group.filter((r) => claimedSet.has(r.id));
     const primaryRow = claimedRows[claimedRows.length - 1];
 
-    const anchoredTask =
-      claimedRows.length > 1
-        ? resolveAnchoredTaskForThread(db, {
-            subscriptionId: sub.id,
-            providerId: provider.id,
-            channelId: first.channel_id,
-            threadId: String(primaryRow.thread_id || primaryRow.message_id || '').trim(),
-          })
-        : null;
+    let anchoredTask = null;
+    let coalescedReplyToId = '';
+    if (claimedRows.length > 1) {
+      for (let i = claimedRows.length - 1; i >= 0; i -= 1) {
+        const row = claimedRows[i];
+        const persisted =
+          typeof db.getChannelMessage === 'function'
+            ? db.getChannelMessage({
+                subscriptionId: sub.id,
+                provider: provider.id,
+                channelId: row.channel_id || first.channel_id,
+                messageId: row.message_id,
+              })
+            : null;
+        if (persisted?.raw?.replyToMessageId && !coalescedReplyToId) {
+          coalescedReplyToId = String(persisted.raw.replyToMessageId).trim();
+        }
+        const candidateTask = resolveInboundTargetTask(db, {
+          subscription: sub,
+          providerId: provider.id,
+          channelId: row.channel_id || first.channel_id,
+          threadId: String(row.thread_id || row.message_id || '').trim(),
+          msg: persisted || {
+            channelId: row.channel_id || first.channel_id,
+            threadId: row.thread_id,
+            messageId: row.message_id,
+            raw: {},
+          },
+          fallbackToThreadAnchor: false,
+        });
+        if (candidateTask) {
+          anchoredTask = candidateTask;
+          break;
+        }
+      }
+      if (!anchoredTask) {
+        anchoredTask = resolveAnchoredTaskForThread(db, {
+          subscriptionId: sub.id,
+          providerId: provider.id,
+          channelId: first.channel_id,
+          threadId: String(primaryRow.thread_id || primaryRow.message_id || '').trim(),
+        });
+      }
+    }
 
     const combinedPrompt =
       claimedRows.length === 1
@@ -613,6 +660,7 @@ export async function drainChannelInbox(
             provider,
             items: claimedRows,
             anchoredTask,
+            replyToMessageId: coalescedReplyToId || anchoredTask?.replyToMessageId || '',
           });
 
     const maxPrevRetry = Math.max(...claimedRows.map((r) => Number(r.retry_count || 0)));

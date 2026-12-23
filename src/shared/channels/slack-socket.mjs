@@ -10,6 +10,7 @@ import {
   buildControlChannelPrompt,
   dispatchInboundChannelMessage,
 } from './channel-engine.mjs';
+import { resolveInboundTargetTask } from './engine/anchoring.mjs';
 import { getChannelSecret } from './secret-store.mjs';
 
 export const SOCKET_RETRY_DELAYS_MS = [1000, 2000, 5000, 10000, 30000, 60000];
@@ -666,34 +667,28 @@ export class ChannelSocketManager {
         const eventKey = `ch:${slackAdapter.id}:${sub.id}:${channelId}:${msg.messageId}`;
         const existingInbox = this.db.getChannelInboxByEventKey?.(eventKey);
         if (existingInbox) {
-          const effectiveThread = String(msg.threadId || msg.messageId || '').trim();
-          const anchor =
-            effectiveThread && typeof this.db.getTaskByChannelThread === 'function'
-              ? this.db.getTaskByChannelThread({
+          const persistedMsg =
+            typeof this.db.getChannelMessage === 'function'
+              ? this.db.getChannelMessage({
                   subscriptionId: sub.id,
                   provider: slackAdapter.id,
                   channelId,
-                  threadId: effectiveThread,
+                  messageId: msg.messageId,
                 })
               : null;
-          const item =
-            anchor && typeof this.db.getRepoItem === 'function'
-              ? this.db.getRepoItem(anchor.repo, anchor.number)
-              : null;
-          const anchoredTask = anchor
-            ? {
-                repo: anchor.repo,
-                number: anchor.number,
-                title: item?.title || '',
-                stage: item?.stage || '',
-                html_url: item?.html_url || '',
-                threadId: anchor.thread_id || effectiveThread,
-              }
-            : null;
+          const effectiveMsg = persistedMsg?.raw ? { ...msg, raw: persistedMsg.raw } : msg;
+          const effectiveThread = String(effectiveMsg.threadId || effectiveMsg.messageId || '').trim();
+          const anchoredTask = resolveInboundTargetTask(this.db, {
+            subscription: sub,
+            providerId: slackAdapter.id,
+            channelId,
+            threadId: effectiveThread,
+            msg: effectiveMsg,
+          });
           const nextPrompt = buildControlChannelPrompt({
             subscription: sub,
             provider: slackAdapter,
-            msg,
+            msg: effectiveMsg,
             anchoredTask,
           });
           const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];

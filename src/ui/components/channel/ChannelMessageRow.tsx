@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   MessageSquare,
+  Reply,
   ShieldAlert,
 } from 'lucide-react';
 import type {
@@ -36,6 +37,7 @@ export interface ChannelMessageRowProps {
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
   onOpenTask?: (repo: string, number: number) => void;
   onOpenThread?: (msg: ChannelMessageItem) => void;
+  onReplyToMessage?: (msg: ChannelMessageItem) => void;
   onOpenChannelSettings?: () => void;
   onOpenActivity?: () => void;
   onBindSubscription?: (subscriptionId: string) => void;
@@ -51,6 +53,7 @@ export function ChannelMessageRow({
   onPreviewImage,
   onOpenTask,
   onOpenThread,
+  onReplyToMessage,
   onOpenChannelSettings,
   onOpenActivity,
   onBindSubscription,
@@ -203,7 +206,36 @@ export function ChannelMessageRow({
               <ArrowUpRight className="h-2.5 w-2.5 shrink-0" />
             </button>
           )}
+          {onReplyToMessage && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  onClick={() => onReplyToMessage(message)}
+                  aria-label="回复此条"
+                  className="ml-auto h-5 w-5 shrink-0 text-muted-foreground hover:text-foreground"
+                >
+                  <Reply className="h-3 w-3" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>回复此条</TooltipContent>
+            </Tooltip>
+          )}
         </div>
+
+        {message.replyTo && (
+          <div className="flex min-w-0 items-center gap-1 rounded border-l-2 border-primary/40 bg-muted/40 px-2 py-0.5 text-[10px] text-muted-foreground">
+            <Reply className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate">
+              回复{' '}
+              {message.replyTo.issueNumber ? `#${message.replyTo.issueNumber} ` : ''}
+              {message.replyTo.senderName}
+              {message.replyTo.textPreview ? `: 「${message.replyTo.textPreview}」` : ''}
+            </span>
+          </div>
+        )}
 
         {message.text && (
           <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground">

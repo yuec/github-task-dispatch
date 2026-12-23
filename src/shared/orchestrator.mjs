@@ -1000,12 +1000,18 @@ async function emitControlDependencyAlert(
   ) {
     const anchorNumber = Number(anchorItem?.number || 0);
     const escDedupKey = `esc:dag:${controlSub.id}:${alertKey}`;
-    const anchor =
+    const resolvedIssueNumber =
       anchorNumber > 0
+        ? anchorNumber
+        : Number(extra?.number) > 0
+          ? Math.trunc(Number(extra.number))
+          : 0;
+    const anchor =
+      resolvedIssueNumber > 0
         ? resolveTaskThreadAnchor(db, {
             item: anchorItem,
             repo,
-            number: anchorNumber,
+            number: resolvedIssueNumber,
             subscriptionId: controlSub.id,
             provider: controlSub.humanChannel.provider,
             channelId: controlSub.humanChannel.channelId,
@@ -1015,7 +1021,7 @@ async function emitControlDependencyAlert(
       dedupKey: escDedupKey,
       subscriptionId: controlSub.id,
       repo,
-      number: anchorNumber,
+      number: resolvedIssueNumber,
       stage: kind,
       eventMarker: alertKey,
       channelId: controlSub.humanChannel.channelId,
@@ -1029,9 +1035,11 @@ async function emitControlDependencyAlert(
           channelId: controlSub.humanChannel.channelId,
           threadId: anchor?.thread_id || '',
           repo,
-          ...(anchorNumber > 0 ? { issueNumber: anchorNumber, item: anchorItem } : {}),
+          ...(resolvedIssueNumber > 0
+            ? { issueNumber: resolvedIssueNumber, ...(anchorItem ? { item: anchorItem } : {}) }
+            : {}),
           anchorInherited: Boolean(anchor?.inherited),
-          anchorOwnerNumber: anchor?.inheritedFromNumber || anchorNumber,
+          anchorOwnerNumber: anchor?.inheritedFromNumber || resolvedIssueNumber,
           threadFromAnchor: Boolean(anchor?.thread_id),
           source: 'escalation_push',
           text: alertText,

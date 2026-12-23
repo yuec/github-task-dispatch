@@ -734,6 +734,8 @@ export async function syncControlProgressCardsForRepo(
             createdAtMs: nowMs,
             raw: {
               source: 'progress_card',
+              repo: itemRepo,
+              issueNumber: num,
               usedFallbackBlocks,
               ...(fallbackReason ? { fallbackReason } : {}),
             },

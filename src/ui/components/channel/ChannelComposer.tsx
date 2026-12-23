@@ -7,6 +7,7 @@ import {
   Hash,
   Paperclip,
   RefreshCw,
+  Reply,
   Send,
   ShieldAlert,
   UserCheck,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   AppState,
+  ChannelReplyTarget,
   ChannelUserItem,
   PendingOutgoingFile,
   SlackOAuthStatus,
@@ -52,6 +54,10 @@ export interface ChannelComposerProps {
   autoFocus?: boolean;
   prefillText?: string;
   prefillToken?: number;
+  replyTarget?: ChannelReplyTarget | null;
+  onClearReplyTarget?: () => void;
+  targetIssueNumber?: number | null;
+  onClearTargetIssue?: () => void;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onSent: (res: any) => void;
   onStateUpdated?: (next: AppState) => void;
@@ -73,6 +79,10 @@ export function ChannelComposer({
   autoFocus = false,
   prefillText = '',
   prefillToken = 0,
+  replyTarget = null,
+  onClearReplyTarget,
+  targetIssueNumber = null,
+  onClearTargetIssue,
   callUiTool,
   onSent,
   onStateUpdated,
@@ -131,6 +141,13 @@ export function ChannelComposer({
       }
     });
   }, [prefillToken, prefillText]);
+
+  React.useEffect(() => {
+    if (!replyTarget?.messageId) return;
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus?.();
+    });
+  }, [replyTarget?.messageId]);
 
   React.useEffect(() => {
     return () => {
@@ -528,11 +545,31 @@ export function ChannelComposer({
         channelId,
         text: cleanText,
       };
+      const resolvedTargetNum =
+        replyTarget?.issueNumber && replyTarget.issueNumber > 0
+          ? replyTarget.issueNumber
+          : targetIssueNumber && targetIssueNumber > 0
+            ? targetIssueNumber
+            : 0;
       if (threadId) {
         payload.threadId = threadId;
+        if (replyTarget?.messageId) {
+          payload.replyToMessageId = replyTarget.messageId;
+        }
+        if (resolvedTargetNum > 0) {
+          payload.targetIssueNumber = resolvedTargetNum;
+        }
       } else if (linkedIssue) {
         payload.repo = linkedIssue.repo || repo;
         payload.issueNumber = linkedIssue.number;
+      } else if (replyTarget || resolvedTargetNum > 0) {
+        if (replyTarget?.messageId) {
+          payload.replyToMessageId = replyTarget.messageId;
+        }
+        if (resolvedTargetNum > 0) {
+          payload.targetIssueNumber = resolvedTargetNum;
+          payload.repo = replyTarget?.repo || repo;
+        }
       }
       if (pendingFiles.length > 0) {
         payload.files = pendingFiles.map((f) => ({ name: f.name, data: f.base64 }));
@@ -576,6 +613,7 @@ export function ChannelComposer({
       setText('');
       setLinkedIssue(null);
       setMentionOpen(false);
+      onClearReplyTarget?.();
       onSent(res);
       if (res?.pending) {
         toast({
@@ -850,6 +888,68 @@ export function ChannelComposer({
           ))}
         </div>
       )}
+
+      {replyTarget ? (
+        <div
+          data-slot="composer-reply-target"
+          className="mb-2 flex min-w-0 items-center justify-between gap-2 rounded-md border border-primary/25 bg-primary/8 px-2 py-1 text-[11px] text-foreground"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <Reply className="h-3 w-3 shrink-0 text-primary" />
+            <span className="min-w-0 truncate">
+              {(() => {
+                const quoteIssueNum =
+                  replyTarget.issueNumber && replyTarget.issueNumber > 0
+                    ? replyTarget.issueNumber
+                    : targetIssueNumber && targetIssueNumber > 0
+                      ? targetIssueNumber
+                      : 0;
+                const preview = replyTarget.textPreview || '(附件)';
+                return quoteIssueNum > 0
+                  ? `回复 #${quoteIssueNum}: 「${preview}」`
+                  : `回复 ${replyTarget.senderName}: 「${preview}」`;
+              })()}
+            </span>
+          </div>
+          {onClearReplyTarget && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              onClick={onClearReplyTarget}
+              className="h-4 w-4 shrink-0 text-muted-foreground hover:text-foreground"
+              aria-label="取消引用回复"
+            >
+              <X className="h-3 w-3" />
+            </Button>
+          )}
+        </div>
+      ) : targetIssueNumber && targetIssueNumber > 0 ? (
+        <div
+          data-slot="composer-target-issue"
+          className="mb-2 flex min-w-0 items-center gap-1.5"
+        >
+          <Badge
+            variant="outline"
+            className="max-w-full min-w-0 gap-1 border-primary/30 bg-primary/8 text-[11px] text-primary"
+          >
+            <Hash className="h-3 w-3 shrink-0" />
+            <span className="min-w-0 truncate">针对 #{targetIssueNumber} 回复</span>
+            {onClearTargetIssue && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                onClick={onClearTargetIssue}
+                className="ml-0.5 h-3.5 w-3.5 shrink-0 text-primary hover:bg-primary/15 hover:text-primary"
+                aria-label="取消目标任务"
+              >
+                <X className="h-2.5 w-2.5" />
+              </Button>
+            )}
+          </Badge>
+        </div>
+      ) : null}
 
       {!threadId && linkedIssue && (
         <div className="mb-2 flex min-w-0 items-center gap-1.5">

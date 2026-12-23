@@ -489,6 +489,21 @@ export interface ChannelLinkedTaskMeta {
   state: string;
 }
 
+export interface ChannelReplyTarget {
+  messageId: string;
+  senderName: string;
+  textPreview: string;
+  issueNumber?: number;
+  repo?: string;
+}
+
+export interface ChannelMessageReplyTo {
+  messageId: string;
+  senderName: string;
+  textPreview: string;
+  issueNumber?: number;
+}
+
 export interface ChannelMessageItem {
   subscription_id: string;
   provider: string;
@@ -513,9 +528,17 @@ export interface ChannelMessageItem {
   attachments: ChannelAttachmentItem[];
   quickReplies?: string[];
   source?: string;
+  issueNumber?: number;
+  targetIssueNumber?: number;
+  replyToMessageId?: string;
+  replyTo?: ChannelMessageReplyTo | null;
   raw?: {
     source?: string;
     quickReplies?: string[];
+    issueNumber?: number;
+    targetIssueNumber?: number;
+    replyToMessageId?: string;
+    repo?: string;
   };
 }
 
