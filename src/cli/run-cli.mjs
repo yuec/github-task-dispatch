@@ -25,6 +25,9 @@ import {
 } from '../shared/github-accounts.mjs';
 import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
+import { COMMAND_HELP } from './help.mjs';
+import { runFactorySyncPlaybooks } from './playbook-sync.mjs';
+import { runTaskSyncSpec } from './spec-sync.mjs';
 import {
   detectHostConversationFromEnv,
   ensureSubscriptionLabelsSynced,
@@ -141,6 +144,7 @@ export const CLI_COMMANDS = Object.freeze([
   'factory preset',
   'factory init',
   'factory sync-labels',
+  'factory sync-playbooks',
   'factory label-workflow-template',
   'role upsert',
   'role remove',
@@ -148,6 +152,7 @@ export const CLI_COMMANDS = Object.freeze([
   'task read',
   'task trigger',
   'task reply',
+  'task sync-spec',
   'task release-slot',
   'channel list',
   'channel read',
@@ -195,12 +200,14 @@ const BOOLEAN_FLAGS = new Set([
   'reset-rework',
   'decision',
   'approval',
+  'apply',
   'help',
 ]);
 
 const REPEATABLE_FLAGS = new Set([
   'file',
   'files',
+  'attach',
   'option',
   'issues',
   'issue-numbers',
@@ -211,108 +218,6 @@ const REPEATABLE_FLAGS = new Set([
   'exclude-labels',
   'assignees',
 ]);
-
-const COMMAND_HELP = {
-  root: [
-    'GitHub Task Dispatch CLI',
-    '',
-    'Usage:',
-    '  dispatch <command> [subcommand] [flags]',
-    '',
-    'Commands:',
-    '  status [--repo <owner/repo>]                 Check Sidecar, gh auth, occupancies, and channel runtime',
-    '  sync [--repo <owner/repo>] [--force-full]    Pull GitHub issues/PRs and evaluate dispatch rules',
-    '  config update [flags]                        Update dispatchEnabled, polling intervals, and default models',
-    '  window identify [--conversation <id>]        Register current chat window (auto-reads host env)',
-    '  window bind --sub <id> [--member <m>]        Bind window or switch role to --mode ephemeral',
-    '  sessions cleanup [--repo <r>] [flags]        Archive or delete finished ephemeral sessions',
-    '  repo list [--repo <owner/repo>]              List configured repositories and subscriptions',
-    '  repo connect --repo <owner/repo>             Smart-connect repo and auto-import factory/config.json',
-    '  repo add --repo <owner/repo>                 Add or update repository entry (alias of repo upsert)',
-    '  repo upsert --repo <owner/repo>              Add or update repository entry',
-    '  repo remove --repo <owner/repo|id>           Remove repository and cached data',
-    '  factory import [--local-path <dir>]          Import Factory v3 roles and sync missing labels',
-    '  factory preset --repo <r> --preset <p>       Apply zero-invasion preset (simple | factory-v3)',
-    '  factory init --repo <owner/repo>             Idempotently sync 23 labels and local factory/ scaffold',
-    '  factory sync-labels --repo <r> [flags]       Create missing workflow/role labels (additive only)',
-    '  factory label-workflow-template [--path <p>] Render optional GitHub Actions label-sync workflow YAML',
-    '  role upsert --json <json> | [flags]          Create or update a role/worker pool subscription',
-    '  role remove --sub <subscriptionId>           Delete a role subscription by ID',
-    '  task list [--repo <r>] [--stage <s>]         Query cached issues and PRs sorted by priority',
-    '  task read --repo <r> --number <n>            Read full issue/PR body, signals, and timeline',
-    '  task trigger --repo <r> --number <n>         Manually trigger or --dry-run task dispatch',
-    '  task reply --repo <r> --number <n> --body    Post issue/PR comment (supports --dry-run)',
-    '  task release-slot [flags]                    Release local Worker occupancy slots (or --reset-rework)',
-    '  channel list [--repo <owner/repo>]           List registered channel providers, accounts, and bindings',
-    '  channel read --sub <id> [flags]              Read channel or thread messages',
-    '  channel send --sub <id> [flags]              Send message, thread reply, decision card, or --file attachments',
-    '  channel anchor --sub <id> [flags]            Batch-anchor issues to an existing channel thread',
-    '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
-    '  github account list|discover|add|verify|remove  Manage scoped GitHub identities (gh-cli | token)',
-    '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
-    '',
-    'Run "dispatch <command> --help" for command details.',
-  ].join('\n'),
-  'config': [
-    'config commands:',
-    '  config update --dispatch-enabled <true|false> --strict-priority-barrier <true|false> --poll-interval <sec> --channel-poll-interval <sec> --default-model <m> --fallback-models <a,b> --notify-desktop <true|false> --occupancy-ttl <min> --ephemeral-session-cleanup <archive|keep|delete>',
-  ].join('\n'),
-  'window': [
-    'window commands:',
-    '  window identify [--conversation <id>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
-    '  window bind --sub <subscriptionId> [--member <memberId>] [--conversation <id>] [--mode bound|ephemeral] [--model <m>] [--fallback-models <a,b>] [--nonce <token>] [--workspace <path>] [--host <adapter>]',
-  ].join('\n'),
-  'sessions': [
-    'sessions commands:',
-    '  sessions cleanup [--repo <owner/repo>] [--mode archive|delete] [--dry-run] [--host <adapter>]',
-  ].join('\n'),
-  'repo': [
-    'repo commands:',
-    '  repo list [--repo <owner/repo>] [--workspace <path>]',
-    '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
-    '  repo add --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
-    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
-    '  repo remove --repo <owner/repo|id>',
-  ].join('\n'),
-  'factory': [
-    'factory commands:',
-    '  factory import [--local-path <dir>] [--repo <owner/repo>] [--no-sync-labels] [--dry-run]',
-    '  factory preset --repo <owner/repo> --preset <simple|factory-v3> [--replace-existing]',
-    '  factory init --repo <owner/repo> [--local-path <dir>] [--no-sync-labels] [--no-write-scaffold] [--overwrite] [--no-apply-subscriptions] [--replace-existing] [--dry-run]',
-    '  factory sync-labels --repo <owner/repo> [--labels <a,b>] [--include-standard] [--dry-run]',
-    '  factory label-workflow-template [--path <factory/config.json>]',
-  ].join('\n'),
-  'role': [
-    'role commands:',
-    '  role upsert (--json <json> | --stdin) [--repo <owner/repo> --unit <name> --member <id> --github-account <id> | --clear-github-account --assignees <a,b> --unassigned-only ...] [--no-sync-labels]',
-    '  role remove --sub <subscriptionId>',
-  ].join('\n'),
-  'task': [
-    'task commands:',
-    '  task list [--repo <r>] [--stage <s>] [--priority P0..P3] [--state open|closed] [--kind issue|pr] [--assignee <login>] [--query <q>] [--limit <n>]',
-    '  task read --repo <owner/repo> --number <n> [--refresh]',
-    '  task trigger --repo <owner/repo> --number <n> [--sub <id>] [--slot <s>] [--dry-run] [--no-force]',
-    '  task reply --repo <owner/repo> --number <n> (--body <text> | --body-file <path> | --stdin) [--sub <id>] [--member <m>] [--account <id>] [--dry-run]',
-    '  task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>] [--reset-rework]',
-  ].join('\n'),
-  'channel': [
-    'channel commands:',
-    '  channel list [--repo <owner/repo>]',
-    '  channel read --sub <subscriptionId> [--channel <id>] [--thread <ts>] [--limit <n>] [--no-refresh]',
-    '  channel send --sub <subscriptionId> [--text <msg> | --text-file <path> | --stdin] [--file <absPath>...] [--option <text>...] [--decision | --approval] [--channel <id>] [--thread <ts>] [--repo <r>] [--issue <n>] [--issues <n1,n2,...>] [--dry-run]',
-    '  channel anchor --sub <subscriptionId> [--channel <id>] --thread <ts> [--repo <owner/repo>] --issues <n1,n2,...> [--dry-run]',
-    '  channel read-file --sub <subscriptionId> --file-id <id> [--channel <id>] [--message <ts>] [--refresh] [--no-include-base64]',
-  ].join('\n'),
-  'github': [
-    'github commands:',
-    '  github account list',
-    '  github account discover [--host <hostname>]',
-    '  github account add [--id <id>] [--label <label>] [--source gh-cli|token] [--host <hostname>] [--login <user>] [--token-stdin]',
-    '  github account verify (--id <id> | --all)',
-    '  github account remove --id <id> [--unbind]',
-    '  github exec --account <id> -- <gh|git> <args...>',
-  ].join('\n'),
-};
 
 function tryParseBoolLiteral(val) {
   if (val === undefined || val === null) return undefined;
@@ -815,6 +720,18 @@ export async function runCli(
       break;
     }
 
+    case 'factory sync-playbooks': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      data = await runFactorySyncPlaybooks(db, cfg, {
+        repo,
+        localPath: getStrFlag(flags, 'local-path', 'path') || '',
+        apply: Boolean(flags.apply),
+        dryRun: Boolean(flags['dry-run']),
+        hostPaths: [cwd],
+      });
+      break;
+    }
+
     case 'factory label-workflow-template': {
       data = opFactoryLabelWorkflowTemplate({
         factoryConfigPath: getStrFlag(flags, 'path', 'factory-config') || 'factory/config.json',
@@ -1065,6 +982,32 @@ export async function runCli(
         subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
         memberId: getStrFlag(flags, 'member', 'member-id') || '',
         accountId: getStrFlag(flags, 'account', 'gh-account') || '',
+        cfg,
+        configPath: targetConfigPath,
+        secretsPath,
+        ...(execFn ? { execFn } : {}),
+      });
+      break;
+    }
+
+    case 'task sync-spec': {
+      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const number = getNumFlag(flags, 'number') ?? (extraPos[1] ? Number(extraPos[1]) : undefined);
+      const bodyFile = getStrFlag(flags, 'body-file') || '';
+      const body = !bodyFile && flags.stdin ? readStdinText(stdinText) : getStrFlag(flags, 'body') || '';
+      const attach = Array.isArray(flags.attach) ? flags.attach.map(String) : [];
+      data = await runTaskSyncSpec(db, {
+        repo,
+        number,
+        bodyFile,
+        body,
+        attach,
+        reason: getStrFlag(flags, 'reason') || '',
+        dryRun: Boolean(flags['dry-run']),
+        subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
+        memberId: getStrFlag(flags, 'member', 'member-id') || '',
+        accountId: getStrFlag(flags, 'account', 'gh-account') || '',
+        cwd,
         cfg,
         configPath: targetConfigPath,
         secretsPath,

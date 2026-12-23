@@ -494,11 +494,13 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
 
     const removeRepoRes = JSON.parse(runBin(['repo', 'remove', '--repo', 'acme/cli-repo'], { dataDir }));
     assert.equal(removeRepoRes.removed, true);
-    assert.equal(CLI_COMMANDS.length, 34);
+    assert.equal(CLI_COMMANDS.length, 36);
     assert.equal(CLI_COMMANDS.includes('sessions cleanup'), true);
     assert.equal(CLI_COMMANDS.includes('channel anchor'), true);
     assert.equal(CLI_COMMANDS.includes('factory sync-labels'), true);
+    assert.equal(CLI_COMMANDS.includes('factory sync-playbooks'), true);
     assert.equal(CLI_COMMANDS.includes('factory label-workflow-template'), true);
+    assert.equal(CLI_COMMANDS.includes('task sync-spec'), true);
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
