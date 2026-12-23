@@ -10,6 +10,7 @@ export interface TodoDetailNavProps {
   currentTodoId: string;
   onBackToList: () => void;
   onSelectTodo: (todo: BossTodoItem) => void;
+  variant?: 'default' | 'inline';
   className?: string;
 }
 
@@ -22,8 +23,10 @@ export function TodoDetailNav({
   currentTodoId,
   onBackToList,
   onSelectTodo,
+  variant = 'default',
   className,
 }: TodoDetailNavProps) {
+  const isInline = variant === 'inline';
   const total = todos.length;
   const currentIndex = todos.findIndex((t) => t.id === currentTodoId);
   const isDismissed = currentIndex === -1;
@@ -61,53 +64,90 @@ export function TodoDetailNav({
     </Button>
   );
 
+  const backButton = isInline ? (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          className="h-6 w-6 shrink-0 text-muted-foreground hover:text-foreground"
+          onClick={onBackToList}
+          aria-label="返回待办列表"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>返回待办列表</TooltipContent>
+    </Tooltip>
+  ) : (
+    <Button
+      type="button"
+      size="xs"
+      variant="ghost"
+      className="h-6 shrink-0 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+      onClick={onBackToList}
+      aria-label="返回待办列表"
+    >
+      <ArrowLeft className="h-3 w-3" />
+      <span>待办列表</span>
+    </Button>
+  );
+
   return (
     <div
       data-slot="todo-detail-nav"
+      data-variant={variant}
       className={cn(
-        'flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-[11px]',
+        isInline
+          ? 'flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 text-[11px]'
+          : 'flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-border/60 bg-muted/20 px-4 py-1.5 text-[11px]',
         className
       )}
     >
-      <Button
-        type="button"
-        size="xs"
-        variant="ghost"
-        className="h-6 shrink-0 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
-        onClick={onBackToList}
-      >
-        <ArrowLeft className="h-3 w-3" />
-        <span>待办列表</span>
-      </Button>
+      {backButton}
 
       {isDismissed ? (
         dismissedNextTodo ? (
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-nowrap items-center gap-1">
             <span className="truncate text-[11px] text-muted-foreground">
               已处理 | 剩余 {total} 项
             </span>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  className="h-6 shrink-0 gap-0.5 px-1.5 text-[11px]"
-                  onClick={() => onSelectTodo(dismissedNextTodo)}
-                  aria-label="下一条待办"
-                >
-                  <span>下一条</span>
-                  <ChevronRight className="h-3 w-3" />
-                </Button>
+                {isInline ? (
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="outline"
+                    className="h-6 w-6 shrink-0"
+                    onClick={() => onSelectTodo(dismissedNextTodo)}
+                    aria-label="下一条待办"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 shrink-0 gap-0.5 px-1.5 text-[11px]"
+                    onClick={() => onSelectTodo(dismissedNextTodo)}
+                    aria-label="下一条待办"
+                  >
+                    <span>下一条</span>
+                    <ChevronRight className="h-3 w-3" />
+                  </Button>
+                )}
               </TooltipTrigger>
               <TooltipContent>{`下一条: ${formatTodoPreview(dismissedNextTodo)}`}</TooltipContent>
             </Tooltip>
           </div>
         ) : (
-          <span className="text-[11px] text-muted-foreground">已全部处理</span>
+          <span className="truncate text-[11px] text-muted-foreground">已全部处理</span>
         )
       ) : total >= 2 ? (
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1">
           {prevTodo ? (
             <Tooltip>
               <TooltipTrigger asChild>{prevButton}</TooltipTrigger>

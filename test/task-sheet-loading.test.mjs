@@ -344,6 +344,21 @@ test('useTaskInspector + TaskSheet: uncached skeleton, cached timeline loading, 
   assert.equal(inspectorApi.taskRefreshing, false);
   assert.equal(inspectorApi.isTaskPlaceholder, false);
   assert.equal(inspectorApi.hasLoadedTaskDetails, true);
+  assert.equal(
+    mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭').length,
+    1,
+    'TaskSheet must render exactly 1 close button'
+  );
+  assert.equal(
+    mounted.findAll((el) => el.props?.['data-slot'] === 'todo-detail-nav').length,
+    0,
+    'Non-todo TaskSheet must not render TodoDetailNav'
+  );
+  assert.equal(
+    mounted.findAll((el) => el.tag === 'a' && el.props?.['aria-label'] === '在 GitHub 打开').length,
+    1,
+    'TaskSheet must expose GitHub external link icon with aria-label'
+  );
   const loadedText101 = mounted.textOf();
   assert.ok(loadedText101.includes('Uncached Issue 101'));
   assert.ok(loadedText101.includes('Full body from server 101'));

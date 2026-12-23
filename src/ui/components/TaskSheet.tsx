@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import type {
   DispatchLogItem,
@@ -220,109 +221,143 @@ export function TaskSheet({
     }
   };
 
+  const titleAndDescription = taskLoading ? (
+    <>
+      <SheetTitle asChild className="flex min-w-0 items-center gap-1.5 leading-snug">
+        <div>
+          <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
+          <Skeleton className="h-4 w-48 max-w-full" />
+        </div>
+      </SheetTitle>
+      <SheetDescription asChild>
+        <div className="pt-0.5">
+          <Skeleton className="h-3.5 w-56 max-w-full" />
+        </div>
+      </SheetDescription>
+    </>
+  ) : (
+    <>
+      <SheetTitle className="flex min-w-0 items-start gap-1.5 leading-snug">
+        <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
+        {isUnloadedPlaceholder ? (
+          <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
+            {effectiveError ? '加载任务详情失败' : '正在准备任务详情...'}
+          </span>
+        ) : (
+          <span className="min-w-0 [overflow-wrap:anywhere]">{task?.title}</span>
+        )}
+      </SheetTitle>
+      <SheetDescription>
+        {isUnloadedPlaceholder ? (
+          task?.repo
+        ) : (
+          <>
+            {task?.repo} | {phase} | {task?.priority || '未分级'}
+            {effectiveIdentity?.login ? ` | @${effectiveIdentity.login}` : ''}
+          </>
+        )}
+      </SheetDescription>
+    </>
+  );
+
+  const actionButtons = task ? (
+    <div className="flex shrink-0 flex-nowrap items-center gap-1">
+      {anchoredThread && onOpenSlackThread && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="h-7 w-7"
+              onClick={() => onOpenSlackThread(anchoredThread)}
+              aria-label="查看 Slack 讨论"
+            >
+              <MessageSquare className="h-3.5 w-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>查看 Slack 讨论</TooltipContent>
+        </Tooltip>
+      )}
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            disabled={busy || isLoadingOrRefreshing}
+            onClick={handleRefresh}
+            aria-label="刷新任务详情"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isLoadingOrRefreshing ? 'animate-spin' : ''}`}
+            />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>刷新任务详情</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button variant="ghost" size="icon" className="h-7 w-7" asChild>
+            <a
+              href={task.html_url}
+              target="_blank"
+              rel="noreferrer"
+              onClick={(e) => {
+                if (!onOpenExternalUrl || !task.html_url) return;
+                e.preventDefault();
+                void onOpenExternalUrl(task.html_url);
+              }}
+              aria-label="在 GitHub 打开"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>在 GitHub 打开</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-muted-foreground hover:text-foreground"
+            onClick={onClose}
+            aria-label="关闭"
+          >
+            <X className="h-3.5 w-3.5" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>关闭</TooltipContent>
+      </Tooltip>
+    </div>
+  ) : null;
+
   return (
     <>
       <Sheet open={Boolean(task)} onOpenChange={(open) => !open && onClose()}>
-        <SheetContent className="max-w-xl">
-          {task && todoNav && <TodoDetailNav {...todoNav} className="pr-11" />}
-          <SheetHeader>
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 flex-1 space-y-1">
-                {taskLoading ? (
-                  <>
-                    <SheetTitle asChild className="flex min-w-0 items-center gap-1.5 leading-snug">
-                      <div>
-                        <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
-                        <Skeleton className="h-4 w-48 max-w-full" />
-                      </div>
-                    </SheetTitle>
-                    <SheetDescription asChild>
-                      <div className="pt-0.5">
-                        <Skeleton className="h-3.5 w-56 max-w-full" />
-                      </div>
-                    </SheetDescription>
-                  </>
-                ) : (
-                  <>
-                    <SheetTitle className="flex min-w-0 items-start gap-1.5 leading-snug">
-                      <span className="shrink-0 font-mono text-muted-foreground">#{task?.number}</span>
-                      {isUnloadedPlaceholder ? (
-                        <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
-                          {effectiveError ? '加载任务详情失败' : '正在准备任务详情...'}
-                        </span>
-                      ) : (
-                        <span className="min-w-0 [overflow-wrap:anywhere]">{task?.title}</span>
-                      )}
-                    </SheetTitle>
-                    <SheetDescription>
-                      {isUnloadedPlaceholder ? (
-                        task?.repo
-                      ) : (
-                        <>
-                          {task?.repo} | {phase} | {task?.priority || '未分级'}
-                          {effectiveIdentity?.login ? ` | @${effectiveIdentity.login}` : ''}
-                        </>
-                      )}
-                    </SheetDescription>
-                  </>
-                )}
+        <SheetContent className="max-w-xl" hideClose>
+          {task && todoNav ? (
+            <SheetHeader className="space-y-1.5 px-4 py-2 pr-4">
+              <div className="flex flex-nowrap items-center justify-between gap-2">
+                <TodoDetailNav {...todoNav} variant="inline" />
+                {actionButtons}
               </div>
-
-              {task && (
-                <div className="flex shrink-0 items-center gap-1">
-                  {anchoredThread && onOpenSlackThread && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => onOpenSlackThread(anchoredThread)}
-                    >
-                      <MessageSquare className="h-3 w-3" />
-                      <span>Slack 讨论</span>
-                    </Button>
-                  )}
-
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        disabled={busy || isLoadingOrRefreshing}
-                        onClick={handleRefresh}
-                        aria-label="刷新任务详情"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${isLoadingOrRefreshing ? 'animate-spin' : ''}`}
-                        />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>刷新任务详情</TooltipContent>
-                  </Tooltip>
-
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button variant="ghost" size="icon" asChild>
-                        <a
-                          href={task.html_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          onClick={(e) => {
-                            if (!onOpenExternalUrl || !task.html_url) return;
-                            e.preventDefault();
-                            void onOpenExternalUrl(task.html_url);
-                          }}
-                          aria-label="在 GitHub 打开"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                        </a>
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent>在 GitHub 打开</TooltipContent>
-                  </Tooltip>
-                </div>
-              )}
-            </div>
-          </SheetHeader>
+              <div className="min-w-0 space-y-1">{titleAndDescription}</div>
+            </SheetHeader>
+          ) : (
+            <SheetHeader className="px-4 py-2.5 pr-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">{titleAndDescription}</div>
+                {actionButtons}
+              </div>
+            </SheetHeader>
+          )}
 
           {task && (
             <>

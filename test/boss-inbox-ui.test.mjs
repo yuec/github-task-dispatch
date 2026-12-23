@@ -1558,7 +1558,12 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       const threadText = mounted.textOf();
       assert.ok(threadText.includes('Task #118 needs human approval before merge.'), 'Should show thread context messages');
       assert.ok(threadText.includes('需人工审批'), 'Should show task context status bar');
-      assert.ok(threadText.includes('查看详情'), 'Should show 查看详情 button in task context bar');
+      assert.equal(threadText.includes('在 Slack 打开'), false, 'Should NOT render bulky 在 Slack 打开 text button');
+      const detailBtn118 = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #118 详情'
+      );
+      assert.equal(detailBtn118.length, 1, 'Should render exactly 1 task detail entry button');
+      assert.equal(mounted.textOf(detailBtn118[0]).trim(), '查看', 'Context bar button text should be 查看');
 
       // Click quick reply chip '按当前建议推进' -> fills textarea ONLY, does NOT send
       const approveChip = mounted.findAll(
@@ -1586,14 +1591,14 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       );
       assert.equal(sendMessageCalls.length, 0, 'Quick reply chip must never auto-send');
 
-      // Click 查看详情 inside ChannelThreadSheet -> closes thread sheet and opens TaskSheet for #118
+      // Click 查看 inside ChannelThreadSheet -> closes thread sheet and opens TaskSheet for #118
       const detailBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '查看详情'
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #118 详情'
       )[0];
       assert.ok(detailBtn);
       mounted.clickElement(detailBtn);
       await mounted.settle(20);
-      assert.ok(readTaskCalls.some((c) => c.number === 118), '查看详情 must open TaskSheet for #118');
+      assert.ok(readTaskCalls.some((c) => c.number === 118), '查看 must open TaskSheet for #118');
 
       // Close TaskSheet
       const closeBtns = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭');
@@ -2768,8 +2773,7 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       const contextBar302 = mounted.findAll(
         (el) =>
           el.tag === 'div' &&
-          String(el.props?.className || '').includes('bg-muted/30') &&
-          mounted.textOf(el).includes('查看详情'),
+          el.props?.['data-slot'] === 'thread-task-context',
         threadSheet302
       )[0];
       assert.ok(contextBar302, 'Context bar should render');
@@ -2777,23 +2781,33 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       assert.ok(mounted.textOf(contextBar302).includes('Task B blocked on shared thread'), 'Context bar must show #302 title');
       assert.equal(mounted.textOf(contextBar302).includes('Task A approval on shared thread'), false, 'Context bar must not leak #301 title');
 
-      const headerJump302 = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#302',
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#302', threadSheet302).length,
+        0,
+        'Duplicate top-right header #302 button must be removed'
+      );
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#301', threadSheet302).length,
+        0,
+        'Duplicate top-right header #301 button must be removed'
+      );
+      const jump302Btns = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #302 详情',
         threadSheet302
-      )[0];
-      const headerJump301Wrong = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#301',
-        threadSheet302
-      )[0];
-      assert.ok(headerJump302, 'Top-right header #N button must display #302 from taskContext');
-      assert.equal(headerJump301Wrong, undefined, 'Top-right header #N button must NOT display #301 from first linkedTask');
+      );
+      assert.equal(jump302Btns.length, 1, 'ChannelThreadSheet must have exactly 1 task detail entry for #302');
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #301 详情', threadSheet302).length,
+        0,
+        'Must not expose #301 detail entry when #302 taskContext is active'
+      );
 
-      mounted.clickElement(headerJump302);
+      mounted.clickElement(jump302Btns[0]);
       await mounted.settle(20);
-      assert.equal(readTaskCalls.at(-1)?.number, 302, 'Clicking header #302 button must open Task #302');
+      assert.equal(readTaskCalls.at(-1)?.number, 302, 'Clicking context bar 查看 must open Task #302');
       closeAllSheets();
 
-      // 4. Open #301 on the same shared thread -> header #N button AND context bar show #301
+      // 4. Open #301 on the same shared thread -> context bar shows #301
       openInbox();
       const row301Again = mounted.findAll(
         (el) => el.props?.role === 'button' && mounted.textOf(el).includes('Task A approval on shared thread')
@@ -2806,14 +2820,14 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       )[0];
       assert.ok(threadSheet301);
       assert.ok(mounted.textOf(threadSheet301).includes('Task A approval on shared thread'));
-      const headerJump301 = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '#301',
+      const jump301 = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #301 详情',
         threadSheet301
       )[0];
-      assert.ok(headerJump301, 'Top-right header #N button must display #301 when #301 is selected');
-      mounted.clickElement(headerJump301);
+      assert.ok(jump301, 'Context bar must display #301 detail entry when #301 is selected');
+      mounted.clickElement(jump301);
       await mounted.settle(20);
-      assert.equal(readTaskCalls.at(-1)?.number, 301, 'Clicking header #301 button must open Task #301');
+      assert.equal(readTaskCalls.at(-1)?.number, 301, 'Clicking context bar #301 entry must open Task #301');
       closeAllSheets();
 
       // 5. Alternate between distinct threads (#303 -> #302 -> #303) to verify useMessageHistory & taskContext isolation
@@ -2832,7 +2846,7 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       assert.ok(textSheet303First.includes('Isolated thread message for #303 only.'));
       assert.equal(textSheet303First.includes('Shared thread root anchored to #301 and #302.'), false);
       assert.ok(
-        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#303', sheet303First)[0]
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #303 详情', sheet303First)[0]
       );
       closeAllSheets();
 
@@ -2851,7 +2865,7 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       assert.ok(textSheet302Second.includes('Shared thread root anchored to #301 and #302.'));
       assert.equal(textSheet302Second.includes('Isolated thread message for #303 only.'), false);
       assert.ok(
-        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#302', sheet302Second)[0]
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #302 详情', sheet302Second)[0]
       );
       closeAllSheets();
 
@@ -2870,7 +2884,7 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
       assert.ok(textSheet303Second.includes('Isolated thread message for #303 only.'));
       assert.equal(textSheet303Second.includes('Shared thread root anchored to #301 and #302.'), false);
       assert.ok(
-        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '#303', sheet303Second)[0]
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #303 详情', sheet303Second)[0]
       );
     } finally {
       mounted.unmount();
@@ -2881,7 +2895,7 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
   }
 });
 
-test('ChannelThreadSheet: header #N button prioritizes taskContext and falls back to linkedTask only when taskContext.number is absent', async () => {
+test('ChannelThreadSheet: single context bar entry prioritizes taskContext and falls back to linkedTask only when taskContext.number is absent', async () => {
   const env = makeTempEnv('gtd-thread-sheet-jump-');
   const mockEnv = setupMockBrowserEnv();
   try {
@@ -2951,16 +2965,31 @@ test('ChannelThreadSheet: header #N button prioritizes taskContext and falls bac
     );
     try {
       await mountedA.settle(20);
-      const btn502 = mountedA.findAll(
-        (el) => el.tag === 'button' && mountedA.textOf(el).trim() === '#502'
-      )[0];
-      assert.ok(btn502, 'Header jump button should show #502 from taskContext');
       assert.equal(
-        mountedA.findAll((el) => el.tag === 'button' && mountedA.textOf(el).trim() === '#501').length,
-        0,
-        'Header jump button must not render #501 when taskContext.number is present'
+        mountedA.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭').length,
+        1,
+        'ChannelThreadSheet must render exactly 1 close button'
       );
-      mountedA.clickElement(btn502);
+      assert.equal(
+        mountedA.textOf().includes('在 Slack 打开'),
+        false,
+        'ChannelThreadSheet must not render 在 Slack 打开 text button'
+      );
+      assert.equal(
+        mountedA.findAll((el) => el.tag === 'button' && mountedA.textOf(el).trim() === '#502').length,
+        0,
+        'Header must not render duplicate #502 button'
+      );
+      const btn502 = mountedA.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #502 详情'
+      );
+      assert.equal(btn502.length, 1, 'Context bar should render exactly 1 查看 button for #502 from taskContext');
+      assert.equal(
+        mountedA.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #501 详情').length,
+        0,
+        'Context bar must not render #501 when taskContext.number is present'
+      );
+      mountedA.clickElement(btn502[0]);
       assert.deepEqual(openedTasks.at(-1), { r: 'acme/app', num: 502 });
     } finally {
       mountedA.unmount();
@@ -2994,14 +3023,54 @@ test('ChannelThreadSheet: header #N button prioritizes taskContext and falls bac
     );
     try {
       await mountedB.settle(20);
+      assert.equal(
+        mountedB.findAll((el) => el.tag === 'button' && mountedB.textOf(el).trim() === '#501').length,
+        0,
+        'Header must not render duplicate #501 button'
+      );
       const btn501 = mountedB.findAll(
-        (el) => el.tag === 'button' && mountedB.textOf(el).trim() === '#501'
-      )[0];
-      assert.ok(btn501, 'Header jump button should fall back to linkedTask #501 when taskContext.number is absent');
-      mountedB.clickElement(btn501);
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #501 详情'
+      );
+      assert.equal(btn501.length, 1, 'Context bar should fall back to linkedTask #501 when taskContext.number is absent');
+      mountedB.clickElement(btn501[0]);
       assert.deepEqual(openedTasks.at(-1), { r: 'acme/other', num: 501 });
     } finally {
       mountedB.unmount();
+    }
+
+    // Case C: no taskContext at all, but linkedTask #501 exists -> single context bar renders
+    const mountedC = ui.__mount(
+      (props) => wrapProviders(ui, ui.createElement(ui.ChannelThreadSheet, props)),
+      {
+        open: true,
+        onOpenChange: () => {},
+        subscriptionId: 'sub:acme__app:control',
+        channelId: 'C_CTRL',
+        channelName: 'ctrl-app',
+        threadId: '1700.500',
+        repo: 'acme/app',
+        knownUsers: [],
+        previews: {},
+        onLoadAttachment: () => {},
+        onPreviewImage: () => {},
+        onEnsurePreviews: () => {},
+        onOpenTask: (r, num) => openedTasks.push({ r, num }),
+        callUiTool,
+      }
+    );
+    try {
+      await mountedC.settle(20);
+      const contextBars = mountedC.findAll((el) => el.props?.['data-slot'] === 'thread-task-context');
+      assert.equal(contextBars.length, 1, 'Must render single context bar when linkedTask exists without taskContext');
+      assert.ok(mountedC.textOf(contextBars[0]).includes('#501'));
+      const btn501C = mountedC.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #501 详情'
+      );
+      assert.equal(btn501C.length, 1);
+      mountedC.clickElement(btn501C[0]);
+      assert.deepEqual(openedTasks.at(-1), { r: 'acme/other', num: 501 });
+    } finally {
+      mountedC.unmount();
     }
   } finally {
     mockEnv.restore();
@@ -3175,6 +3244,40 @@ test('TodoDetailNav: stepper states, tooltip previews, single-item hiding, and d
       assert.ok(mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表')).length === 1);
       assert.ok(mounted.textOf().includes('已全部处理'));
       assert.equal(mounted.findAll((el) => el.props?.['aria-label'] === '下一条待办').length, 0);
+
+      // 7. Inline variant: compact icon back button with aria-label="返回待办列表", preserves stepper and fadeout
+      mounted.update({
+        todos,
+        currentTodoId: 't1',
+        variant: 'inline',
+        onBackToList: () => {
+          backCount += 1;
+        },
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      const inlineBackBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '返回待办列表'
+      )[0];
+      assert.ok(inlineBackBtn, 'Inline variant must keep aria-label="返回待办列表"');
+      assert.equal(mounted.textOf().includes('待办列表'), false, 'Inline variant must use compact icon instead of 待办列表 text');
+      assert.ok(mounted.textOf().includes('1/3'), 'Inline variant preserves 1/3 counter');
+      mounted.clickElement(inlineBackBtn);
+      assert.equal(backCount, 2);
+
+      mounted.update({
+        todos: [todos[1], todos[2]],
+        currentTodoId: 't1',
+        variant: 'inline',
+        onBackToList: () => {},
+        onSelectTodo: (t) => selected.push(t.id),
+      });
+      assert.ok(mounted.textOf().includes('已处理 | 剩余 2 项'));
+      const inlineDismissedNext = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办'
+      )[0];
+      assert.ok(inlineDismissedNext);
+      mounted.clickElement(inlineDismissedNext);
+      assert.equal(selected.at(-1), 't2');
     } finally {
       mounted.unmount();
     }
@@ -3461,9 +3564,27 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       const sheet401 = findSheetsWithText('线程讨论')[0];
       assert.ok(sheet401, 'ChannelThreadSheet must open for #401');
       assert.ok(mounted.textOf(sheet401).includes('Thread message for #401 only.'));
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭', sheet401).length,
+        1,
+        'Todo ChannelThreadSheet must render exactly 1 close button'
+      );
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '在 Slack 中打开此线程', sheet401).length,
+        1,
+        'Todo ChannelThreadSheet must render ExternalLink icon button'
+      );
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '同步 Slack 线程', sheet401).length,
+        1,
+        'Todo ChannelThreadSheet must render RefreshCw icon button'
+      );
+      assert.equal(mounted.textOf(sheet401).includes('在 Slack 打开'), false);
       const nav401 = findTodoNav(sheet401)[0];
       assert.ok(nav401, 'TodoDetailNav must render in ChannelThreadSheet');
-      assert.ok(mounted.textOf(nav401).includes('待办列表'));
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '返回待办列表', nav401).length === 1
+      );
       assert.ok(mounted.textOf(nav401).includes('1/3'), 'Pure delivery 9001 must not inflate count beyond 3');
 
       const prev401 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', nav401)[0];
@@ -3481,6 +3602,19 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
 
       const nav402 = findTodoNav(taskSheet402)[0];
       assert.ok(nav402, 'TodoDetailNav must render in TaskSheet');
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭', taskSheet402).length,
+        1,
+        'Todo TaskSheet must render exactly 1 close button'
+      );
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '刷新任务详情', taskSheet402).length,
+        1
+      );
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'a' && el.props?.['aria-label'] === '在 GitHub 打开', taskSheet402).length,
+        1
+      );
       assert.ok(mounted.textOf(nav402).includes('2/3'));
       const prev402 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '上一条待办', nav402)[0];
       const next402 = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '下一条待办', nav402)[0];
@@ -3517,9 +3651,9 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       assert.ok(backTo401);
       assert.ok(mounted.textOf(backTo401).includes('Thread message for #401 only.'));
 
-      // 2. From #401 ChannelThreadSheet click 查看详情 -> TaskSheet keeps TodoDetailNav!
+      // 2. From #401 ChannelThreadSheet click 查看 -> TaskSheet keeps TodoDetailNav!
       const viewDetailBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).trim() === '查看详情',
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 #401 详情',
         backTo401
       )[0];
       assert.ok(viewDetailBtn);
@@ -3527,20 +3661,25 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       await mounted.settle(30);
       const detail401Sheet = findSheetsWithText('First approval thread')[0];
       assert.ok(detail401Sheet);
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 Slack 讨论', detail401Sheet).length,
+        1,
+        'Todo TaskSheet with anchored thread must render Slack icon button'
+      );
       const detail401Nav = findTodoNav(detail401Sheet)[0];
       assert.ok(detail401Nav, 'Viewing task details from todo ChannelThreadSheet must preserve TodoDetailNav');
       assert.ok(mounted.textOf(detail401Nav).includes('1/3'));
 
-      // Click ← 待办列表 -> closes TaskSheet and opens BossInboxSheet
+      // Click ← (返回待办列表) -> closes TaskSheet and opens BossInboxSheet
       const backToListBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表'),
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '返回待办列表',
         detail401Nav
       )[0];
       mounted.clickElement(backToListBtn);
       await mounted.settle(20);
       assert.equal(findSheetsWithText('正文描述').length, 0, 'TaskSheet must close on back-to-list');
       const inboxSheet = findSheetsWithText('老板待办收件箱')[0];
-      assert.ok(inboxSheet, 'Clicking 待办列表 must open BossInboxSheet');
+      assert.ok(inboxSheet, 'Clicking 返回待办列表 must open BossInboxSheet');
 
       // 3. Re-open #401 from BossInboxSheet, then live-fadeout #401 -> shows 已处理 | 剩余 2 项 and jumps to #402
       const row401 = mounted.findAll(
@@ -3595,14 +3734,16 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       const single403Sheet = findSheetsWithText('线程讨论')[0];
       assert.ok(single403Sheet);
       const single403Nav = findTodoNav(single403Sheet)[0];
-      assert.ok(mounted.textOf(single403Nav).includes('待办列表'));
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '返回待办列表', single403Nav).length === 1
+      );
       assert.equal(
         mounted.findAll((el) => el.props?.['aria-label'] === '上一条待办' || el.props?.['aria-label'] === '下一条待办', single403Nav).length,
         0,
         'Single navigable todo must not render stepper controls'
       );
 
-      // Resolve #403 too -> shows 待办列表 + 已全部处理
+      // Resolve #403 too -> shows 返回待办列表 + 已全部处理
       currentTasks = currentTasks.map((t) =>
         t.number === 403 ? { ...t, stage: 'stage:done', state: 'closed', labels: ['stage:done', 'P2'] } : t
       );
@@ -3613,7 +3754,7 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       const emptyFadeNav = findTodoNav(findSheetsWithText('线程讨论')[0])[0];
       assert.ok(mounted.textOf(emptyFadeNav).includes('已全部处理'));
       mounted.clickElement(
-        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('待办列表'), emptyFadeNav)[0]
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '返回待办列表', emptyFadeNav)[0]
       );
       await mounted.settle(20);
       const inboxAfterAll = findSheetsWithText('老板待办收件箱')[0];
@@ -3637,6 +3778,11 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       const nonTodoTaskSheet = findSheetsWithText('Normal work task')[0];
       assert.ok(nonTodoTaskSheet);
       assert.equal(findTodoNav(nonTodoTaskSheet).length, 0, 'TaskSheet opened from board must hide TodoDetailNav');
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭', nonTodoTaskSheet).length,
+        1,
+        'Non-todo TaskSheet must render exactly 1 close button'
+      );
       for (const btn of mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')) {
         mounted.clickElement(btn);
       }
@@ -3657,6 +3803,12 @@ test('App + BossInboxSheet + ChannelThreadSheet + TaskSheet: TodoDetailNav back-
       const channelThreadSheet = findSheetsWithText('线程讨论')[0];
       assert.ok(channelThreadSheet);
       assert.equal(findTodoNav(channelThreadSheet).length, 0, 'ChannelThreadSheet opened from 全部频道对话 must hide TodoDetailNav');
+      assert.equal(
+        mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭', channelThreadSheet).length,
+        1,
+        'Non-todo ChannelThreadSheet must render exactly 1 close button'
+      );
+      assert.ok(mounted.textOf(channelThreadSheet).includes('0 回复'), 'Non-todo ChannelThreadSheet shows compact reply count');
     } finally {
       mounted.unmount();
     }
