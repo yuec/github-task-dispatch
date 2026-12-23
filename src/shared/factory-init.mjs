@@ -3,22 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
-  normalizeConfig,
-  normalizeRepoSlug,
-  saveConfig,
-  upsertRepo,
-  upsertSubscription,
+  normalizeConfig, normalizeRepoSlug, saveConfig, upsertRepo, upsertSubscription,
 } from './config.mjs';
 import {
-  collectDesiredLabelsForRepo,
-  parseFactoryConfigToSubscriptions,
-  STANDARD_FACTORY_LABELS,
+  collectDesiredLabelsForRepo, parseFactoryConfigToSubscriptions, STANDARD_FACTORY_LABELS,
 } from './factory-protocol.mjs';
+import { renderPlaybookUpgradeNoticeSection, renderSpecContractSection } from './factory-spec-contract.mjs';
 import {
-  ensureRepoGithubProject,
-  importRepoItemsToProject,
-  MISSING_PROJECT_SCOPE_HINT,
-  redactSensitiveText,
+  ensureRepoGithubProject, importRepoItemsToProject, MISSING_PROJECT_SCOPE_HINT, redactSensitiveText,
 } from './github-projects.mjs';
 import { resolveScopedGithubAccountStrict } from './github-accounts.mjs';
 import { listRepoLabels, runGh } from './github-sync.mjs';
@@ -270,7 +262,7 @@ export function applyRepoPreset(
   };
 }
 
-function renderControlPlaybook(repo, cliCommand) {
+export function renderControlPlaybook(repo, cliCommand) {
   return `# Control 总控角色手册 (${repo})
 
 > 职责定位：维护需求口径、协调跨角色阻塞、审核高风险人工卡点，并把关合并队列。默认不直接修改业务实现代码。
@@ -321,9 +313,9 @@ function renderControlPlaybook(repo, cliCommand) {
    - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`。
    - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`。
 
-## 模板升级同步提醒
+${renderSpecContractSection('control')}
 
-- 老仓库本地 \`factory/playbooks/\` 为未跟踪文件，插件升级内置手册模板后不会自动覆盖既有本地副本，需由维护者按需重新同步本地 \`factory/playbooks/\`（严禁在业务 PR 内修改或提交未跟踪 \`factory/\` 目录）。
+${renderPlaybookUpgradeNoticeSection()}
 `;
 }
 
@@ -380,7 +372,7 @@ function renderSensorPlaybook(repo) {
 `;
 }
 
-function renderWorkerPlaybook(repo) {
+export function renderWorkerPlaybook(repo) {
   return `# Worker 编码执行手册 (${repo})
 
 > 职责定位：领取就绪开发单，在隔离分支/worktree 中完成高质量实现与验证，提交可独立审查的 PR。
@@ -404,10 +396,14 @@ function renderWorkerPlaybook(repo) {
 3. 创建独立 worktree 与分支 \`work/issue-<N>\`（Best-of-2 用 \`work/issue-<N>-<slot>\`），严禁直接在 \`main\` 提交。
 4. 聚焦改动范围，补齐或更新测试并跑通全部校验（typecheck / build / test / lint），然后提交 PR（正文关联 \`Closes #<N>\` 及验证命令输出）。
 5. PR 就绪后将关联 Issue 流转到 \`stage:judge\` 并释放本地租约（\`node factory/runner/lease.mjs release --issue <N> --unit Worker-A --slot default\`）。
+
+${renderSpecContractSection('worker')}
+
+${renderPlaybookUpgradeNoticeSection()}
 `;
 }
 
-function renderJudgePlaybook(repo) {
+export function renderJudgePlaybook(repo) {
   return `# Judge 独立验收裁判手册 (${repo})
 
 > 职责定位：以独立视角核验代码 Diff、测试覆盖与验收标准；严格依据实测结果出具通过或打回结论。
@@ -447,6 +443,10 @@ function renderJudgePlaybook(repo) {
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
      - \`rc:split\` -> 在关联 Issue 上打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
 4. **\`maxRework\` 熔断提示**：系统对 \`worker\` / \`judge\` / \`sensor\` 默认启用 \`maxRework = 3\`（允许 \`e1\` 初派 + 最多 \`3\` 轮返工 \`e2/e3/e4\`；第 \`e5\` 次重入将触发 \`rework_limit_exceeded\` 硬熔断并自动标记 \`stage:blocked\`）。打回时务必一次性列清全部阻断项并分流至正确上游，避免无效乒乓返工。
+
+${renderSpecContractSection('judge')}
+
+${renderPlaybookUpgradeNoticeSection()}
 `;
 }
 
