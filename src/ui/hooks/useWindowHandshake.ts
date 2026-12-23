@@ -17,11 +17,15 @@ import {
   HANDSHAKE_WAIT_WINDOW_MS,
   HANDSHAKE_SLOW_HINT_MS,
   HANDSHAKE_SLOW_HINT_TEXT,
+  MAX_HANDSHAKE_TRANSIENT_RETRIES,
+  HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS,
   type HandshakeWaitResponse,
   buildBindHandshakePrompt,
   buildIdentifyHandshakePrompt,
+  createCancelableSleep,
+  matchBindingFromState,
   notifyHandshakeWaitCancelled,
-  paceHandshakeWaitLoop,
+  runHandshakeWaitLoop,
   startSlowHintTimer,
 } from './handshakeWaitHelpers';
 
@@ -29,6 +33,8 @@ export {
   HANDSHAKE_WAIT_WINDOW_MS,
   HANDSHAKE_SLOW_HINT_MS,
   HANDSHAKE_SLOW_HINT_TEXT,
+  MAX_HANDSHAKE_TRANSIENT_RETRIES,
+  HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS,
   buildBindHandshakePrompt,
   buildIdentifyHandshakePrompt,
 };
@@ -217,6 +223,7 @@ export function useWindowHandshake({
       return;
     }
     let cancelled = false;
+    const retrySleep = createCancelableSleep(() => cancelled);
     const slowTimer = startSlowHintTimer(
       bindingWait.startedAt,
       setBindingSlow,
@@ -225,112 +232,109 @@ export function useWindowHandshake({
       () => cancelled
     );
 
-    const waitLoop = async () => {
-      while (!cancelled) {
-        const callStartedAt = Date.now();
-        try {
-          const res = (await callUiTool('ui_wait_handshake', {
-            action: 'bind',
-            subscriptionId: bindingWait.subscriptionId,
-            memberId: bindingWait.memberId,
-            prevConvId: bindingWait.prevConvId,
-            startedAt: bindingWait.startedAt,
-            nonce: paneNonceRef.current || undefined,
-            waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          })) as HandshakeWaitResponse | null;
-          if (cancelled) return;
-
-          if (res?.state?.config) {
-            const next = res.state;
-            const targetSub = next.config.subscriptions.find(
-              (s) => s.id === bindingWait.subscriptionId
-            );
-            const currentConvId = bindingWait.memberId
-              ? targetSub?.poolMembers.find((m) => m.memberId === bindingWait.memberId)
-                  ?.conversationId || ''
-              : targetSub?.conversationId || '';
-
-            const matchedBindEvent =
-              next.lastBindEvent &&
-              next.lastBindEvent.subscriptionId === bindingWait.subscriptionId &&
-              (next.lastBindEvent.memberId || '') === bindingWait.memberId &&
-              Number(next.lastBindEvent.boundAt || 0) >= bindingWait.startedAt &&
-              Boolean(next.lastBindEvent.conversationId);
-
-            if (
-              res.matched ||
-              (currentConvId && currentConvId !== bindingWait.prevConvId) ||
-              matchedBindEvent
-            ) {
-              const finalId =
-                res.conversationId || currentConvId || next.lastBindEvent?.conversationId || '';
-              let finalState = next;
-              if (finalId && !verifiedConvIdRef.current) {
-                const nextIdentified = {
-                  convId: finalId,
-                  identifiedAt: Number(next.lastBindEvent?.boundAt || Date.now()),
-                };
-                paneIdentifiedConvRef.current = nextIdentified;
-                verifiedConvIdRef.current = finalId;
-                setPaneIdentifiedConvRef.current(nextIdentified);
-                if (next.currentConversationId !== finalId) {
-                  try {
-                    const fresh = (await callUiTool('ui_get_state', {
-                      conversationId: finalId,
-                      identifyNonce: paneNonceRef.current,
-                    })) as AppState | null;
-                    if (!cancelled && fresh?.config) {
-                      finalState = fresh;
-                    }
-                  } catch {
-                    // Fall back to already fetched snapshot
-                  }
-                }
-                if (cancelled) return;
-              }
-              setBindingWait(null);
-              applyNextState(finalState);
-              const title = finalState.conversationTitles?.[finalId] || finalId.slice(0, 8);
-              toast({
-                title: '窗口绑定成功',
-                description: `${bindingWait.unitLabel} 已绑定到窗口「${title}」`,
-              });
-              return;
+    const completeMatchedBinding = async (next: AppState, finalId: string): Promise<boolean> => {
+      let finalState = next;
+      if (finalId && !verifiedConvIdRef.current) {
+        const nextIdentified = {
+          convId: finalId,
+          identifiedAt: Number(next.lastBindEvent?.boundAt || Date.now()),
+        };
+        paneIdentifiedConvRef.current = nextIdentified;
+        verifiedConvIdRef.current = finalId;
+        setPaneIdentifiedConvRef.current(nextIdentified);
+        if (next.currentConversationId !== finalId) {
+          try {
+            const fresh = (await callUiTool('ui_get_state', {
+              conversationId: finalId,
+              identifyNonce: paneNonceRef.current,
+            })) as AppState | null;
+            if (!cancelled && fresh?.config) {
+              finalState = fresh;
             }
-
-            applyNextState(next, { fromPoll: true });
+          } catch {
+            // Fall back to already fetched snapshot
           }
-
-          if (res?.cancelled) {
-            setBindingWait(null);
-            notifyHandshakeWaitCancelled(res, {
-              kindLabel: '绑定',
-              supersededDesc: '当前窗口等待已让位，后台将继续同步最新状态',
-              retryHint: '请重试或点右上角同步刷新',
-              toast,
-            });
-            return;
-          }
-
-          await paceHandshakeWaitLoop(res, callStartedAt);
-        } catch (err: any) {
-          if (cancelled) return;
-          const msg = err?.message || '等待窗口绑定时连接中断，请重试';
-          setBindingWait(null);
-          setErrorMsgRef.current(msg);
-          toast({
-            variant: 'destructive',
-            title: '绑定等待中断',
-            description: `${msg}（请重试或点右上角同步刷新）`,
-          });
-          return;
         }
+        if (cancelled) return true;
       }
+      setBindingWait(null);
+      applyNextState(finalState);
+      const title = finalState.conversationTitles?.[finalId] || finalId.slice(0, 8);
+      toast({
+        title: '窗口绑定成功',
+        description: `${bindingWait.unitLabel} 已绑定到窗口「${title}」`,
+      });
+      return true;
     };
 
-    void waitLoop();
+    const failBindingCancelled = (res: HandshakeWaitResponse) => {
+      setBindingWait(null);
+      notifyHandshakeWaitCancelled(res, {
+        kindLabel: '绑定',
+        supersededDesc: '当前窗口等待已让位，后台将继续同步最新状态',
+        retryHint: '请重试或点右上角同步刷新',
+        toast,
+      });
+    };
+
+    void runHandshakeWaitLoop({
+      isCancelled: () => cancelled,
+      callWait: () =>
+        callUiTool('ui_wait_handshake', {
+          action: 'bind',
+          subscriptionId: bindingWait.subscriptionId,
+          memberId: bindingWait.memberId,
+          prevConvId: bindingWait.prevConvId,
+          startedAt: bindingWait.startedAt,
+          nonce: paneNonceRef.current || undefined,
+          waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
+        }) as Promise<HandshakeWaitResponse | null>,
+      onWaitResponse: async (res) => {
+        if (res?.state?.config) {
+          const next = res.state;
+          const match = matchBindingFromState(
+            next,
+            bindingWait,
+            Boolean(res.matched),
+            res.conversationId || ''
+          );
+          if (match.matched) {
+            return completeMatchedBinding(next, match.conversationId);
+          }
+          applyNextState(next, { fromPoll: true });
+        }
+        return false;
+      },
+      recheckTruthSource: async () => {
+        const fresh = (await callUiTool('ui_get_state')) as AppState | null;
+        if (cancelled) return true;
+        if (fresh?.config) {
+          const match = matchBindingFromState(fresh, bindingWait);
+          if (match.matched) {
+            return completeMatchedBinding(fresh, match.conversationId);
+          }
+          applyNextState(fresh, { fromPoll: true });
+        }
+        return false;
+      },
+      onSupersededOrNonTransientCancel: failBindingCancelled,
+      onExhaustedCancel: failBindingCancelled,
+      onExhaustedError: (err: any) => {
+        const msg = err?.message || '等待窗口绑定时连接中断，请重试';
+        setBindingWait(null);
+        setErrorMsgRef.current(msg);
+        toast({
+          variant: 'destructive',
+          title: '绑定等待中断',
+          description: `${msg}（请重试或点右上角同步刷新）`,
+        });
+      },
+      sleepWithCancel: retrySleep.sleep,
+    });
+
     return () => {
       cancelled = true;
+      retrySleep.cancel();
       if (slowTimer) clearTimeout(slowTimer);
     };
   }, [bindingWait, callUiTool, applyNextState, toast]);
@@ -342,6 +346,7 @@ export function useWindowHandshake({
       return;
     }
     let cancelled = false;
+    const retrySleep = createCancelableSleep(() => cancelled);
     const slowTimer = startSlowHintTimer(
       identifyWait.startedAt,
       setIdentifySlow,
@@ -350,71 +355,76 @@ export function useWindowHandshake({
       () => cancelled
     );
 
-    const waitLoop = async () => {
-      while (!cancelled) {
-        const callStartedAt = Date.now();
-        try {
-          const res = (await callUiTool('ui_wait_handshake', {
-            action: 'identify',
-            nonce: identifyWait.nonce,
-            startedAt: identifyWait.startedAt,
-            waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          })) as HandshakeWaitResponse | null;
-          if (cancelled) return;
-
-          if (res?.matched && res?.state?.config) {
-            const ns = res.state.identifiedSession;
-            const matchedConvId =
-              ns && ns.nonce === identifyWait.nonce && ns.conversationId
-                ? ns.conversationId
-                : '';
-            if (matchedConvId) {
-              applyIdentifiedWindowState(
-                res.state,
-                matchedConvId,
-                Number(ns?.identifiedAt || Date.now())
-              );
-              return;
-            }
-          }
-
-          if (res?.state?.config) {
-            applyNextState(res.state, { fromPoll: true });
-          }
-
-          if (res?.cancelled) {
-            setIdentifyWait(null);
-            notifyHandshakeWaitCancelled(res, {
-              kindLabel: '识别',
-              supersededDesc: '当前窗口等待已让位，后台将继续检查识别结果',
-              retryHint: '可点击重新检查状态或重试',
-              toast,
-            });
-            return;
-          }
-
-          await paceHandshakeWaitLoop(res, callStartedAt);
-        } catch (err: any) {
-          if (cancelled) return;
-          const msg = err?.message || '等待窗口识别时连接中断，请重试';
-          setIdentifyWait(null);
-          setErrorMsgRef.current(msg);
-          toast({
-            variant: 'destructive',
-            title: '识别等待中断',
-            description: `${msg}（可点击重新检查状态或重试）`,
-          });
-          return;
-        }
-      }
+    const failIdentifyCancelled = (res: HandshakeWaitResponse) => {
+      setIdentifyWait(null);
+      notifyHandshakeWaitCancelled(res, {
+        kindLabel: '识别',
+        supersededDesc: '当前窗口等待已让位，后台将继续检查识别结果',
+        retryHint: '可点击重新检查状态或重试',
+        toast,
+      });
     };
 
-    void waitLoop();
+    void runHandshakeWaitLoop({
+      isCancelled: () => cancelled,
+      callWait: () =>
+        callUiTool('ui_wait_handshake', {
+          action: 'identify',
+          nonce: identifyWait.nonce,
+          startedAt: identifyWait.startedAt,
+          waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
+        }) as Promise<HandshakeWaitResponse | null>,
+      onWaitResponse: async (res) => {
+        if (res?.matched && res?.state?.config) {
+          const ns = res.state.identifiedSession;
+          const matchedConvId =
+            ns && ns.nonce === identifyWait.nonce && ns.conversationId ? ns.conversationId : '';
+          if (matchedConvId) {
+            applyIdentifiedWindowState(
+              res.state,
+              matchedConvId,
+              Number(ns?.identifiedAt || Date.now())
+            );
+            return true;
+          }
+        }
+        if (res?.state?.config) {
+          applyNextState(res.state, { fromPoll: true });
+        }
+        return false;
+      },
+      recheckTruthSource: async () => {
+        const probeRes = await probeIdentifyNonce(identifyWait.nonce, {
+          isCancelled: () => cancelled,
+        });
+        if (cancelled) return true;
+        if (probeRes.matched) return true;
+        if (probeRes.state?.config) {
+          applyNextState(probeRes.state, { fromPoll: true });
+        }
+        return false;
+      },
+      onSupersededOrNonTransientCancel: failIdentifyCancelled,
+      onExhaustedCancel: failIdentifyCancelled,
+      onExhaustedError: (err: any) => {
+        const msg = err?.message || '等待窗口识别时连接中断，请重试';
+        setIdentifyWait(null);
+        setErrorMsgRef.current(msg);
+        toast({
+          variant: 'destructive',
+          title: '识别等待中断',
+          description: `${msg}（可点击重新检查状态或重试）`,
+        });
+      },
+      sleepWithCancel: retrySleep.sleep,
+    });
+
     return () => {
       cancelled = true;
+      retrySleep.cancel();
       if (slowTimer) clearTimeout(slowTimer);
     };
-  }, [identifyWait, callUiTool, applyNextState, applyIdentifiedWindowState, toast]);
+  }, [identifyWait, callUiTool, applyNextState, applyIdentifiedWindowState, probeIdentifyNonce, toast]);
 
   const thisWindowHasRole = React.useMemo(
     () => findWindowAssignments(state?.config.subscriptions || [], thisWindow.convId).length > 0,

@@ -601,7 +601,9 @@ export { TasksView } from '@/components/TasksView';
 export {
   HANDSHAKE_SLOW_HINT_MS,
   HANDSHAKE_SLOW_HINT_TEXT,
+  HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS,
   HANDSHAKE_WAIT_WINDOW_MS,
+  MAX_HANDSHAKE_TRANSIENT_RETRIES,
   buildIdentifyHandshakePrompt,
   buildBindHandshakePrompt,
 } from '@/hooks/useWindowHandshake';
@@ -2540,6 +2542,8 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     assert.equal(ui.HANDSHAKE_SLOW_HINT_MS, 30_000);
     assert.equal(ui.HANDSHAKE_WAIT_WINDOW_MS, 20_000);
     assert.equal(ui.HANDSHAKE_SLOW_HINT_TEXT, '当前模型耗时较长，完成后将自动刷新进入');
+    assert.equal(ui.MAX_HANDSHAKE_TRANSIENT_RETRIES, 3);
+    assert.deepEqual(ui.HANDSHAKE_TRANSIENT_RETRY_DELAYS_MS, [500, 1500, 3000]);
 
     const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
     const repos = [
@@ -2756,12 +2760,15 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     assert.ok(mounted2.textOf().includes('acme/repo-a'));
     mounted2.unmount();
 
-    // --- 3. Real MCP disconnect/error stops wait, prompts retry, preserves nonce for recheck & retry short-circuit ---
+    // --- 3. Real MCP disconnect/error rechecks truth source & retries <= 3 times (500->1500->3000ms) before failing loud ---
     sentMessages = [];
     persistedNonces = new Map();
-    let rejectWaitCall = null;
+    const rejectWaitQueue = [];
+    let waitAttemptCount3 = 0;
+    let stateRecheckCalls3 = 0;
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
       if (name === 'ui_get_state') {
+        stateRecheckCalls3 += 1;
         const nonce = String(args?.identifyNonce || '');
         const convId = persistedNonces.get(nonce) || String(args?.conversationId || '');
         if (convId) {
@@ -2786,8 +2793,9 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
         );
       }
       if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitAttemptCount3 += 1;
         return new Promise((_resolve, reject) => {
-          rejectWaitCall = reject;
+          rejectWaitQueue.push(reject);
         });
       }
       return toolJson({});
@@ -2815,7 +2823,28 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     mounted3.settle();
     const nonce3 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
 
-    rejectWaitCall(new Error('MCP transport closed'));
+    const observedRetryBackoffs = [];
+    for (const expectedDelay of [500, 1500, 3000]) {
+      const stateCallsBeforeRecheck = stateRecheckCalls3;
+      rejectWaitQueue.shift()(new Error('MCP transport closed'));
+      await flushMicrotasks();
+      mounted3.settle();
+      assert.ok(stateRecheckCalls3 > stateCallsBeforeRecheck, 'Must re-check SQLite truth source on transport error');
+      assert.equal(mounted3.textOf().includes('识别等待中断'), false, 'Must not fail loud before exhausting 3 retries');
+      const backoffEntry = Array.from(timeouts.entries()).find(([, entry]) => entry.ms === expectedDelay);
+      assert.ok(backoffEntry, `Expected ${expectedDelay}ms transient retry backoff timer`);
+      observedRetryBackoffs.push(backoffEntry[1].ms);
+      timeouts.delete(backoffEntry[0]);
+      virtualNow += expectedDelay;
+      await backoffEntry[1].fn();
+      await flushMicrotasks();
+      mounted3.settle();
+    }
+    assert.deepEqual(observedRetryBackoffs, [500, 1500, 3000]);
+    assert.equal(waitAttemptCount3, 4, 'Must attempt 1 initial + 3 bounded retries before failing');
+
+    // 4th consecutive failure exceeds MAX_HANDSHAKE_TRANSIENT_RETRIES -> fail loud and keep nonce for recheck
+    rejectWaitQueue.shift()(new Error('MCP transport closed'));
     await flushMicrotasks();
     mounted3.settle();
     assert.ok(mounted3.textOf().includes('识别等待中断'));
@@ -3158,4 +3187,459 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
 test('Static hygiene: test/session-isolation.test.mjs contains zero U+00B7 middle-dot', () => {
   const src = fs.readFileSync(path.join(PROJECT_ROOT, 'test', 'session-isolation.test.mjs'), 'utf8');
   assert.equal(src.includes('\u00b7'), false);
+});
+
+test('Session isolation 12: transient shutdown recheck & bounded backoff reconnect (identify + bind) and no retry on superseded/manual cancel', async () => {
+  const env = makeTempEnv('gtd-transient-hs-');
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevDateNow = Date.now;
+  const prevSetInterval = globalThis.setInterval;
+  const prevClearInterval = globalThis.clearInterval;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+
+  let virtualNow = 1_700_000_500_000;
+  let nextTimerId = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  const fakeDocument = {
+    hidden: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+
+  Date.now = () => virtualNow;
+  globalThis.document = fakeDocument;
+  globalThis.window = {
+    open: () => null,
+    localStorage: { getItem: () => '', setItem: () => {} },
+  };
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timeouts.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    timeouts.delete(id);
+  };
+
+  const mounts = [];
+  const track = (m) => {
+    mounts.push(m);
+    return m;
+  };
+  const flushMicrotasks = () => new Promise((r) => prevSetTimeout(r, 15));
+
+  const fireNextBackoff = async (expectedMs) => {
+    const hit = Array.from(timeouts.entries()).find(([, entry]) => entry.ms === expectedMs);
+    assert.ok(hit, `Expected ${expectedMs}ms backoff timer in timeouts`);
+    timeouts.delete(hit[0]);
+    virtualNow += expectedMs;
+    await hit[1].fn();
+    await flushMicrotasks();
+  };
+
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const subA = makeSub('acme/repo-a', 'Control-A', 'control', { conversationId: '' });
+    const repos = [
+      {
+        id: 'repo:acme/repo-a',
+        repo: 'acme/repo-a',
+        alias: 'a',
+        localPath: '/tmp/a',
+        enabled: true,
+        factoryConfigPath: '',
+        allowSelfWakeMarkers: true,
+      },
+    ];
+
+    // --- 1. Identify: shutdown -> truth-source recheck hits immediately -> converges without error toast or retries ---
+    let sentMessages = [];
+    let persistedNonces = new Map();
+    let waitResolvers = [];
+    let waitCalls = [];
+
+    ui.__mockAppControl.hostCapabilities = { message: {} };
+    ui.__mockAppControl.hostContext = undefined;
+    ui.__mockAppControl.sendMessageHandler = async (msg) => {
+      sentMessages.push(msg);
+      return { isError: false };
+    };
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        const nonce = String(args?.identifyNonce || '');
+        const convId = persistedNonces.get(nonce) || String(args?.conversationId || '');
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: convId,
+            sessionRepo: convId ? 'acme/repo-a' : '',
+            conversationTitles: convId ? { [convId]: 'Shutdown Hit Chat' } : {},
+            identifiedSession:
+              nonce && convId
+                ? { nonce, conversationId: convId, repo: 'acme/repo-a', identifiedAt: virtualNow }
+                : null,
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          waitResolvers.push(resolve);
+        });
+      }
+      return toolJson({});
+    };
+
+    const m1 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    m1.settle();
+
+    m1.clickElement(m1.findAll((el) => el.tag === 'button' && m1.textOf(el).includes('识别当前对话'))[0]);
+    await flushMicrotasks();
+    m1.settle();
+    const nonce1 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
+
+    persistedNonces.set(nonce1, 'conv-shutdown-recheck-hit');
+    waitResolvers[0](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'shutdown', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m1.settle();
+    assert.equal(waitCalls.length, 1, 'Must not re-hang ui_wait_handshake when recheck already matched');
+    assert.ok(m1.textOf().includes('acme/repo-a'));
+    assert.equal(m1.textOf().includes('识别等待已中断'), false);
+    assert.equal(m1.findAll((el) => el.props?.role === 'alert').length, 0);
+    m1.unmount();
+
+    // --- 2. Identify: shutdown -> 2 transient retries (500ms -> 1500ms) -> recovers cleanly ---
+    sentMessages = [];
+    persistedNonces = new Map();
+    waitResolvers = [];
+    waitCalls = [];
+
+    const m2 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    m2.settle();
+    m2.clickElement(m2.findAll((el) => el.tag === 'button' && m2.textOf(el).includes('识别当前对话'))[0]);
+    await flushMicrotasks();
+    m2.settle();
+    const nonce2 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
+
+    waitResolvers[0](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'shutdown', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m2.settle();
+    assert.equal(m2.textOf().includes('识别等待已中断'), false);
+    await fireNextBackoff(500);
+    m2.settle();
+    assert.equal(waitCalls.length, 2);
+
+    waitResolvers[1](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'exit', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m2.settle();
+    await fireNextBackoff(1500);
+    m2.settle();
+    assert.equal(waitCalls.length, 3);
+
+    persistedNonces.set(nonce2, 'conv-retry-recovered');
+    waitResolvers[2](
+      toolJson({
+        matched: true,
+        timedOut: false,
+        cancelled: false,
+        action: 'identify',
+        conversationId: 'conv-retry-recovered',
+        state: makeBaseAppState({
+          config: { repos, subscriptions: [subA] },
+          currentConversationId: 'conv-retry-recovered',
+          sessionRepo: 'acme/repo-a',
+          conversationTitles: { 'conv-retry-recovered': 'Recovered Chat' },
+          identifiedSession: {
+            nonce: nonce2,
+            conversationId: 'conv-retry-recovered',
+            repo: 'acme/repo-a',
+            identifiedAt: virtualNow,
+          },
+        }),
+      })
+    );
+    await flushMicrotasks();
+    m2.settle();
+    assert.ok(m2.textOf().includes('acme/repo-a'));
+    assert.equal(m2.textOf().includes('识别等待已中断'), false);
+    m2.unmount();
+
+    // --- 3. Bind: shutdown -> recheck hit immediate success; and exhaustion (> 3 retries) fails loud ---
+    sentMessages = [];
+    waitResolvers = [];
+    waitCalls = [];
+    let boundConvInDb = '';
+
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return toolJson(
+          makeBaseAppState({
+            config: {
+              repos,
+              subscriptions: [boundConvInDb ? { ...subA, conversationId: boundConvInDb } : subA],
+            },
+            currentConversationId: '',
+            sessionRepo: 'acme/repo-a',
+            workspaceContext: {
+              localPath: '/tmp/a',
+              repo: 'acme/repo-a',
+              hasFactoryConfig: false,
+              factoryConfigPath: '',
+            },
+            conversationTitles: boundConvInDb ? { [boundConvInDb]: 'Bind Recheck Win' } : {},
+            lastBindEvent: boundConvInDb
+              ? {
+                  subscriptionId: subA.id,
+                  memberId: '',
+                  conversationId: boundConvInDb,
+                  boundAt: virtualNow,
+                }
+              : null,
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          waitResolvers.push(resolve);
+        });
+      }
+      return toolJson({});
+    };
+
+    const m3 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    m3.settle();
+    m3.clickElement(m3.findAll((el) => el.tag === 'button' && m3.textOf(el).includes('绑定本窗口'))[0]);
+    await flushMicrotasks();
+    m3.settle();
+    assert.equal(waitCalls.length, 1);
+
+    boundConvInDb = 'conv-bind-recheck-hit';
+    waitResolvers[0](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'shutdown', action: 'bind', state: null })
+    );
+    await flushMicrotasks();
+    m3.settle();
+    assert.equal(waitCalls.length, 1, 'Bind recheck match must converge without extra wait call');
+    assert.ok(m3.textOf().includes('窗口绑定成功'));
+    assert.equal(m3.textOf().includes('绑定等待已中断'), false);
+    m3.unmount();
+
+    // --- 4. Bind: exceeds 3 transient retries -> clears wait state & shows error toast ---
+    boundConvInDb = '';
+    sentMessages = [];
+    waitResolvers = [];
+    waitCalls = [];
+    const m4 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    m4.settle();
+    m4.clickElement(m4.findAll((el) => el.tag === 'button' && m4.textOf(el).includes('绑定本窗口'))[0]);
+    await flushMicrotasks();
+    m4.settle();
+
+    for (const [idx, delay] of [500, 1500, 3000].entries()) {
+      waitResolvers[idx](
+        toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'aborted', action: 'bind', state: null })
+      );
+      await flushMicrotasks();
+      m4.settle();
+      assert.equal(m4.textOf().includes('绑定等待已中断'), false);
+      await fireNextBackoff(delay);
+      m4.settle();
+    }
+    assert.equal(waitCalls.length, 4);
+    waitResolvers[3](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'error', error: 'DB unavailable', action: 'bind', state: null })
+    );
+    await flushMicrotasks();
+    m4.settle();
+    assert.ok(m4.textOf().includes('绑定等待已中断'));
+    assert.equal(m4.textOf().includes('绑定中'), false);
+    m4.unmount();
+
+    // --- 5. Superseded does NOT retry or recheck, and manual cancel during backoff clears timer without retrying ---
+    sentMessages = [];
+    waitResolvers = [];
+    waitCalls = [];
+    let recheckStateGets = 0;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        recheckStateGets += 1;
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: '',
+            sessionRepo: '',
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          waitResolvers.push(resolve);
+        });
+      }
+      return toolJson({});
+    };
+
+    const m5 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    m5.settle();
+    m5.clickElement(m5.findAll((el) => el.tag === 'button' && m5.textOf(el).includes('识别当前对话'))[0]);
+    await flushMicrotasks();
+    m5.settle();
+    const stateGetsBeforeSuperseded = recheckStateGets;
+    waitResolvers[0](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'superseded', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(waitCalls.length, 1, 'superseded must never retry');
+    assert.equal(recheckStateGets, stateGetsBeforeSuperseded, 'superseded must not run transient recheck');
+    assert.equal(
+      Array.from(timeouts.values()).some((entry) => entry.ms === 500 || entry.ms === 1500 || entry.ms === 3000),
+      false,
+      'superseded must not schedule backoff timers'
+    );
+    assert.ok(m5.textOf().includes('识别等待已由新请求接管'));
+
+    // Start again, enter 500ms backoff after shutdown, then click manual Cancel -> clears 500ms timer & stops loop
+    m5.clickElement(m5.findAll((el) => el.tag === 'button' && m5.textOf(el).includes('识别当前对话'))[0]);
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(waitCalls.length, 2);
+    waitResolvers[1](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'shutdown', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(
+      Array.from(timeouts.values()).some((entry) => entry.ms === 500),
+      true,
+      'Expected 500ms backoff timer to be pending before manual cancel'
+    );
+    const cancelBtn = m5.findAll((el) => el.tag === 'button' && m5.textOf(el).trim() === '取消')[0];
+    assert.ok(cancelBtn);
+    m5.clickElement(cancelBtn);
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(
+      Array.from(timeouts.values()).some((entry) => entry.ms === 500),
+      false,
+      'Manual cancel during backoff must clear the pending 500ms timer'
+    );
+    assert.equal(waitCalls.length, 2, 'Manual cancel during backoff must not issue another wait call');
+
+    // Unmount during 500ms backoff must also clear the pending timer & never issue another wait call
+    m5.clickElement(m5.findAll((el) => el.tag === 'button' && m5.textOf(el).includes('识别当前对话'))[0]);
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(waitCalls.length, 3);
+    waitResolvers[2](
+      toolJson({ matched: false, timedOut: false, cancelled: true, reason: 'shutdown', action: 'identify', state: null })
+    );
+    await flushMicrotasks();
+    m5.settle();
+    assert.equal(
+      Array.from(timeouts.values()).some((entry) => entry.ms === 500),
+      true,
+      'Expected 500ms backoff timer before unmount'
+    );
+    m5.unmount();
+    await flushMicrotasks();
+    assert.equal(
+      Array.from(timeouts.values()).some((entry) => entry.ms === 500),
+      false,
+      'Component unmount during backoff must clear the pending 500ms timer'
+    );
+    assert.equal(waitCalls.length, 3, 'Component unmount during backoff must not retry');
+  } finally {
+    for (const m of mounts) {
+      try {
+        m.unmount();
+      } catch (err) {
+        assert.ok(err);
+      }
+    }
+    Date.now = prevDateNow;
+    globalThis.setInterval = prevSetInterval;
+    globalThis.clearInterval = prevClearInterval;
+    globalThis.setTimeout = prevSetTimeout;
+    globalThis.clearTimeout = prevClearTimeout;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    env.cleanup();
+  }
 });
