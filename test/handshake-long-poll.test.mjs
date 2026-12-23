@@ -12,8 +12,9 @@ import {
   createHandshakeWaitCoordinator,
   resolveHandshakeWaitTimeoutMs,
 } from '../src/server/actions/handshake-wait.mjs';
+import { registerRoleActions } from '../src/server/actions/role.mjs';
 import { createDefaultConfig, saveConfig, upsertRepo, upsertSubscription } from '../src/shared/config.mjs';
-import { DispatchDb } from '../src/shared/db.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import {
   HANDSHAKE_EVENT_NAME,
   HANDSHAKE_SIGNAL_FILENAME,
@@ -496,6 +497,158 @@ test('Handshake wait 5: single-active replacement, AbortSignal, and shutdown lea
       memDb.close();
     }
   } finally {
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 6: checkMatchSync errors in onSignal, postSubscribeMatch, and setTimeout converge cleanly with zero handle leaks', async () => {
+  const env = makeTempHandshakeEnv('gtd-hs-error-');
+  try {
+    // 6a. Error during onSignal (triggered synchronously by emitHandshakeSignal) must not throw into emitter and must clean up handles
+    let failConfig = false;
+    const coordinator1 = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => {
+        if (failConfig) throw new Error('corrupt config during signal');
+        return JSON.parse(fs.readFileSync(env.cfgPath, 'utf8'));
+      },
+    });
+    const waitOnSignal = coordinator1.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      waitTimeoutMs: 20_000,
+    });
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+    failConfig = true;
+    assert.doesNotThrow(() => {
+      emitHandshakeSignal({ db: env.db, kind: 'bind', subscriptionId: env.subId });
+    });
+    const resSignalErr = await waitOnSignal;
+    assert.equal(resSignalErr.structuredContent.matched, false);
+    assert.equal(resSignalErr.structuredContent.cancelled, true);
+    assert.equal(resSignalErr.structuredContent.reason, 'error');
+    assert.match(resSignalErr.structuredContent.error, /corrupt config during signal/);
+    assert.equal(coordinator1.hasActiveWait(), false);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // 6b. Error during postSubscribeMatch (2nd checkMatchSync right after watchSignalsFn) must clean up watcher & abort listener
+    let configCalls = 0;
+    const ac = new AbortController();
+    const coordinator2 = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => {
+        configCalls += 1;
+        if (configCalls === 2) throw new Error('SQLITE_BUSY post-subscribe');
+        return JSON.parse(fs.readFileSync(env.cfgPath, 'utf8'));
+      },
+    });
+    const resPostErr = await coordinator2.waitForHandshake(
+      {
+        action: 'bind',
+        subscriptionId: env.subId,
+        waitTimeoutMs: 20_000,
+      },
+      { signal: ac.signal }
+    );
+    assert.equal(resPostErr.structuredContent.matched, false);
+    assert.equal(resPostErr.structuredContent.cancelled, true);
+    assert.equal(resPostErr.structuredContent.reason, 'error');
+    assert.match(resPostErr.structuredContent.error, /SQLITE_BUSY post-subscribe/);
+    assert.equal(coordinator2.hasActiveWait(), false);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+
+    // 6c. Error during setTimeout final re-check must settle cleanly without crashing process
+    let timeoutCalls = 0;
+    const coordinator3 = createHandshakeWaitCoordinator({
+      stateRuntime: makeMockStateRuntime(),
+      getDb: () => env.db,
+      getConfig: () => {
+        timeoutCalls += 1;
+        if (timeoutCalls >= 3) throw new Error('timeout recheck IO error');
+        return JSON.parse(fs.readFileSync(env.cfgPath, 'utf8'));
+      },
+    });
+    const resTimeoutErr = await coordinator3.waitForHandshake({
+      action: 'bind',
+      subscriptionId: env.subId,
+      waitTimeoutMs: 30,
+    });
+    assert.equal(resTimeoutErr.structuredContent.matched, false);
+    assert.equal(resTimeoutErr.structuredContent.cancelled, true);
+    assert.equal(resTimeoutErr.structuredContent.reason, 'error');
+    assert.match(resTimeoutErr.structuredContent.error, /timeout recheck IO error/);
+    assert.equal(coordinator3.hasActiveWait(), false);
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Handshake wait 7: ui_bind_conversation in role actions writes last_bind_event and wakes ui_wait_handshake', async () => {
+  closeSharedDb();
+  const env = makeTempHandshakeEnv('gtd-hs-role-bind-');
+  try {
+    const actions = new Map();
+    const registerUiAction = (name, _meta, handler) => {
+      actions.set(name, handler);
+    };
+    const mockRuntime = {
+      ...makeMockStateRuntime(),
+      resolveCallConversationIdentity: () => ({ convId: 'conv-caller-ui' }),
+      detectWorkspaceContext: async () => ({
+        localPath: '/tmp/acme-demo',
+        repo: 'acme/demo',
+        hasFactoryConfig: false,
+        factoryConfigPath: '',
+      }),
+    };
+    registerRoleActions(registerUiAction, {
+      hostAdapter: { id: 'claude', resolveProjectId: async () => '' },
+      stateRuntime: mockRuntime,
+    });
+
+    const waitHandler = actions.get('ui_wait_handshake');
+    const bindHandler = actions.get('ui_bind_conversation');
+    assert.equal(typeof waitHandler, 'function');
+    assert.equal(typeof bindHandler, 'function');
+
+    const startedAt = Date.now();
+    const waitPromise = waitHandler(
+      {
+        action: 'bind',
+        subscriptionId: env.subId,
+        prevConvId: '',
+        startedAt,
+        waitTimeoutMs: 20_000,
+      },
+      {}
+    );
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 1, watchers: 1 });
+
+    const bindRes = await bindHandler(
+      {
+        subscriptionId: env.subId,
+        conversationId: 'conv-role-direct-bind',
+        windowMode: 'bound',
+      },
+      {}
+    );
+    assert.equal(bindRes.structuredContent.boundConversationId, 'conv-role-direct-bind');
+
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.structuredContent.matched, true);
+    assert.equal(waitRes.structuredContent.timedOut, false);
+    assert.equal(waitRes.structuredContent.conversationId, 'conv-role-direct-bind');
+    assert.equal(
+      waitRes.structuredContent.lastBindEvent?.conversationId,
+      'conv-role-direct-bind'
+    );
+    assert.deepEqual(getHandshakeWatcherStats(), { listeners: 0, watchers: 0 });
+  } finally {
+    cancelAllActiveHandshakeWaits('test-cleanup');
+    closeSharedDb();
     env.cleanup();
   }
 });

@@ -12,6 +12,12 @@ handshakeEmitter.setMaxListeners(50);
 let seqCounter = 0;
 const activeWatchers = new Set();
 
+function debugHandshakeFallback(context, err) {
+  if (process.env.GTD_DEBUG === '1') {
+    console.error(`[handshake-events] ${context}:`, err?.message || err);
+  }
+}
+
 /**
  * Resolve the directory holding `.handshake.seq` for a given `dataDir` or `DispatchDb` instance.
  */
@@ -27,7 +33,8 @@ export function resolveHandshakeDataDir({ dataDir = '', db = null, env = process
     return getDataDir({ env });
   } catch (err) {
     // Allow :memory: DB unit tests without GITHUB_TASK_DISPATCH_DATA_DIR to use in-process EventEmitter only.
-    return err ? '' : '';
+    debugHandshakeFallback('resolveHandshakeDataDir', err);
+    return '';
   }
 }
 
@@ -38,7 +45,8 @@ function safeUnlink(filePath) {
     }
     return true;
   } catch (err) {
-    return !err;
+    debugHandshakeFallback('safeUnlink', err);
+    return false;
   }
 }
 
@@ -81,7 +89,7 @@ export function emitHandshakeSignal({
     } catch (err) {
       fileWritten = false;
       safeUnlink(tmpPath);
-      void err;
+      debugHandshakeFallback('emitHandshakeSignal', err);
     }
   }
 
@@ -130,16 +138,17 @@ export function watchHandshakeSignals({
   handshakeEmitter.on(HANDSHAKE_EVENT_NAME, onEmitter);
 
   const closeWatcher = () => {
-    if (!watcher) return;
+    if (!watcher) return false;
     const target = watcher;
     watcher = null;
     activeWatchers.delete(target);
     try {
       target.close();
+      return true;
     } catch (err) {
-      return Boolean(err);
+      debugHandshakeFallback('watcher.close', err);
+      return false;
     }
-    return true;
   };
 
   if (dir && typeof fsWatchFn === 'function') {
@@ -164,7 +173,7 @@ export function watchHandshakeSignals({
       }
     } catch (err) {
       closeWatcher();
-      void err;
+      debugHandshakeFallback('watchHandshakeSignals', err);
     }
   }
 

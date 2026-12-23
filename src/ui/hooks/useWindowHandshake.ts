@@ -13,62 +13,25 @@ import {
   type ThisWindowInfo,
 } from '@/lib/status';
 import { generatePaneNonce } from './useMcpSession';
+import {
+  HANDSHAKE_WAIT_WINDOW_MS,
+  HANDSHAKE_SLOW_HINT_MS,
+  HANDSHAKE_SLOW_HINT_TEXT,
+  type HandshakeWaitResponse,
+  buildBindHandshakePrompt,
+  buildIdentifyHandshakePrompt,
+  notifyHandshakeWaitCancelled,
+  paceHandshakeWaitLoop,
+  startSlowHintTimer,
+} from './handshakeWaitHelpers';
 
-export const HANDSHAKE_WAIT_WINDOW_MS = 20_000;
-export const HANDSHAKE_SLOW_HINT_MS = 30_000;
-export const HANDSHAKE_SLOW_HINT_TEXT = '当前模型耗时较长，完成后将自动刷新进入';
-
-function sanitizeFrontmatterValue(value: unknown, { stripPipes = true } = {}): string {
-  let clean = String(value ?? '')
-    .replace(/[\r\n\v\f\u2028\u2029]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (stripPipes) {
-    clean = clean.replace(/\|/g, '/').trim();
-  }
-  return clean;
-}
-
-/**
- * Build the YAML Frontmatter prompt envelope for identifying the current conversation window.
- */
-export function buildIdentifyHandshakePrompt(nonce: string): string {
-  const cleanNonce = sanitizeFrontmatterValue(nonce);
-  return [
-    '---',
-    'gtd: handshake | action: identify',
-    ...(cleanNonce ? [`nonce: ${cleanNonce}`] : []),
-    '---',
-    '请识别当前对话窗口并完成初始化（调用 window_handshake，不要发评论到 GitHub）。',
-  ].join('\n');
-}
-
-/**
- * Build the YAML Frontmatter prompt envelope for binding the current conversation window to a role or worker member.
- */
-export function buildBindHandshakePrompt(target: BindWindowTarget, nonce: string): string {
-  const cleanLabel =
-    sanitizeFrontmatterValue(target.label || target.subscriptionId || 'Role') || 'Role';
-  const cleanSub = sanitizeFrontmatterValue(target.subscriptionId);
-  const cleanMember = sanitizeFrontmatterValue(target.memberId || '');
-  const cleanModel = sanitizeFrontmatterValue(target.model || '');
-  const cleanFallbacks = Array.isArray(target.fallbackModels)
-    ? target.fallbackModels.map((m) => sanitizeFrontmatterValue(m)).filter(Boolean)
-    : [];
-  const cleanNonce = sanitizeFrontmatterValue(nonce);
-
-  return [
-    '---',
-    `gtd: handshake | action: bind | to: ${cleanLabel}`,
-    `sub: ${cleanSub}`,
-    ...(cleanMember ? [`member: ${cleanMember}`] : []),
-    ...(cleanModel ? [`model: ${cleanModel}`] : []),
-    ...(cleanFallbacks.length > 0 ? [`fallback: ${cleanFallbacks.join(',')}`] : []),
-    ...(cleanNonce ? [`nonce: ${cleanNonce}`] : []),
-    '---',
-    `请将当前对话绑定为 ${cleanLabel} 的接收窗口（调用 window_handshake，不要发评论到 GitHub）。`,
-  ].join('\n');
-}
+export {
+  HANDSHAKE_WAIT_WINDOW_MS,
+  HANDSHAKE_SLOW_HINT_MS,
+  HANDSHAKE_SLOW_HINT_TEXT,
+  buildBindHandshakePrompt,
+  buildIdentifyHandshakePrompt,
+};
 
 export interface UseWindowHandshakeParams {
   state: AppState | null;
@@ -254,20 +217,13 @@ export function useWindowHandshake({
       return;
     }
     let cancelled = false;
-    const elapsedAtStart = Math.max(0, Date.now() - bindingWait.startedAt);
-    const slowDelay = Math.max(0, HANDSHAKE_SLOW_HINT_MS - elapsedAtStart);
-    setBindingSlow(slowDelay === 0);
-    const slowTimer =
-      slowDelay > 0
-        ? setTimeout(() => {
-            if (cancelled) return;
-            setBindingSlow(true);
-            toast({
-              title: '仍在等待对话绑定',
-              description: HANDSHAKE_SLOW_HINT_TEXT,
-            });
-          }, slowDelay)
-        : null;
+    const slowTimer = startSlowHintTimer(
+      bindingWait.startedAt,
+      setBindingSlow,
+      '仍在等待对话绑定',
+      toast,
+      () => cancelled
+    );
 
     const waitLoop = async () => {
       while (!cancelled) {
@@ -281,14 +237,7 @@ export function useWindowHandshake({
             startedAt: bindingWait.startedAt,
             nonce: paneNonceRef.current || undefined,
             waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          })) as {
-            matched?: boolean;
-            timedOut?: boolean;
-            cancelled?: boolean;
-            reason?: string;
-            conversationId?: string;
-            state?: AppState | null;
-          } | null;
+          })) as HandshakeWaitResponse | null;
           if (cancelled) return;
 
           if (res?.state?.config) {
@@ -353,25 +302,17 @@ export function useWindowHandshake({
           }
 
           if (res?.cancelled) {
-            if (res.reason !== 'superseded') {
-              setBindingWait(null);
-              toast({
-                variant: 'destructive',
-                title: '绑定等待已中断',
-                description: '等待连接已关闭，请重试或点右上角同步刷新',
-              });
-            }
+            setBindingWait(null);
+            notifyHandshakeWaitCancelled(res, {
+              kindLabel: '绑定',
+              supersededDesc: '当前窗口等待已让位，后台将继续同步最新状态',
+              retryHint: '请重试或点右上角同步刷新',
+              toast,
+            });
             return;
           }
 
-          const elapsed = Date.now() - callStartedAt;
-          if (!res?.timedOut && !res?.matched) {
-            if (elapsed < 50) {
-              await new Promise((r) => setTimeout(r, 50));
-            }
-          } else if (elapsed < 20) {
-            await new Promise((r) => setTimeout(r, 20));
-          }
+          await paceHandshakeWaitLoop(res, callStartedAt);
         } catch (err: any) {
           if (cancelled) return;
           const msg = err?.message || '等待窗口绑定时连接中断，请重试';
@@ -401,20 +342,13 @@ export function useWindowHandshake({
       return;
     }
     let cancelled = false;
-    const elapsedAtStart = Math.max(0, Date.now() - identifyWait.startedAt);
-    const slowDelay = Math.max(0, HANDSHAKE_SLOW_HINT_MS - elapsedAtStart);
-    setIdentifySlow(slowDelay === 0);
-    const slowTimer =
-      slowDelay > 0
-        ? setTimeout(() => {
-            if (cancelled) return;
-            setIdentifySlow(true);
-            toast({
-              title: '仍在等待对话识别',
-              description: HANDSHAKE_SLOW_HINT_TEXT,
-            });
-          }, slowDelay)
-        : null;
+    const slowTimer = startSlowHintTimer(
+      identifyWait.startedAt,
+      setIdentifySlow,
+      '仍在等待对话识别',
+      toast,
+      () => cancelled
+    );
 
     const waitLoop = async () => {
       while (!cancelled) {
@@ -425,14 +359,7 @@ export function useWindowHandshake({
             nonce: identifyWait.nonce,
             startedAt: identifyWait.startedAt,
             waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
-          })) as {
-            matched?: boolean;
-            timedOut?: boolean;
-            cancelled?: boolean;
-            reason?: string;
-            conversationId?: string;
-            state?: AppState | null;
-          } | null;
+          })) as HandshakeWaitResponse | null;
           if (cancelled) return;
 
           if (res?.matched && res?.state?.config) {
@@ -456,25 +383,17 @@ export function useWindowHandshake({
           }
 
           if (res?.cancelled) {
-            if (res.reason !== 'superseded') {
-              setIdentifyWait(null);
-              toast({
-                variant: 'destructive',
-                title: '识别等待已中断',
-                description: '等待连接已关闭，可点击重新检查状态或重试',
-              });
-            }
+            setIdentifyWait(null);
+            notifyHandshakeWaitCancelled(res, {
+              kindLabel: '识别',
+              supersededDesc: '当前窗口等待已让位，后台将继续检查识别结果',
+              retryHint: '可点击重新检查状态或重试',
+              toast,
+            });
             return;
           }
 
-          const elapsed = Date.now() - callStartedAt;
-          if (!res?.timedOut && !res?.matched) {
-            if (elapsed < 50) {
-              await new Promise((r) => setTimeout(r, 50));
-            }
-          } else if (elapsed < 20) {
-            await new Promise((r) => setTimeout(r, 20));
-          }
+          await paceHandshakeWaitLoop(res, callStartedAt);
         } catch (err: any) {
           if (cancelled) return;
           const msg = err?.message || '等待窗口识别时连接中断，请重试';
@@ -691,6 +610,7 @@ export function useWindowHandshake({
         if (!thisWindow.convId) {
           setPendingIdentifyNonce(nonce);
         }
+        setBindingWait(null);
         setIdentifyWait({ startedAt: Date.now(), nonce });
         toast({
           title: '已向当前对话发送识别指令',
@@ -712,6 +632,8 @@ export function useWindowHandshake({
     async (target: BindWindowTarget) => {
       setErrorMsgRef.current('');
       if ((thisWindow.source === 'host' || thisWindow.source === 'identified') && thisWindow.convId) {
+        setIdentifyWait(null);
+        setBindingWait(null);
         await handleSwitchWindowMode(target, 'bound', thisWindow.convId);
         return;
       }
@@ -729,6 +651,7 @@ export function useWindowHandshake({
           if (!sendRes?.isError) {
             setBindTarget(null);
             setBindPaneUnavailable(false);
+            setIdentifyWait(null);
             setBindingWait({
               subscriptionId: target.subscriptionId,
               memberId: target.memberId,

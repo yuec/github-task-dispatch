@@ -2923,6 +2923,213 @@ test('Session isolation 11: event-driven long-poll handshake waits without 180s 
     assert.ok(mounted5.textOf().includes('窗口绑定成功'));
     assert.equal(mounted5.textOf().includes('等待绑定超时'), false);
     mounted5.unmount();
+
+    // --- 5. Superseded identifyWait clears wait state, shows gentle toast, and resumes recovery polling ---
+    sentMessages = [];
+    persistedNonces = new Map();
+    waitCalls = [];
+    pendingWaitResolver = null;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        stateGetCalls.push(args || {});
+        const nonce = String(args?.identifyNonce || '');
+        const convId = persistedNonces.get(nonce) || String(args?.conversationId || '');
+        if (convId) {
+          return toolJson(
+            makeBaseAppState({
+              config: { repos, subscriptions: [subA] },
+              currentConversationId: convId,
+              sessionRepo: 'acme/repo-a',
+              conversationTitles: { [convId]: 'Superseded Recovered Chat' },
+              identifiedSession: nonce
+                ? { nonce, conversationId: convId, repo: 'acme/repo-a', identifiedAt: virtualNow }
+                : null,
+            })
+          );
+        }
+        return toolJson(
+          makeBaseAppState({
+            config: { repos, subscriptions: [subA] },
+            currentConversationId: '',
+            sessionRepo: '',
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          pendingWaitResolver = resolve;
+        });
+      }
+      return toolJson({});
+    };
+
+    const mounted6 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    mounted6.settle();
+
+    const idBtn6 = mounted6.findAll(
+      (el) => el.tag === 'button' && mounted6.textOf(el).includes('识别当前对话')
+    )[0];
+    mounted6.clickElement(idBtn6);
+    await flushMicrotasks();
+    mounted6.settle();
+    const nonce6 = sentMessages[0].content[0].text.match(/^nonce:\s*(\S+)$/m)[1];
+    assert.ok(mounted6.textOf().includes('正在识别当前对话'));
+
+    pendingWaitResolver(
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'identify',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted6.settle();
+
+    assert.ok(mounted6.textOf().includes('识别等待已由新请求接管'));
+    assert.equal(mounted6.textOf().includes('正在识别当前对话'), false);
+    assert.ok(mounted6.textOf().includes('重新检查状态'));
+    assert.equal(mounted6.findAll((el) => el.props?.role === 'alert').length, 0);
+
+    persistedNonces.set(nonce6, 'conv-superseded-recover');
+    await runRecoveryPolls();
+    await flushMicrotasks();
+    mounted6.settle();
+    assert.ok(mounted6.textOf().includes('acme/repo-a'));
+    mounted6.unmount();
+
+    // --- 6. Single-window identify -> bind clears identifyWait; external superseded bindingWait clears wait & resumes live poll ---
+    sentMessages = [];
+    waitCalls = [];
+    const waitResolvers = [];
+    let pollStateCalls = 0;
+    let boundConvInServer = '';
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        pollStateCalls += 1;
+        return toolJson(
+          makeBaseAppState({
+            config: {
+              repos,
+              subscriptions: [boundConvInServer ? { ...subA, conversationId: boundConvInServer } : subA],
+            },
+            currentConversationId: '',
+            sessionRepo: 'acme/repo-a',
+            workspaceContext: {
+              localPath: '/tmp/a',
+              repo: 'acme/repo-a',
+              hasFactoryConfig: false,
+              factoryConfigPath: '',
+            },
+          })
+        );
+      }
+      if (name === 'ui_action' && args?.action === 'ui_wait_handshake') {
+        waitCalls.push(args.params || {});
+        return new Promise((resolve) => {
+          waitResolvers.push(resolve);
+        });
+      }
+      return toolJson({});
+    };
+
+    const mounted7 = track(
+      ui.__mount(
+        () =>
+          ui.createElement(
+            ui.ToastProvider,
+            null,
+            ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
+          ),
+        {}
+      )
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+
+    // Start identify from IdentityBar
+    const identityIdentifyBtn = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('识别本窗口')
+    )[0];
+    assert.ok(identityIdentifyBtn);
+    mounted7.clickElement(identityIdentifyBtn);
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.equal(waitCalls.length, 1);
+    assert.equal(waitCalls[0].action, 'identify');
+    assert.ok(mounted7.textOf().includes('识别中...'));
+
+    // Switch to bind in the same window via NextStepCard -> must clear identifyWait and open bind wait
+    const bindBtn7 = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('绑定本窗口')
+    )[0];
+    assert.ok(bindBtn7);
+    mounted7.clickElement(bindBtn7);
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.equal(waitCalls.length, 2);
+    assert.equal(waitCalls[1].action, 'bind');
+    assert.equal(mounted7.textOf().includes('识别中...'), false);
+    assert.ok(mounted7.textOf().includes('绑定中'));
+
+    // Late superseded response for the cleaned-up identify effect must be ignored (must NOT clear active bind wait)
+    waitResolvers[0](
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'identify',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.ok(mounted7.textOf().includes('绑定中'));
+    assert.equal(mounted7.textOf().includes('识别等待已由新请求接管'), false);
+
+    // External window supersedes the active bindingWait -> clears bindingWait, unlocks IdentityBar, and resumes live poll
+    waitResolvers[1](
+      toolJson({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'superseded',
+        action: 'bind',
+        state: null,
+      })
+    );
+    await flushMicrotasks();
+    mounted7.settle();
+
+    assert.ok(mounted7.textOf().includes('绑定等待已由新请求接管'));
+    assert.equal(mounted7.textOf().includes('绑定中'), false);
+    const reenabledIdentifyBtn = mounted7.findAll(
+      (el) => el.tag === 'button' && mounted7.textOf(el).includes('识别本窗口')
+    )[0];
+    assert.ok(reenabledIdentifyBtn && !reenabledIdentifyBtn.props?.disabled);
+
+    const pollsBefore = pollStateCalls;
+    boundConvInServer = 'conv-after-superseded';
+    await runRecoveryPolls();
+    await flushMicrotasks();
+    mounted7.settle();
+    assert.ok(pollStateCalls > pollsBefore, 'shouldLivePoll must resume after superseded wait clears');
+    mounted7.unmount();
   } finally {
     for (const m of mounts) {
       try { m.unmount(); } catch {}

@@ -175,10 +175,24 @@ export function createHandshakeWaitCoordinator({
         };
       };
 
+      const makeErrorPayload = (err) => ({
+        matched: false,
+        timedOut: false,
+        cancelled: true,
+        reason: 'error',
+        action,
+        error: String(err?.message || err || 'Handshake wait failed'),
+        state: null,
+      });
+
       // Check SQLite truth source immediately before subscribing to avoid missed-signal races.
-      const initialMatch = checkMatchSync();
-      if (initialMatch) {
-        return jsonToolResponse(await buildMatchedPayload(initialMatch));
+      try {
+        const initialMatch = checkMatchSync();
+        if (initialMatch) {
+          return jsonToolResponse(await buildMatchedPayload(initialMatch));
+        }
+      } catch (err) {
+        return jsonToolResponse(makeErrorPayload(err));
       }
 
       return new Promise((resolve) => {
@@ -211,17 +225,17 @@ export function createHandshakeWaitCoordinator({
           Promise.resolve(payloadPromiseOrValue)
             .then((payload) => resolve(jsonToolResponse(payload)))
             .catch((err) => {
-              resolve(
-                jsonToolResponse({
-                  matched: false,
-                  timedOut: false,
-                  cancelled: true,
-                  action,
-                  error: String(err?.message || err || 'Handshake wait failed'),
-                  state: null,
-                })
-              );
+              resolve(jsonToolResponse(makeErrorPayload(err)));
             });
+        };
+
+        const tryCheckMatch = () => {
+          try {
+            return { ok: true, match: checkMatchSync() };
+          } catch (err) {
+            finish(makeErrorPayload(err));
+            return { ok: false, match: null };
+          }
         };
 
         const onAbort = () => {
@@ -253,28 +267,38 @@ export function createHandshakeWaitCoordinator({
           abortSignal.addEventListener('abort', onAbort, { once: true });
         }
 
-        signalWatcher = watchSignalsFn({
-          db,
-          onSignal: () => {
-            if (settled) return;
-            const match = checkMatchSync();
-            if (match) {
-              finish(buildMatchedPayload(match));
-            }
-          },
-        });
+        try {
+          signalWatcher = watchSignalsFn({
+            db,
+            onSignal: () => {
+              if (settled) return;
+              const { ok, match } = tryCheckMatch();
+              if (!ok) return;
+              if (match) {
+                finish(buildMatchedPayload(match));
+              }
+            },
+          });
+        } catch (err) {
+          finish(makeErrorPayload(err));
+          return;
+        }
 
-        const postSubscribeMatch = checkMatchSync();
-        if (postSubscribeMatch) {
-          finish(buildMatchedPayload(postSubscribeMatch));
+        const postCheck = tryCheckMatch();
+        if (!postCheck.ok || settled) {
+          return;
+        }
+        if (postCheck.match) {
+          finish(buildMatchedPayload(postCheck.match));
           return;
         }
 
         timer = setTimeout(() => {
           if (settled) return;
-          const finalMatch = checkMatchSync();
-          if (finalMatch) {
-            finish(buildMatchedPayload(finalMatch));
+          const { ok, match } = tryCheckMatch();
+          if (!ok) return;
+          if (match) {
+            finish(buildMatchedPayload(match));
             return;
           }
           finish(buildTimeoutPayload());
