@@ -82,13 +82,12 @@ export function RoleAvatar({
 
   return (
     <span
-      className={cn('relative inline-flex shrink-0 select-none', className)}
+      className={cn('relative inline-flex aspect-square shrink-0 select-none', dims.box, className)}
       aria-label={label || undefined}
     >
       <span
         className={cn(
-          'inline-flex items-center justify-center overflow-hidden rounded-full leading-none',
-          dims.box,
+          'inline-flex h-full w-full aspect-square items-center justify-center overflow-hidden rounded-full leading-none',
           dashed
             ? 'border border-dashed border-muted-foreground/50 bg-transparent text-muted-foreground'
             : showImage
