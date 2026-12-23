@@ -3675,10 +3675,15 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
 
     // 1. Entering the shared desk mounts ChannelMessagesView with the channel runtime status.
     assert.equal(listMessageCalls.length, 0, 'The closed desk must not poll the conversation');
-    const desk = appMounted.findAll(
-      el => el.tag === 'button' && appMounted.textOf(el).includes('老板席')
+    const bossDesk = appMounted.findAll(
+      (el) => el.props?.['data-slot'] === 'boss-desk'
     )[0];
-    assert.ok(desk && appMounted.textOf(desk).includes('全部对话'));
+    assert.ok(bossDesk && appMounted.textOf(bossDesk).includes('老板席'));
+    const desk = appMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.value === 'messages'
+    )[0];
+    assert.ok(desk && desk.props?.['aria-label'] === '打开全部对话');
+    assert.equal(appMounted.textOf(desk).includes('全部对话'), false, 'MessageSquare button must not render visible 全部对话 text');
     appMounted.clickElement(desk);
     await appMounted.settle(20);
     assert.match(appMounted.textOf(), /account_inactive/);

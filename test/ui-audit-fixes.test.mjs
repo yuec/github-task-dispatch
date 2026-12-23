@@ -1542,7 +1542,7 @@ test('M2 R1-2: BossDesk splits Slack status button from todo/messages triggers a
       onOpenTodo: () => {},
     };
 
-    // 1. SSR HTML verification: Slack status button is an independent <button>, NOT nested inside another <button>, and left urgency bar is red
+    // 1. SSR HTML verification: Slack status button is an independent <button>, NOT nested inside another <button>, left urgency bar is red, and order/negative invariants hold
     const html = renderToStaticMarkup(
       React.createElement(
         ssr.TooltipProvider,
@@ -1554,6 +1554,101 @@ test('M2 R1-2: BossDesk splits Slack status button from todo/messages triggers a
     assert.ok(html.includes('border-l-destructive'), 'Urgent approval todo should show red left stripe');
     assert.ok(html.includes('aria-label="打开全部对话"'), 'Compact MessageSquare button should render');
     assert.equal(html.includes('频道 ›'), false, 'Should not render legacy 频道 › text');
+    assert.equal(html.includes('项待我处理'), false, 'Todo state must NOT render duplicate N 项待我处理 badge');
+    assert.ok(html.includes('待办 1'), 'Should render 待办 1 capsule button');
+    assert.ok(html.includes('bg-destructive/15 text-destructive'), 'Urgent todo pill should use destructive red styling');
+    const bossIdx = html.indexOf('老板席');
+    const pillIdx = html.indexOf('Slack 异常');
+    const todoBtnIdx = html.indexOf('待办 1');
+    const msgBtnIdx = html.indexOf('aria-label="打开全部对话"');
+    assert.ok(bossIdx >= 0 && bossIdx < pillIdx && pillIdx < todoBtnIdx && todoBtnIdx < msgBtnIdx, 'Order in todo state must be 老板席 -> channelStatusButton -> 待办 N -> MessageSquare');
+
+    // Blocked todo uses amber styling
+    const blockedTodo = {
+      ...todoItem,
+      id: 'todo:blocked:102',
+      category: 'blocked',
+      number: 102,
+      title: 'Wait upstream',
+      sourceKinds: ['blocked'],
+    };
+    const blockedHtml = renderToStaticMarkup(
+      React.createElement(
+        ssr.TooltipProvider,
+        null,
+        React.createElement(ssr.BossDesk, {
+          ...baseProps,
+          todos: [blockedTodo],
+          channelCursors: [],
+          channelRuntimeStatus: {},
+        })
+      )
+    );
+    assert.ok(blockedHtml.includes('bg-emerald-500/10 text-emerald-700 border-emerald-500/25') || blockedHtml.includes('border-emerald-500/25 bg-emerald-500/10 text-emerald-700'), 'Healthy channel pill must use light green capsule');
+    assert.ok(blockedHtml.includes('bg-amber-500/15 text-amber-800'), 'Blocked todo pill should use amber styling');
+    assert.equal(blockedHtml.includes('项待我处理'), false, 'Blocked todo state must NOT render N 项待我处理');
+
+    // No-todo state order, preview sanitization, and negative assertions
+    const noTodoHtml = renderToStaticMarkup(
+      React.createElement(
+        ssr.TooltipProvider,
+        null,
+        React.createElement(ssr.BossDesk, {
+          ...baseProps,
+          todos: [],
+          inbox: [
+            {
+              id: 1,
+              event_key: 'e1',
+              subscription_id: fx.controlSub.id,
+              provider: 'slack',
+              channel_id: 'C_CTRL',
+              message_id: '1.1',
+              thread_id: '1.1',
+              sender_id: 'U1',
+              sender_name: 'Alice',
+              text_preview: 'msg',
+              matched_reason: 'mention',
+              status: 'pending',
+              retry_count: 0,
+              max_retries: 3,
+              next_retry_at: 0,
+              last_error: '',
+              ack_reacted: false,
+              created_at: Date.now(),
+              updated_at: Date.now(),
+            },
+          ],
+          preview: {
+            repo: fx.controlSub.repo,
+            subscriptionId: fx.controlSub.id,
+            provider: 'slack',
+            accountId: fx.controlSub.humanChannel.accountId,
+            channelId: fx.controlSub.humanChannel.channelId,
+            channelName: fx.controlSub.humanChannel.channelName,
+            sender: 'Alice',
+            isReply: false,
+            text: '*Urgent* check `build` and _stage_ _one_ with snake_case\n  for <@U1|Bob> in <#C1|ctrl-alpha>',
+            createdAtMs: Date.now() - 120_000,
+          },
+          channelCursors: [],
+          channelRuntimeStatus: {},
+        })
+      )
+    );
+    assert.equal(noTodoHtml.includes('无待办'), false, 'No-todo state must NOT display 无待办');
+    assert.equal(noTodoHtml.includes('>全部对话<'), false, 'No-todo state must NOT display 全部对话 text link');
+    assert.equal(noTodoHtml.includes('lucide-chevron-right'), false, 'No-todo state must NOT display legacy ChevronRight link');
+    assert.ok(noTodoHtml.includes('1 队列中'), 'No-todo state with inbox items must show 1 队列中');
+    assert.ok(noTodoHtml.includes('Urgent check build and stage one with snake_case for @Bob in #ctrl-alpha'), 'Preview must strip Slack mrkdwn and newlines while keeping snake_case');
+    assert.equal(noTodoHtml.includes('*'), false, 'Preview must NOT expose raw *');
+    assert.equal(noTodoHtml.includes('`'), false, 'Preview must NOT expose raw backticks');
+    assert.ok(noTodoHtml.includes('2m'), 'No-todo state must render compact timestamp in second row');
+    const ntBossIdx = noTodoHtml.indexOf('老板席');
+    const ntPillIdx = noTodoHtml.indexOf('#ctrl-alpha');
+    const ntQueueIdx = noTodoHtml.indexOf('1 队列中');
+    const ntMsgIdx = noTodoHtml.indexOf('aria-label="打开全部对话"');
+    assert.ok(ntBossIdx >= 0 && ntBossIdx < ntPillIdx && ntPillIdx < ntQueueIdx && ntQueueIdx < ntMsgIdx, 'Order in no-todo state must be 老板席 -> channelStatusButton -> N 队列中 -> MessageSquare');
 
     // 2. Interactive test: clicking Slack 异常 invokes onOpenChannelSettings; clicking healthy #ctrl-alpha invokes onOpenChannel
     const openedSettings = [];
@@ -2525,14 +2620,19 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
     mounted.renderNow();
     mounted.flushEffects();
 
-    // 1. Boss desk badge shows descriptive label '1 项待我处理' (not bare '1')
+    // 1. Boss desk renders 待办 1 (not duplicate 1 项待我处理)
     const bossDesk = mounted.findAll(
       (el) => el.props?.['data-slot'] === 'boss-desk'
     )[0];
     assert.ok(bossDesk, 'Boss desk container should render');
-    assert.ok(
+    assert.equal(
       mounted.textOf(bossDesk).includes('1 项待我处理'),
-      `Expected '1 项待我处理' in the desk preview, got: ${mounted.textOf(bossDesk)}`
+      false,
+      `Must NOT show duplicate '1 项待我处理' in BossDesk, got: ${mounted.textOf(bossDesk)}`
+    );
+    assert.ok(
+      mounted.textOf(bossDesk).includes('待办 1'),
+      `Expected '待办 1' in the desk preview, got: ${mounted.textOf(bossDesk)}`
     );
 
     // 2. Top health banner renders 重新检查 button and calls ui_check_health
@@ -2550,14 +2650,18 @@ test('M3 R3-9, R3-11 & R2-7: App renders descriptive inbox badge, health banner 
       'Clicking 重新检查 must invoke ui_check_health'
     );
 
-    // After ui_check_health returns sidecar.running=true and inboxStatus='pending', badge becomes '1 队列中'
+    // After ui_check_health returns sidecar.running=true and inboxStatus='pending', badge becomes '1 队列中' in BossDesk
+    const bossDeskAfter = mounted.findAll(
+      (el) => el.props?.['data-slot'] === 'boss-desk'
+    )[0];
+    assert.ok(
+      mounted.textOf(bossDeskAfter).includes('1 队列中'),
+      `Expected '1 队列中' when inbox only has pending items, got: ${mounted.textOf(bossDeskAfter)}`
+    );
     const messagesTriggerAfter = mounted.findAll(
       (el) => el.tag === 'button' && el.props?.value === 'messages'
     )[0];
-    assert.ok(
-      mounted.textOf(messagesTriggerAfter).includes('1 队列中'),
-      `Expected '1 队列中' when inbox only has pending items, got: ${mounted.textOf(messagesTriggerAfter)}`
-    );
+    assert.ok(messagesTriggerAfter, 'Compact MessageSquare button should exist');
 
     // 3. ActivitySheet receives activeDispatchLogs filtered strictly to activeRepo ('acme/alpha')
     const activityBtn = mounted.findAll(

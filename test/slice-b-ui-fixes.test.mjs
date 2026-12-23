@@ -1007,13 +1007,16 @@ test('P1-6(1) & P3-3: BossDesk compacts Slack pill on narrow layout and TeamOffi
       (el) => el.tag === 'button' && String(el.props?.['aria-label'] || '').includes('Slack 渠道')
     )[0];
     assert.ok(slackPillBtn, 'BossDesk Slack pill button should exist');
+    const pillBtnCls = String(slackPillBtn.props?.className || '');
+    assert.ok(pillBtnCls.includes('min-w-0'), 'Slack pill button must use min-w-0 for 360px shrinking');
+    assert.equal(pillBtnCls.includes('shrink-0'), false, 'Slack pill button must NOT use shrink-0 so it yields on 360px');
     const pillText = bossMounted.findAll(
       (el) => el.tag === 'span' && bossMounted.textOf(el).includes('#ctrl-very-long-channel-name'),
       slackPillBtn
     )[0];
     assert.ok(pillText);
-    assert.ok(String(pillText.props?.className || '').includes('max-w-[64px]'), 'Slack pill must cap width at 64px on 360px');
-    assert.ok(String(pillText.props?.className || '').includes('sm:max-w-[96px]'), 'Slack pill must expand to 96px on sm+');
+    assert.ok(String(pillText.props?.className || '').includes('min-w-0'), 'Slack pill text must use min-w-0');
+    assert.ok(String(pillText.props?.className || '').includes('truncate'), 'Slack pill text must truncate');
     bossMounted.unmount();
 
     // 2. TeamOffice renders 管理团队 badge, warm-glow 本窗 marker, and per-desk hover menus
