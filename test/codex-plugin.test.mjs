@@ -27,6 +27,9 @@ if (group === 'plugin' && op === 'add') {
   const market = read(home + '/.agents/plugins/marketplace.json');
   if (id !== 'github-task-dispatch@' + market.name) process.exit(2);
   fs.cpSync(source, cache, { recursive: true });
+  if (process.env.STALE_CACHE_REL) {
+    fs.writeFileSync(cache + '/' + process.env.STALE_CACHE_REL, 'stale');
+  }
   result = { pluginId: id, installedPath: cache };
 } else if (group === 'plugin' && op === 'remove') {
   fs.rmSync(cache, { recursive: true });
@@ -120,6 +123,18 @@ test('native Codex installation migrates once, refreshes five skills and preserv
     assert.ok(text.includes('GTD_HOST_ID=codex node "$HOME/.github-task-dispatch/installs/codex/bin/dispatch.mjs"'));
     assert.doesNotMatch(text, /\.gemini\/|\$GTD |agentapi/);
   }
+  for (const rel of [
+    'src/shared/handshake-events.mjs',
+    'src/server/actions/handshake-wait.mjs',
+    'src/shared/factory-spec-contract.mjs',
+    'src/cli/spec-sync.mjs',
+    'src/cli/playbook-sync.mjs',
+  ]) {
+    assert.ok(
+      fs.readFileSync(path.join(cache, rel)).equals(fs.readFileSync(path.join(root, rel))),
+      `Expected Codex cache to refresh ${rel}`
+    );
+  }
   run('--uninstall');
   assert.deepEqual(read(market), old);
   assert.equal(fs.existsSync(root) || fs.existsSync(cache), false);
@@ -154,4 +169,21 @@ test('Codex migration refuses custom MCP settings, aliases and conflicting marke
   assert.throws(() => run(), /Conflicting/);
   assert.deepEqual(read(market), conflict);
   assert.equal(fs.existsSync(cache), false);
+});
+
+test('Codex installation fails closed and rolls back when handshake or spec-contract modules are stale in cache', t => {
+  for (const staleRel of [
+    'src/shared/handshake-events.mjs',
+    'src/server/actions/handshake-wait.mjs',
+    'src/shared/factory-spec-contract.mjs',
+    'src/cli/spec-sync.mjs',
+    'src/cli/playbook-sync.mjs',
+  ]) {
+    const { run, env, market, root, cache, direct, legacy } = fixture(t);
+    env.STALE_CACHE_REL = staleRel;
+    assert.throws(() => run(), new RegExp(`Codex did not refresh ${staleRel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    assert.deepEqual(read(direct), legacy);
+    assert.equal(fs.existsSync(market) || fs.existsSync(cache), false);
+    assert.equal(fs.readFileSync(path.join(root, 'README.md'), 'utf8'), 'previous');
+  }
 });

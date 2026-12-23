@@ -32,9 +32,10 @@
 
 1. **禁止只合并远端或只 `git pull`**：本仓库 PR 合入 `main` 后，Control / 维护者必须立即在干净 `main` 工作区（允许仅存在未跟踪 `factory/`；严禁在 Worker 隔离 worktree 中执行）运行：
    ```bash
-   git pull --ff-only origin main && npm run build && npm run install:local
+   git pull --ff-only origin main && npm run build && npm run install:installed
    ```
-2. **同步后冒烟核验**：对安装目录下的 `src/server/mcp-server.mjs` 执行 stdio MCP 冒烟检查（确认严格 5 个工具、工具名长度 `<= 30` 字符），并核验安装目录 `dist/app.html` 时间戳已刷新。
-3. **失败即中止（fail-closed）**：若本地 `main` 存在受跟踪未提交改动导致无法安全 fast-forward，或构建/安装/冒烟任一步骤失败，立即中止并显式上报阻塞，禁止静默跳过同步。
-4. **宿主重启提示**：同步完成后在结项回复中附上验证结果，明确提示用户只需重启/重载一次宿主（Antigravity）即可让 Sidecar、MCP Server 与侧栏面板加载新包。
-5. **安装目录写权限隔离**：Worker 与 Judge 在 PR 开发/验收阶段验证安装流程时，必须通过 `GITHUB_TASK_DISPATCH_INSTALL_DIR` 与 `GITHUB_TASK_DISPATCH_DATA_DIR` 指向临时目录，严禁覆盖宿主机现网插件目录；正式 `install:local` 同步仅在 PR 合入 `main` 后统一执行。
+   `npm run install:installed`（即 `node scripts/install-local.mjs --host installed`）会自动探测本机已安装目录的端（`antigravity`、`codex`、`deepseek-harness`），对命中端全量同步构建产物并跳过未安装端。
+2. **同步后冒烟核验**：`npm run install:installed` 内置对每个已同步端（含 Codex 插件缓存目录，如存在）逐端执行 `dist/app.html` 核验与 stdio MCP `tools/list` 冒烟检查（确认严格 5 个工具、最长工具名 `<= 30` 字符），并打印同步与跳过清单；如需单独安装或补装指定端，可执行 `npm run install:local -- --host <antigravity|codex|deepseek-harness>` 后对目标 `src/server/mcp-server.mjs` 执行 stdio MCP 冒烟检查并核验 `dist/app.html`。
+3. **失败即中止（fail-closed）**：若本地 `main` 存在受跟踪未提交改动导致无法安全 fast-forward，或构建/安装/冒烟任一步骤失败（含 0 个端命中安装目录），立即中止并显式上报阻塞，禁止静默跳过同步。
+4. **宿主重启提示**：同步完成后在结项回复中附上各已同步端验证结果，明确提示用户只需重启/重载一次对应已同步桌面宿主（Antigravity / ChatGPT-Codex / DeepSeek Harness）即可让 Sidecar、MCP Server 与侧栏面板加载新包。
+5. **安装目录写权限隔离**：Worker 与 Judge 在 PR 开发/验收阶段验证安装流程时，必须通过 `GITHUB_TASK_DISPATCH_INSTALL_DIR` + `GITHUB_TASK_DISPATCH_DATA_DIR`（单端）或隔离 `HOME` / `GITHUB_TASK_DISPATCH_HOME`（`--host installed`）指向临时目录，严禁覆盖宿主机现网插件目录；正式 `install:installed` / `install:local` 同步仅在 PR 合入 `main` 后统一执行。
