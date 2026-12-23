@@ -559,16 +559,19 @@ export function ChannelComposer({
         if (resolvedTargetNum > 0) {
           payload.targetIssueNumber = resolvedTargetNum;
         }
-      } else if (linkedIssue) {
-        payload.repo = linkedIssue.repo || repo;
-        payload.issueNumber = linkedIssue.number;
-      } else if (replyTarget || resolvedTargetNum > 0) {
+      } else if (linkedIssue || replyTarget || resolvedTargetNum > 0) {
+        if (linkedIssue) {
+          payload.repo = linkedIssue.repo || repo;
+          payload.issueNumber = linkedIssue.number;
+        }
         if (replyTarget?.messageId) {
           payload.replyToMessageId = replyTarget.messageId;
         }
         if (resolvedTargetNum > 0) {
           payload.targetIssueNumber = resolvedTargetNum;
-          payload.repo = replyTarget?.repo || repo;
+          if (!payload.repo) {
+            payload.repo = replyTarget?.repo || repo;
+          }
         }
       }
       if (pendingFiles.length > 0) {

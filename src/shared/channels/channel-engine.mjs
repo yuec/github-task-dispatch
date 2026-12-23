@@ -20,6 +20,8 @@ export {
 
 export {
   extractLinkedIssueNumbers,
+  isSharedTaskThread,
+  listTasksAnchoredToThread,
   resolveTaskThreadAnchor,
 } from './engine/anchoring.mjs';
 
@@ -33,10 +35,12 @@ export {
 } from './engine/messaging.mjs';
 
 export {
+  DECISION_SPLIT_STAGES,
   ESCALATION_STAGES,
   PROGRESS_CARD_STAGES,
   buildTaskProgressCardPayload,
   formatControlEscalationMessage,
   pushControlEscalationsForRepo,
+  sendControlDecisionNotification,
   syncControlProgressCardsForRepo,
 } from './engine/notifications.mjs';

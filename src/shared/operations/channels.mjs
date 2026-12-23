@@ -147,6 +147,7 @@ export async function opChannelSend(
     threadId = '',
     repo = '',
     issueNumber = null,
+    decisionRequest = false,
     dryRun = false,
   }
 ) {
@@ -168,6 +169,7 @@ export async function opChannelSend(
       issueNumber: issueNumber ?? null,
       files,
       options: Array.isArray(options) ? options : [],
+      decisionRequest: Boolean(decisionRequest),
       dryRun: Boolean(dryRun),
     });
   } catch (err) {

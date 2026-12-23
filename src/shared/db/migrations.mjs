@@ -105,6 +105,13 @@ export const SCHEMA_MIGRATIONS = Object.freeze([
       `);
     },
   },
+  {
+    version: 7,
+    name: 'add_task_channel_threads_decision_baseline',
+    up(conn) {
+      ensureColumn(conn, 'task_channel_threads', 'decision_baseline_at', 'INTEGER DEFAULT 0');
+    },
+  },
 ]);
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce(

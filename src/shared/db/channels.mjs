@@ -1020,7 +1020,7 @@ export function deleteChannelUsers(conn, accountId) {
 // ---------- Task <-> Channel Thread Anchors ----------
 export function upsertTaskChannelThread(
   conn,
-  { repo, number, subscriptionId, provider, channelId, threadId },
+  { repo, number, subscriptionId, provider, channelId, threadId, decisionBaselineAt = undefined },
   nowMs = Date.now()
 ) {
   const cleanRepo = String(repo || '').trim();
@@ -1044,11 +1044,15 @@ export function upsertTaskChannelThread(
   }
 
   const ts = Number(nowMs) || Date.now();
+  const hasExplicitBaseline = decisionBaselineAt !== undefined && decisionBaselineAt !== null;
+  const parsedBaseline = Number(decisionBaselineAt);
+  const nextBaseline = hasExplicitBaseline && Number.isFinite(parsedBaseline) && parsedBaseline > 0 ? parsedBaseline : 0;
   conn
     .prepare(
       `INSERT INTO task_channel_threads (
-         repo, number, subscription_id, provider, channel_id, thread_id, progress_message_id, progress_state_hash, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?)
+         repo, number, subscription_id, provider, channel_id, thread_id,
+         progress_message_id, progress_state_hash, decision_baseline_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
        ON CONFLICT(repo, number, subscription_id) DO UPDATE SET
          provider = excluded.provider,
          channel_id = excluded.channel_id,
@@ -1065,15 +1069,69 @@ export function upsertTaskChannelThread(
            THEN task_channel_threads.progress_state_hash
            ELSE ''
          END,
+         decision_baseline_at = CASE
+           WHEN ? = 1 THEN CASE
+             WHEN task_channel_threads.channel_id = excluded.channel_id
+               AND task_channel_threads.thread_id = excluded.thread_id
+               AND COALESCE(task_channel_threads.decision_baseline_at, 0) > excluded.decision_baseline_at
+             THEN COALESCE(task_channel_threads.decision_baseline_at, 0)
+             ELSE excluded.decision_baseline_at
+           END
+           WHEN task_channel_threads.channel_id = excluded.channel_id
+             AND task_channel_threads.thread_id = excluded.thread_id
+           THEN COALESCE(task_channel_threads.decision_baseline_at, 0)
+           ELSE 0
+         END,
          updated_at = excluded.updated_at`
     )
-    .run(cleanRepo, num, cleanSub, cleanProvider, cleanChannel, cleanThread, ts, ts);
+    .run(
+      cleanRepo,
+      num,
+      cleanSub,
+      cleanProvider,
+      cleanChannel,
+      cleanThread,
+      nextBaseline,
+      ts,
+      ts,
+      hasExplicitBaseline ? 1 : 0
+    );
 
   return getTaskChannelThread(conn, {
     repo: cleanRepo,
     number: num,
     subscriptionId: cleanSub,
   });
+}
+
+export function advanceTaskChannelDecisionBaseline(
+  conn,
+  { repo, number, subscriptionId = '', baselineAt = Date.now() } = {}
+) {
+  const cleanRepo = String(repo || '').trim();
+  const num = Number(number);
+  const cleanSub = String(subscriptionId || '').trim();
+  const nextBaseline = Number(baselineAt) || 0;
+  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || nextBaseline <= 0) {
+    return 0;
+  }
+  const where = ['repo = ?', 'number = ?'];
+  const params = [nextBaseline, nextBaseline, cleanRepo, num];
+  if (cleanSub) {
+    where.push('subscription_id = ?');
+    params.push(cleanSub);
+  }
+  const res = conn
+    .prepare(
+      `UPDATE task_channel_threads
+       SET decision_baseline_at = CASE
+         WHEN COALESCE(decision_baseline_at, 0) >= ? THEN COALESCE(decision_baseline_at, 0)
+         ELSE ?
+       END
+       WHERE ${where.join(' AND ')}`
+    )
+    .run(...params);
+  return Number(res?.changes || 0);
 }
 
 export function updateTaskChannelThreadProgress(
@@ -1189,6 +1247,30 @@ export function listTaskChannelThreads(conn, { subscriptionId = '', repo = '', l
     .all(...params);
 }
 
+export function listTasksAnchoredToThread(
+  conn,
+  { subscriptionId, provider = '', channelId, threadId } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanProvider = String(provider || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanThread = String(threadId || '').trim();
+  if (!cleanSub || !cleanChannel || !cleanThread) return [];
+
+  const where = ['subscription_id = ?', 'channel_id = ?', 'thread_id = ?'];
+  const params = [cleanSub, cleanChannel, cleanThread];
+  if (cleanProvider) {
+    where.push('provider = ?');
+    params.push(cleanProvider);
+  }
+
+  return conn
+    .prepare(
+      `SELECT * FROM task_channel_threads WHERE ${where.join(' AND ')} ORDER BY updated_at DESC, number ASC`
+    )
+    .all(...params);
+}
+
 export function hasControlBotParticipatedInThread(
   conn,
   subscriptionId,
@@ -1297,6 +1379,85 @@ export function getLatestHumanReplyAtForThread(
       }
     }
     const ts = Number(row.created_at_ms || 0);
+    if (Number.isFinite(ts) && ts > 0) {
+      return ts;
+    }
+  }
+  return 0;
+}
+
+export function getLatestExplicitDecisionAtForThread(
+  conn,
+  {
+    subscriptionId,
+    provider = '',
+    channelId,
+    threadId,
+    targetIssueNumber = 0,
+    afterMs = 0,
+    allowQuickRepliesAfterMs = 0,
+  } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanProv = String(provider || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanThread = String(threadId || '').trim();
+  if (!cleanSub || !cleanChannel || !cleanThread) return 0;
+
+  const parsedTarget = Number(targetIssueNumber);
+  const targetNum = Number.isFinite(parsedTarget) && parsedTarget > 0 ? Math.trunc(parsedTarget) : 0;
+  const minTs = Number(afterMs) || 0;
+  const qrBaselineMs = Number(allowQuickRepliesAfterMs) || 0;
+
+  const where = [
+    'subscription_id = ?',
+    'channel_id = ?',
+    '(thread_id = ? OR message_id = ?)',
+    "direction = 'outbound'",
+  ];
+  const params = [cleanSub, cleanChannel, cleanThread, cleanThread];
+  if (cleanProv) {
+    where.push('provider = ?');
+    params.push(cleanProv);
+  }
+  if (minTs > 0) {
+    where.push('created_at_ms > ?');
+    params.push(minTs);
+  }
+
+  const rows = conn
+    .prepare(
+      `SELECT created_at_ms, raw_json
+       FROM channel_messages
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at_ms DESC, message_id DESC
+       LIMIT 100`
+    )
+    .all(...params);
+
+  for (const row of rows) {
+    const raw = parseJsonSafe(row.raw_json, {}) || {};
+    const msgStage = String(raw.stage || '').trim();
+    const isEscalationHumanGate =
+      raw.source === 'escalation_push' && msgStage === 'stage:human-gate';
+    const isExplicitDecisionFlag = Boolean(raw.decisionRequest);
+    const ts = Number(row.created_at_ms || 0);
+    const hasStructuredOptions =
+      Array.isArray(raw.quickReplies) &&
+      raw.quickReplies.length > 0 &&
+      (msgStage === 'stage:human-gate' || (!msgStage && qrBaselineMs > 0 && ts > qrBaselineMs));
+
+    if (!isEscalationHumanGate && !isExplicitDecisionFlag && !hasStructuredOptions) {
+      continue;
+    }
+    if (targetNum > 0) {
+      const rawTarget = Number(raw.targetIssueNumber || raw.issueNumber);
+      const msgTargetNum =
+        Number.isFinite(rawTarget) && rawTarget > 0 ? Math.trunc(rawTarget) : 0;
+      if (msgTargetNum > 0 && msgTargetNum !== targetNum) {
+        continue;
+      }
+    }
     if (Number.isFinite(ts) && ts > 0) {
       return ts;
     }

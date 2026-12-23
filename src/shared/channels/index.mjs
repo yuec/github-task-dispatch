@@ -44,6 +44,8 @@ export {
   drainChannelInbox,
   evaluateInboundChannelMessage,
   formatControlEscalationMessage,
+  isSharedTaskThread,
+  listTasksAnchoredToThread,
   pollControlChannels,
   pushControlEscalationsForRepo,
   readControlChannelAttachment,
@@ -51,6 +53,7 @@ export {
   relayAssistantChannelReply,
   resolveTaskThreadAnchor,
   sendControlChannelMessage,
+  sendControlDecisionNotification,
 } from './channel-engine.mjs';
 
 export { normalizeQuickReplies } from './engine/messaging.mjs';

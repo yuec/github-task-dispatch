@@ -49,6 +49,7 @@ test('fresh DispatchDb initializes user_version to LATEST_SCHEMA_VERSION with al
     assert.ok(getColumnNames(db.conn, 'channel_users').includes('bot_id'));
     assert.ok(getColumnNames(db.conn, 'task_channel_threads').includes('progress_message_id'));
     assert.ok(getColumnNames(db.conn, 'task_channel_threads').includes('progress_state_hash'));
+    assert.ok(getColumnNames(db.conn, 'task_channel_threads').includes('decision_baseline_at'));
     assert.ok(getColumnNames(db.conn, 'issue_dependencies').includes('blocked_by_number'));
     assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_lookup'));
     assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_blocker'));

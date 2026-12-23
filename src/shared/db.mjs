@@ -72,6 +72,7 @@ import {
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
 import {
+  advanceTaskChannelDecisionBaseline,
   claimChannelInboxItems,
   claimEscalationPush,
   clearChannelCursorError,
@@ -90,6 +91,7 @@ import {
   getChannelThreadReplyCounts,
   getChannelUser,
   getEscalationPushByKey,
+  getLatestExplicitDecisionAtForThread,
   getLatestHumanReplyAtForThread,
   getTaskByChannelThread,
   getTaskChannelThread,
@@ -102,6 +104,7 @@ import {
   listDueChannelInbox,
   listEscalationPushes,
   listTaskChannelThreads,
+  listTasksAnchoredToThread,
   markChannelAckReacted,
   reclaimStaleChannelInboxClaims,
   releaseChannelInboxClaims,
@@ -625,6 +628,10 @@ export class DispatchDb {
     return upsertTaskChannelThread(this.conn, opts, nowMs);
   }
 
+  advanceTaskChannelDecisionBaseline(opts = {}) {
+    return advanceTaskChannelDecisionBaseline(this.conn, opts);
+  }
+
   updateTaskChannelThreadProgress(opts = {}, nowMs = Date.now()) {
     return updateTaskChannelThreadProgress(this.conn, opts, nowMs);
   }
@@ -645,12 +652,20 @@ export class DispatchDb {
     return listTaskChannelThreads(this.conn, opts);
   }
 
+  listTasksAnchoredToThread(opts = {}) {
+    return listTasksAnchoredToThread(this.conn, opts);
+  }
+
   hasControlBotParticipatedInThread(subscriptionId, provider, channelId, threadId, opts = {}) {
     return hasControlBotParticipatedInThread(this.conn, subscriptionId, provider, channelId, threadId, opts);
   }
 
   getLatestHumanReplyAtForThread(opts = {}) {
     return getLatestHumanReplyAtForThread(this.conn, opts);
+  }
+
+  getLatestExplicitDecisionAtForThread(opts = {}) {
+    return getLatestExplicitDecisionAtForThread(this.conn, opts);
   }
 
   // ---------- Channel Escalation Log ----------

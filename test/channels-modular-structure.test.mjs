@@ -48,6 +48,7 @@ test('channel-engine.mjs facade preserves all exports and engine/*.mjs remain ac
   const engineMod = await import('../src/shared/channels/channel-engine.mjs');
   const expectedExports = [
     'CHANNEL_INBOX_RETRY_DELAYS_MS',
+    'DECISION_SPLIT_STAGES',
     'DEFAULT_INBOX_MAX_RETRIES',
     'ESCALATION_STAGES',
     'INLINE_IMAGE_MAX_BYTES',
@@ -62,6 +63,8 @@ test('channel-engine.mjs facade preserves all exports and engine/*.mjs remain ac
     'evaluateInboundChannelMessage',
     'extractLinkedIssueNumbers',
     'formatControlEscalationMessage',
+    'isSharedTaskThread',
+    'listTasksAnchoredToThread',
     'pollControlChannels',
     'pushControlEscalationsForRepo',
     'readControlChannelAttachment',
@@ -69,6 +72,7 @@ test('channel-engine.mjs facade preserves all exports and engine/*.mjs remain ac
     'relayAssistantChannelReply',
     'resolveTaskThreadAnchor',
     'sendControlChannelMessage',
+    'sendControlDecisionNotification',
     'syncControlProgressCardsForRepo',
   ];
   assert.deepEqual(Object.keys(engineMod).sort(), expectedExports);

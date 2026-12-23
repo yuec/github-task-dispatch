@@ -87,6 +87,12 @@ export async function sendControlChannelMessage(
     anchorInherited = false,
     anchorOwnerNumber = null,
     threadFromAnchor = false,
+    ignoreExistingAnchor = false,
+    updateAnchor = true,
+    originThreadId = '',
+    stage = '',
+    decisionRequest = false,
+    nowMs = Date.now(),
     files = [],
     filePaths = [],
     options = [],
@@ -155,7 +161,13 @@ export async function sendControlChannelMessage(
   let anchorSourceNumber =
     Number(anchorOwnerNumber) > 0 ? Math.trunc(Number(anchorOwnerNumber)) : num;
 
-  if (num > 0 && !effectiveThreadId && db && typeof db.getTaskChannelThread === 'function') {
+  if (
+    num > 0 &&
+    !effectiveThreadId &&
+    !ignoreExistingAnchor &&
+    db &&
+    typeof db.getTaskChannelThread === 'function'
+  ) {
     const existingAnchor = resolveTaskThreadAnchor(db, {
       item,
       repo: resolvedRepo,
@@ -173,8 +185,34 @@ export async function sendControlChannelMessage(
   }
 
   const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
-  const isUiHumanSend = String(source || 'agent_sent') === 'ui_sent';
+  const cleanSource = String(source || 'agent_sent').trim();
+  const isUiHumanSend = cleanSource === 'ui_sent';
   const quickReplies = isUiHumanSend ? [] : normalizeQuickReplies(options);
+  const cleanOriginThreadId = String(originThreadId || '').trim();
+  const effectiveNowMs = Number(nowMs) || Date.now();
+  let resolvedStage = String(stage || item?.stage || '').trim();
+  if (!resolvedStage && Array.isArray(item?.labels) && item.labels.includes('stage:human-gate')) {
+    resolvedStage = 'stage:human-gate';
+  }
+  if (!resolvedStage && num > 0 && resolvedRepo && db && typeof db.getRepoItem === 'function') {
+    const cachedItem = db.getRepoItem(resolvedRepo, num);
+    resolvedStage = String(cachedItem?.stage || '').trim();
+    if (
+      !resolvedStage &&
+      Array.isArray(cachedItem?.labels) &&
+      cachedItem.labels.includes('stage:human-gate')
+    ) {
+      resolvedStage = 'stage:human-gate';
+    }
+  }
+  const isExplicitDecisionBaseline =
+    num > 0 &&
+    updateAnchor !== false &&
+    !isUiHumanSend &&
+    ((cleanSource === 'escalation_push' && resolvedStage === 'stage:human-gate') ||
+      Boolean(decisionRequest) ||
+      (quickReplies.length > 0 && resolvedStage === 'stage:human-gate') ||
+      (Boolean(cleanOriginThreadId) && resolvedStage === 'stage:human-gate'));
   let userAuth = null;
   if (isUiHumanSend && provider.id === 'slack') {
     const teamId = slackTeamId(account?.workspaceId || secret?.teamId || '');
@@ -214,6 +252,7 @@ export async function sendControlChannelMessage(
       ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),
       ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
       ...(quickReplies.length > 0 ? { quickReplies } : {}),
+      ...(Boolean(decisionRequest) ? { decisionRequest: true } : {}),
       text: outboundText,
     };
   }
@@ -298,9 +337,9 @@ export async function sendControlChannelMessage(
         direction: isUiHumanSend ? 'inbound' : 'outbound',
         text: outboundText,
         attachments: resolvedAttachments,
-        createdAtMs: Date.now(),
+        createdAtMs: effectiveNowMs,
         raw: {
-          source: String(source || 'agent_sent'),
+          source: cleanSource,
           ...(isUiHumanSend ? { pendingEcho: true } : {}),
           ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
@@ -308,31 +347,53 @@ export async function sendControlChannelMessage(
           ...(num > 0 ? { issueNumber: num } : {}),
           ...(targetNum > 0 ? { targetIssueNumber: targetNum } : {}),
           ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
+          ...(cleanOriginThreadId ? { originThreadId: cleanOriginThreadId } : {}),
+          ...(resolvedStage ? { stage: resolvedStage } : {}),
+          ...(decisionRequest ? { decisionRequest: true } : {}),
         },
       },
     ]);
 
-    if (num > 0 && anchorThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
-      db.upsertTaskChannelThread({
-        repo: resolvedRepo,
-        number: num,
-        subscriptionId: sub.id,
-        provider: provider.id,
-        channelId: resolvedChannel,
-        threadId: anchorThreadId,
-      });
+    if (
+      updateAnchor !== false &&
+      num > 0 &&
+      anchorThreadId &&
+      !isInheritedAnchor &&
+      typeof db.upsertTaskChannelThread === 'function'
+    ) {
+      db.upsertTaskChannelThread(
+        {
+          repo: resolvedRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: provider.id,
+          channelId: resolvedChannel,
+          threadId: anchorThreadId,
+          ...(isExplicitDecisionBaseline ? { decisionBaselineAt: effectiveNowMs } : {}),
+        },
+        effectiveNowMs
+      );
     }
   } else if (db && sent?.ok && sent?.pending && num > 0) {
-    if (effectiveThreadId && !isInheritedAnchor && typeof db.upsertTaskChannelThread === 'function') {
-      db.upsertTaskChannelThread({
-        repo: resolvedRepo,
-        number: num,
-        subscriptionId: sub.id,
-        provider: provider.id,
-        channelId: resolvedChannel,
-        threadId: effectiveThreadId,
-      });
-    } else if (!effectiveThreadId && typeof db.getKv === 'function' && typeof db.setKv === 'function') {
+    if (
+      updateAnchor !== false &&
+      effectiveThreadId &&
+      !isInheritedAnchor &&
+      typeof db.upsertTaskChannelThread === 'function'
+    ) {
+      db.upsertTaskChannelThread(
+        {
+          repo: resolvedRepo,
+          number: num,
+          subscriptionId: sub.id,
+          provider: provider.id,
+          channelId: resolvedChannel,
+          threadId: effectiveThreadId,
+          ...(isExplicitDecisionBaseline ? { decisionBaselineAt: effectiveNowMs } : {}),
+        },
+        effectiveNowMs
+      );
+    } else if (!effectiveThreadId && updateAnchor !== false && typeof db.getKv === 'function' && typeof db.setKv === 'function') {
       const fileIds = resolvedAttachments.map((a) => String(a?.id || '').trim()).filter(Boolean);
       if (fileIds.length > 0) {
         const existingPending = db.getKv('pending_thread_anchors', []);
@@ -404,6 +465,7 @@ export async function sendControlChannelMessage(
     attachments: resolvedAttachments,
     ...(quickReplies.length > 0 ? { quickReplies } : {}),
     ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
+    ...(cleanOriginThreadId ? { originThreadId: cleanOriginThreadId } : {}),
     ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),
     ...(num > 0
       ? {

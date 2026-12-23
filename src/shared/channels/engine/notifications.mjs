@@ -4,7 +4,7 @@ import { extractItemSignals } from '../../factory-protocol.mjs';
 import { redactSensitiveText } from '../../github-projects.mjs';
 import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
-import { extractLinkedIssueNumbers, resolveTaskThreadAnchor } from './anchoring.mjs';
+import { extractLinkedIssueNumbers, isSharedTaskThread, resolveTaskThreadAnchor } from './anchoring.mjs';
 import { resolveThreadHumanTargetMessageIds, trySetReactionState } from './assistant-state.mjs';
 import { sendControlChannelMessage } from './messaging.mjs';
 
@@ -19,6 +19,171 @@ export const PROGRESS_CARD_STAGES = new Set([
 ]);
 
 export const ESCALATION_STAGES = new Set(['stage:human-gate', 'stage:blocked', 'stage:done']);
+export const DECISION_SPLIT_STAGES = new Set(['stage:human-gate', 'stage:blocked']);
+
+function resolveDecisionSplitLabel(stage = '', splitSummary = '') {
+  const cleanSummary = String(splitSummary || '').replace(/[\r\n\u00b7]+/g, ' ').trim();
+  if (cleanSummary) return cleanSummary;
+  switch (String(stage || '').trim()) {
+    case 'stage:human-gate':
+      return '需要人工审批';
+    case 'stage:blocked':
+      return '任务已阻塞';
+    case 'dependency_cycle':
+      return 'DAG 循环依赖告警';
+    case 'inflight_dependency_added':
+      return 'DAG 在途依赖变更告警';
+    case 'rework_limit_exceeded':
+      return '返工熔断告警';
+    case 'github_identity_mismatch':
+      return 'GitHub 身份校验异常';
+    case 'pr_misplaced_work':
+      return 'PR 错贴工作流标记';
+    default:
+      return String(stage || '需要人工决策').replace(/[\r\n\u00b7]+/g, ' ').trim();
+  }
+}
+
+/**
+ * Send an independent human-decision notification (human-gate, blocked, or DAG/guardrail alert).
+ * When the task currently shares a multi-task thread (>= 2 tasks), splits into a new 1:1 decision
+ * thread for this task only and posts a lightweight single-line reference in the origin thread.
+ */
+export async function sendControlDecisionNotification(
+  db,
+  cfg,
+  {
+    subscription,
+    channelId = '',
+    anchor = null,
+    repo = '',
+    issueNumber = 0,
+    item = null,
+    stage = '',
+    splitSummary = '',
+    text = '',
+    allowSplit = true,
+    options = [],
+    decisionRequest = false,
+    nowMs = Date.now(),
+    fetchFn,
+    secretsPath = '',
+    onPrimarySent = null,
+  } = {}
+) {
+  const num = Number(issueNumber || item?.number || 0);
+  const targetChannel = String(channelId || subscription?.humanChannel?.channelId || '').trim();
+  const originChannelId = String(anchor?.channel_id || targetChannel).trim();
+  const originThreadId = String(anchor?.thread_id || '').trim();
+
+  const shouldSplit =
+    Boolean(allowSplit) &&
+    Number.isFinite(num) &&
+    num > 0 &&
+    Boolean(originThreadId) &&
+    isSharedTaskThread(db, {
+      subscriptionId: subscription?.id || '',
+      provider: subscription?.humanChannel?.provider || '',
+      channelId: originChannelId,
+      threadId: originThreadId,
+    });
+
+  const sentRes = await sendControlChannelMessage(db, cfg, {
+    subscriptionId: subscription.id,
+    channelId: targetChannel,
+    threadId: shouldSplit ? '' : originThreadId,
+    ignoreExistingAnchor: shouldSplit,
+    originThreadId: shouldSplit ? originThreadId : '',
+    repo,
+    ...(num > 0 ? { issueNumber: num, ...(item ? { item } : {}) } : {}),
+    anchorInherited: shouldSplit ? false : Boolean(anchor?.inherited),
+    anchorOwnerNumber: shouldSplit ? num : anchor?.inheritedFromNumber || num,
+    threadFromAnchor: shouldSplit ? false : Boolean(originThreadId),
+    source: 'escalation_push',
+    stage,
+    decisionRequest,
+    options,
+    text,
+    nowMs,
+    fetchFn,
+    secretsPath,
+  });
+
+  const finalThreadId = String(
+    sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
+  ).trim();
+
+  if (typeof onPrimarySent === 'function') {
+    onPrimarySent(sentRes, {
+      splitApplied: shouldSplit,
+      originThreadId: shouldSplit ? originThreadId : '',
+      finalThreadId,
+    });
+  }
+
+  let splitNoticeSent = false;
+  let splitNoticeMessageId = '';
+  if (shouldSplit && originThreadId) {
+    let permalink = '';
+    try {
+      const provider = getChannelProvider(subscription?.humanChannel?.provider);
+      const secret = subscription?.humanChannel?.accountId
+        ? getChannelSecret(subscription.humanChannel.accountId, secretsPath)
+        : null;
+      const targetMsgId = String(sentRes.messageId || finalThreadId || '').trim();
+      if (
+        provider &&
+        typeof provider.getMessagePermalink === 'function' &&
+        secret &&
+        targetMsgId
+      ) {
+        const permRes = await provider.getMessagePermalink(secret, {
+          channelId: sentRes.channelId || targetChannel,
+          messageId: targetMsgId,
+          fetchFn,
+        });
+        permalink = String(permRes?.permalink || '').trim();
+      }
+    } catch {
+      // permalink lookup is best-effort
+    }
+
+    const kindLabel = item?.kind === 'pr' ? 'PR' : 'Issue';
+    const summaryLabel = resolveDecisionSplitLabel(stage, splitSummary);
+    const noticeText = `[决策已分流] ${kindLabel} #${num} (${summaryLabel}) -> 请在独立 1:1 线程处理${
+      permalink ? ` | ${permalink}` : ''
+    }`;
+    try {
+      const noticeRes = await sendControlChannelMessage(db, cfg, {
+        subscriptionId: subscription.id,
+        channelId: originChannelId,
+        threadId: originThreadId,
+        updateAnchor: false,
+        repo,
+        issueNumber: num,
+        stage,
+        source: 'decision_split_notice',
+        text: noticeText,
+        nowMs,
+        fetchFn,
+        secretsPath,
+      });
+      splitNoticeSent = Boolean(noticeRes?.ok);
+      splitNoticeMessageId = String(noticeRes?.messageId || '').trim();
+    } catch {
+      // split notice is best-effort after 1:1 thread creation & dedup commit
+    }
+  }
+
+  return {
+    ...sentRes,
+    finalThreadId,
+    splitApplied: shouldSplit,
+    originThreadId: shouldSplit ? originThreadId : '',
+    splitNoticeSent,
+    splitNoticeMessageId,
+  };
+}
 
 /**
  * Format a human-readable escalation notification message for a GitHub task stage.
@@ -225,43 +390,66 @@ export async function pushControlEscalationsForRepo(
           channelId: sub.humanChannel.channelId,
         });
 
+        let committedPrimary = false;
         try {
-          const res = await sendControlChannelMessage(db, cfg, {
-            subscriptionId: sub.id,
+          const res = await sendControlDecisionNotification(db, cfg, {
+            subscription: sub,
             channelId: sub.humanChannel.channelId,
-            threadId: anchor?.thread_id || '',
+            anchor,
             repo: itemRepo,
             issueNumber: num,
             item,
-            anchorInherited: Boolean(anchor?.inherited),
-            anchorOwnerNumber: anchor?.inheritedFromNumber || num,
-            threadFromAnchor: Boolean(anchor?.thread_id),
-            source: 'escalation_push',
+            stage: s,
+            allowSplit: DECISION_SPLIT_STAGES.has(s),
             text: formatControlEscalationMessage(item, signals, events),
+            nowMs,
             fetchFn,
             secretsPath,
+            onPrimarySent: (primaryRes, { finalThreadId }) => {
+              committedPrimary = true;
+              db.updateEscalationPushStatus(
+                dedupKey,
+                'sent',
+                {
+                  channelId: primaryRes.channelId,
+                  threadId: finalThreadId,
+                  messageId: primaryRes.messageId,
+                },
+                nowMs
+              );
+              db.setLabelEpoch(
+                sub.id,
+                itemRepo,
+                num,
+                ruleKey,
+                { isActive: true, epoch: nextEpoch },
+                nowMs
+              );
+            },
           });
           const finalThreadId = String(
-            res.anchoredThreadId || res.threadId || res.messageId || ''
+            res.finalThreadId || res.anchoredThreadId || res.threadId || res.messageId || ''
           ).trim();
-          db.updateEscalationPushStatus(
-            dedupKey,
-            'sent',
-            {
-              channelId: res.channelId,
-              threadId: finalThreadId,
-              messageId: res.messageId,
-            },
-            nowMs
-          );
-          db.setLabelEpoch(
-            sub.id,
-            itemRepo,
-            num,
-            ruleKey,
-            { isActive: true, epoch: nextEpoch },
-            nowMs
-          );
+          if (!committedPrimary) {
+            db.updateEscalationPushStatus(
+              dedupKey,
+              'sent',
+              {
+                channelId: res.channelId,
+                threadId: finalThreadId,
+                messageId: res.messageId,
+              },
+              nowMs
+            );
+            db.setLabelEpoch(
+              sub.id,
+              itemRepo,
+              num,
+              ruleKey,
+              { isActive: true, epoch: nextEpoch },
+              nowMs
+            );
+          }
           results.push({
             subscriptionId: sub.id,
             repo: itemRepo,
@@ -272,10 +460,15 @@ export async function pushControlEscalationsForRepo(
             channelId: res.channelId,
             threadId: finalThreadId,
             messageId: res.messageId,
+            splitApplied: Boolean(res.splitApplied),
+            ...(res.originThreadId ? { originThreadId: res.originThreadId } : {}),
+            ...(res.splitNoticeMessageId ? { splitNoticeMessageId: res.splitNoticeMessageId } : {}),
           });
         } catch (err) {
           const detail = String(err?.message || err || 'Escalation push failed').trim();
-          db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          if (!committedPrimary) {
+            db.updateEscalationPushStatus(dedupKey, 'failed', { detail }, nowMs);
+          }
           results.push({
             subscriptionId: sub.id,
             repo: itemRepo,

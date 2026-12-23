@@ -223,6 +223,7 @@ export const BASELINE_SCHEMA_SQL = `
     thread_id TEXT NOT NULL,
     progress_message_id TEXT DEFAULT '',
     progress_state_hash TEXT DEFAULT '',
+    decision_baseline_at INTEGER DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (repo, number, subscription_id)
