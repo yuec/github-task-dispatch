@@ -49,6 +49,7 @@ export {
   readControlChannelAttachment,
   readControlChannelHistory,
   relayAssistantChannelReply,
+  resolveTaskThreadAnchor,
   sendControlChannelMessage,
 } from './channel-engine.mjs';
 

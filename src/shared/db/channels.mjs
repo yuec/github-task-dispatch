@@ -1194,6 +1194,59 @@ export function hasControlBotParticipatedInThread(
   return false;
 }
 
+export function getLatestHumanReplyAtForThread(
+  conn,
+  { subscriptionId, provider = '', channelId, threadId } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanProv = String(provider || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const cleanThread = String(threadId || '').trim();
+  if (!cleanSub || !cleanChannel || !cleanThread) return 0;
+
+  const where = [
+    'subscription_id = ?',
+    'channel_id = ?',
+    '(thread_id = ? OR message_id = ?)',
+    'is_bot = 0',
+    "direction = 'inbound'",
+    "(bot_id = '' OR bot_id IS NULL)",
+  ];
+  const params = [cleanSub, cleanChannel, cleanThread, cleanThread];
+  if (cleanProv) {
+    where.push('provider = ?');
+    params.push(cleanProv);
+  }
+
+  const rows = conn
+    .prepare(
+      `SELECT created_at_ms, raw_json
+       FROM channel_messages
+       WHERE ${where.join(' AND ')}
+       ORDER BY created_at_ms DESC, message_id DESC
+       LIMIT 20`
+    )
+    .all(...params);
+
+  for (const row of rows) {
+    const raw = parseJsonSafe(row.raw_json, {}) || {};
+    if (
+      raw.source !== 'ui_sent' &&
+      (raw.source === 'agent_sent' ||
+        raw.source === 'escalation_push' ||
+        raw.source === 'assistant_relay' ||
+        raw.subtype === 'bot_message')
+    ) {
+      continue;
+    }
+    const ts = Number(row.created_at_ms || 0);
+    if (Number.isFinite(ts) && ts > 0) {
+      return ts;
+    }
+  }
+  return 0;
+}
+
 // ---------- Channel Escalation Log ----------
 export function claimEscalationPush(
   conn,

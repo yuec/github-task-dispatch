@@ -401,6 +401,8 @@ export interface TaskItem {
   dependencyState?: DependencyState;
   blockedByOpen?: BlockedByRef[];
   cyclePeers?: number[];
+  humanGateEnteredAt?: number;
+  lastHumanReplyAt?: number;
   updated_at_iso: string;
   updated_at_ms: number;
 }

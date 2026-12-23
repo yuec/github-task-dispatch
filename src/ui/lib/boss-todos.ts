@@ -317,7 +317,12 @@ export function buildBossTodos({
     if (isClosedOrDoneTask(task)) continue;
     const labels = normalizeLabels(task.labels);
     const stage = resolveStage(task, labels);
-    const isHumanGate = stage === 'stage:human-gate' || labels.includes('stage:human-gate');
+    const hasHumanGateLabel = stage === 'stage:human-gate' || labels.includes('stage:human-gate');
+    const humanGateEnteredAt = Number(task.humanGateEnteredAt || 0);
+    const lastHumanReplyAt = Number(task.lastHumanReplyAt || 0);
+    const isHumanGateDismissed =
+      hasHumanGateLabel && humanGateEnteredAt > 0 && lastHumanReplyAt > humanGateEnteredAt;
+    const isHumanGate = hasHumanGateLabel && !isHumanGateDismissed;
     const isBlocked =
       stage === 'stage:blocked' || labels.includes('stage:blocked') || labels.includes('叫停');
     const isCycle = task.dependencyState === 'cycle';
@@ -336,7 +341,7 @@ export function buildBossTodos({
     }
     if (isBlocked) {
       if (!isHumanGate || stage === 'stage:blocked') {
-        draft.category = stage === 'stage:human-gate' ? 'approval' : 'blocked';
+        draft.category = isHumanGate && stage === 'stage:human-gate' ? 'approval' : 'blocked';
       }
       addSourceKind(draft.sourceKinds, 'blocked');
       addReason(draft.reasons, labels.includes('叫停') ? '任务已叫停' : '任务处于阻塞状态');

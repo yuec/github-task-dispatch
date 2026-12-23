@@ -53,6 +53,7 @@ import {
   listActiveOccupancy,
   listDispatchLogs,
   listEphemeralDispatchSessions,
+  listLabelEpochsForItem,
   listLeaseWatchdogLogs,
   listPendingDeliveries,
   listPendingPaneDispatches,
@@ -88,6 +89,7 @@ import {
   getChannelThreadReplyCounts,
   getChannelUser,
   getEscalationPushByKey,
+  getLatestHumanReplyAtForThread,
   getTaskByChannelThread,
   getTaskChannelThread,
   hasControlBotParticipatedInThread,
@@ -251,6 +253,10 @@ export class DispatchDb {
 
   setLabelEpoch(subscriptionId, repo, number, ruleKey, { isActive, epoch }, nowMs = Date.now()) {
     return setLabelEpoch(this.conn, subscriptionId, repo, number, ruleKey, { isActive, epoch }, nowMs);
+  }
+
+  listLabelEpochsForItem(repo, number, opts = {}) {
+    return listLabelEpochsForItem(this.conn, repo, number, opts);
   }
 
   // ---------- Worker Occupancy ----------
@@ -636,6 +642,10 @@ export class DispatchDb {
 
   hasControlBotParticipatedInThread(subscriptionId, provider, channelId, threadId, opts = {}) {
     return hasControlBotParticipatedInThread(this.conn, subscriptionId, provider, channelId, threadId, opts);
+  }
+
+  getLatestHumanReplyAtForThread(opts = {}) {
+    return getLatestHumanReplyAtForThread(this.conn, opts);
   }
 
   // ---------- Channel Escalation Log ----------

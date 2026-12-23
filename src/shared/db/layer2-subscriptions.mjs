@@ -337,6 +337,44 @@ export function setLabelEpoch(conn, subscriptionId, repo, number, ruleKey, { isA
     .run(subscriptionId, repo, Number(number), ruleKey, isActive ? 1 : 0, Number(epoch), nowMs);
 }
 
+export function listLabelEpochsForItem(
+  conn,
+  repo,
+  number,
+  { subscriptionIds = null, ruleKeys = [] } = {}
+) {
+  const cleanRepo = String(repo || '').trim();
+  const num = Number(number);
+  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return [];
+
+  const where = ['repo = ?', 'number = ?'];
+  const params = [cleanRepo, num];
+
+  if (Array.isArray(subscriptionIds)) {
+    const cleanSubs = subscriptionIds.map((s) => String(s || '').trim()).filter(Boolean);
+    if (cleanSubs.length === 0) return [];
+    where.push(`subscription_id IN (${cleanSubs.map(() => '?').join(', ')})`);
+    params.push(...cleanSubs);
+  }
+
+  const cleanRuleKeys = Array.isArray(ruleKeys)
+    ? ruleKeys.map((k) => String(k || '').trim()).filter(Boolean)
+    : [];
+  if (cleanRuleKeys.length > 0) {
+    where.push(`rule_key IN (${cleanRuleKeys.map(() => '?').join(', ')})`);
+    params.push(...cleanRuleKeys);
+  }
+
+  return conn
+    .prepare(
+      `SELECT subscription_id, repo, number, rule_key, is_active, epoch, last_transition_at
+       FROM label_epochs
+       WHERE ${where.join(' AND ')}
+       ORDER BY last_transition_at DESC, epoch DESC`
+    )
+    .all(...params);
+}
+
 // ---------- Worker Occupancy ----------
 export function reapExpiredOccupancy(conn, nowMs = Date.now()) {
   const res = conn
