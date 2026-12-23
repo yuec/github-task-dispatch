@@ -716,8 +716,7 @@ export function listChannelMessagePage(
     threadId = '',
     limit = 40,
     topLevelOnly = false,
-    query = '',
-    before = null,
+    query = '', before = null, createdAtMs = 0,
   } = {}
 ) {
   const where = ['subscription_id = ?'];
@@ -740,6 +739,10 @@ export function listChannelMessagePage(
     // Slack timestamps can share a millisecond. Match both sort keys.
     where.push('(created_at_ms, message_id) < (?, ?)');
     params.push(before.createdAtMs, before.messageId);
+  }
+  if (Number(createdAtMs) > 0) {
+    where.push('created_at_ms = ?');
+    params.push(Number(createdAtMs));
   }
   const q = String(query || '').trim().toLowerCase();
   if (q) {
@@ -1389,13 +1392,8 @@ export function getLatestHumanReplyAtForThread(
 export function getLatestExplicitDecisionAtForThread(
   conn,
   {
-    subscriptionId,
-    provider = '',
-    channelId,
-    threadId,
-    targetIssueNumber = 0,
-    afterMs = 0,
-    allowQuickRepliesAfterMs = 0,
+    subscriptionId, provider = '', channelId, threadId,
+    targetIssueNumber = 0, afterMs = 0, allowQuickRepliesAfterMs = 0, stage = 'stage:human-gate',
   } = {}
 ) {
   const cleanSub = String(subscriptionId || '').trim();
@@ -1404,6 +1402,7 @@ export function getLatestExplicitDecisionAtForThread(
   const cleanThread = String(threadId || '').trim();
   if (!cleanSub || !cleanChannel || !cleanThread) return 0;
 
+  const targetStage = String(stage || 'stage:human-gate').trim() || 'stage:human-gate';
   const parsedTarget = Number(targetIssueNumber);
   const targetNum = Number.isFinite(parsedTarget) && parsedTarget > 0 ? Math.trunc(parsedTarget) : 0;
   const minTs = Number(afterMs) || 0;
@@ -1438,16 +1437,15 @@ export function getLatestExplicitDecisionAtForThread(
   for (const row of rows) {
     const raw = parseJsonSafe(row.raw_json, {}) || {};
     const msgStage = String(raw.stage || '').trim();
-    const isEscalationHumanGate =
-      raw.source === 'escalation_push' && msgStage === 'stage:human-gate';
-    const isExplicitDecisionFlag = Boolean(raw.decisionRequest);
+    const isEscalationForStage = raw.source === 'escalation_push' && msgStage === targetStage;
+    const isExplicitDecisionFlag = Boolean(raw.decisionRequest) && (!msgStage || msgStage === targetStage);
     const ts = Number(row.created_at_ms || 0);
     const hasStructuredOptions =
       Array.isArray(raw.quickReplies) &&
       raw.quickReplies.length > 0 &&
-      (msgStage === 'stage:human-gate' || (!msgStage && qrBaselineMs > 0 && ts > qrBaselineMs));
+      (msgStage === targetStage || (!msgStage && qrBaselineMs > 0 && ts > qrBaselineMs));
 
-    if (!isEscalationHumanGate && !isExplicitDecisionFlag && !hasStructuredOptions) {
+    if (!isEscalationForStage && !isExplicitDecisionFlag && !hasStructuredOptions) {
       continue;
     }
     if (targetNum > 0) {

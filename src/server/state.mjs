@@ -36,10 +36,10 @@ import {
 const SESSIONS_SNAPSHOT_CACHE_TTL_MS = 2_500;
 const TITLE_CACHE_TTL_MS = 20_000;
 
-function isTaskInHumanGate(task) {
+function isTaskWithStage(task, stageLabel) {
   if (!task || task.state !== 'open' || task.is_merged) return false;
-  if (String(task.stage || '').trim() === 'stage:human-gate') return true;
-  return Array.isArray(task.labels) && task.labels.includes('stage:human-gate');
+  if (String(task.stage || '').trim() === stageLabel) return true;
+  return Array.isArray(task.labels) && task.labels.includes(stageLabel);
 }
 
 function pickPreferredEpochRow(rows, subMap, anchoredSubId = '') {
@@ -52,7 +52,7 @@ function pickPreferredEpochRow(rows, subMap, anchoredSubId = '') {
   return control || rows[0];
 }
 
-function subscriptionStrictlyRequiresHumanGate(sub, task) {
+function subscriptionStrictlyRequiresLabel(sub, task, targetLabel) {
   if (!sub || sub.enabled === false) return false;
   const rules = sub.rules;
   if (!rules || typeof rules !== 'object') return false;
@@ -60,7 +60,7 @@ function subscriptionStrictlyRequiresHumanGate(sub, task) {
   const excludeLabels = Array.isArray(rules.excludeLabels)
     ? rules.excludeLabels.map((l) => String(l || '').trim()).filter(Boolean)
     : [];
-  if (excludeLabels.includes('stage:human-gate')) return false;
+  if (excludeLabels.includes(targetLabel)) return false;
 
   const allLabels = Array.isArray(rules.allLabels)
     ? rules.allLabels.map((l) => String(l || '').trim()).filter(Boolean)
@@ -69,26 +69,57 @@ function subscriptionStrictlyRequiresHumanGate(sub, task) {
     ? rules.anyLabels.map((l) => String(l || '').trim()).filter(Boolean)
     : [];
 
-  const requiresInAll = allLabels.includes('stage:human-gate');
-  const requiresInAny = anyLabels.length > 0 && anyLabels.every((l) => l === 'stage:human-gate');
+  const requiresInAll = allLabels.includes(targetLabel);
+  const requiresInAny = anyLabels.length > 0 && anyLabels.every((l) => l === targetLabel);
   if (!requiresInAll && !requiresInAny) return false;
 
   const baseLabels = Array.isArray(task?.labels) ? task.labels : [];
-  const withGateLabels = baseLabels.includes('stage:human-gate')
+  const withTargetLabels = baseLabels.includes(targetLabel)
     ? baseLabels
-    : [...baseLabels, 'stage:human-gate'];
-  const withoutGateLabels = baseLabels.filter((l) => l !== 'stage:human-gate');
+    : [...baseLabels, targetLabel];
+  const withoutTargetLabels = baseLabels.filter((l) => l !== targetLabel);
 
   return (
-    matchesLabelCompoundRule({ ...task, state: 'open', labels: withGateLabels }, rules) &&
-    !matchesLabelCompoundRule({ ...task, state: 'open', labels: withoutGateLabels }, rules)
+    matchesLabelCompoundRule({ ...task, state: 'open', labels: withTargetLabels }, rules) &&
+    !matchesLabelCompoundRule({ ...task, state: 'open', labels: withoutTargetLabels }, rules)
   );
 }
 
-function resolveHumanGateEnteredAt(
+function isThreadBaselineOwnedByOtherStage(db, anchoredThread, stageLabel, baselineTs) {
+  if (!anchoredThread?.thread_id || typeof db?.listChannelMessages !== 'function') return false;
+  const msgs = db.listChannelMessages({
+    subscriptionId: anchoredThread.subscription_id,
+    provider: anchoredThread.provider,
+    channelId: anchoredThread.channel_id,
+    threadId: anchoredThread.thread_id,
+    createdAtMs: baselineTs,
+    limit: 100,
+  });
+  const taskNum = Number(anchoredThread.number || 0);
+  const atBaseline = (Array.isArray(msgs) ? msgs : []).filter((m) => {
+    if (!m || m.direction !== 'outbound' || Number(m.created_at_ms || 0) !== baselineTs) {
+      return false;
+    }
+    const msgNum = Number(m.raw?.targetIssueNumber || m.raw?.issueNumber || 0);
+    return !(taskNum > 0 && msgNum > 0 && msgNum !== taskNum);
+  });
+  if (atBaseline.length === 0) return false;
+  const hasSameOrNeutral = atBaseline.some((m) => {
+    const msgStage = String(m.raw?.stage || '').trim();
+    return msgStage === stageLabel || (!msgStage && Boolean(m.raw?.decisionRequest));
+  });
+  if (hasSameOrNeutral) return false;
+  return atBaseline.some((m) => {
+    const msgStage = String(m.raw?.stage || '').trim();
+    return Boolean(msgStage && msgStage !== stageLabel);
+  });
+}
+
+function resolveStageEnteredAt(
   db,
-  { task, repoSubs, subMap, anchoredSubId = '', anchoredThread = null }
+  { task, repoSubs, subMap, anchoredSubId = '', anchoredThread = null, stageLabel }
 ) {
+  const escRuleKey = `escalation:${stageLabel}`;
   let epochEnteredAt = 0;
   let hasActiveEsc = false;
   let lastEscExitAt = 0;
@@ -98,10 +129,10 @@ function resolveHumanGateEnteredAt(
     if (repoSubIds.length > 0) {
       const rows = db.listLabelEpochsForItem(task.repo, task.number, {
         subscriptionIds: repoSubIds,
-        ruleKeys: ['escalation:stage:human-gate', 'stage_rule'],
+        ruleKeys: [escRuleKey, 'stage_rule'],
       });
       if (Array.isArray(rows) && rows.length > 0) {
-        const escRows = rows.filter((r) => r.rule_key === 'escalation:stage:human-gate');
+        const escRows = rows.filter((r) => r.rule_key === escRuleKey);
         const activeEsc = pickPreferredEpochRow(
           escRows.filter((r) => Boolean(r.is_active)),
           subMap,
@@ -126,7 +157,7 @@ function resolveHumanGateEnteredAt(
             if (!Number.isFinite(ts) || ts <= 0) return false;
             if (lastEscExitAt > 0 && ts <= lastEscExitAt) return false;
             const sub = subMap.get(r.subscription_id);
-            return subscriptionStrictlyRequiresHumanGate(sub, task);
+            return subscriptionStrictlyRequiresLabel(sub, task, stageLabel);
           });
           const chosenStageRule = pickPreferredEpochRow(activeStageRules, subMap, anchoredSubId);
           if (chosenStageRule) {
@@ -146,7 +177,12 @@ function resolveHumanGateEnteredAt(
     Number(anchoredThread.number) === Number(task.number)
   ) {
     const rawBaseline = Number(anchoredThread.decision_baseline_at || 0);
-    if (Number.isFinite(rawBaseline) && rawBaseline > 0 && rawBaseline > minRoundTs) {
+    if (
+      Number.isFinite(rawBaseline) &&
+      rawBaseline > 0 &&
+      rawBaseline > Math.max(epochEnteredAt, minRoundTs) &&
+      !isThreadBaselineOwnedByOtherStage(db, anchoredThread, stageLabel, rawBaseline)
+    ) {
       threadBaselineAt = rawBaseline;
     }
   }
@@ -164,6 +200,7 @@ function resolveHumanGateEnteredAt(
       targetIssueNumber: task.number,
       afterMs: minRoundTs,
       allowQuickRepliesAfterMs: epochEnteredAt > 0 ? epochEnteredAt : 0,
+      stage: stageLabel,
     });
     if (Number.isFinite(rawChannelDecision) && rawChannelDecision > 0) {
       channelDecisionAt = rawChannelDecision;
@@ -203,7 +240,7 @@ function resolveTaskAnchoredHumanChannelThread(db, task, repoSubs) {
   return candidates[0].anchor;
 }
 
-function attachHumanGateStateToTasks(db, cfg, tasks = []) {
+function attachDecisionStateToTasks(db, cfg, tasks = []) {
   if (!Array.isArray(tasks) || tasks.length === 0) return [];
   const subsByRepo = new Map();
   for (const sub of cfg?.subscriptions || []) {
@@ -214,18 +251,22 @@ function attachHumanGateStateToTasks(db, cfg, tasks = []) {
   }
 
   return tasks.map((task) => {
-    if (!isTaskInHumanGate(task)) return task;
+    const inHumanGate = isTaskWithStage(task, 'stage:human-gate');
+    const inBlocked = isTaskWithStage(task, 'stage:blocked');
+    if (!inHumanGate && !inBlocked) return task;
+
     const repoSubs = subsByRepo.get(task.repo) || [];
     const subMap = new Map(repoSubs.map((s) => [s.id, s]));
     const anchoredThread = resolveTaskAnchoredHumanChannelThread(db, task, repoSubs);
     const anchoredSubId = String(anchoredThread?.subscription_id || '').trim();
-    const humanGateEnteredAt = resolveHumanGateEnteredAt(db, {
-      task,
-      repoSubs,
-      subMap,
-      anchoredSubId,
-      anchoredThread,
-    });
+    const roundCtx = { task, repoSubs, subMap, anchoredSubId, anchoredThread };
+
+    const humanGateEnteredAt = inHumanGate
+      ? resolveStageEnteredAt(db, { ...roundCtx, stageLabel: 'stage:human-gate' })
+      : undefined;
+    const blockedEnteredAt = inBlocked
+      ? resolveStageEnteredAt(db, { ...roundCtx, stageLabel: 'stage:blocked' })
+      : undefined;
     const lastHumanReplyAt =
       anchoredThread?.thread_id && typeof db?.getLatestHumanReplyAtForThread === 'function'
         ? db.getLatestHumanReplyAtForThread({
@@ -238,7 +279,8 @@ function attachHumanGateStateToTasks(db, cfg, tasks = []) {
         : 0;
     return {
       ...task,
-      humanGateEnteredAt,
+      ...(inHumanGate ? { humanGateEnteredAt } : {}),
+      ...(inBlocked ? { blockedEnteredAt } : {}),
       lastHumanReplyAt,
     };
   });
@@ -402,7 +444,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const rawTasks = configuredRepos.size
       ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
       : [];
-    const tasks = attachHumanGateStateToTasks(db, cfg, attachDependencyStateToTasks(db, rawTasks));
+    const tasks = attachDecisionStateToTasks(db, cfg, attachDependencyStateToTasks(db, rawTasks));
     const occupancies = configuredRepos.size
       ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
       : [];
