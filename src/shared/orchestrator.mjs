@@ -49,6 +49,7 @@ import {
   DEFAULT_EPHEMERAL_SESSION_CLEANUP,
   normalizeConversationId,
   normalizeEphemeralSessionCleanup,
+  normalizeRepoSlug,
 } from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { collectProtectedSessionIds, persistRepoHostProjectId } from './operations/session.mjs';
@@ -2814,7 +2815,13 @@ function computeEphemeralDeleteFinishedAtMs(db, entry, item) {
 export function syncEphemeralDeleteBaseline(
   db,
   cfg,
-  { nowMs = Date.now(), cutoffMs = 0, includeCutoffEquality = false } = {}
+  {
+    nowMs = Date.now(),
+    cutoffMs = 0,
+    includeCutoffEquality = false,
+    persist = true,
+    ignoreStored = false,
+  } = {}
 ) {
   let mode;
   try {
@@ -2826,7 +2833,7 @@ export function syncEphemeralDeleteBaseline(
   }
 
   if (mode !== 'delete') {
-    if (db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
+    if (persist && db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
       db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, null, nowMs);
     }
     return { cutoffMs: 0, baselineIds: [] };
@@ -2844,6 +2851,7 @@ export function syncEphemeralDeleteBaseline(
   }
 
   if (
+    !ignoreStored &&
     stored &&
     Number(stored.cutoffMs || 0) === deleteCutoffMs &&
     Array.isArray(stored.baselineIds)
@@ -2878,16 +2886,18 @@ export function syncEphemeralDeleteBaseline(
     }
   }
 
-  db.setKv(
-    EPHEMERAL_DELETE_CUTOFF_KV,
-    { cutoffMs: deleteCutoffMs, updatedAt: nowMs, baselineIds },
-    nowMs
-  );
+  if (persist) {
+    db.setKv(
+      EPHEMERAL_DELETE_CUTOFF_KV,
+      { cutoffMs: deleteCutoffMs, updatedAt: nowMs, baselineIds },
+      nowMs
+    );
+  }
   return { cutoffMs: deleteCutoffMs, baselineIds };
 }
 
 /**
- * Safely archive or delete finished ephemeral sessions at the end of a Sidecar tick.
+ * Safely archive or delete finished ephemeral sessions at the end of a Sidecar tick or on demand.
  */
 export async function cleanupFinishedEphemeralSessions(
   db,
@@ -2901,22 +2911,55 @@ export async function cleanupFinishedEphemeralSessions(
     execFn = null,
     timeoutMs = 5000,
     maxPerTick = DEFAULT_EPHEMERAL_CLEANUP_BATCH,
+    repo = '',
+    mode: explicitMode = undefined,
+    dryRun = false,
   } = {}
 ) {
+  const rawRepo = String(repo || '').trim();
+  let scopedSlug = '';
+  if (rawRepo) {
+    scopedSlug = normalizeRepoSlug(rawRepo);
+    if (!scopedSlug) {
+      throw new Error(`Invalid repository slug: ${rawRepo}`);
+    }
+  }
+
   let mode;
-  try {
-    mode = normalizeEphemeralSessionCleanup(cfg?.ephemeralSessionCleanup, {
-      fallback: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
-    });
-  } catch {
-    mode = DEFAULT_EPHEMERAL_SESSION_CLEANUP;
+  if (explicitMode !== undefined) {
+    const cleanExplicit = String(explicitMode ?? '').trim().toLowerCase();
+    if (cleanExplicit !== 'archive' && cleanExplicit !== 'delete') {
+      throw new Error(
+        `Invalid cleanup mode "${explicitMode}" (must be one of: archive, delete)`
+      );
+    }
+    mode = cleanExplicit;
+  } else {
+    try {
+      mode = normalizeEphemeralSessionCleanup(cfg?.ephemeralSessionCleanup, {
+        fallback: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
+      });
+    } catch {
+      mode = DEFAULT_EPHEMERAL_SESSION_CLEANUP;
+    }
   }
 
   const baseSummary = {
+    ok: true,
+    dryRun: Boolean(dryRun),
     skipped: false,
     reason: '',
     mode,
+    repo: scopedSlug,
+    host: '',
     capability: 'none',
+    candidateCount: 0,
+    excludedCount: 0,
+    protectedCount: 0,
+    activeTaskCount: 0,
+    baselineProtectedCount: 0,
+    alreadyCleanedCount: 0,
+    candidates: [],
     processed: 0,
     cleanedCount: 0,
     notFoundCount: 0,
@@ -2926,7 +2969,7 @@ export async function cleanupFinishedEphemeralSessions(
     results: [],
   };
 
-  if (mode !== 'delete' && db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
+  if (!dryRun && explicitMode === undefined && mode !== 'delete' && db.getKv(EPHEMERAL_DELETE_CUTOFF_KV, null)) {
     db.setKv(EPHEMERAL_DELETE_CUTOFF_KV, null, nowMs);
   }
 
@@ -2943,12 +2986,15 @@ export async function cleanupFinishedEphemeralSessions(
     }
   }
   const capability = adapter?.capabilities?.sessionCleanup || 'none';
+  baseSummary.host = adapter?.id || '';
+  baseSummary.capability = capability;
+
   if (!adapter || capability === 'none') {
-    return { ...baseSummary, skipped: true, reason: 'unsupported_host', capability };
+    return { ...baseSummary, ok: false, skipped: true, reason: 'unsupported_host', capability };
   }
 
   if (!hostAdapter && typeof adapter.isActiveInEnv === 'function' && !adapter.isActiveInEnv(env)) {
-    return { ...baseSummary, skipped: true, reason: 'host_inactive', capability };
+    return { ...baseSummary, ok: false, skipped: true, reason: 'host_inactive', capability };
   }
 
   if (mode === 'delete' && (capability !== 'archive-and-delete' || typeof adapter.deleteSession !== 'function')) {
@@ -2957,6 +3003,7 @@ export async function cleanupFinishedEphemeralSessions(
     );
     return {
       ...baseSummary,
+      ok: false,
       skipped: true,
       reason: 'unsupported_delete',
       capability,
@@ -2970,6 +3017,7 @@ export async function cleanupFinishedEphemeralSessions(
     );
     return {
       ...baseSummary,
+      ok: false,
       skipped: true,
       reason: 'unsupported_archive',
       capability,
@@ -2977,21 +3025,33 @@ export async function cleanupFinishedEphemeralSessions(
     };
   }
 
+  const isPolicyDelete = cfg?.ephemeralSessionCleanup === 'delete';
   let deleteCutoffMs = 0;
   let baselineSet = new Set();
   let baselineChanged = false;
   if (mode === 'delete') {
-    const baseline = syncEphemeralDeleteBaseline(db, cfg, { nowMs });
+    const baselineCfg = isPolicyDelete
+      ? cfg
+      : {
+          ...cfg,
+          ephemeralSessionCleanup: 'delete',
+          ephemeralSessionCleanupUpdatedAt: nowMs,
+        };
+    const baseline = syncEphemeralDeleteBaseline(db, baselineCfg, {
+      nowMs,
+      ...(isPolicyDelete ? {} : { cutoffMs: nowMs, includeCutoffEquality: true, ignoreStored: true }),
+      persist: !dryRun && isPolicyDelete,
+    });
     deleteCutoffMs = baseline.cutoffMs;
     baselineSet = new Set(baseline.baselineIds);
   }
 
   const rawSessions =
     typeof db.listEphemeralDispatchSessions === 'function'
-      ? db.listEphemeralDispatchSessions({ limit: 500 })
+      ? db.listEphemeralDispatchSessions({ ...(scopedSlug ? { repo: scopedSlug } : {}), limit: 500 })
       : [];
   if (rawSessions.length === 0) {
-    return { ...baseSummary, skipped: true, reason: 'no_candidates', capability };
+    return { ...baseSummary, skipped: !dryRun, reason: 'no_candidates', capability };
   }
 
   const protectedIds = collectProtectedSessionIds(db, cfg, { nowMs });
@@ -3009,17 +3069,14 @@ export async function cleanupFinishedEphemeralSessions(
       : {};
   let storeChanged = false;
 
-  const limit = Math.max(1, Math.min(200, Math.floor(Number(maxPerTick) || DEFAULT_EPHEMERAL_CLEANUP_BATCH)));
-  const results = [];
-  let processed = 0;
-  let cleanedCount = 0;
-  let notFoundCount = 0;
-  let busyCount = 0;
-  let unsupportedCount = 0;
-  let errorCount = 0;
+  const candidates = [];
+  let excludedCount = 0;
+  let protectedCount = 0;
+  let activeTaskCount = 0;
+  let baselineProtectedCount = 0;
+  let alreadyCleanedCount = 0;
 
   for (const entry of rawSessions) {
-    if (processed >= limit) break;
     const sessionId = normalizeConversationId(entry?.conversationId || '');
     if (!sessionId) continue;
 
@@ -3030,31 +3087,104 @@ export async function cleanupFinishedEphemeralSessions(
         prevRecord.status === 'not_found' ||
         prevRecord.status === 'archived')
     ) {
+      alreadyCleanedCount += 1;
       continue;
     }
 
     if (protectedIds.has(sessionId)) {
+      excludedCount += 1;
+      protectedCount += 1;
       continue;
     }
 
     const item = entry.repo && entry.number > 0 ? db.getRepoItem(entry.repo, entry.number) : null;
     const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
     if (!isItemTerminalForSubscription(item, sub)) {
+      excludedCount += 1;
+      activeTaskCount += 1;
       continue;
     }
 
     if (mode === 'delete') {
       if (baselineSet.has(sessionId)) {
+        excludedCount += 1;
+        baselineProtectedCount += 1;
         continue;
       }
       const finishedAtMs = computeEphemeralDeleteFinishedAtMs(db, entry, item);
-      if (finishedAtMs < deleteCutoffMs) {
+      const isBeforeCutoff = isPolicyDelete
+        ? finishedAtMs < deleteCutoffMs
+        : finishedAtMs <= deleteCutoffMs;
+      if (isBeforeCutoff) {
         baselineSet.add(sessionId);
-        baselineChanged = true;
+        if (!dryRun && isPolicyDelete) baselineChanged = true;
+        excludedCount += 1;
+        baselineProtectedCount += 1;
         continue;
       }
     }
 
+    candidates.push({
+      conversationId: sessionId,
+      repo: String(entry.repo || ''),
+      subscriptionId: String(entry.subscriptionId || ''),
+      unit: String(entry.unit || ''),
+      slot: String(entry.slot || 'default'),
+      number: Number(entry.number || 0),
+      updatedAt: Number(entry.updatedAt || 0),
+    });
+  }
+
+  if (dryRun) {
+    return {
+      ...baseSummary,
+      ok: true,
+      dryRun: true,
+      skipped: false,
+      reason: candidates.length === 0 ? 'no_candidates' : '',
+      candidateCount: candidates.length,
+      excludedCount,
+      protectedCount,
+      activeTaskCount,
+      baselineProtectedCount,
+      alreadyCleanedCount,
+      candidates,
+    };
+  }
+
+  if (candidates.length === 0) {
+    if (baselineChanged && mode === 'delete' && deleteCutoffMs > 0) {
+      const trimmedBaseline = Array.from(baselineSet).slice(-MAX_EPHEMERAL_CLEANUP_LOG_ENTRIES);
+      db.setKv(
+        EPHEMERAL_DELETE_CUTOFF_KV,
+        { cutoffMs: deleteCutoffMs, updatedAt: nowMs, baselineIds: trimmedBaseline },
+        nowMs
+      );
+    }
+    return {
+      ...baseSummary,
+      skipped: true,
+      reason: 'no_candidates',
+      excludedCount,
+      protectedCount,
+      activeTaskCount,
+      baselineProtectedCount,
+      alreadyCleanedCount,
+    };
+  }
+
+  const limit = Math.max(1, Math.min(200, Math.floor(Number(maxPerTick) || DEFAULT_EPHEMERAL_CLEANUP_BATCH)));
+  const batch = candidates.slice(0, limit);
+  const results = [];
+  let processed = 0;
+  let cleanedCount = 0;
+  let notFoundCount = 0;
+  let busyCount = 0;
+  let unsupportedCount = 0;
+  let errorCount = 0;
+
+  for (const entry of batch) {
+    const sessionId = entry.conversationId;
     processed += 1;
 
     const snapConv = convById.get(sessionId);
@@ -3225,10 +3355,17 @@ export async function cleanupFinishedEphemeralSessions(
   }
 
   return {
+    ...baseSummary,
+    ok: errorCount === 0 && unsupportedCount === 0,
     skipped: false,
     reason: '',
-    mode,
-    capability,
+    candidateCount: candidates.length,
+    excludedCount,
+    protectedCount,
+    activeTaskCount,
+    baselineProtectedCount,
+    alreadyCleanedCount,
+    candidates: batch,
     processed,
     cleanedCount,
     notFoundCount,

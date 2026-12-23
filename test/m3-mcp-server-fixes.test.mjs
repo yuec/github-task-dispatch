@@ -259,7 +259,7 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
 
     // 4. All 8 previously omitted handlers preserve currentConversationId = conv-host-A
     const calls = [
-      ['ui_toggle_dispatch', { dispatchEnabled: true }],
+      ['ui_save_config', { dispatchEnabled: true }],
       ['ui_sync_now', { repo: 'acme/app' }],
       ['ui_trigger_dispatch', { repo: 'acme/app', number: 10, dryRun: true }],
       ['ui_release_slot', { repo: 'acme/app', number: 10 }],

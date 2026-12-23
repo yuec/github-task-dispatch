@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -479,6 +480,62 @@ test('delete mode never deletes historical sessions after post-switch issue comm
   }
 });
 
+test('explicit mode: delete under non-delete policy never reuses stale ephemeralSessionCleanupUpdatedAt', async () => {
+  const env = makeTempEnv('gtd-cleanup-nondelete-guard-');
+  try {
+    const t1 = 1_700_250_000_000;
+    const t2 = t1 + 60_000;
+    const nowMs = t2 + 30_000;
+    const mock = makeMockAdapter();
+
+    // Policy switched to archive at T1, then a session finished later at T2 > T1 (and one at exact nowMs)
+    const cfgArchive = makeBaseCfg({
+      ephemeralSessionCleanup: 'archive',
+      ephemeralSessionCleanupUpdatedAt: t1,
+    });
+    seedItem(env.db, { number: 251, state: 'closed', labels: [], stage: '', updatedAtMs: t2 });
+    seedDispatch(env.db, {
+      eventKey: 'ev-251',
+      number: 251,
+      conversationId: 'conv-finished-after-t1',
+      nowMs: t2 - 5_000,
+    });
+    seedItem(env.db, { number: 252, state: 'closed', labels: [], stage: '', updatedAtMs: nowMs });
+    seedDispatch(env.db, {
+      eventKey: 'ev-252',
+      number: 252,
+      conversationId: 'conv-finished-at-now',
+      nowMs: nowMs - 5_000,
+    });
+
+    const dryRes = await cleanupFinishedEphemeralSessions(env.db, cfgArchive, {
+      nowMs,
+      hostAdapter: mock.adapter,
+      mode: 'delete',
+      dryRun: true,
+    });
+    assert.equal(dryRes.candidateCount, 0);
+    assert.equal(dryRes.excludedCount, 2);
+    assert.equal(dryRes.baselineProtectedCount, 2);
+    assert.equal(mock.calls.length, 0);
+
+    const execRes = await cleanupFinishedEphemeralSessions(env.db, cfgArchive, {
+      nowMs,
+      hostAdapter: mock.adapter,
+      mode: 'delete',
+      dryRun: false,
+    });
+    assert.equal(execRes.candidateCount, 0);
+    assert.equal(execRes.cleanedCount, 0);
+    assert.equal(execRes.excludedCount, 2);
+    assert.equal(execRes.baselineProtectedCount, 2);
+    assert.equal(mock.calls.length, 0);
+    assert.equal(env.db.getKv('ephemeral_session_delete_cutoff', null), null);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('cleanupFinishedEphemeralSessions handles unsupported and error hosts without blocking main tick', async () => {
   const env = makeTempEnv('gtd-cleanup-err-');
   try {
@@ -535,7 +592,7 @@ test('cleanupFinishedEphemeralSessions handles unsupported and error hosts witho
   }
 });
 
-test('MCP ui_save_config & ui_toggle_dispatch persist ephemeralSessionCleanup and timestamp while keeping 5 tools <= 30 chars', async () => {
+test('MCP ui_save_config persists ephemeralSessionCleanup and rejects removed ui_toggle_dispatch while keeping 5 tools <= 30 chars', async () => {
   const env = makeTempEnv('gtd-cleanup-mcp-');
   const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
   saveConfig(createDefaultConfig(), env.cfgPath);
@@ -616,15 +673,24 @@ test('MCP ui_save_config & ui_toggle_dispatch persist ephemeralSessionCleanup an
       tsDelete
     );
 
-    const toggleKeep = await rpc(5, 'tools/call', {
+    const saveKeep = await rpc(5, 'tools/call', {
       name: 'ui_action',
       arguments: {
-        action: 'ui_toggle_dispatch',
+        action: 'ui_save_config',
         params: { ephemeralSessionCleanup: 'keep' },
       },
     });
-    assert.equal(toggleKeep.result?.isError, undefined);
+    assert.equal(saveKeep.result?.isError, undefined);
     assert.equal(loadConfig(env.cfgPath).ephemeralSessionCleanup, 'keep');
+
+    const removedToggleRes = await rpc(50, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_toggle_dispatch',
+        params: { dispatchEnabled: true },
+      },
+    });
+    assert.equal(Boolean(removedToggleRes.error || removedToggleRes.result?.isError), true);
 
     const invalidRes = await rpc(6, 'tools/call', {
       name: 'ui_action',
@@ -764,6 +830,453 @@ test('SettingsDialog (会话与调度 tab) renders 3-state ephemeralSessionClean
   assert.equal(Boolean(triggerBtn?.props?.disabled), true);
 });
 
+test('MCP ui_cleanup_ephemeral_sessions enforces repo scoping, dryRun, and baseline protection; ui_save_config validates 6 global params', async () => {
+  const env = makeTempEnv('gtd-cleanup-manual-mcp-');
+  const lsRequests = [];
+  const mockLs = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c.toString('utf8'); });
+    req.on('end', () => {
+      const parsed = body ? JSON.parse(body) : {};
+      lsRequests.push({ url: req.url, body: parsed });
+      if (req.url === '/product.v1.ConversationService/GetConversation') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ conversation: { id: parsed.conversationId, state: { runState: 'IDLE' }, annotations: { archived: false } } }));
+        return;
+      }
+      if (
+        req.url === '/product.v1.ConversationService/UpdateConversation' ||
+        req.url === '/product.v1.ConversationService/DeleteConversation'
+      ) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise((resolve) => mockLs.listen(0, '127.0.0.1', resolve));
+  const addr = mockLs.address();
+  const lsAddress = `127.0.0.1:${addr.port}`;
+
+  const t0 = 1_700_300_000_000;
+  const cfg = makeBaseCfg({
+    ephemeralSessionCleanup: 'archive',
+    ephemeralSessionCleanupUpdatedAt: t0 - 120_000,
+  });
+  cfg.repos.push({ id: 'repo:acme/other', repo: 'acme/other', alias: 'other', localPath: '', enabled: true });
+  saveConfig(cfg, env.cfgPath);
+
+  // Repo acme/app: 1 finished eligible, 1 still-in-work (excluded), 1 active occupancy (excluded)
+  seedItem(env.db, { repo: 'acme/app', number: 501, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 20_000 });
+  seedDispatch(env.db, { eventKey: 'ev-501', repo: 'acme/app', number: 501, conversationId: 'conv-app-finished', nowMs: t0 - 30_000 });
+
+  seedItem(env.db, { repo: 'acme/app', number: 502, state: 'open', labels: ['stage:work'], stage: 'stage:work', updatedAtMs: t0 - 15_000 });
+  seedDispatch(env.db, { eventKey: 'ev-502', repo: 'acme/app', number: 502, conversationId: 'conv-app-active-stage', nowMs: t0 - 20_000 });
+
+  seedItem(env.db, { repo: 'acme/app', number: 503, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+  seedDispatch(env.db, { eventKey: 'ev-503', repo: 'acme/app', number: 503, conversationId: 'conv-app-active-occ', nowMs: t0 - 15_000 });
+  env.db.acquireOccupancy({
+    memberId: 'worker-a',
+    subscriptionId: 'sub:acme__app:worker',
+    repo: 'acme/app',
+    number: 503,
+    slot: 'default',
+    conversationId: 'conv-app-active-occ',
+    unit: 'Worker-A',
+    ttlMs: 30 * 60_000,
+    nowMs: Date.now(),
+  });
+
+  // Other repo acme/other: 1 finished eligible (must NOT appear when scoped to acme/app)
+  seedItem(env.db, { repo: 'acme/other', number: 601, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
+  seedDispatch(env.db, { eventKey: 'ev-601', subscriptionId: 'sub:acme__other:worker', repo: 'acme/other', number: 601, conversationId: 'conv-other-finished', nowMs: t0 - 15_000 });
+
+  const serverPath = path.join(PROJECT_ROOT, 'src', 'server', 'mcp-server.mjs');
+  const child = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: env.dir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: 'test-csrf',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let buf = '';
+  const pending = new Map();
+  child.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id && pending.has(msg.id)) {
+        pending.get(msg.id)(msg);
+        pending.delete(msg.id);
+      }
+    }
+  });
+  const rpc = (id, method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 8000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'test', version: '1.0.0' },
+    });
+
+    // 1. Dry-run preview scoped to acme/app -> 1 candidate, 2 excluded, 0 LS calls
+    const previewRes = await rpc(2, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_cleanup_ephemeral_sessions',
+        params: { repo: 'acme/app', mode: 'archive', dryRun: true },
+      },
+    });
+    assert.equal(previewRes.result?.isError, undefined);
+    const preview = previewRes.result?.structuredContent;
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.repo, 'acme/app');
+    assert.equal(preview.candidateCount, 1);
+    assert.equal(preview.excludedCount, 2);
+    assert.equal(preview.candidates[0].conversationId, 'conv-app-finished');
+    assert.equal(
+      lsRequests.some(
+        (r) =>
+          r.url.includes('GetConversation') ||
+          r.url.includes('UpdateConversation') ||
+          r.url.includes('DeleteConversation')
+      ),
+      false
+    );
+
+    // 2. Execute archive for acme/app -> archives only conv-app-finished
+    const execRes = await rpc(3, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_cleanup_ephemeral_sessions',
+        params: { repo: 'acme/app', mode: 'archive', dryRun: false },
+      },
+    });
+    assert.equal(execRes.result?.isError, undefined);
+    const execPayload = execRes.result?.structuredContent;
+    assert.equal(execPayload.dryRun, false);
+    assert.equal(execPayload.cleanedCount, 1);
+    assert.equal(execPayload.excludedCount, 2);
+    assert.equal(
+      lsRequests.some((r) => r.url === '/product.v1.ConversationService/UpdateConversation' && r.body.conversationId === 'conv-app-finished'),
+      true
+    );
+    assert.equal(
+      lsRequests.some((r) => r.body.conversationId === 'conv-other-finished'),
+      false
+    );
+
+    // 2b. While still in archive policy, explicit mode: delete on acme/other MUST still protect conv-other-finished (T2 > T1)
+    const preSwitchDelPreview = await rpc(31, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_cleanup_ephemeral_sessions',
+        params: { repo: 'acme/other', mode: 'delete', dryRun: true },
+      },
+    });
+    assert.equal(preSwitchDelPreview.result?.isError, undefined);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.candidateCount, 0);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.excludedCount, 1);
+    assert.equal(preSwitchDelPreview.result?.structuredContent?.baselineProtectedCount, 1);
+
+    // 3. Switch to delete mode -> historical acme/other finished session before switch MUST be protected by baseline!
+    const switchDelRes = await rpc(4, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: { ephemeralSessionCleanup: 'delete' },
+      },
+    });
+    assert.equal(switchDelRes.result?.isError, undefined);
+    const delPreviewRes = await rpc(5, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_cleanup_ephemeral_sessions',
+        params: { repo: 'acme/other', mode: 'delete', dryRun: true },
+      },
+    });
+    assert.equal(delPreviewRes.result?.structuredContent?.candidateCount, 0);
+    assert.equal(delPreviewRes.result?.structuredContent?.excludedCount, 1);
+
+    // 4. ui_save_config persists all 6 global params and rejects invalid values without overwriting saved config
+    const validSave = await rpc(6, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: {
+          pollIntervalSec: 45,
+          channelPollIntervalSec: 8,
+          strictPriorityBarrier: true,
+          defaultOccupancyTtlMin: 90,
+          defaultModel: 'pro',
+          defaultFallbackModels: ['flash', 'flash_lite'],
+          notifyDesktop: false,
+        },
+      },
+    });
+    assert.equal(validSave.result?.isError, undefined);
+    const savedCfg = loadConfig(env.cfgPath);
+    assert.equal(savedCfg.pollIntervalSec, 45);
+    assert.equal(savedCfg.channelPollIntervalSec, 8);
+    assert.equal(savedCfg.strictPriorityBarrier, true);
+    assert.equal(savedCfg.defaultOccupancyTtlMin, 90);
+    assert.equal(savedCfg.defaultModel, 'pro');
+    assert.deepEqual(savedCfg.defaultFallbackModels, ['flash', 'flash_lite']);
+    assert.equal(savedCfg.notifyDesktop, false);
+
+    const invalidSave = await rpc(7, 'tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: { pollIntervalSec: 5, defaultModel: 'invalid model!' },
+      },
+    });
+    assert.equal(Boolean(invalidSave.error || invalidSave.result?.isError), true);
+    assert.equal(loadConfig(env.cfgPath).pollIntervalSec, 45);
+    assert.equal(loadConfig(env.cfgPath).defaultModel, 'pro');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((resolve) => mockLs.close(resolve));
+    env.cleanup();
+  }
+});
+
+test('SettingsDialog (会话与调度 tab) previews & executes manual cleanup with AlertDialog confirmation for delete mode', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-cleanup-manual-ui-' });
+  const ui = await harness.loadBundle({
+    exports: [
+      `export { ToastProvider } from '@/components/ui/toaster';`,
+      `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      `export { SettingsDialog } from '@/components/settings/SettingsDialog';`,
+    ],
+  });
+
+  const repoConfig = {
+    id: 'repo:acme/app',
+    repo: 'acme/app',
+    alias: 'app',
+    localPath: '/tmp/app',
+    enabled: true,
+    factoryConfigPath: 'factory/config.json',
+    allowSelfWakeMarkers: true,
+  };
+
+  const toolCalls = [];
+  const makeProps = (cleanupMode = 'archive') => ({
+    open: true,
+    defaultTab: 'session',
+    repoConfig,
+    subscriptions: [],
+    ephemeralSessionCleanup: cleanupMode,
+    globalConfig: { ...createDefaultConfig(), ephemeralSessionCleanup: cleanupMode },
+    hostInfo: {
+      id: 'antigravity',
+      name: 'Antigravity',
+      capabilities: {
+        dispatchTransport: 'cli-session',
+        livenessProbe: 'api',
+        uiSurface: 'mcp-apps-sidebar',
+        lifecycleHooks: 'native-hook',
+        sidecarHost: 'native-sidecar',
+        sidecarControl: 'native',
+        receiptProbe: 'none',
+        replyRelay: 'none',
+        sessionCleanup: 'archive-and-delete',
+      },
+    },
+    callUiTool: async (name, args) => {
+      toolCalls.push({ name, args });
+      if (name === 'ui_cleanup_ephemeral_sessions') {
+        if (args?.dryRun) {
+          return {
+            ok: true,
+            dryRun: true,
+            mode: args.mode,
+            repo: args.repo,
+            candidateCount: 2,
+            excludedCount: 3,
+            protectedCount: 1,
+            activeTaskCount: 1,
+            baselineProtectedCount: args.mode === 'delete' ? 1 : 0,
+          };
+        }
+        return {
+          ok: true,
+          dryRun: false,
+          mode: args.mode,
+          repo: args.repo,
+          candidateCount: 2,
+          excludedCount: 3,
+          cleanedCount: 2,
+          notFoundCount: 0,
+          busyCount: 0,
+          unsupportedCount: 0,
+          errorCount: 0,
+        };
+      }
+      return {};
+    },
+    onStateUpdated: () => {},
+    onClose: () => {},
+    onOpenFactoryInit: () => {},
+    onDeleteRepo: async () => {},
+  });
+
+  const mounted = await harness.mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    makeProps('archive')
+  );
+
+  // 1. Archive mode: Preview -> Confirm archive -> summary shown
+  const previewBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).includes('预览可归档/清理会话')
+  )[0];
+  assert.ok(previewBtn);
+  mounted.clickElement(previewBtn);
+  await new Promise((r) => setTimeout(r, 20));
+  mounted.settle();
+
+  assert.deepEqual(toolCalls[0], {
+    name: 'ui_cleanup_ephemeral_sessions',
+    args: { repo: 'acme/app', mode: 'archive', dryRun: true },
+  });
+  assert.ok(mounted.textOf().includes('可归档候选：2 个'));
+  assert.ok(mounted.textOf().includes('受保护排除：3 个'));
+
+  const confirmArchiveBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).includes('确认归档 (2)')
+  )[0];
+  assert.ok(confirmArchiveBtn);
+  mounted.clickElement(confirmArchiveBtn);
+  await new Promise((r) => setTimeout(r, 20));
+  mounted.settle();
+
+  assert.deepEqual(toolCalls[1], {
+    name: 'ui_cleanup_ephemeral_sessions',
+    args: { repo: 'acme/app', mode: 'archive', dryRun: false },
+  });
+  assert.ok(mounted.textOf().includes('已完成归档：成功 2 个'));
+
+  // 2. Delete mode: Preview -> clicking 确认删除 opens AlertDialog -> clicking 确认永久删除 executes
+  toolCalls.length = 0;
+  mounted.update(makeProps('delete'));
+  mounted.settle();
+
+  const previewDelBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).includes('预览可归档/清理会话')
+  )[0];
+  mounted.clickElement(previewDelBtn);
+  await new Promise((r) => setTimeout(r, 20));
+  mounted.settle();
+
+  assert.deepEqual(toolCalls[0], {
+    name: 'ui_cleanup_ephemeral_sessions',
+    args: { repo: 'acme/app', mode: 'delete', dryRun: true },
+  });
+  assert.ok(mounted.textOf().includes('可删除候选：2 个'));
+
+  const triggerDelBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).includes('确认删除 (2)')
+  )[0];
+  assert.ok(triggerDelBtn);
+  mounted.clickElement(triggerDelBtn);
+  mounted.settle();
+
+  // Must NOT have executed dryRun: false yet!
+  assert.equal(toolCalls.length, 1);
+  assert.ok(mounted.textOf().includes('确认永久删除 2 个历史临时会话？'));
+
+  const finalDelBtn = mounted.findAll(
+    (el) => el.tag === 'button' && mounted.textOf(el).trim() === '确认永久删除'
+  )[0];
+  assert.ok(finalDelBtn);
+  mounted.clickElement(finalDelBtn);
+  await new Promise((r) => setTimeout(r, 20));
+  mounted.settle();
+
+  assert.deepEqual(toolCalls[1], {
+    name: 'ui_cleanup_ephemeral_sessions',
+    args: { repo: 'acme/app', mode: 'delete', dryRun: false },
+  });
+  assert.ok(mounted.textOf().includes('已完成永久删除：成功 2 个'));
+
+  // 3. Archive partial failure when unsupportedCount > 0 & errorCount === 0 renders destructive Alert
+  const partialMounted = await harness.mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.SettingsDialog, p))
+      ),
+    {
+      ...makeProps('archive'),
+      callUiTool: async (name, args) => {
+        if (name === 'ui_cleanup_ephemeral_sessions') {
+          if (args?.dryRun) {
+            return { ok: true, dryRun: true, mode: 'archive', repo: 'acme/app', candidateCount: 1, excludedCount: 0 };
+          }
+          return {
+            ok: false,
+            dryRun: false,
+            mode: 'archive',
+            repo: 'acme/app',
+            candidateCount: 1,
+            excludedCount: 0,
+            cleanedCount: 0,
+            unsupportedCount: 1,
+            errorCount: 0,
+          };
+        }
+        return {};
+      },
+    }
+  );
+  partialMounted.clickElement(
+    partialMounted.findAll((el) => el.tag === 'button' && partialMounted.textOf(el).includes('预览可归档/清理会话'))[0]
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  partialMounted.settle();
+  partialMounted.clickElement(
+    partialMounted.findAll((el) => el.tag === 'button' && partialMounted.textOf(el).includes('确认归档 (1)'))[0]
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  partialMounted.settle();
+  const partialTxt = partialMounted.textOf();
+  assert.ok(partialTxt.includes('归档部分失败：成功 0 个'));
+  assert.ok(partialTxt.includes('不支持 1'));
+  const alertEl = partialMounted.findAll((el) => el.props?.role === 'alert').find((el) => partialMounted.textOf(el).includes('归档部分失败'));
+  assert.ok(alertEl);
+  assert.ok(String(alertEl.props?.className || '').includes('destructive'));
+  partialMounted.unmount();
+
+  mounted.unmount();
+});
+
 test('static hygiene gate: 3 prod deps, zero U+00B7 in changed files and dist/app.html', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
@@ -774,6 +1287,7 @@ test('static hygiene gate: 3 prod deps, zero U+00B7 in changed files and dist/ap
   const middleDot = '\u00b7';
   const files = [
     'src/shared/config.mjs',
+    'src/shared/global-config-rules.mjs',
     'src/shared/orchestrator.mjs',
     'src/shared/operations/repos.mjs',
     'src/shared/operations/session.mjs',

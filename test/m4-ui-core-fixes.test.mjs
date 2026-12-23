@@ -930,7 +930,7 @@ test('P0-3: App.applyNextState preserves prev currentConversationId when action 
 
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
       if (name === 'ui_get_state') return toolJson(baseState);
-      if (name === 'ui_action' && args?.action === 'ui_toggle_dispatch') {
+      if (name === 'ui_action' && args?.action === 'ui_save_config') {
         // Simulate a response whose state omits/empties currentConversationId
         return toolJson({
           state: {
@@ -1579,7 +1579,7 @@ test('P2-1 & P2-3: App surfaces sync/retry errors accurately, preserves overlapp
             resolve(toolJson({ syncResult: { repo: 'acme/alpha', error: 'rate limit exceeded' }, state: appState }));
         });
       }
-      if (name === 'ui_action' && args?.action === 'ui_toggle_dispatch') {
+      if (name === 'ui_action' && args?.action === 'ui_save_config') {
         return await new Promise((resolve) => {
           resolveToggle = () =>
             resolve(toolJson({ state: { ...appState, config: { ...appState.config, dispatchEnabled: true } } }));

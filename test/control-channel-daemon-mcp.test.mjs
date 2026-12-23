@@ -435,7 +435,7 @@ test('R3 createSidecarRunner: inactive skip, non-overlapping independent loop, c
   }
 });
 
-test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, channel read-file CLI, and ui_channel_save_account partial update', async () => {
+test('R1 & R3 MCP + CLI: 5-tool MCP surface, ui_save_config, status CLI, channel read-file CLI, and ui_channel_save_account partial update', async () => {
   const env = makeTempEnv('gtd-mcp-m2-');
   const client1 = startMcpStdioClient({ dataDir: env.dir });
 
@@ -526,11 +526,11 @@ test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, cha
       ['open_task_dispatch', 'ui_action', 'ui_channel_action', 'ui_get_state', 'window_handshake']
     );
 
-    // 2. ui_toggle_dispatch persists & clamps channelPollIntervalSec
+    // 2. ui_save_config persists & clamps channelPollIntervalSec
     const toggleRes = await client1.rpc(3, 'tools/call', {
       name: 'ui_action',
       arguments: {
-        action: 'ui_toggle_dispatch',
+        action: 'ui_save_config',
         params: { channelPollIntervalSec: 12 },
       },
     });
@@ -540,7 +540,7 @@ test('R1 & R3 MCP + CLI: 4-tool MCP surface, ui_toggle_dispatch, status CLI, cha
     const clampLow = await client1.rpc(4, 'tools/call', {
       name: 'ui_action',
       arguments: {
-        action: 'ui_toggle_dispatch',
+        action: 'ui_save_config',
         params: { channelPollIntervalSec: 1 },
       },
     });

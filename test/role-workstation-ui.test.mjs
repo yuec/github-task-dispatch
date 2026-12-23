@@ -2757,7 +2757,7 @@ test('Workstation 7: App polls ui_get_state every 3-5s, pauses when hidden, guar
           })
         );
       }
-      if (name === 'ui_action' && args?.action === 'ui_toggle_dispatch') {
+      if (name === 'ui_action' && args?.action === 'ui_save_config') {
         serverDispatchEnabled = Boolean(args.params?.dispatchEnabled);
         return toolJson({
           state: makeAppState({

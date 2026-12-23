@@ -41,6 +41,7 @@ export function SettingsDialog({
   channelRuntimeStatus = {},
   channelPollIntervalSec = 3,
   ephemeralSessionCleanup = 'archive',
+  globalConfig,
   hostInfo,
   callUiTool,
   onStateUpdated,
@@ -215,6 +216,9 @@ export function SettingsDialog({
           >
             <SessionScheduleTab
               open={open}
+              activeRepo={repoConfig?.repo || ''}
+              globalConfig={globalConfig}
+              channelPollIntervalSec={channelPollIntervalSec}
               ephemeralSessionCleanup={ephemeralSessionCleanup}
               hostInfo={hostInfo}
               callUiTool={callUiTool}

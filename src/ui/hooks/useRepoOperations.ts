@@ -179,7 +179,7 @@ export function useRepoOperations({
       setErrorMsgRef.current('');
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
-        const res = await callUiTool('ui_toggle_dispatch', { dispatchEnabled: nextVal });
+        const res = await callUiTool('ui_save_config', { dispatchEnabled: nextVal });
         if (res?.state) applyNextState(res.state as AppState);
         toast(nextVal ? '已开启自动派发' : '已暂停自动派发');
       } catch (err: any) {

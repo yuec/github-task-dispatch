@@ -1,7 +1,14 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  GLOBAL_CONFIG_LIMITS,
+  normalizeModelDeclaration,
+  validateGlobalConfigDraft,
+} from './global-config-rules.mjs';
 import { getConfigPath } from './paths.mjs';
+
+export { GLOBAL_CONFIG_LIMITS, normalizeModelDeclaration, validateGlobalConfigDraft };
 
 export const ROUTE_MODES = ['pool', 'per-role', 'ephemeral', 'active-pane', 'notify-only'];
 export const ROLES = ['control', 'planner', 'sensor', 'worker', 'judge', 'custom'];
@@ -104,18 +111,6 @@ export function normalizeConversationId(raw) {
   const val = String(raw || '').trim();
   if (!val || val.length > 128 || !/^[a-zA-Z0-9._:-]+$/.test(val)) return '';
   return val;
-}
-
-export function normalizeModelDeclaration(raw, { allowEmpty = true } = {}) {
-  const value = String(raw ?? '').trim();
-  if (!value) {
-    if (allowEmpty) return '';
-    throw new Error('Model declaration cannot be empty');
-  }
-  if (value.length > 128 || !/^[a-zA-Z0-9][a-zA-Z0-9._:/#@+-]*$/.test(value)) {
-    throw new Error(`Invalid model declaration: ${value}`);
-  }
-  return value;
 }
 
 function normalizeStringArray(arr, { lower = false } = {}) {
@@ -352,12 +347,12 @@ export function createDefaultConfig() {
     version: 1,
     dispatchEnabled: false,
     strictPriorityBarrier: false,
-    pollIntervalSec: 30,
-    channelPollIntervalSec: 3,
-    defaultModel: 'inherit',
+    pollIntervalSec: GLOBAL_CONFIG_LIMITS.pollIntervalSec.default,
+    channelPollIntervalSec: GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.default,
+    defaultModel: GLOBAL_CONFIG_LIMITS.defaultModel.default,
     defaultFallbackModels: [],
     notifyDesktop: true,
-    defaultOccupancyTtlMin: 45,
+    defaultOccupancyTtlMin: GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.default,
     ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
     ephemeralSessionCleanupUpdatedAt: 0,
     repos: [],
@@ -406,6 +401,17 @@ export function normalizeConfig(raw = {}) {
     channelAccounts.push(norm);
   }
 
+  const rawPollSec =
+    raw.pollIntervalSec === undefined || raw.pollIntervalSec === null || raw.pollIntervalSec === ''
+      ? NaN
+      : Number(raw.pollIntervalSec);
+  const pollIntervalSec = Number.isFinite(rawPollSec)
+    ? Math.max(
+        GLOBAL_CONFIG_LIMITS.pollIntervalSec.min,
+        Math.min(GLOBAL_CONFIG_LIMITS.pollIntervalSec.max, rawPollSec)
+      )
+    : base.pollIntervalSec;
+
   const rawChanSec =
     raw.channelPollIntervalSec === undefined ||
     raw.channelPollIntervalSec === null ||
@@ -413,8 +419,24 @@ export function normalizeConfig(raw = {}) {
       ? NaN
       : Number(raw.channelPollIntervalSec);
   const channelPollIntervalSec = Number.isFinite(rawChanSec)
-    ? Math.max(3, Math.min(300, Math.round(rawChanSec)))
+    ? Math.max(
+        GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.min,
+        Math.min(GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.max, Math.round(rawChanSec))
+      )
     : base.channelPollIntervalSec;
+
+  const rawTtlMin =
+    raw.defaultOccupancyTtlMin === undefined ||
+    raw.defaultOccupancyTtlMin === null ||
+    raw.defaultOccupancyTtlMin === ''
+      ? NaN
+      : Number(raw.defaultOccupancyTtlMin);
+  const defaultOccupancyTtlMin = Number.isFinite(rawTtlMin)
+    ? Math.max(
+        GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.min,
+        Math.min(GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.max, rawTtlMin)
+      )
+    : base.defaultOccupancyTtlMin;
 
   const rawCleanupUpdatedAt = Number(raw.ephemeralSessionCleanupUpdatedAt);
   const ephemeralSessionCleanupUpdatedAt =
@@ -426,15 +448,12 @@ export function normalizeConfig(raw = {}) {
     version: 1,
     dispatchEnabled: Boolean(raw.dispatchEnabled ?? base.dispatchEnabled),
     strictPriorityBarrier: Boolean(raw.strictPriorityBarrier ?? base.strictPriorityBarrier),
-    pollIntervalSec: Math.max(10, Math.min(3600, Number(raw.pollIntervalSec ?? base.pollIntervalSec))),
+    pollIntervalSec,
     channelPollIntervalSec,
     defaultModel: String(raw.defaultModel || base.defaultModel).trim() || 'inherit',
     defaultFallbackModels: normalizeStringArray(raw.defaultFallbackModels),
     notifyDesktop: raw.notifyDesktop !== false,
-    defaultOccupancyTtlMin: Math.max(
-      5,
-      Math.min(480, Number(raw.defaultOccupancyTtlMin ?? base.defaultOccupancyTtlMin))
-    ),
+    defaultOccupancyTtlMin,
     ephemeralSessionCleanup: normalizeEphemeralSessionCleanup(raw.ephemeralSessionCleanup, {
       fallback: base.ephemeralSessionCleanup,
     }),
@@ -449,23 +468,54 @@ export function normalizeConfig(raw = {}) {
 
 export function applyGlobalConfigPatch(currentCfg, patch = {}, { nowMs = Date.now() } = {}) {
   const base = currentCfg && typeof currentCfg === 'object' ? currentCfg : createDefaultConfig();
+
+  const validation = validateGlobalConfigDraft({
+    ...(patch.pollIntervalSec !== undefined ? { pollIntervalSec: patch.pollIntervalSec } : {}),
+    ...(patch.defaultOccupancyTtlMin !== undefined
+      ? { defaultOccupancyTtlMin: patch.defaultOccupancyTtlMin }
+      : {}),
+    ...(patch.defaultModel !== undefined ? { defaultModel: patch.defaultModel } : {}),
+    ...(patch.defaultFallbackModels !== undefined
+      ? { defaultFallbackModels: patch.defaultFallbackModels }
+      : {}),
+  });
+  if (!validation.ok) {
+    const firstErr = Object.values(validation.errors)[0] || 'Invalid global configuration';
+    throw new Error(firstErr);
+  }
+  if (patch.channelPollIntervalSec !== undefined) {
+    const chanNum =
+      typeof patch.channelPollIntervalSec === 'number'
+        ? patch.channelPollIntervalSec
+        : Number(String(patch.channelPollIntervalSec ?? '').trim() || NaN);
+    if (!Number.isFinite(chanNum)) {
+      throw new Error(
+        `Invalid channelPollIntervalSec (must be between ${GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.min} and ${GLOBAL_CONFIG_LIMITS.channelPollIntervalSec.max})`
+      );
+    }
+  }
+
   const next = {
     ...base,
     ...(patch.dispatchEnabled !== undefined ? { dispatchEnabled: Boolean(patch.dispatchEnabled) } : {}),
     ...(patch.strictPriorityBarrier !== undefined
       ? { strictPriorityBarrier: Boolean(patch.strictPriorityBarrier) }
       : {}),
-    ...(patch.pollIntervalSec !== undefined ? { pollIntervalSec: patch.pollIntervalSec } : {}),
+    ...(patch.pollIntervalSec !== undefined
+      ? { pollIntervalSec: validation.parsed.pollIntervalSec }
+      : {}),
     ...(patch.channelPollIntervalSec !== undefined
       ? { channelPollIntervalSec: patch.channelPollIntervalSec }
       : {}),
-    ...(patch.defaultModel !== undefined ? { defaultModel: patch.defaultModel } : {}),
-    ...(patch.defaultFallbackModels !== undefined
-      ? { defaultFallbackModels: patch.defaultFallbackModels }
+    ...(patch.defaultModel !== undefined
+      ? { defaultModel: validation.parsed.defaultModel }
       : {}),
-    ...(patch.notifyDesktop !== undefined ? { notifyDesktop: patch.notifyDesktop } : {}),
+    ...(patch.defaultFallbackModels !== undefined
+      ? { defaultFallbackModels: validation.parsed.defaultFallbackModels }
+      : {}),
+    ...(patch.notifyDesktop !== undefined ? { notifyDesktop: Boolean(patch.notifyDesktop) } : {}),
     ...(patch.defaultOccupancyTtlMin !== undefined
-      ? { defaultOccupancyTtlMin: patch.defaultOccupancyTtlMin }
+      ? { defaultOccupancyTtlMin: validation.parsed.defaultOccupancyTtlMin }
       : {}),
   };
 

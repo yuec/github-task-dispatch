@@ -315,7 +315,7 @@ export function useSlackConfigPersistence(params: UseSlackConfigPersistenceParam
     setSaving(true);
     setError('advanced', '');
     try {
-      const res = await callUiTool('ui_toggle_dispatch', {
+      const res = await callUiTool('ui_save_config', {
         channelPollIntervalSec: nextPollSec,
       });
       if (res?.state) onStateUpdated(res.state);

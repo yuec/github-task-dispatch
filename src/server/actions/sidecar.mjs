@@ -8,7 +8,10 @@ import {
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { checkGhAuth } from '../../shared/github-sync.mjs';
-import { syncEphemeralDeleteBaseline } from '../../shared/orchestrator.mjs';
+import {
+  cleanupFinishedEphemeralSessions,
+  syncEphemeralDeleteBaseline,
+} from '../../shared/orchestrator.mjs';
 import {
   getSidecarHealth,
   readSchemaVersion,
@@ -19,7 +22,7 @@ import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 export function registerSidecarActions(
   registerUiAction,
-  { sidecarWatch, startManagedSidecar, stateRuntime }
+  { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime }
 ) {
   const handleSaveGlobalConfig = async (args, extra) => {
     const db = getSharedDb();
@@ -36,22 +39,6 @@ export function registerSidecarActions(
     if (args.dispatchEnabled === true) void sidecarWatch.check();
     return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
   };
-
-  registerUiAction(
-    'ui_toggle_dispatch',
-    {
-      title: 'UI Toggle Auto Dispatch',
-      description: 'App-only global auto-dispatch and polling toggle.',
-      inputSchema: {
-        dispatchEnabled: z.boolean().optional(),
-        pollIntervalSec: z.number().optional(),
-        channelPollIntervalSec: z.number().optional(),
-        ephemeralSessionCleanup: z.enum(EPHEMERAL_SESSION_CLEANUP_MODES).optional(),
-      },
-      _meta: APP_ONLY_META,
-    },
-    handleSaveGlobalConfig
-  );
 
   registerUiAction(
     'ui_save_config',
@@ -72,6 +59,39 @@ export function registerSidecarActions(
       _meta: APP_ONLY_META,
     },
     handleSaveGlobalConfig
+  );
+
+  registerUiAction(
+    'ui_cleanup_ephemeral_sessions',
+    {
+      title: 'UI Cleanup Ephemeral Sessions',
+      description: 'App-only preview or cleanup of finished ephemeral dispatch sessions.',
+      inputSchema: {
+        repo: z.string().optional(),
+        mode: z.enum(['archive', 'delete']).optional(),
+        dryRun: z.boolean().optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async (args, extra) => {
+      const db = getSharedDb();
+      const cfg = loadConfig();
+      const nowMs = Date.now();
+      const effectiveMode =
+        args?.mode || (cfg.ephemeralSessionCleanup === 'delete' ? 'delete' : 'archive');
+      const result = await cleanupFinishedEphemeralSessions(db, cfg, {
+        nowMs,
+        hostAdapter,
+        repo: args?.repo || '',
+        mode: effectiveMode,
+        dryRun: Boolean(args?.dryRun),
+        maxPerTick: 200,
+      });
+      return jsonToolResponse({
+        ...result,
+        state: await stateRuntime.buildStateForCall(db, cfg, extra),
+      });
+    }
   );
 
   registerUiAction(
