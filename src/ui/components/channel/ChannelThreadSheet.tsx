@@ -264,9 +264,14 @@ export function ChannelThreadSheet({
     [messages]
   );
 
-  const contextNumber = taskContext?.number ?? linkedTask?.number;
-  const contextRepo = taskContext?.repo || linkedTask?.repo || repo;
-  const contextTitle = taskContext?.title || linkedTask?.title || '';
+  const hasContextTask = Boolean(taskContext?.number);
+  const contextNumber = hasContextTask ? taskContext?.number : linkedTask?.number;
+  const contextRepo = hasContextTask
+    ? taskContext?.repo || repo
+    : linkedTask?.repo || taskContext?.repo || repo;
+  const contextTitle = hasContextTask
+    ? taskContext?.title || ''
+    : taskContext?.title || linkedTask?.title || '';
   const openTaskHandler = taskContext?.onOpenTask || onOpenTask;
   const waitingText =
     taskContext?.waitingSinceMs && taskContext.waitingSinceMs > 0
@@ -362,14 +367,15 @@ export function ChannelThreadSheet({
                   <span>在 Slack 打开</span>
                 </Button>
               )}
-              {linkedTask && onOpenTask && (
+              {contextNumber && openTaskHandler && (
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => onOpenTask(linkedTask.repo, linkedTask.number)}
+                  onClick={() => openTaskHandler(contextRepo, contextNumber)}
+                  title={`查看 #${contextNumber} 详情`}
                 >
-                  <span className="font-mono">#{linkedTask.number}</span>
+                  <span className="font-mono">#{contextNumber}</span>
                   <ArrowUpRight className="h-3 w-3" />
                 </Button>
               )}
