@@ -3699,7 +3699,7 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     await appMounted.settle(20);
     assert.equal(
       appMounted.findAll(
-        (el) => el.tag === 'button' && appMounted.textOf(el).includes('Slack 讨论')
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 Slack 讨论'
       ).length,
       0
     );
@@ -3737,9 +3737,9 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     await appMounted.settle(20);
 
     const slackDiscussBtn = appMounted.findAll(
-      (el) => el.tag === 'button' && appMounted.textOf(el).includes('Slack 讨论')
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 Slack 讨论'
     )[0];
-    assert.ok(slackDiscussBtn, 'Expected Slack 讨论 button when active channel C_NEW matches thread');
+    assert.ok(slackDiscussBtn, 'Expected 查看 Slack 讨论 button when active channel C_NEW matches thread');
     appMounted.clickElement(slackDiscussBtn);
     await appMounted.settle(20);
 
@@ -3777,7 +3777,7 @@ test('M5.18: App.tsx compiles and filters inspectedTaskThread to active channel_
     await appMounted.settle(20);
     assert.equal(
       appMounted.findAll(
-        (el) => el.tag === 'button' && appMounted.textOf(el).includes('Slack 讨论')
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '查看 Slack 讨论'
       ).length,
       1
     );

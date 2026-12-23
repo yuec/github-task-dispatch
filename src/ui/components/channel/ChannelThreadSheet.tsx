@@ -1,10 +1,11 @@
 import * as React from 'react';
 import {
   AlertCircle,
-  ArrowUpRight,
   Clock,
+  ExternalLink,
   MessageSquare,
   RefreshCw,
+  X,
 } from 'lucide-react';
 import type { BossTodoCategory } from '@/lib/boss-todos';
 import type {
@@ -38,6 +39,7 @@ import {
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Spinner } from '@/components/ui/spinner';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/components/ui/toaster';
 import { TodoDetailNav, type TodoDetailNavProps } from '@/components/TodoDetailNav';
 import { ChannelComposer } from './ChannelComposer';
@@ -334,78 +336,118 @@ export function ChannelThreadSheet({
     }
   };
 
+  const replyCount = messages.filter((m) => m.message_id !== threadId).length;
+  const compactReplyLabel = earlier ? `${messages.length} 条` : `${replyCount} 回复`;
+  const descriptionText = earlier
+    ? `已显示 ${messages.length} 条记录`
+    : `共 ${replyCount} 条回复`;
+  const showContextBar = Boolean(taskContext || linkedTask);
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent variant="thread">
-        {todoNav && <TodoDetailNav {...todoNav} className="px-3 pr-11" />}
-        <SheetHeader>
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0 space-y-0.5">
-              <SheetTitle className="flex items-center gap-1.5 text-sm">
-                <MessageSquare className="h-3.5 w-3.5 text-primary" />
-                <span>线程讨论</span>
-                <Badge variant="outline" className="min-w-0 truncate font-mono text-[10px]">
-                  #{channelName || channelId}
-                </Badge>
+      <SheetContent variant="thread" hideClose>
+        <SheetHeader className="space-y-0 px-3 py-1.5 pr-3">
+          <div className="flex flex-nowrap items-center justify-between gap-2">
+            {todoNav ? (
+              <>
+                <SheetTitle className="sr-only">
+                  线程讨论 #{channelName || channelId}
+                </SheetTitle>
+                <TodoDetailNav {...todoNav} variant="inline" />
+              </>
+            ) : (
+              <SheetTitle className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5 whitespace-nowrap text-sm">
+                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-primary" />
+                <span className="shrink-0">线程讨论</span>
+                <span className="shrink-0 text-[11px] font-normal tabular-nums text-muted-foreground">
+                  {compactReplyLabel}
+                </span>
+                {(channelName || channelId) && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Badge
+                        variant="outline"
+                        className="min-w-0 truncate font-mono text-[10px] font-normal"
+                      >
+                        #{channelName || channelId}
+                      </Badge>
+                    </TooltipTrigger>
+                    <TooltipContent>#{channelName || channelId}</TooltipContent>
+                  </Tooltip>
+                )}
               </SheetTitle>
-              <SheetDescription className="text-[11px]">
-                {earlier ? '已显示 ' + messages.length + ' 条记录' :
-                  '共 ' + messages.filter(m => m.message_id !== threadId).length + ' 条回复'}
-              </SheetDescription>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
+            )}
+            <div className="flex shrink-0 flex-nowrap items-center gap-1">
               {subscriptionId && channelId && threadId && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={openingPermalink}
-                  onClick={() => void handleOpenInSlack()}
-                  title="在 Slack 中打开此线程"
-                >
-                  {openingPermalink ? (
-                    <Spinner className="h-3 w-3" />
-                  ) : (
-                    <ArrowUpRight className="h-3 w-3" />
-                  )}
-                  <span>在 Slack 打开</span>
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="h-7 w-7"
+                      disabled={openingPermalink}
+                      onClick={() => void handleOpenInSlack()}
+                      aria-label="在 Slack 中打开此线程"
+                    >
+                      {openingPermalink ? (
+                        <Spinner className="h-3.5 w-3.5" />
+                      ) : (
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>在 Slack 中打开此线程</TooltipContent>
+                </Tooltip>
               )}
-              {contextNumber && openTaskHandler && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => openTaskHandler(contextRepo, contextNumber)}
-                  title={`查看 #${contextNumber} 详情`}
-                >
-                  <span className="font-mono">#{contextNumber}</span>
-                  <ArrowUpRight className="h-3 w-3" />
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="icon"
-                variant="ghost"
-                disabled={refreshing}
-                onClick={() => void fetchThread(true)}
-                aria-label="同步 Slack 线程"
-              >
-                <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7"
+                    disabled={refreshing}
+                    onClick={() => void fetchThread(true)}
+                    aria-label="同步 Slack 线程"
+                  >
+                    <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>同步 Slack 线程</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="h-7 w-7 text-muted-foreground hover:text-foreground"
+                    onClick={() => onOpenChange(false)}
+                    aria-label="关闭"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>关闭</TooltipContent>
+              </Tooltip>
             </div>
           </div>
+          <SheetDescription className="sr-only">{descriptionText}</SheetDescription>
         </SheetHeader>
 
-        {taskContext && (
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-[11px]">
+        {showContextBar && (
+          <div
+            data-slot="thread-task-context"
+            className="flex min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1.5 border-b border-border bg-muted/30 px-3 py-1 text-[11px]"
+          >
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               {contextNumber ? (
                 <span className="shrink-0 font-mono font-semibold text-foreground">
                   #{contextNumber}
                 </span>
               ) : null}
-              {taskContext.statusLabel && (
+              {taskContext?.statusLabel && (
                 <Badge
                   variant={
                     isHumanGateContext
@@ -420,7 +462,9 @@ export function ChannelThreadSheet({
                 </Badge>
               )}
               {contextTitle && (
-                <span className="min-w-0 flex-1 truncate text-foreground">{contextTitle}</span>
+                <span className="min-w-0 flex-1 truncate text-foreground" title={contextTitle}>
+                  {contextTitle}
+                </span>
               )}
               {waitingText && (
                 <span className="inline-flex shrink-0 items-center gap-0.5 text-[10px] tabular-nums text-muted-foreground">
@@ -436,8 +480,9 @@ export function ChannelThreadSheet({
                 variant="outline"
                 className="h-6 shrink-0 px-2 text-[10px]"
                 onClick={() => openTaskHandler(contextRepo, contextNumber)}
+                aria-label={`查看 #${contextNumber} 详情`}
               >
-                查看详情
+                查看
               </Button>
             )}
           </div>

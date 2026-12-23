@@ -1108,7 +1108,11 @@ test('UI: ChannelThreadSheet external link, ChannelComposer unauthorized/authori
   await flushUi(sheetMounted);
 
   const sheetText = sheetMounted.textOf();
-  assert.ok(sheetText.includes('在 Slack 打开'), 'ChannelThreadSheet header should render 在 Slack 打开');
+  assert.equal(sheetText.includes('在 Slack 打开'), false, 'ChannelThreadSheet header should use icon button instead of 在 Slack 打开 text');
+  const openSlackBtn = sheetMounted.findAll(
+    (el) => el.tag === 'button' && el.props?.['aria-label'] === '在 Slack 中打开此线程'
+  )[0];
+  assert.ok(openSlackBtn, 'ChannelThreadSheet header should render icon button with aria-label="在 Slack 中打开此线程"');
   assert.ok(sheetText.includes('尚未授权个人 Slack 身份'), 'Unauthorized composer must warn user');
   assert.ok(sheetText.includes('授权个人 Slack 账号'), 'Must render 授权个人 Slack 账号 CTA');
   assert.ok(sheetText.includes('去 Slack 此线程回复'), 'Must render 去 Slack 此线程回复 CTA');
@@ -1129,10 +1133,7 @@ test('UI: ChannelThreadSheet external link, ChannelComposer unauthorized/authori
     'Must never invoke ui_channel_send_message while unauthorized'
   );
 
-  // Click header 在 Slack 打开 -> calls ui_channel_get_permalink & opens URL
-  const openSlackBtn = sheetMounted.findAll(
-    (el) => el.tag === 'button' && sheetMounted.textOf(el).includes('在 Slack 打开')
-  )[0];
+  // Click header Slack external link icon -> calls ui_channel_get_permalink & opens URL
   sheetMounted.clickElement(openSlackBtn);
   await flushUi(sheetMounted);
   assert.ok(
