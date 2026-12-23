@@ -72,6 +72,7 @@ export function App() {
   const [factoryInitRepo, setFactoryInitRepo] = React.useState<string>('');
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const [bossInboxOpen, setBossInboxOpen] = React.useState(false);
+  const [activeBossTodoId, setActiveBossTodoId] = React.useState<string | null>(null);
   const [bossThreadTarget, setBossThreadTarget] = React.useState<{
     todoId: string;
     subscriptionId: string;
@@ -259,6 +260,16 @@ export function App() {
     ]
   );
 
+  const navigableBossTodos = React.useMemo(
+    () =>
+      bossTodos.filter(
+        (t) =>
+          Boolean(t.thread?.subscriptionId && t.thread?.channelId && t.thread?.threadId) ||
+          (t.category !== 'delivery' && Boolean(t.number))
+      ),
+    [bossTodos]
+  );
+
   const bossAttachments = useChannelAttachments({
     defaultSubscriptionId: bossThreadTarget?.subscriptionId || activeChannelSubs[0]?.id || '',
     callUiTool,
@@ -339,6 +350,7 @@ export function App() {
     setTeamSheetOpen(false);
     setActivitySheetOpen(false);
     setBossInboxOpen(false);
+    setActiveBossTodoId(null);
     setBossThreadTarget(null);
     handshake.setBindTarget(null);
     handshake.setBindPaneUnavailable(false);
@@ -409,8 +421,11 @@ export function App() {
     );
     if (!valid) {
       setBossThreadTarget(null);
+      if (!taskInspector.inspectedTask) {
+        setActiveBossTodoId(null);
+      }
     }
-  }, [bossThreadTarget, activeChannelSubs]);
+  }, [bossThreadTarget, activeChannelSubs, taskInspector.inspectedTask]);
 
   const openBossChannel = React.useCallback(() => {
     const primarySub = activeChannelSubs[0];
@@ -427,6 +442,8 @@ export function App() {
     (todo: BossTodoItem) => {
       setBossInboxOpen(false);
       if (todo.thread?.subscriptionId && todo.thread?.channelId && todo.thread?.threadId) {
+        taskInspector.closeTaskSheet();
+        setActiveBossTodoId(todo.id);
         setBossThreadTarget({
           todoId: todo.id,
           subscriptionId: todo.thread.subscriptionId,
@@ -451,16 +468,44 @@ export function App() {
         return;
       }
       if (todo.category === 'delivery') {
+        setBossThreadTarget(null);
+        taskInspector.closeTaskSheet();
+        setActiveBossTodoId(null);
         setActivitySheetOpen(true);
         return;
       }
       if (todo.number) {
+        setBossThreadTarget(null);
+        setActiveBossTodoId(todo.id);
         taskInspector.openTaskByRepoAndNumber(todo.repo, todo.number);
         return;
       }
+      setBossThreadTarget(null);
+      taskInspector.closeTaskSheet();
+      setActiveBossTodoId(null);
       setActivitySheetOpen(true);
     },
     [taskInspector]
+  );
+
+  const handleBackToBossInbox = React.useCallback(() => {
+    setBossThreadTarget(null);
+    taskInspector.closeTaskSheet();
+    setActiveBossTodoId(null);
+    setBossInboxOpen(true);
+  }, [taskInspector]);
+
+  const bossTodoNav = React.useMemo(
+    () =>
+      activeBossTodoId
+        ? {
+            todos: navigableBossTodos,
+            currentTodoId: activeBossTodoId,
+            onBackToList: handleBackToBossInbox,
+            onSelectTodo: openBossTodo,
+          }
+        : null,
+    [activeBossTodoId, navigableBossTodos, handleBackToBossInbox, openBossTodo]
   );
 
   const officeActions = {
@@ -803,8 +848,14 @@ export function App() {
                   agentStates={activeAgentStates}
                   syncSummary={extractRepoSyncSummary(state, activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
-                  onInspectTask={(t) => void taskInspector.loadTaskDetails(t, false)}
-                  onOpenTaskByNumber={taskInspector.openTaskByRepoAndNumber}
+                  onInspectTask={(t) => {
+                    setActiveBossTodoId(null);
+                    void taskInspector.loadTaskDetails(t, false);
+                  }}
+                  onOpenTaskByNumber={(r, num) => {
+                    setActiveBossTodoId(null);
+                    taskInspector.openTaskByRepoAndNumber(r, num);
+                  }}
                   onOpenExternalUrl={openExternalUrl}
                   onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
                   onSyncNow={() => void repoOps.handleSyncNow()}
@@ -832,7 +883,10 @@ export function App() {
                 requestedThread={requestedThread}
                 onConsumeRequestedThread={() => setRequestedThread(null)}
                 callUiTool={callUiTool}
-                onOpenTask={taskInspector.openTaskByRepoAndNumber}
+                onOpenTask={(r, num) => {
+                  setActiveBossTodoId(null);
+                  taskInspector.openTaskByRepoAndNumber(r, num);
+                }}
                 onOpenChannelSettings={(subId, focus = '') =>
                   openSettings({ tab: 'accounts', channelSubId: subId, focus })
                 }
@@ -1027,13 +1081,18 @@ export function App() {
         errorMsg={taskInspector.taskError}
         dispatchError={taskInspector.dispatchError}
         anchoredThread={taskInspector.inspectedTaskThread}
+        todoNav={bossTodoNav}
         onChangeTriggerSubId={taskInspector.handleTriggerSubChange}
         onChangeTriggerSlot={taskInspector.handleTriggerSlotChange}
-        onClose={taskInspector.closeTaskSheet}
+        onClose={() => {
+          taskInspector.closeTaskSheet();
+          setActiveBossTodoId(null);
+        }}
         onRefreshTask={(t) => void taskInspector.loadTaskDetails(t, true)}
         onOpenExternalUrl={openExternalUrl}
         onOpenSlackThread={(thread) => {
           taskInspector.closeTaskSheet();
+          setActiveBossTodoId(null);
           setHistoryOpen(true);
           setRequestedThread({
             subscriptionId: thread.subscription_id,
@@ -1055,6 +1114,8 @@ export function App() {
         onOpenTodo={openBossTodo}
         onOpenTask={(r, num) => {
           setBossInboxOpen(false);
+          const matchedTodo = bossTodos.find((t) => t.repo === r && t.number === num);
+          setActiveBossTodoId(matchedTodo?.id || null);
           taskInspector.openTaskByRepoAndNumber(r, num);
         }}
         onOpenChannel={openBossChannel}
@@ -1099,7 +1160,12 @@ export function App() {
         return (
           <ChannelThreadSheet
             open={Boolean(bossThreadTarget)}
-            onOpenChange={(open) => !open && setBossThreadTarget(null)}
+            onOpenChange={(open) => {
+              if (!open) {
+                setBossThreadTarget(null);
+                setActiveBossTodoId(null);
+              }
+            }}
             subscriptionId={bossThreadTarget?.subscriptionId || ''}
             channelId={bossThreadTarget?.channelId || ''}
             channelName={bossThreadTarget?.channelName || ''}
@@ -1115,6 +1181,7 @@ export function App() {
             userAuth={targetUserAuth}
             oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
+            todoNav={bossTodoNav}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}
             onPreviewImage={bossAttachments.openPreviewImage}
@@ -1135,10 +1202,12 @@ export function App() {
             }}
             onOpenActivity={() => {
               setBossThreadTarget(null);
+              setActiveBossTodoId(null);
               setActivitySheetOpen(true);
             }}
             onBindSubscription={(subId) => {
               setBossThreadTarget(null);
+              setActiveBossTodoId(null);
               handshake.openBindForSubscription(subId);
             }}
             onStateUpdated={applyNextState}
