@@ -716,8 +716,7 @@ export function listChannelMessagePage(
     threadId = '',
     limit = 40,
     topLevelOnly = false,
-    query = '',
-    before = null,
+    query = '', before = null, createdAtMs = 0,
   } = {}
 ) {
   const where = ['subscription_id = ?'];
@@ -740,6 +739,10 @@ export function listChannelMessagePage(
     // Slack timestamps can share a millisecond. Match both sort keys.
     where.push('(created_at_ms, message_id) < (?, ?)');
     params.push(before.createdAtMs, before.messageId);
+  }
+  if (Number(createdAtMs) > 0) {
+    where.push('created_at_ms = ?');
+    params.push(Number(createdAtMs));
   }
   const q = String(query || '').trim().toLowerCase();
   if (q) {
@@ -1388,7 +1391,10 @@ export function getLatestHumanReplyAtForThread(
 
 export function getLatestExplicitDecisionAtForThread(
   conn,
-  { subscriptionId, provider = '', channelId, threadId, targetIssueNumber = 0, afterMs = 0, allowQuickRepliesAfterMs = 0, stage = 'stage:human-gate' } = {}
+  {
+    subscriptionId, provider = '', channelId, threadId,
+    targetIssueNumber = 0, afterMs = 0, allowQuickRepliesAfterMs = 0, stage = 'stage:human-gate',
+  } = {}
 ) {
   const cleanSub = String(subscriptionId || '').trim();
   const cleanProv = String(provider || '').trim();

@@ -86,18 +86,23 @@ function subscriptionStrictlyRequiresLabel(sub, task, targetLabel) {
 }
 
 function isThreadBaselineOwnedByOtherStage(db, anchoredThread, stageLabel, baselineTs) {
-  if (stageLabel === 'stage:human-gate') return false;
   if (!anchoredThread?.thread_id || typeof db?.listChannelMessages !== 'function') return false;
   const msgs = db.listChannelMessages({
     subscriptionId: anchoredThread.subscription_id,
     provider: anchoredThread.provider,
     channelId: anchoredThread.channel_id,
     threadId: anchoredThread.thread_id,
+    createdAtMs: baselineTs,
     limit: 100,
   });
-  const atBaseline = (Array.isArray(msgs) ? msgs : []).filter(
-    (m) => m && m.direction === 'outbound' && Number(m.created_at_ms || 0) === baselineTs
-  );
+  const taskNum = Number(anchoredThread.number || 0);
+  const atBaseline = (Array.isArray(msgs) ? msgs : []).filter((m) => {
+    if (!m || m.direction !== 'outbound' || Number(m.created_at_ms || 0) !== baselineTs) {
+      return false;
+    }
+    const msgNum = Number(m.raw?.targetIssueNumber || m.raw?.issueNumber || 0);
+    return !(taskNum > 0 && msgNum > 0 && msgNum !== taskNum);
+  });
   if (atBaseline.length === 0) return false;
   const hasSameOrNeutral = atBaseline.some((m) => {
     const msgStage = String(m.raw?.stage || '').trim();
@@ -175,7 +180,7 @@ function resolveStageEnteredAt(
     if (
       Number.isFinite(rawBaseline) &&
       rawBaseline > 0 &&
-      rawBaseline > minRoundTs &&
+      rawBaseline > Math.max(epochEnteredAt, minRoundTs) &&
       !isThreadBaselineOwnedByOtherStage(db, anchoredThread, stageLabel, rawBaseline)
     ) {
       threadBaselineAt = rawBaseline;

@@ -4368,6 +4368,10 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       });
       await mounted.settle(20);
       assert.ok(mounted.textOf().includes('待办 (2)'), 'BossDesk must drop to 待办 (2) after #601 fades out');
+      assert.ok(
+        mounted.textOf().includes('3 阻塞'),
+        'TeamOffice Control desk must still display 3 阻塞 after #601 fades out from boss-inbox'
+      );
 
       // Invariant: #601 remains visible in TasksView -> 阻塞
       const stageListBtn = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '阶段列表')[0];
@@ -4524,6 +4528,85 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
           }),
           T3
         );
+
+        // Reverse direction regression (#606): dual-label task dismissed at T2, then stage:blocked + decisionRequest: true at T3
+        // (even with >100 subsequent outbound messages) must advance blockedEnteredAt to T3 WITHOUT polluting humanGateEnteredAt (stays T1)!
+        db.upsertRepoItem({
+          repo,
+          number: 606,
+          kind: 'issue',
+          title: 'Dual stage blocked decisionRequest isolation',
+          state: 'open',
+          stage: 'stage:blocked',
+          labels: ['stage:human-gate', 'stage:blocked', 'P2'],
+          priority: 'P2',
+          priority_rank: 2,
+          updated_at_ms: T1,
+        });
+        db.upsertTaskChannelThread(
+          { repo, number: 606, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.606' },
+          T0
+        );
+        db.setLabelEpoch(controlSubId, repo, 606, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+        db.setLabelEpoch(controlSubId, repo, 606, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+        db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+          {
+            messageId: '1700.606.1',
+            threadId: '1700.606',
+            senderId: 'U_BOSS',
+            senderName: 'Boss',
+            botId: '',
+            isBot: false,
+            direction: 'inbound',
+            text: 'Confirmed both #606 stages',
+            createdAtMs: T2,
+            raw: {},
+          },
+        ]);
+        await sendControlChannelMessage(db, cfg, {
+          subscriptionId: controlSubId,
+          channelId: 'C_CTRL',
+          threadId: '1700.606',
+          repo,
+          issueNumber: 606,
+          source: 'agent_sent',
+          stage: 'stage:blocked',
+          decisionRequest: true,
+          text: 'Round 2 blocked decision request',
+          nowMs: T3,
+          secretsPath,
+        });
+        // Add >100 newer outbound messages so createdAtMs exact lookup is exercised beyond a 100-row tail window
+        db.upsertChannelMessages(
+          controlSubId,
+          'slack',
+          'C_CTRL',
+          Array.from({ length: 105 }, (_, idx) => ({
+            messageId: `1700.606.noise.${idx + 1}`,
+            threadId: '1700.606',
+            senderId: 'U_BOT',
+            senderName: 'CtrlBot',
+            botId: 'B_BOT',
+            isBot: true,
+            direction: 'outbound',
+            text: `Progress update ${idx + 1}`,
+            createdAtMs: T3 + idx + 1,
+            raw: { source: 'agent_sent' },
+          }))
+        );
+        const stateDualBlocked = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+        const task606 = stateDualBlocked.tasks.find((t) => t.repo === repo && t.number === 606);
+        assert.equal(task606?.blockedEnteredAt, T3, 'blockedEnteredAt must advance to T3 on stage:blocked decisionRequest');
+        assert.equal(task606?.humanGateEnteredAt, T1, 'humanGateEnteredAt must stay T1 and NOT be polluted by stage:blocked decisionRequest');
+        const todosDualBlocked = buildBossTodos({
+          repo,
+          tasks: stateDualBlocked.tasks,
+          subscriptions: cfg.subscriptions,
+          taskChannelThreads: stateDualBlocked.taskChannelThreads,
+        });
+        const todo606 = todosDualBlocked.find((t) => t.number === 606);
+        assert.equal(todo606?.category, 'blocked');
+        assert.deepEqual(todo606?.sourceKinds, ['blocked'], 'Dismissed stage:human-gate must stay dismissed while stage:blocked reappears');
       } finally {
         globalThis.fetch = origFetch;
       }
