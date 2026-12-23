@@ -58,29 +58,35 @@
 .gtd-office-here-glow {
   position: absolute;
   left: 50%;
-  bottom: 1px;
-  width: 78%;
-  height: 28%;
+  bottom: 0px;
+  width: 86%;
+  height: 32%;
   transform: translateX(-50%);
   border-radius: 9999px;
   pointer-events: none;
   z-index: 0;
   background: radial-gradient(
     ellipse at center,
-    color-mix(in srgb, #f59e0b 46%, transparent) 0%,
-    color-mix(in srgb, #fbbf24 22%, transparent) 55%,
-    transparent 78%
+    color-mix(in srgb, #ea580c 58%, transparent) 0%,
+    color-mix(in srgb, #f59e0b 40%, transparent) 52%,
+    color-mix(in srgb, #fbbf24 14%, transparent) 82%,
+    transparent 100%
   );
-  box-shadow: 0 0 0 1px color-mix(in srgb, #f59e0b 38%, transparent);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, #d97706 65%, transparent),
+    0 2px 10px color-mix(in srgb, #ea580c 36%, transparent);
 }
 [data-theme="dark"] .gtd-office-here-glow {
   background: radial-gradient(
     ellipse at center,
-    color-mix(in srgb, #fbbf24 42%, transparent) 0%,
-    color-mix(in srgb, #f59e0b 18%, transparent) 55%,
-    transparent 78%
+    color-mix(in srgb, #fbbf24 58%, transparent) 0%,
+    color-mix(in srgb, #f59e0b 36%, transparent) 52%,
+    color-mix(in srgb, #d97706 14%, transparent) 82%,
+    transparent 100%
   );
-  box-shadow: 0 0 0 1px color-mix(in srgb, #fbbf24 35%, transparent);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, #fbbf24 62%, transparent),
+    0 2px 12px color-mix(in srgb, #f59e0b 40%, transparent);
 }
 .gtd-office-here-tag {
   display: inline-flex;

@@ -518,8 +518,9 @@ test('App integration routes AppHeader 设置 and Slack direct triggers through 
 
   // 2. Open 全部对话 -> click 补齐权限 -> opens 设置中心 directly on 账户与渠道 with permissions focus!
   const msgBtn = mounted.findAll(
-    (el) => el.tag === 'button' && mounted.textOf(el).includes('全部对话')
+    (el) => el.tag === 'button' && (el.props?.value === 'messages' || el.props?.['aria-label'] === '打开全部对话')
   )[0];
+  assert.ok(msgBtn, 'BossDesk MessageSquare button should exist');
   if (msgBtn) {
     mounted.clickElement(msgBtn);
     await new Promise((r) => setTimeout(r, 30));

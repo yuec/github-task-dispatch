@@ -1524,9 +1524,9 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       assert.equal(officeRoom.props?.['data-seats'], 6, 'TeamOffice must remain 6 workstations');
 
       const bossText = mounted.textOf();
-      assert.ok(bossText.includes('2 项待我处理'), 'BossDesk should display 2 项待我处理');
+      assert.equal(bossText.includes('2 项待我处理'), false, 'BossDesk must NOT display duplicate 2 项待我处理');
       assert.ok(bossText.includes('#118 Approve boss inbox design'), 'BossDesk should preview top urgent #118');
-      assert.ok(bossText.includes('待办 (2)'), 'BossDesk should show 待办 (2) button');
+      assert.ok(bossText.includes('待办 2'), 'BossDesk should show 待办 2 button');
 
       // Collapse 团队工位 -> BossDesk still visible
       const teamToggleBtn = mounted.findAll(
@@ -1534,7 +1534,7 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       )[0];
       assert.ok(teamToggleBtn);
       mounted.clickElement(teamToggleBtn);
-      assert.ok(mounted.textOf().includes('2 项待我处理'), 'BossDesk must stay visible when TeamOffice collapses');
+      assert.ok(mounted.textOf().includes('待办 2'), 'BossDesk must stay visible when TeamOffice collapses');
 
       // Switch to 阶段列表 -> BossDesk still visible
       const stageListBtn = mounted.findAll(
@@ -1542,7 +1542,7 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       )[0];
       assert.ok(stageListBtn);
       mounted.clickElement(stageListBtn);
-      assert.ok(mounted.textOf().includes('2 项待我处理'), 'BossDesk must stay visible in 阶段列表 view');
+      assert.ok(mounted.textOf().includes('待办 2'), 'BossDesk must stay visible in 阶段列表 view');
 
       // 2. Click top todo on BossDesk (#118 has thread) -> opens ChannelThreadSheet with context bar + quick replies
       const topTodoBtn = mounted.findAll(
@@ -1605,9 +1605,9 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       const closeBtns = mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭');
       for (const btn of closeBtns) mounted.clickElement(btn);
 
-      // 3. Open BossInboxSheet via 待办 (2), filter tabs, and click #119 (no thread) -> opens TaskSheet
+      // 3. Open BossInboxSheet via 待办 2, filter tabs, and click #119 (no thread) -> opens TaskSheet
       const inboxBtn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 (2)')
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 2')
       )[0];
       assert.ok(inboxBtn);
       mounted.clickElement(inboxBtn);
@@ -1650,7 +1650,8 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       });
       await mounted.settle(20);
 
-      assert.ok(mounted.textOf().includes('无待办'), 'BossDesk must transition to 无待办 once todos resolve');
+      assert.equal(mounted.textOf().includes('无待办'), false, 'BossDesk must NOT show 无待办 once todos resolve');
+      assert.equal(mounted.textOf().includes('全部对话'), false, 'BossDesk must NOT show 全部对话 text link');
       assert.ok(mounted.textOf().includes('Latest channel message'), 'BossDesk should show latest channel message when no todos');
     } finally {
       mounted.unmount();
@@ -2692,9 +2693,9 @@ test('BossInboxSheet + ChannelThreadSheet: shared thread badges, direct task jum
 
     const openInbox = () => {
       const btn = mounted.findAll(
-        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 (3)')
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('待办 3')
       )[0];
-      assert.ok(btn, '待办 (3) button should exist');
+      assert.ok(btn, '待办 3 button should exist');
       mounted.clickElement(btn);
       const sheet = mounted.findAll(
         (el) => el.props?.['data-slot'] === 'sheet-content' && mounted.textOf(el).includes('老板待办收件箱')
@@ -4317,7 +4318,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       'Broad Control stage_rule must remain in blocked todos fail-safely'
     );
 
-    // Mount App to verify BossDesk 待办 (3), live fadeout to 待办 (2), and TasksView -> 阻塞 visibility
+    // Mount App to verify BossDesk 待办 3, live fadeout to 待办 2, and TasksView -> 阻塞 visibility
     let currentState = state1;
     ui.__mockAppControl.toolHandler = async ({ name }) => {
       if (name === 'ui_get_state') {
@@ -4331,7 +4332,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
     );
     try {
       await mounted.settle(30);
-      assert.ok(mounted.textOf().includes('待办 (3)'), 'BossDesk must show 待办 (3) before replies');
+      assert.ok(mounted.textOf().includes('待办 3'), 'BossDesk must show 待办 3 before replies');
 
       // Case 2 + 3: ui_sent reply targeting #601 at T2 > T1 in shared thread 1700.600
       // #601 fades out immediately, GitHub stage:blocked label untouched, #602 stays in todo!
@@ -4367,7 +4368,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
         content: [{ type: 'text', text: JSON.stringify(state2) }],
       });
       await mounted.settle(20);
-      assert.ok(mounted.textOf().includes('待办 (2)'), 'BossDesk must drop to 待办 (2) after #601 fades out');
+      assert.ok(mounted.textOf().includes('待办 2'), 'BossDesk must drop to 待办 2 after #601 fades out');
       assert.ok(
         mounted.textOf().includes('3 阻塞'),
         'TeamOffice Control desk must still display 3 阻塞 after #601 fades out from boss-inbox'

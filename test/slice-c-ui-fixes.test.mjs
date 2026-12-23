@@ -1825,9 +1825,13 @@ test('P2-12: App preserves TasksView viewMode and filters when returning from �
       mounted.changeValue(searchInput, 'Alpha Special');
 
       // Open the shared conversation from the board and return
+      const bossDesk = mounted.findAll((el) => el.props?.['data-slot'] === 'boss-desk')[0];
+      assert.ok(bossDesk);
+      assert.ok(mounted.textOf(bossDesk).includes('老板席'));
       const deskButton = mounted.findAll((el) => el.tag === 'button' && el.props?.value === 'messages')[0];
       assert.ok(deskButton);
-      assert.match(mounted.textOf(deskButton), /老板席.*全部对话/);
+      assert.equal(deskButton.props?.['aria-label'], '打开全部对话');
+      assert.equal(mounted.textOf(deskButton).includes('全部对话'), false, 'MessageSquare icon button must not render visible 全部对话 text');
       assert.notEqual(deskButton.props.role, 'tab');
       mounted.clickElement(deskButton);
       await new Promise((r) => setTimeout(r, 20));
