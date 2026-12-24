@@ -62,7 +62,7 @@
 1. **分量规范化规则**：
    - `gitHost`：复用并扩展 `normalizeGithubHost()`（[src/shared/config.mjs](../src/shared/config.mjs#L44-L65)），统一转为小写 `hostname` 或 `hostname:port`（默认 `github.com`），禁止包含协议头、路径、查询串、`|`、空白及控制字符。`normalizeRepoSlug()` 与 `parseGitRemoteUrl()`（[src/shared/workspace.mjs](../src/shared/workspace.mjs#L19-L24)）升级为解析任意合规 Git Host 的 SSH (`git@<host>:<owner>/<repo>.git`) 与 HTTPS (`https://<host>/<owner>/<repo>.git`) 地址，不再硬编码 `github.com`。
    - `accountId`：
-     - 当仓库配置了显式 `githubAccountId`（`ghacct:...` 或用户指定稳定 ID）时，校验其满足 `^[a-z0-9][a-z0-9._:@-]{0,63}$`（小写化比对；**严禁**出现 `|`、`/`、空白、控制字符或 `U+00B7`）。
+     - 当仓库配置了显式 `githubAccountId`（`ghacct:...` 或用户指定稳定 ID）时，校验其满足 `^[a-z0-9][a-z0-9._:@-]{0,63}$`（小写化比对；**严禁**出现 `|`、`/`、空白、控制字符或 `U+00B7`），且**明确拒绝**用户将 `githubAccountId` 设为保留字 `'default'`（不区分大小写），避免与未绑定哨兵冲突。
      - **默认账号归一策略**：当仓库未绑定显式 `githubAccountId`（使用系统默认 `gh` 环境）时，`accountId` 统一归一化为保留常量 `'default'`，禁止使用空字符串 `""`，确保复合主键永不出现空段歧义。
      - 将仓库从 `'default'` 绑定到具体 `githubAccountId` 时，必须通过显式 `repo re-scope` 流程完成（迁移或重建目标 `scopeKey` 记录），禁止静默留下孤儿缓存。
    - `repoSlug`：规范化为 `<owner>/<repo>`（`owner` 与 `repo` 均匹配 `^[A-Za-z0-9._-]+$` 且不含 `..`）；展示字段保留远端大小写（`repo`），参与主键比对的规范化键统一使用 `repoSlug.toLowerCase()`。
@@ -71,12 +71,12 @@
    - 示例：`github.com|acct-work|acme/service`、`git.example.com:8443|default|platform/core`。
    - 由于 `gitHost`、`accountId` 与 `repoSlug` 的合法字符集均严格排除了 `|`，因此 `scope_key.split('|')` 具备 O(1) 无歧义可逆性，无需任何正则回溯猜词。
 3. **唯一性与入库校验**：
-   - `config.repos[]` 的唯一键由 `r.repo` 升级为 `r.scopeKey`；`upsertRepo()`（[src/shared/config.mjs](../src/shared/config.mjs#L726)）与 `normalizeConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L369-L375)）改为按 `scopeKey` 判重。
+   - `config.repos[]` 的唯一键由 `r.repo` 升级为 `r.scopeKey`；`normalizeRepoConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L276-L295)）默认 ID 由 `repo:${repo}`（[src/shared/config.mjs](../src/shared/config.mjs#L279)）升级为 `repo:${scopeKey}`（保留已有显式不冲突的 `id`）；`upsertRepo()`（[src/shared/config.mjs](../src/shared/config.mjs#L726)）、`removeRepo()`（[src/shared/config.mjs](../src/shared/config.mjs#L745-L756)）与 `normalizeConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L369-L375)）改为按 `scopeKey` 判重与删查。
    - 数据库相关表同时存储 `scope_key TEXT NOT NULL`（用于主键、外键索引与精确 `WHERE` 过滤）与展示字段 `git_host`、`account_id`、`repo`。
 
 ### 2.2 `src/shared/db/schema.mjs` 全量 18 表盘点与 Schema v8 改造方案
 
-基线 [src/shared/db/schema.mjs](../src/shared/db/schema.mjs#L1-L308) 共定义 18 张表（当前 `LATEST_SCHEMA_VERSION = 7`，见 [src/shared/db/migrations.mjs](../src/shared/db/migrations.mjs#L117-L120)）。Schema v8 对全部 18 张表进行一次性彻底改造与归类：
+基线 [src/shared/db/schema.mjs](../src/shared/db/schema.mjs#L1-L312) 共定义 18 张表（当前 `LATEST_SCHEMA_VERSION = 7`，见 [src/shared/db/migrations.mjs](../src/shared/db/migrations.mjs#L117-L120)）。Schema v8 对全部 18 张表进行一次性彻底改造与归类：
 
 #### A. 直接以裸 `repo` 为主键或过滤键的表（12 张，全部升为主键/索引含 `scope_key`）
 
@@ -88,7 +88,7 @@
 | `subscription_items` | PK `(subscription_id, repo, number)` (`L61-L74`) | PK `(subscription_id, scope_key, number)` | 未读数与待派发标记绑定至作用域 |
 | `label_epochs` | PK `(subscription_id, repo, number, rule_key)` (`L76-L85`) | PK `(subscription_id, scope_key, number, rule_key)` | 标签入站/离站代际计数隔离 |
 | `worker_occupancy` | PK `(member_id, repo, number, slot)` (`L87-L101`) | PK `(member_id, scope_key, number, slot)`；索引 `(member_id, status, expires_at)` | 槽位占用不串仓；Phase 1 增 `target_node_id, target_host_id` |
-| `dispatch_log` | PK `id`, UNIQUE `event_key`；索引 `(subscription_id, repo, number, updated_at)` (`L103-L127`) | 新增 `scope_key TEXT NOT NULL`；更新索引为 `(subscription_id, scope_key, number, updated_at)` 与 `(scope_key, status, created_at)` | `event_key` 必须包含 `scope_key`；Phase 1 增 `target_node_id, target_host_id` |
+| `dispatch_log` | PK `id`, UNIQUE `event_key`；索引 `(subscription_id, repo, number, updated_at)` (`L103-L127`)、`idx_dispatch_log_retry (status, next_retry_at)` (`L127`) 与部分索引 `idx_dispatch_receipts` ([migrations.mjs](../src/shared/db/migrations.mjs#L48-L50)) | 新增 `scope_key TEXT NOT NULL`；更新索引 `idx_dispatch_log_sub` 为 `(subscription_id, scope_key, number, updated_at)`、新增 `idx_dispatch_log_scope_status (scope_key, status, created_at)`，**并完整保留重建** `idx_dispatch_log_retry (status, next_retry_at)` 与部分索引 `idx_dispatch_receipts (delivery_id) WHERE status IN ('queued', 'started')` | `event_key` 必须包含 `scope_key`；Phase 1 增 `target_node_id, target_host_id` 及待认领索引 |
 | `task_channel_threads` | PK `(repo, number, subscription_id)` (`L217-L234`) | PK `(scope_key, number, subscription_id)`；反向索引 `(subscription_id, provider, channel_id, thread_id)`；查询索引 `(scope_key, number)` | Slack 线程锚定按作用域隔离 |
 | `channel_escalation_log` | PK `dedup_key`；索引 `(subscription_id, repo, number, updated_at)` (`L236-L252`) | 新增 `scope_key TEXT NOT NULL`；更新索引 `(subscription_id, scope_key, number, updated_at)` | `dedup_key` 含 `scope_key` |
 | `lease_watchdog_log` | PK `dedup_key`；索引 `(repo, number, subscription_id, slot, ...)` (`L254-L272`) | 新增 `scope_key TEXT NOT NULL`；更新索引 `(scope_key, number, subscription_id, slot, superseded, created_at)` | `dedup_key` 含 `scope_key` |
@@ -99,15 +99,18 @@
 
 | 表名 | 当前定义（Schema v7，[schema.mjs](../src/shared/db/schema.mjs)） | Schema v8 约束与改造 |
 | --- | --- | --- |
-| `channel_cursors` | PK `(subscription_id, provider, channel_id)` (`L135-L146`) | 依赖 `subscription_id` 唯一性隔离（见下节 ID 规则），新增校验列 `scope_key` |
-| `channel_messages` | PK `(subscription_id, provider, channel_id, message_id)` (`L148-L166`) | 依赖 `subscription_id` 隔离，查询层强制带 `subscription_id` |
-| `channel_inbox` | PK `id`, UNIQUE `event_key` (`L168-L195`) | `event_key` 前缀包含 `subscription_id`（已绑定单 `scope_key`），新增 `scope_key` 列便于按作用域审计 |
+| `channel_cursors` | PK `(subscription_id, provider, channel_id)` (`L135-L146`) | 依赖 `subscription_id` 唯一性隔离（见下节 ID 规则），通过 `ensureColumn` 新增校验列 `scope_key TEXT NOT NULL DEFAULT ''` 并按 `subscription_id` 确定性回填 |
+| `channel_messages` | PK `(subscription_id, provider, channel_id, message_id)` (`L148-L166`) | 依赖 `subscription_id` 隔离，完整保留 `idx_channel_messages_lookup`，查询层强制带 `subscription_id` |
+| `channel_inbox` | PK `id`, UNIQUE `event_key` (`L168-L195`) | `event_key` 前缀包含 `subscription_id`（已绑定单 `scope_key`），新增 `scope_key TEXT NOT NULL DEFAULT ''` 列与索引 `(scope_key, status, updated_at)`（同时保留 `idx_channel_inbox_due` 与 `idx_channel_inbox_sub`）便于按作用域审计 |
 | `channel_users` | PK `(account_id, user_id)` (`L204-L215`) | 按渠道工作区 `account_id` 隔离，保持主键不变 |
 | `distributed_locks` | PK `lock_key` (`L197-L202`) | 仓库级锁键强制改用 `sync:${scopeKey}`、`tick:${scopeKey}` 等，禁止再出现裸 `repo` 锁键 |
 | `kv_store` | PK `key` (`L129-L133`) | `repo_local_paths`（[workspace.mjs](../src/shared/workspace.mjs#L68)）与 `active_pane_owners`（[coordination.mjs](../src/shared/db/coordination.mjs#L111)）内部键从 `slug.toLowerCase()` / `${repo}:${paneId}` 迁移为以 `scopeKey` 为键（Phase 1 将活动窗格进一步迁出为结构化 `active_panes` 表） |
 
 **关联配置层与业务地图同步改造**：
+- `normalizeRepoConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L276-L295)）默认 ID 由 `repo:${repo}`（[src/shared/config.mjs](../src/shared/config.mjs#L279)）升级为 `repo:${scopeKey}`（保留已有显式不冲突的 `id`）。
 - `normalizeSubscriptionConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L303-L305)）的默认 ID 由 `sub:${repo}:${unit}` 升级为基于 `scopeKey` 哈希或唯一标识 `sub:${scopeId}:${unit}`（保留已有显式不冲突的 `id`），彻底防止同仓库双作用域角色 ID 碰撞。
+- `removeRepo()`（[src/shared/config.mjs](../src/shared/config.mjs#L745-L756)）由按 `r.repo !== target.repo` 与 `s.repo !== target.repo` 过滤升级为按 `scopeKey` 精确定位并按 `r.scopeKey !== target.scopeKey` 与 `s.scopeKey !== target.scopeKey` 过滤（若传入裸 `repo` 且命中 `>= 2` 条作用域，**fail-closed** 拒绝模糊删除），严禁删除一个账号时连带误删同名远端下的另一账号。
+- `selectActiveControlChannelSubs()`（[src/shared/config.mjs](../src/shared/config.mjs#L847-L870)）的 `seenRepos` 去重键由裸 `normalizeRepoSlug(sub.repo).toLowerCase()` 升级为 `sub.scopeKey`，且 `repo` 过滤条件支持按 `scopeKey` 精确过滤，防止同远端双账号的 Control 频道订阅互相遮蔽。
 - `findSameRepoControlSubscription()`、`findSameRepoChannelBinding()`（[src/shared/config.mjs](../src/shared/config.mjs#L801-L827)）以及 `collectRepoOpenFlowImpacts()`（[src/server/actions/business-flows.mjs](../src/server/actions/business-flows.mjs#L37-L38)）与 [src/shared/business-flows.mjs](../src/shared/business-flows.mjs) 中的仓库索引与 `localPath` 解析统一改为接收 `scopeKey`。
 
 ### 2.3 Schema v7 -> v8 一次性无损迁移与回滚蓝图
@@ -124,7 +127,12 @@
      - 若某历史 `repo` 在升级后 `config.repos[]` 中仅对应唯一 `scopeKey`，直接映射到该 `scopeKey`。
      - 若某历史 `repo` 不在 `config.repos[]`（历史残留缓存），默认映射到 `github.com|default|<repoLower>`。
      - 若同一 `repoLower` 在升级前配置中已存在多条模糊账号来源导致归属无法唯一确定，迁移事务立即 `ROLLBACK` 并提示用户显式指定，绝不猜词分派。
-   - 对 12 张重构表依次执行 `CREATE TABLE <t>_v8 (...)` -> `INSERT INTO <t>_v8 SELECT ...` -> `DROP TABLE <t>` -> `ALTER TABLE <t>_v8 RENAME TO <t>` -> 重建索引，并重写 `kv_store` 中的 `repo_local_paths` 与 `active_pane_owners`；最后更新 `PRAGMA user_version = 8` 并 `COMMIT`。
+   - 对 12 张重构表依次执行 `CREATE TABLE <t>_v8 (...)` -> `INSERT INTO <t>_v8 SELECT ...` -> `DROP TABLE <t>` -> `ALTER TABLE <t>_v8 RENAME TO <t>` -> 重建该表全部现有索引（含 `idx_repo_items_stage`、`idx_repo_events_item`、`idx_worker_occupancy_member`、`idx_dispatch_log_sub`、`idx_dispatch_log_scope_status`、`idx_dispatch_log_retry`、`idx_dispatch_receipts`、`idx_task_channel_threads_reverse`、`idx_task_channel_threads_lookup`、`idx_escalation_log_sub`、`idx_lease_watchdog_item`、`idx_github_project_mirrors_repo`、`idx_issue_dependencies_lookup`、`idx_issue_dependencies_blocker`，严禁因 `DROP TABLE` 静默丢失现有普通索引或部分索引）。
+   - 对 `channel_cursors` 与 `channel_inbox` 执行附表加列与确定性回填：
+     - 通过 `ensureColumn` 执行 `ALTER TABLE channel_cursors ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''` 与 `ALTER TABLE channel_inbox ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''`，并创建 `idx_channel_inbox_scope (scope_key, status, updated_at)`；
+     - 构建 `Map<subscriptionId, scopeKey>`（源自步骤 2 升级后的 `config.subscriptions[]`），在同事务内按 `subscription_id` 确定性回填两张表的 `scope_key`；
+     - **孤儿记录 fail-closed 规则**：若 `channel_cursors` 或 `channel_inbox` 中存在 `subscription_id` 无法在升级后 `config.subscriptions[]` 中唯一映射出 `scopeKey` 的孤儿记录，禁止留空串或臆测默认 `scopeKey`，事务立即 `ROLLBACK` 并输出孤儿 `subscription_id` 与行数明细，交由用户显式补全配置或清理后再迁移。
+   - 重写 `kv_store` 中的 `repo_local_paths` 与 `active_pane_owners`；最后更新 `PRAGMA user_version = 8` 并 `COMMIT`。
 4. **回滚策略（无双写兼容壳）**：
    - 若升级过程中发生异常，事务自动回滚并保留未改动的 v7 文件。
    - 若升级后需要人为回退到旧版本包，直接用 `.v7.bak.<timestamp>` 恢复 `dispatch.db` 与 `config.json`，不允许在代码中长期维护兼容 v7 裸 `repo` 主键的双写分支。
@@ -147,7 +155,7 @@
 
 同机所有已安装宿主（Antigravity、ChatGPT / Codex、DeepSeek Harness 及未来通过 `HostAdapterRegistry` 注册的新宿主）统一读写唯一的中立 Hub 目录：
 
-- **默认路径**：`~/.github-task-dispatch/hub/`（保留 `GITHUB_TASK_DISPATCH_DATA_DIR` 与隔离 `HOME` 覆盖能力，延续 [src/shared/paths.mjs](../src/shared/paths.mjs#L29-L42) 在 `node --test` 下的安全守卫）。
+- **默认路径**：`~/.github-task-dispatch/hub/`。`getDataDir()`（[src/shared/paths.mjs](../src/shared/paths.mjs#L21-L52)）在 Hub 模式下**必须禁用 `env.PLUGIN_DATA` 对默认 Hub 路径的覆盖**（当前实现会优先采用 `hostAdapter.isOwnPluginDataDir(env.PLUGIN_DATA, ...)`），仅保留显式 `GITHUB_TASK_DISPATCH_DATA_DIR` 与隔离 `HOME` 覆盖能力，以及在 `node --test` 下的安全守卫，防止宿主注入各自 `PLUGIN_DATA` 后静默退回多目录分裂。
 - **Hub 内部文件结构**：
   - `dispatch.db`（及其 `-wal` / `-shm`）：沿用 [src/shared/db.mjs](../src/shared/db.mjs#L137-L141) 的 SQLite `WAL` 模式、`PRAGMA busy_timeout = 5000` 与 `PRAGMA foreign_keys = ON`，支持多宿主 MCP Server 与 Sidecar 高并发安全读写。
   - `config.json` 与 `.config.lock`（沿用 `withConfigLock` 原子写锁）。
@@ -164,7 +172,8 @@
 2. **启动与接管矩阵**：
    - **`native-sidecar` 已在线持锁**（如 Antigravity 先打开）：`panel-managed` 宿主（Codex / DeepSeek Harness）启动时检测到存活的 `sidecar.lock`，**不**拉起重复子进程；它们仅可作为 Hub 客户端读写 SQLite 并在 `sidecar.owners/` 登记观察者租约。
    - **`panel-managed` 已在线持锁，无 `native-sidecar`**：多个 `panel-managed` 宿主共享同一个 `managed-child` Sidecar 实例，通过 `sidecar.owners/` 跨宿主计数；仅最后一个存活 owner 释放租约后才优雅停止该 `managed-child`。
-   - **`panel-managed` 运行中，`native-sidecar` 随后启动**：Antigravity 的 `native-sidecar` 宿主机通常配置了 `restart_policy: always`。为消除双进程拉锯，`native-sidecar` 启动发现 `sidecar.lock` 的持有者为 `sidecarControl: 'panel-managed'` 时，写入 `sidecar.handoff` 标记并向旧 `managed-child` PID 发送 `SIGTERM`，待旧进程清理退出并释放 `sidecar.lock` 后立即接管成为唯一 Leader；所有 `panel-managed` 监控器发现 `sidecar.handoff` 或新锁为 `native` 时退居观察者，不再尝试重启 `managed-child`。
+   - **`panel-managed` 运行中，`native-sidecar` 随后启动**：Antigravity 的 `native-sidecar` 宿主机通常配置了 `restart_policy: always`。为消除双进程拉锯，`native-sidecar` 启动发现 `sidecar.lock` 的持有者为 `sidecarControl: 'panel-managed'` 时，写入 `sidecar.handoff` 标记（JSON `{ targetPid, fromHostId, toHostId, createdAt, ttlMs: 15000 }`，权限 `0o600`）并向旧 `managed-child` PID 发送 `SIGTERM`，待旧进程清理退出并释放 `sidecar.lock` 后立即接管成为唯一 Leader；所有 `panel-managed` 监控器发现未过期的 `sidecar.handoff` 或新锁为 `native` 时退居观察者，不再尝试重启 `managed-child`。
+   - **`sidecar.handoff` 清理与 TTL/PID 回收规则**：`native-sidecar` 在成功获取 `sidecar.lock` 后**必须立即原子删除** `sidecar.handoff`；若 `native-sidecar` 接管超时或崩溃导致标记残留，由任意宿主启动探测或 `panel-managed` 监控器执行 TTL + PID 校验回收——当 `nowMs - createdAt > ttlMs` 或 `!isProcessAlive(targetPid)` 且 `sidecar.lock` 不再存在存活 `native-sidecar` 时，自动删除过期 `sidecar.handoff`，彻底避免标记残留导致 `panel-managed` 宿主永久无法再启动 Sidecar。
    - **手动暂停最高优先级**：`sidecar.paused`（`sidecarPaused` at [src/shared/hosts/sidecar-launcher.mjs](../src/shared/hosts/sidecar-launcher.mjs#L128-L134)）由所有宿主共同遵守；处于手动暂停时，任何宿主均不得自动拉起或接管 Sidecar。
 
 ### 3.3 一次性显式 `hub migrate`（零双写兼容）
@@ -207,7 +216,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 
 #### 角色 / 池成员级 `hostId` 与动态 `HostAdapterRegistry` 绑定
 
-1. **配置字段**：`normalizeSubscriptionConfig()` 与 `normalizePoolMember()`（[src/shared/config.mjs](../src/shared/config.mjs#L143-L165, L297-L333)）新增可选字段 `hostId`（默认 `""`，表示由当前本机默认/可用宿主承载；Phase 2 起同步扩展 `nodeId`）。
+1. **配置字段**：`normalizePoolMember()`（[src/shared/config.mjs](../src/shared/config.mjs#L143-L165)）与 `normalizeSubscriptionConfig()`（[src/shared/config.mjs](../src/shared/config.mjs#L297-L333)）新增可选字段 `hostId`（默认 `""`，表示由当前本机默认/可用宿主承载；Phase 2 起同步扩展 `nodeId`）。
 2. **零硬编码宿主名单**：配置校验、CLI 参数校验与 UI 候选下拉框**全部动态调用** `listHostAdapters()` / `getHostAdapter(hostId)`（[src/shared/hosts/registry.mjs](../src/shared/hosts/registry.mjs#L200-L206)），严禁在 `src/shared/`、`src/server/` 或 `src/ui/` 中硬编码宿主 ID 列表或按 `hostId` 写业务 `if/else` 分支。
 3. **Dispatcher 路由改造**：替换 [src/shared/dispatcher.mjs](../src/shared/dispatcher.mjs#L199) 中的 `resolveActiveHostAdapter(process.env)`，改为按 `target.hostId || subscription.hostId` 从 `HostAdapterRegistry` 解析目标适配器 `targetAdapter`（若未配置 `hostId`，回落到本机默认适配策略）。
 
@@ -224,6 +233,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 3. **统一下沉条件（零凭证偷渡）**：
    - 当 `targetAdapter.capabilities.dispatchTransport === 'pull-only'`（如 DeepSeek Harness），**或** `targetAdapter.capabilities.dispatchTransport === 'cli-session'` 但当前 Sidecar 进程通过 `targetAdapter.isActiveInEnv(process.env)` / 本地无秘钥直连接口判定无法从本进程直接投递到目标宿主（例如需要注入到 Antigravity 会话但当前 Sidecar 运行在 Codex 子进程中且无显式 CLI 直连能力）时，Dispatcher 自动将任务写入 `dispatch_log` 的 `pending_pane` 状态，并精确标注 `(scope_key, target_node_id, target_host_id)`。
 4. **严格隔离认领**：
+   - [src/server/actions/pane.mjs](../src/server/actions/pane.mjs#L72-L74) 当前在 `hostAdapter.capabilities.dispatchTransport !== 'pull-only'` 时会直接返回 `host_does_not_use_pull_only`。Phase 1 必须同步放开 `ui_claim_pending_dispatch` 的该项硬拦截：改为允许任意宿主认领 **`target_host_id === hostAdapter.id`**（含不可直连的 `cli-session` 宿主）的 `pending_pane` 任务，同时保持未命中自身 `hostId` 的任务不可见。
    - [src/shared/db/layer2-subscriptions.mjs](../src/shared/db/layer2-subscriptions.mjs#L58-L132) 的 `claimPendingPaneDispatch()` 与 [src/server/actions/pane.mjs](../src/server/actions/pane.mjs#L58-L125) 的 `ui_claim_pending_dispatch` 在 `BEGIN IMMEDIATE` 事务内强制附加 `WHERE scope_key = ? AND target_host_id = ? AND (target_node_id = '' OR target_node_id = ?) AND status = 'pending_pane'`。
    - 只有持有相同 `(scope_key, node_id, host_id)` 的目标宿主侧栏/桥接才能原子认领并注入其自身保活的本地会话，完全消灭误抢与凭证越界。
 
@@ -241,8 +251,12 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 2. **一次性配对与 `trusted_peers` 白名单**：
    - 用户在目标主机或 Control 发起配对，生成短时（默认 5 分钟失效）一次性配对凭证：`{ clusterId, centerNodeId, pairingToken, pubKeyFingerprint, expiresAt }`。
    - 待配对节点提交自身 `Ed25519` 公钥并用 `pairingToken` 计算 HMAC 证明，经用户在 UI / CLI 确认指纹一致后，双方将其写入本地 Hub DB 的 `trusted_peers` 表（`node_id, pub_key_pem, display_name, cluster_id, paired_at, revoked_at`）。
-   - 支持单键撤销（`revoked_at`），撤销后立即拒绝该 `nodeId` 的一切后续报文。
-3. **控制面防重放与完整性签名**：
+   - 支持单键撤销（`revoked_at`），撤销后立即拒绝该 `nodeId` 的一切后续报文并触发 `clusterSalt` 轮换（见下）。
+3. **`clusterSalt` 生命周期管理**：
+   - **生成与存储**：由当前手动指定的 `Control` 在首次建群时通过 `crypto.randomBytes(32).toString('hex')` 生成 256-bit 随机 `clusterSalt`，连同递增整数 `saltEpoch`（初始为 `1`）持久化于 `Control` 的 Hub DB `cluster_state` 表（或权限 `0o600` 的 `identity/cluster-salt.json`）。
+   - **配对分发**：仅当某节点完成一次性配对并写入 `trusted_peers` 后，`Control` 方可通过已完成 `Ed25519` 签名认证（或配对会话密钥加密）的控制通道点对点下发 `{ clusterId, saltEpoch, clusterSalt }`；未配对节点绝无权获取 `clusterSalt`。
+   - **撤销后轮换**：每当 `trusted_peers` 中任意节点被撤销（设置 `revoked_at`），`Control` **必须立即生成新 `clusterSalt` 并令 `saltEpoch + 1`**，仅向其余未撤销的 `trusted_peers` 签名同步新盐值；新 `saltEpoch` 生效后禁止使用旧盐广播 `scopeHashes`，防止被撤销节点在公共 Wi-Fi 继续关联仓库哈希。
+4. **控制面防重放与完整性签名**：
    - 所有跨机控制请求、心跳回执、任务信封与结果汇报均须附带标准签名信封：
      ```text
      {
@@ -260,7 +274,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
    - 接收端执行四重 fail-closed 校验：
      1. `senderNodeId` 在 `trusted_peers` 中存在且未撤销；
      2. `|Date.now() - tsMs| <= 60_000`（时间窗偏差超限即拒）；
-     3. `(senderNodeId, nonce)` 未命中本地 `nonce_cache`（防重放，窗口期内持久化或内存 LRU 缓存）；
+     3. `(senderNodeId, nonce)` 未命中本地持久化 **`nonce_cache` 表**（`PRIMARY KEY (sender_node_id, nonce)`，`expires_at` 索引用于周期清理过期行；**严禁仅用纯内存 LRU**，确保进程在 `60_000ms` 时间窗内重启仍可防止重放绕过）；
      4. `crypto.verify(null, canonicalBytes, peerPubKey, sig)` 通过且 `bodySha256` 一致。
 
 ### 4.2 凭证零跨机传输与本地自治执行边界
@@ -269,9 +283,12 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 - **远端 `RemoteTaskEnvelope` 最小化契约**：
   - Control 仅向目标 `targetNodeId` 下发经过脱敏的任务信封：`{ envelopeId, scopeKey, gitHost, repo, number, kind, stage, priority, unit, slot, targetHostId, playbookPath, eventKey, controlEpoch, centerNodeId, prompt, worktreeHint }`。
   - **绝对禁止**携带下载秘钥、Slack Token、GitHub Token 或宿主本地路径绝对前缀。
-- **远端本地映射与 Fail-Closed**：
-  - 远端设备收到 `RemoteTaskEnvelope` 后，在本机 Hub 配置中查找 `scopeKey`（或兼容同 `gitHost + repoSlug` 映射至本机预先授权的 `localPath` 与本机 `githubAccountId`），在本机创建/复用 `git worktree` 并使用本机 `$GTD github exec --account <localAccountId>` 执行 `git` 与 `gh` 命令。
-  - 若远端设备未配置该 `scopeKey` 的本地仓库目录或缺少有效的本地 GitHub 账号绑定，直接向 Control 回传结构化失败回执 `UNCONFIGURED_LOCAL_SCOPE`，严禁自动克隆陌生 URL 或回退使用未知默认账号。
+- **远端显式授权映射与 Fail-Closed**：
+  - 远端设备收到 `RemoteTaskEnvelope` 后，优先查找本机 Hub 配置中的显式授权映射 `(clusterId, remoteScopeKey) -> localScopeKey`（或 `scopeKey` 完全一致的本机已授权仓库）。
+  - 若未配置显式映射而允许按同 `gitHost + repoSlug` 匹配本机已授权仓库时，**必须执行严格唯一性判定（禁止模糊回退或随机挑一）**：
+    - 仅当命中 **唯一 1 条** 授权记录（具备有效 `localPath` 与本机 `githubAccountId`）时生效，在本机创建/复用 `git worktree` 并使用本机 `$GTD github exec --account <localAccountId>` 执行 `git` 与 `gh` 命令；
+    - 命中 **0 条** 授权记录：立即 fail-closed 向 Control 回传结构化失败回执 `UNCONFIGURED_LOCAL_SCOPE`，严禁自动克隆陌生 URL 或回退使用未知默认账号；
+    - 命中 **>= 2 条** 授权记录（例如本机对同一 `gitHost + repoSlug` 绑定了两个本地账号）：立即 fail-closed 向 Control 回传 `AMBIGUOUS_LOCAL_SCOPE`，要求用户显式配置 `(clusterId, remoteScopeKey) -> localScopeKey` 映射。
 
 ### 4.3 手动指定 `Control` 与 `{ centerNodeId, controlEpoch }` 防人为双主护栏
 
@@ -295,7 +312,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 - **零明文隐私载荷**：信标报文**严格禁止**携带明文 `owner/repo`、Slack 频道名或账号 login。仅携带：
   - `proto`、`nodeId`、`pubKeyFp`、`centerNodeId`、`controlEpoch`、`instanceBootId`
   - `listenPort`（本地加密控制 RPC 端口）、`onlineHostIds`（当前 `host_runtimes` 在线列表）
-  - `scopeHashes`：仅在已建立群组共享盐值 `clusterSalt` 时，携带截断的 `HMAC-SHA256(clusterSalt, scopeKey)` 列表，供已配对节点快速比对共同托管的仓库，陌生设备在公共 Wi-Fi 下无法反推出任何仓库名。
+  - `scopeHashes`：仅在已配对获取当前 `saltEpoch` 对应的 `clusterSalt` 时，携带 `{ saltEpoch, hashes: HMAC-SHA256(clusterSalt, scopeKey).slice(...)[] }`，供未撤销的已配对节点快速比对共同托管的仓库；陌生设备与已被撤销节点在公共 Wi-Fi 下无法反推出任何仓库名或关联最新载荷。
 - **AP 隔离与 macOS 隐私权限显式告警**：
   - macOS Sequoia 及以上版本对访问局域网广播/多播的应用强制弹出「本地网络（Local Network）」系统权限；同时公司/校园/访客 Wi-Fi 常开启 AP Client Isolation（客户端隔离）导致设备间 UDP 包静默丢弃。
   - 运行时必须监控 `dgram` 绑定与发送错误（`EPERM`、`EACCES`、`ENETUNREACH`）以及“已知已配对节点长期单向不可达”特征，在 Sidecar 健康状态与 UI 网络诊断面板输出**显式告警与排查指引**（检查 macOS 系统设置本地网络权限、确认未处于 AP 隔离 Wi-Fi、或引导切换至模式 B 的 HTTPS Registry）。
