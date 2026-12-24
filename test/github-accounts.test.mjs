@@ -119,8 +119,15 @@ test('config normalization manages githubAccounts metadata without secrets and s
 
     assert.equal(collectGithubAccountBindings(reloaded, 'ghacct:work').length, 3);
 
-    // Explicit empty githubAccountId unbinds repo and subscription
-    cfg = upsertRepo(reloaded, { repo: 'acme/app', githubAccountId: '' }).config;
+    // Explicit empty githubAccountId unbinds repo (by explicit id) and subscription;
+    // without explicit id, upsertRepo keeps the bound scope isolated from the default scope.
+    const coexistingDefault = upsertRepo(reloaded, { repo: 'acme/app', githubAccountId: '' }).config;
+    assert.equal(coexistingDefault.repos.length, 2);
+    assert.equal(coexistingDefault.repos[0].githubAccountId, 'ghacct:work');
+    assert.equal(coexistingDefault.repos[1].githubAccountId, '');
+
+    cfg = upsertRepo(reloaded, { id: r1.id, repo: 'acme/app', githubAccountId: '' }).config;
+    assert.equal(cfg.repos.length, 1);
     assert.equal(cfg.repos[0].githubAccountId, '');
     cfg = upsertSubscription(cfg, { id: s1.id, githubAccountId: '' }, { mergeExisting: true }).config;
     assert.equal(cfg.subscriptions[0].githubAccountId, '');

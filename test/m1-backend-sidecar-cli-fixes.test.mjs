@@ -25,6 +25,7 @@ import {
   syncMissingRepoLabels,
 } from '../src/shared/factory-init.mjs';
 import { extractItemSignals } from '../src/shared/factory-protocol.mjs';
+import { buildScopeId } from '../src/shared/scope-key.mjs';
 import {
   checkFactoryConfigDrift,
   getGhAuthCacheEntry,
@@ -568,12 +569,13 @@ test('P1-3 & P1-22: clearChannelCursorError and upsertChannelMessages source pre
 
 test('P1-13: upsertSubscription with ensureUniqueId allocates unique IDs for new roles without id', () => {
   const cfg = createDefaultConfig();
+  const expectedBase = `sub:${buildScopeId('github.com|default|acme/app')}:reviewer`;
   const first = upsertSubscription(
     cfg,
     { repo: 'acme/app', unit: 'Reviewer', role: 'custom' },
     { ensureUniqueId: true }
   );
-  assert.equal(first.subscription.id, 'sub:acme/app:reviewer');
+  assert.equal(first.subscription.id, expectedBase);
 
   const second = upsertSubscription(
     first.config,
@@ -581,7 +583,7 @@ test('P1-13: upsertSubscription with ensureUniqueId allocates unique IDs for new
     { ensureUniqueId: true }
   );
   assert.notEqual(second.subscription.id, first.subscription.id);
-  assert.ok(second.subscription.id.startsWith('sub:acme/app:reviewer-'));
+  assert.ok(second.subscription.id.startsWith(`${expectedBase}-`));
   assert.equal(second.config.subscriptions.length, 2);
 });
 

@@ -127,8 +127,14 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
 
         const { saved, account } = await withConfigLock(async () => {
           const latestCfg = loadConfig();
-          if (bindSlug && !(latestCfg.repos || []).some((r) => r.repo === bindSlug)) {
+          const bindTargets = bindSlug
+            ? (latestCfg.repos || []).filter((r) => r.repo.toLowerCase() === bindSlug.toLowerCase())
+            : [];
+          if (bindSlug && bindTargets.length === 0) {
             throw new Error(`Repository not configured: ${bindSlug}`);
+          }
+          if (bindTargets.length > 1) {
+            throw new Error(`Repository "${bindSlug}" matches multiple scopes; bind from repo settings instead`);
           }
           const { config: withAcct, account: upserted } = upsertGithubAccount(latestCfg, {
             id: verified.account.id,
@@ -140,6 +146,7 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
           let finalCfg = withAcct;
           if (bindSlug) {
             finalCfg = upsertRepo(withAcct, {
+              id: bindTargets[0].id,
               repo: bindSlug,
               githubAccountId: upserted.id,
             }).config;

@@ -542,7 +542,9 @@ export async function resolveGithubAccountEnv(
   accountId,
   { secretsPath = '', execFn = execFileAsync, timeout = 10_000 } = {}
 ) {
-  const cleanId = normalizeGithubAccountId(accountId);
+  let cleanId = '';
+  try { cleanId = normalizeGithubAccountId(accountId); }
+  catch (err) { throw createSanitizedGithubError(err?.message || 'Invalid GitHub accountId', { code: 'github_account_auth_failed' }); }
   if (!cleanId) {
     throw createSanitizedGithubError('GitHub accountId is required', {
       code: 'github_account_auth_failed',
@@ -596,13 +598,9 @@ export async function verifyGithubCredentials({
   execFn = execFileAsync,
   timeout = 10_000,
 } = {}) {
+  const cleanAccountId = normalizeGithubAccountId(accountId);
   const cleanToken = String(token || '').trim();
-  if (!cleanToken) {
-    throw createSanitizedGithubError('GitHub token cannot be empty', {
-      code: 'github_account_auth_failed',
-      accountId,
-    });
-  }
+  if (!cleanToken) throw createSanitizedGithubError('GitHub token cannot be empty', { code: 'github_account_auth_failed', accountId: cleanAccountId });
   const cleanHost = normalizeGithubHost(host);
   if (!cleanHost) {
     throw new Error(`Invalid GitHub host: ${host}`);
@@ -623,7 +621,7 @@ export async function verifyGithubCredentials({
     });
     stdout = String(res?.stdout || '');
   } catch (err) {
-    throw classifyGhCredentialError(err, { accountId, knownSecrets: [cleanToken] });
+    throw classifyGhCredentialError(err, { accountId: cleanAccountId, knownSecrets: [cleanToken] });
   }
 
   let user = null;
@@ -632,7 +630,7 @@ export async function verifyGithubCredentials({
   } catch {
     throw createSanitizedGithubError('Invalid JSON response from GitHub GET /user', {
       code: 'github_account_auth_failed',
-      accountId,
+      accountId: cleanAccountId,
       knownSecrets: [cleanToken],
     });
   }
@@ -641,7 +639,7 @@ export async function verifyGithubCredentials({
   if (!authoritativeLogin) {
     throw createSanitizedGithubError('GitHub GET /user response did not include login', {
       code: 'github_account_auth_failed',
-      accountId,
+      accountId: cleanAccountId,
       knownSecrets: [cleanToken],
     });
   }
@@ -651,7 +649,7 @@ export async function verifyGithubCredentials({
       `GitHub token belongs to @${authoritativeLogin}, which does not match @${cleanExpected}`,
       {
         code: 'github_account_login_mismatch',
-        accountId,
+        accountId: cleanAccountId,
         knownSecrets: [cleanToken],
       }
     );
@@ -685,12 +683,13 @@ export async function registerGithubAccount(
   if (!host) {
     throw new Error(`Invalid GitHub host: ${input.host}`);
   }
+  const cleanAccountId = normalizeGithubAccountId(input.id);
   const rawLogin = String(input.login || '').trim().replace(/^@+/, '');
   const requestedLogin = rawLogin ? normalizeGithubLogin(rawLogin) : '';
   if (rawLogin && !requestedLogin) {
     throw createSanitizedGithubError('Invalid GitHub login', {
       code: 'github_account_auth_failed',
-      accountId: normalizeGithubAccountId(input.id),
+      accountId: cleanAccountId,
     });
   }
 
@@ -708,7 +707,7 @@ export async function registerGithubAccount(
       token: tokenToPersist,
       host,
       expectedLogin: requestedLogin,
-      accountId: normalizeGithubAccountId(input.id),
+      accountId: cleanAccountId,
       execFn,
       timeout,
     });
@@ -718,13 +717,13 @@ export async function registerGithubAccount(
       login: requestedLogin,
       execFn,
       timeout,
-      accountId: normalizeGithubAccountId(input.id),
+      accountId: cleanAccountId,
     });
     verified = await verifyGithubCredentials({
       token: cliCreds.token,
       host: cliCreds.host,
       expectedLogin: requestedLogin,
-      accountId: normalizeGithubAccountId(input.id),
+      accountId: cleanAccountId,
       execFn,
       timeout,
     });

@@ -24,6 +24,7 @@ import {
   verifyGithubAccount,
 } from '../shared/github-accounts.mjs';
 import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
+import { assertValidScopeKey, normalizeScopeGitHost, resolveRepoClearTarget } from '../shared/scope-key.mjs';
 import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
 import { COMMAND_HELP } from './help.mjs';
 import { runFlowCliCommand } from './business-flows.mjs';
@@ -651,7 +652,18 @@ export async function runCli(
 
     case 'repo add':
     case 'repo upsert': {
-      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const explicitId = getStrFlag(flags, 'id');
+      const explicitScopeKey = getStrFlag(flags, 'scope-key');
+      const explicitGitHost = getStrFlag(flags, 'git-host');
+      const parsedScopeFlag = explicitScopeKey !== undefined ? assertValidScopeKey(explicitScopeKey) : null;
+      const normalizedHostFlag =
+        explicitGitHost !== undefined ? normalizeScopeGitHost(explicitGitHost, { allowEmpty: false }) : '';
+      if (explicitGitHost !== undefined && !normalizedHostFlag) {
+        throw new Error(`Invalid --git-host "${explicitGitHost}"`);
+      }
+      const rawRepoFlag = getStrFlag(flags, 'repo') || extraPos[0] || '';
+      const matchedById = explicitId ? (cfg.repos || []).find((r) => r.id === explicitId) : null;
+      const repo = rawRepoFlag || parsedScopeFlag?.repo || matchedById?.repo || '';
       if (!repo) throw new Error('--repo <owner/repo> is required');
       const explicitGhAcct = getStrFlag(flags, 'github-account');
       const clearGhAcct = Boolean(flags['clear-github-account']);
@@ -663,10 +675,25 @@ export async function runCli(
       if (explicitProjectId !== undefined && clearProjectId) {
         throw new Error('Cannot combine --project-id and --clear-project-id');
       }
+      const clearTarget = clearGhAcct
+        ? resolveRepoClearTarget(cfg.repos, {
+            repo,
+            id: explicitId,
+            scopeKey: explicitScopeKey,
+            gitHost: normalizedHostFlag,
+          })
+        : null;
       data = stripConfig(
         opUpsertRepo(
           cfg,
           {
+            ...(clearTarget?.id ? { id: clearTarget.id } : explicitId ? { id: explicitId } : {}),
+            ...(!clearGhAcct && parsedScopeFlag ? { scopeKey: parsedScopeFlag.scopeKey } : {}),
+            ...(normalizedHostFlag
+              ? { gitHost: normalizedHostFlag }
+              : clearTarget?.gitHost
+                ? { gitHost: clearTarget.gitHost }
+                : {}),
             repo,
             ...(getStrFlag(flags, 'alias') !== undefined ? { alias: getStrFlag(flags, 'alias') } : {}),
             ...(getStrFlag(flags, 'local-path', 'path') !== undefined
@@ -697,9 +724,9 @@ export async function runCli(
     }
 
     case 'repo remove': {
-      const repo = getStrFlag(flags, 'repo') || extraPos[0] || '';
-      if (!repo) throw new Error('--repo <owner/repo|id> is required');
-      data = stripConfig(opRemoveRepo(db, cfg, { repo }));
+      const repo = getStrFlag(flags, 'scope-key', 'id', 'repo') || extraPos[0] || '';
+      if (!repo) throw new Error('--repo <owner/repo|scopeKey|id> is required');
+      data = stripConfig(opRemoveRepo(db, cfg, { repo, configPath: targetConfigPath }));
       break;
     }
 

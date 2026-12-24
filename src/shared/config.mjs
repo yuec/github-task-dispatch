@@ -2,13 +2,35 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildScopeId,
+  findScopedChannelSub,
+  findScopedControlSub,
+  findScopedRepoForAccount,
+  normalizeGithubAccountId,
+  normalizeGithubHost,
+  normalizeRepoSlug,
+  parseGitRemoteUrl,
+  parseScopeKey,
+  removeRepoInNormalizedConfig,
+  resolveScopeComponents,
+  selectActiveControlSubsScoped,
+  upsertRepoInNormalizedConfig,
+} from './scope-key.mjs';
+import {
   GLOBAL_CONFIG_LIMITS,
   normalizeModelDeclaration,
   validateGlobalConfigDraft,
 } from './global-config-rules.mjs';
 import { getConfigPath } from './paths.mjs';
 
-export { GLOBAL_CONFIG_LIMITS, normalizeModelDeclaration, validateGlobalConfigDraft };
+export {
+  GLOBAL_CONFIG_LIMITS,
+  normalizeGithubAccountId,
+  normalizeGithubHost,
+  normalizeModelDeclaration,
+  normalizeRepoSlug,
+  validateGlobalConfigDraft,
+};
 
 export const ROUTE_MODES = ['pool', 'per-role', 'ephemeral', 'active-pane', 'notify-only'];
 export const ROLES = ['control', 'planner', 'sensor', 'worker', 'judge', 'custom'];
@@ -35,33 +57,6 @@ export function normalizeEphemeralSessionCleanup(
     );
   }
   return normalized;
-}
-
-export function normalizeGithubAccountId(raw = '') {
-  return String(raw ?? '').trim();
-}
-
-export function normalizeGithubHost(raw = '') {
-  let host = String(raw ?? '').trim().toLowerCase();
-  if (!host) return 'github.com';
-  host = host.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
-  if (!host) return '';
-  const match = host.match(/^([^:]+)(?::(\d+))?$/);
-  if (!match) return '';
-  const hostname = match[1];
-  const portStr = match[2];
-  if (portStr !== undefined) {
-    const port = Number(portStr);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
-  }
-  if (hostname.length > 253) return '';
-  const labels = hostname.split('.');
-  for (const label of labels) {
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
-      return '';
-    }
-  }
-  return host;
 }
 
 export function normalizeGithubLogin(raw = '') {
@@ -93,18 +88,6 @@ export function normalizeGithubAccountConfig(raw = {}) {
     createdAt: Number(raw.createdAt) || now,
     updatedAt: Number(raw.updatedAt) || now,
   };
-}
-
-export function normalizeRepoSlug(raw) {
-  let s = String(raw || '').trim();
-  if (!s) return '';
-  s = s.replace(/^git@github\.com:/i, '');
-  s = s.replace(/^https?:\/\/github\.com\//i, '');
-  s = s.replace(/\.git$/i, '');
-  s = s.replace(/^\/+|\/+$/g, '');
-  const parts = s.split('/').filter(Boolean);
-  if (parts.length < 2) return '';
-  return `${parts[0]}/${parts[1]}`;
 }
 
 export function normalizeConversationId(raw) {
@@ -274,13 +257,16 @@ export function normalizeRepoGithubProject(raw = {}) {
 }
 
 export function normalizeRepoConfig(raw = {}) {
-  const repo = normalizeRepoSlug(raw.repo || raw.slug);
-  if (!repo) return null;
-  const id = String(raw.id || `repo:${repo}`).trim();
+  const scope = resolveScopeComponents(raw);
+  if (!scope) return null;
+  const id = String(raw.id || `repo:${scope.scopeKey}`).trim();
   return {
     id,
-    repo,
-    alias: String(raw.alias || repo.split('/')[1] || repo).trim(),
+    scopeKey: scope.scopeKey,
+    gitHost: scope.gitHost,
+    accountId: scope.accountId,
+    repo: scope.repo,
+    alias: String(raw.alias || scope.repo.split('/')[1] || scope.repo).trim(),
     localPath: String(raw.localPath || '').trim(),
     enabled: raw.enabled !== false,
     factoryConfigPath: String(raw.factoryConfigPath || 'factory/config.json').trim(),
@@ -288,21 +274,20 @@ export function normalizeRepoConfig(raw = {}) {
     ...(typeof raw.strictPriorityBarrier === 'boolean'
       ? { strictPriorityBarrier: raw.strictPriorityBarrier }
       : {}),
-    githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
+    githubAccountId: scope.githubAccountId,
     hostProjectId: String(raw.hostProjectId || '').trim(),
     githubProject: normalizeRepoGithubProject(raw.githubProject),
   };
 }
 
 export function normalizeSubscriptionConfig(raw = {}) {
-  const repo = normalizeRepoSlug(raw.repo);
-  if (!repo) return null;
+  const scope = resolveScopeComponents(raw, { allowSubscriptionOverride: true });
+  if (!scope) return null;
   const roleRaw = String(raw.role || 'custom').trim().toLowerCase();
   const role = ROLES.includes(roleRaw) ? roleRaw : 'custom';
   const unit = String(raw.unit || role || 'Agent').trim();
-  const id = String(
-    raw.id || `sub:${repo}:${unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`
-  ).trim();
+  const unitSlug = unit.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  const id = String(raw.id || `sub:${buildScopeId(scope.scopeKey)}:${unitSlug}`).trim();
   const routeRaw = String(raw.routeMode || 'per-role').trim();
   const routeMode = ROUTE_MODES.includes(routeRaw) ? routeRaw : 'per-role';
   const poolMembers = Array.isArray(raw.poolMembers)
@@ -311,7 +296,10 @@ export function normalizeSubscriptionConfig(raw = {}) {
 
   return {
     id,
-    repo,
+    scopeKey: scope.scopeKey,
+    gitHost: scope.gitHost,
+    accountId: scope.accountId,
+    repo: scope.repo,
     name: String(raw.name || unit).trim(),
     description: String(raw.description || '').trim(),
     unit,
@@ -328,7 +316,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
     rules: normalizeSubscriptionRules(raw.rules),
     poolMembers,
     humanChannel: normalizeHumanChannelConfig(raw.humanChannel),
-    githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
+    githubAccountId: scope.githubAccountId,
   };
 }
 
@@ -366,11 +354,19 @@ export function createDefaultConfig() {
 export function normalizeConfig(raw = {}) {
   const base = createDefaultConfig();
   const repos = [];
-  const seenRepos = new Set();
+  const seenScopeKeys = new Set();
+  const seenRepoIds = new Set();
   for (const r of Array.isArray(raw.repos) ? raw.repos : []) {
     const norm = normalizeRepoConfig(r);
-    if (!norm || seenRepos.has(norm.repo)) continue;
-    seenRepos.add(norm.repo);
+    if (!norm) continue;
+    if (seenScopeKeys.has(norm.scopeKey)) {
+      throw new Error(`Conflicting duplicate repository scopeKey "${norm.scopeKey}" in config.repos`);
+    }
+    if (seenRepoIds.has(norm.id)) {
+      throw new Error(`Conflicting duplicate repository id "${norm.id}" in config.repos`);
+    }
+    seenScopeKeys.add(norm.scopeKey);
+    seenRepoIds.add(norm.id);
     repos.push(norm);
   }
 
@@ -378,7 +374,10 @@ export function normalizeConfig(raw = {}) {
   const seenSubs = new Set();
   for (const s of Array.isArray(raw.subscriptions) ? raw.subscriptions : []) {
     const norm = normalizeSubscriptionConfig(s);
-    if (!norm || seenSubs.has(norm.id)) continue;
+    if (!norm) continue;
+    if (seenSubs.has(norm.id)) {
+      throw new Error(`Conflicting duplicate subscription id "${norm.id}" in config.subscriptions`);
+    }
     seenSubs.add(norm.id);
     subscriptions.push(norm);
   }
@@ -718,41 +717,16 @@ export function saveConfig(cfg, configPath = getConfigPath()) {
 }
 
 export function upsertRepo(cfg, repoInput) {
-  const initial = normalizeRepoConfig(repoInput);
-  if (!initial) {
-    throw new Error('Invalid repository slug (expected owner/name)');
-  }
-  const next = normalizeConfig(cfg);
-  const idx = next.repos.findIndex((r) => r.repo === initial.repo || r.id === initial.id);
-  if (idx >= 0) {
-    const existing = next.repos[idx];
-    const patch = pickDefinedFields(repoInput);
-    const hasExplicitProject = Object.prototype.hasOwnProperty.call(patch, 'githubProject');
-    const merged = normalizeRepoConfig({
-      ...existing,
-      ...patch,
-      id: existing.id,
-      repo: existing.repo,
-      githubProject: hasExplicitProject ? patch.githubProject : existing.githubProject,
-    });
-    next.repos[idx] = merged;
-    return { config: next, repo: merged };
-  }
-  next.repos.push(initial);
-  return { config: next, repo: initial };
+  return upsertRepoInNormalizedConfig(
+    normalizeConfig(cfg),
+    repoInput,
+    normalizeRepoConfig,
+    pickDefinedFields
+  );
 }
 
 export function removeRepo(cfg, repoOrId) {
-  const key = String(repoOrId || '').trim();
-  const slug = normalizeRepoSlug(key);
-  const next = normalizeConfig(cfg);
-  const target = next.repos.find((r) => r.id === key || r.repo === slug || r.repo === key);
-  if (!target) {
-    return { config: next, removed: false, removedRepo: '' };
-  }
-  next.repos = next.repos.filter((r) => r.repo !== target.repo);
-  next.subscriptions = next.subscriptions.filter((s) => s.repo !== target.repo);
-  return { config: next, removed: true, removedRepo: target.repo };
+  return removeRepoInNormalizedConfig(normalizeConfig(cfg), repoOrId);
 }
 
 function pickDefinedFields(obj) {
@@ -798,32 +772,12 @@ export function collectOccupiedChannelBindings(cfg, { accountId = '', excludeSub
   return occupied;
 }
 
-export function findSameRepoControlSubscription(cfg, { repo = '', excludeSubscriptionId = '' } = {}) {
-  const repoKey = normalizeRepoSlug(repo).toLowerCase();
-  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
-  if (!repoKey) return null;
-  for (const sub of cfg?.subscriptions || []) {
-    if (!sub || sub.id === cleanExcludeSubId) continue;
-    if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) continue;
-    if (sub.role === 'control') {
-      return sub;
-    }
-  }
-  return null;
+export function findSameRepoControlSubscription(cfg, opts = {}) {
+  return findScopedControlSub(cfg, opts);
 }
 
-export function findSameRepoChannelBinding(cfg, { repo = '', excludeSubscriptionId = '' } = {}) {
-  const repoKey = normalizeRepoSlug(repo).toLowerCase();
-  const cleanExcludeSubId = String(excludeSubscriptionId || '').trim();
-  if (!repoKey) return null;
-  for (const sub of cfg?.subscriptions || []) {
-    if (!sub || sub.id === cleanExcludeSubId) continue;
-    if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) continue;
-    if (sub.humanChannel?.enabled && String(sub.humanChannel?.channelId || '').trim()) {
-      return sub;
-    }
-  }
-  return null;
+export function findSameRepoChannelBinding(cfg, opts = {}) {
+  return findScopedChannelSub(cfg, opts);
 }
 
 export function collectAccountBoundRepos(cfg, accountId = '') {
@@ -844,31 +798,8 @@ export function collectAccountBoundRepos(cfg, accountId = '') {
   return entries;
 }
 
-export function selectActiveControlChannelSubs(cfg, { accountId = '', repo = '' } = {}) {
-  const cleanAccountId = String(accountId || '').trim();
-  const repoFilterKey = repo ? normalizeRepoSlug(repo).toLowerCase() : '';
-  const seenRepos = new Set();
-  const out = [];
-  for (const sub of cfg?.subscriptions || []) {
-    if (
-      !sub ||
-      sub.enabled === false ||
-      sub.role !== 'control' ||
-      sub.humanChannel?.enabled !== true ||
-      !String(sub.humanChannel?.provider || '').trim() ||
-      !String(sub.humanChannel?.accountId || '').trim() ||
-      !String(sub.humanChannel?.channelId || '').trim()
-    ) {
-      continue;
-    }
-    const repoKey = normalizeRepoSlug(sub.repo).toLowerCase();
-    if (!repoKey || seenRepos.has(repoKey)) continue;
-    seenRepos.add(repoKey);
-    if (cleanAccountId && sub.humanChannel.accountId !== cleanAccountId) continue;
-    if (repoFilterKey && repoKey !== repoFilterKey) continue;
-    out.push(sub);
-  }
-  return out;
+export function selectActiveControlChannelSubs(cfg, opts = {}) {
+  return selectActiveControlSubsScoped(cfg, opts);
 }
 
 export function validateSubscriptionChannelConstraints(
@@ -892,6 +823,7 @@ export function validateSubscriptionChannelConstraints(
   if (candidateSub.role === 'control') {
     const otherControl = findSameRepoControlSubscription(cfg, {
       repo: candidateSub.repo,
+      scopeKey: candidateSub.scopeKey,
       excludeSubscriptionId: excludeId,
     });
     if (otherControl) {
@@ -904,6 +836,7 @@ export function validateSubscriptionChannelConstraints(
   if (chEnabled && channelId) {
     const otherRepoBinding = findSameRepoChannelBinding(cfg, {
       repo: candidateSub.repo,
+      scopeKey: candidateSub.scopeKey,
       excludeSubscriptionId: excludeId,
     });
     if (otherRepoBinding) {
@@ -975,8 +908,31 @@ export function upsertSubscription(
 
   validateSubscriptionChannelConstraints(next, norm, { excludeSubscriptionId: norm.id });
 
-  if (!next.repos.some((r) => r.repo === norm.repo)) {
-    next.repos.push(normalizeRepoConfig({ repo: norm.repo }));
+  const hasExplicitScope = Boolean(
+    subInput?.scopeKey ||
+      subInput?.gitHost ||
+      subInput?.githubAccountId ||
+      (subInput?.accountId && subInput.accountId !== 'default') ||
+      parseGitRemoteUrl(String(subInput?.repo || '').trim())
+  );
+  if (
+    !next.repos.some((r) => r.scopeKey === norm.scopeKey) &&
+    (hasExplicitScope || !next.repos.some((r) => r.repo.toLowerCase() === norm.repo.toLowerCase()))
+  ) {
+    const repoGithubAccountId =
+      norm.accountId === 'default'
+        ? ''
+        : norm.githubAccountId.toLowerCase() === norm.accountId
+          ? norm.githubAccountId
+          : norm.accountId;
+    next.repos.push(
+      normalizeRepoConfig({
+        repo: norm.repo,
+        gitHost: norm.gitHost,
+        githubAccountId: repoGithubAccountId,
+        scopeKey: norm.scopeKey,
+      })
+    );
   }
 
   const idx = next.subscriptions.findIndex((s) => s.id === norm.id);
@@ -1023,7 +979,7 @@ export function bindConversation(
   const cleanHostProjectId = String(hostProjectId || '').trim();
   const applyBoundHostProjectId = () => {
     if (targetMode !== 'ephemeral' && cleanConvId && cleanHostProjectId) {
-      const repoEntry = next.repos.find((r) => r.repo === sub.repo);
+      const repoEntry = next.repos.find((r) => r.scopeKey === sub.scopeKey);
       if (repoEntry) {
         repoEntry.hostProjectId = cleanHostProjectId;
       }
@@ -1236,9 +1192,10 @@ export function removeChannelAccount(cfg, accountId) {
 export function collectGithubAccountBindings(cfg, accountId = '') {
   const cleanId = normalizeGithubAccountId(accountId);
   if (!cleanId) return [];
+  const cleanIdLower = cleanId.toLowerCase();
   const bindings = [];
   for (const r of cfg?.repos || []) {
-    if (normalizeGithubAccountId(r?.githubAccountId) === cleanId) {
+    if (normalizeGithubAccountId(r?.githubAccountId).toLowerCase() === cleanIdLower) {
       bindings.push({
         type: 'repo',
         repo: r.repo,
@@ -1248,7 +1205,7 @@ export function collectGithubAccountBindings(cfg, accountId = '') {
     }
   }
   for (const s of cfg?.subscriptions || []) {
-    if (normalizeGithubAccountId(s?.githubAccountId) === cleanId) {
+    if (normalizeGithubAccountId(s?.githubAccountId).toLowerCase() === cleanIdLower) {
       bindings.push({
         type: 'subscription',
         repo: s.repo,
@@ -1258,7 +1215,7 @@ export function collectGithubAccountBindings(cfg, accountId = '') {
       });
     }
     for (const m of s?.poolMembers || []) {
-      if (normalizeGithubAccountId(m?.githubAccountId) === cleanId) {
+      if (normalizeGithubAccountId(m?.githubAccountId).toLowerCase() === cleanIdLower) {
         bindings.push({
           type: 'member',
           repo: s.repo,
@@ -1329,10 +1286,12 @@ export function upsertGithubAccount(cfg, input = {}) {
 export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
   const id = normalizeGithubAccountId(accountId);
   const next = normalizeConfig(cfg);
-  if (!id || !next.githubAccounts.some((a) => a.id === id)) {
+  const idLower = id.toLowerCase();
+  const matchedAcct = id ? next.githubAccounts.find((a) => a.id.toLowerCase() === idLower) : null;
+  if (!matchedAcct) {
     return { config: next, removed: false, bindings: [] };
   }
-  const bindings = collectGithubAccountBindings(next, id);
+  const bindings = collectGithubAccountBindings(next, matchedAcct.id);
   if (bindings.length > 0 && !unbind) {
     const summary = bindings
       .slice(0, 3)
@@ -1340,26 +1299,45 @@ export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
       .join(', ');
     const extra = bindings.length > 3 ? ` 等 ${bindings.length} 处` : '';
     const err = new Error(
-      `GitHub 账号 ${id} 仍被绑定（${summary}${extra}），请先显式解绑后再删除。`
+      `GitHub 账号 ${matchedAcct.id} 仍被绑定（${summary}${extra}），请先显式解绑后再删除。`
     );
     err.code = 'GITHUB_ACCOUNT_IN_USE';
-    err.accountId = id;
+    err.accountId = matchedAcct.id;
     err.bindings = bindings;
     throw err;
   }
   if (bindings.length > 0 && unbind) {
-    for (const r of next.repos) {
-      if (r.githubAccountId === id) r.githubAccountId = '';
-    }
-    for (const s of next.subscriptions) {
-      if (s.githubAccountId === id) s.githubAccountId = '';
-      for (const m of s.poolMembers || []) {
-        if (m.githubAccountId === id) m.githubAccountId = '';
+    next.repos = next.repos.map((r) => {
+      if (r.githubAccountId.toLowerCase() !== idLower && r.accountId !== idLower) return r;
+      const { scopeKey: _sk, accountId: _ac, ...rest } = r;
+      return normalizeRepoConfig({
+        ...rest,
+        id: r.id === `repo:${r.scopeKey}` ? undefined : r.id,
+        githubAccountId: '',
+      });
+    });
+    next.subscriptions = next.subscriptions.map((s) => {
+      const nextMembers = (s.poolMembers || []).map((m) =>
+        String(m.githubAccountId || '').toLowerCase() === idLower ? { ...m, githubAccountId: '' } : m
+      );
+      const subAcctMatches = String(s.githubAccountId || '').toLowerCase() === idLower;
+      const scopeAcctMatches = s.accountId === idLower;
+      if (!subAcctMatches && !scopeAcctMatches) return { ...s, poolMembers: nextMembers };
+      const nextGithubAccountId = subAcctMatches ? '' : s.githubAccountId;
+      if (!scopeAcctMatches) {
+        return normalizeSubscriptionConfig({ ...s, githubAccountId: nextGithubAccountId, poolMembers: nextMembers });
       }
-    }
+      const { accountId: _ac, ...rest } = s;
+      return normalizeSubscriptionConfig({
+        ...rest,
+        scopeKey: `${s.gitHost}|default|${s.repo.toLowerCase()}`,
+        githubAccountId: nextGithubAccountId,
+        poolMembers: nextMembers,
+      });
+    });
   }
-  next.githubAccounts = next.githubAccounts.filter((a) => a.id !== id);
-  return { config: next, removed: true, bindings };
+  next.githubAccounts = next.githubAccounts.filter((a) => a.id.toLowerCase() !== idLower);
+  return { config: normalizeConfig(next), removed: true, bindings };
 }
 
 /**
@@ -1391,26 +1369,7 @@ export function resolveScopedGithubAccount(cfg, { repo = null, subscription = nu
       ) || null;
   }
 
-  let repoObj = null;
-  if (repo && typeof repo === 'object') {
-    repoObj = repo;
-  } else if (typeof repo === 'string' && repo.trim()) {
-    const key = repo.trim();
-    const slug = normalizeRepoSlug(key);
-    const slugLower = slug.toLowerCase();
-    repoObj =
-      repos.find(
-        (r) =>
-          r &&
-          (r.id === key ||
-            (slug && (r.repo === slug || r.repo.toLowerCase() === slugLower)) ||
-            r.repo === key)
-      ) || null;
-  } else if (!repo && subObj?.repo) {
-    const slug = normalizeRepoSlug(subObj.repo);
-    const slugLower = slug.toLowerCase();
-    repoObj = repos.find((r) => r && (r.repo === slug || r.repo.toLowerCase() === slugLower)) || null;
-  }
+  const repoObj = findScopedRepoForAccount(repos, { repo, subObj });
 
   const memberAccountId = normalizeGithubAccountId(memberObj?.githubAccountId);
   const subAccountId = normalizeGithubAccountId(subObj?.githubAccountId);
