@@ -17,6 +17,7 @@ import { cn } from '@/lib/utils';
 import { ActivitySheet } from '@/components/ActivitySheet';
 import { AppHeader } from '@/components/AppHeader';
 import { BossInboxSheet } from '@/components/BossInboxSheet';
+import { BusinessFlowSheet } from '@/components/BusinessFlowSheet';
 import {
   ChannelThreadSheet,
   useChannelAttachments,
@@ -56,6 +57,7 @@ export function App() {
   // Sheet, dialog & main view layout state
   const [teamSheetOpen, setTeamSheetOpen] = React.useState<boolean>(false);
   const [activitySheetOpen, setActivitySheetOpen] = React.useState<boolean>(false);
+  const [businessFlowOpen, setBusinessFlowOpen] = React.useState<boolean>(false);
   const [settingsState, setSettingsState] = React.useState<{
     open: boolean;
     tab: SettingsTabId;
@@ -348,6 +350,7 @@ export function App() {
     taskInspector.resetTaskSelection();
     setTeamSheetOpen(false);
     setActivitySheetOpen(false);
+    setBusinessFlowOpen(false);
     setBossInboxOpen(false);
     setActiveBossTodoId(null);
     setBossThreadTarget(null);
@@ -589,6 +592,7 @@ export function App() {
         onToggleDispatch={repoOps.handleToggleDispatch}
         onSyncNow={repoOps.handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
+        onOpenBusinessFlow={() => setBusinessFlowOpen(true)}
       />
 
       {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
@@ -985,6 +989,7 @@ export function App() {
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
         onBindSubscription={handshake.openBindForSubscription}
       />
+      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
 
       {/* Team Management Sheet */}
       <TeamSheet

@@ -1,4 +1,4 @@
-import { Bell, Layers, RefreshCw, Settings } from 'lucide-react';
+import { Bell, GitBranch, Layers, RefreshCw, Settings } from 'lucide-react';
 import type { AppState, SubscriptionConfig } from '@/types';
 import { cn } from '@/lib/utils';
 import { RepoSwitcher } from '@/components/RepoSwitcher';
@@ -21,6 +21,7 @@ interface AppHeaderProps {
   onToggleDispatch: (nextVal: boolean) => void;
   onSyncNow: () => void;
   onOpenActivity: () => void;
+  onOpenBusinessFlow?: () => void;
 }
 
 export function AppHeader({
@@ -36,6 +37,7 @@ export function AppHeader({
   onToggleDispatch,
   onSyncNow,
   onOpenActivity,
+  onOpenBusinessFlow,
 }: AppHeaderProps) {
   const hasActiveRepo = Boolean(activeRepo);
   return (
@@ -101,6 +103,24 @@ export function AppHeader({
                   自动派发
                 </span>
               </Label>
+            )}
+
+            {onOpenBusinessFlow && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7"
+                    onClick={onOpenBusinessFlow}
+                    aria-label="业务地图"
+                  >
+                    <GitBranch className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>业务地图</TooltipContent>
+              </Tooltip>
             )}
 
             <Tooltip>

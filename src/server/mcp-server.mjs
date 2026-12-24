@@ -16,6 +16,7 @@ import {
   resolveConversationRepo,
   setConversationRepoBinding,
 } from '../shared/operations.mjs';
+import { registerBusinessFlowActions } from './actions/business-flows.mjs';
 import { registerChannelActions } from './actions/channel.mjs';
 import { registerGithubAccountActions } from './actions/github-accounts.mjs';
 import { cancelAllActiveHandshakeWaits } from './actions/handshake-wait.mjs';
@@ -372,6 +373,7 @@ registerRoleActions(registerUiAction, actionContext);
 registerSidecarActions(registerUiAction, actionContext);
 registerChannelActions(registerUiAction, actionContext);
 registerGithubAccountActions(registerUiAction, actionContext);
+registerBusinessFlowActions(registerUiAction, actionContext);
 
 server.registerTool(
   'ui_get_state',
