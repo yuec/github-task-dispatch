@@ -33,12 +33,9 @@ import {
   upsertRepoSyncState,
 } from './db/layer1-repos.mjs';
 import {
-  PANE_CLAIM_TTL_MS,
   acquireOccupancy,
   claimDispatchEvent,
-  claimPendingPaneDispatch,
   clearUnreadForItem,
-  countActiveLeaseWatchdogRetries,
   countActiveOccupancyForMember,
   countActiveOccupancyForSubscription,
   countPendingPaneDispatches,
@@ -46,79 +43,96 @@ import {
   getDispatchByEventKey,
   getLabelEpoch,
   getLastDispatchedAtForSubscription,
+  getLastSentDispatchAtForMember,
   getSubscriptionItem,
-  hasActiveLeaseWatchdogEscalation,
-  hasLeaseWatchdogHandled,
   hasProcessedDispatchForPrefix,
   listActiveOccupancy,
   listDispatchLogs,
   listEphemeralDispatchSessions,
+  listLabelEpochSubscriptions,
   listLabelEpochsForItem,
-  listLeaseWatchdogLogs,
   listPendingDeliveries,
-  listPendingPaneDispatches,
   listPendingRetries,
   listQueuedBusyDispatches,
   reapExpiredOccupancy,
-  reclaimStalePaneDispatchClaims,
-  recordLeaseWatchdog,
   releaseClaimedDispatches,
   releaseOccupancy,
   setLabelEpoch,
   settleDelivery,
-  settlePendingPaneDispatch,
-  supersedeLeaseWatchdog,
   updateDispatchStatus,
   upsertSubscriptionItem,
 } from './db/layer2-subscriptions.mjs';
 import {
-  advanceTaskChannelDecisionBaseline,
-  claimChannelInboxItems,
-  claimEscalationPush,
+  PANE_CLAIM_TTL_MS,
+  claimPendingPaneDispatch,
+  listPendingPaneDispatches,
+  reclaimStalePaneDispatchClaims,
+  settlePendingPaneDispatch,
+} from './db/pane-dispatch.mjs';
+import {
+  countActiveLeaseWatchdogRetries,
+  hasActiveLeaseWatchdogEscalation,
+  hasLeaseWatchdogHandled,
+  listLeaseWatchdogLogs,
+  recordLeaseWatchdog,
+  supersedeLeaseWatchdog,
+} from './db/lease-watchdog.mjs';
+import {
   clearChannelCursorError,
-  clearTaskChannelThreadProgress,
   countTrailingAutomatedMessages,
   deleteChannelUsers,
-  dismissChannelInboxForSubscription,
-  dismissChannelInboxItem,
-  enqueueChannelInbox,
   findChannelAttachment,
   getChannelCursor,
-  getChannelInboxByEventKey,
-  getChannelInboxById,
   getChannelMessage,
   getChannelThreadLatestMap,
   getChannelThreadReplyCounts,
   getChannelUser,
-  getEscalationPushByKey,
+  listChannelCursors,
+  listChannelMessagePage,
+  listChannelMessages,
+  listChannelUsers,
+  resetChannelCursor,
+  upsertChannelCursor,
+  upsertChannelMessages,
+  upsertChannelUsers,
+} from './db/channels.mjs';
+import {
+  claimChannelInboxItems,
+  dismissChannelInboxForSubscription,
+  dismissChannelInboxItem,
+  enqueueChannelInbox,
+  getChannelInboxByEventKey,
+  getChannelInboxById,
+  listChannelInboxItems,
+  listDueChannelInbox,
+  markChannelAckReacted,
+  reclaimStaleChannelInboxClaims,
+  releaseChannelInboxClaims,
+  resetChannelInboxForRetry,
+  touchChannelInboxClaim,
+  updateChannelInboxStatus,
+} from './db/channel-inbox.mjs';
+import {
+  advanceTaskChannelDecisionBaseline,
+  clearTaskChannelThreadProgress,
+  deleteTaskChannelThread,
   getLatestExplicitDecisionAtForThread,
   getLatestHumanReplyAtForThread,
   getTaskByChannelThread,
   getTaskChannelThread,
   hasControlBotParticipatedInThread,
-  listChannelCursors,
-  listChannelInboxItems,
-  listChannelMessagePage,
-  listChannelMessages,
-  listChannelUsers,
-  listDueChannelInbox,
-  listEscalationPushes,
   listTaskChannelThreads,
   listTasksAnchoredToThread,
-  markChannelAckReacted,
-  reclaimStaleChannelInboxClaims,
-  releaseChannelInboxClaims,
-  resetChannelCursor,
-  resetChannelInboxForRetry,
-  touchChannelInboxClaim,
-  updateChannelInboxStatus,
-  updateEscalationPushStatus,
   updateTaskChannelThreadProgress,
-  upsertChannelCursor,
-  upsertChannelMessages,
-  upsertChannelUsers,
   upsertTaskChannelThread,
-} from './db/channels.mjs';
+} from './db/task-threads.mjs';
+import {
+  claimEscalationPush,
+  getEscalationPushByKey,
+  listEscalationPushes,
+  updateEscalationPushStatus,
+} from './db/escalations.mjs';
+import { deleteRepoData, deleteSubscriptionData } from './db/purge.mjs';
 
 export {
   LATEST_SCHEMA_VERSION,
@@ -263,6 +277,10 @@ export class DispatchDb {
     return listLabelEpochsForItem(this.conn, repo, number, opts);
   }
 
+  listLabelEpochSubscriptions(repo, number) {
+    return listLabelEpochSubscriptions(this.conn, repo, number);
+  }
+
   // ---------- Worker Occupancy ----------
   reapExpiredOccupancy(nowMs = Date.now()) {
     return reapExpiredOccupancy(this.conn, nowMs);
@@ -355,6 +373,10 @@ export class DispatchDb {
     return getLastDispatchedAtForSubscription(this.conn, subscriptionId, repo, number);
   }
 
+  getLastSentDispatchAtForMember({ subscriptionId, conversationId = '', unit = '' } = {}) {
+    return getLastSentDispatchAtForMember(this.conn, { subscriptionId, conversationId, unit });
+  }
+
   listPendingRetries(nowMs = Date.now(), limit = 20) {
     return listPendingRetries(this.conn, nowMs, limit);
   }
@@ -399,102 +421,15 @@ export class DispatchDb {
   /**
    * Purge all cached Layer 1 & Layer 2 records for a removed repository.
    */
-  deleteRepoData(repo, { subscriptionIds = [] } = {}) {
-    const slug = String(repo || '').trim();
-    if (!slug) {
-      return { deletedItems: 0, deletedEvents: 0, deletedLogs: 0, deletedOccupancies: 0 };
-    }
-    this.conn.exec('BEGIN IMMEDIATE');
-    try {
-      const linkedSubsRows = this.conn
-        .prepare('SELECT DISTINCT subscription_id FROM subscription_items WHERE repo = ?')
-        .all(slug);
-      const subIds = Array.from(
-        new Set([
-          ...linkedSubsRows.map((r) => r.subscription_id).filter(Boolean),
-          ...(Array.isArray(subscriptionIds) ? subscriptionIds.filter(Boolean) : []),
-        ])
-      );
-
-      this.conn.prepare('DELETE FROM repos_sync_state WHERE repo = ?').run(slug);
-      const itemsRes = this.conn.prepare('DELETE FROM repo_items WHERE repo = ?').run(slug);
-      const eventsRes = this.conn.prepare('DELETE FROM repo_events WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM issue_dependencies WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM github_project_mirrors WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM subscription_items WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
-      const occRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
-      const logsRes = this.conn.prepare('DELETE FROM dispatch_log WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM task_channel_threads WHERE repo = ?').run(slug);
-      this.conn.prepare('DELETE FROM channel_escalation_log WHERE repo = ?').run(slug);
-      for (const sid of subIds) {
-        this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(sid);
-        this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(sid);
-        this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(sid);
-      }
-      this.conn.exec('COMMIT');
-
-      const owners = this.getKv('active_pane_owners', null);
-      if (owners && typeof owners === 'object') {
-        let changed = false;
-        const cleaned = {};
-        for (const [k, v] of Object.entries(owners)) {
-          if (v && v.repo === slug) {
-            changed = true;
-            continue;
-          }
-          cleaned[k] = v;
-        }
-        if (changed) {
-          this.setKv('active_pane_owners', cleaned);
-        }
-      }
-
-      return {
-        deletedItems: Number(itemsRes?.changes || 0),
-        deletedEvents: Number(eventsRes?.changes || 0),
-        deletedLogs: Number(logsRes?.changes || 0),
-        deletedOccupancies: Number(occRes?.changes || 0),
-      };
-    } catch (err) {
-      this.conn.exec('ROLLBACK');
-      throw err;
-    }
+  deleteRepoData(repo, { subscriptionIds = [], nowMs = Date.now() } = {}) {
+    return deleteRepoData(this.conn, repo, { subscriptionIds, nowMs });
   }
 
   /**
    * Purge subscription-scoped caches when a subscription is deleted.
    */
   deleteSubscriptionData(subscriptionId) {
-    const subId = String(subscriptionId || '').trim();
-    if (!subId) return 0;
-    this.conn.exec('BEGIN IMMEDIATE');
-    try {
-      const sRes = this.conn.prepare('DELETE FROM subscription_items WHERE subscription_id = ?').run(subId);
-      const eRes = this.conn.prepare('DELETE FROM label_epochs WHERE subscription_id = ?').run(subId);
-      const oRes = this.conn.prepare('DELETE FROM worker_occupancy WHERE subscription_id = ?').run(subId);
-      const dRes = this.conn.prepare('DELETE FROM dispatch_log WHERE subscription_id = ?').run(subId);
-      const cRes = this.conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(subId);
-      const mRes = this.conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(subId);
-      const iRes = this.conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(subId);
-      const tRes = this.conn.prepare('DELETE FROM task_channel_threads WHERE subscription_id = ?').run(subId);
-      const escRes = this.conn.prepare('DELETE FROM channel_escalation_log WHERE subscription_id = ?').run(subId);
-      this.conn.exec('COMMIT');
-      return (
-        Number(sRes?.changes || 0) +
-        Number(eRes?.changes || 0) +
-        Number(oRes?.changes || 0) +
-        Number(dRes?.changes || 0) +
-        Number(cRes?.changes || 0) +
-        Number(mRes?.changes || 0) +
-        Number(iRes?.changes || 0) +
-        Number(tRes?.changes || 0) +
-        Number(escRes?.changes || 0)
-      );
-    } catch (err) {
-      this.conn.exec('ROLLBACK');
-      throw err;
-    }
+    return deleteSubscriptionData(this.conn, subscriptionId);
   }
 
   // ---------- External Human Channel State ----------
@@ -638,6 +573,10 @@ export class DispatchDb {
 
   clearTaskChannelThreadProgress(opts = {}, nowMs = Date.now()) {
     return clearTaskChannelThreadProgress(this.conn, opts, nowMs);
+  }
+
+  deleteTaskChannelThread(opts = {}) {
+    return deleteTaskChannelThread(this.conn, opts);
   }
 
   getTaskChannelThread(opts = {}) {

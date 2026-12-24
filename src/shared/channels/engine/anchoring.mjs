@@ -10,14 +10,6 @@ export function deleteTaskChannelThreadRow(db, { repo, number, subscriptionId })
   if (!db) return;
   if (typeof db.deleteTaskChannelThread === 'function') {
     db.deleteTaskChannelThread({ repo, number, subscriptionId });
-    return;
-  }
-  try {
-    db.conn
-      ?.prepare('DELETE FROM task_channel_threads WHERE repo = ? AND number = ? AND subscription_id = ?')
-      .run(String(repo || '').trim(), Number(number), String(subscriptionId || '').trim());
-  } catch {
-    // ignore cleanup error
   }
 }
 

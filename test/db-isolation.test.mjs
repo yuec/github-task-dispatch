@@ -235,8 +235,19 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'coordination.mjs',
     'layer1-repos.mjs',
     'layer2-subscriptions.mjs',
+    'pane-dispatch.mjs',
+    'lease-watchdog.mjs',
     'channels.mjs',
+    'channel-inbox.mjs',
+    'task-threads.mjs',
+    'escalations.mjs',
+    'purge.mjs',
   ];
+  const actualFiles = fs
+    .readdirSync(dbDir)
+    .filter((f) => f.endsWith('.mjs'))
+    .sort();
+  assert.deepEqual(actualFiles, [...expectedFiles].sort());
   const graph = new Map();
   for (const file of expectedFiles) {
     const content = fs.readFileSync(path.join(dbDir, file), 'utf8');

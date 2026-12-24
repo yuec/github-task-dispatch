@@ -1,212 +1,5 @@
 import { parseJsonSafe } from './coordination.mjs';
 
-export const PANE_CLAIM_TTL_MS = 60_000;
-
-// ---------- Pull-only Pane Dispatch ----------
-export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), { repo = '' } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const where = [
-    "status = 'pane_claimed'",
-    'updated_at <= ?',
-  ];
-  const params = [Number(nowMs) - PANE_CLAIM_TTL_MS];
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
-  }
-  const result = conn
-    .prepare(
-      `UPDATE dispatch_log
-       SET status = 'pending_pane',
-           target_conversation_id = '',
-           delivery_id = '',
-           detail = 'pane_claim_expired',
-           updated_at = ?
-       WHERE ${where.join(' AND ')}`
-    )
-    .run(Number(nowMs), ...params);
-  return Number(result?.changes || 0);
-}
-
-export function listPendingPaneDispatches(conn, { repo = '', limit = 20, nowMs = Date.now() } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const max = Math.max(1, Math.min(100, Number(limit) || 20));
-  const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
-  const where = [
-    "(status = 'pending_pane' OR (status = 'pane_claimed' AND updated_at <= ?))",
-  ];
-  const params = [staleBefore];
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
-  }
-  params.push(max);
-  return conn
-    .prepare(
-      `SELECT * FROM dispatch_log
-       WHERE ${where.join(' AND ')}
-       ORDER BY created_at ASC, id ASC
-       LIMIT ?`
-    )
-    .all(...params)
-    .map((row) => ({
-      ...row,
-      fallback_attempts: parseJsonSafe(row.fallback_attempts_json, []),
-    }));
-}
-
-export function claimPendingPaneDispatch(
-  conn,
-  {
-    repo = '',
-    conversationId = '',
-    paneId = '',
-    nowMs = Date.now(),
-  } = {}
-) {
-  const cleanRepo = String(repo || '').trim();
-  const cleanConversationId = String(conversationId || '').trim();
-  const cleanPaneId = String(paneId || '').trim() || `conversation:${cleanConversationId}`;
-  if (!cleanRepo || !cleanConversationId) return null;
-
-  const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
-  conn.exec('BEGIN IMMEDIATE');
-  try {
-    conn
-      .prepare(
-        `UPDATE dispatch_log
-         SET status = 'pending_pane',
-             target_conversation_id = '',
-             delivery_id = '',
-             detail = 'pane_claim_expired',
-             updated_at = ?
-         WHERE status = 'pane_claimed' AND updated_at <= ? AND repo = ?`
-      )
-      .run(Number(nowMs), staleBefore, cleanRepo);
-
-    const row = conn
-      .prepare(
-        `SELECT * FROM dispatch_log
-         WHERE status = 'pending_pane' AND repo = ?
-         ORDER BY created_at ASC, id ASC
-         LIMIT 1`
-      )
-      .get(cleanRepo);
-    if (!row) {
-      conn.exec('COMMIT');
-      return null;
-    }
-
-    const deliveryId = `pane-${row.id}-${Number(nowMs)}`;
-    conn
-      .prepare(
-        `UPDATE dispatch_log
-         SET status = 'pane_claimed',
-             target_conversation_id = ?,
-             delivery_id = ?,
-             detail = ?,
-             updated_at = ?
-         WHERE id = ? AND status = 'pending_pane'`
-      )
-      .run(
-        cleanConversationId,
-        deliveryId,
-        `pane_claimed:${cleanPaneId}`,
-        Number(nowMs),
-        Number(row.id)
-      );
-    conn.exec('COMMIT');
-    return {
-      ...row,
-      status: 'pane_claimed',
-      target_conversation_id: cleanConversationId,
-      delivery_id: deliveryId,
-      detail: `pane_claimed:${cleanPaneId}`,
-      updated_at: Number(nowMs),
-      fallback_attempts: parseJsonSafe(row.fallback_attempts_json, []),
-    };
-  } catch (err) {
-    conn.exec('ROLLBACK');
-    throw err;
-  }
-}
-
-export function settlePendingPaneDispatch(
-  conn,
-  {
-    eventKey = '',
-    conversationId = '',
-    success = false,
-    detail = '',
-    nowMs = Date.now(),
-  } = {}
-) {
-  const cleanEventKey = String(eventKey || '').trim();
-  const cleanConversationId = String(conversationId || '').trim();
-  if (!cleanEventKey) return null;
-
-  conn.exec('BEGIN IMMEDIATE');
-  try {
-    const row = conn
-      .prepare(
-        `SELECT * FROM dispatch_log
-         WHERE event_key = ? AND status = 'pane_claimed'
-         LIMIT 1`
-      )
-      .get(cleanEventKey);
-    if (!row) {
-      conn.exec('COMMIT');
-      return null;
-    }
-    if (
-      cleanConversationId &&
-      String(row.target_conversation_id || '').trim() !== cleanConversationId
-    ) {
-      conn.exec('COMMIT');
-      return null;
-    }
-
-    const nextStatus = success ? 'sent' : 'pending_pane';
-    const nextDetail =
-      String(detail || '').trim() || (success ? 'Injected into active pane' : 'Pane injection failed');
-    conn
-      .prepare(
-        `UPDATE dispatch_log
-         SET status = ?,
-             target_conversation_id = ?,
-             delivery_id = ?,
-             detail = ?,
-             retry_count = ?,
-             next_retry_at = 0,
-             updated_at = ?
-         WHERE event_key = ? AND status = 'pane_claimed'`
-      )
-      .run(
-        nextStatus,
-        success ? String(row.target_conversation_id || '') : '',
-        success ? String(row.delivery_id || '') : '',
-        nextDetail,
-        success ? Number(row.retry_count || 0) : Number(row.retry_count || 0) + 1,
-        Number(nowMs),
-        cleanEventKey
-      );
-    conn.exec('COMMIT');
-    return {
-      ...row,
-      status: nextStatus,
-      target_conversation_id: success ? String(row.target_conversation_id || '') : '',
-      delivery_id: success ? String(row.delivery_id || '') : '',
-      detail: nextDetail,
-      retry_count: success ? Number(row.retry_count || 0) : Number(row.retry_count || 0) + 1,
-      next_retry_at: 0,
-      updated_at: Number(nowMs),
-    };
-  } catch (err) {
-    conn.exec('ROLLBACK');
-    throw err;
-  }
-}
-
 // ---------- Subscription-Isolated State ----------
 export function getSubscriptionItem(conn, subscriptionId, repo, number) {
   const row = conn
@@ -373,6 +166,17 @@ export function listLabelEpochsForItem(
        ORDER BY last_transition_at DESC, epoch DESC`
     )
     .all(...params);
+}
+
+export function listLabelEpochSubscriptions(conn, repo, number) {
+  const cleanRepo = String(repo || '').trim();
+  const num = Number(number);
+  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return [];
+  return conn
+    .prepare('SELECT DISTINCT subscription_id FROM label_epochs WHERE repo = ? AND number = ?')
+    .all(cleanRepo, num)
+    .map((r) => String(r?.subscription_id || '').trim())
+    .filter(Boolean);
 }
 
 // ---------- Worker Occupancy ----------
@@ -688,6 +492,34 @@ export function getLastDispatchedAtForSubscription(conn, subscriptionId, repo, n
   return Number(row?.last_at || 0);
 }
 
+export function getLastSentDispatchAtForMember(
+  conn,
+  { subscriptionId, conversationId = '', unit = '' } = {}
+) {
+  const cleanSub = String(subscriptionId || '').trim();
+  const cleanConv = String(conversationId || '').trim();
+  const unitName = String(unit || '').trim();
+  if (!cleanSub) return 0;
+  const row = cleanConv
+    ? conn
+        .prepare(
+          `SELECT MAX(updated_at) AS last_at
+           FROM dispatch_log
+           WHERE subscription_id = ?
+             AND (target_conversation_id = ? OR (? != '' AND LOWER(unit) = LOWER(?)))
+             AND status = 'sent'`
+        )
+        .get(cleanSub, cleanConv, unitName, unitName)
+    : conn
+        .prepare(
+          `SELECT MAX(updated_at) AS last_at
+           FROM dispatch_log
+           WHERE subscription_id = ? AND ? != '' AND LOWER(unit) = LOWER(?) AND status = 'sent'`
+        )
+        .get(cleanSub, unitName, unitName);
+  return Number(row?.last_at || 0);
+}
+
 export function listPendingRetries(conn, nowMs = Date.now(), limit = 20) {
   return conn
     .prepare(
@@ -761,13 +593,17 @@ export function listQueuedBusyDispatches(conn, subscriptionId = '', limit = 50) 
 }
 
 export function hasProcessedDispatchForPrefix(conn, baseEventKey) {
+  const key = String(baseEventKey || '');
+  if (!key) return false;
   const row = conn
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM dispatch_log
-       WHERE (event_key = ? OR event_key LIKE ?) AND status != 'queued_busy'`
+      `SELECT 1 AS found FROM dispatch_log
+       WHERE (event_key = ? OR substr(event_key, 1, length(?) + 1) = ? || ':')
+         AND status != 'queued_busy'
+       LIMIT 1`
     )
-    .get(baseEventKey, `${baseEventKey}:%`);
-  return Number(row?.cnt || 0) > 0;
+    .get(key, key, key);
+  return Boolean(row?.found);
 }
 
 export function countPendingPaneDispatches(conn) {
@@ -863,162 +699,4 @@ export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } =
     if (out.length >= max) break;
   }
   return out;
-}
-
-// ---------- Lease Watchdog Log ----------
-export function hasLeaseWatchdogHandled(conn, dedupKey) {
-  const cleanKey = String(dedupKey || '').trim();
-  if (!cleanKey) return false;
-  const row = conn
-    .prepare('SELECT 1 AS found FROM lease_watchdog_log WHERE dedup_key = ?')
-    .get(cleanKey);
-  return Boolean(row?.found);
-}
-
-export function countActiveLeaseWatchdogRetries(conn, { repo, number, subscriptionId, slot = 'default' } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const num = Number(number);
-  const cleanSub = String(subscriptionId || '').trim();
-  const cleanSlot = String(slot || 'default').trim() || 'default';
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return 0;
-  const row = conn
-    .prepare(
-      `SELECT COUNT(*) AS cnt FROM lease_watchdog_log
-       WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
-         AND action = 'retry' AND superseded = 0`
-    )
-    .get(cleanRepo, num, cleanSub, cleanSlot);
-  return Number(row?.cnt || 0);
-}
-
-export function hasActiveLeaseWatchdogEscalation(conn, { repo, number, subscriptionId, slot = 'default' } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const num = Number(number);
-  const cleanSub = String(subscriptionId || '').trim();
-  const cleanSlot = String(slot || 'default').trim() || 'default';
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return false;
-  const row = conn
-    .prepare(
-      `SELECT 1 AS found FROM lease_watchdog_log
-       WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
-         AND action = 'escalated' AND superseded = 0
-       LIMIT 1`
-    )
-    .get(cleanRepo, num, cleanSub, cleanSlot);
-  return Boolean(row?.found);
-}
-
-export function recordLeaseWatchdog(
-  conn,
-  {
-    dedupKey,
-    repo,
-    number,
-    subscriptionId,
-    unit = '',
-    slot = 'default',
-    nonce = '',
-    reason = 'lease_expired',
-    action = 'retry',
-    retryAttempt = 0,
-    conversationId = '',
-    detail = '',
-  } = {},
-  nowMs = Date.now()
-) {
-  const cleanKey = String(dedupKey || '').trim();
-  const cleanRepo = String(repo || '').trim();
-  const num = Number(number);
-  const cleanSub = String(subscriptionId || '').trim();
-  if (!cleanKey || !cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
-    return false;
-  }
-  const ts = Number(nowMs) || Date.now();
-  conn.exec('BEGIN IMMEDIATE');
-  try {
-    const existing = conn
-      .prepare('SELECT dedup_key FROM lease_watchdog_log WHERE dedup_key = ?')
-      .get(cleanKey);
-    if (existing) {
-      conn.exec('COMMIT');
-      return false;
-    }
-    conn
-      .prepare(
-        `INSERT INTO lease_watchdog_log (
-           dedup_key, repo, number, subscription_id, unit, slot, nonce,
-           reason, action, retry_attempt, conversation_id, detail, superseded, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-      )
-      .run(
-        cleanKey,
-        cleanRepo,
-        num,
-        cleanSub,
-        String(unit || '').trim(),
-        String(slot || 'default').trim() || 'default',
-        String(nonce || '').trim(),
-        String(reason || 'lease_expired').trim(),
-        String(action || 'retry').trim(),
-        Number(retryAttempt || 0),
-        String(conversationId || '').trim(),
-        String(detail || '').trim(),
-        ts,
-        ts
-      );
-    conn.exec('COMMIT');
-    return true;
-  } catch (err) {
-    try {
-      conn.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
-  }
-}
-
-export function supersedeLeaseWatchdog(conn, { repo, number, subscriptionId = '', slot = '' } = {}, nowMs = Date.now()) {
-  const cleanRepo = String(repo || '').trim();
-  const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return 0;
-  const where = ['repo = ?', 'number = ?', 'superseded = 0'];
-  const params = [Number(nowMs) || Date.now(), cleanRepo, num];
-  if (subscriptionId) {
-    where.push('subscription_id = ?');
-    params.push(String(subscriptionId).trim());
-  }
-  if (slot) {
-    where.push('slot = ?');
-    params.push(String(slot).trim());
-  }
-  const res = conn
-    .prepare(`UPDATE lease_watchdog_log SET superseded = 1, updated_at = ? WHERE ${where.join(' AND ')}`)
-    .run(...params);
-  return Number(res?.changes || 0);
-}
-
-export function listLeaseWatchdogLogs(conn, { repo = '', number = null, subscriptionId = '', limit = 50 } = {}) {
-  const where = [];
-  const params = [];
-  if (repo) {
-    where.push('repo = ?');
-    params.push(String(repo).trim());
-  }
-  if (number !== null && number !== undefined) {
-    where.push('number = ?');
-    params.push(Number(number));
-  }
-  if (subscriptionId) {
-    where.push('subscription_id = ?');
-    params.push(String(subscriptionId).trim());
-  }
-  const maxLimit = Math.max(1, Math.min(500, Number(limit) || 50));
-  params.push(maxLimit);
-  return conn
-    .prepare(
-      `SELECT * FROM lease_watchdog_log ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-       ORDER BY updated_at DESC, created_at DESC LIMIT ?`
-    )
-    .all(...params);
 }

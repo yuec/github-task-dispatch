@@ -97,13 +97,7 @@ export function readSchemaVersion(db) {
       return 0;
     }
   }
-  try {
-    const row = db.conn?.prepare?.('PRAGMA user_version')?.get?.();
-    const version = Number(row?.user_version ?? 0);
-    return Number.isInteger(version) && version >= 0 ? version : 0;
-  } catch {
-    return 0;
-  }
+  return 0;
 }
 
 export function readUnconfirmedDeliveries(db, repo = '') {
@@ -117,15 +111,7 @@ export function readUnconfirmedDeliveries(db, repo = '') {
       return 0;
     }
   }
-  try {
-    const row = cleanRepo
-      ? db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND repo = ?`)?.get?.(cleanRepo)
-      : db.conn?.prepare?.(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed'`)?.get?.();
-    const count = Number(row?.cnt ?? 0);
-    return Number.isFinite(count) && count >= 0 ? count : 0;
-  } catch {
-    return 0;
-  }
+  return 0;
 }
 
 function resolveStatusDataDir(db, explicitDataDir = '') {
