@@ -13,6 +13,7 @@ import {
   evaluateFlowReceipts,
   parseCommitIssueRefs,
   parseFlowImpacts,
+  renderBusinessFlowMarkdown,
   renderBusinessFlowMermaid,
   validateBusinessFlow,
   validateFlowReceipt,
@@ -437,6 +438,49 @@ test('AC-3: diffBusinessFlow, parseFlowImpacts, and detectFlowImpactConflicts op
   assert.equal(conflictReport.conflicts[0].targetId, 'risk_check');
   assert.deepEqual(conflictReport.conflicts[0].sources, ['issue#10', 'pr#12']);
   assert.equal(conflictReport.byFlow.checkout.nodes.submit_cart, undefined);
+
+  // parseFlowImpacts: must ignore Flow-Impact headings/directives inside unrelated fenced code blocks
+  const fencedExampleMd = [
+    '## Example',
+    '```markdown',
+    '## Flow-Impact',
+    '- flow: checkout | node: risk_check | change: remove | note: fake example',
+    'Flow-Impact: flow=checkout node=submit_cart change=modify note=ignored',
+    '```',
+    '',
+    '~~~markdown',
+    '## Flow-Impact',
+    '- flow: checkout | node: await_capture | change: remove | note: tilde example',
+    '~~~',
+    '',
+    '````markdown',
+    '## Flow-Impact',
+    '```json',
+    '{"flow":"checkout","node":"risk_check","change":"remove"}',
+    '```',
+    '````',
+  ].join('\n');
+  assert.deepEqual(parseFlowImpacts(fencedExampleMd), []);
+
+  // Real Flow-Impact after an example fence is still parsed
+  const afterFenceMd = `${fencedExampleMd}\n\n## Flow-Impact\n- flow: checkout | node: submit_cart | change: add | note: real change\n`;
+  assert.deepEqual(
+    parseFlowImpacts(afterFenceMd).map((p) => `${p.flow}:${p.targetId}:${p.change}`),
+    ['checkout:submit_cart:add']
+  );
+
+  // Invalid JSON inside explicit ## Flow-Impact fails closed by default, or collects structured error when strict=false
+  const badImpactJsonMd = [
+    '## Flow-Impact',
+    '```json',
+    '{ bad json }',
+    '```',
+  ].join('\n');
+  assert.throws(() => parseFlowImpacts(badImpactJsonMd), /Invalid Flow-Impact JSON block/i);
+  const collectedErrors = [];
+  assert.deepEqual(parseFlowImpacts(badImpactJsonMd, { strict: false, errors: collectedErrors }), []);
+  assert.equal(collectedErrors.length, 1);
+  assert.equal(collectedErrors[0].code, 'invalid_flow_impact_json');
 });
 
 test('AC-4: Mermaid 4-color highlight rendering and flow init/render/validate CLI round-trip', async () => {
@@ -547,6 +591,50 @@ test('AC-4: Mermaid 4-color highlight rendering and flow init/render/validate CL
     const mdText = fs.readFileSync(mdPath, 'utf8');
     assert.equal(mdText.includes(MIDDLE_DOT), false);
     assert.ok(mdText.includes('```mermaid'));
+
+    // HTML entity escaping preserves comparison operators like < and > without raw tags or U+00B7
+    const exprFlow = makeSampleFlow({
+      nodes: checkoutFlow.nodes.map((n) =>
+        n.id === 'risk_check' ? { ...n, label: 'Check <tag> & score >= 80' } : n
+      ),
+    });
+    const exprMermaid = renderBusinessFlowMermaid(exprFlow);
+    assert.equal(exprMermaid.includes(MIDDLE_DOT), false);
+    assert.ok(exprMermaid.includes('score &lt; 80'), 'edge condition must preserve < as &lt;');
+    assert.ok(exprMermaid.includes('Check &lt;tag&gt; &amp; score &gt;= 80'));
+    assert.equal(exprMermaid.includes('<tag>'), false);
+    assert.ok(exprMermaid.includes('<br/>'), 'Mermaid node line breaks must remain <br/>');
+    const exprMd = renderBusinessFlowMarkdown(exprFlow);
+    assert.ok(exprMd.includes('Check &lt;tag&gt; &amp; score &gt;= 80'));
+    assert.equal(exprMd.includes('<tag>'), false);
+
+    // CLI flow render --impacts-md validates Flow-Impact JSON blocks fail-closed
+    const validImpactsMd = path.join(dir, 'impacts-valid.md');
+    fs.writeFileSync(validImpactsMd, '## Flow-Impact\n- flow: checkout | node: risk_check | change: modify | note: ok\n');
+    const mdRenderRes = await runCli(
+      ['flow', 'render', '--flow', 'checkout', '--local-path', dir, '--impacts-md', validImpactsMd],
+      { cwd: dir, env: cliEnv, configPath: cfgPath }
+    );
+    assert.equal(mdRenderRes.ok, true);
+    assert.ok(mdRenderRes.data.mermaid.includes('class risk_check bfModify'));
+
+    const invalidImpactsMd = path.join(dir, 'impacts-bad.md');
+    fs.writeFileSync(invalidImpactsMd, '## Flow-Impact\n```flow-impact\n{ bad json }\n```\n');
+    await assert.rejects(
+      () => runCli(['flow', 'render', '--flow', 'checkout', '--local-path', dir, '--impacts-md', invalidImpactsMd], { cwd: dir, env: cliEnv, configPath: cfgPath }),
+      /Invalid Flow-Impact JSON block/i
+    );
+
+    // Real git execution failure in readGitHeadSha must throw rather than silently returning ''
+    await assert.rejects(
+      () =>
+        runCli(['flow', 'validate', '--flow', 'checkout', '--local-path', dir], {
+          cwd: dir,
+          env: { ...cliEnv, GITHUB_TASK_DISPATCH_GIT_BIN: '/nonexistent/git-bin' },
+          configPath: cfgPath,
+        }),
+      /Failed to resolve git HEAD/i
+    );
 
     // Also verify real bin/dispatch.mjs exits non-zero on invalid flow
     fs.writeFileSync(path.join(dir, 'docs', 'flows', 'broken.json'), JSON.stringify({ version: 1, id: 'wrong' }));
@@ -678,6 +766,123 @@ test('AC-5: parseCommitIssueRefs and flow history derive reverse-chronological d
     } finally {
       fs.rmSync(nonGitDir, { recursive: true, force: true });
     }
+
+    // Strict positive-integer validation for limit (both JS API and CLI)
+    for (const badLimit of [0, -1, 1.5, 'abc', '', null]) {
+      assert.throws(
+        () => buildFlowHistory({ localPath: upstreamDir, flowId: 'checkout', limit: badLimit }),
+        /Invalid history limit/i
+      );
+    }
+    await assert.rejects(
+      () => runCli(['flow', 'history', 'checkout', '--local-path', upstreamDir, '--limit', '0'], { cwd: upstreamDir, env: cliEnv, configPath: cfgPath }),
+      /Invalid history limit/i
+    );
+    await assert.rejects(
+      () => runCli(['flow', 'history', 'checkout', '--local-path', upstreamDir, '--limit', '1.5'], { cwd: upstreamDir, env: cliEnv, configPath: cfgPath }),
+      /Invalid history limit/i
+    );
+    await assert.rejects(
+      () => runCli(['flow', 'history', 'checkout', '--local-path', upstreamDir, '--limit'], { cwd: upstreamDir, env: cliEnv, configPath: cfgPath }),
+      /Missing value for --limit/i
+    );
+    await assert.rejects(
+      () => runCli(['flow', 'history', 'checkout', '--local-path', upstreamDir, '--limit', ''], { cwd: upstreamDir, env: cliEnv, configPath: cfgPath }),
+      /Invalid number for --limit/i
+    );
+
+    // Shallow-check error handling: old git unrecognized option warns cleanly, real git error throws
+    const shallowMockRes = buildFlowHistory({
+      localPath: upstreamDir,
+      flowId: 'checkout',
+      execFileSyncFn: (bin, args, opts) => {
+        if (args.includes('--is-shallow-repository')) {
+          const err = new Error('usage: git rev-parse');
+          err.stderr = 'fatal: unrecognized argument: --is-shallow-repository';
+          throw err;
+        }
+        return execFileSync(bin, args, opts);
+      },
+    });
+    assert.equal(shallowMockRes.isShallow, false);
+    assert.ok(shallowMockRes.shallowCheckWarning.includes('unrecognized argument'));
+
+    assert.throws(
+      () =>
+        buildFlowHistory({
+          localPath: upstreamDir,
+          flowId: 'checkout',
+          execFileSyncFn: (bin, args, opts) => {
+            if (args.includes('--is-shallow-repository')) {
+              const err = new Error('fatal: corrupt git index');
+              err.stderr = 'fatal: corrupt git index';
+              throw err;
+            }
+            return execFileSync(bin, args, opts);
+          },
+        }),
+      /Failed to check shallow repository status/i
+    );
+
+    // Corrupt JSON commit vs real deletion: never fabricate removed/added nodes on parseError
+    const corruptDir = createTempDir('gtd-flow-corrupt-');
+    try {
+      const cgit = initGitRepo(corruptDir);
+      const cFlowPath = path.join(corruptDir, 'docs', 'flows', 'checkout.json');
+      fs.mkdirSync(path.dirname(cFlowPath), { recursive: true });
+
+      const c1 = makeSampleFlow({ status: 'draft', goal: 'Initial goal' });
+      fs.writeFileSync(cFlowPath, `${JSON.stringify(c1, null, 2)}\n`, 'utf8');
+      cgit(['add', 'docs/flows/checkout.json']);
+      cgit(['commit', '-m', 'feat(flows): init (#201)']);
+
+      const c2 = makeSampleFlow({ status: 'confirmed', goal: 'Confirmed goal' });
+      fs.writeFileSync(cFlowPath, `${JSON.stringify(c2, null, 2)}\n`, 'utf8');
+      cgit(['add', 'docs/flows/checkout.json']);
+      cgit(['commit', '-m', 'feat(flows): confirm (#202)']);
+      const confirmSha = cgit(['rev-parse', 'HEAD']);
+
+      // Commit 3: corrupt JSON
+      fs.writeFileSync(cFlowPath, '{ corrupt json !!!\n', 'utf8');
+      cgit(['add', 'docs/flows/checkout.json']);
+      cgit(['commit', '-m', 'chore: oops corrupt json']);
+
+      // Commit 4: fix JSON and only change goal
+      const c4 = makeSampleFlow({ status: 'confirmed', goal: 'Fixed goal' });
+      fs.writeFileSync(cFlowPath, `${JSON.stringify(c4, null, 2)}\n`, 'utf8');
+      cgit(['add', 'docs/flows/checkout.json']);
+      cgit(['commit', '-m', 'fix(flows): fix json (#203)']);
+
+      const corruptHist = buildFlowHistory({ localPath: corruptDir, flowId: 'checkout' });
+      assert.equal(corruptHist.totalEntries, 4);
+      // Commit 4 (fix json) compares against Commit 2 (confirm), not fabricating nodesAdded
+      assert.equal(corruptHist.entries[0].diff.counts.nodesAdded, 0);
+      assert.equal(corruptHist.entries[0].diff.counts.nodesRemoved, 0);
+      assert.deepEqual(corruptHist.entries[0].diff.metaChanges, [
+        { field: 'goal', before: 'Confirmed goal', after: 'Fixed goal' },
+      ]);
+      assert.equal(corruptHist.entries[0].skippedCorruptCommits, 1);
+      assert.equal(corruptHist.entries[0].baselineCommitSha, confirmSha);
+      // Commit 3 (corrupt) has parseError and diff: null (never fabricates nodesRemoved)
+      assert.ok(corruptHist.entries[1].parseError);
+      assert.equal(corruptHist.entries[1].diff, null);
+      assert.equal(corruptHist.entries[1].deleted, undefined);
+
+      // When limit=1 and the immediate predecessor is corrupt, diff is null with baselineMissingReason
+      const limitedCorrupt = buildFlowHistory({ localPath: corruptDir, flowId: 'checkout', limit: 1 });
+      assert.equal(limitedCorrupt.entries[0].diff, null);
+      assert.equal(limitedCorrupt.entries[0].baselineMissingReason, 'prior_commit_parse_error');
+
+      // Commit 5: actual file deletion reports deleted: true and real nodesRemoved
+      cgit(['rm', 'docs/flows/checkout.json']);
+      cgit(['commit', '-m', 'chore(flows): remove checkout flow (#204)']);
+      const delHist = buildFlowHistory({ localPath: corruptDir, flowId: 'checkout' });
+      assert.equal(delHist.entries[0].deleted, true);
+      assert.equal(delHist.entries[0].parseError, undefined);
+      assert.equal(delHist.entries[0].diff.counts.nodesRemoved, 4);
+    } finally {
+      fs.rmSync(corruptDir, { recursive: true, force: true });
+    }
   } finally {
     closeSharedDb();
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
@@ -697,6 +902,7 @@ test('AC-6: static hygiene, file-size bounds, zero U+00B7, and 3-dep boundary ho
   ]);
 
   const filesToCheck = [
+    'src/shared/business-flow-core.mjs',
     'src/shared/business-flows.mjs',
     'src/cli/business-flows.mjs',
     'src/cli/run-cli.mjs',
@@ -708,9 +914,11 @@ test('AC-6: static hygiene, file-size bounds, zero U+00B7, and 3-dep boundary ho
     assert.equal(content.includes(MIDDLE_DOT), false, `${rel} must not contain U+00B7`);
   }
 
+  const coreLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/business-flow-core.mjs'), 'utf8').split('\n').length;
   const sharedLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/business-flows.mjs'), 'utf8').split('\n').length;
   const cliFlowLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/cli/business-flows.mjs'), 'utf8').split('\n').length;
   const runCliLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/cli/run-cli.mjs'), 'utf8').split('\n').length;
+  assert.ok(coreLines <= 800, `src/shared/business-flow-core.mjs line count ${coreLines} exceeds 800`);
   assert.ok(sharedLines <= 800, `src/shared/business-flows.mjs line count ${sharedLines} exceeds 800`);
   assert.ok(cliFlowLines <= 800, `src/cli/business-flows.mjs line count ${cliFlowLines} exceeds 800`);
   assert.ok(runCliLines <= 1533, `src/cli/run-cli.mjs line count ${runCliLines} exceeds 1533`);

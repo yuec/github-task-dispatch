@@ -108,7 +108,7 @@ export const COMMAND_HELP = {
     '  flow init <flow-id> [--title <t>] [--goal <g>] [--status draft|confirmed] [--local-path <dir>] [--repo <owner/repo>] [--force]',
     '  flow validate [--flow <id>] [--local-path <dir>] [--repo <owner/repo>] [--receipt <path>] [--commit <sha>]',
     '  flow diff --flow <id> [--base <ref>] [--head <ref>] [--local-path <dir>] [--repo <owner/repo>]',
-    '  flow render [--flow <id>] [--write-md] [--impacts-json <path>] [--receipt <path>] [--commit <sha>] [--local-path <dir>] [--repo <owner/repo>]',
+    '  flow render [--flow <id>] [--write-md] [--impacts-json <path> | --impacts-md <path>] [--receipt <path>] [--commit <sha>] [--local-path <dir>] [--repo <owner/repo>]',
     '  flow history <flow-id> [--local-path <dir>] [--repo <owner/repo>] [--limit <n>]',
   ].join('\n'),
 };

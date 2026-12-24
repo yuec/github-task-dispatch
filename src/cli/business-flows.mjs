@@ -10,6 +10,7 @@ import {
   createInitialBusinessFlow,
   diffBusinessFlow,
   evaluateFlowReceipts,
+  parseFlowImpacts,
   renderBusinessFlowMarkdown,
   renderBusinessFlowMermaid,
   validateBusinessFlow,
@@ -28,6 +29,9 @@ function getStr(flags, ...keys) {
 function getNum(flags, ...keys) {
   for (const key of keys) {
     if (flags?.[key] !== undefined) {
+      if (typeof flags[key] === 'boolean' || String(flags[key]).trim() === '') {
+        throw new Error(`Invalid number for --${key}: ${flags[key]}`);
+      }
       const n = Number(flags[key]);
       if (!Number.isFinite(n)) {
         throw new Error(`Invalid number for --${key}: ${flags[key]}`);
@@ -111,8 +115,15 @@ function readGitHeadSha(localDir, gitBin, execFileSyncFn = execFileSync) {
       stdio: ['pipe', 'pipe', 'pipe'],
     }).trim();
   } catch (err) {
-    void err;
-    return '';
+    const msg = String(err?.stderr || err?.message || '');
+    if (
+      /not a git repository|does not have any commits yet|ambiguous argument 'HEAD'|unknown revision|bad revision|needed a single revision/i.test(
+        msg
+      )
+    ) {
+      return '';
+    }
+    throw new Error(`Failed to resolve git HEAD at ${localDir}: ${msg || String(err)}`);
   }
 }
 
@@ -399,9 +410,16 @@ function handleFlowRender({ localDir, flags, extraPos, cwd, gitBin }) {
 
   let impacts = null;
   const impactsFlag = getStr(flags, 'impacts-json');
+  const impactsMdFlag = getStr(flags, 'impacts-md');
+  if (impactsFlag !== undefined && impactsMdFlag !== undefined) {
+    throw new Error('Pass either --impacts-json or --impacts-md, not both');
+  }
   if (impactsFlag !== undefined) {
     const impactsPath = resolveExistingInputFile(impactsFlag, cwd, localDir, 'impacts-json');
     impacts = JSON.parse(fs.readFileSync(impactsPath, 'utf8'));
+  } else if (impactsMdFlag !== undefined) {
+    const impactsMdPath = resolveExistingInputFile(impactsMdFlag, cwd, localDir, 'impacts-md');
+    impacts = parseFlowImpacts(fs.readFileSync(impactsMdPath, 'utf8'));
   }
 
   let receipt = null;
