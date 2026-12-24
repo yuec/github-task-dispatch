@@ -172,8 +172,8 @@
 2. **启动与接管矩阵**：
    - **`native-sidecar` 已在线持锁**（如 Antigravity 先打开）：`panel-managed` 宿主（Codex / DeepSeek Harness）启动时检测到存活的 `sidecar.lock`，**不**拉起重复子进程；它们仅可作为 Hub 客户端读写 SQLite 并在 `sidecar.owners/` 登记观察者租约。
    - **`panel-managed` 已在线持锁，无 `native-sidecar`**：多个 `panel-managed` 宿主共享同一个 `managed-child` Sidecar 实例，通过 `sidecar.owners/` 跨宿主计数；仅最后一个存活 owner 释放租约后才优雅停止该 `managed-child`。
-   - **`panel-managed` 运行中，`native-sidecar` 随后启动**：Antigravity 的 `native-sidecar` 宿主机通常配置了 `restart_policy: always`。为消除双进程拉锯，`native-sidecar` 启动发现 `sidecar.lock` 的持有者为 `sidecarControl: 'panel-managed'` 时，写入 `sidecar.handoff` 标记（JSON `{ targetPid, fromHostId, toHostId, createdAt, ttlMs: 15000 }`，权限 `0o600`）并向旧 `managed-child` PID 发送 `SIGTERM`，待旧进程清理退出并释放 `sidecar.lock` 后立即接管成为唯一 Leader；所有 `panel-managed` 监控器发现未过期的 `sidecar.handoff` 或新锁为 `native` 时退居观察者，不再尝试重启 `managed-child`。
-   - **`sidecar.handoff` 清理与 TTL/PID 回收规则**：`native-sidecar` 在成功获取 `sidecar.lock` 后**必须立即原子删除** `sidecar.handoff`；若 `native-sidecar` 接管超时或崩溃导致标记残留，由任意宿主启动探测或 `panel-managed` 监控器执行 TTL + PID 校验回收——当 `nowMs - createdAt > ttlMs` 或 `!isProcessAlive(targetPid)` 且 `sidecar.lock` 不再存在存活 `native-sidecar` 时，自动删除过期 `sidecar.handoff`，彻底避免标记残留导致 `panel-managed` 宿主永久无法再启动 Sidecar。
+   - **`panel-managed` 运行中，`native-sidecar` 随后启动**：Antigravity 的 `native-sidecar` 宿主机通常配置了 `restart_policy: always`。为消除双进程拉锯，`native-sidecar` 启动发现 `sidecar.lock` 的持有者为 `sidecarControl: 'panel-managed'` 时，写入 `sidecar.handoff` 标记（JSON `{ fromPid, toPid, fromHostId, toHostId, createdAt, ttlMs: 15000 }`，权限 `0o600`，其中 `fromPid` 为被请求退出的旧 `managed-child` PID，`toPid` 为发起接管的 `native-sidecar` PID）并向旧 `managed-child`（`fromPid`）发送 `SIGTERM`，待旧进程清理退出并释放 `sidecar.lock` 后立即接管成为唯一 Leader；所有 `panel-managed` 监控器发现未过期的 `sidecar.handoff` 或新锁为 `native` 时退居观察者，不再尝试重启 `managed-child`。
+   - **`sidecar.handoff` 清理与 TTL/PID 回收规则**：`native-sidecar` 在成功获取 `sidecar.lock` 后**必须立即原子删除** `sidecar.handoff`；在 `fromPid` 退出后、`native-sidecar` 尚未完成加锁的切换窗口内，只要 `toPid` 仍存活且未超时，`panel-managed` **必须继续等待，不得提前删除 `sidecar.handoff`**。仅当满足显式加括号条件 `(nowMs - createdAt > ttlMs || !isProcessAlive(toPid)) && !hasLiveNativeSidecarLock`（其中 `hasLiveNativeSidecarLock` 指 `sidecar.lock` 中存在存活的 `native-sidecar` 进程）时，才由任意宿主启动探测或 `panel-managed` 监控器自动回收删除过期/孤儿 `sidecar.handoff`，彻底避免标记残留导致 `panel-managed` 宿主永久无法再启动 Sidecar。
    - **手动暂停最高优先级**：`sidecar.paused`（`sidecarPaused` at [src/shared/hosts/sidecar-launcher.mjs](../src/shared/hosts/sidecar-launcher.mjs#L128-L134)）由所有宿主共同遵守；处于手动暂停时，任何宿主均不得自动拉起或接管 Sidecar。
 
 ### 3.3 一次性显式 `hub migrate`（零双写兼容）
@@ -253,7 +253,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
    - 待配对节点提交自身 `Ed25519` 公钥并用 `pairingToken` 计算 HMAC 证明，经用户在 UI / CLI 确认指纹一致后，双方将其写入本地 Hub DB 的 `trusted_peers` 表（`node_id, pub_key_pem, display_name, cluster_id, paired_at, revoked_at`）。
    - 支持单键撤销（`revoked_at`），撤销后立即拒绝该 `nodeId` 的一切后续报文并触发 `clusterSalt` 轮换（见下）。
 3. **`clusterSalt` 生命周期管理**：
-   - **生成与存储**：由当前手动指定的 `Control` 在首次建群时通过 `crypto.randomBytes(32).toString('hex')` 生成 256-bit 随机 `clusterSalt`，连同递增整数 `saltEpoch`（初始为 `1`）持久化于 `Control` 的 Hub DB `cluster_state` 表（或权限 `0o600` 的 `identity/cluster-salt.json`）。
+   - **生成与存储**：由当前手动指定的 `Control` 在首次建群时通过 `crypto.randomBytes(32).toString('hex')` 生成 256-bit 随机 `clusterSalt`，连同递增整数 `saltEpoch`（初始为 `1`）统一持久化于 `Control` 的 Hub DB `cluster_state` 表作为唯一真相源。
    - **配对分发**：仅当某节点完成一次性配对并写入 `trusted_peers` 后，`Control` 方可通过已完成 `Ed25519` 签名认证（或配对会话密钥加密）的控制通道点对点下发 `{ clusterId, saltEpoch, clusterSalt }`；未配对节点绝无权获取 `clusterSalt`。
    - **撤销后轮换**：每当 `trusted_peers` 中任意节点被撤销（设置 `revoked_at`），`Control` **必须立即生成新 `clusterSalt` 并令 `saltEpoch + 1`**，仅向其余未撤销的 `trusted_peers` 签名同步新盐值；新 `saltEpoch` 生效后禁止使用旧盐广播 `scopeHashes`，防止被撤销节点在公共 Wi-Fi 继续关联仓库哈希。
 4. **控制面防重放与完整性签名**：
