@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { countFileLines } from '../scripts/static-hygiene.mjs';
+import { countFileLines, REAL_TOKEN_PATTERN } from '../scripts/static-hygiene.mjs';
+import { renderBusinessFlowMarkdown, validateBusinessFlow } from '../src/shared/business-flows.mjs';
 import {
   buildFactoryScaffoldFiles,
   renderControlPlaybook,
@@ -53,6 +54,10 @@ test('Spec Contract v1 sections are embedded in Control, Worker, and Judge playb
   assert.match(controlMd, /按交付介质叠加的 4 张薄切面.*禁止按业务场景硬编码分类/s);
   assert.match(controlMd, /高风险 3 秒人工确认触发.*Before \/ After/s);
   assert.match(controlMd, /stage:work.*stage:judge.*递增 `Spec-Rev: rN`.*补发变更评论/s);
+  assert.match(controlMd, /改变业务逻辑.*Flow-Impact.*`flow`.*`node`\/`edge`.*add\|modify\|remove\|conflict.*`note`/s);
+  assert.match(controlMd, /纯修小 Bug 或内部重构单免填/);
+  assert.match(controlMd, /渐进式冷启动.*flow init <flow-id>.*draft.*confirmed/s);
+  assert.match(controlMd, /`conflict` 停下问人/);
 
   const sliceNames = ['`像素/UI`', '`接口/CLI`', '`状态机/并发`', '`数据/迁移`'];
   let prevControlSliceIdx = -1;
@@ -61,6 +66,8 @@ test('Spec Contract v1 sections are embedded in Control, Worker, and Judge playb
     assert.ok(idx > prevControlSliceIdx, `Control must list media slice ${sliceName} in order`);
     prevControlSliceIdx = idx;
   }
+  const controlFlowIdx = controlMd.indexOf('业务流程变更与 `Flow-Impact`');
+  assert.ok(controlFlowIdx > prevControlSliceIdx, 'Control Flow-Impact convention must appear after media slices');
 
   // AC-2: Worker Spec Contract v1 + rendering driver decoupling + three-way self-check
   assert.match(workerMd, /Spec Contract v1 施工与证据交付门禁/);
@@ -77,17 +84,23 @@ test('Spec Contract v1 sections are embedded in Control, Worker, and Judge playb
   assert.match(workerMd, /内置浏览器\/DevTools.*file:\/\/.*127\.0\.0\.1.*无头 Chromium/s);
   assert.match(workerMd, /Before（改前基线）\| 原件（设计\/契约）\| After（改后真实产物）.*上限 2-3 轮/s);
   assert.match(workerMd, /顺序\/负向\/边界断言/);
+  assert.match(workerMd, /docs\/flows\/<flow-id>\.json.*docs\/flows\/<flow-id>\.md.*flow render --write-md/s);
+  assert.match(workerMd, /Closes #<Issue>.*flow history.*flow validate/s);
+  assert.match(workerMd, /FlowReceipt v1.*commitSha.*严禁无机器回执口头标绿灯/s);
+  assert.match(workerMd, /纯修小 Bug \/ 内部重构单免填/);
 
   const workerResultIdx = workerMd.indexOf('结果导向标准');
   const workerDriverIdx = workerMd.indexOf('按环境选用渲染驱动');
   const workerCheckIdx = workerMd.indexOf('三方同基准自检闭环');
   const workerUnitIdx = workerMd.indexOf('单测断言深度要求');
+  const workerFlowIdx = workerMd.indexOf('业务流程同步更新与回执交付');
   assert.ok(
     workerResultIdx > 0 &&
       workerDriverIdx > workerResultIdx &&
       workerCheckIdx > workerDriverIdx &&
-      workerUnitIdx > workerCheckIdx,
-    'Worker gates must keep result standard -> driver selection -> three-way self-check -> unit test order'
+      workerUnitIdx > workerCheckIdx &&
+      workerFlowIdx > workerUnitIdx,
+    'Worker gates must keep result standard -> driver selection -> three-way self-check -> unit test -> flow delivery order'
   );
 
   // AC-3: Judge Spec Contract v1 adversarial critic + 4 media slices + 3 hard blocking rules + order assertion
@@ -106,19 +119,24 @@ test('Spec Contract v1 sections are embedded in Control, Worker, and Judge playb
   assert.match(judgeSection, /rc:code/);
   assert.match(judgeSection, /stage:spec.*rc:spec/s);
   assert.match(judgeSection, /Spec-Rev.*落后.*禁止带过期口径合入/s);
+  assert.match(judgeSection, /flow validate.*零断链\/零悬空引用.*Flow-Impact.*docs\/flows\/<flow-id>\.json.*Diff 一致/s);
+  assert.match(judgeSection, /面向业务方可读.*严禁塞入类名\/函数名等技术黑话/s);
+  assert.match(judgeSection, /`verified`.*`commitSha` 匹配的 `FlowReceipt v1`.*`unverified` \/ `stale`/s);
 
   const criticIdx = judgeSection.indexOf('对抗式 Critic 原则');
   const mediaSlicesIdx = judgeSection.indexOf('4 张介质薄切面核查项');
+  const judgeFlowIdx = judgeSection.indexOf('业务流程变更与回执硬阻断核验');
   const rule1Idx = judgeSection.indexOf('1. **`AC-n`');
   const rule2Idx = judgeSection.indexOf('2. **Issue 契约残缺');
   const rule3Idx = judgeSection.indexOf('3. **PR `Spec-Rev`');
   assert.ok(
     criticIdx > 0 &&
       mediaSlicesIdx > criticIdx &&
-      rule1Idx > mediaSlicesIdx &&
+      judgeFlowIdx > mediaSlicesIdx &&
+      rule1Idx > judgeFlowIdx &&
       rule2Idx > rule1Idx &&
       rule3Idx > rule2Idx,
-    'Judge adversarial critic, media slices, and 3 blocking rules must stay in order'
+    'Judge adversarial critic, media slices, flow verification gate, and 3 blocking rules must stay in order'
   );
 
   // AC-4 & AC-5: Negative checks (no hardcoded Headless Chrome, no U+00B7, no depends-on) & upgrade notice ordering
@@ -178,4 +196,38 @@ test('renderSpecContractSection validates role boundaries and module line budget
     initLines <= baseline.files['src/shared/factory-init.mjs'],
     `src/shared/factory-init.mjs (${initLines} lines) must not exceed baseline (${baseline.files['src/shared/factory-init.mjs']})`
   );
+  assert.ok(
+    initLines <= 1381,
+    `src/shared/factory-init.mjs (${initLines} lines) must remain <= 1381 lines`
+  );
+});
+
+test('docs/business-flow-template.json passes validateBusinessFlow() and stays desensitized in business language', () => {
+  const templatePath = path.join(PROJECT_ROOT, 'docs', 'business-flow-template.json');
+  const raw = fs.readFileSync(templatePath, 'utf8');
+  assert.equal(raw.includes('\u00b7'), false, 'template must not contain U+00B7');
+  assert.equal(REAL_TOKEN_PATTERN.test(raw), false, 'template must not contain real token patterns');
+
+  const check = validateBusinessFlow(raw, {
+    filePath: templatePath,
+    expectedFlowId: 'business-flow-template',
+  });
+  assert.equal(check.ok, true, `template must pass validateBusinessFlow: ${JSON.stringify(check.errors)}`);
+  assert.equal(check.flow.status, 'draft');
+
+  const nodeTypes = new Set(check.flow.nodes.map((n) => n.type));
+  for (const requiredType of ['action', 'decision', 'wait', 'outcome']) {
+    assert.ok(nodeTypes.has(requiredType), `template must cover node type "${requiredType}"`);
+  }
+
+  for (const node of check.flow.nodes) {
+    assert.doesNotMatch(node.label, /\(\)|Service|Controller|Handler|Manager/);
+    for (const rule of node.rules || []) {
+      assert.doesNotMatch(rule, /\(\)|Service|Controller|Handler|Manager/);
+    }
+  }
+
+  const md = renderBusinessFlowMarkdown(check.flow);
+  assert.match(md, /```mermaid/);
+  assert.equal(md.includes('\u00b7'), false, 'rendered markdown must not contain U+00B7');
 });
