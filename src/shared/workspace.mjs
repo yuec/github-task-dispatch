@@ -10,18 +10,14 @@ import {
   upsertRepo,
   upsertSubscription,
 } from './config.mjs';
+import { normalizeScopeGitHost, parseGitRemoteUrl } from './scope-key.mjs';
 import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
 import { fetchRemoteFactoryConfig, syncRepo } from './github-sync.mjs';
 import { resolveGitBin } from './paths.mjs';
 
 const execFileAsync = promisify(execFile);
 
-export function parseGitRemoteUrl(rawUrl = '') {
-  const s = String(rawUrl || '').trim();
-  if (!s) return '';
-  if (!/github\.com/i.test(s)) return '';
-  return normalizeRepoSlug(s);
-}
+export { parseGitRemoteUrl };
 
 const SKIP_SCAN_DIRS = new Set([
   'node_modules',
@@ -150,18 +146,27 @@ function buildDefaultSearchRoots(knownPaths = [], db = null) {
  */
 export function findLocalRepoPath(
   repo,
-  { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800 } = {}
+  { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800, gitHost = '' } = {}
 ) {
   const slug = normalizeRepoSlug(repo);
   if (!slug) return '';
   const targetLower = slug.toLowerCase();
+  const targetHost = gitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
   const [ownerLower, nameLower] = targetLower.split('/');
+  const matchesRemote = (parsed) =>
+    Boolean(
+      parsed &&
+        parsed.repo.toLowerCase() === targetLower &&
+        (!targetHost || parsed.gitHost === targetHost)
+    );
 
   // Fast check 1: remembered repo path in SQLite KV
   const remembered = getRememberedRepoLocalPath(db, slug);
   if (remembered) {
-    const rememberedSlug = parseGitRemoteUrl(readOriginUrlInDir(remembered)).toLowerCase();
-    if (!rememberedSlug || rememberedSlug === targetLower) {
+    const rememberedParsed = parseGitRemoteUrl(readOriginUrlInDir(remembered));
+    const rememberedSlug = rememberedParsed?.repo?.toLowerCase() || '';
+    const hostOk = !targetHost || !rememberedParsed || rememberedParsed.gitHost === targetHost;
+    if ((!rememberedSlug || rememberedSlug === targetLower) && hostOk) {
       return remembered;
     }
   }
@@ -171,7 +176,7 @@ export function findLocalRepoPath(
     if (!p) continue;
     try {
       const fast = readGitRemoteFromConfigFile(String(p));
-      if (fast && parseGitRemoteUrl(fast.remoteUrl).toLowerCase() === targetLower) {
+      if (fast && matchesRemote(parseGitRemoteUrl(fast.remoteUrl))) {
         rememberRepoLocalPath(db, slug, fast.rootDir);
         return fast.rootDir;
       }
@@ -211,7 +216,7 @@ export function findLocalRepoPath(
 
     if (hasDotGit) {
       const originUrl = readOriginUrlInDir(dir);
-      if (originUrl && parseGitRemoteUrl(originUrl).toLowerCase() === targetLower) {
+      if (originUrl && matchesRemote(parseGitRemoteUrl(originUrl))) {
         rememberRepoLocalPath(db, slug, dir);
         return dir;
       }
@@ -359,8 +364,9 @@ export async function detectWorkspaceRepo(targetPath = process.cwd(), { execFn =
     }
   }
 
-  const repo = parseGitRemoteUrl(remoteUrl);
-  if (!repo) return null;
+  const parsedRemote = parseGitRemoteUrl(remoteUrl);
+  if (!parsedRemote) return null;
+  const { gitHost, repo } = parsedRemote;
 
   const factoryConfigPath = path.join(rootDir, 'factory', 'config.json');
   let hasFactoryConfig = fs.existsSync(factoryConfigPath) && fs.statSync(factoryConfigPath).isFile();
@@ -385,6 +391,7 @@ export async function detectWorkspaceRepo(targetPath = process.cwd(), { execFn =
 
   return {
     localPath: rootDir,
+    gitHost,
     repo,
     hasFactoryConfig,
     factoryConfigPath: resolvedFactoryPath,

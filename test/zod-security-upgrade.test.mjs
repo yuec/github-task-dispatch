@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { opUpsertRole } from '../src/shared/operations.mjs';
+import { buildScopeId } from '../src/shared/scope-key.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -149,7 +150,7 @@ test('Zod v4 compatibility: roleSubscriptionInputSchema validates nested fields,
       },
       { configPath: cfgPath }
     );
-    assert.equal(created.subscription.id, 'sub:acme/demo:control');
+    assert.equal(created.subscription.id, `sub:${buildScopeId('github.com|default|acme/demo')}:control`);
     assert.equal(created.subscription.role, 'control');
     assert.equal(created.subscription.humanChannel.triggerMode, 'mention');
 
@@ -232,7 +233,7 @@ test('Zod v4 compatibility: MCP stdio initialize, tools/list (5 tools), and para
     });
     assert.notEqual(validUiAction.result?.isError, true);
     const payload = JSON.parse(validUiAction.result?.content?.[0]?.text || '{}');
-    assert.equal(payload.subscription?.id, 'sub:acme/demo:worker-a');
+    assert.equal(payload.subscription?.id, `sub:${buildScopeId('github.com|default|acme/demo')}:worker-a`);
   } finally {
     await client.close();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -663,10 +663,20 @@ export async function runCli(
       if (explicitProjectId !== undefined && clearProjectId) {
         throw new Error('Cannot combine --project-id and --clear-project-id');
       }
+      let clearTargetId = '';
+      if (clearGhAcct) {
+        const slug = normalizeRepoSlug(repo);
+        const matches = slug ? (cfg.repos || []).filter((r) => r.repo.toLowerCase() === slug.toLowerCase()) : [];
+        if (matches.length >= 2) {
+          throw new Error(`Ambiguous repository "${slug}" matches ${matches.length} scopes; specify --scope-key or --id`);
+        }
+        clearTargetId = matches[0]?.id || '';
+      }
       data = stripConfig(
         opUpsertRepo(
           cfg,
           {
+            ...(clearTargetId ? { id: clearTargetId } : {}),
             repo,
             ...(getStrFlag(flags, 'alias') !== undefined ? { alias: getStrFlag(flags, 'alias') } : {}),
             ...(getStrFlag(flags, 'local-path', 'path') !== undefined
