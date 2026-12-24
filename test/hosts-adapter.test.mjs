@@ -1746,7 +1746,7 @@ test('dispatcher.mjs delegates cli-session hosts with quota fallback and honestl
         assert.ok(String(log.detail || '').includes('pull-host'));
         assert.ok(String(log.detail || '').includes('pull-only'));
 
-        const subItem = db.getSubscriptionItem('sub:p:' + mode, 'acme/app', 12);
+        const subItem = db.getSubscriptionItem('sub:p:' + mode, 'github.com|default|acme/app', 12);
         assert.equal(subItem?.pending_dispatch, 1);
       }
       assert.equal(execCalls, 0);

@@ -11,6 +11,7 @@ import {
 import { createSanitizedGithubError, resolveScopedGithubAccountStrict } from '../shared/github-accounts.mjs';
 import { postGitHubComment, runGh, syncSingleTask } from '../shared/github-sync.mjs';
 import { getConfigPath } from '../shared/paths.mjs';
+import { resolveScopeComponents } from '../shared/scope-key.mjs';
 
 const SPEC_REV_READ_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*r(\d+)\b/im;
 const SPEC_REV_LINE_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*(?:r\d+|rN|TBD|pending)?[ \t]*$/im;
@@ -197,35 +198,32 @@ function resolveAccountForSpecSync(cfg, { repo, subscriptionId = '', memberId = 
   });
 }
 
-async function fetchTargetIssueState(db, slug, num, { dryRun, authOpts, execFn }) {
+function findSpecSyncScope(cfg, slug, accountId = '') {
+  const repoEntry = (cfg?.repos || []).find(
+    (r) => String(r?.repo || '').trim().toLowerCase() === slug.toLowerCase()
+  );
+  return resolveScopeComponents({
+    ...(repoEntry || {}),
+    repo: slug,
+    ...(accountId ? { githubAccountId: accountId } : {}),
+  });
+}
+
+async function fetchTargetIssueState(db, slug, num, { dryRun, authOpts, execFn, scopeKey = '' }) {
   try {
-    const { stdout } = await runGh([`api`, `/repos/${slug}/issues/${num}`], {
-      execFn,
-      ...authOpts,
-    });
+    const { stdout } = await runGh([`api`, `/repos/${slug}/issues/${num}`], { execFn, ...authOpts });
     const raw = JSON.parse(stdout);
     const labels = extractLabelsFromIssue(raw);
-    return {
-      source: 'github',
-      body: String(raw?.body || ''),
-      labels,
-      stage: labels.find((l) => l.startsWith('stage:')) || '',
-      htmlUrl: String(raw?.html_url || ''),
-    };
+    return { source: 'github', body: String(raw?.body || ''), labels, stage: labels.find((l) => l.startsWith('stage:')) || '', htmlUrl: String(raw?.html_url || '') };
   } catch (err) {
     if (dryRun && err?.code === 'ENOENT' && db) {
-      const cached = db.getRepoItem(slug, num);
+      const scope = scopeKey ? { scopeKey, repo: slug } : findSpecSyncScope(authOpts?.cfg, slug, authOpts?.accountId);
+      const cached = db.getRepoItem(scope?.scopeKey ? scope : slug, num);
       if (cached) {
         const labels = extractLabelsFromCachedItem(cached);
         const stage = String(cached.stage || '').trim() || labels.find((l) => l.startsWith('stage:')) || '';
         if (stage && !labels.includes(stage)) labels.push(stage);
-        return {
-          source: 'cache',
-          body: String(cached.body || ''),
-          labels,
-          stage,
-          htmlUrl: String(cached.html_url || ''),
-        };
+        return { source: 'cache', body: String(cached.body || ''), labels, stage, htmlUrl: String(cached.html_url || '') };
       }
     }
     throw err;
@@ -294,10 +292,12 @@ export async function runTaskSyncSpec(
     ...(execFn ? { execFn } : {}),
   };
 
+  const resolvedScope = findSpecSyncScope(effectiveCfg, slug, resolvedAccount?.id || '');
   const currentIssue = await fetchTargetIssueState(db, slug, num, {
     dryRun: Boolean(dryRun),
     authOpts,
     execFn,
+    scopeKey: resolvedScope?.scopeKey || '',
   });
 
   const revInfo = parseSpecRev(currentIssue.body);

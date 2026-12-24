@@ -1452,6 +1452,7 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
   db.claimDispatchEvent({
     eventKey: 'pane-event-1',
     subscriptionId: 'sub:acme__app:control',
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 0,
     unit: 'Control',
@@ -1491,7 +1492,7 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
   const ownerDb = new DispatchDb(path.join(tmpData, 'dispatch.db'));
   const owners = ownerDb.getKv('active_pane_owners', {});
   assert.equal(
-    owners['acme/app:conversation:dsh-conversation-1']?.conversationId,
+    owners['github.com|default|acme/app:conversation:dsh-conversation-1']?.conversationId,
     'dsh-conversation-1'
   );
   ownerDb.close();

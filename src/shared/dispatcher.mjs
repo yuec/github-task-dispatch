@@ -17,6 +17,15 @@ import {
 import { normalizeScopedGithubAuthError, resolveScopedGithubAccountStrict } from './github-accounts.mjs';
 import { getRememberedRepoLocalPath } from './workspace.mjs';
 import { buildDispatchPrompt } from './prompt-builder.mjs';
+import { resolveScopeComponents } from './scope-key.mjs';
+
+function resolveDispatchScope(item, subscription) {
+  return (
+    (item?.scope_key || item?.scopeKey ? resolveScopeComponents(item) : null) ||
+    resolveScopeComponents(subscription) ||
+    resolveScopeComponents(item)
+  );
+}
 
 const execFileAsync = promisify(execFile);
 
@@ -178,23 +187,11 @@ export async function executeDispatchTarget(
   const prompt = promptOverride
     ? String(promptOverride)
     : buildDispatchPrompt({
-        subscription,
-        item,
-        signals,
-        slot,
-        unit,
-        triggerReason,
-        eventKey: effectiveEventKey,
-        summary,
-        cfg,
+        subscription, item, signals, slot, unit, triggerReason, eventKey: effectiveEventKey, summary, cfg,
         githubAccountId: scopedAccount?.id || '',
       });
 
-  const modelChain = buildModelTryChain(
-    target.model ?? subscription.model,
-    target.fallbackModels ?? subscription.fallbackModels,
-    cfg
-  );
+  const modelChain = buildModelTryChain(target.model ?? subscription.model, target.fallbackModels ?? subscription.fallbackModels, cfg);
 
   const hostAdapter = resolveActiveHostAdapter(process.env);
   const isCliRoute = routeMode !== 'active-pane' && routeMode !== 'notify-only';
@@ -252,10 +249,14 @@ export async function executeDispatchTarget(
   }
 
   if (target.status === 'queued_busy' || target.status === 'unconfigured') {
+    const scope = resolveDispatchScope(item, subscription);
     const claimed = db.claimDispatchEvent({
       eventKey: effectiveEventKey,
       subscriptionId: subscription.id,
-      repo: item.repo,
+      scopeKey: scope.scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: scope.repo,
       number: item.number,
       unit,
       slot,
@@ -289,11 +290,13 @@ export async function executeDispatchTarget(
     };
   }
 
+  const dispatchScope = resolveDispatchScope(item, subscription);
+
   // Cooldown guard
   if (!ignoreCooldown && !force) {
     const cooldownMs = Math.max(0, Number(subscription.cooldownSec ?? 20)) * 1000;
     if (cooldownMs > 0) {
-      const lastAt = db.getLastDispatchedAtForSubscription(subscription.id, item.repo, item.number);
+      const lastAt = db.getLastDispatchedAtForSubscription(subscription.id, dispatchScope.scopeKey, item.number);
       if (lastAt && nowMs - lastAt < cooldownMs) {
         return {
           dispatched: false,
@@ -340,7 +343,10 @@ export async function executeDispatchTarget(
     const claimed = db.claimDispatchEvent({
       eventKey: effectiveEventKey,
       subscriptionId: subscription.id,
-      repo: item.repo,
+      scopeKey: dispatchScope.scopeKey,
+      gitHost: dispatchScope.gitHost,
+      accountId: dispatchScope.accountId,
+      repo: dispatchScope.repo,
       number: item.number,
       unit,
       slot,
@@ -453,7 +459,7 @@ export async function executeDispatchTarget(
 
   // active-pane mode
   if (routeMode === 'active-pane') {
-    const hasOwner = db.hasLiveActivePaneOwner(item.repo, nowMs);
+    const hasOwner = db.hasLiveActivePaneOwner(dispatchScope.scopeKey, nowMs);
     db.updateDispatchStatus(
       effectiveEventKey,
       'pending_pane',
@@ -465,7 +471,7 @@ export async function executeDispatchTarget(
     );
     db.upsertSubscriptionItem(
       subscription.id,
-      item.repo,
+      dispatchScope,
       item.number,
       { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
       nowMs
@@ -506,7 +512,7 @@ export async function executeDispatchTarget(
     );
     db.upsertSubscriptionItem(
       subscription.id,
-      item.repo,
+      dispatchScope,
       item.number,
       { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
       nowMs
@@ -523,7 +529,7 @@ export async function executeDispatchTarget(
 
   // pull-only host degradation for pool | per-role | ephemeral
   if (hostAdapter.capabilities.dispatchTransport === 'pull-only') {
-    const hasOwner = db.hasLiveActivePaneOwner(item.repo, nowMs);
+    const hasOwner = db.hasLiveActivePaneOwner(dispatchScope.scopeKey, nowMs);
     db.updateDispatchStatus(
       effectiveEventKey,
       'pending_pane',
@@ -535,7 +541,7 @@ export async function executeDispatchTarget(
     );
     db.upsertSubscriptionItem(
       subscription.id,
-      item.repo,
+      dispatchScope,
       item.number,
       { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
       nowMs
@@ -584,11 +590,11 @@ export async function executeDispatchTarget(
       };
       let res;
       if (routeMode === 'ephemeral' || target.isEphemeral) {
-        const repoCfg = cfg?.repos?.find((r) => r.repo === item.repo) || null;
+        const repoCfg = cfg?.repos?.find((r) => r.scopeKey === dispatchScope.scopeKey) || null;
         res = await hostAdapter.createSession({
           ...invocation,
           title: `[${unit}] ${item.repo}#${item.number}`,
-          repoPath: repoCfg?.localPath || getRememberedRepoLocalPath(db, item.repo),
+          repoPath: repoCfg?.localPath || getRememberedRepoLocalPath(db, repoCfg || dispatchScope.scopeKey),
           projectId: repoCfg?.hostProjectId || '',
         });
       } else {
@@ -658,21 +664,11 @@ export async function executeDispatchTarget(
   }
 
   if (unconfirmedResult) {
-    db.updateDispatchStatus(
-      effectiveEventKey,
-      'unconfirmed',
-      {
-        ...(unconfirmedResult.deliveryId ? { deliveryId: unconfirmedResult.deliveryId } : {}),
-        detail: unconfirmedResult.detail,
-        targetConversationId: sentConvId,
-        modelUsed: unconfirmedResult.model,
-        fallbackAttempts: attempts,
-        retryCount: 0,
-        nextRetryAt: 0,
-        promptPreview: prompt,
-      },
-      nowMs
-    );
+    db.updateDispatchStatus(effectiveEventKey, 'unconfirmed', {
+      ...(unconfirmedResult.deliveryId ? { deliveryId: unconfirmedResult.deliveryId } : {}),
+      detail: unconfirmedResult.detail, targetConversationId: sentConvId, modelUsed: unconfirmedResult.model,
+      fallbackAttempts: attempts, retryCount: 0, nextRetryAt: 0, promptPreview: prompt,
+    }, nowMs);
     if (unconfirmedResult.deliveryId && unconfirmedResult.completion) {
       trackHostDelivery(db, {
         deliveryId: unconfirmedResult.deliveryId,
@@ -705,7 +701,10 @@ export async function executeDispatchTarget(
       db.acquireOccupancy({
         memberId,
         subscriptionId: subscription.id,
-        repo: item.repo,
+        scopeKey: dispatchScope.scopeKey,
+        gitHost: dispatchScope.gitHost,
+        accountId: dispatchScope.accountId,
+        repo: dispatchScope.repo,
         number: item.number,
         slot,
         conversationId: sentConvId,
@@ -732,62 +731,27 @@ export async function executeDispatchTarget(
     );
     trackHostDelivery(db, delivery);
     if (accepted) {
-      db.upsertSubscriptionItem(
-        subscription.id,
-        item.repo,
-        item.number,
-        {
-          pending_dispatch: 1,
-          last_dispatch_action: triggerReason,
-          last_dispatched_at: nowMs,
-          increment_unread: 1,
-        },
-        nowMs
-      );
+      db.upsertSubscriptionItem(subscription.id, dispatchScope, item.number, {
+        pending_dispatch: 1, last_dispatch_action: triggerReason, last_dispatched_at: nowMs, increment_unread: 1,
+      }, nowMs);
     } else if (status === 'failed') {
-      await invokeDispatchAbort(
-        onDispatchAbort,
-        preDispatchResult,
-        `dispatch_failed: ${sentDetail || 'delivery failed'}`,
-        nowMs
-      );
+      await invokeDispatchAbort(onDispatchAbort, preDispatchResult, `dispatch_failed: ${sentDetail || 'delivery failed'}`, nowMs);
     }
     return {
-      dispatched: accepted,
-      status,
+      dispatched: accepted, status,
       ...(delivery?.deliveryId ? { deliveryId: delivery.deliveryId } : {}),
       ...(delivery ? { detail: sentDetail } : {}),
-      routeMode,
-      unit,
-      slot,
-      conversationId: sentConvId,
-      modelUsed: usedModel,
-      fallbackAttempts: attempts,
+      routeMode, unit, slot, conversationId: sentConvId, modelUsed: usedModel, fallbackAttempts: attempts,
       eventKey: effectiveEventKey,
     };
   }
 
   const retryInfo = scheduleFailedDispatchRetry(db, effectiveEventKey, lastError, {
-    retryable: scheduleRetry !== false && lastRetryable,
-    targetConversationId: sentConvId,
-    fallbackAttempts: attempts,
-    nowMs,
+    retryable: scheduleRetry !== false && lastRetryable, targetConversationId: sentConvId, fallbackAttempts: attempts, nowMs,
   });
-  await invokeDispatchAbort(
-    onDispatchAbort,
-    preDispatchResult,
-    `dispatch_failed: ${lastError || 'unknown error'}`,
-    nowMs
-  );
+  await invokeDispatchAbort(onDispatchAbort, preDispatchResult, `dispatch_failed: ${lastError || 'unknown error'}`, nowMs);
   return {
-    dispatched: false,
-    status: 'failed',
-    routeMode,
-    unit,
-    slot,
-    detail: lastError,
-    fallbackAttempts: attempts,
-    eventKey: effectiveEventKey,
-    ...retryInfo,
+    dispatched: false, status: 'failed', routeMode, unit, slot, detail: lastError,
+    fallbackAttempts: attempts, eventKey: effectiveEventKey, ...retryInfo,
   };
 }

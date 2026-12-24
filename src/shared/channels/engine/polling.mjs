@@ -94,6 +94,7 @@ export async function pollControlChannels(
     if (!account || !secret) {
       const errMsg = '缺少渠道授权账号或凭证，请重新配置该渠道连接';
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
+        scopeKey: sub.scopeKey || '',
         lastError: errMsg,
         nowMs,
       });
@@ -210,6 +211,7 @@ export async function pollControlChannels(
           );
         }
         db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
+          scopeKey: sub.scopeKey || '',
           cursor: nextCursor,
           seededCursor: nextCursor,
           threadWatermarks: fetched?.threadWatermarks || {},
@@ -398,6 +400,7 @@ export async function pollControlChannels(
           : nextCursor;
 
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
+        scopeKey: sub.scopeKey || '',
         cursor: effectiveCursor,
         seededCursor: cursorRow.seeded_cursor || latestRow?.seeded_cursor || cursorRow.cursor,
         threadWatermarks: mergeWatermarks(
@@ -450,6 +453,7 @@ export async function pollControlChannels(
         rateLimitedAccounts.add(ch.accountId);
       }
       db.upsertChannelCursor(sub.id, provider.id, ch.channelId, {
+        scopeKey: sub.scopeKey || '',
         lastPollAt: nowMs,
         lastError: errMsg,
         nowMs,

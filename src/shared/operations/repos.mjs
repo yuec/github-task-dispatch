@@ -55,7 +55,7 @@ export async function detectWorkspaceContext(
     for (const p of explicitCandidates) {
       const info = await detectWorkspaceRepo(p);
       if (!info) continue;
-      if (db) rememberRepoLocalPath(db, info.repo, info.localPath);
+      if (db) rememberRepoLocalPath(db, info, info.localPath);
       if (convId && db) {
         recordConversationWorkspace(db, convId, info);
       }
@@ -104,7 +104,7 @@ export async function detectWorkspaceContext(
   for (const p of candidates) {
     const info = await detectWorkspaceRepo(p);
     if (!info) continue;
-    rememberRepoLocalPath(db, info.repo, info.localPath);
+    rememberRepoLocalPath(db, info, info.localPath);
     if (!primaryInfo) {
       primaryInfo = info;
       db.setKv('workspace_context', info, Date.now());
@@ -123,13 +123,13 @@ export async function resolveLocalPathForRepo(
   if (trimmed) {
     return { localPath: trimmed, autoDetected: false };
   }
-  const configuredLocal = String(
-    (cfg?.repos || []).find((r) => r.repo === repoSlug)?.localPath || ''
-  ).trim();
+  const matchedRepos = (cfg?.repos || []).filter((r) => r.repo === repoSlug);
+  const repoScopeTarget = matchedRepos.length === 1 ? matchedRepos[0] : repoSlug;
+  const configuredLocal = String(matchedRepos[0]?.localPath || '').trim();
   if (configuredLocal && fs.existsSync(configuredLocal)) {
     try {
       if (fs.statSync(configuredLocal).isDirectory()) {
-        rememberRepoLocalPath(db, repoSlug, configuredLocal);
+        rememberRepoLocalPath(db, repoScopeTarget, configuredLocal);
         return { localPath: configuredLocal, autoDetected: true };
       }
     } catch {
@@ -147,7 +147,7 @@ export async function resolveLocalPathForRepo(
 
   const found = findLocalRepoPath(repoSlug, { db, knownPaths });
   if (found) {
-    rememberRepoLocalPath(db, repoSlug, found);
+    rememberRepoLocalPath(db, repoScopeTarget, found);
     return { localPath: found, autoDetected: true };
   }
   return { localPath: '', autoDetected: false };
@@ -210,7 +210,7 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
     { configPath: targetConfigPath }
   );
   if (db && repo?.localPath) {
-    rememberRepoLocalPath(db, repo.repo, repo.localPath);
+    rememberRepoLocalPath(db, repo, repo.localPath);
   }
   return {
     repo,
@@ -221,31 +221,33 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
 
 export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
   const targetConfigPath = configPath || getConfigPath();
-  const { saved, removed, removedRepo, removedSubIds } = withConfigLockSync(
+  const { saved, removed, removedRepo, removedScopeKey, removedSubIds } = withConfigLockSync(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
       const res = removeRepo(currentCfg, repo);
       if (!res.removed) {
-        return { saved: currentCfg, removed: false, removedRepo: '', removedSubIds: [] };
+        return { saved: currentCfg, removed: false, removedRepo: '', removedScopeKey: '', removedSubIds: [] };
       }
       const oldSubIds = (currentCfg.subscriptions || [])
-        .filter((s) => s.repo === res.removedRepo)
+        .filter((s) => (res.removedScopeKey && s.scopeKey ? s.scopeKey === res.removedScopeKey : s.repo === res.removedRepo))
         .map((s) => s.id);
       const persisted = saveConfig(res.config, targetConfigPath);
       return {
         saved: persisted,
         removed: true,
         removedRepo: res.removedRepo,
+        removedScopeKey: res.removedScopeKey || '',
         removedSubIds: oldSubIds,
       };
     },
     { configPath: targetConfigPath }
   );
-  if (removed && removedRepo) {
-    db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+  if (removed && (removedScopeKey || removedRepo)) {
+    db.deleteRepoData(removedScopeKey || removedRepo, { subscriptionIds: removedSubIds });
   }
   return {
     removed,
+    ...(removedScopeKey ? { scopeKey: removedScopeKey } : {}),
     repo: removedRepo || repo,
     config: saved,
   };
@@ -298,10 +300,10 @@ export async function opImportFactory(
       );
   if (!dryRun && res?.applied && res?.repo?.repo) {
     if (res?.repo?.localPath) {
-      rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+      rememberRepoLocalPath(db, res.repo, res.repo.localPath);
     }
     if (db && res?.configHash) {
-      recordFactoryConfigSyncBaseline(db, res.repo.repo, {
+      recordFactoryConfigSyncBaseline(db, res.repo, {
         configHash: res.configHash,
         source: res.configSource || 'local',
       });

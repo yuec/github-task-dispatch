@@ -155,10 +155,12 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
       }
 
       const repoItemCache = new Map();
+      const subScopeKey = sub.scopeKey || '';
       const getCachedRepoItem = (repoSlug, num) => {
-        const key = `${repoSlug}#${num}`;
+        const cacheTarget = subScopeKey || repoSlug;
+        const key = `${cacheTarget}#${num}`;
         if (!repoItemCache.has(key)) {
-          repoItemCache.set(key, db.getRepoItem(repoSlug, num));
+          repoItemCache.set(key, db.getRepoItem(cacheTarget, num));
         }
         return repoItemCache.get(key);
       };

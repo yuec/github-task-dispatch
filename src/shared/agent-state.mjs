@@ -1,4 +1,5 @@
 import { evaluateRepoDag, evaluateRepoDagFromDb } from './dag.mjs';
+import { parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
 import {
   normalizeLabels,
   PRIORITY_ORDER,
@@ -537,7 +538,20 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
 
   const db = opts.db || null;
   const cfg = opts.cfg || null;
-  const repo = String(opts.repo || '').trim();
+  const rawRepoOrScope = String(opts.scopeKey || opts.scope_key || opts.repo || '').trim();
+  const parsedDirect = rawRepoOrScope ? parseScopeKey(rawRepoOrScope) : null;
+  const explicitRepoSlug = String(opts.repo || parsedDirect?.repo || '').trim();
+  const matchedRepos =
+    !parsedDirect && explicitRepoSlug && cfg?.repos
+      ? (cfg.repos || []).filter((r) => r.repo.toLowerCase() === explicitRepoSlug.toLowerCase())
+      : [];
+  const matchedScope =
+    parsedDirect ||
+    (opts.scopeKey ? resolveScopeComponents({ scopeKey: opts.scopeKey, ...(explicitRepoSlug ? { repo: explicitRepoSlug } : {}) }) : null) ||
+    (matchedRepos.length === 1 ? resolveScopeComponents(matchedRepos[0]) : null) ||
+    (explicitRepoSlug ? resolveScopeComponents({ repo: explicitRepoSlug }) : null);
+  const scopeKey = matchedScope?.scopeKey || '';
+  const repo = explicitRepoSlug || matchedScope?.repo || '';
   const repoLower = repo.toLowerCase();
   const nowMs = Number.isFinite(Number(opts.nowMs)) ? Number(opts.nowMs) : Date.now();
   const includeDisabled = Boolean(opts.includeDisabled);
@@ -550,8 +564,10 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
 
   const syncState =
     opts.syncState ??
+    (opts.syncStates && scopeKey ? opts.syncStates[scopeKey] : null) ??
     (opts.syncStates && repo ? opts.syncStates[repo] : null) ??
-    (db && repo ? db.getRepoSyncState(repo) : null) ?? {
+    (db && scopeKey ? db.getRepoSyncState(scopeKey) : null) ?? {
+      scope_key: scopeKey,
       repo,
       last_poll_at: 0,
     };
@@ -579,7 +595,11 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
 
   const repoSubs = allSubs.filter((s) => {
     if (!s || typeof s !== 'object') return false;
-    if (String(s.repo || '').trim().toLowerCase() !== repoLower) return false;
+    if (scopeKey && s.scopeKey) {
+      if (s.scopeKey !== scopeKey) return false;
+    } else if (String(s.repo || '').trim().toLowerCase() !== repoLower) {
+      return false;
+    }
     if (!includeDisabled && s.enabled === false) return false;
     return true;
   });
@@ -587,32 +607,36 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
   const rawTasks = Array.isArray(opts.tasks)
     ? opts.tasks
     : db
-      ? db.listRepoItems({ repo, limit: 250 })
+      ? db.listRepoItems({ scopeKey, limit: 250 })
       : [];
-  const repoTasks = rawTasks.filter(
-    (t) => t && String(t.repo || '').trim().toLowerCase() === repoLower
-  );
+  const repoTasks = rawTasks.filter((t) => {
+    if (!t) return false;
+    if (scopeKey && (t.scope_key || t.scopeKey)) {
+      return (t.scope_key || t.scopeKey) === scopeKey;
+    }
+    return String(t.repo || '').trim().toLowerCase() === repoLower;
+  });
   const openTasks = repoTasks.filter((t) => t.state === 'open');
   const taskByNumber = new Map(repoTasks.map((t) => [Number(t.number), t]));
   const dag = Array.isArray(opts.dependencies)
     ? evaluateRepoDag(repo, repoTasks, opts.dependencies)
     : db
-      ? evaluateRepoDagFromDb(db, repo, repoTasks)
+      ? evaluateRepoDagFromDb(db, scopeKey || repo, repoTasks)
       : evaluateRepoDag(repo, repoTasks, []);
 
   const rawOccupancies = Array.isArray(opts.occupancies)
     ? opts.occupancies
     : db
-      ? db.listActiveOccupancy({ repo, nowMs })
+      ? db.listActiveOccupancy({ scopeKey, nowMs })
       : [];
   const repoOccupancies = rawOccupancies.filter((o) =>
-    isActiveOccupancyRow(o, repoLower, nowMs)
+    isActiveOccupancyRow(o, repoLower, nowMs) && (!scopeKey || !(o.scope_key || o.scopeKey) || (o.scope_key || o.scopeKey) === scopeKey)
   );
 
   const dispatchLogs = Array.isArray(opts.dispatchLogs)
     ? opts.dispatchLogs
     : db
-      ? db.listDispatchLogs({ repo, limit: 120 })
+      ? db.listDispatchLogs({ scopeKey, limit: 120 })
       : [];
   const queuedBusyLogs = Array.isArray(opts.queuedBusyLogs)
     ? opts.queuedBusyLogs
@@ -971,9 +995,5 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     totalAgentCount: agents.length,
   };
 
-  return {
-    repo,
-    agents,
-    syncSummary,
-  };
+  return { repo, agents, syncSummary };
 }

@@ -1,3 +1,8 @@
+import { migrateToSchemaV8 } from './migration-v8.mjs';
+import { ensureColumn, initPreV6BaselineSchema, readUserVersion } from './schema.mjs';
+
+export { ensureColumn, readUserVersion };
+
 export function isSqliteBusyError(err) {
   if (!err) return false;
   if (Number.isInteger(err.errcode)) {
@@ -5,10 +10,6 @@ export function isSqliteBusyError(err) {
   }
   const msg = `${err.message || ''} ${err.errstr || ''}`;
   return /SQLITE_BUSY|database is locked/i.test(msg);
-}
-
-function isDuplicateColumnError(err) {
-  return /duplicate column name/i.test(String(err?.message || ''));
 }
 
 function syncSleepMs(ms) {
@@ -20,28 +21,12 @@ function syncSleepMs(ms) {
   }
 }
 
-export function readUserVersion(conn) {
-  const row = conn.prepare('PRAGMA user_version').get();
-  const v = Number(row?.user_version ?? 0);
-  return Number.isInteger(v) && v >= 0 ? v : 0;
-}
-
-export function ensureColumn(conn, table, column, definition) {
-  const columns = conn.prepare(`PRAGMA table_info(${table})`).all();
-  if (columns.some((c) => c.name === column)) return;
-  try {
-    conn.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-  } catch (err) {
-    // A concurrent process may have completed the same column upgrade.
-    if (!isDuplicateColumnError(err)) throw err;
-  }
-}
-
 export const SCHEMA_MIGRATIONS = Object.freeze([
   {
     version: 1,
     name: 'add_dispatch_delivery_id',
     up(conn) {
+      initPreV6BaselineSchema(conn);
       ensureColumn(conn, 'dispatch_log', 'delivery_id', "TEXT DEFAULT ''");
       ensureColumn(conn, 'worker_occupancy', 'delivery_id', "TEXT DEFAULT ''");
       conn.exec(`
@@ -112,6 +97,13 @@ export const SCHEMA_MIGRATIONS = Object.freeze([
       ensureColumn(conn, 'task_channel_threads', 'decision_baseline_at', 'INTEGER DEFAULT 0');
     },
   },
+  {
+    version: 8,
+    name: 'scope_key_composite_pk_v8',
+    up(conn, options) {
+      migrateToSchemaV8(conn, options);
+    },
+  },
 ]);
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce(
@@ -140,7 +132,8 @@ function validateAndSortMigrations(migrations) {
   return sorted;
 }
 
-function applyMigrationWithRetry(conn, migration, { maxBusyRetries = 3, retryDelayMs = 25 } = {}) {
+function applyMigrationWithRetry(conn, migration, options = {}) {
+  const { maxBusyRetries = 3, retryDelayMs = 25 } = options;
   const retries = Math.max(0, Number(maxBusyRetries) || 0);
   for (let attempt = 0; attempt <= retries; attempt++) {
     let inTx = false;
@@ -153,7 +146,7 @@ function applyMigrationWithRetry(conn, migration, { maxBusyRetries = 3, retryDel
         inTx = false;
         return { version: migration.version, name: migration.name || '', status: 'skipped_concurrent' };
       }
-      migration.up(conn);
+      migration.up(conn, options);
       conn.exec(`PRAGMA user_version = ${migration.version}`);
       conn.exec('COMMIT');
       inTx = false;

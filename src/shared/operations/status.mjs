@@ -7,6 +7,7 @@ import {
   normalizeConversationId,
   normalizeRepoSlug,
 } from '../config.mjs';
+import { resolveScopeComponents } from '../scope-key.mjs';
 import { evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../dag.mjs';
 import {
   normalizeScopedGithubAuthError,
@@ -100,12 +101,19 @@ export function readSchemaVersion(db) {
   return 0;
 }
 
-export function readUnconfirmedDeliveries(db, repo = '') {
+export function readUnconfirmedDeliveries(db, scopeOrRepo = '') {
   if (!db) return 0;
-  const cleanRepo = String(repo || '').trim();
+  const cleanInput = String(scopeOrRepo || '').trim();
   if (typeof db.countUnconfirmedDeliveries === 'function') {
     try {
-      const count = Number(db.countUnconfirmedDeliveries({ repo: cleanRepo }));
+      let opts = {};
+      if (cleanInput) {
+        const scope = resolveScopeComponents(
+          cleanInput.includes('|') ? { scopeKey: cleanInput } : { repo: cleanInput }
+        );
+        if (scope?.scopeKey) opts = { scopeKey: scope.scopeKey };
+      }
+      const count = Number(db.countUnconfirmedDeliveries(opts));
       return Number.isFinite(count) && count >= 0 ? count : 0;
     } catch {
       return 0;
@@ -227,6 +235,9 @@ export async function opStatus(
     (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
   );
   const canonicalRepo = matchedRepos[0]?.repo || matchedSubs[0]?.repo || scopedSlug;
+  const primaryScope =
+    resolveScopeComponents(matchedRepos[0] || matchedSubs[0] || { repo: canonicalRepo });
+  const targetScopeKey = primaryScope?.scopeKey || '';
 
   let auth;
   try {
@@ -320,15 +331,16 @@ export async function opStatus(
     subscriptions: matchedSubs,
   };
   const configuredRepos = new Set(matchedRepos.map((r) => r.repo));
-  const activeOccupancies = configuredRepos.size
+  const configuredScopeKeys = new Set(matchedRepos.map((r) => r.scopeKey).filter(Boolean));
+  const activeOccupancies = configuredScopeKeys.size
     ? db
-        .listActiveOccupancy({ repo: canonicalRepo, nowMs })
-        .filter((o) => configuredRepos.has(o.repo))
+        .listActiveOccupancy({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), nowMs })
+        .filter((o) => configuredScopeKeys.has(o.scope_key) || configuredRepos.has(o.repo))
     : [];
-  const recentDispatches = configuredRepos.size
+  const recentDispatches = configuredScopeKeys.size
     ? db
-        .listDispatchLogs({ repo: canonicalRepo, limit: 80 })
-        .filter((l) => configuredRepos.has(l.repo))
+        .listDispatchLogs({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 80 })
+        .filter((l) => configuredScopeKeys.has(l.scope_key) || configuredRepos.has(l.repo))
         .slice(0, 15)
     : [];
   const {
@@ -365,16 +377,17 @@ export async function opStatus(
       ? null
       : workspaceContext;
 
-  const syncState = db.getRepoSyncState(canonicalRepo);
+  const syncState = targetScopeKey ? db.getRepoSyncState(targetScopeKey) : null;
   const tasks = configuredRepos.size
-    ? db.listRepoItems({ repo: canonicalRepo, limit: 250 })
+    ? db.listRepoItems({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 250 })
+        .filter((t) => configuredScopeKeys.has(t.scope_key) || configuredRepos.has(t.repo))
     : [];
-  const dag = configuredRepos.size
-    ? evaluateRepoDagFromDb(db, canonicalRepo, tasks)
+  const dag = configuredRepos.size && targetScopeKey
+    ? evaluateRepoDagFromDb(db, targetScopeKey, tasks)
     : { summary: { readyCount: 0, blockedCount: 0, cycleCount: 0, cycles: [], blockedTasks: [], cycleTasks: [] } };
   const depWarningsStore = typeof db.getKv === 'function' ? db.getKv('repo_dependency_warnings', {}) : {};
-  const depWarningEntry = depWarningsStore && typeof depWarningsStore === 'object'
-    ? depWarningsStore[canonicalRepo]
+  const depWarningEntry = depWarningsStore && typeof depWarningsStore === 'object' && targetScopeKey
+    ? depWarningsStore[targetScopeKey]
     : null;
   const dependencySummary = {
     ...dag.summary,
@@ -382,7 +395,8 @@ export async function opStatus(
     ...(depWarningEntry?.warning ? { warning: depWarningEntry.warning } : {}),
   };
   const dispatchLogsForAgents = configuredRepos.size
-    ? db.listDispatchLogs({ repo: canonicalRepo, limit: 120 })
+    ? db.listDispatchLogs({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 120 })
+        .filter((l) => configuredScopeKeys.has(l.scope_key) || configuredRepos.has(l.repo))
     : [];
   const queuedBusyLogs =
     configuredRepos.size && typeof db.listQueuedBusyDispatches === 'function'
@@ -417,6 +431,7 @@ export async function opStatus(
   const agentStateRes = buildAgentStatesForRepo({
     db,
     cfg,
+    ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
     repo: canonicalRepo,
     subscriptions: matchedSubs,
     tasks,
@@ -439,9 +454,10 @@ export async function opStatus(
   const repoIdentityMismatches =
     identityMismatchesStore &&
     typeof identityMismatchesStore === 'object' &&
-    identityMismatchesStore[canonicalRepo] &&
-    typeof identityMismatchesStore[canonicalRepo] === 'object'
-      ? Object.values(identityMismatchesStore[canonicalRepo])
+    targetScopeKey &&
+    identityMismatchesStore[targetScopeKey] &&
+    typeof identityMismatchesStore[targetScopeKey] === 'object'
+      ? Object.values(identityMismatchesStore[targetScopeKey])
       : [];
 
   return {

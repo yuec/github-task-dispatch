@@ -170,6 +170,7 @@ function seedIssue(db, repo, number, {
   const effectiveLabels = labels || [stage, priority, 'track:fast'].filter(Boolean);
   return db.upsertRepoItem(
     {
+      scopeKey: `github.com|default|${repo}`,
       repo,
       number,
       kind: 'issue',
@@ -255,28 +256,29 @@ test('syncRepo & syncIssueDependencies paginate blocked_by past 100 and replace 
       return { stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' };
     };
 
-    const res1 = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 10_000, execFn });
+    const scopeKey = `github.com|default|${repo}`;
+    const res1 = await syncRepo(env.db, { scopeKey, repo, enabled: true }, { nowMs: 10_000, execFn });
     assert.equal(res1.syncedCount, 1);
-    const deps1 = env.db.listIssueDependencies({ repo, issueNumber: 50 });
+    const deps1 = env.db.listIssueDependencies({ scopeKey, issueNumber: 50 });
     assert.equal(deps1.length, 101);
     assert.equal(deps1.find((d) => d.blocked_by_number === 1100)?.blocked_by_state, 'closed');
     assert.equal(deps1.find((d) => d.blocked_by_number === 1100)?.blocked_by_stage, 'stage:done');
 
     // Phase 2: 100 edges removed on GitHub; only #1005 remains
     phase = 2;
-    await syncRepo(env.db, { repo, enabled: true }, { nowMs: 20_000, execFn, forceFull: true });
-    const deps2 = env.db.listIssueDependencies({ repo, issueNumber: 50 });
+    await syncRepo(env.db, { scopeKey, repo, enabled: true }, { nowMs: 20_000, execFn, forceFull: true });
+    const deps2 = env.db.listIssueDependencies({ scopeKey, issueNumber: 50 });
     assert.equal(deps2.length, 1);
     assert.equal(deps2[0].blocked_by_number, 1005);
 
     // Direct syncIssueDependencies also clears when empty array returned
-    const directRes = await syncIssueDependencies(env.db, repo, 50, {
+    const directRes = await syncIssueDependencies(env.db, { scopeKey, repo }, 50, {
       nowMs: 30_000,
       execFn: async () => ({ stdout: 'HTTP/2 200 OK\r\n\r\n[]', stderr: '' }),
     });
     assert.equal(directRes.ok, true);
     assert.equal(directRes.count, 0);
-    assert.equal(env.db.listIssueDependencies({ repo, issueNumber: 50 }).length, 0);
+    assert.equal(env.db.listIssueDependencies({ scopeKey, issueNumber: 50 }).length, 0);
   } finally {
     env.cleanup();
   }
@@ -358,16 +360,17 @@ test('DAG Ready Queue gates blocked stage:work items cleanly without slot/failur
     seedIssue(env.db, repo, 3, { stage: 'stage:work', priority: 'P2', priorityRank: 2 });
 
     // #2 (P0) is blocked_by #1 (P1 open); #3 (P2) is blocked_by #4 (closed) -> #3 is ready!
+    const scopeKey = `github.com|default|${repo}`;
     env.db.replaceIssueDependencies(
-      repo,
+      scopeKey,
       2,
-      [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open', blocked_by_title: 'Issue #1' }],
+      [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open', blocked_by_title: 'Issue #1' }],
       1000
     );
     env.db.replaceIssueDependencies(
-      repo,
+      scopeKey,
       3,
-      [{ blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'closed', blocked_by_title: 'Issue #4' }],
+      [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'closed', blocked_by_title: 'Issue #4' }],
       1000
     );
 
@@ -385,9 +388,9 @@ test('DAG Ready Queue gates blocked stage:work items cleanly without slot/failur
     assert.equal(tick1.deferredByDependency[0].dependencyState, 'blocked');
 
     // #2 must have zero occupancy, zero dispatch_log failure/retry, and uncommitted label epoch
-    assert.equal(env.db.listActiveOccupancy({ repo, number: 2, nowMs: 10_000 }).length, 0);
-    assert.equal(env.db.listDispatchLogs({ repo, number: 2 }).length, 0);
-    assert.equal(env.db.getLabelEpoch(cfg.subscriptions[1].id, repo, 2, 'stage_rule').is_active, 0);
+    assert.equal(env.db.listActiveOccupancy({ scopeKey, number: 2, nowMs: 10_000 }).length, 0);
+    assert.equal(env.db.listDispatchLogs({ scopeKey, number: 2 }).length, 0);
+    assert.equal(env.db.getLabelEpoch(cfg.subscriptions[1].id, scopeKey, 2, 'stage_rule').is_active, 0);
 
     // Upstream #1 finishes via stage:done -> releases #1 occupancy & auto-unlocks #2 on next tick!
     seedIssue(env.db, repo, 1, { stage: 'stage:done', priority: 'P1', priorityRank: 1, updatedAtMs: 20_000 });
@@ -395,7 +398,7 @@ test('DAG Ready Queue gates blocked stage:work items cleanly without slot/failur
     const dispatchedNums2 = tick2.dispatched.filter((d) => d.status === 'sent').map((d) => d.number);
     assert.deepEqual(dispatchedNums2, [2]);
     assert.equal(tick2.deferredByDependency.length, 0);
-    assert.equal(env.db.listActiveOccupancy({ repo, number: 2, nowMs: 20_000 }).length, 1);
+    assert.equal(env.db.listActiveOccupancy({ scopeKey, number: 2, nowMs: 20_000 }).length, 1);
   } finally {
     env.cleanup();
   }
@@ -411,8 +414,9 @@ test('DAG cycle detection marks cycle, alerts Control once (Slack + notifyFn), a
     seedIssue(env.db, repo, 10, { title: 'Task A', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
     seedIssue(env.db, repo, 11, { title: 'Task B', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
 
-    env.db.replaceIssueDependencies(repo, 10, [{ blocked_by_repo: repo, blocked_by_number: 11, blocked_by_state: 'open' }], 1000);
-    env.db.replaceIssueDependencies(repo, 11, [{ blocked_by_repo: repo, blocked_by_number: 10, blocked_by_state: 'open' }], 1000);
+    const scopeKey = `github.com|default|${repo}`;
+    env.db.replaceIssueDependencies(scopeKey, 10, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 11, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 11, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 10, blocked_by_state: 'open' }], 1000);
 
     const slackPosts = [];
     const fetchFn = async (_url, init) => {
@@ -448,7 +452,7 @@ test('DAG cycle detection marks cycle, alerts Control once (Slack + notifyFn), a
     assert.equal(slackPosts.length, 1);
     assert.match(slackPosts[0].text, /循环依赖/);
     assert.equal(notifyCalls.length, 1);
-    assert.equal(env.db.listActiveOccupancy({ repo, nowMs: 10_000 }).length, 0);
+    assert.equal(env.db.listActiveOccupancy({ scopeKey, nowMs: 10_000 }).length, 0);
 
     // Repeat tick does not re-spam Control
     const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
@@ -463,7 +467,7 @@ test('DAG cycle detection marks cycle, alerts Control once (Slack + notifyFn), a
     assert.equal(notifyCalls.length, 1);
 
     // Remove #11 -> #10 dependency edge: cycle resolves, #11 becomes ready and #10 stays blocked by #11
-    env.db.replaceIssueDependencies(repo, 11, [], 30_000);
+    env.db.replaceIssueDependencies(scopeKey, 11, [], 30_000);
     const tick3 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
       nowMs: 30_000,
       execFn,
@@ -501,10 +505,11 @@ test('dynamic P0 line-jumping takes next free slot without preempting running Wo
     // Dynamically add urgent P0 #21 (ready) AND add blocker #22 onto already-running #20
     seedIssue(env.db, repo, 21, { title: 'Urgent P0', stage: 'stage:work', priority: 'P0', priorityRank: 0 });
     seedIssue(env.db, repo, 22, { title: 'New Blocker', stage: 'stage:spec', priority: 'P1', priorityRank: 1 });
+    const scopeKey = `github.com|default|${repo}`;
     env.db.replaceIssueDependencies(
-      repo,
+      scopeKey,
       20,
-      [{ blocked_by_repo: repo, blocked_by_number: 22, blocked_by_state: 'open', blocked_by_title: 'New Blocker' }],
+      [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 22, blocked_by_state: 'open', blocked_by_title: 'New Blocker' }],
       2000
     );
 
@@ -521,7 +526,7 @@ test('dynamic P0 line-jumping takes next free slot without preempting running Wo
     assert.equal(workerDispatched[0].unit, 'Worker-B');
 
     // #20 occupancy is NOT killed/released, and Control receives inflight warning
-    assert.equal(env.db.listActiveOccupancy({ repo, number: 20, nowMs: 2000 }).length, 1);
+    assert.equal(env.db.listActiveOccupancy({ scopeKey, number: 20, nowMs: 2000 }).length, 1);
     assert.equal(tick2.dependencyAlerts.length, 1);
     assert.equal(tick2.dependencyAlerts[0].kind, 'inflight_dependency_added');
     assert.equal(tick2.dependencyAlerts[0].number, 20);
@@ -583,7 +588,8 @@ test('strictPriorityBarrier defaults to false (parallel) and when true defers lo
     // Blocked P0 (#40) waiting on ready P2 (#41) must NOT deadlock when strictPriorityBarrier=true
     seedIssue(envOn.db, repo, 40, { stage: 'stage:work', priority: 'P0', priorityRank: 0, updatedAtMs: 5000 });
     seedIssue(envOn.db, repo, 41, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 5000 });
-    envOn.db.replaceIssueDependencies(repo, 40, [{ blocked_by_repo: repo, blocked_by_number: 41, blocked_by_state: 'open' }], 5000);
+    const scopeKey = `github.com|default|${repo}`;
+    envOn.db.replaceIssueDependencies(scopeKey, 40, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 41, blocked_by_state: 'open' }], 5000);
     const tickNoDeadlock = await evaluateAndDispatchRepo(envOn.db, cfgOn, cfgOn.repos[0], { nowMs: 5000, execFn });
     assert.deepEqual(tickNoDeadlock.dispatched.filter((d) => d.status === 'sent').map((d) => d.number), [41]);
   } finally {
@@ -606,9 +612,10 @@ test('opStatus, opListTasks, opReadTask, ui_get_state, CLI config/repo, and Task
     seedIssue(env.db, repo, 90, { title: 'Cycle A', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
     seedIssue(env.db, repo, 91, { title: 'Cycle B', stage: 'stage:work', priority: 'P2', priorityRank: 2 });
 
-    env.db.replaceIssueDependencies(repo, 86, [{ blocked_by_repo: repo, blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Upstream #77' }], 1000);
-    env.db.replaceIssueDependencies(repo, 90, [{ blocked_by_repo: repo, blocked_by_number: 91, blocked_by_state: 'open', blocked_by_title: 'Cycle B' }], 1000);
-    env.db.replaceIssueDependencies(repo, 91, [{ blocked_by_repo: repo, blocked_by_number: 90, blocked_by_state: 'open', blocked_by_title: 'Cycle A' }], 1000);
+    const scopeKey = `github.com|default|${repo}`;
+    env.db.replaceIssueDependencies(scopeKey, 86, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Upstream #77' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 90, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 91, blocked_by_state: 'open', blocked_by_title: 'Cycle B' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 91, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 90, blocked_by_state: 'open', blocked_by_title: 'Cycle A' }], 1000);
 
     // 1. opListTasks / opReadTask / opStatus
     const listRes = opListTasks(env.db, { repo });
@@ -971,11 +978,12 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
     seedIssue(env.db, repo, 4, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1003 });
     seedIssue(env.db, repo, 5, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1004 });
 
-    env.db.replaceIssueDependencies(repo, 2, [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 1000);
-    env.db.replaceIssueDependencies(repo, 3, [{ blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'open' }], 1000);
-    env.db.replaceIssueDependencies(repo, 4, [{ blocked_by_repo: repo, blocked_by_number: 3, blocked_by_state: 'open' }], 1000);
+    const scopeKey = `github.com|default|${repo}`;
+    env.db.replaceIssueDependencies(scopeKey, 2, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 3, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 4, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 4, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 3, blocked_by_state: 'open' }], 1000);
 
-    env.db.upsertRepoEvents(repo, 2, [
+    env.db.upsertRepoEvents(scopeKey, 2, [
       {
         event_uid: 'comment:wake-ctrl-2',
         event_type: 'comment',
@@ -995,7 +1003,7 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         created_at_ms: 1501,
       },
     ]);
-    env.db.upsertRepoEvents(repo, 3, [
+    env.db.upsertRepoEvents(scopeKey, 3, [
       {
         event_uid: 'comment:wake-ctrl-3',
         event_type: 'comment',
@@ -1015,7 +1023,7 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         created_at_ms: 1503,
       },
     ]);
-    env.db.upsertRepoEvents(repo, 5, [
+    env.db.upsertRepoEvents(scopeKey, 5, [
       {
         event_uid: 'comment:wake-ctrl-5',
         event_type: 'comment',
@@ -1055,17 +1063,17 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
 
     // processDueRetries reuses isWorkCandidateForDagGate: Control retry on blocked #6 succeeds, Worker retry on blocked #6 stays deferred
     seedIssue(env.db, repo, 6, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 2500 });
-    env.db.replaceIssueDependencies(repo, 6, [{ blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 2500);
+    env.db.replaceIssueDependencies(scopeKey, 6, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 2500);
 
     const ctrlSub = cfg.subscriptions.find((s) => s.role === 'control');
     const workerSub = cfg.subscriptions.find((s) => s.role === 'worker');
     env.db.releaseOccupancy({ subscriptionId: ctrlSub.id });
-    const ctrlRetryKey = `wake:${ctrlSub.id}:${repo}#6:retry-test`;
-    const workerRetryKey = `rule:${workerSub.id}:${repo}#6:retry-test`;
+    const ctrlRetryKey = `wake:${ctrlSub.id}:${scopeKey}#6:retry-test`;
+    const workerRetryKey = `rule:${workerSub.id}:${scopeKey}#6:retry-test`;
 
-    env.db.claimDispatchEvent({ eventKey: ctrlRetryKey, subscriptionId: ctrlSub.id, repo, number: 6, unit: 'Control', slot: 'default', nowMs: 3000 });
+    env.db.claimDispatchEvent({ eventKey: ctrlRetryKey, subscriptionId: ctrlSub.id, scopeKey, repo, number: 6, unit: 'Control', slot: 'default', nowMs: 3000 });
     env.db.updateDispatchStatus(ctrlRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
-    env.db.claimDispatchEvent({ eventKey: workerRetryKey, subscriptionId: workerSub.id, repo, number: 6, unit: 'Worker-B', slot: 'default', nowMs: 3000 });
+    env.db.claimDispatchEvent({ eventKey: workerRetryKey, subscriptionId: workerSub.id, scopeKey, repo, number: 6, unit: 'Worker-B', slot: 'default', nowMs: 3000 });
     env.db.updateDispatchStatus(workerRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
 
     const retried = await processDueRetries(env.db, cfg, { nowMs: 4000, execFn });

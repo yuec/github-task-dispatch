@@ -147,6 +147,7 @@ test('listTasksAnchoredToThread and isSharedTaskThread detect >= 2 distinct task
     );
 
     db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 101,
       subscriptionId: subId,
@@ -166,6 +167,7 @@ test('listTasksAnchoredToThread and isSharedTaskThread detect >= 2 distinct task
 
     // Different thread does not count as shared
     db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 102,
       subscriptionId: subId,
@@ -185,6 +187,7 @@ test('listTasksAnchoredToThread and isSharedTaskThread detect >= 2 distinct task
 
     // Moving #102 to 1700.100 makes 1700.100 shared
     db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 102,
       subscriptionId: subId,
@@ -219,8 +222,10 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app', { includeWorker: true });
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 101,
       kind: 'issue',
@@ -231,6 +236,7 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
       updated_at_iso: '2026-12-23T01:00:00Z',
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 101,
       subscriptionId: sub.id,
@@ -272,13 +278,13 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
     assert.equal(posted.length, 1);
     assert.equal(posted[0].thread_ts, '1700.101');
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 101, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 101, subscriptionId: sub.id })?.thread_id,
       '1700.101'
     );
 
     // stage:blocked on 1:1 exclusive thread also stays in 1700.101 without splitting
     db.upsertRepoItem({
-      ...db.getRepoItem(repo, 101),
+      ...db.getRepoItem(scopeKey, 101),
       stage: 'stage:blocked',
       labels: ['stage:blocked'],
       updated_at_iso: '2026-12-23T01:05:00Z',
@@ -295,12 +301,13 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
     assert.equal(posted.length, 2);
     assert.equal(posted[1].thread_ts, '1700.101');
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 101, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 101, subscriptionId: sub.id })?.thread_id,
       '1700.101'
     );
 
     // DAG alert (inflight_dependency_added) on a 1:1 exclusive thread also stays in its 1:1 thread
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 102,
       kind: 'issue',
@@ -312,6 +319,7 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
       priority_rank: 1,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 103,
       kind: 'issue',
@@ -323,6 +331,7 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
       priority_rank: 1,
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 102,
       subscriptionId: sub.id,
@@ -345,9 +354,9 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
     const postsBeforeDag = posted.length;
 
     db.replaceIssueDependencies(
-      repo,
+      scopeKey,
       102,
-      [{ blocked_by_repo: repo, blocked_by_number: 103, blocked_by_state: 'open', blocked_by_title: 'Open blocker 103' }],
+      [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 103, blocked_by_state: 'open', blocked_by_title: 'Open blocker 103' }],
       31_000
     );
     const tickDag = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], {
@@ -364,7 +373,7 @@ test('1:1 exclusive thread does NOT split on stage:human-gate, stage:blocked, or
     assert.equal(dagPosts.length, 1);
     assert.equal(dagPosts[0].thread_ts, '1700.102');
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 102, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 102, subscriptionId: sub.id })?.thread_id,
       '1700.102'
     );
   } finally {
@@ -378,9 +387,11 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app');
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
     const sharedThread = '1700.100';
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 101,
       kind: 'issue',
@@ -391,6 +402,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
       updated_at_iso: '2026-12-23T01:00:00Z',
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 102,
       kind: 'issue',
@@ -401,6 +413,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
       updated_at_iso: '2026-12-23T01:00:00Z',
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 103,
       kind: 'issue',
@@ -413,6 +426,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
 
     for (const num of [101, 102, 103]) {
       db.upsertTaskChannelThread({
+        scopeKey,
         repo,
         number: num,
         subscriptionId: sub.id,
@@ -498,15 +512,15 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
 
     // Anchor isolation: ONLY #101 updated; #102 and #103 remain on sharedThread
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 101, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 101, subscriptionId: sub.id })?.thread_id,
       newThread101
     );
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 102, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 102, subscriptionId: sub.id })?.thread_id,
       sharedThread
     );
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 103, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 103, subscriptionId: sub.id })?.thread_id,
       sharedThread
     );
 
@@ -521,7 +535,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
 
     // 3. #102 enters stage:blocked while still sharing sharedThread with #103 -> splits into its own 1:1 thread
     db.upsertRepoItem({
-      ...db.getRepoItem(repo, 102),
+      ...db.getRepoItem(scopeKey, 102),
       stage: 'stage:blocked',
       labels: ['stage:blocked', 'P1'],
       updated_at_iso: '2026-12-23T01:05:00Z',
@@ -537,14 +551,14 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     const newThread102 = esc2[0].threadId;
     assert.ok(newThread102 && newThread102 !== sharedThread && newThread102 !== newThread101);
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 103, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 103, subscriptionId: sub.id })?.thread_id,
       sharedThread
     );
 
     // 4. #101 exits stage:human-gate -> stage:work, then re-enters stage:human-gate, then enters stage:done
     //    Must REUSE newThread101 and never create a 3rd thread!
     db.upsertRepoItem({
-      ...db.getRepoItem(repo, 101),
+      ...db.getRepoItem(scopeKey, 101),
       stage: 'stage:work',
       labels: ['stage:work', 'P1'],
       updated_at_iso: '2026-12-23T01:06:00Z',
@@ -556,7 +570,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     });
 
     db.upsertRepoItem({
-      ...db.getRepoItem(repo, 101),
+      ...db.getRepoItem(scopeKey, 101),
       stage: 'stage:human-gate',
       labels: ['stage:human-gate', 'P1'],
       updated_at_iso: '2026-12-23T01:07:00Z',
@@ -572,7 +586,7 @@ test('shared thread splits stage:human-gate and stage:blocked into 1:1 decision 
     assert.equal(posted[posted.length - 1].thread_ts, newThread101);
 
     db.upsertRepoItem({
-      ...db.getRepoItem(repo, 101),
+      ...db.getRepoItem(scopeKey, 101),
       state: 'closed',
       stage: 'stage:done',
       labels: ['stage:done', 'P1'],
@@ -598,9 +612,11 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app', { includeWorker: true });
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
     const sharedThread = '1700.200';
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 201,
       kind: 'issue',
@@ -612,6 +628,7 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
       priority_rank: 1,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 202,
       kind: 'issue',
@@ -623,6 +640,7 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
       priority_rank: 2,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 203,
       kind: 'issue',
@@ -635,6 +653,7 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
     });
 
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 201,
       subscriptionId: sub.id,
@@ -643,6 +662,7 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
       threadId: sharedThread,
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 202,
       subscriptionId: sub.id,
@@ -691,9 +711,9 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
 
     // Dynamically add open blocker #203 onto in-flight #201
     db.replaceIssueDependencies(
-      repo,
+      scopeKey,
       201,
-      [{ blocked_by_repo: repo, blocked_by_number: 203, blocked_by_state: 'open', blocked_by_title: 'Newly Added Blocker 203' }],
+      [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 203, blocked_by_state: 'open', blocked_by_title: 'Newly Added Blocker 203' }],
       2_000
     );
 
@@ -718,11 +738,11 @@ test('DAG inflight_dependency_added alert splits shared thread into 1:1 decision
     assert.match(tick2Posts[1].text, /^\[决策已分流\] Issue #201/);
 
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 201, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 201, subscriptionId: sub.id })?.thread_id,
       alert.threadId
     );
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 202, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 202, subscriptionId: sub.id })?.thread_id,
       sharedThread
     );
 
@@ -746,9 +766,11 @@ test('transient failure during split respects dedup cooldown and never creates d
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app');
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
     const sharedThread = '1700.300';
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 301,
       kind: 'issue',
@@ -759,6 +781,7 @@ test('transient failure during split respects dedup cooldown and never creates d
       updated_at_iso: '2026-12-23T01:00:00Z',
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 302,
       kind: 'issue',
@@ -769,6 +792,7 @@ test('transient failure during split respects dedup cooldown and never creates d
       updated_at_iso: '2026-12-23T01:00:00Z',
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 301,
       subscriptionId: sub.id,
@@ -777,6 +801,7 @@ test('transient failure during split respects dedup cooldown and never creates d
       threadId: sharedThread,
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 302,
       subscriptionId: sub.id,
@@ -830,7 +855,7 @@ test('transient failure during split respects dedup cooldown and never creates d
     assert.equal(rFail.length, 1);
     assert.equal(rFail[0].status, 'failed');
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 301, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 301, subscriptionId: sub.id })?.thread_id,
       sharedThread
     );
 
@@ -856,7 +881,7 @@ test('transient failure during split respects dedup cooldown and never creates d
     assert.equal(rOk[0].splitApplied, true);
     assert.equal(topLevelPosts.length, 1);
     assert.equal(
-      db.getTaskChannelThread({ repo, number: 301, subscriptionId: sub.id })?.thread_id,
+      db.getTaskChannelThread({ scopeKey, number: 301, subscriptionId: sub.id })?.thread_id,
       topLevelPosts[0].ts
     );
 
@@ -882,6 +907,7 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app');
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
     const sharedThread = '1700.400';
 
     const T0 = 1_750_000_000_000;
@@ -892,6 +918,7 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
     const T5 = 1_750_000_500_000;
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 401,
       kind: 'issue',
@@ -904,6 +931,7 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
       updated_at_ms: T1,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 402,
       kind: 'issue',
@@ -917,15 +945,15 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
     });
 
     db.upsertTaskChannelThread(
-      { repo, number: 401, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: sharedThread },
+      { scopeKey, repo, number: 401, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: sharedThread },
       T0
     );
     db.upsertTaskChannelThread(
-      { repo, number: 402, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: sharedThread },
+      { scopeKey, repo, number: 402, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: sharedThread },
       T0
     );
-    db.setLabelEpoch(sub.id, repo, 401, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(sub.id, repo, 402, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(sub.id, scopeKey, 401, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(sub.id, scopeKey, 402, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
 
     // Human replies to #402 at T2 in sharedThread -> #402 dismissed, #401 still pending
     db.upsertChannelMessages(sub.id, 'slack', 'C_CTRL', [
@@ -1061,7 +1089,7 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
 
     // Now split #401 into a dedicated 1:1 decision thread via pushControlEscalationsForRepo
     // Clear #401's epoch so pushControlEscalationsForRepo triggers escalation_push(stage:human-gate) at T5
-    db.setLabelEpoch(sub.id, repo, 401, 'escalation:stage:human-gate', { isActive: false, epoch: 1 }, T4);
+    db.setLabelEpoch(sub.id, scopeKey, 401, 'escalation:stage:human-gate', { isActive: false, epoch: 1 }, T4);
     const splitRes = await pushControlEscalationsForRepo(db, cfg, cfg.repos[0], {
       nowMs: T5,
       fetchFn,
@@ -1121,11 +1149,13 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
     const db = new DispatchDb(env.dbPath);
     const { cfg, sub } = setupTestRepoAndControl(env, 'acme/app');
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
     const T1 = 1_750_000_100_000;
     const T2 = 1_750_000_200_000;
     const T3 = 1_750_000_300_000;
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 501,
       kind: 'issue',
@@ -1136,10 +1166,10 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread(
-      { repo, number: 501, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.501' },
+      { scopeKey, repo, number: 501, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.501' },
       T1
     );
-    db.setLabelEpoch(sub.id, repo, 501, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(sub.id, scopeKey, 501, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
     db.upsertChannelMessages(sub.id, 'slack', 'C_CTRL', [
       {
         messageId: '1700.501.1',
@@ -1206,7 +1236,7 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
         decisionRequest: true,
       });
       assert.equal(sent.ok, true);
-      const anchor = db.getTaskChannelThread({ repo, number: 501, subscriptionId: sub.id });
+      const anchor = db.getTaskChannelThread({ scopeKey, number: 501, subscriptionId: sub.id });
       assert.ok(Number(anchor?.decision_baseline_at || 0) >= T3);
 
       // Explicitly staged stage:blocked message with --option must NOT advance stage:human-gate baseline
@@ -1277,8 +1307,10 @@ test('runCli channel send parses --decision and --approval as boolean flags with
     saveConfig(cfg, cfgPath);
     const db = new DispatchDb(env.dbPath);
     const repo = 'acme/app';
+    const scopeKey = 'github.com|default|acme/app';
 
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 701,
       kind: 'issue',
@@ -1289,7 +1321,7 @@ test('runCli channel send parses --decision and --approval as boolean flags with
       updated_at_ms: 1_000,
     });
     db.upsertTaskChannelThread(
-      { repo, number: 701, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.701' },
+      { scopeKey, repo, number: 701, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.701' },
       1_000
     );
 
@@ -1327,7 +1359,7 @@ test('runCli channel send parses --decision and --approval as boolean flags with
     );
     assert.equal(liveFalse.data.ok, true);
     assert.equal(fetchCalls, 1);
-    const anchorAfterFalse = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    const anchorAfterFalse = db.getTaskChannelThread({ scopeKey, number: 701, subscriptionId: sub.id });
     assert.equal(Number(anchorAfterFalse?.decision_baseline_at || 0), 0);
     const msgAfterFalse = db.getChannelMessage({
       subscriptionId: sub.id,
@@ -1344,7 +1376,7 @@ test('runCli channel send parses --decision and --approval as boolean flags with
     );
     assert.equal(liveDecision.data.ok, true);
     assert.equal(fetchCalls, 2);
-    const anchorAfterDecision = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    const anchorAfterDecision = db.getTaskChannelThread({ scopeKey, number: 701, subscriptionId: sub.id });
     const baselineAfterDecision = Number(anchorAfterDecision?.decision_baseline_at || 0);
     assert.ok(baselineAfterDecision > 0);
     const msgAfterDecision = db.getChannelMessage({
@@ -1377,7 +1409,7 @@ test('runCli channel send parses --decision and --approval as boolean flags with
       messageId: liveApproval.data.messageId,
     });
     assert.equal(msgAfterApproval?.raw?.decisionRequest, true);
-    const anchorAfterApproval = db.getTaskChannelThread({ repo, number: 701, subscriptionId: sub.id });
+    const anchorAfterApproval = db.getTaskChannelThread({ scopeKey, number: 701, subscriptionId: sub.id });
     assert.ok(Number(anchorAfterApproval?.decision_baseline_at || 0) >= baselineAfterDecision);
   } finally {
     globalThis.fetch = origFetch;
@@ -1395,6 +1427,7 @@ test('drainChannelInbox prefers anchoredTask.replyToMessageId over newer cross-r
     const repo = 'acme/app';
 
     db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo,
       number: 601,
       kind: 'issue',

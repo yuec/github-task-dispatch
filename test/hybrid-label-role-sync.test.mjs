@@ -516,8 +516,8 @@ console.log('[]');
   });
   // Set hasUpdate directly to test dismissal in ui_get_state -> ui_dismiss_factory_drift -> ui_import_factory
   const st = db.getKv('factory_config_sync', {});
-  st['acme/mcp-hybrid'].latestHash = 'newer-hash-123';
-  st['acme/mcp-hybrid'].hasUpdate = true;
+  st['github.com|default|acme/mcp-hybrid'].latestHash = 'newer-hash-123';
+  st['github.com|default|acme/mcp-hybrid'].hasUpdate = true;
   db.setKv('factory_config_sync', st, Date.now());
   db.close();
 

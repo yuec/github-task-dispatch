@@ -63,35 +63,37 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     },
   };
   assert.equal(readSchemaVersion(throwingConnDb), 0);
-  assert.equal(readUnconfirmedDeliveries(throwingConnDb, 'acme/app'), 0);
+  assert.equal(readUnconfirmedDeliveries(throwingConnDb, 'github.com|default|acme/app'), 0);
 
   const { db, cleanup } = createTempDb();
   try {
     const now = Date.now();
+    const scopeKey = 'github.com|default|acme/app';
     assert.equal(db.getSchemaVersion(), LATEST_SCHEMA_VERSION);
     assert.equal(readSchemaVersion(db), LATEST_SCHEMA_VERSION);
 
     db.claimDispatchEvent({
       eventKey: 'ev:unconfirmed:1',
       subscriptionId: 'sub:1',
+      scopeKey,
       repo: 'acme/app',
       number: 1,
       nowMs: now,
     });
     db.updateDispatchStatus('ev:unconfirmed:1', 'unconfirmed', {}, now);
-    assert.equal(db.countUnconfirmedDeliveries({ repo: 'acme/app' }), 1);
-    assert.equal(readUnconfirmedDeliveries(db, 'acme/app'), 1);
-    assert.equal(readUnconfirmedDeliveries(db, 'acme/other'), 0);
+    assert.equal(db.countUnconfirmedDeliveries({ scopeKey }), 1);
+    assert.equal(readUnconfirmedDeliveries(db, scopeKey), 1);
+    assert.equal(readUnconfirmedDeliveries(db, 'github.com|default|acme/other'), 0);
 
     // listLabelEpochSubscriptions + opResetRework
-    db.setLabelEpoch('sub:orphan-worker', 'acme/app', 12, 'rework_count', { isActive: true, epoch: 3 }, now);
-    db.setLabelEpoch('sub:control', 'acme/app', 12, 'rework_count', { isActive: true, epoch: 2 }, now);
-    assert.deepEqual(db.listLabelEpochSubscriptions('acme/app', 12).sort(), ['sub:control', 'sub:orphan-worker']);
+    db.setLabelEpoch('sub:orphan-worker', scopeKey, 12, 'rework_count', { isActive: true, epoch: 3 }, now);
+    db.setLabelEpoch('sub:control', scopeKey, 12, 'rework_count', { isActive: true, epoch: 2 }, now);
+    assert.deepEqual(db.listLabelEpochSubscriptions(scopeKey, 12).sort(), ['sub:control', 'sub:orphan-worker']);
     const cfg = normalizeConfig({
       repos: [{ repo: 'acme/app' }],
       subscriptions: [{ id: 'sub:control', repo: 'acme/app', role: 'control', unit: 'Control' }],
     });
-    const resetRes = opResetRework(db, cfg, { repo: 'acme/app', number: 12, nowMs: now + 10 });
+    const resetRes = opResetRework(db, cfg, { scopeKey, repo: 'acme/app', number: 12, nowMs: now + 10 });
     assert.equal(resetRes.resetSubscriptions.some((r) => r.subscriptionId === 'sub:orphan-worker'), true);
     assert.equal(resetRes.resetSubscriptions.some((r) => r.subscriptionId === 'sub:control'), false);
 
@@ -99,6 +101,7 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     db.claimDispatchEvent({
       eventKey: 'ev:pool:a',
       subscriptionId: 'sub:pool',
+      scopeKey,
       repo: 'acme/app',
       number: 2,
       unit: 'Worker-A',
@@ -108,6 +111,7 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     db.claimDispatchEvent({
       eventKey: 'ev:pool:b',
       subscriptionId: 'sub:pool',
+      scopeKey,
       repo: 'acme/app',
       number: 3,
       unit: 'Worker-B',
@@ -124,6 +128,7 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     );
     const poolSub = {
       id: 'sub:pool',
+      scopeKey,
       repo: 'acme/app',
       unit: 'Worker',
       role: 'worker',
@@ -137,7 +142,7 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     const selection = selectDispatchTargets(
       db,
       poolSub,
-      { repo: 'acme/app', number: 99, kind: 'issue', labels: ['stage:work'] },
+      { scope_key: scopeKey, repo: 'acme/app', number: 99, kind: 'issue', labels: ['stage:work'] },
       { stage: 'stage:work', activeLeases: {} },
       { nowMs: now + 1000 }
     );
@@ -146,6 +151,7 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
     // deleteTaskChannelThread + anchoring wrapper
     db.upsertTaskChannelThread(
       {
+        scopeKey,
         repo: 'acme/app',
         number: 12,
         subscriptionId: 'sub:control',
@@ -155,9 +161,9 @@ test('AC-1: zero direct db.conn.prepare calls outside src/shared/db/ and Dispatc
       },
       now
     );
-    assert.ok(db.getTaskChannelThread({ repo: 'acme/app', number: 12, subscriptionId: 'sub:control' }));
-    deleteTaskChannelThreadRow(db, { repo: 'acme/app', number: 12, subscriptionId: 'sub:control' });
-    assert.equal(db.getTaskChannelThread({ repo: 'acme/app', number: 12, subscriptionId: 'sub:control' }), null);
+    assert.ok(db.getTaskChannelThread({ scopeKey, number: 12, subscriptionId: 'sub:control' }));
+    deleteTaskChannelThreadRow(db, { scopeKey, repo: 'acme/app', number: 12, subscriptionId: 'sub:control' });
+    assert.equal(db.getTaskChannelThread({ scopeKey, number: 12, subscriptionId: 'sub:control' }), null);
   } finally {
     cleanup();
   }
@@ -169,18 +175,20 @@ test('AC-2: deleteRepoData collects subIds from all 7 tables and atomically purg
     const now = Date.now();
     const oldRepo = 'acme/old-repo';
     const keepRepo = 'acme/keep-repo';
+    const oldScope = `github.com|default|${oldRepo}`;
+    const keepScope = `github.com|default|${keepRepo}`;
 
     // Seed all 7 subscription-bearing tables using distinct subscription IDs for oldRepo
-    db.upsertRepoSyncState(oldRepo, { etag: '"e-old"', last_poll_at: now }, now);
-    db.upsertRepoItem({ repo: oldRepo, number: 1, kind: 'issue', title: 'Old', state: 'open' }, now);
-    db.upsertRepoEvents(oldRepo, 1, [{ event_uid: 'c1', author_login: 'alice', body: 'hi', created_at_ms: now }]);
-    db.upsertSubscriptionItem('sub:from-items', oldRepo, 1, { unread_count: 1 }, now);
-    db.setLabelEpoch('sub:from-epochs', oldRepo, 1, 'stage_rule', { isActive: true, epoch: 1 }, now);
-    db.acquireOccupancy({ memberId: 'm-old', subscriptionId: 'sub:from-occ', repo: oldRepo, number: 1, slot: 'default', unit: 'Worker-A', nowMs: now });
-    db.claimDispatchEvent({ eventKey: 'ev:old:1', subscriptionId: 'sub:from-dispatch', repo: oldRepo, number: 1, nowMs: now });
-    db.upsertTaskChannelThread({ repo: oldRepo, number: 1, subscriptionId: 'sub:from-threads', provider: 'slack', channelId: 'C1', threadId: '1.1' }, now);
-    db.claimEscalationPush({ dedupKey: 'esc:old:1', subscriptionId: 'sub:from-esc', repo: oldRepo, number: 1, stage: 'stage:human-gate', nowMs: now });
-    db.recordLeaseWatchdog({ dedupKey: 'wd:old:1', repo: oldRepo, number: 1, subscriptionId: 'sub:from-watchdog', unit: 'Worker-A', nonce: 'n1', nowMs: now });
+    db.upsertRepoSyncState(oldScope, { etag: '"e-old"', last_poll_at: now }, now);
+    db.upsertRepoItem({ scopeKey: oldScope, repo: oldRepo, number: 1, kind: 'issue', title: 'Old', state: 'open' }, now);
+    db.upsertRepoEvents(oldScope, 1, [{ event_uid: 'c1', author_login: 'alice', body: 'hi', created_at_ms: now }]);
+    db.upsertSubscriptionItem('sub:from-items', oldScope, 1, { unread_count: 1 }, now);
+    db.setLabelEpoch('sub:from-epochs', oldScope, 1, 'stage_rule', { isActive: true, epoch: 1 }, now);
+    db.acquireOccupancy({ memberId: 'm-old', subscriptionId: 'sub:from-occ', scopeKey: oldScope, repo: oldRepo, number: 1, slot: 'default', unit: 'Worker-A', nowMs: now });
+    db.claimDispatchEvent({ eventKey: 'ev:old:1', subscriptionId: 'sub:from-dispatch', scopeKey: oldScope, repo: oldRepo, number: 1, nowMs: now });
+    db.upsertTaskChannelThread({ scopeKey: oldScope, repo: oldRepo, number: 1, subscriptionId: 'sub:from-threads', provider: 'slack', channelId: 'C1', threadId: '1.1' }, now);
+    db.claimEscalationPush({ dedupKey: 'esc:old:1', subscriptionId: 'sub:from-esc', scopeKey: oldScope, repo: oldRepo, number: 1, stage: 'stage:human-gate', nowMs: now });
+    db.recordLeaseWatchdog({ dedupKey: 'wd:old:1', scopeKey: oldScope, repo: oldRepo, number: 1, subscriptionId: 'sub:from-watchdog', unit: 'Worker-A', nonce: 'n1', nowMs: now });
 
     const allOldSubs = [
       'sub:from-items',
@@ -198,21 +206,21 @@ test('AC-2: deleteRepoData collects subIds from all 7 tables and atomically purg
     }
 
     // Seed keepRepo across tables including lease_watchdog_log and channels
-    db.upsertRepoItem({ repo: keepRepo, number: 2, kind: 'issue', title: 'Keep', state: 'open' }, now);
-    db.recordLeaseWatchdog({ dedupKey: 'wd:keep:2', repo: keepRepo, number: 2, subscriptionId: 'sub:keep', unit: 'Worker-A', nonce: 'n2', nowMs: now });
-    db.upsertChannelCursor('sub:keep', 'slack', 'C2', { cursor: '200.1' }, now);
+    db.upsertRepoItem({ scopeKey: keepScope, repo: keepRepo, number: 2, kind: 'issue', title: 'Keep', state: 'open' }, now);
+    db.recordLeaseWatchdog({ dedupKey: 'wd:keep:2', scopeKey: keepScope, repo: keepRepo, number: 2, subscriptionId: 'sub:keep', unit: 'Worker-A', nonce: 'n2', nowMs: now });
+    db.upsertChannelCursor('sub:keep', 'slack', 'C2', { cursor: '200.1', scopeKey: keepScope }, now);
 
-    // Seed all 3 KV maps
-    db.registerActivePaneOwner(oldRepo, 'pane-old', { conversationId: 'conv-old', nowMs: now });
-    db.registerActivePaneOwner(keepRepo, 'pane-keep', { conversationId: 'conv-keep', nowMs: now });
-    db.setKv('factory_config_sync', { [oldRepo]: { lastImportedHash: 'h1' }, [keepRepo]: { lastImportedHash: 'h2' } }, now);
+    // Seed all KV maps
+    db.registerActivePaneOwner(oldScope, 'pane-old', { conversationId: 'conv-old', nowMs: now });
+    db.registerActivePaneOwner(keepScope, 'pane-keep', { conversationId: 'conv-keep', nowMs: now });
+    db.setKv('factory_config_sync', { [oldScope]: { lastImportedHash: 'h1' }, [keepScope]: { lastImportedHash: 'h2' } }, now);
     db.setKv('conversation_repo_bindings', {
-      'conv-1': { repo: oldRepo, updatedAt: now },
-      'conv-2': { repo: `https://github.com/${oldRepo}.git`, updatedAt: now },
-      'conv-3': { repo: keepRepo, updatedAt: now },
+      'conv-1': { scopeKey: oldScope, repo: oldRepo, updatedAt: now },
+      'conv-2': { scopeKey: oldScope, repo: `https://github.com/${oldRepo}.git`, updatedAt: now },
+      'conv-3': { scopeKey: keepScope, repo: keepRepo, updatedAt: now },
     }, now);
 
-    const res = db.deleteRepoData(oldRepo);
+    const res = db.deleteRepoData(oldScope);
     assert.deepEqual(res, {
       deletedItems: 1,
       deletedEvents: 1,
@@ -220,24 +228,24 @@ test('AC-2: deleteRepoData collects subIds from all 7 tables and atomically purg
       deletedOccupancies: 1,
     });
 
-    assert.equal(db.listLeaseWatchdogLogs({ repo: oldRepo }).length, 0);
-    assert.equal(db.listTaskChannelThreads({ repo: oldRepo }).length, 0);
-    assert.equal(db.listEscalationPushes({ repo: oldRepo }).length, 0);
+    assert.equal(db.listLeaseWatchdogLogs({ scopeKey: oldScope }).length, 0);
+    assert.equal(db.listTaskChannelThreads({ scopeKey: oldScope }).length, 0);
+    assert.equal(db.listEscalationPushes({ scopeKey: oldScope }).length, 0);
     for (const sid of allOldSubs) {
       assert.equal(db.listChannelCursors({ subscriptionId: sid }).length, 0, `cursor purged for ${sid}`);
       assert.equal(db.listChannelMessages({ subscriptionId: sid, channelId: 'C1' }).length, 0, `messages purged for ${sid}`);
       assert.equal(db.listChannelInboxItems({ subscriptionId: sid }).length, 0, `inbox purged for ${sid}`);
     }
 
-    assert.equal(db.hasLiveActivePaneOwner(oldRepo, now), false);
-    assert.equal(db.hasLiveActivePaneOwner(keepRepo, now), true);
-    assert.deepEqual(db.getKv('factory_config_sync', {}), { [keepRepo]: { lastImportedHash: 'h2' } });
+    assert.equal(db.hasLiveActivePaneOwner(oldScope, now), false);
+    assert.equal(db.hasLiveActivePaneOwner(keepScope, now), true);
+    assert.deepEqual(db.getKv('factory_config_sync', {}), { [keepScope]: { lastImportedHash: 'h2' } });
     assert.deepEqual(db.getKv('conversation_repo_bindings', {}), {
-      'conv-3': { repo: keepRepo, updatedAt: now },
+      'conv-3': { scopeKey: keepScope, repo: keepRepo, updatedAt: now },
     });
 
     // Keep repo lease_watchdog_log and cursor intact
-    assert.equal(db.listLeaseWatchdogLogs({ repo: keepRepo }).length, 1);
+    assert.equal(db.listLeaseWatchdogLogs({ scopeKey: keepScope }).length, 1);
     assert.equal(db.listChannelCursors({ subscriptionId: 'sub:keep' }).length, 1);
 
     // deleteSubscriptionData purges lease_watchdog_log too
@@ -255,7 +263,7 @@ test('AC-3: hasProcessedDispatchForPrefix avoids SQLite LIKE wildcards (_, %, \\
   try {
     const now = Date.now();
     const insertSent = (eventKey, status = 'sent') => {
-      db.claimDispatchEvent({ eventKey, subscriptionId: 'sub:1', repo: 'acme/app', number: 1, nowMs: now });
+      db.claimDispatchEvent({ eventKey, subscriptionId: 'sub:1', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 1, nowMs: now });
       db.updateDispatchStatus(eventKey, status, {}, now);
     };
 
@@ -288,7 +296,7 @@ test('AC-4: empty/missing repo returns zeros, mid-transaction throw rolls back t
       deletedLogs: 0,
       deletedOccupancies: 0,
     });
-    assert.deepEqual(db.deleteRepoData('acme/does-not-exist'), {
+    assert.deepEqual(db.deleteRepoData('github.com|default|acme/does-not-exist'), {
       deletedItems: 0,
       deletedEvents: 0,
       deletedLogs: 0,
@@ -297,11 +305,12 @@ test('AC-4: empty/missing repo returns zeros, mid-transaction throw rolls back t
 
     const now = Date.now();
     const repo = 'acme/rollback-repo';
-    db.upsertRepoItem({ repo, number: 5, kind: 'issue', title: 'Keep on rollback', state: 'open' }, now);
-    db.recordLeaseWatchdog({ dedupKey: 'wd:rb:5', repo, number: 5, subscriptionId: 'sub:rb', unit: 'Worker-A', nonce: 'rb1', nowMs: now });
-    db.registerActivePaneOwner(repo, 'pane-rb', { conversationId: 'conv-rb', nowMs: now });
-    db.setKv('factory_config_sync', { [repo]: { lastImportedHash: 'rb-hash' } }, now);
-    db.setKv('conversation_repo_bindings', { 'conv-rb': { repo, updatedAt: now } }, now);
+    const scopeKey = `github.com|default|${repo}`;
+    db.upsertRepoItem({ scopeKey, repo, number: 5, kind: 'issue', title: 'Keep on rollback', state: 'open' }, now);
+    db.recordLeaseWatchdog({ dedupKey: 'wd:rb:5', scopeKey, repo, number: 5, subscriptionId: 'sub:rb', unit: 'Worker-A', nonce: 'rb1', nowMs: now });
+    db.registerActivePaneOwner(scopeKey, 'pane-rb', { conversationId: 'conv-rb', nowMs: now });
+    db.setKv('factory_config_sync', { [scopeKey]: { lastImportedHash: 'rb-hash' } }, now);
+    db.setKv('conversation_repo_bindings', { 'conv-rb': { scopeKey, repo, updatedAt: now } }, now);
 
     // Trigger SQLite abort mid-transaction during deleteRepoData
     db.conn.exec(`
@@ -310,20 +319,20 @@ test('AC-4: empty/missing repo returns zeros, mid-transaction throw rolls back t
         SELECT RAISE(ABORT, 'simulated deleteRepoData failure');
       END;
     `);
-    assert.throws(() => db.deleteRepoData(repo), /simulated deleteRepoData failure/);
+    assert.throws(() => db.deleteRepoData(scopeKey), /simulated deleteRepoData failure/);
 
     // Verify full rollback of both tables and all 3 KV entries
-    assert.equal(db.listRepoItems({ repo }).length, 1);
-    assert.equal(db.listLeaseWatchdogLogs({ repo }).length, 1);
-    assert.equal(db.hasLiveActivePaneOwner(repo, now), true);
-    assert.deepEqual(db.getKv('factory_config_sync', {}), { [repo]: { lastImportedHash: 'rb-hash' } });
-    assert.deepEqual(db.getKv('conversation_repo_bindings', {}), { 'conv-rb': { repo, updatedAt: now } });
+    assert.equal(db.listRepoItems({ scopeKey }).length, 1);
+    assert.equal(db.listLeaseWatchdogLogs({ scopeKey }).length, 1);
+    assert.equal(db.hasLiveActivePaneOwner(scopeKey, now), true);
+    assert.deepEqual(db.getKv('factory_config_sync', {}), { [scopeKey]: { lastImportedHash: 'rb-hash' } });
+    assert.deepEqual(db.getKv('conversation_repo_bindings', {}), { 'conv-rb': { scopeKey, repo, updatedAt: now } });
   } finally {
     cleanup();
   }
 
-  // Verify line counts against scripts/file-size-baseline.json and schema version === 7
-  assert.equal(LATEST_SCHEMA_VERSION, 7);
+  // Verify line counts against scripts/file-size-baseline.json and schema version === 8
+  assert.equal(LATEST_SCHEMA_VERSION, 8);
   const baseline = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'scripts/file-size-baseline.json'), 'utf8'));
   const lineCount = (rel) => {
     const text = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');

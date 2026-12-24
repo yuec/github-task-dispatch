@@ -319,14 +319,18 @@ export async function opInitFactory(
     }
   }
   if (!dryRun && res.localPath) {
-    rememberRepoLocalPath(db, slug, res.localPath);
+    const repoScope =
+      (loadConfig(targetConfigPath)?.repos || []).find((r) => r.repo === (res.repo || slug)) ||
+      res.repo ||
+      slug;
+    rememberRepoLocalPath(db, repoScope, res.localPath);
     const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
     if (db && fs.existsSync(localCfgPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
         const configHash = computeFactoryConfigHash(parsed);
         if (configHash) {
-          recordFactoryConfigSyncBaseline(db, slug, { configHash, source: 'local' });
+          recordFactoryConfigSyncBaseline(db, repoScope, { configHash, source: 'local' });
         }
       } catch {
         // non-fatal

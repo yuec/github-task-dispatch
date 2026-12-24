@@ -1,16 +1,20 @@
-import { parseJsonSafe } from './coordination.mjs';
+import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
 
 // ---------- Subscription-Isolated State ----------
-export function getSubscriptionItem(conn, subscriptionId, repo, number) {
+export function getSubscriptionItem(conn, subscriptionId, scopeInput, number) {
+  const scope = requireScopeParts(scopeInput, 'getSubscriptionItem');
   const row = conn
     .prepare(
-      'SELECT * FROM subscription_items WHERE subscription_id = ? AND repo = ? AND number = ?'
+      'SELECT * FROM subscription_items WHERE subscription_id = ? AND scope_key = ? AND number = ?'
     )
-    .get(subscriptionId, repo, Number(number));
+    .get(subscriptionId, scope.scopeKey, Number(number));
   if (!row) {
     return {
       subscription_id: subscriptionId,
-      repo,
+      scope_key: scope.scopeKey,
+      git_host: scope.gitHost,
+      account_id: scope.accountId,
+      repo: scope.repo,
       number: Number(number),
       unread_count: 0,
       pending_dispatch: 0,
@@ -25,11 +29,15 @@ export function getSubscriptionItem(conn, subscriptionId, repo, number) {
   return row;
 }
 
-export function upsertSubscriptionItem(conn, subscriptionId, repo, number, patch = {}, nowMs = Date.now()) {
-  const prev = getSubscriptionItem(conn, subscriptionId, repo, number);
+export function upsertSubscriptionItem(conn, subscriptionId, scopeInput, number, patch = {}, nowMs = Date.now()) {
+  const scope = requireScopeParts(scopeInput, 'upsertSubscriptionItem');
+  const prev = getSubscriptionItem(conn, subscriptionId, scope, number);
   const next = {
     subscription_id: subscriptionId,
-    repo,
+    scope_key: scope.scopeKey,
+    git_host: scope.gitHost,
+    account_id: scope.accountId,
+    repo: scope.repo,
     number: Number(number),
     unread_count:
       patch.unread_count !== undefined
@@ -59,10 +67,13 @@ export function upsertSubscriptionItem(conn, subscriptionId, repo, number, patch
   conn
     .prepare(
       `INSERT INTO subscription_items (
-         subscription_id, repo, number, unread_count, pending_dispatch,
+         subscription_id, scope_key, git_host, account_id, repo, number, unread_count, pending_dispatch,
          last_dispatch_action, last_read_at, last_dispatched_at, muted, pinned, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(subscription_id, repo, number) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id, scope_key, number) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          unread_count = excluded.unread_count,
          pending_dispatch = excluded.pending_dispatch,
          last_dispatch_action = excluded.last_dispatch_action,
@@ -74,6 +85,9 @@ export function upsertSubscriptionItem(conn, subscriptionId, repo, number, patch
     )
     .run(
       next.subscription_id,
+      next.scope_key,
+      next.git_host,
+      next.account_id,
       next.repo,
       next.number,
       next.unread_count,
@@ -89,25 +103,30 @@ export function upsertSubscriptionItem(conn, subscriptionId, repo, number, patch
   return next;
 }
 
-export function clearUnreadForItem(conn, repo, number, nowMs = Date.now()) {
+export function clearUnreadForItem(conn, scopeInput, number, nowMs = Date.now()) {
+  const scope = requireScopeParts(scopeInput, 'clearUnreadForItem');
   conn
     .prepare(
       `UPDATE subscription_items SET unread_count = 0, pending_dispatch = 0, last_read_at = ?, updated_at = ?
-       WHERE repo = ? AND number = ?`
+       WHERE scope_key = ? AND number = ?`
     )
-    .run(nowMs, nowMs, repo, Number(number));
+    .run(nowMs, nowMs, scope.scopeKey, Number(number));
 }
 
 // ---------- Label Epochs ----------
-export function getLabelEpoch(conn, subscriptionId, repo, number, ruleKey = 'stage_rule') {
+export function getLabelEpoch(conn, subscriptionId, scopeInput, number, ruleKey = 'stage_rule') {
+  const scope = requireScopeParts(scopeInput, 'getLabelEpoch');
   return (
     conn
       .prepare(
-        `SELECT * FROM label_epochs WHERE subscription_id = ? AND repo = ? AND number = ? AND rule_key = ?`
+        `SELECT * FROM label_epochs WHERE subscription_id = ? AND scope_key = ? AND number = ? AND rule_key = ?`
       )
-      .get(subscriptionId, repo, Number(number), ruleKey) || {
+      .get(subscriptionId, scope.scopeKey, Number(number), ruleKey) || {
       subscription_id: subscriptionId,
-      repo,
+      scope_key: scope.scopeKey,
+      git_host: scope.gitHost,
+      account_id: scope.accountId,
+      repo: scope.repo,
       number: Number(number),
       rule_key: ruleKey,
       is_active: 0,
@@ -117,31 +136,47 @@ export function getLabelEpoch(conn, subscriptionId, repo, number, ruleKey = 'sta
   );
 }
 
-export function setLabelEpoch(conn, subscriptionId, repo, number, ruleKey, { isActive, epoch }, nowMs = Date.now()) {
+export function setLabelEpoch(conn, subscriptionId, scopeInput, number, ruleKey, { isActive, epoch }, nowMs = Date.now()) {
+  const scope = requireScopeParts(scopeInput, 'setLabelEpoch');
   conn
     .prepare(
-      `INSERT INTO label_epochs (subscription_id, repo, number, rule_key, is_active, epoch, last_transition_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(subscription_id, repo, number, rule_key) DO UPDATE SET
+      `INSERT INTO label_epochs (
+         subscription_id, scope_key, git_host, account_id, repo, number, rule_key, is_active, epoch, last_transition_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(subscription_id, scope_key, number, rule_key) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          is_active = excluded.is_active,
          epoch = excluded.epoch,
          last_transition_at = excluded.last_transition_at`
     )
-    .run(subscriptionId, repo, Number(number), ruleKey, isActive ? 1 : 0, Number(epoch), nowMs);
+    .run(
+      subscriptionId,
+      scope.scopeKey,
+      scope.gitHost,
+      scope.accountId,
+      scope.repo,
+      Number(number),
+      ruleKey,
+      isActive ? 1 : 0,
+      Number(epoch),
+      nowMs
+    );
 }
 
 export function listLabelEpochsForItem(
   conn,
-  repo,
+  scopeInput,
   number,
   { subscriptionIds = null, ruleKeys = [] } = {}
 ) {
-  const cleanRepo = String(repo || '').trim();
   const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return [];
+  if (!scopeInput || !Number.isFinite(num) || num <= 0) return [];
+  const scope = requireScopeParts(scopeInput, 'listLabelEpochsForItem');
 
-  const where = ['repo = ?', 'number = ?'];
-  const params = [cleanRepo, num];
+  const where = ['scope_key = ?', 'number = ?'];
+  const params = [scope.scopeKey, num];
 
   if (Array.isArray(subscriptionIds)) {
     const cleanSubs = subscriptionIds.map((s) => String(s || '').trim()).filter(Boolean);
@@ -160,7 +195,7 @@ export function listLabelEpochsForItem(
 
   return conn
     .prepare(
-      `SELECT subscription_id, repo, number, rule_key, is_active, epoch, last_transition_at
+      `SELECT subscription_id, scope_key, git_host, account_id, repo, number, rule_key, is_active, epoch, last_transition_at
        FROM label_epochs
        WHERE ${where.join(' AND ')}
        ORDER BY last_transition_at DESC, epoch DESC`
@@ -168,13 +203,13 @@ export function listLabelEpochsForItem(
     .all(...params);
 }
 
-export function listLabelEpochSubscriptions(conn, repo, number) {
-  const cleanRepo = String(repo || '').trim();
+export function listLabelEpochSubscriptions(conn, scopeInput, number) {
   const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return [];
+  if (!scopeInput || !Number.isFinite(num) || num <= 0) return [];
+  const scope = requireScopeParts(scopeInput, 'listLabelEpochSubscriptions');
   return conn
-    .prepare('SELECT DISTINCT subscription_id FROM label_epochs WHERE repo = ? AND number = ?')
-    .all(cleanRepo, num)
+    .prepare('SELECT DISTINCT subscription_id FROM label_epochs WHERE scope_key = ? AND number = ?')
+    .all(scope.scopeKey, num)
     .map((r) => String(r?.subscription_id || '').trim())
     .filter(Boolean);
 }
@@ -187,7 +222,9 @@ export function reapExpiredOccupancy(conn, nowMs = Date.now()) {
   return Number(res?.changes || 0);
 }
 
-export function listActiveOccupancy(conn, { memberId = '', subscriptionId = '', repo = '', number = null, nowMs = Date.now() } = {}) {
+export function listActiveOccupancy(conn, opts = {}) {
+  const { memberId = '', subscriptionId = '', number = null, nowMs = Date.now() } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listActiveOccupancy');
   const where = [`status = 'busy'`, `expires_at > ?`];
   const params = [nowMs];
   if (memberId) {
@@ -198,9 +235,9 @@ export function listActiveOccupancy(conn, { memberId = '', subscriptionId = '', 
     where.push('subscription_id = ?');
     params.push(subscriptionId);
   }
-  if (repo) {
-    where.push('repo = ?');
-    params.push(repo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (number !== null && number !== undefined) {
     where.push('number = ?');
@@ -235,12 +272,10 @@ export function countActiveOccupancyForSubscription(conn, subscriptionId, nowMs 
   return Number(row?.cnt || 0);
 }
 
-export function acquireOccupancy(
-  conn,
-  {
+export function acquireOccupancy(conn, opts = {}) {
+  const {
     memberId,
     subscriptionId,
-    repo,
     number,
     slot = 'default',
     conversationId = '',
@@ -248,24 +283,28 @@ export function acquireOccupancy(
     unit = '',
     ttlMs = 45 * 60_000,
     nowMs = Date.now(),
-  }
-) {
+  } = opts;
+  const scope = requireScopeParts(opts, 'acquireOccupancy');
   const expiresAt = nowMs + Math.max(60_000, Number(ttlMs));
   conn.exec('BEGIN IMMEDIATE');
   try {
     conn
       .prepare(
         `DELETE FROM worker_occupancy
-         WHERE subscription_id = ? AND repo = ? AND number = ? AND slot = ? AND member_id != ?`
+         WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND member_id != ?`
       )
-      .run(subscriptionId, repo, Number(number), slot, memberId);
+      .run(subscriptionId, scope.scopeKey, Number(number), slot, memberId);
     conn
       .prepare(
         `INSERT INTO worker_occupancy (
-           member_id, subscription_id, repo, number, slot, conversation_id, delivery_id, unit, acquired_at, expires_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
-         ON CONFLICT(member_id, repo, number, slot) DO UPDATE SET
+           member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
+           conversation_id, delivery_id, unit, acquired_at, expires_at, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
+         ON CONFLICT(member_id, scope_key, number, slot) DO UPDATE SET
            subscription_id = excluded.subscription_id,
+           git_host = excluded.git_host,
+           account_id = excluded.account_id,
+           repo = excluded.repo,
            conversation_id = excluded.conversation_id,
            delivery_id = excluded.delivery_id,
            unit = excluded.unit,
@@ -276,7 +315,10 @@ export function acquireOccupancy(
       .run(
         memberId,
         subscriptionId,
-        repo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         Number(number),
         slot,
         conversationId,
@@ -292,7 +334,9 @@ export function acquireOccupancy(
   }
 }
 
-export function releaseOccupancy(conn, { memberId = '', subscriptionId = '', repo = '', number = null, slot = '' } = {}) {
+export function releaseOccupancy(conn, opts = {}) {
+  const { memberId = '', subscriptionId = '', number = null, slot = '' } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'releaseOccupancy');
   const where = [];
   const params = [];
   if (memberId) {
@@ -303,9 +347,9 @@ export function releaseOccupancy(conn, { memberId = '', subscriptionId = '', rep
     where.push('subscription_id = ?');
     params.push(subscriptionId);
   }
-  if (repo) {
-    where.push('repo = ?');
-    params.push(repo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (number !== null && number !== undefined) {
     where.push('number = ?');
@@ -321,12 +365,10 @@ export function releaseOccupancy(conn, { memberId = '', subscriptionId = '', rep
 }
 
 // ---------- Dispatch Log & Atomic Claims ----------
-export function claimDispatchEvent(
-  conn,
-  {
+export function claimDispatchEvent(conn, opts = {}) {
+  const {
     eventKey,
     subscriptionId,
-    repo,
     number,
     unit = '',
     slot = 'default',
@@ -335,8 +377,8 @@ export function claimDispatchEvent(
     modelRequested = '',
     promptPreview = '',
     nowMs = Date.now(),
-  }
-) {
+  } = opts;
+  const scope = requireScopeParts(opts, 'claimDispatchEvent');
   conn.exec('BEGIN IMMEDIATE');
   try {
     const existing = conn
@@ -349,14 +391,17 @@ export function claimDispatchEvent(
     conn
       .prepare(
         `INSERT INTO dispatch_log (
-           event_key, subscription_id, repo, number, unit, slot, route_mode,
+           event_key, subscription_id, scope_key, git_host, account_id, repo, number, unit, slot, route_mode,
            model_requested, rule_reason, status, prompt_preview, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)`
       )
       .run(
         eventKey,
         subscriptionId,
-        repo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         Number(number),
         unit,
         slot,
@@ -482,13 +527,14 @@ export function releaseClaimedDispatches(conn, eventKeys = [], nowMs = Date.now(
   return released;
 }
 
-export function getLastDispatchedAtForSubscription(conn, subscriptionId, repo, number) {
+export function getLastDispatchedAtForSubscription(conn, subscriptionId, scopeInput, number) {
+  const scope = requireScopeParts(scopeInput, 'getLastDispatchedAtForSubscription');
   const row = conn
     .prepare(
       `SELECT MAX(updated_at) AS last_at FROM dispatch_log
-       WHERE subscription_id = ? AND repo = ? AND number = ? AND status IN ('sent', 'notified', 'pending_pane', 'pane_claimed', 'queued', 'started', 'unconfirmed')`
+       WHERE subscription_id = ? AND scope_key = ? AND number = ? AND status IN ('sent', 'notified', 'pending_pane', 'pane_claimed', 'queued', 'started', 'unconfirmed')`
     )
-    .get(subscriptionId, repo, Number(number));
+    .get(subscriptionId, scope.scopeKey, Number(number));
   return Number(row?.last_at || 0);
 }
 
@@ -613,28 +659,30 @@ export function countPendingPaneDispatches(conn) {
   return Number(row?.cnt || 0);
 }
 
-export function countUnconfirmedDeliveries(conn, { repo = '' } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const row = cleanRepo
+export function countUnconfirmedDeliveries(conn, opts = {}) {
+  const scopeKey = optionalScopeKey(opts, 'countUnconfirmedDeliveries');
+  const row = scopeKey
     ? conn
-        .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND repo = ?`)
-        .get(cleanRepo)
+        .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed' AND scope_key = ?`)
+        .get(scopeKey)
     : conn
         .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status = 'unconfirmed'`)
         .get();
   return Number(row?.cnt || 0);
 }
 
-export function listDispatchLogs(conn, { subscriptionId = '', repo = '', number = null, limit = 80 } = {}) {
+export function listDispatchLogs(conn, opts = {}) {
+  const { subscriptionId = '', number = null, limit = 80 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listDispatchLogs');
   const where = [];
   const params = [];
   if (subscriptionId) {
     where.push('subscription_id = ?');
     params.push(subscriptionId);
   }
-  if (repo) {
-    where.push('repo = ?');
-    params.push(repo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (number !== null && number !== undefined) {
     where.push('number = ?');
@@ -652,8 +700,9 @@ export function listDispatchLogs(conn, { subscriptionId = '', repo = '', number 
     }));
 }
 
-export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function listEphemeralDispatchSessions(conn, opts = {}) {
+  const { limit = 500 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listEphemeralDispatchSessions');
   const max = Math.max(1, Math.min(2000, Number(limit) || 500));
   const nonEphemeralRows = conn
     .prepare(
@@ -668,9 +717,9 @@ export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } =
 
   const where = ["route_mode = 'ephemeral'", "TRIM(target_conversation_id) != ''"];
   const params = [];
-  if (cleanRepo) {
-    where.push('LOWER(repo) = LOWER(?)');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   const rows = conn
     .prepare(
@@ -688,6 +737,9 @@ export function listEphemeralDispatchSessions(conn, { repo = '', limit = 500 } =
     seen.add(convId);
     out.push({
       conversationId: convId,
+      scopeKey: String(row.scope_key || ''),
+      gitHost: String(row.git_host || ''),
+      accountId: String(row.account_id || ''),
       repo: String(row.repo || ''),
       subscriptionId: String(row.subscription_id || ''),
       unit: String(row.unit || ''),

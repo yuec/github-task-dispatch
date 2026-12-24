@@ -170,6 +170,7 @@ test('worker pool queues 3rd issue during full occupancy and automatically dispa
     ]) {
       db.upsertRepoItem(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: num,
           kind: 'issue',
@@ -202,7 +203,7 @@ test('worker pool queues 3rd issue during full occupancy and automatically dispa
     // Move #101 out of stage:work -> stage:judge (frees Worker-A)
     db.upsertRepoItem(
       {
-        ...db.getRepoItem('acme/app', 101),
+        ...db.getRepoItem('github.com|default|acme/app', 101),
         labels: ['stage:judge', 'P0'],
         stage: 'stage:judge',
         updated_at_ms: now + 5000,
@@ -252,6 +253,7 @@ test('cross-repo worker-a occupancy is isolated by subscription_id and Best-of-2
     db.acquireOccupancy({
       memberId: 'worker-a',
       subscriptionId: 'sub:repo1:worker-pool',
+      scopeKey: 'github.com|default|acme/repo1',
       repo: 'acme/repo1',
       number: 1,
       slot: 'default',
@@ -318,6 +320,7 @@ test('cross-repo worker-a occupancy is isolated by subscription_id and Best-of-2
     db.acquireOccupancy({
       memberId: 'worker-a2',
       subscriptionId: 'sub:hetero',
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 77,
       slot: 'candidate-a',
@@ -392,6 +395,7 @@ test('pool members in ephemeral windowMode dispatch via new-conversation without
     ]) {
       db.upsertRepoItem(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: num,
           kind: 'issue',
@@ -451,6 +455,7 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
     const t0 = Date.parse('2026-12-21T03:00:00Z');
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/app',
         repo: 'acme/app',
         number: 58,
         kind: 'issue',
@@ -475,7 +480,7 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
       expiresAt: new Date(t0 + 90 * 60_000).toISOString(),
       status: 'active',
     };
-    db.upsertRepoEvents('acme/app', 58, [
+    db.upsertRepoEvents('github.com|default|acme/app', 58, [
       {
         event_uid: 'comment:5801',
         event_type: 'comment',
@@ -499,12 +504,13 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
     assert.equal(execCalls, 0);
     assert.equal(tick.dispatched[0]?.status, 'skipped_leased');
     assert.equal(tick.dispatched[0]?.unit, 'Worker-B');
-    assert.equal(db.listActiveOccupancy({ repo: 'acme/app', number: 58, nowMs: t0 + 50 * 60_000 }).length, 0);
+    assert.equal(db.listActiveOccupancy({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 58, nowMs: t0 + 50 * 60_000 }).length, 0);
 
     // Slot exclusivity in acquireOccupancy: replacing worker-b with worker-a on same slot removes worker-b
     db.acquireOccupancy({
       memberId: 'worker-b',
       subscriptionId: sub.id,
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 58,
       slot: 'default',
@@ -515,6 +521,7 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
     db.acquireOccupancy({
       memberId: 'worker-a',
       subscriptionId: sub.id,
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 58,
       slot: 'default',
@@ -522,7 +529,7 @@ test('Worker-B active GitHub lease blocks duplicate Worker-A occupancy on subseq
       unit: 'Worker-A',
       nowMs: t0 + 1000,
     });
-    const occs = db.listActiveOccupancy({ repo: 'acme/app', number: 58, nowMs: t0 + 1000 });
+    const occs = db.listActiveOccupancy({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 58, nowMs: t0 + 1000 });
     assert.equal(occs.length, 1);
     assert.equal(occs[0].member_id, 'worker-a');
     assert.equal(occs[0].conversation_id, 'conv-wa');

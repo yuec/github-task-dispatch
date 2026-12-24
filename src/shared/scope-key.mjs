@@ -332,8 +332,9 @@ export function buildScopeId(scopeKey) {
 export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = false } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
 
-  const hasScopeKey = hasNonEmpty(raw.scopeKey);
-  const parsedScope = hasScopeKey ? assertValidScopeKey(raw.scopeKey) : null;
+  const rawScopeKeyVal = raw.scopeKey !== undefined ? raw.scopeKey : raw.scope_key;
+  const hasScopeKey = hasNonEmpty(rawScopeKeyVal);
+  const parsedScope = hasScopeKey ? assertValidScopeKey(rawScopeKeyVal) : null;
 
   const rawRepoStr = raw.repo !== undefined ? raw.repo : raw.slug;
   let remoteParsed = null;
@@ -356,11 +357,12 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
   }
 
   let gitHost = DEFAULT_GIT_HOST;
-  if (hasNonEmpty(raw.gitHost)) {
-    const rawHostStr = String(raw.gitHost);
+  const rawGitHostVal = raw.gitHost !== undefined ? raw.gitHost : raw.git_host;
+  if (hasNonEmpty(rawGitHostVal)) {
+    const rawHostStr = String(rawGitHostVal);
     if (hasForbiddenControlOrMidDot(rawHostStr)) throw new Error('Invalid gitHost: forbidden control or middle-dot character');
     gitHost = normalizeScopeGitHost(rawHostStr, { allowEmpty: false });
-    if (!gitHost) throw new Error(`Invalid gitHost "${raw.gitHost}"`);
+    if (!gitHost) throw new Error(`Invalid gitHost "${rawGitHostVal}"`);
     if (remoteParsed && remoteParsed.gitHost !== gitHost) {
       throw new Error(`gitHost "${gitHost}" conflicts with remote URL host "${remoteParsed.gitHost}"`);
     }
@@ -377,30 +379,31 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
   }
 
   let explicitAcctScope = '';
-  const hasExplicitRawAccountId = hasNonEmpty(raw.accountId);
+  const rawAcctFieldVal = raw.accountId !== undefined ? raw.accountId : raw.account_id;
+  const hasExplicitRawAccountId = hasNonEmpty(rawAcctFieldVal);
   if (hasExplicitRawAccountId) {
-    if (parsedScope && raw.accountId === RESERVED_SCOPE_ACCOUNT_ID && parsedScope.isDefaultAccount) {
+    if (parsedScope && rawAcctFieldVal === RESERVED_SCOPE_ACCOUNT_ID && parsedScope.isDefaultAccount) {
       explicitAcctScope = RESERVED_SCOPE_ACCOUNT_ID;
     } else {
-      explicitAcctScope = normalizeGithubAccountId(raw.accountId).toLowerCase();
+      explicitAcctScope = normalizeGithubAccountId(rawAcctFieldVal).toLowerCase();
     }
     if (parsedScope && explicitAcctScope !== parsedScope.accountId) {
-      throw new Error(`accountId "${raw.accountId}" conflicts with scopeKey "${parsedScope.scopeKey}"`);
+      throw new Error(`accountId "${rawAcctFieldVal}" conflicts with scopeKey "${parsedScope.scopeKey}"`);
     }
   }
 
   let githubAccountId = '';
   if (raw.githubAccountId !== undefined) {
     githubAccountId = normalizeGithubAccountId(raw.githubAccountId);
-  } else if (raw.accountId !== undefined) {
-    githubAccountId = explicitAcctScope === RESERVED_SCOPE_ACCOUNT_ID ? '' : normalizeGithubAccountId(raw.accountId);
+  } else if (rawAcctFieldVal !== undefined) {
+    githubAccountId = explicitAcctScope === RESERVED_SCOPE_ACCOUNT_ID ? '' : normalizeGithubAccountId(rawAcctFieldVal);
   } else if (parsedScope && !parsedScope.isDefaultAccount) {
     githubAccountId = parsedScope.accountId;
   }
 
   if (!parsedScope && hasExplicitRawAccountId && raw.githubAccountId !== undefined && raw.githubAccountId !== null) {
     if (explicitAcctScope !== githubAccountId.toLowerCase()) {
-      throw new Error(`Conflicting accountId "${raw.accountId}" and githubAccountId "${raw.githubAccountId}"`);
+      throw new Error(`Conflicting accountId "${rawAcctFieldVal}" and githubAccountId "${raw.githubAccountId}"`);
     }
   }
 

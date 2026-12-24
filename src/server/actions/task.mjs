@@ -22,19 +22,23 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const cfg = loadConfig();
       const slug = normalizeRepoSlug(args.repo);
       const num = Number(args.number);
-      const existing = db.getRepoItem(slug, num);
+      const repoCfg = (cfg?.repos || []).find((r) => r.repo.toLowerCase() === slug.toLowerCase());
+      const scopeKey = repoCfg?.scopeKey || `${cfg ? '' : ''}`;
+      const resolvedScopeKey =
+        scopeKey || (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: slug }).scopeKey;
+      const existing = db.getRepoItem(resolvedScopeKey, num);
       if (args.refresh || !existing || !existing.events_synced_at) {
-        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
-        await syncSingleTask(db, slug, num, {
+        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
+        await syncSingleTask(db, repoCfg || { scopeKey: resolvedScopeKey, repo: slug }, num, {
           cfg,
           ...(scoped?.id ? { accountId: scoped.id } : {}),
         });
       }
-      db.clearUnreadForItem(slug, num);
-      const rawItem = db.getRepoItem(slug, num);
+      db.clearUnreadForItem(resolvedScopeKey, num);
+      const rawItem = db.getRepoItem(resolvedScopeKey, num);
       const item = rawItem ? attachDependencyStateToTasks(db, [rawItem])[0] : null;
-      const events = db.listRepoEvents(slug, num);
-      const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 30 });
+      const events = db.listRepoEvents(resolvedScopeKey, num);
+      const logs = db.listDispatchLogs({ scopeKey: resolvedScopeKey, number: num, limit: 30 });
       return jsonToolResponse({ item, events, dispatchLogs: logs });
     }
   );
@@ -122,14 +126,20 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     },
     async (args, extra) => {
       const db = getSharedDb();
+      const cfg = loadConfig();
+      const rawRepo = String(args?.repo || '').trim();
+      const scopeKey = rawRepo
+        ? (cfg.repos || []).find((r) => r.repo.toLowerCase() === rawRepo.toLowerCase())?.scopeKey ||
+          (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: rawRepo })?.scopeKey ||
+          ''
+        : '';
       const released = db.releaseOccupancy({
-        repo: args?.repo || '',
+        ...(scopeKey ? { scopeKey } : {}),
         number: args?.number,
         subscriptionId: args?.subscriptionId || '',
         memberId: args?.memberId || '',
         slot: args?.slot || '',
       });
-      const cfg = loadConfig();
       return jsonToolResponse({
         released,
         state: await stateRuntime.buildStateForCall(db, cfg, extra),
@@ -153,19 +163,23 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const slug = normalizeRepoSlug(args.repo);
       const num = Number(args.number);
       const cfg = loadConfig();
-      const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+      const repoCfg = (cfg?.repos || []).find((r) => r.repo.toLowerCase() === slug.toLowerCase());
+      const resolvedScopeKey =
+        repoCfg?.scopeKey ||
+        (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: slug }).scopeKey;
+      const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
       const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}) };
       const comment = await postGitHubComment(slug, num, args.body, ghOpts);
       const db = getSharedDb();
       let syncWarning = '';
       try {
-        await syncSingleTask(db, slug, num, ghOpts);
+        await syncSingleTask(db, repoCfg || { scopeKey: resolvedScopeKey, repo: slug }, num, ghOpts);
       } catch (err) {
         syncWarning = String(err?.message || err || 'Sync after comment failed');
       }
-      const rawPostItem = db.getRepoItem(slug, num);
+      const rawPostItem = db.getRepoItem(resolvedScopeKey, num);
       const item = rawPostItem ? attachDependencyStateToTasks(db, [rawPostItem])[0] : null;
-      const postEvents = db.listRepoEvents(slug, num);
+      const postEvents = db.listRepoEvents(resolvedScopeKey, num);
       const latestCfg = loadConfig();
       return jsonToolResponse({
         posted: true,

@@ -110,6 +110,7 @@ function setupSlackTestConfig(env, { dispatchEnabled = true } = {}) {
 
 function seedRepoItem(db, repo, number, { title, stage = 'stage:human-gate', kind = 'issue', state = 'open' }) {
   db.upsertRepoItem({
+    scopeKey: `github.com|default|${repo}`,
     repo,
     number,
     kind,
@@ -196,6 +197,7 @@ test('shared thread: message-level raw.issueNumber overrides thread anchor for l
   // Both #101 and #102 share thread 1700.001, with #101 updated last (would win getTaskByChannelThread LIMIT 1)
   db.upsertTaskChannelThread(
     {
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 102,
       subscriptionId: 'sub:acme__app:control',
@@ -207,6 +209,7 @@ test('shared thread: message-level raw.issueNumber overrides thread anchor for l
   );
   db.upsertTaskChannelThread(
     {
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 101,
       subscriptionId: 'sub:acme__app:control',
@@ -260,6 +263,7 @@ test('shared thread: message-level raw.issueNumber overrides thread anchor for l
   // Re-anchor #101 with a newer timestamp so getTaskByChannelThread(LIMIT 1) returns #101
   db.upsertTaskChannelThread(
     {
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 101,
       subscriptionId: 'sub:acme__app:control',
@@ -430,6 +434,7 @@ test('inbound routing: routes wakeup envelope task: by targetIssueNumber or repl
 
   db.upsertTaskChannelThread(
     {
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 101,
       subscriptionId: sub.id,
@@ -654,11 +659,11 @@ test('human-gate dismissal: targeted reply dismisses ONLY #A while leaving #B ac
   const T2 = 20_000;
   const T3 = 30_000;
 
-  db.setLabelEpoch(sub.id, 'acme/app', 201, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
-  db.setLabelEpoch(sub.id, 'acme/app', 202, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+  db.setLabelEpoch(sub.id, 'github.com|default|acme/app', 201, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+  db.setLabelEpoch(sub.id, 'github.com|default|acme/app', 202, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
 
-  db.upsertTaskChannelThread({ repo: 'acme/app', number: 201, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.200' }, T1);
-  db.upsertTaskChannelThread({ repo: 'acme/app', number: 202, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.200' }, T1 + 100);
+  db.upsertTaskChannelThread({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 201, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.200' }, T1);
+  db.upsertTaskChannelThread({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 202, subscriptionId: sub.id, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.200' }, T1 + 100);
 
   // Human replies specifically to #201 at T2
   db.upsertChannelMessages(sub.id, 'slack', 'C_CTRL', [

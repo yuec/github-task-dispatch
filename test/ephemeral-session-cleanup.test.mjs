@@ -41,9 +41,10 @@ function makeTempEnv(prefix = 'gtd-ephem-cleanup-') {
   };
 }
 
-function seedItem(db, { repo = 'acme/app', number, state = 'open', labels = [], stage = '', updatedAtMs = 1000 }) {
+function seedItem(db, { repo = 'acme/app', scopeKey = '', number, state = 'open', labels = [], stage = '', updatedAtMs = 1000 }) {
   db.upsertRepoItem(
     {
+      scopeKey: scopeKey || `github.com|default|${repo}`,
       repo,
       number,
       kind: 'issue',
@@ -78,6 +79,7 @@ function seedDispatch(
     eventKey,
     subscriptionId = 'sub:acme__app:worker',
     repo = 'acme/app',
+    scopeKey = '',
     number,
     unit = 'Worker-A',
     slot = 'default',
@@ -90,6 +92,7 @@ function seedDispatch(
   db.claimDispatchEvent({
     eventKey,
     subscriptionId,
+    scopeKey: scopeKey || `github.com|default|${repo}`,
     repo,
     number,
     unit,
@@ -226,6 +229,7 @@ test('cleanupFinishedEphemeralSessions enforces archive/keep/delete policies, 4 
     env.db.acquireOccupancy({
       memberId: 'worker-a',
       subscriptionId: 'sub:acme__app:worker',
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 105,
       slot: 'default',
@@ -243,8 +247,8 @@ test('cleanupFinishedEphemeralSessions enforces archive/keep/delete policies, 4 
     seedItem(env.db, { number: 107, state: 'closed', labels: [], stage: '', updatedAtMs: t0 - 10_000 });
     seedDispatch(env.db, { eventKey: 'ev-107-ephem', number: 107, conversationId: 'conv-mixed-null-mode', routeMode: 'ephemeral', nowMs: t0 - 10_000 });
     env.db.conn.prepare(
-      `INSERT INTO dispatch_log (event_key, subscription_id, repo, number, unit, slot, route_mode, target_conversation_id, status, created_at, updated_at)
-       VALUES ('ev-107-null', 'sub:acme__app:control', 'acme/app', 107, 'Control', 'default', NULL, 'conv-mixed-null-mode', 'sent', ?, ?)`
+      `INSERT INTO dispatch_log (event_key, subscription_id, scope_key, repo, number, unit, slot, route_mode, target_conversation_id, status, created_at, updated_at)
+       VALUES ('ev-107-null', 'sub:acme__app:control', 'github.com|default|acme/app', 'acme/app', 107, 'Control', 'default', NULL, 'conv-mixed-null-mode', 'sent', ?, ?)`
     ).run(t0 - 9_000, t0 - 9_000);
 
     // 8. Busy on first check (via getSessionStatus), idle on second check -> retry next tick
@@ -355,10 +359,10 @@ test('delete mode never deletes historical sessions before ephemeralSessionClean
     // Dispatched BEFORE tSwitch, finished AFTER tSwitch (stage transition exited at tSwitch + 5_000) -> MUST be deleted
     seedItem(env.db, { number: 202, state: 'open', labels: ['stage:work'], stage: 'stage:work', updatedAtMs: tSwitch - 10_000 });
     seedDispatch(env.db, { eventKey: 'ev-202', number: 202, conversationId: 'conv-inflight-finished-after', nowMs: tSwitch - 10_000 });
-    env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 202, 'stage_rule', { isActive: true, epoch: 1 }, tSwitch - 10_000);
+    env.db.setLabelEpoch('sub:acme__app:worker', 'github.com|default|acme/app', 202, 'stage_rule', { isActive: true, epoch: 1 }, tSwitch - 10_000);
     // Simulate task leaving stage:work -> stage:judge after tSwitch (advancing label_epochs like rule-engine.mjs)
     seedItem(env.db, { number: 202, state: 'open', labels: ['stage:judge'], stage: 'stage:judge', updatedAtMs: tSwitch + 5_000 });
-    env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 202, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch + 5_000);
+    env.db.setLabelEpoch('sub:acme__app:worker', 'github.com|default|acme/app', 202, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch + 5_000);
 
     // Dispatched & closed AFTER tSwitch -> MUST be deleted
     seedItem(env.db, { number: 203, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch + 8_000 });
@@ -436,7 +440,7 @@ test('delete mode never deletes historical sessions after post-switch issue comm
     // Historical closed issue #211 with label_epochs exited BEFORE tSwitch
     seedItem(env.db, { number: 211, state: 'closed', labels: ['stage:done'], stage: 'stage:done', updatedAtMs: tSwitch - 40_000 });
     seedDispatch(env.db, { eventKey: 'ev-211', number: 211, conversationId: 'conv-keep-hist-epoch', nowMs: tSwitch - 60_000 });
-    env.db.setLabelEpoch('sub:acme__app:worker', 'acme/app', 211, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch - 50_000);
+    env.db.setLabelEpoch('sub:acme__app:worker', 'github.com|default|acme/app', 211, 'stage_rule', { isActive: false, epoch: 1 }, tSwitch - 50_000);
 
     // Historical closed issue #212 WITHOUT label_epochs (dispatchEnabled === false), closed before tSwitch
     seedItem(env.db, { number: 212, state: 'closed', labels: [], stage: '', updatedAtMs: tSwitch - 30_000 });
@@ -880,6 +884,7 @@ test('MCP ui_cleanup_ephemeral_sessions enforces repo scoping, dryRun, and basel
   env.db.acquireOccupancy({
     memberId: 'worker-a',
     subscriptionId: 'sub:acme__app:worker',
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 503,
     slot: 'default',

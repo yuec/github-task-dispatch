@@ -1,4 +1,5 @@
 import { createDefaultConfig, loadConfig, normalizeGithubAccountId, normalizeRepoSlug } from '../config.mjs';
+import { parseScopeKey, resolveScopeComponents, resolveTargetScopeFilter } from '../scope-key.mjs';
 import { attachDependencyStateToTasks } from '../dag.mjs';
 import { executeDispatchTarget } from '../dispatcher.mjs';
 import { extractItemSignals } from '../factory-protocol.mjs';
@@ -17,22 +18,50 @@ function loadConfigBestEffort(configPath = '') {
   }
 }
 
+function resolveTaskOpScope(cfg = null, { repo = '', scopeKey = '', subscriptionId = '' } = {}) {
+  const cleanSubId = String(subscriptionId || '').trim();
+  if (cleanSubId && cfg?.subscriptions) {
+    const sub = (cfg.subscriptions || []).find((s) => s.id === cleanSubId);
+    if (sub) return resolveScopeComponents(sub);
+  }
+  const explicitKey = String(scopeKey || '').trim();
+  if (explicitKey) {
+    return resolveScopeComponents({ scopeKey: explicitKey, ...(repo ? { repo } : {}) });
+  }
+  const rawRepo = String(repo || '').trim();
+  if (rawRepo && parseScopeKey(rawRepo)) {
+    return resolveScopeComponents({ scopeKey: rawRepo });
+  }
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (!slug) return null;
+  const matched = (cfg?.repos || []).filter((r) => r.repo.toLowerCase() === slug.toLowerCase());
+  if (matched.length === 1) return resolveScopeComponents(matched[0]);
+  return resolveScopeComponents({ repo: slug });
+}
+
 export async function performManualTrigger(
   db,
   cfg,
-  { repo, number, subscriptionId = '', slot = '', dryRun = false, force = true }
+  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = true }
 ) {
-  const slug = normalizeRepoSlug(repo);
-  const item = db.getRepoItem(slug, Number(number));
+  const sub =
+    (subscriptionId
+      ? cfg.subscriptions.find((s) => s.id === subscriptionId)
+      : (() => {
+          const sc = resolveTaskOpScope(cfg, { repo, scopeKey });
+          return cfg.subscriptions.find(
+            (s) => s.enabled && (sc?.scopeKey && s.scopeKey ? s.scopeKey === sc.scopeKey : s.repo === sc?.repo)
+          );
+        })()) || null;
+  const scope = resolveTaskOpScope(cfg, { repo: repo || sub?.repo || '', scopeKey: scopeKey || sub?.scopeKey || '', subscriptionId });
+  const slug = scope?.repo || normalizeRepoSlug(repo);
+  const resolvedScopeKey = scope?.scopeKey || '';
+  const item = resolvedScopeKey ? db.getRepoItem(resolvedScopeKey, Number(number)) : null;
   if (!item) {
     throw new Error(
       `Task not cached locally yet: ${slug}#${number}. Run "dispatch task read --repo ${slug} --number ${number} --refresh" first.`
     );
   }
-  const sub =
-    (subscriptionId
-      ? cfg.subscriptions.find((s) => s.id === subscriptionId)
-      : cfg.subscriptions.find((s) => s.repo === slug && s.enabled)) || null;
   if (!sub) {
     throw new Error(
       `No matching subscription found for ${slug} (subscriptionId=${subscriptionId || 'auto'})`
@@ -40,7 +69,7 @@ export async function performManualTrigger(
   }
 
   const nowMs = Date.now();
-  const events = db.listRepoEvents(slug, Number(number));
+  const events = db.listRepoEvents(resolvedScopeKey, Number(number));
   const signals = extractItemSignals(item, events, nowMs);
   const { targets } = selectDispatchTargets(db, sub, item, signals, {
     nowMs,
@@ -73,25 +102,40 @@ export async function performManualTrigger(
 
 export function opListTasks(
   db,
-  { repo = '', stage = '', priority = '', state = 'open', kind = '', query = '', assignee = '', limit = 100 } = {}
+  { repo = '', scopeKey = '', cfg = null, stage = '', priority = '', state = 'open', kind = '', query = '', assignee = '', limit = 100 } = {}
 ) {
-  const rawRepo = String(repo || '').trim();
-  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
-  if (rawRepo && !slug) {
+  const explicitScopeKey = resolveTargetScopeFilter({ repo, scopeKey });
+  const slug = explicitScopeKey
+    ? parseScopeKey(explicitScopeKey)?.repo || ''
+    : repo
+      ? normalizeRepoSlug(repo)
+      : '';
+  if (repo && !slug && !explicitScopeKey) {
     throw new Error(`Invalid repository slug: ${repo}`);
   }
+  let resolvedScopeKey = explicitScopeKey || '';
+  if (!resolvedScopeKey && slug && cfg?.repos) {
+    const matched = (cfg.repos || []).filter((r) => r.repo.toLowerCase() === slug.toLowerCase());
+    if (matched.length === 1) resolvedScopeKey = matched[0].scopeKey;
+  }
   const cleanAssignee = String(assignee || '').trim().replace(/^@+/, '').toLowerCase();
+  const requestedLimit = Number(limit) || 100;
+  const needPostFilter = cleanAssignee || (slug && !resolvedScopeKey);
   const rawItems = db.listRepoItems({
-    repo: slug,
+    ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
     stage: stage || '',
     priority: priority || '',
     state: state || 'open',
     kind: kind || '',
     query: query || '',
     assignee: cleanAssignee,
-    limit: cleanAssignee ? Math.max(500, limit || 100) : limit || 100,
+    limit: needPostFilter ? Math.max(500, requestedLimit) : requestedLimit,
   });
-  let items = attachDependencyStateToTasks(db, rawItems).map((item) => ({
+  const slugScopedItems =
+    slug && !resolvedScopeKey
+      ? rawItems.filter((item) => String(item?.repo || '').toLowerCase() === slug.toLowerCase())
+      : rawItems;
+  let items = attachDependencyStateToTasks(db, slugScopedItems).map((item) => ({
     ...item,
     assignees: Array.isArray(item.assignees) ? item.assignees : [],
   }));
@@ -102,39 +146,47 @@ export function opListTasks(
           (a) => String(a || '').trim().replace(/^@+/, '').toLowerCase() === cleanAssignee
         )
       )
-      .slice(0, limit || 100);
+      .slice(0, requestedLimit);
+  } else if (slug && !resolvedScopeKey) {
+    items = items.slice(0, requestedLimit);
   }
   return { count: items.length, tasks: items };
 }
 
 export async function opReadTask(
   db,
-  { repo, number, refresh = false, cfg = null, configPath = '', secretsPath = '', execFn = null } = {}
+  { repo = '', scopeKey = '', number, refresh = false, cfg = null, configPath = '', secretsPath = '', execFn = null } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const effectiveCfg = cfg || (configPath ? loadConfigBestEffort(configPath) : null);
+  const scope = resolveTaskOpScope(effectiveCfg, { repo, scopeKey });
+  const slug = scope?.repo || '';
+  const resolvedScopeKey = scope?.scopeKey || '';
   const num = Number(number);
-  if (!slug || !Number.isFinite(num) || num <= 0) {
+  if (!slug || !resolvedScopeKey || !Number.isFinite(num) || num <= 0) {
     throw new Error('Valid --repo and --number are required');
   }
   if (refresh) {
-    const effectiveCfg = cfg || loadConfigBestEffort(configPath);
-    const scoped = resolveScopedGithubAccountStrict(effectiveCfg, { repo: slug });
-    await syncSingleTask(db, slug, num, {
-      cfg: effectiveCfg,
+    const syncCfg = effectiveCfg || loadConfigBestEffort(configPath);
+    const repoObj =
+      (syncCfg?.repos || []).find((r) => r.scopeKey === resolvedScopeKey) ||
+      { scopeKey: resolvedScopeKey, gitHost: scope.gitHost, githubAccountId: scope.githubAccountId, repo: slug };
+    const scoped = resolveScopedGithubAccountStrict(syncCfg, { repo: repoObj });
+    await syncSingleTask(db, repoObj, num, {
+      cfg: syncCfg,
       configPath,
       secretsPath,
       ...(scoped?.id ? { accountId: scoped.id } : {}),
       ...(execFn ? { execFn } : {}),
     });
   }
-  const rawItem = db.getRepoItem(slug, num);
+  const rawItem = db.getRepoItem(resolvedScopeKey, num);
   if (!rawItem) {
     throw new Error(`Task not found: ${slug}#${num}. Pass --refresh to fetch from GitHub.`);
   }
   const item = attachDependencyStateToTasks(db, [rawItem])[0] || rawItem;
-  const events = db.listRepoEvents(slug, num);
+  const events = db.listRepoEvents(resolvedScopeKey, num);
   const signals = extractItemSignals(item, events);
-  const dispatchLogs = db.listDispatchLogs({ repo: slug, number: num, limit: 20 });
+  const dispatchLogs = db.listDispatchLogs({ scopeKey: resolvedScopeKey, number: num, limit: 20 });
   return {
     item,
     signals,
@@ -148,10 +200,11 @@ export async function opReadTask(
 export async function opTriggerTask(
   db,
   cfg,
-  { repo, number, subscriptionId = '', slot = '', dryRun = false, force = true }
+  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = true }
 ) {
   return performManualTrigger(db, cfg, {
     repo,
+    scopeKey,
     number,
     subscriptionId: subscriptionId || '',
     slot: slot || '',
@@ -164,6 +217,7 @@ export function opReleaseSlot(
   db,
   {
     repo = '',
+    scopeKey = '',
     number,
     subscriptionId = '',
     memberId = '',
@@ -173,30 +227,56 @@ export function opReleaseSlot(
     nowMs = Date.now(),
   } = {}
 ) {
-  const rawRepo = String(repo || '').trim();
-  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
-  if (rawRepo && !slug) {
+  const explicitScopeKey = resolveTargetScopeFilter({ repo, scopeKey });
+  const slug = explicitScopeKey
+    ? parseScopeKey(explicitScopeKey)?.repo || ''
+    : repo
+      ? normalizeRepoSlug(repo)
+      : '';
+  if (repo && !slug && !explicitScopeKey) {
     throw new Error(`Invalid repository slug: ${repo}`);
   }
   const cleanSub = String(subscriptionId || '').trim();
   const cleanMember = String(memberId || '').trim();
   const cleanSlot = String(slot || '').trim();
   const hasNumber = number !== undefined && number !== null && Number.isFinite(Number(number));
-  if (!slug && !hasNumber && !cleanSub && !cleanMember && !cleanSlot) {
+  if (!slug && !explicitScopeKey && !hasNumber && !cleanSub && !cleanMember && !cleanSlot) {
     throw new Error(
       'At least one filter (--repo, --number, --sub, --member, or --slot) is required to release slots'
     );
   }
-  const released = db.releaseOccupancy({
-    repo: slug,
-    number,
-    subscriptionId: cleanSub,
-    memberId: cleanMember,
-    slot: cleanSlot,
-  });
+  const resolvedScope = resolveTaskOpScope(cfg, { repo: slug, scopeKey: explicitScopeKey || '', subscriptionId: cleanSub });
+  let released = 0;
+  if (explicitScopeKey || !slug) {
+    released = db.releaseOccupancy({
+      ...(resolvedScope?.scopeKey ? { scopeKey: resolvedScope.scopeKey } : {}),
+      number,
+      subscriptionId: cleanSub,
+      memberId: cleanMember,
+      slot: cleanSlot,
+    });
+  } else {
+    const activeMatching = db
+      .listActiveOccupancy({ number, subscriptionId: cleanSub, memberId: cleanMember, nowMs: 0 })
+      .filter((o) => String(o?.repo || '').toLowerCase() === slug.toLowerCase());
+    const scopeKeys = Array.from(new Set(activeMatching.map((o) => o.scope_key).filter(Boolean)));
+    if (scopeKeys.length === 0 && resolvedScope?.scopeKey) {
+      scopeKeys.push(resolvedScope.scopeKey);
+    }
+    for (const sk of scopeKeys) {
+      released += db.releaseOccupancy({
+        scopeKey: sk,
+        number,
+        subscriptionId: cleanSub,
+        memberId: cleanMember,
+        slot: cleanSlot,
+      });
+    }
+  }
   if (resetRework) {
     const resetRes = opResetRework(db, cfg, {
-      repo: slug,
+      repo: slug || resolvedScope?.repo || '',
+      scopeKey: resolvedScope?.scopeKey || '',
       number,
       subscriptionId: cleanSub,
       nowMs,
@@ -216,11 +296,13 @@ export function opReleaseSlot(
 export function opResetRework(
   db,
   cfg,
-  { repo = '', number, subscriptionId = '', nowMs = Date.now() } = {}
+  { repo = '', scopeKey = '', number, subscriptionId = '', nowMs = Date.now() } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const scope = resolveTaskOpScope(cfg, { repo, scopeKey, subscriptionId });
+  const slug = scope?.repo || '';
+  const resolvedScopeKey = scope?.scopeKey || '';
   const num = Number(number);
-  if (!slug || !Number.isInteger(num) || num <= 0) {
+  if (!slug || !resolvedScopeKey || !Number.isInteger(num) || num <= 0) {
     throw new Error('Valid --repo and --number are required');
   }
   const cleanSub = String(subscriptionId || '').trim();
@@ -229,13 +311,13 @@ export function opResetRework(
     targetSubIds.add(cleanSub);
   } else {
     for (const s of cfg?.subscriptions || []) {
-      if (s && s.repo === slug && String(s.role || '').toLowerCase() !== 'control') {
+      if (s && (s.scopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug) && String(s.role || '').toLowerCase() !== 'control') {
         targetSubIds.add(s.id);
       }
     }
     const epochSubs =
       typeof db?.listLabelEpochSubscriptions === 'function'
-        ? db.listLabelEpochSubscriptions(slug, num)
+        ? db.listLabelEpochSubscriptions(resolvedScopeKey, num)
         : [];
     for (const subId of epochSubs) {
       if (subId) {
@@ -252,6 +334,7 @@ export function opResetRework(
     resetSubscriptions.push(
       resetReworkCounter(db, {
         subscriptionId: subId,
+        scopeKey: resolvedScopeKey,
         repo: slug,
         number: num,
         nowMs,
@@ -259,7 +342,7 @@ export function opResetRework(
     );
     db.upsertSubscriptionItem(
       subId,
-      slug,
+      resolvedScopeKey,
       num,
       {
         pending_dispatch: 0,

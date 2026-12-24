@@ -443,7 +443,9 @@ test('simulated dual-machine concurrent claim under same GitHub login triggers r
     const nowMs = Date.parse('2026-12-21T12:00:00.000Z');
 
     // Seed identical Layer 1 issue in both machines BEFORE the race
+    const scopeKey = `github.com|default|${repo}`;
     const seedItem = {
+      scopeKey,
       repo,
       number: issueNumber,
       kind: 'issue',
@@ -528,11 +530,11 @@ test('simulated dual-machine concurrent claim under same GitHub login triggers r
     assert.equal(sentA.length, 1);
 
     // Machine B wrote second -> Machine B saw Machine A's lease on readback, backed off, and NEVER launched a Worker
-    const logsB = envB.db.listDispatchLogs({ repo, number: issueNumber });
+    const logsB = envB.db.listDispatchLogs({ scopeKey, number: issueNumber });
     assert.equal(logsB.length, 1);
     assert.equal(logsB[0].status, 'claim_backoff');
     assert.match(logsB[0].detail, /lease_readback_conflict/);
-    assert.equal(envB.db.listActiveOccupancy({ repo, number: issueNumber, nowMs }).length, 0);
+    assert.equal(envB.db.listActiveOccupancy({ scopeKey, number: issueNumber, nowMs }).length, 0);
 
     // Machine B's backoff release MUST NOT clear Machine A's active lease even with identical unit='Worker-A' & login='yuec'
     const remoteEvents = remote.state.comments.map((c) => ({
@@ -552,7 +554,7 @@ test('simulated dual-machine concurrent claim under same GitHub login triggers r
 
     // Winner self-assigned 'yuec' AFTER winning lease readback; loser backoff MUST NOT remove winner's assignee
     assert.deepEqual(remote.state.assignees, ['yuec']);
-    assert.deepEqual(envA.db.getRepoItem(repo, issueNumber).assignees, ['yuec']);
+    assert.deepEqual(envA.db.getRepoItem(scopeKey, issueNumber).assignees, ['yuec']);
     const deleteAssigneeCalls = remote.state.calls.filter(
       (c) =>
         path.basename(c.bin) === 'gh' &&
@@ -573,8 +575,11 @@ test('remote assignee drift during claim causes automatic lease release and back
     const issueNumber = 105;
     const nowMs = Date.parse('2026-12-21T12:00:00.000Z');
 
+    const scopeKey = `github.com|default|${repo}`;
+
     env.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: issueNumber,
         kind: 'issue',
@@ -636,12 +641,12 @@ test('remote assignee drift during claim causes automatic lease release and back
     assert.equal(tick.dispatched.length, 1);
     assert.equal(tick.dispatched[0].status, 'claim_backoff');
     assert.match(tick.dispatched[0].reason, /remote_assignee_conflict/);
-    assert.equal(env.db.listActiveOccupancy({ repo, number: issueNumber, nowMs }).length, 0);
+    assert.equal(env.db.listActiveOccupancy({ scopeKey, number: issueNumber, nowMs }).length, 0);
     // Lease was posted and immediately released
     assert.equal(remote.state.comments.length, 2);
     assert.match(remote.state.comments[1].body, /"status":"released"/);
     // Local DB reflects fresh remote assignee
-    assert.deepEqual(env.db.getRepoItem(repo, issueNumber).assignees, ['charlie']);
+    assert.deepEqual(env.db.getRepoItem(scopeKey, issueNumber).assignees, ['charlie']);
     // Zero agentapi launches
     assert.equal(remote.state.calls.filter((c) => path.basename(c.bin) !== 'gh').length, 0);
   } finally {
@@ -655,8 +660,10 @@ test('single-machine default (no assignees/unassignedOnly/claimReadback) perform
     const repo = 'acme/single-repo';
     const issueNumber = 106;
     const nowMs = Date.parse('2026-12-21T12:00:00.000Z');
+    const scopeKey = `github.com|default|${repo}`;
     env.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: issueNumber,
         kind: 'issue',
@@ -750,8 +757,10 @@ test('CLI role upsert (--assignees / --unassigned-only) and task list / read inc
     assert.equal(up2.data.subscription.rules.unassignedOnly, false);
 
     // Seed tasks and verify task list + task read include assignees
+    const scopeKey = `github.com|default|${repo}`;
     env.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: 11,
         kind: 'issue',
@@ -766,6 +775,7 @@ test('CLI role upsert (--assignees / --unassigned-only) and task list / read inc
     );
     env.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: 12,
         kind: 'issue',
@@ -795,6 +805,7 @@ test('CLI role upsert (--assignees / --unassigned-only) and task list / read inc
     for (let i = 100; i < 370; i += 1) {
       env.db.upsertRepoItem(
         {
+          scopeKey,
           repo,
           number: i,
           kind: 'issue',
@@ -812,6 +823,7 @@ test('CLI role upsert (--assignees / --unassigned-only) and task list / read inc
     }
     env.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: 999,
         kind: 'issue',
@@ -1339,8 +1351,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
         ],
       });
 
+    const scopeKey = `github.com|default|${repo}`;
     envDisp.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: issueNumber,
         kind: 'issue',
@@ -1381,6 +1395,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const issueUnconf = 204;
     envDisp.db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: issueUnconf,
         kind: 'issue',

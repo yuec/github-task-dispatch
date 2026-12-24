@@ -1,3 +1,4 @@
+import { assertValidScopeKey } from '../scope-key.mjs';
 import { parseJsonSafe } from './coordination.mjs';
 
 function compareWatermarkTs(a = '', b = '') {
@@ -63,6 +64,7 @@ export function getChannelCursor(conn, subscriptionId, provider, channelId) {
   if (!row) {
     return {
       subscription_id: subscriptionId,
+      scope_key: '',
       provider,
       channel_id: channelId,
       cursor: '',
@@ -94,8 +96,14 @@ export function upsertChannelCursor(conn, subscriptionId, provider, channelId, p
       nextWatermarks = capThreadWatermarks({ ...nextWatermarks, ...incoming }, 100);
     }
   }
+  const rawScopeKey = patch.scopeKey ?? patch.scope_key;
+  const scopeKey =
+    rawScopeKey !== undefined && rawScopeKey !== null && rawScopeKey !== ''
+      ? assertValidScopeKey(rawScopeKey).scopeKey
+      : String(prev.scope_key || '');
   const next = {
     subscription_id: subscriptionId,
+    scope_key: scopeKey,
     provider,
     channel_id: channelId,
     cursor: patch.cursor !== undefined ? String(patch.cursor) : String(prev.cursor || ''),
@@ -113,10 +121,11 @@ export function upsertChannelCursor(conn, subscriptionId, provider, channelId, p
   conn
     .prepare(
       `INSERT INTO channel_cursors (
-         subscription_id, provider, channel_id, cursor, seeded_cursor, thread_watermarks_json,
+         subscription_id, scope_key, provider, channel_id, cursor, seeded_cursor, thread_watermarks_json,
          last_poll_at, last_error, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(subscription_id, provider, channel_id) DO UPDATE SET
+         scope_key = CASE WHEN excluded.scope_key <> '' THEN excluded.scope_key ELSE channel_cursors.scope_key END,
          cursor = excluded.cursor,
          seeded_cursor = excluded.seeded_cursor,
          thread_watermarks_json = excluded.thread_watermarks_json,
@@ -126,6 +135,7 @@ export function upsertChannelCursor(conn, subscriptionId, provider, channelId, p
     )
     .run(
       next.subscription_id,
+      next.scope_key,
       next.provider,
       next.channel_id,
       next.cursor,

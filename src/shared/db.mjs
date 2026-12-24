@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { getDbPath } from './paths.mjs';
-import { initBaselineSchema } from './db/schema.mjs';
+import { getConfigPath, getDbPath } from './paths.mjs';
+import { initializeDatabaseWithV8Guard } from './db/migration-v8.mjs';
 import {
   LATEST_SCHEMA_VERSION,
   SCHEMA_MIGRATIONS,
@@ -145,20 +145,27 @@ export {
 };
 
 export class DispatchDb {
-  constructor(dbPath = getDbPath()) {
+  constructor(dbPath = getDbPath(), options = {}) {
     this.dbPath = dbPath;
     this.conn = new DatabaseSync(dbPath);
-    this.conn.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
-    `);
-    this.#initSchema();
+    try {
+      this.conn.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA foreign_keys = ON;
+      `);
+      this.#initSchema(options);
+    } catch (err) {
+      this.close();
+      throw err;
+    }
   }
 
-  #initSchema() {
-    initBaselineSchema(this.conn);
-    runSchemaMigrations(this.conn);
+  #initSchema(options = {}) {
+    initializeDatabaseWithV8Guard(this.conn, this.dbPath, options, {
+      targetVersion: LATEST_SCHEMA_VERSION,
+      runMigrationsFn: (conn, opts) => runSchemaMigrations(conn, SCHEMA_MIGRATIONS, opts),
+    });
   }
 
   /** Return the current SQLite PRAGMA user_version integer. */
@@ -196,25 +203,25 @@ export class DispatchDb {
   }
 
   // ---------- Active Pane Ownership ----------
-  registerActivePaneOwner(repo, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
-    return registerActivePaneOwner(this.conn, repo, paneId, { conversationId, nowMs });
+  registerActivePaneOwner(scopeKey, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
+    return registerActivePaneOwner(this.conn, scopeKey, paneId, { conversationId, nowMs });
   }
 
-  hasLiveActivePaneOwner(repo, nowMs = Date.now()) {
-    return hasLiveActivePaneOwner(this.conn, repo, nowMs);
+  hasLiveActivePaneOwner(scopeKey, nowMs = Date.now()) {
+    return hasLiveActivePaneOwner(this.conn, scopeKey, nowMs);
   }
 
   // ---------- Pull-only Pane Dispatch ----------
-  reclaimStalePaneDispatchClaims(nowMs = Date.now(), { repo = '' } = {}) {
-    return reclaimStalePaneDispatchClaims(this.conn, nowMs, { repo });
+  reclaimStalePaneDispatchClaims(nowMs = Date.now(), opts = {}) {
+    return reclaimStalePaneDispatchClaims(this.conn, nowMs, opts);
   }
 
-  listPendingPaneDispatches({ repo = '', limit = 20, nowMs = Date.now() } = {}) {
-    return listPendingPaneDispatches(this.conn, { repo, limit, nowMs });
+  listPendingPaneDispatches(opts = {}) {
+    return listPendingPaneDispatches(this.conn, opts);
   }
 
-  claimPendingPaneDispatch({ repo = '', conversationId = '', paneId = '', nowMs = Date.now() } = {}) {
-    return claimPendingPaneDispatch(this.conn, { repo, conversationId, paneId, nowMs });
+  claimPendingPaneDispatch(opts = {}) {
+    return claimPendingPaneDispatch(this.conn, opts);
   }
 
   settlePendingPaneDispatch({
@@ -228,57 +235,57 @@ export class DispatchDb {
   }
 
   // ---------- Layer 1: Repo Sync State, Items & Events ----------
-  getRepoSyncState(repo) {
-    return getRepoSyncState(this.conn, repo);
+  getRepoSyncState(scopeKey) {
+    return getRepoSyncState(this.conn, scopeKey);
   }
 
-  upsertRepoSyncState(repo, patch = {}, nowMs = Date.now()) {
-    return upsertRepoSyncState(this.conn, repo, patch, nowMs);
+  upsertRepoSyncState(scopeKey, patch = {}, nowMs = Date.now()) {
+    return upsertRepoSyncState(this.conn, scopeKey, patch, nowMs);
   }
 
   upsertRepoItem(item, nowMs = Date.now()) {
     return upsertRepoItem(this.conn, item, nowMs);
   }
 
-  getRepoItem(repo, number) {
-    return getRepoItem(this.conn, repo, number);
+  getRepoItem(scopeKey, number) {
+    return getRepoItem(this.conn, scopeKey, number);
   }
 
-  listRepoItems({ repo = '', state = '', stage = '', priority = '', kind = '', query = '', limit = 200 } = {}) {
-    return listRepoItems(this.conn, { repo, state, stage, priority, kind, query, limit });
+  listRepoItems(opts = {}) {
+    return listRepoItems(this.conn, opts);
   }
 
-  upsertRepoEvents(repo, number, events = []) {
-    return upsertRepoEvents(this.conn, repo, number, events);
+  upsertRepoEvents(scopeKey, number, events = []) {
+    return upsertRepoEvents(this.conn, scopeKey, number, events);
   }
 
-  listRepoEvents(repo, number, { limit = 200 } = {}) {
-    return listRepoEvents(this.conn, repo, number, { limit });
+  listRepoEvents(scopeKey, number, { limit = 200 } = {}) {
+    return listRepoEvents(this.conn, scopeKey, number, { limit });
   }
 
   // ---------- Layer 2: Subscription-Isolated State ----------
-  getSubscriptionItem(subscriptionId, repo, number) {
-    return getSubscriptionItem(this.conn, subscriptionId, repo, number);
+  getSubscriptionItem(subscriptionId, scopeKey, number) {
+    return getSubscriptionItem(this.conn, subscriptionId, scopeKey, number);
   }
 
-  upsertSubscriptionItem(subscriptionId, repo, number, patch = {}, nowMs = Date.now()) {
-    return upsertSubscriptionItem(this.conn, subscriptionId, repo, number, patch, nowMs);
+  upsertSubscriptionItem(subscriptionId, scopeKey, number, patch = {}, nowMs = Date.now()) {
+    return upsertSubscriptionItem(this.conn, subscriptionId, scopeKey, number, patch, nowMs);
   }
 
-  getLabelEpoch(subscriptionId, repo, number, ruleKey = 'stage_rule') {
-    return getLabelEpoch(this.conn, subscriptionId, repo, number, ruleKey);
+  getLabelEpoch(subscriptionId, scopeKey, number, ruleKey = 'stage_rule') {
+    return getLabelEpoch(this.conn, subscriptionId, scopeKey, number, ruleKey);
   }
 
-  setLabelEpoch(subscriptionId, repo, number, ruleKey, { isActive, epoch }, nowMs = Date.now()) {
-    return setLabelEpoch(this.conn, subscriptionId, repo, number, ruleKey, { isActive, epoch }, nowMs);
+  setLabelEpoch(subscriptionId, scopeKey, number, ruleKey, { isActive, epoch }, nowMs = Date.now()) {
+    return setLabelEpoch(this.conn, subscriptionId, scopeKey, number, ruleKey, { isActive, epoch }, nowMs);
   }
 
-  listLabelEpochsForItem(repo, number, opts = {}) {
-    return listLabelEpochsForItem(this.conn, repo, number, opts);
+  listLabelEpochsForItem(scopeKey, number, opts = {}) {
+    return listLabelEpochsForItem(this.conn, scopeKey, number, opts);
   }
 
-  listLabelEpochSubscriptions(repo, number) {
-    return listLabelEpochSubscriptions(this.conn, repo, number);
+  listLabelEpochSubscriptions(scopeKey, number) {
+    return listLabelEpochSubscriptions(this.conn, scopeKey, number);
   }
 
   // ---------- Worker Occupancy ----------
@@ -286,8 +293,8 @@ export class DispatchDb {
     return reapExpiredOccupancy(this.conn, nowMs);
   }
 
-  listActiveOccupancy({ memberId = '', subscriptionId = '', repo = '', number = null, nowMs = Date.now() } = {}) {
-    return listActiveOccupancy(this.conn, { memberId, subscriptionId, repo, number, nowMs });
+  listActiveOccupancy(opts = {}) {
+    return listActiveOccupancy(this.conn, opts);
   }
 
   countActiveOccupancyForMember(memberId, nowMs = Date.now(), { subscriptionId = '' } = {}) {
@@ -298,63 +305,17 @@ export class DispatchDb {
     return countActiveOccupancyForSubscription(this.conn, subscriptionId, nowMs);
   }
 
-  acquireOccupancy({
-    memberId,
-    subscriptionId,
-    repo,
-    number,
-    slot = 'default',
-    conversationId = '',
-    deliveryId = '',
-    unit = '',
-    ttlMs = 45 * 60_000,
-    nowMs = Date.now(),
-  }) {
-    return acquireOccupancy(this.conn, {
-      memberId,
-      subscriptionId,
-      repo,
-      number,
-      slot,
-      conversationId,
-      deliveryId,
-      unit,
-      ttlMs,
-      nowMs,
-    });
+  acquireOccupancy(opts = {}) {
+    return acquireOccupancy(this.conn, opts);
   }
 
-  releaseOccupancy({ memberId = '', subscriptionId = '', repo = '', number = null, slot = '' } = {}) {
-    return releaseOccupancy(this.conn, { memberId, subscriptionId, repo, number, slot });
+  releaseOccupancy(opts = {}) {
+    return releaseOccupancy(this.conn, opts);
   }
 
   // ---------- Dispatch Log & Atomic Claims ----------
-  claimDispatchEvent({
-    eventKey,
-    subscriptionId,
-    repo,
-    number,
-    unit = '',
-    slot = 'default',
-    routeMode = '',
-    ruleReason = '',
-    modelRequested = '',
-    promptPreview = '',
-    nowMs = Date.now(),
-  }) {
-    return claimDispatchEvent(this.conn, {
-      eventKey,
-      subscriptionId,
-      repo,
-      number,
-      unit,
-      slot,
-      routeMode,
-      ruleReason,
-      modelRequested,
-      promptPreview,
-      nowMs,
-    });
+  claimDispatchEvent(opts = {}) {
+    return claimDispatchEvent(this.conn, opts);
   }
 
   getDispatchByEventKey(eventKey) {
@@ -369,8 +330,8 @@ export class DispatchDb {
     return releaseClaimedDispatches(this.conn, eventKeys, nowMs);
   }
 
-  getLastDispatchedAtForSubscription(subscriptionId, repo, number) {
-    return getLastDispatchedAtForSubscription(this.conn, subscriptionId, repo, number);
+  getLastDispatchedAtForSubscription(subscriptionId, scopeKey, number) {
+    return getLastDispatchedAtForSubscription(this.conn, subscriptionId, scopeKey, number);
   }
 
   getLastSentDispatchAtForMember({ subscriptionId, conversationId = '', unit = '' } = {}) {
@@ -393,8 +354,8 @@ export class DispatchDb {
     return listQueuedBusyDispatches(this.conn, subscriptionId, limit);
   }
 
-  clearUnreadForItem(repo, number, nowMs = Date.now()) {
-    return clearUnreadForItem(this.conn, repo, number, nowMs);
+  clearUnreadForItem(scopeKey, number, nowMs = Date.now()) {
+    return clearUnreadForItem(this.conn, scopeKey, number, nowMs);
   }
 
   hasProcessedDispatchForPrefix(baseEventKey) {
@@ -405,24 +366,24 @@ export class DispatchDb {
     return countPendingPaneDispatches(this.conn);
   }
 
-  countUnconfirmedDeliveries({ repo = '' } = {}) {
-    return countUnconfirmedDeliveries(this.conn, { repo });
+  countUnconfirmedDeliveries(opts = {}) {
+    return countUnconfirmedDeliveries(this.conn, opts);
   }
 
-  listDispatchLogs({ subscriptionId = '', repo = '', number = null, limit = 80 } = {}) {
-    return listDispatchLogs(this.conn, { subscriptionId, repo, number, limit });
+  listDispatchLogs(opts = {}) {
+    return listDispatchLogs(this.conn, opts);
   }
 
-  listEphemeralDispatchSessions({ repo = '', limit = 500 } = {}) {
-    return listEphemeralDispatchSessions(this.conn, { repo, limit });
+  listEphemeralDispatchSessions(opts = {}) {
+    return listEphemeralDispatchSessions(this.conn, opts);
   }
 
   // ---------- Cross-Domain Purge ----------
   /**
-   * Purge all cached Layer 1 & Layer 2 records for a removed repository.
+   * Purge all cached Layer 1, Layer 2, channel, and KV records for a removed repository scopeKey.
    */
-  deleteRepoData(repo, { subscriptionIds = [], nowMs = Date.now() } = {}) {
-    return deleteRepoData(this.conn, repo, { subscriptionIds, nowMs });
+  deleteRepoData(scopeKey, { subscriptionIds = [], nowMs = Date.now() } = {}) {
+    return deleteRepoData(this.conn, scopeKey, { subscriptionIds, nowMs });
   }
 
   /**
@@ -650,12 +611,12 @@ export class DispatchDb {
   }
 
   // ---------- GitHub Project Mirrors ----------
-  getGithubProjectMirror(repo, number) {
-    return getGithubProjectMirror(this.conn, repo, number);
+  getGithubProjectMirror(scopeKey, number) {
+    return getGithubProjectMirror(this.conn, scopeKey, number);
   }
 
-  listGithubProjectMirrors(repo, { projectId = '', limit = 500 } = {}) {
-    return listGithubProjectMirrors(this.conn, repo, { projectId, limit });
+  listGithubProjectMirrors(scopeKey, { projectId = '', limit = 500 } = {}) {
+    return listGithubProjectMirrors(this.conn, scopeKey, { projectId, limit });
   }
 
   upsertGithubProjectMirror(entry = {}, nowMs = Date.now()) {
@@ -663,12 +624,12 @@ export class DispatchDb {
   }
 
   // ---------- Issue Dependencies ----------
-  replaceIssueDependencies(repo, issueNumber, blockers = [], nowMs = Date.now()) {
-    return replaceIssueDependencies(this.conn, repo, issueNumber, blockers, nowMs);
+  replaceIssueDependencies(scopeKey, issueNumber, blockers = [], nowMs = Date.now()) {
+    return replaceIssueDependencies(this.conn, scopeKey, issueNumber, blockers, nowMs);
   }
 
-  listIssueDependencies({ repo = '', issueNumber = null } = {}) {
-    return listIssueDependencies(this.conn, { repo, issueNumber });
+  listIssueDependencies(opts = {}) {
+    return listIssueDependencies(this.conn, opts);
   }
 }
 
@@ -676,7 +637,7 @@ let sharedDb = null;
 
 export function getSharedDb() {
   if (!sharedDb) {
-    sharedDb = new DispatchDb();
+    sharedDb = new DispatchDb(getDbPath(), { configPath: getConfigPath() });
   }
   return sharedDb;
 }

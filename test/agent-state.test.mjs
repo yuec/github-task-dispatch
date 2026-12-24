@@ -669,8 +669,9 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
   });
   saveConfig(cfg, env.cfgPath);
 
+  const scopeKey = `github.com|default|${repo}`;
   const db = new DispatchDb(env.dbPath);
-  db.upsertRepoSyncState(repo, { last_poll_at: nowMs - 5_000 }, nowMs);
+  db.upsertRepoSyncState(scopeKey, { last_poll_at: nowMs - 5_000 }, nowMs);
   db.setKv(
     'sidecar_heartbeat',
     { pid: process.pid, running: true, status: 'ok', lastTickAt: nowMs - 2_000, updatedAt: nowMs },
@@ -690,6 +691,7 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     nowMs
   );
   db.upsertRepoItem({
+    scopeKey,
     repo,
     number: 12,
     kind: 'issue',
@@ -704,6 +706,7 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     updated_at_ms: nowMs - 20_000,
   });
   db.upsertRepoItem({
+    scopeKey,
     repo,
     number: 14,
     kind: 'issue',
@@ -720,6 +723,7 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
   db.acquireOccupancy({
     memberId: 'worker-a',
     subscriptionId: workerSub.id,
+    scopeKey,
     repo,
     number: 12,
     slot: 'default',
@@ -727,8 +731,9 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     nowMs,
   });
   db.claimDispatchEvent({
-    eventKey: `rule:${workerSub.id}:${repo}#14:e1`,
+    eventKey: `rule:${workerSub.id}:${scopeKey}#14:e1`,
     subscriptionId: workerSub.id,
+    scopeKey,
     repo,
     number: 14,
     unit: 'Worker',
@@ -738,7 +743,7 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     nowMs,
   });
   db.updateDispatchStatus(
-    `rule:${workerSub.id}:${repo}#14:e1`,
+    `rule:${workerSub.id}:${scopeKey}#14:e1`,
     'queued_busy',
     { detail: 'all_eligible_workers_busy' },
     nowMs
@@ -1086,8 +1091,10 @@ test('MCP ui_get_state reflects stalled worker when Antigravity ListConversation
   });
   saveConfig(cfg, env.cfgPath);
 
+  const scopeKey = `github.com|default|${repo}`;
   const db = new DispatchDb(env.dbPath);
   db.upsertRepoItem({
+    scopeKey,
     repo,
     number: 57,
     kind: 'issue',
@@ -1104,6 +1111,7 @@ test('MCP ui_get_state reflects stalled worker when Antigravity ListConversation
   db.acquireOccupancy({
     memberId: 'worker-a',
     subscriptionId: workerSub.id,
+    scopeKey,
     repo,
     number: 57,
     slot: 'default',

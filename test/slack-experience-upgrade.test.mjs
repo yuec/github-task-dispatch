@@ -809,8 +809,11 @@ test('R1.5: stdio MCP ui_channel_create_target handles installerUserId, appFacto
 test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on deleteRepoData / deleteSubscriptionData', () => {
   const env = makeTempEnv('gtd-r2-db-');
   try {
+    const scopeApp = 'github.com|default|acme/app';
+    const scopeOther = 'github.com|default|acme/other';
     const a1 = env.db.upsertTaskChannelThread(
       {
+        scopeKey: scopeApp,
         repo: 'acme/app',
         number: 101,
         subscriptionId: 'sub:acme__app:control',
@@ -824,6 +827,7 @@ test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on delet
 
     // Forward lookup
     const fwd = env.db.getTaskChannelThread({
+      scopeKey: scopeApp,
       repo: 'acme/app',
       number: 101,
       subscriptionId: 'sub:acme__app:control',
@@ -842,6 +846,7 @@ test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on delet
 
     // Other repo & other subscription remain isolated
     env.db.upsertTaskChannelThread({
+      scopeKey: scopeOther,
       repo: 'acme/other',
       number: 202,
       subscriptionId: 'sub:acme__other:control',
@@ -850,6 +855,7 @@ test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on delet
       threadId: '1700000202.000100',
     });
     env.db.upsertTaskChannelThread({
+      scopeKey: scopeApp,
       repo: 'acme/app',
       number: 102,
       subscriptionId: 'sub:acme__app:control-alt',
@@ -861,17 +867,18 @@ test('R2.1: task_channel_threads bidirectional lookup & cascade cleanup on delet
     env.db.deleteSubscriptionData('sub:acme__app:control-alt');
     assert.equal(
       env.db.getTaskChannelThread({
+        scopeKey: scopeApp,
         repo: 'acme/app',
         number: 102,
         subscriptionId: 'sub:acme__app:control-alt',
       }),
       null
     );
-    assert.ok(env.db.getTaskChannelThread({ repo: 'acme/app', number: 101 }));
+    assert.ok(env.db.getTaskChannelThread({ scopeKey: scopeApp, repo: 'acme/app', number: 101 }));
 
-    env.db.deleteRepoData('acme/app', { subscriptionIds: ['sub:acme__app:control'] });
-    assert.equal(env.db.getTaskChannelThread({ repo: 'acme/app', number: 101 }), null);
-    assert.ok(env.db.getTaskChannelThread({ repo: 'acme/other', number: 202 }));
+    env.db.deleteRepoData(scopeApp, { subscriptionIds: ['sub:acme__app:control'] });
+    assert.equal(env.db.getTaskChannelThread({ scopeKey: scopeApp, repo: 'acme/app', number: 101 }), null);
+    assert.ok(env.db.getTaskChannelThread({ scopeKey: scopeOther, repo: 'acme/other', number: 202 }));
   } finally {
     env.cleanup();
   }
@@ -910,7 +917,7 @@ test('R2.2: sendControlChannelMessage & CLI channel send anchor thread on first 
     });
     assert.equal(dryBefore.dryRun, true);
     assert.equal(dryBefore.threadId, '');
-    assert.equal(env.db.getTaskChannelThread({ repo: 'acme/app', number: 55 }), null);
+    assert.equal(env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 55 }), null);
 
     // First live send: creates top-level message and writes thread anchor
     const send1 = await sendControlChannelMessage(env.db, cfg, {
@@ -1054,6 +1061,7 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
     });
 
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 88,
       kind: 'issue',
@@ -1063,6 +1071,7 @@ test('R2.3 & R2.4: wakeup prompt anchoring, thread_continuation auto-continue wi
       html_url: 'https://github.com/acme/app/issues/88',
     });
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 88,
       subscriptionId: sub.id,
@@ -1395,7 +1404,9 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     });
 
     // Seed 3 items: open human-gate (unanchored), open blocked (pre-anchored), closed stage:done (unanchored)
+    const scopeKey = 'github.com|default|acme/app';
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 11,
       kind: 'pr',
@@ -1407,7 +1418,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
       updated_at_iso: '2026-12-17T01:00:00Z',
       updated_at_ms: 1000,
     });
-    env.db.upsertRepoEvents('acme/app', 11, [
+    env.db.upsertRepoEvents(scopeKey, 11, [
       {
         event_uid: 'c1',
         event_type: 'comment',
@@ -1419,6 +1430,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     ]);
 
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 12,
       kind: 'issue',
@@ -1431,6 +1443,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
       updated_at_ms: 1001,
     });
     env.db.upsertTaskChannelThread({
+      scopeKey,
       repo: 'acme/app',
       number: 12,
       subscriptionId: 'sub:acme__app:control',
@@ -1440,6 +1453,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     });
 
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 13,
       kind: 'issue',
@@ -1454,9 +1468,9 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
 
     // Pure format check
     const formatted = formatControlEscalationMessage(
-      env.db.getRepoItem('acme/app', 11),
+      env.db.getRepoItem(scopeKey, 11),
       { stage: 'stage:human-gate' },
-      env.db.listRepoEvents('acme/app', 11)
+      env.db.listRepoEvents(scopeKey, 11)
     );
     assert.match(formatted, /\[需要人工审批\] PR acme\/app #11/);
     assert.match(formatted, /Ready for final human merge approval\./);
@@ -1508,12 +1522,12 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     assert.equal(post13.thread_ts, undefined);
 
     // Top-level pushes anchored in task_channel_threads
-    assert.ok(env.db.getTaskChannelThread({ repo: 'acme/app', number: 11 })?.thread_id);
-    assert.ok(env.db.getTaskChannelThread({ repo: 'acme/app', number: 13 })?.thread_id);
+    assert.ok(env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 11 })?.thread_id);
+    assert.ok(env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 13 })?.thread_id);
 
     // Tick 2: comment update while staying in same stage must NOT duplicate push
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 11),
+      ...env.db.getRepoItem(scopeKey, 11),
       updated_at_iso: '2026-12-17T01:05:00Z',
       updated_at_ms: 2000,
     });
@@ -1529,7 +1543,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
 
     // Leave stage:human-gate -> stage:work, tick, then re-enter stage:human-gate -> pushes again into anchored thread
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 11),
+      ...env.db.getRepoItem(scopeKey, 11),
       stage: 'stage:work',
       labels: ['stage:work'],
       updated_at_iso: '2026-12-17T01:06:00Z',
@@ -1544,7 +1558,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     assert.equal(posted.length, 3);
 
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 11),
+      ...env.db.getRepoItem(scopeKey, 11),
       stage: 'stage:human-gate',
       labels: ['stage:human-gate'],
       updated_at_iso: '2026-12-17T01:07:00Z',
@@ -1559,13 +1573,14 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     assert.equal(posted.length, 4);
     assert.equal(
       posted[3].thread_ts,
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 11 }).thread_id
+      env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 11 }).thread_id
     );
 
     // notifyOnEscalation === false skips all pushes
     const cfgOff = structuredClone(cfg);
     cfgOff.subscriptions[0].humanChannel.notifyOnEscalation = false;
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 14,
       kind: 'issue',
@@ -1583,11 +1598,12 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
     assert.equal(posted.length, 4);
 
     // Direct claimEscalationPush dedup + stale claim recovery + sent immutability
-    const key = 'esc:sub:acme__app:control:acme/app#99:stage:blocked:e1:m1';
+    const key = 'esc:sub:acme__app:control:github.com|default|acme/app#99:stage:blocked:e1:m1';
     assert.equal(
       env.db.claimEscalationPush({
         dedupKey: key,
         subscriptionId: 'sub:acme__app:control',
+        scopeKey,
         repo: 'acme/app',
         number: 99,
         stage: 'stage:blocked',
@@ -1601,6 +1617,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
       env.db.claimEscalationPush({
         dedupKey: key,
         subscriptionId: 'sub:acme__app:control',
+        scopeKey,
         repo: 'acme/app',
         number: 99,
         stage: 'stage:blocked',
@@ -1615,6 +1632,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
       env.db.claimEscalationPush({
         dedupKey: key,
         subscriptionId: 'sub:acme__app:control',
+        scopeKey,
         repo: 'acme/app',
         number: 99,
         stage: 'stage:blocked',
@@ -1630,6 +1648,7 @@ test('R3.1 & R3.2: runTickOnce pushes escalation/completion summaries, anchors t
       env.db.claimEscalationPush({
         dedupKey: key,
         subscriptionId: 'sub:acme__app:control',
+        scopeKey,
         repo: 'acme/app',
         number: 99,
         stage: 'stage:blocked',
@@ -1651,6 +1670,7 @@ test('R3.3: syncRepo refreshes closed/merged item labeled stage:done and trigger
 
     // Seed locally-open #40
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 40,
       kind: 'pr',
@@ -1693,7 +1713,7 @@ test('R3.3: syncRepo refreshes closed/merged item labeled stage:done and trigger
     const syncRes = await syncRepo(env.db, cfg.repos[0], { nowMs: 20_000, execFn: mockExec });
     assert.equal(syncRes.detailFetched, 1);
 
-    const updated = env.db.getRepoItem('acme/app', 40);
+    const updated = env.db.getRepoItem('github.com|default|acme/app', 40);
     assert.equal(updated.state, 'closed');
     assert.equal(updated.is_merged, true);
     assert.equal(updated.stage, 'stage:done');
@@ -1900,6 +1920,7 @@ process.stdout.write(JSON.stringify({ ok: true }));
   env.db.upsertChannelCursor(sub.id, 'slack', 'C_CTRL_1', { cursor: '1700000050.000100' }, 1000);
   env.db.upsertTaskChannelThread(
     {
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 91,
       subscriptionId: sub.id,
@@ -2015,7 +2036,7 @@ process.stdout.write(JSON.stringify({ ok: true }));
         '1700000050.000100'
       );
       assert.equal(
-        checkDb.getTaskChannelThread({ repo: 'acme/alpha', number: 91, subscriptionId: sub.id })
+        checkDb.getTaskChannelThread({ scopeKey: 'github.com|default|acme/alpha', repo: 'acme/alpha', number: 91, subscriptionId: sub.id })
           ?.thread_id,
         '1700000091.000100'
       );

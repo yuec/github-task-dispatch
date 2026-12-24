@@ -3,6 +3,17 @@ import {
   parseWakeMarkers,
   PRIORITY_ORDER,
 } from './factory-protocol.mjs';
+import { normalizeRepoSlug, resolveScopeComponents } from './scope-key.mjs';
+
+function resolveRuleScope(item, subscription = null) {
+  return (
+    resolveScopeComponents(
+      typeof item === 'object' && (item?.scope_key || item?.scopeKey) ? item : null
+    ) ||
+    resolveScopeComponents(subscription) ||
+    resolveScopeComponents(typeof item === 'object' ? item : { repo: item })
+  );
+}
 
 export const DEFAULT_MAX_REWORK = 3;
 export const DEFAULT_MAX_REWORK_ROLES = new Set(['worker', 'judge', 'sensor']);
@@ -44,12 +55,13 @@ export function recordReworkCircuitBreak(
 ) {
   const nextEpoch = Number(epoch || 0);
   const subId = subscription.id;
-  const repo = item.repo;
+  const scope = resolveRuleScope(item, subscription);
+  const scopeKey = scope?.scopeKey || '';
   const number = Number(item.number);
 
   db.setLabelEpoch(
     subId,
-    repo,
+    scope,
     number,
     'stage_rule',
     { isActive: true, epoch: nextEpoch },
@@ -62,7 +74,10 @@ export function recordReworkCircuitBreak(
     claimed = db.claimDispatchEvent({
       eventKey,
       subscriptionId: subId,
-      repo,
+      scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: scope.repo,
       number,
       unit: String(subscription.unit || ''),
       slot: 'default',
@@ -96,13 +111,14 @@ export function recordReworkCircuitBreak(
  */
 export function resetReworkCounter(
   db,
-  { subscriptionId, repo, number, nowMs = Date.now() } = {}
+  { subscriptionId, scopeKey = '', repo = '', number, nowMs = Date.now() } = {}
 ) {
-  const prev = db.getLabelEpoch(subscriptionId, repo, number, 'stage_rule');
+  const scope = resolveScopeComponents({ ...(scopeKey ? { scopeKey } : {}), ...(repo ? { repo } : {}) });
+  const prev = db.getLabelEpoch(subscriptionId, scope, number, 'stage_rule');
   const currentEpoch = Number(prev?.epoch || 0);
   db.setLabelEpoch(
     subscriptionId,
-    repo,
+    scope,
     number,
     'stage_rule',
     { isActive: false, epoch: currentEpoch },
@@ -110,7 +126,7 @@ export function resetReworkCounter(
   );
   db.setLabelEpoch(
     subscriptionId,
-    repo,
+    scope,
     number,
     'stage_rule_rework_base',
     { isActive: false, epoch: currentEpoch },
@@ -118,7 +134,7 @@ export function resetReworkCounter(
   );
   db.setLabelEpoch(
     subscriptionId,
-    repo,
+    scope,
     number,
     'circuit_break_blocked',
     { isActive: false, epoch: currentEpoch },
@@ -126,7 +142,8 @@ export function resetReworkCounter(
   );
   return {
     subscriptionId,
-    repo,
+    scopeKey: scope.scopeKey,
+    repo: scope.repo,
     number: Number(number),
     resetBaselineEpoch: currentEpoch,
   };
@@ -253,7 +270,9 @@ export function evaluateLabelTransition(
   { commitEnter = true } = {}
 ) {
   const matches = matchesLabelCompoundRule(item, subscription.rules);
-  const prev = db.getLabelEpoch(subscription.id, item.repo, item.number, 'stage_rule');
+  const scope = resolveRuleScope(item, subscription);
+  const scopeKey = scope?.scopeKey || '';
+  const prev = db.getLabelEpoch(subscription.id, scope, item.number, 'stage_rule');
   const prevActive = Boolean(prev.is_active);
   const prevEpoch = Number(prev.epoch || 0);
 
@@ -261,7 +280,7 @@ export function evaluateLabelTransition(
     const nextEpoch = prevEpoch + 1;
     const baseRow = db.getLabelEpoch(
       subscription.id,
-      item.repo,
+      scope,
       item.number,
       'stage_rule_rework_base'
     );
@@ -269,7 +288,7 @@ export function evaluateLabelTransition(
     const effectiveRunEpoch = Math.max(1, nextEpoch - baseEpoch);
     const reworkCount = Math.max(0, effectiveRunEpoch - 1);
     const maxRework = resolveSubscriptionMaxRework(subscription);
-    const eventKey = `rule:${subscription.id}:${item.repo}#${item.number}:e${nextEpoch}`;
+    const eventKey = `rule:${subscription.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
 
     if (maxRework !== null && reworkCount > maxRework) {
       if (commitEnter) {
@@ -296,7 +315,7 @@ export function evaluateLabelTransition(
     if (commitEnter) {
       db.setLabelEpoch(
         subscription.id,
-        item.repo,
+        scope,
         item.number,
         'stage_rule',
         { isActive: true, epoch: nextEpoch },
@@ -318,7 +337,7 @@ export function evaluateLabelTransition(
   if (!matches && prevActive) {
     db.setLabelEpoch(
       subscription.id,
-      item.repo,
+      scope,
       item.number,
       'stage_rule',
       { isActive: false, epoch: prevEpoch },
@@ -341,7 +360,7 @@ export function evaluateLabelTransition(
     epoch: prevEpoch,
     active: matches,
     reason: matches ? 'still_active' : 'inactive',
-    eventKey: matches ? `rule:${subscription.id}:${item.repo}#${item.number}:e${Math.max(1, prevEpoch)}` : '',
+    eventKey: matches ? `rule:${subscription.id}:${scopeKey}#${item.number}:e${Math.max(1, prevEpoch)}` : '',
   };
 }
 
@@ -421,6 +440,7 @@ export function evaluateEventTriggers(
         if (marker.fromUnit && marker.fromUnit.toLowerCase() === myUnitLower) continue;
         if (isSelfAuthoredUnitLoop(ev, subscription)) continue;
       }
+      const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
       triggers.push({
         kind: 'wake_marker',
         eventUid: ev.event_uid,
@@ -428,13 +448,14 @@ export function evaluateEventTriggers(
         delivery: marker.delivery,
         authorLogin: ev.author_login || '',
         createdAtMs: Number(ev.created_at_ms || 0),
-        eventKey: `wake:${subscription.id}:${item.repo}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
+        eventKey: `wake:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`,
         summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
       });
     }
 
     // 2. Optional @handle mentions (always skip self-authored)
     if (watchMentions.size > 0 && !isSelfAuthor) {
+      const wakeScopeKey = resolveRuleScope(item, subscription)?.scopeKey || item.repo;
       const mentionMatches = body.matchAll(/(?:^|[^a-zA-Z0-9_-])@([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?)/g);
       for (const m of mentionMatches) {
         const handle = String(m[1] || '').toLowerCase();
@@ -445,7 +466,7 @@ export function evaluateEventTriggers(
           mentionHandle: handle,
           authorLogin: ev.author_login || '',
           createdAtMs: Number(ev.created_at_ms || 0),
-          eventKey: `mention:${subscription.id}:${item.repo}#${item.number}:${ev.event_uid}:${handle}`,
+          eventKey: `mention:${subscription.id}:${wakeScopeKey}#${item.number}:${ev.event_uid}:${handle}`,
           summary: body.replace(/<!--[\s\S]*?-->/g, '').trim().slice(0, 240),
         });
       }
@@ -593,15 +614,21 @@ export function detectMisplacedPrWorkSignals(
     )
   );
 
+  const matchingSub =
+    enabledSubs.find((s) => !s?.repo || normalizeRepoSlug(s.repo).toLowerCase() === normalizeRepoSlug(repo).toLowerCase()) ||
+    enabledSubs[0] ||
+    null;
+  const itemScopeKey = item.scope_key || item.scopeKey || resolveRuleScope(item, matchingSub)?.scopeKey || repo;
   const activeKeys = [];
   if (hasStageWorkLabel) {
-    activeKeys.push(`pr_misplaced_stage:${repo}#${prNumber}`);
+    activeKeys.push(`pr_misplaced_stage:${itemScopeKey}#${prNumber}`);
   }
   for (const m of misplacedWakeMarkers) {
-    activeKeys.push(`pr_misplaced_wake:${repo}#${prNumber}:${m.eventUid}:${m.agentId}:${m.delivery}`);
+    activeKeys.push(`pr_misplaced_wake:${itemScopeKey}#${prNumber}:${m.eventUid}:${m.agentId}:${m.delivery}`);
   }
 
   return {
+    scopeKey: itemScopeKey,
     repo,
     prNumber,
     hasStageWorkLabel,

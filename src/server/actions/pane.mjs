@@ -3,6 +3,7 @@ import { loadConfig } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
 import { openInSystemBrowser } from '../../shared/hosts/index.mjs';
 import { resolveConversationRepo } from '../../shared/operations.mjs';
+import { resolveScopeComponents } from '../../shared/scope-key.mjs';
 import { safeChannelText } from '../channel-runtime.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -88,7 +89,10 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
         workspaceContext: pane.workspaceContext,
         sessionRepo: pane.repo,
       });
+      const repoCfg = (cfg?.repos || []).find((r) => r.repo === pane.repo);
+      const paneScopeKey = repoCfg?.scopeKey || resolveScopeComponents({ repo: pane.repo })?.scopeKey || '';
       const row = db.claimPendingPaneDispatch({
+        scopeKey: paneScopeKey,
         repo: pane.repo,
         conversationId: pane.convId,
         paneId: `conversation:${pane.convId}`,

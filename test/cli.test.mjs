@@ -290,6 +290,7 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     // 5. Seed task + occupancy + channel account/history for task & channel commands
     const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
     db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/cli-repo',
       repo: 'acme/cli-repo',
       number: 42,
       kind: 'issue',
@@ -305,6 +306,7 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     db.acquireOccupancy({
       memberId: 'coder',
       subscriptionId: 'sub:acme__cli-repo:coder',
+      scopeKey: 'github.com|default|acme/cli-repo',
       repo: 'acme/cli-repo',
       number: 42,
       slot: 'default',
@@ -615,10 +617,11 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     saveConfig(cfg, cfgPath);
 
     const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-    db.upsertRepoSyncState('owner/repo-a', { last_poll_at: nowMs - 5_000 }, nowMs);
-    db.upsertRepoSyncState('owner/repo-b', { last_poll_at: nowMs - 1_000, last_error: 'secret-b-err' }, nowMs);
+    db.upsertRepoSyncState('github.com|default|owner/repo-a', { last_poll_at: nowMs - 5_000 }, nowMs);
+    db.upsertRepoSyncState('github.com|default|owner/repo-b', { last_poll_at: nowMs - 1_000, last_error: 'secret-b-err' }, nowMs);
 
     db.upsertRepoItem({
+      scopeKey: 'github.com|default|owner/repo-a',
       repo: 'owner/repo-a',
       number: 11,
       kind: 'issue',
@@ -632,6 +635,7 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
       updated_at_ms: nowMs - 2_000,
     });
     db.upsertRepoItem({
+      scopeKey: 'github.com|default|owner/repo-b',
       repo: 'owner/repo-b',
       number: 22,
       kind: 'issue',
@@ -648,6 +652,7 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     db.acquireOccupancy({
       memberId: 'worker-a',
       subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
       repo: 'owner/repo-a',
       number: 11,
       slot: 'default',
@@ -658,6 +663,7 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     db.acquireOccupancy({
       memberId: 'worker-b',
       subscriptionId: 'sub:owner__repo-b:worker',
+      scopeKey: 'github.com|default|owner/repo-b',
       repo: 'owner/repo-b',
       number: 22,
       slot: 'default',
@@ -669,6 +675,7 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     db.claimDispatchEvent({
       eventKey: 'evt-repo-a-11',
       subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
       repo: 'owner/repo-a',
       number: 11,
       unit: 'Worker-A',
@@ -678,6 +685,7 @@ test('CLI status, repo list, and channel list enforce --repo isolation while kee
     db.claimDispatchEvent({
       eventKey: 'evt-repo-b-22',
       subscriptionId: 'sub:owner__repo-b:worker',
+      scopeKey: 'github.com|default|owner/repo-b',
       repo: 'owner/repo-b',
       number: 22,
       unit: 'Worker-B',
@@ -931,6 +939,7 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     db.claimDispatchEvent({
       eventKey: 'evt-unconfirmed-a1',
       subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
       repo: 'owner/repo-a',
       number: 1,
       unit: 'Worker-A',
@@ -939,6 +948,7 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     db.claimDispatchEvent({
       eventKey: 'evt-unconfirmed-b1',
       subscriptionId: 'sub:owner__repo-b:worker',
+      scopeKey: 'github.com|default|owner/repo-b',
       repo: 'owner/repo-b',
       number: 2,
       unit: 'Worker-B',
@@ -947,6 +957,7 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     db.claimDispatchEvent({
       eventKey: 'evt-unconfirmed-b2',
       subscriptionId: 'sub:owner__repo-b:worker',
+      scopeKey: 'github.com|default|owner/repo-b',
       repo: 'owner/repo-b',
       number: 3,
       unit: 'Worker-B',
@@ -955,6 +966,7 @@ test('opStatus and CLI status report schemaVersion, sidecarPause, unconfirmedDel
     db.claimDispatchEvent({
       eventKey: 'evt-sent-a2',
       subscriptionId: 'sub:owner__repo-a:worker',
+      scopeKey: 'github.com|default|owner/repo-a',
       repo: 'owner/repo-a',
       number: 4,
       unit: 'Worker-A',
@@ -1131,6 +1143,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-ephem-1',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 10,
       unit: 'Worker-B',
@@ -1144,6 +1157,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-ephem-1b',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 10,
       unit: 'Worker-B',
@@ -1157,6 +1171,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-ephem-gone',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 11,
       unit: 'Worker-B',
@@ -1170,6 +1185,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-ephem-beta',
       subscriptionId: 'sub:acme__beta:worker',
+      scopeKey: 'github.com|default|acme/beta',
       repo: 'acme/beta',
       number: 20,
       unit: 'Worker-A',
@@ -1183,6 +1199,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-ephem-occ',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 12,
       unit: 'Worker-B',
@@ -1194,6 +1211,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.acquireOccupancy({
       memberId: 'worker-b',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 12,
       slot: 'default',
@@ -1207,6 +1225,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-bound-ctrl',
       subscriptionId: 'sub:acme__alpha:control',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 1,
       unit: 'Control',
@@ -1217,6 +1236,7 @@ test('CLI sessions cleanup scans ephemeral dispatch_log entries, excludes bound/
     db.claimDispatchEvent({
       eventKey: 'evt-bound-pool-logged-ephem',
       subscriptionId: 'sub:acme__alpha:pool',
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 2,
       unit: 'Worker-A',

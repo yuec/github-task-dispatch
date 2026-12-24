@@ -127,6 +127,7 @@ test('transient failure schedules exponential backoff retry and processDueRetrie
     const t0 = 1_700_000_000_000;
     const item = db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/app',
         repo: 'acme/app',
         number: 105,
         kind: 'issue',

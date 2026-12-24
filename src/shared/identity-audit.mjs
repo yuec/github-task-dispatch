@@ -1,5 +1,6 @@
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { normalizeGithubLogin, resolveScopedGithubAccount } from './config.mjs';
+import { resolveScopeComponents } from './scope-key.mjs';
 import {
   extractItemSignals,
   HUMAN_OVERRIDE_RE,
@@ -199,11 +200,13 @@ export function detectGithubIdentityMismatchesForRepo(
     subs = null,
   } = {}
 ) {
-  const repo = String(repoConfig?.repo || '').trim();
-  if (!repo) return [];
+  const scope = resolveScopeComponents(repoConfig);
+  const repo = String(scope?.repo || repoConfig?.repo || '').trim();
+  const scopeKey = String(scope?.scopeKey || repoConfig?.scopeKey || '').trim();
+  if (!repo || !scopeKey) return [];
   const enabledSubs = Array.isArray(subs)
     ? subs
-    : (cfg?.subscriptions || []).filter((s) => s && s.enabled !== false && s.repo === repo);
+    : (cfg?.subscriptions || []).filter((s) => s && s.enabled !== false && s.scopeKey === scopeKey);
 
   if (!hasAnyScopedGithubBinding(cfg, repoConfig, enabledSubs)) {
     return [];
@@ -218,14 +221,14 @@ export function detectGithubIdentityMismatchesForRepo(
     const key = `${entry.number}:${entry.actionType}:${entry.entityUid}:${entry.expectedLogin.toLowerCase()}:${entry.actualLogin.toLowerCase()}`;
     if (seenKeys.has(key)) return;
     seenKeys.add(key);
-    mismatches.push({ ...entry, dedupKey: key });
+    mismatches.push({ ...entry, scopeKey, dedupKey: key });
   };
 
   for (const item of allRepoItems) {
     if (!item || item.state !== 'open') continue;
     const num = Number(item.number);
     const kind = item.kind === 'pr' ? 'pr' : 'issue';
-    const events = eventsByNumber.get(num) ?? (db ? db.listRepoEvents(repo, num) : []);
+    const events = eventsByNumber.get(num) ?? (db ? db.listRepoEvents(scopeKey, num) : []);
     const signals = signalsByNumber.get(num) ?? extractItemSignals(item, events);
 
     // 1. factory:lease comment author assertion
@@ -268,7 +271,7 @@ export function detectGithubIdentityMismatchesForRepo(
 
         const collectAuthorBindingsForItem = (targetNum) => {
           const targetEvents =
-            eventsByNumber.get(targetNum) ?? (db ? db.listRepoEvents(repo, targetNum) : []);
+            eventsByNumber.get(targetNum) ?? (db ? db.listRepoEvents(scopeKey, targetNum) : []);
           const leaseRecords = parseLeaseRecords(targetEvents).filter((r) => r.status === 'active');
           for (const lr of leaseRecords) {
             const sub = findOwningSubscriptionForLease(enabledSubs, lr);
@@ -288,7 +291,7 @@ export function detectGithubIdentityMismatchesForRepo(
           }
           if (db && typeof db.listDispatchLogs === 'function') {
             const logs = db
-              .listDispatchLogs({ repo, number: targetNum, limit: 20 })
+              .listDispatchLogs({ scopeKey, number: targetNum, limit: 20 })
               .filter((l) => l && ['sent', 'started', 'completed'].includes(l.status));
             for (const log of logs) {
               const sub = subsById.get(log.subscription_id);
@@ -353,7 +356,7 @@ export function detectGithubIdentityMismatchesForRepo(
       const dispatchLogs =
         db && typeof db.listDispatchLogs === 'function'
           ? db
-              .listDispatchLogs({ repo, number: num, subscriptionId: judgeSub.id, limit: 20 })
+              .listDispatchLogs({ scopeKey, number: num, subscriptionId: judgeSub.id, limit: 20 })
               .filter((l) => l && ['sent', 'started', 'completed'].includes(l.status))
           : [];
       const hasJudgeDispatch = dispatchLogs.length > 0;
@@ -504,7 +507,8 @@ export function markItemBlockedLocally(db, item, signals, nowMs) {
     },
     nowMs
   );
-  const updatedEvents = db.listRepoEvents(item.repo, item.number);
+  const itemScope = resolveScopeComponents(item);
+  const updatedEvents = db.listRepoEvents(itemScope?.scopeKey || item.repo, item.number);
   const updatedSignals = extractItemSignals(saved || { ...item, labels: nextLabels }, updatedEvents, nowMs);
   return {
     savedItem: saved || { ...item, labels: nextLabels, stage: 'stage:blocked' },
@@ -519,7 +523,7 @@ export function markItemBlockedLocally(db, item, signals, nowMs) {
 export async function recordGithubIdentityMismatches(
   db,
   cfg,
-  repo,
+  repoOrScope,
   mismatches,
   {
     allRepoItems = [],
@@ -535,11 +539,21 @@ export async function recordGithubIdentityMismatches(
   if (!Array.isArray(mismatches) || mismatches.length === 0) {
     return { mismatches: [], blockedNumbers, alerts: [] };
   }
+  const scope =
+    (repoOrScope && typeof repoOrScope === 'object' ? resolveScopeComponents(repoOrScope) : null) ||
+    resolveScopeComponents(
+      (cfg?.repos || []).find((r) => r.scopeKey === repoOrScope || r.repo === repoOrScope) || {
+        ...(mismatches[0]?.scopeKey ? { scopeKey: mismatches[0].scopeKey } : {}),
+        repo: String(repoOrScope || ''),
+      }
+    );
+  const repo = scope?.repo || String(repoOrScope || '');
+  const scopeKey = scope?.scopeKey || '';
 
   const allStore = db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {};
   const repoStore =
-    allStore && typeof allStore === 'object' && allStore[repo] && typeof allStore[repo] === 'object'
-      ? { ...allStore[repo] }
+    allStore && typeof allStore === 'object' && allStore[scopeKey] && typeof allStore[scopeKey] === 'object'
+      ? { ...allStore[scopeKey] }
       : {};
 
   const itemMap =
@@ -552,7 +566,7 @@ export async function recordGithubIdentityMismatches(
 
   for (const m of mismatches) {
     const existing = repoStore[m.dedupKey];
-    const item = itemMap.get(Number(m.number)) || db.getRepoItem(repo, Number(m.number));
+    const item = itemMap.get(Number(m.number)) || db.getRepoItem(scopeKey, Number(m.number));
     const signals = signalsByNumber.get(Number(m.number));
 
     if (item && (item.stage !== 'stage:blocked' || !existing)) {
@@ -587,6 +601,9 @@ export async function recordGithubIdentityMismatches(
 
       repoStore[m.dedupKey] = {
         ...m,
+        scopeKey,
+        gitHost: scope?.gitHost || 'github.com',
+        accountId: scope?.accountId || 'default',
         message: text,
         detectedAt: nowMs,
         blocked: true,
@@ -610,7 +627,7 @@ export async function recordGithubIdentityMismatches(
       GITHUB_IDENTITY_MISMATCH_KV,
       {
         ...(allStore && typeof allStore === 'object' ? allStore : {}),
-        [repo]: repoStore,
+        [scopeKey]: repoStore,
       },
       nowMs
     );
@@ -640,14 +657,13 @@ export async function enforceGithubIdentityAudit(
     onAlert = null,
   } = {}
 ) {
-  const repo = String(repoConfig?.repo || '').trim();
   const mismatches = detectGithubIdentityMismatchesForRepo(db, cfg, repoConfig, {
     allRepoItems,
     eventsByNumber,
     signalsByNumber,
     subs,
   });
-  return recordGithubIdentityMismatches(db, cfg, repo, mismatches, {
+  return recordGithubIdentityMismatches(db, cfg, repoConfig, mismatches, {
     allRepoItems,
     signalsByNumber,
     nowMs,

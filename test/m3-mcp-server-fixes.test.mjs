@@ -167,6 +167,7 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
 
   const db = new DispatchDb(env.dbPath);
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 10,
     kind: 'issue',
@@ -177,6 +178,7 @@ test('P0-3 & P1-2: ui_bind_conversation and all 8 ui_* handlers preserve caller 
   });
   db.acquireOccupancy({
     memberId: 'worker-1',
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 10,
     subscriptionId: 'sub:acme__app:worker',
@@ -1254,6 +1256,7 @@ test('P0-7, P1-13, P1-18, P1-19, P2-1: subscription uniqueness, replaceExisting 
 
   const db = new DispatchDb(env.dbPath);
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/repo',
     repo: 'acme/repo',
     number: 5,
     kind: 'issue',
@@ -1264,6 +1267,7 @@ test('P0-7, P1-13, P1-18, P1-19, P2-1: subscription uniqueness, replaceExisting 
   db.claimDispatchEvent({
     eventKey: 'sub:acme__repo:worker:5:e1',
     subscriptionId: 'sub:acme__repo:worker',
+    scopeKey: 'github.com|default|acme/repo',
     repo: 'acme/repo',
     number: 5,
     unit: 'Worker',

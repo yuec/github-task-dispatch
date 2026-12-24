@@ -1,4 +1,5 @@
-import { parseJsonSafe } from './coordination.mjs';
+import { DEFAULT_SCOPE_ACCOUNT_ID, assertValidScopeKey, normalizeRepoSlug } from '../scope-key.mjs';
+import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
 
 function hydrateItem(row) {
   if (!row) return null;
@@ -17,10 +18,14 @@ function hydrateItem(row) {
 }
 
 // ---------- Repo Sync State ----------
-export function getRepoSyncState(conn, repo) {
+export function getRepoSyncState(conn, scopeInput) {
+  const scope = requireScopeParts(scopeInput, 'getRepoSyncState');
   return (
-    conn.prepare('SELECT * FROM repos_sync_state WHERE repo = ?').get(repo) || {
-      repo,
+    conn.prepare('SELECT * FROM repos_sync_state WHERE scope_key = ?').get(scope.scopeKey) || {
+      scope_key: scope.scopeKey,
+      git_host: scope.gitHost,
+      account_id: scope.accountId,
+      repo: scope.repo,
       etag: '',
       last_poll_at: 0,
       last_error: '',
@@ -31,10 +36,14 @@ export function getRepoSyncState(conn, repo) {
   );
 }
 
-export function upsertRepoSyncState(conn, repo, patch = {}, nowMs = Date.now()) {
-  const prev = getRepoSyncState(conn, repo);
+export function upsertRepoSyncState(conn, scopeInput, patch = {}, nowMs = Date.now()) {
+  const scope = requireScopeParts(scopeInput, 'upsertRepoSyncState');
+  const prev = getRepoSyncState(conn, scope);
   const next = {
-    repo,
+    scope_key: scope.scopeKey,
+    git_host: scope.gitHost,
+    account_id: scope.accountId,
+    repo: scope.repo,
     etag: patch.etag ?? prev.etag ?? '',
     last_poll_at: patch.last_poll_at ?? prev.last_poll_at ?? 0,
     last_error: patch.last_error ?? prev.last_error ?? '',
@@ -47,9 +56,14 @@ export function upsertRepoSyncState(conn, repo, patch = {}, nowMs = Date.now()) 
   };
   conn
     .prepare(
-      `INSERT INTO repos_sync_state (repo, etag, last_poll_at, last_error, last_error_transient, last_auth_login, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(repo) DO UPDATE SET
+      `INSERT INTO repos_sync_state (
+         scope_key, git_host, account_id, repo, etag, last_poll_at,
+         last_error, last_error_transient, last_auth_login, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          etag = excluded.etag,
          last_poll_at = excluded.last_poll_at,
          last_error = excluded.last_error,
@@ -58,6 +72,9 @@ export function upsertRepoSyncState(conn, repo, patch = {}, nowMs = Date.now()) 
          updated_at = excluded.updated_at`
     )
     .run(
+      next.scope_key,
+      next.git_host,
+      next.account_id,
       next.repo,
       next.etag,
       next.last_poll_at,
@@ -71,8 +88,12 @@ export function upsertRepoSyncState(conn, repo, patch = {}, nowMs = Date.now()) 
 
 // ---------- Repo Items ----------
 export function upsertRepoItem(conn, item, nowMs = Date.now()) {
+  const scope = requireScopeParts(item, 'upsertRepoItem');
   const row = {
-    repo: item.repo,
+    scope_key: scope.scopeKey,
+    git_host: scope.gitHost,
+    account_id: scope.accountId,
+    repo: scope.repo,
     number: Number(item.number),
     kind: item.kind === 'pr' ? 'pr' : 'issue',
     title: String(item.title || ''),
@@ -111,13 +132,16 @@ export function upsertRepoItem(conn, item, nowMs = Date.now()) {
   conn
     .prepare(
       `INSERT INTO repo_items (
-         repo, number, kind, title, body, state, is_draft, is_merged,
+         scope_key, git_host, account_id, repo, number, kind, title, body, state, is_draft, is_merged,
          author_login, html_url, labels_json, assignees_json, reviewers_json,
          stage, priority, priority_rank, track, is_best_of_2, has_winner,
          has_human_override, active_leases_json, events_etag, events_synced_at,
          updated_at_iso, updated_at_ms, synced_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(repo, number) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key, number) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          kind = excluded.kind,
          title = excluded.title,
          body = excluded.body,
@@ -144,6 +168,9 @@ export function upsertRepoItem(conn, item, nowMs = Date.now()) {
          synced_at = excluded.synced_at`
     )
     .run(
+      row.scope_key,
+      row.git_host,
+      row.account_id,
       row.repo,
       row.number,
       row.kind,
@@ -172,22 +199,25 @@ export function upsertRepoItem(conn, item, nowMs = Date.now()) {
       row.synced_at
     );
 
-  return getRepoItem(conn, row.repo, row.number);
+  return getRepoItem(conn, row.scope_key, row.number);
 }
 
-export function getRepoItem(conn, repo, number) {
+export function getRepoItem(conn, scopeInput, number) {
+  const scope = requireScopeParts(scopeInput, 'getRepoItem');
   const row = conn
-    .prepare('SELECT * FROM repo_items WHERE repo = ? AND number = ?')
-    .get(repo, Number(number));
+    .prepare('SELECT * FROM repo_items WHERE scope_key = ? AND number = ?')
+    .get(scope.scopeKey, Number(number));
   return hydrateItem(row);
 }
 
-export function listRepoItems(conn, { repo = '', state = '', stage = '', priority = '', kind = '', query = '', assignee = '', limit = 200 } = {}) {
+export function listRepoItems(conn, opts = {}) {
+  const scopeKey = optionalScopeKey(opts, 'listRepoItems');
+  const { state = '', stage = '', priority = '', kind = '', query = '', assignee = '', limit = 200 } = opts || {};
   const where = [];
   const params = [];
-  if (repo) {
-    where.push('repo = ?');
-    params.push(repo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (state) {
     where.push('state = ?');
@@ -224,14 +254,15 @@ export function listRepoItems(conn, { repo = '', state = '', stage = '', priorit
 }
 
 // ---------- Repo Events ----------
-export function upsertRepoEvents(conn, repo, number, events = []) {
+export function upsertRepoEvents(conn, scopeInput, number, events = []) {
   if (!Array.isArray(events) || events.length === 0) return 0;
+  const scope = requireScopeParts(scopeInput, 'upsertRepoEvents');
   const stmt = conn.prepare(
     `INSERT INTO repo_events (
-       repo, number, event_uid, event_type, author_login, is_bot,
-       review_state, body, metadata_json, created_at_iso, created_at_ms
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(repo, number, event_uid) DO UPDATE SET
+       scope_key, git_host, account_id, repo, number, event_uid, event_type,
+       author_login, is_bot, review_state, body, metadata_json, created_at_iso, created_at_ms
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(scope_key, number, event_uid) DO UPDATE SET
        body = excluded.body,
        review_state = excluded.review_state,
        metadata_json = excluded.metadata_json`
@@ -241,7 +272,10 @@ export function upsertRepoEvents(conn, repo, number, events = []) {
   try {
     for (const ev of events) {
       stmt.run(
-        repo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         Number(number),
         String(ev.event_uid),
         String(ev.event_type || 'comment'),
@@ -263,13 +297,14 @@ export function upsertRepoEvents(conn, repo, number, events = []) {
   return inserted;
 }
 
-export function listRepoEvents(conn, repo, number, { limit = 200 } = {}) {
+export function listRepoEvents(conn, scopeInput, number, { limit = 200 } = {}) {
+  const scope = requireScopeParts(scopeInput, 'listRepoEvents');
   return conn
     .prepare(
-      `SELECT * FROM repo_events WHERE repo = ? AND number = ?
+      `SELECT * FROM repo_events WHERE scope_key = ? AND number = ?
        ORDER BY created_at_ms ASC, event_uid ASC LIMIT ?`
     )
-    .all(repo, Number(number), limit)
+    .all(scope.scopeKey, Number(number), limit)
     .map((r) => ({
       ...r,
       is_bot: Boolean(r.is_bot),
@@ -278,22 +313,22 @@ export function listRepoEvents(conn, repo, number, { limit = 200 } = {}) {
 }
 
 // ---------- GitHub Project Mirrors ----------
-export function getGithubProjectMirror(conn, repo, number) {
-  const cleanRepo = String(repo || '').trim();
+export function getGithubProjectMirror(conn, scopeInput, number) {
   const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+  if (!scopeInput || !Number.isFinite(num) || num <= 0) return null;
+  const scope = requireScopeParts(scopeInput, 'getGithubProjectMirror');
   return (
     conn
-      .prepare('SELECT * FROM github_project_mirrors WHERE repo = ? AND number = ?')
-      .get(cleanRepo, num) || null
+      .prepare('SELECT * FROM github_project_mirrors WHERE scope_key = ? AND number = ?')
+      .get(scope.scopeKey, num) || null
   );
 }
 
-export function listGithubProjectMirrors(conn, repo, { projectId = '', limit = 500 } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  if (!cleanRepo) return [];
-  const where = ['repo = ?'];
-  const params = [cleanRepo];
+export function listGithubProjectMirrors(conn, scopeInput, { projectId = '', limit = 500 } = {}) {
+  if (!scopeInput) return [];
+  const scope = requireScopeParts(scopeInput, 'listGithubProjectMirrors');
+  const where = ['scope_key = ?'];
+  const params = [scope.scopeKey];
   if (projectId) {
     where.push('project_id = ?');
     params.push(String(projectId).trim());
@@ -309,18 +344,21 @@ export function listGithubProjectMirrors(conn, repo, { projectId = '', limit = 5
 }
 
 export function upsertGithubProjectMirror(conn, entry = {}, nowMs = Date.now()) {
-  const cleanRepo = String(entry.repo || '').trim();
   const num = Number(entry.number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+  if (!(entry.scopeKey ?? entry.scope_key) || !Number.isFinite(num) || num <= 0) return null;
+  const scope = requireScopeParts(entry, 'upsertGithubProjectMirror');
   const ts = Number(nowMs) || Date.now();
   conn
     .prepare(
       `INSERT INTO github_project_mirrors (
-         repo, number, project_id, project_item_id, mirror_hash,
+         scope_key, git_host, account_id, repo, number, project_id, project_item_id, mirror_hash,
          stage, priority, state, status_value, priority_value,
          last_synced_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(repo, number) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key, number) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          project_id = excluded.project_id,
          project_item_id = CASE
            WHEN excluded.project_item_id <> '' THEN excluded.project_item_id
@@ -337,7 +375,10 @@ export function upsertGithubProjectMirror(conn, entry = {}, nowMs = Date.now()) 
          updated_at = excluded.updated_at`
     )
     .run(
-      cleanRepo,
+      scope.scopeKey,
+      scope.gitHost,
+      scope.accountId,
+      scope.repo,
       num,
       String(entry.project_id || entry.projectId || '').trim(),
       String(entry.project_item_id || entry.projectItemId || '').trim(),
@@ -350,22 +391,22 @@ export function upsertGithubProjectMirror(conn, entry = {}, nowMs = Date.now()) 
       Number(entry.last_synced_at ?? entry.lastSyncedAt ?? ts),
       ts
     );
-  return getGithubProjectMirror(conn, cleanRepo, num);
+  return getGithubProjectMirror(conn, scope.scopeKey, num);
 }
 
 // ---------- Issue Dependencies (blocked_by) ----------
 export function replaceIssueDependencies(
   conn,
-  repo,
+  scopeInput,
   issueNumber,
   blockers = [],
   nowMs = Date.now()
 ) {
-  const cleanRepo = String(repo || '').trim();
   const num = Number(issueNumber);
-  if (!cleanRepo || !Number.isInteger(num) || num <= 0) {
+  if (!scopeInput || !Number.isInteger(num) || num <= 0) {
     return 0;
   }
+  const scope = requireScopeParts(scopeInput, 'replaceIssueDependencies');
 
   const normalized = [];
   const seen = new Set();
@@ -373,12 +414,30 @@ export function replaceIssueDependencies(
     if (!b || typeof b !== 'object') continue;
     const bNum = Number(b.blocked_by_number ?? b.number);
     if (!Number.isInteger(bNum) || bNum <= 0) continue;
-    const bRepo = String(b.blocked_by_repo || b.repo || cleanRepo).trim() || cleanRepo;
-    const dedupKey = `${bRepo.toLowerCase()}#${bNum}`;
+
+    const explicitBlockerScope = String(b.blocked_by_scope_key ?? b.blockedByScopeKey ?? b.scopeKey ?? b.scope_key ?? '').trim();
+    let blockedByScopeKey = '';
+    let blockedByRepo = '';
+    if (explicitBlockerScope) {
+      const parsedB = assertValidScopeKey(explicitBlockerScope);
+      blockedByScopeKey = parsedB.scopeKey;
+      blockedByRepo = normalizeRepoSlug(b.blocked_by_repo || b.repo || parsedB.repo) || parsedB.repo;
+    } else {
+      const rawBRepo = String(b.blocked_by_repo || b.repo || scope.repo).trim() || scope.repo;
+      blockedByRepo = normalizeRepoSlug(rawBRepo);
+      if (!blockedByRepo) continue;
+      blockedByScopeKey =
+        blockedByRepo.toLowerCase() === scope.repo.toLowerCase()
+          ? scope.scopeKey
+          : `${scope.gitHost}|${DEFAULT_SCOPE_ACCOUNT_ID}|${blockedByRepo.toLowerCase()}`;
+    }
+
+    const dedupKey = `${blockedByScopeKey}#${bNum}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
     normalized.push({
-      blocked_by_repo: bRepo,
+      blocked_by_scope_key: blockedByScopeKey,
+      blocked_by_repo: blockedByRepo,
       blocked_by_number: bNum,
       blocked_by_state:
         String(b.blocked_by_state ?? b.state ?? 'open').trim().toLowerCase() === 'closed'
@@ -393,11 +452,16 @@ export function replaceIssueDependencies(
   const ts = Number(nowMs) || Date.now();
   const insertStmt = conn.prepare(
     `INSERT INTO issue_dependencies (
-       repo, issue_number, blocked_by_repo, blocked_by_number,
+       scope_key, git_host, account_id, repo, issue_number,
+       blocked_by_scope_key, blocked_by_repo, blocked_by_number,
        blocked_by_state, blocked_by_stage, blocked_by_title,
        blocked_by_html_url, synced_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(repo, issue_number, blocked_by_repo, blocked_by_number) DO UPDATE SET
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(scope_key, issue_number, blocked_by_scope_key, blocked_by_number) DO UPDATE SET
+       git_host = excluded.git_host,
+       account_id = excluded.account_id,
+       repo = excluded.repo,
+       blocked_by_repo = excluded.blocked_by_repo,
        blocked_by_state = excluded.blocked_by_state,
        blocked_by_stage = excluded.blocked_by_stage,
        blocked_by_title = excluded.blocked_by_title,
@@ -408,13 +472,17 @@ export function replaceIssueDependencies(
   conn.exec('BEGIN IMMEDIATE');
   try {
     conn
-      .prepare('DELETE FROM issue_dependencies WHERE repo = ? AND issue_number = ?')
-      .run(cleanRepo, num);
+      .prepare('DELETE FROM issue_dependencies WHERE scope_key = ? AND issue_number = ?')
+      .run(scope.scopeKey, num);
 
     for (const row of normalized) {
       insertStmt.run(
-        cleanRepo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         num,
+        row.blocked_by_scope_key,
         row.blocked_by_repo,
         row.blocked_by_number,
         row.blocked_by_state,
@@ -432,14 +500,19 @@ export function replaceIssueDependencies(
   return normalized.length;
 }
 
-export function listIssueDependencies(conn, { repo = '', issueNumber = null } = {}) {
-  const cleanRepo = String(repo || '').trim();
-  const num = issueNumber !== null && issueNumber !== undefined ? Number(issueNumber) : null;
+export function listIssueDependencies(conn, opts = {}) {
+  const scopeKey = optionalScopeKey(opts, 'listIssueDependencies');
+  const blockedByScopeKey = opts?.blockedByScopeKey ? assertValidScopeKey(opts.blockedByScopeKey).scopeKey : '';
+  const num = opts?.issueNumber !== null && opts?.issueNumber !== undefined ? Number(opts.issueNumber) : null;
   const where = [];
   const params = [];
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
+  }
+  if (blockedByScopeKey) {
+    where.push('blocked_by_scope_key = ?');
+    params.push(blockedByScopeKey);
   }
   if (num !== null && Number.isInteger(num) && num > 0) {
     where.push('issue_number = ?');

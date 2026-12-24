@@ -1,10 +1,10 @@
+import { optionalScopeKey, requireScopeParts } from './coordination.mjs';
+
 // ---------- Channel Escalation Log ----------
-export function claimEscalationPush(
-  conn,
-  {
+export function claimEscalationPush(conn, opts = {}) {
+  const {
     dedupKey,
     subscriptionId,
-    repo,
     number,
     stage,
     eventMarker = '',
@@ -13,16 +13,15 @@ export function claimEscalationPush(
     retryCooldownMs = 60_000,
     staleClaimMs = 120_000,
     nowMs = Date.now(),
-  }
-) {
+  } = opts || {};
   const cleanKey = String(dedupKey || '').trim();
   const cleanSub = String(subscriptionId || '').trim();
-  const cleanRepo = String(repo || '').trim();
   const num = Number(number);
   const cleanStage = String(stage || '').trim();
-  if (!cleanKey || !cleanSub || !cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanStage) {
-    throw new Error('claimEscalationPush requires dedupKey, subscriptionId, repo, positive number, and stage');
+  if (!cleanKey || !cleanSub || (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0 || !cleanStage) {
+    throw new Error('claimEscalationPush requires dedupKey, subscriptionId, scopeKey, positive number, and stage');
   }
+  const scope = requireScopeParts(opts, 'claimEscalationPush');
 
   const ts = Number(nowMs) || Date.now();
   const cooldownMs = Math.max(0, Number(retryCooldownMs ?? 60_000));
@@ -53,11 +52,14 @@ export function claimEscalationPush(
     conn
       .prepare(
         `INSERT INTO channel_escalation_log (
-           dedup_key, subscription_id, repo, number, stage, event_marker,
+           dedup_key, subscription_id, scope_key, git_host, account_id, repo, number, stage, event_marker,
            channel_id, thread_id, message_id, status, detail, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'claimed', '', ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'claimed', '', ?, ?)
          ON CONFLICT(dedup_key) DO UPDATE SET
            subscription_id = excluded.subscription_id,
+           scope_key = excluded.scope_key,
+           git_host = excluded.git_host,
+           account_id = excluded.account_id,
            repo = excluded.repo,
            number = excluded.number,
            stage = excluded.stage,
@@ -71,7 +73,10 @@ export function claimEscalationPush(
       .run(
         cleanKey,
         cleanSub,
-        cleanRepo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         num,
         cleanStage,
         String(eventMarker || ''),
@@ -131,18 +136,19 @@ export function getEscalationPushByKey(conn, dedupKey) {
   );
 }
 
-export function listEscalationPushes(conn, { subscriptionId = '', repo = '', number = null, limit = 50 } = {}) {
+export function listEscalationPushes(conn, opts = {}) {
+  const { subscriptionId = '', number = null, limit = 50 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listEscalationPushes');
   const where = [];
   const params = [];
   const cleanSub = String(subscriptionId || '').trim();
-  const cleanRepo = String(repo || '').trim();
   if (cleanSub) {
     where.push('subscription_id = ?');
     params.push(cleanSub);
   }
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (number !== null && number !== undefined) {
     where.push('number = ?');
