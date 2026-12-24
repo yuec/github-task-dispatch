@@ -965,9 +965,7 @@ export function bindConversation(
   const cleanHostProjectId = String(hostProjectId || '').trim();
   const applyBoundHostProjectId = () => {
     if (targetMode !== 'ephemeral' && cleanConvId && cleanHostProjectId) {
-      const repoEntry =
-        next.repos.find((r) => r.scopeKey === sub.scopeKey) ||
-        next.repos.find((r) => r.repo === sub.repo);
+      const repoEntry = next.repos.find((r) => r.scopeKey === sub.scopeKey);
       if (repoEntry) {
         repoEntry.hostProjectId = cleanHostProjectId;
       }
@@ -1180,9 +1178,10 @@ export function removeChannelAccount(cfg, accountId) {
 export function collectGithubAccountBindings(cfg, accountId = '') {
   const cleanId = normalizeGithubAccountId(accountId);
   if (!cleanId) return [];
+  const cleanIdLower = cleanId.toLowerCase();
   const bindings = [];
   for (const r of cfg?.repos || []) {
-    if (normalizeGithubAccountId(r?.githubAccountId) === cleanId) {
+    if (normalizeGithubAccountId(r?.githubAccountId).toLowerCase() === cleanIdLower) {
       bindings.push({
         type: 'repo',
         repo: r.repo,
@@ -1192,7 +1191,7 @@ export function collectGithubAccountBindings(cfg, accountId = '') {
     }
   }
   for (const s of cfg?.subscriptions || []) {
-    if (normalizeGithubAccountId(s?.githubAccountId) === cleanId) {
+    if (normalizeGithubAccountId(s?.githubAccountId).toLowerCase() === cleanIdLower) {
       bindings.push({
         type: 'subscription',
         repo: s.repo,
@@ -1202,7 +1201,7 @@ export function collectGithubAccountBindings(cfg, accountId = '') {
       });
     }
     for (const m of s?.poolMembers || []) {
-      if (normalizeGithubAccountId(m?.githubAccountId) === cleanId) {
+      if (normalizeGithubAccountId(m?.githubAccountId).toLowerCase() === cleanIdLower) {
         bindings.push({
           type: 'member',
           repo: s.repo,
@@ -1273,10 +1272,12 @@ export function upsertGithubAccount(cfg, input = {}) {
 export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
   const id = normalizeGithubAccountId(accountId);
   const next = normalizeConfig(cfg);
-  if (!id || !next.githubAccounts.some((a) => a.id === id)) {
+  const idLower = id.toLowerCase();
+  const matchedAcct = id ? next.githubAccounts.find((a) => a.id.toLowerCase() === idLower) : null;
+  if (!matchedAcct) {
     return { config: next, removed: false, bindings: [] };
   }
-  const bindings = collectGithubAccountBindings(next, id);
+  const bindings = collectGithubAccountBindings(next, matchedAcct.id);
   if (bindings.length > 0 && !unbind) {
     const summary = bindings
       .slice(0, 3)
@@ -1284,17 +1285,16 @@ export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
       .join(', ');
     const extra = bindings.length > 3 ? ` 等 ${bindings.length} 处` : '';
     const err = new Error(
-      `GitHub 账号 ${id} 仍被绑定（${summary}${extra}），请先显式解绑后再删除。`
+      `GitHub 账号 ${matchedAcct.id} 仍被绑定（${summary}${extra}），请先显式解绑后再删除。`
     );
     err.code = 'GITHUB_ACCOUNT_IN_USE';
-    err.accountId = id;
+    err.accountId = matchedAcct.id;
     err.bindings = bindings;
     throw err;
   }
   if (bindings.length > 0 && unbind) {
-    const idLower = id.toLowerCase();
     next.repos = next.repos.map((r) => {
-      if (r.githubAccountId !== id && r.accountId !== idLower) return r;
+      if (r.githubAccountId.toLowerCase() !== idLower && r.accountId !== idLower) return r;
       const { scopeKey: _sk, accountId: _ac, ...rest } = r;
       return normalizeRepoConfig({
         ...rest,
@@ -1304,21 +1304,26 @@ export function removeGithubAccount(cfg, accountId, { unbind = false } = {}) {
     });
     next.subscriptions = next.subscriptions.map((s) => {
       const nextMembers = (s.poolMembers || []).map((m) =>
-        m.githubAccountId === id ? { ...m, githubAccountId: '' } : m
+        String(m.githubAccountId || '').toLowerCase() === idLower ? { ...m, githubAccountId: '' } : m
       );
-      if (s.githubAccountId !== id && s.accountId !== idLower) {
-        return { ...s, poolMembers: nextMembers };
+      const subAcctMatches = String(s.githubAccountId || '').toLowerCase() === idLower;
+      const scopeAcctMatches = s.accountId === idLower;
+      if (!subAcctMatches && !scopeAcctMatches) return { ...s, poolMembers: nextMembers };
+      const nextGithubAccountId = subAcctMatches ? '' : s.githubAccountId;
+      if (!scopeAcctMatches) {
+        return normalizeSubscriptionConfig({ ...s, githubAccountId: nextGithubAccountId, poolMembers: nextMembers });
       }
-      const { scopeKey: _sk, accountId: _ac, ...rest } = s;
+      const { accountId: _ac, ...rest } = s;
       return normalizeSubscriptionConfig({
         ...rest,
-        githubAccountId: '',
+        scopeKey: `${s.gitHost}|default|${s.repo.toLowerCase()}`,
+        githubAccountId: nextGithubAccountId,
         poolMembers: nextMembers,
       });
     });
   }
-  next.githubAccounts = next.githubAccounts.filter((a) => a.id !== id);
-  return { config: next, removed: true, bindings };
+  next.githubAccounts = next.githubAccounts.filter((a) => a.id.toLowerCase() !== idLower);
+  return { config: normalizeConfig(next), removed: true, bindings };
 }
 
 /**

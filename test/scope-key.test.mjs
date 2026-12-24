@@ -4,21 +4,26 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
+  bindConversation,
   createDefaultConfig,
   findSameRepoChannelBinding,
   findSameRepoControlSubscription,
+  loadConfig,
   normalizeConfig,
   normalizePoolMember,
   normalizeRepoConfig,
   normalizeRepoSlug,
   normalizeSubscriptionConfig,
+  removeGithubAccount,
   removeRepo,
+  saveConfig,
   selectActiveControlChannelSubs,
   upsertGithubAccount,
   upsertRepo,
   upsertSubscription,
 } from '../src/shared/config.mjs';
-import { LATEST_SCHEMA_VERSION } from '../src/shared/db.mjs';
+import { runCli } from '../src/cli/run-cli.mjs';
+import { closeSharedDb, DispatchDb, LATEST_SCHEMA_VERSION } from '../src/shared/db.mjs';
 import {
   githubSecretKey,
   registerGithubAccount,
@@ -36,11 +41,15 @@ import {
   normalizeScopeAccountId,
   normalizeScopeGitHost,
   parseScopeKey,
+  resolveScopeComponents,
+  resolveSubscriptionScopeKey,
+  resolveTargetScopeFilter,
 } from '../src/shared/scope-key.mjs';
 import {
   detectWorkspaceRepo,
   findLocalRepoPath,
   parseGitRemoteUrl,
+  rememberRepoLocalPath,
 } from '../src/shared/workspace.mjs';
 
 test('AC-1: scopeKey normalization, reversible parsing, case preservation, and forbidden character rejection', () => {
@@ -458,4 +467,277 @@ test('AC-4: workspace.mjs parseGitRemoteUrl, detectWorkspaceRepo, and findLocalR
 
 test('AC-5: Slice 0A does not bump dispatch.db LATEST_SCHEMA_VERSION beyond 7', () => {
   assert.equal(LATEST_SCHEMA_VERSION, 7);
+});
+
+test('Rework regressions: fail-closed scopeKey filters, resolveSubscriptionScopeKey, remote URL trailing slash & http rejection', () => {
+  // 1. selectActiveControlChannelSubs & resolveTargetScopeFilter fail closed on invalid scopeKey or invalid repo
+  let cfg = createDefaultConfig();
+  cfg = upsertSubscription(cfg, {
+    repo: 'acme/app',
+    unit: 'Control',
+    role: 'control',
+    humanChannel: { enabled: true, provider: 'slack', accountId: 'slack-1', channelId: 'C_1' },
+  }).config;
+
+  assert.throws(() => selectActiveControlChannelSubs(cfg, { scopeKey: 'INVALID_SCOPE_KEY' }), /Invalid scopeKey/i);
+  assert.throws(
+    () => selectActiveControlChannelSubs(cfg, { scopeKey: 'INVALID_SCOPE_KEY', repo: 'acme/app' }),
+    /Invalid scopeKey/i
+  );
+  assert.deepEqual(selectActiveControlChannelSubs(cfg, { repo: 'INVALID_REPO' }), []);
+  assert.deepEqual(
+    selectActiveControlChannelSubs(cfg, {
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'github.com|ghacct:other|acme/app',
+    }),
+    []
+  );
+  assert.throws(() => resolveTargetScopeFilter({ scopeKey: 'INVALID', repo: 'acme/app' }), /Invalid scopeKey/i);
+  assert.throws(
+    () => findSameRepoControlSubscription(cfg, { scopeKey: 'INVALID', repo: 'acme/app' }),
+    /Invalid scopeKey/i
+  );
+  assert.throws(
+    () => findSameRepoChannelBinding(cfg, { scopeKey: 'INVALID', repo: 'acme/app' }),
+    /Invalid scopeKey/i
+  );
+
+  // 2. resolveSubscriptionScopeKey fails closed on invalid input / reserved 'default' and preserves remote URL host
+  assert.equal(resolveSubscriptionScopeKey({ repo: 'acme/app', githubAccountId: 'bad|id' }), '');
+  assert.equal(resolveSubscriptionScopeKey({ repo: 'acme/app', githubAccountId: 'default' }), '');
+  assert.equal(resolveSubscriptionScopeKey({ repo: 'acme/app', githubAccountId: 'Default' }), '');
+  assert.equal(resolveSubscriptionScopeKey({ scopeKey: 'INVALID', repo: 'acme/app' }), '');
+  assert.equal(
+    resolveSubscriptionScopeKey({ repo: 'https://ghe.example.com/Acme/App.git' }),
+    'ghe.example.com|default|acme/app'
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|ghacct:a|acme/app',
+      repo: 'acme/app',
+      githubAccountId: 'ghacct:b',
+    }),
+    'github.com|ghacct:a|acme/app'
+  );
+
+  // 3. resolveScopeComponents rejects uppercase DEFAULT/Default even with default scopeKey
+  assert.throws(
+    () => resolveScopeComponents({ scopeKey: 'github.com|default|acme/app', accountId: 'DEFAULT' }),
+    /reserved/i
+  );
+  assert.throws(
+    () => resolveScopeComponents({ scopeKey: 'github.com|default|acme/app', accountId: 'Default' }),
+    /reserved/i
+  );
+  assert.equal(
+    resolveScopeComponents({ scopeKey: 'github.com|default|acme/app', accountId: 'default' })?.githubAccountId,
+    ''
+  );
+
+  // 4. parseGitRemoteUrl strips trailing slash before .git and rejects plaintext http://
+  assert.deepEqual(parseGitRemoteUrl('https://github.com/acme/app.git/'), {
+    gitHost: 'github.com',
+    repo: 'acme/app',
+  });
+  assert.deepEqual(parseGitRemoteUrl('git@github.com:acme/app.git/'), {
+    gitHost: 'github.com',
+    repo: 'acme/app',
+  });
+  assert.equal(parseGitRemoteUrl('http://github.com/acme/app.git'), null);
+  assert.equal(parseGitRemoteUrl('http://ghe.example.com/acme/app.git'), null);
+  assert.equal(normalizeRepoSlug('http://github.com/acme/app.git'), '');
+});
+
+test('Rework regressions: findLocalRepoPath rejects invalid gitHost and removeRepo prevents cross-host & cross-scope deletion', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-rework-ws-'));
+  try {
+    const ghDir = path.join(dir, 'gh', 'acme', 'app');
+    const gheDir = path.join(dir, 'ghe', 'acme', 'app');
+    fs.mkdirSync(path.join(ghDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(gheDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(ghDir, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/app.git\n');
+    fs.writeFileSync(
+      path.join(gheDir, '.git', 'config'),
+      '[remote "origin"]\n\turl = https://ghe.example.com/acme/app.git\n'
+    );
+
+    assert.equal(findLocalRepoPath('acme/app', { searchRoots: [dir], gitHost: 'ghe|bad' }), '');
+    assert.equal(findLocalRepoPath('acme/app', { searchRoots: [dir], gitHost: 'https://ghe.example.com' }), '');
+    assert.equal(findLocalRepoPath('acme/app', { searchRoots: [dir], gitHost: '   ' }), '');
+
+    const db = new DispatchDb(path.join(dir, 'test.db'));
+    try {
+      rememberRepoLocalPath(db, 'acme/app', ghDir);
+      assert.equal(
+        findLocalRepoPath('acme/app', { db, searchRoots: [path.join(dir, 'ghe')], gitHost: 'ghe.example.com' }),
+        gheDir
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  // removeRepo cross-host URL safety & cross-scope subscription safety
+  let cfg = normalizeConfig({
+    repos: [{ repo: 'acme/app', gitHost: 'ghe.example.com' }],
+    subscriptions: [
+      { repo: 'acme/app', gitHost: 'ghe.example.com', unit: 'WorkerGhe' },
+      { repo: 'acme/app', githubAccountId: 'ghacct:b', unit: 'WorkerB' },
+    ],
+  });
+  const wrongHostRemove = removeRepo(cfg, 'https://github.com/acme/app.git');
+  assert.equal(wrongHostRemove.removed, false);
+  assert.equal(wrongHostRemove.config.repos.length, 1);
+
+  const exactHostRemove = removeRepo(cfg, 'https://ghe.example.com/acme/app.git');
+  assert.equal(exactHostRemove.removed, true);
+  assert.equal(exactHostRemove.removedScopeKey, 'ghe.example.com|default|acme/app');
+  assert.deepEqual(
+    exactHostRemove.config.subscriptions.map((s) => s.scopeKey),
+    ['github.com|ghacct:b|acme/app']
+  );
+});
+
+test('Rework regressions: removeGithubAccount unbind checks duplicate scopeKey, preserves sub overrides, and bindConversation isolates scopeKey', () => {
+  let cfg = createDefaultConfig();
+  cfg = upsertGithubAccount(cfg, { id: 'ghacct:a', login: 'alice', source: 'token', host: 'github.com' }).config;
+  cfg = upsertGithubAccount(cfg, { id: 'ghacct:b', login: 'bob', source: 'token', host: 'github.com' }).config;
+
+  // 1. Unbinding when a default scope already exists must fail closed instead of producing duplicate scopeKeys
+  const conflictCfg = normalizeConfig({
+    ...cfg,
+    repos: [
+      { repo: 'acme/app', githubAccountId: 'ghacct:a' },
+      { repo: 'acme/app', githubAccountId: '' },
+    ],
+  });
+  assert.throws(
+    () => removeGithubAccount(conflictCfg, 'ghacct:a', { unbind: true }),
+    /Conflicting duplicate repository scopeKey/i
+  );
+
+  // 2. Unbinding preserves subscription githubAccountId pointing to another account & normalizes poolMembers case-insensitively
+  let subOverrideCfg = normalizeConfig({
+    ...cfg,
+    repos: [{ repo: 'acme/app', githubAccountId: 'ghacct:a' }],
+    subscriptions: [
+      {
+        scopeKey: 'github.com|ghacct:a|acme/app',
+        repo: 'acme/app',
+        unit: 'Worker',
+        routeMode: 'pool',
+        githubAccountId: 'ghacct:b',
+        poolMembers: [
+          { unit: 'W1', githubAccountId: 'GHAcct:A' },
+          { unit: 'W2', githubAccountId: 'ghacct:b' },
+        ],
+      },
+    ],
+  });
+  const afterUnbind = removeGithubAccount(subOverrideCfg, 'ghacct:a', { unbind: true });
+  assert.equal(afterUnbind.removed, true);
+  assert.equal(afterUnbind.config.repos[0].scopeKey, 'github.com|default|acme/app');
+  assert.equal(afterUnbind.config.subscriptions[0].scopeKey, 'github.com|default|acme/app');
+  assert.equal(afterUnbind.config.subscriptions[0].githubAccountId, 'ghacct:b');
+  assert.equal(afterUnbind.config.subscriptions[0].poolMembers[0].githubAccountId, '');
+  assert.equal(afterUnbind.config.subscriptions[0].poolMembers[1].githubAccountId, 'ghacct:b');
+  assert.equal(normalizeConfig(afterUnbind.config).repos.length, 1);
+
+  // 3. bindConversation never mutates sibling scope hostProjectId when target scope repo is absent
+  const bindCfg = normalizeConfig({
+    ...cfg,
+    repos: [{ repo: 'acme/app', githubAccountId: 'ghacct:b', hostProjectId: 'proj-b' }],
+    subscriptions: [{ repo: 'acme/app', githubAccountId: 'ghacct:a', unit: 'Worker', role: 'worker' }],
+  });
+  const subAId = bindCfg.subscriptions[0].id;
+  const bound = bindConversation(bindCfg, {
+    subscriptionId: subAId,
+    conversationId: 'conv-123',
+    hostProjectId: 'proj-a',
+  });
+  assert.equal(bound.config.repos[0].hostProjectId, 'proj-b');
+});
+
+test('Rework regressions: CLI repo upsert/remove honors --scope-key, --id, and --git-host', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-cli-scope-'));
+  const cfgPath = path.join(dir, 'config.json');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  const env = { ...process.env, GITHUB_TASK_DISPATCH_DATA_DIR: dir, GITHUB_TASK_DISPATCH_GH_BIN: '/nonexistent/gh' };
+  try {
+    let cfg = createDefaultConfig();
+    cfg = upsertGithubAccount(cfg, { id: 'ghacct:a', login: 'alice', source: 'token', host: 'github.com' }).config;
+    cfg = upsertGithubAccount(cfg, { id: 'ghacct:b', login: 'bob', source: 'token', host: 'github.com' }).config;
+    cfg = upsertRepo(cfg, { repo: 'acme/app', githubAccountId: 'ghacct:a', alias: 'a-old' }).config;
+    cfg = upsertRepo(cfg, { repo: 'acme/app', githubAccountId: 'ghacct:b', alias: 'b-old' }).config;
+    saveConfig(cfg, cfgPath);
+
+    // Ambiguous bare --clear-github-account fails closed with --scope-key / --id hint
+    await assert.rejects(
+      () =>
+        runCli(['repo', 'upsert', '--repo', 'acme/app', '--clear-github-account'], {
+          configPath: cfgPath,
+          env,
+        }),
+      /specify --scope-key or --id/i
+    );
+
+    // --scope-key disambiguates alias update
+    const resScope = await runCli(
+      ['repo', 'upsert', '--repo', 'acme/app', '--scope-key', 'github.com|ghacct:a|acme/app', '--alias', 'alpha'],
+      { configPath: cfgPath, env }
+    );
+    assert.equal(resScope.data.repo.alias, 'alpha');
+    assert.equal(loadConfig(cfgPath).repos.find((r) => r.accountId === 'ghacct:b')?.alias, 'b-old');
+
+    // --id disambiguates alias update
+    const resId = await runCli(
+      ['repo', 'upsert', '--repo', 'acme/app', '--id', 'repo:github.com|ghacct:b|acme/app', '--alias', 'beta'],
+      { configPath: cfgPath, env }
+    );
+    assert.equal(resId.data.repo.alias, 'beta');
+
+    // --git-host creates distinct GHE scope
+    const resHost = await runCli(
+      ['repo', 'upsert', '--repo', 'acme/app', '--git-host', 'ghe.example.com', '--alias', 'ghe-app'],
+      { configPath: cfgPath, env }
+    );
+    assert.equal(resHost.data.repo.scopeKey, 'ghe.example.com|default|acme/app');
+
+    // --scope-key + --clear-github-account unbinds only ghacct:a
+    const resClear = await runCli(
+      ['repo', 'upsert', '--repo', 'acme/app', '--scope-key', 'github.com|ghacct:a|acme/app', '--clear-github-account'],
+      { configPath: cfgPath, env }
+    );
+    assert.equal(resClear.data.repo.scopeKey, 'github.com|default|acme/app');
+    assert.equal(loadConfig(cfgPath).repos.length, 3);
+
+    // Invalid --scope-key or --git-host fails closed
+    await assert.rejects(
+      () =>
+        runCli(['repo', 'upsert', '--repo', 'acme/app', '--scope-key', 'BAD_SCOPE'], {
+          configPath: cfgPath,
+          env,
+        }),
+      /Invalid scopeKey/i
+    );
+
+    // repo remove --scope-key deletes only targeted scope
+    const resRemove = await runCli(
+      ['repo', 'remove', '--scope-key', 'github.com|ghacct:b|acme/app'],
+      { configPath: cfgPath, env }
+    );
+    assert.equal(resRemove.data.removed, true);
+    assert.deepEqual(
+      loadConfig(cfgPath).repos.map((r) => r.scopeKey),
+      ['github.com|default|acme/app', 'ghe.example.com|default|acme/app']
+    );
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

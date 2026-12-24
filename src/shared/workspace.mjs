@@ -151,7 +151,9 @@ export function findLocalRepoPath(
   const slug = normalizeRepoSlug(repo);
   if (!slug) return '';
   const targetLower = slug.toLowerCase();
-  const targetHost = gitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  const hasExplicitHost = gitHost !== undefined && gitHost !== null && String(gitHost) !== '';
+  const targetHost = hasExplicitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  if (hasExplicitHost && !targetHost) return '';
   const [ownerLower, nameLower] = targetLower.split('/');
   const matchesRemote = (parsed) =>
     Boolean(
@@ -165,7 +167,7 @@ export function findLocalRepoPath(
   if (remembered) {
     const rememberedParsed = parseGitRemoteUrl(readOriginUrlInDir(remembered));
     const rememberedSlug = rememberedParsed?.repo?.toLowerCase() || '';
-    const hostOk = !targetHost || !rememberedParsed || rememberedParsed.gitHost === targetHost;
+    const hostOk = !targetHost || (rememberedParsed && rememberedParsed.gitHost === targetHost);
     if ((!rememberedSlug || rememberedSlug === targetLower) && hostOk) {
       return remembered;
     }

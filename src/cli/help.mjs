@@ -59,9 +59,9 @@ export const COMMAND_HELP = {
     'repo commands:',
     '  repo list [--repo <owner/repo>] [--workspace <path>]',
     '  repo connect --repo <owner/repo> [--local-path <dir>] [--no-sync]',
-    '  repo add --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
-    '  repo upsert --repo <owner/repo> [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
-    '  repo remove --repo <owner/repo|id>',
+    '  repo add --repo <owner/repo> [--scope-key <k>] [--id <id>] [--git-host <host>] [--alias <a>] [--local-path <dir>] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
+    '  repo upsert --repo <owner/repo> [--scope-key <k>] [--id <id>] [--git-host <host>] [--alias <a>] [--local-path <dir>] [--enabled true|false] [--allow-self-wake-markers true|false] [--strict-priority-barrier true|false] [--github-account <id> | --clear-github-account] [--project-id <id> | --clear-project-id]',
+    '  repo remove --repo <owner/repo|scopeKey|id> [--scope-key <k>] [--id <id>]',
   ].join('\n'),
   factory: [
     'factory commands:',
