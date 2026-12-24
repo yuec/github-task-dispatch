@@ -1,16 +1,14 @@
 import * as React from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
   Code2,
   Copy,
   GitBranch,
-  GitCommitHorizontal,
   History,
-  Layers,
+  Plus,
   RefreshCw,
-  ShieldAlert,
   Sparkles,
   X,
   XCircle,
@@ -18,21 +16,27 @@ import {
 import type {
   BusinessFlowDetailResponse,
   BusinessFlowHistoryEntry,
+  BusinessFlowMutationResponse,
   BusinessFlowsListResponse,
 } from '@/types';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 import {
-  BusinessFlowHistoryCard,
+  BusinessFlowCreatePanel,
+  BusinessFlowEmptyState,
+  BusinessFlowStatusBanners,
+} from '@/components/BusinessFlowCreatePanel';
+import {
+  BusinessFlowHistoryPanel,
   DiffLinesBlock,
   FlowStepCard,
-  IMPACT_META,
   RECEIPT_BADGE_META,
+  VirtualAddedNodeCard,
   doesDiffTouchNode,
   getWorkingEdgeChange,
   getWorkingNodeChange,
   resolveActorLabel,
 } from '@/components/BusinessFlowStepCard';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -54,6 +58,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -82,7 +87,15 @@ export function BusinessFlowSheet({
   const [activeTab, setActiveTab] = React.useState<'journey' | 'history'>('journey');
   const [onlyInFlight, setOnlyInFlight] = React.useState(false);
   const [showMermaid, setShowMermaid] = React.useState(false);
-  const [copiedKey, setCopiedKey] = React.useState<'' | 'mermaid' | 'init'>('');
+  const [mermaidCopied, setMermaidCopied] = React.useState(false);
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [confirmingFlowId, setConfirmingFlowId] = React.useState('');
+  const [actionError, setActionError] = React.useState('');
+  const [actionNotice, setActionNotice] = React.useState<{
+    title: string;
+    detail?: string;
+    issueNumber?: number;
+  } | null>(null);
   const [expandedNodes, setExpandedNodes] = React.useState<Record<string, boolean>>({});
   const [historyNodeFilter, setHistoryNodeFilter] = React.useState('all');
   const [detailLoading, setDetailLoading] = React.useState(false);
@@ -169,6 +182,10 @@ export function BusinessFlowSheet({
     setHistoryNodeFilter('all');
     setOnlyInFlight(false);
     setShowMermaid(false);
+    setCreateOpen(false);
+    setConfirmingFlowId('');
+    setActionError('');
+    setActionNotice(null);
     setLoadError('');
     setDetailError('');
   }, [repo]);
@@ -203,13 +220,13 @@ export function BusinessFlowSheet({
     selectedFlow && repo ? detailMap[`${repo}::${selectedFlow.flow.id}`] || null : null;
   const activeHistory = selectedDetail?.history || null;
 
-  const handleCopy = React.useCallback(
-    async (text: string, key: 'mermaid' | 'init', successTitle: string) => {
+  const handleCopyMermaid = React.useCallback(
+    async (text: string) => {
       try {
         await copyTextToClipboard(text);
-        setCopiedKey(key);
-        toast({ title: successTitle });
-        setTimeout(() => setCopiedKey((cur) => (cur === key ? '' : cur)), 1600);
+        setMermaidCopied(true);
+        toast({ title: '已复制 Mermaid 导图文本' });
+        setTimeout(() => setMermaidCopied(false), 1600);
       } catch (err: any) {
         toast({
           variant: 'destructive',
@@ -221,11 +238,114 @@ export function BusinessFlowSheet({
     [toast]
   );
 
+  const handleCreateSuccess = React.useCallback(
+    (res: BusinessFlowMutationResponse, mode: 'draft' | 'init') => {
+      setActionError('');
+      if (Array.isArray(res?.flows)) {
+        setListData(res);
+        setDetailMap({});
+      }
+      const nextId = res?.createdFlowId || res?.flowId || res?.flows?.[0]?.flow.id || '';
+      if (nextId) setSelectedFlowId(nextId);
+      setActiveTab('journey');
+      setHistoryNodeFilter('all');
+      if (mode === 'draft' && res?.issueCreated && res.issue) {
+        setActionNotice({
+          title: `已创建业务线草案并向 Control 发起起草单 Issue #${res.issue.number}`,
+          detail: `本地文件 docs/flows/${nextId}.json 已就绪，待 Control 完善并人工确认基线。`,
+          issueNumber: res.issue.number,
+        });
+        toast({
+          title: `已发起起草单 Issue #${res.issue.number}`,
+          description: res.issue.title,
+        });
+      } else {
+        setActionNotice({
+          title: `已创建空白业务线草案 ${nextId}`,
+          detail: `已写入 docs/flows/${nextId}.json 与 .md（状态：草稿）。`,
+        });
+        toast({ title: `已创建业务线草案 ${nextId}` });
+      }
+    },
+    [toast]
+  );
+
+  const handleDraftPartialFailure = React.useCallback(
+    (res: BusinessFlowMutationResponse) => {
+      if (Array.isArray(res?.flows)) {
+        setListData(res);
+        setDetailMap({});
+      }
+      const nextId = res?.flowId || res?.flows?.[0]?.flow.id || '';
+      if (nextId) setSelectedFlowId(nextId);
+      setActiveTab('journey');
+      const prefix = res?.localDraftCreated
+        ? `本地草案 docs/flows/${nextId}.json 已创建，但未能创建 GitHub 起草单`
+        : res?.localDraftExisted
+          ? `本地草案 docs/flows/${nextId}.json 已存在，但未能创建 GitHub 起草单`
+          : '未能创建 GitHub 起草单';
+      const detailMsg = `${prefix}：${res?.error || '未知错误'}`;
+      setActionNotice(null);
+      setActionError(detailMsg);
+      toast({
+        variant: 'destructive',
+        title: '创建 GitHub 起草单失败',
+        description: detailMsg,
+      });
+    },
+    [toast]
+  );
+
+  const handleConfirmBaseline = React.useCallback(
+    async (flowId: string) => {
+      if (!repo || !flowId || confirmingFlowId) return;
+      setConfirmingFlowId(flowId);
+      setActionError('');
+      try {
+        const res = (await callUiTool('ui_confirm_business_flow', {
+          repo,
+          flowId,
+        })) as BusinessFlowMutationResponse;
+        if (res && res.ok === false) {
+          throw new Error(res.error || '确认基线失败');
+        }
+        if (Array.isArray(res?.flows)) {
+          setListData(res);
+          setDetailMap({});
+        }
+        setActionNotice({
+          title: `已确认业务线 ${flowId} 基线`,
+          detail: `docs/flows/${flowId}.json 与 .md 已升级为已确认（confirmed）。`,
+        });
+        toast({ title: `已确认业务线 ${flowId} 基线` });
+      } catch (err: any) {
+        const msg = err?.message || '确认基线失败';
+        setActionError(msg);
+        toast({
+          variant: 'destructive',
+          title: '确认基线失败',
+          description: msg,
+        });
+      } finally {
+        setConfirmingFlowId('');
+      }
+    },
+    [repo, confirmingFlowId, callUiTool, toast]
+  );
+
   const nodeLabelMap = React.useMemo(() => {
     const map = new Map<string, string>();
     if (selectedFlow) {
       for (const n of selectedFlow.flow.nodes) map.set(n.id, n.label);
       for (const v of selectedFlow.inFlight.virtualAddedNodes) map.set(v.id, v.id);
+    }
+    return map;
+  }, [selectedFlow]);
+
+  const nodeIndexMap = React.useMemo(() => {
+    const map = new Map<string, number>();
+    if (selectedFlow) {
+      selectedFlow.flow.nodes.forEach((n, idx) => map.set(n.id, idx));
     }
     return map;
   }, [selectedFlow]);
@@ -268,7 +388,7 @@ export function BusinessFlowSheet({
   const overallBadge = selectedFlow
     ? RECEIPT_BADGE_META[selectedFlow.receiptEvaluation.status]
     : null;
-  const initCommand = listData?.initCommand || '';
+  const existingFlowIds = React.useMemo(() => flows.map((f) => f.flow.id), [flows]);
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -287,6 +407,24 @@ export function BusinessFlowSheet({
               {selectedFlow?.inFlight.hasConflicts && <Badge variant="destructive">并发冲突</Badge>}
             </SheetTitle>
             <div className="flex shrink-0 flex-nowrap items-center gap-1">
+              {flows.length > 0 && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-7 w-7"
+                      disabled={loading}
+                      onClick={() => setCreateOpen(true)}
+                      aria-label="新增业务线"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>新增业务线</TooltipContent>
+                </Tooltip>
+              )}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -328,47 +466,17 @@ export function BusinessFlowSheet({
         </SheetHeader>
 
         <SheetBody className="flex flex-col gap-3 p-3">
-          {loadError && (
-            <Alert variant="destructive">
-              <AlertCircle />
-              <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                <AlertDescription className="[overflow-wrap:anywhere]">{loadError}</AlertDescription>
-                <Button type="button" size="xs" variant="outline" onClick={() => void loadFlows()}>
-                  重试
-                </Button>
-              </div>
-            </Alert>
-          )}
-
-          {(listData?.gitError || selectedFlow?.gitError) && (
-            <Alert variant="destructive">
-              <AlertTriangle />
-              <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                Git 状态读取异常（工作区差异暂不可用）: {selectedFlow?.gitError || listData?.gitError}
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {invalidFlows.length > 0 && (
-            <Alert variant="destructive">
-              <ShieldAlert />
-              <div className="min-w-0 flex-1 space-y-1">
-                <AlertTitle>发现 {invalidFlows.length} 个流程 JSON 校验失败</AlertTitle>
-                <AlertDescription className="space-y-1 text-[11px] [overflow-wrap:anywhere]">
-                  {invalidFlows.map((inv) => (
-                    <div key={inv.fileName} className="rounded bg-background/80 px-2 py-1">
-                      <div className="font-mono font-semibold">{inv.fileName}</div>
-                      {inv.errors.map((err, idx) => (
-                        <div key={idx}>
-                          {err.path}: {err.message}
-                        </div>
-                      ))}
-                    </div>
-                  ))}
-                </AlertDescription>
-              </div>
-            </Alert>
-          )}
+          <BusinessFlowStatusBanners
+            repo={repo}
+            loadError={loadError}
+            actionError={actionError}
+            actionNotice={actionNotice}
+            gitError={selectedFlow?.gitError || listData?.gitError || ''}
+            invalidFlows={invalidFlows}
+            onRetry={() => void loadFlows()}
+            onClearActionError={() => setActionError('')}
+            onOpenTask={onOpenTask}
+          />
 
           {loading && !listData ? (
             <div className="space-y-2">
@@ -377,43 +485,13 @@ export function BusinessFlowSheet({
               <Skeleton className="h-24 w-full" />
             </div>
           ) : flows.length === 0 ? (
-            <EmptyState
-              icon={<Layers className="h-7 w-7 text-muted-foreground" />}
-              title={listData?.localPathMissing ? '尚未绑定本地仓库目录' : '暂无业务流程地图'}
-              description={
-                listData?.localPathMissing
-                  ? '请先在仓库设置中配置本地目录，再通过 flow init 创建 docs/flows/*.json。'
-                  : '当前仓库 docs/flows/ 下尚无有效流程 JSON，可复制以下命令快速初始化草案：'
-              }
-              action={
-                initCommand ? (
-                  <div className="w-full max-w-[276px] space-y-2 sm:max-w-md">
-                    <pre className="w-full whitespace-pre-wrap break-all rounded-md border border-border bg-muted px-2.5 py-1.5 text-left font-mono text-[10px] leading-relaxed text-foreground">
-                      {initCommand}
-                    </pre>
-                    <Button
-                      type="button"
-                      size="xs"
-                      onClick={() => void handleCopy(initCommand, 'init', '已复制 flow init 命令')}
-                    >
-                      {copiedKey === 'init' ? (
-                        <Check className="h-3.5 w-3.5" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>复制 flow init 命令</span>
-                    </Button>
-                  </div>
-                ) : (
-                  <p className="max-w-[276px] text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                    请刷新以获取本机可执行命令，或在终端执行{' '}
-                    <code className="rounded bg-muted px-1 font-mono">
-                      flow init core-flow --repo {repo || '<owner/repo>'}
-                    </code>
-                    。
-                  </p>
-                )
-              }
+            <BusinessFlowEmptyState
+              repo={repo}
+              localPathMissing={Boolean(listData?.localPathMissing)}
+              existingFlowIds={existingFlowIds}
+              callUiTool={callUiTool}
+              onSuccess={handleCreateSuccess}
+              onDraftPartialFailure={handleDraftPartialFailure}
             />
           ) : selectedFlow ? (
             <>
@@ -451,6 +529,24 @@ export function BusinessFlowSheet({
                 )}
 
                 <div className="flex shrink-0 flex-wrap items-center gap-1">
+                  <Badge variant={selectedFlow.flow.status === 'confirmed' ? 'success' : 'warning'}>
+                    {selectedFlow.flow.status === 'confirmed' ? '已确认' : '草稿'}
+                  </Badge>
+                  {selectedFlow.flow.status === 'draft' && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={confirmingFlowId === selectedFlow.flow.id || Boolean(listData?.localPathMissing)}
+                      onClick={() => void handleConfirmBaseline(selectedFlow.flow.id)}
+                    >
+                      {confirmingFlowId === selectedFlow.flow.id ? (
+                        <Spinner className="h-3 w-3" />
+                      ) : (
+                        <CheckCircle2 className="h-3 w-3" />
+                      )}
+                      <span>确认基线</span>
+                    </Button>
+                  )}
                   <Badge variant="success">已验证 {selectedFlow.receiptEvaluation.counts.verified}</Badge>
                   {selectedFlow.receiptEvaluation.counts.failed > 0 && (
                     <Badge variant="destructive">
@@ -530,11 +626,9 @@ export function BusinessFlowSheet({
                         type="button"
                         size="xs"
                         variant="outline"
-                        onClick={() =>
-                          void handleCopy(selectedFlow.mermaid, 'mermaid', '已复制 Mermaid 导图文本')
-                        }
+                        onClick={() => void handleCopyMermaid(selectedFlow.mermaid)}
                       >
-                        {copiedKey === 'mermaid' ? (
+                        {mermaidCopied ? (
                           <Check className="h-3 w-3" />
                         ) : (
                           <Copy className="h-3 w-3" />
@@ -586,7 +680,7 @@ export function BusinessFlowSheet({
                         return (
                           <FlowStepCard
                             key={node.id}
-                            index={idx}
+                            index={nodeIndexMap.get(node.id) ?? idx}
                             node={node}
                             actorLabel={resolveActorLabel(selectedFlow.flow.actors, node.actor)}
                             nodeEval={selectedFlow.receiptEvaluation.nodes[node.id]}
@@ -607,120 +701,10 @@ export function BusinessFlowSheet({
                         );
                       })}
 
-                      {selectedFlow.inFlight.virtualAddedNodes.map((vNode) => {
-                        const meta = IMPACT_META[vNode.change];
-                        return (
-                          <Card key={`virtual-${vNode.id}`} className={cn('space-y-1.5 p-2.5', meta.cardClass)}>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge variant={meta.variant}>{meta.label}（规划中节点）</Badge>
-                              <span className="font-mono text-xs font-semibold text-foreground">
-                                {vNode.id}
-                              </span>
-                            </div>
-                            {vNode.note && (
-                              <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-                                {vNode.note}
-                              </p>
-                            )}
-                            <div className="flex flex-wrap gap-1.5">
-                              {vNode.items.map((item) => (
-                                <Button
-                                  key={item.sourceKey}
-                                  type="button"
-                                  size="xs"
-                                  variant="outline"
-                                  className="h-auto max-w-full whitespace-normal py-1 text-left"
-                                  onClick={() => onOpenTask?.(repo, item.number)}
-                                >
-                                  <span className="shrink-0 font-mono font-semibold">
-                                    {item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`}
-                                  </span>
-                                  <span className="min-w-0 [overflow-wrap:anywhere]">{item.title}</span>
-                                </Button>
-                              ))}
-                            </div>
-                          </Card>
-                        );
-                      })}
-                    </div>
-                  )}
-                </TabsContent>
-
-                <TabsContent value="history" className="mt-2.5 space-y-2.5 overflow-visible">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <Select value={historyNodeFilter} onValueChange={setHistoryNodeFilter}>
-                        <SelectTrigger aria-label="按节点筛选历史" className="h-8 text-xs">
-                          <SelectValue placeholder="按节点筛选历史" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="all">全部节点</SelectItem>
-                          {historyNodeOptions.map(([id, label]) => (
-                            <SelectItem key={id} value={id}>
-                              {label} ({id})
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      disabled={detailLoading}
-                      onClick={() => void loadFlowDetail(selectedFlow.flow.id, true)}
-                    >
-                      <RefreshCw className={cn('h-3 w-3', detailLoading && 'animate-spin')} />
-                      <span>刷新历史</span>
-                    </Button>
-                  </div>
-
-                  {detailError && (
-                    <Alert variant="destructive">
-                      <AlertCircle />
-                      <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                        {detailError}
-                      </AlertDescription>
-                    </Alert>
-                  )}
-
-                  {activeHistory?.isShallow && (
-                    <Alert variant="warning">
-                      <AlertTriangle />
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <AlertTitle>浅克隆历史可能不完整</AlertTitle>
-                        <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                          检测到浅克隆仓库（shallow clone），历史提交可能被截断；请运行{' '}
-                          <code className="rounded bg-background/80 px-1 font-mono">
-                            git fetch --unshallow
-                          </code>{' '}
-                          获取完整历史。
-                        </AlertDescription>
-                      </div>
-                    </Alert>
-                  )}
-
-                  {detailLoading && !activeHistory ? (
-                    <div className="space-y-2">
-                      <Skeleton className="h-20 w-full" />
-                      <Skeleton className="h-20 w-full" />
-                    </div>
-                  ) : filteredHistoryEntries.length === 0 ? (
-                    <EmptyState
-                      icon={<GitCommitHorizontal className="h-6 w-6 text-muted-foreground" />}
-                      title="暂无匹配的变更历史"
-                      description={
-                        historyNodeFilter === 'all'
-                          ? '该业务流程尚未在 git 历史中提交记录。'
-                          : '所选节点在当前历史窗口内没有关联变更。'
-                      }
-                    />
-                  ) : (
-                    <div className="space-y-2">
-                      {filteredHistoryEntries.map((entry) => (
-                        <BusinessFlowHistoryCard
-                          key={entry.commitSha}
-                          entry={entry}
+                      {selectedFlow.inFlight.virtualAddedNodes.map((vNode) => (
+                        <VirtualAddedNodeCard
+                          key={`virtual-${vNode.id}`}
+                          vNode={vNode}
                           repo={repo}
                           onOpenTask={onOpenTask}
                         />
@@ -728,11 +712,37 @@ export function BusinessFlowSheet({
                     </div>
                   )}
                 </TabsContent>
+
+                <TabsContent value="history" className="mt-2.5 space-y-2.5 overflow-visible">
+                  <BusinessFlowHistoryPanel
+                    repo={repo}
+                    flowId={selectedFlow.flow.id}
+                    historyNodeFilter={historyNodeFilter}
+                    onHistoryNodeFilterChange={setHistoryNodeFilter}
+                    historyNodeOptions={historyNodeOptions}
+                    detailLoading={detailLoading}
+                    detailError={detailError}
+                    activeHistory={activeHistory}
+                    filteredHistoryEntries={filteredHistoryEntries}
+                    onRefresh={() => void loadFlowDetail(selectedFlow.flow.id, true)}
+                    onOpenTask={onOpenTask}
+                  />
+                </TabsContent>
               </Tabs>
             </>
           ) : null}
         </SheetBody>
       </SheetContent>
+      <BusinessFlowCreatePanel
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        repo={repo}
+        localPathMissing={Boolean(listData?.localPathMissing)}
+        existingFlowIds={existingFlowIds}
+        callUiTool={callUiTool}
+        onSuccess={handleCreateSuccess}
+        onDraftPartialFailure={handleDraftPartialFailure}
+      />
     </Sheet>
   );
 }

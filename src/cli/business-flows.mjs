@@ -5,17 +5,22 @@ import { normalizeRepoSlug } from '../shared/config.mjs';
 import { resolveLocalPathForRepo } from '../shared/operations/repos.mjs';
 import { getGitResolution } from '../shared/paths.mjs';
 import {
-  FLOW_ID_RE,
   buildFlowHistory,
-  createInitialBusinessFlow,
   diffBusinessFlow,
   evaluateFlowReceipts,
   parseFlowImpacts,
-  renderBusinessFlowMarkdown,
   renderBusinessFlowMermaid,
   validateBusinessFlow,
   validateFlowReceipt,
 } from '../shared/business-flows.mjs';
+import {
+  assertSafeFlowId,
+  initBusinessFlowFiles,
+  readGitHeadSha,
+  resolveSafeFileInsideFlowsDir,
+  resolveSafeFlowsContext,
+  writeBusinessFlowMarkdownFile,
+} from '../shared/business-flow-files.mjs';
 
 function getStr(flags, ...keys) {
   for (const key of keys) {
@@ -42,24 +47,10 @@ function getNum(flags, ...keys) {
   return undefined;
 }
 
-function assertSafeFlowId(rawFlowId) {
-  const clean = String(rawFlowId || '').trim();
-  if (!clean) {
-    throw new Error('--flow <flow-id> (or positional <flow-id>) is required');
-  }
-  if (!FLOW_ID_RE.test(clean)) {
-    throw new Error(`Invalid flow id "${rawFlowId}": must match ${FLOW_ID_RE}`);
-  }
-  return clean;
-}
-
-function resolveFlowFilePath(localDir, flowId, ext = '.json') {
-  const flowsDir = path.resolve(localDir, 'docs', 'flows');
-  const absPath = path.resolve(flowsDir, `${flowId}${ext}`);
-  if (!absPath.startsWith(`${flowsDir}${path.sep}`)) {
-    throw new Error(`Unsafe flow path for "${flowId}"`);
-  }
-  return absPath;
+function getCliFlowId(rawFlowId) {
+  return assertSafeFlowId(rawFlowId, {
+    emptyMessage: '--flow <flow-id> (or positional <flow-id>) is required',
+  });
 }
 
 async function resolveWorkspaceDir(db, cfg, flags, cwd) {
@@ -107,51 +98,44 @@ function resolveExistingInputFile(rawPath, cwd, localDir, label) {
   throw new Error(`${label} file not found: ${fromCwd}`);
 }
 
-function readGitHeadSha(localDir, gitBin, execFileSyncFn = execFileSync) {
-  try {
-    return execFileSyncFn(gitBin, ['rev-parse', 'HEAD'], {
-      cwd: localDir,
-      encoding: 'utf8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
-  } catch (err) {
-    const msg = String(err?.stderr || err?.message || '');
-    if (
-      /not a git repository|does not have any commits yet|ambiguous argument 'HEAD'|unknown revision|bad revision|needed a single revision/i.test(
-        msg
-      )
-    ) {
-      return '';
-    }
-    throw new Error(`Failed to resolve git HEAD at ${localDir}: ${msg || String(err)}`);
-  }
+function getCliGitHeadSha(localDir, gitBin) {
+  return readGitHeadSha(localDir, gitBin, { throwOnError: true }).sha;
 }
 
 function discoverFlowFiles(localDir, explicitFlowId = '') {
+  const ctx = resolveSafeFlowsContext(localDir, { createIfMissing: false });
   if (explicitFlowId) {
-    const cleanId = assertSafeFlowId(explicitFlowId);
-    const filePath = resolveFlowFilePath(localDir, cleanId, '.json');
-    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-      throw new Error(`Flow file not found: ${filePath}`);
+    const cleanId = getCliFlowId(explicitFlowId);
+    if (!ctx.available || !ctx.flowsDirExists) {
+      throw new Error(`Flow file not found: ${path.join(localDir, 'docs', 'flows', `${cleanId}.json`)}`);
     }
-    return [{ flowId: cleanId, filePath }];
+    const target = resolveSafeFileInsideFlowsDir(ctx.flowsDir, `${cleanId}.json`);
+    if (!target.exists) {
+      throw new Error(`Flow file not found: ${target.targetPath}`);
+    }
+    return [{ flowId: cleanId, filePath: target.realPath }];
   }
 
-  const flowsDir = path.resolve(localDir, 'docs', 'flows');
-  if (!fs.existsSync(flowsDir) || !fs.statSync(flowsDir).isDirectory()) {
-    throw new Error(`Business flows directory not found: ${flowsDir}`);
+  if (!ctx.available || !ctx.flowsDirExists) {
+    throw new Error(`Business flows directory not found: ${path.resolve(localDir, 'docs', 'flows')}`);
   }
   const entries = fs
-    .readdirSync(flowsDir, { withFileTypes: true })
-    .filter((e) => e.isFile() && e.name.endsWith('.json'))
-    .map((e) => ({
-      flowId: e.name.slice(0, -'.json'.length),
-      filePath: path.join(flowsDir, e.name),
-    }))
+    .readdirSync(ctx.flowsDir, { withFileTypes: true })
+    .filter((e) => e.name.endsWith('.json') && !e.name.endsWith('.receipt.json'))
+    .map((e) => {
+      const safe = resolveSafeFileInsideFlowsDir(ctx.flowsDir, e.name);
+      return safe.exists
+        ? {
+            flowId: e.name.slice(0, -'.json'.length),
+            filePath: safe.realPath,
+          }
+        : null;
+    })
+    .filter(Boolean)
     .sort((a, b) => a.filePath.localeCompare(b.filePath));
 
   if (entries.length === 0) {
-    throw new Error(`No business flow JSON files found in: ${flowsDir}`);
+    throw new Error(`No business flow JSON files found in: ${ctx.flowsDir}`);
   }
   return entries;
 }
@@ -189,24 +173,22 @@ function readJsonAtGitRef(localDir, gitBin, ref, relPath, { requireRef = false, 
   }
 }
 
-function handleFlowInit({ localDir, flags, extraPos }) {
-  const flowId = assertSafeFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
+function handleFlowInit({ localDir, flags, extraPos, gitBin }) {
+  const flowId = getCliFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
   const title = getStr(flags, 'title') || '';
   const goal = getStr(flags, 'goal') || '';
   const status = getStr(flags, 'status') || 'draft';
-  if (status !== 'draft' && status !== 'confirmed') {
-    throw new Error(`Invalid --status "${status}": expected draft or confirmed`);
-  }
+  const currentCommitSha = getCliGitHeadSha(localDir, gitBin);
 
-  const filePath = resolveFlowFilePath(localDir, flowId, '.json');
-  const existed = fs.existsSync(filePath);
-  if (existed && !flags.force) {
-    throw new Error(`Flow already exists at ${filePath} (pass --force to overwrite)`);
-  }
-
-  const flow = createInitialBusinessFlow({ id: flowId, title, goal, status });
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(flow, null, 2)}\n`, 'utf8');
+  const created = initBusinessFlowFiles({
+    localPath: localDir,
+    flowId,
+    title,
+    goal,
+    status,
+    force: Boolean(flags.force),
+    currentCommitSha,
+  });
 
   return {
     ok: true,
@@ -214,10 +196,12 @@ function handleFlowInit({ localDir, flags, extraPos }) {
     data: {
       ok: true,
       flowId,
-      filePath,
-      relPath: path.relative(localDir, filePath).replace(/\\/g, '/'),
-      overwritten: existed,
-      flow,
+      filePath: created.filePath,
+      mdFilePath: created.mdFilePath,
+      relPath: created.relPath,
+      mdRelPath: created.mdRelPath,
+      overwritten: created.overwritten,
+      flow: created.flow,
     },
     text: '',
   };
@@ -233,7 +217,7 @@ function handleFlowValidate({ localDir, flags, extraPos, cwd, gitBin }) {
     const receiptFilePath = resolveExistingInputFile(receiptFlag, cwd, localDir, 'receipt');
     const rawReceipt = fs.readFileSync(receiptFilePath, 'utf8');
     const receiptCheck = validateFlowReceipt(rawReceipt, {
-      expectedFlowId: explicitFlowId ? assertSafeFlowId(explicitFlowId) : '',
+      expectedFlowId: explicitFlowId ? getCliFlowId(explicitFlowId) : '',
     });
     if (!receiptCheck.ok) {
       return {
@@ -253,7 +237,7 @@ function handleFlowValidate({ localDir, flags, extraPos, cwd, gitBin }) {
 
   const currentCommitSha =
     getStr(flags, 'commit', 'current-commit', 'commit-sha') ||
-    readGitHeadSha(localDir, gitBin);
+    getCliGitHeadSha(localDir, gitBin);
 
   const results = [];
   let allValid = true;
@@ -327,7 +311,7 @@ function handleFlowValidate({ localDir, flags, extraPos, cwd, gitBin }) {
 }
 
 function handleFlowDiff({ localDir, flags, extraPos, gitBin }) {
-  const flowId = assertSafeFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
+  const flowId = getCliFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
   const baseFlag = getStr(flags, 'base');
   const headFlag = getStr(flags, 'head');
   const relPath = `docs/flows/${flowId}.json`;
@@ -368,18 +352,21 @@ function handleFlowDiff({ localDir, flags, extraPos, gitBin }) {
       targetFlow = check.flow;
     }
   } else {
-    const diskPath = resolveFlowFilePath(localDir, flowId, '.json');
-    if (fs.existsSync(diskPath) && fs.statSync(diskPath).isFile()) {
-      const check = validateBusinessFlow(fs.readFileSync(diskPath, 'utf8'), {
-        filePath: diskPath,
-        expectedFlowId: flowId,
-      });
-      if (!check.ok) {
-        throw new Error(
-          `Invalid working-tree flow ${diskPath}: ${check.errors.map((e) => e.message).join('; ')}`
-        );
+    const ctx = resolveSafeFlowsContext(localDir, { createIfMissing: false });
+    if (ctx.available && ctx.flowsDirExists) {
+      const safeFile = resolveSafeFileInsideFlowsDir(ctx.flowsDir, `${flowId}.json`);
+      if (safeFile.exists) {
+        const check = validateBusinessFlow(fs.readFileSync(safeFile.realPath, 'utf8'), {
+          filePath: safeFile.realPath,
+          expectedFlowId: flowId,
+        });
+        if (!check.ok) {
+          throw new Error(
+            `Invalid working-tree flow ${safeFile.realPath}: ${check.errors.map((e) => e.message).join('; ')}`
+          );
+        }
+        targetFlow = check.flow;
       }
-      targetFlow = check.flow;
     }
   }
 
@@ -427,7 +414,7 @@ function handleFlowRender({ localDir, flags, extraPos, cwd, gitBin }) {
   if (receiptFlag !== undefined) {
     const receiptPath = resolveExistingInputFile(receiptFlag, cwd, localDir, 'receipt');
     const receiptCheck = validateFlowReceipt(fs.readFileSync(receiptPath, 'utf8'), {
-      expectedFlowId: explicitFlowId ? assertSafeFlowId(explicitFlowId) : '',
+      expectedFlowId: explicitFlowId ? getCliFlowId(explicitFlowId) : '',
     });
     if (!receiptCheck.ok) {
       throw new Error(
@@ -439,7 +426,7 @@ function handleFlowRender({ localDir, flags, extraPos, cwd, gitBin }) {
 
   const currentCommitSha =
     getStr(flags, 'commit', 'current-commit', 'commit-sha') ||
-    readGitHeadSha(localDir, gitBin);
+    getCliGitHeadSha(localDir, gitBin);
 
   const flows = [];
   for (const target of targets) {
@@ -464,13 +451,14 @@ function handleFlowRender({ localDir, flags, extraPos, cwd, gitBin }) {
 
     let mdFilePath = null;
     if (writeMd) {
-      const mdContent = renderBusinessFlowMarkdown(flow, {
+      const written = writeBusinessFlowMarkdownFile({
+        localPath: localDir,
+        flow,
         impacts,
         receipt: applicableReceipt,
         currentCommitSha,
       });
-      mdFilePath = resolveFlowFilePath(localDir, flow.id, '.md');
-      fs.writeFileSync(mdFilePath, mdContent, 'utf8');
+      mdFilePath = written.mdFilePath;
     }
 
     flows.push({
@@ -499,7 +487,7 @@ function handleFlowRender({ localDir, flags, extraPos, cwd, gitBin }) {
 }
 
 function handleFlowHistory({ localDir, flags, extraPos, gitBin }) {
-  const flowId = assertSafeFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
+  const flowId = getCliFlowId(getStr(flags, 'flow', 'id') || extraPos[0] || '');
   const limit = getNum(flags, 'limit') ?? 50;
   const history = buildFlowHistory({
     localPath: localDir,
@@ -527,7 +515,7 @@ export async function runFlowCliCommand(
 
   switch (commandKey) {
     case 'flow init':
-      return handleFlowInit({ localDir, flags, extraPos });
+      return handleFlowInit({ localDir, flags, extraPos, gitBin });
     case 'flow validate':
       return handleFlowValidate({ localDir, flags, extraPos, cwd, gitBin });
     case 'flow diff':

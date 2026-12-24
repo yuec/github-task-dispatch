@@ -931,7 +931,13 @@ export interface BusinessFlowsListResponse {
   ok: boolean; repo: string; localPath: string; localPathMissing: boolean; flowsDirExists: boolean;
   currentCommitSha: string | null; gitError?: string; flows: BusinessFlowViewItem[]; invalidFlows: BusinessFlowValidationFailure[];
   impactParseErrors?: Array<{ key: string; number: number; kind: string; message: string }>;
-  hasConflicts: boolean; initCommand: string;
+  hasConflicts: boolean;
+}
+export interface BusinessFlowMutationResponse extends BusinessFlowsListResponse {
+  createdFlowId?: string; confirmedFlowId?: string; flowId?: string; filePath?: string; mdFilePath?: string;
+  error?: string; errorCode?: string; localDraftCreated?: boolean; localDraftExisted?: boolean; issueCreated?: boolean;
+  issue?: { number: number; title: string; htmlUrl: string; stage: string };
+  existingIssue?: { number: number; title: string; htmlUrl: string };
 }
 export interface BusinessFlowHistoryEntry {
   commitSha: string; shortSha?: string; committedAt: string; author: string; authorEmail: string;

@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
 import { z } from 'zod';
 import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
-import { resolveActiveHostAdapter } from '../../shared/hosts/index.mjs';
+import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
+import { runGh } from '../../shared/github-sync.mjs';
 import { getConversationRepoBinding } from '../../shared/operations/session.mjs';
 import { getGitResolution } from '../../shared/paths.mjs';
 import {
@@ -16,164 +16,23 @@ import {
   parseFlowImpacts,
   renderBusinessFlowMermaid,
   validateBusinessFlow,
-  validateFlowReceipt,
 } from '../../shared/business-flows.mjs';
+import {
+  assertSafeFlowId,
+  buildFlowDraftIssueSpec,
+  confirmBusinessFlowFiles,
+  ensureLocalDraftFlowFiles,
+  initBusinessFlowFiles,
+  isOpenFlowDraftRequestIssue,
+  loadReceiptForFlow,
+  readFlowAtHead,
+  readGitHeadSha,
+  resolveSafeFileInsideFlowsDir,
+  resolveSafeFlowsContext,
+} from '../../shared/business-flow-files.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
-const GIT_EXEC_OPTS = (cwd, maxBuffer = 10 * 1024 * 1024) => ({
-  cwd,
-  encoding: 'utf8',
-  stdio: ['pipe', 'pipe', 'pipe'],
-  maxBuffer,
-});
-
-export function assertSafeFlowId(rawFlowId) {
-  const clean = String(rawFlowId || '').trim();
-  if (!clean || !FLOW_ID_RE.test(clean)) {
-    throw new Error(`Invalid flow id "${rawFlowId}": must match ${FLOW_ID_RE}`);
-  }
-  return clean;
-}
-
-function formatInitCommand(repoSlug, hostAdapter) {
-  const adapter = hostAdapter || resolveActiveHostAdapter(process.env);
-  const cliCmd = String(adapter.getCliCommand({ env: process.env }) || '').trim();
-  return `${cliCmd} flow init core-flow --repo ${repoSlug}`;
-}
-
-function isWithinDir(baseRealDir, targetRealPath) {
-  return targetRealPath === baseRealDir || targetRealPath.startsWith(`${baseRealDir}${path.sep}`);
-}
-
-function resolveSafeFlowsContext(localPath) {
-  const trimmed = String(localPath || '').trim();
-  if (!trimmed || !fs.existsSync(trimmed) || !fs.statSync(trimmed).isDirectory()) {
-    return { available: false, repoRoot: '', flowsDir: '', flowsDirExists: false };
-  }
-  const repoRoot = fs.realpathSync(path.resolve(trimmed));
-  const docsDir = path.join(repoRoot, 'docs');
-  if (fs.existsSync(docsDir)) {
-    const realDocs = fs.realpathSync(docsDir);
-    if (!isWithinDir(repoRoot, realDocs)) {
-      throw new Error('Unsafe docs directory: symlink escapes repository root');
-    }
-  }
-  const flowsDir = path.join(docsDir, 'flows');
-  if (!fs.existsSync(flowsDir)) {
-    return { available: true, repoRoot, flowsDir, flowsDirExists: false };
-  }
-  const realFlowsDir = fs.realpathSync(flowsDir);
-  if (!isWithinDir(repoRoot, realFlowsDir)) {
-    throw new Error('Unsafe docs/flows directory: symlink escapes repository root');
-  }
-  if (!fs.statSync(realFlowsDir).isDirectory()) {
-    throw new Error('docs/flows exists but is not a directory');
-  }
-  return { available: true, repoRoot, flowsDir: realFlowsDir, flowsDirExists: true };
-}
-
-function resolveSafeFileInsideFlowsDir(realFlowsDir, ...segments) {
-  const target = path.resolve(realFlowsDir, ...segments);
-  if (!target.startsWith(`${realFlowsDir}${path.sep}`)) {
-    throw new Error('Unsafe flow path: directory traversal rejected');
-  }
-  if (!fs.existsSync(target)) {
-    return { exists: false, realPath: '' };
-  }
-  const realFile = fs.realpathSync(target);
-  if (!realFile.startsWith(`${realFlowsDir}${path.sep}`)) {
-    throw new Error('Unsafe flow path: symlink escapes docs/flows');
-  }
-  if (!fs.statSync(realFile).isFile()) {
-    throw new Error('Flow target exists but is not a regular file');
-  }
-  return { exists: true, realPath: realFile };
-}
-
-function readGitHeadSha(repoRoot, gitBin, execFileSyncFn = execFileSync) {
-  try {
-    return {
-      sha: execFileSyncFn(gitBin, ['rev-parse', 'HEAD'], GIT_EXEC_OPTS(repoRoot)).trim(),
-      gitError: '',
-    };
-  } catch (err) {
-    const msg = String(err?.stderr || err?.message || '').trim();
-    if (
-      /not a git repository|does not have any commits yet|ambiguous argument 'HEAD'|unknown revision|bad revision|needed a single revision/i.test(
-        msg
-      )
-    ) {
-      return { sha: '', gitError: '' };
-    }
-    return { sha: '', gitError: msg || 'git rev-parse HEAD failed' };
-  }
-}
-
-function readFlowAtHead(repoRoot, flowId, gitBin, execFileSyncFn = execFileSync) {
-  try {
-    const raw = execFileSyncFn(
-      gitBin,
-      ['show', `HEAD:docs/flows/${flowId}.json`],
-      GIT_EXEC_OPTS(repoRoot)
-    );
-    const parsed = validateBusinessFlow(raw, { expectedFlowId: flowId });
-    return { existsAtHead: true, valid: parsed.ok, flow: parsed.ok ? parsed.flow : null, gitError: '' };
-  } catch (err) {
-    const msg = String(err?.stderr || err?.message || '').trim();
-    if (
-      /does not exist in|exists on disk, but not in|path .* does not exist|invalid object name|not a git repository|unknown revision|bad revision|ambiguous argument 'HEAD'/i.test(
-        msg
-      )
-    ) {
-      return { existsAtHead: false, valid: false, flow: null, gitError: '' };
-    }
-    return {
-      existsAtHead: false,
-      valid: false,
-      flow: null,
-      gitError: msg || `git show HEAD:docs/flows/${flowId}.json failed`,
-    };
-  }
-}
-
-function loadReceiptForFlow(realFlowsDir, flowId) {
-  const candidates = [
-    ['receipts', `${flowId}.json`],
-    [`${flowId}.receipt.json`],
-  ];
-  for (const segs of candidates) {
-    let resolved;
-    try {
-      resolved = resolveSafeFileInsideFlowsDir(realFlowsDir, ...segs);
-    } catch (err) {
-      return {
-        receipt: null,
-        receiptPath: '',
-        receiptError: err instanceof Error ? err.message : String(err),
-      };
-    }
-    if (!resolved.exists) continue;
-    try {
-      const raw = fs.readFileSync(resolved.realPath, 'utf8');
-      const check = validateFlowReceipt(raw, { expectedFlowId: flowId });
-      if (!check.ok) {
-        return {
-          receipt: null,
-          receiptPath: segs.join('/'),
-          receiptError: check.errors.map((e) => `${e.path}: ${e.message}`).join('; '),
-        };
-      }
-      return { receipt: check.receipt, receiptPath: segs.join('/'), receiptError: '' };
-    } catch (err) {
-      return {
-        receipt: null,
-        receiptPath: segs.join('/'),
-        receiptError: err instanceof Error ? err.message : String(err),
-      };
-    }
-  }
-  return { receipt: null, receiptPath: '', receiptError: '' };
-}
+export { assertSafeFlowId };
 
 function collectRepoOpenFlowImpacts(db, repoSlug) {
   const openItems = db.listRepoItems({ repo: repoSlug, state: 'open', limit: 250 });
@@ -371,10 +230,9 @@ function resolveScopedRepoForFlowAction(db, cfg, rawRepo, extra, stateRuntime) {
 }
 
 export async function handleGetBusinessFlows(
-  { db, cfg, args, extra, stateRuntime, hostAdapter, execFileSyncFn = execFileSync }
+  { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync }
 ) {
   const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
-  const initCommand = formatInitCommand(repoSlug, hostAdapter);
   const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, repoSlug, { extra });
   const ctx = resolveSafeFlowsContext(localPath);
   const { report: conflictReport, itemMetaByKey, parseErrors } = collectRepoOpenFlowImpacts(
@@ -383,7 +241,7 @@ export async function handleGetBusinessFlows(
   );
   const gitBin = getGitResolution().bin;
   const headInfo = ctx.available
-    ? readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn)
+    ? readGitHeadSha(ctx.repoRoot, gitBin, { execFileSyncFn })
     : { sha: '', gitError: '' };
 
   if (!ctx.available || !ctx.flowsDirExists) {
@@ -399,7 +257,6 @@ export async function handleGetBusinessFlows(
       invalidFlows: [],
       impactParseErrors: parseErrors,
       hasConflicts: conflictReport.hasConflicts,
-      initCommand,
     };
   }
 
@@ -507,7 +364,6 @@ export async function handleGetBusinessFlows(
     invalidFlows,
     impactParseErrors: parseErrors,
     hasConflicts: conflictReport.hasConflicts,
-    initCommand,
   };
 }
 
@@ -525,7 +381,7 @@ export async function handleGetBusinessFlowDetail(
   }
 
   const gitBin = getGitResolution().bin;
-  const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn);
+  const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, { execFileSyncFn });
   const currentCommitSha = headInfo.sha;
   const { report: conflictReport, itemMetaByKey } = collectRepoOpenFlowImpacts(db, repoSlug);
 
@@ -613,44 +469,248 @@ export async function handleGetBusinessFlowDetail(
   };
 }
 
-export function registerBusinessFlowActions(registerUiAction, { hostAdapter, stateRuntime }) {
-  registerUiAction(
-    'ui_get_business_flows',
-    {
-      title: 'UI Get Business Flows',
-      description: 'App-only single-repo business flow list, receipt evaluation, and in-flight Flow-Impact reader.',
-      inputSchema: {
-        repo: z.string(),
-      },
-      _meta: APP_ONLY_META,
-    },
-    async (args, extra) => {
-      const db = getSharedDb();
-      const cfg = loadConfig();
-      return jsonToolResponse(
-        await handleGetBusinessFlows({ db, cfg, args, extra, stateRuntime, hostAdapter })
-      );
-    }
-  );
+async function resolveRequiredLocalRepoContext(db, cfg, repoSlug, extra, stateRuntime) {
+  const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, repoSlug, { extra });
+  const ctx = resolveSafeFlowsContext(localPath, { createIfMissing: false });
+  if (!ctx.available) {
+    throw new Error(`Local repository directory not available for ${repoSlug}`);
+  }
+  return ctx;
+}
 
-  registerUiAction(
-    'ui_get_business_flow_detail',
-    {
-      title: 'UI Get Business Flow Detail',
-      description: 'App-only single-repo business flow detail and reverse-chronological git history.',
-      inputSchema: {
-        repo: z.string(),
-        flowId: z.string(),
-        limit: z.number().int().positive().max(200).optional(),
-      },
-      _meta: APP_ONLY_META,
-    },
-    async (args, extra) => {
-      const db = getSharedDb();
-      const cfg = loadConfig();
-      return jsonToolResponse(
-        await handleGetBusinessFlowDetail({ db, cfg, args, extra, stateRuntime })
-      );
+export async function handleInitBusinessFlow(
+  { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync }
+) {
+  const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
+  const flowId = assertSafeFlowId(args.flowId);
+  const ctx = await resolveRequiredLocalRepoContext(db, cfg, repoSlug, extra, stateRuntime);
+  const gitBin = getGitResolution().bin;
+  const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, { execFileSyncFn });
+
+  const created = initBusinessFlowFiles({
+    localPath: ctx.repoRoot,
+    flowId,
+    title: args.title || '',
+    goal: args.goal || '',
+    status: 'draft',
+    force: Boolean(args.force),
+    currentCommitSha: headInfo.sha,
+  });
+
+  const list = await handleGetBusinessFlows({
+    db,
+    cfg,
+    args: { repo: repoSlug },
+    extra,
+    stateRuntime,
+    execFileSyncFn,
+  });
+
+  return {
+    ...list,
+    ok: true,
+    createdFlowId: flowId,
+    filePath: created.relPath,
+    mdFilePath: created.mdRelPath,
+    flow: created.flow,
+  };
+}
+
+export async function handleConfirmBusinessFlow(
+  { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync }
+) {
+  const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
+  const flowId = assertSafeFlowId(args.flowId);
+  const ctx = await resolveRequiredLocalRepoContext(db, cfg, repoSlug, extra, stateRuntime);
+  if (!ctx.flowsDirExists) {
+    throw new Error(`Business flows directory not found: ${ctx.flowsDir}`);
+  }
+  const gitBin = getGitResolution().bin;
+  const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, { execFileSyncFn });
+  const { receipt } = loadReceiptForFlow(ctx.flowsDir, flowId);
+
+  const confirmed = confirmBusinessFlowFiles({
+    localPath: ctx.repoRoot,
+    flowId,
+    receipt,
+    currentCommitSha: headInfo.sha,
+  });
+
+  const list = await handleGetBusinessFlows({
+    db,
+    cfg,
+    args: { repo: repoSlug },
+    extra,
+    stateRuntime,
+    execFileSyncFn,
+  });
+
+  return {
+    ...list,
+    ok: true,
+    confirmedFlowId: flowId,
+    previousStatus: confirmed.previousStatus,
+    filePath: confirmed.relPath,
+    mdFilePath: confirmed.mdRelPath,
+    flow: confirmed.flow,
+  };
+}
+
+
+export async function handleRequestBusinessFlowDraft(
+  { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync, execFn }
+) {
+  const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
+  const flowId = assertSafeFlowId(args.flowId);
+  const ctx = await resolveRequiredLocalRepoContext(db, cfg, repoSlug, extra, stateRuntime);
+  const headInfo = readGitHeadSha(ctx.repoRoot, getGitResolution().bin, { execFileSyncFn });
+
+  const { flow: flowObj, localDraftCreated, localDraftExisted } = ensureLocalDraftFlowFiles({
+    ctx,
+    flowId,
+    title: args.title || '',
+    goal: args.goal || '',
+    currentCommitSha: headInfo.sha,
+  });
+
+  const refreshList = () =>
+    handleGetBusinessFlows({ db, cfg, args: { repo: repoSlug }, extra, stateRuntime, execFileSyncFn });
+
+  const buildFailurePayload = async (err, extraFields = {}) => ({
+    ...(await refreshList()),
+    ok: false,
+    errorCode: err?.code || extraFields.errorCode || 'draft_issue_request_failed',
+    error: err instanceof Error ? err.message : String(err || '创建 GitHub 起草单失败'),
+    flowId,
+    localDraftCreated,
+    localDraftExisted,
+    issueCreated: false,
+    ...extraFields,
+  });
+
+  const duplicatePayload = (dup) =>
+    buildFailurePayload(
+      new Error(`已存在针对业务线 "${flowId}" 的开放起草单 (#${dup.number}: ${dup.title})`),
+      {
+        errorCode: 'duplicate_draft_issue',
+        existingIssue: {
+          number: Number(dup.number),
+          title: String(dup.title || `#${dup.number}`),
+          htmlUrl: String(dup.html_url || '').trim() || `https://github.com/${repoSlug}/issues/${dup.number}`,
+        },
+      }
+    );
+
+  try {
+    const cachedDup = db
+      .listRepoItems({ repo: repoSlug, state: 'open', kind: 'issue', limit: 250 })
+      .find((item) => isOpenFlowDraftRequestIssue(item, flowId));
+    if (cachedDup) return duplicatePayload(cachedDup);
+
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoSlug });
+    const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}), ...(execFn ? { execFn } : {}) };
+
+    const { stdout: openIssuesStdout } = await runGh(
+      ['api', `/repos/${repoSlug}/issues?state=open&labels=stage:spec&per_page=100`],
+      ghOpts
+    );
+    const remoteIssues = JSON.parse(openIssuesStdout || '[]');
+    const remoteDup = Array.isArray(remoteIssues)
+      ? remoteIssues.find((item) => isOpenFlowDraftRequestIssue(item, flowId))
+      : null;
+    if (remoteDup) return duplicatePayload(remoteDup);
+
+    const spec = buildFlowDraftIssueSpec({ repoSlug, flow: flowObj });
+    const { stdout: createStdout } = await runGh(
+      ['api', '-X', 'POST', `/repos/${repoSlug}/issues`, '-f', `title=${spec.title}`, '-f', `body=${spec.body}`, '-f', 'labels[]=stage:spec'],
+      ghOpts
+    );
+    const createdIssue = JSON.parse(createStdout || '{}');
+    const issueNumber = Number(createdIssue?.number || 0);
+    if (!Number.isFinite(issueNumber) || issueNumber <= 0) {
+      throw new Error('GitHub API 未返回有效的 Issue 编号');
     }
-  );
+
+    const issueHtmlUrl = String(createdIssue?.html_url || '').trim() || `https://github.com/${repoSlug}/issues/${issueNumber}`;
+    const issueTitle = String(createdIssue?.title || spec.title);
+    db.upsertRepoItem({
+      repo: repoSlug,
+      number: issueNumber,
+      kind: 'issue',
+      title: issueTitle,
+      body: String(createdIssue?.body || spec.body),
+      state: String(createdIssue?.state || 'open'),
+      stage: 'stage:spec',
+      html_url: issueHtmlUrl,
+      labels_json: JSON.stringify(
+        Array.isArray(createdIssue?.labels) && createdIssue.labels.length > 0
+          ? createdIssue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean)
+          : ['stage:spec']
+      ),
+    });
+
+    return {
+      ...(await refreshList()),
+      ok: true,
+      flowId,
+      localDraftCreated,
+      localDraftExisted,
+      issueCreated: true,
+      issue: { number: issueNumber, title: issueTitle, htmlUrl: issueHtmlUrl, stage: 'stage:spec' },
+    };
+  } catch (err) {
+    return buildFailurePayload(err);
+  }
+}
+
+export function registerBusinessFlowActions(registerUiAction, { stateRuntime }) {
+  const actions = [
+    [
+      'ui_get_business_flows',
+      'UI Get Business Flows',
+      'App-only single-repo business flow list, receipt evaluation, and in-flight Flow-Impact reader.',
+      { repo: z.string() },
+      handleGetBusinessFlows,
+    ],
+    [
+      'ui_get_business_flow_detail',
+      'UI Get Business Flow Detail',
+      'App-only single-repo business flow detail and reverse-chronological git history.',
+      { repo: z.string(), flowId: z.string(), limit: z.number().int().positive().max(200).optional() },
+      handleGetBusinessFlowDetail,
+    ],
+    [
+      'ui_init_business_flow',
+      'UI Init Business Flow',
+      'App-only atomic creation of a draft Business Flow Map v1 (.json + .md).',
+      { repo: z.string(), flowId: z.string(), title: z.string().optional(), goal: z.string().optional(), force: z.boolean().optional() },
+      handleInitBusinessFlow,
+    ],
+    [
+      'ui_confirm_business_flow',
+      'UI Confirm Business Flow',
+      'App-only validation and promotion of a draft Business Flow Map v1 to confirmed.',
+      { repo: z.string(), flowId: z.string() },
+      handleConfirmBusinessFlow,
+    ],
+    [
+      'ui_request_business_flow_draft',
+      'UI Request Business Flow Draft',
+      'App-only local draft initialization plus stage:spec GitHub draft issue creation.',
+      { repo: z.string(), flowId: z.string(), title: z.string().optional(), goal: z.string().optional() },
+      handleRequestBusinessFlowDraft,
+    ],
+  ];
+
+  for (const [name, title, description, inputSchema, handler] of actions) {
+    registerUiAction(
+      name,
+      { title, description, inputSchema, _meta: APP_ONLY_META },
+      async (args, extra) => {
+        const db = getSharedDb();
+        const cfg = loadConfig();
+        return jsonToolResponse(await handler({ db, cfg, args, extra, stateRuntime }));
+      }
+    );
+  }
 }
