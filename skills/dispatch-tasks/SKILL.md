@@ -14,6 +14,11 @@ Run `GTD="node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs"` 
 - `task sync-spec` (`$GTD task sync-spec --repo <owner/repo> --number <n> --body-file <path> [--attach <absPath>...] [--reason "..."] [--dry-run]`) - Validate `--attach` files (fail-closed credential check), bump `Spec-Rev: rX -> r(X+1)`, run scoped `gh issue edit --body-file ... --attach ...`, and automatically post a structured change alert comment when the Issue is in `stage:work` or `stage:judge`.
 - `task release-slot` (`$GTD task release-slot [--repo <r>] [--number <n>] [--sub <id>] [--member <m>] [--slot <s>]`) - Release stale local Worker occupancy slots when a Worker finishes early, aborts, or gets stuck.
 - `sync` (`$GTD sync [--repo <owner/repo>] [--force-full] [--evaluate-only]`) - Pull fresh GitHub state (including native `blocked_by` dependencies) immediately for one or all repositories and optionally evaluate dispatch rules.
+- `flow init` (`$GTD flow init <flow-id> [--title <t>] [--goal <g>] [--local-path <dir>] [--repo <owner/repo>] [--force]`) - Create a `status: 'draft'` Business Flow Map v1 skeleton under `docs/flows/<flow-id>.json`.
+- `flow validate` (`$GTD flow validate [--flow <id>] [--local-path <dir>] [--repo <owner/repo>] [--receipt <path>] [--commit <sha>]`) - Validate `docs/flows/*.json` schema/topology/filename parity and evaluate `FlowReceipt v1` (`verified | failed | stale | unverified`).
+- `flow diff` (`$GTD flow diff --flow <id> [--base <ref>] [--head <ref>] [--local-path <dir>] [--repo <owner/repo>]`) - Compute node/edge Before/After diff between git refs or working tree.
+- `flow render` (`$GTD flow render [--flow <id>] [--write-md] [--impacts-json <path>] [--receipt <path>] [--local-path <dir>] [--repo <owner/repo>]`) - Render Mermaid flowchart with 4-color impact highlights and 4-state verification badges.
+- `flow history` (`$GTD flow history <flow-id> [--local-path <dir>] [--repo <owner/repo>] [--limit <n>]`) - Derive reverse-chronological flow diffs and PR/Issue references from `git log --follow` (with explicit shallow-clone flag).
 
 ## DAG Dependencies & Ready Queue
 

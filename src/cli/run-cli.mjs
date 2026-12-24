@@ -26,6 +26,7 @@ import {
 import { getConfigPath, getGhResolution, getGitResolution } from '../shared/paths.mjs';
 import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
 import { COMMAND_HELP } from './help.mjs';
+import { runFlowCliCommand } from './business-flows.mjs';
 import { runFactorySyncPlaybooks } from './playbook-sync.mjs';
 import { runTaskSyncSpec } from './spec-sync.mjs';
 import {
@@ -165,6 +166,11 @@ export const CLI_COMMANDS = Object.freeze([
   'github account verify',
   'github account remove',
   'github exec',
+  'flow init',
+  'flow validate',
+  'flow diff',
+  'flow render',
+  'flow history',
 ]);
 
 const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
@@ -201,6 +207,7 @@ const BOOLEAN_FLAGS = new Set([
   'decision',
   'approval',
   'apply',
+  'write-md',
   'help',
 ]);
 
@@ -1469,6 +1476,13 @@ export async function runCli(
           },
         };
       }
+    }
+    case 'flow init':
+    case 'flow validate':
+    case 'flow diff':
+    case 'flow render':
+    case 'flow history': {
+      return runFlowCliCommand(commandKey, { db, cfg, flags, extraPos, cwd, env });
     }
   }
 
