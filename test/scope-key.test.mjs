@@ -42,6 +42,7 @@ import {
   normalizeScopeAccountId,
   normalizeScopeGitHost,
   parseScopeKey,
+  resolveRepoClearTarget,
   resolveScopeComponents,
   resolveSubscriptionScopeKey,
   resolveTargetScopeFilter,
@@ -948,4 +949,107 @@ test('Rework e2 regressions: resolveScopedGithubAccount isolation, upsertSubscri
   } finally {
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
+});
+
+test('Rework e3 regressions: findScopedRepoForAccount subObj validation, resolveRepoClearTarget invalid gitHost, and resolveScopeComponents null/conflict checks', () => {
+  let cfg = createDefaultConfig();
+  cfg = upsertGithubAccount(cfg, { id: 'ghacct:work', login: 'work', source: 'token', host: 'github.com' }).config;
+  cfg = upsertRepo(cfg, { id: 'custom-gh', repo: 'acme/app', githubAccountId: 'ghacct:work' }).config;
+
+  // P1a, P1b, P1c, P1g: remote URL repo must still validate subObj.gitHost, subObj.repo, and reject invalid subObj.gitHost
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'https://github.com/acme/app.git',
+      subscription: { repo: 'acme/app', gitHost: 'ghe.example.com', githubAccountId: '' },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'https://github.com/acme/app.git',
+      subscription: { repo: 'https://ghe.example.com/acme/app.git', githubAccountId: '' },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'https://github.com/acme/app.git',
+      subscription: { repo: 'other/repo', githubAccountId: '' },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'https://github.com/acme/app.git',
+      subscription: { repo: 'acme/app', gitHost: 'bad|host', githubAccountId: '' },
+    }),
+    null
+  );
+
+  // P1e, P1f: custom id, explicit scopeKey, and repo:<scopeKey> lookups must still enforce subObj scopeKey compatibility
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'custom-gh',
+      subscription: { repo: 'acme/app', scopeKey: 'ghe.example.com|default|acme/app', githubAccountId: '' },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'github.com|ghacct:work|acme/app',
+      subscription: { repo: 'acme/app', scopeKey: 'ghe.example.com|default|acme/app', githubAccountId: '' },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'repo:github.com|ghacct:work|acme/app',
+      subscription: { repo: 'acme/app', scopeKey: 'ghe.example.com|default|acme/app', githubAccountId: '' },
+    }),
+    null
+  );
+
+  // Positive cases: compatible explicit scopeKey & single-host unbound subscription fallback
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'custom-gh',
+      subscription: { repo: 'acme/app', scopeKey: 'github.com|ghacct:work|acme/app', githubAccountId: '' },
+    })?.id,
+    'ghacct:work'
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'https://github.com/acme/app.git',
+      subscription: { repo: 'acme/app', githubAccountId: '' },
+    })?.id,
+    'ghacct:work'
+  );
+
+  // P2a: resolveRepoClearTarget rejects invalid gitHost fail-closed and matches valid gitHost
+  assert.throws(
+    () => resolveRepoClearTarget(cfg.repos, { repo: 'acme/app', gitHost: 'bad|host' }),
+    /Invalid gitHost/i
+  );
+  assert.equal(
+    resolveRepoClearTarget(cfg.repos, { repo: 'acme/app', gitHost: 'github.com' })?.scopeKey,
+    'github.com|ghacct:work|acme/app'
+  );
+
+  // P4a, P4f: resolveScopeComponents handles scopeKey: null and rejects conflicting accountId vs githubAccountId
+  assert.equal(
+    resolveScopeComponents({ repo: 'acme/app', scopeKey: null })?.scopeKey,
+    'github.com|default|acme/app'
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({ repo: 'acme/app', scopeKey: null }),
+    'github.com|default|acme/app'
+  );
+  assert.throws(
+    () => resolveScopeComponents({ repo: 'acme/app', accountId: 'ghacct:a', githubAccountId: 'ghacct:b' }),
+    /Conflicting accountId/i
+  );
+  assert.equal(
+    resolveScopeComponents({ repo: 'acme/app', accountId: 'GHACCT:A', githubAccountId: 'ghacct:a' })?.scopeKey,
+    'github.com|ghacct:a|acme/app'
+  );
 });
