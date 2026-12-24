@@ -1634,14 +1634,14 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
     assert.equal(sidecarCtlCode.includes(forbiddenDir), false, `sidecar-ctl.mjs must never reference ${forbiddenDir}`);
   }
 
-  // Production dependencies strictly 3 & CLI command count strictly 36
+  // Production dependencies strictly 3 & CLI command count strictly 41
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'package.json'), 'utf8'));
   assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
     '@modelcontextprotocol/ext-apps',
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 36);
+  assert.equal(CLI_COMMANDS.length, 41);
 
   // Zero U+00B7 and zero real token fixtures across Phase 2 files
   const middleDot = '\u00b7';

@@ -38,6 +38,7 @@ export const COMMAND_HELP = {
     '  channel read-file --sub <id> --file-id <id>  Download/read attachment and return localPath',
     '  github account list|discover|add|verify|remove  Manage scoped GitHub identities (gh-cli | token)',
     '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
+    '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -101,5 +102,13 @@ export const COMMAND_HELP = {
     '  github account verify (--id <id> | --all)',
     '  github account remove --id <id> [--unbind]',
     '  github exec --account <id> -- <gh|git> <args...>',
+  ].join('\n'),
+  flow: [
+    'flow commands:',
+    '  flow init <flow-id> [--title <t>] [--goal <g>] [--status draft|confirmed] [--local-path <dir>] [--repo <owner/repo>] [--force]',
+    '  flow validate [--flow <id>] [--local-path <dir>] [--repo <owner/repo>] [--receipt <path>] [--commit <sha>]',
+    '  flow diff --flow <id> [--base <ref>] [--head <ref>] [--local-path <dir>] [--repo <owner/repo>]',
+    '  flow render [--flow <id>] [--write-md] [--impacts-json <path>] [--receipt <path>] [--commit <sha>] [--local-path <dir>] [--repo <owner/repo>]',
+    '  flow history <flow-id> [--local-path <dir>] [--repo <owner/repo>] [--limit <n>]',
   ].join('\n'),
 };
