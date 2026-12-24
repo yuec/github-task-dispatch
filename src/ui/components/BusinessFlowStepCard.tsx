@@ -1,21 +1,26 @@
 import * as React from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  GitCommitHorizontal,
   GitFork,
   Play,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   BusinessFlowActor,
   BusinessFlowDiff,
   BusinessFlowEdge,
   BusinessFlowHistoryEntry,
+  BusinessFlowHistoryPayload,
   BusinessFlowImpactChange,
   BusinessFlowImpactItemRef,
+  BusinessFlowInFlightSummary,
   BusinessFlowNode,
   BusinessFlowNodeEval,
   BusinessFlowNodeType,
@@ -23,11 +28,20 @@ import type {
   BusinessFlowViewItem,
 } from '@/types';
 import { cn } from '@/lib/utils';
-import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { EmptyState } from '@/components/ui/empty';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Skeleton } from '@/components/ui/skeleton';
 
 export const RECEIPT_BADGE_META: Record<
   BusinessFlowReceiptState,
@@ -208,6 +222,36 @@ function ModifiedNodeDiffDetails({ item }: { item: BusinessFlowDiff['nodes']['mo
   );
 }
 
+function formatMetaDiffValue(value: unknown): string {
+  if (value === null || value === undefined || value === '') return '(空)';
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '(空)';
+    return value
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const actor = item as { id?: unknown; label?: unknown; name?: unknown };
+          const id = String(actor.id ?? '').trim();
+          const label = String(actor.label ?? actor.name ?? '').trim();
+          if (label && id && label !== id) return `${label} (${id})`;
+          if (label || id) return label || id;
+          return JSON.stringify(item);
+        }
+        return String(item);
+      })
+      .join(', ');
+  }
+  if (typeof value === 'object') {
+    const obj = value as { id?: unknown; label?: unknown; name?: unknown };
+    const label = String(obj.label ?? obj.name ?? '').trim();
+    const id = String(obj.id ?? '').trim();
+    if (label && id && label !== id) return `${label} (${id})`;
+    if (label || id) return label || id;
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
 export function DiffLinesBlock({ diff }: { diff: BusinessFlowDiff }) {
   if (!diff.hasChanges) {
     return <p className="text-[11px] text-muted-foreground">无结构变更</p>;
@@ -220,10 +264,10 @@ export function DiffLinesBlock({ diff }: { diff: BusinessFlowDiff }) {
           className="rounded border border-border/70 bg-muted/40 px-2 py-1 [overflow-wrap:anywhere]"
         >
           <span className="font-medium text-foreground">属性 {m.field}: </span>
-          <span className="line-through text-destructive">{String(m.before ?? '')}</span>
+          <span className="line-through text-destructive">{formatMetaDiffValue(m.before)}</span>
           <span className="mx-1 text-muted-foreground">-&gt;</span>
           <span className="font-medium text-emerald-700 dark:text-emerald-300">
-            {String(m.after ?? '')}
+            {formatMetaDiffValue(m.after)}
           </span>
         </div>
       ))}
@@ -611,5 +655,142 @@ export function BusinessFlowHistoryCard({
 
       {entry.diff && <DiffLinesBlock diff={entry.diff} />}
     </Card>
+  );
+}
+
+export function VirtualAddedNodeCard({
+  vNode,
+  repo,
+  onOpenTask,
+}: {
+  vNode: BusinessFlowInFlightSummary['virtualAddedNodes'][number];
+  repo: string;
+  onOpenTask?: (repo: string, number: number) => void;
+}) {
+  const meta = IMPACT_META[vNode.change];
+  return (
+    <Card className={cn('space-y-1.5 p-2.5', meta.cardClass)}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Badge variant={meta.variant}>{meta.label}（规划中节点）</Badge>
+        <span className="font-mono text-xs font-semibold text-foreground">{vNode.id}</span>
+      </div>
+      {vNode.note && (
+        <p className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{vNode.note}</p>
+      )}
+      <div className="flex flex-wrap gap-1.5">
+        {vNode.items.map((item) => (
+          <Button
+            key={item.sourceKey}
+            type="button"
+            size="xs"
+            variant="outline"
+            className="h-auto max-w-full whitespace-normal py-1 text-left"
+            onClick={() => onOpenTask?.(repo, item.number)}
+          >
+            <span className="shrink-0 font-mono font-semibold">
+              {item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`}
+            </span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{item.title}</span>
+          </Button>
+        ))}
+      </div>
+    </Card>
+  );
+}
+
+export function BusinessFlowHistoryPanel({
+  repo,
+  flowId,
+  historyNodeFilter,
+  onHistoryNodeFilterChange,
+  historyNodeOptions,
+  detailLoading,
+  detailError,
+  activeHistory,
+  filteredHistoryEntries,
+  onRefresh,
+  onOpenTask,
+}: {
+  repo: string;
+  flowId: string;
+  historyNodeFilter: string;
+  onHistoryNodeFilterChange: (val: string) => void;
+  historyNodeOptions: Array<[string, string]>;
+  detailLoading: boolean;
+  detailError: string;
+  activeHistory: BusinessFlowHistoryPayload | null;
+  filteredHistoryEntries: BusinessFlowHistoryEntry[];
+  onRefresh: () => void;
+  onOpenTask?: (repo: string, number: number) => void;
+}) {
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <Select value={historyNodeFilter} onValueChange={onHistoryNodeFilterChange}>
+            <SelectTrigger aria-label="按节点筛选历史" className="h-8 text-xs">
+              <SelectValue placeholder="按节点筛选历史" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">全部节点</SelectItem>
+              {historyNodeOptions.map(([id, label]) => (
+                <SelectItem key={id} value={id}>
+                  {label} ({id})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <Button type="button" size="xs" variant="outline" disabled={detailLoading} onClick={onRefresh}>
+          <RefreshCw className={cn('h-3 w-3', detailLoading && 'animate-spin')} />
+          <span>刷新历史</span>
+        </Button>
+      </div>
+
+      {detailError && (
+        <Alert variant="destructive">
+          <AlertCircle />
+          <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+            {detailError}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {activeHistory?.isShallow && (
+        <Alert variant="warning">
+          <AlertTriangle />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <AlertTitle>浅克隆历史可能不完整</AlertTitle>
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              检测到浅克隆仓库（shallow clone），历史提交可能被截断；请运行{' '}
+              <code className="rounded bg-background/80 px-1 font-mono">git fetch --unshallow</code> 获取完整历史。
+            </AlertDescription>
+          </div>
+        </Alert>
+      )}
+
+      {detailLoading && !activeHistory ? (
+        <div className="space-y-2">
+          <Skeleton className="h-20 w-full" />
+          <Skeleton className="h-20 w-full" />
+        </div>
+      ) : filteredHistoryEntries.length === 0 ? (
+        <EmptyState
+          icon={<GitCommitHorizontal className="h-6 w-6 text-muted-foreground" />}
+          title="暂无匹配的变更历史"
+          description={
+            historyNodeFilter === 'all'
+              ? `业务流程 ${flowId} 尚未在 git 历史中提交记录。`
+              : '所选节点在当前历史窗口内没有关联变更。'
+          }
+        />
+      ) : (
+        <div className="space-y-2">
+          {filteredHistoryEntries.map((entry) => (
+            <BusinessFlowHistoryCard key={entry.commitSha} entry={entry} repo={repo} onOpenTask={onOpenTask} />
+          ))}
+        </div>
+      )}
+    </>
   );
 }

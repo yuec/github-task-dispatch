@@ -18,6 +18,15 @@ import {
   validateBusinessFlow,
   validateFlowReceipt,
 } from '../src/shared/business-flows.mjs';
+import {
+  assertSafeFlowId,
+  buildFlowDraftIssueSpec,
+  confirmBusinessFlowFiles,
+  ensureLocalDraftFlowFiles,
+  initBusinessFlowFiles,
+  resolveSafeFlowsContext,
+  writeBusinessFlowArtifacts,
+} from '../src/shared/business-flow-files.mjs';
 import { runCli } from '../src/cli/run-cli.mjs';
 import { closeSharedDb } from '../src/shared/db.mjs';
 
@@ -493,7 +502,7 @@ test('AC-4: Mermaid 4-color highlight rendering and flow init/render/validate CL
   try {
     initGitRepo(dir);
 
-    // flow init creates draft skeleton
+    // flow init creates draft skeleton (.json + derived .md atomically)
     const initRes = await runCli(['flow', 'init', 'refund', '--title', 'Refund Flow', '--local-path', dir], {
       cwd: dir,
       env: cliEnv,
@@ -502,7 +511,15 @@ test('AC-4: Mermaid 4-color highlight rendering and flow init/render/validate CL
     assert.equal(initRes.ok, true);
     assert.equal(initRes.data.flow.status, 'draft');
     const flowFile = path.join(dir, 'docs', 'flows', 'refund.json');
+    const flowMdFile = path.join(dir, 'docs', 'flows', 'refund.md');
     assert.ok(fs.existsSync(flowFile));
+    assert.ok(fs.existsSync(flowMdFile));
+    assert.match(fs.readFileSync(flowMdFile, 'utf8'), /- Status: `draft`/);
+    assert.equal(
+      fs.readdirSync(path.join(dir, 'docs', 'flows')).some((n) => n.includes('.tmp-')),
+      false,
+      'must not leave temporary atomic-write files behind'
+    );
 
     // flow init without --force refuses overwrite
     await assert.rejects(
@@ -903,6 +920,7 @@ test('AC-6: static hygiene, file-size bounds, zero U+00B7, and 3-dep boundary ho
 
   const filesToCheck = [
     'src/shared/business-flow-core.mjs',
+    'src/shared/business-flow-files.mjs',
     'src/shared/business-flows.mjs',
     'src/cli/business-flows.mjs',
     'src/cli/run-cli.mjs',
@@ -915,11 +933,124 @@ test('AC-6: static hygiene, file-size bounds, zero U+00B7, and 3-dep boundary ho
   }
 
   const coreLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/business-flow-core.mjs'), 'utf8').split('\n').length;
+  const filesLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/business-flow-files.mjs'), 'utf8').split('\n').length;
   const sharedLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/shared/business-flows.mjs'), 'utf8').split('\n').length;
   const cliFlowLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/cli/business-flows.mjs'), 'utf8').split('\n').length;
   const runCliLines = fs.readFileSync(path.join(PROJECT_ROOT, 'src/cli/run-cli.mjs'), 'utf8').split('\n').length;
   assert.ok(coreLines <= 800, `src/shared/business-flow-core.mjs line count ${coreLines} exceeds 800`);
+  assert.ok(filesLines <= 800, `src/shared/business-flow-files.mjs line count ${filesLines} exceeds 800`);
   assert.ok(sharedLines <= 800, `src/shared/business-flows.mjs line count ${sharedLines} exceeds 800`);
   assert.ok(cliFlowLines <= 800, `src/cli/business-flows.mjs line count ${cliFlowLines} exceeds 800`);
   assert.ok(runCliLines <= 1533, `src/cli/run-cli.mjs line count ${runCliLines} exceeds 1533`);
+});
+
+test('AC-1 (shared files): atomic init, confirmBusinessFlowFiles, overwrite rejection, and traversal/symlink rejection', () => {
+  const root = createTempDir('gtd-flow-files-');
+  const repoDir = path.join(root, 'repo');
+  const outsideFile = path.join(root, 'outside.json');
+  const outsideDir = path.join(root, 'outside-dir');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(outsideFile, '{"secret":true}', 'utf8');
+
+  try {
+    // Path traversal & invalid flowId rejection
+    for (const badId of ['', '../escape', 'a/b', 'BadId', 'flow.json']) {
+      assert.throws(() => assertSafeFlowId(badId), /Invalid flow id/);
+      assert.throws(
+        () => initBusinessFlowFiles({ localPath: repoDir, flowId: badId }),
+        /Invalid flow id/
+      );
+    }
+
+    // Atomic init creates both .json (draft) and .md
+    const created = initBusinessFlowFiles({
+      localPath: repoDir,
+      flowId: 'core-flow',
+      title: 'Core Flow',
+      goal: 'Handle core lifecycle',
+    });
+    assert.equal(created.flow.status, 'draft');
+    assert.ok(fs.existsSync(created.filePath));
+    assert.ok(fs.existsSync(created.mdFilePath));
+    assert.match(fs.readFileSync(created.mdFilePath, 'utf8'), /- Status: `draft`/);
+
+    // Overwrite without force fails closed and preserves original content
+    const origJson = fs.readFileSync(created.filePath, 'utf8');
+    assert.throws(
+      () => initBusinessFlowFiles({ localPath: repoDir, flowId: 'core-flow', title: 'Overwrite' }),
+      /already exists/i
+    );
+    assert.equal(fs.readFileSync(created.filePath, 'utf8'), origJson);
+
+    // Overwrite with force succeeds
+    const forced = initBusinessFlowFiles({
+      localPath: repoDir,
+      flowId: 'core-flow',
+      title: 'Core Flow v2',
+      force: true,
+    });
+    assert.equal(forced.overwritten, true);
+    assert.equal(forced.flow.title, 'Core Flow v2');
+
+    // confirmBusinessFlowFiles validates and promotes draft -> confirmed + updates .md
+    const confirmed = confirmBusinessFlowFiles({
+      localPath: repoDir,
+      flowId: 'core-flow',
+    });
+    assert.equal(confirmed.previousStatus, 'draft');
+    assert.equal(confirmed.flow.status, 'confirmed');
+    assert.equal(JSON.parse(fs.readFileSync(created.filePath, 'utf8')).status, 'confirmed');
+    assert.match(fs.readFileSync(created.mdFilePath, 'utf8'), /- Status: `confirmed`/);
+
+    // ensureLocalDraftFlowFiles & buildFlowDraftIssueSpec fail closed on confirmed flows
+    const ctx = resolveSafeFlowsContext(repoDir, { createIfMissing: false });
+    assert.throws(
+      () => ensureLocalDraftFlowFiles({ ctx, flowId: 'core-flow' }),
+      (err) => err?.code === 'flow_already_confirmed' && /已确认基线/.test(err.message)
+    );
+    assert.throws(
+      () => buildFlowDraftIssueSpec({ repoSlug: 'acme/alpha', flow: confirmed.flow }),
+      /non-draft flow/i
+    );
+
+    // confirmBusinessFlowFiles fails closed on invalid JSON or missing file
+    const badPath = path.join(repoDir, 'docs', 'flows', 'bad-flow.json');
+    fs.writeFileSync(badPath, '{"version":1,"id":"bad-flow","status":"draft"}', 'utf8');
+    assert.throws(
+      () => confirmBusinessFlowFiles({ localPath: repoDir, flowId: 'bad-flow' }),
+      /Invalid business flow/i
+    );
+    assert.equal(JSON.parse(fs.readFileSync(badPath, 'utf8')).status, 'draft');
+    assert.throws(
+      () => confirmBusinessFlowFiles({ localPath: repoDir, flowId: 'nonexistent-flow' }),
+      /not found/i
+    );
+
+    // Symlink escape on .json / .md / docs/flows is rejected fail-closed
+    fs.symlinkSync(outsideFile, path.join(repoDir, 'docs', 'flows', 'sym-escape.json'));
+    assert.throws(
+      () => initBusinessFlowFiles({ localPath: repoDir, flowId: 'sym-escape', force: true }),
+      /symlink escapes docs\/flows/i
+    );
+    fs.symlinkSync(path.join(root, 'dangling.md'), path.join(repoDir, 'docs', 'flows', 'dangling.md'));
+    assert.throws(
+      () =>
+        writeBusinessFlowArtifacts({
+          localPath: repoDir,
+          flow: createInitialBusinessFlow({ id: 'dangling' }),
+        }),
+      /symlink escapes docs\/flows/i
+    );
+
+    const escapeRepo = path.join(root, 'escape-repo');
+    fs.mkdirSync(path.join(escapeRepo, 'docs'), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(escapeRepo, 'docs', 'flows'));
+    assert.throws(
+      () => resolveSafeFlowsContext(escapeRepo, { createIfMissing: true }),
+      /symlink escapes repository root/i
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
