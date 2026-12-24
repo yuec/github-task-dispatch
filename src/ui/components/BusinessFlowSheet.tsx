@@ -91,6 +91,7 @@ export function BusinessFlowSheet({
   const [createOpen, setCreateOpen] = React.useState(false);
   const [confirmingFlowId, setConfirmingFlowId] = React.useState('');
   const [actionError, setActionError] = React.useState('');
+  const [actionErrorIssueNumber, setActionErrorIssueNumber] = React.useState(0);
   const [actionNotice, setActionNotice] = React.useState<{
     title: string;
     detail?: string;
@@ -104,6 +105,7 @@ export function BusinessFlowSheet({
 
   const listReqRef = React.useRef(0);
   const detailReqRef = React.useRef(0);
+  const mutationReqRef = React.useRef(0);
   const repoRef = React.useRef(repo);
   const prevRepoRef = React.useRef(repo);
   repoRef.current = repo;
@@ -173,6 +175,7 @@ export function BusinessFlowSheet({
     repoRef.current = repo;
     listReqRef.current += 1;
     detailReqRef.current += 1;
+    mutationReqRef.current += 1;
     setLoading(false);
     setDetailLoading(false);
     setListData(null);
@@ -185,6 +188,7 @@ export function BusinessFlowSheet({
     setCreateOpen(false);
     setConfirmingFlowId('');
     setActionError('');
+    setActionErrorIssueNumber(0);
     setActionNotice(null);
     setLoadError('');
     setDetailError('');
@@ -239,8 +243,12 @@ export function BusinessFlowSheet({
   );
 
   const handleCreateSuccess = React.useCallback(
-    (res: BusinessFlowMutationResponse, mode: 'draft' | 'init') => {
+    (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo = repoRef.current) => {
+      if (targetRepo !== repoRef.current) return;
+      if (res?.repo && res.repo !== targetRepo) return;
+      listReqRef.current += 1;
       setActionError('');
+      setActionErrorIssueNumber(0);
       if (Array.isArray(res?.flows)) {
         setListData(res);
         setDetailMap({});
@@ -271,7 +279,10 @@ export function BusinessFlowSheet({
   );
 
   const handleDraftPartialFailure = React.useCallback(
-    (res: BusinessFlowMutationResponse) => {
+    (res: BusinessFlowMutationResponse, targetRepo = repoRef.current) => {
+      if (targetRepo !== repoRef.current) return;
+      if (res?.repo && res.repo !== targetRepo) return;
+      listReqRef.current += 1;
       if (Array.isArray(res?.flows)) {
         setListData(res);
         setDetailMap({});
@@ -287,6 +298,11 @@ export function BusinessFlowSheet({
       const detailMsg = `${prefix}：${res?.error || '未知错误'}`;
       setActionNotice(null);
       setActionError(detailMsg);
+      setActionErrorIssueNumber(
+        res?.errorCode === 'duplicate_draft_issue' && res?.existingIssue?.number
+          ? Number(res.existingIssue.number)
+          : 0
+      );
       toast({
         variant: 'destructive',
         title: '创建 GitHub 起草单失败',
@@ -298,17 +314,23 @@ export function BusinessFlowSheet({
 
   const handleConfirmBaseline = React.useCallback(
     async (flowId: string) => {
-      if (!repo || !flowId || confirmingFlowId) return;
+      const targetRepo = repo;
+      if (!targetRepo || !flowId || confirmingFlowId) return;
+      const reqId = ++mutationReqRef.current;
       setConfirmingFlowId(flowId);
       setActionError('');
+      setActionErrorIssueNumber(0);
       try {
         const res = (await callUiTool('ui_confirm_business_flow', {
-          repo,
+          repo: targetRepo,
           flowId,
         })) as BusinessFlowMutationResponse;
+        if (reqId !== mutationReqRef.current || targetRepo !== repoRef.current) return;
+        if (res?.repo && res.repo !== targetRepo) return;
         if (res && res.ok === false) {
           throw new Error(res.error || '确认基线失败');
         }
+        listReqRef.current += 1;
         if (Array.isArray(res?.flows)) {
           setListData(res);
           setDetailMap({});
@@ -319,6 +341,7 @@ export function BusinessFlowSheet({
         });
         toast({ title: `已确认业务线 ${flowId} 基线` });
       } catch (err: any) {
+        if (reqId !== mutationReqRef.current || targetRepo !== repoRef.current) return;
         const msg = err?.message || '确认基线失败';
         setActionError(msg);
         toast({
@@ -327,7 +350,9 @@ export function BusinessFlowSheet({
           description: msg,
         });
       } finally {
-        setConfirmingFlowId('');
+        if (reqId === mutationReqRef.current && targetRepo === repoRef.current) {
+          setConfirmingFlowId('');
+        }
       }
     },
     [repo, confirmingFlowId, callUiTool, toast]
@@ -389,6 +414,10 @@ export function BusinessFlowSheet({
     ? RECEIPT_BADGE_META[selectedFlow.receiptEvaluation.status]
     : null;
   const existingFlowIds = React.useMemo(() => flows.map((f) => f.flow.id), [flows]);
+  const confirmedFlowIds = React.useMemo(
+    () => flows.filter((f) => f.flow.status === 'confirmed').map((f) => f.flow.id),
+    [flows]
+  );
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -470,11 +499,15 @@ export function BusinessFlowSheet({
             repo={repo}
             loadError={loadError}
             actionError={actionError}
+            actionErrorIssueNumber={actionErrorIssueNumber}
             actionNotice={actionNotice}
             gitError={selectedFlow?.gitError || listData?.gitError || ''}
             invalidFlows={invalidFlows}
             onRetry={() => void loadFlows()}
-            onClearActionError={() => setActionError('')}
+            onClearActionError={() => {
+              setActionError('');
+              setActionErrorIssueNumber(0);
+            }}
             onOpenTask={onOpenTask}
           />
 
@@ -489,6 +522,7 @@ export function BusinessFlowSheet({
               repo={repo}
               localPathMissing={Boolean(listData?.localPathMissing)}
               existingFlowIds={existingFlowIds}
+              confirmedFlowIds={confirmedFlowIds}
               callUiTool={callUiTool}
               onSuccess={handleCreateSuccess}
               onDraftPartialFailure={handleDraftPartialFailure}
@@ -739,6 +773,7 @@ export function BusinessFlowSheet({
         repo={repo}
         localPathMissing={Boolean(listData?.localPathMissing)}
         existingFlowIds={existingFlowIds}
+        confirmedFlowIds={confirmedFlowIds}
         callUiTool={callUiTool}
         onSuccess={handleCreateSuccess}
         onDraftPartialFailure={handleDraftPartialFailure}

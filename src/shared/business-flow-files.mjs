@@ -352,6 +352,11 @@ export function ensureLocalDraftFlowFiles({
           `Existing flow "${cleanId}" is invalid: ${check.errors.map((e) => `${e.path}: ${e.message}`).join('; ')}`
         );
       }
+      if (check.flow.status === 'confirmed') {
+        const err = new Error(`该业务线 "${cleanId}" 已确认基线（confirmed），不支持再次发起冷启动起草`);
+        err.code = 'flow_already_confirmed';
+        throw err;
+      }
       const existingMd = resolveSafeFileInsideFlowsDir(ctx.flowsDir, `${cleanId}.md`);
       if (!existingMd.exists) {
         writeBusinessFlowMarkdownFile({ localPath: ctx.repoRoot, flow: check.flow, currentCommitSha });
@@ -458,6 +463,9 @@ export function isOpenFlowDraftRequestIssue(item, flowId) {
 
 /** Build the standard `stage:spec` GitHub Issue spec asking Control to draft a real Business Flow Map. */
 export function buildFlowDraftIssueSpec({ repoSlug, flow }) {
+  if (!flow || flow.status !== 'draft') {
+    throw new Error(`Cannot build cold-start draft issue for non-draft flow "${flow?.id || ''}"`);
+  }
   const title = `spec(flows): 起草业务地图 ${flow.title} (${flow.id})`;
   const body = [
     'Spec-Rev: r1',

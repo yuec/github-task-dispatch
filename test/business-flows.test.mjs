@@ -20,7 +20,9 @@ import {
 } from '../src/shared/business-flows.mjs';
 import {
   assertSafeFlowId,
+  buildFlowDraftIssueSpec,
   confirmBusinessFlowFiles,
+  ensureLocalDraftFlowFiles,
   initBusinessFlowFiles,
   resolveSafeFlowsContext,
   writeBusinessFlowArtifacts,
@@ -1000,6 +1002,17 @@ test('AC-1 (shared files): atomic init, confirmBusinessFlowFiles, overwrite reje
     assert.equal(confirmed.flow.status, 'confirmed');
     assert.equal(JSON.parse(fs.readFileSync(created.filePath, 'utf8')).status, 'confirmed');
     assert.match(fs.readFileSync(created.mdFilePath, 'utf8'), /- Status: `confirmed`/);
+
+    // ensureLocalDraftFlowFiles & buildFlowDraftIssueSpec fail closed on confirmed flows
+    const ctx = resolveSafeFlowsContext(repoDir, { createIfMissing: false });
+    assert.throws(
+      () => ensureLocalDraftFlowFiles({ ctx, flowId: 'core-flow' }),
+      (err) => err?.code === 'flow_already_confirmed' && /已确认基线/.test(err.message)
+    );
+    assert.throws(
+      () => buildFlowDraftIssueSpec({ repoSlug: 'acme/alpha', flow: confirmed.flow }),
+      /non-draft flow/i
+    );
 
     // confirmBusinessFlowFiles fails closed on invalid JSON or missing file
     const badPath = path.join(repoDir, 'docs', 'flows', 'bad-flow.json');

@@ -1419,6 +1419,9 @@ test('AC-2 & AC-3 (server): ui_init_business_flow, ui_confirm_business_flow, and
   assert.match(bodyArg, /## Flow-Impact/);
   assert.match(bodyArg, /flow: refund-flow/);
   assert.match(bodyArg, /假如 \/ 当 \/ 那么/);
+  const cachedCreated = db.getRepoItem('acme/alpha', 301);
+  assert.ok(cachedCreated && cachedCreated.updated_at_ms > 0, 'upserted draft issue must populate updated_at_ms');
+  assert.ok(cachedCreated && cachedCreated.updated_at_iso.length > 0, 'upserted draft issue must populate updated_at_iso');
 
   // 5. Duplicate open draft Issue for same flowId fails closed cleanly
   const dupRes = await handleRequestBusinessFlowDraft({
@@ -1433,6 +1436,121 @@ test('AC-2 & AC-3 (server): ui_init_business_flow, ui_confirm_business_flow, and
   assert.equal(dupRes.errorCode, 'duplicate_draft_issue');
   assert.equal(dupRes.issueCreated, false);
   assert.equal(dupRes.existingIssue.number, 301);
+
+  // 6. Calling ui_request_business_flow_draft on an already confirmed flow fails closed without calling gh
+  let confirmedGhCalled = false;
+  const confirmedDraftRes = await handleRequestBusinessFlowDraft({
+    db,
+    cfg,
+    args: { repo: 'acme/alpha', flowId: 'core-flow' },
+    extra: {},
+    stateRuntime,
+    execFn: async () => {
+      confirmedGhCalled = true;
+      throw new Error('should not call gh');
+    },
+  });
+  assert.equal(confirmedDraftRes.ok, false);
+  assert.equal(confirmedDraftRes.errorCode, 'flow_already_confirmed');
+  assert.equal(confirmedDraftRes.localDraftCreated, false);
+  assert.equal(confirmedDraftRes.localDraftExisted, false);
+  assert.equal(confirmedDraftRes.issueCreated, false);
+  assert.match(confirmedDraftRes.error || '', /已确认基线/);
+  assert.equal(confirmedGhCalled, false);
+  assert.equal(
+    JSON.parse(fs.readFileSync(path.join(repoDir, 'docs', 'flows', 'core-flow.json'), 'utf8')).status,
+    'confirmed'
+  );
+
+  // 7. Remote deduplication with EMPTY local DB catches open issue that moved to stage:work (no stage:spec label)
+  // and paginates beyond page 1 when page 1 has 100 items
+  const emptyDb = new DispatchDb(path.join(root, 'empty-dedup.db'));
+  t.after(() => emptyDb.close());
+
+  const workStageQueries = [];
+  const workStageRes = await handleRequestBusinessFlowDraft({
+    db: emptyDb,
+    cfg,
+    args: { repo: 'acme/alpha', flowId: 'refund-flow' },
+    extra: {},
+    stateRuntime,
+    execFn: async (_bin, ghArgs) => {
+      workStageQueries.push(ghArgs);
+      if (ghArgs[0] === 'api' && !ghArgs.includes('POST')) {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 405,
+              title: 'spec(flows): 起草业务地图 退款流程 (refund-flow)',
+              body: 'Spec-Rev: r1\n<!-- gtd:flow-draft:refund-flow -->',
+              html_url: 'https://github.com/acme/alpha/issues/405',
+              state: 'open',
+              labels: [{ name: 'stage:work' }],
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      throw new Error(`Must not POST duplicate issue: ${ghArgs.join(' ')}`);
+    },
+  });
+  assert.equal(workStageRes.ok, false);
+  assert.equal(workStageRes.errorCode, 'duplicate_draft_issue');
+  assert.equal(workStageRes.existingIssue.number, 405);
+  assert.equal(
+    workStageQueries.some((q) => q.join(' ').includes('labels=stage:spec')),
+    false,
+    'remote dedup query must NOT restrict labels=stage:spec'
+  );
+  assert.equal(
+    workStageQueries.some((q) => q.includes('POST')),
+    false,
+    'must NOT POST new issue when remote stage:work draft exists'
+  );
+
+  const page1Items = Array.from({ length: 100 }, (_, idx) => ({
+    number: 1000 + idx,
+    title: `Unrelated #${idx}`,
+    body: 'normal item',
+    state: 'open',
+    labels: [{ name: idx % 2 === 0 ? 'stage:work' : 'stage:judge' }],
+    ...(idx % 3 === 0 ? { pull_request: { url: 'https://api.github.com/repos/acme/alpha/pulls/1' } } : {}),
+  }));
+  const pagedQueries = [];
+  const pagedRes = await handleRequestBusinessFlowDraft({
+    db: emptyDb,
+    cfg,
+    args: { repo: 'acme/alpha', flowId: 'refund-flow' },
+    extra: {},
+    stateRuntime,
+    execFn: async (_bin, ghArgs) => {
+      pagedQueries.push(ghArgs);
+      const endpoint = ghArgs[1] || '';
+      if (!ghArgs.includes('POST') && !endpoint.includes('page=2')) {
+        return { stdout: JSON.stringify(page1Items), stderr: '' };
+      }
+      if (!ghArgs.includes('POST') && endpoint.includes('page=2')) {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 502,
+              title: 'spec(flows): 起草业务地图 退款流程 (refund-flow)',
+              body: 'Spec-Rev: r1\n<!-- gtd:flow-draft:refund-flow -->',
+              html_url: 'https://github.com/acme/alpha/issues/502',
+              state: 'open',
+              labels: [{ name: 'stage:judge' }],
+            },
+          ]),
+          stderr: '',
+        };
+      }
+      throw new Error(`Unexpected gh call: ${ghArgs.join(' ')}`);
+    },
+  });
+  assert.equal(pagedRes.ok, false);
+  assert.equal(pagedRes.errorCode, 'duplicate_draft_issue');
+  assert.equal(pagedRes.existingIssue.number, 502);
+  assert.equal(pagedQueries.length, 2, 'must paginate to page 2 and stop without POST');
 });
 
 test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure honesty, and confirm flow', async (t) => {
@@ -1476,6 +1594,7 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
     mermaid: `flowchart TD\n  submit_cart["${title}"]`,
   });
 
+  const openedTasks = [];
   const callUiTool = async (name, args) => {
     calls.push({ name, args });
     if (name === 'ui_get_business_flows') {
@@ -1493,6 +1612,26 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
     }
     if (name === 'ui_request_business_flow_draft') {
       flows = [makeItem(args.flowId, args.title || args.flowId, 'draft')];
+      if (failGithubDraft === 'duplicate') {
+        return {
+          ok: false,
+          repo: 'acme/alpha',
+          localPath: '/tmp/alpha',
+          localPathMissing: false,
+          flowsDirExists: true,
+          currentCommitSha: 'abcdef1',
+          flows,
+          invalidFlows: [],
+          hasConflicts: false,
+          flowId: args.flowId,
+          localDraftCreated: false,
+          localDraftExisted: true,
+          issueCreated: false,
+          errorCode: 'duplicate_draft_issue',
+          error: '已存在针对业务线 "dup-flow" 的开放起草单 (#405: Draft)',
+          existingIssue: { number: 405, title: 'Draft', htmlUrl: 'https://github.com/acme/alpha/issues/405' },
+        };
+      }
       if (failGithubDraft) {
         return {
           ok: false,
@@ -1530,7 +1669,8 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
       };
     }
     if (name === 'ui_init_business_flow') {
-      flows = [...flows, makeItem(args.flowId, args.title || args.flowId, 'draft')];
+      const nextStatus = args.flowId === 'confirmed-flow' ? 'confirmed' : 'draft';
+      flows = [...flows, makeItem(args.flowId, args.title || args.flowId, nextStatus)];
       return {
         ok: true,
         repo: 'acme/alpha',
@@ -1554,7 +1694,13 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
         null,
         ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.BusinessFlowSheet, props))
       ),
-    { open: true, onOpenChange: () => {}, repo: 'acme/alpha', callUiTool },
+    {
+      open: true,
+      onOpenChange: () => {},
+      repo: 'acme/alpha',
+      callUiTool,
+      onOpenTask: (r, num) => openedTasks.push({ repo: r, number: num }),
+    },
     { ui }
   );
   const settleAsync = async () => {
@@ -1574,7 +1720,7 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
   assert.match(afterPartialFail, /本地草案 docs\/flows\/core-flow\.json 已创建，但未能创建 GitHub 起草单/);
   assert.match(afterPartialFail, /GitHub 401 unauthorized/);
 
-  // Click + 新增业务线 to open Dialog and create 2nd flow via 仅创建空白草案
+  // Click + 新增业务线 to open Dialog and create 2nd flow via 仅创建空白草案 (confirmed-flow)
   const addBtn = mounted.findAll(
     (n) => n.tag === 'button' && n.props['aria-label'] === '新增业务线'
   )[0];
@@ -1583,12 +1729,214 @@ test('AC-2, AC-3, AC-4 (UI): cold-start create form, + modal, draft failure hone
   assert.match(mounted.textOf(), /新增业务线/);
   const modalInput = mounted.findAll((n) => n.tag === 'input' && n.props.id === 'bf-modal-create-id')[0];
   assert.ok(modalInput);
-  mounted.changeValue(modalInput, 'billing-flow');
+  mounted.changeValue(modalInput, 'confirmed-flow');
   const modalInitBtn = mounted.findAll(
     (n) => n.tag === 'button' && mounted.textOf(n).includes('仅创建空白草案')
   )[0];
   mounted.clickElement(modalInitBtn);
   await settleAsync();
-  assert.ok(calls.some((c) => c.name === 'ui_init_business_flow' && c.args.flowId === 'billing-flow'));
-  assert.match(mounted.textOf(), /billing-flow/);
+  assert.ok(calls.some((c) => c.name === 'ui_init_business_flow' && c.args.flowId === 'confirmed-flow'));
+  assert.match(mounted.textOf(), /confirmed-flow/);
+
+  // Reopen + 新增业务线 and try 一键创建并请 Control 起草 on confirmed-flow -> rejected without calling backend
+  const callsBeforeConfirmedTry = calls.length;
+  const addBtn2 = mounted.findAll(
+    (n) => n.tag === 'button' && n.props['aria-label'] === '新增业务线'
+  )[0];
+  mounted.clickElement(addBtn2);
+  await settleAsync();
+  const modalInput2 = mounted.findAll((n) => n.tag === 'input' && n.props.id === 'bf-modal-create-id')[0];
+  mounted.changeValue(modalInput2, 'confirmed-flow');
+  const modalDraftBtn2 = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('一键创建并请 Control 起草')
+  )[0];
+  mounted.clickElement(modalDraftBtn2);
+  await settleAsync();
+  assert.equal(calls.length, callsBeforeConfirmedTry, 'must block confirmed flow draft request before calling backend');
+  assert.match(mounted.textOf(), /已确认基线/);
+
+  // Duplicate draft issue error offers clickable 查看 Issue #405 button
+  failGithubDraft = 'duplicate';
+  mounted.changeValue(
+    mounted.findAll((n) => n.tag === 'input' && n.props.id === 'bf-modal-create-id')[0],
+    'dup-flow'
+  );
+  mounted.clickElement(
+    mounted.findAll((n) => n.tag === 'button' && mounted.textOf(n).includes('一键创建并请 Control 起草'))[0]
+  );
+  await settleAsync();
+  const viewDupBtn = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('查看 Issue #405')
+  )[0];
+  assert.ok(viewDupBtn, 'duplicate_draft_issue banner must render 查看 Issue #405 shortcut');
+  mounted.clickElement(viewDupBtn);
+  assert.deepEqual(openedTasks[0], { repo: 'acme/alpha', number: 405 });
+});
+
+test('AC-2 & AC-3 (UI): switching repo while draft/confirm mutation is in-flight discards stale response', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-bf-mut-race-' });
+  const ui = await harness.loadBundle({
+    exports: [
+      `export { ToastProvider } from '@/components/ui/toaster';`,
+      `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      `export { BusinessFlowSheet } from '@/components/BusinessFlowSheet';`,
+    ],
+  });
+
+  let resolveAlphaDraft;
+  const alphaDraftPromise = new Promise((resolve) => {
+    resolveAlphaDraft = resolve;
+  });
+  let resolveAlphaConfirm;
+  const alphaConfirmPromise = new Promise((resolve) => {
+    resolveAlphaConfirm = resolve;
+  });
+
+  const makeFlowItem = (id, title, status = 'draft') => ({
+    flow: makeSampleFlow({ id, title, status }),
+    receiptPath: '',
+    receiptError: '',
+    receiptEvaluation: {
+      flowId: id,
+      status: 'unverified',
+      isStale: false,
+      hasFailed: false,
+      currentCommitSha: 'abcdef1',
+      receiptCommitSha: null,
+      counts: { verified: 0, failed: 0, stale: 0, unverified: 4, totalNodes: 4 },
+      nodes: {},
+      nodeList: [],
+    },
+    workingDiff: null,
+    inFlight: {
+      hasInFlight: false,
+      hasConflicts: false,
+      counts: { add: 0, modify: 0, remove: 0, conflict: 0 },
+      nodes: {},
+      edges: {},
+      virtualAddedNodes: [],
+      relatedItems: [],
+    },
+    mermaid: `flowchart TD\n  submit_cart["${title}"]`,
+  });
+
+  const callUiTool = async (name, args) => {
+    if (name === 'ui_get_business_flows') {
+      if (args.repo === 'acme/alpha') {
+        return {
+          ok: true,
+          repo: 'acme/alpha',
+          localPath: '/tmp/alpha',
+          localPathMissing: false,
+          flowsDirExists: false,
+          currentCommitSha: 'aaaa111',
+          flows: [],
+          invalidFlows: [],
+          hasConflicts: false,
+        };
+      }
+      return {
+        ok: true,
+        repo: 'acme/beta',
+        localPath: '/tmp/beta',
+        localPathMissing: false,
+        flowsDirExists: true,
+        currentCommitSha: 'bbbb222',
+        flows: [makeFlowItem('beta-flow', 'BETA_SAFE_FLOW', 'draft')],
+        invalidFlows: [],
+        hasConflicts: false,
+      };
+    }
+    if (name === 'ui_request_business_flow_draft') {
+      return alphaDraftPromise;
+    }
+    if (name === 'ui_confirm_business_flow') {
+      return alphaConfirmPromise;
+    }
+    throw new Error(`Unexpected ${name}`);
+  };
+
+  const mounted = await harness.mount(
+    (props) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.BusinessFlowSheet, {
+            open: true,
+            onOpenChange: () => {},
+            repo: props.repo,
+            callUiTool,
+          })
+        )
+      ),
+    { repo: 'acme/alpha' },
+    { ui }
+  );
+  const settleAsync = async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    mounted.settle();
+  };
+  await settleAsync();
+
+  // 1. Trigger ui_request_business_flow_draft in alpha, then switch to beta before it resolves
+  const draftBtn = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('一键创建并请 Control 起草')
+  )[0];
+  mounted.clickElement(draftBtn);
+  mounted.update({ repo: 'acme/beta' });
+  await settleAsync();
+
+  resolveAlphaDraft({
+    ok: true,
+    repo: 'acme/alpha',
+    localPath: '/tmp/alpha',
+    localPathMissing: false,
+    flowsDirExists: true,
+    currentCommitSha: 'aaaa111',
+    flows: [makeFlowItem('alpha-leaked', 'ALPHA_LEAKED_DRAFT', 'draft')],
+    invalidFlows: [],
+    hasConflicts: false,
+    flowId: 'alpha-leaked',
+    localDraftCreated: true,
+    localDraftExisted: false,
+    issueCreated: true,
+    issue: { number: 999, title: 'ALPHA_LEAKED_ISSUE', htmlUrl: 'https://github.com/acme/alpha/issues/999', stage: 'stage:spec' },
+  });
+  await settleAsync();
+
+  const textAfterDraftResolve = mounted.textOf();
+  assert.match(textAfterDraftResolve, /BETA_SAFE_FLOW/);
+  assert.equal(textAfterDraftResolve.includes('ALPHA_LEAKED_DRAFT'), false);
+  assert.equal(textAfterDraftResolve.includes('ALPHA_LEAKED_ISSUE'), false);
+  assert.equal(textAfterDraftResolve.includes('Issue #999'), false);
+
+  // 2. Trigger ui_confirm_business_flow on beta, then switch to gamma while in-flight
+  const confirmBetaBtn = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('确认基线')
+  )[0];
+  assert.ok(confirmBetaBtn);
+  mounted.clickElement(confirmBetaBtn);
+  mounted.update({ repo: 'acme/gamma' });
+  await settleAsync();
+
+  resolveAlphaConfirm({
+    ok: true,
+    repo: 'acme/beta',
+    localPath: '/tmp/beta',
+    localPathMissing: false,
+    flowsDirExists: true,
+    currentCommitSha: 'bbbb222',
+    flows: [makeFlowItem('beta-flow', 'BETA_LEAKED_CONFIRM', 'confirmed')],
+    invalidFlows: [],
+    hasConflicts: false,
+    confirmedFlowId: 'beta-flow',
+  });
+  await settleAsync();
+
+  const gammaText = mounted.textOf();
+  assert.equal(gammaText.includes('BETA_LEAKED_CONFIRM'), false);
+  assert.equal(gammaText.includes('已确认业务线 beta-flow 基线'), false);
 });

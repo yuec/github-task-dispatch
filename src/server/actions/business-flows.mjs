@@ -557,6 +557,24 @@ export async function handleConfirmBusinessFlow(
 }
 
 
+const MAX_DRAFT_DEDUP_PAGES = 10;
+
+async function findRemoteOpenFlowDraftIssue(repoSlug, flowId, ghOpts) {
+  for (let page = 1; page <= MAX_DRAFT_DEDUP_PAGES; page += 1) {
+    const query =
+      page === 1
+        ? `/repos/${repoSlug}/issues?state=open&per_page=100&sort=updated&direction=desc`
+        : `/repos/${repoSlug}/issues?state=open&per_page=100&sort=updated&direction=desc&page=${page}`;
+    const { stdout } = await runGh(['api', query], ghOpts);
+    const batch = JSON.parse(stdout || '[]');
+    if (!Array.isArray(batch) || batch.length === 0) return null;
+    const hit = batch.find((item) => isOpenFlowDraftRequestIssue(item, flowId));
+    if (hit) return hit;
+    if (batch.length < 100) return null;
+  }
+  return null;
+}
+
 export async function handleRequestBusinessFlowDraft(
   { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync, execFn }
 ) {
@@ -565,16 +583,34 @@ export async function handleRequestBusinessFlowDraft(
   const ctx = await resolveRequiredLocalRepoContext(db, cfg, repoSlug, extra, stateRuntime);
   const headInfo = readGitHeadSha(ctx.repoRoot, getGitResolution().bin, { execFileSyncFn });
 
-  const { flow: flowObj, localDraftCreated, localDraftExisted } = ensureLocalDraftFlowFiles({
-    ctx,
-    flowId,
-    title: args.title || '',
-    goal: args.goal || '',
-    currentCommitSha: headInfo.sha,
-  });
-
   const refreshList = () =>
     handleGetBusinessFlows({ db, cfg, args: { repo: repoSlug }, extra, stateRuntime, execFileSyncFn });
+
+  let draftState;
+  try {
+    draftState = ensureLocalDraftFlowFiles({
+      ctx,
+      flowId,
+      title: args.title || '',
+      goal: args.goal || '',
+      currentCommitSha: headInfo.sha,
+    });
+  } catch (err) {
+    if (err?.code === 'flow_already_confirmed') {
+      return {
+        ...(await refreshList()),
+        ok: false,
+        errorCode: 'flow_already_confirmed',
+        error: err.message,
+        flowId,
+        localDraftCreated: false,
+        localDraftExisted: false,
+        issueCreated: false,
+      };
+    }
+    throw err;
+  }
+  const { flow: flowObj, localDraftCreated, localDraftExisted } = draftState;
 
   const buildFailurePayload = async (err, extraFields = {}) => ({
     ...(await refreshList()),
@@ -603,21 +639,14 @@ export async function handleRequestBusinessFlowDraft(
 
   try {
     const cachedDup = db
-      .listRepoItems({ repo: repoSlug, state: 'open', kind: 'issue', limit: 250 })
+      .listRepoItems({ repo: repoSlug, state: 'open', kind: 'issue', limit: 500 })
       .find((item) => isOpenFlowDraftRequestIssue(item, flowId));
     if (cachedDup) return duplicatePayload(cachedDup);
 
     const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoSlug });
     const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}), ...(execFn ? { execFn } : {}) };
 
-    const { stdout: openIssuesStdout } = await runGh(
-      ['api', `/repos/${repoSlug}/issues?state=open&labels=stage:spec&per_page=100`],
-      ghOpts
-    );
-    const remoteIssues = JSON.parse(openIssuesStdout || '[]');
-    const remoteDup = Array.isArray(remoteIssues)
-      ? remoteIssues.find((item) => isOpenFlowDraftRequestIssue(item, flowId))
-      : null;
+    const remoteDup = await findRemoteOpenFlowDraftIssue(repoSlug, flowId, ghOpts);
     if (remoteDup) return duplicatePayload(remoteDup);
 
     const spec = buildFlowDraftIssueSpec({ repoSlug, flow: flowObj });
@@ -633,21 +662,29 @@ export async function handleRequestBusinessFlowDraft(
 
     const issueHtmlUrl = String(createdIssue?.html_url || '').trim() || `https://github.com/${repoSlug}/issues/${issueNumber}`;
     const issueTitle = String(createdIssue?.title || spec.title);
-    db.upsertRepoItem({
-      repo: repoSlug,
-      number: issueNumber,
-      kind: 'issue',
-      title: issueTitle,
-      body: String(createdIssue?.body || spec.body),
-      state: String(createdIssue?.state || 'open'),
-      stage: 'stage:spec',
-      html_url: issueHtmlUrl,
-      labels_json: JSON.stringify(
-        Array.isArray(createdIssue?.labels) && createdIssue.labels.length > 0
-          ? createdIssue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean)
-          : ['stage:spec']
-      ),
-    });
+    const nowMs = Date.now();
+    const updatedIso = String(createdIssue?.updated_at || new Date(nowMs).toISOString());
+    const updatedMs = Date.parse(updatedIso) || nowMs;
+    db.upsertRepoItem(
+      {
+        repo: repoSlug,
+        number: issueNumber,
+        kind: 'issue',
+        title: issueTitle,
+        body: String(createdIssue?.body || spec.body),
+        state: String(createdIssue?.state || 'open'),
+        stage: 'stage:spec',
+        html_url: issueHtmlUrl,
+        updated_at_iso: updatedIso,
+        updated_at_ms: updatedMs,
+        labels_json: JSON.stringify(
+          Array.isArray(createdIssue?.labels) && createdIssue.labels.length > 0
+            ? createdIssue.labels.map((l) => (typeof l === 'string' ? l : l?.name)).filter(Boolean)
+            : ['stage:spec']
+        ),
+      },
+      nowMs
+    );
 
     return {
       ...(await refreshList()),

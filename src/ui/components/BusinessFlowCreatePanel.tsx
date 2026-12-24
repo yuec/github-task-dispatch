@@ -22,10 +22,11 @@ export interface BusinessFlowCreateFormProps {
   repo: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
+  confirmedFlowIds?: string[];
   defaultFlowId?: string;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
-  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init') => void;
-  onDraftPartialFailure?: (res: BusinessFlowMutationResponse) => void;
+  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo?: string) => void;
+  onDraftPartialFailure?: (res: BusinessFlowMutationResponse, targetRepo?: string) => void;
   onCancel?: () => void;
   idPrefix?: string;
 }
@@ -34,6 +35,7 @@ export function BusinessFlowCreateForm({
   repo,
   localPathMissing,
   existingFlowIds,
+  confirmedFlowIds = [],
   defaultFlowId = 'core-flow',
   callUiTool,
   onSuccess,
@@ -46,12 +48,21 @@ export function BusinessFlowCreateForm({
   const [goal, setGoal] = React.useState('');
   const [submittingMode, setSubmittingMode] = React.useState<'' | 'draft' | 'init'>('');
   const [formError, setFormError] = React.useState('');
+  const repoRef = React.useRef(repo);
+  const prevRepoRef = React.useRef(repo);
+  const submitReqRef = React.useRef(0);
+  repoRef.current = repo;
+  if (prevRepoRef.current !== repo) {
+    prevRepoRef.current = repo;
+    submitReqRef.current += 1;
+  }
 
   React.useEffect(() => {
     setFlowId(defaultFlowId);
     setTitle('');
     setGoal('');
     setFormError('');
+    setSubmittingMode('');
   }, [repo, defaultFlowId]);
 
   const submitting = submittingMode !== '';
@@ -73,6 +84,12 @@ export function BusinessFlowCreateForm({
         error: `业务线 "${cleanId}" 已存在，请更换新的 flowId`,
       };
     }
+    if (mode === 'draft' && confirmedFlowIds.includes(cleanId)) {
+      return {
+        ok: false as const,
+        error: `该业务线 "${cleanId}" 已确认基线，不支持再次发起冷启动起草`,
+      };
+    }
     return {
       ok: true as const,
       cleanId,
@@ -82,40 +99,54 @@ export function BusinessFlowCreateForm({
   };
 
   const handleSubmit = async (mode: 'draft' | 'init') => {
-    if (localPathMissing || submitting || !repo) return;
+    const targetRepo = repo;
+    if (localPathMissing || submitting || !targetRepo) return;
     const validated = validateInputs(mode);
     if (!validated.ok) {
       setFormError(validated.error);
       return;
     }
 
+    const reqId = ++submitReqRef.current;
     setSubmittingMode(mode);
     setFormError('');
     try {
       const toolName =
         mode === 'draft' ? 'ui_request_business_flow_draft' : 'ui_init_business_flow';
       const payload: Record<string, any> = {
-        repo,
+        repo: targetRepo,
         flowId: validated.cleanId,
       };
       if (validated.cleanTitle) payload.title = validated.cleanTitle;
       if (validated.cleanGoal) payload.goal = validated.cleanGoal;
 
       const res = (await callUiTool(toolName, payload)) as BusinessFlowMutationResponse;
+      if (reqId !== submitReqRef.current || targetRepo !== repoRef.current) return;
+      if (res?.repo && res.repo !== targetRepo) return;
       if (res && res.ok === false) {
         const msg = res.error || (mode === 'draft' ? '创建 GitHub 起草单失败' : '创建空白草案失败');
-        if (mode === 'draft' && Array.isArray(res.flows) && res.flows.length > 0 && onDraftPartialFailure) {
-          onDraftPartialFailure(res);
+        if (
+          mode === 'draft' &&
+          res.errorCode !== 'flow_already_confirmed' &&
+          (res.localDraftCreated || res.localDraftExisted) &&
+          Array.isArray(res.flows) &&
+          res.flows.length > 0 &&
+          onDraftPartialFailure
+        ) {
+          onDraftPartialFailure(res, targetRepo);
           return;
         }
         setFormError(msg);
         return;
       }
-      onSuccess(res, mode);
+      onSuccess(res, mode, targetRepo);
     } catch (err: any) {
+      if (reqId !== submitReqRef.current || targetRepo !== repoRef.current) return;
       setFormError(err?.message || (mode === 'draft' ? '发起 Control 起草失败' : '创建空白草案失败'));
     } finally {
-      setSubmittingMode('');
+      if (reqId === submitReqRef.current && targetRepo === repoRef.current) {
+        setSubmittingMode('');
+      }
     }
   };
 
@@ -230,9 +261,10 @@ export interface BusinessFlowCreatePanelProps {
   repo: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
+  confirmedFlowIds?: string[];
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
-  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init') => void;
-  onDraftPartialFailure?: (res: BusinessFlowMutationResponse) => void;
+  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo?: string) => void;
+  onDraftPartialFailure?: (res: BusinessFlowMutationResponse, targetRepo?: string) => void;
 }
 
 export function BusinessFlowCreatePanel({
@@ -241,11 +273,14 @@ export function BusinessFlowCreatePanel({
   repo,
   localPathMissing,
   existingFlowIds,
+  confirmedFlowIds = [],
   callUiTool,
   onSuccess,
   onDraftPartialFailure,
 }: BusinessFlowCreatePanelProps) {
   const defaultFlowId = existingFlowIds.includes('core-flow') ? '' : 'core-flow';
+  const repoRef = React.useRef(repo);
+  repoRef.current = repo;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md p-4">
@@ -259,15 +294,18 @@ export function BusinessFlowCreatePanel({
           repo={repo}
           localPathMissing={localPathMissing}
           existingFlowIds={existingFlowIds}
+          confirmedFlowIds={confirmedFlowIds}
           defaultFlowId={defaultFlowId}
           callUiTool={callUiTool}
-          onSuccess={(res, mode) => {
+          onSuccess={(res, mode, targetRepo = repo) => {
+            if (targetRepo !== repoRef.current) return;
             onOpenChange(false);
-            onSuccess(res, mode);
+            onSuccess(res, mode, targetRepo);
           }}
-          onDraftPartialFailure={(res) => {
+          onDraftPartialFailure={(res, targetRepo = repo) => {
+            if (targetRepo !== repoRef.current) return;
             onOpenChange(false);
-            onDraftPartialFailure?.(res);
+            onDraftPartialFailure?.(res, targetRepo);
           }}
           onCancel={() => onOpenChange(false)}
           idPrefix="bf-modal-create"
@@ -281,6 +319,7 @@ export function BusinessFlowStatusBanners({
   repo,
   loadError,
   actionError,
+  actionErrorIssueNumber = 0,
   actionNotice,
   gitError,
   invalidFlows,
@@ -291,6 +330,7 @@ export function BusinessFlowStatusBanners({
   repo: string;
   loadError: string;
   actionError: string;
+  actionErrorIssueNumber?: number;
   actionNotice: { title: string; detail?: string; issueNumber?: number } | null;
   gitError: string;
   invalidFlows: BusinessFlowValidationFailure[];
@@ -315,7 +355,14 @@ export function BusinessFlowStatusBanners({
         <Alert variant="destructive">
           <AlertCircle />
           <div className="flex min-w-0 flex-1 items-start justify-between gap-2">
-            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">{actionError}</AlertDescription>
+            <div className="min-w-0 flex-1 space-y-1">
+              <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">{actionError}</AlertDescription>
+              {actionErrorIssueNumber > 0 && onOpenTask && (
+                <Button type="button" size="xs" variant="outline" onClick={() => onOpenTask(repo, actionErrorIssueNumber)}>
+                  查看 Issue #{actionErrorIssueNumber}
+                </Button>
+              )}
+            </div>
             <Button type="button" size="xs" variant="ghost" className="h-5 shrink-0 px-1.5" onClick={onClearActionError} aria-label="关闭错误提示">
               <X className="h-3 w-3" />
             </Button>
@@ -370,6 +417,7 @@ export function BusinessFlowEmptyState({
   repo,
   localPathMissing,
   existingFlowIds,
+  confirmedFlowIds = [],
   callUiTool,
   onSuccess,
   onDraftPartialFailure,
@@ -377,9 +425,10 @@ export function BusinessFlowEmptyState({
   repo: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
+  confirmedFlowIds?: string[];
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
-  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init') => void;
-  onDraftPartialFailure?: (res: BusinessFlowMutationResponse) => void;
+  onSuccess: (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo?: string) => void;
+  onDraftPartialFailure?: (res: BusinessFlowMutationResponse, targetRepo?: string) => void;
 }) {
   return (
     <div className="space-y-3">
@@ -398,6 +447,7 @@ export function BusinessFlowEmptyState({
           repo={repo}
           localPathMissing={localPathMissing}
           existingFlowIds={existingFlowIds}
+          confirmedFlowIds={confirmedFlowIds}
           defaultFlowId="core-flow"
           callUiTool={callUiTool}
           onSuccess={onSuccess}
