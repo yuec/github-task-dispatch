@@ -1,0 +1,141 @@
+{
+  "version": 1,
+  "id": "business-flow-template",
+  "title": "下单与支付流程（脱敏示例模板）",
+  "goal": "保障客户提交订单、完成支付确认与异常关闭的业务规则清晰且可追溯",
+  "status": "draft",
+  "actors": [
+    {
+      "id": "customer",
+      "label": "下单用户",
+      "description": "发起下单并完成付款的终端用户"
+    },
+    {
+      "id": "payment-channel",
+      "label": "风控与支付渠道",
+      "description": "负责订单风控校验与异步支付结果回调"
+    },
+    {
+      "id": "order-fulfillment",
+      "label": "订单履约",
+      "description": "负责确认成单或超时关闭订单并通知用户"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "submit_order",
+      "type": "action",
+      "label": "提交待支付订单",
+      "actor": "customer",
+      "description": "用户确认购物车商品与收货信息后提交订单",
+      "rules": [
+        "订单至少包含 1 件有效在售商品，且实付金额必须大于 0",
+        "同一购物车幂等提交不得生成多笔重复订单"
+      ],
+      "scenarios": [
+        {
+          "id": "tpl_submit_valid_order",
+          "title": "正常提交订单进入风控校验",
+          "given": "用户购物车包含 1 件有库存商品且收货信息完整",
+          "when": "用户点击提交订单",
+          "then": "生成待支付订单并进入风控校验节点"
+        }
+      ]
+    },
+    {
+      "id": "risk_review",
+      "type": "decision",
+      "label": "交易风控判断",
+      "actor": "payment-channel",
+      "description": "依据订单金额与账户状态决定直接放行或拦截关闭",
+      "rules": [
+        "正常订单直接放行进入等待支付确认",
+        "命中高风险拦截规则的订单直接关闭并提示原因"
+      ],
+      "scenarios": [
+        {
+          "id": "tpl_risk_pass",
+          "title": "低风险订单放行待支付",
+          "given": "待支付订单未触发风控拦截规则",
+          "when": "风控校验完成",
+          "then": "订单流转至等待支付结果节点"
+        },
+        {
+          "id": "tpl_risk_reject",
+          "title": "高风险订单直接关闭",
+          "given": "待支付订单命中高风险规则",
+          "when": "风控校验完成",
+          "then": "订单关闭且不发起扣款"
+        }
+      ]
+    },
+    {
+      "id": "await_payment",
+      "type": "wait",
+      "label": "等待支付渠道结果",
+      "actor": "payment-channel",
+      "description": "等待用户在有效期内完成付款并收到支付成功通知",
+      "rules": [
+        "超过 15 分钟未收到成功支付通知则自动关闭订单并释放库存"
+      ],
+      "scenarios": [
+        {
+          "id": "tpl_payment_confirmed",
+          "title": "支付成功确认成单",
+          "given": "订单处于等待支付状态且仍在有效期内",
+          "when": "收到支付成功通知",
+          "then": "订单流转至成单终态"
+        }
+      ]
+    },
+    {
+      "id": "order_confirmed",
+      "type": "outcome",
+      "label": "订单支付成功并确认履约",
+      "actor": "order-fulfillment",
+      "rules": [
+        "扣减可售库存并向用户发送成单通知"
+      ]
+    },
+    {
+      "id": "order_closed",
+      "type": "outcome",
+      "label": "订单关闭",
+      "actor": "order-fulfillment",
+      "rules": [
+        "释放预占库存并向用户说明关闭原因"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "e_submit_to_risk",
+      "from": "submit_order",
+      "to": "risk_review"
+    },
+    {
+      "id": "e_risk_to_wait",
+      "from": "risk_review",
+      "to": "await_payment",
+      "condition": "风控通过"
+    },
+    {
+      "id": "e_risk_to_closed",
+      "from": "risk_review",
+      "to": "order_closed",
+      "condition": "风控拦截"
+    },
+    {
+      "id": "e_wait_to_confirmed",
+      "from": "await_payment",
+      "to": "order_confirmed",
+      "condition": "支付成功"
+    },
+    {
+      "id": "e_wait_to_closed",
+      "from": "await_payment",
+      "to": "order_closed",
+      "condition": "支付超时"
+    }
+  ]
+}

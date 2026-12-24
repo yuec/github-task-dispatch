@@ -44,7 +44,8 @@ export function renderControlSpecContractSection() {
   3. **按交付介质叠加的 4 张薄切面**（跨介质任务直接叠加，禁止按业务场景硬编码分类）：
 ${renderMediaSlicesList('controlFocus')}
   4. **高风险 3 秒人工确认触发**：大改版、主观审美取舍或不可逆变更合入前，推送 \`Before / After\` 差异交人工确认。
-- **在途单改口径升版规则**：若 Issue 已处于 \`stage:work\` 或 \`stage:judge\` 仍发生口径变更，必须同步更新 Issue 正文、递增 \`Spec-Rev: rN\`，并在 Issue 补发变更评论写明受影响的 \`AC-n\`，确保在途 Worker/Judge 对齐最新契约。`;
+- **在途单改口径升版规则**：若 Issue 已处于 \`stage:work\` 或 \`stage:judge\` 仍发生口径变更，必须同步更新 Issue 正文、递增 \`Spec-Rev: rN\`，并在 Issue 补发变更评论写明受影响的 \`AC-n\`，确保在途 Worker/Judge 对齐最新契约。
+- **业务流程变更与 \`Flow-Impact\`（渐进式冷启动）**：仅当需求**改变业务逻辑**时填写结构化 \`Flow-Impact\`（\`flow\`、\`node\`/\`edge\`、\`change: add|modify|remove|conflict\`、\`note\`；纯修小 Bug 或内部重构单免填）；存量业务线首次被改动时走渐进式冷启动（\`flow init <flow-id>\` 生成 \`draft\` -> 人工确认基线 -> \`confirmed\`）；多单并发命中同一节点或连线时标 \`conflict\` 停下问人。`;
 }
 
 /** Render the Spec Contract v1 delivery gates for the Worker playbook. */
@@ -57,7 +58,8 @@ export function renderWorkerSpecContractSection() {
   1. **结果导向标准**：凡 UI 改版或视觉修复单，必须先构建真实打包产物 \`dist/app.html\`（**严禁手写仿造 HTML**），结合满载真实夹具在固定视口（如 \`360px\` 窄屏与常规宽屏）及亮/暗色下输出真实 PNG，并通过 \`gh pr create/comment --attach <file>#<alt>\` 挂入 PR 原生附件；
   2. **按环境选用渲染驱动**：桌面端宿主具备内置浏览器/DevTools 时优先使用内置浏览器（若受 \`file://\` 限制则起临时 \`127.0.0.1\` 静态服务）；无内置浏览器、需并发批截或 CI 回归时使用无头 Chromium。
 - **三方同基准自检闭环**：交 PR 前必须执行 \`Before（改前基线）| 原件（设计/契约）| After（改后真实产物）\` 三方同基准对照自检，发现偏差立即修正（**上限 2-3 轮**防死循环）。
-- **单测断言深度要求**：新增或修改的测试**必须包含顺序/负向/边界断言**（验证元素或执行顺序、禁止旧文案/旧路径残留，以及空态/异常/边界条件）。`;
+- **单测断言深度要求**：新增或修改的测试**必须包含顺序/负向/边界断言**（验证元素或执行顺序、禁止旧文案/旧路径残留，以及空态/异常/边界条件）。
+- **业务流程同步更新与回执交付**：仅当改动业务流程时生效（纯修小 Bug / 内部重构单免填）；凡改动 \`docs/flows/<flow-id>.json\` 的 PR 须同步导出 \`docs/flows/<flow-id>.md\`（\`flow render --write-md\`）、在 PR 正文带 \`Closes #<Issue>\`（供 \`flow history\` 自动入链）并运行 \`flow validate\`；存在绑定场景测试时附 \`FlowReceipt v1\`（含对齐当前提交的 \`commitSha\`），严禁无机器回执口头标绿灯。`;
 }
 
 /** Render the Spec Contract v1 hard blocking gates for the Judge playbook. */
@@ -69,6 +71,7 @@ export function renderJudgeSpecContractSection() {
 - **对抗式 Critic 原则**：先假设实现存在偏差，对着原件与真实产物反向找出最易遗漏的缺陷，而非正向确认。
 - **4 张介质薄切面核查项**（按任务涉及交付介质直接叠加）：
 ${renderMediaSlicesList('judgeChecks')}
+- **业务流程变更与回执硬阻断核验**（仅在 Issue 含 \`Flow-Impact\` 或 PR 改动 \`docs/flows/\` 时生效）：① \`flow validate\` 零断链/零悬空引用且 \`Flow-Impact\` 与 \`docs/flows/<flow-id>.json\` Diff 一致（含同步导出的 \`docs/flows/<flow-id>.md\`）；② 节点与规则文案面向业务方可读，**严禁塞入类名/函数名等技术黑话**；③ 若宣称节点 \`verified\`，必须存在 \`commitSha\` 匹配的 \`FlowReceipt v1\` 实证（无回执或过期只能标 \`unverified\` / \`stale\`），违者按第 1 条一律打回 \`stage:work\`（\`rc:code\`）。
 
 1. **\`AC-n\` 证据缺失或设计/逻辑偏差一律打回**：任一 \`AC-n\` 缺失实测证据或三方对照证据不一致、单测缺少顺序/负向/边界断言、命中介质薄切面缺陷，或实现与最新 \`Spec-Rev\` / 原生设计稿存在肉眼可见或逻辑差异 -> 一律在关联 Issue 打回 \`stage:work\`（UI 标 \`rc:ui\`，逻辑/接口/DB/Bug 标 \`rc:code\`），**严禁降级为「非阻断建议」放行**。
 2. **Issue 契约残缺退回规格阶段**：Issue 提及设计稿/截图/UI 改版却缺失 \`Artifacts\` 原生附件或逐态 \`AC-n\`（或逻辑单缺失正向/反向/边界 \`AC-n\`） -> 一律在关联 Issue 退回 \`stage:spec\`（标 \`rc:spec\`）。
