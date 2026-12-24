@@ -233,16 +233,15 @@ export function opResetRework(
         targetSubIds.add(s.id);
       }
     }
-    const rows = db?.conn
-      ? db.conn
-          .prepare('SELECT DISTINCT subscription_id FROM label_epochs WHERE repo = ? AND number = ?')
-          .all(slug, num)
-      : [];
-    for (const r of rows) {
-      if (r?.subscription_id) {
-        const subObj = (cfg?.subscriptions || []).find((s) => s && s.id === r.subscription_id);
+    const epochSubs =
+      typeof db?.listLabelEpochSubscriptions === 'function'
+        ? db.listLabelEpochSubscriptions(slug, num)
+        : [];
+    for (const subId of epochSubs) {
+      if (subId) {
+        const subObj = (cfg?.subscriptions || []).find((s) => s && s.id === subId);
         if (!subObj || String(subObj.role || '').toLowerCase() !== 'control') {
-          targetSubIds.add(r.subscription_id);
+          targetSubIds.add(subId);
         }
       }
     }

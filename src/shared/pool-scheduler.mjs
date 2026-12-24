@@ -251,24 +251,12 @@ export function selectDispatchTargets(
   const lastDispatchedCache = new Map();
   for (const m of allMembers) {
     const unitName = String(m.unit || '').trim();
-    const row = m.conversationId
-      ? db.conn
-          .prepare(
-            `SELECT MAX(updated_at) AS last_at
-             FROM dispatch_log
-             WHERE subscription_id = ?
-               AND (target_conversation_id = ? OR (? != '' AND LOWER(unit) = LOWER(?)))
-               AND status = 'sent'`
-          )
-          .get(subscription.id, m.conversationId, unitName, unitName)
-      : db.conn
-          .prepare(
-            `SELECT MAX(updated_at) AS last_at
-             FROM dispatch_log
-             WHERE subscription_id = ? AND ? != '' AND LOWER(unit) = LOWER(?) AND status = 'sent'`
-          )
-          .get(subscription.id, unitName, unitName);
-    lastDispatchedCache.set(m.memberId, Number(row?.last_at || 0));
+    const lastAt = db.getLastSentDispatchAtForMember({
+      subscriptionId: subscription.id,
+      conversationId: m.conversationId || '',
+      unit: unitName,
+    });
+    lastDispatchedCache.set(m.memberId, Number(lastAt || 0));
   }
 
   const targets = [];

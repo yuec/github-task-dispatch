@@ -22,7 +22,6 @@ import {
   rememberRepoLocalPath,
 } from '../workspace.mjs';
 import {
-  clearConversationRepoBindingsForRepo,
   getConversationWorkspace,
   recordConversationWorkspace,
 } from './session.mjs';
@@ -244,13 +243,6 @@ export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
   );
   if (removed && removedRepo) {
     db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
-    clearConversationRepoBindingsForRepo(db, removedRepo);
-    const syncStore = db.getKv('factory_config_sync', {});
-    if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
-      const nextStore = { ...syncStore };
-      delete nextStore[removedRepo];
-      db.setKv('factory_config_sync', nextStore, Date.now());
-    }
   }
   return {
     removed,

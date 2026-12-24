@@ -23,7 +23,6 @@ import {
 import { listAccessibleRepos, syncRepo } from '../../shared/github-sync.mjs';
 import {
   clearConversationRepoBinding,
-  clearConversationRepoBindingsForRepo,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
 import {
@@ -264,13 +263,6 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       });
       if (removed && removedRepo) {
         db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
-        clearConversationRepoBindingsForRepo(db, removedRepo);
-        const syncStore = db.getKv('factory_config_sync', {});
-        if (syncStore && typeof syncStore === 'object' && Object.prototype.hasOwnProperty.call(syncStore, removedRepo)) {
-          const nextStore = { ...syncStore };
-          delete nextStore[removedRepo];
-          db.setKv('factory_config_sync', nextStore, Date.now());
-        }
       }
       return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
     }
