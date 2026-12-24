@@ -858,3 +858,95 @@ export interface AppState {
   syncSummary?: Record<string, RepoSyncSummary>;
   initialFocus?: { repo?: string; subscriptionId?: string; view?: string };
 }
+
+export type BusinessFlowReceiptState = 'verified' | 'failed' | 'stale' | 'unverified';
+export type BusinessFlowImpactChange = 'add' | 'modify' | 'remove' | 'conflict';
+export type BusinessFlowNodeType = 'action' | 'decision' | 'wait' | 'outcome';
+
+export interface BusinessFlowScenario { id: string; title: string; given: string; when: string; then: string; }
+export type BusinessFlowActor = string | { id: string; label?: string; name?: string; description?: string };
+export interface BusinessFlowNode {
+  id: string; type: BusinessFlowNodeType; label: string; actor: string;
+  description?: string; rules?: string[]; scenarios?: BusinessFlowScenario[];
+}
+export interface BusinessFlowEdge { id: string; from: string; to: string; condition?: string; }
+export interface BusinessFlowSpec {
+  version: number; id: string; title: string; goal: string; status: 'draft' | 'confirmed';
+  actors: BusinessFlowActor[]; nodes: BusinessFlowNode[]; edges: BusinessFlowEdge[];
+}
+export interface BusinessFlowNodeEval {
+  nodeId: string; status: BusinessFlowReceiptState; reason: string; isStale: boolean; hasFailed: boolean;
+  scenarioCount: number; passedCount: number; failedCount: number; unverifiedCount: number;
+  scenarios: Array<{ id: string; title: string; status: 'passed' | 'failed' | 'unverified'; message?: string; evidence?: string }>;
+}
+export interface BusinessFlowReceiptEvaluation {
+  flowId: string; status: BusinessFlowReceiptState; isStale: boolean; hasFailed: boolean;
+  currentCommitSha: string | null; receiptCommitSha: string | null;
+  counts: { verified: number; failed: number; stale: number; unverified: number; totalNodes: number };
+  nodes: Record<string, BusinessFlowNodeEval>; nodeList: BusinessFlowNodeEval[];
+}
+export interface BusinessFlowImpactItemRef {
+  sourceKey: string; kind: 'issue' | 'pr'; number: number; title: string;
+  stage?: string; priority?: string; htmlUrl?: string; change: BusinessFlowImpactChange; note?: string;
+}
+export interface BusinessFlowHighlightInfo {
+  change: BusinessFlowImpactChange; conflict: boolean; sources: string[]; items: BusinessFlowImpactItemRef[];
+}
+export interface BusinessFlowInFlightSummary {
+  hasInFlight: boolean; hasConflicts: boolean;
+  counts: { add: number; modify: number; remove: number; conflict: number };
+  nodes: Record<string, BusinessFlowHighlightInfo>; edges: Record<string, BusinessFlowHighlightInfo>;
+  virtualAddedNodes: Array<{ id: string; change: BusinessFlowImpactChange; conflict: boolean; note: string; items: BusinessFlowImpactItemRef[] }>;
+  relatedItems: Array<{ kind: 'issue' | 'pr'; number: number; title: string; stage?: string; priority?: string; htmlUrl?: string; changes: Array<{ targetType: 'node' | 'edge'; targetId: string; change: BusinessFlowImpactChange; note: string }> }>;
+}
+export interface BusinessFlowDiff {
+  flowId: string; hasChanges: boolean; untrackedInHead?: boolean;
+  metaChanges: Array<{ field: string; before: any; after: any }>;
+  nodes: {
+    added: Array<{ id: string; after: BusinessFlowNode }>;
+    modified: Array<{
+      id: string; changedFields: string[]; before: BusinessFlowNode; after: BusinessFlowNode;
+      ruleChanges: { added: string[]; removed: string[] };
+      scenarioChanges: { added: BusinessFlowScenario[]; modified: Array<{ id: string; before: BusinessFlowScenario; after: BusinessFlowScenario }>; removed: BusinessFlowScenario[] };
+    }>;
+    removed: Array<{ id: string; before: BusinessFlowNode }>;
+  };
+  edges: {
+    added: Array<{ id: string; after: BusinessFlowEdge }>;
+    modified: Array<{ id: string; changedFields: string[]; before: BusinessFlowEdge; after: BusinessFlowEdge }>;
+    removed: Array<{ id: string; before: BusinessFlowEdge }>;
+  };
+  counts: { nodesAdded: number; nodesModified: number; nodesRemoved: number; edgesAdded: number; edgesModified: number; edgesRemoved: number };
+  summary: string;
+}
+export interface BusinessFlowViewItem {
+  flow: BusinessFlowSpec; receiptPath: string; receiptError: string; gitError?: string;
+  receiptEvaluation: BusinessFlowReceiptEvaluation; workingDiff: BusinessFlowDiff | null;
+  inFlight: BusinessFlowInFlightSummary; mermaid: string;
+}
+export interface BusinessFlowValidationFailure {
+  flowId: string; fileName: string; errors: Array<{ code: string; path: string; message: string }>;
+}
+export interface BusinessFlowsListResponse {
+  ok: boolean; repo: string; localPath: string; localPathMissing: boolean; flowsDirExists: boolean;
+  currentCommitSha: string | null; gitError?: string; flows: BusinessFlowViewItem[]; invalidFlows: BusinessFlowValidationFailure[];
+  impactParseErrors?: Array<{ key: string; number: number; kind: string; message: string }>;
+  hasConflicts: boolean; initCommand: string;
+}
+export interface BusinessFlowHistoryEntry {
+  commitSha: string; shortSha?: string; committedAt: string; author: string; authorEmail: string;
+  subject: string; prs: number[]; issues: number[]; filePath: string; deleted?: boolean; parseError?: string;
+  diff: BusinessFlowDiff | null;
+  itemRefs?: Record<string, { kind: 'issue' | 'pr'; number: number; title: string; state: string; stage: string; htmlUrl: string }>;
+}
+export interface BusinessFlowHistoryPayload {
+  ok: boolean; flowId: string; filePath: string; existsOnDisk: boolean; isShallow: boolean;
+  shallowCheckWarning?: string; shallowNotice?: string; totalEntries: number; truncatedByLimit: boolean;
+  entries: BusinessFlowHistoryEntry[];
+}
+export interface BusinessFlowDetailResponse {
+  ok: boolean; repo: string; flowId: string; currentCommitSha: string | null; gitError?: string;
+  detail: BusinessFlowViewItem | null;
+  validationErrors: Array<{ code: string; path: string; message: string }>;
+  history: BusinessFlowHistoryPayload;
+}
