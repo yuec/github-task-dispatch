@@ -16,6 +16,7 @@ import {
   normalizeSubscriptionConfig,
   removeGithubAccount,
   removeRepo,
+  resolveScopedGithubAccount,
   saveConfig,
   selectActiveControlChannelSubs,
   upsertGithubAccount,
@@ -353,6 +354,26 @@ test('AC-3: dual accounts & multi-host repos coexist cleanly in config, upsertRe
   assert.equal(
     findSameRepoChannelBinding(cfg, { repo: 'acme/app', githubAccountId: 'ghacct:b' })?.id,
     sB.id
+  );
+  assert.equal(
+    selectActiveControlChannelSubs(cfg, { repo: 'https://ghe.internal.test:8443/acme/app.git' }).length,
+    0
+  );
+  assert.equal(
+    selectActiveControlChannelSubs(cfg, { scopeKey: sA.scopeKey, repo: 'https://ghe.internal.test:8443/acme/app.git' }).length,
+    0
+  );
+  assert.equal(
+    selectActiveControlChannelSubs(cfg, { repo: 'https://github.com/acme/app.git' }).length,
+    2
+  );
+  assert.equal(
+    findSameRepoControlSubscription(cfg, { repo: 'https://ghe.internal.test:8443/acme/app.git' })?.id,
+    undefined
+  );
+  assert.equal(
+    findSameRepoChannelBinding(cfg, { repo: 'https://ghe.internal.test:8443/acme/app.git' })?.id,
+    undefined
   );
 
   // 6. removeRepo fails closed on ambiguous bare repo, and deletes exact scopeKey without touching siblings
@@ -712,32 +733,219 @@ test('Rework regressions: CLI repo upsert/remove honors --scope-key, --id, and -
       { configPath: cfgPath, env }
     );
     assert.equal(resClear.data.repo.scopeKey, 'github.com|default|acme/app');
+    assert.equal(resClear.data.repo.id, 'repo:github.com|default|acme/app');
     assert.equal(loadConfig(cfgPath).repos.length, 3);
+
+    // --clear-github-account + --scope-key rejects invalid --repo instead of ignoring it
+    await assert.rejects(
+      () =>
+        runCli(
+          ['repo', 'upsert', '--repo', 'INVALID', '--scope-key', 'ghe.example.com|default|acme/app', '--clear-github-account'],
+          { configPath: cfgPath, env }
+        ),
+      /Invalid repository slug/i
+    );
 
     // Invalid --scope-key or --git-host fails closed
     await assert.rejects(
       () =>
-        runCli(['repo', 'upsert', '--repo', 'acme/app', '--scope-key', 'BAD_SCOPE'], {
+        runCli(['repo', 'upsert', '--repo', 'BAD_SCOPE', '--scope-key', 'BAD_SCOPE'], {
           configPath: cfgPath,
           env,
         }),
       /Invalid scopeKey/i
     );
 
-    // repo remove --scope-key deletes only targeted scope
+    // repo remove --scope-key deletes only targeted scope and forwards configPath even when outside dataDir
+    const customCfgPath = path.join(dir, 'custom-config.json');
+    fs.copyFileSync(cfgPath, customCfgPath);
     const resRemove = await runCli(
       ['repo', 'remove', '--scope-key', 'github.com|ghacct:b|acme/app'],
-      { configPath: cfgPath, env }
+      { configPath: customCfgPath, env }
     );
     assert.equal(resRemove.data.removed, true);
     assert.deepEqual(
-      loadConfig(cfgPath).repos.map((r) => r.scopeKey),
+      loadConfig(customCfgPath).repos.map((r) => r.scopeKey),
       ['github.com|default|acme/app', 'ghe.example.com|default|acme/app']
     );
+    assert.equal(loadConfig(cfgPath).repos.length, 3);
   } finally {
     closeSharedDb();
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Rework e2 regressions: resolveScopedGithubAccount isolation, upsertSubscription override repo creation, remote URL host & conflict rejection', () => {
+  // 1. resolveScopedGithubAccount never leaks across scopes or hosts
+  let cfg = createDefaultConfig();
+  cfg = upsertGithubAccount(cfg, { id: 'ghacct:work', login: 'work', source: 'token', host: 'github.com' }).config;
+  cfg = upsertGithubAccount(cfg, { id: 'ghacct:ghe', login: 'ghe', source: 'token', host: 'ghe.example.com' }).config;
+  cfg = upsertRepo(cfg, { repo: 'acme/app', githubAccountId: 'ghacct:work' }).config;
+
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      subscription: {
+        repo: 'acme/app',
+        scopeKey: 'ghe.example.com|default|acme/app',
+        gitHost: 'ghe.example.com',
+        accountId: 'default',
+        githubAccountId: '',
+      },
+    }),
+    null
+  );
+  assert.equal(
+    resolveScopedGithubAccount(cfg, {
+      repo: 'acme/app',
+      subscription: {
+        repo: 'acme/app',
+        scopeKey: 'ghe.example.com|default|acme/app',
+        gitHost: 'ghe.example.com',
+        accountId: 'default',
+        githubAccountId: '',
+      },
+    }),
+    null
+  );
+  assert.equal(resolveScopedGithubAccount(cfg, { repo: 'https://ghe.example.com/acme/app.git' }), null);
+
+  cfg = upsertRepo(cfg, { repo: 'https://ghe.example.com/acme/app.git', githubAccountId: 'ghacct:ghe' }).config;
+  assert.equal(resolveScopedGithubAccount(cfg, { repo: 'https://ghe.example.com/acme/app.git' })?.id, 'ghacct:ghe');
+
+  // 2. upsertSubscription creates missing repo using scope accountId (not subscription override) and detects remote URL host
+  let subCfg = upsertSubscription(createDefaultConfig(), {
+    repo: 'acme/app',
+    scopeKey: 'github.com|ghacct:a|acme/app',
+    githubAccountId: 'ghacct:b',
+    unit: 'Worker',
+    role: 'worker',
+  }).config;
+  assert.equal(subCfg.repos.length, 1);
+  assert.equal(subCfg.repos[0].scopeKey, 'github.com|ghacct:a|acme/app');
+  assert.equal(subCfg.repos[0].githubAccountId, 'ghacct:a');
+  assert.equal(subCfg.subscriptions[0].githubAccountId, 'ghacct:b');
+
+  subCfg = upsertSubscription(subCfg, {
+    repo: 'acme/app',
+    scopeKey: 'github.com|default|acme/app',
+    githubAccountId: 'ghacct:b',
+    unit: 'Planner',
+    role: 'planner',
+  }).config;
+  const defaultRepo = subCfg.repos.find((r) => r.scopeKey === 'github.com|default|acme/app');
+  assert.equal(defaultRepo?.githubAccountId, '');
+  assert.equal(defaultRepo?.accountId, 'default');
+
+  subCfg = upsertSubscription(subCfg, {
+    repo: 'https://ghe.example.com/acme/app.git',
+    unit: 'Worker',
+    role: 'worker',
+  }).config;
+  assert.ok(subCfg.repos.some((r) => r.scopeKey === 'ghe.example.com|default|acme/app'));
+
+  // 3. resolveTargetScopeFilter & resolveScopeComponents reject conflicting host/repo/accountId
+  assert.throws(
+    () => resolveTargetScopeFilter({ gitHost: 'ghe.example.com', repo: 'https://github.com/acme/app.git' }),
+    /Conflicting gitHost/i
+  );
+  assert.throws(
+    () => resolveTargetScopeFilter({ scopeKey: 'github.com|default|acme/app', repo: 'other/repo' }),
+    /conflicts with scopeKey/i
+  );
+  assert.throws(
+    () => resolveTargetScopeFilter({ scopeKey: 'github.com|default|acme/app', repo: 'https://ghe.example.com/acme/app.git' }),
+    /conflicts with scopeKey/i
+  );
+  assert.throws(
+    () => resolveTargetScopeFilter({ scopeKey: 'github.com|default|acme/app', gitHost: 'ghe.example.com' }),
+    /conflicts with scopeKey/i
+  );
+  assert.throws(
+    () => resolveTargetScopeFilter({ scopeKey: 'github.com|default|acme/app', githubAccountId: 'ghacct:a' }),
+    /conflicts with scopeKey/i
+  );
+  assert.throws(
+    () =>
+      resolveScopeComponents({
+        scopeKey: 'github.com|ghacct:a|acme/app',
+        repo: 'https://ghe.example.com/acme/app.git',
+      }),
+    /conflicts with scopeKey/i
+  );
+  assert.throws(
+    () => resolveScopeComponents({ scopeKey: 'github.com|ghacct:a|acme/app', accountId: 'default' }),
+    /reserved/i
+  );
+
+  // 4. resolveSubscriptionScopeKey validates host conflicts & reserved 'default' even when sub.scopeKey is set
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|ghacct:a|acme/app',
+      gitHost: 'ghe.example.com',
+      repo: 'acme/app',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|ghacct:a|acme/app',
+      repo: 'https://ghe.example.com/acme/app.git',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|ghacct:a|acme/app',
+      repo: 'acme/app',
+      githubAccountId: 'default',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      accountId: 'DEFAULT',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveSubscriptionScopeKey({
+      scopeKey: 'github.com|default|acme/app',
+      repo: 'acme/app',
+      accountId: 'default',
+      githubAccountId: '',
+    }),
+    'github.com|default|acme/app'
+  );
+
+  // 5. parseGitRemoteUrl rejects standalone /.git path segment, and findLocalRepoPath preserves remote URL host
+  assert.equal(parseGitRemoteUrl('https://github.com/acme/app/.git'), null);
+  assert.equal(parseGitRemoteUrl('git@github.com:acme/app/.git'), null);
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-e2-ws-'));
+  try {
+    const ghOnly = path.join(wsDir, 'gh', 'acme', 'app');
+    const gheCopy = path.join(wsDir, 'ghe', 'acme', 'app');
+    fs.mkdirSync(path.join(ghOnly, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(gheCopy, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(ghOnly, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/acme/app.git\n');
+    fs.writeFileSync(path.join(gheCopy, '.git', 'config'), '[remote "origin"]\n\turl = https://ghe.example.com/acme/app.git\n');
+
+    assert.equal(
+      findLocalRepoPath('https://ghe.example.com/acme/app.git', { searchRoots: [path.join(wsDir, 'gh')] }),
+      ''
+    );
+    assert.equal(
+      findLocalRepoPath('https://ghe.example.com/acme/app.git', { searchRoots: [wsDir] }),
+      gheCopy
+    );
+    assert.equal(
+      findLocalRepoPath('https://ghe.example.com/acme/app.git', { searchRoots: [wsDir], gitHost: 'github.com' }),
+      ''
+    );
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });

@@ -148,12 +148,16 @@ export function findLocalRepoPath(
   repo,
   { db = null, knownPaths = [], searchRoots = null, maxDepth = 4, maxDirsVisited = 800, gitHost = '' } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const rawRepo = String(repo ?? '').trim();
+  const remoteParsed = rawRepo ? parseGitRemoteUrl(rawRepo) : null;
+  const slug = remoteParsed ? remoteParsed.repo : normalizeRepoSlug(repo);
   if (!slug) return '';
   const targetLower = slug.toLowerCase();
   const hasExplicitHost = gitHost !== undefined && gitHost !== null && String(gitHost) !== '';
-  const targetHost = hasExplicitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
-  if (hasExplicitHost && !targetHost) return '';
+  const explicitHost = hasExplicitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  if (hasExplicitHost && !explicitHost) return '';
+  if (remoteParsed && explicitHost && remoteParsed.gitHost !== explicitHost) return '';
+  const targetHost = explicitHost || remoteParsed?.gitHost || '';
   const [ownerLower, nameLower] = targetLower.split('/');
   const matchesRemote = (parsed) =>
     Boolean(

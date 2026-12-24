@@ -5,9 +5,11 @@ import {
   buildScopeId,
   findScopedChannelSub,
   findScopedControlSub,
+  findScopedRepoForAccount,
   normalizeGithubAccountId,
   normalizeGithubHost,
   normalizeRepoSlug,
+  parseGitRemoteUrl,
   parseScopeKey,
   removeRepoInNormalizedConfig,
   resolveScopeComponents,
@@ -906,16 +908,28 @@ export function upsertSubscription(
 
   validateSubscriptionChannelConstraints(next, norm, { excludeSubscriptionId: norm.id });
 
-  const hasExplicitScope = Boolean(subInput?.scopeKey || subInput?.gitHost);
+  const hasExplicitScope = Boolean(
+    subInput?.scopeKey ||
+      subInput?.gitHost ||
+      subInput?.githubAccountId ||
+      (subInput?.accountId && subInput.accountId !== 'default') ||
+      parseGitRemoteUrl(String(subInput?.repo || '').trim())
+  );
   if (
     !next.repos.some((r) => r.scopeKey === norm.scopeKey) &&
     (hasExplicitScope || !next.repos.some((r) => r.repo.toLowerCase() === norm.repo.toLowerCase()))
   ) {
+    const repoGithubAccountId =
+      norm.accountId === 'default'
+        ? ''
+        : norm.githubAccountId.toLowerCase() === norm.accountId
+          ? norm.githubAccountId
+          : norm.accountId;
     next.repos.push(
       normalizeRepoConfig({
         repo: norm.repo,
         gitHost: norm.gitHost,
-        githubAccountId: norm.githubAccountId,
+        githubAccountId: repoGithubAccountId,
         scopeKey: norm.scopeKey,
       })
     );
@@ -1355,36 +1369,7 @@ export function resolveScopedGithubAccount(cfg, { repo = null, subscription = nu
       ) || null;
   }
 
-  let repoObj = null;
-  if (repo && typeof repo === 'object') {
-    repoObj = repo;
-  } else if (typeof repo === 'string' && repo.trim()) {
-    const key = repo.trim();
-    const parsedScope = parseScopeKey(key);
-    if (parsedScope) {
-      repoObj = repos.find((r) => r && r.scopeKey === parsedScope.scopeKey) || null;
-    } else {
-      const slug = normalizeRepoSlug(key);
-      const slugLower = slug.toLowerCase();
-      repoObj =
-        repos.find(
-          (r) =>
-            r &&
-            (r.id === key ||
-              (slug && (r.repo === slug || r.repo.toLowerCase() === slugLower)) ||
-              r.repo === key)
-        ) || null;
-    }
-  } else if (!repo && subObj?.repo) {
-    if (subObj.scopeKey) {
-      repoObj = repos.find((r) => r && r.scopeKey === subObj.scopeKey) || null;
-    }
-    if (!repoObj) {
-      const slug = normalizeRepoSlug(subObj.repo);
-      const slugLower = slug.toLowerCase();
-      repoObj = repos.find((r) => r && (r.repo === slug || r.repo.toLowerCase() === slugLower)) || null;
-    }
-  }
+  const repoObj = findScopedRepoForAccount(repos, { repo, subObj });
 
   const memberAccountId = normalizeGithubAccountId(memberObj?.githubAccountId);
   const subAccountId = normalizeGithubAccountId(subObj?.githubAccountId);

@@ -131,6 +131,17 @@ export function normalizeScopeAccountId(raw = '') {
   return lower;
 }
 
+function parseOwnerRepoPath(rawPath) {
+  const trimmed = rawPath.replace(/^\/+|\/+$/g, '');
+  if (!trimmed || /\/\.git$/i.test(trimmed)) return '';
+  const withoutGit = trimmed.replace(/\.git$/i, '');
+  const parts = withoutGit.split('/');
+  if (parts.length !== 2 || !isValidRepoSegment(parts[0]) || !isValidRepoSegment(parts[1])) {
+    return '';
+  }
+  return `${parts[0]}/${parts[1]}`;
+}
+
 /**
  * Parse a Git remote URL (`git@host:owner/repo.git`, `ssh://git@host[:port]/owner/repo.git`,
  * or `https://host[:port]/owner/repo.git`) into `{ gitHost, repo }` or `null` when invalid.
@@ -145,12 +156,8 @@ export function parseGitRemoteUrl(rawUrl = '') {
   if (scpMatch) {
     const gitHost = normalizeScopeGitHost(scpMatch[2], { allowEmpty: false });
     if (!gitHost) return null;
-    const rawPath = scpMatch[3].replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-    const parts = rawPath.split('/').filter(Boolean);
-    if (parts.length !== 2 || !isValidRepoSegment(parts[0]) || !isValidRepoSegment(parts[1])) {
-      return null;
-    }
-    return { gitHost, repo: `${parts[0]}/${parts[1]}` };
+    const repo = parseOwnerRepoPath(scpMatch[3]);
+    return repo ? { gitHost, repo } : null;
   }
 
   if (/^(?:ssh|https):\/\//i.test(s)) {
@@ -171,12 +178,8 @@ export function parseGitRemoteUrl(rawUrl = '') {
     }
     const gitHost = normalizeScopeGitHost(url.host, { allowEmpty: false });
     if (!gitHost) return null;
-    const rawPath = url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-    const parts = rawPath.split('/').filter(Boolean);
-    if (parts.length !== 2 || !isValidRepoSegment(parts[0]) || !isValidRepoSegment(parts[1])) {
-      return null;
-    }
-    return { gitHost, repo: `${parts[0]}/${parts[1]}` };
+    const repo = parseOwnerRepoPath(url.pathname);
+    return repo ? { gitHost, repo } : null;
   }
 
   return null;
@@ -201,12 +204,7 @@ export function normalizeRepoSlug(raw = '') {
     return '';
   }
 
-  const stripped = s.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-  const parts = stripped.split('/').filter(Boolean);
-  if (parts.length !== 2 || !isValidRepoSegment(parts[0]) || !isValidRepoSegment(parts[1])) {
-    return '';
-  }
-  return `${parts[0]}/${parts[1]}`;
+  return parseOwnerRepoPath(s);
 }
 
 /**
@@ -330,7 +328,7 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
   let remoteParsed = null;
   let repo = '';
 
-  if (rawRepoStr !== undefined && rawRepoStr !== null && String(rawRepoStr).trim() !== '') {
+  if (rawRepoStr !== undefined && rawRepoStr !== null && rawRepoStr !== '') {
     const rawStr = String(rawRepoStr);
     if (hasForbiddenControlOrMidDot(rawStr)) return null;
     remoteParsed = parseGitRemoteUrl(rawStr.trim());
@@ -347,12 +345,12 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
   }
 
   let gitHost = DEFAULT_GIT_HOST;
-  if (raw.gitHost !== undefined && raw.gitHost !== null && String(raw.gitHost).trim() !== '') {
+  if (raw.gitHost !== undefined && raw.gitHost !== null && raw.gitHost !== '') {
     const rawHostStr = String(raw.gitHost);
     if (hasForbiddenControlOrMidDot(rawHostStr)) {
       throw new Error('Invalid gitHost: forbidden control or middle-dot character');
     }
-    gitHost = normalizeScopeGitHost(rawHostStr.trim(), { allowEmpty: false });
+    gitHost = normalizeScopeGitHost(rawHostStr, { allowEmpty: false });
     if (!gitHost) {
       throw new Error(`Invalid gitHost "${raw.gitHost}"`);
     }
@@ -363,20 +361,33 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
       throw new Error(`gitHost "${gitHost}" conflicts with scopeKey "${parsedScope.scopeKey}"`);
     }
   } else if (parsedScope) {
+    if (remoteParsed && remoteParsed.gitHost !== parsedScope.gitHost) {
+      throw new Error(
+        `Remote URL host "${remoteParsed.gitHost}" conflicts with scopeKey "${parsedScope.scopeKey}"`
+      );
+    }
     gitHost = parsedScope.gitHost;
   } else if (remoteParsed) {
     gitHost = remoteParsed.gitHost;
+  }
+
+  let explicitAcctScope = '';
+  if (raw.accountId !== undefined && raw.accountId !== null && raw.accountId !== '') {
+    if (parsedScope && raw.accountId === RESERVED_SCOPE_ACCOUNT_ID && parsedScope.isDefaultAccount) {
+      explicitAcctScope = RESERVED_SCOPE_ACCOUNT_ID;
+    } else {
+      explicitAcctScope = normalizeGithubAccountId(raw.accountId).toLowerCase();
+    }
+    if (parsedScope && explicitAcctScope !== parsedScope.accountId) {
+      throw new Error(`accountId "${raw.accountId}" conflicts with scopeKey "${parsedScope.scopeKey}"`);
+    }
   }
 
   let githubAccountId = '';
   if (raw.githubAccountId !== undefined) {
     githubAccountId = normalizeGithubAccountId(raw.githubAccountId);
   } else if (raw.accountId !== undefined) {
-    if (parsedScope && raw.accountId === RESERVED_SCOPE_ACCOUNT_ID && parsedScope.isDefaultAccount) {
-      githubAccountId = '';
-    } else {
-      githubAccountId = normalizeGithubAccountId(raw.accountId);
-    }
+    githubAccountId = explicitAcctScope === RESERVED_SCOPE_ACCOUNT_ID ? '' : normalizeGithubAccountId(raw.accountId);
   } else if (parsedScope && !parsedScope.isDefaultAccount) {
     githubAccountId = parsedScope.accountId;
   }
@@ -404,47 +415,70 @@ export function resolveScopeComponents(raw = {}, { allowSubscriptionOverride = f
  * Derive a subscription's canonical `scopeKey` even from unnormalized raw config objects.
  */
 export function resolveSubscriptionScopeKey(sub) {
-  if (!sub || typeof sub !== 'object') return '';
-  if (sub.scopeKey !== undefined && sub.scopeKey !== null && sub.scopeKey !== '') {
-    const parsed = parseScopeKey(sub.scopeKey);
-    if (!parsed) return '';
-    if (sub.repo) {
-      const repoSlug = normalizeRepoSlug(sub.repo);
-      if (!repoSlug || repoSlug.toLowerCase() !== parsed.repo) return '';
-    }
-    return parsed.scopeKey;
-  }
-  const acctInput =
-    sub.githubAccountId !== undefined
-      ? sub.githubAccountId
-      : sub.accountId === RESERVED_SCOPE_ACCOUNT_ID
-        ? ''
-        : sub.accountId;
+  if (!sub || typeof sub !== 'object' || Array.isArray(sub)) return '';
+  const hasScopeKey = sub.scopeKey !== undefined && sub.scopeKey !== '';
+  const candidate =
+    !hasScopeKey && sub.githubAccountId === undefined && sub.accountId === RESERVED_SCOPE_ACCOUNT_ID
+      ? { ...sub, accountId: '' }
+      : sub;
   try {
-    return buildScopeKey({
-      gitHost: sub.gitHost,
-      githubAccountId: acctInput,
-      repo: sub.repo,
-    });
+    return resolveScopeComponents(candidate, { allowSubscriptionOverride: true })?.scopeKey || '';
   } catch {
     return '';
   }
 }
 
 export function resolveTargetScopeFilter({ repo = '', scopeKey = '', gitHost = '', githubAccountId = '' } = {}) {
-  if (scopeKey !== undefined && scopeKey !== null && scopeKey !== '') {
-    return assertValidScopeKey(scopeKey).scopeKey;
-  }
-  const rawRepo = String(repo || '').trim();
-  const parsedFromRepo = parseScopeKey(rawRepo);
-  if (parsedFromRepo) return parsedFromRepo.scopeKey;
+  const hasScopeKey = scopeKey !== undefined && scopeKey !== null && scopeKey !== '';
+  const rawRepo = String(repo ?? '').trim();
+  const hasRepo = repo !== undefined && repo !== null && repo !== '';
+  const hasGitHost = gitHost !== undefined && gitHost !== null && gitHost !== '';
   const hasExplicitAcct = githubAccountId !== undefined && githubAccountId !== null && githubAccountId !== '';
-  if (gitHost || hasExplicitAcct) {
-    const slug = normalizeRepoSlug(rawRepo);
-    if (!slug) {
-      throw new Error(`Invalid repository slug "${repo}"`);
+
+  if (hasScopeKey) {
+    const parsed = assertValidScopeKey(scopeKey);
+    if (hasRepo) {
+      const parsedRepoScope = parseScopeKey(rawRepo);
+      if (parsedRepoScope) {
+        if (parsedRepoScope.scopeKey !== parsed.scopeKey) {
+          throw new Error(`Repo scopeKey "${parsedRepoScope.scopeKey}" conflicts with scopeKey "${parsed.scopeKey}"`);
+        }
+      } else {
+        const remoteParsed = parseGitRemoteUrl(rawRepo);
+        const slug = remoteParsed ? remoteParsed.repo : normalizeRepoSlug(rawRepo);
+        if (!slug) {
+          throw new Error(`Invalid repository slug "${repo}"`);
+        }
+        if (slug.toLowerCase() !== parsed.repo) {
+          throw new Error(`Repo "${slug}" conflicts with scopeKey "${parsed.scopeKey}"`);
+        }
+        if (remoteParsed && remoteParsed.gitHost !== parsed.gitHost) {
+          throw new Error(`Remote URL host "${remoteParsed.gitHost}" conflicts with scopeKey "${parsed.scopeKey}"`);
+        }
+      }
     }
-    return buildScopeKey({ gitHost, githubAccountId, repo: slug });
+    if (hasGitHost) {
+      const normHost = normalizeScopeGitHost(gitHost, { allowEmpty: false });
+      if (!normHost) throw new Error(`Invalid gitHost "${gitHost}"`);
+      if (normHost !== parsed.gitHost) {
+        throw new Error(`gitHost "${normHost}" conflicts with scopeKey "${parsed.scopeKey}"`);
+      }
+    }
+    if (hasExplicitAcct) {
+      const normAcct = normalizeGithubAccountId(githubAccountId);
+      if (normAcct.toLowerCase() !== parsed.accountId) {
+        throw new Error(`githubAccountId "${normAcct}" conflicts with scopeKey "${parsed.scopeKey}"`);
+      }
+    }
+    return parsed.scopeKey;
+  }
+
+  const parsedFromRepo = parseScopeKey(rawRepo);
+  if (parsedFromRepo) {
+    return resolveTargetScopeFilter({ scopeKey: parsedFromRepo.scopeKey, gitHost, githubAccountId });
+  }
+  if (hasGitHost || hasExplicitAcct) {
+    return buildScopeKey({ gitHost, githubAccountId, repo: rawRepo });
   }
   return '';
 }
@@ -480,10 +514,11 @@ export function upsertRepoInNormalizedConfig(next, repoInput, normalizeRepoConfi
     const existing = next.repos[idx];
     const patch = pickDefinedFieldsFn(repoInput);
     const hasExplicitProject = Object.prototype.hasOwnProperty.call(patch, 'githubProject');
+    const isAutoId = existing.id === `repo:${existing.scopeKey}`;
     const mergedInput = {
       ...existing,
       ...patch,
-      id: existing.id,
+      id: isAutoId ? undefined : existing.id,
       repo: existing.repo,
       gitHost: patch.gitHost !== undefined ? patch.gitHost : existing.gitHost,
       githubProject: hasExplicitProject ? patch.githubProject : existing.githubProject,
@@ -541,40 +576,48 @@ export function removeRepoInNormalizedConfig(next, repoOrId) {
   return { config: next, removed: true, removedRepo: target.repo, removedScopeKey: target.scopeKey };
 }
 
-export function findScopedControlSub(cfg, opts = {}) {
-  const targetScope = resolveTargetScopeFilter(opts);
-  const repoKey = targetScope ? '' : normalizeRepoSlug(opts.repo).toLowerCase();
+function findScopedSub(cfg, opts = {}, predicate) {
+  if (opts.scopeKey !== undefined && opts.scopeKey !== null && opts.scopeKey !== '') {
+    assertValidScopeKey(opts.scopeKey);
+  }
+  let targetScope = '';
+  try {
+    targetScope = resolveTargetScopeFilter(opts);
+  } catch {
+    return null;
+  }
+  const rawRepo = String(opts.repo ?? '').trim();
+  const remoteParsed = targetScope ? null : parseGitRemoteUrl(rawRepo);
+  const hostFilter = remoteParsed ? remoteParsed.gitHost : '';
+  const repoKey = targetScope
+    ? ''
+    : (remoteParsed ? remoteParsed.repo : normalizeRepoSlug(rawRepo)).toLowerCase();
   const cleanExcludeSubId = String(opts.excludeSubscriptionId || '').trim();
   if (!targetScope && !repoKey) return null;
   for (const sub of cfg?.subscriptions || []) {
     if (!sub || sub.id === cleanExcludeSubId) continue;
+    const subScope = parseScopeKey(resolveSubscriptionScopeKey(sub));
     if (targetScope) {
-      if (resolveSubscriptionScopeKey(sub) !== targetScope) continue;
-    } else if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) {
-      continue;
+      if (subScope?.scopeKey !== targetScope) continue;
+    } else {
+      if (!subScope || subScope.repo !== repoKey) continue;
+      if (hostFilter && subScope.gitHost !== hostFilter) continue;
     }
-    if (sub.role === 'control') return sub;
+    if (predicate(sub)) return sub;
   }
   return null;
 }
 
+export function findScopedControlSub(cfg, opts = {}) {
+  return findScopedSub(cfg, opts, (sub) => sub.role === 'control');
+}
+
 export function findScopedChannelSub(cfg, opts = {}) {
-  const targetScope = resolveTargetScopeFilter(opts);
-  const repoKey = targetScope ? '' : normalizeRepoSlug(opts.repo).toLowerCase();
-  const cleanExcludeSubId = String(opts.excludeSubscriptionId || '').trim();
-  if (!targetScope && !repoKey) return null;
-  for (const sub of cfg?.subscriptions || []) {
-    if (!sub || sub.id === cleanExcludeSubId) continue;
-    if (targetScope) {
-      if (resolveSubscriptionScopeKey(sub) !== targetScope) continue;
-    } else if (normalizeRepoSlug(sub.repo).toLowerCase() !== repoKey) {
-      continue;
-    }
-    if (sub.humanChannel?.enabled && String(sub.humanChannel?.channelId || '').trim()) {
-      return sub;
-    }
-  }
-  return null;
+  return findScopedSub(
+    cfg,
+    opts,
+    (sub) => Boolean(sub.humanChannel?.enabled && String(sub.humanChannel?.channelId || '').trim())
+  );
 }
 
 export function selectActiveControlSubsScoped(cfg, { accountId = '', repo = '', scopeKey = '' } = {}) {
@@ -582,18 +625,20 @@ export function selectActiveControlSubsScoped(cfg, { accountId = '', repo = '', 
   const hasScopeKey = scopeKey !== undefined && scopeKey !== null && scopeKey !== '';
   const rawRepo = String(repo ?? '').trim();
   let scopeFilterKey = '';
+  let hostFilter = '';
   let repoFilterKey = '';
   if (hasScopeKey) {
     const parsedScope = assertValidScopeKey(scopeKey);
     scopeFilterKey = parsedScope.scopeKey;
     if (rawRepo) {
       const parsedRepoScope = parseScopeKey(rawRepo);
-      if (parsedRepoScope && parsedRepoScope.scopeKey !== parsedScope.scopeKey) {
-        return [];
-      }
-      const repoSlug = parsedRepoScope ? parsedRepoScope.repo : normalizeRepoSlug(rawRepo).toLowerCase();
-      if (!repoSlug || repoSlug !== parsedScope.repo) {
-        return [];
+      if (parsedRepoScope) {
+        if (parsedRepoScope.scopeKey !== parsedScope.scopeKey) return [];
+      } else {
+        const remoteParsed = parseGitRemoteUrl(rawRepo);
+        if (remoteParsed && remoteParsed.gitHost !== parsedScope.gitHost) return [];
+        const repoSlug = (remoteParsed ? remoteParsed.repo : normalizeRepoSlug(rawRepo)).toLowerCase();
+        if (!repoSlug || repoSlug !== parsedScope.repo) return [];
       }
     }
   } else if (rawRepo) {
@@ -601,9 +646,15 @@ export function selectActiveControlSubsScoped(cfg, { accountId = '', repo = '', 
     if (parsedRepoScope) {
       scopeFilterKey = parsedRepoScope.scopeKey;
     } else {
-      const slug = normalizeRepoSlug(rawRepo).toLowerCase();
-      if (!slug) return [];
-      repoFilterKey = slug;
+      const remoteParsed = parseGitRemoteUrl(rawRepo);
+      if (remoteParsed) {
+        hostFilter = remoteParsed.gitHost;
+        repoFilterKey = remoteParsed.repo.toLowerCase();
+      } else {
+        const slug = normalizeRepoSlug(rawRepo).toLowerCase();
+        if (!slug) return [];
+        repoFilterKey = slug;
+      }
     }
   }
   const seenScopes = new Set();
@@ -621,14 +672,119 @@ export function selectActiveControlSubsScoped(cfg, { accountId = '', repo = '', 
       continue;
     }
     if (cleanAccountId && sub.humanChannel.accountId !== cleanAccountId) continue;
-    const subScopeKey = resolveSubscriptionScopeKey(sub);
-    const repoKey = normalizeRepoSlug(sub.repo).toLowerCase();
-    if (!subScopeKey || !repoKey) continue;
-    if (scopeFilterKey && subScopeKey !== scopeFilterKey) continue;
-    if (repoFilterKey && repoKey !== repoFilterKey) continue;
-    if (seenScopes.has(subScopeKey)) continue;
-    seenScopes.add(subScopeKey);
+    const parsedSubScope = parseScopeKey(resolveSubscriptionScopeKey(sub));
+    if (!parsedSubScope) continue;
+    if (scopeFilterKey && parsedSubScope.scopeKey !== scopeFilterKey) continue;
+    if (hostFilter && parsedSubScope.gitHost !== hostFilter) continue;
+    if (repoFilterKey && parsedSubScope.repo !== repoFilterKey) continue;
+    if (seenScopes.has(parsedSubScope.scopeKey)) continue;
+    seenScopes.add(parsedSubScope.scopeKey);
     out.push(sub);
   }
   return out;
+}
+
+export function findScopedRepoForAccount(repos, { repo = null, subObj = null } = {}) {
+  const list = Array.isArray(repos) ? repos : [];
+  if (repo && typeof repo === 'object') return repo;
+
+  let slugLower = '';
+  let hostFilter = '';
+  if (typeof repo === 'string' && repo.trim()) {
+    const key = repo.trim();
+    const parsedScope = parseScopeKey(key);
+    if (parsedScope) return list.find((r) => r && r.scopeKey === parsedScope.scopeKey) || null;
+    if (key.startsWith('repo:')) {
+      const idScope = parseScopeKey(key.slice(5));
+      return list.find((r) => r && (r.id === key || (idScope && r.scopeKey === idScope.scopeKey))) || null;
+    }
+    const remoteParsed = parseGitRemoteUrl(key);
+    if (remoteParsed) {
+      hostFilter = remoteParsed.gitHost;
+      slugLower = remoteParsed.repo.toLowerCase();
+    } else {
+      const byId = list.find((r) => r && r.id === key);
+      if (byId) return byId;
+      slugLower = normalizeRepoSlug(key).toLowerCase();
+    }
+    if (!slugLower) return null;
+  } else if (!repo && subObj) {
+    if (subObj.scopeKey !== undefined && subObj.scopeKey !== null && subObj.scopeKey !== '') {
+      const validSubScope = resolveSubscriptionScopeKey(subObj);
+      return validSubScope ? list.find((r) => r && r.scopeKey === validSubScope) || null : null;
+    }
+    if (!subObj.repo) return null;
+    const rawSubRepo = String(subObj.repo).trim();
+    const subRemote = parseGitRemoteUrl(rawSubRepo);
+    slugLower = (subRemote ? subRemote.repo : normalizeRepoSlug(rawSubRepo)).toLowerCase();
+    if (!slugLower) return null;
+    const explicitHost = subObj.gitHost ? normalizeScopeGitHost(subObj.gitHost, { allowEmpty: false }) : '';
+    if ((subObj.gitHost && !explicitHost) || (subRemote && explicitHost && subRemote.gitHost !== explicitHost)) {
+      return null;
+    }
+    hostFilter = explicitHost || subRemote?.gitHost || '';
+  } else {
+    return null;
+  }
+
+  if (subObj) {
+    const hasSubScope = subObj.scopeKey !== undefined && subObj.scopeKey !== null && subObj.scopeKey !== '';
+    const subScope = resolveSubscriptionScopeKey(subObj);
+    if (hasSubScope) {
+      const parsedSub = parseScopeKey(subScope);
+      if (!parsedSub || parsedSub.repo !== slugLower || (hostFilter && parsedSub.gitHost !== hostFilter)) {
+        return null;
+      }
+      return list.find((r) => r && r.scopeKey === parsedSub.scopeKey) || null;
+    }
+    if (!hostFilter && subObj.gitHost) {
+      const subHost = normalizeScopeGitHost(subObj.gitHost, { allowEmpty: false });
+      if (!subHost) return null;
+      hostFilter = subHost;
+    } else if (!hostFilter) {
+      hostFilter = parseGitRemoteUrl(String(subObj.repo || ''))?.gitHost || '';
+    }
+    if (subScope) {
+      const exact = list.find((r) => r && r.scopeKey === subScope);
+      if (exact && exact.repo.toLowerCase() === slugLower && (!hostFilter || exact.gitHost === hostFilter)) {
+        return exact;
+      }
+    }
+  }
+  return (
+    list.find(
+      (r) => r && r.repo.toLowerCase() === slugLower && (!hostFilter || r.gitHost === hostFilter)
+    ) || null
+  );
+}
+
+export function resolveRepoClearTarget(repos, { repo, id = '', scopeKey = '', gitHost = '' } = {}) {
+  const parsedScope = scopeKey ? assertValidScopeKey(scopeKey) : null;
+  const hostFlag = gitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  const slugLower = normalizeRepoSlug(repo).toLowerCase();
+  if (!slugLower) throw new Error(`Invalid repository slug "${repo}"`);
+  const remoteHost = parseGitRemoteUrl(repo)?.gitHost || '';
+  if (hostFlag && remoteHost && hostFlag !== remoteHost) {
+    throw new Error(`Conflicting --git-host "${hostFlag}" and remote URL host "${remoteHost}"`);
+  }
+  if (parsedScope && hostFlag && parsedScope.gitHost !== hostFlag) {
+    throw new Error(`--git-host "${hostFlag}" conflicts with --scope-key "${parsedScope.scopeKey}"`);
+  }
+  if (parsedScope && remoteHost && parsedScope.gitHost !== remoteHost) {
+    throw new Error(`Remote URL host "${remoteHost}" conflicts with --scope-key "${parsedScope.scopeKey}"`);
+  }
+  const hostFilter = hostFlag || remoteHost || '';
+  const matches = (Array.isArray(repos) ? repos : []).filter((r) => {
+    if (id && r.id !== id) return false;
+    if (parsedScope && r.scopeKey !== parsedScope.scopeKey) return false;
+    if (hostFilter && r.gitHost !== hostFilter) return false;
+    return r.repo.toLowerCase() === slugLower;
+  });
+  if (matches.length >= 2) {
+    throw new Error(`Ambiguous repository "${normalizeRepoSlug(repo) || repo}" matches ${matches.length} scopes; specify --scope-key or --id`);
+  }
+  if ((id || parsedScope) && matches.length === 0) {
+    throw new Error(`Repository scope not found for ${scopeKey || id}`);
+  }
+  return matches[0] || null;
 }
