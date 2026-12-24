@@ -153,17 +153,19 @@ test('AC-1 & AC-3 (server): single-repo reading, symlink/traversal rejection, 4-
   };
   const stateRuntime = makeFakeStateRuntime({ 'acme/alpha': repoADir, 'acme/beta': repoBDir });
 
-  // 1. Empty docs/flows state
+  // 1. Empty docs/flows state + real hostAdapter CLI command (never npx github-task-dispatch)
   const emptyRes = await handleGetBusinessFlows({
     db,
     cfg,
     args: { repo: 'acme/alpha' },
     extra: {},
     stateRuntime,
+    hostAdapter: { getCliCommand: () => 'node /custom/plugin/bin/dispatch.mjs' },
   });
   assert.equal(emptyRes.flowsDirExists, false);
   assert.equal(emptyRes.flows.length, 0);
-  assert.match(emptyRes.initCommand, /flow init/);
+  assert.equal(emptyRes.initCommand, 'node /custom/plugin/bin/dispatch.mjs flow init core-flow --repo acme/alpha');
+  assert.equal(emptyRes.initCommand.includes('npx github-task-dispatch'), false);
 
   // 2. Initialize git history in repoA (v1 -> v2) and add receipt + invalid json + symlink escape
   const gitA = initGitRepo(repoADir);
@@ -355,6 +357,43 @@ test('AC-1 & AC-3 (server): single-repo reading, symlink/traversal rejection, 4-
       }),
     /Cross-repository access denied/
   );
+
+  // Negative check: non-benign git failure (e.g. ENOENT / corrupt index) must surface gitError and NOT fabricate untrackedInHead
+  const failingExec = (_bin, gitArgs) => {
+    if (gitArgs[0] === 'rev-parse') {
+      const err = new Error('spawn git ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    throw new Error('unexpected');
+  };
+  const gitErrList = await handleGetBusinessFlows({
+    db,
+    cfg,
+    args: { repo: 'acme/alpha' },
+    extra: {},
+    stateRuntime,
+    execFileSyncFn: failingExec,
+  });
+  assert.match(gitErrList.gitError || '', /ENOENT/);
+  assert.equal(gitErrList.flows[0].gitError, gitErrList.gitError);
+  assert.equal(gitErrList.flows[0].workingDiff, null, 'must NOT fabricate untrackedInHead on git error');
+
+  const failingShowExec = (_bin, gitArgs) => {
+    if (gitArgs[0] === 'rev-parse') return `${headSha}\n`;
+    if (gitArgs[0] === 'show') throw new Error('fatal: index file corrupt');
+    throw new Error('unexpected');
+  };
+  const showErrList = await handleGetBusinessFlows({
+    db,
+    cfg,
+    args: { repo: 'acme/alpha' },
+    extra: {},
+    stateRuntime,
+    execFileSyncFn: failingShowExec,
+  });
+  assert.match(showErrList.gitError || '', /index file corrupt/);
+  assert.equal(showErrList.flows[0].workingDiff, null, 'must NOT fabricate untrackedInHead on git show failure');
 });
 
 test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full multi-state, filter, Mermaid, history, and shallow clone', async (t) => {
@@ -399,7 +438,7 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
           flows: [],
           invalidFlows: [],
           hasConflicts: false,
-          initCommand: 'npx github-task-dispatch flow init core-flow --repo acme/alpha',
+          initCommand: 'node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs flow init core-flow --repo acme/alpha',
         };
       }
       if (mode === 'invalid') {
@@ -419,10 +458,17 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
             },
           ],
           hasConflicts: false,
-          initCommand: 'npx github-task-dispatch flow init core-flow --repo acme/alpha',
+          initCommand: 'node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs flow init core-flow --repo acme/alpha',
         };
       }
-      const sample = makeSampleFlow();
+      const baseSample = makeSampleFlow();
+      const sample = {
+        ...baseSample,
+        edges: [
+          ...baseSample.edges,
+          { id: 'e_risk_override', from: 'risk_check', to: 'order_confirmed', condition: 'manual override' },
+        ],
+      };
       return {
         ok: true,
         repo: 'acme/alpha',
@@ -430,8 +476,9 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
         localPathMissing: false,
         flowsDirExists: true,
         currentCommitSha: 'abcdef1234567',
+        gitError: 'fatal: simulated git warning',
         hasConflicts: true,
-        initCommand: 'npx github-task-dispatch flow init core-flow --repo acme/alpha',
+        initCommand: 'node ~/.gemini/config/plugins/github-task-dispatch/bin/dispatch.mjs flow init core-flow --repo acme/alpha',
         invalidFlows: [
           {
             flowId: 'bad_flow',
@@ -518,11 +565,36 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
                 modified: [
                   {
                     id: 'risk_check',
-                    changedFields: ['rules'],
-                    before: sample.nodes[1],
-                    after: { ...sample.nodes[1], rules: ['Score < 85 passes'] },
+                    changedFields: ['label', 'actor', 'type', 'description', 'rules', 'scenarios'],
+                    before: { ...sample.nodes[1], description: 'Old risk check desc' },
+                    after: {
+                      ...sample.nodes[1],
+                      label: 'Fraud risk screening',
+                      actor: 'order-svc',
+                      type: 'action',
+                      description: 'New risk check desc',
+                      rules: ['Score < 85 passes'],
+                    },
                     ruleChanges: { added: ['Score < 85 passes'], removed: ['Score < 80 passes'] },
-                    scenarioChanges: { added: [], modified: [], removed: [] },
+                    scenarioChanges: {
+                      added: [
+                        {
+                          id: 'sc_risk_vip',
+                          title: 'VIP fast pass',
+                          given: 'VIP tier',
+                          when: 'Score checked',
+                          then: 'Auto approved',
+                        },
+                      ],
+                      modified: [
+                        {
+                          id: 'sc_risk_pass',
+                          before: sample.nodes[1].scenarios[0],
+                          after: { ...sample.nodes[1].scenarios[0], then: 'Proceeds immediately' },
+                        },
+                      ],
+                      removed: [sample.nodes[1].scenarios[1]],
+                    },
                   },
                 ],
                 removed: [],
@@ -559,11 +631,23 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
                 },
               },
               edges: {
+                e_risk_override: {
+                  change: 'add',
+                  conflict: false,
+                  sources: ['pr#22'],
+                  items: [{ sourceKey: 'pr#22', kind: 'pr', number: 22, title: 'Add fast path', change: 'add', note: 'new edge' }],
+                },
                 e_risk_wait: {
                   change: 'modify',
                   conflict: false,
                   sources: ['issue#21'],
                   items: [{ sourceKey: 'issue#21', kind: 'issue', number: 21, title: 'Raise threshold', change: 'modify', note: 'edge' }],
+                },
+                e_wait_done: {
+                  change: 'remove',
+                  conflict: false,
+                  sources: ['issue#24'],
+                  items: [{ sourceKey: 'issue#24', kind: 'issue', number: 24, title: 'Remove legacy edge', change: 'remove', note: 'drop' }],
                 },
               },
               virtualAddedNodes: [
@@ -572,7 +656,7 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
                   change: 'add',
                   conflict: false,
                   note: 'Notify customer via email',
-                  items: [{ sourceKey: 'pr#22', kind: 'pr', number: 22, title: 'Risk refactor', change: 'add', note: 'notify' }],
+                  items: [{ sourceKey: 'pr#22', kind: 'pr', number: 22, title: 'Long virtual node title that must wrap cleanly inside 360px mobile drawer without overflow', change: 'add', note: 'notify' }],
                 },
               ],
               relatedItems: [],
@@ -620,11 +704,28 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
                   modified: [
                     {
                       id: 'risk_check',
-                      changedFields: ['rules'],
-                      before: makeSampleFlow().nodes[1],
-                      after: makeSampleFlow().nodes[1],
+                      changedFields: ['label', 'actor', 'description', 'rules', 'scenarios'],
+                      before: { ...makeSampleFlow().nodes[1], description: 'Old desc' },
+                      after: {
+                        ...makeSampleFlow().nodes[1],
+                        label: 'Fraud risk v2',
+                        actor: 'order-svc',
+                        description: 'Updated desc',
+                      },
                       ruleChanges: { added: ['Score < 80 passes'], removed: ['Score < 70 passes'] },
-                      scenarioChanges: { added: [], modified: [], removed: [] },
+                      scenarioChanges: {
+                        added: [
+                          {
+                            id: 'sc_hist_add',
+                            title: 'Added hist scenario',
+                            given: 'Amount < 10',
+                            when: 'Checked',
+                            then: 'Pass fast',
+                          },
+                        ],
+                        modified: [],
+                        removed: [],
+                      },
                     },
                   ],
                   removed: [],
@@ -682,10 +783,15 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
   };
   await settleAsync();
 
-  // Verify empty state + copy flow init command
+  // Verify empty state + copy flow init command (wrapping & no fake npx)
   const emptyText = mounted.textOf();
   assert.match(emptyText, /暂无业务流程地图/);
   assert.match(emptyText, /flow init core-flow --repo acme\/alpha/);
+  assert.equal(emptyText.includes('npx github-task-dispatch'), false, 'must never show fake npx package');
+  const emptyPre = mounted.findAll((n) => n.tag === 'pre')[0];
+  assert.ok(emptyPre);
+  assert.match(String(emptyPre.props.className || ''), /whitespace-pre-wrap/);
+  assert.match(String(emptyPre.props.className || ''), /break-all/);
   const copyInitBtn = mounted.findAll(
     (n) => n.tag === 'button' && mounted.textOf(n).includes('复制 flow init 命令')
   )[0];
@@ -712,12 +818,15 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
   await settleAsync();
   const fullText = mounted.textOf();
   assert.match(fullText, /Checkout Flow/);
-  // Order assertion for steps
-  const idxSubmit = fullText.indexOf('Submit cart');
-  const idxRisk = fullText.indexOf('Fraud risk check');
-  const idxWait = fullText.indexOf('Wait for capture webhook');
-  const idxOutcome = fullText.indexOf('Order confirmed');
-  assert.ok(idxSubmit >= 0 && idxSubmit < idxRisk && idxRisk < idxWait && idxWait < idxOutcome);
+  // Order assertion for step cards
+  const stepTriggers = mounted
+    .findAll((n) => n.tag === 'button' && /^[1-4]/.test(mounted.textOf(n)))
+    .map((n) => mounted.textOf(n));
+  assert.equal(stepTriggers.length >= 4, true);
+  assert.ok(stepTriggers[0].includes('Submit cart'));
+  assert.ok(stepTriggers[1].includes('Fraud risk check'));
+  assert.ok(stepTriggers[2].includes('Wait for capture webhook'));
+  assert.ok(stepTriggers[3].includes('Order confirmed'));
   // 4 receipt states + 4 in-flight labels + actor + branch condition
   assert.match(fullText, /已验证/);
   assert.match(fullText, /验真失败/);
@@ -729,6 +838,33 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
   assert.match(fullText, /新增（规划中节点）/);
   assert.match(fullText, /条件: score < 80/);
   assert.match(fullText, /Before \/ After 路径差异/);
+  assert.match(fullText, /Git 状态读取异常/);
+  assert.match(fullText, /VIP fast pass/);
+  assert.match(fullText, /名称:/);
+  assert.match(fullText, /角色:/);
+  assert.match(fullText, /说明:/);
+
+  // Verify semantic 4-color edge chip classes (add=emerald-dashed, modify=amber, remove=red-dashed)
+  const edgeAddChip = mounted.findAll(
+    (n) => n.tag === 'span' && mounted.textOf(n).includes('manual override') && mounted.textOf(n).includes('新增')
+  )[0];
+  assert.ok(edgeAddChip && String(edgeAddChip.props.className || '').includes('border-emerald-500/60'));
+  const edgeModifyChip = mounted.findAll(
+    (n) => n.tag === 'span' && mounted.textOf(n).includes('score < 80') && mounted.textOf(n).includes('修改')
+  )[0];
+  assert.ok(edgeModifyChip && String(edgeModifyChip.props.className || '').includes('border-amber-500/55'));
+  const edgeRemoveChip = mounted.findAll(
+    (n) => n.tag === 'span' && mounted.textOf(n).includes('captured') && mounted.textOf(n).includes('下线')
+  )[0];
+  assert.ok(edgeRemoveChip && String(edgeRemoveChip.props.className || '').includes('border-red-500/60'));
+
+  // Verify virtualAddedNodes button has wrapping classes for 360px narrow screen
+  const virtualBtn = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('Long virtual node title')
+  )[0];
+  assert.ok(virtualBtn);
+  assert.match(String(virtualBtn.props.className || ''), /whitespace-normal/);
+  assert.match(String(virtualBtn.props.className || ''), /max-w-full/);
 
   // Filter toggle: 只看在途/差异 hides Submit cart (unaffected) and keeps Fraud risk check (conflict)
   const filterSwitch = mounted.findAll(
@@ -761,6 +897,9 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
   assert.match(expandedText, /当：/);
   assert.match(expandedText, /那么：/);
   assert.match(expandedText, /Expected block/);
+  assert.match(expandedText, /工作区 Before \/ After 差异/);
+  assert.match(expandedText, /Fraud risk screening/);
+  assert.match(expandedText, /VIP fast pass/);
   const issue21Btn = mounted.findAll(
     (n) => n.tag === 'button' && mounted.textOf(n).includes('Issue #21')
   )[0];
@@ -798,6 +937,8 @@ test('AC-2, AC-3, AC-4 (UI): BusinessFlowSheet renders empty, invalid, full mult
   const idxOld = histText.indexOf('0000000');
   assert.ok(idxNew >= 0 && idxNew < idxOld, 'history must be reverse-chronological');
   assert.match(histText, /\+ 规则: Score < 80 passes/);
+  assert.match(histText, /Added hist scenario/);
+  assert.match(histText, /Updated desc/);
   const pr14Btn = mounted.findAll(
     (n) => n.tag === 'button' && mounted.textOf(n).includes('PR #14')
   )[0];
@@ -864,9 +1005,12 @@ test('AC-4 & AC-5 (UI): AppHeader trigger, dark-mode/narrow-360px classes, 5 MCP
 
   const sheetSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/ui/components/BusinessFlowSheet.tsx'), 'utf8');
   const cardSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/ui/components/BusinessFlowStepCard.tsx'), 'utf8');
+  const serverSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'src/server/actions/business-flows.mjs'), 'utf8');
   assert.match(sheetSrc, /\[overflow-wrap:anywhere\]/);
   assert.match(cardSrc, /\[overflow-wrap:anywhere\]/);
   assert.match(cardSrc, /dark:bg-/);
+  assert.equal(sheetSrc.includes('npx github-task-dispatch'), false, 'BusinessFlowSheet must not hardcode fake npx package');
+  assert.equal(serverSrc.includes('npx github-task-dispatch'), false, 'business-flows.mjs must not hardcode fake npx package');
 
   const distHtml = fs.readFileSync(path.join(PROJECT_ROOT, 'dist/app.html'), 'utf8');
   assert.equal(distHtml.includes('\u00b7'), false);
@@ -874,4 +1018,178 @@ test('AC-4 & AC-5 (UI): AppHeader trigger, dark-mode/narrow-360px classes, 5 MCP
   assert.match(distHtml, /ui_get_business_flows/);
   assert.match(distHtml, /ui_get_business_flow_detail/);
   assert.match(distHtml, /\\u4e1a\\u52a1\\u5730\\u56fe/i);
+});
+
+test('AC-1 (UI): switching repo discards in-flight detail response to prevent cross-repo cache contamination', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-bf-race-' });
+  const ui = await harness.loadBundle({
+    exports: [
+      `export { ToastProvider } from '@/components/ui/toaster';`,
+      `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      `export { BusinessFlowSheet } from '@/components/BusinessFlowSheet';`,
+    ],
+  });
+
+  let resolveAlphaDetail;
+  const alphaDetailPromise = new Promise((resolve) => {
+    resolveAlphaDetail = resolve;
+  });
+
+  const makeListPayload = (repo) => ({
+    ok: true,
+    repo,
+    localPath: `/tmp/${repo}`,
+    localPathMissing: false,
+    flowsDirExists: true,
+    currentCommitSha: 'abcdef1234567',
+    hasConflicts: false,
+    initCommand: `node bin/dispatch.mjs flow init core-flow --repo ${repo}`,
+    invalidFlows: [],
+    flows: [
+      {
+        flow: makeSampleFlow(),
+        receiptPath: '',
+        receiptError: '',
+        receiptEvaluation: {
+          flowId: 'checkout',
+          status: 'unverified',
+          isStale: false,
+          hasFailed: false,
+          currentCommitSha: 'abcdef1234567',
+          receiptCommitSha: null,
+          counts: { verified: 0, failed: 0, stale: 0, unverified: 4, totalNodes: 4 },
+          nodes: {},
+          nodeList: [],
+        },
+        workingDiff: null,
+        inFlight: {
+          hasInFlight: false,
+          hasConflicts: false,
+          counts: { add: 0, modify: 0, remove: 0, conflict: 0 },
+          nodes: {},
+          edges: {},
+          virtualAddedNodes: [],
+          relatedItems: [],
+        },
+        mermaid: 'flowchart TD\n  submit_cart["Submit cart"]',
+      },
+    ],
+  });
+
+  const callUiTool = async (name, args) => {
+    if (name === 'ui_get_business_flows') {
+      return makeListPayload(args.repo);
+    }
+    if (name === 'ui_get_business_flow_detail') {
+      if (args.repo === 'acme/alpha') {
+        return alphaDetailPromise;
+      }
+      return {
+        ok: true,
+        repo: 'acme/beta',
+        flowId: args.flowId,
+        currentCommitSha: 'bbbbbbb',
+        detail: null,
+        validationErrors: [],
+        history: {
+          ok: true,
+          flowId: args.flowId,
+          filePath: 'docs/flows/checkout.json',
+          existsOnDisk: true,
+          isShallow: false,
+          totalEntries: 1,
+          truncatedByLimit: false,
+          entries: [
+            {
+              commitSha: 'bbbbbbb1111111',
+              shortSha: 'bbbbbbb',
+              committedAt: '2026-12-24T06:00:00Z',
+              author: 'Beta Author',
+              authorEmail: 'beta@example.com',
+              subject: 'BETA_ONLY_COMMIT (#88)',
+              prs: [88],
+              issues: [],
+              filePath: 'docs/flows/checkout.json',
+              diff: null,
+            },
+          ],
+        },
+      };
+    }
+    throw new Error(`Unexpected tool ${name}`);
+  };
+
+  const mounted = await harness.mount(
+    (props) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(
+          ui.TooltipProvider,
+          null,
+          ui.createElement(ui.BusinessFlowSheet, {
+            open: true,
+            onOpenChange: () => {},
+            repo: props.repo,
+            callUiTool,
+          })
+        )
+      ),
+    { repo: 'acme/alpha' },
+    { ui }
+  );
+  const settleAsync = async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    mounted.settle();
+  };
+  await settleAsync();
+
+  // Switch to history tab on alpha -> detail request for alpha is now pending
+  const historyTabBtn = mounted.findAll(
+    (n) => n.tag === 'button' && n.props['data-value'] === 'history'
+  )[0];
+  mounted.clickElement(historyTabBtn);
+  await settleAsync();
+
+  // Switch repo to beta while alpha detail is still in-flight
+  mounted.update({ repo: 'acme/beta' });
+  await settleAsync();
+
+  // Resolve delayed alpha detail AFTER repo already switched to beta
+  resolveAlphaDetail({
+    ok: true,
+    repo: 'acme/alpha',
+    flowId: 'checkout',
+    currentCommitSha: 'aaaaaaa',
+    detail: null,
+    validationErrors: [],
+    history: {
+      ok: true,
+      flowId: 'checkout',
+      filePath: 'docs/flows/checkout.json',
+      existsOnDisk: true,
+      isShallow: false,
+      totalEntries: 1,
+      truncatedByLimit: false,
+      entries: [
+        {
+          commitSha: 'aaaaaaa9999999',
+          shortSha: 'aaaaaaa',
+          committedAt: '2026-12-24T05:00:00Z',
+          author: 'Alpha Author',
+          authorEmail: 'alpha@example.com',
+          subject: 'ALPHA_LEAKED_COMMIT (#77)',
+          prs: [77],
+          issues: [],
+          filePath: 'docs/flows/checkout.json',
+          diff: null,
+        },
+      ],
+    },
+  });
+  await settleAsync();
+
+  const betaText = mounted.textOf();
+  assert.match(betaText, /BETA_ONLY_COMMIT/);
+  assert.equal(betaText.includes('ALPHA_LEAKED_COMMIT'), false, 'stale alpha detail must never contaminate beta');
 });

@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  AlertCircle,
   ArrowRight,
   CheckCircle2,
   ChevronDown,
@@ -12,6 +13,7 @@ import type {
   BusinessFlowActor,
   BusinessFlowDiff,
   BusinessFlowEdge,
+  BusinessFlowHistoryEntry,
   BusinessFlowImpactChange,
   BusinessFlowImpactItemRef,
   BusinessFlowNode,
@@ -21,6 +23,7 @@ import type {
   BusinessFlowViewItem,
 } from '@/types';
 import { cn } from '@/lib/utils';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -38,27 +41,36 @@ export const RECEIPT_BADGE_META: Record<
 
 export const IMPACT_META: Record<
   BusinessFlowImpactChange,
-  { label: string; variant: 'success' | 'warning' | 'destructive'; cardClass: string }
+  {
+    label: string;
+    variant: 'success' | 'warning' | 'destructive';
+    cardClass: string;
+    chipClass: string;
+  }
 > = {
   add: {
     label: '新增',
     variant: 'success',
     cardClass: 'border-dashed border-emerald-500/70 bg-emerald-500/[0.04] dark:bg-emerald-500/10',
+    chipClass: 'border-dashed border-emerald-500/60 bg-emerald-500/10 text-foreground dark:bg-emerald-500/15',
   },
   modify: {
     label: '修改',
     variant: 'warning',
     cardClass: 'border-amber-500/70 bg-amber-500/[0.04] dark:bg-amber-500/10',
+    chipClass: 'border-amber-500/55 bg-amber-500/10 text-foreground dark:bg-amber-500/15',
   },
   remove: {
     label: '下线',
     variant: 'destructive',
     cardClass: 'border-dashed border-red-500/70 bg-red-500/[0.04] dark:bg-red-500/10',
+    chipClass: 'border-dashed border-red-500/60 bg-red-500/10 text-foreground dark:bg-red-500/15',
   },
   conflict: {
     label: '冲突',
     variant: 'destructive',
     cardClass: 'border-red-600/80 bg-red-500/10 ring-1 ring-red-500/35 dark:bg-red-500/15',
+    chipClass: 'border-red-600/70 bg-red-500/15 text-foreground ring-1 ring-red-500/30 dark:bg-red-500/20',
   },
 };
 
@@ -121,6 +133,81 @@ export function getWorkingEdgeChange(
   return null;
 }
 
+const NODE_DIFF_FIELD_LABELS: Array<{ key: 'label' | 'actor' | 'type' | 'description'; title: string }> = [
+  { key: 'label', title: '名称' },
+  { key: 'actor', title: '角色' },
+  { key: 'type', title: '类型' },
+  { key: 'description', title: '说明' },
+];
+
+const SCENARIO_DIFF_FIELDS: Array<{ key: 'title' | 'given' | 'when' | 'then'; title: string }> = [
+  { key: 'title', title: '标题' },
+  { key: 'given', title: '假如' },
+  { key: 'when', title: '当' },
+  { key: 'then', title: '那么' },
+];
+
+function ModifiedNodeDiffDetails({ item }: { item: BusinessFlowDiff['nodes']['modified'][number] }) {
+  const scChanges = item.scenarioChanges;
+  return (
+    <>
+      {NODE_DIFF_FIELD_LABELS.map(({ key, title }) => {
+        const beforeVal = String(item.before?.[key] ?? '');
+        const afterVal = String(item.after?.[key] ?? '');
+        if (beforeVal === afterVal) return null;
+        return (
+          <div key={key} className="text-[10px] [overflow-wrap:anywhere]">
+            <span className="font-medium">{title}: </span>
+            <span className="line-through text-destructive">{beforeVal || '(空)'}</span>
+            <span className="mx-1 text-muted-foreground">-&gt;</span>
+            <span className="font-medium text-emerald-700 dark:text-emerald-300">
+              {afterVal || '(空)'}
+            </span>
+          </div>
+        );
+      })}
+      {item.ruleChanges.added.map((r, i) => (
+        <div key={`ra-${i}`} className="text-[10px] text-emerald-700 dark:text-emerald-300">
+          + 规则: {r}
+        </div>
+      ))}
+      {item.ruleChanges.removed.map((r, i) => (
+        <div key={`rr-${i}`} className="text-[10px] text-destructive">
+          - 规则: {r}
+        </div>
+      ))}
+      {(scChanges?.added || []).map((sc) => (
+        <div key={`sa-${sc.id}`} className="text-[10px] text-emerald-700 dark:text-emerald-300 [overflow-wrap:anywhere]">
+          + 例子: {sc.title} ({sc.id}) | 假如: {sc.given} | 当: {sc.when} | 那么: {sc.then}
+        </div>
+      ))}
+      {(scChanges?.removed || []).map((sc) => (
+        <div key={`sr-${sc.id}`} className="text-[10px] text-destructive [overflow-wrap:anywhere]">
+          - 例子: {sc.title} ({sc.id})
+        </div>
+      ))}
+      {(scChanges?.modified || []).map((scMod) => (
+        <div key={`sm-${scMod.id}`} className="space-y-0.5 text-[10px] [overflow-wrap:anywhere]">
+          <div className="font-medium">~ 例子: {scMod.id}</div>
+          {SCENARIO_DIFF_FIELDS.map(({ key, title }) => {
+            const b = String(scMod.before?.[key] ?? '');
+            const a = String(scMod.after?.[key] ?? '');
+            if (b === a) return null;
+            return (
+              <div key={key} className="pl-2">
+                <span>{title}: </span>
+                <span className="line-through text-destructive">{b || '(空)'}</span>
+                <span className="mx-1 text-muted-foreground">-&gt;</span>
+                <span className="font-medium text-emerald-700 dark:text-emerald-300">{a || '(空)'}</span>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </>
+  );
+}
+
 export function DiffLinesBlock({ diff }: { diff: BusinessFlowDiff }) {
   if (!diff.hasChanges) {
     return <p className="text-[11px] text-muted-foreground">无结构变更</p>;
@@ -164,21 +251,7 @@ export function DiffLinesBlock({ diff }: { diff: BusinessFlowDiff }) {
           <div>
             ~ 节点 <span className="font-mono">{n.id}</span> ({n.changedFields.join(', ')})
           </div>
-          {n.before.label !== n.after.label && (
-            <div className="text-[10px]">
-              Before: {n.before.label} -&gt; After: {n.after.label}
-            </div>
-          )}
-          {n.ruleChanges.added.map((r, i) => (
-            <div key={`ra-${i}`} className="text-[10px] text-emerald-700 dark:text-emerald-300">
-              + 规则: {r}
-            </div>
-          ))}
-          {n.ruleChanges.removed.map((r, i) => (
-            <div key={`rr-${i}`} className="text-[10px] text-destructive">
-              - 规则: {r}
-            </div>
-          ))}
+          <ModifiedNodeDiffDetails item={n} />
         </div>
       ))}
       {diff.edges.added.map((e) => (
@@ -322,9 +395,7 @@ export function FlowStepCard({
                         key={edge.id}
                         className={cn(
                           'inline-flex max-w-full flex-wrap items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]',
-                          edgeMeta
-                            ? 'border-amber-500/45 bg-amber-500/10 text-foreground'
-                            : 'border-border/80 bg-muted/60 text-muted-foreground'
+                          edgeMeta ? edgeMeta.chipClass : 'border-border/80 bg-muted/60 text-muted-foreground'
                         )}
                       >
                         <ArrowRight className="h-2.5 w-2.5 shrink-0" />
@@ -437,10 +508,10 @@ export function FlowStepCard({
                       className="h-auto max-w-full whitespace-normal py-1 text-left"
                       onClick={() => onOpenTask?.(repo, item.number)}
                     >
-                      <span className="font-mono font-semibold">
+                      <span className="shrink-0 font-mono font-semibold">
                         {item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`}
                       </span>
-                      <span className="truncate">{item.title}</span>
+                      <span className="min-w-0 [overflow-wrap:anywhere]">{item.title}</span>
                       {item.note && <span className="text-muted-foreground">({item.note})</span>}
                     </Button>
                   ))}
@@ -451,24 +522,94 @@ export function FlowStepCard({
             {workingModifiedNode && (
               <div className="space-y-1">
                 <div className="font-medium text-foreground">工作区 Before / After 差异</div>
-                <div className="rounded border border-amber-500/35 bg-amber-500/10 p-2 text-[10px] [overflow-wrap:anywhere]">
+                <div className="space-y-1 rounded border border-amber-500/35 bg-amber-500/10 p-2 text-[10px] [overflow-wrap:anywhere]">
                   <div>变更字段: {workingModifiedNode.changedFields.join(', ')}</div>
-                  {workingModifiedNode.ruleChanges.added.map((r, idx) => (
-                    <div key={`wa-${idx}`} className="text-emerald-700 dark:text-emerald-300">
-                      + 规则: {r}
-                    </div>
-                  ))}
-                  {workingModifiedNode.ruleChanges.removed.map((r, idx) => (
-                    <div key={`wr-${idx}`} className="text-destructive">
-                      - 规则: {r}
-                    </div>
-                  ))}
+                  <ModifiedNodeDiffDetails item={workingModifiedNode} />
                 </div>
               </div>
             )}
           </div>
         </CollapsibleContent>
       </Collapsible>
+    </Card>
+  );
+}
+
+function formatCommitTime(iso: string): string {
+  if (!iso) return '未知时间';
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function BusinessFlowHistoryCard({
+  entry,
+  repo,
+  onOpenTask,
+}: {
+  entry: BusinessFlowHistoryEntry;
+  repo: string;
+  onOpenTask?: (repo: string, number: number) => void;
+}) {
+  const sha = entry.shortSha || entry.commitSha.slice(0, 7);
+  return (
+    <Card className="space-y-2 p-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="outline" className="font-mono text-[10px]">
+            {sha}
+          </Badge>
+          <span className="text-muted-foreground tabular-nums">{formatCommitTime(entry.committedAt)}</span>
+          {entry.author && <span className="text-muted-foreground">{entry.author}</span>}
+        </div>
+        {entry.diff && (
+          <Badge variant="secondary" className="font-mono text-[10px]">
+            {entry.diff.summary}
+          </Badge>
+        )}
+      </div>
+
+      <div className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">{entry.subject}</div>
+
+      {(entry.prs.length > 0 || entry.issues.length > 0) && (
+        <div className="flex flex-wrap gap-1.5">
+          {entry.prs.map((prNum) => (
+            <Button
+              key={`pr-${prNum}`}
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => onOpenTask?.(repo, prNum)}
+            >
+              PR #{prNum}
+            </Button>
+          ))}
+          {entry.issues.map((issueNum) => (
+            <Button
+              key={`issue-${issueNum}`}
+              type="button"
+              size="xs"
+              variant="outline"
+              onClick={() => onOpenTask?.(repo, issueNum)}
+            >
+              Issue #{issueNum}
+            </Button>
+          ))}
+        </div>
+      )}
+
+      {entry.parseError && (
+        <Alert variant="destructive">
+          <AlertCircle />
+          <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+            {entry.parseError}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {entry.diff && <DiffLinesBlock diff={entry.diff} />}
     </Card>
   );
 }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { loadConfig, normalizeRepoSlug } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { resolveActiveHostAdapter } from '../../shared/hosts/index.mjs';
 import { getConversationRepoBinding } from '../../shared/operations/session.mjs';
 import { getGitResolution } from '../../shared/paths.mjs';
 import {
@@ -34,8 +35,10 @@ export function assertSafeFlowId(rawFlowId) {
   return clean;
 }
 
-function formatInitCommand(repoSlug) {
-  return `npx github-task-dispatch flow init core-flow --repo ${repoSlug}`;
+function formatInitCommand(repoSlug, hostAdapter) {
+  const adapter = hostAdapter || resolveActiveHostAdapter(process.env);
+  const cliCmd = String(adapter.getCliCommand({ env: process.env }) || '').trim();
+  return `${cliCmd} flow init core-flow --repo ${repoSlug}`;
 }
 
 function isWithinDir(baseRealDir, targetRealPath) {
@@ -89,17 +92,20 @@ function resolveSafeFileInsideFlowsDir(realFlowsDir, ...segments) {
 
 function readGitHeadSha(repoRoot, gitBin, execFileSyncFn = execFileSync) {
   try {
-    return execFileSyncFn(gitBin, ['rev-parse', 'HEAD'], GIT_EXEC_OPTS(repoRoot)).trim();
+    return {
+      sha: execFileSyncFn(gitBin, ['rev-parse', 'HEAD'], GIT_EXEC_OPTS(repoRoot)).trim(),
+      gitError: '',
+    };
   } catch (err) {
-    const msg = String(err?.stderr || err?.message || '');
+    const msg = String(err?.stderr || err?.message || '').trim();
     if (
       /not a git repository|does not have any commits yet|ambiguous argument 'HEAD'|unknown revision|bad revision|needed a single revision/i.test(
         msg
       )
     ) {
-      return '';
+      return { sha: '', gitError: '' };
     }
-    return '';
+    return { sha: '', gitError: msg || 'git rev-parse HEAD failed' };
   }
 }
 
@@ -111,17 +117,22 @@ function readFlowAtHead(repoRoot, flowId, gitBin, execFileSyncFn = execFileSync)
       GIT_EXEC_OPTS(repoRoot)
     );
     const parsed = validateBusinessFlow(raw, { expectedFlowId: flowId });
-    return { existsAtHead: true, valid: parsed.ok, flow: parsed.ok ? parsed.flow : null };
+    return { existsAtHead: true, valid: parsed.ok, flow: parsed.ok ? parsed.flow : null, gitError: '' };
   } catch (err) {
-    const msg = String(err?.stderr || err?.message || '');
+    const msg = String(err?.stderr || err?.message || '').trim();
     if (
       /does not exist in|exists on disk, but not in|path .* does not exist|invalid object name|not a git repository|unknown revision|bad revision|ambiguous argument 'HEAD'/i.test(
         msg
       )
     ) {
-      return { existsAtHead: false, valid: false, flow: null };
+      return { existsAtHead: false, valid: false, flow: null, gitError: '' };
     }
-    return { existsAtHead: false, valid: false, flow: null };
+    return {
+      existsAtHead: false,
+      valid: false,
+      flow: null,
+      gitError: msg || `git show HEAD:docs/flows/${flowId}.json failed`,
+    };
   }
 }
 
@@ -297,6 +308,7 @@ function buildFlowViewPayload({
   realFlowsDir,
   repoRoot,
   currentCommitSha,
+  headGitError = '',
   conflictReport,
   itemMetaByKey,
   gitBin,
@@ -306,14 +318,17 @@ function buildFlowViewPayload({
   const receiptEvaluation = evaluateFlowReceipts(flow, receipt, { currentCommitSha });
   const headState = currentCommitSha
     ? readFlowAtHead(repoRoot, flow.id, gitBin, execFileSyncFn)
-    : { existsAtHead: false, valid: false, flow: null };
-  const workingDiff = headState.existsAtHead
-    ? headState.valid
-      ? diffBusinessFlow(headState.flow, flow)
-      : null
-    : currentCommitSha
-      ? { ...diffBusinessFlow(null, flow), untrackedInHead: true }
-      : null;
+    : { existsAtHead: false, valid: false, flow: null, gitError: '' };
+  const flowGitError = headGitError || headState.gitError || '';
+  const workingDiff = flowGitError
+    ? null
+    : headState.existsAtHead
+      ? headState.valid
+        ? diffBusinessFlow(headState.flow, flow)
+        : null
+      : currentCommitSha
+        ? { ...diffBusinessFlow(null, flow), untrackedInHead: true }
+        : null;
 
   const inFlight = buildFlowInFlightSummary(flow, conflictReport, itemMetaByKey, workingDiff);
   const mermaid = renderBusinessFlowMermaid(flow, {
@@ -326,6 +341,7 @@ function buildFlowViewPayload({
     flow,
     receiptPath,
     receiptError,
+    ...(flowGitError ? { gitError: flowGitError } : {}),
     receiptEvaluation,
     workingDiff,
     inFlight,
@@ -355,16 +371,20 @@ function resolveScopedRepoForFlowAction(db, cfg, rawRepo, extra, stateRuntime) {
 }
 
 export async function handleGetBusinessFlows(
-  { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync }
+  { db, cfg, args, extra, stateRuntime, hostAdapter, execFileSyncFn = execFileSync }
 ) {
   const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
-  const initCommand = formatInitCommand(repoSlug);
+  const initCommand = formatInitCommand(repoSlug, hostAdapter);
   const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, repoSlug, { extra });
   const ctx = resolveSafeFlowsContext(localPath);
   const { report: conflictReport, itemMetaByKey, parseErrors } = collectRepoOpenFlowImpacts(
     db,
     repoSlug
   );
+  const gitBin = getGitResolution().bin;
+  const headInfo = ctx.available
+    ? readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn)
+    : { sha: '', gitError: '' };
 
   if (!ctx.available || !ctx.flowsDirExists) {
     return {
@@ -373,7 +393,8 @@ export async function handleGetBusinessFlows(
       localPath: ctx.repoRoot || '',
       localPathMissing: !ctx.available,
       flowsDirExists: false,
-      currentCommitSha: ctx.available ? readGitHeadSha(ctx.repoRoot, getGitResolution().bin, execFileSyncFn) || null : null,
+      currentCommitSha: headInfo.sha || null,
+      ...(headInfo.gitError ? { gitError: headInfo.gitError } : {}),
       flows: [],
       invalidFlows: [],
       impactParseErrors: parseErrors,
@@ -382,8 +403,7 @@ export async function handleGetBusinessFlows(
     };
   }
 
-  const gitBin = getGitResolution().bin;
-  const currentCommitSha = readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn);
+  const currentCommitSha = headInfo.sha;
   const entries = fs
     .readdirSync(ctx.flowsDir, { withFileTypes: true })
     .filter((e) => e.name.endsWith('.json') && !e.name.endsWith('.receipt.json'))
@@ -464,6 +484,7 @@ export async function handleGetBusinessFlows(
         realFlowsDir: ctx.flowsDir,
         repoRoot: ctx.repoRoot,
         currentCommitSha,
+        headGitError: headInfo.gitError,
         conflictReport,
         itemMetaByKey,
         gitBin,
@@ -472,6 +493,8 @@ export async function handleGetBusinessFlows(
     );
   }
 
+  const topGitError = headInfo.gitError || flows.find((f) => f.gitError)?.gitError || '';
+
   return {
     ok: true,
     repo: repoSlug,
@@ -479,6 +502,7 @@ export async function handleGetBusinessFlows(
     localPathMissing: false,
     flowsDirExists: true,
     currentCommitSha: currentCommitSha || null,
+    ...(topGitError ? { gitError: topGitError } : {}),
     flows,
     invalidFlows,
     impactParseErrors: parseErrors,
@@ -501,7 +525,8 @@ export async function handleGetBusinessFlowDetail(
   }
 
   const gitBin = getGitResolution().bin;
-  const currentCommitSha = readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn);
+  const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, execFileSyncFn);
+  const currentCommitSha = headInfo.sha;
   const { report: conflictReport, itemMetaByKey } = collectRepoOpenFlowImpacts(db, repoSlug);
 
   let detail = null;
@@ -520,6 +545,7 @@ export async function handleGetBusinessFlowDetail(
           realFlowsDir: ctx.flowsDir,
           repoRoot: ctx.repoRoot,
           currentCommitSha,
+          headGitError: headInfo.gitError,
           conflictReport,
           itemMetaByKey,
           gitBin,
@@ -570,11 +596,14 @@ export async function handleGetBusinessFlowDetail(
     };
   });
 
+  const detailGitError = headInfo.gitError || detail?.gitError || '';
+
   return {
     ok: true,
     repo: repoSlug,
     flowId,
     currentCommitSha: currentCommitSha || null,
+    ...(detailGitError ? { gitError: detailGitError } : {}),
     detail,
     validationErrors,
     history: {
@@ -584,7 +613,7 @@ export async function handleGetBusinessFlowDetail(
   };
 }
 
-export function registerBusinessFlowActions(registerUiAction, { stateRuntime }) {
+export function registerBusinessFlowActions(registerUiAction, { hostAdapter, stateRuntime }) {
   registerUiAction(
     'ui_get_business_flows',
     {
@@ -599,7 +628,7 @@ export function registerBusinessFlowActions(registerUiAction, { stateRuntime }) 
       const db = getSharedDb();
       const cfg = loadConfig();
       return jsonToolResponse(
-        await handleGetBusinessFlows({ db, cfg, args, extra, stateRuntime })
+        await handleGetBusinessFlows({ db, cfg, args, extra, stateRuntime, hostAdapter })
       );
     }
   );

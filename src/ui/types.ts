@@ -920,7 +920,7 @@ export interface BusinessFlowDiff {
   summary: string;
 }
 export interface BusinessFlowViewItem {
-  flow: BusinessFlowSpec; receiptPath: string; receiptError: string;
+  flow: BusinessFlowSpec; receiptPath: string; receiptError: string; gitError?: string;
   receiptEvaluation: BusinessFlowReceiptEvaluation; workingDiff: BusinessFlowDiff | null;
   inFlight: BusinessFlowInFlightSummary; mermaid: string;
 }
@@ -929,7 +929,7 @@ export interface BusinessFlowValidationFailure {
 }
 export interface BusinessFlowsListResponse {
   ok: boolean; repo: string; localPath: string; localPathMissing: boolean; flowsDirExists: boolean;
-  currentCommitSha: string | null; flows: BusinessFlowViewItem[]; invalidFlows: BusinessFlowValidationFailure[];
+  currentCommitSha: string | null; gitError?: string; flows: BusinessFlowViewItem[]; invalidFlows: BusinessFlowValidationFailure[];
   impactParseErrors?: Array<{ key: string; number: number; kind: string; message: string }>;
   hasConflicts: boolean; initCommand: string;
 }
@@ -945,7 +945,7 @@ export interface BusinessFlowHistoryPayload {
   entries: BusinessFlowHistoryEntry[];
 }
 export interface BusinessFlowDetailResponse {
-  ok: boolean; repo: string; flowId: string; currentCommitSha: string | null;
+  ok: boolean; repo: string; flowId: string; currentCommitSha: string | null; gitError?: string;
   detail: BusinessFlowViewItem | null;
   validationErrors: Array<{ code: string; path: string; message: string }>;
   history: BusinessFlowHistoryPayload;

@@ -22,6 +22,7 @@ import type {
 } from '@/types';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 import {
+  BusinessFlowHistoryCard,
   DiffLinesBlock,
   FlowStepCard,
   IMPACT_META,
@@ -66,15 +67,6 @@ export interface BusinessFlowSheetProps {
   onOpenTask?: (repo: string, number: number) => void;
 }
 
-function formatCommitTime(iso: string): string {
-  if (!iso) return '未知时间';
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 export function BusinessFlowSheet({
   open,
   onOpenChange,
@@ -99,15 +91,25 @@ export function BusinessFlowSheet({
 
   const listReqRef = React.useRef(0);
   const detailReqRef = React.useRef(0);
+  const repoRef = React.useRef(repo);
+  const prevRepoRef = React.useRef(repo);
+  repoRef.current = repo;
 
   const loadFlows = React.useCallback(async () => {
-    if (!repo) return;
+    const targetRepo = repo;
+    if (!targetRepo) return;
     const reqId = ++listReqRef.current;
+    detailReqRef.current += 1;
     setLoading(true);
+    setDetailLoading(false);
     setLoadError('');
+    setDetailError('');
     try {
-      const res = (await callUiTool('ui_get_business_flows', { repo })) as BusinessFlowsListResponse;
-      if (reqId !== listReqRef.current) return;
+      const res = (await callUiTool('ui_get_business_flows', {
+        repo: targetRepo,
+      })) as BusinessFlowsListResponse;
+      if (reqId !== listReqRef.current || targetRepo !== repoRef.current) return;
+      if (res?.repo && res.repo !== targetRepo) return;
       setListData(res);
       setDetailMap({});
       setSelectedFlowId((prev) => {
@@ -115,44 +117,51 @@ export function BusinessFlowSheet({
         return res.flows?.[0]?.flow.id || '';
       });
     } catch (err: any) {
-      if (reqId !== listReqRef.current) return;
+      if (reqId !== listReqRef.current || targetRepo !== repoRef.current) return;
       setLoadError(err?.message || '读取业务地图失败');
     } finally {
-      if (reqId === listReqRef.current) setLoading(false);
+      if (reqId === listReqRef.current && targetRepo === repoRef.current) setLoading(false);
     }
   }, [repo, callUiTool]);
 
   const loadFlowDetail = React.useCallback(
     async (flowId: string, force = false) => {
-      if (!repo || !flowId) return;
-      if (!force && detailMap[flowId]) return;
+      const targetRepo = repo;
+      if (!targetRepo || !flowId) return;
+      const cacheKey = `${targetRepo}::${flowId}`;
+      if (!force && detailMap[cacheKey]) return;
       const reqId = ++detailReqRef.current;
       setDetailLoading(true);
       setDetailError('');
       try {
         const res = (await callUiTool('ui_get_business_flow_detail', {
-          repo,
+          repo: targetRepo,
           flowId,
           limit: 50,
         })) as BusinessFlowDetailResponse;
-        if (reqId !== detailReqRef.current) return;
-        setDetailMap((prev) => ({ ...prev, [flowId]: res }));
+        if (reqId !== detailReqRef.current || targetRepo !== repoRef.current) return;
+        if (res?.repo && res.repo !== targetRepo) return;
+        setDetailMap((prev) => ({ ...prev, [cacheKey]: res }));
       } catch (err: any) {
-        if (reqId !== detailReqRef.current) return;
+        if (reqId !== detailReqRef.current || targetRepo !== repoRef.current) return;
         setDetailError(err?.message || '加载变更历史失败');
       } finally {
-        if (reqId === detailReqRef.current) setDetailLoading(false);
+        if (reqId === detailReqRef.current && targetRepo === repoRef.current) {
+          setDetailLoading(false);
+        }
       }
     },
     [repo, callUiTool, detailMap]
   );
 
   React.useEffect(() => {
-    if (!open || !repo) return;
-    void loadFlows();
-  }, [open, repo, loadFlows]);
-
-  React.useEffect(() => {
+    if (prevRepoRef.current === repo) return;
+    prevRepoRef.current = repo;
+    repoRef.current = repo;
+    listReqRef.current += 1;
+    detailReqRef.current += 1;
+    setLoading(false);
+    setDetailLoading(false);
     setListData(null);
     setSelectedFlowId('');
     setDetailMap({});
@@ -163,6 +172,19 @@ export function BusinessFlowSheet({
     setLoadError('');
     setDetailError('');
   }, [repo]);
+
+  React.useEffect(() => {
+    if (!open) {
+      listReqRef.current += 1;
+      detailReqRef.current += 1;
+      setLoading(false);
+      setDetailLoading(false);
+      return;
+    }
+    if (repo) {
+      void loadFlows();
+    }
+  }, [open, repo, loadFlows]);
 
   React.useEffect(() => {
     if (open && activeTab === 'history' && selectedFlowId) {
@@ -177,7 +199,8 @@ export function BusinessFlowSheet({
     [flows, selectedFlowId]
   );
 
-  const selectedDetail = selectedFlow ? detailMap[selectedFlow.flow.id] || null : null;
+  const selectedDetail =
+    selectedFlow && repo ? detailMap[`${repo}::${selectedFlow.flow.id}`] || null : null;
   const activeHistory = selectedDetail?.history || null;
 
   const handleCopy = React.useCallback(
@@ -245,8 +268,7 @@ export function BusinessFlowSheet({
   const overallBadge = selectedFlow
     ? RECEIPT_BADGE_META[selectedFlow.receiptEvaluation.status]
     : null;
-  const initCommand =
-    listData?.initCommand || `npx github-task-dispatch flow init core-flow --repo ${repo}`;
+  const initCommand = listData?.initCommand || '';
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -318,6 +340,15 @@ export function BusinessFlowSheet({
             </Alert>
           )}
 
+          {(listData?.gitError || selectedFlow?.gitError) && (
+            <Alert variant="destructive">
+              <AlertTriangle />
+              <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+                Git 状态读取异常（工作区差异暂不可用）: {selectedFlow?.gitError || listData?.gitError}
+              </AlertDescription>
+            </Alert>
+          )}
+
           {invalidFlows.length > 0 && (
             <Alert variant="destructive">
               <ShieldAlert />
@@ -355,23 +386,33 @@ export function BusinessFlowSheet({
                   : '当前仓库 docs/flows/ 下尚无有效流程 JSON，可复制以下命令快速初始化草案：'
               }
               action={
-                <div className="w-full max-w-[280px] space-y-2 sm:max-w-md">
-                  <pre className="w-full overflow-x-auto whitespace-pre rounded-md border border-border bg-muted px-2.5 py-1.5 text-left font-mono text-[10px] text-foreground">
-                    {initCommand}
-                  </pre>
-                  <Button
-                    type="button"
-                    size="xs"
-                    onClick={() => void handleCopy(initCommand, 'init', '已复制 flow init 命令')}
-                  >
-                    {copiedKey === 'init' ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                    <span>复制 flow init 命令</span>
-                  </Button>
-                </div>
+                initCommand ? (
+                  <div className="w-full max-w-[276px] space-y-2 sm:max-w-md">
+                    <pre className="w-full whitespace-pre-wrap break-all rounded-md border border-border bg-muted px-2.5 py-1.5 text-left font-mono text-[10px] leading-relaxed text-foreground">
+                      {initCommand}
+                    </pre>
+                    <Button
+                      type="button"
+                      size="xs"
+                      onClick={() => void handleCopy(initCommand, 'init', '已复制 flow init 命令')}
+                    >
+                      {copiedKey === 'init' ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>复制 flow init 命令</span>
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="max-w-[276px] text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+                    请刷新以获取本机可执行命令，或在终端执行{' '}
+                    <code className="rounded bg-muted px-1 font-mono">
+                      flow init core-flow --repo {repo || '<owner/repo>'}
+                    </code>
+                    。
+                  </p>
+                )
               }
             />
           ) : selectedFlow ? (
@@ -588,10 +629,13 @@ export function BusinessFlowSheet({
                                   type="button"
                                   size="xs"
                                   variant="outline"
+                                  className="h-auto max-w-full whitespace-normal py-1 text-left"
                                   onClick={() => onOpenTask?.(repo, item.number)}
                                 >
-                                  {item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`}{' '}
-                                  {item.title}
+                                  <span className="shrink-0 font-mono font-semibold">
+                                    {item.kind === 'pr' ? `PR #${item.number}` : `Issue #${item.number}`}
+                                  </span>
+                                  <span className="min-w-0 [overflow-wrap:anywhere]">{item.title}</span>
                                 </Button>
                               ))}
                             </div>
@@ -673,73 +717,14 @@ export function BusinessFlowSheet({
                     />
                   ) : (
                     <div className="space-y-2">
-                      {filteredHistoryEntries.map((entry) => {
-                        const sha = entry.shortSha || entry.commitSha.slice(0, 7);
-                        return (
-                          <Card key={entry.commitSha} className="space-y-2 p-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge variant="outline" className="font-mono text-[10px]">
-                                  {sha}
-                                </Badge>
-                                <span className="text-muted-foreground tabular-nums">
-                                  {formatCommitTime(entry.committedAt)}
-                                </span>
-                                {entry.author && (
-                                  <span className="text-muted-foreground">{entry.author}</span>
-                                )}
-                              </div>
-                              {entry.diff && (
-                                <Badge variant="secondary" className="font-mono text-[10px]">
-                                  {entry.diff.summary}
-                                </Badge>
-                              )}
-                            </div>
-
-                            <div className="text-xs font-medium text-foreground [overflow-wrap:anywhere]">
-                              {entry.subject}
-                            </div>
-
-                            {(entry.prs.length > 0 || entry.issues.length > 0) && (
-                              <div className="flex flex-wrap gap-1.5">
-                                {entry.prs.map((prNum) => (
-                                  <Button
-                                    key={`pr-${prNum}`}
-                                    type="button"
-                                    size="xs"
-                                    variant="outline"
-                                    onClick={() => onOpenTask?.(repo, prNum)}
-                                  >
-                                    PR #{prNum}
-                                  </Button>
-                                ))}
-                                {entry.issues.map((issueNum) => (
-                                  <Button
-                                    key={`issue-${issueNum}`}
-                                    type="button"
-                                    size="xs"
-                                    variant="outline"
-                                    onClick={() => onOpenTask?.(repo, issueNum)}
-                                  >
-                                    Issue #{issueNum}
-                                  </Button>
-                                ))}
-                              </div>
-                            )}
-
-                            {entry.parseError && (
-                              <Alert variant="destructive">
-                                <AlertCircle />
-                                <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-                                  {entry.parseError}
-                                </AlertDescription>
-                              </Alert>
-                            )}
-
-                            {entry.diff && <DiffLinesBlock diff={entry.diff} />}
-                          </Card>
-                        );
-                      })}
+                      {filteredHistoryEntries.map((entry) => (
+                        <BusinessFlowHistoryCard
+                          key={entry.commitSha}
+                          entry={entry}
+                          repo={repo}
+                          onOpenTask={onOpenTask}
+                        />
+                      ))}
                     </div>
                   )}
                 </TabsContent>
