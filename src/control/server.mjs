@@ -14,6 +14,7 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 const MAX_JSON_DEPTH = 64;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_AUTH_MODES = new Set(['public', 'pairing', 'envelope']);
 const SIMPLE_JSON_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 
 const PairAcceptBodySchema = z
@@ -54,14 +55,13 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
+function sendError(res, status, code, error, extraFields = {}, extraHeaders = {}) {
+  sendJson(res, status, { ok: false, code, error, ...extraFields }, extraHeaders);
+}
+
 function rejectPayloadTooLarge(req, res, maxBodyBytes) {
   req.pause();
-  sendJson(
-    res,
-    413,
-    { ok: false, code: 'PAYLOAD_TOO_LARGE', error: `Payload exceeds ${maxBodyBytes} byte limit` },
-    { Connection: 'close' }
-  );
+  sendError(res, 413, 'PAYLOAD_TOO_LARGE', `Payload exceeds ${maxBodyBytes} byte limit`, {}, { Connection: 'close' });
 }
 
 /**
@@ -304,6 +304,15 @@ function isAllowedHostHeader(hostHeader, { boundHost, boundPort, localAddress })
 
     const canonInside = canonicalizeIpv6(inside);
     if (canonInside === canonicalizeIpv6('::1')) return true;
+    const mappedIpv4 = normalizeRemoteIp(inside);
+    if (net.isIPv4(mappedIpv4)) {
+      if (mappedIpv4 === '127.0.0.1') return true;
+      if (net.isIPv4(cleanBound) && cleanBound !== '0.0.0.0' && mappedIpv4 === cleanBound) return true;
+      if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress) {
+        return normalizeRemoteIp(localAddress) === mappedIpv4;
+      }
+      return false;
+    }
     if (net.isIPv6(cleanBound) && cleanBound !== '::') return canonInside === canonicalizeIpv6(cleanBound);
     if (cleanBound === '::' || cleanBound === '0.0.0.0') {
       const localIp = normalizeRemoteIp(localAddress);
@@ -553,7 +562,13 @@ function buildRouteTable(conn, instanceBootId, routes) {
     if (typeof handler !== 'function') {
       throw new Error(`Route "${normKey}" requires a handler function`);
     }
-    const authMode = typeof entry === 'object' && entry?.authMode ? entry.authMode : 'envelope';
+    let authMode = 'envelope';
+    if (entry && typeof entry === 'object' && entry.authMode !== undefined) {
+      if (typeof entry.authMode !== 'string' || !ALLOWED_AUTH_MODES.has(entry.authMode)) {
+        throw new Error(`Invalid authMode "${String(entry.authMode)}" for route "${normKey}"`);
+      }
+      authMode = entry.authMode;
+    }
     routeTable.set(normKey, { authMode, handler });
   }
 
@@ -604,26 +619,28 @@ export async function createControlServer({
   let boundHost = cleanHost;
 
   const server = https.createServer(
-    { key: identity.privKeyPem, cert: tlsCert.certPem, minVersion: 'TLSv1.2' },
+    {
+      key: identity.privKeyPem,
+      cert: tlsCert.certPem,
+      minVersion: 'TLSv1.2',
+      handshakeTimeout: DEFAULT_HEADERS_TIMEOUT_MS,
+    },
     async (req, res) => {
       try {
         if (!isAllowedHostHeader(req.headers.host, { boundHost, boundPort, localAddress: req.socket?.localAddress })) {
-          sendJson(res, 403, { ok: false, code: 'HOST_REJECTED', error: 'Rejected Host header' });
-          return;
+          return void sendError(res, 403, 'HOST_REJECTED', 'Rejected Host header');
         }
 
         const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
         if (Object.prototype.hasOwnProperty.call(req.headers, 'origin') || secFetchSite === 'cross-site') {
-          sendJson(res, 403, { ok: false, code: 'ORIGIN_REJECTED', error: 'Cross-origin requests are forbidden' });
-          return;
+          return void sendError(res, 403, 'ORIGIN_REJECTED', 'Cross-origin requests are forbidden');
         }
 
         let canonicalPath;
         try {
           canonicalPath = buildCanonicalPath(req.url || '/');
         } catch (err) {
-          sendJson(res, 400, { ok: false, code: 'INVALID_PATH', error: String(err?.message || err) });
-          return;
+          return void sendError(res, 400, 'INVALID_PATH', String(err?.message || err));
         }
 
         const qIdx = canonicalPath.indexOf('?');
@@ -632,19 +649,13 @@ export async function createControlServer({
         const method = String(req.method || 'GET').toUpperCase();
         const route = routeTable.get(`${method} ${pathname}`);
         if (!route) {
-          sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Unknown route ${method} ${pathname}` });
-          return;
+          return void sendError(res, 404, 'NOT_FOUND', `Unknown route ${method} ${pathname}`);
         }
 
         if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
           const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
           if (contentType !== 'application/json') {
-            sendJson(res, 415, {
-              ok: false,
-              code: 'UNSUPPORTED_MEDIA_TYPE',
-              error: 'Content-Type must be application/json',
-            });
-            return;
+            return void sendError(res, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json');
           }
         }
 
@@ -654,14 +665,12 @@ export async function createControlServer({
         let json = null;
         if (method === 'POST' || method === 'PUT' || method === 'PATCH' || rawBody.length > 0) {
           if (rawBody.length === 0) {
-            sendJson(res, 400, { ok: false, code: 'INVALID_JSON', error: 'Request body must be valid JSON' });
-            return;
+            return void sendError(res, 400, 'INVALID_JSON', 'Request body must be valid JSON');
           }
           try {
             json = parseStrictJson(rawBody.toString('utf8'));
           } catch (err) {
-            sendJson(res, 400, { ok: false, code: 'INVALID_JSON', error: String(err?.message || err) });
-            return;
+            return void sendError(res, 400, 'INVALID_JSON', String(err?.message || err));
           }
         }
 
@@ -669,25 +678,19 @@ export async function createControlServer({
         let authInfo = null;
         if (route.authMode === 'envelope') {
           if (!liveClusterState) {
-            sendJson(res, 503, { ok: false, code: 'CLUSTER_UNINITIALIZED', error: 'cluster_state is not initialized' });
-            return;
+            return void sendError(res, 503, 'CLUSTER_UNINITIALIZED', 'cluster_state is not initialized');
           }
           const parsedEnv = parseEnvelopeHeader(req.headers[CONTROL_ENVELOPE_HEADER]);
           if (parsedEnv.error) {
-            sendJson(res, parsedEnv.error.status, {
-              ok: false,
-              code: parsedEnv.error.code,
-              error: parsedEnv.error.message,
-            });
-            return;
+            return void sendError(res, parsedEnv.error.status, parsedEnv.error.code, parsedEnv.error.message);
           }
           if (parsedEnv.envelope.targetNodeId !== identity.nodeId) {
-            sendJson(res, 403, {
-              ok: false,
-              code: 'WRONG_TARGET_NODE',
-              error: 'Envelope targetNodeId does not match local control node',
-            });
-            return;
+            return void sendError(
+              res,
+              403,
+              'WRONG_TARGET_NODE',
+              'Envelope targetNodeId does not match local control node'
+            );
           }
           const verified = verifyEnvelope(conn, {
             envelope: parsedEnv.envelope,
@@ -698,15 +701,17 @@ export async function createControlServer({
             localControlEpoch: liveClusterState.controlEpoch,
           });
           if (!verified.ok) {
-            sendJson(res, mapVerifyFailureToStatus(verified.code), {
-              ok: false,
-              code: verified.code,
-              ...(verified.clockSkewMs !== undefined ? { clockSkewMs: verified.clockSkewMs } : {}),
-              error: `Envelope verification failed: ${verified.code}`,
-            });
-            return;
+            return void sendError(
+              res,
+              mapVerifyFailureToStatus(verified.code),
+              verified.code,
+              `Envelope verification failed: ${verified.code}`,
+              verified.clockSkewMs !== undefined ? { clockSkewMs: verified.clockSkewMs } : {}
+            );
           }
           authInfo = { envelope: parsedEnv.envelope, senderNodeId: verified.senderNodeId, peer: verified.peer };
+        } else if (route.authMode !== 'public' && route.authMode !== 'pairing') {
+          return void sendError(res, 500, 'INTERNAL_ERROR', 'Unsupported route authMode');
         }
 
         const locality = deriveLocalityFromRemoteAddress(req.socket?.remoteAddress);

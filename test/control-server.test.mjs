@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -284,12 +285,18 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
   assert.equal(srv.pubKeyFp, center.pubKeyFp);
   assert.ok(typeof srv.instanceBootId === 'string' && srv.instanceBootId.length > 0);
 
-  // 1. GET /v1/health strictly returns minimal 4 fields
-  const health = await tlsPinMod.pinnedHttpsRequest({
+  // 1. GET /v1/health strictly returns minimal 4 fields (both with explicit path and omitted path using url)
+  const healthExplicit = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url,
     expectedPubKeyFp: center.pubKeyFp,
     method: 'GET',
     path: '/v1/health',
+  });
+  assert.equal(healthExplicit.status, 200);
+  const health = await tlsPinMod.pinnedHttpsRequest({
+    url: `${srv.url}/v1/health`,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
   });
   assert.equal(health.status, 200);
   assert.deepEqual(Object.keys(health.body).sort(), ['instanceBootId', 'ok', 'proto', 'status']);
@@ -394,10 +401,9 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     center,
   });
   const extRes = await tlsPinMod.pinnedHttpsRequest({
-    url: srv.url,
+    url: `${srv.url}/v1/test/echo?A=1&b=2`,
     expectedPubKeyFp: center.pubKeyFp,
     method: 'POST',
-    path: '/v1/test/echo?A=1&b=2',
     body: nonCanonicalRaw,
     envelope: extEnv,
   });
@@ -551,7 +557,7 @@ test('tls-pin: rejects plain http, sends 0 app bytes to rogue/non-ed25519 server
   const clientFlags = validSrv.reusedFlags.slice(-2);
   assert.deepEqual(clientFlags, [false, false], 'maxCachedSessions: 0 must force full cert check each request');
 
-  // 6. Client timeoutMs aborts hanging server
+  // 6. Client timeoutMs aborts hanging server (post-handshake HTTP stall & mid-TLS-handshake stall)
   const hangSrv = await startRawTlsServer(t, {
     certPem: centerCert.certPem,
     keyPem: center.privKeyPem,
@@ -571,6 +577,45 @@ test('tls-pin: rejects plain http, sends 0 app bytes to rogue/non-ed25519 server
       }),
     /timeout|timed out|abort/i
   );
+
+  // 7. TCP connected but TLS handshake stalled (never sends ServerHello) must reject near timeoutMs & close socket
+  let tcpClosedResolve;
+  const tcpClosedPromise = new Promise((resolve) => {
+    tcpClosedResolve = resolve;
+  });
+  const tcpStallSockets = new Set();
+  const tcpStallSrv = net.createServer((sock) => {
+    tcpStallSockets.add(sock);
+    sock.resume();
+    sock.on('close', () => tcpClosedResolve(true));
+    sock.on('error', () => {
+      return;
+    });
+  });
+  await new Promise((resolve) => tcpStallSrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const sock of tcpStallSockets) sock.destroy();
+    return new Promise((done) => tcpStallSrv.close(() => done()));
+  });
+  const tcpStallAddr = tcpStallSrv.address();
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      tlsPinMod.pinnedHttpsRequest({
+        url: `https://127.0.0.1:${tcpStallAddr.port}/v1/health`,
+        expectedPubKeyFp: center.pubKeyFp,
+        method: 'GET',
+        timeoutMs: 120,
+      }),
+    /timed out after 120ms/i
+  );
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 1000, `TLS handshake stall timeout took too long: ${elapsedMs}ms`);
+  const peerClosed = await Promise.race([
+    tcpClosedPromise,
+    new Promise((resolve) => setTimeout(() => resolve(false), 500)),
+  ]);
+  assert.equal(peerClosed, true, 'stalled TLS handshake socket must be destroyed and closed on timeout');
 });
 
 test('control-server: transport guards reject plaintext HTTP, bad Host, Origin/cross-site, non-JSON, oversize stream, duplicate keys, and __proto__', async (t) => {
@@ -833,7 +878,15 @@ test('control-server: IPv6 ::1 and ::ffff:127.0.0.1 Host whitelist, locality der
   assert.equal(wrongV6Host.body?.code, 'HOST_REJECTED');
 
   // 2. Dual-stack :: server accessed via 127.0.0.1 (remoteAddress ::ffff:127.0.0.1) derives locality: 'local'
+  // and accepts bracketed IPv4-mapped loopback Host header [::ffff:127.0.0.1]:<port>
   const dualSrv = await startControl(t, serverMod, { db, identity: center, clusterId, host: '::', port: 0 });
+  const mappedHostHealth = await rawHttpsRequest({
+    host: '127.0.0.1',
+    port: dualSrv.port,
+    reqPath: '/v1/health',
+    headers: { Host: `[::ffff:127.0.0.1]:${dualSrv.port}` },
+  });
+  assert.equal(mappedHostHealth.status, 200);
   const voucher = pairingMod.createPairingVoucher(db.conn, {
     clusterId,
     centerNodeId: center.nodeId,
@@ -863,6 +916,33 @@ test('control-server: IPv6 ::1 and ::ffff:127.0.0.1 Host whitelist, locality der
   assert.equal(losses.length, 1, `expected strictly 1 failure, got ${JSON.stringify([r1.status, r2.status])}`);
   assert.equal(wins[0].body.peer.locality, 'local');
   assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM trusted_peers').get().cnt, 1);
+});
+
+test('control-server: buildRouteTable rejects unknown/typo authMode fail-closed', async (t) => {
+  const { identityMod, serverMod } = await loadClusterModules();
+  const { db, center, clusterId } = seedCluster(t, identityMod);
+
+  for (const badAuthMode of ['envelop', 'none', '', null, 123]) {
+    await assert.rejects(
+      () =>
+        serverMod.createControlServer({
+          db,
+          identity: center,
+          clusterId,
+          port: 0,
+          routes: new Map([
+            [
+              'GET /v1/probe/typo',
+              {
+                authMode: badAuthMode,
+                handler: async () => ({ status: 200, body: { ok: true, leaked: true } }),
+              },
+            ],
+          ]),
+        }),
+      /Invalid authMode/i
+    );
+  }
 });
 
 test('control-server: source enforces HTTPS-only timeouts, zero plain HTTP, and three-host manifests pack src/control/', (t) => {

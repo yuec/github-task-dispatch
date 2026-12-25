@@ -42,8 +42,17 @@ export function createConnection(opts, cb) {
     return undefined;
   }
 
+  const signal = opts?.signal;
+  if (signal?.aborted) {
+    const reason =
+      signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'TLS connection aborted'));
+    queueMicrotask(() => cb(reason));
+    return undefined;
+  }
+
   const tlsOpts = { ...(opts || {}) };
   delete tlsOpts.expectedPubKeyFp;
+  delete tlsOpts.signal;
   tlsOpts.rejectUnauthorized = false;
   tlsOpts.maxCachedSessions = 0;
 
@@ -64,6 +73,7 @@ export function createConnection(opts, cb) {
     socket.removeListener('error', onError);
     socket.removeListener('close', onClose);
     socket.removeListener('timeout', onTimeout);
+    signal?.removeEventListener('abort', onAbort);
   };
 
   const fail = (err) => {
@@ -132,10 +142,17 @@ export function createConnection(opts, cb) {
     fail(new Error('TLS pin failed: socket timed out before secureConnect'));
   }
 
+  function onAbort() {
+    const reason =
+      signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || 'TLS connection aborted'));
+    fail(reason);
+  }
+
   socket.on('secureConnect', onSecureConnect);
   socket.on('error', onError);
   socket.on('close', onClose);
   socket.on('timeout', onTimeout);
+  signal?.addEventListener('abort', onAbort, { once: true });
   return undefined;
 }
 
@@ -147,7 +164,7 @@ export function pinnedHttpsRequest({
   url,
   expectedPubKeyFp,
   method = 'GET',
-  path: reqPath = '/',
+  path: reqPath = '',
   body,
   envelope,
   timeoutMs = DEFAULT_PINNED_REQUEST_TIMEOUT_MS,
@@ -216,9 +233,10 @@ export function pinnedHttpsRequest({
     const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
     const upperMethod = String(method || 'GET').toUpperCase();
 
+    const abortController = new AbortController();
     const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
     agent.createConnection = (connOpts, cb) =>
-      createConnection({ ...connOpts, expectedPubKeyFp: expectedFpHex }, cb);
+      createConnection({ ...connOpts, expectedPubKeyFp: expectedFpHex, signal: abortController.signal }, cb);
 
     const reqOpts = {
       protocol: 'https:',
@@ -235,17 +253,6 @@ export function pinnedHttpsRequest({
 
     let settled = false;
     let req = null;
-    const timer = setTimeout(() => {
-      const err = new Error(`pinnedHttpsRequest timed out after ${effectiveTimeout}ms`);
-      if (req && !req.destroyed) {
-        req.destroy(err);
-      } else if (!settled) {
-        settled = true;
-        agent.destroy();
-        reject(err);
-      }
-    }, effectiveTimeout);
-    timer.unref?.();
 
     const finishReject = (err) => {
       if (settled) return;
@@ -262,6 +269,16 @@ export function pinnedHttpsRequest({
       agent.destroy();
       resolve(result);
     };
+
+    const timer = setTimeout(() => {
+      const err = new Error(`pinnedHttpsRequest timed out after ${effectiveTimeout}ms`);
+      abortController.abort(err);
+      if (req && !req.destroyed) {
+        req.destroy(err);
+      }
+      finishReject(err);
+    }, effectiveTimeout);
+    timer.unref?.();
 
     req = https.request(reqOpts, (res) => {
       const chunks = [];
