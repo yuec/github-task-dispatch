@@ -1208,12 +1208,12 @@ export function resolveRepoSyncSummary({
 
   const enabledAgents = (agentStates || []).filter((a) => a.enabled !== false && a.status !== 'disabled');
   const repoLower = String(repo || '').trim().toLowerCase();
-  const hasScopedSync =
-    Boolean(scopeKey) &&
-    Object.keys(syncStates || {}).some((k) => k.toLowerCase().endsWith(`|${repoLower}`));
+  const scopedKeys = Object.keys(syncStates || {}).filter((k) =>
+    k.toLowerCase().endsWith(`|${repoLower}`)
+  );
   const syncEntry = scopeKey
-    ? syncStates?.[scopeKey] ?? (!hasScopedSync ? syncStates?.[repo] : undefined)
-    : syncStates?.[repo];
+    ? syncStates?.[scopeKey] ?? (scopedKeys.length === 0 ? syncStates?.[repo] : undefined)
+    : syncStates?.[repo] ?? (scopedKeys.length === 1 ? syncStates?.[scopedKeys[0]] : undefined);
 
   return {
     githubLastPollAt: Number(syncEntry?.last_poll_at || 0),

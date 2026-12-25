@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
+import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
 
 export const LEASE_RE = /<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/g;
 export const WAKE_RE =
@@ -521,17 +522,25 @@ function mergeTerritoryRules(rawRole, prevSub) {
  */
 export function parseFactoryConfigToSubscriptions(
   factoryConfig,
-  { repo = '', localPath = '', existingSubscriptions = [] } = {}
+  { repo = '', scopeKey = '', localPath = '', existingSubscriptions = [] } = {}
 ) {
-  const resolvedRepo = normalizeRepoSlug(repo || factoryConfig?.repo);
+  const parsedScope = scopeKey ? parseScopeKey(scopeKey) : null;
+  const resolvedRepo = normalizeRepoSlug(repo || parsedScope?.repo || factoryConfig?.repo);
   if (!resolvedRepo) {
     throw new Error('Cannot determine owner/repo from factory/config.json or argument');
   }
   const units = factoryConfig?.units || {};
   const identityInfo = detectIdentityMode(units);
   const allowSelfWakeMarkers = identityInfo.mode === 'single-account';
-  const repoSlugKey = resolvedRepo.replace('/', '__');
-  const existingForRepo = existingSubscriptions.filter((s) => s.repo === resolvedRepo);
+  const useScopedId = Boolean(
+    parsedScope && (parsedScope.gitHost !== 'github.com' || !parsedScope.isDefaultAccount)
+  );
+  const repoSlugKey = useScopedId
+    ? buildScopeId(parsedScope.scopeKey)
+    : resolvedRepo.replace('/', '__');
+  const existingForRepo = existingSubscriptions.filter((s) =>
+    parsedScope ? resolveSubscriptionScopeKey(s) === parsedScope.scopeKey : s.repo === resolvedRepo
+  );
 
   const built = [];
 
@@ -576,8 +585,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 2. Planner
   if (units.planner) {
-    const id = `sub:${repoSlugKey}:planner`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'planner');
+    const canonicalId = `sub:${repoSlugKey}:planner`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'planner');
+    const id = prev?.id || canonicalId;
     built.push({
       id,
       repo: resolvedRepo,
@@ -613,8 +623,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 3. Sensor
   if (units.sensor) {
-    const id = `sub:${repoSlugKey}:sensor`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'sensor');
+    const canonicalId = `sub:${repoSlugKey}:sensor`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'sensor');
+    const id = prev?.id || canonicalId;
     built.push({
       id,
       repo: resolvedRepo,
@@ -650,8 +661,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 4. Worker Pool
   {
-    const id = `sub:${repoSlugKey}:worker-pool`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'worker');
+    const canonicalId = `sub:${repoSlugKey}:worker-pool`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'worker');
+    const id = prev?.id || canonicalId;
     const prevMembersById = new Map(
       (prev?.poolMembers || []).map((m) => [m.memberId.toLowerCase(), m])
     );
@@ -715,8 +727,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 5. Judge
   if (Array.isArray(units.judges) && units.judges.length > 0) {
-    const id = `sub:${repoSlugKey}:judge`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'judge');
+    const canonicalId = `sub:${repoSlugKey}:judge`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'judge');
+    const id = prev?.id || canonicalId;
     const judges = units.judges;
     const isPool = judges.length > 1;
     const prevMembersById = new Map(

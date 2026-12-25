@@ -1,4 +1,4 @@
-import { matchesRepoScope } from '@/lib/scope';
+import { matchesRepoScope, resolveEntryScopeKey } from '@/lib/scope';
 import type {
   AgentActiveTask,
   AgentRoleState,
@@ -148,20 +148,35 @@ function extractMismatchesForRepo(
   scopeKey = ''
 ): IdentityMismatchEntry[] {
   if (!raw || typeof raw !== 'object') return [];
-  const lookupKey = scopeKey || repo;
-  const maybeRepoBucket = (raw as Record<string, unknown>)[lookupKey];
-  const entries: unknown[] =
+  const rawRecord = raw as Record<string, unknown>;
+  const repoLower = String(repo || '').trim().toLowerCase();
+  const hasScopedForRepo =
+    Boolean(scopeKey) &&
+    Object.keys(rawRecord).some((k) => k.toLowerCase().endsWith(`|${repoLower}`));
+  const maybeRepoBucket =
+    (scopeKey && rawRecord[scopeKey]) || (!hasScopedForRepo && rawRecord[repo]) || undefined;
+  if (hasScopedForRepo && !maybeRepoBucket) return [];
+  const isBucketed = Boolean(
     maybeRepoBucket &&
-    typeof maybeRepoBucket === 'object' &&
-    !('number' in (maybeRepoBucket as Record<string, unknown>))
-      ? Object.values(maybeRepoBucket as Record<string, unknown>)
-      : Object.values(raw);
+      typeof maybeRepoBucket === 'object' &&
+      !('number' in (maybeRepoBucket as Record<string, unknown>))
+  );
+  const entries: unknown[] = isBucketed
+    ? Object.values(maybeRepoBucket as Record<string, unknown>)
+    : Object.values(rawRecord);
+  const cleanScopeLower = String(scopeKey || '').trim().toLowerCase();
   return entries.filter((item): item is IdentityMismatchEntry => {
     if (!item || typeof item !== 'object') return false;
-    const entry = item as IdentityMismatchEntry;
+    const entry = item as IdentityMismatchEntry & { scope_key?: string };
     if (!Number(entry.number)) return false;
-    if (scopeKey && entry.scopeKey) return entry.scopeKey === scopeKey;
-    return !entry.repo || entry.repo === repo;
+    const explicitScope = String(entry.scopeKey || entry.scope_key || '').trim();
+    if (cleanScopeLower) {
+      if (explicitScope) return explicitScope.toLowerCase() === cleanScopeLower;
+      if (isBucketed) return !entry.repo || entry.repo.toLowerCase() === repoLower;
+      const derived = entry.repo ? resolveEntryScopeKey(entry).toLowerCase() : '';
+      return Boolean(derived && derived === cleanScopeLower);
+    }
+    return !entry.repo || entry.repo.toLowerCase() === repoLower;
   });
 }
 

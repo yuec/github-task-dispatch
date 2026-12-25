@@ -10,6 +10,7 @@ import {
 } from '../../shared/github-projects.mjs';
 import { syncRepo } from '../../shared/github-sync.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
 function listRepoItemsForProjectSync(db, scopeKey, { includeClosed = false, maxClosed = 20 } = {}) {
@@ -138,7 +139,7 @@ export function registerRepoProjectActions(registerUiAction, { stateRuntime }) {
       if (!slug) throw new Error(`Invalid repository slug: ${args.repo}`);
       const existingRepo = resolvedTarget?.repoConfig || null;
       const repoSubs = (cfg.subscriptions || []).filter((s) =>
-        resolvedTarget?.scopeKey && s.scopeKey ? s.scopeKey === resolvedTarget.scopeKey : s.repo === slug
+        resolvedTarget?.scopeKey ? resolveSubscriptionScopeKey(s) === resolvedTarget.scopeKey : s.repo === slug
       );
       const inferredMode =
         repoSubs.length > 0 && repoSubs.every((s) => s.rules?.matchAllOpen) ? 'simple' : 'factory-v3';

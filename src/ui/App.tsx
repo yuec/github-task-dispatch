@@ -394,11 +394,12 @@ export function App() {
     applyNextState,
   });
 
-  const prevActiveRepoRef = React.useRef<string>('');
+  const prevActiveScopeRef = React.useRef<string>('');
+  const activeScopeGuard = effectiveScopeKey || activeRepo;
   React.useEffect(() => {
-    const prev = prevActiveRepoRef.current;
-    prevActiveRepoRef.current = activeRepo;
-    if (prev && prev !== activeRepo) {
+    const prev = prevActiveScopeRef.current;
+    prevActiveScopeRef.current = activeScopeGuard;
+    if (prev && prev !== activeScopeGuard) {
       setErrorMsg('');
       repoOps.setConnectError('');
       repoOps.setGhReposError('');
@@ -406,7 +407,7 @@ export function App() {
       closeSettings();
       setHistoryOpen(false);
     }
-  }, [activeRepo]);
+  }, [activeScopeGuard]);
 
   React.useEffect(() => {
     if (activeChannelSubs.length === 0 && historyOpen) {

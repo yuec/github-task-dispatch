@@ -138,11 +138,11 @@ export function AccountsAndChannelsTab({
     setPatHost('github.com');
     setPatLabel('');
     setErrorMsg('');
-  }, [open, repoConfig?.repo]);
+  }, [open, repoConfig?.scopeKey, repoConfig?.repo]);
 
   React.useEffect(() => {
     setSelectedChannelSubId(channelSubId);
-  }, [channelSubId, channelFocusKey, repoConfig?.repo]);
+  }, [channelSubId, channelFocusKey, repoConfig?.scopeKey, repoConfig?.repo]);
 
   const selectedAccountId = String(repoConfig?.githubAccountId || '').trim();
   const effectiveAccount = repoConfig

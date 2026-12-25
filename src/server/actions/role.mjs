@@ -21,6 +21,7 @@ import {
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
@@ -58,10 +59,11 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       const { res, prevSubIds } = await withConfigLock(async () => {
         const currentCfg = loadConfig();
         const oldSubIds = (currentCfg.subscriptions || [])
-          .filter((s) => (targetScopeKey && s.scopeKey ? s.scopeKey === targetScopeKey : s.repo === slug))
+          .filter((s) => (targetScopeKey ? resolveSubscriptionScopeKey(s) === targetScopeKey : s.repo === slug))
           .map((s) => s.id);
         const applied = applyRepoPreset(currentCfg, {
           repo: slug,
+          ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
           preset: args.preset,
           localPath,
           authLogin,

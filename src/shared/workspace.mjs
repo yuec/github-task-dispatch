@@ -578,6 +578,7 @@ export async function importFactoryConfig(
 
   const parsed = parseFactoryConfigToSubscriptions(factoryJson, {
     repo: resolvedRepo,
+    scopeKey: targetScopeKey,
     localPath: detectedLocal,
     existingSubscriptions: scopedExistingSubs,
   });

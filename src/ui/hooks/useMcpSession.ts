@@ -9,6 +9,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import type { AppState } from '@/types';
 import {
+  isAmbiguousRepoSlug,
   parseScopeKeyUi,
   resolveActiveRepoFromScope,
   resolveActiveScopeKey,
@@ -100,10 +101,18 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         setActiveScopeKey(sk);
         return;
       }
-      const bySlug = cfgRepos.find((r) => r.repo === resolved);
-      if (bySlug) {
-        activeRepoRef.current = bySlug.repo;
-        setActiveScopeKey(resolveEntryScopeKey(bySlug));
+      const matchesBySlug = cfgRepos.filter((r) => r.repo === resolved);
+      if (matchesBySlug.length === 1) {
+        activeRepoRef.current = matchesBySlug[0].repo;
+        setActiveScopeKey(resolveEntryScopeKey(matchesBySlug[0]));
+        return;
+      }
+      if (matchesBySlug.length >= 2) {
+        const curMatch =
+          matchesBySlug.find((r) => resolveEntryScopeKey(r) === activeScopeKeyRef.current) ||
+          matchesBySlug[0];
+        activeRepoRef.current = curMatch.repo;
+        setActiveScopeKey(resolveEntryScopeKey(curMatch));
         return;
       }
       activeRepoRef.current = resolved;
@@ -280,6 +289,10 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           shouldPreservePrevContext && !next.sessionRepo
             ? prevSnapshot?.sessionRepo || ''
             : next.sessionRepo || '',
+        sessionScopeKey:
+          shouldPreservePrevContext && !next.sessionScopeKey
+            ? prevSnapshot?.sessionScopeKey || ''
+            : next.sessionScopeKey || '',
       };
 
       if (resolvedConvId && !verifiedConvIdRef.current) {
@@ -307,7 +320,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         consumedInitialFocusRef.current = '';
         return;
       }
-      const focusKey = `${focus.repo || ''}|${focus.view || ''}|${focus.subscriptionId || ''}`;
+      const focusKey = `${focus.scopeKey || ''}|${focus.repo || ''}|${focus.view || ''}|${focus.subscriptionId || ''}`;
       if (focusKey === consumedInitialFocusRef.current) {
         return;
       }
@@ -504,17 +517,22 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const isNativeSidebar = state?.hostInfo?.capabilities?.uiSurface === 'native-sidebar';
 
   const workspaceLocalPathForRepo = (targetScopeOrRepo: string) => {
-    const cfg = repos.find(
-      (r) => resolveEntryScopeKey(r) === targetScopeOrRepo || r.repo === targetScopeOrRepo
-    );
+    const byScope = repos.find((r) => resolveEntryScopeKey(r) === targetScopeOrRepo);
+    const byRepo =
+      !byScope && !isAmbiguousRepoSlug(repos, targetScopeOrRepo)
+        ? repos.find((r) => r.repo === targetScopeOrRepo)
+        : undefined;
+    const cfg = byScope || byRepo;
     if (cfg?.localPath) return cfg.localPath;
-    if (
-      state?.workspaceContext?.scopeKey &&
-      state.workspaceContext.scopeKey === targetScopeOrRepo
-    ) {
-      return state.workspaceContext.localPath || '';
+    if (state?.workspaceContext?.scopeKey) {
+      return state.workspaceContext.scopeKey === targetScopeOrRepo
+        ? state.workspaceContext.localPath || ''
+        : '';
     }
-    if (state?.workspaceContext?.repo === targetScopeOrRepo) {
+    if (
+      state?.workspaceContext?.repo === targetScopeOrRepo &&
+      !isAmbiguousRepoSlug(repos, targetScopeOrRepo)
+    ) {
       return state.workspaceContext.localPath || '';
     }
     return '';

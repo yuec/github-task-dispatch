@@ -19,6 +19,7 @@ import type {
   BusinessFlowMutationResponse,
   BusinessFlowsListResponse,
 } from '@/types';
+import { matchesFlowResponseTarget } from '@/lib/scope';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 import {
   BusinessFlowCreatePanel,
@@ -129,7 +130,7 @@ export function BusinessFlowSheet({
         ...(scopeKey ? { scopeKey } : {}),
       })) as BusinessFlowsListResponse;
       if (reqId !== listReqRef.current || targetGuard !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (!matchesFlowResponseTarget(res, targetGuard)) return;
       setListData(res);
       setDetailMap({});
       setSelectedFlowId((prev) => {
@@ -162,7 +163,7 @@ export function BusinessFlowSheet({
           limit: 50,
         })) as BusinessFlowDetailResponse;
         if (reqId !== detailReqRef.current || targetGuard !== repoRef.current) return;
-        if (res?.repo && res.repo !== targetRepo) return;
+        if (!matchesFlowResponseTarget(res, targetGuard)) return;
         setDetailMap((prev) => ({ ...prev, [cacheKey]: res }));
       } catch (err: any) {
         if (reqId !== detailReqRef.current || targetGuard !== repoRef.current) return;
@@ -252,7 +253,7 @@ export function BusinessFlowSheet({
   const handleCreateSuccess = React.useCallback(
     (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo = repoRef.current) => {
       if (targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (!matchesFlowResponseTarget(res, targetRepo)) return;
       listReqRef.current += 1;
       setActionError('');
       setActionErrorIssueNumber(0);
@@ -288,7 +289,7 @@ export function BusinessFlowSheet({
   const handleDraftPartialFailure = React.useCallback(
     (res: BusinessFlowMutationResponse, targetRepo = repoRef.current) => {
       if (targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== repo) return;
+      if (!matchesFlowResponseTarget(res, targetRepo)) return;
       listReqRef.current += 1;
       if (Array.isArray(res?.flows)) {
         setListData(res);
@@ -335,7 +336,7 @@ export function BusinessFlowSheet({
           flowId,
         })) as BusinessFlowMutationResponse;
         if (reqId !== mutationReqRef.current || targetGuard !== repoRef.current) return;
-        if (res?.repo && res.repo !== targetRepo) return;
+        if (!matchesFlowResponseTarget(res, targetGuard)) return;
         if (res && res.ok === false) {
           throw new Error(res.error || '确认基线失败');
         }

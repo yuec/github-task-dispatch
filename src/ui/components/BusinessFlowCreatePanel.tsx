@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, FilePlus2, Layers, ShieldAlert, Sparkles, X } from 'lucide-react';
 import type { BusinessFlowMutationResponse, BusinessFlowValidationFailure } from '@/types';
+import { matchesFlowResponseTarget } from '@/lib/scope';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -127,7 +128,7 @@ export function BusinessFlowCreateForm({
 
       const res = (await callUiTool(toolName, payload)) as BusinessFlowMutationResponse;
       if (reqId !== submitReqRef.current || targetGuard !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (!matchesFlowResponseTarget(res, targetGuard)) return;
       if (res && res.ok === false) {
         const msg = res.error || (mode === 'draft' ? '创建 GitHub 起草单失败' : '创建空白草案失败');
         if (

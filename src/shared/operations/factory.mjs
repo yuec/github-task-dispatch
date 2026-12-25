@@ -23,6 +23,7 @@ import {
   computeFactoryConfigHash,
 } from '../factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
+import { resolveSubscriptionScopeKey } from '../scope-key.mjs';
 import { checkGhAuth, getGhAuthCacheEntry, listRepoLabels } from '../github-sync.mjs';
 import { getConfigPath } from '../paths.mjs';
 import {
@@ -224,10 +225,11 @@ export async function opApplyPreset(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
       const oldSubIds = (currentCfg.subscriptions || [])
-        .filter((s) => (targetScopeKey && s.scopeKey ? s.scopeKey === targetScopeKey : s.repo === slug))
+        .filter((s) => (targetScopeKey ? resolveSubscriptionScopeKey(s) === targetScopeKey : s.repo === slug))
         .map((s) => s.id);
       const applied = applyRepoPreset(currentCfg, {
         repo: slug,
+        ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
         preset,
         localPath,
         authLogin,
@@ -298,6 +300,7 @@ export async function opInitFactory(
   if (dryRun) {
     res = await initFactoryRepository(cfg, {
       repo: slug,
+      ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
       localPath: resolvedLocalPath,
       authLogin,
       syncLabels: syncLabels !== false,
@@ -314,10 +317,11 @@ export async function opInitFactory(
       async () => {
         const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
         const oldSubIds = (currentCfg.subscriptions || [])
-          .filter((s) => (resolvedScopeKey && s.scopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug))
+          .filter((s) => (resolvedScopeKey ? resolveSubscriptionScopeKey(s) === resolvedScopeKey : s.repo === slug))
           .map((s) => s.id);
         const initRes = await initFactoryRepository(currentCfg, {
           repo: slug,
+          ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
           localPath: resolvedLocalPath,
           authLogin,
           syncLabels: syncLabels !== false,
@@ -465,7 +469,7 @@ export async function opSyncLabels(
   const resolvedScopeKey = resolved?.scopeKey || '';
   const subscriptions = (currentCfg.subscriptions || []).filter(
     (s) =>
-      (resolvedScopeKey && s.scopeKey ? s.scopeKey === resolvedScopeKey : s.repo === slug) &&
+      (resolvedScopeKey ? resolveSubscriptionScopeKey(s) === resolvedScopeKey : s.repo === slug) &&
       s.enabled !== false
   );
 

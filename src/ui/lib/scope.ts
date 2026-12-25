@@ -31,9 +31,29 @@ export function parseScopeKeyUi(raw = ''): ParsedScopeKeyUi | null {
   if (!s) return null;
   const parts = s.split('|');
   if (parts.length !== 3) return null;
-  const [gitHost, accountId, repo] = parts;
+  const gitHost = parts[0].trim().toLowerCase();
+  const accountId = parts[1].trim().toLowerCase();
+  const repo = parts[2].trim().toLowerCase();
   if (!gitHost || !accountId || !repo || !repo.includes('/')) return null;
-  return { scopeKey: s, gitHost, accountId, repo };
+  return { scopeKey: `${gitHost}|${accountId}|${repo}`, gitHost, accountId, repo };
+}
+
+export function matchesFlowResponseTarget(
+  res: { repo?: string; scopeKey?: string } | null | undefined,
+  targetGuard = ''
+): boolean {
+  const guard = String(targetGuard || '').trim();
+  if (!guard) return true;
+  const parsed = parseScopeKeyUi(guard);
+  const expectedRepo = parsed ? parsed.repo : guard.toLowerCase();
+  const expectedScope = parsed ? parsed.scopeKey : '';
+  if (expectedScope && res?.scopeKey && String(res.scopeKey).trim().toLowerCase() !== expectedScope) {
+    return false;
+  }
+  if (res?.repo && String(res.repo).trim().toLowerCase() !== expectedRepo) {
+    return false;
+  }
+  return true;
 }
 
 export function resolveEntryScopeKey(entry: ScopeLike | null | undefined): string {
@@ -69,19 +89,16 @@ export function matchesRepoScope(
   entry: ScopeLike | null | undefined,
   targetScopeKey = '',
   targetRepo = '',
-  isAmbiguous = false
+  _isAmbiguous = false
 ): boolean {
   if (!entry || typeof entry !== 'object') return false;
-  const cleanTargetScope = String(targetScopeKey || '').trim();
-  const explicitEntryScope = String(entry.scopeKey || entry.scope_key || '').trim();
-  if (cleanTargetScope && explicitEntryScope) {
-    return explicitEntryScope === cleanTargetScope;
-  }
-  if (cleanTargetScope && isAmbiguous) {
-    const derived = resolveEntryScopeKey(entry);
+  const cleanTargetScope =
+    parseScopeKeyUi(targetScopeKey)?.scopeKey || String(targetScopeKey || '').trim().toLowerCase();
+  if (cleanTargetScope) {
+    const derived = resolveEntryScopeKey(entry).toLowerCase();
     return Boolean(derived && derived === cleanTargetScope);
   }
-  const cleanRepo = String(targetRepo || parseScopeKeyUi(cleanTargetScope)?.repo || '')
+  const cleanRepo = String(targetRepo || '')
     .trim()
     .toLowerCase();
   if (!cleanRepo) return false;
@@ -130,7 +147,12 @@ export function resolveActiveScopeKey(
   if (convId) {
     for (const sub of next?.config?.subscriptions || []) {
       if (!sub?.repo) continue;
-      const sk = matchCandidate(sub.scopeKey || '') || matchCandidate(sub.repo);
+      const explicitSubScope = String(sub.scopeKey || '').trim();
+      const sk = explicitSubScope
+        ? byScopeKey.has(explicitSubScope)
+          ? explicitSubScope
+          : ''
+        : matchCandidate(sub.repo);
       if (!sk || !byScopeKey.has(sk)) continue;
       const matchedDirect = sub.conversationId === convId;
       const matchedPool =
@@ -157,24 +179,31 @@ export function resolveActiveScopeKey(
         subScopes[0]
       : '';
 
+  const explicitWsScope = String(next?.workspaceContext?.scopeKey || '').trim();
   const wsScope =
     convId && next?.workspaceContext
-      ? matchCandidate(next.workspaceContext.scopeKey || '') ||
-        (wsLocal
-          ? (() => {
-              const pathMatches = repos.filter((r) => String(r?.localPath || '').trim() === wsLocal);
-              return pathMatches.length === 1 ? resolveEntryScopeKey(pathMatches[0]) : '';
-            })()
-          : '') ||
-        matchCandidate(next.workspaceContext.repo || '')
+      ? explicitWsScope
+        ? byScopeKey.has(explicitWsScope)
+          ? explicitWsScope
+          : ''
+        : (wsLocal
+            ? (() => {
+                const pathMatches = repos.filter((r) => String(r?.localPath || '').trim() === wsLocal);
+                return pathMatches.length === 1 ? resolveEntryScopeKey(pathMatches[0]) : '';
+              })()
+            : '') || matchCandidate(next.workspaceContext.repo || '')
       : '';
 
+  const focusCandidate = String(next?.initialFocus?.scopeKey || '').trim()
+    ? next?.initialFocus?.scopeKey
+    : next?.initialFocus?.repo;
+  const sessionCandidate = String(next?.sessionScopeKey || '').trim()
+    ? next?.sessionScopeKey
+    : next?.sessionRepo;
   const candidates = [
-    next?.initialFocus?.scopeKey,
-    next?.initialFocus?.repo,
+    focusCandidate,
     currentActiveScopeKey,
-    next?.sessionScopeKey,
-    next?.sessionRepo,
+    sessionCandidate,
     boundSubScope,
     wsScope,
   ];
@@ -228,6 +257,9 @@ export function extractScopedMapValue<T>(
     return map[raw];
   }
   const parsed = parseScopeKeyUi(raw);
+  if (parsed && Object.prototype.hasOwnProperty.call(map, parsed.scopeKey)) {
+    return map[parsed.scopeKey];
+  }
   if (!parsed && state) {
     const sk = resolveStateScopeKey(state, raw);
     if (sk && Object.prototype.hasOwnProperty.call(map, sk)) {

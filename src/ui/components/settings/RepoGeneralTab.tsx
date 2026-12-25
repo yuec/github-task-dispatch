@@ -89,7 +89,7 @@ export function RepoGeneralTab({
     setSettingUpProject(false);
     setProjectNotice(null);
     setErrorMsg('');
-  }, [open, repoConfig?.repo, workspaceLocalPath]);
+  }, [open, repoConfig?.scopeKey, repoConfig?.repo, workspaceLocalPath]);
 
   if (!repoConfig) {
     return (
@@ -447,7 +447,7 @@ export function RepoGeneralTab({
             size="sm"
             onClick={() => {
               onClose();
-              onOpenFactoryInit(repoConfig.repo);
+              onOpenFactoryInit(repoConfig.scopeKey || repoConfig.repo);
             }}
             className="shrink-0"
           >

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
-import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
+import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 import { resolveEffectiveGithubAccount } from '@/lib/status';
 
 export interface UseRepoOperationsParams {
@@ -205,7 +205,7 @@ export function useRepoOperations({
     } finally {
       endBusy(opId);
     }
-  }, [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]);
+  }, [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]);
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
@@ -267,7 +267,7 @@ export function useRepoOperations({
     } finally {
       endBusy(opId);
     }
-  }, [beginBusy, endBusy, callUiTool, activeRepo, applyNextState, toast]);
+  }, [beginBusy, endBusy, callUiTool, activeRepo, activeScopeKey, applyNextState, toast]);
 
   const handleDeleteRepo = React.useCallback(
     async (repo: string) => {
@@ -292,7 +292,7 @@ export function useRepoOperations({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, activeScopeKey, applyNextState, toast]
   );
 
   const canStartSidecar =
@@ -355,17 +355,11 @@ export function useRepoOperations({
       : activeRepo
         ? (state.config?.repos || []).find((r) => r.repo === activeRepo) || null
         : null;
-    const activeSubs = activeScopeKey
+    const activeSubs = activeRepo || activeScopeKey
       ? (state.config?.subscriptions || []).filter(
-          (s) =>
-            s.enabled !== false &&
-            (s.scopeKey ? s.scopeKey === activeScopeKey : s.repo === activeRepo)
+          (s) => s.enabled !== false && matchesRepoScope(s, activeScopeKey, activeRepo)
         )
-      : activeRepo
-        ? (state.config?.subscriptions || []).filter(
-            (s) => s.repo === activeRepo && s.enabled !== false
-          )
-        : [];
+      : [];
     const githubAccounts = state.config?.githubAccounts || [];
     const githubAccountsAuth = state.githubAccountsAuth || {};
     const activeRepoEffective = resolveEffectiveGithubAccount({

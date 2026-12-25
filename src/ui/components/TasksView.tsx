@@ -174,17 +174,18 @@ export function TasksView({
   const [stageSeg, setStageSeg] = React.useState<StageSegment>('all');
   const [simpleSeg, setSimpleSeg] = React.useState<SimpleSegment>('all');
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
-  const prevRepoRef = React.useRef(repo);
+  const activeScopeGuard = scopeKey || repo;
+  const prevRepoRef = React.useRef(activeScopeGuard);
 
   React.useEffect(() => {
-    if (prevRepoRef.current !== repo) {
-      prevRepoRef.current = repo;
+    if (prevRepoRef.current !== activeScopeGuard) {
+      prevRepoRef.current = activeScopeGuard;
       setQuery('');
       setSearchOpen(false);
       setStageSeg('all');
       setSimpleSeg('all');
     }
-  }, [repo]);
+  }, [activeScopeGuard]);
 
   React.useEffect(() => {
     if (searchOpen) {

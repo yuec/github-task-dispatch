@@ -11,6 +11,7 @@ import {
   withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { rescopeSubscriptionsInConfig } from '../../shared/db/purge.mjs';
 import { initFactoryRepository, syncMissingRepoLabels } from '../../shared/factory-init.mjs';
 import { computeFactoryConfigHash } from '../../shared/factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
@@ -21,7 +22,10 @@ import {
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
-import { parseScopeKey } from '../../shared/scope-key.mjs';
+import {
+  assertValidScopeKey,
+  resolveSubscriptionScopeKey,
+} from '../../shared/scope-key.mjs';
 import {
   persistRepoHostProjectId,
   resolveHostProjectId,
@@ -249,7 +253,12 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         if (repo.githubAccountId) {
           resolveScopedGithubAccountStrict(nextCfg, { repo });
         }
-        return { saved: saveConfig(nextCfg), savedRepo: repo };
+        let finalCfg = nextCfg;
+        if (existingByScope && repo && existingByScope.scopeKey !== repo.scopeKey) {
+          finalCfg = rescopeSubscriptionsInConfig(nextCfg, existingByScope, repo);
+          db.rescopeRepoData(existingByScope.scopeKey, repo.scopeKey);
+        }
+        return { saved: saveConfig(finalCfg), savedRepo: repo };
       });
       if (savedRepo?.localPath) {
         rememberRepoLocalPath(db, savedRepo, savedRepo.localPath);
@@ -271,11 +280,16 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
     async (args, extra) => {
       const db = getSharedDb();
       const rawScopeKey = String(args.scopeKey || '').trim();
-      if (rawScopeKey && args.repo) {
-        const parsedScope = parseScopeKey(rawScopeKey);
-        const slug = normalizeRepoSlug(args.repo);
-        if (parsedScope && slug && parsedScope.repo !== slug.toLowerCase()) {
-          throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+      if (rawScopeKey) {
+        const parsedScope = assertValidScopeKey(rawScopeKey);
+        if (args.repo) {
+          const slug = normalizeRepoSlug(args.repo);
+          if (!slug) {
+            throw new Error(`Invalid repository slug: ${args.repo}`);
+          }
+          if (parsedScope.repo !== slug.toLowerCase()) {
+            throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+          }
         }
       }
       const { saved, removed, removedRepo, removedScopeKey, removedSubIds } = await withConfigLock(async () => {
@@ -288,7 +302,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         } = removeRepo(cfg, rawScopeKey || args.repo);
         const oldSubIds = didRemove && (delScopeKey || delRepo)
           ? cfg.subscriptions
-              .filter((s) => (delScopeKey && s.scopeKey ? s.scopeKey === delScopeKey : s.repo === delRepo))
+              .filter((s) => (delScopeKey ? resolveSubscriptionScopeKey(s) === delScopeKey : s.repo === delRepo))
               .map((s) => s.id)
           : [];
         const persisted = didRemove ? saveConfig(nextCfg) : cfg;
@@ -452,6 +466,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (dryRun) {
         res = await initFactoryRepository(cfg, {
           repo: args.repo,
+          ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
           localPath: resolvedLocalPath,
           authLogin,
           syncLabels: args.syncLabels !== false,
@@ -472,11 +487,13 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
               scopeKey: args.scopeKey || '',
               allowUnconfigured: true,
             });
+            const effectiveScope = targetScope?.scopeKey || targetScopeKey;
             const oldSubIds = (currentCfg.subscriptions || [])
-              .filter((s) => (targetScope?.scopeKey && s.scopeKey ? s.scopeKey === targetScope.scopeKey : s.repo === slug))
+              .filter((s) => (effectiveScope ? resolveSubscriptionScopeKey(s) === effectiveScope : s.repo === slug))
               .map((s) => s.id);
             const initRes = await initFactoryRepository(currentCfg, {
               repo: args.repo,
+              ...(effectiveScope ? { scopeKey: effectiveScope } : {}),
               localPath: resolvedLocalPath,
               authLogin,
               syncLabels: args.syncLabels !== false,

@@ -60,7 +60,7 @@ export function useTaskInspector({
   const [hasLoadedTaskDetails, setHasLoadedTaskDetails] = React.useState<boolean>(false);
 
   const taskReadReqIdRef = React.useRef(0);
-  const inspectedTaskKeyRef = React.useRef<{ repo: string; number: number } | null>(null);
+  const inspectedTaskKeyRef = React.useRef<{ scopeKey?: string; repo: string; number: number } | null>(null);
   inspectedTaskKeyRef.current = inspectedTaskKey;
   const isTaskPlaceholderRef = React.useRef(false);
   isTaskPlaceholderRef.current = isTaskPlaceholder;
@@ -114,26 +114,31 @@ export function useTaskInspector({
     const activeSubChannelMap = new Map(
       activeReadyChannelSubs.map((s) => [s.id, String(s.humanChannel?.channelId || '').trim()])
     );
-    const matches = (state?.taskChannelThreads || []).filter(
-      (t) =>
-        t.repo === inspectedTask.repo &&
-        Number(t.number) === Number(inspectedTask.number) &&
-        (!targetScope || !t.scopeKey || t.scopeKey === targetScope)
-    );
+    const matches = (state?.taskChannelThreads || []).filter((t) => {
+      if (t.repo !== inspectedTask.repo || Number(t.number) !== Number(inspectedTask.number)) {
+        return false;
+      }
+      const entryScope = resolveEntryScopeKey(t);
+      return !targetScope || !entryScope || entryScope === targetScope;
+    });
     const activeMatch = matches.find((t) => {
       const activeChannelId = activeSubChannelMap.get(t.subscription_id);
       return Boolean(activeChannelId && activeChannelId === t.channel_id);
     });
     if (activeMatch) return activeMatch;
     return activeReadyChannelSubs.length === 0 ? matches[0] || null : null;
-  }, [inspectedTask, state?.taskChannelThreads, activeReadyChannelSubs]);
+  }, [inspectedTask, inspectedTaskKey?.scopeKey, activeScopeKey, state?.taskChannelThreads, activeReadyChannelSubs]);
 
   const loadTaskDetails = React.useCallback(
     async (task: TaskItem, refresh = false, opts?: { isPlaceholder?: boolean }) => {
       const reqId = ++taskReadReqIdRef.current;
       const prevKey = inspectedTaskKeyRef.current;
+      const taskScope = resolveEntryScopeKey(task) || activeScopeKey;
       const isSameTask = Boolean(
-        prevKey && prevKey.repo === task.repo && Number(prevKey.number) === Number(task.number)
+        prevKey &&
+          prevKey.repo === task.repo &&
+          Number(prevKey.number) === Number(task.number) &&
+          (prevKey.scopeKey || '') === taskScope
       );
       const nextIsPlaceholder =
         opts?.isPlaceholder !== undefined
@@ -153,7 +158,6 @@ export function useTaskInspector({
       setTaskRefreshing(!nextIsPlaceholder);
       setTaskError('');
       setDispatchError('');
-      const taskScope = resolveEntryScopeKey(task) || activeScopeKey;
       setInspectedTaskKey({ scopeKey: taskScope, repo: task.repo, number: task.number });
       setFallbackTask(task);
       setDryRunResult(null);
@@ -163,7 +167,6 @@ export function useTaskInspector({
       setTriggerSlot('');
 
       try {
-        const taskScope = resolveEntryScopeKey(task) || activeScopeKey;
         const res = await callUiTool('ui_read_task', {
           repo: task.repo,
           ...(taskScope ? { scopeKey: taskScope } : {}),
@@ -191,7 +194,7 @@ export function useTaskInspector({
         }
       }
     },
-    [activeSubs, callUiTool, toast]
+    [activeScopeKey, activeSubs, callUiTool, toast]
   );
 
   const openTaskByRepoAndNumber = React.useCallback(
@@ -200,15 +203,21 @@ export function useTaskInspector({
       const repoSlug = parsed ? parsed.repo : repoSlugOrScope;
       const targetScope = parsed ? parsed.scopeKey : activeScopeKey;
       const existing =
-        activeTasks.find((t) => Number(t.number) === Number(num) && t.repo === repoSlug) ||
-        (state?.tasks || []).find(
-          (t) =>
-            t.repo === repoSlug &&
-            Number(t.number) === Number(num) &&
-            (!targetScope || !t.scopeKey || t.scopeKey === targetScope)
-        );
+        activeTasks.find(
+          (t) => Number(t.number) === Number(num) && t.repo === repoSlug && (!targetScope || !resolveEntryScopeKey(t) || resolveEntryScopeKey(t) === targetScope)
+        ) ||
+        (state?.tasks || []).find((t) => {
+          if (t.repo !== repoSlug || Number(t.number) !== Number(num)) return false;
+          const entryScope = resolveEntryScopeKey(t);
+          return !targetScope || !entryScope || entryScope === targetScope;
+        });
+      const placeholderHost =
+        parseScopeKeyUi(targetScope)?.gitHost ||
+        (state?.config?.repos || []).find((r) => resolveEntryScopeKey(r) === targetScope)?.gitHost ||
+        'github.com';
       const targetTask: TaskItem = existing || {
         repo: repoSlug,
+        ...(targetScope ? { scopeKey: targetScope } : {}),
         number: Number(num),
         kind: 'issue',
         title: `#${num}`,
@@ -217,7 +226,7 @@ export function useTaskInspector({
         is_draft: false,
         is_merged: false,
         author_login: '',
-        html_url: `https://github.com/${repoSlug}/issues/${num}`,
+        html_url: `https://${placeholderHost}/${repoSlug}/issues/${num}`,
         labels: [],
         stage: '',
         priority: '',
@@ -232,7 +241,7 @@ export function useTaskInspector({
       };
       void loadTaskDetails(targetTask, !existing, { isPlaceholder: !existing });
     },
-    [state?.tasks, loadTaskDetails]
+    [activeScopeKey, activeTasks, state?.tasks, loadTaskDetails]
   );
 
   const handleTriggerDispatch = React.useCallback(
@@ -294,6 +303,7 @@ export function useTaskInspector({
       }
     },
     [
+      activeScopeKey,
       inspectedTask,
       triggerSubId,
       triggerSlot,
@@ -348,7 +358,7 @@ export function useTaskInspector({
         endBusy(opId);
       }
     },
-    [inspectedTask, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [activeScopeKey, inspectedTask, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const clearTaskSelectionState = () => {

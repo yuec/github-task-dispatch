@@ -99,7 +99,7 @@ export function useRoleManager({
       poolMembers: [],
     });
     setDetailTab('settings');
-  }, [activeRepo]);
+  }, [activeRepo, activeScopeKey]);
 
   const handleSaveSub = React.useCallback(
     async (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => {
@@ -115,10 +115,14 @@ export function useRoleManager({
         });
         const nextState = res?.state as AppState | undefined;
         if (nextState) applyNextState(nextState);
+        const subScope = resolveEntryScopeKey(sub) || activeScopeKey;
         const created = !sub.id
           ? (nextState?.config?.subscriptions || []).find((s) => !prevIds.has(s.id)) ||
             (nextState?.config?.subscriptions || []).find(
-              (s) => s.repo === sub.repo && s.unit === sub.unit && s.name === sub.name
+              (s) =>
+                (subScope ? resolveEntryScopeKey(s) === subScope : s.repo === sub.repo) &&
+                s.unit === sub.unit &&
+                s.name === sub.name
             )
           : null;
         const savedId = sub.id || created?.id || '';
@@ -131,8 +135,9 @@ export function useRoleManager({
           ? res.labelSyncResult.created
           : [];
         if (createdLabels.length > 0) {
+          const labelCacheKey = resolveEntryScopeKey(sub) || sub.repo;
           setRepoLabelsMap((prev) => {
-            const existing = prev[sub.repo] || [];
+            const existing = prev[labelCacheKey] || [];
             const seen = new Set(existing.map((l) => l.name.toLowerCase()));
             const merged = [...existing];
             for (const name of createdLabels) {
@@ -141,7 +146,7 @@ export function useRoleManager({
                 merged.push({ name, color: '0EA5E9', description: '' });
               }
             }
-            return { ...prev, [sub.repo]: merged };
+            return { ...prev, [labelCacheKey]: merged };
           });
           toast({
             title: `角色设置已保存，并自动补齐 ${createdLabels.length} 个标签`,
@@ -163,7 +168,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const loadRepoLabels = React.useCallback(
@@ -303,7 +308,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleRetryChannelInbox = React.useCallback(
@@ -372,7 +377,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDismissChannelInbox = React.useCallback(

@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createDefaultConfig, loadConfig, saveConfig } from '../src/shared/config.mjs';
-import { DispatchDb } from '../src/shared/db.mjs';
+import { DispatchDb, closeSharedDb } from '../src/shared/db.mjs';
 import { REPO_KV_KEYS, getStagedConfigPath } from '../src/shared/db/migration-v8-context.mjs';
 import { LATEST_SCHEMA_VERSION } from '../src/shared/db/migrations.mjs';
 import { initBaselineSchema } from '../src/shared/db/schema.mjs';
@@ -16,11 +16,18 @@ import {
   detectGithubIdentityMismatchesForRepo,
   enforceGithubIdentityAudit,
 } from '../src/shared/identity-audit.mjs';
-import { opRemoveRepo } from '../src/shared/operations/repos.mjs';
+import { opRemoveRepo, opImportFactory } from '../src/shared/operations/repos.mjs';
+import { opApplyPreset, opInitFactory } from '../src/shared/operations/factory.mjs';
+import { opReleaseSlot } from '../src/shared/operations/tasks.mjs';
 import { setConversationRepoBinding } from '../src/shared/operations/session.mjs';
+import { importFactoryConfig } from '../src/shared/workspace.mjs';
 import { collectRepoOpenFlowImpacts } from '../src/server/actions/business-flows-view.mjs';
 import { handleGetBusinessFlows } from '../src/server/actions/business-flows.mjs';
+import { registerChannelAccountActions } from '../src/server/actions/channel-accounts.mjs';
+import { registerGithubAccountActions } from '../src/server/actions/github-accounts.mjs';
 import { registerRepoActions } from '../src/server/actions/repo.mjs';
+import { registerRoleActions } from '../src/server/actions/role.mjs';
+import { registerSidecarActions } from '../src/server/actions/sidecar.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
 import { createUiTestHarness } from './helpers/ui-harness.mjs';
 
@@ -413,23 +420,31 @@ test('AC-1 E2E: state.mjs, collectRepoOpenFlowImpacts, and App UI isolate dual-a
       /Ambiguous repository/i
     );
 
-    // 3. UI App mount: switching activeScopeKey between scopeA and scopeB isolates every widget cleanly
+    // 3. UI App mount: switching activeScopeKey in-place between scopeA and scopeB isolates every widget cleanly
     const stateB = runtime.buildUiState(db, cfg, {
       currentConversationId: 'conv-scope-b',
       sessionScopeKey: scopeB,
     });
     let currentMockState = stateA;
+    let syncResState = null;
     const harness = createUiTestHarness(t);
     const ui = await harness.loadBundle({
       exports: [
         "export { App } from '@/App';",
+        "export { BusinessFlowSheet } from '@/components/BusinessFlowSheet';",
+        "export { parseScopeKeyUi, extractScopedMapValue, matchesRepoScope, resolveActiveScopeKey } from '@/lib/scope';",
+        "export { buildBossTodos } from '@/lib/boss-todos';",
+        "export { resolveRepoSyncSummary } from '@/lib/status';",
         "export { ToastProvider } from '@/components/ui/toaster';",
         "export { TooltipProvider } from '@/components/ui/tooltip';",
       ],
     });
-    ui.__mockAppControl.toolHandler = async ({ name }) => {
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: toolArgs }) => {
       if (name === 'ui_get_state') {
         return { content: [{ type: 'text', text: JSON.stringify(currentMockState) }] };
+      }
+      if (name === 'ui_action' && toolArgs?.action === 'ui_sync_now' && syncResState) {
+        return { content: [{ type: 'text', text: JSON.stringify({ state: syncResState }) }] };
       }
       return { content: [{ type: 'text', text: '{}' }] };
     };
@@ -441,43 +456,52 @@ test('AC-1 E2E: state.mjs, collectRepoOpenFlowImpacts, and App UI isolate dual-a
         ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
       )
     );
-    await flushMicrotasks(12);
-    mounted.settle();
+    try {
+      await flushMicrotasks(12);
+      mounted.settle();
 
-    const textA = mounted.textOf();
-    assert.ok(textA.includes('检测到仓库 factory/config.json 已更新'), 'scopeA drift banner must render');
-    assert.ok(textA.includes('#10'), 'scopeA active task #10 must render');
-    assert.ok(textA.includes('Worker A'), 'scopeA Worker A must render');
-    assert.equal(textA.includes('Worker B'), false, 'scopeB Worker B must NOT leak into scopeA UI');
-    assert.equal(textA.includes('#20'), false, 'scopeB task #20 must NOT leak into scopeA UI');
-    assert.equal(textA.includes('ScopeB Task Twenty'), false, 'scopeB task must NOT leak into scopeA UI');
+      const textA = mounted.textOf();
+      assert.ok(textA.includes('检测到仓库 factory/config.json 已更新'), 'scopeA drift banner must render');
+      assert.ok(textA.includes('#10'), 'scopeA active task #10 must render');
+      assert.ok(textA.includes('Worker A'), 'scopeA Worker A must render');
+      assert.ok(textA.includes('@wrong-a'), 'scopeA identityMismatch must render');
+      assert.equal(textA.includes('@wrong-b'), false, 'scopeB identityMismatch must NOT leak into scopeA UI');
+      assert.equal(textA.includes('Worker B'), false, 'scopeB Worker B must NOT leak into scopeA UI');
+      assert.equal(textA.includes('#20'), false, 'scopeB task #20 must NOT leak into scopeA UI');
+      assert.equal(textA.includes('ScopeB Task Twenty'), false, 'scopeB task must NOT leak into scopeA UI');
+      assert.ok(textA.includes('GitHub 刚刚'), 'scopeA syncSummary poll time must render');
 
-    // Switch conversation to scopeB and verify UI isolates syncStates, agentStates, identityMismatches, and factoryConfigDrift
-    currentMockState = stateB;
-    const mountedB = await harness.mount(() =>
-      ui.createElement(
-        ui.ToastProvider,
-        null,
-        ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))
-      )
-    );
-    await flushMicrotasks(12);
-    mountedB.settle();
+      // In-place switch inside the SAME mounted App instance from scopeA to scopeB via ui_sync_now state projection
+      syncResState = {
+        ...stateB,
+        initialFocus: { scopeKey: scopeB, repo: 'acme/app' },
+      };
+      const syncBtn = mounted
+        .findAll((n) => n.tag === 'button' && mounted.textOf(n).includes('立即同步当前仓库'))[0];
+      assert.ok(syncBtn, '立即同步当前仓库 button must be present for in-place switch test');
+      mounted.clickElement(syncBtn);
+      await new Promise((r) => setTimeout(r, 10));
+      await flushMicrotasks(16);
+      mounted.settle();
 
-    const textB = mountedB.textOf();
-    assert.equal(
-      textB.includes('检测到仓库 factory/config.json 已更新'),
-      false,
-      'scopeB hasUpdate=false must NOT show scopeA drift banner'
-    );
-    assert.ok(textB.includes('Worker B'), 'scopeB Worker B must render');
-    assert.ok(textB.includes('#20') || textB.includes('ScopeB Task Twenty'), 'scopeB task #20 must render');
-    assert.equal(textB.includes('Worker A'), false, 'scopeA Worker A must NOT leak into scopeB UI');
-    assert.equal(textB.includes('#10'), false, 'scopeA task #10 must NOT leak into scopeB UI');
-    assert.equal(textB.includes('ScopeA Task Ten'), false, 'scopeA task must NOT leak into scopeB UI');
-    assert.ok(textA.includes('GitHub 刚刚'), 'scopeA syncSummary poll time must render');
-    assert.ok(textB.includes('GitHub 1m'), 'scopeB independent syncSummary poll time must render');
-    assert.equal(textB.includes('GitHub 刚刚'), false, 'scopeB must not show scopeA poll time');
+      const textB = mounted.textOf();
+      assert.equal(
+        textB.includes('检测到仓库 factory/config.json 已更新'),
+        false,
+        'scopeB hasUpdate=false must NOT show scopeA drift banner after in-place switch'
+      );
+      assert.ok(textB.includes('Worker B'), 'scopeB Worker B must render after in-place switch');
+      assert.ok(textB.includes('#20') || textB.includes('ScopeB Task Twenty'), 'scopeB task #20 must render');
+      assert.ok(textB.includes('@wrong-b'), 'scopeB identityMismatch must render after in-place switch');
+      assert.equal(textB.includes('@wrong-a'), false, 'scopeA identityMismatch must NOT leak into scopeB UI');
+      assert.equal(textB.includes('Worker A'), false, 'scopeA Worker A must NOT leak into scopeB UI');
+      assert.equal(textB.includes('#10'), false, 'scopeA task #10 must NOT leak into scopeB UI');
+      assert.equal(textB.includes('ScopeA Task Ten'), false, 'scopeA task must NOT leak into scopeB UI');
+      assert.ok(textB.includes('GitHub 1m'), 'scopeB independent syncSummary poll time must render');
+      assert.equal(textB.includes('GitHub 刚刚'), false, 'scopeB must not show scopeA poll time');
+    } finally {
+      mounted.unmount();
+    }
   } finally {
     db.close();
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
@@ -645,6 +669,8 @@ test('AC-2 E2E: deleteRepoData & opDeleteRepo isolate 18 tables, 10 KV entries, 
     assert.equal(countScope('channel_messages', 'subscription_id', 'sub:acct_a_2:worker'), 1);
     assert.equal(countScope('channel_users', 'account_id', 'slack-acct-b'), 1);
     assert.equal(countScope('distributed_locks', 'lock_key', `sync:${scopeA2}`), 1);
+    assert.equal(db.hasProcessedDispatchForPrefix(`rule:sub:acct_a:worker:${scopeA}#101`), false);
+    assert.equal(db.hasProcessedDispatchForPrefix(`rule:sub:acct_a_2:worker:${scopeA2}#202`), true);
 
     // Verify all 10 KV keys preserved scopeA2 and purged scopeA
     assert.deepEqual(db.getKv('repo_local_paths'), { [scopeA2]: '/tmp/ws-a2' });
@@ -1053,9 +1079,529 @@ test('AC-3 E2E: ui_save_repo re-scoping, ui_delete_repo with scopeKey, and singl
     const delState = JSON.parse(delRes.content[0].text).state;
     assert.equal(delState.config.repos.some((r) => r.scopeKey === 'github.com|acct_a|acme/dual'), false);
     assert.equal(delState.config.repos.some((r) => r.scopeKey === 'github.com|acct_b|acme/dual'), true);
+
+    // 3. PR #203 Round 3 follow-ups: conflicting repo/scopeKey in importFactoryConfig, opImportFactory scopeKey,
+    //    ui_get_label_workflow_template scopeKey, and opReleaseSlot label_epochs dual-scope ambiguity
+    const wsDual = path.join(dir, 'ws-dual');
+    fs.mkdirSync(path.join(wsDual, 'factory'), { recursive: true });
+    fs.writeFileSync(
+      path.join(wsDual, 'factory', 'config.json'),
+      JSON.stringify({ version: 1, roles: [] }, null, 2)
+    );
+    const dualCfg = loadConfig(cfgPath);
+    dualCfg.repos.push({
+      id: 'repo:github.com|acct_a|acme/dual',
+      scopeKey: 'github.com|acct_a|acme/dual',
+      gitHost: 'github.com',
+      accountId: 'acct_a',
+      githubAccountId: 'acct_a',
+      repo: 'acme/dual',
+      localPath: wsDual,
+      factoryConfigPath: 'factory/dual-a.json',
+      enabled: true,
+    });
+    saveConfig(dualCfg, cfgPath);
+
+    await assert.rejects(
+      () =>
+        importFactoryConfig(dualCfg, {
+          localPath: wsDual,
+          repo: 'github.com|acct_a|acme/dual',
+          scopeKey: 'github.com|acct_b|acme/dual',
+          dryRun: true,
+        }),
+      /conflicts with scopeKey/i
+    );
+
+    const dbDual = new DispatchDb(path.join(dir, 'dispatch.db'), { configPath: cfgPath });
+    try {
+      const impDry = await opImportFactory(dbDual, dualCfg, {
+        localPath: wsDual,
+        repo: 'acme/dual',
+        scopeKey: 'github.com|acct_b|acme/dual',
+        dryRun: true,
+        configPath: cfgPath,
+      });
+      assert.equal(impDry.applied, false);
+
+      const roleHandlers = new Map();
+      registerRoleActions(
+        (name, _def, fn) => roleHandlers.set(name, fn),
+        { hostAdapter: { id: 'antigravity', capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' }, parseConversationId: (v) => String(v || '') }, stateRuntime: runtime }
+      );
+      const tplA = await roleHandlers.get('ui_get_label_workflow_template')(
+        { repo: 'acme/dual', scopeKey: 'github.com|acct_a|acme/dual' },
+        {}
+      );
+      assert.ok(JSON.parse(tplA.content[0].text).yaml.includes('factory/dual-a.json'));
+      const tplB = await roleHandlers.get('ui_get_label_workflow_template')(
+        { repo: 'acme/dual', scopeKey: 'github.com|acct_b|acme/dual' },
+        {}
+      );
+      assert.ok(JSON.parse(tplB.content[0].text).yaml.includes('factory/config.json'));
+
+      const nowMs = Date.now();
+      dbDual.conn
+        .prepare('INSERT INTO label_epochs (subscription_id, scope_key, repo, number, rule_key, is_active, epoch, last_transition_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('sub:a', 'github.com|acct_a|acme/dual', 'acme/dual', 77, 'stage_rule', 1, 2, nowMs);
+      dbDual.conn
+        .prepare('INSERT INTO label_epochs (subscription_id, scope_key, repo, number, rule_key, is_active, epoch, last_transition_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run('sub:b', 'github.com|acct_b|acme/dual', 'acme/dual', 77, 'stage_rule', 1, 2, nowMs);
+      assert.throws(
+        () => opReleaseSlot(dbDual, { repo: 'acme/dual', number: 77, resetRework: true, cfg: createDefaultConfig() }),
+        /Ambiguous repository.*label_epochs/i
+      );
+
+      // 4. Invalid scopeKey in ui_delete_repo must fail-closed rather than silently returning empty success
+      await assert.rejects(
+        () => handlers.get('ui_delete_repo')({ repo: 'acme/dual', scopeKey: 'not-a-valid-scope' }, {}),
+        /Invalid scopeKey/i
+      );
+    } finally {
+      closeSharedDb();
+      dbDual.close();
+    }
   } finally {
+    closeSharedDb();
     if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
     else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AC-1/AC-2 regression: ui_save_repo atomic re-scoping migrates subscriptions + DB + KV and fails closed on target conflict', async () => {
+  closeSharedDb();
+  const dir = makeTmpDir('gtd-rescope-e2e-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  try {
+    const oldScope = 'github.com|default|acme/solo';
+    const newScope = 'github.com|acct_a|acme/solo';
+    const cfgPath = path.join(dir, 'config.json');
+    const cfg = createDefaultConfig();
+    cfg.githubAccounts = [
+      { id: 'acct_a', label: 'A', source: 'gh-cli', host: 'github.com', login: 'alice-a' },
+      { id: 'acct_b', label: 'B', source: 'gh-cli', host: 'github.com', login: 'alice-b' },
+    ];
+    cfg.repos = [{ id: `repo:${oldScope}`, repo: 'acme/solo', enabled: true }];
+    cfg.subscriptions = [
+      {
+        id: 'sub:solo:w',
+        repo: 'acme/solo',
+        scopeKey: oldScope,
+        name: 'Worker',
+        unit: 'Worker',
+        role: 'worker',
+        enabled: true,
+        rules: { itemKinds: ['issue'], allLabels: ['stage:work'] },
+      },
+    ];
+    saveConfig(cfg, cfgPath);
+
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'), { configPath: cfgPath });
+    try {
+      const now = Date.now();
+      db.upsertRepoSyncState(oldScope, { last_poll_at: now }, now);
+      db.upsertRepoItem({ scopeKey: oldScope, repo: 'acme/solo', number: 11, kind: 'issue', title: 'Solo #11', state: 'open' }, now);
+      db.setLabelEpoch('sub:solo:w', oldScope, 11, 'stage_rule', { isActive: true, epoch: 2 }, now);
+      db.claimDispatchEvent({
+        eventKey: `rule:sub:solo:w:${oldScope}#11:e2`,
+        subscriptionId: 'sub:solo:w',
+        scopeKey: oldScope,
+        repo: 'acme/solo',
+        number: 11,
+        unit: 'Worker',
+        status: 'sent',
+      }, now);
+      db.setKv('github_identity_mismatches', { [oldScope]: { 11: { number: 11, scopeKey: oldScope, repo: 'acme/solo' } } }, now);
+      db.setKv('conversation_repo_bindings', { 'conv-1': { repo: 'acme/solo', scopeKey: oldScope, updatedAt: now } }, now);
+
+      const handlers = new Map();
+      const runtime = makeTestStateRuntime();
+      registerRepoActions(
+        (name, _def, fn) => handlers.set(name, fn),
+        { hostAdapter: { id: 'antigravity', capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' }, parseConversationId: (v) => String(v || '') }, stateRuntime: runtime }
+      );
+      registerGithubAccountActions(
+        (name, _def, fn) => handlers.set(name, fn),
+        { stateRuntime: runtime }
+      );
+
+      // Conflict guard on ui_add_github_account bindRepo + bindScopeKey mismatch
+      await assert.rejects(
+        () => handlers.get('ui_add_github_account')({
+          source: 'gh-cli',
+          login: 'alice-a',
+          bindRepo: 'acme/other',
+          bindScopeKey: oldScope,
+        }, {}),
+        /conflicts with bindScopeKey/i
+      );
+
+      const res = await handlers.get('ui_save_repo')({
+        repo: 'acme/solo',
+        scopeKey: oldScope,
+        githubAccountId: 'acct_a',
+      }, {});
+      const state = JSON.parse(res.content[0].text).state;
+      assert.equal(state.config.repos.find((r) => r.repo === 'acme/solo').scopeKey, newScope);
+      assert.equal(state.config.subscriptions.find((s) => s.id === 'sub:solo:w').scopeKey, newScope);
+      assert.equal(db.listRepoItems({ scopeKey: oldScope }).length, 0);
+      assert.equal(db.listRepoItems({ scopeKey: newScope }).length, 1);
+      assert.equal(db.getLabelEpoch('sub:solo:w', newScope, 11, 'stage_rule').epoch, 2);
+      assert.equal(db.hasProcessedDispatchForPrefix(`rule:sub:solo:w:${newScope}#11`), true);
+      assert.equal(db.getKv('github_identity_mismatches', {})[newScope]?.['11']?.scopeKey, newScope);
+      assert.equal(db.getKv('conversation_repo_bindings', {})['conv-1']?.scopeKey, newScope);
+
+      // Fail-closed if target scope already has DB records
+      const conflictScope = 'github.com|acct_b|acme/solo';
+      db.upsertRepoItem({ scopeKey: conflictScope, repo: 'acme/solo', number: 99, kind: 'issue', title: 'Conflict', state: 'open' }, now);
+      await assert.rejects(
+        () => handlers.get('ui_save_repo')({
+          repo: 'acme/solo',
+          scopeKey: newScope,
+          githubAccountId: 'acct_b',
+        }, {}),
+        /target scope already has database records/i
+      );
+      assert.equal(loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/solo').scopeKey, newScope);
+    } finally {
+      closeSharedDb();
+      db.close();
+    }
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AC-1/AC-2 regression: ui_channel_retry_inbox, ui_cleanup_ephemeral_sessions, opApplyPreset, and opInitFactory isolate dual accounts', async () => {
+  closeSharedDb();
+  const dir = makeTmpDir('gtd-actions-factory-e2e-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
+  try {
+    const scopeA = 'github.com|acct_a|acme/app';
+    const scopeB = 'github.com|acct_b|acme/app';
+    const wsA = path.join(dir, 'ws-a');
+    const wsB = path.join(dir, 'ws-b');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+
+    const cfgPath = path.join(dir, 'config.json');
+    const cfg = createDefaultConfig();
+    cfg.dispatchEnabled = false;
+    cfg.githubAccounts = [
+      { id: 'acct_a', label: 'A', source: 'gh-cli', host: 'github.com', login: 'alice-a' },
+      { id: 'acct_b', label: 'B', source: 'gh-cli', host: 'github.com', login: 'alice-b' },
+    ];
+    cfg.repos = [
+      { id: `repo:${scopeA}`, scopeKey: scopeA, gitHost: 'github.com', accountId: 'acct_a', githubAccountId: 'acct_a', repo: 'acme/app', localPath: wsA, enabled: true },
+      { id: `repo:${scopeB}`, scopeKey: scopeB, gitHost: 'github.com', accountId: 'acct_b', githubAccountId: 'acct_b', repo: 'acme/app', localPath: wsB, enabled: true },
+    ];
+    saveConfig(cfg, cfgPath);
+
+    const db = new DispatchDb(path.join(dir, 'dispatch.db'), { configPath: cfgPath });
+    try {
+      // 1. opApplyPreset (simple + replaceExisting) & opInitFactory dual-account isolation
+      const presetA = await opApplyPreset(db, loadConfig(cfgPath), {
+        repo: 'acme/app',
+        scopeKey: scopeA,
+        preset: 'simple',
+        replaceExisting: true,
+        configPath: cfgPath,
+      });
+      const presetB = await opApplyPreset(db, loadConfig(cfgPath), {
+        repo: 'acme/app',
+        scopeKey: scopeB,
+        preset: 'simple',
+        replaceExisting: true,
+        configPath: cfgPath,
+      });
+      assert.equal(presetA.repo.scopeKey, scopeA);
+      assert.equal(presetB.repo.scopeKey, scopeB);
+      const afterSimpleCfg = loadConfig(cfgPath);
+      assert.equal(afterSimpleCfg.subscriptions.filter((s) => s.scopeKey === scopeA).length, 2);
+      assert.equal(afterSimpleCfg.subscriptions.filter((s) => s.scopeKey === scopeB).length, 2);
+
+      const initA = await opInitFactory(db, afterSimpleCfg, {
+        repo: 'acme/app',
+        scopeKey: scopeA,
+        localPath: wsA,
+        syncLabels: false,
+        writeScaffold: true,
+        applySubscriptions: true,
+        replaceExisting: true,
+        configPath: cfgPath,
+      });
+      assert.equal(initA.applied, true);
+      assert.equal(initA.scopeKey, scopeA);
+      const afterInitACfg = loadConfig(cfgPath);
+      // acct_b simple subscriptions MUST remain untouched when acct_a runs replaceExisting
+      assert.equal(afterInitACfg.subscriptions.filter((s) => s.scopeKey === scopeB).length, 2);
+      assert.equal(afterInitACfg.subscriptions.filter((s) => s.scopeKey === scopeA).length, 5);
+
+      // 2. ui_channel_retry_inbox only resets target scopeKey subscriptions
+      const subA = afterInitACfg.subscriptions.find((s) => s.scopeKey === scopeA && s.role === 'control');
+      const subB = afterInitACfg.subscriptions.find((s) => s.scopeKey === scopeB);
+      const now = Date.now();
+      db.enqueueChannelInbox({
+        eventKey: 'ch:slack:a:1',
+        subscriptionId: subA.id,
+        scopeKey: scopeA,
+        provider: 'slack',
+        channelId: 'C_A',
+        messageId: '100.1',
+        prompt: 'hello A',
+        status: 'failed',
+      }, now);
+      db.enqueueChannelInbox({
+        eventKey: 'ch:slack:b:1',
+        subscriptionId: subB.id,
+        scopeKey: scopeB,
+        provider: 'slack',
+        channelId: 'C_B',
+        messageId: '200.1',
+        prompt: 'hello B',
+        status: 'failed',
+      }, now);
+
+      const handlers = new Map();
+      const runtime = makeTestStateRuntime();
+      const hostAdapter = {
+        id: 'antigravity',
+        capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session', sessionCleanup: 'archive-and-delete' },
+        parseConversationId: (v) => String(v || ''),
+        archiveSession: async () => ({ ok: true }),
+        deleteSession: async () => ({ ok: true }),
+      };
+      registerChannelAccountActions(
+        (name, _def, fn) => handlers.set(name, fn),
+        { stateRuntime: runtime }
+      );
+      registerSidecarActions(
+        (name, _def, fn) => handlers.set(name, fn),
+        { hostAdapter, sidecarWatch: { check: async () => {} }, startManagedSidecar: async () => {}, stateRuntime: runtime }
+      );
+
+      const retryRes = await handlers.get('ui_channel_retry_inbox')({ repo: 'acme/app', scopeKey: scopeA }, {});
+      assert.equal(JSON.parse(retryRes.content[0].text).resetCount, 1);
+      const inboxA = db.listChannelInboxItems({ subscriptionId: subA.id });
+      const inboxB = db.listChannelInboxItems({ subscriptionId: subB.id });
+      assert.notEqual(inboxA[0].status, 'failed', 'scopeA inbox item must be reset and drained');
+      assert.equal(inboxB[0].status, 'failed', 'scopeB failed inbox item must not be reset by scopeA retry');
+
+      // 3. ui_cleanup_ephemeral_sessions dryRun preview with scopeKey only lists target scope sessions
+      db.upsertRepoItem({ scopeKey: scopeA, repo: 'acme/app', number: 301, kind: 'issue', title: 'Done A', state: 'closed' }, now);
+      db.upsertRepoItem({ scopeKey: scopeB, repo: 'acme/app', number: 302, kind: 'issue', title: 'Done B', state: 'closed' }, now);
+      db.claimDispatchEvent({
+        eventKey: `rule:${subA.id}:${scopeA}#301:e1`,
+        subscriptionId: subA.id,
+        scopeKey: scopeA,
+        repo: 'acme/app',
+        number: 301,
+        unit: 'Worker',
+        routeMode: 'ephemeral',
+        status: 'sent',
+      }, now);
+      db.updateDispatchStatus(`rule:${subA.id}:${scopeA}#301:e1`, 'sent', { targetConversationId: 'conv-eph-a' }, now);
+      db.claimDispatchEvent({
+        eventKey: `rule:${subB.id}:${scopeB}#302:e1`,
+        subscriptionId: subB.id,
+        scopeKey: scopeB,
+        repo: 'acme/app',
+        number: 302,
+        unit: 'Coder',
+        routeMode: 'ephemeral',
+        status: 'sent',
+      }, now);
+      db.updateDispatchStatus(`rule:${subB.id}:${scopeB}#302:e1`, 'sent', { targetConversationId: 'conv-eph-b' }, now);
+
+      const cleanupRes = JSON.parse(
+        (await handlers.get('ui_cleanup_ephemeral_sessions')({ repo: 'acme/app', scopeKey: scopeA, mode: 'archive', dryRun: true }, {})).content[0].text
+      );
+      assert.equal(cleanupRes.candidateCount, 1);
+      assert.equal(cleanupRes.candidates[0].conversationId, 'conv-eph-a');
+    } finally {
+      closeSharedDb();
+      db.close();
+    }
+  } finally {
+    closeSharedDb();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AC-1/AC-2/AC-3 regression: UI scope helpers and BusinessFlowSheet dual-account response handling', async (t) => {
+  const scopeA = 'github.com|acct_a|acme/app';
+  const scopeB = 'github.com|acct_b|acme/app';
+  const harness = createUiTestHarness(t);
+  const ui = await harness.loadBundle({
+    exports: [
+      "export { BusinessFlowSheet } from '@/components/BusinessFlowSheet';",
+      "export { parseScopeKeyUi, extractScopedMapValue, matchesRepoScope, resolveActiveScopeKey } from '@/lib/scope';",
+      "export { buildBossTodos } from '@/lib/boss-todos';",
+      "export { resolveRepoSyncSummary } from '@/lib/status';",
+      "export { ToastProvider } from '@/components/ui/toaster';",
+      "export { TooltipProvider } from '@/components/ui/tooltip';",
+    ],
+  });
+
+  // 1. parseScopeKeyUi normalizes mixed-case repo slug and extractScopedMapValue hits
+  const parsed = ui.parseScopeKeyUi('github.com|acct_a|Acme/App');
+  assert.equal(parsed?.scopeKey, scopeA);
+  assert.equal(parsed?.repo, 'acme/app');
+  const mapVal = ui.extractScopedMapValue({ [scopeA]: { count: 7 } }, 'github.com|acct_a|Acme/App');
+  assert.deepEqual(mapVal, { count: 7 });
+
+  // 2. resolveActiveScopeKey must NOT fall back to bare repo when explicit scopeKey was deleted
+  const resolvedDeletedSub = ui.resolveActiveScopeKey({
+    config: {
+      repos: [{ scopeKey: scopeB, repo: 'acme/app', gitHost: 'github.com', accountId: 'acct_b' }],
+      subscriptions: [{ id: 'sub:deleted', scopeKey: 'github.com|acct_deleted|acme/app', repo: 'acme/app', conversationId: 'conv-1' }],
+    },
+    currentConversationId: 'conv-1',
+    sessionScopeKey: 'github.com|acct_deleted|acme/app',
+    sessionRepo: 'acme/app',
+    initialFocus: null,
+    workspaceContext: null,
+  });
+  assert.equal(resolvedDeletedSub, '');
+
+  // 3. matchesRepoScope & buildBossTodos with scopeKey must reject unscoped #99 without requiring isAmbiguous
+  const todos = ui.buildBossTodos({
+    repo: 'acme/app',
+    scopeKey: scopeA,
+    tasks: [
+      { repo: 'acme/app', number: 99, kind: 'issue', title: 'Unscoped', state: 'open', labels: ['stage:blocked'], stage: 'stage:blocked', updated_at_ms: 1000 },
+      { repo: 'acme/app', scope_key: scopeA, number: 100, kind: 'issue', title: 'Scoped A', state: 'open', labels: ['stage:blocked'], stage: 'stage:blocked', updated_at_ms: 1000 },
+    ],
+    subscriptions: [],
+  });
+  assert.deepEqual(todos.map((x) => x.number), [100]);
+
+  // 4. resolveRepoSyncSummary without scopeKey reads unambiguous scoped syncStates and stays 0 when ambiguous
+  const singleSummary = ui.resolveRepoSyncSummary({
+    repo: 'acme/app',
+    agentStates: [],
+    subscriptions: [],
+    syncStates: { [scopeA]: { last_poll_at: 12345 } },
+    sidecar: { running: true, lastTickAt: 555 },
+  });
+  assert.equal(singleSummary.githubLastPollAt, 12345);
+  const ambigSummary = ui.resolveRepoSyncSummary({
+    repo: 'acme/app',
+    agentStates: [],
+    subscriptions: [],
+    syncStates: { [scopeA]: { last_poll_at: 12345 }, [scopeB]: { last_poll_at: 67890 } },
+    sidecar: { running: true, lastTickAt: 555 },
+  });
+  assert.equal(ambigSummary.githubLastPollAt, 0);
+
+  // 5. BusinessFlowSheet mounted with scopeKey=scopeA: handleCreateSuccess & handleConfirmBaseline must accept res.repo='acme/app', res.scopeKey=scopeA
+  const flowDraft = {
+    flow: { id: 'checkout', title: 'Checkout Flow', goal: 'Complete checkout', status: 'draft', nodes: [], edges: [] },
+    receiptPath: '',
+    receiptError: '',
+    receiptEvaluation: {
+      flowId: 'checkout',
+      status: 'unverified',
+      isStale: false,
+      hasFailed: false,
+      currentCommitSha: null,
+      receiptCommitSha: null,
+      counts: { verified: 0, failed: 0, stale: 0, unverified: 0, totalNodes: 0 },
+      nodes: {},
+      nodeList: [],
+    },
+    inFlight: {
+      hasConflicts: false,
+      overlaps: [],
+      itemCount: 0,
+      nodes: {},
+      edges: {},
+      virtualAddedNodes: [],
+      virtualRemovedNodes: [],
+      virtualAddedEdges: [],
+    },
+    workingDiff: null,
+  };
+  const flowConfirmed = {
+    ...flowDraft,
+    flow: { ...flowDraft.flow, status: 'confirmed' },
+  };
+  const toolCalls = [];
+  const callUiTool = async (name, args) => {
+    toolCalls.push({ name, args });
+    if (name === 'ui_get_business_flows') {
+      return { ok: true, repo: 'acme/app', scopeKey: scopeA, localPath: '/tmp/ws-a', localPathMissing: false, flowsDirExists: true, flows: [], invalidFlows: [], impactParseErrors: [], hasConflicts: false };
+    }
+    if (name === 'ui_init_business_flow') {
+      return { ok: true, repo: 'acme/app', scopeKey: scopeA, flowId: 'checkout', createdFlowId: 'checkout', flows: [flowDraft] };
+    }
+    if (name === 'ui_confirm_business_flow') {
+      return { ok: true, repo: 'acme/app', scopeKey: scopeA, flowId: 'checkout', flows: [flowConfirmed] };
+    }
+    return { ok: true };
+  };
+
+  const mounted = await harness.mount(() =>
+    ui.createElement(
+      ui.ToastProvider,
+      null,
+      ui.createElement(
+        ui.TooltipProvider,
+        null,
+        ui.createElement(ui.BusinessFlowSheet, {
+          open: true,
+          onOpenChange: () => {},
+          repo: 'acme/app',
+          scopeKey: scopeA,
+          callUiTool,
+        })
+      )
+    )
+  );
+  try {
+    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks(10);
+    mounted.settle();
+
+    // Empty state renders inline BusinessFlowCreateForm; submit blank draft (ui_init_business_flow)
+    const idInput = mounted
+      .findAll((n) => n.tag === 'input')
+      .find((inp) => String(inp.props?.id || '').includes('-id'));
+    assert.ok(idInput, 'flow-id input must render');
+    mounted.changeValue(idInput, 'checkout');
+    const submitInitBtn = mounted
+      .findAll((n) => n.tag === 'button')
+      .find((b) => /创建空白草案/.test(mounted.textOf(b)));
+    assert.ok(submitInitBtn, '仅创建空白草案 button must render');
+    mounted.clickElement(submitInitBtn);
+    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks(10);
+    mounted.settle();
+
+    const afterCreateText = mounted.textOf();
+    assert.ok(afterCreateText.includes('已创建空白业务线草案 checkout'), 'handleCreateSuccess must update UI banner when scopeKey is set');
+    assert.ok(afterCreateText.includes('Checkout Flow'), 'created flow must appear in BusinessFlowSheet');
+
+    const confirmBtn = mounted
+      .findAll((n) => n.tag === 'button')
+      .find((b) => /确认基线/.test(mounted.textOf(b)));
+    assert.ok(confirmBtn, '确认基线 button must render for draft flow');
+    mounted.clickElement(confirmBtn);
+    await new Promise((r) => setTimeout(r, 10));
+    await flushMicrotasks(10);
+    mounted.settle();
+
+    assert.ok(mounted.textOf().includes('已确认业务线 checkout 基线'), 'handleConfirmBaseline must update UI banner when scopeKey is set');
+    assert.ok(toolCalls.every((c) => c.args?.scopeKey === scopeA), 'All BusinessFlowSheet tool calls must pass scopeA');
+  } finally {
+    mounted.unmount();
   }
 });
