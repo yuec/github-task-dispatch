@@ -10,7 +10,13 @@ import {
   upsertRepo,
   upsertSubscription,
 } from './config.mjs';
-import { normalizeScopeGitHost, parseGitRemoteUrl, parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
+import {
+  normalizeScopeGitHost,
+  parseGitRemoteUrl,
+  parseScopeKey,
+  resolveScopeComponents,
+  resolveSubscriptionScopeKey,
+} from './scope-key.mjs';
 import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
 import { fetchRemoteFactoryConfig, syncRepo } from './github-sync.mjs';
 import { resolveGitBin } from './paths.mjs';
@@ -471,12 +477,25 @@ export function recordFactoryConfigSyncBaseline(
 
 export async function importFactoryConfig(
   cfg,
-  { localPath = '', repo = '', dryRun = false, configPath, execFn } = {}
+  { localPath = '', repo = '', scopeKey = '', dryRun = false, configPath, execFn } = {}
 ) {
+  const parsedScopeArg = scopeKey ? parseScopeKey(scopeKey) : null;
+  if (scopeKey && !parsedScopeArg) {
+    throw new Error(`Invalid scopeKey: ${scopeKey}`);
+  }
+  const parsedRepoAsScope = !parsedScopeArg && repo ? parseScopeKey(repo) : null;
+  const explicitScope = parsedScopeArg || parsedRepoAsScope;
+  const explicitScopeKey = explicitScope?.scopeKey || '';
   let factoryJson = null;
   let detectedLocal = '';
   let configSource = '';
-  let resolvedRepo = normalizeRepoSlug(repo);
+  let resolvedRepo = parsedRepoAsScope?.repo || normalizeRepoSlug(repo);
+  if (parsedScopeArg && resolvedRepo && resolvedRepo.toLowerCase() !== parsedScopeArg.repo) {
+    throw new Error(`Repo "${resolvedRepo}" conflicts with scopeKey "${explicitScopeKey}"`);
+  }
+  if (!resolvedRepo && parsedScopeArg) {
+    resolvedRepo = parsedScopeArg.repo;
+  }
 
   if (localPath) {
     const abs = path.resolve(String(localPath));
@@ -514,10 +533,12 @@ export async function importFactoryConfig(
     }
   }
 
+  const baseCfg = normalizeConfig(cfg);
   if (!factoryJson && resolvedRepo) {
     factoryJson = await fetchRemoteFactoryConfig(resolvedRepo, 'factory/config.json', {
       execFn,
-      cfg: normalizeConfig(cfg),
+      cfg: baseCfg,
+      ...(explicitScopeKey ? { scopeKey: explicitScopeKey } : {}),
     });
     configSource = 'remote';
   }
@@ -532,17 +553,45 @@ export async function importFactoryConfig(
     resolvedRepo = normalizeRepoSlug(factoryJson.repo);
   }
 
+  const repoLower = String(resolvedRepo || normalizeRepoSlug(factoryJson.repo) || '').toLowerCase();
+  const repoMatches = repoLower ? baseCfg.repos.filter((r) => r.repo.toLowerCase() === repoLower) : [];
+  let existingRepo = null;
+  if (explicitScopeKey) {
+    existingRepo = baseCfg.repos.find((r) => r.scopeKey === explicitScopeKey) || null;
+  } else if (repoMatches.length >= 2) {
+    throw new Error(
+      `Ambiguous repository "${resolvedRepo || factoryJson.repo}" matches ${repoMatches.length} configured scopes (${repoMatches.map((m) => m.scopeKey).join(', ')}); pass scopeKey`
+    );
+  } else {
+    existingRepo = repoMatches[0] || null;
+  }
+  const targetScopeKey = explicitScopeKey || existingRepo?.scopeKey || '';
+  const targetScope = targetScopeKey ? parseScopeKey(targetScopeKey) : null;
+  const scopedExistingSubs = targetScopeKey
+    ? (cfg.subscriptions || []).filter((s) => resolveSubscriptionScopeKey(s) === targetScopeKey)
+    : cfg.subscriptions || [];
+
   const parsed = parseFactoryConfigToSubscriptions(factoryJson, {
     repo: resolvedRepo,
     localPath: detectedLocal,
-    existingSubscriptions: cfg.subscriptions || [],
+    existingSubscriptions: scopedExistingSubs,
   });
 
-  const baseCfg = normalizeConfig(cfg);
-  const existingRepo = baseCfg.repos.find((r) => r.repo === parsed.repo.repo);
+  const scopedFields = targetScope
+    ? {
+        scopeKey: targetScope.scopeKey,
+        gitHost: targetScope.gitHost,
+        ...(existingRepo?.githubAccountId
+          ? { githubAccountId: existingRepo.githubAccountId }
+          : !targetScope.isDefaultAccount
+            ? { githubAccountId: targetScope.accountId }
+            : {}),
+      }
+    : {};
   const defaultAlias = parsed.repo.repo.split('/')[1] || parsed.repo.repo;
   const mergedRepo = {
     ...parsed.repo,
+    ...scopedFields,
     localPath: parsed.repo.localPath || existingRepo?.localPath || '',
     hostProjectId: parsed.repo.hostProjectId || existingRepo?.hostProjectId || '',
     alias:
@@ -551,6 +600,9 @@ export async function importFactoryConfig(
         : parsed.repo.alias,
     enabled: existingRepo ? existingRepo.enabled : parsed.repo.enabled,
   };
+  const scopedSubscriptions = targetScope
+    ? parsed.subscriptions.map((s) => ({ ...s, ...scopedFields }))
+    : parsed.subscriptions;
 
   if (dryRun) {
     return {
@@ -558,6 +610,7 @@ export async function importFactoryConfig(
       applied: false,
       ...parsed,
       repo: mergedRepo,
+      subscriptions: scopedSubscriptions,
       factoryConfig: factoryJson,
       configSource,
     };
@@ -566,7 +619,7 @@ export async function importFactoryConfig(
   let nextCfg = baseCfg;
   const upsertedRepoRes = upsertRepo(nextCfg, mergedRepo);
   nextCfg = upsertedRepoRes.config;
-  for (const sub of parsed.subscriptions) {
+  for (const sub of scopedSubscriptions) {
     nextCfg = upsertSubscription(nextCfg, sub).config;
   }
 
@@ -576,6 +629,7 @@ export async function importFactoryConfig(
     applied: true,
     ...parsed,
     repo: upsertedRepoRes.repo,
+    subscriptions: scopedSubscriptions,
     factoryConfig: factoryJson,
     configSource,
     config: savedCfg,

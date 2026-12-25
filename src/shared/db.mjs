@@ -349,8 +349,8 @@ export class DispatchDb {
     return settleDelivery(this.conn, deliveryId, status, detail, nowMs);
   }
 
-  listQueuedBusyDispatches(subscriptionId = '', limit = 50) {
-    return listQueuedBusyDispatches(this.conn, subscriptionId, limit);
+  listQueuedBusyDispatches(subscriptionId = '', limit = 50, scopeKey = '') {
+    return listQueuedBusyDispatches(this.conn, subscriptionId, limit, scopeKey);
   }
 
   clearUnreadForItem(scopeKey, number, nowMs = Date.now()) {

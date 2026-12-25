@@ -13,9 +13,12 @@ import { createStateRuntime } from '../src/server/state.mjs';
 import { findConfiguredRepoSlug } from '../src/server/mcp-utils.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { REPO_KV_KEYS, getStagedConfigPath } from '../src/shared/db/migration-v8-context.mjs';
-import { resolveLocalPathForRepo } from '../src/shared/operations/repos.mjs';
+import { resolveConfiguredRepoScope, resolveLocalPathForRepo } from '../src/shared/operations/repos.mjs';
 import { opStatus } from '../src/shared/operations/status.mjs';
 import { opListTasks, opReadTask, opReleaseSlot, opReplyTask, opSyncNow } from '../src/shared/operations/tasks.mjs';
+import { importFactoryConfig } from '../src/shared/workspace.mjs';
+import { z } from 'zod';
+import { registerTaskActions } from '../src/server/actions/task.mjs';
 import { runTaskSyncSpec } from '../src/cli/spec-sync.mjs';
 
 function makeTmpDir(prefix = 'gtd-mig-v8-') {
@@ -889,6 +892,112 @@ test('Operations, CLI, and server helpers isolate scopes and fail closed on ambi
     assert.throws(() => findConfiguredRepoSlug(dualCfg, 'acme/app'), /Ambiguous repository/i);
     assert.equal(findConfiguredRepoSlug(dualCfg, scopeB), 'acme/app');
     await assert.rejects(() => resolveLocalPathForRepo(db, dualCfg, 'acme/app'), /Ambiguous repository/i);
+
+    // 3. Round 2 regression: resolveConfiguredRepoScope rejects conflicting repo / accountId / gitHost / scopeKey with subscriptionId
+    assert.throws(
+      () => resolveConfiguredRepoScope(dualCfg, { subscriptionId: 'sub:a', repo: 'acme/other' }),
+      /conflicts/i
+    );
+    assert.throws(
+      () => resolveConfiguredRepoScope(dualCfg, { subscriptionId: 'sub:a', repo: scopeB }),
+      /conflicts/i
+    );
+    assert.throws(
+      () => resolveConfiguredRepoScope(dualCfg, { subscriptionId: 'sub:a', accountId: 'acct-b' }),
+      /conflicts/i
+    );
+    assert.throws(
+      () => resolveConfiguredRepoScope(dualCfg, { subscriptionId: 'sub:a', gitHost: 'ghe.example.com' }),
+      /conflicts/i
+    );
+    assert.throws(
+      () => resolveConfiguredRepoScope(dualCfg, { subscriptionId: 'sub:a', scopeKey: scopeB }),
+      /conflicts/i
+    );
+    const matchingSubScope = resolveConfiguredRepoScope(dualCfg, {
+      subscriptionId: 'sub:a',
+      repo: 'acme/app',
+      accountId: 'acct-a',
+      gitHost: 'github.com',
+      scopeKey: scopeA,
+    });
+    assert.equal(matchingSubScope.scopeKey, scopeA);
+
+    // 4. Round 2 regression: opListTasks with non-empty unconfigured cfg still triggers DB ambiguity check & finds single unconfigured scope
+    const emptyCfg = createDefaultConfig();
+    assert.throws(() => opListTasks(db, { repo: 'acme/app', cfg: emptyCfg }), /Ambiguous repository/i);
+    const scopeSolo = 'github.com|acct-c|acme/solo';
+    db.upsertRepoItem({ scopeKey: scopeSolo, repo: 'acme/solo', number: 9, kind: 'issue', title: 'Solo Task', state: 'open' }, now);
+    const soloList = opListTasks(db, { repo: 'acme/solo', cfg: emptyCfg });
+    assert.deepEqual(soloList.tasks.map((t) => t.number), [9]);
+    const subOnlyCfg = createDefaultConfig();
+    subOnlyCfg.subscriptions = [{ id: 'sub:solo', scopeKey: scopeSolo, repo: 'acme/solo', unit: 'Worker', role: 'worker', enabled: true }];
+    assert.deepEqual(opListTasks(db, { repo: 'acme/solo', cfg: subOnlyCfg }).tasks.map((t) => t.number), [9]);
+
+    // 5. Round 2 regression: opStatus preserves queuedBusy: true for scopeB even with >120 newer sent logs and >200 other-scope queued_busy logs
+    db.upsertRepoItem(
+      { scopeKey: scopeB, repo: 'acme/app', number: 2, kind: 'issue', title: 'Task B2', state: 'open', labels_json: '["stage:work"]' },
+      now
+    );
+    dualCfg.subscriptions[1].rules = { itemKinds: ['issue'], allLabels: ['stage:work'], anyLabels: [], excludeLabels: [] };
+    for (let i = 1; i <= 125; i += 1) {
+      const k = `rule:sub:b:10${i}`;
+      db.claimDispatchEvent({ eventKey: k, subscriptionId: 'sub:b', scopeKey: scopeB, repo: 'acme/app', number: 100 + i, nowMs: now + i });
+      db.updateDispatchStatus(k, 'sent', {}, now + i);
+    }
+    for (let i = 1; i <= 205; i += 1) {
+      const k = `rule:sub:a:qb:${i}`;
+      db.claimDispatchEvent({ eventKey: k, subscriptionId: 'sub:a', scopeKey: scopeA, repo: 'acme/app', number: 1000 + i, nowMs: now - 5000 + i });
+      db.updateDispatchStatus(k, 'queued_busy', {}, now - 5000 + i);
+    }
+    assert.equal(db.listQueuedBusyDispatches('', 200, scopeB).length, 1);
+    const statusBAfterManyLogs = await opStatus(db, dualCfg, { scopeKey: scopeB, secretsPath, execFn: execOk });
+    const pendingB2 = statusBAfterManyLogs.agentStates[0]?.pendingTasks?.find((t) => t.number === 2);
+    assert.equal(pendingB2?.queuedBusy, true, 'opStatus must preserve queuedBusy: true past 120 dispatch logs');
+
+    // 6. Cleanup regression: importFactoryConfig fails closed on bare dual-account repo and preserves target scope properties with scopeKey
+    const factoryJson = {
+      version: '3.0.0',
+      repo: 'acme/app',
+      units: { control: { id: 'Control', github: 'bob-b' } },
+    };
+    const dualImportCfg = {
+      ...dualCfg,
+      repos: [
+        { ...dualCfg.repos[0], alias: 'Alias-A', localPath: '/tmp/app-a' },
+        { ...dualCfg.repos[1], alias: 'Alias-B', localPath: '/tmp/app-b' },
+      ],
+    };
+    await assert.rejects(
+      () => importFactoryConfig(dualImportCfg, { repo: 'acme/app', dryRun: true, execFn: async () => ({ stdout: JSON.stringify(factoryJson), stderr: '' }) }),
+      /Ambiguous repository/i
+    );
+    const dryImportB = await importFactoryConfig(dualImportCfg, {
+      repo: 'acme/app',
+      scopeKey: scopeB,
+      dryRun: true,
+      execFn: async () => ({ stdout: JSON.stringify(factoryJson), stderr: '' }),
+    });
+    assert.equal(dryImportB.repo.scopeKey, scopeB);
+    assert.equal(dryImportB.repo.alias, 'Alias-B');
+    assert.equal(dryImportB.repo.localPath, '/tmp/app-b');
+
+    // 7. Cleanup regression: registerTaskActions schemas preserve scopeKey for ui_sync_now & ui_read_task
+    const registeredSchemas = new Map();
+    registerTaskActions(
+      (name, def) => {
+        registeredSchemas.set(name, z.object(def.inputSchema || {}));
+      },
+      { stateRuntime: {} }
+    );
+    assert.deepEqual(
+      registeredSchemas.get('ui_sync_now').parse({ scopeKey: scopeB }),
+      { scopeKey: scopeB }
+    );
+    assert.deepEqual(
+      registeredSchemas.get('ui_read_task').parse({ repo: 'acme/app', scopeKey: scopeB, number: 2 }),
+      { repo: 'acme/app', scopeKey: scopeB, number: 2 }
+    );
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

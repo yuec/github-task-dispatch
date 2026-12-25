@@ -53,8 +53,16 @@ export function resolveConfiguredRepoScope(
     if (sub) {
       const subScope = resolveScopeComponents(sub, { allowSubscriptionOverride: true });
       const rawSk = String(scopeKey || '').trim();
-      if (rawSk && subScope?.scopeKey && parseScopeKey(rawSk)?.scopeKey !== subScope.scopeKey) {
-        throw new Error(`Subscription "${cleanSubId}" scope "${subScope.scopeKey}" conflicts with scopeKey "${rawSk}"`);
+      if (subScope?.scopeKey && (rawSk || repo || gitHost || accountId)) {
+        resolveTargetScopeFilter({
+          scopeKey: subScope.scopeKey,
+          repo,
+          gitHost,
+          githubAccountId: accountId,
+        });
+        if (rawSk && parseScopeKey(rawSk)?.scopeKey !== subScope.scopeKey) {
+          throw new Error(`Subscription "${cleanSubId}" scope "${subScope.scopeKey}" conflicts with scopeKey "${rawSk}"`);
+        }
       }
       const repoEntry =
         (cfg?.repos || []).find((r) => r && (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === subScope?.scopeKey) || null;
@@ -63,6 +71,7 @@ export function resolveConfiguredRepoScope(
         repoConfig: repoEntry,
         scopeKey: subScope?.scopeKey || '',
         repo: repoEntry?.repo || subScope?.repo || sub.repo,
+        isConfigured: true,
       };
     }
   }
@@ -99,6 +108,7 @@ export function resolveConfiguredRepoScope(
       repoConfig: repoEntry,
       scopeKey: scope.scopeKey,
       repo: repoEntry?.repo || scope.repo || parsed?.repo || '',
+      isConfigured: Boolean(repoEntry),
     };
   }
 
@@ -127,6 +137,7 @@ export function resolveConfiguredRepoScope(
       repoConfig: matches[0],
       scopeKey: scope.scopeKey,
       repo: matches[0].repo || scope.repo,
+      isConfigured: true,
     };
   }
 
@@ -151,7 +162,7 @@ export function resolveConfiguredRepoScope(
     }
     if (subScopes.size === 1) {
       const sc = [...subScopes.values()][0];
-      return { scope: sc, repoConfig: null, scopeKey: sc.scopeKey, repo: sc.repo };
+      return { scope: sc, repoConfig: null, scopeKey: sc.scopeKey, repo: sc.repo, isConfigured: true };
     }
   }
 
@@ -168,6 +179,7 @@ export function resolveConfiguredRepoScope(
     repoConfig: null,
     scopeKey: fallback.scopeKey,
     repo: fallback.repo,
+    isConfigured: false,
   };
 }
 

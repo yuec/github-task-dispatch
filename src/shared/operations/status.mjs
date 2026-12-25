@@ -400,7 +400,7 @@ export async function opStatus(
   const queuedBusyLogs =
     configuredScopeKeys.size && typeof db.listQueuedBusyDispatches === 'function'
       ? db
-          .listQueuedBusyDispatches(targetScopeKey, 200)
+          .listQueuedBusyDispatches('', 200, targetScopeKey)
           .filter((l) => configuredScopeKeys.has(l.scope_key))
       : [];
   const inboxItemsForAgents = subIds.size

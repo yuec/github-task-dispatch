@@ -107,7 +107,9 @@ export function opListTasks(
   let resolvedScopeKey = explicitScopeKey || '';
   if (!resolvedScopeKey && slug && cfg) {
     const scoped = resolveConfiguredRepoScope(cfg, { repo: slug, allowUnconfigured: true });
-    resolvedScopeKey = scoped?.scopeKey || '';
+    if (scoped?.isConfigured) {
+      resolvedScopeKey = scoped.scopeKey || '';
+    }
   }
   const cleanAssignee = String(assignee || '').trim().replace(/^@+/, '').toLowerCase();
   const requestedLimit = Number(limit) || 100;
@@ -277,7 +279,7 @@ export function opReleaseSlot(
   if (resetRework) {
     const resetRes = opResetRework(db, cfg, {
       repo: slug || resolvedScope?.repo || '',
-      scopeKey: resolvedScope?.scopeKey || '',
+      scopeKey: targetScopeKey || resolvedScope?.scopeKey || '',
       number,
       subscriptionId: cleanSub,
       nowMs,

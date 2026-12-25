@@ -15,7 +15,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     {
       title: 'UI Read Task',
       description: 'App-only task timeline reader.',
-      inputSchema: { repo: z.string(), number: z.number(), refresh: z.boolean().optional() },
+      inputSchema: { repo: z.string(), scopeKey: z.string().optional(), number: z.number(), refresh: z.boolean().optional() },
       _meta: APP_ONLY_META,
     },
     async (args) => {
@@ -52,17 +52,18 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     {
       title: 'UI Sync Now',
       description: 'App-only sync trigger.',
-      inputSchema: { repo: z.string().optional() },
+      inputSchema: { repo: z.string().optional(), scopeKey: z.string().optional() },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
       const db = getSharedDb();
       const cfg = loadConfig();
       const rawRepo = String(args?.repo || '').trim();
-      const resolved = rawRepo
+      const rawScopeKey = String(args?.scopeKey || '').trim();
+      const resolved = (rawRepo || rawScopeKey)
         ? resolveConfiguredRepoScope(cfg, {
             repo: rawRepo,
-            scopeKey: args?.scopeKey || '',
+            scopeKey: rawScopeKey,
             allowUnconfigured: true,
           })
         : null;
@@ -88,6 +89,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only manual dispatch / dry-run preview.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         number: z.number(),
         subscriptionId: z.string().optional(),
         slot: z.string().optional(),
@@ -100,6 +102,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const cfg = loadConfig();
       const res = await performManualTrigger(db, cfg, {
         repo: args.repo,
+        scopeKey: args.scopeKey || '',
         number: args.number,
         subscriptionId: args.subscriptionId || '',
         slot: args.slot || '',
@@ -121,6 +124,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only slot release.',
       inputSchema: {
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         number: z.number().optional(),
         subscriptionId: z.string().optional(),
         memberId: z.string().optional(),
@@ -160,6 +164,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only GitHub comment poster.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         number: z.number(),
         body: z.string(),
       },

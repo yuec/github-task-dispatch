@@ -621,12 +621,16 @@ export function settleDelivery(conn, deliveryId, status, detail, nowMs = Date.no
   }
 }
 
-export function listQueuedBusyDispatches(conn, subscriptionId = '', limit = 50) {
+export function listQueuedBusyDispatches(conn, subscriptionId = '', limit = 50, scopeKey = '') {
   const where = [`status = 'queued_busy'`];
   const params = [];
   if (subscriptionId) {
     where.push('subscription_id = ?');
     params.push(subscriptionId);
+  }
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   params.push(limit);
   return conn
