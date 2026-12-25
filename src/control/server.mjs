@@ -5,8 +5,17 @@ import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
 import { redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
+import { ROUTE_MODES, normalizeConversationId } from '../shared/config.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
+import { registerActivePaneOwner } from '../shared/db/coordination.mjs';
 import { listHostRuntimes, upsertHostRuntime } from '../shared/db/host-runtimes.mjs';
+import { claimPendingPaneDispatch, settlePendingPaneDispatch } from '../shared/db/pane-dispatch.mjs';
+import {
+  checkBodyNodeId,
+  formatSanitizedClaimedDispatch,
+  isValidControlHostId,
+  parseHeartbeatActivePanes,
+} from '../shared/dispatch-routing.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
 import {
   DEFAULT_SSE_KEEPALIVE_MS,
@@ -28,6 +37,7 @@ export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
 const MAX_JSON_DEPTH = 64;
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_AUTH_MODES = new Set(['public', 'pairing', 'envelope']);
+const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed', 'failed']);
 const SIMPLE_JSON_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 
 const PairAcceptBodySchema = z
@@ -352,43 +362,135 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
     handler: async (ctx) => {
       const payload = ctx.json;
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-        return {
-          status: 400,
-          body: { ok: false, code: 'INVALID_HEARTBEAT', error: 'Heartbeat body must be a JSON object' },
-        };
+        return { status: 400, body: { ok: false, code: 'INVALID_HEARTBEAT', error: 'Heartbeat body must be a JSON object' } };
       }
-      for (const rawBodyNodeId of [payload.nodeId, payload.node_id]) {
-        if (rawBodyNodeId !== undefined) {
-          if (typeof rawBodyNodeId !== 'string' || rawBodyNodeId.trim() !== ctx.senderNodeId) {
-            return {
-              status: 403,
-              body: {
-                ok: false,
-                code: 'NODE_ID_MISMATCH',
-                error: 'Body nodeId does not match authenticated senderNodeId',
-              },
-            };
-          }
-        }
+      const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
+      if (nodeErr) return nodeErr;
+      const parsedPanes = parseHeartbeatActivePanes(payload.activePanes);
+      if (parsedPanes.error) {
+        return { status: 400, body: { ok: false, code: parsedPanes.error.code, error: parsedPanes.error.message } };
       }
       try {
         const nowMs = Date.now();
         const sanitizedPayload = { ...payload };
         delete sanitizedPayload.node_id;
         delete sanitizedPayload.last_heartbeat_at;
+        delete sanitizedPayload.activePanes;
         const runtime = upsertHostRuntime(
           conn,
           { ...sanitizedPayload, nodeId: ctx.senderNodeId, lastHeartbeatAt: nowMs },
           nowMs
         );
+        for (const pane of parsedPanes.panes) {
+          registerActivePaneOwner(conn, pane.scopeKey, pane.paneId, {
+            nodeId: ctx.senderNodeId,
+            hostId: runtime.hostId,
+            conversationId: pane.conversationId,
+            ...(pane.ttlMs !== undefined ? { ttlMs: pane.ttlMs } : {}),
+            nowMs,
+          });
+        }
         events.publish({ type: 'host_runtime', data: runtime });
-        return { status: 200, body: { ok: true, proto: 1, runtime } };
+        return { status: 200, body: { ok: true, proto: 1, runtime, activePanesRegistered: parsedPanes.panes.length } };
       } catch (err) {
-        return {
-          status: 400,
-          body: { ok: false, code: 'INVALID_HEARTBEAT', error: String(err?.message || err) },
-        };
+        return { status: 400, body: { ok: false, code: 'INVALID_HEARTBEAT', error: String(err?.message || err) } };
       }
+    },
+  });
+
+  routeTable.set('POST /v1/dispatches/claim', {
+    authMode: 'envelope',
+    handler: async (ctx) => {
+      const payload = ctx.json;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_CLAIM', error: 'Claim body must be a JSON object' } };
+      }
+      const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
+      if (nodeErr) return nodeErr;
+      const parsedScope = parseScopeKey(payload.scopeKey);
+      if (!parsedScope) return { status: 400, body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey' } };
+      const hostId = typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+      if (!isValidControlHostId(hostId)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_HOST_ID', error: 'Invalid hostId' } };
+      }
+      const conversationId = normalizeConversationId(payload.conversationId);
+      if (!conversationId) {
+        return { status: 400, body: { ok: false, code: 'INVALID_CONVERSATION_ID', error: 'Invalid conversationId' } };
+      }
+      let routeModes;
+      if (payload.routeModes !== undefined) {
+        if (!Array.isArray(payload.routeModes) || payload.routeModes.some((m) => typeof m !== 'string' || !ROUTE_MODES.includes(m.trim()))) {
+          return { status: 400, body: { ok: false, code: 'INVALID_ROUTE_MODES', error: 'Invalid routeModes' } };
+        }
+        routeModes = payload.routeModes.map((m) => m.trim());
+      }
+      const nowMs = Date.now();
+      const paneId = typeof payload.paneId === 'string' ? payload.paneId.trim() : '';
+      const row = claimPendingPaneDispatch(conn, {
+        scopeKey: parsedScope.scopeKey,
+        conversationId,
+        paneId: paneId || `conversation:${conversationId}`,
+        targetNodeId: ctx.senderNodeId,
+        targetHostId: hostId,
+        isControlLocal: ctx.senderNodeId === ctx.clusterState.centerNodeId,
+        ...(routeModes !== undefined ? { routeModes } : {}),
+        nowMs,
+      });
+      if (!row) {
+        return { status: 200, body: { ok: true, proto: 1, dispatch: null, dispatches: [] } };
+      }
+      const dispatch = formatSanitizedClaimedDispatch(row, conn, configPath);
+      events.publish({ type: 'dispatch_claimed', data: { eventKey: dispatch.eventKey, scopeKey: dispatch.scopeKey, claimedNodeId: ctx.senderNodeId, claimedHostId: hostId } });
+      return { status: 200, body: { ok: true, proto: 1, dispatch, dispatches: [dispatch] } };
+    },
+  });
+
+  routeTable.set('POST /v1/dispatches/ack', {
+    authMode: 'envelope',
+    handler: async (ctx) => {
+      const payload = ctx.json;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_ACK', error: 'Ack body must be a JSON object' } };
+      }
+      const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
+      if (nodeErr) return nodeErr;
+      const eventKey = typeof payload.eventKey === 'string' ? payload.eventKey.trim() : '';
+      const deliveryId = typeof payload.deliveryId === 'string' ? payload.deliveryId.trim() : '';
+      const conversationId = normalizeConversationId(payload.conversationId);
+      const hostId = typeof payload.hostId === 'string' ? payload.hostId.trim() : '';
+      const status = payload.status !== undefined ? String(payload.status || '').trim() : '';
+      if (!eventKey || !deliveryId || !conversationId || !isValidControlHostId(hostId)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_ACK', error: 'eventKey, deliveryId, conversationId, and valid hostId are required' } };
+      }
+      if (status && !ALLOWED_ACK_STATUSES.has(status)) {
+        return { status: 400, body: { ok: false, code: 'INVALID_ACK', error: `Invalid ack status "${status}"` } };
+      }
+      const nowMs = Date.now();
+      const settled = settlePendingPaneDispatch(conn, {
+        eventKey,
+        deliveryId,
+        requireDeliveryId: true,
+        conversationId,
+        nodeId: ctx.senderNodeId,
+        hostId,
+        status,
+        success: Boolean(payload.success),
+        detail: typeof payload.detail === 'string' ? payload.detail : '',
+        nowMs,
+      });
+      if (!settled) {
+        return { status: 409, body: { ok: false, code: 'ACK_REJECTED', error: 'Dispatch claim not found or mismatched deliveryId/nodeId/hostId/conversationId' } };
+      }
+      if (['sent', 'queued', 'started', 'unconfirmed'].includes(settled.status)) {
+        conn
+          .prepare(
+            `UPDATE worker_occupancy SET conversation_id = ?, delivery_id = ?
+             WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND status = 'busy'`
+          )
+          .run(conversationId, deliveryId, settled.subscription_id, settled.scope_key, Number(settled.number), settled.slot || 'default');
+      }
+      events.publish({ type: 'dispatch_acked', data: { eventKey: settled.event_key, scopeKey: settled.scope_key, status: settled.status, nodeId: ctx.senderNodeId, hostId } });
+      return { status: 200, body: { ok: true, proto: 1, eventKey: settled.event_key, status: settled.status, detail: settled.detail } };
     },
   });
 

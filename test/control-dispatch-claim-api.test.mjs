@@ -670,3 +670,57 @@ test('pane.mjs Thin Client routes heartbeat/claim/complete over control-client H
   assert.equal(JSON.parse(completeRes.content[0].text).ok, true);
   assert.equal(fs.existsSync(path.join(dataDir, 'dispatch.db')), false);
 });
+
+test('control-client.mjs runCliDispatchOnce isolates cli-session modes from active-pane and acks failures', async (t) => {
+  const { db, center, peerA, server } = await setupControlHarness(t);
+
+  seedPendingDispatch(db, {
+    eventKey: 'evt:cli-only-ap',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'antigravity',
+    routeMode: 'active-pane',
+    number: 61,
+  });
+  seedPendingDispatch(db, {
+    eventKey: 'evt:cli-bg-ok',
+    targetNodeId: peerA.nodeId,
+    targetHostId: 'antigravity',
+    routeMode: 'per-role',
+    number: 62,
+    preOccupy: true,
+  });
+
+  const sentCalls = [];
+  const customAdapter = {
+    ...antigravityAdapter,
+    sendMessage: async (opts) => {
+      sentCalls.push(opts);
+      return { status: 'sent', detail: 'ok' };
+    },
+  };
+
+  const client = createControlClient({
+    identity: peerA,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: server.pubKeyFp,
+    controlClient: { manualUrl: server.url, discoveryMode: 'disabled' },
+    hostAdapter: customAdapter,
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 50,
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 2000,
+  });
+  t.after(() => client.stop());
+  await client.start();
+
+  const ackOk = await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A });
+  assert.equal(ackOk?.ok, true);
+  assert.equal(sentCalls.length, 1);
+  assert.equal(db.getDispatchByEventKey('evt:cli-bg-ok').status, 'sent');
+  // active-pane must remain unclaimed for sidebar UI
+  assert.equal(db.getDispatchByEventKey('evt:cli-only-ap').status, 'pending_pane');
+
+  const noMore = await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A });
+  assert.equal(noMore, null);
+});

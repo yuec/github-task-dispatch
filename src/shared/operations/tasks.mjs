@@ -33,7 +33,18 @@ function resolveTaskOpScope(cfg = null, { repo = '', scopeKey = '', subscription
 export async function performManualTrigger(
   db,
   cfg,
-  { repo = '', scopeKey = '', number, subscriptionId = '', slot = '', dryRun = false, force = true }
+  {
+    repo = '',
+    scopeKey = '',
+    number,
+    subscriptionId = '',
+    slot = '',
+    dryRun = false,
+    force = true,
+    controlNodeId = undefined,
+    env = undefined,
+    hostRegistry = undefined,
+  }
 ) {
   const sub =
     (subscriptionId
@@ -83,6 +94,9 @@ export async function performManualTrigger(
       ignoreCooldown: true,
       force,
       dryRun,
+      ...(controlNodeId !== undefined ? { controlNodeId } : {}),
+      ...(env ? { env } : {}),
+      ...(hostRegistry ? { hostRegistry } : {}),
       nowMs,
     });
     results.push(res);

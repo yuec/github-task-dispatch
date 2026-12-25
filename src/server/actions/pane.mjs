@@ -6,9 +6,10 @@ import { resolveConversationRepo } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { resolveConversationScopeKey } from '../../shared/operations/session.mjs';
 import { safeChannelText } from '../channel-runtime.mjs';
+import { isThinClientConfig } from '../client-state.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
-async function resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime) {
+async function resolvePaneCallContext(db, cfg, args, extra, stateRuntime) {
   const { convId } = stateRuntime.resolveCallConversationIdentity(db, extra);
   const workspaceContext = await stateRuntime.detectWorkspaceContext(db, {
     workspacePath: args?.workspacePath || '',
@@ -16,12 +17,10 @@ async function resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime) {
     conversationId: convId,
     allowGlobalFallback: false,
   });
-  const sessionScopeKey = convId
-    ? resolveConversationScopeKey(db, cfg, convId, { workspaceContext })
-    : '';
-  const sessionRepo = convId
-    ? resolveConversationRepo(db, cfg, convId, { workspaceContext })
-    : '';
+  const sessionScopeKey =
+    db && convId ? resolveConversationScopeKey(db, cfg, convId, { workspaceContext }) : '';
+  const sessionRepo =
+    db && convId ? resolveConversationRepo(db, cfg, convId, { workspaceContext }) : '';
   let requestedScopeKey = '';
   let requestedRepo = '';
   if (args?.repo || args?.scopeKey) {
@@ -43,24 +42,40 @@ async function resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime) {
   );
   const currentScopeKey = requestedScopeKey || boundScopeKey;
   const currentRepo = requestedRepo || boundRepo;
+  const resolvedPane = currentRepo
+    ? resolveConfiguredRepoScope(cfg, {
+        repo: currentRepo,
+        scopeKey: currentScopeKey || '',
+        allowUnconfigured: true,
+      })
+    : null;
   return {
     convId,
     workspaceContext,
     sessionRepo,
     sessionScopeKey,
     scopeKey: currentScopeKey,
+    effectiveScopeKey: currentScopeKey || resolvedPane?.scopeKey || '',
     repo: currentRepo,
     boundRepo,
     repoMismatch,
   };
 }
 
-export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntime }) {
+function resolveThinTarget(cfg, getControlClient) {
+  const client = typeof getControlClient === 'function' ? getControlClient() : null;
+  return { thinMode: Boolean(client) || isThinClientConfig(cfg), client };
+}
+
+export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntime, getControlClient = null }) {
+  const isPullOnly = hostAdapter.capabilities.dispatchTransport === 'pull-only';
+  const sidebarRouteModes = isPullOnly ? undefined : ['active-pane'];
+
   registerUiAction(
     'ui_heartbeat',
     {
       title: 'UI Pane Heartbeat',
-      description: 'App-only active pane heartbeat for pull-only hosts.',
+      description: 'App-only active pane heartbeat for pull-only and active-pane hosts.',
       inputSchema: {
         repo: z.string().optional(),
         scopeKey: z.string().optional(),
@@ -69,20 +84,53 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
-      const db = getSharedDb();
       const cfg = loadConfig();
-      const pane = await resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime);
+      const { thinMode, client } = resolveThinTarget(cfg, getControlClient);
+      if (thinMode) {
+        const pane = await resolvePaneCallContext(null, cfg, args, extra, stateRuntime);
+        if (!client) {
+          return jsonToolResponse({
+            ok: false,
+            reason: 'control_offline',
+            repo: pane.repo,
+            conversationId: pane.convId,
+            pendingPaneCount: 0,
+          });
+        }
+        const activePanes =
+          pane.convId && pane.effectiveScopeKey
+            ? [{ scopeKey: pane.effectiveScopeKey, paneId: `conversation:${pane.convId}`, conversationId: pane.convId }]
+            : [];
+        await client.heartbeat({ activePanes });
+        return jsonToolResponse({
+          ok: Boolean(pane.convId && pane.effectiveScopeKey),
+          repo: pane.repo,
+          conversationId: pane.convId,
+          pendingPaneCount: 0,
+        });
+      }
+
+      const db = getSharedDb();
+      const pane = await resolvePaneCallContext(db, cfg, args, extra, stateRuntime);
       const registeredRepo = stateRuntime.registerPullOnlyPaneOwner(db, cfg, {
         conversationId: pane.convId,
         workspaceContext: pane.workspaceContext,
         sessionRepo: pane.repo || pane.sessionRepo,
         sessionScopeKey: pane.scopeKey || pane.sessionScopeKey,
       });
+      const targetNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const targetHostId = String(hostAdapter?.id || '').trim();
       return jsonToolResponse({
         ok: Boolean(registeredRepo),
         repo: registeredRepo || pane.repo,
         conversationId: pane.convId,
-        pendingPaneCount: db.countPendingPaneDispatches(),
+        pendingPaneCount: db.countPendingPaneDispatches({
+          ...(pane.effectiveScopeKey ? { scopeKey: pane.effectiveScopeKey } : {}),
+          targetNodeId,
+          targetHostId,
+          isControlLocal: true,
+          ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+        }),
       });
     }
   );
@@ -91,7 +139,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
     'ui_claim_pending_dispatch',
     {
       title: 'UI Claim Pending Pane Dispatch',
-      description: 'App-only atomic claim of the next pull-only pane dispatch.',
+      description: 'App-only atomic claim of the next pending pane dispatch.',
       inputSchema: {
         repo: z.string().optional(),
         scopeKey: z.string().optional(),
@@ -100,12 +148,48 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
-      const db = getSharedDb();
       const cfg = loadConfig();
-      const pane = await resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime);
-      if (hostAdapter.capabilities.dispatchTransport !== 'pull-only') {
-        return jsonToolResponse({ ok: false, reason: 'host_does_not_use_pull_only', dispatches: [] });
+      const { thinMode, client } = resolveThinTarget(cfg, getControlClient);
+      if (thinMode) {
+        const pane = await resolvePaneCallContext(null, cfg, args, extra, stateRuntime);
+        if (pane.repoMismatch) {
+          return jsonToolResponse({ ok: false, reason: 'repo_mismatch', dispatches: [] });
+        }
+        if (!pane.convId || !pane.repo || !pane.effectiveScopeKey) {
+          return jsonToolResponse({
+            ok: false,
+            reason: !pane.convId ? 'missing_conversation' : 'missing_repo_binding',
+            dispatches: [],
+          });
+        }
+        if (!client) {
+          return jsonToolResponse({ ok: false, reason: 'control_offline', dispatches: [] });
+        }
+        const paneId = `conversation:${pane.convId}`;
+        const claimed = await client.claimPendingDispatch({
+          scopeKey: pane.effectiveScopeKey,
+          hostId: hostAdapter.id,
+          conversationId: pane.convId,
+          paneId,
+          ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+        });
+        const rawList = Array.isArray(claimed?.dispatches)
+          ? claimed.dispatches
+          : claimed?.dispatch
+            ? [claimed.dispatch]
+            : [];
+        const dispatches = rawList.map((d) => ({ ...d, prompt: safeChannelText(d.prompt || '') }));
+        return jsonToolResponse({
+          ok: true,
+          repo: pane.repo,
+          conversationId: pane.convId,
+          dispatches,
+          pendingPaneCount: 0,
+        });
       }
+
+      const db = getSharedDb();
+      const pane = await resolvePaneCallContext(db, cfg, args, extra, stateRuntime);
       if (pane.repoMismatch) {
         return jsonToolResponse({ ok: false, reason: 'repo_mismatch', dispatches: [] });
       }
@@ -123,17 +207,24 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
         sessionRepo: pane.repo,
         sessionScopeKey: pane.scopeKey || pane.sessionScopeKey,
       });
-      const resolvedPane = resolveConfiguredRepoScope(cfg, {
-        repo: pane.repo,
-        scopeKey: pane.scopeKey || '',
-        allowUnconfigured: true,
-      });
-      const paneScopeKey = pane.scopeKey || resolvedPane?.scopeKey || '';
+      const targetNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const targetHostId = String(hostAdapter?.id || '').trim();
       const row = db.claimPendingPaneDispatch({
-        scopeKey: paneScopeKey,
+        scopeKey: pane.effectiveScopeKey,
         repo: pane.repo,
         conversationId: pane.convId,
         paneId: `conversation:${pane.convId}`,
+        targetNodeId,
+        targetHostId,
+        isControlLocal: true,
+        ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+      });
+      const pendingPaneCount = db.countPendingPaneDispatches({
+        ...(pane.effectiveScopeKey ? { scopeKey: pane.effectiveScopeKey } : {}),
+        targetNodeId,
+        targetHostId,
+        isControlLocal: true,
+        ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
       });
       if (!row) {
         return jsonToolResponse({
@@ -141,7 +232,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
           repo: pane.repo,
           conversationId: pane.convId,
           dispatches: [],
-          pendingPaneCount: db.countPendingPaneDispatches(),
+          pendingPaneCount,
         });
       }
 
@@ -161,7 +252,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
             createdAt: row.created_at,
           },
         ],
-        pendingPaneCount: db.countPendingPaneDispatches(),
+        pendingPaneCount,
       });
     }
   );
@@ -173,16 +264,54 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only acknowledgement or rollback for a pane injection.',
       inputSchema: {
         eventKey: z.string().min(1),
+        deliveryId: z.string().optional(),
+        status: z.enum(['sent', 'queued', 'started', 'unconfirmed', 'failed']).optional(),
         success: z.boolean(),
         detail: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
+      const cfg = loadConfig();
+      const { thinMode, client } = resolveThinTarget(cfg, getControlClient);
+      if (thinMode) {
+        const convId = stateRuntime.resolveCallConversationIdentity(null, extra).convId;
+        if (!client) {
+          return jsonToolResponse({
+            ok: false,
+            reason: 'control_offline',
+            status: '',
+            eventKey: args.eventKey,
+            pendingPaneCount: 0,
+          });
+        }
+        const res = await client.ackPendingDispatch({
+          eventKey: args.eventKey,
+          deliveryId: args.deliveryId || '',
+          conversationId: convId,
+          hostId: hostAdapter.id,
+          ...(args.status ? { status: args.status } : {}),
+          success: Boolean(args.success),
+          detail: args.detail || '',
+        });
+        return jsonToolResponse({
+          ok: Boolean(res?.ok),
+          status: res?.status || '',
+          eventKey: args.eventKey,
+          pendingPaneCount: 0,
+        });
+      }
+
       const db = getSharedDb();
+      const targetNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      const targetHostId = String(hostAdapter?.id || '').trim();
       const result = db.settlePendingPaneDispatch({
         eventKey: args.eventKey,
+        ...(args.deliveryId ? { deliveryId: args.deliveryId } : {}),
         conversationId: stateRuntime.resolveCallConversationIdentity(db, extra).convId,
+        nodeId: targetNodeId,
+        hostId: targetHostId,
+        ...(args.status ? { status: args.status } : {}),
         success: Boolean(args.success),
         detail: args.detail || '',
       });
@@ -190,7 +319,12 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
         ok: Boolean(result),
         status: result?.status || '',
         eventKey: args.eventKey,
-        pendingPaneCount: db.countPendingPaneDispatches(),
+        pendingPaneCount: db.countPendingPaneDispatches({
+          targetNodeId,
+          targetHostId,
+          isControlLocal: true,
+          ...(sidebarRouteModes ? { routeModes: sidebarRouteModes } : {}),
+        }),
       });
     }
   );

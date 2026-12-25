@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { drainChannelInbox } from '../../shared/channels/index.mjs';
+import { collectTargetBindingWarnings } from '../../shared/cluster/target-binding.mjs';
 import {
   bindConversation,
   loadConfig,
@@ -134,8 +135,13 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           labelSyncWarning = String(err?.stderr || err?.message || err || '自动补齐 GitHub 标签失败').trim();
         }
       }
+      const warnings = collectTargetBindingWarnings(subscription, {
+        hostRuntimes: typeof db?.listHostRuntimes === 'function' ? db.listHostRuntimes() : [],
+        controlNodeId: String(db?.getClusterState?.()?.centerNodeId || '').trim(),
+      });
       return jsonToolResponse({
         subscription,
+        warnings,
         labelSyncResult,
         labelSyncWarning,
         state: await stateRuntime.buildStateForCall(db, saved, extra),
@@ -279,6 +285,8 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         windowMode: z.enum(['bound', 'ephemeral']).optional(),
         model: z.string().optional(),
         fallbackModels: z.array(z.string()).optional(),
+        nodeId: z.string().optional(),
+        hostId: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -312,6 +320,8 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
           windowMode,
           model: args.model,
           fallbackModels: args.fallbackModels,
+          ...(args.nodeId !== undefined ? { nodeId: args.nodeId } : {}),
+          ...(args.hostId !== undefined ? { hostId: args.hostId } : {}),
           ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
         });
         return { saved: saveConfig(bound.config), res: bound };

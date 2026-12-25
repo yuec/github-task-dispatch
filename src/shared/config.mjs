@@ -23,6 +23,7 @@ import {
 } from './global-config-rules.mjs';
 import { getConfigPath } from './paths.mjs';
 import { createDefaultControlClientConfig, normalizeControlClientConfig } from './cluster/discovery-config.mjs';
+import { displaceConflictingBindings, normalizeTargetBinding, resolveTargetScope } from './cluster/target-binding.mjs';
 
 export {
   GLOBAL_CONFIG_LIMITS,
@@ -145,6 +146,7 @@ export function normalizePoolMember(raw = {}, idx = 0) {
     maxConcurrent: Math.max(1, Math.min(10, Number(raw.maxConcurrent) || 1)),
     enabled: raw.enabled !== false,
     githubAccountId: normalizeGithubAccountId(raw.githubAccountId),
+    ...normalizeTargetBinding(raw),
   };
 }
 
@@ -318,6 +320,7 @@ export function normalizeSubscriptionConfig(raw = {}) {
     poolMembers,
     humanChannel: normalizeHumanChannelConfig(raw.humanChannel),
     githubAccountId: scope.githubAccountId,
+    ...normalizeTargetBinding(raw),
   };
 }
 
@@ -999,6 +1002,8 @@ export function bindConversation(
     model,
     fallbackModels,
     hostProjectId,
+    nodeId,
+    hostId,
   }
 ) {
   const next = normalizeConfig(cfg);
@@ -1030,8 +1035,6 @@ export function bindConversation(
     ? normalizeStringArray(fallbackModels).map((item) => normalizeModelDeclaration(item, { allowEmpty: false }))
     : [];
 
-  const displaced = [];
-
   if (memberId || sub.routeMode === 'pool') {
     const targetMemberId = String(memberId || '').trim();
     const member = targetMemberId
@@ -1049,31 +1052,22 @@ export function bindConversation(
           : `No pool member available in subscription ${sub.id}`
       );
     }
-    if (targetMode !== 'ephemeral' && cleanConvId) {
-      for (const s of next.subscriptions) {
-        if (s.routeMode === 'pool') {
-          for (const m of s.poolMembers || []) {
-            if (s.id === sub.id && m.memberId === member.memberId) continue;
-            if (m.conversationId === cleanConvId) {
-              m.conversationId = '';
-              m.windowMode = 'bound';
-              displaced.push({
-                subscriptionId: s.id,
-                memberId: m.memberId,
-                label: `${s.name} / ${m.unit}`,
-              });
-            }
-          }
-        } else if (s.conversationId === cleanConvId) {
-          s.conversationId = '';
-          displaced.push({
-            subscriptionId: s.id,
-            memberId: '',
-            label: s.name,
-          });
-        }
-      }
-    }
+    const baseScope = resolveTargetScope(sub, member);
+    const hasExplicitTarget = nodeId !== undefined || hostId !== undefined;
+    const targetScope = hasExplicitTarget
+      ? normalizeTargetBinding({ nodeId: nodeId ?? baseScope.nodeId, hostId: hostId ?? baseScope.hostId })
+      : baseScope;
+    const displaced =
+      targetMode !== 'ephemeral' && cleanConvId
+        ? displaceConflictingBindings(next.subscriptions, {
+            targetSubId: sub.id,
+            targetMemberId: member.memberId,
+            conversationId: cleanConvId,
+            ...targetScope,
+          })
+        : [];
+    if (nodeId !== undefined) member.nodeId = targetScope.nodeId;
+    if (hostId !== undefined) member.hostId = targetScope.hostId;
     if (targetMode === 'ephemeral') {
       member.windowMode = 'ephemeral';
       member.conversationId = '';
@@ -1087,31 +1081,21 @@ export function bindConversation(
     return { config: next, subscription: sub, member, displaced };
   }
 
-  if (targetMode !== 'ephemeral' && cleanConvId) {
-    for (const s of next.subscriptions) {
-      if (s.routeMode === 'pool') {
-        for (const m of s.poolMembers || []) {
-          if (m.conversationId === cleanConvId) {
-            m.conversationId = '';
-            m.windowMode = 'bound';
-            displaced.push({
-              subscriptionId: s.id,
-              memberId: m.memberId,
-              label: `${s.name} / ${m.unit}`,
-            });
-          }
-        }
-      } else if (s.id !== sub.id && s.conversationId === cleanConvId) {
-        s.conversationId = '';
-        displaced.push({
-          subscriptionId: s.id,
-          memberId: '',
-          label: s.name,
-        });
-      }
-    }
-  }
-
+  const baseScope = resolveTargetScope(sub);
+  const hasExplicitTarget = nodeId !== undefined || hostId !== undefined;
+  const targetScope = hasExplicitTarget
+    ? normalizeTargetBinding({ nodeId: nodeId ?? baseScope.nodeId, hostId: hostId ?? baseScope.hostId })
+    : baseScope;
+  const displaced =
+    targetMode !== 'ephemeral' && cleanConvId
+      ? displaceConflictingBindings(next.subscriptions, {
+          targetSubId: sub.id,
+          conversationId: cleanConvId,
+          ...targetScope,
+        })
+      : [];
+  if (nodeId !== undefined) sub.nodeId = targetScope.nodeId;
+  if (hostId !== undefined) sub.hostId = targetScope.hostId;
   if (targetMode === 'ephemeral') {
     sub.routeMode = 'ephemeral';
     sub.conversationId = '';

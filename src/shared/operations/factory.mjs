@@ -48,6 +48,8 @@ const poolMemberSchema = z.object({
   maxConcurrent: z.number().optional(),
   enabled: z.boolean().optional(),
   githubAccountId: z.string().optional(),
+  nodeId: z.string().optional(),
+  hostId: z.string().optional(),
 });
 
 const roleSubscriptionInputSchema = z.object({
@@ -67,6 +69,8 @@ const roleSubscriptionInputSchema = z.object({
   promptTemplate: z.string().optional(),
   cooldownSec: z.number().optional(),
   githubAccountId: z.string().optional(),
+  nodeId: z.string().optional(),
+  hostId: z.string().optional(),
   rules: z
     .object({
       itemKinds: z.array(z.enum(['issue', 'pr'])).optional(),

@@ -1,6 +1,6 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
-import { getDefaultHostRegistry } from '../shared/hosts/index.mjs';
+import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
 
 /**
  * Determine whether a normalized config runs this host in Thin Client mode.
@@ -53,9 +53,12 @@ export function buildClientUiState({
     lastSyncedAt: Number(cs.lastSyncedAt || 0),
     offlineReason: String(cs.offlineReason || (connectionState === 'control_offline' ? 'CONTROL_UNREACHABLE' : '')),
     centerNodeId: String(cs.centerNodeId || ''),
+    controlNodeId: String(cs.centerNodeId || ''),
     controlEpoch: Number(cs.controlEpoch || 0),
     hostRuntimes,
+    availableHostAdapters: listHostAdapters(),
     networkDiagnostics,
+    discoveryDiagnostics: Array.isArray(cs.discoveryDiagnostics) ? cs.discoveryDiagnostics : networkDiagnostics,
     currentConversationId: String(currentConversationId || snapshot.currentConversationId || ''),
     workspaceContext: workspaceContext ?? snapshot.workspaceContext ?? null,
     config: cfg || snapshot.config || { repos: [], subscriptions: [], dispatchEnabled: false },
