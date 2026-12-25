@@ -1,0 +1,939 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { DispatchDb } from '../src/shared/db.mjs';
+import {
+  HOST_CAPABILITY_ENUMS,
+  HostAdapterRegistry,
+  getDefaultHostRegistry,
+  getHostAdapter,
+  listHostAdapters,
+} from '../src/shared/hosts/index.mjs';
+
+const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const urlFor = (rel) => pathToFileURL(path.join(WORKTREE_ROOT, rel)).href;
+
+const CONTROL_CLIENT_PATH = path.join(WORKTREE_ROOT, 'src/client/control-client.mjs');
+const CLIENT_STATE_PATH = path.join(WORKTREE_ROOT, 'src/server/client-state.mjs');
+const STATE_PATH = path.join(WORKTREE_ROOT, 'src/server/state.mjs');
+const MCP_SERVER_PATH = path.join(WORKTREE_ROOT, 'src/server/mcp-server.mjs');
+const ACTIONS_DIR = path.join(WORKTREE_ROOT, 'src/server/actions');
+
+const CONTROL_CLIENT_URL = urlFor('src/client/control-client.mjs');
+const CLIENT_STATE_URL = urlFor('src/server/client-state.mjs');
+const CLUSTER_IDENTITY_URL = urlFor('src/shared/cluster/identity.mjs');
+const CLUSTER_PAIRING_URL = urlFor('src/shared/cluster/pairing.mjs');
+const CLUSTER_ENVELOPE_URL = urlFor('src/shared/cluster/envelope.mjs');
+const CONTROL_SERVER_URL = urlFor('src/control/server.mjs');
+const CONTROL_TLS_PIN_URL = urlFor('src/control/tls-pin.mjs');
+
+const MIDDLE_DOT = '\u00b7';
+const TEST_FAKE_FP = 'deadbeef01234567'.repeat(4);
+
+const ALLOWED_OFFLINE_ACTIONS = [
+  'ui_check_health',
+  'ui_open_external_url',
+  'ui_list_conversations',
+  'ui_pick_directory',
+];
+
+function makeTmpDir(t, prefix = 'gtd-client-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function lineCount(relPath) {
+  const raw = fs.readFileSync(path.join(WORKTREE_ROOT, relPath), 'utf8');
+  return raw ? raw.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+}
+
+function sha256File(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+async function waitForCondition(predicate, timeoutMs = 4000, intervalMs = 20) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = await predicate();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+function discoverRegisteredActions() {
+  const uiActions = [];
+  const channelActions = [];
+  for (const file of fs.readdirSync(ACTIONS_DIR).sort()) {
+    if (!file.endsWith('.mjs')) continue;
+    const text = fs.readFileSync(path.join(ACTIONS_DIR, file), 'utf8');
+    if (file === 'business-flows.mjs') {
+      for (const m of text.matchAll(/'(ui_[a-z0-9_]+)'/g)) {
+        if (m[1].startsWith('ui_channel_')) channelActions.push(m[1]);
+        else uiActions.push(m[1]);
+      }
+      continue;
+    }
+    for (const m of text.matchAll(/registerUiAction\(\s*['"`](ui_[a-z0-9_]+)['"`]/g)) {
+      if (m[1].startsWith('ui_channel_')) channelActions.push(m[1]);
+      else uiActions.push(m[1]);
+    }
+  }
+  return {
+    uiActions: [...new Set(uiActions)].sort(),
+    channelActions: [...new Set(channelActions)].sort(),
+  };
+}
+
+function createFakeScheduler() {
+  let nextId = 1;
+  const timers = [];
+  return {
+    timers,
+    delays: () => timers.map((item) => item.delayMs),
+    scheduleFn(fn, delayMs) {
+      const entry = { id: nextId++, fn, delayMs, cancelled: false, fired: false };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearScheduleFn(id) {
+      const found = timers.find((item) => item.id === id);
+      if (found) found.cancelled = true;
+    },
+    async flushNext() {
+      const next = timers.find((item) => !item.cancelled && !item.fired);
+      if (!next) return false;
+      next.fired = true;
+      await next.fn();
+      return true;
+    },
+  };
+}
+
+function makeCustomHostAdapter(id = 'custom.thin-host') {
+  const noop = () => '';
+  return {
+    id,
+    name: 'Custom Thin Host',
+    capabilities: {
+      dispatchTransport: 'pull-only',
+      livenessProbe: 'none',
+      uiSurface: 'external-or-none',
+      lifecycleHooks: 'none',
+      sidecarHost: 'managed-child',
+      sidecarControl: 'external-managed',
+      receiptProbe: 'none',
+      replyRelay: 'none',
+      sessionCleanup: 'none',
+    },
+    resolveDataDir: () => '/tmp/custom-thin-host',
+    isOwnPluginDataDir: () => false,
+    getRuntimeStatus: () => ({ available: true }),
+    getCliCommand: () => 'custom-thin-cli',
+    isActiveInEnv: () => false,
+    detectSessionId: noop,
+    extractMetaConversationId: noop,
+    getUiToolMeta: () => ({}),
+    getHandshakeFallbackHint: noop,
+    getDefaultView: () => 'board',
+    getToolchainExtras: () => [],
+    getConversationEnvVar: noop,
+  };
+}
+
+async function loadClusterModules() {
+  const [identityMod, pairingMod, envelopeMod, serverMod, tlsPinMod, clientMod, clientStateMod] = await Promise.all([
+    import(CLUSTER_IDENTITY_URL),
+    import(CLUSTER_PAIRING_URL),
+    import(CLUSTER_ENVELOPE_URL),
+    import(CONTROL_SERVER_URL),
+    import(CONTROL_TLS_PIN_URL),
+    import(CONTROL_CLIENT_URL),
+    import(CLIENT_STATE_URL),
+  ]);
+  return { identityMod, pairingMod, envelopeMod, serverMod, tlsPinMod, clientMod, clientStateMod };
+}
+
+async function seedPairedServer(t, mods, { clusterId = 'cluster-client-01', epoch = 1, maxEventsBuffer = 64 } = {}) {
+  const dbDir = makeTmpDir(t, 'gtd-ctrl-client-db-');
+  const dbPath = path.join(dbDir, 'dispatch.db');
+  const db = new DispatchDb(dbPath);
+  t.after(() => {
+    try {
+      db.close();
+    } catch (err) {
+      assert.match(String(err?.message || err), /not open|closed/i);
+    }
+  });
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-cc-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-cc-client-'));
+  const rogue = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-cc-rogue-'));
+  db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId, nowMs: Date.now() });
+  if (epoch > 1) {
+    db.conn.prepare('UPDATE cluster_state SET control_epoch = ? WHERE id = 1').run(epoch);
+  }
+  const srv = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    host: '127.0.0.1',
+    port: 0,
+    maxEventsBuffer,
+    sseKeepaliveMs: 200,
+  });
+  t.after(() => srv.close());
+
+  const voucher = mods.pairingMod.createPairingVoucher(db.conn, {
+    clusterId,
+    centerNodeId: center.nodeId,
+    pubKeyFp: center.pubKeyFp,
+  });
+  const tsMs = Date.now();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const signature = mods.pairingMod.signPairingProof({
+    voucherId: voucher.voucherId,
+    centerNodeId: center.nodeId,
+    nodeId: client.nodeId,
+    pubKeyFp: client.pubKeyFp,
+    tsMs,
+    nonce,
+    privKeyPem: client.privKeyPem,
+  });
+  const pairRes = await mods.tlsPinMod.pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/pair/accept',
+    body: {
+      voucherId: voucher.voucherId,
+      pairingToken: voucher.pairingToken,
+      nodeId: client.nodeId,
+      pubKeyPem: client.pubKeyPem,
+      displayName: 'Thin Client Test',
+      locality: 'local',
+      tsMs,
+      nonce,
+      signature,
+    },
+  });
+  assert.equal(pairRes.status, 200);
+  return { db, dbDir, dbPath, center, client, rogue, clusterId, srv };
+}
+
+function startMcpStdioClient(t, { dataDir, extraEnv = {} }) {
+  const child = spawn(process.execPath, [MCP_SERVER_PATH], {
+    cwd: WORKTREE_ROOT,
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: dataDir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+      GTD_NO_SIDECAR_AUTOSTART: '1',
+      ...extraEnv,
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stdoutBuf = '';
+  let stderrBuf = '';
+  const pending = new Map();
+  let nextId = 1;
+
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += chunk;
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    stdoutBuf += chunk;
+    let nl;
+    while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, nl).trim();
+      stdoutBuf = stdoutBuf.slice(nl + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (err) {
+        assert.fail(`Invalid JSON-RPC line from MCP server: ${line} (${err?.message || err})`);
+      }
+      if (msg.id && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        entry.resolve(msg);
+      }
+    }
+  });
+
+  const close = () =>
+    new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch (err) {
+          assert.match(String(err?.code || err), /ESRCH|EPERM/);
+        }
+        resolve();
+      }, 1500);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try {
+        child.stdin.end();
+        child.kill('SIGTERM');
+      } catch (err) {
+        clearTimeout(timer);
+        assert.match(String(err?.code || err), /ESRCH|EPIPE|ERR_STREAM/);
+        resolve();
+      }
+    });
+  t.after(close);
+
+  const rpc = (method, params = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`RPC timeout for ${method} (stderr: ${stderrBuf.trim() || 'none'})`));
+      }, 8000);
+      pending.set(id, { resolve, timer });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  const init = async () => {
+    const res = await rpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'gtd-thin-client-test', version: '1.0.0' },
+    });
+    assert.equal(res.error, undefined, `initialize failed: ${JSON.stringify(res.error)}`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    return res;
+  };
+
+  return { init, rpc, close, getStderr: () => stderrBuf };
+}
+
+function parseToolPayload(rpcRes) {
+  assert.equal(rpcRes?.error, undefined, `unexpected JSON-RPC error: ${JSON.stringify(rpcRes?.error)}`);
+  const result = rpcRes?.result || {};
+  const text = result.content?.[0]?.text || '';
+  let body = result.structuredContent || null;
+  if (!body && text) {
+    try {
+      body = JSON.parse(text);
+    } catch (err) {
+      body = { __rawText: text, __parseError: String(err?.message || err) };
+    }
+  }
+  return { isError: Boolean(result.isError), body, text };
+}
+
+test('static hygiene & thin-client contract: zero DB/pollers, dynamic HostAdapterRegistry, file-size limits, and dual-map gate', () => {
+  assert.equal(fs.existsSync(CONTROL_CLIENT_PATH), true, 'src/client/control-client.mjs must exist');
+  assert.equal(fs.existsSync(CLIENT_STATE_PATH), true, 'src/server/client-state.mjs must exist');
+
+  const clientSrc = fs.readFileSync(CONTROL_CLIENT_PATH, 'utf8');
+  const clientStateSrc = fs.readFileSync(CLIENT_STATE_PATH, 'utf8');
+  const stateSrc = fs.readFileSync(STATE_PATH, 'utf8');
+  const mcpSrc = fs.readFileSync(MCP_SERVER_PATH, 'utf8');
+
+  // Reuses pinnedHttpsRequest and pinnedHttpsStreamRequest, zero direct DB or pollers.
+  assert.match(clientSrc, /pinnedHttpsRequest/);
+  assert.match(clientSrc, /pinnedHttpsStreamRequest/);
+  assert.doesNotMatch(clientSrc, /node:sqlite|DatabaseSync|shared\/db\.mjs|getSharedDb/);
+  assert.doesNotMatch(clientSrc, /github-sync|slack-socket|sidecar\/runner|createSidecarRunner/);
+  assert.doesNotMatch(clientSrc, /\bencodeURI\s*\(/);
+  assert.match(clientSrc, /getDefaultHostRegistry|getHostAdapter/);
+
+  // Zero hardcoded built-in host IDs inside Thin Client runtime.
+  for (const adapter of listHostAdapters()) {
+    assert.equal(
+      new RegExp(`['"]${adapter.id}['"]`).test(clientSrc),
+      false,
+      `control-client.mjs must not hardcode host ID "${adapter.id}"`
+    );
+  }
+
+  // Zero U+00B7 middle-dot.
+  assert.equal(clientSrc.includes(MIDDLE_DOT), false, 'control-client.mjs contains U+00B7');
+  assert.equal(clientStateSrc.includes(MIDDLE_DOT), false, 'client-state.mjs contains U+00B7');
+
+  // File-size limits and 3 prod deps ratchet.
+  assert.ok(lineCount('src/server/state.mjs') <= 800, `state.mjs=${lineCount('src/server/state.mjs')} > 800`);
+  assert.ok(
+    lineCount('src/shared/db/migration-v8.mjs') <= 800,
+    `migration-v8.mjs=${lineCount('src/shared/db/migration-v8.mjs')} > 800`
+  );
+  assert.ok(
+    lineCount('src/sidecar/daemon.mjs') <= 1051,
+    `daemon.mjs=${lineCount('src/sidecar/daemon.mjs')} > 1051`
+  );
+  const pkg = JSON.parse(fs.readFileSync(path.join(WORKTREE_ROOT, 'package.json'), 'utf8'));
+  assert.deepEqual(Object.keys(pkg.dependencies || {}).sort(), [
+    '@modelcontextprotocol/ext-apps',
+    '@modelcontextprotocol/sdk',
+    'zod',
+  ]);
+
+  // state.mjs delegates thin-client projection to client-state.mjs.
+  assert.match(stateSrc, /client-state\.mjs/);
+
+  // mcp-server.mjs enforces CONTROL_OFFLINE_ALLOWED_ACTIONS across both handler Maps.
+  assert.match(mcpSrc, /CONTROL_OFFLINE_ALLOWED_ACTIONS/);
+  assert.match(mcpSrc, /CONTROL_OFFLINE/);
+  assert.ok(
+    mcpSrc.indexOf('CONTROL_OFFLINE_ALLOWED_ACTIONS') >= 0,
+    'mcp-server.mjs must declare default-deny CONTROL_OFFLINE_ALLOWED_ACTIONS'
+  );
+  for (const name of ['ui_get_state', 'ui_check_health', 'ui_open_external_url', 'ui_list_conversations', 'ui_pick_directory']) {
+    assert.match(mcpSrc, new RegExp(`['"]${name}['"]`), `allowlist missing ${name}`);
+  }
+});
+
+test('control-client target priority: manualUrl > trusted LAN discovery > passive registryUrl metadata', async (t) => {
+  const clientMod = await import(CONTROL_CLIENT_URL);
+  const centerNodeId = 'node:1111222233334444';
+  const pinnedFp = TEST_FAKE_FP;
+  const wrongFp = '0000111122223333'.repeat(4);
+
+  const identity = {
+    nodeId: 'node:aaaabbbbccccdddd',
+    pubKeyFp: '9999888877776666'.repeat(4),
+    pubKeyPem: '',
+    privKeyPem: '',
+  };
+
+  // 1. Explicit manualUrl beats LAN discovery and registryUrl.
+  const c1 = clientMod.createControlClient({
+    identity,
+    centerNodeId,
+    expectedPubKeyFp: pinnedFp,
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: 'https://127.0.0.1:49443',
+      expectedPubKeyFp: pinnedFp,
+      registryUrl: 'https://registry.example.com',
+    },
+    discovery: {
+      getCandidates: () => [
+        { address: '127.0.0.1', httpsPort: 49444, centerNodeId, pubKeyFp: pinnedFp, controlEpoch: 2 },
+      ],
+    },
+  });
+  t.after(() => c1.stop());
+  const t1 = c1.getResolvedTarget();
+  assert.equal(t1.source, 'manual');
+  assert.equal(t1.url, 'https://127.0.0.1:49443');
+
+  // 2. LAN discovery hit accepted only when centerNodeId AND pubKeyFp match (discovery != trust).
+  const c2 = clientMod.createControlClient({
+    identity,
+    centerNodeId,
+    expectedPubKeyFp: pinnedFp,
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: '',
+      expectedPubKeyFp: pinnedFp,
+      registryUrl: 'https://registry.example.com',
+    },
+    discovery: {
+      getCandidates: () => [
+        { address: '127.0.0.1', httpsPort: 49501, centerNodeId: 'node:evil000000000000', pubKeyFp: pinnedFp, controlEpoch: 9 },
+        { address: '127.0.0.1', httpsPort: 49502, centerNodeId, pubKeyFp: wrongFp, controlEpoch: 9 },
+        { address: '127.0.0.1', httpsPort: 49503, centerNodeId, pubKeyFp: pinnedFp, controlEpoch: 3 },
+      ],
+    },
+  });
+  t.after(() => c2.stop());
+  const t2 = c2.getResolvedTarget();
+  assert.equal(t2.source, 'lan');
+  assert.equal(t2.url, 'https://127.0.0.1:49503');
+
+  // 3. Mismatched LAN beacon ignored; registryUrl kept passively without speculative connect.
+  const c3 = clientMod.createControlClient({
+    identity,
+    centerNodeId,
+    expectedPubKeyFp: pinnedFp,
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: '',
+      expectedPubKeyFp: pinnedFp,
+      registryUrl: 'https://registry.example.com',
+    },
+    discovery: {
+      getCandidates: () => [
+        { address: '127.0.0.1', httpsPort: 49504, centerNodeId, pubKeyFp: wrongFp, controlEpoch: 5 },
+      ],
+    },
+  });
+  t.after(() => c3.stop());
+  const t3 = c3.getResolvedTarget();
+  assert.equal(t3.source, 'registry');
+  assert.equal(t3.url, 'https://registry.example.com');
+  assert.equal(t3.passive, true);
+});
+
+test('control-client live flow: pinned HTTPS via manualUrl and LAN discovery, dynamic HostAdapterRegistry heartbeat, SSE, resync, and poll fallback', async (t) => {
+  const mods = await loadClusterModules();
+  const { db, center, client, clusterId, srv } = await seedPairedServer(t, mods, {
+    epoch: 2,
+    maxEventsBuffer: 2,
+  });
+
+  // Register a custom adapter in an isolated registry to verify zero hardcoded host IDs.
+  const customRegistry = new HostAdapterRegistry();
+  const customAdapter = makeCustomHostAdapter('custom.thin_01');
+  customRegistry.register(customAdapter);
+  assert.ok(getDefaultHostRegistry());
+  assert.equal(typeof getHostAdapter, 'function');
+  assert.ok(HOST_CAPABILITY_ENUMS.dispatchTransport.includes(customAdapter.capabilities.dispatchTransport));
+
+  // A. Connect via explicit manualUrl over pinned HTTPS + SSE + dynamic heartbeat.
+  const sseClient = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+    },
+    hostRegistry: customRegistry,
+    hostAdapter: customAdapter,
+    hostId: customAdapter.id,
+    eventMode: 'sse',
+    heartbeatIntervalMs: 5000,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => sseClient.stop());
+
+  await sseClient.start();
+  await waitForCondition(() => {
+    const st = sseClient.getState();
+    return st.connectionState === 'online' && st.readonlySnapshot === false && st.lastSyncedAt > 0;
+  });
+
+  const s1 = sseClient.getState();
+  assert.equal(s1.controlMode, 'thin-client');
+  assert.equal(s1.centerNodeId, center.nodeId);
+  assert.equal(s1.controlEpoch, 2);
+  assert.ok(Array.isArray(s1.hostRuntimes));
+  assert.ok(
+    s1.hostRuntimes.some((row) => (row.host_id || row.hostId) === customAdapter.id),
+    'server must receive dynamic host adapter heartbeat from thin client'
+  );
+
+  // Trigger live SSE event by updating a second runtime on Control server.
+  db.upsertHostRuntime(
+    {
+      nodeId: center.nodeId,
+      hostId: 'peer.live-sse',
+      displayName: 'Peer Live SSE',
+      dispatchTransport: 'pull-only',
+      uiSurface: 'external-or-none',
+      sidecarControl: 'external-managed',
+      pid: 9999,
+      runtimeAvailable: true,
+      capabilities: customAdapter.capabilities,
+      ttlMs: 90_000,
+      status: 'online',
+    },
+    Date.now()
+  );
+  srv.events.publish({ type: 'host_runtime_updated', hostId: 'peer.live-sse' });
+
+  // Overflow ring buffer (maxEventsBuffer = 2) to force event: resync -> GET /v1/state.
+  for (let i = 0; i < 4; i += 1) {
+    srv.events.publish({ type: 'binding_updated', index: i });
+  }
+  await waitForCondition(() => {
+    const st = sseClient.getState();
+    return Array.isArray(st.hostRuntimes) && st.hostRuntimes.some((row) => (row.host_id || row.hostId) === 'peer.live-sse');
+  });
+
+  // B. Connect via LAN discovery hit and consume updates via poll fallback.
+  const pollClient = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'lan',
+      manualUrl: '',
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+    },
+    discovery: {
+      getCandidates: () => [
+        {
+          address: '127.0.0.1',
+          httpsPort: srv.port,
+          centerNodeId: center.nodeId,
+          pubKeyFp: center.pubKeyFp,
+          controlEpoch: 2,
+          instanceBootId: srv.instanceBootId,
+        },
+      ],
+    },
+    hostRegistry: getDefaultHostRegistry(),
+    hostId: listHostAdapters()[0].id,
+    eventMode: 'poll',
+    pollTimeoutMs: 500,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => pollClient.stop());
+
+  await pollClient.start();
+  await waitForCondition(() => pollClient.getState().connectionState === 'online');
+  assert.equal(pollClient.getResolvedTarget().source, 'lan');
+
+  db.upsertHostRuntime(
+    {
+      nodeId: center.nodeId,
+      hostId: 'peer.live-poll',
+      displayName: 'Peer Live Poll',
+      dispatchTransport: 'pull-only',
+      uiSurface: 'external-or-none',
+      sidecarControl: 'external-managed',
+      pid: 10001,
+      runtimeAvailable: true,
+      capabilities: customAdapter.capabilities,
+      ttlMs: 90_000,
+      status: 'online',
+    },
+    Date.now()
+  );
+  srv.events.publish({ type: 'host_runtime_updated', hostId: 'peer.live-poll' });
+  await waitForCondition(() => {
+    const st = pollClient.getState();
+    return Array.isArray(st.hostRuntimes) && st.hostRuntimes.some((row) => (row.host_id || row.hostId) === 'peer.live-poll');
+  });
+  assert.equal(typeof clusterId, 'string');
+});
+
+test('control-client fail-closed offline transitions: stop, pubKeyFp mismatch, centerNodeId mismatch, epoch rollback, and 1s->2s->5s->15s backoff with jitter', async (t) => {
+  const mods = await loadClusterModules();
+  const { db, center, client, rogue, srv } = await seedPairedServer(t, mods, { epoch: 5 });
+  const scheduler = createFakeScheduler();
+  let jitterRoll = 0.5;
+
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+    },
+    hostRegistry: getDefaultHostRegistry(),
+    hostId: listHostAdapters()[0].id,
+    eventMode: 'sse',
+    requestTimeoutMs: 1500,
+    heartbeatIntervalMs: 60_000,
+    scheduleFn: scheduler.scheduleFn,
+    clearScheduleFn: scheduler.clearScheduleFn,
+    randomFn: () => jitterRoll,
+  });
+  t.after(() => cc.stop());
+
+  await cc.start();
+  await waitForCondition(() => cc.getState().connectionState === 'online');
+  const lastGood = cc.getState();
+  assert.ok(lastGood.lastSyncedAt > 0);
+  assert.equal(lastGood.controlEpoch, 5);
+
+  // 1. Control server shutdown -> control_offline with readonlySnapshot preserved + exponential backoff 1s -> 2s -> 5s -> 15s (capped).
+  await srv.close();
+  await waitForCondition(() => cc.getState().connectionState === 'control_offline');
+  const offline = cc.getState();
+  assert.equal(offline.readonlySnapshot, true);
+  assert.equal(offline.lastSyncedAt, lastGood.lastSyncedAt);
+  assert.ok(String(offline.offlineReason || '').length > 0);
+  assert.equal(offline.controlEpoch, 5);
+
+  // Flush reconnect ticks and verify 1s -> 2s -> 5s -> 15s -> 15s (jitter band around each base).
+  for (let i = 0; i < 4; i += 1) {
+    jitterRoll = i % 2 === 0 ? 0.2 : 0.8;
+    const flushed = await scheduler.flushNext();
+    if (!flushed) break;
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  const reconnectDelays = scheduler.delays().filter((d) => d > 0 && d <= 20_000);
+  assert.ok(reconnectDelays.length >= 4, `expected >= 4 backoff delays, got ${JSON.stringify(reconnectDelays)}`);
+  const expectedBases = [1000, 2000, 5000, 15_000];
+  for (let i = 0; i < expectedBases.length; i += 1) {
+    const base = expectedBases[i];
+    const actual = reconnectDelays[i];
+    assert.ok(
+      actual >= base * 0.5 && actual <= base * 1.5,
+      `backoff[${i}]=${actual}ms outside jittered band for base=${base}ms (all=${JSON.stringify(reconnectDelays)})`
+    );
+  }
+  if (reconnectDelays.length >= 5) {
+    assert.ok(reconnectDelays[4] <= 15_000 * 1.5, `backoff must cap at 15s (got ${reconnectDelays[4]}ms)`);
+  }
+
+  // 2. pubKeyFp mismatch -> immediately control_offline, never trusts rogue cert.
+  const rogueSrv = await mods.serverMod.createControlServer({
+    db,
+    identity: rogue,
+    clusterId: 'cluster-client-01',
+    host: '127.0.0.1',
+    port: 0,
+  });
+  t.after(() => rogueSrv.close());
+  const fpMismatchClient = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: rogueSrv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      registryUrl: '',
+    },
+    requestTimeoutMs: 1500,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => fpMismatchClient.stop());
+  await fpMismatchClient.start();
+  assert.equal(fpMismatchClient.getState().connectionState, 'control_offline');
+  assert.equal(fpMismatchClient.getState().readonlySnapshot, true);
+  assert.ok(String(fpMismatchClient.getState().offlineReason || '').length > 0);
+
+  // 3. centerNodeId mismatch -> immediately control_offline.
+  const nodeMismatchClient = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: 'node:0000000000000000',
+    expectedPubKeyFp: rogue.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: rogueSrv.url,
+      expectedPubKeyFp: rogue.pubKeyFp,
+      registryUrl: '',
+    },
+    requestTimeoutMs: 1500,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => nodeMismatchClient.stop());
+  await nodeMismatchClient.start();
+  assert.equal(nodeMismatchClient.getState().connectionState, 'control_offline');
+  assert.equal(nodeMismatchClient.getState().readonlySnapshot, true);
+  assert.ok(String(nodeMismatchClient.getState().offlineReason || '').length > 0);
+
+  // 4. controlEpoch rollback -> rejected, stays control_offline, preserves higher-epoch snapshot.
+  const rolledBack = await seedPairedServer(t, mods, { epoch: 5 });
+  const epochClient = mods.clientMod.createControlClient({
+    identity: rolledBack.client,
+    centerNodeId: rolledBack.center.nodeId,
+    expectedPubKeyFp: rolledBack.center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: rolledBack.srv.url,
+      expectedPubKeyFp: rolledBack.center.pubKeyFp,
+      registryUrl: '',
+    },
+    eventMode: 'poll',
+    pollTimeoutMs: 200,
+    requestTimeoutMs: 1500,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => epochClient.stop());
+  await epochClient.start();
+  await waitForCondition(() => epochClient.getState().connectionState === 'online');
+  assert.equal(epochClient.getState().controlEpoch, 5);
+
+  rolledBack.db.conn.prepare('UPDATE cluster_state SET control_epoch = 3 WHERE id = 1').run();
+  rolledBack.srv.events.publish({ type: 'resync', controlEpoch: 3 });
+  await waitForCondition(() => epochClient.getState().connectionState === 'control_offline');
+  const rbState = epochClient.getState();
+  assert.equal(rbState.readonlySnapshot, true);
+  assert.equal(rbState.controlEpoch, 5, 'epoch rollback must not overwrite higher-epoch snapshot');
+  assert.match(String(rbState.offlineReason || ''), /epoch/i);
+});
+
+test('mcp-server thin-client offline gate: dual-Map default-deny CONTROL_OFFLINE, read short-circuits skip DB, window_handshake fail-closed', async (t) => {
+  const dataDir = makeTmpDir(t, 'gtd-mcp-offline-');
+  const cfgPath = path.join(dataDir, 'config.json');
+  const dbPath = path.join(dataDir, 'dispatch.db');
+  fs.writeFileSync(
+    cfgPath,
+    `${JSON.stringify(
+      {
+        version: 3,
+        dispatchEnabled: false,
+        repos: [],
+        subscriptions: [],
+        controlClient: {
+          discoveryMode: 'manual',
+          manualUrl: 'https://127.0.0.1:1',
+          expectedPubKeyFp: TEST_FAKE_FP,
+          registryUrl: '',
+        },
+      },
+      null,
+      2
+    )}\n`,
+    'utf8'
+  );
+
+  // Also test with a pre-existing DB file so we can prove zero writes / zero -wal / zero -shm.
+  const seedDb = new DispatchDb(dbPath);
+  seedDb.setKv('offline_sentinel', { untouched: true });
+  seedDb.close();
+  const dbHashBefore = sha256File(dbPath);
+
+  const client = startMcpStdioClient(t, { dataDir });
+  await client.init();
+
+  // 1. open_task_dispatch short-circuits without opening/writing DB or registering pull-only pane owner.
+  const openRes = parseToolPayload(
+    await client.rpc('tools/call', {
+      name: 'open_task_dispatch',
+      arguments: { repo: 'acme/alpha', conversationId: 'conv-offline-01' },
+    })
+  );
+  assert.equal(openRes.body?.controlMode, 'thin-client');
+  assert.equal(openRes.body?.connectionState, 'control_offline');
+  assert.equal(openRes.body?.readonlySnapshot, true);
+  assert.ok('lastSyncedAt' in (openRes.body || {}));
+  assert.ok('offlineReason' in (openRes.body || {}));
+  assert.ok('hostRuntimes' in (openRes.body || {}));
+  assert.ok('networkDiagnostics' in (openRes.body || {}));
+
+  // 2. ui_get_state short-circuits cleanly.
+  const getStateRes = parseToolPayload(
+    await client.rpc('tools/call', {
+      name: 'ui_get_state',
+      arguments: { conversationId: 'conv-offline-01' },
+    })
+  );
+  assert.equal(getStateRes.body?.connectionState, 'control_offline');
+  assert.equal(getStateRes.body?.readonlySnapshot, true);
+
+  // 3. window_handshake fails closed for both identify and bind.
+  for (const args of [
+    { action: 'identify', conversationId: 'conv-offline-01' },
+    { action: 'bind', subscriptionId: 'sub:acme__alpha:worker', conversationId: 'conv-offline-01' },
+  ]) {
+    const hsRes = parseToolPayload(
+      await client.rpc('tools/call', { name: 'window_handshake', arguments: args })
+    );
+    assert.equal(hsRes.body?.code || hsRes.body?.errorCode, 'CONTROL_OFFLINE', `window_handshake ${args.action}`);
+    assert.equal(hsRes.body?.ok, false);
+  }
+
+  // 4. Default-deny gate covers EVERY write action in BOTH ui_action and ui_channel_action Maps.
+  const { uiActions, channelActions } = discoverRegisteredActions();
+  assert.ok(uiActions.length > 0 && channelActions.length > 0);
+  const allowedSet = new Set(ALLOWED_OFFLINE_ACTIONS);
+
+  for (const action of [...uiActions.filter((a) => !allowedSet.has(a)), 'ui_unknown_mutation']) {
+    const res = parseToolPayload(
+      await client.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action, params: {} },
+      })
+    );
+    assert.equal(
+      res.body?.code || res.body?.errorCode,
+      'CONTROL_OFFLINE',
+      `ui_action "${action}" must fail closed with CONTROL_OFFLINE`
+    );
+  }
+
+  for (const action of [...channelActions.filter((a) => !allowedSet.has(a)), 'ui_channel_unknown_mutation']) {
+    const res = parseToolPayload(
+      await client.rpc('tools/call', {
+        name: 'ui_channel_action',
+        arguments: { action, params: {} },
+      })
+    );
+    assert.equal(
+      res.body?.code || res.body?.errorCode,
+      'CONTROL_OFFLINE',
+      `ui_channel_action "${action}" must fail closed with CONTROL_OFFLINE`
+    );
+  }
+
+  // Explicit read/diagnostic/recovery actions are NOT blocked by CONTROL_OFFLINE.
+  for (const allowedAction of ALLOWED_OFFLINE_ACTIONS) {
+    const res = parseToolPayload(
+      await client.rpc('tools/call', {
+        name: 'ui_action',
+        arguments: { action: allowedAction, params: {} },
+      })
+    );
+    assert.notEqual(
+      res.body?.code || res.body?.errorCode,
+      'CONTROL_OFFLINE',
+      `allowed action "${allowedAction}" must bypass CONTROL_OFFLINE gate`
+    );
+  }
+
+  // 5. Prove pre-existing dispatch.db stayed byte-identical with zero -wal/-shm side effects.
+  assert.equal(sha256File(dbPath), dbHashBefore, 'offline MCP server must not mutate dispatch.db');
+  assert.equal(fs.existsSync(`${dbPath}-wal`), false, 'offline MCP server must not create -wal');
+  assert.equal(fs.existsSync(`${dbPath}-shm`), false, 'offline MCP server must not create -shm');
+
+  // Also test completely absent dispatch.db stays absent.
+  const emptyDir = makeTmpDir(t, 'gtd-mcp-offline-empty-');
+  fs.writeFileSync(
+    path.join(emptyDir, 'config.json'),
+    fs.readFileSync(cfgPath, 'utf8'),
+    'utf8'
+  );
+  const emptyClient = startMcpStdioClient(t, { dataDir: emptyDir });
+  await emptyClient.init();
+  const emptyOpen = parseToolPayload(
+    await emptyClient.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} })
+  );
+  assert.equal(emptyOpen.body?.connectionState, 'control_offline');
+  assert.equal(
+    fs.existsSync(path.join(emptyDir, 'dispatch.db')),
+    false,
+    'open_task_dispatch in offline Thin Client mode must skip getSharedDb() and not create dispatch.db'
+  );
+});
+
+test('client-state projection returns required Thin Client fields cleanly', async () => {
+  const clientStateMod = await import(CLIENT_STATE_URL);
+  assert.equal(typeof clientStateMod.buildClientUiState, 'function');
+  const projected = clientStateMod.buildClientUiState({
+    clientState: {
+      controlMode: 'thin-client',
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      lastSyncedAt: 1700000000000,
+      offlineReason: 'CONTROL_UNREACHABLE',
+      hostRuntimes: [{ nodeId: 'node:1', hostId: 'custom.a', status: 'online' }],
+      networkDiagnostics: [{ code: 'EPERM', iface: 'en0', guidance: 'check local network permission' }],
+      snapshot: { repos: [] },
+    },
+  });
+  assert.equal(projected.controlMode, 'thin-client');
+  assert.equal(projected.connectionState, 'control_offline');
+  assert.equal(projected.readonlySnapshot, true);
+  assert.equal(projected.lastSyncedAt, 1700000000000);
+  assert.equal(projected.offlineReason, 'CONTROL_UNREACHABLE');
+  assert.equal(projected.hostRuntimes.length, 1);
+  assert.equal(projected.networkDiagnostics.length, 1);
+});
