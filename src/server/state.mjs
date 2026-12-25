@@ -27,6 +27,7 @@ import {
 } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDeskPreview } from './channel-runtime.mjs';
+import { buildClientUiState } from './client-state.mjs';
 import {
   detectWorkspaceContext as detectWorkspaceContextBase,
   extractCallConversationId as extractCallConversationIdBase,
@@ -640,6 +641,15 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
   }
 
   async function buildStateForCall(db, cfg, extra, overrides = {}) {
+    if (overrides.clientState) {
+      return buildClientUiState({
+        clientState: overrides.clientState,
+        cfg,
+        hostAdapter,
+        currentConversationId: overrides.currentConversationId ?? extractCallConversationId(extra),
+        workspaceContext: overrides.workspaceContext ?? null,
+      });
+    }
     const identifyNonce =
       overrides.identifyNonce !== undefined
         ? normalizeIdentifyNonce(overrides.identifyNonce)

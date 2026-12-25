@@ -1250,6 +1250,10 @@ test('sidecar-ctl.mjs and install-local.mjs --uninstall manage DeepSeek Harness 
     fs.mkdirSync(path.join(fakeRepo, 'adapters', 'deepseek-harness'), { recursive: true });
     fs.copyFileSync(installScript, path.join(fakeRepo, 'scripts', 'install-local.mjs'));
     fs.copyFileSync(
+      path.join(PROJECT_ROOT, 'scripts', 'install-preflight.mjs'),
+      path.join(fakeRepo, 'scripts', 'install-preflight.mjs')
+    );
+    fs.copyFileSync(
       path.join(PROJECT_ROOT, 'adapters', 'deepseek-harness', 'adapter.json'),
       path.join(fakeRepo, 'adapters', 'deepseek-harness', 'adapter.json')
     );

@@ -22,6 +22,7 @@
     "src/server",
     "src/sidecar",
     "src/control",
+    "src/client",
     "scripts/workspace-hook.mjs"
   ],
   "cleanDirs": [
