@@ -1,6 +1,6 @@
-# 分布式作用域隔离与统一 Control Plane + Thin Client 协同架构规范（Phase 0 - Phase 4）
+# 分布式作用域隔离与统一 Control Plane + Thin Client 协同架构规范（Phase 0 - Phase 3）
 
-> 本文档固化 `github-task-dispatch` 从单宿主裸 `repo` 索引演进为 **按 `scopeKey` 彻底隔离、同机全宿主与跨设备统一采用 Control Plane + Thin Client 协同（零共享 `dispatch.db`）** 的端到端架构规范。
+> 本文档固化 `github-task-dispatch` 从单宿主裸 `repo` 索引演进为 **按 `scopeKey` 彻底隔离、同机全宿主与跨设备统一采用 Control Plane + Thin Client 协同（零共享 `dispatch.db`、单一发现、单一传输、单一安全模型）** 的端到端架构规范。
 > 基线仓库提交：`a3c3710`（`main`，**Phase 0 已上线完成**：数据库版本 `LATEST_SCHEMA_VERSION = 8`，见 [src/shared/db/migrations.mjs](../src/shared/db/migrations.mjs#L101-L112)）。
 
 ---
@@ -21,45 +21,46 @@
 
 ### 1.2 架构红线与 Anti-Goals
 
-以下红线在 Phase 1 - Phase 4 全部实现中严格禁止违反：
+以下红线在 Phase 1 - Phase 3 全部实现中严格禁止违反：
 
 - **统一 Control Plane + Thin Client，严格零共享 DB**：**1 个 `(scopeKey)` 仅由用户手动指定的唯一 `Control` 中心持有权威 `dispatch.db`、`config.json` 与 GitHub/Slack 轮询器**；其余全部宿主（无论同机的 Codex / DeepSeek Harness 还是跨设备节点）一律作为 **Thin Client（薄客户端）**，通过统一版本化协议 `proto: 1` 与中心交互。**彻底取消共享 SQLite 目录、跨宿主旧库合并迁移及跨宿主锁文件抢占与让渡设计（不保留任何共享目录兼容模式）**。
+- **单一发现、单一传输、单一安全模型（已取消设计）**：同机多宿主与跨设备 **100% 复用同一套发现、传输与安全模型**，即 **HTTPS (`proto: 1`) + `Ed25519` 签名信封与 `nonce_cache` + LAN `node:dgram`（含回环接口） / 可选 Registry 发现（及手动 Control URL 直连兜底）**。已彻底取消所有同机专属发现与双套过渡脚手架（不再设计或实现 `UDS` / `node:net`、`control-endpoints` / `endpoint.json` 描述符或 `loopback-http` 双模回落）。
 - **禁止临时兼容壳与双写双读**：绝不允许“新路径有时按 `scopeKey`、有时按裸 `repo`”，绝不允许在代码中长期维护兼容 v7 裸 `repo` 主键的双写分支，绝不允许用正则从非结构化文本猜词推断作用域或宿主身份。
 - **禁止凭证跨进程偷渡与跨机传输**：绝不允许跨进程读取或复制 `ANTIGRAVITY_CSRF_TOKEN`、`ANTIGRAVITY_LS_ADDRESS` 等宿主会话秘钥；绝不允许跨宿主或跨设备传输 GitHub Token、SSH 私钥、Slack Token 或 `.env`。
-- **禁止裸未鉴权 `localhost` 控制面与网盘同步 SQLite**：严禁监听未鉴权的 `localhost` HTTP 接口（防御 CSRF/DNS Rebinding/SSRF/同机低权进程注入）；严禁将任何宿主的私有 `dispatch.db` 或 WAL 文件放入 iCloud / Dropbox / OneDrive 等同步目录。
-- **禁止公共网络明文暴露私有仓库**：局域网 UDP 发现报文严禁包含明文 `owner/repo`、Slack 频道名或账号 login。
+- **禁止裸未鉴权 `http://localhost` 控制面与网盘同步 SQLite**：严禁监听未鉴权的 `http://localhost` 或任意明文 HTTP 控制面接口——同机与跨机一律使用自签/TLS HTTPS（由配对期 `pubKeyFp` 证书指纹钉扎）+ `Ed25519` 签名信封与 `nonce_cache` 防重放，拒绝异常 `Origin`（防御 CSRF/DNS Rebinding/SSRF/同机低权进程注入）；严禁将任何宿主的私有 `dispatch.db` 或 WAL 文件放入 iCloud / Dropbox / OneDrive 等同步目录。
+- **禁止公共网络明文暴露私有仓库**：局域网 `node:dgram` 发现报文严禁包含明文 `owner/repo`、Slack 频道名或账号 login。
 - **不引入自动选主共识**：不实现 Raft / Paxos / 分布式自动抢主；`Control` 中心始终由用户手动指定，仅采用单调递增 `{ centerNodeId, controlEpoch }` 防御意外双主。
-- **严守 3 项生产依赖红线**：[package.json](../package.json#L26-L30) 的 `dependencies` 保持 `@modelcontextprotocol/ext-apps`、`@modelcontextprotocol/sdk`、`zod` 三项不变；同机与跨机传输（UDS `node:net`、`node:http` / `node:https`、LAN `node:dgram`）、加密验签（`node:crypto`）与持久化（`node:sqlite`）仅使用 Node 22 原生内置模块。
+- **严守 3 项生产依赖红线**：[package.json](../package.json#L26-L30) 的 `dependencies` 保持 `@modelcontextprotocol/ext-apps`、`@modelcontextprotocol/sdk`、`zod` 三项不变；同机与跨机传输（`node:https`（及可选 Registry 反向代理场景下的 `node:http`）、LAN `node:dgram`）、加密验签（`node:crypto`）与持久化（`node:sqlite`）仅使用 Node 22 原生内置模块。
 
 ### 1.3 演进全景架构图（Control Plane + Thin Client 统一模型）
 
 ```text
-+---------------------------------------------------------------------------------+
-|                   Control 中心 (手动指定 centerNodeId)                           |
-|  独占持有：权威 dispatch.db (Schema v8+) | 权威 config.json | GitHub/Slack 轮询器  |
-|  托管模式：默认宿主 Sidecar 托管 | 可选独立轻量 Control Daemon                    |
-|                                                                                 |
-|  暴露唯一版本化控制面协议 (proto: 1, 默认鉴权/签名信封)：                             |
-|    +-- 同机传输：UDS (~/.github-task-dispatch/control-endpoints/*.sock, 0o600)    |
-|    |           或回落 127.0.0.1 随机端口（强制鉴权，禁裸未鉴权访问）                 |
-|    +-- 跨机传输：HTTPS / LAN (Ed25519 签名) 或 可选极薄自托管 HTTPS Registry        |
-+---------------------------------------------------------------------------------+
++-----------------------------------------------------------------------------------+
+|                    Control 中心 (手动指定 centerNodeId)                             |
+|  独占持有：权威 dispatch.db (Schema v8+) | 权威 config.json | GitHub/Slack 轮询器    |
+|  托管模式：默认宿主 Sidecar 托管 | 可选独立轻量 Control Daemon                      |
+|                                                                                   |
+|  暴露唯一控制面协议：HTTPS (proto: 1, 配对钉扎 pubKeyFp) + Ed25519 签名 + nonce_cache |
+|  统一发现入口：                                                                     |
+|    +-- 默认：LAN node:dgram 信标（覆盖 127.0.0.1 / IP_MULTICAST_LOOP 与局域网接口）   |
+|    +-- 可选 / 兜底：自托管 HTTPS Registry 网关 或 手动 Control HTTPS URL 直连        |
++-----------------------------------------------------------------------------------+
           |                                                   |
-          | 同机 Thin Client (SSE/长轮询 + 能力上报 + 认领)     | 跨机 Thin Client (同协议)
+          | 同机 Thin Client (HTTPS + Ed25519 + SSE/长轮询)    | 跨机 Thin Client (同协议)
           v                                                   v
-+---------------------------------------+   +-------------------------------------+
-| 同机非 Control 宿主 (Codex / DeepSeek)  |   | 远端执行设备 (nodeId)                |
-|  - 私有目录仅存 nodeId/密钥/本地缓存     |   |  - 私有目录存 nodeId/密钥/映射配置    |
-|  - 零直连中心 dispatch.db              |   |  - 本地 worktree + 本地 gh/git 凭证   |
-|  - 仅认领 (scopeKey, nodeId, hostId)   |   |  - 仅收脱敏信封并回传签名回执         |
-+---------------------------------------+   +-------------------------------------+
++---------------------------------------+   +---------------------------------------+
+| 同机非 Control 宿主 (Codex / DeepSeek)  |   | 远端执行设备 (nodeId)                  |
+|  - 私有目录仅存 nodeId/Ed25519 密钥     |   |  - 私有目录存 nodeId/Ed25519 密钥/映射  |
+|  - 零直连中心 dispatch.db              |   |  - 本地 worktree + 本地 gh/git 凭证     |
+|  - 仅认领 (scopeKey, nodeId, hostId)   |   |  - 仅收脱敏信封并回传签名回执           |
++---------------------------------------+   +---------------------------------------+
 ```
 
 ---
 
 ## 2. Phase 0：`scopeKey` 一等复合主键契约与 Schema v8（`main` @ `a3c3710` 已上线）
 
-> **上线状态**：本节规范已在 `main`（`a3c3710`）完整交付并成为线上基线。后续 Phase 1 - Phase 4 全部建立在 `scopeKey` 与 Schema v8 之上，**不再对各宿主遗留历史库做跨宿主合并迁移**（各宿主保留各自本地私有数据；成为非 Control 薄客户端后不再直连中心 `dispatch.db`）。
+> **上线状态**：本节规范已在 `main`（`a3c3710`）完整交付并成为线上基线。后续 Phase 1 - Phase 3 全部建立在 `scopeKey` 与 Schema v8 之上，**不再对各宿主遗留历史库做跨宿主合并迁移**（各宿主保留各自本地私有数据；成为非 Control 薄客户端后不再直连中心 `dispatch.db`）。
 
 ### 2.1 规范化 `scopeKey` 语法与唯一性规则
 
@@ -125,7 +126,7 @@
 
 ---
 
-## 3. Phase 1：统一 Control Plane + 同机 Thin Client 协同（零共享 DB）
+## 3. Phase 1：统一 Control Plane (HTTPS + `Ed25519` + LAN 发现) + 同机 Thin Client 协同
 
 ### 3.1 单一 Control 中心与零共享 DB 职责划分
 
@@ -136,63 +137,55 @@
    - **仅 `Control` 中心**读写权威 `dispatch.db`（Schema v8+，[src/shared/db.mjs](../src/shared/db.mjs#L148-L169)）、权威 `config.json`（含仓库、订阅、角色池、规则与渠道账号绑定），并运行 GitHub 轮询器、Slack 轮询 / Socket 监听与调度器循环。
 2. **Thin Client 零直连权威 DB**：
    - 同一台机器上的其他宿主（如 Antigravity 作为 `Control`，同机 Codex 与 DeepSeek Harness 作为执行端）一律作为 **Thin Client（薄客户端）**。
-   - 各宿主继续使用各自隔离的数据目录（[src/shared/paths.mjs](../src/shared/paths.mjs#L21-L52)、[src/shared/hosts/data-dir-guard.mjs](../src/shared/hosts/data-dir-guard.mjs#L70-L139)），互不触碰他端目录，也**不**建立共享 SQLite 目录。
-   - 成为 Thin Client 后，客户端本地数据目录仅保存：本端 `nodeId` 与 `Ed25519` 身份密钥、已配对 Control 端点引用与只读展示快照缓存、本机工作区路径配置；**绝不直连中心 `dispatch.db`**，也不运行面向同一 `(scopeKey)` 的 GitHub/Slack 轮询器。
+   - 各宿主继续使用各自隔离的数据目录（[src/shared/paths.mjs](../src/shared/paths.mjs#L21-L52)、[src/shared/hosts/data-dir-guard.mjs](../src/shared/hosts/data-dir-guard.mjs#L70-L139)），互不触碰他端目录，也**不**建立共享 SQLite 目录或本地端点索引目录。
+   - 成为 Thin Client 后，客户端本地数据目录仅保存：本端 `nodeId` 与 `Ed25519` 身份密钥、已配对 Control 信任信息（`centerNodeId`、`pubKeyFp`、最近可达 HTTPS URL / 可选 Registry 配置）与只读展示快照缓存、本机工作区路径配置；**绝不直连中心 `dispatch.db`**，也不运行面向同一 `(scopeKey)` 的 GitHub/Slack 轮询器。
 3. **取消跨宿主 `sidecar.lock` 抢占与锁让渡**：
-   - 每个宿主各自管理自身本地进程生命周期（Control 宿主运行控制面服务与轮询器；Thin Client 仅维持与 Control 的轻量协议长连接/客户端桥接），彻底消除 `native-sidecar` 与 `managed-child` 跨宿主抢同一把进程锁及优雅让渡时序竞态。
+   - 每个宿主各自管理自身本地进程生命周期（Control 宿主运行控制面服务与轮询器；Thin Client 仅维持与 Control 的轻量 HTTPS 长连接/客户端桥接），彻底消除 `native-sidecar` 与 `managed-child` 跨宿主抢同一把进程锁及优雅让渡时序竞态。
 
-### 3.2 同机极薄端点发现、配对鉴权与 Control 托管模式
+### 3.2 统一 HTTPS 控制面、LAN 发现、配对鉴权与 Control 托管模式
 
-#### 1. 极薄只读端点描述符（零业务数据、零 Token、零 DB 共享）
+#### 1. 单一 HTTPS (`proto: 1`) 控制面传输（禁止裸 `http://localhost`）
 
-当同机 `Control` 控制面启动监听时，在受严格目录权限保护的端点索引目录 `~/.github-task-dispatch/control-endpoints/`（目录权限 `0o700`）下，以原子临时文件 + `renameSync` 写入按 `scopeId` 或控制实例索引的只读描述符 `<scopeId>.json`（权限 `0o600`）：
+- **全场景统一 TLS HTTPS 传输**：`Control` 控制面统一通过 Node 22 原生 `node:https` 暴露版本化 `proto: 1` 接口，**同机与跨设备共用同一条 HTTPS 加密信道与鉴权流程**，不再保留任何本地文件发现或明文 HTTP 回落。
+- **TLS 证书指纹钉扎与反注入护栏**：
+  - Control 生成自签或内置 TLS 证书（与节点 `Ed25519` 身份关联），在配对阶段将服务端证书/`Ed25519` 公钥指纹 `pubKeyFp` 钉扎至双方 `trusted_peers`；
+  - Thin Client 发起每次 TLS 连接时必须校验对端证书指纹与 `pubKeyFp`、`centerNodeId` 及 `instanceBootId` 一致（禁止跳过 TLS 校验，也**严禁监听或回落裸未鉴权 `http://localhost`**）；
+  - 控制面拒绝携带非预期 `Origin` / 浏览器跨域头部的请求，彻底防御 CSRF、DNS Rebinding、SSRF 与同机低权进程未授权注入。
 
-```json
-{
-  "proto": 1,
-  "centerNodeId": "node:9a4f...",
-  "pubKeyFp": "sha256:...",
-  "instanceBootId": "uuid-v4",
-  "pid": 48210,
-  "scopeKeys": ["github.com|default|owner/repo"],
-  "transport": "uds",
-  "endpoint": "/Users/<user>/.github-task-dispatch/control-endpoints/node-9a4f.sock",
-  "controlEpoch": 1,
-  "pairingRequired": true,
-  "startedAt": 1798195360000
-}
-```
+#### 2. 统一发现入口：LAN `node:dgram`（含回环）+ 手动 Control URL 直连兜底
 
-- **强制传输优先级**：
-  - 同机默认使用 **Unix Domain Socket（`node:net` / `node:http` over UDS）**，Socket 文件与目录分别受 `0o600` / `0o700` POSIX 文件系统 UID 权限隔离保护；
-  - 若运行环境不支持 UDS（例如特定受限沙箱或 Windows 命名管道兼容回落），仅允许绑定 `127.0.0.1:<ephemeralPort>`（**严禁绑定 `0.0.0.0`**），并在描述符中显式标注 `transport: "loopback-http"`。
-- **最小内容红线**：描述符**仅**包含上述端点地址、`centerNodeId`、`pubKeyFp`、`proto`、`controlEpoch`、`pid` 与 `instanceBootId`；**绝对禁止**在描述符中写入 Issue/PR 缓存、Slack 消息正文、GitHub/Slack Token 或权威 `dispatch.db` 文件路径。
-- **陈旧/僵尸描述符只读防误判**：Thin Client 读取描述符后，须核验 `pid` 存活并在首次握手时校验对端返回的服务端证书/`Ed25519` 公钥指纹与 `pubKeyFp`、`instanceBootId` 一致；发现僵尸描述符时只读忽略并触发重发现或进入离线态，禁止薄客户端擅自删除或篡改控制面状态文件。
+同机多宿主不再读写本地描述符文件，而是**直接复用局域网 `node:dgram` / 可选 Registry 发现入口**：
 
-#### 2. 本地首次配对与请求鉴权（严禁裸未鉴权 `localhost` 控制面）
+- **回环 + 局域网双覆盖**：Control 与 Thin Client 的 `node:dgram` 发现模块在初始化时同时覆盖**本机回环接口（`127.0.0.1` / `IP_MULTICAST_LOOP`）与物理局域网接口**，使同机不同宿主进程（如 Antigravity 与同机 Codex / DeepSeek Harness）与同局域网设备走完全一致的发现逻辑获取 Control 的 `httpsPort`、地址、`pubKeyFp`、`centerNodeId`、`controlEpoch` 与 `instanceBootId`。
+- **零明文隐私载荷**：信标报文严格禁止携带明文 `owner/repo`、Slack 频道名或账号 login，仅携带元数据与基于 `clusterSalt` 的 `scopeHashes`（完整报文结构见 §4.4 模式 A）。
+- **macOS Sequoia 权限与隔离网络显式诊断及手动直连兜底**：
+  - 若宿主机触发 macOS Sequoia「本地网络（Local Network）」隐私授权拦截（`EPERM`、`EACCES`）、遭遇 `ENETUNREACH`、VPN 接管多播路由或 Wi-Fi AP 客户端隔离，Sidecar 健康检查与 UI 网络诊断面板必须输出**显式告警与排查指引**；
+  - 同时支持用户在 UI / CLI **手动输入或粘贴 Control HTTPS URL**（校验配对钉扎的 `pubKeyFp` 后建立 TLS 直连），或无缝切换至可选 HTTPS Registry 发现入口（§4.4 模式 B）。
 
-- **禁止裸未鉴权 `localhost` 控制面**：即使仅监听 UDS 或 `127.0.0.1`，Control API Server 仍强制执行身份鉴权，彻底防御浏览器 CSRF、DNS Rebinding、SSRF 及同机低权进程未授权指令注入：
-  1. 拒绝携带非预期 `Origin` / 浏览器跨域头部的 HTTP 请求；
-  2. 同机首次连接须完成**一次性本地配对**：默认在 Control UI / CLI 展示短时一次性配对码（5 分钟 TTL）或通过 `0o600` 受保护挑战文件完成 `Ed25519` 公钥交换，确认后写入 Control 的 `trusted_peers`（标记 `locality = 'local'`）；
-  3. 后续全部同机控制面请求均复用与跨机相同的 **`proto: 1` 签名信封**（或基于已配对 `Ed25519` 身份协商的绑定短时会话令牌，每次状态变更与任务认领仍强校验 `senderNodeId` 未撤销与防重放）。
+#### 3. 首次一次性配对与 `Ed25519` 签名信封 + `nonce_cache`（Phase 1 一次到位）
 
-#### 3. Control 中心托管模式
+- **统一身份与信任模型前移**：同机与跨设备节点自 Phase 1 起全部使用同一套密码学鉴权机制（详细数据结构见 §4.1）：
+  1. 各节点在私有目录生成 `Ed25519` 密钥对（`identity/node.key` `0o600`、`node.pub`）与 `nodeId = node:<sha256_hex_16>`；
+  2. 同机或跨机首次连接须完成**一次性本地/近场配对**：Control 生成 5 分钟 TTL 一次性配对凭证（含 `pairingToken` 与 `pubKeyFingerprint`），经用户在 Control UI / CLI 确认指纹一致后写入双方 `trusted_peers`（标记 `locality = 'local' | 'lan' | 'remote'`）并签发 `clusterSalt`；
+  3. 后续全部控制面请求均强制携带 **`proto: 1` `Ed25519` 签名信封**，并通过持久化 SQLite **`nonce_cache` 表**（`PRIMARY KEY (sender_node_id, nonce)`）与 `60_000ms` 时间窗防重放。
 
-- **默认模式：宿主托管（Host-Managed Control）**：用户在指定宿主（如 Antigravity）中将该节点设为某 `scopeKey` 的 `Control` 后，控制面 API Server 与轮询器随该宿主的 Sidecar 进程一并启动运行，零额外系统服务安装成本；当宿主退出时控制面优雅停服。
+#### 4. Control 中心托管模式
+
+- **默认模式：宿主托管（Host-Managed Control）**：用户在指定宿主（如 Antigravity）中将该节点设为某 `scopeKey` 的 `Control` 后，控制面 HTTPS Server、LAN `node:dgram` 发现信标与轮询器随该宿主的 Sidecar 进程一并启动运行，零额外系统服务安装成本；当宿主退出时控制面优雅停服。
 - **可选模式：独立轻量 Control Daemon**：支持通过 CLI（`dispatch.mjs control daemon start|stop|status`）在后台独立运行 Control 控制面与轮询器，使同机与跨设备 Thin Client 在主桌面窗口关闭后仍可继续获取实时状态并认领任务。宿主托管与独立 Daemon 通过 `Control` 私有目录下的控制面进程锁严格互斥，同一 `centerNodeId` 绝不同时启动两份轮询器。
 
-#### 4. Control 离线时 Thin Client 只读降级与自动重连语义
+#### 5. Control 离线时 Thin Client 只读降级与自动重连语义
 
-当同机或跨机 Thin Client 探测到目标 Control 端点不可达（UDS `ENOENT`/`ECONNREFUSED`、TCP 拒绝连接、长轮询/SSE 断连且心跳超时）时，必须遵循严格的只读降级状态机：
+当同机或跨机 Thin Client 探测到目标 Control HTTPS 服务不可达（TLS 连接拒绝/超时、心跳超时、SSE/长轮询断连）或发生 `pubKeyFp`/`centerNodeId` 校验异常时，必须遵循严格的只读降级状态机：
 
 1. **禁止静默抢主**：Thin Client **绝对禁止**自行启动 GitHub/Slack 轮询器或修改本地状态冒充 Control。
 2. **明确离线态与写操作锁定**：状态机进入 `control_offline`；面板顶部及任务区显示明确提示（`Control 离线，等待重连`），所有派发、认领与配置写入交互禁用（fail-closed）。
 3. **只读快照降级展示**：UI 可展示最近一次从 Control 同步到本地内存/只读缓存的快照，并显著标注“**离线只读快照 | 最后同步时间**”，绝不伪造实时在线绿灯。
-4. **指数退避自动重连**：客户端后台以退避间隔（`1s -> 2s -> 5s -> 15s` 上限，带抖动）重探端点描述符并重连；当 Control 重新上线且校验 `centerNodeId` 与 `controlEpoch` 合法后，立即自动重建实时状态订阅并刷新视图。
+4. **指数退避自动重连**：客户端后台以退避间隔（`1s -> 2s -> 5s -> 15s` 上限，带抖动）通过 LAN `node:dgram`（含回环）、已保存/手动 Control HTTPS URL 或可选 Registry 重探 Control；当 Control 重新上线且校验 `centerNodeId`、TLS `pubKeyFp` 与 `controlEpoch` 合法后，立即自动重建实时状态订阅并刷新视图。
 
 ### 3.3 统一控制面协议 `proto: 1`（实时状态订阅、能力上报与 `pending_pane` 远程认领）
 
-同机 Thin Client 与跨设备执行端**共用同一套 `proto: 1` 协议语义**，核心接口如下：
+同机 Thin Client 与跨设备执行端**共用同一套基于 HTTPS (`proto: 1`) + `Ed25519` 签名信封的协议语义**，核心接口如下：
 
 #### 1. 实时状态订阅（SSE / 长轮询）
 
@@ -252,22 +245,22 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 
 ---
 
-## 4. Phase 2 - Phase 4：跨设备复用同一协议、`controlEpoch` 防人为双主与双模发现
+## 4. 统一安全模型、LAN/Registry 发现、跨设备执行（Phase 2）与可选 Registry（Phase 3）
 
-### 4.1 跨机与同机统一协议及安全模型：发现 ≠ 信任
+### 4.1 跨机与同机统一协议及安全模型：发现 ≠ 信任（Phase 1 落地）
 
-跨设备协同**不另起一套业务协议**，而是与同机 Thin Client **完全复用同一套 `proto: 1` 签名信封、配对授权与 API 语义**（仅传输层由同机 `UDS / loopback` 扩展为跨设备 `HTTPS / LAN` 及可选薄 HTTPS Registry 中继）。在局域网或互联网中**发现一个节点不等于信任该节点**；未完成配对的节点拥有**零读取权、零认领权、零执行权**。
+同机多宿主与跨设备协同**100% 复用同一套 `proto: 1` HTTPS 传输、`Ed25519` 签名信封、持久化 `nonce_cache` 防重放、配对授权与 LAN `node:dgram` / 可选薄 HTTPS Registry 发现模型**（零同机专属发现与本地文件索引）。在回环、局域网或互联网中**发现一个节点不等于信任该节点**；未完成配对的节点拥有**零读取权、零认领权、零执行权**。
 
 1. **节点 `Ed25519` 身份密钥**：
    - 任意节点（含同机非 Control 宿主与跨机设备）首次初始化各自私有数据目录时，使用 Node 22 `node:crypto` 的 `generateKeyPairSync('ed25519')` 生成本端密钥对，私钥写入私有目录 `identity/node.key`（`0o600`），公钥写入 `node.pub`。
    - `nodeId` 由公钥 DER 字节的 SHA-256 摘要派生（`node:<sha256_hex_16>`），全球唯一且密码学可验证。
 2. **一次性配对与 `trusted_peers` 白名单**：
    - 用户在 `Control` 发起配对，生成短时（默认 5 分钟失效）一次性配对凭证：`{ clusterId, centerNodeId, pairingToken, pubKeyFingerprint, expiresAt }`。
-   - 待配对节点（同机或跨机）提交自身 `Ed25519` 公钥并用 `pairingToken` 计算 HMAC 证明，经用户在 UI / CLI 确认指纹一致后，双方将其写入各自本地 DB 的 `trusted_peers` 表（`node_id, pub_key_pem, display_name, cluster_id, locality, paired_at, revoked_at`）。
+   - 待配对节点（同机或跨机）提交自身 `Ed25519` 公钥并用 `pairingToken` 计算 HMAC 证明，经用户在 UI / CLI 确认指纹一致后，双方将其写入各自本地 DB 的 `trusted_peers` 表（`node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at`），并将对端 `pubKeyFp` 作为 HTTPS 证书指纹钉扎锚点。
    - 支持单键撤销（`revoked_at`），撤销后立即拒绝该 `nodeId` 的一切后续报文并触发 `clusterSalt` 轮换（见下）。
 3. **`clusterSalt` 生命周期管理**：
    - **生成与存储**：由当前手动指定的 `Control` 在首次建群时通过 `crypto.randomBytes(32).toString('hex')` 生成 256-bit 随机 `clusterSalt`，连同递增整数 `saltEpoch`（初始为 `1`）持久化于 `Control` 权威 DB `cluster_state` 表作为唯一真相源。
-   - **配对分发**：仅当某节点完成一次性配对并写入 `trusted_peers` 后，`Control` 方可通过已完成 `Ed25519` 签名认证的控制通道点对点下发 `{ clusterId, saltEpoch, clusterSalt }`；未配对节点绝无权获取 `clusterSalt`。
+   - **配对分发**：仅当某节点完成一次性配对并写入 `trusted_peers` 后，`Control` 方可通过已完成 `Ed25519` 签名认证的 HTTPS 控制通道点对点下发 `{ clusterId, saltEpoch, clusterSalt }`；未配对节点绝无权获取 `clusterSalt`。
    - **撤销后轮换**：每当 `trusted_peers` 中任意节点被撤销（设置 `revoked_at`），`Control` **必须立即生成新 `clusterSalt` 并令 `saltEpoch + 1`**，仅向其余未撤销的 `trusted_peers` 签名同步新盐值；新 `saltEpoch` 生效后禁止使用旧盐广播 `scopeHashes`，防止被撤销节点在公共 Wi-Fi 继续关联仓库哈希。
 4. **控制面防重放与完整性签名信封**：
    - 所有同机与跨机控制请求、心跳回执、任务信封与结果汇报均附带标准 `proto: 1` 签名信封：
@@ -290,9 +283,9 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
      3. `(senderNodeId, nonce)` 未命中本地持久化 **`nonce_cache` 表**（`PRIMARY KEY (sender_node_id, nonce)`，`expires_at` 索引用于周期清理过期行；**严禁仅用纯内存 LRU**，确保进程在 `60_000ms` 时间窗内重启仍可防止重放绕过）；
      4. `crypto.verify(null, canonicalBytes, peerPubKey, sig)` 通过且 `bodySha256` 一致。
 
-### 4.2 凭证零跨机传输与远端显式授权映射
+### 4.2 凭证零跨机传输与远端显式授权映射（Phase 2）
 
-- **敏感凭证本地闭环**：GitHub PAT / `gh` 登录态、SSH 私钥、Slack Bot/App Token 以及任意宿主/插件秘钥**永远留在产生它们的设备与宿主本地**，绝不通过 UDS、LAN、Registry 或任务信封跨宿主/跨设备传输。
+- **敏感凭证本地闭环**：GitHub PAT / `gh` 登录态、SSH 私钥、Slack Bot/App Token 以及任意宿主/插件秘钥**永远留在产生它们的设备与宿主本地**，绝不通过 HTTPS 控制面、LAN 信标、Registry 或任务信封跨宿主/跨设备传输。
 - **远端 `RemoteTaskEnvelope` 最小化契约**：
   - Control 仅向目标 `targetNodeId`（经由 `/v1/dispatches/claim` 或 Registry 转发）投递经过脱敏的任务信封：`{ envelopeId, scopeKey, gitHost, repo, number, kind, stage, priority, unit, slot, targetHostId, playbookPath, eventKey, controlEpoch, centerNodeId, prompt, worktreeHint }`。
   - **绝对禁止**携带下载秘钥、Slack Token、GitHub Token 或控制端本地路径绝对前缀。
@@ -303,38 +296,38 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
     - 命中 **0 条** 授权记录：立即 fail-closed 向 Control 回传结构化失败回执 `UNCONFIGURED_LOCAL_SCOPE`，严禁自动克隆陌生 URL 或回退使用未知默认账号；
     - 命中 **>= 2 条** 授权记录（例如本机对同一 `gitHost + repoSlug` 绑定了两个本地账号）：立即 fail-closed 向 Control 回传 `AMBIGUOUS_LOCAL_SCOPE`，要求用户显式配置 `(clusterId, remoteScopeKey) -> localScopeKey` 映射。
 
-### 4.3 手动指定 `Control` 与 `{ centerNodeId, controlEpoch }` 防人为双主护栏
+### 4.3 手动指定 `Control` 与 `{ centerNodeId, controlEpoch }` 防人为双主护栏（Phase 2 完整护栏）
 
-本架构**明确不引入 Raft / Paxos 等自动选主协议**；协同拓扑中由用户手动指定唯一一台设备（及宿主）担任 `Control`（`cluster_role = 'center'`），其余同机宿主与远端设备均担任 Thin Client（`cluster_role = 'worker'`）。为防止人工操作失误导致“双 Control 并存”，保留极轻的单调递增代际护栏 `{ centerNodeId, controlEpoch }`：
+本架构**明确不引入 Raft / Paxos 等自动选主协议**；协同拓扑中由用户手动指定唯一一台设备（及宿主）担任 `Control`（`cluster_role = 'center'`），其余同机宿主与远端设备均担任 Thin Client（`cluster_role = 'worker'`）。为防止人工操作失误导致“双 Control 并存”，保留极轻的单调递增代际护栏 `{ centerNodeId, controlEpoch }`（字段自 Phase 1 起写入 `proto: 1` 信封，Phase 2 补齐跨设备自动退让与脑裂冲突处置）：
 
 1. **代际定义与递增时机**：
    - `centerNodeId`：当前被用户指定为 Control 中心的 `nodeId`。
    - `controlEpoch`：单调递增正整数（初始为 `1`），持久化于 `Control` 权威 DB `cluster_state` 表。每次用户在任意新设备上显式执行 `control designate` / `control claim` 接管中心权时，**必须**令新 `controlEpoch = maxKnownEpoch + 1`。
 2. **双主场景防御矩阵**：
-   - **场景 1（休眠唤醒双主）**：设备 A（原 Control，`epoch = 5`）休眠后，用户在设备 B 手动接管 Control（`centerNodeId = B, controlEpoch = 6`）。当设备 A 唤醒并恢复网络后，只要从任意 LAN 广播、Thin Client 心跳、直接 RPC 或 Registry 长轮询响应中观测到 `controlEpoch > localControlEpoch`（或相同 `epoch` 下 `centerNodeId !== localNodeId`），设备 A **立即触发自锁退让（Auto-Fence）**：
+   - **场景 1（休眠唤醒双主）**：设备 A（原 Control，`epoch = 5`）休眠后，用户在设备 B 手动接管 Control（`centerNodeId = B, controlEpoch = 6`）。当设备 A 唤醒并恢复网络后，只要从任意 LAN 广播、Thin Client 心跳、直接 HTTPS RPC 或 Registry 长轮询响应中观测到 `controlEpoch > localControlEpoch`（或相同 `epoch` 下 `centerNodeId !== localNodeId`），设备 A **立即触发自锁退让（Auto-Fence）**：
      1. 立刻停止 GitHub 轮询器与 Slack 频道轮询 / Socket 监听；
      2. 将本机角色降级为 `fenced_standby`（停止一切自动派发，保留本地正在运行的 Worker 安全收尾）；
      3. 在 UI 与桌面通知弹出高优先级告警：“检测到更高代际 Control (`epoch=6`, `node=B`)，本机已自动停止轮询以防双发 Slack”。
    - **场景 2（配置目录误拷贝）**：若用户人为拷贝了包含 `config.json` / `dispatch.db` 的目录到第二台机器并同时启动，由于两台机器本地 `identity/node.key` 不同（或同一 `nodeId` 下各自内存生成的 `instanceBootId` 不同），一旦对等节点或 Registry 在同一 `(centerNodeId, controlEpoch)` 下收到来自不同 `pubKeyFingerprint` 或不同 `instanceBootId` 的 Control 宣言，立刻广播 `SPLIT_BRAIN_CONFLICT` 警报，双方进入 **fail-closed 暂停轮询态**，直到用户手动确认唯一 Control 并执行 `epoch + 1` 恢复。
 
-### 4.4 双模自动发现机制
+### 4.4 统一发现入口与直连兜底机制（LAN `node:dgram` 含回环 + 可选 HTTPS Registry）
 
-#### 模式 A：默认局域网发现（Phase 2，Node 22 `node:dgram`）
+#### 模式 A：默认统一 LAN 发现（Phase 1，Node 22 `node:dgram`，同时覆盖回环与局域网）
 
-- **传输机制**：使用 Node 22 原生 `node:dgram`（UDP IPv4/IPv6 多播与子网广播回退）在局域网内周期广播节点在线信标（Beacon）并响应直接单播探测。
-- **零明文隐私载荷**：信标报文**严格禁止**携带明文 `owner/repo`、Slack 频道名或账号 login。仅携带：
+- **统一传输机制**：使用 Node 22 原生 `node:dgram`（UDP IPv4/IPv6 多播与子网广播回退）周期广播节点在线信标（Beacon）并响应直接单播探测；绑定与收发**同时覆盖本机回环接口（`127.0.0.1` / `IP_MULTICAST_LOOP`）与物理局域网接口**，让同机多宿主与同局域网设备共用完全一致的发现路径，无需任何同机文件描述符。
+- **TLS 指纹钉扎与零明文隐私载荷**：信标报文**严格禁止**携带明文 `owner/repo`、Slack 频道名或账号 login。仅携带：
   - `proto`、`nodeId`、`pubKeyFp`、`centerNodeId`、`controlEpoch`、`instanceBootId`
-  - `listenPort`（本地加密控制 HTTPS 端口）、`onlineHostIds`（当前 `host_runtimes` 在线列表）
+  - `httpsPort`（本地 TLS HTTPS 控制端口；客户端连接时强制验证配对期钉扎的 `pubKeyFp`，严禁裸 `http://localhost`）、`onlineHostIds`（当前 `host_runtimes` 在线列表）
   - `scopeHashes`：仅在已配对获取当前 `saltEpoch` 对应的 `clusterSalt` 时，携带 `{ saltEpoch, hashes: HMAC-SHA256(clusterSalt, scopeKey).slice(...)[] }`，供未撤销的已配对节点快速比对共同托管的仓库；陌生设备与已被撤销节点在公共 Wi-Fi 下无法反推出任何仓库名或关联最新载荷。
-- **AP 隔离与 macOS 隐私权限显式告警**：
-  - macOS Sequoia 及以上版本对访问局域网广播/多播的应用强制弹出「本地网络（Local Network）」系统权限；同时公司/校园/访客 Wi-Fi 常开启 AP Client Isolation（客户端隔离）导致设备间 UDP 包静默丢弃。
-  - 运行时必须监控 `dgram` 绑定与发送错误（`EPERM`、`EACCES`、`ENETUNREACH`）以及“已知已配对节点长期单向不可达”特征，在 Sidecar 健康状态与 UI 网络诊断面板输出**显式告警与排查指引**（检查 macOS 系统设置本地网络权限、确认未处于 AP 隔离 Wi-Fi、或引导切换至模式 B 的 HTTPS Registry）。
+- **macOS Sequoia 权限、VPN/AP 隔离显式告警与手动直连兜底**：
+  - macOS Sequoia 及以上版本对访问局域网广播/多播的应用强制弹出「本地网络（Local Network）」系统权限；同时 VPN 虚拟网卡接管路由或公司/校园/访客 Wi-Fi 开启 AP Client Isolation（客户端隔离）会导致 UDP 包静默丢弃或被拒绝。
+  - 运行时必须监控 `dgram` 绑定与发送错误（`EPERM`、`EACCES`、`ENETUNREACH`）以及“已知已配对节点长期单向不可达”特征，在 Sidecar 健康状态与 UI 网络诊断面板输出**显式告警与排查指引**（检查 macOS 系统设置本地网络权限、核对回环/VPN 路由、确认未处于 AP 隔离 Wi-Fi），并支持用户在面板或 CLI **直连手动输入 Control HTTPS URL**（同样强校验配对钉扎的 `pubKeyFp`）或引导切换至模式 B 的 HTTPS Registry。
 
-#### 模式 B：可选极薄自托管 HTTPS Registry 网关 + 出站长轮询（Phase 4）
+#### 模式 B：可选极薄自托管 HTTPS Registry 网关 + 出站长轮询（Phase 3）
 
-当设备跨子网、处于 AP 隔离 Wi-Fi、或无 VPN 跨公网协同时，用户可选择部署极薄自托管 Registry 网关：
+当设备跨子网、处于 AP 隔离 Wi-Fi、或无 VPN 跨公网协同时，用户可选择部署极薄自托管 Registry 网关（同机宿主在极少数局部回环受限场景下亦可直接复用该地址）：
 
-- **零重型外部依赖**：网关完全基于 Node 22 原生 `node:http` / `node:https`、`node:crypto` 与现有 `zod` 编写（可运行于任何反向代理 / TLS 终止后方），不引入 Express、Fastify、Redis 或外部 MQ。
+- **零重型外部依赖**：网关完全基于 Node 22 原生 `node:https`（及反向代理 TLS 终止后置部署场景下的 `node:http`）、`node:crypto` 与现有 `zod` 编写，不引入 Express、Fastify、Redis 或外部 MQ。
 - **出站长轮询穿透 NAT**：
   - Control 与 Thin Client 均不需要暴露公网 IP 或打开路由器入站端口，全部由内向外对 Registry 发起出站 HTTPS 长轮询（`GET /v1/poll?nodeId=...&sinceSeq=...`，沿用 [src/server/actions/handshake-wait.mjs](../src/server/actions/handshake-wait.mjs#L44-L120) 的事件唤醒 + 超时重挂设计）。
   - Control 通过 `POST /v1/envelopes` 提交带 `Ed25519` 签名的 `RemoteTaskEnvelope` 与状态投影；Worker 认领并在执行完成后通过 `POST /v1/results` 投递签名回执。
@@ -342,7 +335,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 
 ---
 
-## 5. Phase 0 - Phase 4 可验证竖切片实施路线图与卫生门禁
+## 5. Phase 0 - Phase 3 可验证竖切片实施路线图与卫生门禁
 
 ### 5.1 Phase 0 已上线基线核验（`main` @ `a3c3710`）
 
@@ -352,22 +345,21 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
 | **Slice 0B** | **已上线 (`a3c3710`)** | Schema v8 18 表改造与 v7 -> v8 单事务无损迁移 | [src/shared/db/schema.mjs](../src/shared/db/schema.mjs#L340-L695)、[src/shared/db/migrations.mjs](../src/shared/db/migrations.mjs#L100-L112) |
 | **Slice 0C** | **已上线 (`a3c3710`)** | `db prune-orphans` 孤儿数据审计/备份清理命令与 v8 fail-closed 报错引导 | [src/shared/db/prune-orphans.mjs](../src/shared/db/prune-orphans.mjs#L14-L41) |
 
-### 5.2 Phase 1 - Phase 4 竖切片交付清单（Control Plane + Thin Client 统一架构）
+### 5.2 Phase 1 - Phase 3 竖切片交付清单（Control Plane + Thin Client 统一架构，零过渡脚手架）
 
 | 切片 | 阶段 | 核心交付物 | 主要触达模块 | 前置条件 | 关键测试与验收门槛 | 主要风险与缓解 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Slice 1A** | Phase 1 | **Control Plane API Server & 同机 UDS/端点发现**：`proto: 1` 控制面服务、受 `0o700`/`0o600` 保护的 `~/.github-task-dispatch/control-endpoints/<scopeId>.json` 极薄端点描述符、同机首次配对与签名/令牌鉴权（禁裸未鉴权 `localhost`）、宿主托管 vs 可选独立轻量 Control Daemon | `src/control/server.mjs`（新增）、`src/control/endpoints.mjs`（新增）、`src/sidecar/daemon.mjs`、`bin/dispatch.mjs` | Phase 0 (`a3c3710`) | 单元测试与隔离 `HOME` 集成测试验证 UDS `0o600` 监听、未配对请求与异常 `Origin` 拦截、僵尸描述符只读忽略、宿主托管与独立 Daemon 互斥锁 | 浏览器/低权进程探测本地端口 -> 默认 UDS + 强制配对鉴权 + `Origin` 拒绝 |
-| **Slice 1B** | Phase 1 | **Thin Client 实时订阅、`host_runtimes` 与安装 Preflight**：客户端 SSE/长轮询订阅中心状态、Control 离线只读降级（`control_offline`）与指数退避重连、`host_runtimes` 在线注册表与动态 `HostAdapterRegistry` 能力上报、`install-local.mjs` 通用跨 Schema 只读 Preflight 门禁 | `src/client/control-client.mjs`（新增）、`src/shared/hosts/registry.mjs`、`src/server/state.mjs`、`scripts/install-local.mjs` | Slice 1A | 验证多宿主 Thin Client 实时接收 `Control` 绑定与角色忙碌态；断掉 Control 后断言 UI 仅展示只读快照并锁定写操作；对高版本 `user_version` 模拟库验证 `install-local.mjs` 只读 fail-closed 拦截 | 跨版本插件覆盖破坏私有库 -> 安装前纯 `?mode=ro` 探测，高版本直接阻断 |
-| **Slice 1C** | Phase 1 | **同机跨宿主路由与 `pending_pane` 统一认领 + UI 动态绑定**：`active_panes` 表、`dispatch_log` 目标定位列（`target_node_id`, `target_host_id`）、Dispatcher 统一下沉与放开 `ui_claim_pending_dispatch` 硬拦截、通过 Control API 完成原子认领与回执、UI 动态角色宿主绑定与 Control 离线态 | `src/shared/db/schema.mjs`、`src/shared/db/coordination.mjs`、`src/shared/db/pane-dispatch.mjs`、`src/shared/dispatcher.mjs`、`src/server/actions/pane.mjs`、`src/ui/` | Slice 1B | 混合宿主环境验证无直连 `cli-session` 与 `pull-only` 统一下沉 `pending_pane`，验证不同 `(nodeId, hostId)` 互不误抢且零读取他端 env token；UI 测试验证动态宿主下拉与离线只读态 | 跨宿主凭证边界被破坏 -> 静态检查禁止读取非本宿主进程 env token |
-| **Slice 2A** | Phase 2 | **跨设备 `Ed25519` 信任与防重放复用**：复用 `proto: 1` 扩展跨机 HTTPS 信道、设备 `Ed25519` 密钥、一次性配对与 `trusted_peers` 白名单、`clusterSalt` 单一真相源（`cluster_state`）与撤销轮换、持久化 `nonce_cache` 防重放表 | `src/shared/cluster/identity.mjs`、`src/shared/cluster/pairing.mjs`、`src/shared/cluster/envelope.mjs`（新增）、`src/shared/db/schema.mjs` | Slice 1C | 验证未配对节点零权限、篡改载荷验签失败、时间窗外与重启后重复 `nonce` 拦截、节点撤销后 `clusterSalt` 立即轮换 | 时钟漂移导致正常节点被拒 -> 默认 `60s` 容忍窗口并在告警中暴露时钟偏移值 |
-| **Slice 2B** | Phase 2 | **LAN `node:dgram` 脱敏发现与诊断告警**：多播/广播信标（`HMAC-SHA256(clusterSalt, scopeKey)`）、AP 隔离与 macOS 本地网络权限显式告警 | `src/shared/cluster/lan-discovery.mjs`（新增）、`src/sidecar/daemon.mjs`、`src/ui/` | Slice 2A | 模拟 UDP 广播包抓包断言零明文仓库名；注入 `EPERM` / 单向丢包验证 UI 网络诊断告警 | 公司 Wi-Fi AP 隔离不可用 -> 显式诊断提示并引导至 Phase 4 Registry |
-| **Slice 3** | Phase 3 | **跨设备任务执行与 `controlEpoch` 双主护栏**：`RemoteTaskEnvelope` 脱敏投递、显式 `(clusterId, remoteScopeKey) -> localScopeKey` 授权映射（`UNCONFIGURED_LOCAL_SCOPE` / `AMBIGUOUS_LOCAL_SCOPE` fail-closed）与 `{ centerNodeId, controlEpoch }` 防人为双主（`fenced_standby` / `SPLIT_BRAIN_CONFLICT`） | `src/shared/dispatcher.mjs`、`src/shared/cluster/epoch-guard.mjs`（新增）、`src/control/server.mjs` | Slice 2B | 模拟休眠唤醒与配置拷贝双主场景，验证旧 `epoch` 节点自动停轮询退为 `fenced_standby`；验证双映射歧义与零克隆场景 fail-closed；验证零凭证出现在网络报文 | 远端缺少映射或存在多账号歧义 -> 严格 fail-closed 阻断并发回结构化错误码 |
-| **Slice 4** | Phase 4 | **可选极薄自托管 HTTPS Registry 网关与出站长轮询**：基于 Node 22 `node:http`/`node:https` + `node:crypto` + `zod` 的无状态签名中继与 NAT 穿透 | `src/registry/server.mjs`、`src/shared/cluster/registry-client.mjs`（新增） | Slice 3 | 本地双节点通过 TLS Registry 完成跨子网派发、断线重连长轮询与 `controlEpoch` 校验；核对 `package.json` 依赖数仍为 3 | 网关成为明文数据泄露点 -> 网关仅验证签名头并转发，不落地凭证与代码正文 |
+| **Slice 1A** | Phase 1 | **Control Plane HTTPS Server 与 `Ed25519` 信任防重放底座**：`proto: 1` 自签/TLS HTTPS 控制面服务（配对期 `pubKeyFp` 证书指纹钉扎、禁裸 `http://localhost`、拒绝异常 `Origin`）、节点 `Ed25519` 身份密钥（`0o600`）、一次性配对与 `trusted_peers` 白名单、`clusterSalt` 单一真相源（`cluster_state`）与撤销轮换、持久化 `nonce_cache` 防重放表、宿主托管 vs 可选独立轻量 Control Daemon | `src/control/server.mjs`（新增）、`src/shared/cluster/identity.mjs`（新增）、`src/shared/cluster/pairing.mjs`（新增）、`src/shared/cluster/envelope.mjs`（新增）、`src/shared/db/schema.mjs`、`src/sidecar/daemon.mjs`、`bin/dispatch.mjs` | Phase 0 (`a3c3710`) | 单元测试与隔离 `HOME` 集成测试验证 HTTPS `pubKeyFp` 指纹钉扎、拒绝裸 HTTP 与异常 `Origin`、未配对节点零权限、篡改载荷验签失败、时间窗外与重启后重复 `nonce` 拦截、节点撤销后 `clusterSalt` 轮换、宿主托管与独立 Daemon 互斥锁 | 时钟漂移导致正常节点被拒 -> 默认 `60s` 容忍窗口并在告警中暴露时钟偏移值；浏览器探测本地端口 -> 强制 TLS + `Ed25519` + `Origin` 拒绝 |
+| **Slice 1B** | Phase 1 | **统一 LAN `node:dgram` 发现（含回环）与网络诊断兜底**：多播/广播信标同时覆盖回环（`127.0.0.1` / `IP_MULTICAST_LOOP`）与局域网接口、零明文载荷（`HMAC-SHA256(clusterSalt, scopeKey)`）、macOS Sequoia 本地网络权限 `EPERM`/`EACCES` 与 VPN/AP 隔离显式诊断告警、手动输入 Control HTTPS URL 直连兜底 | `src/shared/cluster/lan-discovery.mjs`（新增）、`src/sidecar/daemon.mjs`、`src/ui/` | Slice 1A | 同机回环与模拟局域网 UDP 抓包断言零明文仓库名、验证 `127.0.0.1`/`IP_MULTICAST_LOOP` 同机自发现；注入 `EPERM`/`EACCES` 与单向丢包验证 UI 网络诊断告警与手动 Control URL 直连回落 | macOS 本地网络权限拒批或 AP 隔离 -> 显式诊断告警并支持手动 Control HTTPS URL 直连或切换 Phase 3 Registry |
+| **Slice 1C** | Phase 1 | **Thin Client 实时订阅、`host_runtimes` 与安装 Preflight**：客户端通过同一 HTTPS (`proto: 1`) + `Ed25519` 信道进行 SSE/长轮询订阅中心状态、Control 离线只读降级（`control_offline`）与指数退避重连、`host_runtimes` 在线注册表与动态 `HostAdapterRegistry` 能力上报、`install-local.mjs` 通用跨 Schema 只读 Preflight 门禁 | `src/client/control-client.mjs`（新增）、`src/shared/hosts/registry.mjs`、`src/server/state.mjs`、`scripts/install-local.mjs` | Slice 1B | 验证多宿主 Thin Client 经 LAN/回环发现与 HTTPS 实时接收 `Control` 绑定与角色忙碌态；断掉 Control 后断言 UI 仅展示只读快照并锁定写操作；对高版本 `user_version` 模拟库验证 `install-local.mjs` 只读 fail-closed 拦截 | 跨版本插件覆盖破坏私有库 -> 安装前纯 `?mode=ro` 探测，高版本直接阻断 |
+| **Slice 1D** | Phase 1 | **同机跨宿主路由与 `pending_pane` 统一认领 + UI 动态绑定**：`active_panes` 表、`dispatch_log` 目标定位列（`target_node_id`, `target_host_id`）、Dispatcher 统一下沉与放开 `ui_claim_pending_dispatch` 硬拦截、通过 Control HTTPS API 完成原子认领与回执、UI 动态角色宿主绑定与网络诊断/离线只读态 | `src/shared/db/schema.mjs`、`src/shared/db/coordination.mjs`、`src/shared/db/pane-dispatch.mjs`、`src/shared/dispatcher.mjs`、`src/server/actions/pane.mjs`、`src/ui/` | Slice 1C | 混合宿主环境验证无直连 `cli-session` 与 `pull-only` 统一下沉 `pending_pane`，验证不同 `(nodeId, hostId)` 互不误抢且零读取他端 env token；UI 测试验证动态宿主下拉、网络诊断面板与离线只读态 | 跨宿主凭证边界被破坏 -> 静态检查禁止读取非本宿主进程 env token |
+| **Slice 2** | Phase 2 | **跨设备任务下发、显式授权映射与 `controlEpoch` 双主护栏**：`RemoteTaskEnvelope` 脱敏投递、显式 `(clusterId, remoteScopeKey) -> localScopeKey` 授权映射（`UNCONFIGURED_LOCAL_SCOPE` / `AMBIGUOUS_LOCAL_SCOPE` fail-closed）与 `{ centerNodeId, controlEpoch }` 防人为双主（`fenced_standby` / `SPLIT_BRAIN_CONFLICT`） | `src/shared/dispatcher.mjs`、`src/shared/cluster/epoch-guard.mjs`（新增）、`src/control/server.mjs` | Slice 1D | 模拟休眠唤醒与配置拷贝双主场景，验证旧 `epoch` 节点自动停轮询退为 `fenced_standby`；验证双映射歧义与零克隆场景 fail-closed；验证零凭证出现在网络报文 | 远端缺少映射或存在多账号歧义 -> 严格 fail-closed 阻断并发回结构化错误码 |
+| **Slice 3** | Phase 3 | **可选极薄自托管 HTTPS Registry 网关与出站长轮询**：基于 Node 22 `node:https`（及反向代理后置场景的 `node:http`）+ `node:crypto` + `zod` 的无状态签名中继与 NAT/AP 隔离穿透 | `src/registry/server.mjs`（新增）、`src/shared/cluster/registry-client.mjs`（新增） | Slice 2 | 本地双节点通过 TLS Registry 完成跨子网派发、断线重连长轮询与 `controlEpoch` 校验；核对 `package.json` 依赖数仍为 3 | 网关成为明文数据泄露点 -> 网关仅验证签名头并转发，不落地凭证与代码正文 |
 
 ### 5.3 规范卫生与仓库基线核对清单
 
 - **字符与密钥卫生**：本文档及后续各切片产物严格执行零 `U+00B7`（统一使用 `|`、`-`、顿号）、零特定私有客户/仓库名称、零内部账号 ID、零真实 Slack/GitHub Token（`(xoxb|xapp|xoxe-1)-[0-9]{6,}` 或 `gh[opsur]_*`）。
-- **依赖边界核对**：Phase 1 - Phase 4 全部新增模块仅使用 Node 22 原生核心模块（`node:net`、`node:http`/`node:https`、`node:dgram`、`node:crypto`、`node:sqlite`）与 `zod`，[package.json](../package.json#L26-L30) 生产 `dependencies` 保持 3 项不变。
+- **依赖边界核对**：Phase 1 - Phase 3 全部新增模块仅使用 Node 22 原生核心模块（`node:https`（及可选 Registry 反向代理场景下的 `node:http`）、`node:dgram`、`node:crypto`、`node:sqlite`）与 `zod`，[package.json](../package.json#L26-L30) 生产 `dependencies` 保持 3 项不变。
 - **门禁验证命令**（后续每个代码切片合入前必须全量通过）：
   ```bash
   npm run typecheck && npm run build && npm test && node scripts/static-hygiene.mjs
