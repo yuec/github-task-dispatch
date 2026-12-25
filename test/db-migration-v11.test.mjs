@@ -234,9 +234,11 @@ test('Schema v11: upgrades from v7, v8, v9, and synthetic v10 atomically migrate
   }
 });
 
-test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, keeps newest duplicate, and works without cluster_state', async () => {
+test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, keeps newest duplicate, and works without cluster_state', async (t) => {
   const { dir, cleanup } = makeTmpDir('gtd-v11-dirty-');
   const nowMs = Date.now();
+  const warnings = [];
+  t.mock.method(console, 'warn', (...args) => warnings.push(args.map(String).join(' ')));
   try {
     const mixedPath = path.join(dir, 'mixed.db');
     seedV8Raw(mixedPath, {
@@ -261,11 +263,17 @@ test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, ke
       assert.equal(rows[0].pane_id, 'p-dup');
       assert.equal(rows[0].conversation_id, 'conv-newer');
       assert.equal(rows[0].node_id, 'node:1111222233334444');
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /4/);
+      assert.match(warnings[0], /1/);
+      assert.equal(warnings[0].includes('conv-'), false);
+      assert.equal(warnings[0].includes('invalid-string-entry'), false);
     } finally {
       dbMixed.close();
     }
 
     for (const [label, raw] of [['corrupt', '{bad-json'], ['array', '[1,2,3]']]) {
+      warnings.length = 0;
       const p = path.join(dir, `${label}.db`);
       seedV8Raw(p, { version: 9, withCluster: true, centerNodeId: 'node:abcd', kvRaw: raw });
       const db = new DispatchDb(p, { nowMs });
@@ -273,12 +281,16 @@ test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, ke
         assert.equal(db.getSchemaVersion(), 11);
         assert.equal(db.conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
         assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM active_panes').get().cnt, 0);
+        assert.equal(warnings.length, 1);
+        assert.match(warnings[0], /skipped 1/i);
+        assert.equal(warnings[0].includes('bad-json'), false);
       } finally {
         db.close();
       }
     }
 
     const { migrateToSchemaV11 } = await import('../src/shared/db/migration-v11.mjs');
+    warnings.length = 0;
     const noClusterPath = path.join(dir, 'no-cluster.db');
     seedV8Raw(noClusterPath, {
       version: 8,
@@ -289,7 +301,9 @@ test('Schema v11 migration: skips corrupt/non-object/invalid/expired entries, ke
     });
     const conn = new DatabaseSync(noClusterPath);
     try {
-      migrateToSchemaV11(conn, { nowMs });
+      const migRes = migrateToSchemaV11(conn, { nowMs });
+      assert.deepEqual(migRes, { migrated: 1, skipped: 0 });
+      assert.equal(warnings.length, 0, 'skipped === 0 must not emit console.warn');
       conn.exec('PRAGMA user_version = 11');
       assert.equal(readUserVersion(conn), 11);
       assert.equal(conn.prepare("SELECT COUNT(*) AS cnt FROM kv_store WHERE key = 'active_pane_owners'").get().cnt, 0);
@@ -453,6 +467,37 @@ test('settlePendingPaneDispatch: fail-closed anti-spoofing, deliveryId guard, ex
         nodeId: 'node:a', hostId: 'host-1', success: true, nowMs: nowMs + 52,
       });
       assert.equal(compat?.status, 'sent');
+      assert.equal(compat?.detail, 'Injected into active pane');
+
+      const defaultDetailCases = [
+        ['unconfirmed', 'Pane injection unconfirmed'],
+        ['queued', 'Pane dispatch queued'],
+        ['started', 'Pane dispatch started'],
+        ['sent', 'Injected into active pane'],
+        ['failed', 'Pane injection failed'],
+      ];
+      for (let idx = 0; idx < defaultDetailCases.length; idx += 1) {
+        const [explicitStatus, expectedDetail] = defaultDetailCases[idx];
+        const key = `evt-default-${explicitStatus}`;
+        const ts = nowMs + 60 + idx * 10;
+        seedPendingDispatch(db, { eventKey: key, number: 110 + idx, targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: ts });
+        const c = db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: `conv-${idx}`, targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: ts + 1 });
+        if (explicitStatus === 'failed') {
+          db.acquireOccupancy({ memberId: `m-${idx}`, subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 110 + idx, slot: 'default', deliveryId: c.delivery_id, nowMs: ts + 1 });
+        }
+        const s = db.settlePendingPaneDispatch({
+          eventKey: key, deliveryId: c.delivery_id, requireDeliveryId: true,
+          conversationId: `conv-${idx}`, nodeId: 'node:a', hostId: 'host-1',
+          status: explicitStatus, nowMs: ts + 2,
+        });
+        assert.equal(s?.status, explicitStatus);
+        assert.equal(s?.detail, expectedDetail);
+        if (explicitStatus === 'failed') {
+          assert.equal(s?.claimed_node_id, '');
+          assert.equal(s?.claimed_host_id, '');
+          assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 110 + idx, nowMs: ts + 3 }).length, 0);
+        }
+      }
     } finally {
       db.close();
     }
@@ -514,6 +559,49 @@ test('pane-dispatch poison-pill: stale reclaim and failed settle hit maxRetries=
       }
       assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 203, nowMs: t + 20 }).length, 0);
       assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 202, nowMs: t + 20 }).length, 1);
+
+      // Same (subscription_id, scope_key, number=204, slot='default') isolation:
+      // 1) newer task with delivery_id='' (acquired_at > created_at) must survive
+      const tSlot = t + 100;
+      seedPendingDispatch(db, { eventKey: 'evt-slot-newer-empty', number: 204, targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: tSlot });
+      let ts = tSlot;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const c = db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: 'conv-204a', targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: ts });
+        assert.equal(c?.event_key, 'evt-slot-newer-empty');
+        if (attempt === 3) {
+          db.acquireOccupancy({ memberId: 'm-new-empty', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 204, slot: 'default', deliveryId: '', nowMs: tSlot + 10 });
+        }
+        ts += PANE_CLAIM_TTL_MS + 1;
+        db.reclaimStalePaneDispatchClaims(ts, { scopeKey: SCOPE_A });
+      }
+      assert.equal(db.getDispatchByEventKey('evt-slot-newer-empty').status, 'failed');
+      assert.deepEqual(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 204, nowMs: ts }).map((r) => r.member_id), ['m-new-empty']);
+
+      // 2) same slot with different delivery_id must survive
+      const tDiff = ts + 10;
+      seedPendingDispatch(db, { eventKey: 'evt-slot-diff-deliv', number: 204, targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: tDiff });
+      db.acquireOccupancy({ memberId: 'm-diff-deliv', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 204, slot: 'default', deliveryId: 'newer-deliv-204', nowMs: tDiff });
+      let td = tDiff;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: 'conv-204b', targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: td });
+        td += PANE_CLAIM_TTL_MS + 1;
+        db.reclaimStalePaneDispatchClaims(td, { scopeKey: SCOPE_A });
+      }
+      assert.equal(db.getDispatchByEventKey('evt-slot-diff-deliv').status, 'failed');
+      assert.deepEqual(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 204, nowMs: td }).map((r) => r.member_id), ['m-diff-deliv']);
+
+      // 3) same slot with empty delivery_id and acquired_at <= created_at IS released
+      const tPre = td + 10;
+      seedPendingDispatch(db, { eventKey: 'evt-slot-pre-empty', number: 204, targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: tPre });
+      db.acquireOccupancy({ memberId: 'm-pre-empty', subscriptionId: 'sub:a:pane', scopeKey: SCOPE_A, number: 204, slot: 'default', deliveryId: '', nowMs: tPre });
+      let tp = tPre;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        db.claimPendingPaneDispatch({ scopeKey: SCOPE_A, conversationId: 'conv-204c', targetNodeId: 'node:a', targetHostId: 'host-1', nowMs: tp });
+        tp += PANE_CLAIM_TTL_MS + 1;
+        db.reclaimStalePaneDispatchClaims(tp, { scopeKey: SCOPE_A });
+      }
+      assert.equal(db.getDispatchByEventKey('evt-slot-pre-empty').status, 'failed');
+      assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 204, nowMs: tp }).length, 0);
     } finally {
       db.close();
     }

@@ -128,6 +128,11 @@ function migrateLegacyPaneOwnersKv(conn, nowMs) {
   }
 
   conn.prepare("DELETE FROM kv_store WHERE key = 'active_pane_owners'").run();
+  if (skipped > 0) {
+    console.warn(
+      `[db:migration-v11] Skipped ${skipped} invalid or expired active_pane_owners entries (migrated ${migrated}).`
+    );
+  }
   return { migrated, skipped };
 }
 

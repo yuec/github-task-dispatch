@@ -1,7 +1,23 @@
 import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
 
 export const PANE_CLAIM_TTL_MS = 60_000;
-const SETTLE_EXPLICIT_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed', 'failed']);
+const SETTLE_DEFAULT_DETAIL = Object.freeze({
+  sent: 'Injected into active pane',
+  queued: 'Pane dispatch queued',
+  started: 'Pane dispatch started',
+  unconfirmed: 'Pane injection unconfirmed',
+  failed: 'Pane injection failed',
+});
+
+function rollbackQuietly(conn, originalErr) {
+  try {
+    conn.exec('ROLLBACK');
+  } catch (rbErr) {
+    if (originalErr && typeof originalErr === 'object') {
+      originalErr.rollbackError = rbErr?.message || String(rbErr);
+    }
+  }
+}
 
 export function buildPaneDispatchTargetWhere(
   opts = {},
@@ -60,23 +76,30 @@ function releaseMatchingOccupancy(conn, row) {
   const scopeKey = String(row?.scope_key || '').trim();
   const num = Number(row?.number || 0);
   const slot = String(row?.slot || 'default');
+  const createdAt = Number(row?.created_at);
+  const hasValidCreatedAt = Number.isFinite(createdAt) && createdAt > 0;
+  const hasScopeSlot = Boolean(subId && scopeKey && Number.isFinite(num) && num > 0);
   if (delivId) {
-    conn
-      .prepare(
-        `DELETE FROM worker_occupancy
-         WHERE delivery_id = ?
-            OR (subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND delivery_id = '')`
-      )
-      .run(delivId, subId, scopeKey, num, slot);
+    if (hasScopeSlot && hasValidCreatedAt) {
+      conn
+        .prepare(
+          `DELETE FROM worker_occupancy
+           WHERE delivery_id = ?
+              OR (subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND delivery_id = '' AND acquired_at <= ?)`
+        )
+        .run(delivId, subId, scopeKey, num, slot, createdAt);
+    } else {
+      conn.prepare('DELETE FROM worker_occupancy WHERE delivery_id = ?').run(delivId);
+    }
     return;
   }
-  if (subId && scopeKey && Number.isFinite(num) && num > 0) {
+  if (hasScopeSlot && hasValidCreatedAt) {
     conn
       .prepare(
         `DELETE FROM worker_occupancy
-         WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND delivery_id = ''`
+         WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND delivery_id = '' AND acquired_at <= ?`
       )
-      .run(subId, scopeKey, num, slot);
+      .run(subId, scopeKey, num, slot, createdAt);
   }
 }
 
@@ -97,7 +120,7 @@ function reclaimStalePaneDispatchClaimsInTx(
 
   const staleRows = conn
     .prepare(
-      `SELECT id, event_key, delivery_id, subscription_id, scope_key, number, slot, retry_count
+      `SELECT id, event_key, delivery_id, subscription_id, scope_key, number, slot, retry_count, created_at
        FROM dispatch_log
        WHERE ${where.join(' AND ')}`
     )
@@ -147,7 +170,7 @@ export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), opts = 
     if (manageTx) conn.exec('COMMIT');
     return reclaimed;
   } catch (err) {
-    if (manageTx) conn.exec('ROLLBACK');
+    if (manageTx) rollbackQuietly(conn, err);
     throw err;
   }
 }
@@ -256,7 +279,7 @@ export function claimPendingPaneDispatch(conn, opts = {}) {
       fallback_attempts: parseJsonSafe(row.fallback_attempts_json, []),
     };
   } catch (err) {
-    conn.exec('ROLLBACK');
+    rollbackQuietly(conn, err);
     throw err;
   }
 }
@@ -284,7 +307,7 @@ export function settlePendingPaneDispatch(
   const cleanHostId = String(hostId || '').trim();
   const explicitStatus = String(status || '').trim();
   if (!cleanEventKey || !cleanConversationId) return null;
-  if (explicitStatus && !SETTLE_EXPLICIT_STATUSES.has(explicitStatus)) return null;
+  if (explicitStatus && !Object.hasOwn(SETTLE_DEFAULT_DETAIL, explicitStatus)) return null;
 
   conn.exec('BEGIN IMMEDIATE');
   try {
@@ -336,19 +359,17 @@ export function settlePendingPaneDispatch(
 
     if (explicitStatus) {
       nextStatus = explicitStatus;
+      nextDetail = String(detail || '').trim() || SETTLE_DEFAULT_DETAIL[explicitStatus];
       if (explicitStatus === 'failed') {
         nextConvId = '';
         nextDeliveryId = '';
         nextClaimedNode = '';
         nextClaimedHost = '';
-        nextDetail = String(detail || '').trim() || 'Pane injection failed';
         shouldReleaseOccupancy = true;
-      } else {
-        nextDetail = String(detail || '').trim() || 'Injected into active pane';
       }
     } else if (success) {
       nextStatus = 'sent';
-      nextDetail = String(detail || '').trim() || 'Injected into active pane';
+      nextDetail = String(detail || '').trim() || SETTLE_DEFAULT_DETAIL.sent;
     } else {
       nextRetry += 1;
       const limitRetries = Math.max(1, Number(maxRetries) || 3);
@@ -406,7 +427,7 @@ export function settlePendingPaneDispatch(
       updated_at: Number(nowMs),
     };
   } catch (err) {
-    conn.exec('ROLLBACK');
+    rollbackQuietly(conn, err);
     throw err;
   }
 }
