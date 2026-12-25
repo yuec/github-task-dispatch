@@ -234,3 +234,82 @@ test('docs/business-flow-template.json passes validateBusinessFlow() and stays d
   assert.match(md, /```mermaid/);
   assert.equal(md.includes('\u00b7'), false, 'rendered markdown must not contain U+00B7');
 });
+
+test('Control and Planner playbooks enforce Rolling-Wave staging and parent tracking issue closure rules', () => {
+  const files = buildFactoryScaffoldFiles('acme/rolling-wave-demo', {
+    authLogin: 'octo',
+    cliCommand: 'node /opt/gtd/bin/dispatch.mjs',
+  });
+  const controlMd = files.find((f) => f.relPath === 'factory/playbooks/control.md')?.content || '';
+  const plannerMd = files.find((f) => f.relPath === 'factory/playbooks/planner.md')?.content || '';
+
+  // AC-1: Rolling-Wave wave gating in Control & Planner
+  for (const [role, md] of [
+    ['control', controlMd],
+    ['planner', plannerMd],
+  ]) {
+    assert.match(md, /Rolling-Wave/, `${role} must declare Rolling-Wave rule`);
+    assert.match(
+      md,
+      /禁止在上一阶段接口未合入 `main` 前提前展开下游阶段细拆子单/,
+      `${role} must forbid premature downstream sub-issue expansion before upstream main merge`
+    );
+    assert.match(
+      md,
+      /占位跟踪单.*严禁提前打 `stage:plan`.*原生 `blocked_by`/s,
+      `${role} must constrain placeholder tracking issues against early stage:plan without native blocked_by`
+    );
+    assert.equal(md.includes('\u00b7'), false, `${role} must not contain U+00B7`);
+    assert.equal(md.includes('depends-on'), false, `${role} must not contain legacy depends-on`);
+  }
+
+  // AC-2: Parent tracking issue closure & downstream unlock in Planner & Control
+  assert.match(
+    plannerMd,
+    /移除父单 `stage:plan`.*全部子单编号.*依赖末节点.*跟踪态/s,
+    'planner must list all sub-issue numbers, terminal dependency node, and mark tracking state when removing stage:plan'
+  );
+  assert.match(
+    plannerMd,
+    /拆解下游阶段前.*核对前置接口是否已合入 `main`.*父单闭环清单/s,
+    'planner must verify upstream main merge and parent closure checklist before splitting downstream phase'
+  );
+  assert.match(
+    controlMd,
+    /`stage:merge-queue`.*合入某父跟踪单的全部子单.*全部子单编号与依赖末节点.*关闭该父跟踪单并标记 `stage:done`.*下游阶段及时解锁/s,
+    'control merge-queue must close parent tracking issue and mark stage:done after all sub-issues merge'
+  );
+
+  // Order & boundary assertions
+  const controlThresholdIdx = controlMd.indexOf('## 准入与拆单阈值');
+  const controlRollingIdx = controlMd.indexOf('Rolling-Wave 按波次放行');
+  const controlActionsIdx = controlMd.indexOf('## 标准动作');
+  const controlParentCloseIdx = controlMd.indexOf('父跟踪单收口与下游解锁');
+  assert.ok(
+    controlThresholdIdx >= 0 &&
+      controlRollingIdx > controlThresholdIdx &&
+      controlActionsIdx > controlRollingIdx &&
+      controlParentCloseIdx > controlActionsIdx,
+    'control Rolling-Wave must stay in threshold section before actions, and parent closure inside merge-queue actions'
+  );
+
+  const plannerThresholdIdx = plannerMd.indexOf('## 准入与拆单阈值');
+  const plannerRollingIdx = plannerMd.indexOf('Rolling-Wave 按波次拆单');
+  const plannerActionsIdx = plannerMd.indexOf('## 标准动作');
+  const plannerParentCloseIdx = plannerMd.indexOf('6. **父跟踪单收口与下游核对**');
+  const plannerSingleEntityIdx = plannerMd.indexOf('## 状态机单一实体契约');
+  assert.ok(
+    plannerThresholdIdx >= 0 &&
+      plannerRollingIdx > plannerThresholdIdx &&
+      plannerActionsIdx > plannerRollingIdx &&
+      plannerParentCloseIdx > plannerActionsIdx &&
+      plannerSingleEntityIdx > plannerParentCloseIdx,
+    'planner Rolling-Wave and parent closure steps must stay in expected section order'
+  );
+
+  const scaffoldPath = path.join(PROJECT_ROOT, 'src/shared/factory-scaffold.mjs');
+  const scaffoldSource = fs.readFileSync(scaffoldPath, 'utf8');
+  const scaffoldLines = countFileLines(scaffoldSource);
+  assert.ok(scaffoldLines <= 800, `src/shared/factory-scaffold.mjs (${scaffoldLines} lines) must stay <= 800 lines`);
+  assert.equal(scaffoldSource.includes('\u00b7'), false, 'factory-scaffold.mjs must not contain U+00B7');
+});
