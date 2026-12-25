@@ -330,6 +330,29 @@ function normalizeChannelFactoryMeta(raw = {}) {
   };
 }
 
+const DEFAULT_CONTROL_SERVER_CONFIG = Object.freeze({
+  enabled: false,
+  host: '127.0.0.1',
+  port: 0,
+  displayName: '',
+});
+
+function normalizeControlServerConfig(raw, fallback = DEFAULT_CONTROL_SERVER_CONFIG) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_CONTROL_SERVER_CONFIG;
+  const baseHost = typeof base.host === 'string' && base.host.trim() ? base.host.trim() : '127.0.0.1';
+  const rawHost = typeof src.host === 'string' ? src.host.trim() : '';
+  const rawPort = src.port !== undefined ? Number(src.port) : Number(base.port ?? 0);
+  const rawName = typeof src.displayName === 'string' ? src.displayName.trim() : '';
+  const baseName = typeof base.displayName === 'string' ? base.displayName.trim() : '';
+  return {
+    enabled: src.enabled !== undefined ? Boolean(src.enabled) : Boolean(base.enabled),
+    host: src.host !== undefined ? rawHost || '127.0.0.1' : baseHost,
+    port: Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0,
+    displayName: src.displayName !== undefined ? rawName : baseName,
+  };
+}
+
 export function createDefaultConfig() {
   return {
     version: 1,
@@ -343,6 +366,7 @@ export function createDefaultConfig() {
     defaultOccupancyTtlMin: GLOBAL_CONFIG_LIMITS.defaultOccupancyTtlMin.default,
     ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
     ephemeralSessionCleanupUpdatedAt: 0,
+    controlServer: normalizeControlServerConfig(),
     repos: [],
     subscriptions: [],
     githubAccounts: [],
@@ -457,6 +481,7 @@ export function normalizeConfig(raw = {}) {
       fallback: base.ephemeralSessionCleanup,
     }),
     ephemeralSessionCleanupUpdatedAt,
+    controlServer: normalizeControlServerConfig(raw.controlServer, base.controlServer),
     repos,
     subscriptions,
     githubAccounts,
@@ -515,6 +540,14 @@ export function applyGlobalConfigPatch(currentCfg, patch = {}, { nowMs = Date.no
     ...(patch.notifyDesktop !== undefined ? { notifyDesktop: Boolean(patch.notifyDesktop) } : {}),
     ...(patch.defaultOccupancyTtlMin !== undefined
       ? { defaultOccupancyTtlMin: validation.parsed.defaultOccupancyTtlMin }
+      : {}),
+    ...(patch.controlServer !== undefined
+      ? {
+          controlServer: normalizeControlServerConfig(
+            patch.controlServer,
+            normalizeControlServerConfig(base.controlServer)
+          ),
+        }
       : {}),
   };
 

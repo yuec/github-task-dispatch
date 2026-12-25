@@ -165,15 +165,22 @@ export function readSidecarLockMetadata(lockPath) {
   }
 }
 
+const VALID_SIDECAR_LOCK_MODES = new Set(['host-managed', 'standalone-control']);
+
 /**
  * Acquire an atomic sidecar lock using linkSync + inode-verified stale reclaim.
  */
 export function acquireManagedSidecarLock(
   lockPath,
-  { pid = process.pid, dataDir = '', startedAt = Date.now(), isPidAlive = isProcessAlive } = {}
+  { pid = process.pid, dataDir = '', startedAt = Date.now(), mode, isPidAlive = isProcessAlive } = {}
 ) {
   if (!lockPath || !String(lockPath).trim()) {
     throw new Error('acquireManagedSidecarLock requires a non-empty lockPath');
+  }
+  if (mode !== undefined && (typeof mode !== 'string' || !VALID_SIDECAR_LOCK_MODES.has(mode))) {
+    throw new Error(
+      `Invalid sidecar lock mode "${String(mode)}": expected "host-managed" or "standalone-control"`
+    );
   }
   const target = path.resolve(lockPath);
   const resolvedDataDir = dataDir ? path.resolve(dataDir) : path.dirname(target);
@@ -184,9 +191,15 @@ export function acquireManagedSidecarLock(
 
   const tryCreate = () => {
     const tmp = `${target}.tmp.${pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    const metadata = {
+      pid,
+      startedAt,
+      dataDir: resolvedDataDir,
+      ...(mode !== undefined ? { mode } : {}),
+    };
     fs.writeFileSync(
       tmp,
-      JSON.stringify({ pid, startedAt, dataDir: resolvedDataDir }),
+      JSON.stringify(metadata),
       {
         encoding: 'utf8',
         mode: 0o600,
@@ -201,7 +214,14 @@ export function acquireManagedSidecarLock(
         // ignore temp cleanup failure
       }
     }
-    return { acquired: true, lockPath: target, pid, startedAt, dataDir: resolvedDataDir };
+    return {
+      acquired: true,
+      lockPath: target,
+      pid,
+      startedAt,
+      dataDir: resolvedDataDir,
+      ...(mode !== undefined ? { mode } : {}),
+    };
   };
 
   try {

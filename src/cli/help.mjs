@@ -40,6 +40,7 @@ export const COMMAND_HELP = {
     '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
     '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
     '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
+    '  control init|pair|peers|daemon [flags]       Manage Control Plane identity, pairing, peers, and daemon',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -115,5 +116,16 @@ export const COMMAND_HELP = {
   db: [
     'db commands:',
     '  db prune-orphans [--data-dir <dir>] [--dry-run | --apply] [--allow-pending-inbox] [--backup-dir <dir>]',
+  ].join('\n'),
+  control: [
+    'control commands:',
+    '  control init [--data-dir <dir>]',
+    '  control pair create [--data-dir <dir>] [--ttl-ms <ms>] [--max-attempts <n>] [--url <https://...>]',
+    '  control pair accept [--data-dir <dir>] --url <https://...> --voucher-id <id> --token <tok> --pub-key-fp <hex> [--display-name <name>]',
+    '  control peers list [--data-dir <dir>] [--include-revoked]',
+    '  control peers revoke [--data-dir <dir>] --node-id <nodeId>',
+    '  control daemon start [--data-dir <dir>] [--host <ip>] [--port <port>]',
+    '  control daemon stop [--data-dir <dir>]',
+    '  control daemon status [--data-dir <dir>]',
   ].join('\n'),
 };

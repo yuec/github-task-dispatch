@@ -18,7 +18,6 @@ import {
   fetchSlackBotAvatarUrl,
   getChannelSecret,
   isAllowedSlackAvatarUrl,
-  isChannelScopedSlackError,
   isRateLimitSlackError,
   pollControlChannels,
   syncSlackWorkspaceUsers,
@@ -34,6 +33,7 @@ import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
+import { createControlHost, updatePollingRuntimeStatus } from './control-host.mjs';
 
 export function getSidecarLockPath(dataDirOverride = '') {
   return path.join(dataDirOverride || getDataDir(), 'sidecar.lock');
@@ -41,10 +41,11 @@ export function getSidecarLockPath(dataDirOverride = '') {
 
 export function acquireSidecarLock(
   lockPath = getSidecarLockPath(),
-  { pid = process.pid, isPidAlive = undefined } = {}
+  { pid = process.pid, mode = undefined, isPidAlive = undefined } = {}
 ) {
   return acquireManagedSidecarLock(lockPath, {
     pid,
+    ...(mode !== undefined ? { mode } : {}),
     ...(typeof isPidAlive === 'function' ? { isPidAlive } : {}),
   });
 }
@@ -75,93 +76,6 @@ function readMtimeMs(filePath) {
     return fs.statSync(filePath).mtimeMs;
   } catch {
     return null;
-  }
-}
-
-function updatePollingRuntimeStatus(db, cfg, results = [], nowMs = Date.now()) {
-  if (typeof db?.getKv !== 'function' || typeof db?.setKv !== 'function') return;
-
-  const activeSubs = selectActiveControlChannelSubs(cfg);
-
-  const accountMap = new Map((cfg?.channelAccounts || []).map((a) => [a.id, a]));
-  const resultBySub = new Map((Array.isArray(results) ? results : []).map((r) => [r.subscriptionId, r]));
-
-  const activePollingAccounts = new Map();
-  for (const sub of activeSubs) {
-    const ch = sub.humanChannel;
-    const acct = accountMap.get(ch.accountId);
-    if (acct?.transportMode === 'socket') continue;
-    let entry = activePollingAccounts.get(ch.accountId);
-    if (!entry) {
-      entry = {
-        accountId: ch.accountId,
-        provider: ch.provider,
-        subscriptionIds: [],
-        accountError: '',
-        polledAny: false,
-        resultsCount: 0,
-      };
-      activePollingAccounts.set(ch.accountId, entry);
-    }
-    entry.subscriptionIds.push(sub.id);
-    const subRes = resultBySub.get(sub.id);
-    if (subRes) {
-      entry.resultsCount += 1;
-      if (!subRes.skipped) {
-        entry.polledAny = true;
-      }
-      if (subRes.error) {
-        const isChannelErr =
-          subRes.errorScope === 'channel' ||
-          isChannelScopedSlackError(subRes.error, subRes.slackError);
-        if (!isChannelErr && !entry.accountError) {
-          entry.accountError = String(subRes.error);
-        }
-      }
-    }
-  }
-
-  const cur = db.getKv('channel_runtime_status', {}) || {};
-  const next = { ...cur };
-  let changed = false;
-
-  for (const [k, v] of Object.entries(cur)) {
-    if (v?.transportMode === 'polling' && !activePollingAccounts.has(k)) {
-      delete next[k];
-      changed = true;
-    }
-  }
-
-  for (const [accountId, info] of activePollingAccounts.entries()) {
-    const prev = cur[accountId] || {};
-    const allSkipped = info.resultsCount > 0 && !info.polledAny && !info.accountError;
-    next[accountId] = {
-      accountId,
-      provider: info.provider,
-      transportMode: 'polling',
-      status: info.accountError
-        ? 'error'
-        : allSkipped
-          ? prev.status || 'polling'
-          : 'polling',
-      lastError: info.accountError
-        ? info.accountError
-        : allSkipped
-          ? String(prev.lastError || '')
-          : '',
-      connectedAt: 0,
-      lastEventAt: Number(prev.lastEventAt || 0),
-      lastPollAt: allSkipped ? Number(prev.lastPollAt || 0) : nowMs,
-      nextRetryAt: 0,
-      retryCount: 0,
-      subscriptionIds: info.subscriptionIds,
-      updatedAt: nowMs,
-    };
-    changed = true;
-  }
-
-  if (changed) {
-    db.setKv('channel_runtime_status', next, nowMs);
   }
 }
 
@@ -989,26 +903,46 @@ export function startDaemonProcess({
   isPausedFn = sidecarPaused,
   getDataDirFn = getDataDir,
   createRunnerFn = createSidecarRunner,
+  createControlHostFn = createControlHost,
   getDbFn = getSharedDb,
+  loadConfigFn = null,
   processObj = process,
 } = {}) {
   const activeHost = resolveHostFn(env);
-  const daemonLock = acquireLockFn();
+  const dataDir = getDataDirFn();
+  const daemonLock =
+    acquireLockFn === acquireSidecarLock
+      ? acquireSidecarLock(getSidecarLockPath(dataDir), { mode: 'host-managed' })
+      : acquireLockFn();
   if (!daemonLock.acquired) {
     processObj.exit(0);
-    return { started: false, reason: 'lock_not_acquired' };
+    return {
+      started: false,
+      reason: 'lock_not_acquired',
+      code: 'CONTROL_ALREADY_RUNNING',
+      ...(daemonLock.holder?.pid !== undefined ? { pid: daemonLock.holder.pid } : {}),
+      ...(daemonLock.holder?.mode !== undefined ? { mode: daemonLock.holder.mode } : {}),
+    };
   }
 
   try {
-    if (activeHost.capabilities.sidecarHost === 'managed-child' && isPausedFn(getDataDirFn())) {
+    if (activeHost.capabilities.sidecarHost === 'managed-child' && isPausedFn(dataDir)) {
       releaseLockFn(daemonLock);
       processObj.exit(0);
       return { started: false, reason: 'paused' };
     }
 
     const runner = createRunnerFn({ hostAdapter: activeHost });
+    const controlHost = createControlHostFn({
+      getDbFn,
+      getDataDirFn,
+      ...(typeof loadConfigFn === 'function' ? { loadConfigFn } : {}),
+      mode: 'host-managed',
+      pid: processObj.pid,
+    });
 
     async function shutdown(signal) {
+      await controlHost.stop();
       await runner.stop({
         closeDb: true,
         writeStoppedHeartbeat: true,
@@ -1036,7 +970,10 @@ export function startDaemonProcess({
     );
 
     runner.start();
-    return { started: true, runner, daemonLock };
+    void controlHost.start().catch((err) => {
+      console.error('[sidecar] control-host startup failed:', err?.message || err);
+    });
+    return { started: true, runner, daemonLock, controlHost };
   } catch (err) {
     releaseLockFn(daemonLock);
     throw err;

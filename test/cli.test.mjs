@@ -496,7 +496,7 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
 
     const removeRepoRes = JSON.parse(runBin(['repo', 'remove', '--repo', 'acme/cli-repo'], { dataDir }));
     assert.equal(removeRepoRes.removed, true);
-    assert.equal(CLI_COMMANDS.length, 42);
+    assert.equal(CLI_COMMANDS.length, 50);
     assert.equal(CLI_COMMANDS.includes('db prune-orphans'), true);
     assert.equal(CLI_COMMANDS.includes('sessions cleanup'), true);
     assert.equal(CLI_COMMANDS.includes('channel anchor'), true);
@@ -509,6 +509,18 @@ test('CLI covers repo, config, factory preset, role, window, task, channel, and 
     assert.equal(CLI_COMMANDS.includes('flow diff'), true);
     assert.equal(CLI_COMMANDS.includes('flow render'), true);
     assert.equal(CLI_COMMANDS.includes('flow history'), true);
+    for (const ctrlCmd of [
+      'control init',
+      'control pair create',
+      'control pair accept',
+      'control peers list',
+      'control peers revoke',
+      'control daemon start',
+      'control daemon stop',
+      'control daemon status',
+    ]) {
+      assert.equal(CLI_COMMANDS.includes(ctrlCmd), true, `CLI_COMMANDS missing ${ctrlCmd}`);
+    }
   } finally {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
