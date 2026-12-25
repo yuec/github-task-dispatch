@@ -97,6 +97,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 
 - **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可补充验收标准后直接推进到 \`stage:work\` 交由 DAG Ready Queue 自动捡单。
 - **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制先转入 \`stage:plan\` 交由 Planner 拆单，禁止直接放行 \`track:fast\`。
+- **Rolling-Wave 按波次放行**：多阶段需求按波次推进——仅对当前前置已落地的波次放行 \`stage:plan\`，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
 
 ## 依赖与阻塞单一语义
 
@@ -132,7 +133,7 @@ export function renderControlPlaybook(repo, cliCommand) {
      - 若因 \`rework_limit_exceeded\`（触发 \`maxRework\` 默认 \`3\` 轮返工上限熔断）转入 \`stage:blocked\`，严禁未经排查直接移除 \`stage:blocked\`、跳过 Judge 或强制合并；须汇总历次 \`rc:*\` 归因与阻断摘要，向人类提交简洁决策卡片，待人类明确确认根因与修复路径并执行 \`${cliCommand} task release-slot --repo "${repo}" --number <N> --reset-rework\`（再移除 \`stage:blocked\`）后，流转回对应上游 stage（\`stage:spec\` / \`stage:plan\` / \`stage:work\`）；
      - 其余情况可自动解除则清理阻碍并流转回对应 stage，否则向人类提交决策卡片等待指示。
    - \`stage:human-gate\`：处理完人工审批拍板（含方案审批、合并放行或非合并类拍板）后，**必须立即在 GitHub 摘除 \`stage:human-gate\` 并流转至下一阶段（\`stage:plan\` / \`stage:work\` / \`stage:merge-queue\` / \`stage:done\`）**，严禁处理完毕后仍残留 \`stage:human-gate\`。
-   - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`。
+   - \`stage:merge-queue\`：核验 CI 与 Judge 意见均绿灯后，推进合入并标记 \`stage:done\`；**父跟踪单收口与下游解锁**：合入某父跟踪单的全部子单（核对全部子单编号与依赖末节点均已合入）后，须立即汇总关闭该父跟踪单并标记 \`stage:done\`，确保依赖该父单的下游阶段及时解锁（再按 Rolling-Wave 放行下一波次 \`stage:plan\`）。
 
 ${renderSpecContractSection('control')}
 
@@ -154,6 +155,7 @@ function renderPlannerPlaybook(repo, cliCommand) {
 
 - **\`track:fast\` 直派**：单目标、\`<= 5\` 个核心源码文件且不跨 3 层（不涉及权限或不可逆变更），可不拆单直接推进到 \`stage:work\`。
 - **强制拆单**：跨 3 层（协议/密钥 + 引擎 + UI）、涉及 \`> 8\` 个源码文件或涉及权限/不可逆变更，强制在 \`stage:plan\` 按 Vertical Slicing + Contract-First 拆成 2-3 张可独立落地的子单，并用 GitHub 原生 \`blocked_by\` 串联。
+- **Rolling-Wave 按波次拆单**：多阶段需求按波次推进——仅对当前前置已落地的波次执行细拆，禁止在上一阶段接口未合入 \`main\` 前提前展开下游阶段细拆子单；若仅需建下游占位跟踪单，严禁提前打 \`stage:plan\`（或须确保挂原生 \`blocked_by\` 锁定前置波次）。
 
 ## 标准动作
 
@@ -167,6 +169,7 @@ function renderPlannerPlaybook(repo, cliCommand) {
    - **\`blocked_by\`**：若子单之间存在代码或契约先后关系，使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释；无前置依赖时显式标注 \`blocked_by: 无\`）
 5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
    - **依赖与阻塞单一语义**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
+6. **父跟踪单收口与下游核对**：拆单完成并移除父单 \`stage:plan\` 时，须在父跟踪单列出**全部子单编号**与**依赖末节点**，并显式标注其处于**跟踪态**（待全部子单合入后由 Control 汇总关闭并标记 \`stage:done\`）；拆解下游阶段前须先核对前置接口是否已合入 \`main\` 及父单闭环清单，避免下游卡在未闭环父单上。
 
 ## 状态机单一实体契约
 
