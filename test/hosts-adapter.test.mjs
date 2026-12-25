@@ -2348,7 +2348,7 @@ test('static boundaries: hosts layer has zero business imports, mcp-server drops
     ['@modelcontextprotocol/ext-apps', '@modelcontextprotocol/sdk', 'zod']
   );
 
-  assert.equal(CLI_COMMANDS.length, 41);
+  assert.equal(CLI_COMMANDS.length, 42);
 
   // Zero U+00B7 in src/ and new test files
   const middleDot = '\u00b7';

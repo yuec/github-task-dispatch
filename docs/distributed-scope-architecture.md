@@ -125,13 +125,13 @@
 3. **单事务原子表重建（`BEGIN IMMEDIATE`）**：
    - 构建内存 `Map<repoLower, scopeKey>` 映射表：
      - 若某历史 `repo` 在升级后 `config.repos[]` 中仅对应唯一 `scopeKey`，直接映射到该 `scopeKey`。
-     - 若某历史 `repo` 不在 `config.repos[]`（历史残留缓存），默认映射到 `github.com|default|<repoLower>`。
+     - 若某历史 `repo` 不在 `config.repos[]` 且无显式 `scopeMapping`（历史残留孤儿行），**严格 fail-closed** 拒绝猜词分派，迁移事务立即 `ROLLBACK` 并提示运行 `dispatch.mjs db prune-orphans --dry-run`（确认后以 `--apply` 备份并清理孤儿行，或补充仓库配置）后再迁移。
      - 若同一 `repoLower` 在升级前配置中已存在多条模糊账号来源导致归属无法唯一确定，迁移事务立即 `ROLLBACK` 并提示用户显式指定，绝不猜词分派。
    - 对 12 张重构表依次执行 `CREATE TABLE <t>_v8 (...)` -> `INSERT INTO <t>_v8 SELECT ...` -> `DROP TABLE <t>` -> `ALTER TABLE <t>_v8 RENAME TO <t>` -> 重建该表全部现有索引（含 `idx_repo_items_stage`、`idx_repo_events_item`、`idx_worker_occupancy_member`、`idx_dispatch_log_sub`、`idx_dispatch_log_scope_status`、`idx_dispatch_log_retry`、`idx_dispatch_receipts`、`idx_task_channel_threads_reverse`、`idx_task_channel_threads_lookup`、`idx_escalation_log_sub`、`idx_lease_watchdog_item`、`idx_github_project_mirrors_repo`、`idx_issue_dependencies_lookup`、`idx_issue_dependencies_blocker`，严禁因 `DROP TABLE` 静默丢失现有普通索引或部分索引）。
    - 对 `channel_cursors` 与 `channel_inbox` 执行附表加列与确定性回填：
      - 通过 `ensureColumn` 执行 `ALTER TABLE channel_cursors ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''` 与 `ALTER TABLE channel_inbox ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''`，并创建 `idx_channel_inbox_scope (scope_key, status, updated_at)`；
      - 构建 `Map<subscriptionId, scopeKey>`（源自步骤 2 升级后的 `config.subscriptions[]`），在同事务内按 `subscription_id` 确定性回填两张表的 `scope_key`；
-     - **孤儿记录 fail-closed 规则**：若 `channel_cursors` 或 `channel_inbox` 中存在 `subscription_id` 无法在升级后 `config.subscriptions[]` 中唯一映射出 `scopeKey` 的孤儿记录，禁止留空串或臆测默认 `scopeKey`，事务立即 `ROLLBACK` 并输出孤儿 `subscription_id` 与行数明细，交由用户显式补全配置或清理后再迁移。
+     - **孤儿记录 fail-closed 规则**：若 `channel_cursors` 或 `channel_inbox` 中存在 `subscription_id` 无法在升级后 `config.subscriptions[]` 中唯一映射出 `scopeKey` 的孤儿记录，禁止留空串或臆测默认 `scopeKey`，事务立即 `ROLLBACK` 并输出孤儿 `subscription_id`、行数明细与 `db prune-orphans --dry-run` 指引，交由用户显式补全配置或清理后再迁移。
    - 重写 `kv_store` 中的 `repo_local_paths` 与 `active_pane_owners`；最后更新 `PRAGMA user_version = 8` 并 `COMMIT`。
 4. **回滚策略（无双写兼容壳）**：
    - 若升级过程中发生异常，事务自动回滚并保留未改动的 v7 文件。

@@ -249,6 +249,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'channel-inbox.mjs',
     'task-threads.mjs',
     'escalations.mjs',
+    'prune-orphans.mjs',
     'purge.mjs',
   ];
   const actualFiles = fs

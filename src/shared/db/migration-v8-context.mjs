@@ -337,7 +337,9 @@ export function buildV8MigrationContext({ configPath = '', cfg = null, scopeMapp
         `Cannot migrate "${tableName}": repo "${normSlug}" is ambiguous across scopes (${matches.map((m) => m.scopeKey).join(', ')})`
       );
     }
-    throw new Error(`Cannot migrate "${tableName}": missing deterministic scopeKey mapping for "${normSlug}"`);
+    throw new Error(
+      `Cannot migrate "${tableName}": missing deterministic scopeKey mapping for "${normSlug}". Run "dispatch.mjs db prune-orphans --dry-run" to inspect orphan rows.`
+    );
   };
 
   const resolveSubscriptionOnly = (subscriptionId) => {

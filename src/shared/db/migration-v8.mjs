@@ -113,7 +113,7 @@ function backfillChannelTableScope(conn, tableName, ctx) {
     if (!scope) {
       const cnt = Number(countStmt.get(row.subscription_id)?.cnt || 0);
       throw new Error(
-        `Orphan rows in "${tableName}": subscription_id="${sid || '(empty)'}" has no matching subscription/repo scope (${cnt} row(s))`
+        `Orphan rows in "${tableName}": subscription_id="${sid || '(empty)'}" has no matching subscription/repo scope (${cnt} row(s)). Run "dispatch.mjs db prune-orphans --dry-run" to inspect orphan rows.`
       );
     }
     updateStmt.run(scope.scopeKey, row.subscription_id);

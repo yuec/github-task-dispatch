@@ -181,7 +181,9 @@ export function upgradeKvStoreEntries(conn, ctx, nowMs) {
       const sid = String(item.subscriptionId || '').trim();
       const subScope = sid ? ctx.resolveSubscriptionOnly(sid) : null;
       if (sid && !subScope) {
-        throw new Error(`Orphan subscriptionId "${sid}" in kv_store.pending_thread_anchors[${idx}]`);
+        throw new Error(
+          `Orphan subscriptionId "${sid}" in kv_store.pending_thread_anchors[${idx}]. Run "dispatch.mjs db prune-orphans --dry-run" to inspect orphan rows.`
+        );
       }
       let scope = subScope;
       if (scope) {
