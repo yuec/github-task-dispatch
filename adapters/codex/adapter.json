@@ -17,6 +17,7 @@
     "src/cli",
     "src/server",
     "src/sidecar",
+    "src/control",
     "skills",
     "adapters/codex"
   ],

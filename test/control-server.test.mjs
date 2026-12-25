@@ -177,9 +177,16 @@ function signForRequest(envelopeMod, { method, reqPath, rawBody = Buffer.alloc(0
 function startRawTlsServer(t, { certPem, keyPem, onAppData, hang = false }) {
   return new Promise((resolve) => {
     const reusedFlags = [];
+    const handshakenSockets = new Set();
     let handshakes = 0;
+    const recordHandshake = (tlsSocket) => {
+      if (tlsSocket && !handshakenSockets.has(tlsSocket)) {
+        handshakenSockets.add(tlsSocket);
+        handshakes += 1;
+      }
+    };
     const server = tls.createServer({ cert: certPem, key: keyPem }, (socket) => {
-      handshakes += 1;
+      recordHandshake(socket);
       reusedFlags.push(socket.isSessionReused());
       socket.on('data', (chunk) => {
         onAppData(chunk);
@@ -190,6 +197,16 @@ function startRawTlsServer(t, { certPem, keyPem, onAppData, hang = false }) {
       socket.on('error', () => {
         return;
       });
+    });
+    // In TLS 1.3, when a client aborts immediately inside `secureConnect` before sending ClientFinished,
+    // `secureConnection` may not fire on the server even though the TLS handshake & certificate exchange occurred.
+    server.on('keylog', (line, tlsSocket) => {
+      if (line.includes('SERVER_HANDSHAKE_TRAFFIC_SECRET')) {
+        recordHandshake(tlsSocket);
+      }
+    });
+    server.on('tlsClientError', () => {
+      return;
     });
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();

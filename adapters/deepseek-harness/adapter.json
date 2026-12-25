@@ -16,6 +16,7 @@
     "src/cli",
     "src/server",
     "src/sidecar",
+    "src/control",
     "dsh",
     "skills",
     "adapters/deepseek-harness"
