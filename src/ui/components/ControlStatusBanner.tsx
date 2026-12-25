@@ -17,11 +17,11 @@ export interface ControlStatusBannerProps {
 }
 
 const DIAGNOSTIC_HINTS: Record<string, string> = {
-  EPERM: '本地网络权限受限 (EPERM)，请在系统设置授权本地网络或配置手动 HTTPS 地址',
-  EACCES: '局域网发现权限被拒绝 (EACCES)，请检查本地网络权限或改用手动地址',
-  ENETUNREACH: '网络接口不可达 (ENETUNREACH)，请检查 VPN 或局域网连接',
-  salt_epoch_mismatch: '集群盐值轮换或节点配对已失效 (salt_epoch_mismatch)，请重新配对节点',
-  ONE_WAY_UNREACHABLE: '已配对节点单向不可达 (ONE_WAY_UNREACHABLE)，请排查 AP 隔离或改用手动 HTTPS 直连',
+  EPERM: '本地网络权限受限，请在系统设置授权本地网络或配置手动 HTTPS 地址',
+  EACCES: '局域网发现权限被拒绝，请检查本地网络权限或改用手动地址',
+  ENETUNREACH: '网络接口不可达，请检查 VPN 或局域网连接',
+  salt_epoch_mismatch: '集群盐值轮换或节点配对已失效，请重新配对节点',
+  ONE_WAY_UNREACHABLE: '已配对节点单向不可达，请排查 AP 隔离或改用手动 HTTPS 直连',
 };
 
 export function ControlStatusBanner({

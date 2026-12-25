@@ -576,7 +576,6 @@ export function App() {
 
   const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
   const clusterDiagnostics = state.networkDiagnostics || state.discoveryDiagnostics || [];
-  const noopWrite = () => {};
 
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
@@ -591,11 +590,12 @@ export function App() {
           activeSubs.length > 0 &&
           setupProgress.nextAction?.kind === 'enable_dispatch'
         }
+        readonly={isReadonlyOffline}
         alertCount={alertCount}
         onOpenSettings={() => openSettings()}
         onChangeRepo={thisWindow.convId && !isReadonlyOffline ? () => repoOps.handleChangeConversationRepo() : undefined}
-        onToggleDispatch={isReadonlyOffline ? noopWrite : repoOps.handleToggleDispatch}
-        onSyncNow={isReadonlyOffline ? noopWrite : repoOps.handleSyncNow}
+        onToggleDispatch={repoOps.handleToggleDispatch}
+        onSyncNow={repoOps.handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
         onOpenBusinessFlow={() => setBusinessFlowOpen(true)}
       />
@@ -714,6 +714,7 @@ export function App() {
                   ghRepos={repoOps.ghRepos}
                   ghReposLoading={repoOps.ghReposLoading}
                   connectingRepo={repoOps.connectingRepo}
+                  readonly={isReadonlyOffline}
                   errorMsg={repoOps.connectError || repoOps.ghReposError || errorMsg}
                   onRefreshGithubRepos={repoOps.refreshGithubRepos}
                   onConnectRepo={repoOps.handleConnectRepo}
@@ -733,6 +734,7 @@ export function App() {
               activeRepo={activeRepo}
               identifying={Boolean(handshake.identifyWait)}
               identifySlow={handshake.identifySlow}
+              readonly={isReadonlyOffline}
               onReturnToRepo={() => {
                 setErrorMsg('');
                 repoOps.setConnectError('');
@@ -802,6 +804,7 @@ export function App() {
                   channelRuntimeStatus={state.channelRuntimeStatus}
                   channelAccountAvatars={state.channelAccountAvatars || {}}
                   hostRuntimes={state.hostRuntimes || []}
+                  readonly={isReadonlyOffline}
                   agentStates={activeAgentStates}
                   syncSummary={extractRepoSyncSummary(state, effectiveScopeKey || activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
@@ -814,8 +817,8 @@ export function App() {
                     taskInspector.openTaskByRepoAndNumber(r, num);
                   }}
                   onOpenExternalUrl={openExternalUrl}
-                  onReleaseSlot={isReadonlyOffline ? noopWrite : (args) => void roleMgr.handleReleaseSlot(args)}
-                  onSyncNow={isReadonlyOffline ? noopWrite : () => void repoOps.handleSyncNow()}
+                  onReleaseSlot={isReadonlyOffline ? undefined : (args) => void roleMgr.handleReleaseSlot(args)}
+                  onSyncNow={isReadonlyOffline ? undefined : () => void repoOps.handleSyncNow()}
                 />
               </div>
             </div>
@@ -835,6 +838,7 @@ export function App() {
                 tasks={activeTasks}
                 bossTodos={bossTodos}
                 active
+                readonly={isReadonlyOffline}
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
                 requestedThread={requestedThread}
@@ -909,6 +913,7 @@ export function App() {
         target={handshake.bindTarget}
         currentWindowOccupiedBy={handshake.currentWindowOccupiedBy}
         currentPaneUnavailable={handshake.bindPaneUnavailable}
+        readonly={isReadonlyOffline}
         callUiTool={callUiTool}
         onClose={() => {
           handshake.setBindTarget(null);
@@ -933,6 +938,7 @@ export function App() {
             scopeKey={initTarget.scopeKey}
             initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
             hasExistingSubs={initTarget.hasExistingSubs}
+            readonly={isReadonlyOffline}
             callUiTool={callUiTool}
             onClose={() => setFactoryInitRepo('')}
             onSuccess={(nextState, summary) => {
@@ -952,6 +958,7 @@ export function App() {
         channelInboxItems={activeInboxItems}
         occupancies={activeOccupancies}
         dispatchLogs={activeDispatchLogs}
+        readonly={isReadonlyOffline}
         onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
         onRetryChannelInbox={(args) => void roleMgr.handleRetryChannelInbox(args)}
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
@@ -1148,6 +1155,7 @@ export function App() {
             oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
             todoNav={bossTodoNav}
+            readonly={isReadonlyOffline}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}
             onPreviewImage={bossAttachments.openPreviewImage}

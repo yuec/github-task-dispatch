@@ -248,5 +248,85 @@ export function useWorkspacePolling({
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
-  }, [shouldLivePoll, callUiTool, applyNextState]);
+  }, [shouldLivePoll, isControlOffline, callUiTool, applyNextState]);
+
+  // Low-frequency exponential-backoff recovery probe while control_offline so banner clears automatically
+  React.useEffect(() => {
+    if (!shouldLivePoll || !isControlOffline) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    const BACKOFF_MS = [10_000, 20_000, 30_000, 60_000];
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+      attempt += 1;
+      timer = setTimeout(() => {
+        void probeOnce();
+      }, delay);
+    };
+
+    const probeOnce = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+
+      pollInFlightRef.current = true;
+      const pollEpoch = stateEpochRef.current;
+      try {
+        const res = (await callUiTool('ui_check_health', {})) as {
+          connectionState?: string;
+          readonlySnapshot?: boolean;
+          state?: AppState;
+        } | null;
+        if (cancelled || pollEpoch !== stateEpochRef.current) return;
+        const next = res?.state;
+        if (next?.config) {
+          const recovered =
+            next.connectionState !== 'control_offline' && !next.readonlySnapshot;
+          const prev = stateRef.current;
+          const metaChanged =
+            next.offlineReason !== prev?.offlineReason ||
+            Number(next.lastSyncedAt || 0) !== Number(prev?.lastSyncedAt || 0);
+          if (recovered || metaChanged) {
+            applyNextState(next, { fromPoll: true });
+          }
+          if (recovered) return;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        attempt = Math.min(attempt + 1, BACKOFF_MS.length);
+        void err;
+      } finally {
+        pollInFlightRef.current = false;
+      }
+      if (!cancelled) {
+        scheduleNext();
+      }
+    };
+
+    scheduleNext();
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        void probeOnce();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+  }, [shouldLivePoll, isControlOffline, callUiTool, applyNextState]);
 }

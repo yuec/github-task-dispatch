@@ -98,7 +98,7 @@ interface ChannelMessagesViewProps {
   inboxItems: ChannelInboxItem[];
   tasks: TaskItem[];
   bossTodos?: BossTodoItem[];
-  active: boolean;
+  active: boolean; readonly?: boolean;
   onBack?: () => void;
   onOpenExternalUrl?: (url: string) => Promise<boolean>;
   requestedThread?: { subscriptionId: string; channelId: string; threadId: string } | null;
@@ -126,7 +126,7 @@ export function ChannelMessagesView({
   inboxItems,
   tasks,
   bossTodos = [],
-  active,
+  active, readonly = false,
   onBack,
   onOpenExternalUrl,
   requestedThread = null,
@@ -766,7 +766,7 @@ export function ChannelMessagesView({
                   size="icon"
                   variant="ghost"
                   className="h-7 w-7"
-                  disabled={refreshing}
+                  disabled={refreshing || readonly}
                   onClick={() => void loadMessages(true, false)}
                   aria-label="从 Slack 同步最新消息"
                 >
@@ -1051,7 +1051,7 @@ export function ChannelMessagesView({
             openTasks={openTasks}
             scopeGap={effectiveScopeGap}
             userAuth={selectedUserAuth}
-            oauthStatus={channelOAuthStatus}
+            oauthStatus={channelOAuthStatus} readonly={readonly}
             replyTarget={replyTarget}
             onClearReplyTarget={() => setReplyTarget(null)}
             callUiTool={callUiTool}
@@ -1120,7 +1120,7 @@ export function ChannelMessagesView({
             scopeGap={effectiveScopeGap}
             userAuth={threadUserAuth}
             oauthStatus={channelOAuthStatus}
-            taskContext={threadTaskContext}
+            taskContext={threadTaskContext} readonly={readonly}
             previews={previews}
             onLoadAttachment={handleLoadAttachment}
             onPreviewImage={openPreviewImage}

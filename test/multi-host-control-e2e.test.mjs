@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createControlClient } from '../src/client/control-client.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest } from '../src/control/tls-pin.mjs';
@@ -721,4 +723,66 @@ test('E2E: control_offline enters readonly snapshot mode and automatically recov
   assert.equal(recovered.readonlySnapshot, false);
   assert.ok(recovered.lastSyncedAt >= firstSyncedAt);
   assert.equal(recovered.offlineReason, '');
+});
+
+test('E2E: Thin Client online ui_save_config updates controlClient without creating dispatch.db and preserves thin-client UI state', async (t) => {
+  const ctx = await setupMultiHostCluster(t);
+  const { server, center, nodeC } = ctx;
+
+  const thinDir = makeTmpDir(t, 'gtd-thin-save-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), nodeC.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), nodeC.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+  const thinCfg = createDefaultConfig();
+  thinCfg.controlClient = {
+    discoveryMode: 'manual',
+    manualUrl: server.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    registryUrl: '',
+  };
+  saveConfig(thinCfg, path.join(thinDir, 'config.json'));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.resolve('src/server/mcp-server.mjs')],
+    env: {
+      ...process.env,
+      GITHUB_TASK_DISPATCH_DATA_DIR: thinDir,
+      GITHUB_TASK_DISPATCH_SKIP_BROWSER_OPEN: '1',
+      GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT: '1',
+      GTD_NO_SIDECAR_AUTOSTART: '1',
+    },
+    stderr: 'pipe',
+  });
+  const mcp = new Client({ name: 'thin-save-e2e', version: '1.0.0' }, { capabilities: {} });
+  await mcp.connect(transport);
+  t.after(() => mcp.close().catch(() => {}));
+
+  const saveRes = await mcp.callTool({
+    name: 'ui_action',
+    arguments: {
+      action: 'ui_save_config',
+      params: {
+        controlClient: {
+          discoveryMode: 'manual',
+          manualUrl: `${server.url}/`,
+          expectedPubKeyFp: center.pubKeyFp,
+        },
+      },
+    },
+  });
+  const payload = saveRes?.structuredContent || {};
+  assert.equal(payload.ok, true);
+  assert.equal(payload.state?.controlMode, 'thin-client');
+  assert.equal(payload.state?.connectionState, 'online');
+  assert.equal(payload.state?.readonlySnapshot, false);
+  assert.ok(Array.isArray(payload.state?.hostRuntimes));
+  assert.equal(
+    fs.existsSync(path.join(thinDir, 'dispatch.db')),
+    false,
+    'Thin Client ui_save_config must NEVER create local dispatch.db'
+  );
+  const reloaded = JSON.parse(fs.readFileSync(path.join(thinDir, 'config.json'), 'utf8'));
+  assert.equal(reloaded.controlClient?.manualUrl, server.url);
 });

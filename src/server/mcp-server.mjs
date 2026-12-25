@@ -45,7 +45,7 @@ import {
   jsonToolResponse,
   readBuiltAppHtml,
 } from './mcp-utils.mjs';
-import { buildClientUiState, isThinClientConfig } from './client-state.mjs';
+import { buildClientUiState, isThinClientConfig, saveThinClientConfigPatch } from './client-state.mjs';
 import { createManagedSidecarLifecycle } from './sidecar-lifecycle.mjs';
 import { createStateRuntime } from './state.mjs';
 
@@ -695,6 +695,14 @@ server.registerTool(
           networkDiagnostics: projected.networkDiagnostics,
           state: projected,
         });
+      }
+      if (action === 'ui_save_config') {
+        const saveEntry = uiActionHandlers.get(action);
+        if (!saveEntry) throw new Error(`Unknown UI action: ${action}`);
+        const parsedSave = saveEntry.schema.parse(args?.params && typeof args.params === 'object' ? args.params : {});
+        const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
+        const res = await saveThinClientConfigPatch({ parsedParams: parsedSave, hostAdapter, currentConversationId: convId, resolveThinClientState, detachActiveThinClient });
+        if (res.thinClient) return jsonToolResponse({ ok: true, state: res.state });
       }
       if (action === 'ui_pick_directory' && process.env.GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT === '1') {
         return jsonToolResponse({ ok: false, canceled: true, path: '' });

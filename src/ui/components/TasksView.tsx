@@ -59,6 +59,7 @@ interface TasksViewProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccountAvatars?: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
+  readonly?: boolean;
   agentStates?: AgentRoleState[];
   syncSummary?: RepoSyncSummary;
   scopeKey?: string;
@@ -69,7 +70,7 @@ interface TasksViewProps {
   onOpenMessages?: () => void;
   onOpenActivity?: () => void;
   onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
-  onSyncNow: () => void;
+  onSyncNow?: () => void;
 }
 
 type StageSegment = 'all' | 'active' | 'blocked';
@@ -159,6 +160,7 @@ export function TasksView({
   channelRuntimeStatus = {},
   channelAccountAvatars = {},
   hostRuntimes = [],
+  readonly = false,
   agentStates,
   syncSummary,
   scopeKey = '',
@@ -616,6 +618,7 @@ export function TasksView({
             agentStates={resolvedAgentStates}
             channelAccountAvatars={channelAccountAvatars}
             hostRuntimes={hostRuntimes}
+            readonly={readonly}
             hasActiveFilter={hasActiveFilter}
             matchesFilter={matchesFilterCandidate}
             taskSheetOpen={taskSheetOpen}
@@ -638,7 +641,12 @@ export function TasksView({
             title={`${repo} 暂无匹配的开放 Issue 或 PR`}
             description={hasActiveFilter ? '当前筛选没有匹配结果，清除后可查看全部任务。' : '同步 GitHub 后，开放的任务会出现在这里。'}
             action={
-              <Button variant="outline" size="sm" onClick={hasActiveFilter ? resetFilters : onSyncNow}>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!hasActiveFilter && (readonly || !onSyncNow)}
+                onClick={hasActiveFilter ? resetFilters : onSyncNow}
+              >
                 {hasActiveFilter ? '清除筛选' : '立即同步'}
               </Button>
             }

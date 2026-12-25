@@ -429,6 +429,7 @@ export function RoleSettingsForm({
             </div>
           </Alert>
         )}
+        <fieldset disabled={Boolean(readonly)} className="min-w-0 space-y-3 disabled:opacity-75">
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>所属仓库</Label>
@@ -1121,6 +1122,7 @@ export function RoleSettingsForm({
             })}
           </div>
         )}
+        </fieldset>
       </SheetBody>
 
       <SheetFooter className="justify-between">

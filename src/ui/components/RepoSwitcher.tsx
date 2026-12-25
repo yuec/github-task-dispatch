@@ -18,6 +18,7 @@ interface RepoSwitcherProps {
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
   busy: boolean;
+  readonly?: boolean;
   onChangeRepo?: () => void;
   onSyncNow: () => void;
 }
@@ -27,6 +28,7 @@ export function RepoSwitcher({
   activeRepo,
   activeSubs,
   busy,
+  readonly = false,
   onChangeRepo,
   onSyncNow,
 }: RepoSwitcherProps) {
@@ -68,7 +70,7 @@ export function RepoSwitcher({
         </div>
 
         {onChangeRepo && (
-          <DropdownMenuItem disabled={busy} onClick={onChangeRepo}>
+          <DropdownMenuItem disabled={busy || readonly} onClick={onChangeRepo}>
             <ArrowLeftRight className="h-3.5 w-3.5 text-muted-foreground" />
             <span>更换当前对话仓库</span>
           </DropdownMenuItem>
@@ -144,7 +146,7 @@ export function RepoSwitcher({
         </div>
 
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={busy} onClick={onSyncNow}>
+        <DropdownMenuItem disabled={busy || readonly} onClick={onSyncNow}>
           <RefreshCw className={`h-3.5 w-3.5 text-muted-foreground ${busy ? 'animate-spin' : ''}`} />
           <span>立即同步当前仓库</span>
         </DropdownMenuItem>

@@ -16,6 +16,7 @@ interface ActivitySheetProps {
   channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
+  readonly?: boolean;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onRetryChannelInbox?: (args: {
     id?: number;
@@ -34,6 +35,7 @@ export function ActivitySheet({
   channelInboxItems = [],
   occupancies,
   dispatchLogs,
+  readonly = false,
   onReleaseSlot,
   onRetryChannelInbox,
   onDismissChannelInbox,
@@ -57,6 +59,7 @@ export function ActivitySheet({
             channelInboxItems={channelInboxItems}
             occupancies={occupancies}
             dispatchLogs={dispatchLogs}
+            readonly={readonly}
             onReleaseSlot={onReleaseSlot}
             onRetryChannelInbox={onRetryChannelInbox}
             onDismissChannelInbox={onDismissChannelInbox}

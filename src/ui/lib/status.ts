@@ -88,7 +88,7 @@ export function isTargetHostOffline(
   if (matched.length > 0) {
     return !matched.some((r) => (r.online !== undefined ? Boolean(r.online) : r.status === 'online'));
   }
-  return Boolean(cleanNode);
+  return Boolean(cleanNode) || (Boolean(cleanHost) && hostRuntimes.length > 0);
 }
 
 export function getRoleReadiness(

@@ -155,29 +155,33 @@ export function RoleDetailSheet({
     <Sheet open={Boolean(sub)} onOpenChange={(open) => !open && onClose()}>
       <SheetContent variant="settings">
         <SheetHeader>
-          <div className="flex min-w-0 items-center gap-2">
-            <SheetTitle className="min-w-0 truncate">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+            <SheetTitle className="min-w-0 max-w-full truncate">
               {isNewRole ? '新增自定义角色' : sub?.name}
             </SheetTitle>
-            {!isNewRole && readiness && (
-              <Badge variant={readiness.variant} className="shrink-0">
-                {readiness.label}
-              </Badge>
+            {!isNewRole && (
+              <div className="flex min-w-0 flex-wrap items-center gap-1">
+                {readiness && (
+                  <Badge variant={readiness.variant} className="shrink-0">
+                    {readiness.label}
+                  </Badge>
+                )}
+                {(sub?.nodeId || sub?.hostId) && (
+                  <Badge variant={targetOffline ? 'warning' : 'outline'} className="shrink-0 font-mono text-[10px]">
+                    {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
+                  </Badge>
+                )}
+                {roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
+                  <Badge variant="destructive" className="shrink-0">
+                    鉴权失效
+                  </Badge>
+                ) : roleEffectiveAccount.login ? (
+                  <Badge variant="outline" className="shrink-0 font-mono">
+                    @{roleEffectiveAccount.login}
+                  </Badge>
+                ) : null)}
+              </div>
             )}
-            {!isNewRole && (sub?.nodeId || sub?.hostId) && (
-              <Badge variant={targetOffline ? 'warning' : 'outline'} className="shrink-0 font-mono text-[10px]">
-                {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
-              </Badge>
-            )}
-            {!isNewRole && roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
-              <Badge variant="destructive" className="shrink-0">
-                鉴权失效
-              </Badge>
-            ) : roleEffectiveAccount.login ? (
-              <Badge variant="outline" className="shrink-0 font-mono">
-                @{roleEffectiveAccount.login}
-              </Badge>
-            ) : null)}
           </div>
           <SheetDescription>
             {isNewRole

@@ -98,12 +98,19 @@ export function buildHostTargetOptions({
     const value = encodeHostTargetValue(cleanControlNodeId, aHost);
     if (seen.has(value)) continue;
     seen.add(value);
+    const hasOnlineRuntime = (hostRuntimes || []).some(
+      (r) =>
+        r.hostId === aHost &&
+        (!cleanControlNodeId || r.nodeId === cleanControlNodeId) &&
+        isRuntimeOnline(r)
+    );
+    const isCurrentLocalHost = Boolean(hostInfo?.id && hostInfo.id === aHost);
     options.push({
       value,
       nodeId: cleanControlNodeId,
       hostId: aHost,
-      label: `${adapter.name || aHost} (本机可选)`,
-      online: Boolean(cleanControlNodeId || hostInfo?.id === aHost),
+      label: `${adapter.name || aHost} (${isCurrentLocalHost ? '本机当前' : '未连接'})`,
+      online: hasOnlineRuntime || isCurrentLocalHost,
       dispatchTransport: adapter.capabilities?.dispatchTransport || '',
     });
   }

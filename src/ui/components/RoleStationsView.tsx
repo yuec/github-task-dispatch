@@ -69,6 +69,7 @@ export interface RoleStationsViewProps {
   agentStates: AgentRoleState[];
   channelAccountAvatars?: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
+  readonly?: boolean;
   hasActiveFilter?: boolean;
   matchesFilter?: (candidate: {
     number: number;
@@ -89,7 +90,7 @@ export interface RoleStationsViewProps {
   onOpenMessages?: () => void;
   onOpenActivity?: () => void;
   onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
-  onSyncNow: () => void;
+  onSyncNow?: () => void;
 }
 
 const STATUS_BADGE_MAP: Record<
@@ -455,6 +456,7 @@ export function RoleStationsView({
   agentStates,
   channelAccountAvatars = {},
   hostRuntimes = [],
+  readonly = false,
   hasActiveFilter = false,
   matchesFilter,
   taskSheetOpen = false,
@@ -597,7 +599,7 @@ export function RoleStationsView({
           title={`${repo} 暂无匹配的开放 Issue 或 PR`}
           description={hasActiveFilter ? '当前筛选没有匹配结果，清除后可查看全部任务。' : '同步 GitHub 后，开放的任务会出现在这里。'}
           action={
-            <Button variant="outline" size="sm" onClick={hasActiveFilter && onResetFilters ? onResetFilters : onSyncNow}>
+            <Button variant="outline" size="sm" disabled={!(hasActiveFilter && onResetFilters) && (readonly || !onSyncNow)} onClick={hasActiveFilter && onResetFilters ? onResetFilters : onSyncNow}>
               {hasActiveFilter && onResetFilters ? '清除筛选' : '立即同步'}
             </Button>
           }
@@ -946,7 +948,7 @@ export function RoleStationsView({
             {agent.name || agent.unit}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
           {compactRow && (
             <RoleWorkstationSvg
               role={agent.role}
@@ -981,7 +983,7 @@ export function RoleStationsView({
           {sub && (sub.nodeId || sub.hostId) && (
             <Badge
               variant={isTargetHostOffline(sub, hostRuntimes) ? 'warning' : 'outline'}
-              className="hidden sm:inline-flex px-1.5 py-0 font-mono text-[10px]"
+              className="inline-flex max-w-[96px] truncate px-1.5 py-0 font-mono text-[10px]"
             >
               {isTargetHostOffline(sub, hostRuntimes) ? '目标离线' : sub.hostId || sub.nodeId}
             </Badge>

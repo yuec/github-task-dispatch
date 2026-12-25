@@ -38,6 +38,7 @@ interface ActivityViewProps {
   channelInboxItems?: ChannelInboxItem[];
   occupancies: OccupancyItem[];
   dispatchLogs: DispatchLogItem[];
+  readonly?: boolean;
   onReleaseSlot: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
   onRetryChannelInbox?: (args: {
     id?: number;
@@ -54,6 +55,7 @@ export function ActivityView({
   channelInboxItems = [],
   occupancies,
   dispatchLogs,
+  readonly = false,
   onReleaseSlot,
   onRetryChannelInbox,
   onDismissChannelInbox,
@@ -98,6 +100,7 @@ export function ActivityView({
               <Button
                 variant="outline"
                 size="xs"
+                disabled={readonly}
                 onClick={() => {
                   const subIds = Array.from(
                     new Set(retryable.map((i) => i.subscription_id).filter(Boolean))
@@ -168,6 +171,7 @@ export function ActivityView({
                       <Button
                         variant="default"
                         size="xs"
+                        disabled={readonly}
                         onClick={() => onBindSubscription(item.subscription_id)}
                       >
                         去绑定窗口
@@ -177,6 +181,7 @@ export function ActivityView({
                       <Button
                         variant="ghost"
                         size="xs"
+                        disabled={readonly}
                         onClick={() =>
                           onRetryChannelInbox({
                             id: item.id,
@@ -192,6 +197,7 @@ export function ActivityView({
                       <Button
                         variant="ghost"
                         size="xs"
+                        disabled={readonly}
                         onClick={() => onDismissChannelInbox(item.id)}
                         aria-label="忽略消息"
                       >
@@ -238,7 +244,12 @@ export function ActivityView({
                 <ItemActions>
                   <AlertDialog>
                     <AlertDialogTrigger asChild>
-                      <Button variant="ghost" size="xs" className="text-muted-foreground">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={readonly}
+                        className="text-muted-foreground"
+                      >
                         <Unlock className="h-3 w-3" />
                         <span>释放</span>
                       </Button>

@@ -25,6 +25,7 @@ interface FactoryInitDialogProps {
   scopeKey?: string;
   initialLocalPath: string;
   hasExistingSubs: boolean;
+  readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onClose: () => void;
   onSuccess: (nextState: AppState | null, summary: string) => void;
@@ -35,6 +36,7 @@ export function FactoryInitDialog({
   scopeKey = '',
   initialLocalPath,
   hasExistingSubs,
+  readonly = false,
   callUiTool,
   onClose,
   onSuccess,
@@ -201,6 +203,7 @@ export function FactoryInitDialog({
   };
 
   const canSubmit =
+    !readonly &&
     !submitting &&
     !loadingPreview &&
     (!writeScaffold || Boolean(preview?.localPathValid));
@@ -255,7 +258,7 @@ export function FactoryInitDialog({
           )}
 
           {step === 0 && (
-            <div className="space-y-2.5">
+            <fieldset disabled={Boolean(readonly)} className="space-y-2.5 disabled:opacity-75">
               <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
                 <div className="min-w-0 flex-1 space-y-0.5">
                   <Label htmlFor="factory-sync-labels" className="cursor-pointer font-medium">
@@ -382,7 +385,7 @@ export function FactoryInitDialog({
                   onCheckedChange={setCreateGithubProject}
                 />
               </div>
-            </div>
+            </fieldset>
           )}
 
           {step === 1 && (

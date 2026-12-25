@@ -15,6 +15,7 @@ interface AppHeaderProps {
   busyMsg: string;
   dispatchToggling?: boolean;
   highlightDispatch?: boolean;
+  readonly?: boolean;
   alertCount: number;
   onOpenSettings: () => void;
   onChangeRepo?: () => void;
@@ -31,6 +32,7 @@ export function AppHeader({
   busyMsg,
   dispatchToggling = false,
   highlightDispatch = false,
+  readonly = false,
   alertCount,
   onOpenSettings,
   onChangeRepo,
@@ -49,6 +51,7 @@ export function AppHeader({
             activeRepo={activeRepo}
             activeSubs={activeSubs}
             busy={Boolean(busyMsg)}
+            readonly={readonly}
             onChangeRepo={onChangeRepo}
             onSyncNow={onSyncNow}
           />
@@ -95,7 +98,7 @@ export function AppHeader({
                   id="header-dispatch-switch"
                   aria-label="自动派发"
                   checked={state.config.dispatchEnabled}
-                  disabled={dispatchToggling}
+                  disabled={dispatchToggling || readonly}
                   onCheckedChange={onToggleDispatch}
                   className="h-4 w-7 [&>span]:h-3 [&>span]:w-3 [&>span]:data-[state=checked]:translate-x-3"
                 />
@@ -130,7 +133,7 @@ export function AppHeader({
                   variant="ghost"
                   size="icon"
                   className="h-7 w-7"
-                  disabled={Boolean(busyMsg)}
+                  disabled={Boolean(busyMsg) || readonly}
                   onClick={onSyncNow}
                   aria-label="同步 GitHub 任务"
                 >

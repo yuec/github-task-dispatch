@@ -138,34 +138,34 @@ export function SettingsDialog({
           onValueChange={(val) => handleTabChange(val as SettingsTabId)}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <TabsList className="shrink-0 overflow-x-auto">
+          <TabsList className="h-auto shrink-0 flex-wrap gap-x-1 gap-y-0.5 py-1 sm:flex-nowrap">
             <TabsTrigger
               value="repo"
               disabled={!repoConfig}
               className={cn(
-                'px-2 text-[11px]',
+                'px-1.5 py-1.5 text-[11px] sm:px-2',
                 !repoConfig && 'cursor-not-allowed opacity-50'
               )}
               title={!repoConfig ? '无活跃仓库时仅可配置全局设置' : undefined}
             >
               <span>常规与仓库</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 仓库级
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value="accounts" className="px-2 text-[11px]">
+            <TabsTrigger value="accounts" className="px-1.5 py-1.5 text-[11px] sm:px-2">
               <span>账户与渠道</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 全局/仓库
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value="session" className="px-2 text-[11px]">
+            <TabsTrigger value="session" className="px-1.5 py-1.5 text-[11px] sm:px-2">
               <span>会话与调度</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 全局
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value="connection" className="px-2 text-[11px]">
+            <TabsTrigger value="connection" className="px-1.5 py-1.5 text-[11px] sm:px-2">
               <span>连接与诊断</span>
             </TabsTrigger>
           </TabsList>
