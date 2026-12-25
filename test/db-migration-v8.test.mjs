@@ -98,8 +98,8 @@ test('Schema v8: fresh empty DB initializes directly at user_version=8 with all 
     const raw = new DatabaseSync(dbPath);
     try {
       const uv = raw.prepare('PRAGMA user_version').get().user_version;
-      assert.equal(LATEST_SCHEMA_VERSION, 8);
-      assert.equal(uv, 8);
+      assert.equal(LATEST_SCHEMA_VERSION, 9);
+      assert.equal(uv, 9);
 
       const tables = raw
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -368,7 +368,7 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
 
       const inspectConn = new DatabaseSync(dbPath);
       try {
-        assert.equal(inspectConn.prepare('PRAGMA user_version').get().user_version, 8);
+        assert.equal(inspectConn.prepare('PRAGMA user_version').get().user_version, 9);
         assert.equal(inspectConn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
         for (const t of all18Tables) {
           const afterCnt = Number(inspectConn.prepare(`SELECT COUNT(*) AS cnt FROM ${t}`).get().cnt);
@@ -798,8 +798,8 @@ test('Schema v8 concurrent DispatchDb opens serialize cleanly across processes w
     const [r1, r2] = await Promise.all([runChild(), runChild()]);
     assert.equal(r1.code, 0, `child 1 failed: ${r1.stderr}`);
     assert.equal(r2.code, 0, `child 2 failed: ${r2.stderr}`);
-    assert.equal(JSON.parse(r1.stdout.trim()).uv, 8);
-    assert.equal(JSON.parse(r2.stdout.trim()).uv, 8);
+    assert.equal(JSON.parse(r1.stdout.trim()).uv, 9);
+    assert.equal(JSON.parse(r2.stdout.trim()).uv, 9);
     assert.equal(JSON.parse(r1.stdout.trim()).cnt, 50);
     assert.equal(JSON.parse(r2.stdout.trim()).cnt, 50);
     assert.equal(fs.existsSync(getStagedConfigPath(cfgPath)), false);
