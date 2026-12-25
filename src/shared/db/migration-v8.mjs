@@ -105,14 +105,13 @@ function rebuildTableWithScope({ conn, name, newCreateSql, newIndexesSql = [], c
 function backfillChannelTableScope(conn, tableName, ctx) {
   ensureColumn(conn, tableName, 'scope_key', "TEXT NOT NULL DEFAULT ''");
   const rows = conn.prepare(`SELECT DISTINCT subscription_id FROM ${tableName}`).all();
-  const updateStmt = conn.prepare(`UPDATE ${tableName} SET scope_key = ? WHERE subscription_id = ?`);
+  const updateStmt = conn.prepare(`UPDATE ${tableName} SET scope_key = ? WHERE subscription_id IS ?`);
+  const countStmt = conn.prepare(`SELECT COUNT(*) AS cnt FROM ${tableName} WHERE subscription_id IS ?`);
   for (const row of rows) {
-    const sid = String(row.subscription_id || '').trim();
+    const sid = String(row.subscription_id ?? '').trim();
     const scope = ctx.resolveSubscriptionOnly(sid);
     if (!scope) {
-      const cnt = Number(
-        conn.prepare(`SELECT COUNT(*) AS cnt FROM ${tableName} WHERE subscription_id = ?`).get(sid)?.cnt || 0
-      );
+      const cnt = Number(countStmt.get(row.subscription_id)?.cnt || 0);
       throw new Error(
         `Orphan rows in "${tableName}": subscription_id="${sid || '(empty)'}" has no matching subscription/repo scope (${cnt} row(s))`
       );
@@ -499,24 +498,37 @@ function isFreshEmptyDatabase(conn) {
   return userTables.length === 0;
 }
 
+function enableWalModeSafe(conn, dbPath) {
+  if (!dbPath || dbPath === ':memory:') return;
+  const deadline = Date.now() + 5000;
+  const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    try {
+      conn.exec('PRAGMA journal_mode = WAL;');
+      return;
+    } catch (err) {
+      const busy =
+        (Number.isInteger(err?.errcode) && (err.errcode & 0xff) === 5) ||
+        /SQLITE_BUSY|database is locked/i.test(`${err?.message || ''} ${err?.errstr || ''}`);
+      if (!busy || Date.now() >= deadline) throw err;
+      Atomics.wait(sleepBuf, 0, 0, 20);
+    }
+  }
+}
+
 export function initializeDatabaseWithV8Guard(conn, dbPath, options = {}, { targetVersion, runMigrationsFn }) {
   const configPath = String(options.configPath || '').trim();
-  const initialVersion = readUserVersion(conn);
-  assertNoV8CrashState({ configPath, dbAlreadyV8: initialVersion >= targetVersion });
-
-  if (isFreshEmptyDatabase(conn)) {
-    initV8Schema(conn);
-    conn.exec(`PRAGMA user_version = ${targetVersion}`);
-    return { freshV8: true };
-  }
-
-  if (initialVersion >= targetVersion) {
-    return { alreadyCurrent: true };
-  }
-
   return runWithConfigLockIfPresent(configPath, () => {
+    enableWalModeSafe(conn, dbPath);
     const currentVersion = readUserVersion(conn);
     assertNoV8CrashState({ configPath, dbAlreadyV8: currentVersion >= targetVersion });
+
+    if (isFreshEmptyDatabase(conn)) {
+      initV8Schema(conn);
+      conn.exec(`PRAGMA user_version = ${targetVersion}`);
+      return { freshV8: true };
+    }
+
     if (currentVersion >= targetVersion) {
       return { alreadyCurrent: true };
     }
@@ -529,6 +541,12 @@ export function initializeDatabaseWithV8Guard(conn, dbPath, options = {}, { targ
       cfg: options.cfg || null,
       scopeMapping: options.scopeMapping || null,
     });
+
+    if (!scopeContext.hasExplicitContext && hasAnyExistingData(conn)) {
+      throw new Error(
+        'Fail-closed Schema v8 migration aborted: non-empty legacy database requires explicit configPath, cfg, or scopeMapping context'
+      );
+    }
 
     assertWalCheckpointClean(conn, dbPath);
 

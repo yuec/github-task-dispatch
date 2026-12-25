@@ -13,7 +13,7 @@ import { PANE_OWNER_TTL_MS } from '../db.mjs';
 import { emitHandshakeSignal } from '../handshake-events.mjs';
 import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
-import { resolveScopeComponents } from '../scope-key.mjs';
+import { parseScopeKey, resolveScopeComponents } from '../scope-key.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
 
 const MAX_CONVERSATION_CACHE_ENTRIES = 200;
@@ -408,7 +408,9 @@ export async function persistRepoHostProjectId(
   projectId,
   { configPath = '', onlyIfEmpty = false } = {}
 ) {
-  const slug = normalizeRepoSlug(repoSlug);
+  const rawKey = typeof repoSlug === 'object' && repoSlug ? String(repoSlug.scopeKey || repoSlug.repo || '') : String(repoSlug || '');
+  const parsedScope = parseScopeKey(rawKey.trim());
+  const slug = parsedScope ? parsedScope.repo : normalizeRepoSlug(rawKey);
   const cleanProjectId = String(projectId || '').trim();
   if (!slug || !cleanProjectId) return false;
   const targetConfigPath = configPath || getConfigPath();
@@ -417,7 +419,13 @@ export async function persistRepoHostProjectId(
   return withConfigLock(
     () => {
       const currentCfg = loadConfig(targetConfigPath);
-      const existingRepo = (currentCfg.repos || []).find((r) => r.repo === slug);
+      const matches = (currentCfg.repos || []).filter((r) =>
+        parsedScope ? r.scopeKey === parsedScope.scopeKey : r.repo.toLowerCase() === slug.toLowerCase()
+      );
+      if (matches.length !== 1) {
+        return false;
+      }
+      const existingRepo = matches[0];
       if (!existingRepo || existingRepo.hostProjectId === cleanProjectId) {
         return false;
       }
@@ -425,6 +433,7 @@ export async function persistRepoHostProjectId(
         return false;
       }
       const { config: nextCfg } = upsertRepo(currentCfg, {
+        ...(existingRepo.scopeKey ? { scopeKey: existingRepo.scopeKey } : {}),
         repo: existingRepo.repo,
         hostProjectId: cleanProjectId,
       });

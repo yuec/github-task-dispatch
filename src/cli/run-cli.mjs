@@ -492,6 +492,7 @@ export async function runCli(
     case 'sync': {
       data = await opSyncNow(db, cfg, {
         repo: getStrFlag(flags, 'repo') || extraPos[0] || '',
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         forceFull: Boolean(flags['force-full']),
         evaluateOnly: Boolean(flags['evaluate-only']),
         secretsPath,
@@ -1016,6 +1017,7 @@ export async function runCli(
       }
       data = await opReplyTask(db, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         body,
         dryRun: Boolean(flags['dry-run']),
@@ -1038,6 +1040,7 @@ export async function runCli(
       const attach = Array.isArray(flags.attach) ? flags.attach.map(String) : [];
       data = await runTaskSyncSpec(db, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         bodyFile,
         body,

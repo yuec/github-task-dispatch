@@ -400,8 +400,9 @@ export function writePrivateBackup(srcPath, destPath) {
 }
 
 export function runWithConfigLockIfPresent(configPath, fn) {
-  if (configPath && fs.existsSync(configPath)) {
-    return withConfigLockSync(fn, { configPath });
+  const stagedPath = getStagedConfigPath(configPath);
+  if (configPath && (fs.existsSync(configPath) || (stagedPath && fs.existsSync(stagedPath)))) {
+    return withConfigLockSync(fn, { configPath, timeoutMs: 15_000 });
   }
   return fn();
 }

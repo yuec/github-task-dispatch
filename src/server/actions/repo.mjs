@@ -25,6 +25,7 @@ import {
   clearConversationRepoBinding,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import {
   persistRepoHostProjectId,
   resolveHostProjectId,
@@ -103,14 +104,14 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (res?.repo?.repo) {
         const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
         if (callerConvId) {
-          setConversationRepoBinding(db, callerConvId, res.repo.repo);
+          setConversationRepoBinding(db, callerConvId, res.repo);
           const detectedProjectId = await resolveHostProjectId({
             hostAdapter,
             conversationId: callerConvId,
             env: process.env,
           });
           if (detectedProjectId) {
-            await persistRepoHostProjectId(res.repo.repo, detectedProjectId);
+            await persistRepoHostProjectId(res.repo.scopeKey || res.repo.repo, detectedProjectId);
           }
         }
       }
@@ -180,7 +181,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         if (args?.syncMissingLabels !== false && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
           try {
             const curCfg = loadConfig();
-            const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo.repo });
+            const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo });
             labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
               labels: res.declaredLabels,
               dryRun: false,
@@ -425,8 +426,9 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         const locked = await withConfigLock(
           async () => {
             const currentCfg = loadConfig();
+            const targetScope = resolveConfiguredRepoScope(currentCfg, { repo: args.repo, allowUnconfigured: true });
             const oldSubIds = (currentCfg.subscriptions || [])
-              .filter((s) => s.repo === slug)
+              .filter((s) => (targetScope?.scopeKey && s.scopeKey ? s.scopeKey === targetScope.scopeKey : s.repo === slug))
               .map((s) => s.id);
             const initRes = await initFactoryRepository(currentCfg, {
               repo: args.repo,
@@ -451,7 +453,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
           if (!Array.isArray(res.warnings)) res.warnings = [];
           try {
             const latestCfgForProj = loadConfig();
-            const currentRepo = (latestCfgForProj.repos || []).find((r) => r.repo === slug) || null;
+            const currentRepo =
+              resolveConfiguredRepoScope(latestCfgForProj, { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
             const scopedProjAcct = resolveScopedGithubAccountStrict(latestCfgForProj, {
               repo: currentRepo || slug,
             });
@@ -475,7 +478,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
                 },
                 { timeoutMs: 10_000 }
               );
-              const latestRepoCfg = (loadConfig()?.repos || []).find((r) => r.repo === slug);
+              const latestRepoCfg =
+                resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
               const items = listRepoItemsForProjectSync(db, latestRepoCfg?.scopeKey || slug, {
                 includeClosed: Boolean(args.includeClosedProjectItems),
               });
@@ -526,7 +530,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       res.autoDetected = autoDetected;
 
       if (!dryRun && res.localPath) {
-        const repoScope = (loadConfig()?.repos || []).find((r) => r.repo === slug) || slug;
+        const repoScope =
+          resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || slug;
         rememberRepoLocalPath(db, repoScope, res.localPath);
         const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
         if (fs.existsSync(localCfgPath)) {
@@ -584,8 +589,11 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       }
       const db = getSharedDb();
       const cfg = loadConfig();
-      const existingRepo = (cfg.repos || []).find((r) => r.repo === slug) || null;
-      const repoSubs = (cfg.subscriptions || []).filter((s) => s.repo === slug);
+      const resolvedTarget = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
+      const existingRepo = resolvedTarget?.repoConfig || null;
+      const repoSubs = (cfg.subscriptions || []).filter((s) =>
+        resolvedTarget?.scopeKey && s.scopeKey ? s.scopeKey === resolvedTarget.scopeKey : s.repo === slug
+      );
       const inferredMode =
         repoSubs.length > 0 && repoSubs.every((s) => s.rules?.matchAllOpen)
           ? 'simple'
@@ -631,8 +639,12 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
 
       let importResult = null;
       if (args.syncItems !== false) {
-        const savedRepo = (savedCfg.repos || []).find((r) => r.repo === slug);
-        const repoScopeKey = savedRepo?.scopeKey || slug;
+        const savedRepo =
+          resolveConfiguredRepoScope(savedCfg, {
+            repo: existingRepo?.scopeKey || args.repo,
+            allowUnconfigured: true,
+          })?.repoConfig || null;
+        const repoScopeKey = savedRepo?.scopeKey || resolvedTarget?.scopeKey || slug;
         let items = listRepoItemsForProjectSync(db, repoScopeKey, {
           includeClosed: Boolean(args.includeClosed),
         });
@@ -706,8 +718,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (!slug) {
         throw new Error(`Invalid repository slug: ${args.repo}`);
       }
-      const matchedRepo = (cfg.repos || []).find((r) => r.repo === slug);
-      const storeKey = matchedRepo?.scopeKey || slug;
+      const resolvedDrift = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
+      const storeKey = resolvedDrift?.scopeKey || slug;
       const store = db.getKv('factory_config_sync', {});
       if (store && typeof store === 'object' && store[storeKey]) {
         const prev = store[storeKey];

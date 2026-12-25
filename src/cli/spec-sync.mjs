@@ -12,6 +12,7 @@ import { createSanitizedGithubError, resolveScopedGithubAccountStrict } from '..
 import { postGitHubComment, runGh, syncSingleTask } from '../shared/github-sync.mjs';
 import { getConfigPath } from '../shared/paths.mjs';
 import { resolveScopeComponents } from '../shared/scope-key.mjs';
+import { resolveConfiguredRepoScope } from '../shared/operations/repos.mjs';
 
 const SPEC_REV_READ_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*r(\d+)\b/im;
 const SPEC_REV_LINE_RE = /^(?:\*\*)?Spec-Rev(?:\*\*)?[ \t]*:[ \t]*(?:r\d+|rN|TBD|pending)?[ \t]*$/im;
@@ -198,15 +199,9 @@ function resolveAccountForSpecSync(cfg, { repo, subscriptionId = '', memberId = 
   });
 }
 
-function findSpecSyncScope(cfg, slug, accountId = '') {
-  const repoEntry = (cfg?.repos || []).find(
-    (r) => String(r?.repo || '').trim().toLowerCase() === slug.toLowerCase()
-  );
-  return resolveScopeComponents({
-    ...(repoEntry || {}),
-    repo: slug,
-    ...(accountId ? { githubAccountId: accountId } : {}),
-  });
+function findSpecSyncScope(cfg, repoOrSlug, opts = {}) {
+  const resolved = resolveConfiguredRepoScope(cfg, { repo: repoOrSlug, ...opts, allowUnconfigured: true });
+  return resolved ? { ...resolved.scope, repoConfig: resolved.repoConfig } : null;
 }
 
 async function fetchTargetIssueState(db, slug, num, { dryRun, authOpts, execFn, scopeKey = '' }) {
@@ -217,7 +212,9 @@ async function fetchTargetIssueState(db, slug, num, { dryRun, authOpts, execFn, 
     return { source: 'github', body: String(raw?.body || ''), labels, stage: labels.find((l) => l.startsWith('stage:')) || '', htmlUrl: String(raw?.html_url || '') };
   } catch (err) {
     if (dryRun && err?.code === 'ENOENT' && db) {
-      const scope = scopeKey ? { scopeKey, repo: slug } : findSpecSyncScope(authOpts?.cfg, slug, authOpts?.accountId);
+      const scope = scopeKey
+        ? { scopeKey, repo: slug }
+        : findSpecSyncScope(authOpts?.cfg, slug, { accountId: authOpts?.accountId || '' });
       const cached = db.getRepoItem(scope?.scopeKey ? scope : slug, num);
       if (cached) {
         const labels = extractLabelsFromCachedItem(cached);
@@ -238,6 +235,7 @@ export async function runTaskSyncSpec(
   db,
   {
     repo,
+    scopeKey = '',
     number,
     bodyFile = '',
     body = '',
@@ -255,7 +253,9 @@ export async function runTaskSyncSpec(
     nowMs = Date.now(),
   } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const effectiveCfg = cfg || loadConfigBestEffort(configPath);
+  const resolvedScope = findSpecSyncScope(effectiveCfg, repo, { scopeKey, accountId, subscriptionId });
+  const slug = resolvedScope?.repo || normalizeRepoSlug(repo);
   const num = Number(number);
   if (!slug || !Number.isSafeInteger(num) || num <= 0) {
     throw new Error('Valid --repo <owner/repo> and --number <N> are required');
@@ -275,15 +275,12 @@ export async function runTaskSyncSpec(
 
   // Fail-closed security validation on all --attach files BEFORE any GitHub read/write
   const attachments = validateSyncSpecAttachments(attach);
-
-  const effectiveCfg = cfg || loadConfigBestEffort(configPath);
   const resolvedAccount = resolveAccountForSpecSync(effectiveCfg, {
-    repo: slug,
+    repo: resolvedScope?.repoConfig || resolvedScope || slug,
     subscriptionId,
     memberId,
     accountId,
   });
-
   const authOpts = {
     cfg: effectiveCfg,
     configPath,
@@ -291,8 +288,6 @@ export async function runTaskSyncSpec(
     ...(resolvedAccount?.id ? { accountId: resolvedAccount.id } : {}),
     ...(execFn ? { execFn } : {}),
   };
-
-  const resolvedScope = findSpecSyncScope(effectiveCfg, slug, resolvedAccount?.id || '');
   const currentIssue = await fetchTargetIssueState(db, slug, num, {
     dryRun: Boolean(dryRun),
     authOpts,
@@ -363,7 +358,8 @@ export async function runTaskSyncSpec(
   const warnings = [];
   if (db) {
     try {
-      await syncSingleTask(db, slug, num, authOpts);
+      const syncTarget = resolvedScope?.repoConfig || (resolvedScope?.scopeKey ? { ...resolvedScope, repo: slug } : slug);
+      await syncSingleTask(db, syncTarget, num, authOpts);
     } catch (err) {
       warnings.push(`sync_after_edit_failed: ${err?.message || String(err)}`);
     }

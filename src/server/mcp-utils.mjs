@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getHostAdapters } from '../shared/hosts/index.mjs';
 import { normalizeConversationId, normalizeRepoSlug } from '../shared/config.mjs';
+import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
 import { resolveScopedGithubAccountStrict } from '../shared/github-accounts.mjs';
 import { checkGhAuth, getGhAuthCacheEntry } from '../shared/github-sync.mjs';
 import {
@@ -135,10 +136,26 @@ export async function collectCallWorkspacePaths({ workspacePath = '', extra = nu
 }
 
 export function findConfiguredRepoSlug(cfg, rawRepo) {
-  const slug = normalizeRepoSlug(rawRepo);
+  const key = String(rawRepo || '').trim();
+  if (!key) return '';
+  const parsedScope = parseScopeKey(key);
+  if (parsedScope) {
+    return (
+      (cfg?.repos || []).find(
+        (r) => (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === parsedScope.scopeKey
+      )?.repo || ''
+    );
+  }
+  const slug = normalizeRepoSlug(key);
   if (!slug) return '';
   const lower = slug.toLowerCase();
-  return (cfg?.repos || []).find((r) => String(r?.repo || '').toLowerCase() === lower)?.repo || '';
+  const matches = (cfg?.repos || []).filter((r) => String(r?.repo || '').toLowerCase() === lower);
+  if (matches.length >= 2) {
+    throw new Error(
+      `Ambiguous repository "${slug}" matches ${matches.length} configured scopes (${matches.map((m) => m.scopeKey).join(', ')}); specify scopeKey`
+    );
+  }
+  return matches[0]?.repo || '';
 }
 
 export async function detectWorkspaceContext(

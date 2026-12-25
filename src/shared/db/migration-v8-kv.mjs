@@ -1,3 +1,5 @@
+import { normalizeRepoSlug, parseScopeKey } from '../scope-key.mjs';
+
 export function rewriteScopedAlertKey(rawKey, resolver) {
   const key = String(rawKey || '');
   let m = key.match(/^cycle:([^:|#]+\/[^:|#]+):(.*)$/);
@@ -71,18 +73,63 @@ export function upgradeKvStoreEntries(conn, ctx, nowMs) {
     writeKvRaw(key, next);
   }
 
-  for (const key of ['factory_config_sync', 'github_identity_mismatches']) {
-    const cur = readKvRaw(key);
-    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) continue;
+  const factorySyncCur = readKvRaw('factory_config_sync');
+  if (factorySyncCur && typeof factorySyncCur === 'object' && !Array.isArray(factorySyncCur)) {
     const next = {};
-    for (const [k, v] of Object.entries(cur)) {
-      const scope = ctx.resolveRepoScope(v?.scopeKey || v?.repo || k, { tableName: `kv_store.${key}` });
+    for (const [k, v] of Object.entries(factorySyncCur)) {
+      const scope = ctx.resolveRepoScope(v?.scopeKey || v?.repo || k, { tableName: 'kv_store.factory_config_sync' });
       next[scope.scopeKey] =
         v && typeof v === 'object'
           ? { ...v, scopeKey: scope.scopeKey, gitHost: scope.gitHost, accountId: scope.accountId, repo: scope.repo }
           : v;
     }
-    writeKvRaw(key, next);
+    writeKvRaw('factory_config_sync', next);
+  }
+
+  const mismatchesCur = readKvRaw('github_identity_mismatches');
+  if (mismatchesCur && typeof mismatchesCur === 'object' && !Array.isArray(mismatchesCur)) {
+    const next = {};
+    for (const [k, v] of Object.entries(mismatchesCur)) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const scope = ctx.resolveRepoScope(v.scopeKey || v.repo || k, {
+        tableName: 'kv_store.github_identity_mismatches',
+      });
+      const innerEntries = Object.entries(v);
+      const isNestedMap =
+        innerEntries.length === 0 ||
+        innerEntries.some(([, iv]) => Boolean(iv && typeof iv === 'object' && !Array.isArray(iv)));
+      if (isNestedMap) {
+        const innerNext = {};
+        for (const [ik, iv] of innerEntries) {
+          const nextKey = rewriteWatchdogDedupKey(ik, scope.repo, scope.scopeKey);
+          if (iv && typeof iv === 'object' && !Array.isArray(iv)) {
+            const nextDedup = iv.dedupKey
+              ? rewriteWatchdogDedupKey(iv.dedupKey, scope.repo, scope.scopeKey)
+              : nextKey;
+            innerNext[nextKey] = {
+              ...iv,
+              dedupKey: nextDedup,
+              scopeKey: scope.scopeKey,
+              gitHost: scope.gitHost,
+              accountId: scope.accountId,
+              repo: scope.repo,
+            };
+          } else {
+            innerNext[nextKey] = iv;
+          }
+        }
+        next[scope.scopeKey] = innerNext;
+      } else {
+        next[scope.scopeKey] = {
+          ...v,
+          scopeKey: scope.scopeKey,
+          gitHost: scope.gitHost,
+          accountId: scope.accountId,
+          repo: scope.repo,
+        };
+      }
+    }
+    writeKvRaw('github_identity_mismatches', next);
   }
 
   const paneCur = readKvRaw('active_pane_owners');
@@ -132,13 +179,34 @@ export function upgradeKvStoreEntries(conn, ctx, nowMs) {
         throw new Error(`Invalid item at kv_store.pending_thread_anchors[${idx}]`);
       }
       const sid = String(item.subscriptionId || '').trim();
-      const subScope = sid ? ctx.resolveSubscriptionOnly(sid, 'kv_store.pending_thread_anchors') : null;
-      const scope = subScope || ctx.resolveRepoScope(item.scopeKey || item.repo, {
-        tableName: 'kv_store.pending_thread_anchors',
-        subscriptionId: sid,
-      });
+      const subScope = sid ? ctx.resolveSubscriptionOnly(sid) : null;
       if (sid && !subScope) {
         throw new Error(`Orphan subscriptionId "${sid}" in kv_store.pending_thread_anchors[${idx}]`);
+      }
+      let scope = subScope;
+      if (scope) {
+        const rawItemScope = String(item.scopeKey || '').trim();
+        if (rawItemScope) {
+          const parsedItemScope = parseScopeKey(rawItemScope);
+          if (!parsedItemScope || parsedItemScope.scopeKey !== scope.scopeKey) {
+            throw new Error(
+              `Cannot migrate "kv_store.pending_thread_anchors[${idx}]": subscription "${sid}" scope "${scope.scopeKey}" conflicts with item scopeKey "${rawItemScope}"`
+            );
+          }
+        }
+        const rawItemRepo = String(item.repo || '').trim();
+        if (rawItemRepo) {
+          const normRepo = normalizeRepoSlug(rawItemRepo);
+          if (!normRepo || normRepo.toLowerCase() !== scope.repo.toLowerCase()) {
+            throw new Error(
+              `Cannot migrate "kv_store.pending_thread_anchors[${idx}]": subscription "${sid}" repo "${scope.repo}" conflicts with item repo "${rawItemRepo}"`
+            );
+          }
+        }
+      } else {
+        scope = ctx.resolveRepoScope(item.scopeKey || item.repo, {
+          tableName: 'kv_store.pending_thread_anchors',
+        });
       }
       return {
         ...item,
@@ -165,9 +233,13 @@ export function upgradeKvStoreEntries(conn, ctx, nowMs) {
       }
       if (v && typeof v === 'object' && !Array.isArray(v)) {
         const outerScope = ctx.resolveRepoScope(k, { tableName: `kv_store.${key}` });
+        const innerResolver = (repoRaw, tbl) =>
+          normalizeRepoSlug(repoRaw).toLowerCase() === outerScope.repo.toLowerCase()
+            ? outerScope
+            : resolveKvRepo(repoRaw, tbl);
         const innerNext = {};
         for (const [ik, iv] of Object.entries(v)) {
-          const irw = rewriteScopedAlertKey(ik, resolveKvRepo);
+          const irw = rewriteScopedAlertKey(ik, innerResolver);
           innerNext[irw.key] = iv;
         }
         next[outerScope.scopeKey] = innerNext;

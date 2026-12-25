@@ -3,6 +3,7 @@ import {
   applyGlobalConfigPatch,
   loadConfig,
   normalizeConversationId,
+  normalizeGithubAccountId,
   normalizeRepoSlug,
   removeRepo,
   saveConfig,
@@ -10,6 +11,13 @@ import {
   withConfigLock,
   withConfigLockSync,
 } from '../config.mjs';
+import {
+  normalizeScopeGitHost,
+  parseScopeKey,
+  resolveScopeComponents,
+  resolveSubscriptionScopeKey,
+  resolveTargetScopeFilter,
+} from '../scope-key.mjs';
 import { syncMissingRepoLabels } from '../factory-init.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
 import { getConfigPath } from '../paths.mjs';
@@ -33,6 +41,134 @@ export function resolveOptionalRepoSlug(repo) {
     throw new Error(`Invalid repository slug: ${repo}`);
   }
   return slug;
+}
+
+export function resolveConfiguredRepoScope(
+  cfg,
+  { repo = '', scopeKey = '', gitHost = '', accountId = '', subscriptionId = '', allowUnconfigured = false } = {}
+) {
+  const cleanSubId = String(subscriptionId || '').trim();
+  if (cleanSubId && cfg?.subscriptions) {
+    const sub = (cfg.subscriptions || []).find((s) => s && s.id === cleanSubId);
+    if (sub) {
+      const subScope = resolveScopeComponents(sub, { allowSubscriptionOverride: true });
+      const rawSk = String(scopeKey || '').trim();
+      if (rawSk && subScope?.scopeKey && parseScopeKey(rawSk)?.scopeKey !== subScope.scopeKey) {
+        throw new Error(`Subscription "${cleanSubId}" scope "${subScope.scopeKey}" conflicts with scopeKey "${rawSk}"`);
+      }
+      const repoEntry =
+        (cfg?.repos || []).find((r) => r && (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === subScope?.scopeKey) || null;
+      return {
+        scope: subScope,
+        repoConfig: repoEntry,
+        scopeKey: subScope?.scopeKey || '',
+        repo: repoEntry?.repo || subScope?.repo || sub.repo,
+      };
+    }
+  }
+
+  const rawScopeKey = String(scopeKey || '').trim();
+  const rawRepo = String(repo || '').trim();
+  const cleanAcct = accountId ? normalizeGithubAccountId(accountId) : '';
+  const cleanHost = gitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  if (gitHost && !cleanHost) {
+    throw new Error(`Invalid gitHost: ${gitHost}`);
+  }
+
+  const hasExplicitScopeKey = Boolean(rawScopeKey || (rawRepo && parseScopeKey(rawRepo)));
+  if (hasExplicitScopeKey) {
+    const explicitScopeKey = resolveTargetScopeFilter({
+      repo: rawRepo,
+      scopeKey: rawScopeKey,
+      gitHost: cleanHost,
+      githubAccountId: cleanAcct,
+    });
+    const parsed = parseScopeKey(explicitScopeKey);
+    const repoEntry =
+      (cfg?.repos || []).find(
+        (r) => (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === explicitScopeKey
+      ) || null;
+    if (!repoEntry && !allowUnconfigured) {
+      throw new Error(`Repo not configured: ${explicitScopeKey}`);
+    }
+    const scope = repoEntry
+      ? resolveScopeComponents(repoEntry)
+      : resolveScopeComponents({ scopeKey: explicitScopeKey });
+    return {
+      scope,
+      repoConfig: repoEntry,
+      scopeKey: scope.scopeKey,
+      repo: repoEntry?.repo || scope.repo || parsed?.repo || '',
+    };
+  }
+
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (!slug) {
+    if (rawRepo) throw new Error(`Invalid repository slug: ${rawRepo}`);
+    return null;
+  }
+
+  const slugLower = slug.toLowerCase();
+  const matches = (cfg?.repos || []).filter((r) => {
+    if (normalizeRepoSlug(r?.repo || '').toLowerCase() !== slugLower) return false;
+    if (cleanHost && r.gitHost !== cleanHost) return false;
+    if (cleanAcct && String(r.githubAccountId || '').trim().toLowerCase() !== cleanAcct.toLowerCase()) return false;
+    return true;
+  });
+  if (matches.length >= 2) {
+    throw new Error(
+      `Ambiguous repository "${slug}" matches ${matches.length} configured scopes (${matches.map((m) => m.scopeKey).join(', ')}); pass --scope-key`
+    );
+  }
+  if (matches.length === 1) {
+    const scope = resolveScopeComponents(matches[0]);
+    return {
+      scope,
+      repoConfig: matches[0],
+      scopeKey: scope.scopeKey,
+      repo: matches[0].repo || scope.repo,
+    };
+  }
+
+  if (allowUnconfigured) {
+    const subMatches = (cfg?.subscriptions || []).filter((s) => {
+      if (normalizeRepoSlug(s?.repo || '').toLowerCase() !== slugLower) return false;
+      if (cleanHost && s.gitHost && s.gitHost !== cleanHost) return false;
+      if (cleanAcct && String(s.githubAccountId || '').trim().toLowerCase() !== cleanAcct.toLowerCase()) return false;
+      return true;
+    });
+    const subScopes = new Map();
+    for (const s of subMatches) {
+      const sk = resolveSubscriptionScopeKey(s);
+      if (sk && !subScopes.has(sk)) {
+        subScopes.set(sk, resolveScopeComponents({ ...s, scopeKey: sk }, { allowSubscriptionOverride: true }));
+      }
+    }
+    if (subScopes.size >= 2) {
+      throw new Error(
+        `Ambiguous repository "${slug}" matches ${subScopes.size} subscription scopes (${[...subScopes.keys()].join(', ')}); pass --scope-key`
+      );
+    }
+    if (subScopes.size === 1) {
+      const sc = [...subScopes.values()][0];
+      return { scope: sc, repoConfig: null, scopeKey: sc.scopeKey, repo: sc.repo };
+    }
+  }
+
+  if (!allowUnconfigured) {
+    throw new Error(`Repo not configured: ${slug}`);
+  }
+  const fallback = resolveScopeComponents({
+    repo: slug,
+    ...(cleanHost ? { gitHost: cleanHost } : {}),
+    ...(cleanAcct ? { githubAccountId: cleanAcct } : {}),
+  });
+  return {
+    scope: fallback,
+    repoConfig: null,
+    scopeKey: fallback.scopeKey,
+    repo: fallback.repo,
+  };
 }
 
 export async function detectWorkspaceContext(
@@ -117,15 +253,19 @@ export async function resolveLocalPathForRepo(
   db,
   cfg,
   repoSlug,
-  { explicitLocalPath = '', hostPaths = [] } = {}
+  { scopeKey = '', explicitLocalPath = '', hostPaths = [] } = {}
 ) {
   const trimmed = String(explicitLocalPath || '').trim();
   if (trimmed) {
     return { localPath: trimmed, autoDetected: false };
   }
-  const matchedRepos = (cfg?.repos || []).filter((r) => r.repo === repoSlug);
-  const repoScopeTarget = matchedRepos.length === 1 ? matchedRepos[0] : repoSlug;
-  const configuredLocal = String(matchedRepos[0]?.localPath || '').trim();
+  const resolved =
+    repoSlug || scopeKey
+      ? resolveConfiguredRepoScope(cfg, { repo: repoSlug, scopeKey, allowUnconfigured: true })
+      : null;
+  const repoScopeTarget = resolved?.repoConfig || resolved?.scope || repoSlug;
+  const canonicalSlug = resolved?.repo || repoSlug;
+  const configuredLocal = String(resolved?.repoConfig?.localPath || '').trim();
   if (configuredLocal && fs.existsSync(configuredLocal)) {
     try {
       if (fs.statSync(configuredLocal).isDirectory()) {
@@ -145,7 +285,11 @@ export async function resolveLocalPathForRepo(
     process.cwd(),
   ];
 
-  const found = findLocalRepoPath(repoSlug, { db, knownPaths });
+  const found = findLocalRepoPath(canonicalSlug, {
+    db,
+    knownPaths,
+    ...(resolved?.scope?.gitHost ? { gitHost: resolved.scope.gitHost } : {}),
+  });
   if (found) {
     rememberRepoLocalPath(db, repoScopeTarget, found);
     return { localPath: found, autoDetected: true };

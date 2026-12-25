@@ -5,6 +5,7 @@ import { getSharedDb } from '../../shared/db.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../../shared/github-sync.mjs';
 import { performManualTrigger } from '../../shared/operations.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { runTickOnce } from '../../shared/orchestrator.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -20,12 +21,15 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     async (args) => {
       const db = getSharedDb();
       const cfg = loadConfig();
-      const slug = normalizeRepoSlug(args.repo);
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolved?.repo || normalizeRepoSlug(args.repo);
       const num = Number(args.number);
-      const repoCfg = (cfg?.repos || []).find((r) => r.repo.toLowerCase() === slug.toLowerCase());
-      const scopeKey = repoCfg?.scopeKey || `${cfg ? '' : ''}`;
-      const resolvedScopeKey =
-        scopeKey || (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: slug }).scopeKey;
+      const repoCfg = resolved?.repoConfig || null;
+      const resolvedScopeKey = resolved?.scopeKey || '';
       const existing = db.getRepoItem(resolvedScopeKey, num);
       if (args.refresh || !existing || !existing.events_synced_at) {
         const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
@@ -55,17 +59,17 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const db = getSharedDb();
       const cfg = loadConfig();
       const rawRepo = String(args?.repo || '').trim();
-      let slug = '';
-      if (rawRepo) {
-        slug = normalizeRepoSlug(rawRepo);
-        if (!slug) {
-          throw new Error(`Invalid repository slug (expected owner/name): ${args.repo}`);
-        }
-      }
-      const res = slug
+      const resolved = rawRepo
+        ? resolveConfiguredRepoScope(cfg, {
+            repo: rawRepo,
+            scopeKey: args?.scopeKey || '',
+            allowUnconfigured: true,
+          })
+        : null;
+      const res = resolved
         ? await syncRepo(
             db,
-            cfg.repos.find((r) => r.repo === slug) || { repo: slug },
+            resolved.repoConfig || resolved.scope,
             { forceFull: true, cfg }
           )
         : await runTickOnce(db, cfg);
@@ -128,10 +132,12 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const db = getSharedDb();
       const cfg = loadConfig();
       const rawRepo = String(args?.repo || '').trim();
-      const scopeKey = rawRepo
-        ? (cfg.repos || []).find((r) => r.repo.toLowerCase() === rawRepo.toLowerCase())?.scopeKey ||
-          (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: rawRepo })?.scopeKey ||
-          ''
+      const scopeKey = rawRepo || args?.scopeKey
+        ? resolveConfiguredRepoScope(cfg, {
+            repo: rawRepo,
+            scopeKey: args?.scopeKey || '',
+            allowUnconfigured: true,
+          })?.scopeKey || ''
         : '';
       const released = db.releaseOccupancy({
         ...(scopeKey ? { scopeKey } : {}),
@@ -160,13 +166,16 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
-      const slug = normalizeRepoSlug(args.repo);
-      const num = Number(args.number);
       const cfg = loadConfig();
-      const repoCfg = (cfg?.repos || []).find((r) => r.repo.toLowerCase() === slug.toLowerCase());
-      const resolvedScopeKey =
-        repoCfg?.scopeKey ||
-        (await import('../../shared/scope-key.mjs')).resolveScopeComponents({ repo: slug }).scopeKey;
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolved?.repo || normalizeRepoSlug(args.repo);
+      const num = Number(args.number);
+      const repoCfg = resolved?.repoConfig || null;
+      const resolvedScopeKey = resolved?.scopeKey || '';
       const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
       const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}) };
       const comment = await postGitHubComment(slug, num, args.body, ghOpts);

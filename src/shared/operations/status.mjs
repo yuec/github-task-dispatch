@@ -7,7 +7,7 @@ import {
   normalizeConversationId,
   normalizeRepoSlug,
 } from '../config.mjs';
-import { resolveScopeComponents } from '../scope-key.mjs';
+import { resolveScopeComponents, resolveSubscriptionScopeKey } from '../scope-key.mjs';
 import { evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../dag.mjs';
 import {
   normalizeScopedGithubAuthError,
@@ -27,7 +27,7 @@ import {
 } from './channels.mjs';
 import {
   detectWorkspaceContext,
-  resolveOptionalRepoSlug,
+  resolveConfiguredRepoScope,
 } from './repos.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -177,13 +177,14 @@ export async function opStatus(
     workspacePath = '',
     hostPaths = [],
     repo = '',
+    scopeKey = '',
     localConversations = null,
     dataDir = '',
     secretsPath = '',
     execFn = null,
   } = {}
 ) {
-  const scopedSlug = resolveOptionalRepoSlug(repo);
+  const hasScopeFilter = Boolean(String(repo || '').trim() || String(scopeKey || '').trim());
   const workspaceContext = await detectWorkspaceContext(db, { workspacePath, hostPaths });
   const nowMs = Date.now();
   db.reapExpiredOccupancy(nowMs);
@@ -193,14 +194,16 @@ export async function opStatus(
   const schemaVersion = readSchemaVersion(db);
   const sidecarPause = readSidecarPauseState(db, dataDir);
 
-  if (!scopedSlug) {
+  if (!hasScopeFilter) {
     const auth = await checkGhAuth({ db, nowMs, force: true, ...(execFn ? { execFn } : {}) });
-    const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
-    const activeOccupancies = configuredRepos.size
-      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+    const configuredScopeKeys = new Set(
+      (cfg.repos || []).map((r) => r.scopeKey || resolveScopeComponents(r)?.scopeKey).filter(Boolean)
+    );
+    const activeOccupancies = configuredScopeKeys.size
+      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredScopeKeys.has(o.scope_key))
       : [];
-    const recentDispatches = configuredRepos.size
-      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo)).slice(0, 15)
+    const recentDispatches = configuredScopeKeys.size
+      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredScopeKeys.has(l.scope_key)).slice(0, 15)
       : [];
     const { channelRuntimeStatus, channelInboxSummary } = buildChannelRuntimeSnapshot(db, cfg);
 
@@ -227,17 +230,14 @@ export async function opStatus(
     };
   }
 
-  const slugLower = scopedSlug.toLowerCase();
-  const matchedRepos = (cfg.repos || []).filter(
-    (r) => normalizeRepoSlug(r.repo).toLowerCase() === slugLower
-  );
+  const resolvedScope = resolveConfiguredRepoScope(cfg, { repo, scopeKey, allowUnconfigured: true });
+  const targetScopeKey = resolvedScope.scopeKey;
+  const canonicalRepo = resolvedScope.repo;
+  const slugLower = canonicalRepo.toLowerCase();
+  const matchedRepos = resolvedScope.repoConfig ? [resolvedScope.repoConfig] : [];
   const matchedSubs = (cfg.subscriptions || []).filter(
-    (s) => normalizeRepoSlug(s.repo).toLowerCase() === slugLower
+    (s) => resolveSubscriptionScopeKey(s) === targetScopeKey
   );
-  const canonicalRepo = matchedRepos[0]?.repo || matchedSubs[0]?.repo || scopedSlug;
-  const primaryScope =
-    resolveScopeComponents(matchedRepos[0] || matchedSubs[0] || { repo: canonicalRepo });
-  const targetScopeKey = primaryScope?.scopeKey || '';
 
   let auth;
   try {
@@ -330,17 +330,16 @@ export async function opStatus(
     repos: matchedRepos,
     subscriptions: matchedSubs,
   };
-  const configuredRepos = new Set(matchedRepos.map((r) => r.repo));
-  const configuredScopeKeys = new Set(matchedRepos.map((r) => r.scopeKey).filter(Boolean));
+  const configuredScopeKeys = new Set(matchedRepos.map((r) => r.scopeKey || resolveScopeComponents(r)?.scopeKey).filter(Boolean));
   const activeOccupancies = configuredScopeKeys.size
     ? db
-        .listActiveOccupancy({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), nowMs })
-        .filter((o) => configuredScopeKeys.has(o.scope_key) || configuredRepos.has(o.repo))
+        .listActiveOccupancy({ scopeKey: targetScopeKey, nowMs })
+        .filter((o) => configuredScopeKeys.has(o.scope_key))
     : [];
   const recentDispatches = configuredScopeKeys.size
     ? db
-        .listDispatchLogs({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 80 })
-        .filter((l) => configuredScopeKeys.has(l.scope_key) || configuredRepos.has(l.repo))
+        .listDispatchLogs({ scopeKey: targetScopeKey, limit: 80 })
+        .filter((l) => configuredScopeKeys.has(l.scope_key))
         .slice(0, 15)
     : [];
   const {
@@ -378,11 +377,11 @@ export async function opStatus(
       : workspaceContext;
 
   const syncState = targetScopeKey ? db.getRepoSyncState(targetScopeKey) : null;
-  const tasks = configuredRepos.size
-    ? db.listRepoItems({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 250 })
-        .filter((t) => configuredScopeKeys.has(t.scope_key) || configuredRepos.has(t.repo))
+  const tasks = configuredScopeKeys.size
+    ? db.listRepoItems({ scopeKey: targetScopeKey, limit: 250 })
+        .filter((t) => configuredScopeKeys.has(t.scope_key))
     : [];
-  const dag = configuredRepos.size && targetScopeKey
+  const dag = configuredScopeKeys.size && targetScopeKey
     ? evaluateRepoDagFromDb(db, targetScopeKey, tasks)
     : { summary: { readyCount: 0, blockedCount: 0, cycleCount: 0, cycles: [], blockedTasks: [], cycleTasks: [] } };
   const depWarningsStore = typeof db.getKv === 'function' ? db.getKv('repo_dependency_warnings', {}) : {};
@@ -394,15 +393,15 @@ export async function opStatus(
     strictPriorityBarrier: resolveStrictPriorityBarrier(cfg, matchedRepos[0] || null),
     ...(depWarningEntry?.warning ? { warning: depWarningEntry.warning } : {}),
   };
-  const dispatchLogsForAgents = configuredRepos.size
-    ? db.listDispatchLogs({ ...(matchedRepos.length === 1 && targetScopeKey ? { scopeKey: targetScopeKey } : {}), limit: 120 })
-        .filter((l) => configuredScopeKeys.has(l.scope_key) || configuredRepos.has(l.repo))
+  const dispatchLogsForAgents = configuredScopeKeys.size
+    ? db.listDispatchLogs({ scopeKey: targetScopeKey, limit: 120 })
+        .filter((l) => configuredScopeKeys.has(l.scope_key))
     : [];
   const queuedBusyLogs =
-    configuredRepos.size && typeof db.listQueuedBusyDispatches === 'function'
+    configuredScopeKeys.size && typeof db.listQueuedBusyDispatches === 'function'
       ? db
-          .listQueuedBusyDispatches('', 200)
-          .filter((l) => normalizeRepoSlug(l.repo).toLowerCase() === slugLower)
+          .listQueuedBusyDispatches(targetScopeKey, 200)
+          .filter((l) => configuredScopeKeys.has(l.scope_key))
       : [];
   const inboxItemsForAgents = subIds.size
     ? db
@@ -473,7 +472,8 @@ export async function opStatus(
     workspaceContext: scopedWorkspaceContext,
     sidecar,
     sidecarPause,
-    unconfirmedDeliveries: readUnconfirmedDeliveries(db, canonicalRepo),
+    unconfirmedDeliveries: readUnconfirmedDeliveries(db, targetScopeKey),
+    scopeKey: targetScopeKey,
     auth,
     ...(scopedAccounts.length > 0 ? { scopedAccounts } : {}),
     ...(repoIdentityMismatches.length > 0 ? { identityMismatches: repoIdentityMismatches } : {}),

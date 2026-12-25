@@ -1,15 +1,22 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { LATEST_SCHEMA_VERSION } from '../src/shared/db/migrations.mjs';
 import { initBaselineSchema } from '../src/shared/db/schema.mjs';
 import { createStateRuntime } from '../src/server/state.mjs';
+import { findConfiguredRepoSlug } from '../src/server/mcp-utils.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
 import { REPO_KV_KEYS, getStagedConfigPath } from '../src/shared/db/migration-v8-context.mjs';
+import { resolveLocalPathForRepo } from '../src/shared/operations/repos.mjs';
+import { opStatus } from '../src/shared/operations/status.mjs';
+import { opListTasks, opReadTask, opReleaseSlot, opReplyTask, opSyncNow } from '../src/shared/operations/tasks.mjs';
+import { runTaskSyncSpec } from '../src/cli/spec-sync.mjs';
 
 function makeTmpDir(prefix = 'gtd-mig-v8-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -229,11 +236,11 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
         'INSERT INTO github_project_mirrors (repo, number, project_id, mirror_hash, updated_at) VALUES (?, ?, ?, ?, ?)'
       )
       .run('acme/alpha', 10, 'proj-1', 'h1', now);
-    conn
-      .prepare(
-        'INSERT INTO issue_dependencies (repo, issue_number, blocked_by_repo, blocked_by_number, synced_at) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run('acme/alpha', 10, 'acme/upstream', 99, now);
+    const insertDep = conn.prepare(
+      'INSERT INTO issue_dependencies (repo, issue_number, blocked_by_repo, blocked_by_number, synced_at) VALUES (?, ?, ?, ?, ?)'
+    );
+    insertDep.run('acme/alpha', 10, 'acme/upstream', 99, now);
+    insertDep.run('acme/alpha', 20, 'acme/upstream', 99, now);
 
     conn
       .prepare('INSERT INTO channel_cursors (subscription_id, provider, channel_id, cursor, updated_at) VALUES (?, ?, ?, ?, ?)')
@@ -255,7 +262,7 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       .prepare('INSERT INTO distributed_locks (lock_key, owner_id, expires_at, updated_at) VALUES (?, ?, ?, ?)')
       .run('sync:acme/alpha', 'pid-1', now + 5000, now);
 
-    // Seed ALL 10 repo-keyed KV entries
+    // Seed ALL 10 repo-keyed KV entries with real nested production structures
     const setKvRaw = conn.prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)');
     setKvRaw.run('repo_local_paths', JSON.stringify({ 'acme/alpha': '/tmp/alpha' }), now);
     setKvRaw.run(
@@ -265,7 +272,32 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
     );
     setKvRaw.run('repo_dependency_warnings', JSON.stringify({ 'acme/alpha': { unsupported: true } }), now);
     setKvRaw.run('factory_config_sync', JSON.stringify({ 'acme/alpha': { lastImportedHash: 'abc' } }), now);
-    setKvRaw.run('github_identity_mismatches', JSON.stringify({ 'acme/alpha': { login: 'alice-work' } }), now);
+    setKvRaw.run(
+      'github_identity_mismatches',
+      JSON.stringify({
+        'acme/alpha': {
+          'factory_lease:acme/alpha#10:default:n1': {
+            dedupKey: 'factory_lease:acme/alpha#10:default:n1',
+            repo: 'acme/alpha',
+            number: 10,
+            actionType: 'factory_lease',
+            expectedLogin: 'alice-work',
+            actualLogin: 'other-bot',
+            blocked: true,
+          },
+          '12:pr_author:pr:12:alice-work:other-bot': {
+            dedupKey: '12:pr_author:pr:12:alice-work:other-bot',
+            repo: 'acme/alpha',
+            number: 12,
+            actionType: 'pr_author',
+            expectedLogin: 'alice-work',
+            actualLogin: 'other-bot',
+            blocked: true,
+          },
+        },
+      }),
+      now
+    );
     setKvRaw.run('github_project_sync_state', JSON.stringify({ 'acme/alpha': { cursor: 'c1' } }), now);
     setKvRaw.run(
       'conversation_repo_bindings',
@@ -282,18 +314,46 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
     setKvRaw.run(
       'dag_alert_dedup',
       JSON.stringify({
-        'cycle:acme/alpha:10-11': { alertedAt: now },
-        'inflight:acme/alpha#10:upstream#99': { alertedAt: now },
+        'acme/alpha': {
+          'cycle:acme/alpha:10-11': now,
+          'inflight:acme/alpha#10:upstream#99': now,
+        },
       }),
       now
     );
     setKvRaw.run(
       'pr_misplaced_work_alert_dedup',
       JSON.stringify({
-        'pr_misplaced_stage:acme/alpha#12': { alertedAt: now },
-        'pr_misplaced_wake:acme/alpha#12:c9:worker:rework': { alertedAt: now },
+        'acme/alpha': {
+          'pr_misplaced_stage:acme/alpha#12': now,
+          'pr_misplaced_wake:acme/alpha#12:c9:worker:rework': now,
+        },
       }),
       now
+    );
+
+    const all18Tables = [
+      'repos_sync_state',
+      'repo_items',
+      'repo_events',
+      'subscription_items',
+      'label_epochs',
+      'worker_occupancy',
+      'dispatch_log',
+      'kv_store',
+      'channel_cursors',
+      'channel_messages',
+      'channel_inbox',
+      'distributed_locks',
+      'channel_users',
+      'task_channel_threads',
+      'channel_escalation_log',
+      'lease_watchdog_log',
+      'github_project_mirrors',
+      'issue_dependencies',
+    ];
+    const countsBefore = Object.fromEntries(
+      all18Tables.map((t) => [t, Number(conn.prepare(`SELECT COUNT(*) AS cnt FROM ${t}`).get().cnt)])
     );
     conn.close();
 
@@ -307,6 +367,10 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       try {
         assert.equal(inspectConn.prepare('PRAGMA user_version').get().user_version, 8);
         assert.equal(inspectConn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+        for (const t of all18Tables) {
+          const afterCnt = Number(inspectConn.prepare(`SELECT COUNT(*) AS cnt FROM ${t}`).get().cnt);
+          assert.equal(afterCnt, countsBefore[t], `row count parity mismatch on table ${t}`);
+        }
         const escRow1 = inspectConn
           .prepare('SELECT dedup_key FROM channel_escalation_log WHERE stage = ?')
           .get('stage:human-gate');
@@ -329,9 +393,10 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       assert.equal(db.listActiveOccupancy({ scopeKey: expectedAlphaScope, number: 10, nowMs: now }).length, 1);
       assert.equal(db.getTaskChannelThread({ scopeKey: expectedAlphaScope, number: 10, subscriptionId: 'sub:alpha:control' }).thread_id, '1700.10');
 
-      const deps = db.listIssueDependencies(expectedAlphaScope, 10);
-      assert.equal(deps.length, 1);
-      assert.equal(deps[0].blocked_by_scope_key, expectedUpstreamScope);
+      const deps10 = db.listIssueDependencies({ scopeKey: expectedAlphaScope, issueNumber: 10 });
+      assert.equal(deps10.length, 1);
+      assert.equal(deps10[0].blocked_by_scope_key, expectedUpstreamScope);
+      assert.equal(db.listIssueDependencies({ scopeKey: expectedAlphaScope }).length, 2);
 
       const inboxRows = db.listChannelInboxItems({ subscriptionId: 'sub:alpha:control' });
       assert.equal(inboxRows.length, 1);
@@ -343,20 +408,39 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       assert.ok(db.getDispatchByEventKey(`wake:sub:alpha:worker:${expectedAlphaScope}#10:c1:worker:rework`));
       assert.ok(db.getDispatchByEventKey('ch:slack:sub:alpha:control:C1:1700.1'));
 
-      // All 10 KV entries upgraded cleanly
+      // All 10 KV entries upgraded cleanly (including nested inner keys)
       assert.deepEqual(Object.keys(db.getKv('repo_local_paths', {})), [expectedAlphaScope]);
       assert.deepEqual(Object.keys(db.getKv('active_pane_owners', {})), [`${expectedAlphaScope}:default`]);
       assert.deepEqual(Object.keys(db.getKv('repo_dependency_warnings', {})), [expectedAlphaScope]);
       assert.deepEqual(Object.keys(db.getKv('factory_config_sync', {})), [expectedAlphaScope]);
-      assert.deepEqual(Object.keys(db.getKv('github_identity_mismatches', {})), [expectedAlphaScope]);
+      const mismatchesStore = db.getKv('github_identity_mismatches', {});
+      assert.deepEqual(Object.keys(mismatchesStore), [expectedAlphaScope]);
+      const alphaMismatchKeys = Object.keys(mismatchesStore[expectedAlphaScope]).sort();
+      assert.deepEqual(alphaMismatchKeys, [
+        '12:pr_author:pr:12:alice-work:other-bot',
+        `factory_lease:${expectedAlphaScope}#10:default:n1`,
+      ]);
+      assert.equal(
+        mismatchesStore[expectedAlphaScope][`factory_lease:${expectedAlphaScope}#10:default:n1`].dedupKey,
+        `factory_lease:${expectedAlphaScope}#10:default:n1`
+      );
+      assert.equal(
+        mismatchesStore[expectedAlphaScope][`factory_lease:${expectedAlphaScope}#10:default:n1`].scopeKey,
+        expectedAlphaScope
+      );
+      assert.equal(Object.prototype.hasOwnProperty.call(mismatchesStore[expectedAlphaScope], 'scopeKey'), false);
       assert.deepEqual(Object.keys(db.getKv('github_project_sync_state', {})), [expectedAlphaScope]);
       assert.equal(db.getKv('conversation_repo_bindings', {})['conv-1'].scopeKey, expectedAlphaScope);
       assert.equal(db.getKv('pending_thread_anchors', [])[0].scopeKey, expectedAlphaScope);
-      assert.deepEqual(Object.keys(db.getKv('dag_alert_dedup', {})).sort(), [
+      const dagDedup = db.getKv('dag_alert_dedup', {});
+      assert.deepEqual(Object.keys(dagDedup), [expectedAlphaScope]);
+      assert.deepEqual(Object.keys(dagDedup[expectedAlphaScope]).sort(), [
         `cycle:${expectedAlphaScope}:10-11`,
         `inflight:${expectedAlphaScope}#10:upstream#99`,
       ]);
-      assert.deepEqual(Object.keys(db.getKv('pr_misplaced_work_alert_dedup', {})).sort(), [
+      const prDedup = db.getKv('pr_misplaced_work_alert_dedup', {});
+      assert.deepEqual(Object.keys(prDedup), [expectedAlphaScope]);
+      assert.deepEqual(Object.keys(prDedup[expectedAlphaScope]).sort(), [
         `pr_misplaced_stage:${expectedAlphaScope}#12`,
         `pr_misplaced_wake:${expectedAlphaScope}#12:c9:worker:rework`,
       ]);
@@ -376,17 +460,35 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       assert.equal(fs.statSync(dbBak).mode & 0o777, 0o600);
       assert.equal(fs.statSync(cfgBak).mode & 0o777, 0o600);
 
-      // deleteRepoData removes only target scopeKey and outbound issue_dependencies + all 10 KV entries
+      // deleteRepoData removes only target scopeKey and outbound issue_dependencies + all 10 KV entries (preserving upstream)
+      db.setKv('repo_dependency_warnings', { ...db.getKv('repo_dependency_warnings', {}), [expectedUpstreamScope]: { unsupported: true } }, now);
+      db.setKv('factory_config_sync', { ...db.getKv('factory_config_sync', {}), [expectedUpstreamScope]: { lastImportedHash: 'up' } }, now);
+      db.setKv('github_identity_mismatches', { ...db.getKv('github_identity_mismatches', {}), [expectedUpstreamScope]: { '1:x': { number: 1 } } }, now);
+      db.setKv('github_project_sync_state', { ...db.getKv('github_project_sync_state', {}), [expectedUpstreamScope]: { cursor: 'u1' } }, now);
+
       db.upsertRepoItem({ scopeKey: expectedUpstreamScope, repo: 'acme/upstream', number: 99, kind: 'issue', title: 'Upstream' });
       db.replaceIssueDependencies(expectedUpstreamScope, 99, [
         { blocked_by_scope_key: expectedAlphaScope, blocked_by_repo: 'acme/alpha', blocked_by_number: 10 },
       ]);
       db.deleteRepoData(expectedAlphaScope, { subscriptionIds: ['sub:alpha:worker', 'sub:alpha:control'] });
       assert.equal(db.getRepoItem(expectedAlphaScope, 10), null);
-      assert.equal(db.listIssueDependencies(expectedAlphaScope, 10).length, 0);
-      assert.equal(db.listIssueDependencies(expectedUpstreamScope, 99).length, 1);
+      assert.equal(db.listIssueDependencies({ scopeKey: expectedAlphaScope, issueNumber: 10 }).length, 0);
+      assert.equal(db.listIssueDependencies({ scopeKey: expectedAlphaScope, issueNumber: 20 }).length, 0);
+      assert.equal(db.listIssueDependencies({ scopeKey: expectedUpstreamScope, issueNumber: 99 }).length, 1);
       for (const kvKey of ['repo_local_paths', 'active_pane_owners', 'dag_alert_dedup', 'pr_misplaced_work_alert_dedup']) {
         assert.deepEqual(db.getKv(kvKey, {}), {}, `${kvKey} must be emptied after deleteRepoData`);
+      }
+      for (const preservedKvKey of [
+        'repo_dependency_warnings',
+        'factory_config_sync',
+        'github_identity_mismatches',
+        'github_project_sync_state',
+      ]) {
+        assert.deepEqual(
+          Object.keys(db.getKv(preservedKvKey, {})),
+          [expectedUpstreamScope],
+          `${preservedKvKey} must delete alpha while preserving upstream`
+        );
       }
       assert.deepEqual(db.getKv('pending_thread_anchors', []), []);
       assert.deepEqual(db.getKv('conversation_repo_bindings', {}), {});
@@ -447,20 +549,68 @@ test('Schema v7 -> v8 fails closed with ROLLBACK leaving config.json and v7 DB u
         seedLegacyConfig(cfgPath);
       },
       openOpts: (cfgPath) => ({ configPath: cfgPath }),
-      errorRe: /orphan/i,
+      errorRe: /orphan.*channel_cursors/i,
     },
     {
-      name: 'orphan subscription_id in pending_thread_anchors',
+      name: 'orphan subscription_id (with whitespace) in channel_inbox',
+      seed: (conn, cfgPath) => {
+        conn.prepare(
+          'INSERT INTO channel_inbox (event_key, subscription_id, provider, channel_id, message_id, prompt, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        ).run('ch:orphan:1', ' sub:orphan:inbox ', 'slack', 'C9', '1700.9', 'hi', 'pending', 1000, 1000);
+        seedLegacyConfig(cfgPath);
+      },
+      openOpts: (cfgPath) => ({ configPath: cfgPath }),
+      errorRe: /Orphan rows in "channel_inbox".*\(1 row\(s\)\)/i,
+    },
+    {
+      name: 'orphan subscriptionId in pending_thread_anchors even without item.repo',
       seed: (conn, cfgPath) => {
         conn.prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)').run(
           'pending_thread_anchors',
-          JSON.stringify([{ fileId: 'F1', subscriptionId: 'sub:ghost', repo: 'acme/alpha', number: 1 }]),
+          JSON.stringify([{ fileId: 'F1', subscriptionId: 'sub:ghost', number: 1 }]),
           1000
         );
         seedLegacyConfig(cfgPath);
       },
       openOpts: (cfgPath) => ({ configPath: cfgPath }),
-      errorRe: /orphan/i,
+      errorRe: /Orphan subscriptionId/i,
+    },
+    {
+      name: 'pending_thread_anchors repo conflict with subscription repo',
+      seed: (conn, cfgPath) => {
+        conn.prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)').run(
+          'pending_thread_anchors',
+          JSON.stringify([{ fileId: 'F1', subscriptionId: 'sub:alpha:control', repo: 'acme/upstream', number: 1 }]),
+          1000
+        );
+        seedLegacyConfig(cfgPath);
+      },
+      openOpts: (cfgPath) => ({ configPath: cfgPath }),
+      errorRe: /conflicts with item repo/i,
+    },
+    {
+      name: 'reserved "default" githubAccountId fails closed',
+      seed: (conn, cfgPath) => {
+        conn.prepare('INSERT INTO repos_sync_state (repo) VALUES (?)').run('acme/alpha');
+        seedLegacyConfig(cfgPath, {
+          repos: [{ id: 'r1', repo: 'acme/alpha', githubAccountId: 'Default', enabled: true }],
+          subscriptions: [],
+        });
+      },
+      openOpts: (cfgPath) => ({ configPath: cfgPath }),
+      errorRe: /reserved/i,
+    },
+    {
+      name: 'illegal pipe and middle-dot characters fail closed',
+      seed: (conn, cfgPath) => {
+        conn.prepare('INSERT INTO repos_sync_state (repo) VALUES (?)').run('acme/alpha');
+        seedLegacyConfig(cfgPath, {
+          repos: [{ id: 'r1', repo: 'acme/alpha', githubAccountId: 'acct|bad\u00b7id', enabled: true }],
+          subscriptions: [],
+        });
+      },
+      openOpts: (cfgPath) => ({ configPath: cfgPath }),
+      errorRe: /forbidden/i,
     },
     {
       name: 'ambiguous blocked_by_repo (>= 2 configured scopes share slug)',
@@ -497,6 +647,10 @@ test('Schema v7 -> v8 fails closed with ROLLBACK leaving config.json and v7 DB u
       const beforeCfg = fs.existsSync(cfgPath) ? fs.readFileSync(cfgPath, 'utf8') : null;
       assert.throws(() => new DispatchDb(dbPath, tc.openOpts(cfgPath)), tc.errorRe, tc.name);
       assert.equal(fs.existsSync(getStagedConfigPath(cfgPath)), false, `${tc.name}: no .v8.staged after ROLLBACK`);
+      const leftoverBaks = fs.readdirSync(dir).filter((f) => f.includes('.v7.bak.'));
+      if (tc.name.includes('missing config/mapping')) {
+        assert.deepEqual(leftoverBaks, [], 'missing context must fail before writing .v7.bak');
+      }
       if (beforeCfg !== null) {
         assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeCfg, `${tc.name}: config.json must stay untouched`);
       }
@@ -586,6 +740,157 @@ test('Schema v8 crash guards, wal_checkpoint busy guard, and state.mjs SCOPE_KEY
       memDb.close();
     }
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Schema v8 concurrent DispatchDb opens serialize cleanly across processes without .v8.staged race', async () => {
+  const dir = makeTmpDir('gtd-mig-concurrent-');
+  try {
+    const dbPath = path.join(dir, 'dispatch.db');
+    const cfgPath = path.join(dir, 'config.json');
+    seedLegacyConfig(cfgPath);
+    const conn = buildV7Database(dbPath);
+    for (let i = 1; i <= 50; i += 1) {
+      conn
+        .prepare('INSERT INTO repo_items (repo, number, kind, title, state, updated_at_ms, synced_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run('acme/alpha', i, 'issue', `Issue ${i}`, 'open', 1000 + i, 1000 + i);
+    }
+    conn.close();
+
+    const dbModuleUrl = pathToFileURL(path.resolve('src/shared/db.mjs')).href;
+    const childCode = `
+      import { DispatchDb } from ${JSON.stringify(dbModuleUrl)};
+      const db = new DispatchDb(process.argv[1], { configPath: process.argv[2] });
+      const uv = db.getSchemaVersion();
+      const cnt = db.listRepoItems({ scopeKey: 'github.com|ghacct:work|acme/alpha', limit: 100 }).length;
+      db.close();
+      console.log(JSON.stringify({ uv, cnt }));
+    `;
+    const runChild = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', childCode, dbPath, cfgPath], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (d) => { stdout += d.toString(); });
+        child.stderr.on('data', (d) => { stderr += d.toString(); });
+        child.on('error', reject);
+        child.on('exit', (code) => resolve({ code, stdout, stderr }));
+      });
+
+    const [r1, r2] = await Promise.all([runChild(), runChild()]);
+    assert.equal(r1.code, 0, `child 1 failed: ${r1.stderr}`);
+    assert.equal(r2.code, 0, `child 2 failed: ${r2.stderr}`);
+    assert.equal(JSON.parse(r1.stdout.trim()).uv, 8);
+    assert.equal(JSON.parse(r2.stdout.trim()).uv, 8);
+    assert.equal(JSON.parse(r1.stdout.trim()).cnt, 50);
+    assert.equal(JSON.parse(r2.stdout.trim()).cnt, 50);
+    assert.equal(fs.existsSync(getStagedConfigPath(cfgPath)), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Operations, CLI, and server helpers isolate scopes and fail closed on ambiguous bare repo', async () => {
+  const dir = makeTmpDir('gtd-ops-scope-');
+  const secretsPath = path.join(dir, 'secrets.json');
+  fs.writeFileSync(secretsPath, '{}\n', 'utf8');
+  const db = new DispatchDb(':memory:');
+  try {
+    const scopeA = 'github.com|acct-a|acme/app';
+    const scopeB = 'github.com|acct-b|acme/app';
+    const now = Date.now();
+
+    db.upsertRepoSyncState({ scopeKey: scopeA, gitHost: 'github.com', accountId: 'acct-a', repo: 'acme/app' }, { etag: '"a"' }, now);
+    db.upsertRepoSyncState({ scopeKey: scopeB, gitHost: 'github.com', accountId: 'acct-b', repo: 'acme/app' }, { etag: '"b"' }, now);
+    db.upsertRepoItem({ scopeKey: scopeA, repo: 'acme/app', number: 1, kind: 'issue', title: 'Task A1', state: 'open' }, now);
+    db.upsertRepoItem({ scopeKey: scopeB, repo: 'acme/app', number: 2, kind: 'issue', title: 'Task B2', state: 'open' }, now);
+    db.acquireOccupancy({ memberId: 'm-a', subscriptionId: 'sub:a', scopeKey: scopeA, repo: 'acme/app', number: 1, slot: 'default', nowMs: now, ttlMs: 60_000 });
+    db.acquireOccupancy({ memberId: 'm-b', subscriptionId: 'sub:b', scopeKey: scopeB, repo: 'acme/app', number: 2, slot: 'default', nowMs: now, ttlMs: 60_000 });
+    db.claimDispatchEvent({ eventKey: 'rule:sub:a:1', subscriptionId: 'sub:a', scopeKey: scopeA, repo: 'acme/app', number: 1, nowMs: now });
+    db.claimDispatchEvent({ eventKey: 'rule:sub:b:2', subscriptionId: 'sub:b', scopeKey: scopeB, repo: 'acme/app', number: 2, nowMs: now });
+    db.updateDispatchStatus('rule:sub:a:1', 'sent', {}, now);
+    db.updateDispatchStatus('rule:sub:b:2', 'queued_busy', {}, now);
+
+    // 1. opStatus without repo must NOT leak unconfigured scopeB rows
+    const singleCfg = createDefaultConfig();
+    singleCfg.githubAccounts = [
+      { id: 'acct-a', label: 'A', source: 'gh-cli', host: 'github.com', login: 'alice-a' },
+      { id: 'acct-b', label: 'B', source: 'gh-cli', host: 'github.com', login: 'bob-b' },
+    ];
+    singleCfg.repos = [{ id: `repo:${scopeA}`, scopeKey: scopeA, gitHost: 'github.com', accountId: 'acct-a', githubAccountId: 'acct-a', repo: 'acme/app', enabled: true }];
+    singleCfg.subscriptions = [{ id: 'sub:a', scopeKey: scopeA, repo: 'acme/app', unit: 'Worker-A', role: 'worker', enabled: true }];
+
+    const execOk = async () => ({ stdout: 'alice-a\n', stderr: '' });
+    const globalStatus = await opStatus(db, singleCfg, { secretsPath, execFn: execOk });
+    assert.deepEqual(globalStatus.activeOccupancies.map((o) => o.scope_key), [scopeA]);
+    assert.deepEqual(globalStatus.recentDispatches.map((l) => l.scope_key), [scopeA]);
+
+    // 2. Dual-account same-slug config fails closed on bare repo across ops/helpers, succeeds with scopeKey
+    const dualCfg = createDefaultConfig();
+    dualCfg.githubAccounts = singleCfg.githubAccounts;
+    dualCfg.repos = [
+      ...singleCfg.repos,
+      { id: `repo:${scopeB}`, scopeKey: scopeB, gitHost: 'github.com', accountId: 'acct-b', githubAccountId: 'acct-b', repo: 'acme/app', enabled: true },
+    ];
+    dualCfg.subscriptions = [
+      ...singleCfg.subscriptions,
+      { id: 'sub:b', scopeKey: scopeB, repo: 'acme/app', unit: 'Worker-B', role: 'worker', enabled: true },
+    ];
+
+    await assert.rejects(() => opStatus(db, dualCfg, { repo: 'acme/app', secretsPath, execFn: execOk }), /Ambiguous repository/i);
+    const statusB = await opStatus(db, dualCfg, { repo: 'acme/app', scopeKey: scopeB, secretsPath, execFn: execOk });
+    assert.equal(statusB.scopeKey, scopeB);
+    assert.equal(statusB.syncState.etag, '"b"');
+    assert.deepEqual(statusB.activeOccupancies.map((o) => o.scope_key), [scopeB]);
+    assert.deepEqual(statusB.recentDispatches.map((l) => l.scope_key), [scopeB]);
+
+    assert.throws(() => opListTasks(db, { repo: 'acme/app', cfg: dualCfg }), /Ambiguous repository/i);
+    const listB = opListTasks(db, { repo: 'acme/app', scopeKey: scopeB, cfg: dualCfg });
+    assert.deepEqual(listB.tasks.map((t) => t.number), [2]);
+
+    await assert.rejects(() => opReadTask(db, { repo: 'acme/app', number: 2, cfg: dualCfg }), /Ambiguous repository/i);
+    const readB = await opReadTask(db, { repo: 'acme/app', scopeKey: scopeB, number: 2, cfg: dualCfg });
+    assert.equal(readB.item.scope_key, scopeB);
+
+    assert.throws(() => opReleaseSlot(db, { repo: 'acme/app', cfg: dualCfg }), /Ambiguous repository/i);
+    const relB = opReleaseSlot(db, { repo: 'acme/app', scopeKey: scopeB, cfg: dualCfg });
+    assert.equal(relB.released, 1);
+    assert.deepEqual(db.listActiveOccupancy({ nowMs: now }).map((o) => o.scope_key), [scopeA]);
+
+    await assert.rejects(() => opSyncNow(db, dualCfg, { repo: 'acme/app' }), /Ambiguous repository/i);
+    await assert.rejects(() => opReplyTask(db, { repo: 'acme/app', number: 2, body: 'hi', dryRun: true, cfg: dualCfg }), /Ambiguous repository/i);
+    const replyDryB = await opReplyTask(db, { repo: 'acme/app', scopeKey: scopeB, number: 2, body: 'hi', dryRun: true, cfg: dualCfg });
+    assert.equal(replyDryB.scopeKey, scopeB);
+    assert.equal(replyDryB.accountId, 'acct-b');
+
+    const specDryB = await runTaskSyncSpec(db, {
+      repo: 'acme/app',
+      number: 2,
+      body: 'Spec body',
+      dryRun: true,
+      accountId: 'acct-b',
+      cfg: dualCfg,
+      secretsPath,
+      execFn: async () => {
+        const err = new Error('enoent');
+        err.code = 'ENOENT';
+        throw err;
+      },
+    });
+    assert.equal(specDryB.accountId, 'acct-b');
+    await assert.rejects(
+      () => runTaskSyncSpec(db, { repo: 'acme/app', number: 2, body: 'Spec body', dryRun: true, cfg: dualCfg, secretsPath }),
+      /Ambiguous repository/i
+    );
+
+    assert.throws(() => findConfiguredRepoSlug(dualCfg, 'acme/app'), /Ambiguous repository/i);
+    assert.equal(findConfiguredRepoSlug(dualCfg, scopeB), 'acme/app');
+    await assert.rejects(() => resolveLocalPathForRepo(db, dualCfg, 'acme/app'), /Ambiguous repository/i);
+  } finally {
+    db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

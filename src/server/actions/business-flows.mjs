@@ -30,14 +30,14 @@ import {
   resolveSafeFileInsideFlowsDir,
   resolveSafeFlowsContext,
 } from '../../shared/business-flow-files.mjs';
-import { assertValidScopeKey, resolveScopeComponents } from '../../shared/scope-key.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { assertValidScopeKey } from '../../shared/scope-key.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
 export { assertSafeFlowId };
 
-function resolveFlowScope(cfg, repoSlug) {
-  const matched = (cfg?.repos || []).find((r) => r.repo.toLowerCase() === String(repoSlug || '').toLowerCase());
-  return resolveScopeComponents(matched || { repo: repoSlug });
+function resolveFlowScope(cfg, repoSlug, scopeKey = '') {
+  return resolveConfiguredRepoScope(cfg, { repo: repoSlug, scopeKey, allowUnconfigured: true }).scope;
 }
 
 function collectRepoOpenFlowImpacts(db, scopeKey) {
@@ -653,7 +653,7 @@ export async function handleRequestBusinessFlowDraft(
       .find((item) => isOpenFlowDraftRequestIssue(item, flowId));
     if (cachedDup) return duplicatePayload(cachedDup);
 
-    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoSlug });
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: draftScope });
     const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}), ...(execFn ? { execFn } : {}) };
 
     const remoteDup = await findRemoteOpenFlowDraftIssue(repoSlug, flowId, ghOpts);
