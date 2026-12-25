@@ -15,6 +15,7 @@ import {
   waitForManagedSidecarStopped,
 } from '../shared/hosts/sidecar-launcher.mjs';
 import { getDataDir } from '../shared/paths.mjs';
+import { parseExplicitControlHost, parseExplicitControlPort } from '../sidecar/control-host.mjs';
 import { getNumFlag, getStrFlag } from './commands.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -252,7 +253,12 @@ async function handlePeersRevoke({ flags, extraPos, env }) {
   }
 }
 
-async function handleDaemonStart({ flags, env, configPath }) {
+async function handleDaemonStart({ flags, env, configPath, _spawnFn = spawn, _readyTimeoutMs = 10_000 }) {
+  const host = flags.host !== undefined ? parseExplicitControlHost(flags.host, '--host') : undefined;
+  const port = flags.port !== undefined ? parseExplicitControlPort(flags.port, '--port') : undefined;
+  if (flags.config !== undefined && (typeof flags.config !== 'string' || !flags.config.trim())) {
+    throw new Error('Invalid --config: path is required');
+  }
   const dataDir = resolveControlDataDir(flags, env, { ensureDir: true });
   const lockPath = path.join(dataDir, 'sidecar.lock');
   const existing = readSidecarLockMetadata(lockPath);
@@ -260,12 +266,10 @@ async function handleDaemonStart({ flags, env, configPath }) {
     throw buildAlreadyRunningError(existing);
   }
 
-  const host = getStrFlag(flags, 'host');
-  const port = getNumFlag(flags, 'port');
   const resolvedConfigPath = configPath
     ? path.resolve(configPath)
-    : getStrFlag(flags, 'config')
-      ? path.resolve(getStrFlag(flags, 'config'))
+    : flags.config !== undefined
+      ? path.resolve(flags.config.trim())
       : path.join(dataDir, 'config.json');
 
   const childArgs = [CONTROL_DAEMON_SCRIPT, '--data-dir', dataDir, '--config', resolvedConfigPath];
@@ -275,7 +279,7 @@ async function handleDaemonStart({ flags, env, configPath }) {
   const childEnv = { ...env, GITHUB_TASK_DISPATCH_DATA_DIR: dataDir };
   delete childEnv.PLUGIN_DATA;
 
-  const child = spawn(process.execPath, childArgs, {
+  const child = _spawnFn(process.execPath, childArgs, {
     detached: true,
     stdio: 'ignore',
     env: childEnv,
@@ -297,6 +301,7 @@ async function handleDaemonStart({ flags, env, configPath }) {
       lockPath,
       childPid: child.pid,
       getExitedState: () => exitedState,
+      timeoutMs: _readyTimeoutMs,
     });
     child.unref();
     return {
@@ -305,6 +310,20 @@ async function handleDaemonStart({ flags, env, configPath }) {
       data: { started: true, ...runtime },
       text: '',
     };
+  } catch (err) {
+    if (child.pid && exitedState === null) {
+      try {
+        process.kill(child.pid, 'SIGTERM');
+      } catch (killErr) {
+        if (killErr?.code !== 'ESRCH') {
+          console.error(`[control] failed terminating daemon pid=${child.pid}: ${killErr?.message || killErr}`);
+        }
+      }
+    }
+    if (child.pid && typeof child.unref === 'function') {
+      child.unref();
+    }
+    throw err;
   } finally {
     child.removeListener('exit', onExit);
   }
@@ -394,16 +413,60 @@ const CONTROL_HANDLERS = {
   'control daemon stop': handleDaemonStop,
 };
 
+const CONTROL_ALLOWED_FLAGS = {
+  'control init': new Set(['data-dir', 'help']),
+  'control pair create': new Set(['data-dir', 'ttl-ms', 'max-attempts', 'url', 'help']),
+  'control pair accept': new Set([
+    'data-dir',
+    'url',
+    'voucher-id',
+    'voucher',
+    'token',
+    'pairing-token',
+    'pub-key-fp',
+    'fingerprint',
+    'display-name',
+    'name',
+    'help',
+  ]),
+  'control peers list': new Set(['data-dir', 'include-revoked', 'help']),
+  'control peers revoke': new Set(['data-dir', 'node-id', 'node', 'help']),
+  'control daemon start': new Set(['data-dir', 'host', 'port', 'config', 'help']),
+  'control daemon status': new Set(['data-dir', 'help']),
+  'control daemon stop': new Set(['data-dir', 'help']),
+};
+
+const CONTROL_MAX_POSITIONALS = {
+  'control peers revoke': 1,
+};
+
 /**
  * Execute `dispatch control <init|pair|peers|daemon>` CLI subcommands using an isolated `dataDir`.
  */
 export async function runControlCliCommand(
   commandKey,
-  { flags = {}, extraPos = [], env = process.env, configPath = '' } = {}
+  { flags = {}, extraPos = [], env = process.env, configPath = '', _spawnFn, _readyTimeoutMs } = {}
 ) {
   const handler = CONTROL_HANDLERS[commandKey];
   if (!handler) {
     throw new Error(`Unknown control command "${commandKey}"`);
   }
-  return handler({ flags, extraPos, env, configPath });
+  const allowedFlags = CONTROL_ALLOWED_FLAGS[commandKey];
+  for (const key of Object.keys(flags || {})) {
+    if (!allowedFlags?.has(key)) {
+      throw new Error(`Unknown option "--${key}" for ${commandKey}`);
+    }
+  }
+  const maxPos = CONTROL_MAX_POSITIONALS[commandKey] ?? 0;
+  if (Array.isArray(extraPos) && extraPos.length > maxPos) {
+    throw new Error(`Unexpected positional arguments for ${commandKey}: ${extraPos.slice(maxPos).join(' ')}`);
+  }
+  return handler({
+    flags,
+    extraPos,
+    env,
+    configPath,
+    ...(_spawnFn ? { _spawnFn } : {}),
+    ...(_readyTimeoutMs !== undefined ? { _readyTimeoutMs } : {}),
+  });
 }

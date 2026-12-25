@@ -8,6 +8,42 @@ import { getSharedDb } from '../shared/db.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 
+/**
+ * Validate an explicit `--host` / `hostOverride` argument (fail-closed on empty values).
+ */
+export function parseExplicitControlHost(raw, label = '--host') {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`Invalid ${label}: non-empty host is required`);
+  }
+  return raw.trim();
+}
+
+/**
+ * Validate an explicit `--port` / `portOverride` argument (must be integer 0..65535).
+ */
+export function parseExplicitControlPort(raw, label = '--port') {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw) || raw < 0 || raw > 65535) {
+      throw new Error(`Invalid ${label} "${raw}": expected integer between 0 and 65535`);
+    }
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`Invalid ${label} "${raw}": expected integer between 0 and 65535`);
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 0 || n > 65535) {
+      throw new Error(`Invalid ${label} "${raw}": expected integer between 0 and 65535`);
+    }
+    return n;
+  }
+  throw new Error(`Invalid ${label} "${String(raw)}": expected integer between 0 and 65535`);
+}
+
 function clearControlRuntimeKv(db) {
   if (!db) return;
   if (db.conn && db.conn.open !== false && typeof db.conn.prepare === 'function') {
@@ -81,9 +117,16 @@ export function createControlHost({
             });
 
       const listenHost =
-        hostOverride !== undefined ? String(hostOverride || '127.0.0.1').trim() || '127.0.0.1' : ctrlCfg.host || '127.0.0.1';
-      const rawPort = portOverride !== undefined ? Number(portOverride) : Number(ctrlCfg.port ?? 0);
-      const listenPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0;
+        hostOverride !== undefined
+          ? parseExplicitControlHost(hostOverride, 'hostOverride')
+          : ctrlCfg.host || '127.0.0.1';
+      let listenPort;
+      if (portOverride !== undefined) {
+        listenPort = parseExplicitControlPort(portOverride, 'portOverride');
+      } else {
+        const rawPort = Number(ctrlCfg.port ?? 0);
+        listenPort = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0;
+      }
 
       const server = await createControlServer({
         db,
@@ -131,10 +174,14 @@ export function createControlHost({
         });
       }
       const serverToClose = activeServer;
+      const hadStarted = Boolean(serverToClose || activeRuntime);
       activeServer = null;
       activeRuntime = null;
       if (serverToClose) {
         await serverToClose.close();
+      }
+      if (!hadStarted) {
+        return;
       }
       try {
         const db = getDbFn();

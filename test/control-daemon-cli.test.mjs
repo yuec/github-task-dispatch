@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -138,25 +138,43 @@ function runCliSubprocess(args, { dataDir, env = {}, timeout = 20_000 } = {}) {
   };
 }
 
-function registerDaemonCleanup(t, dataDir) {
+function makeDaemonServerDir(t, prefix = 'gtd-cli-srv-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const trackedPids = new Set();
   t.after(() => {
-    const lockPath = path.join(dataDir, 'sidecar.lock');
-    const stopRes = runCliSubprocess(['control', 'daemon', 'stop', '--data-dir', dataDir], {
-      dataDir,
-      timeout: 10_000,
-    });
-    if (stopRes.status === 0 && !fs.existsSync(lockPath)) return;
-    const holder = readSidecarLockMetadata(lockPath);
-    if (holder?.pid && holder.pid !== process.pid && isProcessAlive(holder.pid)) {
-      try {
-        process.kill(holder.pid, 'SIGKILL');
-      } catch (err) {
-        if (err?.code !== 'ESRCH') {
-          throw err;
+    try {
+      const lockPath = path.join(dir, 'sidecar.lock');
+      const holder = readSidecarLockMetadata(lockPath);
+      if (holder?.pid) trackedPids.add(holder.pid);
+      if (fs.existsSync(lockPath) || [...trackedPids].some((p) => p !== process.pid && isProcessAlive(p))) {
+        runCliSubprocess(['control', 'daemon', 'stop', '--data-dir', dir], {
+          dataDir: dir,
+          timeout: 10_000,
+        });
+      }
+      const afterHolder = readSidecarLockMetadata(lockPath);
+      if (afterHolder?.pid) trackedPids.add(afterHolder.pid);
+      for (const pid of trackedPids) {
+        if (pid && pid !== process.pid && isProcessAlive(pid)) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch (err) {
+            if (err?.code !== 'ESRCH') {
+              throw err;
+            }
+          }
         }
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+  return {
+    dir,
+    trackPid(pid) {
+      if (Number.isInteger(pid) && pid > 0) trackedPids.add(pid);
+    },
+  };
 }
 
 function writeControlConfig(dataDir, controlServer) {
@@ -334,8 +352,8 @@ test('control-host: default enabled=false listens on zero ports; enabled=true st
   ]);
   assert.equal(typeof controlHostMod.createControlHost, 'function');
 
-  // 1. Default disabled: zero listening ports and no control_runtime written
-  const disabledDir = makeTmpDir(t, 'gtd-host-off-');
+  // 1. Default disabled: zero listening ports, no DB open on stop, and no control_runtime written
+  const disabledDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-host-off-'));
   const disabledCfgPath = writeControlConfig(disabledDir, {
     enabled: false,
     host: '127.0.0.1',
@@ -343,10 +361,25 @@ test('control-host: default enabled=false listens on zero ports; enabled=true st
     displayName: '',
   });
   const disabledDb = new DispatchDb(path.join(disabledDir, 'dispatch.db'));
-  t.after(() => disabledDb.close());
+  let disabledDbReads = 0;
+  let offHost = null;
+  t.after(async () => {
+    try {
+      await offHost?.stop();
+    } finally {
+      try {
+        disabledDb.close();
+      } finally {
+        fs.rmSync(disabledDir, { recursive: true, force: true });
+      }
+    }
+  });
 
-  const offHost = controlHostMod.createControlHost({
-    getDbFn: () => disabledDb,
+  offHost = controlHostMod.createControlHost({
+    getDbFn: () => {
+      disabledDbReads += 1;
+      return disabledDb;
+    },
     getDataDirFn: () => disabledDir,
     loadConfigFn: () => loadConfig(disabledCfgPath),
     mode: 'host-managed',
@@ -354,13 +387,15 @@ test('control-host: default enabled=false listens on zero ports; enabled=true st
   const offRes = await offHost.start();
   assert.equal(offRes.started, false);
   assert.equal(offHost.getStatus(), null);
+  assert.equal(disabledDbReads, 0);
+  await offHost.stop();
+  assert.equal(disabledDbReads, 0);
   assert.equal(disabledDb.getKv('control_runtime', null), null);
   assert.equal(fs.existsSync(path.join(disabledDir, 'endpoint.json')), false);
   assert.equal(fs.existsSync(path.join(disabledDir, 'control-endpoints')), false);
-  await offHost.stop();
 
   // 2. Opt-in enabled: starts HTTPS server, stores control_runtime in kv_store, clears on stop
-  const enabledDir = makeTmpDir(t, 'gtd-host-on-');
+  const enabledDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-host-on-'));
   const enabledCfgPath = writeControlConfig(enabledDir, {
     enabled: true,
     host: '127.0.0.1',
@@ -368,16 +403,24 @@ test('control-host: default enabled=false listens on zero ports; enabled=true st
     displayName: 'Host Managed',
   });
   const enabledDb = new DispatchDb(path.join(enabledDir, 'dispatch.db'));
-  t.after(() => enabledDb.close());
+  let onHost = null;
+  t.after(async () => {
+    try {
+      await onHost?.stop();
+    } finally {
+      try {
+        enabledDb.close();
+      } finally {
+        fs.rmSync(enabledDir, { recursive: true, force: true });
+      }
+    }
+  });
 
-  const onHost = controlHostMod.createControlHost({
+  onHost = controlHostMod.createControlHost({
     getDbFn: () => enabledDb,
     getDataDirFn: () => enabledDir,
     loadConfigFn: () => loadConfig(enabledCfgPath),
     mode: 'host-managed',
-  });
-  t.after(async () => {
-    await onHost.stop();
   });
 
   const onRes = await onHost.start();
@@ -415,7 +458,7 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
   assert.equal(typeof controlDaemonMod.startControlDaemon, 'function');
 
   // Case A: host-managed holds sidecar.lock -> standalone start fails closed with CONTROL_ALREADY_RUNNING
-  const hostDir = makeTmpDir(t, 'gtd-mutex-host-');
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mutex-host-'));
   const hostCfgPath = writeControlConfig(hostDir, {
     enabled: false,
     host: '127.0.0.1',
@@ -430,7 +473,13 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
     isPidAlive: () => true,
   });
   assert.equal(liveHostLock.acquired, true);
-  t.after(() => releaseManagedSidecarLock(liveHostLock));
+  t.after(() => {
+    try {
+      releaseManagedSidecarLock(liveHostLock);
+    } finally {
+      fs.rmSync(hostDir, { recursive: true, force: true });
+    }
+  });
 
   const deniedStandalone = await controlDaemonMod.startControlDaemon({
     dataDir: hostDir,
@@ -451,7 +500,7 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
   assert.equal(deniedStandalone.mode, 'host-managed');
 
   // Case B: standalone Control Daemon holds sidecar.lock -> host-managed Sidecar fails closed
-  const standaloneDir = makeTmpDir(t, 'gtd-mutex-ctrl-');
+  const standaloneDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-mutex-ctrl-'));
   const standaloneCfgPath = writeControlConfig(standaloneDir, {
     enabled: false,
     host: '127.0.0.1',
@@ -459,11 +508,22 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
     displayName: '',
   });
   const standaloneDb = new DispatchDb(path.join(standaloneDir, 'dispatch.db'));
-  t.after(() => standaloneDb.close());
+  let startedStandalone = null;
+  t.after(async () => {
+    try {
+      await startedStandalone?.stop?.('TEST_CLEANUP');
+    } finally {
+      try {
+        standaloneDb.close();
+      } finally {
+        fs.rmSync(standaloneDir, { recursive: true, force: true });
+      }
+    }
+  });
   const stub = makeStubRunner();
   const fakeProc = makeFakeProcess(process.pid);
 
-  const startedStandalone = await controlDaemonMod.startControlDaemon({
+  startedStandalone = await controlDaemonMod.startControlDaemon({
     dataDir: standaloneDir,
     configPath: standaloneCfgPath,
     getDbFn: () => standaloneDb,
@@ -477,10 +537,6 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
   assert.equal(readSidecarLockMetadata(path.join(standaloneDir, 'sidecar.lock'))?.mode, 'standalone-control');
   assert.equal(fs.existsSync(path.join(standaloneDir, 'control.lock')), false);
   assert.equal(standaloneDb.getKv('control_runtime', null)?.mode, 'standalone-control');
-
-  t.after(async () => {
-    await startedStandalone.stop?.('TEST_CLEANUP');
-  });
 
   const deniedHost = startDaemonProcess({
     env: { GTD_HOST_ID: 'antigravity', GITHUB_TASK_DISPATCH_DATA_DIR: standaloneDir },
@@ -506,6 +562,80 @@ test('daemon: host-managed Sidecar and standalone Control Daemon strictly reject
   assert.equal(stub.state.stopped, 1);
   assert.equal(standaloneDb.getKv('control_runtime', null), null);
   assert.equal(fs.existsSync(path.join(standaloneDir, 'sidecar.lock')), false);
+
+  // Case C: startDaemonProcess default acquireLockFn acquires sidecar.lock with mode='host-managed'
+  // and blocks when another live standalone-control process already owns sidecar.lock
+  const defaultLockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gtd-default-lock-'));
+  const defaultLockDb = new DispatchDb(path.join(defaultLockDir, 'dispatch.db'));
+  let defaultHostProc = null;
+  let blockerChild = null;
+  t.after(async () => {
+    try {
+      if (blockerChild?.pid && isProcessAlive(blockerChild.pid)) {
+        try {
+          process.kill(blockerChild.pid, 'SIGKILL');
+        } catch (killErr) {
+          if (killErr?.code !== 'ESRCH') {
+            throw killErr;
+          }
+        }
+      }
+      await defaultHostProc?.controlHost?.stop?.();
+      await defaultHostProc?.runner?.stop?.({ closeDb: false, writeStoppedHeartbeat: false });
+      releaseManagedSidecarLock(defaultHostProc?.daemonLock);
+    } finally {
+      try {
+        defaultLockDb.close();
+      } finally {
+        fs.rmSync(defaultLockDir, { recursive: true, force: true });
+      }
+    }
+  });
+  const defaultHostStub = makeStubRunner();
+  defaultHostProc = startDaemonProcess({
+    env: { GTD_HOST_ID: 'antigravity', GITHUB_TASK_DISPATCH_DATA_DIR: defaultLockDir },
+    resolveHostFn: () => ({ id: 'antigravity', capabilities: { sidecarHost: 'none' } }),
+    isPausedFn: () => false,
+    getDataDirFn: () => defaultLockDir,
+    createRunnerFn: () => defaultHostStub.runner,
+    createControlHostFn: () => ({ start: async () => ({ started: false }), stop: async () => {} }),
+    getDbFn: () => defaultLockDb,
+    processObj: makeFakeProcess(process.pid),
+  });
+  assert.equal(defaultHostProc.started, true);
+  assert.equal(readSidecarLockMetadata(path.join(defaultLockDir, 'sidecar.lock'))?.mode, 'host-managed');
+  assert.equal(releaseManagedSidecarLock(defaultHostProc.daemonLock), true);
+  await defaultHostProc.runner.stop({ closeDb: false, writeStoppedHeartbeat: false });
+  defaultHostProc = null;
+
+  blockerChild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  await new Promise((resolve, reject) => {
+    blockerChild.once('error', reject);
+    blockerChild.once('spawn', resolve);
+  });
+  const blockerLock = acquireManagedSidecarLock(path.join(defaultLockDir, 'sidecar.lock'), {
+    pid: blockerChild.pid,
+    dataDir: defaultLockDir,
+    mode: 'standalone-control',
+  });
+  assert.equal(blockerLock.acquired, true);
+  const blockedFakeProc = makeFakeProcess(process.pid);
+  const blockedDefaultRes = startDaemonProcess({
+    env: { GTD_HOST_ID: 'antigravity', GITHUB_TASK_DISPATCH_DATA_DIR: defaultLockDir },
+    resolveHostFn: () => ({ id: 'antigravity', capabilities: { sidecarHost: 'none' } }),
+    getDataDirFn: () => defaultLockDir,
+    createRunnerFn: () => {
+      throw new Error('must not create runner when standalone-control lock is held');
+    },
+    processObj: blockedFakeProc,
+  });
+  assert.equal(blockedDefaultRes.started, false);
+  assert.equal(blockedDefaultRes.code, 'CONTROL_ALREADY_RUNNING');
+  assert.equal(blockedDefaultRes.pid, blockerChild.pid);
+  assert.equal(blockedDefaultRes.mode, 'standalone-control');
+  assert.deepEqual(blockedFakeProc.exitCodes, [0]);
+  blockerChild.kill('SIGKILL');
+  releaseManagedSidecarLock(blockerLock);
 });
 
 test('cli: full isolated loop init -> daemon start/status -> pair create/accept -> state/salt -> peers list/revoke -> daemon stop', async (t) => {
@@ -519,9 +649,8 @@ test('cli: full isolated loop init -> daemon start/status -> pair create/accept 
     import(CONTROL_TLS_PIN_URL),
   ]);
 
-  const serverDir = makeTmpDir(t, 'gtd-cli-srv-');
+  const { dir: serverDir, trackPid } = makeDaemonServerDir(t, 'gtd-cli-srv-');
   const clientDir = makeTmpDir(t, 'gtd-cli-cli-');
-  registerDaemonCleanup(t, serverDir);
 
   // 1. control init (idempotent across repeated calls)
   const init1 = runCliSubprocess(['control', 'init', '--data-dir', serverDir], { dataDir: serverDir });
@@ -541,6 +670,7 @@ test('cli: full isolated loop init -> daemon start/status -> pair create/accept 
 
   const statusRes = runCliSubprocess(['control', 'daemon', 'status', '--data-dir', serverDir], { dataDir: serverDir });
   assert.equal(statusRes.status, 0, statusRes.stderr);
+  trackPid(statusRes.json.pid);
   assert.equal(statusRes.json.running, true);
   assert.equal(statusRes.json.mode, 'standalone-control');
   assert.equal(statusRes.json.pubKeyFp, init1.json.pubKeyFp);
@@ -681,13 +811,13 @@ test('cli: full isolated loop init -> daemon start/status -> pair create/accept 
 });
 
 test('cli: pair accept rejects wrong fingerprint, wrong token, and expired voucher without persisting peer; daemon reclaims dead lock', (t) => {
-  const serverDir = makeTmpDir(t, 'gtd-cli-neg-srv-');
+  const { dir: serverDir, trackPid } = makeDaemonServerDir(t, 'gtd-cli-neg-srv-');
   const clientDir = makeTmpDir(t, 'gtd-cli-neg-cli-');
-  registerDaemonCleanup(t, serverDir);
 
   assert.equal(runCliSubprocess(['control', 'init', '--data-dir', serverDir], { dataDir: serverDir }).status, 0);
   const startRes = runCliSubprocess(['control', 'daemon', 'start', '--data-dir', serverDir], { dataDir: serverDir });
   assert.equal(startRes.status, 0, startRes.stderr);
+  trackPid(startRes.json?.pid);
 
   const voucher = runCliSubprocess(['control', 'pair', 'create', '--data-dir', serverDir], { dataDir: serverDir });
   assert.equal(voucher.status, 0, voucher.stderr);
@@ -786,11 +916,89 @@ test('cli: pair accept rejects wrong fingerprint, wrong token, and expired vouch
 
   const reclaimStart = runCliSubprocess(['control', 'daemon', 'start', '--data-dir', serverDir], { dataDir: serverDir });
   assert.equal(reclaimStart.status, 0, reclaimStart.stderr);
+  trackPid(reclaimStart.json?.pid);
   const reclaimStatus = runCliSubprocess(['control', 'daemon', 'status', '--data-dir', serverDir], { dataDir: serverDir });
   assert.equal(reclaimStatus.status, 0, reclaimStatus.stderr);
   assert.equal(reclaimStatus.json.running, true);
   assert.equal(reclaimStatus.json.mode, 'standalone-control');
   assert.notEqual(reclaimStatus.json.pid, deadPid);
+  trackPid(reclaimStatus.json.pid);
+
+  const reclaimStop = runCliSubprocess(['control', 'daemon', 'stop', '--data-dir', serverDir], { dataDir: serverDir });
+  assert.equal(reclaimStop.status, 0, reclaimStop.stderr);
+  assert.equal(fs.existsSync(path.join(serverDir, 'sidecar.lock')), false);
+  assert.equal(isProcessAlive(reclaimStatus.json.pid), false);
+});
+
+test('cli & daemon: fail-closed validation rejects invalid --port, empty --host, and unknown flags without spawning', async (t) => {
+  const { dir: serverDir } = makeDaemonServerDir(t, 'gtd-cli-invalid-');
+  const controlDaemonMod = await import(CONTROL_DAEMON_URL);
+
+  for (const args of [
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--port', '99999'],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--port', '-5'],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--port', '1.5'],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--port', 'abc'],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--port', ''],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--host', ''],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--host', '   '],
+    ['control', 'daemon', 'start', '--data-dir', serverDir, '--unknown-flag', 'x'],
+    ['control', 'init', '--data-dir', serverDir, '--unknown-flag', 'x'],
+    ['control', 'init', '--data-dir', serverDir, 'unexpected-pos'],
+  ]) {
+    const res = runCliSubprocess(args, { dataDir: serverDir });
+    assert.notEqual(res.status, 0, `expected failure for ${args.join(' ')}`);
+    assert.equal(fs.existsSync(path.join(serverDir, 'sidecar.lock')), false);
+  }
+
+  const statusRes = runCliSubprocess(['control', 'daemon', 'status', '--data-dir', serverDir], { dataDir: serverDir });
+  assert.equal(statusRes.status, 0, statusRes.stderr);
+  assert.equal(statusRes.json.running, false);
+
+  assert.throws(() => controlDaemonMod.parseDaemonCliArgs(['--port', '99999']), /0 and 65535/);
+  assert.throws(() => controlDaemonMod.parseDaemonCliArgs(['--port', '-5']), /0 and 65535/);
+  assert.throws(() => controlDaemonMod.parseDaemonCliArgs(['--host', '']), /non-empty host/);
+  assert.throws(() => controlDaemonMod.parseDaemonCliArgs(['--unknown', '1']), /Unknown argument/);
+  await assert.rejects(
+    () => controlDaemonMod.startControlDaemon({ dataDir: serverDir, port: 99999 }),
+    /0 and 65535/
+  );
+  await assert.rejects(
+    () => controlDaemonMod.startControlDaemon({ dataDir: serverDir, host: '' }),
+    /non-empty host/
+  );
+  assert.equal(fs.existsSync(path.join(serverDir, 'sidecar.lock')), false);
+
+  // When waitForDaemonReady times out, handleDaemonStart sends SIGTERM and calls unref()
+  const { runControlCliCommand } = await import(pathToFileURL(path.join(WORKTREE_ROOT, 'src/cli/control.mjs')).href);
+  let spawnedChild = null;
+  let unrefCalled = false;
+  await assert.rejects(
+    () =>
+      runControlCliCommand('control daemon start', {
+        flags: { 'data-dir': serverDir },
+        _readyTimeoutMs: 60,
+        _spawnFn: () => {
+          const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+            detached: true,
+            stdio: 'ignore',
+          });
+          const origUnref = child.unref.bind(child);
+          child.unref = () => {
+            unrefCalled = true;
+            return origUnref();
+          };
+          spawnedChild = child;
+          return child;
+        },
+      }),
+    /Timed out waiting for control daemon/
+  );
+  assert.equal(unrefCalled, true);
+  assert.ok(spawnedChild?.pid);
+  // Give OS a brief moment to reap SIGTERM'd child
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(isProcessAlive(spawnedChild.pid), false);
 });
 
 test('structural: line budgets, help docs, new modules, zero control.lock, and zero endpoint.json persistence', () => {

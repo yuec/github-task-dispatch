@@ -5,31 +5,50 @@ import { loadConfig } from '../shared/config.mjs';
 import { DispatchDb } from '../shared/db.mjs';
 import { acquireManagedSidecarLock, releaseManagedSidecarLock } from '../shared/hosts/sidecar-launcher.mjs';
 import { getDataDir } from '../shared/paths.mjs';
-import { createControlHost } from '../sidecar/control-host.mjs';
+import {
+  createControlHost,
+  parseExplicitControlHost,
+  parseExplicitControlPort,
+} from '../sidecar/control-host.mjs';
 import { createSidecarRunner } from '../sidecar/daemon.mjs';
 
 const STANDALONE_MODE = 'standalone-control';
 
-function parseDaemonCliArgs(argv = []) {
+export function parseDaemonCliArgs(argv = []) {
   const out = {};
+  const readValue = (flag, inlineVal, idx) => {
+    if (inlineVal !== undefined) return { val: inlineVal, nextIdx: idx };
+    if (idx + 1 >= argv.length) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return { val: argv[idx + 1], nextIdx: idx + 1 };
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--data-dir' && argv[i + 1]) {
-      out.dataDir = argv[++i];
-    } else if (arg.startsWith('--data-dir=')) {
-      out.dataDir = arg.slice('--data-dir='.length);
-    } else if (arg === '--config' && argv[i + 1]) {
-      out.configPath = argv[++i];
-    } else if (arg.startsWith('--config=')) {
-      out.configPath = arg.slice('--config='.length);
-    } else if (arg === '--host' && argv[i + 1]) {
-      out.host = argv[++i];
-    } else if (arg.startsWith('--host=')) {
-      out.host = arg.slice('--host='.length);
-    } else if (arg === '--port' && argv[i + 1]) {
-      out.port = Number(argv[++i]);
-    } else if (arg.startsWith('--port=')) {
-      out.port = Number(arg.slice('--port='.length));
+    if (arg === '--data-dir' || arg.startsWith('--data-dir=')) {
+      const inline = arg.startsWith('--data-dir=') ? arg.slice('--data-dir='.length) : undefined;
+      const { val, nextIdx } = readValue('--data-dir', inline, i);
+      i = nextIdx;
+      if (!String(val).trim()) throw new Error('Invalid --data-dir: path is required');
+      out.dataDir = val;
+    } else if (arg === '--config' || arg.startsWith('--config=')) {
+      const inline = arg.startsWith('--config=') ? arg.slice('--config='.length) : undefined;
+      const { val, nextIdx } = readValue('--config', inline, i);
+      i = nextIdx;
+      if (!String(val).trim()) throw new Error('Invalid --config: path is required');
+      out.configPath = val;
+    } else if (arg === '--host' || arg.startsWith('--host=')) {
+      const inline = arg.startsWith('--host=') ? arg.slice('--host='.length) : undefined;
+      const { val, nextIdx } = readValue('--host', inline, i);
+      i = nextIdx;
+      out.host = parseExplicitControlHost(val, '--host');
+    } else if (arg === '--port' || arg.startsWith('--port=')) {
+      const inline = arg.startsWith('--port=') ? arg.slice('--port='.length) : undefined;
+      const { val, nextIdx } = readValue('--port', inline, i);
+      i = nextIdx;
+      out.port = parseExplicitControlPort(val, '--port');
+    } else {
+      throw new Error(`Unknown argument for control daemon: ${arg}`);
     }
   }
   return out;
@@ -56,6 +75,8 @@ export async function startControlDaemon({
   port = undefined,
   unrefTimers = false,
 } = {}) {
+  const validatedHost = parseExplicitControlHost(host, 'host');
+  const validatedPort = parseExplicitControlPort(port, 'port');
   const resolvedDataDir = dataDir ? path.resolve(dataDir) : getDataDir({ env });
   fs.mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
   const resolvedConfigPath = configPath ? path.resolve(configPath) : path.join(resolvedDataDir, 'config.json');
@@ -111,8 +132,8 @@ export async function startControlDaemon({
     mode: STANDALONE_MODE,
     pid: processObj.pid,
     forceEnable: true,
-    host,
-    port,
+    host: validatedHost,
+    port: validatedPort,
   });
 
   try {
@@ -144,12 +165,18 @@ export async function startControlDaemon({
     }
 
     let stopPromise = null;
-    const onSigint = () => {
-      void stop('SIGINT').finally(() => processObj.exit(0));
+    const handleSignal = (signal) => {
+      stop(signal)
+        .then(() => {
+          processObj.exit(0);
+        })
+        .catch((err) => {
+          console.error(`[control-daemon] shutdown on ${signal} failed:`, err?.message || err);
+          processObj.exit(1);
+        });
     };
-    const onSigterm = () => {
-      void stop('SIGTERM').finally(() => processObj.exit(0));
-    };
+    const onSigint = () => handleSignal('SIGINT');
+    const onSigterm = () => handleSignal('SIGTERM');
 
     async function stop(signal = 'SIGTERM') {
       if (stopPromise) {
@@ -204,8 +231,9 @@ const isMainModule =
   Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
-  const cliOpts = parseDaemonCliArgs(process.argv.slice(2));
-  startControlDaemon(cliOpts)
+  Promise.resolve()
+    .then(() => parseDaemonCliArgs(process.argv.slice(2)))
+    .then((cliOpts) => startControlDaemon(cliOpts))
     .then((res) => {
       if (!res.started) {
         process.stderr.write(

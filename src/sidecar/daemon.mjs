@@ -915,6 +915,11 @@ export function startDaemonProcess({
       ? acquireSidecarLock(getSidecarLockPath(dataDir), { mode: 'host-managed' })
       : acquireLockFn();
   if (!daemonLock.acquired) {
+    if (daemonLock.holder?.mode === 'standalone-control') {
+      console.error(
+        `[sidecar] CONTROL_ALREADY_RUNNING: standalone-control daemon (pid=${daemonLock.holder?.pid ?? 'unknown'}) already holds sidecar.lock`
+      );
+    }
     processObj.exit(0);
     return {
       started: false,
