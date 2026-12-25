@@ -1393,7 +1393,7 @@ test('README documents DeepSeek Harness pull-only boundary and static gates stay
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 41);
+  assert.equal(CLI_COMMANDS.length, 42);
 
   // Zero U+00B7 and zero real token fixtures across Phase 3 files
   const middleDot = '\u00b7';

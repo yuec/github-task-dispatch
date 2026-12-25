@@ -337,7 +337,9 @@ export function buildV8MigrationContext({ configPath = '', cfg = null, scopeMapp
         `Cannot migrate "${tableName}": repo "${normSlug}" is ambiguous across scopes (${matches.map((m) => m.scopeKey).join(', ')})`
       );
     }
-    throw new Error(`Cannot migrate "${tableName}": missing deterministic scopeKey mapping for "${normSlug}"`);
+    throw new Error(
+      `Cannot migrate "${tableName}": missing deterministic scopeKey mapping for "${normSlug}". Run "dispatch.mjs db prune-orphans --dry-run" to inspect orphan rows.`
+    );
   };
 
   const resolveSubscriptionOnly = (subscriptionId) => {
@@ -384,12 +386,12 @@ export function buildV8MigrationContext({ configPath = '', cfg = null, scopeMapp
   };
 }
 
-export function assertWalCheckpointClean(conn, dbPath) {
+export function assertWalCheckpointClean(conn, dbPath, { operation = 'Schema v8 migration' } = {}) {
   if (!dbPath || dbPath === ':memory:' || !fs.existsSync(dbPath)) return;
   const row = conn.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
   if (Number(row?.busy || 0) > 0) {
     throw new Error(
-      `Schema v8 migration aborted: PRAGMA wal_checkpoint(TRUNCATE) reported busy=${row.busy}. Close other DB connections before upgrading.`
+      `${operation} aborted: PRAGMA wal_checkpoint(TRUNCATE) reported busy=${row.busy}. Close other DB connections before proceeding.`
     );
   }
 }

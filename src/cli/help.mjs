@@ -39,6 +39,7 @@ export const COMMAND_HELP = {
     '  github account list|discover|add|verify|remove  Manage scoped GitHub identities (gh-cli | token)',
     '  github exec --account <id> -- <gh|git> ...   Execute gh or git under an isolated GitHub identity',
     '  flow init|validate|diff|render|history       Manage Business Flow Map v1 specs, receipts, and history',
+    '  db prune-orphans [--data-dir <dir>] [flags]  Inspect (--dry-run) or prune orphan DB rows safely',
     '',
     'Run "dispatch <command> --help" for command details.',
   ].join('\n'),
@@ -110,5 +111,9 @@ export const COMMAND_HELP = {
     '  flow diff --flow <id> [--base <ref>] [--head <ref>] [--local-path <dir>] [--repo <owner/repo>]',
     '  flow render [--flow <id>] [--write-md] [--impacts-json <path> | --impacts-md <path>] [--receipt <path>] [--commit <sha>] [--local-path <dir>] [--repo <owner/repo>]',
     '  flow history <flow-id> [--local-path <dir>] [--repo <owner/repo>] [--limit <n>]',
+  ].join('\n'),
+  db: [
+    'db commands:',
+    '  db prune-orphans [--data-dir <dir>] [--dry-run | --apply] [--allow-pending-inbox] [--backup-dir <dir>]',
   ].join('\n'),
 };

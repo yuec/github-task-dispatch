@@ -1641,7 +1641,7 @@ test('README documents Codex Desktop lifecycle and static gates stay clean', () 
     '@modelcontextprotocol/sdk',
     'zod',
   ]);
-  assert.equal(CLI_COMMANDS.length, 41);
+  assert.equal(CLI_COMMANDS.length, 42);
 
   // Zero U+00B7 and zero real token fixtures across Phase 2 files
   const middleDot = '\u00b7';

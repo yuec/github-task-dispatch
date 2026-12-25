@@ -28,6 +28,7 @@ import { assertValidScopeKey, normalizeScopeGitHost, resolveRepoClearTarget } fr
 import { syncEphemeralDeleteBaseline } from '../shared/orchestrator.mjs';
 import { COMMAND_HELP } from './help.mjs';
 import { runFlowCliCommand } from './business-flows.mjs';
+import { runDbPruneCommand } from './db-prune.mjs';
 import { runFactorySyncPlaybooks } from './playbook-sync.mjs';
 import { runTaskSyncSpec } from './spec-sync.mjs';
 import {
@@ -171,7 +172,7 @@ export const CLI_COMMANDS = Object.freeze([
   'flow validate',
   'flow diff',
   'flow render',
-  'flow history',
+  'flow history', 'db prune-orphans',
 ]);
 
 const SINGLE_LEVEL_COMMANDS = new Set(['status', 'sync']);
@@ -207,7 +208,7 @@ const BOOLEAN_FLAGS = new Set([
   'reset-rework',
   'decision',
   'approval',
-  'apply',
+  'apply', 'allow-pending-inbox',
   'write-md',
   'help',
 ]);
@@ -466,6 +467,7 @@ export async function runCli(
 
   const { flags } = parsedFirst;
   const extraPos = parsedFirst.positionals.slice(restPositionalOffset);
+  if (commandKey === 'db prune-orphans') return runDbPruneCommand({ flags, extraPos, env, configPath });
   const db = getSharedDb();
   const targetConfigPath = configPath || getConfigPath();
   const cfg = loadConfig(targetConfigPath);
