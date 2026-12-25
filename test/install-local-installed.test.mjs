@@ -221,6 +221,7 @@ test('install:installed fails closed when MCP smoke check finds != 5 tools or to
     'scripts',
     'src/shared',
     'src/cli',
+    'src/control',
     'src/sidecar',
   ]) {
     fs.cpSync(path.join(PROJECT_ROOT, rel), path.join(fakeRepo, rel), { recursive: true });
