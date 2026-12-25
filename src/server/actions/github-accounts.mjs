@@ -98,6 +98,7 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
         login: z.string().optional(),
         token: z.string().optional(),
         bindRepo: z.string().optional(),
+        bindScopeKey: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -107,11 +108,14 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
       const cleanToken = String(args?.token || '').trim();
       const knownSecrets = cleanToken ? [cleanToken] : [];
       const source = args?.source || (cleanToken ? 'token' : 'gh-cli');
+      const bindScope = String(args?.bindScopeKey || '').trim();
       const bindSlug = args?.bindRepo ? normalizeRepoSlug(args.bindRepo) : '';
       if (args?.bindRepo && !bindSlug) {
         throw new Error(`Invalid repository slug: ${args.bindRepo}`);
       }
-      if (bindSlug && !(cfg.repos || []).some((r) => r.repo === bindSlug)) {
+      if (bindScope && !(cfg.repos || []).some((r) => r.scopeKey === bindScope)) {
+        throw new Error(`Repository not configured: ${bindScope}`);
+      } else if (!bindScope && bindSlug && !(cfg.repos || []).some((r) => r.repo === bindSlug)) {
         throw new Error(`Repository not configured: ${bindSlug}`);
       }
 
@@ -127,11 +131,13 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
 
         const { saved, account } = await withConfigLock(async () => {
           const latestCfg = loadConfig();
-          const bindTargets = bindSlug
-            ? (latestCfg.repos || []).filter((r) => r.repo.toLowerCase() === bindSlug.toLowerCase())
-            : [];
-          if (bindSlug && bindTargets.length === 0) {
-            throw new Error(`Repository not configured: ${bindSlug}`);
+          const bindTargets = bindScope
+            ? (latestCfg.repos || []).filter((r) => r.scopeKey === bindScope)
+            : bindSlug
+              ? (latestCfg.repos || []).filter((r) => r.repo.toLowerCase() === bindSlug.toLowerCase())
+              : [];
+          if ((bindScope || bindSlug) && bindTargets.length === 0) {
+            throw new Error(`Repository not configured: ${bindScope || bindSlug}`);
           }
           if (bindTargets.length > 1) {
             throw new Error(`Repository "${bindSlug}" matches multiple scopes; bind from repo settings instead`);
@@ -144,10 +150,11 @@ export function registerGithubAccountActions(registerUiAction, { stateRuntime })
             source: verified.account.source,
           });
           let finalCfg = withAcct;
-          if (bindSlug) {
+          if (bindTargets.length === 1) {
             finalCfg = upsertRepo(withAcct, {
               id: bindTargets[0].id,
-              repo: bindSlug,
+              repo: bindTargets[0].repo,
+              gitHost: bindTargets[0].gitHost,
               githubAccountId: upserted.id,
             }).config;
           }

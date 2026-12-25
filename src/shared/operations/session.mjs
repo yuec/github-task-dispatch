@@ -296,50 +296,92 @@ export function getIdentifyNonceResult(db, nonce, { nowMs = Date.now() } = {}) {
   }
 }
 
-export function resolveConversationRepo(db, cfg, conversationId, { workspaceContext = null } = {}) {
+export function resolveConversationScopeKey(db, cfg, conversationId, { workspaceContext = null } = {}) {
   const convId = normalizeConversationId(conversationId);
   if (!convId) return '';
-  const configured = new Set((cfg?.repos || []).map((r) => r.repo).filter(Boolean));
-  if (configured.size === 0) return '';
-  const configuredLower = new Map(
-    (cfg?.repos || [])
-      .filter((r) => r?.repo)
-      .map((r) => [String(r.repo).toLowerCase(), r.repo])
-  );
-
-  const boundRepo = getConversationRepoBinding(db, convId);
-  const canonicalBound = boundRepo ? configuredLower.get(boundRepo.toLowerCase()) || '' : '';
-  if (canonicalBound) {
-    return canonicalBound;
+  const repos = Array.isArray(cfg?.repos) ? cfg.repos : [];
+  if (repos.length === 0) return '';
+  const byScopeKey = new Map();
+  const byRepoLower = new Map();
+  for (const r of repos) {
+    if (!r?.repo) continue;
+    const sk = r.scopeKey || resolveScopeComponents(r)?.scopeKey || '';
+    if (!sk) continue;
+    byScopeKey.set(sk, r);
+    const slugLower = String(r.repo).toLowerCase();
+    const list = byRepoLower.get(slugLower) || [];
+    list.push({ ...r, scopeKey: sk });
+    byRepoLower.set(slugLower, list);
+  }
+  const bindings =
+    db && typeof db.getKv === 'function' ? db.getKv('conversation_repo_bindings', {}) : null;
+  const bound = bindings && typeof bindings === 'object' ? bindings[convId] : null;
+  if (bound && typeof bound === 'object') {
+    if (bound.scopeKey && byScopeKey.has(bound.scopeKey)) return bound.scopeKey;
+    const boundSlug = normalizeRepoSlug(bound.repo || '');
+    if (boundSlug) {
+      const matches = byRepoLower.get(boundSlug.toLowerCase()) || [];
+      if (matches.length === 1) return matches[0].scopeKey;
+    }
   }
 
-  const subRepos = [];
+  const wsLocal = String(workspaceContext?.localPath || '').trim();
+  const wsScopeKey = String(workspaceContext?.scopeKey || '').trim();
+  const wsSlug = normalizeRepoSlug(workspaceContext?.repo || '');
+  const subScopes = [];
   for (const sub of cfg?.subscriptions || []) {
     if (!sub?.repo) continue;
-    const canonicalSubRepo = configuredLower.get(String(sub.repo).toLowerCase()) || '';
-    if (!canonicalSubRepo) continue;
+    const subSk = sub.scopeKey || resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || '';
+    const canonicalSk =
+      subSk && byScopeKey.has(subSk)
+        ? subSk
+        : (() => {
+            const m = byRepoLower.get(String(sub.repo).toLowerCase()) || [];
+            return m.length === 1 ? m[0].scopeKey : '';
+          })();
+    if (!canonicalSk) continue;
     const matchedDirect = sub.conversationId === convId;
     const matchedPool =
       sub.routeMode === 'pool' &&
       Array.isArray(sub.poolMembers) &&
       sub.poolMembers.some((m) => m?.conversationId === convId);
-    if ((matchedDirect || matchedPool) && !subRepos.includes(canonicalSubRepo)) {
-      subRepos.push(canonicalSubRepo);
+    if ((matchedDirect || matchedPool) && !subScopes.includes(canonicalSk)) {
+      subScopes.push(canonicalSk);
     }
   }
-  const wsSlug = normalizeRepoSlug(workspaceContext?.repo || '');
-  const canonicalWsRepo = wsSlug ? configuredLower.get(wsSlug.toLowerCase()) || '' : '';
-  if (subRepos.length > 0) {
-    if (canonicalWsRepo && subRepos.includes(canonicalWsRepo)) {
-      return canonicalWsRepo;
+  if (subScopes.length > 0) {
+    if (wsScopeKey && subScopes.includes(wsScopeKey)) return wsScopeKey;
+    if (wsLocal) {
+      const byPath = subScopes.find((sk) => String(byScopeKey.get(sk)?.localPath || '').trim() === wsLocal);
+      if (byPath) return byPath;
     }
-    return subRepos[0];
+    if (wsSlug) {
+      const bySlug = subScopes.find(
+        (sk) => String(byScopeKey.get(sk)?.repo || '').toLowerCase() === wsSlug.toLowerCase()
+      );
+      if (bySlug) return bySlug;
+    }
+    return subScopes[0];
   }
-
-  if (canonicalWsRepo) {
-    return canonicalWsRepo;
+  if (wsScopeKey && byScopeKey.has(wsScopeKey)) return wsScopeKey;
+  if (wsLocal) {
+    const pathMatches = repos.filter((r) => String(r?.localPath || '').trim() === wsLocal);
+    if (pathMatches.length === 1) {
+      return pathMatches[0].scopeKey || resolveScopeComponents(pathMatches[0])?.scopeKey || '';
+    }
+  }
+  if (wsSlug) {
+    const slugMatches = byRepoLower.get(wsSlug.toLowerCase()) || [];
+    if (slugMatches.length === 1) return slugMatches[0].scopeKey;
   }
   return '';
+}
+
+export function resolveConversationRepo(db, cfg, conversationId, { workspaceContext = null } = {}) {
+  const sk = resolveConversationScopeKey(db, cfg, conversationId, { workspaceContext });
+  if (!sk) return '';
+  const match = (cfg?.repos || []).find((r) => (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === sk);
+  return match?.repo || parseScopeKey(sk)?.repo || '';
 }
 
 function resolveProjectHostAdapter(hostAdapter = null, host = '', env = process.env) {
@@ -496,7 +538,7 @@ export async function opBindConversation(
     { configPath: targetConfigPath }
   );
   if (mode !== 'ephemeral' && convId && detectedProjectId) {
-    await persistRepoHostProjectId(res.subscription.repo, detectedProjectId, {
+    await persistRepoHostProjectId(res.subscription.scopeKey || res.subscription.repo, detectedProjectId, {
       configPath: targetConfigPath,
     });
   }
@@ -523,7 +565,7 @@ export async function opBindConversation(
       },
       nowMs
     );
-    setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs });
+    setConversationRepoBinding(db, convId, res.subscription, { nowMs });
 
     const candidatePaths = Array.from(
       new Set(
@@ -674,10 +716,15 @@ export async function opIdentifyWindow(
   let detectedProjectId = '';
   if (fs.existsSync(targetConfigPath)) {
     const currentCfg = loadConfig(targetConfigPath);
-    const targetRepo = resolveConversationRepo(db, currentCfg, convId, {
+    const targetScopeKey = resolveConversationScopeKey(db, currentCfg, convId, {
       workspaceContext: effectiveWs,
     });
-    if (targetRepo) {
+    const targetRepo = targetScopeKey
+      ? parseScopeKey(targetScopeKey)?.repo || ''
+      : resolveConversationRepo(db, currentCfg, convId, {
+          workspaceContext: effectiveWs,
+        });
+    if (targetScopeKey || targetRepo) {
       detectedProjectId =
         explicitProjectId ||
         (await resolveHostProjectId({
@@ -687,7 +734,7 @@ export async function opIdentifyWindow(
           env,
         }));
       if (detectedProjectId) {
-        await persistRepoHostProjectId(targetRepo, detectedProjectId, {
+        await persistRepoHostProjectId(targetScopeKey || targetRepo, detectedProjectId, {
           configPath: targetConfigPath,
         });
       }

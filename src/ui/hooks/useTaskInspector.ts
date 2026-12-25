@@ -7,9 +7,11 @@ import type {
   TaskEvent,
   TaskItem,
 } from '@/types';
+import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 
 export interface UseTaskInspectorParams {
   state: AppState | null;
+  activeScopeKey?: string;
   activeRepo: string;
   activeTasks: TaskItem[];
   activeSubs: SubscriptionConfig[];
@@ -27,6 +29,7 @@ export interface UseTaskInspectorParams {
 
 export function useTaskInspector({
   state,
+  activeScopeKey = '',
   activeRepo,
   activeTasks,
   activeSubs,
@@ -39,6 +42,7 @@ export function useTaskInspector({
   toast,
 }: UseTaskInspectorParams) {
   const [inspectedTaskKey, setInspectedTaskKey] = React.useState<{
+    scopeKey?: string;
     repo: string;
     number: number;
   } | null>(null);
@@ -63,29 +67,58 @@ export function useTaskInspector({
   const setErrorMsgRef = React.useRef(setErrorMsg);
   setErrorMsgRef.current = setErrorMsg;
 
+  const matchesInspectedScope = React.useCallback(
+    (entry: { scopeKey?: string; repo?: string } | null | undefined) => {
+      if (!entry || !inspectedTaskKey) return false;
+      if (entry.repo !== inspectedTaskKey.repo) return false;
+      const targetSk = inspectedTaskKey.scopeKey || activeScopeKey;
+      if (!targetSk) return true;
+      const entrySk = resolveEntryScopeKey(entry);
+      return !entrySk || entrySk === targetSk;
+    },
+    [inspectedTaskKey, activeScopeKey]
+  );
+
   const matchedActiveTask = React.useMemo(() => {
-    if (!inspectedTaskKey || inspectedTaskKey.repo !== activeRepo) return null;
+    if (
+      !inspectedTaskKey ||
+      inspectedTaskKey.repo !== activeRepo ||
+      (activeScopeKey && inspectedTaskKey.scopeKey && inspectedTaskKey.scopeKey !== activeScopeKey)
+    ) {
+      return null;
+    }
     return (
       activeTasks.find(
-        (t) => t.repo === inspectedTaskKey.repo && t.number === inspectedTaskKey.number
+        (t) => matchesInspectedScope(t) && t.number === inspectedTaskKey.number
       ) || null
     );
-  }, [inspectedTaskKey, activeRepo, activeTasks]);
+  }, [inspectedTaskKey, activeRepo, activeScopeKey, activeTasks, matchesInspectedScope]);
 
   const inspectedTask = React.useMemo(() => {
-    if (!inspectedTaskKey || inspectedTaskKey.repo !== activeRepo) return null;
+    if (
+      !inspectedTaskKey ||
+      inspectedTaskKey.repo !== activeRepo ||
+      (activeScopeKey && inspectedTaskKey.scopeKey && inspectedTaskKey.scopeKey !== activeScopeKey)
+    ) {
+      return null;
+    }
     return matchedActiveTask || fallbackTask;
-  }, [inspectedTaskKey, activeRepo, matchedActiveTask, fallbackTask]);
+  }, [inspectedTaskKey, activeRepo, activeScopeKey, matchedActiveTask, fallbackTask]);
 
   const effectiveIsPlaceholder = Boolean(inspectedTask && isTaskPlaceholder && !matchedActiveTask);
 
   const inspectedTaskThread = React.useMemo((): TaskChannelThreadItem | null => {
     if (!inspectedTask) return null;
+    const targetScope =
+      inspectedTaskKey?.scopeKey || resolveEntryScopeKey(inspectedTask) || activeScopeKey;
     const activeSubChannelMap = new Map(
       activeReadyChannelSubs.map((s) => [s.id, String(s.humanChannel?.channelId || '').trim()])
     );
     const matches = (state?.taskChannelThreads || []).filter(
-      (t) => t.repo === inspectedTask.repo && Number(t.number) === Number(inspectedTask.number)
+      (t) =>
+        t.repo === inspectedTask.repo &&
+        Number(t.number) === Number(inspectedTask.number) &&
+        (!targetScope || !t.scopeKey || t.scopeKey === targetScope)
     );
     const activeMatch = matches.find((t) => {
       const activeChannelId = activeSubChannelMap.get(t.subscription_id);
@@ -120,7 +153,8 @@ export function useTaskInspector({
       setTaskRefreshing(!nextIsPlaceholder);
       setTaskError('');
       setDispatchError('');
-      setInspectedTaskKey({ repo: task.repo, number: task.number });
+      const taskScope = resolveEntryScopeKey(task) || activeScopeKey;
+      setInspectedTaskKey({ scopeKey: taskScope, repo: task.repo, number: task.number });
       setFallbackTask(task);
       setDryRunResult(null);
 
@@ -129,8 +163,10 @@ export function useTaskInspector({
       setTriggerSlot('');
 
       try {
+        const taskScope = resolveEntryScopeKey(task) || activeScopeKey;
         const res = await callUiTool('ui_read_task', {
           repo: task.repo,
+          ...(taskScope ? { scopeKey: taskScope } : {}),
           number: task.number,
           refresh,
         });
@@ -159,10 +195,18 @@ export function useTaskInspector({
   );
 
   const openTaskByRepoAndNumber = React.useCallback(
-    (repoSlug: string, num: number) => {
-      const existing = (state?.tasks || []).find(
-        (t) => t.repo === repoSlug && Number(t.number) === Number(num)
-      );
+    (repoSlugOrScope: string, num: number) => {
+      const parsed = parseScopeKeyUi(repoSlugOrScope);
+      const repoSlug = parsed ? parsed.repo : repoSlugOrScope;
+      const targetScope = parsed ? parsed.scopeKey : activeScopeKey;
+      const existing =
+        activeTasks.find((t) => Number(t.number) === Number(num) && t.repo === repoSlug) ||
+        (state?.tasks || []).find(
+          (t) =>
+            t.repo === repoSlug &&
+            Number(t.number) === Number(num) &&
+            (!targetScope || !t.scopeKey || t.scopeKey === targetScope)
+        );
       const targetTask: TaskItem = existing || {
         repo: repoSlug,
         number: Number(num),
@@ -198,8 +242,10 @@ export function useTaskInspector({
       setErrorMsgRef.current('');
       setDispatchError('');
       try {
+        const targetScope = resolveEntryScopeKey(inspectedTask) || activeScopeKey;
         const res = await callUiTool('ui_trigger_dispatch', {
           repo: inspectedTask.repo,
+          ...(targetScope ? { scopeKey: targetScope } : {}),
           number: inspectedTask.number,
           subscriptionId: triggerSubId,
           slot: triggerSlot || undefined,
@@ -267,8 +313,10 @@ export function useTaskInspector({
       setErrorMsgRef.current('');
       setTaskError('');
       try {
+        const targetScope = resolveEntryScopeKey(inspectedTask) || activeScopeKey;
         const res = await callUiTool('ui_post_comment', {
           repo: inspectedTask.repo,
+          ...(targetScope ? { scopeKey: targetScope } : {}),
           number: inspectedTask.number,
           body,
         });

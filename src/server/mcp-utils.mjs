@@ -193,10 +193,14 @@ export async function resolveLocalPathForRepo(
   db,
   cfg,
   repoSlug,
-  { explicitLocalPath = '', extra = null, server = null } = {}
+  { scopeKey = '', explicitLocalPath = '', extra = null, server = null } = {}
 ) {
   const hostPaths = await collectCallWorkspacePaths({ extra, server });
-  return resolveLocalPathForRepoShared(db, cfg, repoSlug, { explicitLocalPath, hostPaths });
+  return resolveLocalPathForRepoShared(db, cfg, repoSlug, {
+    scopeKey,
+    explicitLocalPath,
+    hostPaths,
+  });
 }
 
 export function jsonToolResponse(payload, summaryText = '') {

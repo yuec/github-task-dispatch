@@ -666,7 +666,7 @@ test('Schema v7 -> v8 fails closed with ROLLBACK leaving config.json and v7 DB u
   }
 });
 
-test('Schema v8 crash guards, wal_checkpoint busy guard, and state.mjs SCOPE_KEY_UI_UPGRADE_REQUIRED hold', () => {
+test('Schema v8 crash guards, wal_checkpoint busy guard, and state.mjs multi-account scopeKey projection hold', () => {
   const dir = makeTmpDir('gtd-mig-guards-');
   try {
     // 1. WAL busy guard fails closed
@@ -715,7 +715,9 @@ test('Schema v8 crash guards, wal_checkpoint busy guard, and state.mjs SCOPE_KEY
       /lacks scopeKey/i
     );
 
-    // 4. state.mjs throws SCOPE_KEY_UI_UPGRADE_REQUIRED when >= 2 repos share slug
+    // 4. state.mjs projects multi-account scopes independently by scopeKey without SCOPE_KEY_UI_UPGRADE_REQUIRED
+    const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dir;
     const runtime = createStateRuntime({
       hostAdapter: {
         id: 'antigravity',
@@ -735,12 +737,22 @@ test('Schema v8 crash guards, wal_checkpoint busy guard, and state.mjs SCOPE_KEY
         { id: 'r1', scopeKey: 'github.com|ghacct:a|acme/app', repo: 'acme/app', enabled: true },
         { id: 'r2', scopeKey: 'github.com|ghacct:b|acme/app', repo: 'acme/app', enabled: true },
       ];
-      assert.throws(
-        () => runtime.buildUiState(memDb, multiAcctCfg, {}),
-        (err) => err?.code === 'SCOPE_KEY_UI_UPGRADE_REQUIRED'
-      );
+      const uiState = runtime.buildUiState(memDb, multiAcctCfg, {});
+      assert.deepEqual(uiState.configuredScopeKeys, [
+        'github.com|ghacct:a|acme/app',
+        'github.com|ghacct:b|acme/app',
+      ]);
+      assert.ok(uiState.syncStates['github.com|ghacct:a|acme/app']);
+      assert.ok(uiState.syncStates['github.com|ghacct:b|acme/app']);
+      assert.equal(uiState.syncStates['acme/app'], undefined);
+      assert.ok(Array.isArray(uiState.agentStates['github.com|ghacct:a|acme/app']));
+      assert.ok(Array.isArray(uiState.agentStates['github.com|ghacct:b|acme/app']));
+      assert.ok(uiState.syncSummary['github.com|ghacct:a|acme/app']);
+      assert.ok(uiState.syncSummary['github.com|ghacct:b|acme/app']);
     } finally {
       memDb.close();
+      if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+      else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

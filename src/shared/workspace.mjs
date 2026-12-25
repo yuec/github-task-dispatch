@@ -483,7 +483,12 @@ export async function importFactoryConfig(
   if (scopeKey && !parsedScopeArg) {
     throw new Error(`Invalid scopeKey: ${scopeKey}`);
   }
-  const parsedRepoAsScope = !parsedScopeArg && repo ? parseScopeKey(repo) : null;
+  const parsedRepoAsScope = repo ? parseScopeKey(repo) : null;
+  if (parsedScopeArg && parsedRepoAsScope && parsedRepoAsScope.scopeKey !== parsedScopeArg.scopeKey) {
+    throw new Error(
+      `Repo scopeKey "${parsedRepoAsScope.scopeKey}" conflicts with scopeKey "${parsedScopeArg.scopeKey}"`
+    );
+  }
   const explicitScope = parsedScopeArg || parsedRepoAsScope;
   const explicitScopeKey = explicitScope?.scopeKey || '';
   let factoryJson = null;

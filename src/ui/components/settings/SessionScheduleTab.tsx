@@ -41,6 +41,7 @@ import {
 export interface SessionScheduleTabProps {
   open: boolean;
   activeRepo?: string;
+  activeScopeKey?: string;
   globalConfig?: Partial<DispatcherConfig>;
   channelPollIntervalSec?: number;
   ephemeralSessionCleanup?: EphemeralSessionCleanupMode;
@@ -86,6 +87,7 @@ type FieldErrorMap = Partial<
 export function SessionScheduleTab({
   open,
   activeRepo = '',
+  activeScopeKey = '',
   globalConfig,
   channelPollIntervalSec,
   ephemeralSessionCleanup = 'archive',
@@ -278,34 +280,46 @@ export function SessionScheduleTab({
     }
   };
 
+  const cleanupScopeArgs = () =>
+    activeScopeKey ? { repo: activeRepo, scopeKey: activeScopeKey } : activeRepo ? { repo: activeRepo } : {};
+
+  const toCleanupSummary = (res: any, dryRun: boolean): CleanupActionSummary => ({
+    ok: res?.ok !== false,
+    dryRun,
+    skipped: Boolean(res?.skipped),
+    reason: String(res?.reason || ''),
+    mode: res?.mode === 'delete' ? 'delete' : 'archive',
+    repo: String(res?.repo ?? activeRepo ?? ''),
+    host: String(res?.host || ''),
+    capability: String(res?.capability || ''),
+    candidateCount: Number(res?.candidateCount || 0),
+    excludedCount: Number(res?.excludedCount || 0),
+    ...(dryRun
+      ? {
+          protectedCount: Number(res?.protectedCount || 0),
+          activeTaskCount: Number(res?.activeTaskCount || 0),
+          baselineProtectedCount: Number(res?.baselineProtectedCount || 0),
+          alreadyCleanedCount: Number(res?.alreadyCleanedCount || 0),
+        }
+      : {
+          processed: Number(res?.processed || 0),
+          cleanedCount: Number(res?.cleanedCount || 0),
+          notFoundCount: Number(res?.notFoundCount || 0),
+          busyCount: Number(res?.busyCount || 0),
+          unsupportedCount: Number(res?.unsupportedCount || 0),
+          errorCount: Number(res?.errorCount || 0),
+        }),
+  });
+
   const handlePreviewCleanup = async () => {
     if (isManualCleanupBlocked) return;
     setPreviewingCleanup(true);
     setErrorMsg('');
     setCleanupResult(null);
     try {
-      const res = await callUiTool('ui_cleanup_ephemeral_sessions', {
-        ...(activeRepo ? { repo: activeRepo } : {}),
-        mode: manualCleanupMode,
-        dryRun: true,
-      });
+      const res = await callUiTool('ui_cleanup_ephemeral_sessions', { ...cleanupScopeArgs(), mode: manualCleanupMode, dryRun: true });
       if (res?.state) onStateUpdated(res.state);
-      setPreviewResult({
-        ok: res?.ok !== false,
-        dryRun: true,
-        skipped: Boolean(res?.skipped),
-        reason: String(res?.reason || ''),
-        mode: res?.mode === 'delete' ? 'delete' : 'archive',
-        repo: String(res?.repo ?? activeRepo ?? ''),
-        host: String(res?.host || ''),
-        capability: String(res?.capability || ''),
-        candidateCount: Number(res?.candidateCount || 0),
-        excludedCount: Number(res?.excludedCount || 0),
-        protectedCount: Number(res?.protectedCount || 0),
-        activeTaskCount: Number(res?.activeTaskCount || 0),
-        baselineProtectedCount: Number(res?.baselineProtectedCount || 0),
-        alreadyCleanedCount: Number(res?.alreadyCleanedCount || 0),
-      });
+      setPreviewResult(toCleanupSummary(res, true));
     } catch (err: any) {
       const msg = err?.message || '预览可清理临时会话失败';
       setErrorMsg(msg);
@@ -320,30 +334,9 @@ export function SessionScheduleTab({
     setRunningCleanup(true);
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_cleanup_ephemeral_sessions', {
-        ...(activeRepo ? { repo: activeRepo } : {}),
-        mode: manualCleanupMode,
-        dryRun: false,
-      });
+      const res = await callUiTool('ui_cleanup_ephemeral_sessions', { ...cleanupScopeArgs(), mode: manualCleanupMode, dryRun: false });
       if (res?.state) onStateUpdated(res.state);
-      const summary: CleanupActionSummary = {
-        ok: res?.ok !== false,
-        dryRun: false,
-        skipped: Boolean(res?.skipped),
-        reason: String(res?.reason || ''),
-        mode: res?.mode === 'delete' ? 'delete' : 'archive',
-        repo: String(res?.repo ?? activeRepo ?? ''),
-        host: String(res?.host || ''),
-        capability: String(res?.capability || ''),
-        candidateCount: Number(res?.candidateCount || 0),
-        excludedCount: Number(res?.excludedCount || 0),
-        processed: Number(res?.processed || 0),
-        cleanedCount: Number(res?.cleanedCount || 0),
-        notFoundCount: Number(res?.notFoundCount || 0),
-        busyCount: Number(res?.busyCount || 0),
-        unsupportedCount: Number(res?.unsupportedCount || 0),
-        errorCount: Number(res?.errorCount || 0),
-      };
+      const summary = toCleanupSummary(res, false);
       setCleanupResult(summary);
       setPreviewResult(null);
       const verb = summary.mode === 'delete' ? '删除' : '归档';

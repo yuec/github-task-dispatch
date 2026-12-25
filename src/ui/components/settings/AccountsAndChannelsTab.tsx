@@ -164,6 +164,7 @@ export function AccountsAndChannelsTab({
     try {
       const res = await callUiTool('ui_save_repo', {
         repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         githubAccountId: nextAccountId,
       });
       if (res?.state) onStateUpdated(res.state);
@@ -192,7 +193,12 @@ export function AccountsAndChannelsTab({
         source: 'gh-cli',
         host: discovered.host || 'github.com',
         login: discovered.login,
-        ...(repoConfig ? { bindRepo: repoConfig.repo } : {}),
+        ...(repoConfig
+          ? {
+              bindRepo: repoConfig.repo,
+              ...(repoConfig.scopeKey ? { bindScopeKey: repoConfig.scopeKey } : {}),
+            }
+          : {}),
       });
       if (res?.state) onStateUpdated(res.state);
       setDiscoveredAccounts(null);
@@ -248,7 +254,12 @@ export function AccountsAndChannelsTab({
         host: patHost.trim() || 'github.com',
         ...(patLabel.trim() ? { label: patLabel.trim() } : {}),
         token: tokenValue,
-        ...(repoConfig ? { bindRepo: repoConfig.repo } : {}),
+        ...(repoConfig
+          ? {
+              bindRepo: repoConfig.repo,
+              ...(repoConfig.scopeKey ? { bindScopeKey: repoConfig.scopeKey } : {}),
+            }
+          : {}),
       });
       if (res?.state) onStateUpdated(res.state);
       setPatOpen(false);

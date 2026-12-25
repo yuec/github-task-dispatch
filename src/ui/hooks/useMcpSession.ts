@@ -8,7 +8,13 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import type { AppState } from '@/types';
-import { resolveActiveRepo, type ThisWindowInfo } from '@/lib/status';
+import {
+  parseScopeKeyUi,
+  resolveActiveRepoFromScope,
+  resolveActiveScopeKey,
+  resolveEntryScopeKey,
+} from '@/lib/scope';
+import type { ThisWindowInfo } from '@/lib/status';
 import { copyTextToClipboard, parseToolResponse } from '@/lib/utils';
 import type { ChannelHealthSyncPatch } from '@/components/ChannelMessagesView';
 
@@ -28,7 +34,7 @@ export interface UseMcpSessionParams {
 
 export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const [state, setState] = React.useState<AppState | null>(null);
-  const [activeRepo, setActiveRepo] = React.useState<string>('');
+  const [activeScopeKey, setActiveScopeKeyState] = React.useState<string>('');
   const [errorMsg, setErrorMsg] = React.useState<string>('');
   const [busyOps, setBusyOps] = React.useState<Array<{ id: number; label: string }>>([]);
   const [retryingConnect, setRetryingConnect] = React.useState<boolean>(false);
@@ -53,8 +59,58 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   const hostConnectedRef = React.useRef<boolean>(false);
   const stateRef = React.useRef<AppState | null>(null);
   stateRef.current = state;
+  const activeScopeKeyRef = React.useRef<string>('');
+  activeScopeKeyRef.current = activeScopeKey;
+  const activeRepo = React.useMemo(() => {
+    if (!activeScopeKey) return '';
+    if (!state) return parseScopeKeyUi(activeScopeKey)?.repo || activeScopeKey;
+    const matched = (state.config?.repos || []).find(
+      (r) => resolveEntryScopeKey(r) === activeScopeKey
+    );
+    if (matched?.repo) return matched.repo;
+    return resolveActiveRepoFromScope(state, activeScopeKey);
+  }, [activeScopeKey, state]);
   const activeRepoRef = React.useRef<string>('');
   activeRepoRef.current = activeRepo;
+
+  const setActiveScopeKey = React.useCallback((next: React.SetStateAction<string>) => {
+    setActiveScopeKeyState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      activeScopeKeyRef.current = resolved;
+      return resolved;
+    });
+  }, []);
+
+  const setActiveRepo = React.useCallback(
+    (next: React.SetStateAction<string>) => {
+      const curRepo = activeRepoRef.current;
+      const resolved = typeof next === 'function' ? next(curRepo) : next;
+      if (!resolved) {
+        activeRepoRef.current = '';
+        setActiveScopeKey('');
+        return;
+      }
+      const cfgRepos = stateRef.current?.config?.repos || [];
+      const exactScope = cfgRepos.find(
+        (r) => r.scopeKey === resolved || resolveEntryScopeKey(r) === resolved
+      );
+      if (exactScope) {
+        const sk = resolveEntryScopeKey(exactScope);
+        activeRepoRef.current = exactScope.repo;
+        setActiveScopeKey(sk);
+        return;
+      }
+      const bySlug = cfgRepos.find((r) => r.repo === resolved);
+      if (bySlug) {
+        activeRepoRef.current = bySlug.repo;
+        setActiveScopeKey(resolveEntryScopeKey(bySlug));
+        return;
+      }
+      activeRepoRef.current = resolved;
+      setActiveScopeKey(resolved);
+    },
+    [setActiveScopeKey]
+  );
   const paneNonceRef = React.useRef<string>(generatePaneNonce());
   const paneIdentifiedConvRef = React.useRef<{ convId: string; identifiedAt: number } | null>(null);
   paneIdentifiedConvRef.current = paneIdentifiedConv;
@@ -233,13 +289,18 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       stateRef.current = mergedNext;
       setState(mergedNext);
 
-      const resolvedRepo = resolveActiveRepo(
+      const resolvedScopeKey = resolveActiveScopeKey(
         mergedNext,
-        resetActiveRepo ? '' : activeRepoRef.current
+        resetActiveRepo ? '' : activeScopeKeyRef.current
       );
-      const effectiveRepo = resolvedRepo;
+      const matchedRepoEntry = (mergedNext.config?.repos || []).find(
+        (r) => resolveEntryScopeKey(r) === resolvedScopeKey
+      );
+      const effectiveRepo =
+        matchedRepoEntry?.repo || resolveActiveRepoFromScope(mergedNext, resolvedScopeKey);
+      activeScopeKeyRef.current = resolvedScopeKey;
+      setActiveScopeKeyState(resolvedScopeKey);
       activeRepoRef.current = effectiveRepo;
-      setActiveRepo(effectiveRepo);
 
       const focus = mergedNext.initialFocus;
       if (!focus || (!focus.view && !focus.subscriptionId)) {
@@ -442,10 +503,18 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
   const isNativeSidebar = state?.hostInfo?.capabilities?.uiSurface === 'native-sidebar';
 
-  const workspaceLocalPathForRepo = (targetRepo: string) => {
-    const cfg = repos.find((r) => r.repo === targetRepo);
+  const workspaceLocalPathForRepo = (targetScopeOrRepo: string) => {
+    const cfg = repos.find(
+      (r) => resolveEntryScopeKey(r) === targetScopeOrRepo || r.repo === targetScopeOrRepo
+    );
     if (cfg?.localPath) return cfg.localPath;
-    if (state?.workspaceContext?.repo === targetRepo) {
+    if (
+      state?.workspaceContext?.scopeKey &&
+      state.workspaceContext.scopeKey === targetScopeOrRepo
+    ) {
+      return state.workspaceContext.localPath || '';
+    }
+    if (state?.workspaceContext?.repo === targetScopeOrRepo) {
       return state.workspaceContext.localPath || '';
     }
     return '';
@@ -453,6 +522,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
   return {
     state,
+    activeScopeKey,
+    setActiveScopeKey,
+    activeScopeKeyRef,
     activeRepo,
     setActiveRepo,
     activeRepoRef,

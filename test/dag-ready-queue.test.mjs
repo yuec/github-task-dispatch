@@ -649,7 +649,7 @@ test('opStatus, opListTasks, opReadTask, ui_get_state, CLI config/repo, and Task
     assert.equal(uiTask86.blockedByOpen[0].number, 77);
     assert.equal(uiTask90.dependencyState, 'cycle');
 
-    const workerAgent = uiState.agentStates[repo].find((a) => a.role === 'worker');
+    const workerAgent = uiState.agentStates[scopeKey].find((a) => a.role === 'worker');
     assert.equal(workerAgent.pendingTasks.find((p) => p.number === 86)?.dependencyState, 'blocked');
     assert.equal(workerAgent.pendingTasks.find((p) => p.number === 90)?.dependencyState, 'cycle');
 
@@ -734,7 +734,7 @@ test('opStatus, opListTasks, opReadTask, ui_get_state, CLI config/repo, and Task
           repo,
           tasks: uiState.tasks,
           subscriptions: cfg.subscriptions,
-          agentStates: uiState.agentStates[repo],
+          agentStates: uiState.agentStates[scopeKey],
           onInspectTask: () => {},
           onSyncNow: () => {},
         })

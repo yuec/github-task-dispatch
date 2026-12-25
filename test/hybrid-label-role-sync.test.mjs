@@ -548,8 +548,9 @@ console.log('[]');
       name: 'ui_get_state',
       arguments: {},
     });
+    const mcpScopeKey = 'github.com|default|acme/mcp-hybrid';
     assert.equal(
-      initState.result?.structuredContent?.factoryConfigDrift?.['acme/mcp-hybrid']?.hasUpdate,
+      initState.result?.structuredContent?.factoryConfigDrift?.[mcpScopeKey]?.hasUpdate,
       true
     );
 
@@ -594,7 +595,7 @@ console.log('[]');
       },
     });
     assert.equal(
-      dismissRes.result?.structuredContent?.state?.factoryConfigDrift?.['acme/mcp-hybrid']?.hasUpdate,
+      dismissRes.result?.structuredContent?.state?.factoryConfigDrift?.[mcpScopeKey]?.hasUpdate,
       false
     );
 
@@ -610,7 +611,7 @@ console.log('[]');
     assert.equal(importPayload?.importResult?.customRoleCount, 1);
     assert.equal(importPayload?.labelSyncResult?.created?.includes('stage:triage-custom'), true);
     assert.equal(
-      importPayload?.state?.factoryConfigDrift?.['acme/mcp-hybrid']?.hasUpdate,
+      importPayload?.state?.factoryConfigDrift?.[mcpScopeKey]?.hasUpdate,
       false
     );
 

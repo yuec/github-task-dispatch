@@ -49,6 +49,7 @@ import {
   listActiveOccupancy,
   listDispatchLogs,
   listEphemeralDispatchSessions,
+  listLabelEpochScopeKeysForRepo,
   listLabelEpochSubscriptions,
   listLabelEpochsForItem,
   listPendingDeliveries,
@@ -285,6 +286,10 @@ export class DispatchDb {
 
   listLabelEpochSubscriptions(scopeKey, number) {
     return listLabelEpochSubscriptions(this.conn, scopeKey, number);
+  }
+
+  listLabelEpochScopeKeysForRepo(repo, number = null) {
+    return listLabelEpochScopeKeysForRepo(this.conn, repo, number);
   }
 
   // ---------- Worker Occupancy ----------

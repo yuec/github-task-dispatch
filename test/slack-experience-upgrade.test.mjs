@@ -1790,10 +1790,31 @@ test('R4 & R5.1: Slack UI splits into 2-step setup + immediate-apply manage view
     );
   }
 
-  // Dynamically load resolveActiveRepo from src/ui/lib/status.ts
-  const statusTs = fs.readFileSync(path.join(PROJECT_ROOT, 'src', 'ui', 'lib', 'status.ts'), 'utf8');
-  const transformed = esbuild.transformSync(statusTs, { loader: 'ts', format: 'esm' });
-  const modUrl = `data:text/javascript;base64,${Buffer.from(transformed.code, 'utf8').toString('base64')}`;
+  // Dynamically load resolveActiveRepo from src/ui/lib/status.ts (bundled so @/lib/scope resolves)
+  const uiRoot = path.join(PROJECT_ROOT, 'src', 'ui');
+  const bundled = await esbuild.build({
+    entryPoints: [path.join(uiRoot, 'lib', 'status.ts')],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'neutral',
+    plugins: [
+      {
+        name: 'ui-alias',
+        setup(build) {
+          build.onResolve({ filter: /^@\// }, (args) => {
+            const sub = args.path.slice(2);
+            const tsCandidate = path.join(uiRoot, `${sub}.ts`);
+            const tsxCandidate = path.join(uiRoot, `${sub}.tsx`);
+            return {
+              path: fs.existsSync(tsCandidate) ? tsCandidate : tsxCandidate,
+            };
+          });
+        },
+      },
+    ],
+  });
+  const modUrl = `data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text, 'utf8').toString('base64')}`;
   const { resolveActiveRepo } = await import(modUrl);
 
   const repos = [

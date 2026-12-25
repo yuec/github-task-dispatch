@@ -852,7 +852,9 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
       arguments: {},
     });
     const stateJson = JSON.parse(stateRes.result.content[0].text);
-    assert.equal(Boolean(stateJson.identityMismatches['acme/app']), true);
+    assert.equal(Boolean(stateJson.identityMismatches[boundRepoScope]), true);
+    assert.equal('acme/app' in stateJson.identityMismatches, false);
+    assert.equal('github.com|default|removed/other' in stateJson.identityMismatches, false);
     assert.equal('removed/other' in stateJson.identityMismatches, false);
     assert.equal(JSON.stringify(stateJson).includes(workerPat), false);
     assert.equal(JSON.stringify(stateJson).includes(ghCliToken), false);
