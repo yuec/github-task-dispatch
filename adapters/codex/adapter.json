@@ -18,6 +18,7 @@
     "src/server",
     "src/sidecar",
     "src/control",
+    "src/client",
     "skills",
     "adapters/codex"
   ],

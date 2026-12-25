@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { LATEST_SCHEMA_VERSION } from '../src/shared/db/migrations.mjs';
 
 const installer = fileURLToPath(new URL('../scripts/install-local.mjs', import.meta.url));
 const projectRoot = path.resolve(path.dirname(installer), '..');
@@ -67,7 +69,11 @@ function fixture(t) {
   const direct = path.join(home, 'direct.json');
   const bin = path.join(home, 'codex.cjs');
   for (const dir of [root, data, path.dirname(market)]) fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(data, 'dispatch.db'), 'keep');
+  const dbPath = path.join(data, 'dispatch.db');
+  const dbConn = new DatabaseSync(dbPath);
+  dbConn.exec(`CREATE TABLE IF NOT EXISTS sentinel (v TEXT); INSERT INTO sentinel VALUES ('keep'); PRAGMA user_version = ${LATEST_SCHEMA_VERSION};`);
+  dbConn.close();
+  const dbBytesBefore = fs.readFileSync(dbPath);
   fs.writeFileSync(path.join(root, 'README.md'), 'previous');
   fs.writeFileSync(path.join(home, 'npm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   fs.writeFileSync(bin, stub, { mode: 0o755 });
@@ -86,11 +92,11 @@ function fixture(t) {
   const run = (...args) => execFileSync(process.execPath, [installer, '--host', 'codex', ...args], {
     cwd: home, env, encoding: 'utf8', stdio: 'pipe',
   });
-  return { run, env, legacy, market, root, cache, data, direct };
+  return { run, env, legacy, market, root, cache, data, direct, dbBytesBefore };
 }
 
 test('native Codex installation migrates once, refreshes five skills and preserves other plugins on uninstall', t => {
-  const { run, market, cache, data, direct, root } = fixture(t);
+  const { run, market, cache, data, direct, root, dbBytesBefore } = fixture(t);
   const other = { name: 'another', source: { source: 'local', path: './another' } };
   const old = { name: 'personal', interface: { displayName: 'Mine' }, plugins: [other] };
   write(market, old);
@@ -138,7 +144,7 @@ test('native Codex installation migrates once, refreshes five skills and preserv
   run('--uninstall');
   assert.deepEqual(read(market), old);
   assert.equal(fs.existsSync(root) || fs.existsSync(cache), false);
-  assert.equal(fs.readFileSync(path.join(data, 'dispatch.db'), 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(path.join(data, 'dispatch.db')).equals(dbBytesBefore), true);
 });
 
 test('native Codex installation rolls back the standalone server and source on failed activation', t => {

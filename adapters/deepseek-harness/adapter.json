@@ -17,6 +17,7 @@
     "src/server",
     "src/sidecar",
     "src/control",
+    "src/client",
     "dsh",
     "skills",
     "adapters/deepseek-harness"

@@ -8,6 +8,7 @@ import {
   stopManagedSidecar,
 } from '../src/shared/hosts/sidecar-launcher.mjs';
 import { getHostAdapter } from '../src/shared/hosts/index.mjs';
+import { preflightSingleHostInstall, runAllInstallPreflights } from './install-preflight.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -583,6 +584,8 @@ async function runInstalledMode({ uninstall }) {
     );
   }
 
+  runAllInstallPreflights(matched);
+
   const synced = [];
   for (const entry of matched) {
     const installRes = await installSingleHost({ ...entry, homeDir });
@@ -651,6 +654,7 @@ async function main() {
   }
 
   assertBuiltAppHtml(SRC_ROOT, 'source');
+  preflightSingleHostInstall({ hostId, dataDir, targetRoot });
   await installSingleHost({ hostId, manifest, targetRoot, dataDir, homeDir });
 }
 

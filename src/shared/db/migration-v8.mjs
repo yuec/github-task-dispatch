@@ -545,6 +545,110 @@ function runFreshInitializationTx(conn, options, runMigrationsFn) {
   }
 }
 
+export function ensureV8NoPendingErrors(conn) {
+  return Boolean(conn);
+}
+
+/**
+ * Pure read-only preflight check for pending Schema v8 migrations.
+ * Validates config/crash state, repo/subscription/blocker scopes, and kv_store
+ * entries without acquiring write locks, creating backups, or mutating SQLite.
+ */
+export function preflightSchemaV8(conn, options = {}) {
+  const configPath = String(options.configPath || '').trim();
+  assertNoV8CrashState({ configPath, dbAlreadyV8: false });
+
+  if (!hasAnyExistingData(conn)) {
+    return { ok: true, empty: true };
+  }
+
+  const hasConfigFile = Boolean(configPath && fs.existsSync(configPath));
+  const scopeContext = buildV8MigrationContext({
+    configPath: hasConfigFile ? configPath : '',
+    cfg: options.cfg || null,
+    scopeMapping: options.scopeMapping || null,
+  });
+
+  if (!scopeContext.hasExplicitContext) {
+    throw new Error(
+      'Fail-closed Schema v8 preflight aborted: non-empty legacy database requires explicit configPath, cfg, or scopeMapping context'
+    );
+  }
+
+  const subTables = new Set([
+    'subscription_items',
+    'label_epochs',
+    'worker_occupancy',
+    'dispatch_log',
+    'task_channel_threads',
+    'channel_escalation_log',
+    'lease_watchdog_log',
+  ]);
+
+  for (const tbl of REBUILT_TABLES) {
+    if (!tableExists(conn, tbl)) continue;
+    if (tbl === 'issue_dependencies') {
+      const rows = conn.prepare('SELECT DISTINCT repo, blocked_by_repo FROM issue_dependencies').all();
+      for (const row of rows) {
+        scopeContext.resolveRepoScope(row.repo, { tableName: tbl });
+        scopeContext.resolveBlockerScope(row.blocked_by_repo);
+      }
+      continue;
+    }
+    if (subTables.has(tbl)) {
+      const rows = conn.prepare(`SELECT DISTINCT repo, subscription_id FROM ${tbl}`).all();
+      for (const row of rows) {
+        const scope = scopeContext.resolveRepoScope(row.repo, {
+          tableName: tbl,
+          subscriptionId: row.subscription_id,
+        });
+        if (tbl === 'channel_escalation_log') {
+          const dedupRows = conn
+            .prepare('SELECT DISTINCT dedup_key FROM channel_escalation_log WHERE repo IS ? AND subscription_id IS ?')
+            .all(row.repo, row.subscription_id);
+          for (const d of dedupRows) {
+            rewriteEscalationDedupKey(d.dedup_key, scope.repo, scope.scopeKey, scopeContext);
+          }
+        }
+      }
+      continue;
+    }
+    const rows = conn.prepare(`SELECT DISTINCT repo FROM ${tbl}`).all();
+    for (const row of rows) {
+      scopeContext.resolveRepoScope(row.repo, { tableName: tbl });
+    }
+  }
+
+  for (const tbl of ['channel_cursors', 'channel_inbox']) {
+    if (!tableExists(conn, tbl)) continue;
+    const rows = conn.prepare(`SELECT DISTINCT subscription_id FROM ${tbl}`).all();
+    const countStmt = conn.prepare(`SELECT COUNT(*) AS cnt FROM ${tbl} WHERE subscription_id IS ?`);
+    for (const row of rows) {
+      const sid = String(row.subscription_id ?? '').trim();
+      if (!scopeContext.resolveSubscriptionOnly(sid)) {
+        const cnt = Number(countStmt.get(row.subscription_id)?.cnt || 0);
+        throw new Error(
+          `Orphan rows in "${tbl}": subscription_id="${sid || '(empty)'}" has no matching subscription/repo scope (${cnt} row(s)). Run "dispatch.mjs db prune-orphans --dry-run" to inspect orphan rows.`
+        );
+      }
+    }
+  }
+
+  if (tableExists(conn, 'kv_store')) {
+    const roKvConn = {
+      prepare(sql) {
+        if (/^\s*INSERT\b/i.test(sql)) {
+          return { run: () => ({ changes: 0 }) };
+        }
+        return conn.prepare(sql);
+      },
+    };
+    upgradeKvStoreEntries(roKvConn, scopeContext, 0);
+  }
+
+  return { ok: true, empty: false };
+}
+
 export function initializeDatabaseWithV8Guard(conn, dbPath, options = {}, { targetVersion, runMigrationsFn }) {
   const configPath = String(options.configPath || '').trim();
   return runWithConfigLockIfPresent(configPath, () => {

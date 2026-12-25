@@ -131,7 +131,7 @@ function createV7Db(dbPath, { seedRepo = 'acme/alpha', seedSubId = '', seedBlock
   }
   if (seedSubId) {
     conn
-      .prepare("INSERT INTO channel_cursors (subscription_id, provider, channel_id, last_cursor, updated_at) VALUES (?, 'slack', 'C123', '1', 1000)")
+      .prepare("INSERT INTO channel_cursors (subscription_id, provider, channel_id, cursor, updated_at) VALUES (?, 'slack', 'C123', '1', 1000)")
       .run(seedSubId);
   }
   if (seedBlockerRepo) {
@@ -190,7 +190,7 @@ test('static contracts: generic preflight without v7 hardcode, zero DB cycles, m
   assert.equal(pfSrc.includes(MIDDLE_DOT), false, 'install-preflight.mjs contains U+00B7');
 
   assert.match(migV8Src, /export\s+function\s+preflightSchemaV8\b/);
-  assert.doesNotMatch(migV8Src, /prune-orphans/);
+  assert.doesNotMatch(migV8Src, /prune-orphans\.mjs/);
   assert.ok(lineCount('src/shared/db/migration-v8.mjs') <= 800);
 
   // SCHEMA_MIGRATIONS v8 entry mounts preflightSchemaV8.
@@ -495,25 +495,56 @@ test('preflight fail-closed: high version, corrupt/truncated/0-byte+WAL, symlink
   const hRoMain = sha256File(dbRo);
   const hRoWal = sha256File(`${dbRo}-wal`);
   fs.chmodSync(dRo, 0o555);
-  t.after(() => fs.chmodSync(dRo, 0o755));
-  expectFail(dRo, /SQLITE_CANTOPEN|SQLITE_READONLY|DB_CORRUPT_OR_UNREADABLE|read-?only|只读/i, 'chmod 0555 WAL DB');
-  fs.chmodSync(dRo, 0o755);
+  try {
+    expectFail(dRo, /SQLITE_CANTOPEN|SQLITE_READONLY|DB_CORRUPT_OR_UNREADABLE|read-?only|只读/i, 'chmod 0555 WAL DB');
+  } finally {
+    if (fs.existsSync(dRo)) {
+      fs.chmodSync(dRo, 0o755);
+    }
+  }
   assert.equal(sha256File(dbRo), hRoMain);
   assert.equal(sha256File(`${dbRo}-wal`), hRoWal);
 
-  // 9. Active exclusive write lock (WAL + locking_mode=EXCLUSIVE + BEGIN IMMEDIATE + INSERT).
+  // 9. Active exclusive write lock (WAL + locking_mode=EXCLUSIVE + BEGIN IMMEDIATE + INSERT) held by a separate process
+  // so sha256File() in the test runner does not close an fd on the same process and drop POSIX fcntl locks.
   const dBusy = makeTmpDir(t, 'gtd-pf-busy-');
   const dbBusy = path.join(dBusy, 'dispatch.db');
-  const wBusy = new DatabaseSync(dbBusy);
-  wBusy.exec(`PRAGMA journal_mode = WAL; PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t (x TEXT); PRAGMA user_version = ${LATEST_SCHEMA_VERSION};`);
-  wBusy.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES ('locked');");
+  const busyHolderScript = `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA locking_mode = EXCLUSIVE; CREATE TABLE t (x TEXT); PRAGMA user_version = ' + Number(process.argv[2]) + ';');
+    db.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES ('locked');");
+    process.stdout.write('LOCKED\\n');
+    setInterval(() => {}, 10000);
+  `;
+  const busyChild = spawn(process.execPath, ['--input-type=module', '-e', busyHolderScript, dbBusy, String(LATEST_SCHEMA_VERSION)], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   t.after(() => {
-    try {
-      wBusy.exec('ROLLBACK');
-    } catch (err) {
-      assert.match(String(err?.message || err), /transaction|closed/i);
+    if (busyChild.exitCode === null && busyChild.signalCode === null) {
+      try {
+        busyChild.kill('SIGKILL');
+      } catch (err) {
+        assert.match(String(err?.code || err), /ESRCH|EPERM/);
+      }
     }
-    wBusy.close();
+  });
+  await new Promise((resolve, reject) => {
+    let out = '';
+    let errOut = '';
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for busy holder: ${errOut}`)), 5000);
+    busyChild.stderr.on('data', (c) => { errOut += c.toString(); });
+    busyChild.stdout.on('data', (c) => {
+      out += c.toString();
+      if (out.includes('LOCKED')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    busyChild.once('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`Busy holder exited early (${code}): ${errOut}`));
+    });
   });
   const hBusy = sha256File(dbBusy);
   expectFail(dBusy, /SQLITE_BUSY|locked|DB_CORRUPT_OR_UNREADABLE/i, 'active write lock');

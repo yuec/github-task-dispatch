@@ -689,10 +689,20 @@ test('control-client fail-closed offline transitions: stop, pubKeyFp mismatch, c
   }
 
   // 2. pubKeyFp mismatch -> immediately control_offline, never trusts rogue cert.
+  const rogueDbDir = makeTmpDir(t, 'gtd-ctrl-rogue-db-');
+  const rogueDb = new DispatchDb(path.join(rogueDbDir, 'dispatch.db'));
+  t.after(() => {
+    try {
+      rogueDb.close();
+    } catch (err) {
+      assert.match(String(err?.message || err), /not open|closed/i);
+    }
+  });
+  rogueDb.initOrGetClusterState({ clusterId: 'cluster-rogue-01', centerNodeId: rogue.nodeId, nowMs: Date.now() });
   const rogueSrv = await mods.serverMod.createControlServer({
-    db,
+    db: rogueDb,
     identity: rogue,
-    clusterId: 'cluster-client-01',
+    clusterId: 'cluster-rogue-01',
     host: '127.0.0.1',
     port: 0,
   });
