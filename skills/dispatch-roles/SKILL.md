@@ -33,3 +33,14 @@ Use `window_handshake` (cross-host MCP tool) for interactive `gtd: handshake` (`
 - **Deployment Modes**: Mode A (single controller host) | Mode B (central Control+Judge + per-developer local sharded Workers) | Mode C (fully sharded per-developer hosts).
 - **Dual-Layer Slack Topology**: Keep shared `#ctrl-<repo>` (Thread-per-Task) for team coordination and use personal DM / `#ctrl-<repo>-<user>` via `humanChannel` when individual notification isolation is needed.
 - **Stage 2 Escalation Triggers**: Upgrade beyond local Sidecars when reaching 5+ high-frequency contenders, controller offline stalls, or strict Slack-side approval RBAC requirements.
+
+## Control Plane Identity, Pairing & Standalone Daemon
+
+- `control init` (`$GTD control init [--data-dir <dir>]`) - Idempotently initialize the node's Ed25519 identity, `cluster_state`, and self-signed TLS certificate (`{ nodeId, pubKeyFp, clusterId, controlEpoch }`).
+- `control daemon start` (`$GTD control daemon start [--data-dir <dir>] [--host <ip>] [--port <port>]`) - Start the standalone Control Daemon acquiring `sidecar.lock` (`mode: "standalone-control"`), failing closed with `CONTROL_ALREADY_RUNNING` if a host-managed Sidecar is already active.
+- `control daemon status` (`$GTD control daemon status [--data-dir <dir>]`) - Inspect live lock and `kv_store['control_runtime']` status (`running`, `mode`, `pid`, `url`, `pubKeyFp`).
+- `control daemon stop` (`$GTD control daemon stop [--data-dir <dir>]`) - Gracefully stop the standalone Control Daemon and clear `control_runtime` and `sidecar.lock`.
+- `control pair create` (`$GTD control pair create [--data-dir <dir>] [--ttl-ms <ms>] [--max-attempts <n>] [--url <https://...>]`) - Issue a single-use 5-minute pairing voucher auto-discovering the active `url` from `control_runtime`.
+- `control pair accept` (`$GTD control pair accept [--data-dir <dir>] --url <https://...> --voucher-id <id> --token <tok> --pub-key-fp <hex> [--display-name <name>]`) - Redeem a pairing voucher from an isolated Thin Client using TLS public-key fingerprint pinning (`pinnedHttpsRequest`).
+- `control peers list` (`$GTD control peers list [--data-dir <dir>] [--include-revoked]`) - List paired Control Plane peers stored in `trusted_peers`.
+- `control peers revoke` (`$GTD control peers revoke [--data-dir <dir>] --node-id <nodeId>`) - Atomically revoke a peer and increment `saltEpoch` + rotate `clusterSalt`.
