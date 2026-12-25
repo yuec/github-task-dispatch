@@ -33,14 +33,13 @@ export function parseHeartbeatActivePanes(rawPanes) {
     if (!parsedScope) return { error: { code: 'INVALID_SCOPE_KEY', message: 'Invalid scopeKey in activePanes' } };
     const paneId = typeof item.paneId === 'string' ? item.paneId.trim() : '';
     if (!paneId) return { error: { code: 'INVALID_HEARTBEAT', message: 'paneId is required in activePanes' } };
-    const rawTtl = item.ttlMs !== undefined ? Number(item.ttlMs) : undefined;
-    if (rawTtl !== undefined && (!Number.isFinite(rawTtl) || rawTtl <= 0)) {
-      return { error: { code: 'INVALID_HEARTBEAT', message: 'Invalid ttlMs in activePanes' } };
+    let ttlMs;
+    if (item.ttlMs !== undefined) {
+      if (typeof item.ttlMs !== 'number' || !Number.isFinite(item.ttlMs) || item.ttlMs <= 0) {
+        return { error: { code: 'INVALID_HEARTBEAT', message: 'Invalid ttlMs in activePanes' } };
+      }
+      ttlMs = Math.max(1000, Math.min(MAX_HOST_RUNTIME_TTL_MS, Math.floor(item.ttlMs)));
     }
-    const ttlMs =
-      rawTtl !== undefined
-        ? Math.max(1000, Math.min(MAX_HOST_RUNTIME_TTL_MS, Math.floor(rawTtl)))
-        : undefined;
     panes.push({
       scopeKey: parsedScope.scopeKey,
       paneId,

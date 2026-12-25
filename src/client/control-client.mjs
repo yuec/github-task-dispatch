@@ -468,19 +468,20 @@ export function createControlClient({
       eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, conversationId,
       hostId: adapter.id, status, success: status !== 'failed', detail,
     });
+    let res;
     try {
       const invokeArgs = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn };
-      const res = dispatch.routeMode === 'ephemeral'
+      res = dispatch.routeMode === 'ephemeral'
         ? await adapter.createSession(invokeArgs)
         : await adapter.sendMessage({ conversationId, ...invokeArgs });
-      const nextStatus = ['queued', 'started', 'unconfirmed', 'failed'].includes(res?.status) ? res.status : 'sent';
-      return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
     } catch (err) {
       await ack('failed', String(err?.message || err)).catch((ackErr) => {
         if (err && typeof err === 'object') err.ackError = ackErr?.message || String(ackErr);
       });
       throw err;
     }
+    const nextStatus = ['queued', 'started', 'unconfirmed', 'failed'].includes(res?.status) ? res.status : 'sent';
+    return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
   }
 
   async function pullState(targetUrl) {

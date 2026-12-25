@@ -178,11 +178,13 @@ test('POST /v1/clients/heartbeat persists activePanes and rejects >50 entries, i
   assert.equal(panes[0].conversation_id, CONV_A);
   assert.equal(panes[0].ttl_ms, 300_000);
 
-  const badTtlRes = await signedPost(peerA, '/v1/clients/heartbeat', {
-    hostId: 'antigravity', capabilities: validCaps, runtimeAvailable: true,
-    activePanes: [{ scopeKey: SCOPE_A, paneId: 'p-bad', conversationId: CONV_A, ttlMs: 0 }],
-  });
-  assert.equal(badTtlRes.status, 400);
+  for (const badTtl of [0, true]) {
+    const badTtlRes = await signedPost(peerA, '/v1/clients/heartbeat', {
+      hostId: 'antigravity', capabilities: validCaps, runtimeAvailable: true,
+      activePanes: [{ scopeKey: SCOPE_A, paneId: 'p-bad', conversationId: CONV_A, ttlMs: badTtl }],
+    });
+    assert.equal(badTtlRes.status, 400);
+  }
 
   const tooMany = Array.from({ length: 51 }, (_, i) => ({
     scopeKey: SCOPE_A,
@@ -738,16 +740,9 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
   };
 
   const client = createControlClient({
-    identity: peerA,
-    centerNodeId: center.nodeId,
-    expectedPubKeyFp: server.pubKeyFp,
-    controlClient: { manualUrl: server.url, discoveryMode: 'disabled' },
-    hostAdapter: customAdapter,
-    scopeKey: SCOPE_A,
-    eventMode: 'poll',
-    pollTimeoutMs: 50,
-    heartbeatIntervalMs: 60_000,
-    requestTimeoutMs: 2000,
+    identity: peerA, centerNodeId: center.nodeId, expectedPubKeyFp: server.pubKeyFp,
+    controlClient: { manualUrl: server.url, discoveryMode: 'disabled' }, hostAdapter: customAdapter,
+    scopeKey: SCOPE_A, eventMode: 'poll', pollTimeoutMs: 50, heartbeatIntervalMs: 60_000, requestTimeoutMs: 2000,
   });
   t.after(() => client.stop());
   await client.start();
@@ -756,7 +751,6 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
   assert.equal(ackOk?.ok, true);
   assert.equal(sentCalls.length, 1);
   assert.equal(db.getDispatchByEventKey('evt:cli-bg-ok').status, 'sent');
-  // active-pane must remain unclaimed for sidebar UI
   assert.equal(db.getDispatchByEventKey('evt:cli-only-ap').status, 'pending_pane');
 
   seedPendingDispatch(db, {
@@ -774,13 +768,21 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
     routeMode: 'per-role', number: 64, preOccupy: true,
   });
   nextMode = 'throw';
-  await assert.rejects(
-    () => client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }),
-    /adapter exploded/
-  );
+  await assert.rejects(() => client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }), /adapter exploded/);
   assert.equal(db.getDispatchByEventKey('evt:cli-throw').status, 'failed');
   assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 64 }).length, 0);
 
-  const noMore = await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A });
-  assert.equal(noMore, null);
+  // Transient ack failure after sendMessage returns 'sent' must NOT send ack('failed') or release occupancy.
+  seedPendingDispatch(db, {
+    eventKey: 'evt:cli-ack-transient', targetNodeId: peerA.nodeId, targetHostId: 'antigravity',
+    routeMode: 'per-role', number: 65, preOccupy: true,
+  });
+  db.conn.exec(`CREATE TRIGGER fail_sent_ack_once BEFORE UPDATE ON dispatch_log WHEN NEW.event_key = 'evt:cli-ack-transient' AND NEW.status = 'sent' BEGIN SELECT RAISE(ABORT, 'simulated_transient_ack_db_error'); END;`);
+  nextMode = 'sent';
+  await assert.rejects(() => client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }), /500|ACK_FAILED|simulated_transient_ack_db_error/);
+  assert.equal(sentCalls.length, 4);
+  assert.equal(db.getDispatchByEventKey('evt:cli-ack-transient').status, 'pane_claimed');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 65 }).length, 1);
+
+  assert.equal(await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }), null);
 });
