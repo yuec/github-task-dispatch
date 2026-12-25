@@ -788,6 +788,7 @@ test('MCP server keeps strictly 5 tools (<=30 chars) and handles ui_init_factory
   // Seed DB with one cached issue
   const db = new DispatchDb(env.dbPath);
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/board',
     repo: 'acme/board',
     number: 101,
     kind: 'issue',
@@ -902,6 +903,7 @@ test('MCP server keeps strictly 5 tools (<=30 chars) and handles ui_init_factory
     const db2 = new DispatchDb(env.dbPath);
     for (let i = 1; i <= 5; i += 1) {
       db2.upsertRepoItem({
+        scopeKey: 'github.com|default|acme/custom',
         repo: 'acme/custom',
         number: i,
         kind: 'issue',
@@ -916,6 +918,7 @@ test('MCP server keeps strictly 5 tools (<=30 chars) and handles ui_init_factory
       });
     }
     db2.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/custom',
       repo: 'acme/custom',
       number: 202,
       kind: 'issue',

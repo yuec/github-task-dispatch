@@ -54,6 +54,15 @@ import {
   normalizeRepoSlug,
 } from './config.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
+import { resolveScopeComponents } from './scope-key.mjs';
+
+function resolveOrchScope(itemOrConfig, fallbackRepo = null) {
+  return (
+    (itemOrConfig?.scope_key || itemOrConfig?.scopeKey ? resolveScopeComponents(itemOrConfig) : null) ||
+    resolveScopeComponents(fallbackRepo) ||
+    resolveScopeComponents(itemOrConfig)
+  );
+}
 import { persistRepoHostProjectId } from './operations/session.mjs';
 import {
   cleanupFinishedEphemeralSessions,
@@ -117,10 +126,11 @@ function resolveLeaseMaxRetries(cfg, repoConfig, explicitMaxRetries) {
   return DEFAULT_LEASE_MAX_RETRIES;
 }
 
-function buildWatchdogDedupKey({ repo, number, subscriptionId, unit, nonce }) {
+function buildWatchdogDedupKey({ scopeKey = '', repo = '', number, subscriptionId, unit, nonce }) {
   const cleanUnit = String(unit || 'unknown').trim() || 'unknown';
   const cleanNonce = String(nonce || 'no-nonce').trim() || 'no-nonce';
-  return `watchdog:${repo}#${number}:${subscriptionId}:${cleanUnit}:${cleanNonce}`;
+  const keyScope = scopeKey || resolveOrchScope({ repo })?.scopeKey || repo;
+  return `watchdog:${keyScope}#${number}:${subscriptionId}:${cleanUnit}:${cleanNonce}`;
 }
 
 function resolveLeaseNonce(lease) {
@@ -158,8 +168,8 @@ function subscriptionMatchesLease(sub, lease, matchingSubsForItem = []) {
   return matchingSubsForItem.length === 1;
 }
 
-function findDispatchedEphemeralLog(db, subscriptionId, repo, number, slot, leaseUnit = '') {
-  const logs = db.listDispatchLogs({ subscriptionId, repo, number, limit: 40 });
+function findDispatchedEphemeralLog(db, subscriptionId, scopeKey, number, slot, leaseUnit = '') {
+  const logs = db.listDispatchLogs({ subscriptionId, scopeKey, number, limit: 40 });
   const targetSlot = String(slot || 'default').trim() || 'default';
   const matching = logs.filter(
     (l) =>
@@ -276,8 +286,10 @@ function detectStalledActiveLeasesForItem(
     if (!lease) continue;
     const unit = String(lease.unit || sub.unit || '').trim() || sub.unit;
     const nonce = resolveLeaseNonce(lease);
+    const itemScope = resolveOrchScope(item, sub);
     const dedupKey = buildWatchdogDedupKey({
-      repo: item.repo,
+      scopeKey: itemScope.scopeKey,
+      repo: itemScope.repo,
       number: item.number,
       subscriptionId: sub.id,
       unit,
@@ -288,7 +300,7 @@ function detectStalledActiveLeasesForItem(
     const dispatchLog = findDispatchedEphemeralLog(
       db,
       sub.id,
-      item.repo,
+      itemScope.scopeKey,
       item.number,
       slot,
       lease.unit || ''
@@ -371,10 +383,13 @@ async function handleWatchdogRecovery(
     watchdogEscalations,
   }
 ) {
-  const repo = item.repo;
+  const itemScope = resolveOrchScope(item, sub);
+  const repo = itemScope.repo;
+  const scopeKey = itemScope.scopeKey;
   const unit = String(lease?.unit || sub.unit || '').trim() || sub.unit;
   const nonce = resolveLeaseNonce(lease);
   const dedupKey = buildWatchdogDedupKey({
+    scopeKey,
     repo,
     number: item.number,
     subscriptionId: sub.id,
@@ -386,7 +401,7 @@ async function handleWatchdogRecovery(
   }
 
   const priorRetries = db.countActiveLeaseWatchdogRetries({
-    repo,
+    scopeKey,
     number: item.number,
     subscriptionId: sub.id,
     slot,
@@ -396,7 +411,7 @@ async function handleWatchdogRecovery(
     if (cfg.dispatchEnabled !== true) {
       db.upsertSubscriptionItem(
         sub.id,
-        repo,
+        itemScope,
         item.number,
         {
           pending_dispatch: 1,
@@ -410,14 +425,14 @@ async function handleWatchdogRecovery(
     const attempt = priorRetries + 1;
     db.releaseOccupancy({
       subscriptionId: sub.id,
-      repo,
+      scopeKey,
       number: item.number,
       slot,
     });
 
-    const prevEpochRow = db.getLabelEpoch(sub.id, repo, item.number, 'stage_rule');
+    const prevEpochRow = db.getLabelEpoch(sub.id, itemScope, item.number, 'stage_rule');
     const nextEpoch = Math.max(1, Number(prevEpochRow?.epoch || 0)) + 1;
-    const baseEventKey = `rule:${sub.id}:${repo}#${item.number}:e${nextEpoch}`;
+    const baseEventKey = `rule:${sub.id}:${scopeKey}#${item.number}:e${nextEpoch}`;
     const isBestOf2 = Boolean(
       sub.rules?.bestOf2Enabled && signals?.isBestOf2 && !signals?.hasWinner
     );
@@ -555,12 +570,15 @@ async function handleWatchdogRecovery(
             created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
             created_at_ms: nowMs,
           };
-          db.upsertRepoEvents(repo, item.number, [releaseEvent]);
-          const refreshedEvents = db.listRepoEvents(repo, item.number);
+          db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
+          const refreshedEvents = db.listRepoEvents(itemScope, item.number);
           const refreshedSignals = extractItemSignals(item, refreshedEvents, nowMs);
           db.upsertRepoItem(
             {
               ...item,
+              scopeKey,
+              gitHost: itemScope.gitHost,
+              accountId: itemScope.accountId,
               active_leases: refreshedSignals.activeLeases,
               has_human_override: refreshedSignals.hasHumanOverride,
             },
@@ -571,7 +589,7 @@ async function handleWatchdogRecovery(
 
       db.setLabelEpoch(
         sub.id,
-        repo,
+        itemScope,
         item.number,
         'stage_rule',
         { isActive: true, epoch: nextEpoch },
@@ -580,6 +598,9 @@ async function handleWatchdogRecovery(
       db.recordLeaseWatchdog(
         {
           dedupKey,
+          scopeKey,
+          gitHost: itemScope.gitHost,
+          accountId: itemScope.accountId,
           repo,
           number: item.number,
           subscriptionId: sub.id,
@@ -598,6 +619,7 @@ async function handleWatchdogRecovery(
 
     const entry = {
       subscriptionId: sub.id,
+      scopeKey,
       repo,
       number: item.number,
       watchdogReason: reason,
@@ -613,7 +635,7 @@ async function handleWatchdogRecovery(
 
   // Exceeded maxRetries -> circuit breaker: terminal dispatch_log + single escalation alert
   const alreadyEscalated = db.hasActiveLeaseWatchdogEscalation({
-    repo,
+    scopeKey,
     number: item.number,
     subscriptionId: sub.id,
     slot,
@@ -641,6 +663,9 @@ async function handleWatchdogRecovery(
   db.recordLeaseWatchdog(
     {
       dedupKey,
+      scopeKey,
+      gitHost: itemScope.gitHost,
+      accountId: itemScope.accountId,
       repo,
       number: item.number,
       subscriptionId: sub.id,
@@ -662,15 +687,18 @@ async function handleWatchdogRecovery(
 
   db.releaseOccupancy({
     subscriptionId: sub.id,
-    repo,
+    scopeKey,
     number: item.number,
     slot,
   });
 
-  const exhaustedEventKey = `watchdog:${sub.id}:${repo}#${item.number}:${slot}:${nonce}:exhausted`;
+  const exhaustedEventKey = `watchdog:${sub.id}:${scopeKey}#${item.number}:${slot}:${nonce}:exhausted`;
   const claimedTerminal = db.claimDispatchEvent({
     eventKey: exhaustedEventKey,
     subscriptionId: sub.id,
+    scopeKey,
+    gitHost: itemScope.gitHost,
+    accountId: itemScope.accountId,
     repo,
     number: item.number,
     unit,
@@ -698,7 +726,7 @@ async function handleWatchdogRecovery(
 
   db.upsertSubscriptionItem(
     sub.id,
-    repo,
+    itemScope,
     item.number,
     {
       pending_dispatch: 1,
@@ -711,7 +739,7 @@ async function handleWatchdogRecovery(
   const controlSub =
     subs.find((s) => s.role === 'control') ||
     (cfg.subscriptions || []).find(
-      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo) && s.role === 'control'
     ) ||
     null;
 
@@ -726,9 +754,10 @@ async function handleWatchdogRecovery(
     controlSub.humanChannel.notifyOnEscalation !== false &&
     controlSub.humanChannel.channelId
   ) {
-    const escDedupKey = `esc:watchdog:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
+    const escDedupKey = `esc:watchdog:${controlSub.id}:${scopeKey}#${item.number}:${slot}:${nonce}`;
     const anchor = resolveTaskThreadAnchor(db, {
       item,
+      scopeKey,
       repo,
       number: item.number,
       subscriptionId: controlSub.id,
@@ -738,6 +767,9 @@ async function handleWatchdogRecovery(
     const claimedEsc = db.claimEscalationPush({
       dedupKey: escDedupKey,
       subscriptionId: controlSub.id,
+      scopeKey,
+      gitHost: itemScope.gitHost,
+      accountId: itemScope.accountId,
       repo,
       number: item.number,
       stage: signals?.stage || item.stage || 'lease_watchdog_exhausted',
@@ -798,7 +830,7 @@ async function handleWatchdogRecovery(
     }).targets;
     const ctrlTarget = ctrlTargets[0];
     if (ctrlTarget && ctrlTarget.status === 'ready') {
-      const ctrlEventKey = `watchdog:control:${controlSub.id}:${repo}#${item.number}:${slot}:${nonce}`;
+      const ctrlEventKey = `watchdog:control:${controlSub.id}:${scopeKey}#${item.number}:${slot}:${nonce}`;
       const ctrlPrompt = buildDispatchPrompt({
         subscription: controlSub,
         item,
@@ -964,6 +996,7 @@ async function emitControlDependencyAlert(
   cfg,
   subs,
   {
+    scopeKey = '',
     repo,
     kind,
     alertKey,
@@ -979,11 +1012,12 @@ async function emitControlDependencyAlert(
   }
 ) {
   console.warn(`[dag] ${alertTitle}: ${alertText.replace(/\n+/g, ' | ')}`);
+  const scope = resolveOrchScope(anchorItem, { scopeKey, repo });
 
   const controlSub =
     subs.find((s) => s.role === 'control') ||
     (cfg.subscriptions || []).find(
-      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === scope.scopeKey : s.repo === scope.repo) && s.role === 'control'
     ) ||
     null;
 
@@ -1013,7 +1047,8 @@ async function emitControlDependencyAlert(
       resolvedIssueNumber > 0
         ? resolveTaskThreadAnchor(db, {
             item: anchorItem,
-            repo,
+            scopeKey: scope.scopeKey,
+            repo: scope.repo,
             number: resolvedIssueNumber,
             subscriptionId: controlSub.id,
             provider: controlSub.humanChannel.provider,
@@ -1023,7 +1058,10 @@ async function emitControlDependencyAlert(
     const claimedEsc = db.claimEscalationPush({
       dedupKey: escDedupKey,
       subscriptionId: controlSub.id,
-      repo,
+      scopeKey: scope.scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: scope.repo,
       number: resolvedIssueNumber,
       stage: kind,
       eventMarker: alertKey,
@@ -1109,7 +1147,7 @@ async function emitControlDependencyAlert(
   }
 
   if (controlSub && cfg.dispatchEnabled === true && anchorItem) {
-    const ctrlSignals = extractItemSignals(anchorItem, db.listRepoEvents(repo, anchorItem.number), nowMs);
+    const ctrlSignals = extractItemSignals(anchorItem, db.listRepoEvents(scope, anchorItem.number), nowMs);
     const ctrlTargets = selectDispatchTargets(db, controlSub, anchorItem, ctrlSignals, {
       nowMs,
       force: true,
@@ -1196,9 +1234,10 @@ async function handleClaimLeaseIdentityMismatch(
   } = {}
 ) {
   const blockNum = Number(item.number);
+  const itemScope = resolveOrchScope(item, sub || { repo });
   const effectiveSubs = Array.isArray(subs)
     ? subs
-    : (cfg?.subscriptions || []).filter((s) => s && s.enabled !== false && s.repo === repo);
+    : (cfg?.subscriptions || []).filter((s) => s && s.enabled !== false && (s.scopeKey ? s.scopeKey === itemScope.scopeKey : s.repo === repo));
   const itemList = Array.isArray(allRepoItems) && allRepoItems.length > 0 ? allRepoItems : [item];
   const itemMap =
     itemsByNumber instanceof Map
@@ -1208,11 +1247,12 @@ async function handleClaimLeaseIdentityMismatch(
   await recordGithubIdentityMismatches(
     db,
     cfg,
-    repo,
+    itemScope,
     [
       {
-        dedupKey: `factory_lease:${repo}#${blockNum}:${target?.slot || 'default'}:${res.claimNonce || eventKey}`,
-        repo,
+        dedupKey: `factory_lease:${itemScope.scopeKey}#${blockNum}:${target?.slot || 'default'}:${res.claimNonce || eventKey}`,
+        scopeKey: itemScope.scopeKey,
+        repo: itemScope.repo,
         number: blockNum,
         kind: item.kind === 'pr' ? 'pr' : 'issue',
         actionType: 'factory_lease',
@@ -1288,14 +1328,16 @@ async function handleReworkCircuitBreak(
     circuitBreakEscalations = [],
   } = {}
 ) {
-  const repo = item.repo;
+  const itemScope = resolveOrchScope(item, sub || repoConfig);
+  const repo = itemScope.repo;
+  const scopeKey = itemScope.scopeKey;
   const num = Number(item.number);
   const unit = String(sub.unit || sub.role || 'Worker').trim();
 
-  db.releaseOccupancy({ subscriptionId: sub.id, repo, number: num });
+  db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: num });
   db.upsertSubscriptionItem(
     sub.id,
-    repo,
+    itemScope,
     num,
     {
       pending_dispatch: 0,
@@ -1304,7 +1346,7 @@ async function handleReworkCircuitBreak(
     },
     nowMs
   );
-  db.supersedeLeaseWatchdog({ repo, number: num, subscriptionId: sub.id }, nowMs);
+  db.supersedeLeaseWatchdog({ scopeKey, number: num, subscriptionId: sub.id }, nowMs);
 
   const { claimed } = recordReworkCircuitBreak(db, sub, item, transition, nowMs);
   if (!claimed) {
@@ -1365,7 +1407,7 @@ async function handleReworkCircuitBreak(
   if (labelUpdateOk) {
     db.setLabelEpoch(
       sub.id,
-      repo,
+      itemScope,
       num,
       'circuit_break_blocked',
       { isActive: true, epoch: transition.epoch },
@@ -1494,10 +1536,15 @@ export async function evaluateAndDispatchRepo(
     instanceId = '',
   } = {}
 ) {
-  const repo = repoConfig.repo;
-  const subs = (cfg.subscriptions || []).filter((s) => s.enabled !== false && s.repo === repo);
+  const repoScope = resolveOrchScope(repoConfig);
+  const repo = repoScope.repo;
+  const scopeKey = repoScope.scopeKey;
+  const subs = (cfg.subscriptions || []).filter(
+    (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === scopeKey : s.repo === repo)
+  );
   if (subs.length === 0) {
     return {
+      scopeKey,
       repo,
       dispatched: [],
       skipped: [],
@@ -1529,13 +1576,13 @@ export async function evaluateAndDispatchRepo(
       ? pruneLivenessObservations(db.getKv(LIVENESS_OBSERVATIONS_KV, {}), nowMs)
       : null;
 
-  const allRepoItems = db.listRepoItems({ repo, limit: 300 });
+  const allRepoItems = db.listRepoItems({ scopeKey, limit: 300 });
   const itemsByNumber = new Map(allRepoItems.map((it) => [Number(it.number), it]));
   const eventsByNumber = new Map();
   const signalsByNumber = new Map();
 
   for (const item of allRepoItems) {
-    const events = db.listRepoEvents(repo, item.number);
+    const events = db.listRepoEvents(scopeKey, item.number);
     eventsByNumber.set(item.number, events);
     signalsByNumber.set(item.number, extractItemSignals(item, events, nowMs));
   }
@@ -1551,6 +1598,7 @@ export async function evaluateAndDispatchRepo(
     secretsPath,
     onAlert: async ({ mismatch, anchorItem, alertTitle, alertText }) => {
       const entry = await emitControlDependencyAlert(db, cfg, subs, {
+        scopeKey,
         repo,
         kind: 'github_identity_mismatch',
         alertKey: mismatch.dedupKey,
@@ -1580,7 +1628,7 @@ export async function evaluateAndDispatchRepo(
     itemsByNumber.set(Number(it.number), it);
   }
   const blockedIdentityNumbers = new Set(identityAudit.blockedNumbers);
-  const storedMismatches = (db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {})[repo] || {};
+  const storedMismatches = (db.getKv(GITHUB_IDENTITY_MISMATCH_KV, {}) || {})[scopeKey] || {};
   for (const entry of Object.values(storedMismatches)) {
     const num = Number(entry?.number || 0);
     const current = itemsByNumber.get(num);
@@ -1589,8 +1637,8 @@ export async function evaluateAndDispatchRepo(
     }
   }
 
-  const dag = evaluateRepoDagFromDb(db, repo, allRepoItems);
-  const activeOccupanciesForRepo = db.listActiveOccupancy({ repo, nowMs });
+  const dag = evaluateRepoDagFromDb(db, scopeKey, allRepoItems);
+  const activeOccupanciesForRepo = db.listActiveOccupancy({ scopeKey, nowMs });
   const activeOccupancyByNumber = new Map();
   for (const occ of activeOccupanciesForRepo) {
     const num = Number(occ.number);
@@ -1630,7 +1678,7 @@ export async function evaluateAndDispatchRepo(
     const sub = subForEval;
     const existingQueuedLogs = db
       .listQueuedBusyDispatches(sub.id, 100)
-      .filter((l) => l.repo === repo);
+      .filter((l) => (l.scope_key ? l.scope_key === scopeKey : l.repo === repo));
     const queuedByNumber = new Map();
     for (const ql of existingQueuedLogs) {
       const list = queuedByNumber.get(ql.number) || [];
@@ -1642,10 +1690,11 @@ export async function evaluateAndDispatchRepo(
       const events = eventsByNumber.get(item.number) || [];
       const signals = signalsByNumber.get(item.number) || {};
       const itemLabels = new Set(normalizeLabels(item.labels ?? item.labels_json));
-      const cbBlocked = db.getLabelEpoch(sub.id, repo, item.number, 'circuit_break_blocked');
+      const cbBlocked = db.getLabelEpoch(sub.id, scopeKey, item.number, 'circuit_break_blocked');
       if (Boolean(cbBlocked?.is_active) && !itemLabels.has('stage:blocked')) {
         resetReworkCounter(db, {
           subscriptionId: sub.id,
+          scopeKey,
           repo,
           number: item.number,
           nowMs,
@@ -1679,9 +1728,9 @@ export async function evaluateAndDispatchRepo(
 
       if (transition.exited || item.state !== 'open') {
         // Task left stage or closed: free worker occupancy immediately!
-        db.releaseOccupancy({ subscriptionId: sub.id, repo, number: item.number });
-        db.upsertSubscriptionItem(sub.id, repo, item.number, { pending_dispatch: 0 }, nowMs);
-        db.supersedeLeaseWatchdog({ repo, number: item.number, subscriptionId: sub.id }, nowMs);
+        db.releaseOccupancy({ subscriptionId: sub.id, scopeKey, number: item.number });
+        db.upsertSubscriptionItem(sub.id, scopeKey, item.number, { pending_dispatch: 0 }, nowMs);
+        db.supersedeLeaseWatchdog({ scopeKey, number: item.number, subscriptionId: sub.id }, nowMs);
         continue;
       }
 
@@ -1793,7 +1842,7 @@ export async function evaluateAndDispatchRepo(
       }
       const reworkBaseRow = db.getLabelEpoch(
         subForEval.id,
-        repo,
+        scopeKey,
         item.number,
         'stage_rule_rework_base'
       );
@@ -1883,7 +1932,7 @@ export async function evaluateAndDispatchRepo(
       // Auto-dispatch disabled: record unread awareness only without firing agentapi
       db.upsertSubscriptionItem(
         cand.subscription.id,
-        cand.item.repo,
+        scopeKey,
         cand.item.number,
         {
           pending_dispatch: 1,
@@ -1894,7 +1943,7 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
 
-    const freshItem = db.getRepoItem(repo, cand.item.number) || cand.item;
+    const freshItem = db.getRepoItem(scopeKey, cand.item.number) || cand.item;
     const freshSignals = signalsByNumber.get(cand.item.number) || cand.signals;
     if (!matchesAssigneeRule(freshItem, cand.subscription.rules)) {
       continue;
@@ -1964,8 +2013,8 @@ export async function evaluateAndDispatchRepo(
         onDispatchAbort: useReadback
           ? async (claimRes, { reason, nowMs: ts }) => {
               await releaseClaimedLeaseOnAbort(db, claimRes, { reason, nowMs: ts, execFn });
-              const latestEvents = db.listRepoEvents(repo, cand.item.number);
-              const latestItem = db.getRepoItem(repo, cand.item.number) || freshItem;
+              const latestEvents = db.listRepoEvents(scopeKey, cand.item.number);
+              const latestItem = db.getRepoItem(scopeKey, cand.item.number) || freshItem;
               signalsByNumber.set(
                 cand.item.number,
                 extractItemSignals(latestItem, latestEvents, ts)
@@ -2024,7 +2073,7 @@ export async function evaluateAndDispatchRepo(
     if (cand.isLabelTransition && shouldCommitEpoch) {
       db.setLabelEpoch(
         cand.subscription.id,
-        cand.item.repo,
+        scopeKey,
         cand.item.number,
         'stage_rule',
         { isActive: true, epoch: cand.transitionEpoch },
@@ -2055,19 +2104,20 @@ export async function evaluateAndDispatchRepo(
   const activeDagAlertKeys = new Set();
   const dagDedupStore = db.getKv(DAG_ALERT_DEDUP_KV, {});
   const repoDedupMap =
-    dagDedupStore && typeof dagDedupStore === 'object' && dagDedupStore[repo]
-      ? { ...dagDedupStore[repo] }
+    dagDedupStore && typeof dagDedupStore === 'object' && dagDedupStore[scopeKey]
+      ? { ...dagDedupStore[scopeKey] }
       : {};
 
   // 1. Cycle detection alerts to Control
   for (const cycle of dag.cycles) {
-    const alertKey = `cycle:${repo}:${cycle.signature}`;
+    const alertKey = `cycle:${scopeKey}:${cycle.signature}`;
     activeDagAlertKeys.add(alertKey);
     if (!repoDedupMap[alertKey]) {
       const anchorItem =
         cycle.numbers.map((n) => itemsByNumber.get(n)).find(Boolean) || null;
       const { title, text } = buildCycleAlertText(repo, cycle, itemsByNumber);
       const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+        scopeKey,
         repo,
         kind: 'dependency_cycle',
         alertKey,
@@ -2107,7 +2157,7 @@ export async function evaluateAndDispatchRepo(
     if (!isRunning) continue;
 
     const blockerSig = depMeta.blockedByOpen.map((b) => `${b.repo}#${b.number}`).join(',');
-    const alertKey = `inflight:${repo}#${num}:${blockerSig}`;
+    const alertKey = `inflight:${scopeKey}#${num}:${blockerSig}`;
     activeDagAlertKeys.add(alertKey);
     if (!repoDedupMap[alertKey]) {
       const activeUnits = Array.from(new Set([...leaseUnits, ...occUnits]));
@@ -2118,6 +2168,7 @@ export async function evaluateAndDispatchRepo(
         activeUnits
       );
       const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+        scopeKey,
         repo,
         kind: 'inflight_dependency_added',
         alertKey,
@@ -2153,7 +2204,7 @@ export async function evaluateAndDispatchRepo(
       DAG_ALERT_DEDUP_KV,
       {
         ...(dagDedupStore && typeof dagDedupStore === 'object' ? dagDedupStore : {}),
-        [repo]: repoDedupMap,
+        [scopeKey]: repoDedupMap,
       },
       nowMs
     );
@@ -2166,8 +2217,8 @@ export async function evaluateAndDispatchRepo(
   const repoPrMisplacedDedupMap =
     prMisplacedDedupStore &&
     typeof prMisplacedDedupStore === 'object' &&
-    prMisplacedDedupStore[repo]
-      ? { ...prMisplacedDedupStore[repo] }
+    prMisplacedDedupStore[scopeKey]
+      ? { ...prMisplacedDedupStore[scopeKey] }
       : {};
 
   for (const item of allRepoItems) {
@@ -2178,7 +2229,7 @@ export async function evaluateAndDispatchRepo(
       isWakeConsumed: (ev, marker) =>
         subsForEval.some((s) =>
           db.hasProcessedDispatchForPrefix(
-            `wake:${s.id}:${repo}#${num}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`
+            `wake:${s.id}:${scopeKey}#${num}:${ev.event_uid}:${marker.agentId}:${marker.delivery}`
           )
         ),
     });
@@ -2196,7 +2247,7 @@ export async function evaluateAndDispatchRepo(
       .update([...unalertedKeys].sort().join('|'), 'utf8')
       .digest('hex')
       .slice(0, 12);
-    const alertKey = `pr_misplaced_work:${repo}#${num}:${fingerprint}`;
+    const alertKey = `pr_misplaced_work:${scopeKey}#${num}:${fingerprint}`;
     const { title, text } = buildPrMisplacedWorkAlertText(
       repo,
       item,
@@ -2205,6 +2256,7 @@ export async function evaluateAndDispatchRepo(
     );
 
     const alertEntry = await emitControlDependencyAlert(db, cfg, subsForEval, {
+      scopeKey,
       repo,
       kind: 'pr_misplaced_work',
       alertKey,
@@ -2246,7 +2298,7 @@ export async function evaluateAndDispatchRepo(
         ...(prMisplacedDedupStore && typeof prMisplacedDedupStore === 'object'
           ? prMisplacedDedupStore
           : {}),
-        [repo]: repoPrMisplacedDedupMap,
+        [scopeKey]: repoPrMisplacedDedupMap,
       },
       nowMs
     );
@@ -2325,14 +2377,15 @@ export async function processDueRetries(
       continue;
     }
     const sub = (cfg.subscriptions || []).find((s) => s.id === row.subscription_id && s.enabled !== false);
-    const item = db.getRepoItem(row.repo, row.number);
+    const rowScopeKey = row.scope_key || sub?.scopeKey || resolveOrchScope({ repo: row.repo })?.scopeKey || row.repo;
+    const item = db.getRepoItem(rowScopeKey, row.number);
     if (!sub || !item || item.state !== 'open' || !matchesAssigneeRule(item, sub.rules)) {
       db.updateDispatchStatus(row.event_key, 'skipped', { detail: 'Retry skipped (closed, disabled, or outside territory)', nextRetryAt: 0 }, nowMs);
       continue;
     }
     const subRole = String(sub.role || '').trim().toLowerCase();
-    const repoMismatches = mismatchStore[row.repo] && typeof mismatchStore[row.repo] === 'object'
-      ? Object.values(mismatchStore[row.repo])
+    const repoMismatches = mismatchStore[rowScopeKey] && typeof mismatchStore[rowScopeKey] === 'object'
+      ? Object.values(mismatchStore[rowScopeKey])
       : [];
     const itemIdentityBlocked =
       subRole !== 'control' &&
@@ -2347,10 +2400,10 @@ export async function processDueRetries(
       );
       continue;
     }
-    const events = db.listRepoEvents(row.repo, row.number);
+    const events = db.listRepoEvents(rowScopeKey, row.number);
     const signals = extractItemSignals(item, events, nowMs);
     if (isWorkCandidateForDagGate({ subscription: sub, item, signals })) {
-      const dag = evaluateRepoDagFromDb(db, row.repo);
+      const dag = evaluateRepoDagFromDb(db, rowScopeKey);
       const depMeta = dag.metaByNumber.get(Number(item.number));
       if (depMeta && depMeta.dependencyState !== 'ready') {
         continue;
@@ -2446,14 +2499,15 @@ async function notifyProjectSyncWarning(
   warningInfo,
   { execFn = null, notifyFn = null, fetchFn, secretsPath = '' } = {}
 ) {
-  const repo = String(repoConfig?.repo || warningInfo?.repo || '').trim();
+  const repoScope = resolveOrchScope(repoConfig, { repo: warningInfo?.repo });
+  const repo = String(repoScope?.repo || repoConfig?.repo || warningInfo?.repo || '').trim();
   const warningText = String(warningInfo?.warning || '').trim();
   if (!repo || !warningText) return;
 
   const alertTitle = `[GitHub Projects 同步告警] ${repo}`;
   const controlSub =
     (cfg?.subscriptions || []).find(
-      (s) => s.enabled !== false && s.repo === repo && s.role === 'control'
+      (s) => s.enabled !== false && (s.scopeKey ? s.scopeKey === repoScope.scopeKey : s.repo === repo) && s.role === 'control'
     ) || null;
 
   if (
@@ -2744,7 +2798,7 @@ export async function runTickOnce(
 
     if (!repoAuthOk && repoScopedError) {
       db.upsertRepoSyncState(
-        repoCfg.repo,
+        repoCfg.scopeKey || repoCfg,
         {
           last_error: repoScopedError,
           last_error_transient: 0,

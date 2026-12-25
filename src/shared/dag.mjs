@@ -1,4 +1,5 @@
 import { normalizeLabels, PRIORITY_ORDER } from './factory-protocol.mjs';
+import { parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
 
 const BARRIER_STAGES = new Set(['stage:work', 'stage:judge', 'stage:merge-queue']);
 
@@ -297,35 +298,63 @@ export function evaluateRepoDag(repo, items = [], dependencyRows = []) {
   };
 }
 
+function resolveDagScope(input, itemsHint = null, cfg = null) {
+  if (input && typeof input === 'object') {
+    const sc = resolveScopeComponents(input);
+    if (sc) return sc;
+  }
+  const str = String(input || '').trim();
+  if (str && parseScopeKey(str)) {
+    const p = parseScopeKey(str);
+    return { scopeKey: p.scopeKey, gitHost: p.gitHost, accountId: p.accountId, repo: p.repo };
+  }
+  const hintKey = Array.isArray(itemsHint)
+    ? itemsHint.find((it) => it?.scope_key || it?.scopeKey)?.scope_key ||
+      itemsHint.find((it) => it?.scopeKey)?.scopeKey ||
+      ''
+    : '';
+  if (hintKey && parseScopeKey(hintKey)) {
+    const p = parseScopeKey(hintKey);
+    return { scopeKey: p.scopeKey, gitHost: p.gitHost, accountId: p.accountId, repo: p.repo };
+  }
+  if (cfg && str) {
+    const matches = (cfg.repos || []).filter((r) => r.repo.toLowerCase() === str.toLowerCase());
+    if (matches.length === 1) return resolveScopeComponents(matches[0]);
+  }
+  return str ? resolveScopeComponents({ repo: str }) : null;
+}
+
 /**
- * Load all relevant items + dependency rows for a repo from DB and evaluate its DAG.
+ * Load all relevant items + dependency rows for a repo scopeKey from DB and evaluate its DAG.
  */
-export function evaluateRepoDagFromDb(db, repo, itemsHint = null) {
-  const cleanRepo = String(repo || '').trim();
-  if (!db || !cleanRepo) {
+export function evaluateRepoDagFromDb(db, repoOrScope, itemsHint = null) {
+  const scope = resolveDagScope(repoOrScope, itemsHint);
+  const cleanRepo = scope?.repo || String(repoOrScope || '').trim();
+  const scopeKey = scope?.scopeKey || '';
+  if (!db || !cleanRepo || !scopeKey) {
     return evaluateRepoDag(cleanRepo, Array.isArray(itemsHint) ? itemsHint : [], []);
   }
 
   const dependencyRows =
     typeof db.listIssueDependencies === 'function'
-      ? db.listIssueDependencies({ repo: cleanRepo })
+      ? db.listIssueDependencies({ scopeKey })
       : [];
   const baseItems = Array.isArray(itemsHint)
     ? [...itemsHint]
     : typeof db.listRepoItems === 'function'
-      ? db.listRepoItems({ repo: cleanRepo, limit: 300 })
+      ? db.listRepoItems({ scopeKey, limit: 300 })
       : [];
 
   if (typeof db.getRepoItem === 'function' && dependencyRows.length > 0) {
     const presentKeys = new Set(
-      baseItems.map((it) => `${String(it.repo || cleanRepo).trim().toLowerCase()}#${Number(it.number)}`)
+      baseItems.map((it) => `${String(it.scope_key || scopeKey)}#${Number(it.number)}`)
     );
     for (const row of dependencyRows) {
-      const bRepo = String(row.blocked_by_repo || cleanRepo).trim() || cleanRepo;
+      const bScope = String(row.blocked_by_scope_key || scopeKey).trim() || scopeKey;
       const bNum = Number(row.blocked_by_number);
-      const key = `${bRepo.toLowerCase()}#${bNum}`;
+      const key = `${bScope}#${bNum}`;
       if (!presentKeys.has(key) && Number.isInteger(bNum) && bNum > 0) {
-        const extra = db.getRepoItem(bRepo, bNum);
+        const extra = db.getRepoItem(bScope, bNum);
         if (extra) {
           baseItems.push(extra);
           presentKeys.add(key);
@@ -342,37 +371,38 @@ export function evaluateRepoDagFromDb(db, repo, itemsHint = null) {
  */
 export function attachDependencyStateToTasks(db, tasks = []) {
   if (!Array.isArray(tasks) || tasks.length === 0) return [];
-  const byRepo = new Map();
+  const byScope = new Map();
   for (const t of tasks) {
     if (!t || typeof t !== 'object') continue;
-    const r = String(t.repo || '').trim();
-    if (!r) continue;
-    const list = byRepo.get(r) || [];
+    const sc = resolveDagScope(t)?.scopeKey || '';
+    if (!sc) continue;
+    const list = byScope.get(sc) || [];
     list.push(t);
-    byRepo.set(r, list);
+    byScope.set(sc, list);
   }
 
-  const dagByRepo = new Map();
-  for (const [repoSlug, repoTasks] of byRepo.entries()) {
+  const dagByScope = new Map();
+  for (const [scopeKey, scopeTasks] of byScope.entries()) {
     const fullRepoItems =
       db && typeof db.listRepoItems === 'function'
-        ? db.listRepoItems({ repo: repoSlug, limit: 500 })
-        : repoTasks;
+        ? db.listRepoItems({ scopeKey, limit: 500 })
+        : scopeTasks;
     const mergedByNum = new Map();
     for (const item of fullRepoItems) {
       mergedByNum.set(Number(item.number), item);
     }
-    for (const item of repoTasks) {
+    for (const item of scopeTasks) {
       mergedByNum.set(Number(item.number), item);
     }
-    dagByRepo.set(
-      repoSlug,
-      evaluateRepoDagFromDb(db, repoSlug, Array.from(mergedByNum.values()))
+    dagByScope.set(
+      scopeKey,
+      evaluateRepoDagFromDb(db, scopeKey, Array.from(mergedByNum.values()))
     );
   }
 
   return tasks.map((t) => {
-    const dag = dagByRepo.get(String(t?.repo || '').trim());
+    const sc = resolveDagScope(t)?.scopeKey || '';
+    const dag = sc ? dagByScope.get(sc) : null;
     const meta = dag?.metaByNumber?.get(Number(t?.number)) || {
       dependencyState: 'ready',
       blockedByOpen: [],

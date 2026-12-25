@@ -304,6 +304,7 @@ test('P0-6: Sidecar stop() awaits in-flight dispatch within grace window, and re
     verifyDbHang.claimDispatchEvent({
       eventKey: 'ch:slack:orphan-claimed',
       subscriptionId: sub.id,
+      scopeKey: `github.com|default|${sub.repo}`,
       repo: sub.repo,
       number: 0,
       unit: sub.unit,
@@ -349,6 +350,7 @@ test('P0-7: deleteSubscriptionData and replaceExisting preset/init purge dispatc
     saveConfig(cfg, env.cfgPath);
 
     env.db.upsertRepoItem({
+      scopeKey: `github.com|default|${repo}`,
       repo,
       number: 7,
       kind: 'issue',
@@ -367,7 +369,7 @@ test('P0-7: deleteSubscriptionData and replaceExisting preset/init purge dispatc
 
     const d1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 1000, execFn });
     assert.equal(d1.dispatched[0].status, 'sent');
-    assert.ok(env.db.getDispatchByEventKey(`rule:${subId}:${repo}#7:e1`));
+    assert.ok(env.db.getDispatchByEventKey(`rule:${subId}:github.com|default|${repo}#7:e1`));
 
     // Apply preset with replaceExisting=true (same deterministic subId!)
     const presetRes = await opApplyPreset(env.db, cfg, {
@@ -376,8 +378,8 @@ test('P0-7: deleteSubscriptionData and replaceExisting preset/init purge dispatc
       replaceExisting: true,
       configPath: env.cfgPath,
     });
-    assert.equal(env.db.getDispatchByEventKey(`rule:${subId}:${repo}#7:e1`), null);
-    assert.equal(env.db.getLabelEpoch(subId, repo, 7, 'stage_rule').epoch, 0);
+    assert.equal(env.db.getDispatchByEventKey(`rule:${subId}:github.com|default|${repo}#7:e1`), null);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 7, 'stage_rule').epoch, 0);
 
     // Re-evaluating dispatches :e1 cleanly instead of already_processed
     const d2 = await evaluateAndDispatchRepo(env.db, presetRes.config, presetRes.config.repos[0], {
@@ -397,7 +399,7 @@ test('P0-7: deleteSubscriptionData and replaceExisting preset/init purge dispatc
       replaceExisting: true,
       configPath: env.cfgPath,
     });
-    assert.equal(env.db.getDispatchByEventKey(`rule:${subId}:${repo}#7:e1`), null);
+    assert.equal(env.db.getDispatchByEventKey(`rule:${subId}:github.com|default|${repo}#7:e1`), null);
     assert.ok(initRes.importedSubscriptions.length === 5);
   } finally {
     env.cleanup();
@@ -422,6 +424,7 @@ test('P0-8: ch: rows do not starve GitHub retries, scheduleRetry=false sets next
 
     const t0 = 1_700_000_000_000;
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/m1',
       repo: 'acme/m1',
       number: 99,
       kind: 'issue',
@@ -438,6 +441,7 @@ test('P0-8: ch: rows do not starve GitHub retries, scheduleRetry=false sets next
       env.db.claimDispatchEvent({
         eventKey: evKey,
         subscriptionId: sub.id,
+        scopeKey: 'github.com|default|acme/m1',
         repo: 'acme/m1',
         number: 0,
         unit: 'Control',
@@ -448,10 +452,11 @@ test('P0-8: ch: rows do not starve GitHub retries, scheduleRetry=false sets next
     }
 
     // Seed 1 failed GitHub task with later next_retry_at
-    const ghEv = `rule:${ghSub.id}:acme/m1#99:e1`;
+    const ghEv = `rule:${ghSub.id}:github.com|default|acme/m1#99:e1`;
     env.db.claimDispatchEvent({
       eventKey: ghEv,
       subscriptionId: ghSub.id,
+      scopeKey: 'github.com|default|acme/m1',
       repo: 'acme/m1',
       number: 99,
       unit: 'Worker',
@@ -690,6 +695,7 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
     const t0 = 1_700_000_000_000;
     env.db.upsertRepoItem(
       {
+        scopeKey: `github.com|default|${repo}`,
         repo,
         number: 11,
         kind: 'issue',
@@ -705,7 +711,7 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
     // Tick 1: unconfigured -> label_epochs must stay is_active=0
     const tick1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: t0 });
     assert.equal(tick1.dispatched[0].status, 'unconfigured');
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').is_active, 0);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').is_active, 0);
 
     // Bind window, but add active lease -> skipped_leased, still is_active=0
     cfg.subscriptions[0].conversationId = 'conv-judge-1';
@@ -718,7 +724,7 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
       acquiredAt: new Date(t0).toISOString(),
       expiresAt: new Date(t0 + 60_000).toISOString(),
     };
-    env.db.upsertRepoEvents(repo, 11, [
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 11, [
       {
         event_uid: 'c1',
         author_login: 'alice',
@@ -728,7 +734,7 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
     ]);
     const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: t0 + 10_000 });
     assert.equal(tick2.dispatched[0].status, 'skipped_leased');
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').is_active, 0);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').is_active, 0);
 
     // After lease expires -> :e1 reopens prevLog('unconfigured') and dispatches!
     const sent = [];
@@ -741,25 +747,25 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
     });
     assert.equal(tick3.dispatched[0].status, 'sent');
     assert.equal(sent.length, 1);
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').is_active, 1);
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').epoch, 1);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').is_active, 1);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').epoch, 1);
 
     // Also test cooldown deferral on stage re-entry
     env.db.upsertRepoItem(
-      { repo, number: 11, kind: 'issue', title: 'Exit stage', state: 'open', labels: ['stage:work'], updated_at_ms: t0 + 125_000 },
+      { scopeKey: `github.com|default|${repo}`, repo, number: 11, kind: 'issue', title: 'Exit stage', state: 'open', labels: ['stage:work'], updated_at_ms: t0 + 125_000 },
       t0 + 125_000
     );
     await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: t0 + 125_000 });
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').is_active, 0);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').is_active, 0);
 
     // Rapid re-entry within 30s cooldown -> status 'cooldown', is_active remains 0
     env.db.upsertRepoItem(
-      { repo, number: 11, kind: 'issue', title: 'Re-enter in cooldown', state: 'open', labels: ['stage:judge'], updated_at_ms: t0 + 130_000 },
+      { scopeKey: `github.com|default|${repo}`, repo, number: 11, kind: 'issue', title: 'Re-enter in cooldown', state: 'open', labels: ['stage:judge'], updated_at_ms: t0 + 130_000 },
       t0 + 130_000
     );
     const tickCooldown = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: t0 + 130_000 });
     assert.equal(tickCooldown.dispatched[0].status, 'cooldown');
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').is_active, 0);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').is_active, 0);
 
     // Once cooldown elapses -> :e2 dispatches automatically on next tick!
     const tickAfterCooldown = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
@@ -771,7 +777,7 @@ test('P1-20a: deferred label_epochs commit retries unconfigured/skipped_leased/c
     });
     assert.equal(tickAfterCooldown.dispatched[0].status, 'sent');
     assert.equal(sent.length, 2);
-    assert.equal(env.db.getLabelEpoch(subId, repo, 11, 'stage_rule').epoch, 2);
+    assert.equal(env.db.getLabelEpoch(subId, `github.com|default|${repo}`, 11, 'stage_rule').epoch, 2);
   } finally {
     env.cleanup();
   }
@@ -938,7 +944,7 @@ test('P1-20d: ephemeral selectDispatchTargets respects active GitHub leases and 
       maxConcurrent: 3,
       rules: { respectLeases: true },
     };
-    const item = { repo: 'acme/ephem', number: 12, kind: 'issue', state: 'open', labels: ['stage:plan'] };
+    const item = { scope_key: 'github.com|default|acme/ephem', repo: 'acme/ephem', number: 12, kind: 'issue', state: 'open', labels: ['stage:plan'] };
     const t0 = Date.parse('2026-12-17T08:00:00Z');
     const sigLeased = extractItemSignals(
       item,
@@ -963,6 +969,7 @@ test('P1-20d: ephemeral selectDispatchTargets respects active GitHub leases and 
     env.db.acquireOccupancy({
       memberId: `ephemeral:${sub.id}`,
       subscriptionId: sub.id,
+      scopeKey: item.scope_key,
       repo: item.repo,
       number: item.number,
       slot: 'default',
@@ -1515,7 +1522,7 @@ console.log('[]');
     env.db.setKv(
       'factory_config_sync',
       {
-        'acme/null-exec': {
+        'github.com|default|acme/null-exec': {
           lastImportedHash: 'hash-old',
           lastCheckedAt: 0,
         },
@@ -1563,7 +1570,9 @@ test('syncRepo reconciliation preserves local open state and skips etag advance 
   const env = makeTempEnv('gtd-sync-reconcile-err-');
   try {
     const repo = 'acme/reconcile-err';
+    const scopeKey = `github.com|default|${repo}`;
     env.db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 77,
       kind: 'issue',
@@ -1607,16 +1616,16 @@ test('syncRepo reconciliation preserves local open state and skips etag advance 
 
     const failRes = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 10_000, execFn });
     assert.match(failRes.reconcileWarning || '', /502 Bad Gateway/);
-    assert.equal(env.db.getRepoItem(repo, 77)?.state, 'open', 'Must NOT mark local open task closed on detail fetch error');
-    assert.equal(env.db.getRepoSyncState(repo)?.etag, '', 'Must keep etag empty so next full sync retries reconciliation');
+    assert.equal(env.db.getRepoItem(scopeKey, 77)?.state, 'open', 'Must NOT mark local open task closed on detail fetch error');
+    assert.equal(env.db.getRepoSyncState(scopeKey)?.etag, '', 'Must keep etag empty so next full sync retries reconciliation');
 
     failDetails = false;
     const recoverRes = await syncRepo(env.db, { repo, enabled: true }, { nowMs: 20_000, execFn });
     assert.equal(recoverRes.reconcileWarning, undefined);
     assert.equal(recoverRes.detailFetched, 1);
-    assert.equal(env.db.getRepoItem(repo, 77)?.state, 'closed');
-    assert.equal(env.db.getRepoItem(repo, 77)?.stage, 'stage:done');
-    assert.equal(env.db.getRepoSyncState(repo)?.etag, '"e-reconcile"');
+    assert.equal(env.db.getRepoItem(scopeKey, 77)?.state, 'closed');
+    assert.equal(env.db.getRepoItem(scopeKey, 77)?.stage, 'stage:done');
+    assert.equal(env.db.getRepoSyncState(scopeKey)?.etag, '"e-reconcile"');
   } finally {
     env.cleanup();
   }

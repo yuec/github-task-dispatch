@@ -10,7 +10,13 @@ import {
   upsertRepo,
   upsertSubscription,
 } from './config.mjs';
-import { normalizeScopeGitHost, parseGitRemoteUrl } from './scope-key.mjs';
+import {
+  normalizeScopeGitHost,
+  parseGitRemoteUrl,
+  parseScopeKey,
+  resolveScopeComponents,
+  resolveSubscriptionScopeKey,
+} from './scope-key.mjs';
 import { parseFactoryConfigToSubscriptions } from './factory-protocol.mjs';
 import { fetchRemoteFactoryConfig, syncRepo } from './github-sync.mjs';
 import { resolveGitBin } from './paths.mjs';
@@ -56,27 +62,44 @@ function isDirSafe(p) {
   }
 }
 
-export function rememberRepoLocalPath(db, repo, localPath) {
-  const slug = normalizeRepoSlug(repo);
+function resolveWorkspaceScopeKey(repoOrScope, opts = {}) {
+  const explicitKey = String(opts?.scopeKey || repoOrScope?.scopeKey || repoOrScope?.scope_key || '').trim();
+  if (explicitKey) {
+    return parseScopeKey(explicitKey)?.scopeKey || '';
+  }
+  if (typeof repoOrScope === 'string' && parseScopeKey(repoOrScope.trim())) {
+    return repoOrScope.trim();
+  }
+  if (repoOrScope && typeof repoOrScope === 'object') {
+    return resolveScopeComponents(repoOrScope)?.scopeKey || '';
+  }
+  return resolveScopeComponents({
+    repo: repoOrScope,
+    ...(opts?.gitHost ? { gitHost: opts.gitHost } : {}),
+    ...(opts?.githubAccountId ? { githubAccountId: opts.githubAccountId } : {}),
+  })?.scopeKey || '';
+}
+
+export function rememberRepoLocalPath(db, repo, localPath, opts = {}) {
+  const scopeKey = resolveWorkspaceScopeKey(repo, opts);
   const abs = localPath ? path.resolve(String(localPath)) : '';
-  if (!db || !slug || !isDirSafe(abs)) return '';
+  if (!db || !scopeKey || !isDirSafe(abs)) return '';
   try {
     const cur = db.getKv('repo_local_paths', {}) || {};
-    const key = slug.toLowerCase();
-    if (cur[key] === abs) return abs;
-    db.setKv('repo_local_paths', { ...cur, [key]: abs }, Date.now());
+    if (cur[scopeKey] === abs) return abs;
+    db.setKv('repo_local_paths', { ...cur, [scopeKey]: abs }, Date.now());
   } catch {
     // non-fatal
   }
   return abs;
 }
 
-export function getRememberedRepoLocalPath(db, repo) {
-  const slug = normalizeRepoSlug(repo);
-  if (!db || !slug) return '';
+export function getRememberedRepoLocalPath(db, repo, opts = {}) {
+  const scopeKey = resolveWorkspaceScopeKey(repo, opts);
+  if (!db || !scopeKey) return '';
   try {
     const cur = db.getKv('repo_local_paths', {}) || {};
-    const candidate = String(cur[slug.toLowerCase()] || '').trim();
+    const candidate = String(cur[scopeKey] || '').trim();
     if (candidate && isDirSafe(candidate)) {
       return candidate;
     }
@@ -166,8 +189,10 @@ export function findLocalRepoPath(
         (!targetHost || parsed.gitHost === targetHost)
     );
 
+  const scopeTarget = targetHost ? { repo: slug, gitHost: targetHost } : slug;
+
   // Fast check 1: remembered repo path in SQLite KV
-  const remembered = getRememberedRepoLocalPath(db, slug);
+  const remembered = getRememberedRepoLocalPath(db, scopeTarget);
   if (remembered) {
     const rememberedParsed = parseGitRemoteUrl(readOriginUrlInDir(remembered));
     const rememberedSlug = rememberedParsed?.repo?.toLowerCase() || '';
@@ -182,8 +207,13 @@ export function findLocalRepoPath(
     if (!p) continue;
     try {
       const fast = readGitRemoteFromConfigFile(String(p));
-      if (fast && matchesRemote(parseGitRemoteUrl(fast.remoteUrl))) {
-        rememberRepoLocalPath(db, slug, fast.rootDir);
+      const fastParsed = fast ? parseGitRemoteUrl(fast.remoteUrl) : null;
+      if (fast && matchesRemote(fastParsed)) {
+        const fastScope =
+          targetHost || fastParsed?.gitHost
+            ? { repo: slug, gitHost: targetHost || fastParsed.gitHost }
+            : slug;
+        rememberRepoLocalPath(db, fastScope, fast.rootDir);
         return fast.rootDir;
       }
     } catch {
@@ -222,8 +252,13 @@ export function findLocalRepoPath(
 
     if (hasDotGit) {
       const originUrl = readOriginUrlInDir(dir);
-      if (originUrl && matchesRemote(parseGitRemoteUrl(originUrl))) {
-        rememberRepoLocalPath(db, slug, dir);
+      const originParsed = originUrl ? parseGitRemoteUrl(originUrl) : null;
+      if (originUrl && matchesRemote(originParsed)) {
+        const originScope =
+          targetHost || originParsed?.gitHost
+            ? { repo: slug, gitHost: targetHost || originParsed.gitHost }
+            : slug;
+        rememberRepoLocalPath(db, originScope, dir);
         return dir;
       }
       // Do not descend into subdirectories of another git repository
@@ -408,13 +443,18 @@ export async function detectWorkspaceRepo(targetPath = process.cwd(), { execFn =
 export function recordFactoryConfigSyncBaseline(
   db,
   repo,
-  { configHash = '', source = 'local', nowMs = Date.now() } = {}
+  { scopeKey = '', gitHost = '', githubAccountId = '', configHash = '', source = 'local', nowMs = Date.now() } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
-  if (!db || !slug || !configHash) return null;
+  const resolvedScopeKey = resolveWorkspaceScopeKey(repo, { scopeKey, gitHost, githubAccountId });
+  const parsed = resolvedScopeKey ? parseScopeKey(resolvedScopeKey) : null;
+  const slug = normalizeRepoSlug(repo?.repo || repo) || parsed?.repo || '';
+  if (!db || !resolvedScopeKey || !slug || !configHash) return null;
   const prevStore = db.getKv('factory_config_sync', {});
   const nextEntry = {
-    ...(prevStore && typeof prevStore === 'object' ? prevStore[slug] : {}),
+    ...(prevStore && typeof prevStore === 'object' ? prevStore[resolvedScopeKey] : {}),
+    scopeKey: resolvedScopeKey,
+    gitHost: parsed?.gitHost || 'github.com',
+    accountId: parsed?.accountId || 'default',
     repo: slug,
     lastImportedHash: configHash,
     latestHash: configHash,
@@ -428,7 +468,7 @@ export function recordFactoryConfigSyncBaseline(
     'factory_config_sync',
     {
       ...(prevStore && typeof prevStore === 'object' ? prevStore : {}),
-      [slug]: nextEntry,
+      [resolvedScopeKey]: nextEntry,
     },
     nowMs
   );
@@ -437,12 +477,25 @@ export function recordFactoryConfigSyncBaseline(
 
 export async function importFactoryConfig(
   cfg,
-  { localPath = '', repo = '', dryRun = false, configPath, execFn } = {}
+  { localPath = '', repo = '', scopeKey = '', dryRun = false, configPath, execFn } = {}
 ) {
+  const parsedScopeArg = scopeKey ? parseScopeKey(scopeKey) : null;
+  if (scopeKey && !parsedScopeArg) {
+    throw new Error(`Invalid scopeKey: ${scopeKey}`);
+  }
+  const parsedRepoAsScope = !parsedScopeArg && repo ? parseScopeKey(repo) : null;
+  const explicitScope = parsedScopeArg || parsedRepoAsScope;
+  const explicitScopeKey = explicitScope?.scopeKey || '';
   let factoryJson = null;
   let detectedLocal = '';
   let configSource = '';
-  let resolvedRepo = normalizeRepoSlug(repo);
+  let resolvedRepo = parsedRepoAsScope?.repo || normalizeRepoSlug(repo);
+  if (parsedScopeArg && resolvedRepo && resolvedRepo.toLowerCase() !== parsedScopeArg.repo) {
+    throw new Error(`Repo "${resolvedRepo}" conflicts with scopeKey "${explicitScopeKey}"`);
+  }
+  if (!resolvedRepo && parsedScopeArg) {
+    resolvedRepo = parsedScopeArg.repo;
+  }
 
   if (localPath) {
     const abs = path.resolve(String(localPath));
@@ -480,10 +533,12 @@ export async function importFactoryConfig(
     }
   }
 
+  const baseCfg = normalizeConfig(cfg);
   if (!factoryJson && resolvedRepo) {
     factoryJson = await fetchRemoteFactoryConfig(resolvedRepo, 'factory/config.json', {
       execFn,
-      cfg: normalizeConfig(cfg),
+      cfg: baseCfg,
+      ...(explicitScopeKey ? { scopeKey: explicitScopeKey } : {}),
     });
     configSource = 'remote';
   }
@@ -498,17 +553,45 @@ export async function importFactoryConfig(
     resolvedRepo = normalizeRepoSlug(factoryJson.repo);
   }
 
+  const repoLower = String(resolvedRepo || normalizeRepoSlug(factoryJson.repo) || '').toLowerCase();
+  const repoMatches = repoLower ? baseCfg.repos.filter((r) => r.repo.toLowerCase() === repoLower) : [];
+  let existingRepo = null;
+  if (explicitScopeKey) {
+    existingRepo = baseCfg.repos.find((r) => r.scopeKey === explicitScopeKey) || null;
+  } else if (repoMatches.length >= 2) {
+    throw new Error(
+      `Ambiguous repository "${resolvedRepo || factoryJson.repo}" matches ${repoMatches.length} configured scopes (${repoMatches.map((m) => m.scopeKey).join(', ')}); pass scopeKey`
+    );
+  } else {
+    existingRepo = repoMatches[0] || null;
+  }
+  const targetScopeKey = explicitScopeKey || existingRepo?.scopeKey || '';
+  const targetScope = targetScopeKey ? parseScopeKey(targetScopeKey) : null;
+  const scopedExistingSubs = targetScopeKey
+    ? (cfg.subscriptions || []).filter((s) => resolveSubscriptionScopeKey(s) === targetScopeKey)
+    : cfg.subscriptions || [];
+
   const parsed = parseFactoryConfigToSubscriptions(factoryJson, {
     repo: resolvedRepo,
     localPath: detectedLocal,
-    existingSubscriptions: cfg.subscriptions || [],
+    existingSubscriptions: scopedExistingSubs,
   });
 
-  const baseCfg = normalizeConfig(cfg);
-  const existingRepo = baseCfg.repos.find((r) => r.repo === parsed.repo.repo);
+  const scopedFields = targetScope
+    ? {
+        scopeKey: targetScope.scopeKey,
+        gitHost: targetScope.gitHost,
+        ...(existingRepo?.githubAccountId
+          ? { githubAccountId: existingRepo.githubAccountId }
+          : !targetScope.isDefaultAccount
+            ? { githubAccountId: targetScope.accountId }
+            : {}),
+      }
+    : {};
   const defaultAlias = parsed.repo.repo.split('/')[1] || parsed.repo.repo;
   const mergedRepo = {
     ...parsed.repo,
+    ...scopedFields,
     localPath: parsed.repo.localPath || existingRepo?.localPath || '',
     hostProjectId: parsed.repo.hostProjectId || existingRepo?.hostProjectId || '',
     alias:
@@ -517,6 +600,9 @@ export async function importFactoryConfig(
         : parsed.repo.alias,
     enabled: existingRepo ? existingRepo.enabled : parsed.repo.enabled,
   };
+  const scopedSubscriptions = targetScope
+    ? parsed.subscriptions.map((s) => ({ ...s, ...scopedFields }))
+    : parsed.subscriptions;
 
   if (dryRun) {
     return {
@@ -524,6 +610,7 @@ export async function importFactoryConfig(
       applied: false,
       ...parsed,
       repo: mergedRepo,
+      subscriptions: scopedSubscriptions,
       factoryConfig: factoryJson,
       configSource,
     };
@@ -532,7 +619,7 @@ export async function importFactoryConfig(
   let nextCfg = baseCfg;
   const upsertedRepoRes = upsertRepo(nextCfg, mergedRepo);
   nextCfg = upsertedRepoRes.config;
-  for (const sub of parsed.subscriptions) {
+  for (const sub of scopedSubscriptions) {
     nextCfg = upsertSubscription(nextCfg, sub).config;
   }
 
@@ -542,6 +629,7 @@ export async function importFactoryConfig(
     applied: true,
     ...parsed,
     repo: upsertedRepoRes.repo,
+    subscriptions: scopedSubscriptions,
     factoryConfig: factoryJson,
     configSource,
     config: savedCfg,
@@ -586,7 +674,7 @@ export async function connectRepoSmart(
     savedCfg = imported.config;
     savedRepo = imported.repo;
     if (db && savedRepo?.repo && imported?.configHash) {
-      recordFactoryConfigSyncBaseline(db, savedRepo.repo, {
+      recordFactoryConfigSyncBaseline(db, savedRepo, {
         configHash: imported.configHash,
         source: imported.configSource || 'local',
       });
@@ -614,7 +702,7 @@ export async function connectRepoSmart(
   }
 
   if (savedRepo?.localPath && db) {
-    rememberRepoLocalPath(db, savedRepo.repo, savedRepo.localPath);
+    rememberRepoLocalPath(db, savedRepo, savedRepo.localPath);
   }
 
   let syncResult = null;

@@ -190,7 +190,7 @@ test('runTickOnce respects dispatchEnabled=false safety default and executes ful
 
     // 1. Safe default dispatchEnabled=false: syncs task to Layer 1, sends ZERO agentapi wakeups!
     await runTickOnce(db, cfg, { nowMs: 1_000_000, execFn: mockExec });
-    assert.equal(db.listRepoItems({ repo: 'acme/v3' }).length, 1);
+    assert.equal(db.listRepoItems({ scopeKey: 'github.com|default|acme/v3' }).length, 1);
     assert.equal(agentApiCalls.length, 0);
 
     // 2. Enable dispatch -> immediately dispatches the previously synced stage:work issue to Worker-A!
@@ -583,7 +583,7 @@ test('connectRepoSmart connects plain repos gracefully on 404 without throwing a
     assert.equal(res.mode, 'plain');
     assert.equal(res.importedSubscriptions.length, 0);
     assert.equal(res.repo.repo, 'acme/plain-repo');
-    assert.equal(db.listRepoItems({ repo: 'acme/plain-repo' }).length, 1);
+    assert.equal(db.listRepoItems({ scopeKey: 'github.com|default|acme/plain-repo' }).length, 1);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -640,7 +640,7 @@ test('multi-account factory config disables allowSelfWakeMarkers and syncRepo pa
       }
     );
     assert.equal(res.syncedCount, 102);
-    assert.equal(db.listRepoItems({ repo: 'acme/big', state: 'open', limit: 200 }).length, 102);
+    assert.equal(db.listRepoItems({ scopeKey: 'github.com|default|acme/big', state: 'open', limit: 200 }).length, 102);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -901,7 +901,7 @@ test('findLocalRepoPath discovers local git checkouts, caches repo_local_paths, 
 
     const found = findLocalRepoPath('owner/my-repo', { searchRoots: [searchRoot], db });
     assert.equal(found, nestedRepo);
-    assert.equal(db.getKv('repo_local_paths', {})['owner/my-repo'], nestedRepo);
+    assert.equal(db.getKv('repo_local_paths', {})['github.com|default|owner/my-repo'], nestedRepo);
 
     const selfFound = findLocalRepoPath('yuec/github-task-dispatch', {
       searchRoots: [path.dirname(path.dirname(PROJECT_ROOT))],

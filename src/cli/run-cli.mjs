@@ -482,6 +482,7 @@ export async function runCli(
         workspacePath: getStrFlag(flags, 'workspace') || '',
         hostPaths: [cwd],
         repo: getOptionalRepoFlag(flags),
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         secretsPath,
         ...(execFn ? { execFn } : {}),
       });
@@ -491,6 +492,7 @@ export async function runCli(
     case 'sync': {
       data = await opSyncNow(db, cfg, {
         repo: getStrFlag(flags, 'repo') || extraPos[0] || '',
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         forceFull: Boolean(flags['force-full']),
         evaluateOnly: Boolean(flags['evaluate-only']),
         secretsPath,
@@ -621,6 +623,7 @@ export async function runCli(
     case 'sessions cleanup': {
       data = await opCleanupSessions(db, cfg, {
         repo: getOptionalRepoFlag(flags),
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         mode: getStrFlag(flags, 'mode') ?? 'archive',
         dryRun: Boolean(flags['dry-run']),
         host: getStrFlag(flags, 'host') || '',
@@ -954,7 +957,9 @@ export async function runCli(
 
     case 'task list': {
       data = opListTasks(db, {
+        cfg,
         repo: getStrFlag(flags, 'repo') || '',
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         stage: getStrFlag(flags, 'stage') || '',
         priority: getStrFlag(flags, 'priority') || '',
         state: getStrFlag(flags, 'state') || 'open',
@@ -971,6 +976,7 @@ export async function runCli(
       const number = getNumFlag(flags, 'number') ?? (extraPos[1] ? Number(extraPos[1]) : undefined);
       data = await opReadTask(db, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         refresh: Boolean(flags.refresh),
         cfg,
@@ -989,6 +995,7 @@ export async function runCli(
       }
       data = await opTriggerTask(db, cfg, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
         slot: getStrFlag(flags, 'slot') || '',
@@ -1010,6 +1017,7 @@ export async function runCli(
       }
       data = await opReplyTask(db, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         body,
         dryRun: Boolean(flags['dry-run']),
@@ -1032,6 +1040,7 @@ export async function runCli(
       const attach = Array.isArray(flags.attach) ? flags.attach.map(String) : [];
       data = await runTaskSyncSpec(db, {
         repo,
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number,
         bodyFile,
         body,
@@ -1053,6 +1062,7 @@ export async function runCli(
     case 'task release-slot': {
       data = opReleaseSlot(db, {
         repo: getStrFlag(flags, 'repo') || '',
+        scopeKey: getStrFlag(flags, 'scope-key') || '',
         number: getNumFlag(flags, 'number'),
         subscriptionId: getStrFlag(flags, 'sub', 'subscription', 'subscription-id') || '',
         memberId: getStrFlag(flags, 'member', 'member-id') || '',
@@ -1131,6 +1141,7 @@ export async function runCli(
           if (resolvedRepo && anchorThreadId && data.channelId && sub) {
             for (const num of extraIssues) {
               db.upsertTaskChannelThread({
+                ...(sub.scopeKey ? { scopeKey: sub.scopeKey } : {}),
                 repo: resolvedRepo,
                 number: num,
                 subscriptionId: sub.id,
@@ -1154,6 +1165,7 @@ export async function runCli(
               const list = Array.isArray(existingPending) ? [...existingPending] : [];
               for (const num of extraIssues) {
                 list.push({
+                  ...(sub.scopeKey ? { scopeKey: sub.scopeKey } : {}),
                   repo: resolvedRepo,
                   number: num,
                   subscriptionId: sub.id,
@@ -1236,6 +1248,7 @@ export async function runCli(
       const anchored = [];
       for (const num of issueNumbers) {
         const row = db.upsertTaskChannelThread({
+          ...(sub.scopeKey ? { scopeKey: sub.scopeKey } : {}),
           repo: resolvedRepo,
           number: num,
           subscriptionId: sub.id,

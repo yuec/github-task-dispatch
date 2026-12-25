@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { normalizeRepoSlug } from './config.mjs';
+import { parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
 import { runGh as runScopedGh } from './github-sync.mjs';
 import {
   BOARD_VIEW_HINT,
@@ -638,18 +639,27 @@ function readAllProjectSyncStates(db) {
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
+function resolveProjectScopeKey(repoOrConfig) {
+  if (!repoOrConfig) return '';
+  if (typeof repoOrConfig === 'string') {
+    if (parseScopeKey(repoOrConfig.trim())) return repoOrConfig.trim();
+    return resolveScopeComponents({ repo: repoOrConfig })?.scopeKey || '';
+  }
+  return resolveScopeComponents(repoOrConfig)?.scopeKey || '';
+}
+
 export function getGithubProjectSyncState(db, repo) {
-  const slug = normalizeRepoSlug(repo);
-  if (!slug) return null;
+  const scopeKey = resolveProjectScopeKey(repo);
+  if (!scopeKey) return null;
   const all = readAllProjectSyncStates(db);
-  return all[slug] || null;
+  return all[scopeKey] || null;
 }
 
 export function clearGithubProjectSyncBackoff(db, repo, nowMs = Date.now()) {
-  const slug = normalizeRepoSlug(repo);
-  if (!slug || typeof db?.setKv !== 'function') return null;
+  const scopeKey = resolveProjectScopeKey(repo);
+  if (!scopeKey || typeof db?.setKv !== 'function') return null;
   const all = readAllProjectSyncStates(db);
-  const prev = all[slug];
+  const prev = all[scopeKey];
   if (!prev) return null;
   const nextEntry = {
     ...prev,
@@ -660,14 +670,14 @@ export function clearGithubProjectSyncBackoff(db, repo, nowMs = Date.now()) {
     lastError: '',
     updatedAt: nowMs,
   };
-  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [slug]: nextEntry }, nowMs);
+  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [scopeKey]: nextEntry }, nowMs);
   return nextEntry;
 }
 
-function writeRepoProjectSyncState(db, slug, nextEntry, nowMs) {
-  if (typeof db?.setKv !== 'function') return;
+function writeRepoProjectSyncState(db, scopeKey, nextEntry, nowMs) {
+  if (typeof db?.setKv !== 'function' || !scopeKey) return;
   const all = readAllProjectSyncStates(db);
-  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [slug]: nextEntry }, nowMs);
+  db.setKv(PROJECT_SYNC_STATE_KV, { ...all, [scopeKey]: nextEntry }, nowMs);
 }
 
 function buildProjectSyncWarningText(slug, reason, backoffMs, safeErr) {
@@ -701,8 +711,12 @@ export async function syncRepoGithubProject(
     ...ghOpts
   } = {}
 ) {
-  const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
-  if (!slug) {
+  const scope = resolveScopeComponents(
+    typeof repoConfig === 'object' ? repoConfig : { repo: repoConfig }
+  );
+  const slug = scope?.repo || '';
+  const scopeKey = scope?.scopeKey || '';
+  if (!slug || !scopeKey) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
   const authOpts = resolveProjectGhOpts(ghOpts, repoConfig);
@@ -724,7 +738,7 @@ export async function syncRepoGithubProject(
     };
   }
 
-  const prevStateRaw = getGithubProjectSyncState(db, slug);
+  const prevStateRaw = getGithubProjectSyncState(db, scopeKey);
   const prevState =
     prevStateRaw && prevStateRaw.projectId === projectId
       ? prevStateRaw
@@ -760,9 +774,9 @@ export async function syncRepoGithubProject(
 
   const [owner] = slug.split('/');
   const effectiveMode = normalizeProjectMode(project?.mode || 'factory-v3');
-  const allItems = typeof db?.listRepoItems === 'function' ? db.listRepoItems({ repo: slug, limit: 500 }) : [];
+  const allItems = typeof db?.listRepoItems === 'function' ? db.listRepoItems({ scopeKey, limit: 500 }) : [];
   const existingMirrors =
-    typeof db?.listGithubProjectMirrors === 'function' ? db.listGithubProjectMirrors(slug) : [];
+    typeof db?.listGithubProjectMirrors === 'function' ? db.listGithubProjectMirrors(scopeKey) : [];
   const mirrorByNumber = new Map(existingMirrors.map((m) => [Number(m.number), m]));
 
   const targetItems = allItems.filter((item) => {
@@ -787,7 +801,7 @@ export async function syncRepoGithubProject(
 
     writeRepoProjectSyncState(
       db,
-      slug,
+      scopeKey,
       {
         ...prevState,
         projectId,
@@ -855,6 +869,9 @@ export async function syncRepoGithubProject(
       if (typeof db?.upsertGithubProjectMirror === 'function') {
         db.upsertGithubProjectMirror(
           {
+            scopeKey,
+            gitHost: scope.gitHost,
+            accountId: scope.accountId,
             repo: slug,
             number,
             project_id: projectId,
@@ -939,7 +956,7 @@ export async function syncRepoGithubProject(
     ) {
       writeRepoProjectSyncState(
         db,
-        slug,
+        scopeKey,
         {
           projectId,
           backoffUntil: 0,

@@ -1,3 +1,5 @@
+import { optionalScopeKey, requireScopeParts } from './coordination.mjs';
+
 // ---------- Lease Watchdog Log ----------
 export function hasLeaseWatchdogHandled(conn, dedupKey) {
   const cleanKey = String(dedupKey || '').trim();
@@ -8,44 +10,46 @@ export function hasLeaseWatchdogHandled(conn, dedupKey) {
   return Boolean(row?.found);
 }
 
-export function countActiveLeaseWatchdogRetries(conn, { repo, number, subscriptionId, slot = 'default' } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function countActiveLeaseWatchdogRetries(conn, opts = {}) {
+  const { number, subscriptionId, slot = 'default' } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
   const cleanSlot = String(slot || 'default').trim() || 'default';
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return 0;
+  if (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) return 0;
+  const scope = requireScopeParts(opts, 'countActiveLeaseWatchdogRetries');
+  if (!Number.isFinite(num) || num <= 0 || !cleanSub) return 0;
   const row = conn
     .prepare(
       `SELECT COUNT(*) AS cnt FROM lease_watchdog_log
-       WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
+       WHERE scope_key = ? AND number = ? AND subscription_id = ? AND slot = ?
          AND action = 'retry' AND superseded = 0`
     )
-    .get(cleanRepo, num, cleanSub, cleanSlot);
+    .get(scope.scopeKey, num, cleanSub, cleanSlot);
   return Number(row?.cnt || 0);
 }
 
-export function hasActiveLeaseWatchdogEscalation(conn, { repo, number, subscriptionId, slot = 'default' } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function hasActiveLeaseWatchdogEscalation(conn, opts = {}) {
+  const { number, subscriptionId, slot = 'default' } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
   const cleanSlot = String(slot || 'default').trim() || 'default';
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) return false;
+  if (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) return false;
+  const scope = requireScopeParts(opts, 'hasActiveLeaseWatchdogEscalation');
+  if (!Number.isFinite(num) || num <= 0 || !cleanSub) return false;
   const row = conn
     .prepare(
       `SELECT 1 AS found FROM lease_watchdog_log
-       WHERE repo = ? AND number = ? AND subscription_id = ? AND slot = ?
+       WHERE scope_key = ? AND number = ? AND subscription_id = ? AND slot = ?
          AND action = 'escalated' AND superseded = 0
        LIMIT 1`
     )
-    .get(cleanRepo, num, cleanSub, cleanSlot);
+    .get(scope.scopeKey, num, cleanSub, cleanSlot);
   return Boolean(row?.found);
 }
 
-export function recordLeaseWatchdog(
-  conn,
-  {
+export function recordLeaseWatchdog(conn, opts = {}, nowMs = Date.now()) {
+  const {
     dedupKey,
-    repo,
     number,
     subscriptionId,
     unit = '',
@@ -56,16 +60,14 @@ export function recordLeaseWatchdog(
     retryAttempt = 0,
     conversationId = '',
     detail = '',
-  } = {},
-  nowMs = Date.now()
-) {
+  } = opts || {};
   const cleanKey = String(dedupKey || '').trim();
-  const cleanRepo = String(repo || '').trim();
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
-  if (!cleanKey || !cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
+  if (!cleanKey || !Number.isFinite(num) || num <= 0 || !cleanSub) {
     return false;
   }
+  const scope = requireScopeParts(opts, 'recordLeaseWatchdog');
   const ts = Number(nowMs) || Date.now();
   conn.exec('BEGIN IMMEDIATE');
   try {
@@ -79,13 +81,16 @@ export function recordLeaseWatchdog(
     conn
       .prepare(
         `INSERT INTO lease_watchdog_log (
-           dedup_key, repo, number, subscription_id, unit, slot, nonce,
+           dedup_key, scope_key, git_host, account_id, repo, number, subscription_id, unit, slot, nonce,
            reason, action, retry_attempt, conversation_id, detail, superseded, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
       )
       .run(
         cleanKey,
-        cleanRepo,
+        scope.scopeKey,
+        scope.gitHost,
+        scope.accountId,
+        scope.repo,
         num,
         cleanSub,
         String(unit || '').trim(),
@@ -107,12 +112,13 @@ export function recordLeaseWatchdog(
   }
 }
 
-export function supersedeLeaseWatchdog(conn, { repo, number, subscriptionId = '', slot = '' } = {}, nowMs = Date.now()) {
-  const cleanRepo = String(repo || '').trim();
+export function supersedeLeaseWatchdog(conn, opts = {}, nowMs = Date.now()) {
+  const { number, subscriptionId = '', slot = '' } = opts || {};
   const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return 0;
-  const where = ['repo = ?', 'number = ?', 'superseded = 0'];
-  const params = [Number(nowMs) || Date.now(), cleanRepo, num];
+  if ((!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0) return 0;
+  const scope = requireScopeParts(opts, 'supersedeLeaseWatchdog');
+  const where = ['scope_key = ?', 'number = ?', 'superseded = 0'];
+  const params = [Number(nowMs) || Date.now(), scope.scopeKey, num];
   if (subscriptionId) {
     where.push('subscription_id = ?');
     params.push(String(subscriptionId).trim());
@@ -127,12 +133,14 @@ export function supersedeLeaseWatchdog(conn, { repo, number, subscriptionId = ''
   return Number(res?.changes || 0);
 }
 
-export function listLeaseWatchdogLogs(conn, { repo = '', number = null, subscriptionId = '', limit = 50 } = {}) {
+export function listLeaseWatchdogLogs(conn, opts = {}) {
+  const { number = null, subscriptionId = '', limit = 50 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listLeaseWatchdogLogs');
   const where = [];
   const params = [];
-  if (repo) {
-    where.push('repo = ?');
-    params.push(String(repo).trim());
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (number !== null && number !== undefined) {
     where.push('number = ?');

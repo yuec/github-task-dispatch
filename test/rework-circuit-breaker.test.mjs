@@ -141,6 +141,7 @@ test('orchestrator trips maxRework circuit breaker on e5, applies stage:blocked 
       const stage = labels.find((l) => l.startsWith('stage:')) || '';
       env.db.upsertRepoItem(
         {
+          scopeKey: `github.com|gh-work|${repo}`,
           repo,
           number: 42,
           kind: 'issue',
@@ -184,7 +185,7 @@ test('orchestrator trips maxRework circuit breaker on e5, applies stage:blocked 
 
     // 5th re-entry into stage:work (with wake marker from Judge) -> MUST trip circuit breaker, NOT dispatch worker!
     syncLabels(['stage:work', 'P2'], 50_000);
-    env.db.upsertRepoEvents(repo, 42, [
+    env.db.upsertRepoEvents(`github.com|gh-work|${repo}`, 42, [
       {
         event_uid: 'c-judge-reject-4',
         author_login: 'judge-bot',
@@ -234,9 +235,9 @@ test('orchestrator trips maxRework circuit breaker on e5, applies stage:blocked 
     assert.match(commentCall.args.join(' '), /task release-slot .*--reset-rework/);
 
     // Local item & dispatch_log reflect stage:blocked + circuit_broken
-    const blockedItem = env.db.getRepoItem(repo, 42);
+    const blockedItem = env.db.getRepoItem(`github.com|gh-work|${repo}`, 42);
     assert.equal(blockedItem.stage, 'stage:blocked');
-    const cbLog = env.db.getDispatchByEventKey(`rule:sub:${repo.replace('/', '__')}:worker:${repo}#42:e5`);
+    const cbLog = env.db.getDispatchByEventKey(`rule:sub:${repo.replace('/', '__')}:worker:github.com|gh-work|${repo}#42:e5`);
     assert.ok(cbLog);
     assert.equal(cbLog.status, 'circuit_broken');
     assert.equal(notifyCalls.length, 1);
@@ -271,7 +272,7 @@ test('orchestrator trips maxRework circuit breaker on e5, applies stage:blocked 
     assert.equal(recoveredWorker.length, 1);
     assert.equal(recoveredWorker[0].status, 'sent');
     assert.equal(
-      env.db.getLabelEpoch(`sub:${repo.replace('/', '__')}:worker`, repo, 42, 'stage_rule').epoch,
+      env.db.getLabelEpoch(`sub:${repo.replace('/', '__')}:worker`, `github.com|gh-work|${repo}`, 42, 'stage_rule').epoch,
       6
     );
   } finally {
@@ -315,6 +316,7 @@ test('orchestrator logs explicit warning and still fails closed when stage:block
       const upsert = (labels, ts) =>
         env.db.upsertRepoItem(
           {
+            scopeKey: `github.com|gh-work|${repo}`,
             repo,
             number: 7,
             kind: 'issue',
@@ -370,7 +372,7 @@ test('orchestrator logs explicit warning and still fails closed when stage:block
 
       // Even if remote sync brings stage:work back on next tick, must NOT dispatch Worker or re-spam
       upsert(['stage:work'], 6000);
-      env.db.upsertRepoEvents(repo, 7, [
+      env.db.upsertRepoEvents(`github.com|gh-work|${repo}`, 7, [
         {
           event_uid: 'c-wake-after-fail',
           author_login: 'judge-bot',

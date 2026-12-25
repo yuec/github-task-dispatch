@@ -8,6 +8,7 @@ import {
   getSafeSlackUserAuthSummary,
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
+import { resolveScopeComponents } from '../shared/scope-key.mjs';
 import { attachDependencyStateToTasks } from '../shared/dag.mjs';
 import { getGhAuthCacheEntry } from '../shared/github-sync.mjs';
 import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
@@ -126,8 +127,9 @@ function resolveStageEnteredAt(
 
   if (typeof db?.listLabelEpochsForItem === 'function' && repoSubs.length > 0) {
     const repoSubIds = repoSubs.map((s) => s.id).filter(Boolean);
-    if (repoSubIds.length > 0) {
-      const rows = db.listLabelEpochsForItem(task.repo, task.number, {
+    const taskScopeKey = task.scope_key || resolveScopeComponents(task)?.scopeKey || '';
+    if (repoSubIds.length > 0 && taskScopeKey) {
+      const rows = db.listLabelEpochsForItem(taskScopeKey, task.number, {
         subscriptionIds: repoSubIds,
         ruleKeys: [escRuleKey, 'stage_rule'],
       });
@@ -218,6 +220,7 @@ function resolveTaskAnchoredHumanChannelThread(db, task, repoSubs) {
   for (const sub of channelSubs) {
     const anchor = resolveTaskThreadAnchor(db, {
       item: task,
+      scopeKey: task.scope_key || sub.scopeKey || '',
       repo: task.repo,
       number: task.number,
       subscriptionId: sub.id,
@@ -240,14 +243,35 @@ function resolveTaskAnchoredHumanChannelThread(db, task, repoSubs) {
   return candidates[0].anchor;
 }
 
+function assertNoMultiAccountUiBridgeCollision(cfg) {
+  const byLower = new Map();
+  for (const r of cfg?.repos || []) {
+    const slugLower = String(r?.repo || '').trim().toLowerCase();
+    if (!slugLower) continue;
+    const list = byLower.get(slugLower) || [];
+    list.push(r.scopeKey || r.repo);
+    byLower.set(slugLower, list);
+  }
+  for (const [slugLower, keys] of byLower.entries()) {
+    if (keys.length >= 2) {
+      const err = new Error(
+        `SCOPE_KEY_UI_UPGRADE_REQUIRED: repository "${slugLower}" has ${keys.length} configured scopes (${keys.join(', ')}); UI multi-account projection requires Slice 0B-3`
+      );
+      err.code = 'SCOPE_KEY_UI_UPGRADE_REQUIRED';
+      throw err;
+    }
+  }
+}
+
 function attachDecisionStateToTasks(db, cfg, tasks = []) {
   if (!Array.isArray(tasks) || tasks.length === 0) return [];
   const subsByRepo = new Map();
   for (const sub of cfg?.subscriptions || []) {
-    if (!sub?.repo) continue;
-    const list = subsByRepo.get(sub.repo) || [];
+    const key = sub?.scopeKey || resolveScopeComponents(sub)?.scopeKey || sub?.repo || '';
+    if (!key) continue;
+    const list = subsByRepo.get(key) || [];
     list.push(sub);
-    subsByRepo.set(sub.repo, list);
+    subsByRepo.set(key, list);
   }
 
   return tasks.map((task) => {
@@ -255,7 +279,8 @@ function attachDecisionStateToTasks(db, cfg, tasks = []) {
     const inBlocked = isTaskWithStage(task, 'stage:blocked');
     if (!inHumanGate && !inBlocked) return task;
 
-    const repoSubs = subsByRepo.get(task.repo) || [];
+    const taskScopeKey = task.scope_key || resolveScopeComponents(task)?.scopeKey || task.repo;
+    const repoSubs = subsByRepo.get(taskScopeKey) || [];
     const subMap = new Map(repoSubs.map((s) => [s.id, s]));
     const anchoredThread = resolveTaskAnchoredHumanChannelThread(db, task, repoSubs);
     const anchoredSubId = String(anchoredThread?.subscription_id || '').trim();
@@ -392,7 +417,10 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     if (!convId) return '';
     const repo = findConfiguredRepoSlug(cfg, sessionRepo || workspaceContext?.repo || '');
     if (!repo) return '';
-    db.registerActivePaneOwner(repo, `conversation:${convId}`, {
+    const repoCfg = (cfg?.repos || []).find((r) => r.repo === repo);
+    const scopeKey = repoCfg?.scopeKey || resolveScopeComponents({ repo })?.scopeKey || '';
+    if (!scopeKey) return '';
+    db.registerActivePaneOwner(scopeKey, `conversation:${convId}`, {
       conversationId: convId,
     });
     return repo;
@@ -412,6 +440,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       livenessObservations = null,
     } = {}
   ) {
+    assertNoMultiAccountUiBridgeCollision(cfg);
     const nowMs = Date.now();
     registerPullOnlyPaneOwner(db, cfg, {
       conversationId: currentConversationId,
@@ -421,7 +450,10 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     db.reapExpiredOccupancy(nowMs);
     const sidecar = sidecarWatch.health(db, cfg, getSidecarHealth(db, { cfg }));
     const auth = getGhAuthCacheEntry(db) || { ok: false, login: '', error: '' };
-    const configuredRepos = new Set((cfg.repos || []).map((r) => r.repo));
+    const configuredRepoList = Array.isArray(cfg.repos) ? cfg.repos : [];
+    const configuredScopeKeys = new Set(
+      configuredRepoList.map((r) => r.scopeKey || resolveScopeComponents(r)?.scopeKey).filter(Boolean)
+    );
     const configuredAccountIds = new Set((cfg.githubAccounts || []).map((a) => a.id));
     const rawGithubAccountsAuth = db.getKv('gh_auth_cache_by_account', {}) || {};
     const githubAccountsAuth = {};
@@ -435,25 +467,27 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const rawIdentityMismatches = db.getKv('github_identity_mismatches', {}) || {};
     const identityMismatches = {};
     if (rawIdentityMismatches && typeof rawIdentityMismatches === 'object') {
-      for (const repoSlug of configuredRepos) {
-        if (rawIdentityMismatches[repoSlug] && typeof rawIdentityMismatches[repoSlug] === 'object') {
-          identityMismatches[repoSlug] = rawIdentityMismatches[repoSlug];
+      for (const r of configuredRepoList) {
+        const sk = r.scopeKey || resolveScopeComponents(r)?.scopeKey;
+        if (sk && rawIdentityMismatches[sk] && typeof rawIdentityMismatches[sk] === 'object') {
+          identityMismatches[r.repo] = rawIdentityMismatches[sk];
         }
       }
     }
-    const rawTasks = configuredRepos.size
-      ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredRepos.has(t.repo))
+    const rawTasks = configuredScopeKeys.size
+      ? db.listRepoItems({ state: 'open', limit: 250 }).filter((t) => configuredScopeKeys.has(t.scope_key))
       : [];
     const tasks = attachDecisionStateToTasks(db, cfg, attachDependencyStateToTasks(db, rawTasks));
-    const occupancies = configuredRepos.size
-      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredRepos.has(o.repo))
+    const occupancies = configuredScopeKeys.size
+      ? db.listActiveOccupancy({ nowMs }).filter((o) => configuredScopeKeys.has(o.scope_key))
       : [];
-    const dispatchLogs = configuredRepos.size
-      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredRepos.has(l.repo))
+    const dispatchLogs = configuredScopeKeys.size
+      ? db.listDispatchLogs({ limit: 80 }).filter((l) => configuredScopeKeys.has(l.scope_key))
       : [];
     const syncStates = {};
-    for (const r of cfg.repos || []) {
-      syncStates[r.repo] = db.getRepoSyncState(r.repo);
+    for (const r of configuredRepoList) {
+      const sk = r.scopeKey || resolveScopeComponents(r)?.scopeKey;
+      syncStates[r.repo] = db.getRepoSyncState(sk);
     }
 
     const pendingPaneCount = db.countPendingPaneDispatches();
@@ -484,15 +518,16 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const rawSyncStore = db.getKv('factory_config_sync', {});
     const factoryConfigDrift = {};
     if (rawSyncStore && typeof rawSyncStore === 'object') {
-      for (const repoSlug of configuredRepos) {
-        if (rawSyncStore[repoSlug] && typeof rawSyncStore[repoSlug] === 'object') {
-          factoryConfigDrift[repoSlug] = rawSyncStore[repoSlug];
+      for (const r of configuredRepoList) {
+        const sk = r.scopeKey || resolveScopeComponents(r)?.scopeKey;
+        if (sk && rawSyncStore[sk] && typeof rawSyncStore[sk] === 'object') {
+          factoryConfigDrift[r.repo] = rawSyncStore[sk];
         }
       }
     }
 
-    const queuedBusyLogs = configuredRepos.size
-      ? db.listQueuedBusyDispatches('', 200).filter((l) => configuredRepos.has(l.repo))
+    const queuedBusyLogs = configuredScopeKeys.size
+      ? db.listQueuedBusyDispatches('', 200).filter((l) => configuredScopeKeys.has(l.scope_key))
       : [];
     const inboxItemsForAgents = subIds.size
       ? db
@@ -506,10 +541,12 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const syncSummary = {};
     const resolvedObservations =
       livenessObservations ?? (db ? db.getKv('lease_liveness_observations', {}) : {}) ?? {};
-    for (const r of cfg.repos || []) {
+    for (const r of configuredRepoList) {
+      const sk = r.scopeKey || resolveScopeComponents(r)?.scopeKey;
       const res = buildAgentStatesForRepo({
         db,
         cfg,
+        scopeKey: sk,
         repo: r.repo,
         subscriptions: cfg.subscriptions || [],
         tasks,

@@ -3,6 +3,7 @@ import {
   applyGlobalConfigPatch,
   loadConfig,
   normalizeConversationId,
+  normalizeGithubAccountId,
   normalizeRepoSlug,
   removeRepo,
   saveConfig,
@@ -10,6 +11,13 @@ import {
   withConfigLock,
   withConfigLockSync,
 } from '../config.mjs';
+import {
+  normalizeScopeGitHost,
+  parseScopeKey,
+  resolveScopeComponents,
+  resolveSubscriptionScopeKey,
+  resolveTargetScopeFilter,
+} from '../scope-key.mjs';
 import { syncMissingRepoLabels } from '../factory-init.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
 import { getConfigPath } from '../paths.mjs';
@@ -35,6 +43,146 @@ export function resolveOptionalRepoSlug(repo) {
   return slug;
 }
 
+export function resolveConfiguredRepoScope(
+  cfg,
+  { repo = '', scopeKey = '', gitHost = '', accountId = '', subscriptionId = '', allowUnconfigured = false } = {}
+) {
+  const cleanSubId = String(subscriptionId || '').trim();
+  if (cleanSubId && cfg?.subscriptions) {
+    const sub = (cfg.subscriptions || []).find((s) => s && s.id === cleanSubId);
+    if (sub) {
+      const subScope = resolveScopeComponents(sub, { allowSubscriptionOverride: true });
+      const rawSk = String(scopeKey || '').trim();
+      if (subScope?.scopeKey && (rawSk || repo || gitHost || accountId)) {
+        resolveTargetScopeFilter({
+          scopeKey: subScope.scopeKey,
+          repo,
+          gitHost,
+          githubAccountId: accountId,
+        });
+        if (rawSk && parseScopeKey(rawSk)?.scopeKey !== subScope.scopeKey) {
+          throw new Error(`Subscription "${cleanSubId}" scope "${subScope.scopeKey}" conflicts with scopeKey "${rawSk}"`);
+        }
+      }
+      const repoEntry =
+        (cfg?.repos || []).find((r) => r && (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === subScope?.scopeKey) || null;
+      return {
+        scope: subScope,
+        repoConfig: repoEntry,
+        scopeKey: subScope?.scopeKey || '',
+        repo: repoEntry?.repo || subScope?.repo || sub.repo,
+        isConfigured: true,
+      };
+    }
+  }
+
+  const rawScopeKey = String(scopeKey || '').trim();
+  const rawRepo = String(repo || '').trim();
+  const cleanAcct = accountId ? normalizeGithubAccountId(accountId) : '';
+  const cleanHost = gitHost ? normalizeScopeGitHost(gitHost, { allowEmpty: false }) : '';
+  if (gitHost && !cleanHost) {
+    throw new Error(`Invalid gitHost: ${gitHost}`);
+  }
+
+  const hasExplicitScopeKey = Boolean(rawScopeKey || (rawRepo && parseScopeKey(rawRepo)));
+  if (hasExplicitScopeKey) {
+    const explicitScopeKey = resolveTargetScopeFilter({
+      repo: rawRepo,
+      scopeKey: rawScopeKey,
+      gitHost: cleanHost,
+      githubAccountId: cleanAcct,
+    });
+    const parsed = parseScopeKey(explicitScopeKey);
+    const repoEntry =
+      (cfg?.repos || []).find(
+        (r) => (r.scopeKey || resolveScopeComponents(r)?.scopeKey) === explicitScopeKey
+      ) || null;
+    if (!repoEntry && !allowUnconfigured) {
+      throw new Error(`Repo not configured: ${explicitScopeKey}`);
+    }
+    const scope = repoEntry
+      ? resolveScopeComponents(repoEntry)
+      : resolveScopeComponents({ scopeKey: explicitScopeKey });
+    return {
+      scope,
+      repoConfig: repoEntry,
+      scopeKey: scope.scopeKey,
+      repo: repoEntry?.repo || scope.repo || parsed?.repo || '',
+      isConfigured: Boolean(repoEntry),
+    };
+  }
+
+  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
+  if (!slug) {
+    if (rawRepo) throw new Error(`Invalid repository slug: ${rawRepo}`);
+    return null;
+  }
+
+  const slugLower = slug.toLowerCase();
+  const matches = (cfg?.repos || []).filter((r) => {
+    if (normalizeRepoSlug(r?.repo || '').toLowerCase() !== slugLower) return false;
+    if (cleanHost && r.gitHost !== cleanHost) return false;
+    if (cleanAcct && String(r.githubAccountId || '').trim().toLowerCase() !== cleanAcct.toLowerCase()) return false;
+    return true;
+  });
+  if (matches.length >= 2) {
+    throw new Error(
+      `Ambiguous repository "${slug}" matches ${matches.length} configured scopes (${matches.map((m) => m.scopeKey).join(', ')}); pass --scope-key`
+    );
+  }
+  if (matches.length === 1) {
+    const scope = resolveScopeComponents(matches[0]);
+    return {
+      scope,
+      repoConfig: matches[0],
+      scopeKey: scope.scopeKey,
+      repo: matches[0].repo || scope.repo,
+      isConfigured: true,
+    };
+  }
+
+  if (allowUnconfigured) {
+    const subMatches = (cfg?.subscriptions || []).filter((s) => {
+      if (normalizeRepoSlug(s?.repo || '').toLowerCase() !== slugLower) return false;
+      if (cleanHost && s.gitHost && s.gitHost !== cleanHost) return false;
+      if (cleanAcct && String(s.githubAccountId || '').trim().toLowerCase() !== cleanAcct.toLowerCase()) return false;
+      return true;
+    });
+    const subScopes = new Map();
+    for (const s of subMatches) {
+      const sk = resolveSubscriptionScopeKey(s);
+      if (sk && !subScopes.has(sk)) {
+        subScopes.set(sk, resolveScopeComponents({ ...s, scopeKey: sk }, { allowSubscriptionOverride: true }));
+      }
+    }
+    if (subScopes.size >= 2) {
+      throw new Error(
+        `Ambiguous repository "${slug}" matches ${subScopes.size} subscription scopes (${[...subScopes.keys()].join(', ')}); pass --scope-key`
+      );
+    }
+    if (subScopes.size === 1) {
+      const sc = [...subScopes.values()][0];
+      return { scope: sc, repoConfig: null, scopeKey: sc.scopeKey, repo: sc.repo, isConfigured: true };
+    }
+  }
+
+  if (!allowUnconfigured) {
+    throw new Error(`Repo not configured: ${slug}`);
+  }
+  const fallback = resolveScopeComponents({
+    repo: slug,
+    ...(cleanHost ? { gitHost: cleanHost } : {}),
+    ...(cleanAcct ? { githubAccountId: cleanAcct } : {}),
+  });
+  return {
+    scope: fallback,
+    repoConfig: null,
+    scopeKey: fallback.scopeKey,
+    repo: fallback.repo,
+    isConfigured: false,
+  };
+}
+
 export async function detectWorkspaceContext(
   db,
   { workspacePath = '', hostPaths = [], conversationId = '', allowGlobalFallback = true } = {}
@@ -55,7 +203,7 @@ export async function detectWorkspaceContext(
     for (const p of explicitCandidates) {
       const info = await detectWorkspaceRepo(p);
       if (!info) continue;
-      if (db) rememberRepoLocalPath(db, info.repo, info.localPath);
+      if (db) rememberRepoLocalPath(db, info, info.localPath);
       if (convId && db) {
         recordConversationWorkspace(db, convId, info);
       }
@@ -104,7 +252,7 @@ export async function detectWorkspaceContext(
   for (const p of candidates) {
     const info = await detectWorkspaceRepo(p);
     if (!info) continue;
-    rememberRepoLocalPath(db, info.repo, info.localPath);
+    rememberRepoLocalPath(db, info, info.localPath);
     if (!primaryInfo) {
       primaryInfo = info;
       db.setKv('workspace_context', info, Date.now());
@@ -117,19 +265,23 @@ export async function resolveLocalPathForRepo(
   db,
   cfg,
   repoSlug,
-  { explicitLocalPath = '', hostPaths = [] } = {}
+  { scopeKey = '', explicitLocalPath = '', hostPaths = [] } = {}
 ) {
   const trimmed = String(explicitLocalPath || '').trim();
   if (trimmed) {
     return { localPath: trimmed, autoDetected: false };
   }
-  const configuredLocal = String(
-    (cfg?.repos || []).find((r) => r.repo === repoSlug)?.localPath || ''
-  ).trim();
+  const resolved =
+    repoSlug || scopeKey
+      ? resolveConfiguredRepoScope(cfg, { repo: repoSlug, scopeKey, allowUnconfigured: true })
+      : null;
+  const repoScopeTarget = resolved?.repoConfig || resolved?.scope || repoSlug;
+  const canonicalSlug = resolved?.repo || repoSlug;
+  const configuredLocal = String(resolved?.repoConfig?.localPath || '').trim();
   if (configuredLocal && fs.existsSync(configuredLocal)) {
     try {
       if (fs.statSync(configuredLocal).isDirectory()) {
-        rememberRepoLocalPath(db, repoSlug, configuredLocal);
+        rememberRepoLocalPath(db, repoScopeTarget, configuredLocal);
         return { localPath: configuredLocal, autoDetected: true };
       }
     } catch {
@@ -145,9 +297,13 @@ export async function resolveLocalPathForRepo(
     process.cwd(),
   ];
 
-  const found = findLocalRepoPath(repoSlug, { db, knownPaths });
+  const found = findLocalRepoPath(canonicalSlug, {
+    db,
+    knownPaths,
+    ...(resolved?.scope?.gitHost ? { gitHost: resolved.scope.gitHost } : {}),
+  });
   if (found) {
-    rememberRepoLocalPath(db, repoSlug, found);
+    rememberRepoLocalPath(db, repoScopeTarget, found);
     return { localPath: found, autoDetected: true };
   }
   return { localPath: '', autoDetected: false };
@@ -210,7 +366,7 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
     { configPath: targetConfigPath }
   );
   if (db && repo?.localPath) {
-    rememberRepoLocalPath(db, repo.repo, repo.localPath);
+    rememberRepoLocalPath(db, repo, repo.localPath);
   }
   return {
     repo,
@@ -221,31 +377,33 @@ export function opUpsertRepo(cfg, args, { db = null, configPath = '' } = {}) {
 
 export function opRemoveRepo(db, cfg, { repo, configPath = '' }) {
   const targetConfigPath = configPath || getConfigPath();
-  const { saved, removed, removedRepo, removedSubIds } = withConfigLockSync(
+  const { saved, removed, removedRepo, removedScopeKey, removedSubIds } = withConfigLockSync(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
       const res = removeRepo(currentCfg, repo);
       if (!res.removed) {
-        return { saved: currentCfg, removed: false, removedRepo: '', removedSubIds: [] };
+        return { saved: currentCfg, removed: false, removedRepo: '', removedScopeKey: '', removedSubIds: [] };
       }
       const oldSubIds = (currentCfg.subscriptions || [])
-        .filter((s) => s.repo === res.removedRepo)
+        .filter((s) => (res.removedScopeKey && s.scopeKey ? s.scopeKey === res.removedScopeKey : s.repo === res.removedRepo))
         .map((s) => s.id);
       const persisted = saveConfig(res.config, targetConfigPath);
       return {
         saved: persisted,
         removed: true,
         removedRepo: res.removedRepo,
+        removedScopeKey: res.removedScopeKey || '',
         removedSubIds: oldSubIds,
       };
     },
     { configPath: targetConfigPath }
   );
-  if (removed && removedRepo) {
-    db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+  if (removed && (removedScopeKey || removedRepo)) {
+    db.deleteRepoData(removedScopeKey || removedRepo, { subscriptionIds: removedSubIds });
   }
   return {
     removed,
+    ...(removedScopeKey ? { scopeKey: removedScopeKey } : {}),
     repo: removedRepo || repo,
     config: saved,
   };
@@ -298,10 +456,10 @@ export async function opImportFactory(
       );
   if (!dryRun && res?.applied && res?.repo?.repo) {
     if (res?.repo?.localPath) {
-      rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+      rememberRepoLocalPath(db, res.repo, res.repo.localPath);
     }
     if (db && res?.configHash) {
-      recordFactoryConfigSyncBaseline(db, res.repo.repo, {
+      recordFactoryConfigSyncBaseline(db, res.repo, {
         configHash: res.configHash,
         source: res.configSource || 'local',
       });

@@ -1,4 +1,52 @@
+import { assertValidScopeKey, normalizeRepoSlug, normalizeScopeGitHost } from '../scope-key.mjs';
+
 export const PANE_OWNER_TTL_MS = 90_000;
+
+export function requireScopeParts(input, label = 'DB operation') {
+  if (typeof input === 'string') {
+    const p = assertValidScopeKey(input);
+    return { scopeKey: p.scopeKey, gitHost: p.gitHost, accountId: p.accountId, repo: p.repo };
+  }
+  if (input && typeof input === 'object') {
+    const rawKey = input.scopeKey ?? input.scope_key;
+    const p = assertValidScopeKey(rawKey);
+    const rawDisplay = input.repo ? normalizeRepoSlug(input.repo) : '';
+    const displayRepo = rawDisplay || p.repo;
+    if (displayRepo.toLowerCase() !== p.repo) {
+      throw new Error(`${label}: repo "${displayRepo}" conflicts with scopeKey "${p.scopeKey}"`);
+    }
+    const rawHost = input.gitHost || input.git_host;
+    if (rawHost) {
+      const host = normalizeScopeGitHost(rawHost, { allowEmpty: false });
+      if (!host || host !== p.gitHost) {
+        throw new Error(`${label}: gitHost "${rawHost}" conflicts with scopeKey "${p.scopeKey}"`);
+      }
+    }
+    return { scopeKey: p.scopeKey, gitHost: p.gitHost, accountId: p.accountId, repo: displayRepo };
+  }
+  throw new Error(`${label}: scopeKey is required`);
+}
+
+export function optionalScopeKey(opts = {}, label = 'DB query') {
+  if (typeof opts === 'string') {
+    return opts ? assertValidScopeKey(opts).scopeKey : '';
+  }
+  const rawKey = opts?.scopeKey ?? opts?.scope_key;
+  if (rawKey !== undefined && rawKey !== null && rawKey !== '') {
+    const p = assertValidScopeKey(rawKey);
+    if (opts?.repo) {
+      const slug = normalizeRepoSlug(opts.repo);
+      if (!slug || slug.toLowerCase() !== p.repo) {
+        throw new Error(`${label}: repo "${opts.repo}" conflicts with scopeKey "${p.scopeKey}"`);
+      }
+    }
+    return p.scopeKey;
+  }
+  if (opts?.repo !== undefined && opts?.repo !== null && opts?.repo !== '') {
+    throw new Error(`${label}: bare "repo" filter is unsupported in Schema v8; pass "scopeKey"`);
+  }
+  return '';
+}
 
 export function parseJsonSafe(str, fallback = null) {
   if (!str) return fallback;
@@ -106,8 +154,9 @@ export function releaseDeadOwnerLock(conn, lockKey, isPidAliveFn) {
 }
 
 // ---------- Active Pane Ownership ----------
-export function registerActivePaneOwner(conn, repo, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
-  if (!repo || !paneId) return;
+export function registerActivePaneOwner(conn, scopeInput, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
+  if (!scopeInput || !paneId) return;
+  const scope = requireScopeParts(scopeInput, 'registerActivePaneOwner');
   const cur = getKv(conn, 'active_pane_owners', {});
   const clean = {};
   for (const [k, v] of Object.entries(cur || {})) {
@@ -115,14 +164,24 @@ export function registerActivePaneOwner(conn, repo, paneId, { conversationId = '
       clean[k] = v;
     }
   }
-  clean[`${repo}:${paneId}`] = { repo, paneId, conversationId, updatedAt: nowMs };
+  clean[`${scope.scopeKey}:${paneId}`] = {
+    scopeKey: scope.scopeKey,
+    gitHost: scope.gitHost,
+    accountId: scope.accountId,
+    repo: scope.repo,
+    paneId,
+    conversationId,
+    updatedAt: nowMs,
+  };
   setKv(conn, 'active_pane_owners', clean, nowMs);
 }
 
-export function hasLiveActivePaneOwner(conn, repo, nowMs = Date.now()) {
+export function hasLiveActivePaneOwner(conn, scopeInput, nowMs = Date.now()) {
+  if (!scopeInput) return false;
+  const scope = requireScopeParts(scopeInput, 'hasLiveActivePaneOwner');
   const cur = getKv(conn, 'active_pane_owners', {});
   for (const v of Object.values(cur || {})) {
-    if (v && v.repo === repo && Number(v.updatedAt || 0) + PANE_OWNER_TTL_MS > nowMs) {
+    if (v && v.scopeKey === scope.scopeKey && Number(v.updatedAt || 0) + PANE_OWNER_TTL_MS > nowMs) {
       return true;
     }
   }

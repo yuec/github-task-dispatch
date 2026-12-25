@@ -78,6 +78,7 @@ function seedItem(db, repo, overrides = {}) {
   const number = Number(overrides.number || 101);
   return db.upsertRepoItem(
     {
+      scopeKey: overrides.scopeKey || `github.com|default|${repo}`,
       repo,
       number,
       kind: 'issue',
@@ -172,7 +173,7 @@ test('syncRepoGithubProject adds new item, skips unchanged with zero calls, upda
       true
     );
 
-    const savedMirror = env.db.getGithubProjectMirror(repo, 101);
+    const savedMirror = env.db.getGithubProjectMirror(`github.com|default|${repo}`, 101);
     assert.ok(savedMirror?.project_item_id?.startsWith('PVTI_101_'));
     assert.equal(
       savedMirror.mirror_hash,
@@ -671,6 +672,7 @@ test('Backward compatibility: DispatchDb seamlessly upgrades an existing DB with
     try {
       const saved = upgraded.upsertGithubProjectMirror(
         {
+          scopeKey: 'github.com|default|acme/legacy',
           repo: 'acme/legacy',
           number: 7,
           projectId: 'PVT_7',
@@ -685,7 +687,7 @@ test('Backward compatibility: DispatchDb seamlessly upgrades an existing DB with
         5000
       );
       assert.equal(saved.project_item_id, 'PVTI_7');
-      assert.equal(upgraded.listGithubProjectMirrors('acme/legacy').length, 1);
+      assert.equal(upgraded.listGithubProjectMirrors('github.com|default|acme/legacy').length, 1);
     } finally {
       upgraded.close();
     }

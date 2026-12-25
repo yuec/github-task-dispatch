@@ -1,18 +1,18 @@
-import { parseJsonSafe } from './coordination.mjs';
+import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
 
 export const PANE_CLAIM_TTL_MS = 60_000;
 
 // ---------- Pull-only Pane Dispatch ----------
-export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), { repo = '' } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), opts = {}) {
+  const scopeKey = optionalScopeKey(opts, 'reclaimStalePaneDispatchClaims');
   const where = [
     "status = 'pane_claimed'",
     'updated_at <= ?',
   ];
   const params = [Number(nowMs) - PANE_CLAIM_TTL_MS];
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   const result = conn
     .prepare(
@@ -28,17 +28,18 @@ export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), { repo 
   return Number(result?.changes || 0);
 }
 
-export function listPendingPaneDispatches(conn, { repo = '', limit = 20, nowMs = Date.now() } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function listPendingPaneDispatches(conn, opts = {}) {
+  const { limit = 20, nowMs = Date.now() } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listPendingPaneDispatches');
   const max = Math.max(1, Math.min(100, Number(limit) || 20));
   const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
   const where = [
     "(status = 'pending_pane' OR (status = 'pane_claimed' AND updated_at <= ?))",
   ];
   const params = [staleBefore];
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   params.push(max);
   return conn
@@ -55,19 +56,13 @@ export function listPendingPaneDispatches(conn, { repo = '', limit = 20, nowMs =
     }));
 }
 
-export function claimPendingPaneDispatch(
-  conn,
-  {
-    repo = '',
-    conversationId = '',
-    paneId = '',
-    nowMs = Date.now(),
-  } = {}
-) {
-  const cleanRepo = String(repo || '').trim();
+export function claimPendingPaneDispatch(conn, opts = {}) {
+  const { conversationId = '', paneId = '', nowMs = Date.now() } = opts || {};
   const cleanConversationId = String(conversationId || '').trim();
   const cleanPaneId = String(paneId || '').trim() || `conversation:${cleanConversationId}`;
-  if (!cleanRepo || !cleanConversationId) return null;
+  if (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) return null;
+  const scope = requireScopeParts(opts, 'claimPendingPaneDispatch');
+  if (!cleanConversationId) return null;
 
   const staleBefore = Number(nowMs) - PANE_CLAIM_TTL_MS;
   conn.exec('BEGIN IMMEDIATE');
@@ -80,18 +75,18 @@ export function claimPendingPaneDispatch(
              delivery_id = '',
              detail = 'pane_claim_expired',
              updated_at = ?
-         WHERE status = 'pane_claimed' AND updated_at <= ? AND repo = ?`
+         WHERE status = 'pane_claimed' AND updated_at <= ? AND scope_key = ?`
       )
-      .run(Number(nowMs), staleBefore, cleanRepo);
+      .run(Number(nowMs), staleBefore, scope.scopeKey);
 
     const row = conn
       .prepare(
         `SELECT * FROM dispatch_log
-         WHERE status = 'pending_pane' AND repo = ?
+         WHERE status = 'pending_pane' AND scope_key = ?
          ORDER BY created_at ASC, id ASC
          LIMIT 1`
       )
-      .get(cleanRepo);
+      .get(scope.scopeKey);
     if (!row) {
       conn.exec('COMMIT');
       return null;

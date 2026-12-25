@@ -1,3 +1,4 @@
+import { resolveScopeComponents } from '../../scope-key.mjs';
 import { executeDispatchTarget } from '../../dispatcher.mjs';
 import { selectDispatchTargets } from '../../pool-scheduler.mjs';
 import { getChannelProvider } from '../registry.mjs';
@@ -273,10 +274,13 @@ export async function dispatchInboundChannelMessage({
       : null;
   const effectiveMsg = persistedMsg?.raw ? { ...msg, raw: persistedMsg.raw } : msg;
 
+  const subScope = resolveScopeComponents(subscription);
+  const subScopeKey = subScope?.scopeKey || '';
   const advanceCursorSafely = () => {
     if (!updateCursor) return false;
     const cursorRow = db.getChannelCursor(subscription.id, provider.id, targetChannel);
     const patch = {
+      ...(subScopeKey ? { scopeKey: subScopeKey } : {}),
       lastPollAt: nowMs,
       lastError: '',
       nowMs,
@@ -324,6 +328,7 @@ export async function dispatchInboundChannelMessage({
       {
         eventKey: blockedEventKey,
         subscriptionId: subscription.id,
+        ...(subScopeKey ? { scopeKey: subScopeKey } : {}),
         provider: provider.id,
         channelId: targetChannel,
         messageId: String(msg.messageId),
@@ -405,6 +410,7 @@ export async function dispatchInboundChannelMessage({
     {
       eventKey,
       subscriptionId: subscription.id,
+      ...(subScopeKey ? { scopeKey: subScopeKey } : {}),
       provider: provider.id,
       channelId: targetChannel,
       messageId: String(msg.messageId),
@@ -789,10 +795,14 @@ export async function drainChannelInbox(
             if (entry.released) return;
             const existingExtra = db.getDispatchByEventKey(extra.event_key);
             if (!existingExtra) {
+              const extraScope = resolveScopeComponents(sub);
               db.claimDispatchEvent({
                 eventKey: extra.event_key,
                 subscriptionId: sub.id,
-                repo: sub.repo,
+                scopeKey: extraScope.scopeKey,
+                gitHost: extraScope.gitHost,
+                accountId: extraScope.accountId,
+                repo: extraScope.repo,
                 number: 0,
                 unit: sub.unit,
                 slot: 'channel',

@@ -181,6 +181,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
     const parentProgressMsgId = '1700000017.000200';
 
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 17,
       kind: 'issue',
@@ -192,6 +193,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
       updated_at_ms: 1000,
     });
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 22,
       kind: 'pr',
@@ -204,6 +206,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
       updated_at_ms: 2000,
     });
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 17,
       subscriptionId: sub.id,
@@ -212,6 +215,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
       threadId: parentThreadTs,
     });
     env.db.updateTaskChannelThreadProgress({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 17,
       subscriptionId: sub.id,
@@ -293,7 +297,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
     assert.equal(updated.length, 1);
     assert.equal(updated[0].ts, parentProgressMsgId);
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 17, subscriptionId: sub.id })
+      env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 17, subscriptionId: sub.id })
         .progress_message_id,
       parentProgressMsgId
     );
@@ -301,7 +305,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
 
     // 3. PR stage:blocked escalation also inherits parent Issue thread
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 22),
+      ...env.db.getRepoItem('github.com|default|acme/app', 22),
       stage: 'stage:blocked',
       labels: ['stage:blocked'],
       updated_at_iso: '2026-12-19T01:06:00Z',
@@ -366,7 +370,7 @@ test('PR inherits linked Issue Slack thread anchor in pushControlEscalationsForR
       },
     });
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 22),
+      ...env.db.getRepoItem('github.com|default|acme/app', 22),
       stage: 'stage:judge',
       labels: ['stage:judge'],
       active_leases_json: JSON.stringify({
@@ -414,6 +418,7 @@ test('pushControlEscalationsForRepo deduplicates PR stage:done when linked Issue
     // Case D: Issue #25 is open + stage:work, PR #26 (Closes #25) is stage:done -> #26 fires into #25's thread
     // Case E: PR #22 also has stage:human-gate earlier -> non-stage:done never deduped (verified separately below)
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 23,
       subscriptionId: sub.id,
@@ -422,6 +427,7 @@ test('pushControlEscalationsForRepo deduplicates PR stage:done when linked Issue
       threadId: '1700000023.000100',
     });
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 25,
       subscriptionId: sub.id,
@@ -507,7 +513,7 @@ test('pushControlEscalationsForRepo deduplicates PR stage:done when linked Issue
       },
     ];
     for (const item of items) {
-      env.db.upsertRepoItem(item);
+      env.db.upsertRepoItem({ scopeKey: 'github.com|default|acme/app', ...item });
     }
 
     const posted = [];
@@ -696,7 +702,7 @@ test('CLI channel send --issues and channel anchor batch-write task_channel_thre
     try {
       for (const num of [17, 18, 19, 20, 26]) {
         const row = verifyDb.getTaskChannelThread({
-          repo: 'acme/app',
+          scopeKey: 'github.com|default|acme/app',
           number: num,
           subscriptionId: sub.id,
         });
@@ -720,6 +726,7 @@ test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and 
 
     const parentThreadTs = '1700000017.000100';
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 17,
       kind: 'issue',
@@ -731,6 +738,7 @@ test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and 
       updated_at_ms: 1000,
     });
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 22,
       kind: 'pr',
@@ -743,6 +751,7 @@ test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and 
       updated_at_ms: 2000,
     });
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 17,
       subscriptionId: sub.id,
@@ -853,7 +862,7 @@ test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and 
     try {
       assert.equal(
         checkDb1.getTaskChannelThread({
-          repo: 'acme/app',
+          scopeKey: 'github.com|default|acme/app',
           number: 22,
           subscriptionId: sub.id,
         }),
@@ -900,7 +909,7 @@ test('CLI channel send --issue <pr> preserves parent Issue anchor ownership and 
     try {
       for (const num of [30, 31]) {
         const row = checkDb2.getTaskChannelThread({
-          repo: 'acme/app',
+          scopeKey: 'github.com|default|acme/app',
           number: num,
           subscriptionId: sub.id,
         });

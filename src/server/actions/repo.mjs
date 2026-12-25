@@ -25,6 +25,7 @@ import {
   clearConversationRepoBinding,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import {
   persistRepoHostProjectId,
   resolveHostProjectId,
@@ -60,11 +61,11 @@ function assertValidLocalDirIfProvided(localPath) {
   return trimmed;
 }
 
-function listRepoItemsForProjectSync(db, repoSlug, { includeClosed = false, maxClosed = 20 } = {}) {
-  const openItems = db.listRepoItems({ repo: repoSlug, state: 'open', limit: 250 });
+function listRepoItemsForProjectSync(db, scopeKey, { includeClosed = false, maxClosed = 20 } = {}) {
+  const openItems = db.listRepoItems({ scopeKey, state: 'open', limit: 250 });
   if (!includeClosed) return openItems;
   const closedLimit = Math.max(1, Math.min(100, Number(maxClosed) || 20));
-  const closedItems = db.listRepoItems({ repo: repoSlug, state: 'closed', limit: closedLimit });
+  const closedItems = db.listRepoItems({ scopeKey, state: 'closed', limit: closedLimit });
   return [...openItems, ...closedItems];
 }
 
@@ -103,14 +104,14 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (res?.repo?.repo) {
         const { convId: callerConvId } = stateRuntime.resolveCallConversationIdentity(db, extra);
         if (callerConvId) {
-          setConversationRepoBinding(db, callerConvId, res.repo.repo);
+          setConversationRepoBinding(db, callerConvId, res.repo);
           const detectedProjectId = await resolveHostProjectId({
             hostAdapter,
             conversationId: callerConvId,
             env: process.env,
           });
           if (detectedProjectId) {
-            await persistRepoHostProjectId(res.repo.repo, detectedProjectId);
+            await persistRepoHostProjectId(res.repo.scopeKey || res.repo.repo, detectedProjectId);
           }
         }
       }
@@ -169,10 +170,10 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       let labelSyncWarning = '';
       if (!dryRun && res?.applied && res?.repo?.repo) {
         if (res?.repo?.localPath) {
-          rememberRepoLocalPath(db, res.repo.repo, res.repo.localPath);
+          rememberRepoLocalPath(db, res.repo, res.repo.localPath);
         }
         if (res?.configHash) {
-          recordFactoryConfigSyncBaseline(db, res.repo.repo, {
+          recordFactoryConfigSyncBaseline(db, res.repo, {
             configHash: res.configHash,
             source: res.configSource || 'local',
           });
@@ -180,7 +181,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         if (args?.syncMissingLabels !== false && Array.isArray(res.declaredLabels) && res.declaredLabels.length > 0) {
           try {
             const curCfg = loadConfig();
-            const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo.repo });
+            const scoped = resolveScopedGithubAccountStrict(curCfg, { repo: res.repo });
             labelSyncResult = await syncMissingRepoLabels(res.repo.repo, {
               labels: res.declaredLabels,
               dryRun: false,
@@ -234,7 +235,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         return { saved: saveConfig(nextCfg), savedRepo: repo };
       });
       if (savedRepo?.localPath) {
-        rememberRepoLocalPath(db, savedRepo.repo, savedRepo.localPath);
+        rememberRepoLocalPath(db, savedRepo, savedRepo.localPath);
       }
       return jsonToolResponse({
         state: await stateRuntime.buildStateForCall(db, saved, extra),
@@ -252,17 +253,30 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
     },
     async (args, extra) => {
       const db = getSharedDb();
-      const { saved, removed, removedRepo, removedSubIds } = await withConfigLock(async () => {
+      const { saved, removed, removedRepo, removedScopeKey, removedSubIds } = await withConfigLock(async () => {
         const cfg = loadConfig();
-        const { config: nextCfg, removed: didRemove, removedRepo: delRepo } = removeRepo(cfg, args.repo);
-        const oldSubIds = didRemove && delRepo
-          ? cfg.subscriptions.filter((s) => s.repo === delRepo).map((s) => s.id)
+        const {
+          config: nextCfg,
+          removed: didRemove,
+          removedRepo: delRepo,
+          removedScopeKey: delScopeKey,
+        } = removeRepo(cfg, args.repo);
+        const oldSubIds = didRemove && (delScopeKey || delRepo)
+          ? cfg.subscriptions
+              .filter((s) => (delScopeKey && s.scopeKey ? s.scopeKey === delScopeKey : s.repo === delRepo))
+              .map((s) => s.id)
           : [];
         const persisted = didRemove ? saveConfig(nextCfg) : cfg;
-        return { saved: persisted, removed: didRemove, removedRepo: delRepo, removedSubIds: oldSubIds };
+        return {
+          saved: persisted,
+          removed: didRemove,
+          removedRepo: delRepo,
+          removedScopeKey: delScopeKey || '',
+          removedSubIds: oldSubIds,
+        };
       });
-      if (removed && removedRepo) {
-        db.deleteRepoData(removedRepo, { subscriptionIds: removedSubIds });
+      if (removed && (removedScopeKey || removedRepo)) {
+        db.deleteRepoData(removedScopeKey || removedRepo, { subscriptionIds: removedSubIds });
       }
       return jsonToolResponse({ state: await stateRuntime.buildStateForCall(db, saved, extra) });
     }
@@ -412,8 +426,9 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         const locked = await withConfigLock(
           async () => {
             const currentCfg = loadConfig();
+            const targetScope = resolveConfiguredRepoScope(currentCfg, { repo: args.repo, allowUnconfigured: true });
             const oldSubIds = (currentCfg.subscriptions || [])
-              .filter((s) => s.repo === slug)
+              .filter((s) => (targetScope?.scopeKey && s.scopeKey ? s.scopeKey === targetScope.scopeKey : s.repo === slug))
               .map((s) => s.id);
             const initRes = await initFactoryRepository(currentCfg, {
               repo: args.repo,
@@ -438,7 +453,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
           if (!Array.isArray(res.warnings)) res.warnings = [];
           try {
             const latestCfgForProj = loadConfig();
-            const currentRepo = (latestCfgForProj.repos || []).find((r) => r.repo === slug) || null;
+            const currentRepo =
+              resolveConfiguredRepoScope(latestCfgForProj, { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
             const scopedProjAcct = resolveScopedGithubAccountStrict(latestCfgForProj, {
               repo: currentRepo || slug,
             });
@@ -462,7 +478,9 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
                 },
                 { timeoutMs: 10_000 }
               );
-              const items = listRepoItemsForProjectSync(db, slug, {
+              const latestRepoCfg =
+                resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
+              const items = listRepoItemsForProjectSync(db, latestRepoCfg?.scopeKey || slug, {
                 includeClosed: Boolean(args.includeClosedProjectItems),
               });
               let importResult = null;
@@ -512,14 +530,16 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       res.autoDetected = autoDetected;
 
       if (!dryRun && res.localPath) {
-        rememberRepoLocalPath(db, slug, res.localPath);
+        const repoScope =
+          resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || slug;
+        rememberRepoLocalPath(db, repoScope, res.localPath);
         const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
         if (fs.existsSync(localCfgPath)) {
           try {
             const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
             const configHash = computeFactoryConfigHash(parsed);
             if (configHash) {
-              recordFactoryConfigSyncBaseline(db, slug, { configHash, source: 'local' });
+              recordFactoryConfigSyncBaseline(db, repoScope, { configHash, source: 'local' });
             }
           } catch {
             // non-fatal
@@ -569,8 +589,11 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       }
       const db = getSharedDb();
       const cfg = loadConfig();
-      const existingRepo = (cfg.repos || []).find((r) => r.repo === slug) || null;
-      const repoSubs = (cfg.subscriptions || []).filter((s) => s.repo === slug);
+      const resolvedTarget = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
+      const existingRepo = resolvedTarget?.repoConfig || null;
+      const repoSubs = (cfg.subscriptions || []).filter((s) =>
+        resolvedTarget?.scopeKey && s.scopeKey ? s.scopeKey === resolvedTarget.scopeKey : s.repo === slug
+      );
       const inferredMode =
         repoSubs.length > 0 && repoSubs.every((s) => s.rules?.matchAllOpen)
           ? 'simple'
@@ -616,14 +639,19 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
 
       let importResult = null;
       if (args.syncItems !== false) {
-        let items = listRepoItemsForProjectSync(db, slug, {
+        const savedRepo =
+          resolveConfiguredRepoScope(savedCfg, {
+            repo: existingRepo?.scopeKey || args.repo,
+            allowUnconfigured: true,
+          })?.repoConfig || null;
+        const repoScopeKey = savedRepo?.scopeKey || resolvedTarget?.scopeKey || slug;
+        let items = listRepoItemsForProjectSync(db, repoScopeKey, {
           includeClosed: Boolean(args.includeClosed),
         });
         if (items.length === 0) {
-          const savedRepo = (savedCfg.repos || []).find((r) => r.repo === slug);
           if (savedRepo) {
             await syncRepo(db, savedRepo, { skipDetails: true, cfg: savedCfg }).catch(() => {});
-            items = listRepoItemsForProjectSync(db, slug, {
+            items = listRepoItemsForProjectSync(db, repoScopeKey, {
               includeClosed: Boolean(args.includeClosed),
             });
           }
@@ -690,15 +718,17 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (!slug) {
         throw new Error(`Invalid repository slug: ${args.repo}`);
       }
+      const resolvedDrift = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
+      const storeKey = resolvedDrift?.scopeKey || slug;
       const store = db.getKv('factory_config_sync', {});
-      if (store && typeof store === 'object' && store[slug]) {
-        const prev = store[slug];
+      if (store && typeof store === 'object' && store[storeKey]) {
+        const prev = store[storeKey];
         const dismissedHash = String(args.hash || prev.latestHash || '').trim();
         db.setKv(
           'factory_config_sync',
           {
             ...store,
-            [slug]: {
+            [storeKey]: {
               ...prev,
               dismissedHash,
               hasUpdate: false,

@@ -1,4 +1,13 @@
 import { normalizeRepoSlug } from '../../config.mjs';
+import { resolveScopeComponents } from '../../scope-key.mjs';
+
+function resolveAnchorScope(opts = {}) {
+  return (
+    (opts?.scopeKey || opts?.scope_key ? resolveScopeComponents(opts) : null) ||
+    (opts?.item?.scope_key || opts?.item?.scopeKey ? resolveScopeComponents(opts.item) : null) ||
+    resolveScopeComponents({ repo: opts?.repo || opts?.item?.repo || '' })
+  );
+}
 
 const PR_LINKED_ISSUE_BODY_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+#(\d+)/gi;
 const PR_LINKED_ISSUE_TITLE_RE = /\(#(\d+)\)/g;
@@ -6,10 +15,11 @@ const PR_LINKED_ISSUE_TITLE_RE = /\(#(\d+)\)/g;
 /**
  * Delete the persisted task-to-thread anchor row when the target Slack thread is missing.
  */
-export function deleteTaskChannelThreadRow(db, { repo, number, subscriptionId }) {
+export function deleteTaskChannelThreadRow(db, { scopeKey = '', repo, number, subscriptionId }) {
   if (!db) return;
   if (typeof db.deleteTaskChannelThread === 'function') {
-    db.deleteTaskChannelThread({ repo, number, subscriptionId });
+    const scope = resolveAnchorScope({ scopeKey, repo });
+    db.deleteTaskChannelThread({ scopeKey: scope?.scopeKey || '', repo, number, subscriptionId });
   }
 }
 
@@ -53,16 +63,18 @@ export function extractLinkedIssueNumbers(item) {
  */
 export function resolveTaskThreadAnchor(
   db,
-  { item = null, repo = '', number = 0, subscriptionId = '', provider = '', channelId = '' } = {}
+  { item = null, scopeKey = '', repo = '', number = 0, subscriptionId = '', provider = '', channelId = '' } = {}
 ) {
-  const cleanRepo =
-    normalizeRepoSlug(repo || item?.repo || '') || String(repo || item?.repo || '').trim();
+  const scope = resolveAnchorScope({ scopeKey, repo, item });
+  const cleanRepo = scope?.repo || normalizeRepoSlug(repo || item?.repo || '') || String(repo || item?.repo || '').trim();
+  const resolvedScopeKey = scope?.scopeKey || '';
   const num = Number(number || item?.number || 0);
-  if (!db || typeof db.getTaskChannelThread !== 'function' || !cleanRepo || !Number.isFinite(num) || num <= 0) {
+  if (!db || typeof db.getTaskChannelThread !== 'function' || !cleanRepo || !resolvedScopeKey || !Number.isFinite(num) || num <= 0) {
     return null;
   }
 
   const ownAnchor = db.getTaskChannelThread({
+    scopeKey: resolvedScopeKey,
     repo: cleanRepo,
     number: num,
     subscriptionId,
@@ -81,7 +93,7 @@ export function resolveTaskThreadAnchor(
     item && (!item.number || Number(item.number) === num)
       ? item
       : typeof db.getRepoItem === 'function'
-        ? db.getRepoItem(cleanRepo, num)
+        ? db.getRepoItem(resolvedScopeKey, num)
         : null;
   if (resolvedItem?.kind !== 'pr') {
     return null;
@@ -93,6 +105,7 @@ export function resolveTaskThreadAnchor(
   });
   for (const linkedNum of linkedNumbers) {
     const parentAnchor = db.getTaskChannelThread({
+      scopeKey: resolvedScopeKey,
       repo: cleanRepo,
       number: linkedNum,
       subscriptionId,
@@ -182,9 +195,11 @@ export function resolveAnchoredTaskForThread(db, { subscriptionId, providerId, c
     threadId: cleanThread,
   });
   if (!anchor) return null;
+  const anchorScope = anchor.scope_key || resolveScopeComponents({ repo: anchor.repo })?.scopeKey || anchor.repo;
   const item =
-    typeof db.getRepoItem === 'function' ? db.getRepoItem(anchor.repo, anchor.number) : null;
+    typeof db.getRepoItem === 'function' ? db.getRepoItem(anchorScope, anchor.number) : null;
   return {
+    scopeKey: anchor.scope_key || anchorScope,
     repo: anchor.repo,
     number: anchor.number,
     title: item?.title || '',
@@ -205,8 +220,10 @@ export function resolveInboundTargetTask(
   db,
   { subscription, providerId = '', channelId = '', threadId = '', msg = null, fallbackToThreadAnchor = true } = {}
 ) {
+  const subScope = resolveScopeComponents(subscription);
   const cleanSubId = String(subscription?.id || '').trim();
-  const subRepo = normalizeRepoSlug(subscription?.repo || '') || String(subscription?.repo || '').trim();
+  const subRepo = subScope?.repo || normalizeRepoSlug(subscription?.repo || '') || String(subscription?.repo || '').trim();
+  const subScopeKey = subScope?.scopeKey || '';
   const cleanChannel = String(channelId || msg?.channelId || '').trim();
   const cleanThread = String(threadId || msg?.threadId || msg?.messageId || '').trim();
   const raw = msg?.raw && typeof msg.raw === 'object' ? msg.raw : {};
@@ -226,10 +243,12 @@ export function resolveInboundTargetTask(
       return null;
     }
     const targetRepo = subRepo || cleanCandidateRepo;
-    if (!targetRepo) return null;
+    const targetScopeKey = subScopeKey || resolveScopeComponents({ repo: targetRepo })?.scopeKey || '';
+    if (!targetRepo || !targetScopeKey) return null;
     const item =
-      typeof db?.getRepoItem === 'function' ? db.getRepoItem(targetRepo, normalizedNum) : null;
+      typeof db?.getRepoItem === 'function' ? db.getRepoItem(targetScopeKey, normalizedNum) : null;
     return {
+      scopeKey: targetScopeKey,
       repo: targetRepo,
       number: normalizedNum,
       title: item?.title || '',
@@ -337,9 +356,13 @@ export function reconcilePendingThreadAnchors(db, { subscriptionId, providerId, 
       }
       if (matchedMsg) {
         const resolvedThread = String(matchedMsg.threadId || matchedMsg.messageId || '').trim();
-        if (resolvedThread && Number(entry.number) > 0 && entry.repo) {
+        const entryScope = resolveAnchorScope(entry);
+        if (resolvedThread && Number(entry.number) > 0 && entryScope) {
           db.upsertTaskChannelThread({
-            repo: entry.repo,
+            scopeKey: entryScope.scopeKey,
+            gitHost: entryScope.gitHost,
+            accountId: entryScope.accountId,
+            repo: entryScope.repo,
             number: Number(entry.number),
             subscriptionId: entry.subscriptionId,
             provider: entry.provider,

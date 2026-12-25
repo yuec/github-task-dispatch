@@ -13,6 +13,7 @@ import { PANE_OWNER_TTL_MS } from '../db.mjs';
 import { emitHandshakeSignal } from '../handshake-events.mjs';
 import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
+import { parseScopeKey, resolveScopeComponents } from '../scope-key.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
 
 const MAX_CONVERSATION_CACHE_ENTRIES = 200;
@@ -143,15 +144,25 @@ export function setConversationRepoBinding(
   db,
   conversationId,
   repo,
-  { nowMs = Date.now() } = {}
+  { scopeKey = '', gitHost = '', githubAccountId = '', nowMs = Date.now() } = {}
 ) {
   const convId = normalizeConversationId(conversationId);
-  const slug = normalizeRepoSlug(repo);
-  if (!db || !convId || !slug) return '';
+  const scope = resolveScopeComponents(
+    repo && typeof repo === 'object'
+      ? repo
+      : { ...(scopeKey ? { scopeKey } : {}), ...(gitHost ? { gitHost } : {}), ...(githubAccountId ? { githubAccountId } : {}), repo }
+  );
+  if (!db || !convId || !scope?.repo || !scope?.scopeKey) return '';
   try {
     const prev = db.getKv('conversation_repo_bindings', {});
     const map = prev && typeof prev === 'object' ? { ...prev } : {};
-    map[convId] = { repo: slug, updatedAt: nowMs };
+    map[convId] = {
+      scopeKey: scope.scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: scope.repo,
+      updatedAt: nowMs,
+    };
     db.setKv(
       'conversation_repo_bindings',
       trimKvMapByUpdatedAt(map, MAX_CONVERSATION_CACHE_ENTRIES, 'updatedAt'),
@@ -160,7 +171,7 @@ export function setConversationRepoBinding(
   } catch {
     // non-fatal
   }
-  return slug;
+  return scope.repo;
 }
 
 export function getConversationRepoBinding(db, conversationId) {
@@ -193,8 +204,10 @@ export function clearConversationRepoBinding(db, conversationId) {
 }
 
 export function clearConversationRepoBindingsForRepo(db, repo) {
-  const slug = normalizeRepoSlug(repo);
-  if (!db || !slug) return 0;
+  const raw = String(repo || '').trim();
+  const isScope = raw.includes('|');
+  const slug = isScope ? '' : normalizeRepoSlug(raw);
+  if (!db || (!isScope && !slug)) return 0;
   const slugLower = slug.toLowerCase();
   try {
     const prev = db.getKv('conversation_repo_bindings', {});
@@ -203,7 +216,10 @@ export function clearConversationRepoBindingsForRepo(db, repo) {
     let removed = 0;
     for (const [convId, entry] of Object.entries(prev)) {
       const entrySlug = normalizeRepoSlug(entry?.repo || '');
-      if (entrySlug && entrySlug.toLowerCase() === slugLower) {
+      const match = isScope
+        ? entry?.scopeKey === raw
+        : Boolean(entrySlug && entrySlug.toLowerCase() === slugLower);
+      if (match) {
         removed += 1;
       } else if (entry && typeof entry === 'object') {
         next[convId] = entry;
@@ -392,7 +408,9 @@ export async function persistRepoHostProjectId(
   projectId,
   { configPath = '', onlyIfEmpty = false } = {}
 ) {
-  const slug = normalizeRepoSlug(repoSlug);
+  const rawKey = typeof repoSlug === 'object' && repoSlug ? String(repoSlug.scopeKey || repoSlug.repo || '') : String(repoSlug || '');
+  const parsedScope = parseScopeKey(rawKey.trim());
+  const slug = parsedScope ? parsedScope.repo : normalizeRepoSlug(rawKey);
   const cleanProjectId = String(projectId || '').trim();
   if (!slug || !cleanProjectId) return false;
   const targetConfigPath = configPath || getConfigPath();
@@ -401,7 +419,13 @@ export async function persistRepoHostProjectId(
   return withConfigLock(
     () => {
       const currentCfg = loadConfig(targetConfigPath);
-      const existingRepo = (currentCfg.repos || []).find((r) => r.repo === slug);
+      const matches = (currentCfg.repos || []).filter((r) =>
+        parsedScope ? r.scopeKey === parsedScope.scopeKey : r.repo.toLowerCase() === slug.toLowerCase()
+      );
+      if (matches.length !== 1) {
+        return false;
+      }
+      const existingRepo = matches[0];
       if (!existingRepo || existingRepo.hostProjectId === cleanProjectId) {
         return false;
       }
@@ -409,6 +433,7 @@ export async function persistRepoHostProjectId(
         return false;
       }
       const { config: nextCfg } = upsertRepo(currentCfg, {
+        ...(existingRepo.scopeKey ? { scopeKey: existingRepo.scopeKey } : {}),
         repo: existingRepo.repo,
         hostProjectId: cleanProjectId,
       });
@@ -512,7 +537,7 @@ export async function opBindConversation(
       const info = await detectWorkspaceRepo(p);
       if (info) {
         detected = info;
-        rememberRepoLocalPath(db, info.repo, info.localPath);
+        rememberRepoLocalPath(db, info, info.localPath);
         recordConversationWorkspace(db, convId, info, { nowMs });
         break;
       }
@@ -599,7 +624,7 @@ export async function opIdentifyWindow(
     const detected = await detectWorkspaceRepo(p);
     if (detected) {
       info = detected;
-      rememberRepoLocalPath(db, detected.repo, detected.localPath);
+      rememberRepoLocalPath(db, detected, detected.localPath);
       recordConversationWorkspace(db, convId, detected, { nowMs: now });
       break;
     }
@@ -763,7 +788,17 @@ export async function opCleanupSessions(
 
   const capability = adapter.capabilities?.sessionCleanup || 'none';
   const protectedIds = collectProtectedSessionIds(db, cfg, { nowMs });
-  const rawSessions = db.listEphemeralDispatchSessions({ repo: scopedSlug });
+  const matchedRepos = scopedSlug
+    ? (cfg?.repos || []).filter((r) => r.repo.toLowerCase() === scopedSlug.toLowerCase())
+    : [];
+  const scopedScopeKey = matchedRepos.length === 1 ? matchedRepos[0].scopeKey : '';
+  const allRawSessions = db.listEphemeralDispatchSessions({
+    ...(scopedScopeKey ? { scopeKey: scopedScopeKey } : {}),
+  });
+  const rawSessions =
+    scopedSlug && !scopedScopeKey
+      ? allRawSessions.filter((s) => String(s?.repo || '').toLowerCase() === scopedSlug.toLowerCase())
+      : allRawSessions;
 
   const candidates = [];
   let excludedCount = 0;

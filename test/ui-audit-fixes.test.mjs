@@ -445,13 +445,14 @@ test('M1: ui_save_repo validates localPath, clears on empty string, preserves fi
     db.acquireOccupancy({
       memberId: 'worker-a',
       subscriptionId: oldWorker.id,
+      scopeKey: 'github.com|default|acme/alpha',
       repo: 'acme/alpha',
       number: 101,
       slot: 'default',
       conversationId: 'conv-w1',
       unit: 'Worker-A',
     });
-    assert.equal(db.listActiveOccupancy({ repo: 'acme/alpha' }).length, 1);
+    assert.equal(db.listActiveOccupancy({ scopeKey: 'github.com|default|acme/alpha' }).length, 1);
     db.close();
 
     client = startMcpStdioClient({
@@ -537,7 +538,7 @@ test('M1: ui_save_repo validates localPath, clears on empty string, preserves fi
     );
 
     const dbAfterPreset = new DispatchDb(env.dbPath);
-    assert.equal(dbAfterPreset.listActiveOccupancy({ repo: 'acme/alpha' }).length, 0);
+    assert.equal(dbAfterPreset.listActiveOccupancy({ scopeKey: 'github.com|default|acme/alpha' }).length, 0);
     dbAfterPreset.close();
   } finally {
     if (client) await client.close();

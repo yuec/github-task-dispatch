@@ -131,9 +131,15 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
     `);
     legacy.close();
 
-    const db = new DispatchDb(dbPath);
+    const db = new DispatchDb(dbPath, {
+      scopeMapping: {
+        repos: { 'acme/app': 'github.com|default|acme/app' },
+        subscriptions: { 'sub:acme__app:control': 'github.com|default|acme/app' },
+      },
+    });
     try {
       const migrated = db.getTaskChannelThread({
+        scopeKey: 'github.com|default|acme/app',
         repo: 'acme/app',
         number: 7,
         subscriptionId: 'sub:acme__app:control',
@@ -143,6 +149,7 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
 
       const updated = db.updateTaskChannelThreadProgress(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: 7,
           subscriptionId: 'sub:acme__app:control',
@@ -157,6 +164,7 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
       // Re-upserting same thread anchor preserves progress columns
       const kept = db.upsertTaskChannelThread(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: 7,
           subscriptionId: 'sub:acme__app:control',
@@ -172,6 +180,7 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
       // Changing thread_id resets stale progress columns
       const resetOnMove = db.upsertTaskChannelThread(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: 7,
           subscriptionId: 'sub:acme__app:control',
@@ -187,6 +196,7 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
       // Explicit clear resets progress columns
       db.updateTaskChannelThreadProgress(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: 7,
           subscriptionId: 'sub:acme__app:control',
@@ -197,6 +207,7 @@ test('DB: task_channel_threads migrates idempotently and reads/writes progress c
       );
       const cleared = db.clearTaskChannelThreadProgress(
         {
+          scopeKey: 'github.com|default|acme/app',
           repo: 'acme/app',
           number: 7,
           subscriptionId: 'sub:acme__app:control',
@@ -613,7 +624,9 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
     const { cfg } = makeSetup(env, { notifyOnEscalation: false });
 
     // Seed #10 (anchored) and #11 (unanchored)
+    const scopeKey = 'github.com|default|acme/app';
     env.db.upsertTaskChannelThread({
+      scopeKey,
       repo: 'acme/app',
       number: 10,
       subscriptionId: 'sub:acme__app:control',
@@ -664,6 +677,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
 
     // Unanchored #11 in stage:work must NEVER post to main channel
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 11,
       kind: 'issue',
@@ -677,6 +691,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
 
     // Stage 1: stage:plan -> creates 1 progress card inside thread 1700000010.000100
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 10,
       kind: 'issue',
@@ -705,7 +720,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
     assert.equal(posts[0].blocks[0].tasks[0].task_id, 'plan');
     assert.equal(posts[0].blocks[0].tasks[0].status, 'in_progress');
     assert.match(posts[0].blocks[0].tasks[0].title, /方案规划 \(stage:plan\)/);
-    const anchorAfterPlan = env.db.getTaskChannelThread({ repo: 'acme/app', number: 10 });
+    const anchorAfterPlan = env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 10 });
     assert.equal(anchorAfterPlan.progress_message_id, '1700000010.000900');
     assert.ok(anchorAfterPlan.progress_state_hash);
 
@@ -721,7 +736,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
 
     // Stage 2: stage:work -> chat.update on same ts
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 10),
+      ...env.db.getRepoItem(scopeKey, 10),
       stage: 'stage:work',
       labels: ['stage:work'],
       updated_at_ms: 3000,
@@ -739,7 +754,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
 
     // Stage 3: stage:judge -> chat.update on same ts
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 10),
+      ...env.db.getRepoItem(scopeKey, 10),
       stage: 'stage:judge',
       labels: ['stage:judge'],
       updated_at_ms: 4000,
@@ -757,7 +772,7 @@ test('Progress card: creates 1 card in anchored thread, updates in-place via cha
 
     // Stage 4: stage:done -> chat.update on same ts + white_check_mark reaction
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 10),
+      ...env.db.getRepoItem(scopeKey, 10),
       state: 'closed',
       stage: 'stage:done',
       labels: ['stage:done'],
@@ -786,7 +801,9 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
   try {
     const { cfg } = makeSetup(env, { notifyOnEscalation: false });
 
+    const scopeKey = 'github.com|default|acme/app';
     env.db.upsertTaskChannelThread({
+      scopeKey,
       repo: 'acme/app',
       number: 20,
       subscriptionId: 'sub:acme__app:control',
@@ -795,6 +812,7 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
       threadId: '1700000020.000100',
     });
     env.db.upsertRepoItem({
+      scopeKey,
       repo: 'acme/app',
       number: 20,
       kind: 'issue',
@@ -869,14 +887,14 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
     assert.equal(seenPosts[1].blocks[0].type, 'context');
     assert.equal(seenPosts[1].blocks.some((b) => b.type === 'section'), false);
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 20 }).progress_message_id,
+      env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 20 }).progress_message_id,
       '1700000020.000501'
     );
 
     // 2. message_not_found on chat.update clears stale progress_message_id without infinite loop
     simulateDeleted = true;
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 20),
+      ...env.db.getRepoItem(scopeKey, 20),
       stage: 'stage:work',
       labels: ['stage:work'],
       updated_at_ms: 2000,
@@ -889,7 +907,7 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
     assert.equal(resDeleted.length, 1);
     assert.equal(resDeleted[0].status, 'cleared_missing_message');
     assert.equal(seenUpdates.length, 1);
-    const clearedAnchor = env.db.getTaskChannelThread({ repo: 'acme/app', number: 20 });
+    const clearedAnchor = env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 20 });
     assert.equal(clearedAnchor.progress_message_id, '');
     assert.equal(clearedAnchor.progress_state_hash, '');
 
@@ -897,7 +915,7 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
     simulateDeleted = false;
     rejectPlanBlocks = false;
     env.db.upsertRepoItem({
-      ...env.db.getRepoItem('acme/app', 20),
+      ...env.db.getRepoItem(scopeKey, 20),
       stage: 'stage:blocked',
       labels: ['stage:blocked'],
       updated_at_ms: 3000,
@@ -912,7 +930,7 @@ test('Progress card boundaries: invalid_blocks falls back to unified context blo
     assert.equal(resRebuilt[0].usedFallbackBlocks, false);
     assert.equal(resRebuilt[0].fallbackReason, '');
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 20 }).progress_message_id,
+      env.db.getTaskChannelThread({ scopeKey, repo: 'acme/app', number: 20 }).progress_message_id,
       '1700000020.000502'
     );
   } finally {
@@ -991,6 +1009,7 @@ test('slackApiCall & buildTaskProgressCardPayload: preserves redacted response_m
   try {
     const { cfg } = makeSetup(env, { notifyOnEscalation: false });
     env.db.upsertTaskChannelThread({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 30,
       subscriptionId: 'sub:acme__app:control',
@@ -999,6 +1018,7 @@ test('slackApiCall & buildTaskProgressCardPayload: preserves redacted response_m
       threadId: '1700000030.000100',
     });
     env.db.upsertRepoItem({
+      scopeKey: 'github.com|default|acme/app',
       repo: 'acme/app',
       number: 30,
       kind: 'issue',

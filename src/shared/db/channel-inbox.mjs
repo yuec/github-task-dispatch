@@ -1,4 +1,5 @@
-import { parseJsonSafe } from './coordination.mjs';
+import { assertValidScopeKey } from '../scope-key.mjs';
+import { optionalScopeKey, parseJsonSafe } from './coordination.mjs';
 
 function hydrateChannelInbox(row) {
   if (!row) return null;
@@ -41,6 +42,11 @@ export function enqueueChannelInbox(conn, item, nowMs = Date.now()) {
   if (!eventKey) {
     throw new Error('channel_inbox requires eventKey');
   }
+  const rawScopeKey = item?.scopeKey ?? item?.scope_key;
+  const scopeKey =
+    rawScopeKey !== undefined && rawScopeKey !== null && rawScopeKey !== ''
+      ? assertValidScopeKey(rawScopeKey).scopeKey
+      : '';
   const attachmentsJson = JSON.stringify(Array.isArray(item.attachments) ? item.attachments : []);
   const textPreview = String(item.textPreview || '').trim().slice(0, 240);
   const status = String(item.status || 'pending').trim() || 'pending';
@@ -48,15 +54,16 @@ export function enqueueChannelInbox(conn, item, nowMs = Date.now()) {
   const info = conn
     .prepare(
       `INSERT OR IGNORE INTO channel_inbox (
-         event_key, subscription_id, provider, channel_id, message_id, thread_id,
+         event_key, subscription_id, scope_key, provider, channel_id, message_id, thread_id,
          sender_id, sender_name, text_preview, attachments_json, matched_reason,
          prompt, status, retry_count, max_retries, next_retry_at, claimed_at,
          last_error, ack_reacted, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       eventKey,
       String(item.subscriptionId || ''),
+      scopeKey,
       String(item.provider || ''),
       String(item.channelId || ''),
       String(item.messageId || ''),
@@ -83,12 +90,18 @@ export function enqueueChannelInbox(conn, item, nowMs = Date.now()) {
   };
 }
 
-export function listDueChannelInbox(conn, { subscriptionId = '', subscriptionIds = null, nowMs = Date.now(), limit = 50 } = {}) {
+export function listDueChannelInbox(conn, opts = {}) {
+  const { subscriptionId = '', subscriptionIds = null, nowMs = Date.now(), limit = 50 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listDueChannelInbox');
   const where = [`((status = 'pending' AND next_retry_at <= ?) OR status = 'waiting_target')`];
   const params = [Number(nowMs)];
   if (subscriptionId) {
     where.push('subscription_id = ?');
     params.push(String(subscriptionId).trim());
+  }
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (Array.isArray(subscriptionIds)) {
     const cleanSubIds = normalizeSubIds(subscriptionIds);
@@ -107,12 +120,18 @@ export function listDueChannelInbox(conn, { subscriptionId = '', subscriptionIds
     .map((r) => hydrateChannelInbox(r));
 }
 
-export function listChannelInboxItems(conn, { subscriptionId = '', subscriptionIds = null, statuses = [], limit = 50 } = {}) {
+export function listChannelInboxItems(conn, opts = {}) {
+  const { subscriptionId = '', subscriptionIds = null, statuses = [], limit = 50 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listChannelInboxItems');
   const where = [];
   const params = [];
   if (subscriptionId) {
     where.push('subscription_id = ?');
     params.push(String(subscriptionId).trim());
+  }
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   if (Array.isArray(subscriptionIds)) {
     const cleanSubIds = normalizeSubIds(subscriptionIds);

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { selectActiveControlChannelSubs } from '../../config.mjs';
+import { resolveScopeComponents } from '../../scope-key.mjs';
 import { extractItemSignals } from '../../factory-protocol.mjs';
 import { redactSensitiveText } from '../../github-projects.mjs';
 import { getChannelProvider } from '../registry.mjs';
@@ -265,10 +266,12 @@ export async function pushControlEscalationsForRepo(
     secretsPath = '',
   } = {}
 ) {
-  const repo = String(repoConfig?.repo || '').trim();
-  if (!db || !repo) return [];
+  const repoScope = resolveScopeComponents(repoConfig);
+  const repo = repoScope?.repo || String(repoConfig?.repo || '').trim();
+  const scopeKey = repoScope?.scopeKey || '';
+  if (!db || !repo || !scopeKey) return [];
 
-  const controlSubs = selectActiveControlChannelSubs(cfg, { repo }).filter(
+  const controlSubs = selectActiveControlChannelSubs(cfg, { scopeKey, repo }).filter(
     (s) => s.humanChannel?.notifyOnEscalation !== false
   );
   if (controlSubs.length === 0) {
@@ -277,7 +280,7 @@ export async function pushControlEscalationsForRepo(
 
   const items = Array.isArray(allRepoItems)
     ? allRepoItems
-    : db.listRepoItems({ repo, limit: 300 });
+    : db.listRepoItems({ scopeKey, limit: 300 });
   if (items.length === 0) {
     return [];
   }
@@ -297,12 +300,14 @@ export async function pushControlEscalationsForRepo(
   const results = [];
   for (const sub of controlSubs) {
     for (const item of items) {
-      const itemRepo = String(item.repo || repo).trim();
+      const itemScope = (item.scope_key || item.scopeKey ? resolveScopeComponents(item) : null) || repoScope;
+      const itemScopeKey = itemScope.scopeKey;
+      const itemRepo = String(item.repo || itemScope.repo || repo).trim();
       const num = Number(item.number || 0);
       if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
 
       const events =
-        eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+        eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemScopeKey, num);
       const signals =
         signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
       const stage = String(signals?.stage || item?.stage || '').trim();
@@ -310,13 +315,13 @@ export async function pushControlEscalationsForRepo(
       for (const s of ESCALATION_STAGES) {
         const ruleKey = `escalation:${s}`;
         const eligible = stage === s && (item.state === 'open' || s === 'stage:done');
-        const prev = db.getLabelEpoch(sub.id, itemRepo, num, ruleKey);
+        const prev = db.getLabelEpoch(sub.id, itemScopeKey, num, ruleKey);
 
         if (!eligible) {
           if (prev.is_active) {
             db.setLabelEpoch(
               sub.id,
-              itemRepo,
+              itemScope,
               num,
               ruleKey,
               { isActive: false, epoch: prev.epoch },
@@ -337,14 +342,14 @@ export async function pushControlEscalationsForRepo(
             linkedNumbers.some((linkedNum) => {
               const linkedItem =
                 itemsByRepoNum.get(`${itemRepo}#${linkedNum}`) ??
-                (typeof db.getRepoItem === 'function' ? db.getRepoItem(itemRepo, linkedNum) : null);
+                (typeof db.getRepoItem === 'function' ? db.getRepoItem(itemScopeKey, linkedNum) : null);
               if (!linkedItem) return false;
               if (String(linkedItem.state || '').trim().toLowerCase() === 'closed') {
                 return true;
               }
               const linkedEvents =
                 eventsByNumber?.get?.(linkedNum) ??
-                (typeof db.listRepoEvents === 'function' ? db.listRepoEvents(itemRepo, linkedNum) : []);
+                (typeof db.listRepoEvents === 'function' ? db.listRepoEvents(itemScopeKey, linkedNum) : []);
               const linkedSignals =
                 signalsByNumber?.get?.(linkedNum) ??
                 extractItemSignals(linkedItem, linkedEvents, nowMs);
@@ -354,7 +359,7 @@ export async function pushControlEscalationsForRepo(
               }
               const linkedEpoch =
                 typeof db.getLabelEpoch === 'function'
-                  ? db.getLabelEpoch(sub.id, itemRepo, linkedNum, 'escalation:stage:done')
+                  ? db.getLabelEpoch(sub.id, itemScopeKey, linkedNum, 'escalation:stage:done')
                   : null;
               return Boolean(linkedEpoch?.is_active);
             });
@@ -365,11 +370,14 @@ export async function pushControlEscalationsForRepo(
 
         const nextEpoch = Number(prev.epoch || 0) + 1;
         const eventMarker = String(item.updated_at_iso || item.updated_at_ms || `e${nextEpoch}`);
-        const dedupKey = `esc:${sub.id}:${itemRepo}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
+        const dedupKey = `esc:${sub.id}:${itemScopeKey}#${num}:${s}:e${nextEpoch}:${eventMarker}`;
 
         const claimed = db.claimEscalationPush({
           dedupKey,
           subscriptionId: sub.id,
+          scopeKey: itemScopeKey,
+          gitHost: itemScope.gitHost,
+          accountId: itemScope.accountId,
           repo: itemRepo,
           number: num,
           stage: s,
@@ -383,6 +391,7 @@ export async function pushControlEscalationsForRepo(
 
         const anchor = resolveTaskThreadAnchor(db, {
           item,
+          scopeKey: itemScopeKey,
           repo: itemRepo,
           number: num,
           subscriptionId: sub.id,
@@ -419,7 +428,7 @@ export async function pushControlEscalationsForRepo(
               );
               db.setLabelEpoch(
                 sub.id,
-                itemRepo,
+                itemScope,
                 num,
                 ruleKey,
                 { isActive: true, epoch: nextEpoch },
@@ -443,7 +452,7 @@ export async function pushControlEscalationsForRepo(
             );
             db.setLabelEpoch(
               sub.id,
-              itemRepo,
+              itemScope,
               num,
               ruleKey,
               { isActive: true, epoch: nextEpoch },
@@ -711,13 +720,15 @@ export async function syncControlProgressCardsForRepo(
     secretsPath = '',
   } = {}
 ) {
-  const repo = String(repoConfig?.repo || '').trim();
-  if (!db || !repo) return [];
+  const repoScope = resolveScopeComponents(repoConfig);
+  const repo = repoScope?.repo || String(repoConfig?.repo || '').trim();
+  const scopeKey = repoScope?.scopeKey || '';
+  if (!db || !repo || !scopeKey) return [];
 
-  const controlSubs = selectActiveControlChannelSubs(cfg, { repo });
+  const controlSubs = selectActiveControlChannelSubs(cfg, { scopeKey, repo });
   if (controlSubs.length === 0) return [];
 
-  const items = Array.isArray(allRepoItems) ? allRepoItems : db.listRepoItems({ repo, limit: 300 });
+  const items = Array.isArray(allRepoItems) ? allRepoItems : db.listRepoItems({ scopeKey, limit: 300 });
   if (items.length === 0) return [];
 
   const newlyEscalatedKeys = new Set(
@@ -741,13 +752,16 @@ export async function syncControlProgressCardsForRepo(
         : [];
 
     for (const item of items) {
-      const itemRepo = String(item.repo || repo).trim();
+      const itemScope = (item.scope_key || item.scopeKey ? resolveScopeComponents(item) : null) || repoScope;
+      const itemScopeKey = itemScope.scopeKey;
+      const itemRepo = String(item.repo || itemScope.repo || repo).trim();
       const num = Number(item.number || 0);
       if (!itemRepo || !Number.isFinite(num) || num <= 0) continue;
 
       const anchor =
         typeof db.getTaskChannelThread === 'function'
           ? db.getTaskChannelThread({
+              scopeKey: itemScopeKey,
               repo: itemRepo,
               number: num,
               subscriptionId: sub.id,
@@ -762,6 +776,7 @@ export async function syncControlProgressCardsForRepo(
         const linkedNums = extractLinkedIssueNumbers(item);
         const sharesParentThread = linkedNums.some((linkedNum) => {
           const parentAnchor = db.getTaskChannelThread({
+            scopeKey: itemScopeKey,
             repo: itemRepo,
             number: linkedNum,
             subscriptionId: sub.id,
@@ -779,7 +794,7 @@ export async function syncControlProgressCardsForRepo(
         }
       }
 
-      const events = eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemRepo, num);
+      const events = eventsByNumber?.get?.(num) ?? db.listRepoEvents(itemScopeKey, num);
       const signals = signalsByNumber?.get?.(num) ?? extractItemSignals(item, events, nowMs);
       const rawStage = String(signals?.stage || item?.stage || '').trim();
       const effectiveStage =
@@ -865,7 +880,7 @@ export async function syncControlProgressCardsForRepo(
         if (existingMsgId && err?.slackError === 'message_not_found') {
           if (typeof db.clearTaskChannelThreadProgress === 'function') {
             db.clearTaskChannelThreadProgress(
-              { repo: itemRepo, number: num, subscriptionId: sub.id },
+              { scopeKey: itemScopeKey, repo: itemRepo, number: num, subscriptionId: sub.id },
               nowMs
             );
           }
@@ -901,6 +916,7 @@ export async function syncControlProgressCardsForRepo(
       if (persistedMsgId && typeof db.updateTaskChannelThreadProgress === 'function') {
         db.updateTaskChannelThreadProgress(
           {
+            scopeKey: itemScopeKey,
             repo: itemRepo,
             number: num,
             subscriptionId: sub.id,

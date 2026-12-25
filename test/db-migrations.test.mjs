@@ -169,7 +169,12 @@ test('legacy user_version=0 DB missing incremental columns upgrades automaticall
     legacy.close();
   }
 
-  const db = new DispatchDb(dbPath);
+  const db = new DispatchDb(dbPath, {
+    scopeMapping: {
+      repos: { 'acme/app': 'github.com|default|acme/app' },
+      subscriptions: { 'sub:1': 'github.com|default|acme/app' },
+    },
+  });
   try {
     assert.equal(db.getSchemaVersion(), LATEST_SCHEMA_VERSION);
 
@@ -178,7 +183,7 @@ test('legacy user_version=0 DB missing incremental columns upgrades automaticall
     assert.equal(dispatchRow.detail, 'preserved-detail');
     assert.equal(dispatchRow.delivery_id, '');
 
-    const occRows = db.listActiveOccupancy({ repo: 'acme/app', nowMs: 2000 });
+    const occRows = db.listActiveOccupancy({ scopeKey: 'github.com|default|acme/app', nowMs: 2000 });
     assert.equal(occRows.length, 1);
     assert.equal(occRows[0].delivery_id, '');
 
@@ -197,7 +202,7 @@ test('legacy user_version=0 DB missing incremental columns upgrades automaticall
     assert.equal(user.avatar_url, '');
     assert.equal(user.bot_id, '');
 
-    const thread = db.getTaskChannelThread({ repo: 'acme/app', number: 10, subscriptionId: 'sub:1' });
+    const thread = db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 10, subscriptionId: 'sub:1' });
     assert.equal(thread.thread_id, '1700.002');
     assert.equal(thread.progress_message_id, '');
     assert.equal(thread.progress_state_hash, '');
@@ -480,24 +485,25 @@ test('v5 database upgrades atomically to v6, creates issue_dependencies table, a
     assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_lookup'));
     assert.ok(getIndexNames(db.conn, 'issue_dependencies').includes('idx_issue_dependencies_blocker'));
 
+    const dagScope = 'github.com|default|acme/dag';
     db.replaceIssueDependencies(
-      'acme/dag',
+      dagScope,
       86,
       [
-        { blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Prep' },
-        { blocked_by_repo: 'acme/dag', blocked_by_number: 78, blocked_by_state: 'closed', blocked_by_title: 'Done' },
+        { blocked_by_scope_key: dagScope, blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'open', blocked_by_title: 'Prep' },
+        { blocked_by_scope_key: dagScope, blocked_by_repo: 'acme/dag', blocked_by_number: 78, blocked_by_state: 'closed', blocked_by_title: 'Done' },
       ],
       1000
     );
-    assert.equal(db.listIssueDependencies({ repo: 'acme/dag', issueNumber: 86 }).length, 2);
+    assert.equal(db.listIssueDependencies({ scopeKey: dagScope, issueNumber: 86 }).length, 2);
 
     db.replaceIssueDependencies(
-      'acme/dag',
+      dagScope,
       86,
-      [{ blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'closed', blocked_by_title: 'Prep' }],
+      [{ blocked_by_scope_key: dagScope, blocked_by_repo: 'acme/dag', blocked_by_number: 77, blocked_by_state: 'closed', blocked_by_title: 'Prep' }],
       2000
     );
-    const afterReplace = db.listIssueDependencies({ repo: 'acme/dag', issueNumber: 86 });
+    const afterReplace = db.listIssueDependencies({ scopeKey: dagScope, issueNumber: 86 });
     assert.equal(afterReplace.length, 1);
     assert.equal(afterReplace[0].blocked_by_number, 77);
     assert.equal(afterReplace[0].blocked_by_state, 'closed');

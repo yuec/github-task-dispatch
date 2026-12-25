@@ -8,6 +8,7 @@ import {
 import { normalizeLabels } from './factory-protocol.mjs';
 import { resolveActiveHostAdapter } from './hosts/index.mjs';
 import { collectProtectedSessionIds } from './operations/session.mjs';
+import { parseScopeKey, resolveTargetScopeFilter } from './scope-key.mjs';
 import { matchesLabelCompoundRule } from './rule-engine.mjs';
 
 const EPHEMERAL_CLEANUP_LOG_KV = 'ephemeral_session_cleanups';
@@ -40,9 +41,10 @@ function isItemTerminalForSubscription(item, sub) {
 }
 
 function computeEphemeralDeleteFinishedAtMs(db, entry, item) {
+  const scopeKey = entry?.scopeKey || item?.scope_key || item?.scopeKey || '';
   const epochRow =
-    entry?.subscriptionId && entry?.repo && Number(entry?.number) > 0
-      ? db.getLabelEpoch(entry.subscriptionId, entry.repo, entry.number, 'stage_rule')
+    entry?.subscriptionId && scopeKey && Number(entry?.number) > 0
+      ? db.getLabelEpoch(entry.subscriptionId, scopeKey, entry.number, 'stage_rule')
       : null;
   const labelExitedAtMs =
     epochRow &&
@@ -122,7 +124,8 @@ export function syncEphemeralDeleteBaseline(
   for (const entry of rawSessions) {
     const sessionId = normalizeConversationId(entry?.conversationId || '');
     if (!sessionId || seen.has(sessionId)) continue;
-    const item = entry.repo && entry.number > 0 ? db.getRepoItem(entry.repo, entry.number) : null;
+    const entryScope = entry.scopeKey || entry.repo;
+    const item = entryScope && entry.number > 0 ? db.getRepoItem(entryScope, entry.number) : null;
     const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
     if (!isItemTerminalForSubscription(item, sub)) continue;
     const finishedAtMs = computeEphemeralDeleteFinishedAtMs(db, entry, item);
@@ -162,17 +165,24 @@ export async function cleanupFinishedEphemeralSessions(
     timeoutMs = 5000,
     maxPerTick = DEFAULT_EPHEMERAL_CLEANUP_BATCH,
     repo = '',
+    scopeKey = '',
     mode: explicitMode = undefined,
     dryRun = false,
   } = {}
 ) {
-  const rawRepo = String(repo || '').trim();
-  let scopedSlug = '';
-  if (rawRepo) {
-    scopedSlug = normalizeRepoSlug(rawRepo);
-    if (!scopedSlug) {
-      throw new Error(`Invalid repository slug: ${rawRepo}`);
-    }
+  const explicitScopeKey = resolveTargetScopeFilter({ repo, scopeKey });
+  const scopedSlug = explicitScopeKey
+    ? parseScopeKey(explicitScopeKey)?.repo || ''
+    : repo
+      ? normalizeRepoSlug(repo)
+      : '';
+  if (repo && !scopedSlug && !explicitScopeKey) {
+    throw new Error(`Invalid repository slug: ${repo}`);
+  }
+  let scopedScopeKey = explicitScopeKey || '';
+  if (!scopedScopeKey && scopedSlug) {
+    const matched = (cfg?.repos || []).filter((r) => r.repo.toLowerCase() === scopedSlug.toLowerCase());
+    if (matched.length === 1) scopedScopeKey = matched[0].scopeKey;
   }
 
   let mode;
@@ -298,9 +308,13 @@ export async function cleanupFinishedEphemeralSessions(
 
   const rawSessions =
     typeof db.listEphemeralDispatchSessions === 'function'
-      ? db.listEphemeralDispatchSessions({ ...(scopedSlug ? { repo: scopedSlug } : {}), limit: 500 })
+      ? db.listEphemeralDispatchSessions({ ...(scopedScopeKey ? { scopeKey: scopedScopeKey } : {}), limit: 500 })
       : [];
-  if (rawSessions.length === 0) {
+  const filteredSessions =
+    !scopedScopeKey && scopedSlug
+      ? rawSessions.filter((s) => String(s?.repo || '').toLowerCase() === scopedSlug.toLowerCase())
+      : rawSessions;
+  if (filteredSessions.length === 0) {
     return { ...baseSummary, skipped: !dryRun, reason: 'no_candidates', capability };
   }
 
@@ -347,7 +361,8 @@ export async function cleanupFinishedEphemeralSessions(
       continue;
     }
 
-    const item = entry.repo && entry.number > 0 ? db.getRepoItem(entry.repo, entry.number) : null;
+    const entryScope = entry.scopeKey || entry.repo;
+    const item = entryScope && entry.number > 0 ? db.getRepoItem(entryScope, entry.number) : null;
     const sub = entry.subscriptionId ? subById.get(entry.subscriptionId) || null : null;
     if (!isItemTerminalForSubscription(item, sub)) {
       excludedCount += 1;

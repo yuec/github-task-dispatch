@@ -142,6 +142,7 @@ test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint 
 
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/watchdog-repo',
         repo: 'acme/watchdog-repo',
         number: 19,
         kind: 'issue',
@@ -160,6 +161,7 @@ test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint 
     // Anchor a task Slack thread so escalation goes into the anchored thread
     db.upsertTaskChannelThread(
       {
+        scopeKey: 'github.com|default|acme/watchdog-repo',
         repo: 'acme/watchdog-repo',
         number: 19,
         subscriptionId: 'sub:acme__watchdog-repo:control',
@@ -223,7 +225,7 @@ test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint 
     assert.equal(r1.dispatched[0].conversationId, 'conv-sensor-1');
 
     // Lease #1 acquired and expires at t0 + 45m
-    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 19, [
       makeLeaseComment({
         issue: 19,
         slot: 'default',
@@ -265,7 +267,7 @@ test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint 
     assert.equal(slackPosts.filter((p) => /租约看门狗熔断/.test(p.text)).length, 0);
 
     // Lease #2 acquired and expires at t0 + 91m
-    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 19, [
       makeLeaseComment({
         issue: 19,
         slot: 'default',
@@ -292,7 +294,7 @@ test('expiredLeases triggers idempotent retry #1/#2 with worktree recovery hint 
     assert.equal(r4.dispatched[0].conversationId, 'conv-sensor-3');
 
     // Lease #3 acquired and expires at t0 + 137m -> exceeds maxRetries (2)
-    db.upsertRepoEvents('acme/watchdog-repo', 19, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 19, [
       makeLeaseComment({
         issue: 19,
         slot: 'default',
@@ -432,6 +434,7 @@ test('getExpiredLeases preserves expired CAS winner when conflict loser backs of
     });
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/bo2-repo',
         repo: 'acme/bo2-repo',
         number: 7,
         kind: 'issue',
@@ -444,8 +447,8 @@ test('getExpiredLeases preserves expired CAS winner when conflict loser backs of
       },
       t0
     );
-    db.setLabelEpoch('sub:acme__bo2-repo:worker-pool', 'acme/bo2-repo', 7, 'stage_rule', { isActive: true, epoch: 1 }, t0);
-    db.upsertRepoEvents('acme/bo2-repo', 7, [
+    db.setLabelEpoch('sub:acme__bo2-repo:worker-pool', 'github.com|default|acme/bo2-repo', 7, 'stage_rule', { isActive: true, epoch: 1 }, t0);
+    db.upsertRepoEvents('github.com|default|acme/bo2-repo', 7, [
       makeLeaseComment({
         issue: 7,
         slot: 'candidate-a',
@@ -502,6 +505,7 @@ test('localConversations runState triggers early dead-session recovery after gra
 
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/watchdog-repo',
         repo: 'acme/watchdog-repo',
         number: 25,
         kind: 'issue',
@@ -530,7 +534,7 @@ test('localConversations runState triggers early dead-session recovery after gra
     assert.equal(convCounter, 1);
 
     // Active 45m lease acquired right after dispatch
-    db.upsertRepoEvents('acme/watchdog-repo', 25, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 25, [
       makeLeaseComment({
         issue: 25,
         slot: 'default',
@@ -592,7 +596,7 @@ test('localConversations runState triggers early dead-session recovery after gra
     assert.match(execCalls.at(-1).at(-1), /上次租约超时\/中断，先检查遗留 worktree 与未提交改动/);
 
     // 6) For conv-live-2 with active lease live-n2: if a PR referencing #25 is opened, MUST NOT kill even if stopped!
-    db.upsertRepoEvents('acme/watchdog-repo', 25, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 25, [
       makeLeaseComment({
         issue: 25,
         slot: 'default',
@@ -605,6 +609,7 @@ test('localConversations runState triggers early dead-session recovery after gra
     ]);
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/watchdog-repo',
         repo: 'acme/watchdog-repo',
         number: 26,
         kind: 'pr',
@@ -639,6 +644,7 @@ test('evaluateAndDispatchRepo and runTickOnce honor cfg.leaseLivenessGraceSec wh
 
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/watchdog-repo',
         repo: 'acme/watchdog-repo',
         number: 28,
         kind: 'issue',
@@ -670,7 +676,7 @@ test('evaluateAndDispatchRepo and runTickOnce honor cfg.leaseLivenessGraceSec wh
     assert.equal(initRes.dispatched.length, 1);
     assert.equal(initRes.dispatched[0].conversationId, 'conv-grace-1');
 
-    db.upsertRepoEvents('acme/watchdog-repo', 28, [
+    db.upsertRepoEvents('github.com|default|acme/watchdog-repo', 28, [
       makeLeaseComment({
         issue: 28,
         slot: 'default',
@@ -769,6 +775,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     // Occupy worker-a on another issue so #52 initially routes to Worker-B
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/pool-repo',
         repo: 'acme/pool-repo',
         number: 51,
         kind: 'issue',
@@ -784,6 +791,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     );
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/pool-repo',
         repo: 'acme/pool-repo',
         number: 52,
         kind: 'issue',
@@ -841,14 +849,14 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
       secretsPath,
     });
     assert.equal(tick1.dispatched.length, 2);
-    const occ52Init = db.listActiveOccupancy({ repo: 'acme/pool-repo', number: 52, nowMs: t0 });
+    const occ52Init = db.listActiveOccupancy({ scopeKey: 'github.com|default|acme/pool-repo', repo: 'acme/pool-repo', number: 52, nowMs: t0 });
     assert.equal(occ52Init.length, 1);
     assert.equal(occ52Init[0].member_id, 'worker-b');
     assert.equal(occ52Init[0].unit, 'Worker-B');
     assert.equal(occ52Init[0].conversation_id, workerBUuid52);
 
     // Worker-B acquires GitHub factory:lease for #52; Worker-A finishes #51
-    db.upsertRepoEvents('acme/pool-repo', 52, [
+    db.upsertRepoEvents('github.com|default|acme/pool-repo', 52, [
       makeLeaseComment(
         {
           issue: 52,
@@ -864,7 +872,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     ]);
     db.upsertRepoItem(
       {
-        ...db.getRepoItem('acme/pool-repo', 51),
+        ...db.getRepoItem('github.com|default|acme/pool-repo', 51),
         labels: ['stage:judge', 'P1'],
         stage: 'stage:judge',
         updated_at_ms: t0 + 60_000,
@@ -881,6 +889,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     });
     assert.equal(tick2.dispatched.length, 0);
     const occ52Running = db.listActiveOccupancy({
+      scopeKey: 'github.com|default|acme/pool-repo',
       repo: 'acme/pool-repo',
       number: 52,
       nowMs: t0 + 90_000,
@@ -912,6 +921,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     // Regression assertions:
     // 1. worker_occupancy MUST belong solely to Worker-A with Worker-A's NEW conversationId (not Worker-B's!)
     const occ52After = db.listActiveOccupancy({
+      scopeKey: 'github.com|default|acme/pool-repo',
       repo: 'acme/pool-repo',
       number: 52,
       nowMs: tDead,
@@ -926,7 +936,7 @@ test('pool session_dead handoff extracts nested conversationId accurately, relea
     assert.match(ghReleaseComments[0], /"unit":"Worker-B"/);
     assert.match(ghReleaseComments[0], /"status":"released"/);
     assert.match(ghReleaseComments[0], /"nonce":"a0aeb0e3"/);
-    const item52After = db.getRepoItem('acme/pool-repo', 52);
+    const item52After = db.getRepoItem('github.com|default|acme/pool-repo', 52);
     assert.deepEqual(item52After.active_leases, {});
   } finally {
     env.cleanup();
@@ -986,6 +996,7 @@ test('handleWatchdogRecovery logs lightweight warning when GitHub lease release 
     const repoCfg = cfg.repos[0];
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|default|acme/warn-repo',
         repo: 'acme/warn-repo',
         number: 77,
         kind: 'issue',
@@ -1019,7 +1030,7 @@ test('handleWatchdogRecovery logs lightweight warning when GitHub lease release 
     const tick1 = await evaluateAndDispatchRepo(db, cfg, repoCfg, { nowMs: t0, execFn, secretsPath });
     assert.equal(tick1.dispatched.length, 1);
     const firstUnit = tick1.dispatched[0].unit;
-    db.upsertRepoEvents('acme/warn-repo', 77, [
+    db.upsertRepoEvents('github.com|default|acme/warn-repo', 77, [
       makeLeaseComment(
         {
           issue: 77,

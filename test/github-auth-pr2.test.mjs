@@ -71,6 +71,7 @@ function writeExecutableScript(filePath, content) {
 
 function makeItem(overrides = {}) {
   return {
+    scopeKey: 'github.com|ghacct:repo|acme/app',
     repo: 'acme/app',
     number: 10,
     kind: 'issue',
@@ -166,6 +167,7 @@ function seedTwoAccountSetup(env, { bindRepo = true, workerAcct = 'ghacct:worker
       subscriptions: [
         {
           id: 'sub:acme__app:worker',
+          scopeKey: bindRepo ? 'github.com|ghacct:repo|acme/app' : 'github.com|default|acme/app',
           repo: 'acme/app',
           unit: 'Worker-A',
           role: 'worker',
@@ -188,6 +190,7 @@ function seedTwoAccountSetup(env, { bindRepo = true, workerAcct = 'ghacct:worker
         },
         {
           id: 'sub:acme__app:judge',
+          scopeKey: bindRepo ? 'github.com|ghacct:repo|acme/app' : 'github.com|default|acme/app',
           repo: 'acme/app',
           unit: 'Judge',
           role: 'judge',
@@ -324,7 +327,7 @@ test('full-chain scoped resolution routes sidecar, operations, and actions to bo
     assert.equal(claimCall.token, seeded.workerToken);
 
     // Prompt preview recorded in DB must include gh_account: ghacct:worker and zero plaintext secrets
-    const logs = env.db.listDispatchLogs({ repo: 'acme/app', number: 10, limit: 10 });
+    const logs = env.db.listDispatchLogs({ scopeKey: 'github.com|ghacct:repo|acme/app', number: 10, limit: 10 });
     assert.ok(logs.length >= 1);
     assert.match(logs[0].prompt_preview, /^---\ngtd: task \|/m);
     assert.match(logs[0].prompt_preview, /\ngh_account: ghacct:worker\n/);
@@ -437,10 +440,11 @@ test('fail-closed on missing or expired scoped account never falls back to authe
     assert.equal(hb.status, 'auth_error');
 
     // Dispatch target whose subscription binds non-existent ghacct:missing-worker also fails closed
-    env.db.upsertRepoItem(makeItem({ number: 11 }), nowMs);
+    env.db.upsertRepoItem(makeItem({ scopeKey: 'github.com|default|acme/app', number: 11 }), nowMs);
     const cfgMissingSub = normalizeConfig({
       ...cfg,
       repos: [{ repo: 'acme/app', localPath: env.dir, enabled: true }], // repo unbound, default gh works
+      subscriptions: (cfg.subscriptions || []).map((s) => ({ ...s, scopeKey: 'github.com|default|acme/app', accountId: 'default' })),
     });
     const tick2 = await runTickOnce(env.db, cfgMissingSub, {
       nowMs: nowMs + 1000,
@@ -750,15 +754,17 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     };
 
     // Case 1: Worker bound to worker-bot, issue #10 leased to worker-bot, PR #42 ("Closes #10") opened by judge-bot!
+    const defaultScope = 'github.com|default|acme/app';
     env.db.upsertRepoItem(
       makeItem({
+        scopeKey: defaultScope,
         number: 10,
         labels: ['stage:judge'],
         stage: 'stage:judge',
       }),
       nowMs
     );
-    env.db.upsertRepoEvents('acme/app', 10, [
+    env.db.upsertRepoEvents(defaultScope, 10, [
       {
         event_uid: 'comment:100',
         event_type: 'comment',
@@ -770,6 +776,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     ]);
     env.db.upsertRepoItem(
       makeItem({
+        scopeKey: defaultScope,
         number: 42,
         kind: 'pr',
         is_pr: 1,
@@ -783,7 +790,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
       nowMs
     );
     // Case 2: PR #42 ALSO has a Judge verdict comment authored by worker-bot instead of judge-bot
-    env.db.upsertRepoEvents('acme/app', 42, [
+    env.db.upsertRepoEvents(defaultScope, 42, [
       {
         event_uid: 'comment:420',
         event_type: 'comment',
@@ -796,13 +803,14 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     // Case 3: Issue #11 has a factory:lease comment authored by rogue-bot instead of worker-bot
     env.db.upsertRepoItem(
       makeItem({
+        scopeKey: defaultScope,
         number: 11,
         labels: ['stage:work'],
         stage: 'stage:work',
       }),
       nowMs
     );
-    env.db.upsertRepoEvents('acme/app', 11, [
+    env.db.upsertRepoEvents(defaultScope, 11, [
       {
         event_uid: 'comment:110',
         event_type: 'comment',
@@ -827,8 +835,8 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     assert.equal(dispatchedOn42Or11.length, 0);
 
     // Both #42 and #11 must be marked stage:blocked locally & remotely via GitHub labels API
-    assert.equal(env.db.getRepoItem('acme/app', 42).stage, 'stage:blocked');
-    assert.equal(env.db.getRepoItem('acme/app', 11).stage, 'stage:blocked');
+    assert.equal(env.db.getRepoItem(defaultScope, 42).stage, 'stage:blocked');
+    assert.equal(env.db.getRepoItem(defaultScope, 11).stage, 'stage:blocked');
     assert.ok(
       labelUpdates.some((args) => args.join(' ').includes('/issues/42/labels') && args.includes('labels[]=stage:blocked'))
     );
@@ -837,7 +845,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     );
 
     const kv = env.db.getKv(GITHUB_IDENTITY_MISMATCH_KV, null);
-    const repoAlerts = Object.values(kv['acme/app'] || {});
+    const repoAlerts = Object.values(kv[defaultScope] || {});
     const actionTypes = new Set(repoAlerts.map((a) => a.actionType));
     assert.ok(actionTypes.has('pr_author'), 'must flag PR author mismatch');
     assert.ok(actionTypes.has('judge_comment') || actionTypes.has('judge_review'), 'must flag Judge comment/review mismatch');
@@ -848,7 +856,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     assert.equal(serializedKv.includes(seeded.judgeToken), false);
 
     // Direct claimAndVerifyLeaseWithReadback also rejects when post/readback comment author != expectedLogin
-    env.db.upsertRepoItem(makeItem({ number: 12, labels: ['stage:work'], stage: 'stage:work' }), nowMs);
+    env.db.upsertRepoItem(makeItem({ scopeKey: defaultScope, number: 12, labels: ['stage:work'], stage: 'stage:work' }), nowMs);
     const claimExec = async (_bin, args, opts = {}) => {
       const joined = args.join(' ');
       if (joined.includes('api user')) {
@@ -909,8 +917,11 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
     assert.equal(hasAnyScopedGithubBinding(unboundCfg, unboundCfg.repos[0]), false);
     const unboundEnv = makeTempEnv('gtd-gh-unbound-');
     try {
-      unboundEnv.db.upsertRepoItem(makeItem({ number: 77, labels: ['stage:work'], stage: 'stage:work' }), nowMs);
-      unboundEnv.db.upsertRepoEvents('acme/app', 77, [
+      unboundEnv.db.upsertRepoItem(
+        makeItem({ scopeKey: 'github.com|default|acme/app', number: 77, labels: ['stage:work'], stage: 'stage:work' }),
+        nowMs
+      );
+      unboundEnv.db.upsertRepoEvents('github.com|default|acme/app', 77, [
         {
           event_uid: 'comment:770',
           event_type: 'comment',
@@ -927,7 +938,7 @@ test('identity readback hard assertion blocks PR author, Judge review, and facto
         skipSync: true,
         skipProjectSync: true,
       });
-      assert.equal(unboundEnv.db.getRepoItem('acme/app', 77).stage, 'stage:work');
+      assert.equal(unboundEnv.db.getRepoItem('github.com|default|acme/app', 77).stage, 'stage:work');
       assert.equal(unboundEnv.db.getKv(GITHUB_IDENTITY_MISMATCH_KV, null), null);
       assert.equal(tickUnbound.dispatchResults.length, 1);
       assert.equal(tickUnbound.dispatchResults[0].status, 'pending_pane');
@@ -980,7 +991,7 @@ test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, 
     });
     assert.equal(reconcileRes.code, 'github_account_auth_failed');
     assert.equal(reconcileRes.transient, false);
-    assert.ok(env.db.getRepoSyncState('acme/app').last_error.includes('401'));
+    assert.ok(env.db.getRepoSyncState('github.com|ghacct:repo|acme/app').last_error.includes('401'));
 
     // 3. opApplyPreset / opInitFactory must fail-closed when repo binds missing githubAccountId (never fall back to default cache)
     setGhAuthCacheEntry(env.db, '', { ok: true, login: 'host-default-user', checkedAt: nowMs }, nowMs);
@@ -1045,10 +1056,11 @@ test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, 
       makeItem({ number: 66, labels: ['stage:work'], stage: 'stage:work' }),
       nowMs
     );
-    const retryEventKey = 'rule:sub:acme__app:worker:acme/app#66:e1';
+    const retryEventKey = 'rule:sub:acme__app:worker:github.com|ghacct:repo|acme/app#66:e1';
     env.db.claimDispatchEvent({
       eventKey: retryEventKey,
       subscriptionId: 'sub:acme__app:worker',
+      scopeKey: 'github.com|ghacct:repo|acme/app',
       repo: 'acme/app',
       number: 66,
       unit: 'Worker-A',
@@ -1116,14 +1128,14 @@ test('rework regressions: syncRepo reconcile auth failure, factory fail-closed, 
       secretsPath: env.secretsPath,
     });
     assert.equal(retryResults[0]?.code, 'github_identity_mismatch');
-    assert.equal(env.db.getRepoItem('acme/app', 66).stage, 'stage:blocked');
+    assert.equal(env.db.getRepoItem('github.com|ghacct:repo|acme/app', 66).stage, 'stage:blocked');
     assert.ok(
       retryBlockedLabels.some((args) => args.includes('labels[]=stage:blocked')),
       'processDueRetries must add stage:blocked on GitHub'
     );
     const retryMismatchKv = env.db.getKv(GITHUB_IDENTITY_MISMATCH_KV, null);
     assert.ok(
-      Object.values(retryMismatchKv?.['acme/app'] || {}).some(
+      Object.values(retryMismatchKv?.['github.com|ghacct:repo|acme/app'] || {}).some(
         (m) => Number(m.number) === 66 && m.actionType === 'factory_lease'
       ),
       'processDueRetries must persist github_identity_mismatch alert'
@@ -1278,10 +1290,11 @@ exit 0
     env.db.upsertRepoItem(pr40, nowMs);
 
     // Record a Judge dispatch on PR #40 with session/delivery identifiers
-    const judgeEventKey = 'rule:sub:acme__app:judge:acme/app#40:e1';
+    const judgeEventKey = 'rule:sub:acme__app:judge:github.com|ghacct:repo|acme/app#40:e1';
     env.db.claimDispatchEvent({
       eventKey: judgeEventKey,
       subscriptionId: 'sub:acme__app:judge',
+      scopeKey: 'github.com|ghacct:repo|acme/app',
       repo: 'acme/app',
       number: 40,
       unit: 'Judge',
@@ -1301,7 +1314,7 @@ exit 0
     );
 
     // Ordinary external maintainer reviews + inbound wake:judge comment -> ZERO mismatches!
-    env.db.upsertRepoEvents('acme/app', 40, [
+    env.db.upsertRepoEvents('github.com|ghacct:repo|acme/app', 40, [
       {
         event_uid: 'review:4001',
         event_type: 'review',
@@ -1358,10 +1371,11 @@ exit 0
       html_url: 'https://github.com/acme/app/pull/41',
     });
     env.db.upsertRepoItem(pr41, nowMs);
-    const judgeEventKey41 = 'rule:sub:acme__app:judge:acme/app#41:e1';
+    const judgeEventKey41 = 'rule:sub:acme__app:judge:github.com|ghacct:repo|acme/app#41:e1';
     env.db.claimDispatchEvent({
       eventKey: judgeEventKey41,
       subscriptionId: 'sub:acme__app:judge',
+      scopeKey: 'github.com|ghacct:repo|acme/app',
       repo: 'acme/app',
       number: 41,
       unit: 'Judge',
@@ -1380,7 +1394,7 @@ exit 0
       nowMs - 20_000
     );
 
-    env.db.upsertRepoEvents('acme/app', 41, [
+    env.db.upsertRepoEvents('github.com|ghacct:repo|acme/app', 41, [
       // Signed with 【Judge】 by wrong author
       {
         event_uid: 'review:4101',

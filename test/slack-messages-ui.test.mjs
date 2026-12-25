@@ -631,7 +631,7 @@ test('M4: sendControlChannelMessage persists attachments + anchors and readContr
     assert.equal(outMsg.attachments.length, 1);
     assert.equal(outMsg.attachments[0].id, 'F_PROOF');
 
-    const anchor = db.getTaskChannelThread({ repo: 'acme/app', number: 42 });
+    const anchor = db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 42 });
     assert.equal(anchor?.thread_id, '1700.050');
   } finally {
     db.close();
@@ -648,6 +648,7 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
 
   const db = new DispatchDb(env.dbPath);
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 7,
     kind: 'issue',
@@ -698,6 +699,7 @@ test('M5: stdio MCP exposes ui_channel_* message/attachment tools, enforces scop
     },
   ]);
   db.upsertTaskChannelThread({
+    scopeKey: 'github.com|default|acme/app',
     repo: 'acme/app',
     number: 7,
     subscriptionId: 'sub:acme__app:control',

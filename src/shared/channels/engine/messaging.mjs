@@ -1,4 +1,5 @@
 import { normalizeRepoSlug } from '../../config.mjs';
+import { resolveScopeComponents } from '../../scope-key.mjs';
 import {
   findCachedAttachment,
   readCachedAttachment,
@@ -161,6 +162,11 @@ export async function sendControlChannelMessage(
   let anchorSourceNumber =
     Number(anchorOwnerNumber) > 0 ? Math.trunc(Number(anchorOwnerNumber)) : num;
 
+  const subScope =
+    resolveScopeComponents(sub) ||
+    resolveScopeComponents(item) ||
+    resolveScopeComponents({ repo: resolvedRepo });
+  const resolvedScopeKey = subScope?.scopeKey || '';
   if (
     num > 0 &&
     !effectiveThreadId &&
@@ -170,6 +176,7 @@ export async function sendControlChannelMessage(
   ) {
     const existingAnchor = resolveTaskThreadAnchor(db, {
       item,
+      scopeKey: resolvedScopeKey,
       repo: resolvedRepo,
       number: num,
       subscriptionId: sub.id,
@@ -194,8 +201,8 @@ export async function sendControlChannelMessage(
   if (!resolvedStage && Array.isArray(item?.labels) && item.labels.includes('stage:human-gate')) {
     resolvedStage = 'stage:human-gate';
   }
-  if (!resolvedStage && num > 0 && resolvedRepo && db && typeof db.getRepoItem === 'function') {
-    const cachedItem = db.getRepoItem(resolvedRepo, num);
+  if (!resolvedStage && num > 0 && (resolvedScopeKey || resolvedRepo) && db && typeof db.getRepoItem === 'function') {
+    const cachedItem = db.getRepoItem(resolvedScopeKey || resolvedRepo, num);
     resolvedStage = String(cachedItem?.stage || '').trim();
     if (
       !resolvedStage &&
@@ -285,6 +292,7 @@ export async function sendControlChannelMessage(
   } catch (err) {
     if (threadFromExistingAnchor && err?.slackError === 'thread_not_found') {
       deleteTaskChannelThreadRow(db, {
+        ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
         repo: resolvedRepo,
         number: anchorSourceNumber,
         subscriptionId: sub.id,
@@ -363,6 +371,7 @@ export async function sendControlChannelMessage(
     ) {
       db.upsertTaskChannelThread(
         {
+          ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey, gitHost: subScope.gitHost, accountId: subScope.accountId } : {}),
           repo: resolvedRepo,
           number: num,
           subscriptionId: sub.id,
@@ -383,6 +392,7 @@ export async function sendControlChannelMessage(
     ) {
       db.upsertTaskChannelThread(
         {
+          ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey, gitHost: subScope.gitHost, accountId: subScope.accountId } : {}),
           repo: resolvedRepo,
           number: num,
           subscriptionId: sub.id,
@@ -399,6 +409,7 @@ export async function sendControlChannelMessage(
         const existingPending = db.getKv('pending_thread_anchors', []);
         const list = Array.isArray(existingPending) ? [...existingPending] : [];
         list.push({
+          ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey, gitHost: subScope.gitHost, accountId: subScope.accountId } : {}),
           repo: resolvedRepo,
           number: num,
           subscriptionId: sub.id,

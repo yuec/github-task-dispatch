@@ -30,12 +30,19 @@ import {
   resolveSafeFileInsideFlowsDir,
   resolveSafeFlowsContext,
 } from '../../shared/business-flow-files.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { assertValidScopeKey } from '../../shared/scope-key.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
 export { assertSafeFlowId };
 
-function collectRepoOpenFlowImpacts(db, repoSlug) {
-  const openItems = db.listRepoItems({ repo: repoSlug, state: 'open', limit: 250 });
+function resolveFlowScope(cfg, repoSlug, scopeKey = '') {
+  return resolveConfiguredRepoScope(cfg, { repo: repoSlug, scopeKey, allowUnconfigured: true }).scope;
+}
+
+function collectRepoOpenFlowImpacts(db, scopeKey) {
+  const parsed = assertValidScopeKey(scopeKey);
+  const openItems = db.listRepoItems({ scopeKey: parsed.scopeKey, state: 'open', limit: 250 });
   const impactInputs = [];
   const itemMetaByKey = new Map();
   const parseErrors = [];
@@ -51,7 +58,7 @@ function collectRepoOpenFlowImpacts(db, repoSlug) {
       priority: String(item.priority || ''),
       htmlUrl:
         String(item.html_url || '').trim() ||
-        `https://github.com/${repoSlug}/${kind === 'pr' ? 'pull' : 'issues'}/${item.number}`,
+        `https://${parsed.gitHost}/${parsed.repo}/${kind === 'pr' ? 'pull' : 'issues'}/${item.number}`,
       state: String(item.state || 'open'),
     });
     const itemErrors = [];
@@ -233,11 +240,12 @@ export async function handleGetBusinessFlows(
   { db, cfg, args, extra, stateRuntime, execFileSyncFn = execFileSync }
 ) {
   const repoSlug = resolveScopedRepoForFlowAction(db, cfg, args.repo, extra, stateRuntime);
+  const flowScope = resolveFlowScope(cfg, repoSlug);
   const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, repoSlug, { extra });
   const ctx = resolveSafeFlowsContext(localPath);
   const { report: conflictReport, itemMetaByKey, parseErrors } = collectRepoOpenFlowImpacts(
     db,
-    repoSlug
+    flowScope.scopeKey
   );
   const gitBin = getGitResolution().bin;
   const headInfo = ctx.available
@@ -383,7 +391,8 @@ export async function handleGetBusinessFlowDetail(
   const gitBin = getGitResolution().bin;
   const headInfo = readGitHeadSha(ctx.repoRoot, gitBin, { execFileSyncFn });
   const currentCommitSha = headInfo.sha;
-  const { report: conflictReport, itemMetaByKey } = collectRepoOpenFlowImpacts(db, repoSlug);
+  const flowScope = resolveFlowScope(cfg, repoSlug);
+  const { report: conflictReport, itemMetaByKey } = collectRepoOpenFlowImpacts(db, flowScope.scopeKey);
 
   let detail = null;
   let validationErrors = [];
@@ -424,25 +433,25 @@ export async function handleGetBusinessFlowDetail(
   const enrichedEntries = (history.entries || []).map((entry) => {
     const itemRefs = {};
     for (const prNum of entry.prs || []) {
-      const cached = db.getRepoItem(repoSlug, prNum);
+      const cached = db.getRepoItem(flowScope.scopeKey, prNum);
       itemRefs[`pr#${prNum}`] = {
         kind: 'pr',
         number: prNum,
         title: cached?.title || `PR #${prNum}`,
         state: cached?.state || '',
         stage: cached?.stage || '',
-        htmlUrl: cached?.html_url || `https://github.com/${repoSlug}/pull/${prNum}`,
+        htmlUrl: cached?.html_url || `https://${flowScope.gitHost}/${repoSlug}/pull/${prNum}`,
       };
     }
     for (const issueNum of entry.issues || []) {
-      const cached = db.getRepoItem(repoSlug, issueNum);
+      const cached = db.getRepoItem(flowScope.scopeKey, issueNum);
       itemRefs[`issue#${issueNum}`] = {
         kind: cached?.kind || 'issue',
         number: issueNum,
         title: cached?.title || `#${issueNum}`,
         state: cached?.state || '',
         stage: cached?.stage || '',
-        htmlUrl: cached?.html_url || `https://github.com/${repoSlug}/issues/${issueNum}`,
+        htmlUrl: cached?.html_url || `https://${flowScope.gitHost}/${repoSlug}/issues/${issueNum}`,
       };
     }
     return {
@@ -637,13 +646,14 @@ export async function handleRequestBusinessFlowDraft(
       }
     );
 
+  const draftScope = resolveFlowScope(cfg, repoSlug);
   try {
     const cachedDup = db
-      .listRepoItems({ repo: repoSlug, state: 'open', kind: 'issue', limit: 500 })
+      .listRepoItems({ scopeKey: draftScope.scopeKey, state: 'open', kind: 'issue', limit: 500 })
       .find((item) => isOpenFlowDraftRequestIssue(item, flowId));
     if (cachedDup) return duplicatePayload(cachedDup);
 
-    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoSlug });
+    const scoped = resolveScopedGithubAccountStrict(cfg, { repo: draftScope });
     const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}), ...(execFn ? { execFn } : {}) };
 
     const remoteDup = await findRemoteOpenFlowDraftIssue(repoSlug, flowId, ghOpts);
@@ -667,6 +677,9 @@ export async function handleRequestBusinessFlowDraft(
     const updatedMs = Date.parse(updatedIso) || nowMs;
     db.upsertRepoItem(
       {
+        scopeKey: draftScope.scopeKey,
+        gitHost: draftScope.gitHost,
+        accountId: draftScope.accountId,
         repo: repoSlug,
         number: issueNumber,
         kind: 'issue',

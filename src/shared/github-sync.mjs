@@ -4,6 +4,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { loadConfig, normalizeRepoSlug } from './config.mjs';
+import { DEFAULT_SCOPE_ACCOUNT_ID, parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
 import { computeFactoryConfigHash, extractItemSignals } from './factory-protocol.mjs';
 import {
   buildIsolatedGhEnv,
@@ -380,28 +381,81 @@ export async function fetchIssueBlockedBy(
   };
 }
 
+function resolveSyncRepoScope(repoOrConfig, ghOpts = {}) {
+  if (repoOrConfig && typeof repoOrConfig === 'object') {
+    const sc = resolveScopeComponents(repoOrConfig);
+    if (sc) return sc;
+  }
+  if (typeof repoOrConfig === 'string' && parseScopeKey(repoOrConfig.trim())) {
+    const p = parseScopeKey(repoOrConfig.trim());
+    return { scopeKey: p.scopeKey, gitHost: p.gitHost, accountId: p.accountId, githubAccountId: p.isDefaultAccount ? '' : p.accountId, repo: p.repo };
+  }
+  const repoSlug = normalizeRepoSlug(typeof repoOrConfig === 'string' ? repoOrConfig : repoOrConfig?.repo || '');
+  if (ghOpts.scopeKey) {
+    const sc = resolveScopeComponents({ scopeKey: ghOpts.scopeKey, ...(repoSlug ? { repo: repoSlug } : {}) });
+    if (sc) return sc;
+  }
+  if (ghOpts.cfg && repoSlug) {
+    const matches = (ghOpts.cfg.repos || []).filter((r) => r.repo.toLowerCase() === repoSlug.toLowerCase());
+    if (matches.length === 1) return resolveScopeComponents(matches[0]);
+    if (ghOpts.accountId) {
+      const m = matches.find((r) => r.githubAccountId === ghOpts.accountId || r.accountId === ghOpts.accountId.toLowerCase());
+      if (m) return resolveScopeComponents(m);
+    }
+  }
+  return resolveScopeComponents({
+    repo: repoSlug || String(repoOrConfig || ''),
+    ...(ghOpts.gitHost ? { gitHost: ghOpts.gitHost } : {}),
+    ...(ghOpts.accountId || ghOpts.githubAccountId ? { githubAccountId: ghOpts.accountId || ghOpts.githubAccountId } : {}),
+  });
+}
+
+function attachBlockerScopeKeys(blockers, scope, cfg = null) {
+  return (Array.isArray(blockers) ? blockers : []).map((b) => {
+    const bRepo = normalizeRepoSlug(b.blocked_by_repo || b.repo || '');
+    if (!bRepo) return b;
+    if (bRepo.toLowerCase() === scope.repo.toLowerCase()) {
+      return { ...b, blocked_by_scope_key: scope.scopeKey };
+    }
+    const matches = (cfg?.repos || []).filter((r) => r.repo.toLowerCase() === bRepo.toLowerCase() && r.gitHost === scope.gitHost);
+    const bScopeKey =
+      matches.length === 1
+        ? matches[0].scopeKey
+        : `${scope.gitHost}|${DEFAULT_SCOPE_ACCOUNT_ID}|${bRepo.toLowerCase()}`;
+    return { ...b, blocked_by_scope_key: bScopeKey };
+  });
+}
+
 export async function syncIssueDependencies(
   db,
-  repo,
+  repoOrConfig,
   number,
   { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const res = await fetchIssueBlockedBy(repo, number, { execFn, ...resolveAuthOptsFromScope(ghOpts, { repo }) });
+  const scope = resolveSyncRepoScope(repoOrConfig, ghOpts);
+  const repo = scope.repo;
+  const res = await fetchIssueBlockedBy(repo, number, {
+    execFn,
+    ...resolveAuthOptsFromScope(ghOpts, { repo: typeof repoOrConfig === 'object' ? repoOrConfig : repo }),
+  });
   if (!res.ok) {
     console.warn(`[github-sync] ${repo}#${number}: ${res.warning}`);
     return res;
   }
-  const count = db.replaceIssueDependencies(repo, number, res.items, nowMs);
-  return { ok: true, degraded: false, count, items: res.items };
+  const items = attachBlockerScopeKeys(res.items, scope, ghOpts.cfg || null);
+  const count = db.replaceIssueDependencies(scope, number, items, nowMs);
+  return { ok: true, degraded: false, count, items };
 }
 
 export async function syncItemDetails(
   db,
-  repo,
+  repoOrConfig,
   rawItem,
   { nowMs = Date.now(), execFn = execFileAsync, syncDependencies = false, ...ghOpts } = {}
 ) {
-  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
+  const scope = resolveSyncRepoScope(repoOrConfig, ghOpts);
+  const repo = scope.repo;
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: typeof repoOrConfig === 'object' ? repoOrConfig : repo });
   const number = Number(rawItem.number);
   const kind = rawItem.pull_request || rawItem.kind === 'pr' ? 'pr' : 'issue';
   const commentsRes = await ghApiWithEtag(
@@ -441,12 +495,15 @@ export async function syncItemDetails(
     }
   }
 
-  db.upsertRepoEvents(repo, number, events);
-  const allEvents = db.listRepoEvents(repo, number);
+  db.upsertRepoEvents(scope, number, events);
+  const allEvents = db.listRepoEvents(scope, number);
   const signals = extractItemSignals(rawItem, allEvents, nowMs);
 
   const saved = db.upsertRepoItem(
     {
+      scopeKey: scope.scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
       repo,
       number,
       kind,
@@ -456,7 +513,7 @@ export async function syncItemDetails(
       is_draft: Boolean(rawItem.draft || rawItem.is_draft),
       is_merged: Boolean(rawItem.pull_request?.merged_at || rawItem.merged_at || rawItem.is_merged),
       author_login: rawItem.user?.login || rawItem.author_login || '',
-      html_url: rawItem.html_url || `https://github.com/${repo}/issues/${number}`,
+      html_url: rawItem.html_url || `https://${scope.gitHost}/${repo}/issues/${number}`,
       labels: signals.labels,
       assignees: (rawItem.assignees || []).map((a) => (typeof a === 'string' ? a : a.login)).filter(Boolean),
       reviewers: (rawItem.requested_reviewers || []).map((r) => (typeof r === 'string' ? r : r.login)).filter(Boolean),
@@ -478,7 +535,11 @@ export async function syncItemDetails(
 
   let dependencySync = null;
   if (syncDependencies && kind === 'issue') {
-    dependencySync = await syncIssueDependencies(db, repo, number, { nowMs, execFn, ...authOpts });
+    dependencySync = await syncIssueDependencies(db, typeof repoOrConfig === 'object' ? repoOrConfig : scope, number, {
+      nowMs,
+      execFn,
+      ...authOpts,
+    });
   }
 
   return { item: saved, events: allEvents, signals, ...(dependencySync ? { dependencySync } : {}) };
@@ -489,8 +550,10 @@ export async function syncRepo(
   repoConfig,
   { authLogin = '', nowMs = Date.now(), execFn = execFileAsync, forceFull = false, skipDetails = false, ...ghOpts } = {}
 ) {
-  const repo = repoConfig.repo;
-  const syncState = db.getRepoSyncState(repo);
+  const scope = resolveSyncRepoScope(repoConfig, ghOpts);
+  const scopeKey = scope.scopeKey;
+  const repo = scope.repo;
+  const syncState = db.getRepoSyncState(scope);
   const etagToSend = forceFull ? '' : syncState.etag || '';
   let authOpts = pickGhAuthOpts(ghOpts);
 
@@ -504,9 +567,9 @@ export async function syncRepo(
 
     if (res.status === 304) {
       // Refresh active lease expiration snapshots cleanly without calling GitHub
-      const openItems = db.listRepoItems({ repo, state: 'open', limit: 200 });
+      const openItems = db.listRepoItems({ scopeKey, state: 'open', limit: 200 });
       for (const item of openItems) {
-        const events = db.listRepoEvents(repo, item.number);
+        const events = db.listRepoEvents(scopeKey, item.number);
         const signals = extractItemSignals(item, events, nowMs);
         if (JSON.stringify(signals.activeLeases) !== JSON.stringify(item.active_leases)) {
           db.upsertRepoItem(
@@ -520,7 +583,7 @@ export async function syncRepo(
         }
       }
       db.upsertRepoSyncState(
-        repo,
+        scope,
         {
           last_poll_at: nowMs,
           last_error: '',
@@ -529,7 +592,7 @@ export async function syncRepo(
         },
         nowMs
       );
-      return { repo, notModified: true, syncedCount: 0, detailFetched: 0 };
+      return { scopeKey, repo, notModified: true, syncedCount: 0, detailFetched: 0 };
     }
 
     let remoteItems = Array.isArray(res.data) ? [...res.data] : [];
@@ -554,7 +617,7 @@ export async function syncRepo(
     for (const raw of remoteItems) {
       const number = Number(raw.number);
       seenOpenNumbers.add(number);
-      const prev = db.getRepoItem(repo, number);
+      const prev = db.getRepoItem(scopeKey, number);
       const remoteUpdatedMs = Date.parse(raw.updated_at || '') || 0;
       const needDetails =
         !skipDetails &&
@@ -563,11 +626,14 @@ export async function syncRepo(
       if (needDetails) {
         detailQueue.push(raw);
       } else {
-        const events = db.listRepoEvents(repo, number);
+        const events = db.listRepoEvents(scopeKey, number);
         const signals = extractItemSignals(raw, events, nowMs);
         db.upsertRepoItem(
           {
             ...(prev || {}),
+            scopeKey,
+            gitHost: scope.gitHost,
+            accountId: scope.accountId,
             repo,
             number,
             kind: raw.pull_request || raw.kind === 'pr' ? 'pr' : 'issue',
@@ -577,7 +643,7 @@ export async function syncRepo(
             is_draft: Boolean(raw.draft || prev?.is_draft),
             is_merged: Boolean(raw.pull_request?.merged_at || raw.merged_at || prev?.is_merged),
             author_login: raw.user?.login || prev?.author_login || '',
-            html_url: raw.html_url || prev?.html_url || `https://github.com/${repo}/issues/${number}`,
+            html_url: raw.html_url || prev?.html_url || `https://${scope.gitHost}/${repo}/issues/${number}`,
             labels: signals.labels,
             assignees: (raw.assignees || []).map((a) => (typeof a === 'string' ? a : a.login)).filter(Boolean),
             reviewers: (raw.requested_reviewers || []).map((r) => (typeof r === 'string' ? r : r.login)).filter(Boolean),
@@ -604,7 +670,7 @@ export async function syncRepo(
       const workers = Array.from({ length: Math.min(8, detailQueue.length) }, async () => {
         while (nextIdx < detailQueue.length) {
           const raw = detailQueue[nextIdx++];
-          await syncItemDetails(db, repo, raw, { nowMs, execFn, ...authOpts });
+          await syncItemDetails(db, repoConfig, raw, { nowMs, execFn, ...authOpts });
           detailFetched++;
         }
       });
@@ -624,7 +690,7 @@ export async function syncRepo(
         const depWorkers = Array.from({ length: Math.min(8, openIssueNumbers.length) }, async () => {
           while (depIdx < openIssueNumbers.length && !stopFeatureUnsupported) {
             const num = openIssueNumbers[depIdx++];
-            const depRes = await syncIssueDependencies(db, repo, num, { nowMs, execFn, ...authOpts });
+            const depRes = await syncIssueDependencies(db, repoConfig, num, { nowMs, execFn, ...authOpts });
             if (depRes.ok) {
               depSuccessCount++;
             } else {
@@ -639,9 +705,9 @@ export async function syncRepo(
         });
         await Promise.all(depWorkers);
         if (dependencyWarning) {
-          updateRepoDependencyWarning(db, repo, dependencyWarning, nowMs);
+          updateRepoDependencyWarning(db, scopeKey, dependencyWarning, nowMs);
         } else if (depSuccessCount > 0) {
-          updateRepoDependencyWarning(db, repo, '', nowMs);
+          updateRepoDependencyWarning(db, scopeKey, '', nowMs);
         }
       }
     }
@@ -649,12 +715,12 @@ export async function syncRepo(
     // Reconcile items that were open locally only when complete open set was retrieved
     let reconcileWarning = '';
     if (reachedEnd) {
-      const localOpen = db.listRepoItems({ repo, state: 'open', limit: 600 });
+      const localOpen = db.listRepoItems({ scopeKey, state: 'open', limit: 600 });
       for (const item of localOpen) {
         if (seenOpenNumbers.has(Number(item.number))) continue;
         if (!skipDetails) {
           try {
-            await syncSingleTask(db, repo, item.number, { nowMs, execFn, ...authOpts });
+            await syncSingleTask(db, repoConfig, item.number, { nowMs, execFn, ...authOpts });
             detailFetched++;
           } catch (err) {
             if (err?.code === 'github_account_auth_failed' || err?.code === 'GITHUB_ACCOUNT_NOT_FOUND') {
@@ -675,7 +741,7 @@ export async function syncRepo(
     }
 
     db.upsertRepoSyncState(
-      repo,
+      scope,
       {
         // Keep etag empty on fast skipDetails pass or partial reconciliation failure so next full sync retries
         etag: skipDetails || reconcileWarning ? '' : res.etag || '',
@@ -688,6 +754,7 @@ export async function syncRepo(
     );
 
     return {
+      scopeKey,
       repo,
       notModified: false,
       syncedCount: remoteItems.length,
@@ -702,7 +769,7 @@ export async function syncRepo(
     const errMsg = String(normalizedErr?.stderr || normalizedErr?.message || normalizedErr || 'GitHub sync failed').trim();
     const transient = isAuthErr ? false : isTransientGhError(errMsg);
     db.upsertRepoSyncState(
-      repo,
+      scope,
       {
         last_poll_at: nowMs,
         last_error: errMsg,
@@ -712,6 +779,7 @@ export async function syncRepo(
       nowMs
     );
     return {
+      scopeKey,
       repo,
       error: errMsg,
       transient,
@@ -725,14 +793,16 @@ export async function syncRepo(
 
 export async function syncSingleTask(
   db,
-  repo,
+  repoOrConfig,
   number,
   { nowMs = Date.now(), execFn = execFileAsync, ...ghOpts } = {}
 ) {
-  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo });
+  const scope = resolveSyncRepoScope(repoOrConfig, ghOpts);
+  const repo = scope.repo;
+  const authOpts = resolveAuthOptsFromScope(ghOpts, { repo: typeof repoOrConfig === 'object' ? repoOrConfig : repo });
   const { stdout } = await runGh([`api`, `/repos/${repo}/issues/${Number(number)}`], { execFn, ...authOpts });
   const raw = JSON.parse(stdout);
-  const res = await syncItemDetails(db, repo, raw, {
+  const res = await syncItemDetails(db, typeof repoOrConfig === 'object' ? repoOrConfig : scope, raw, {
     nowMs,
     execFn,
     syncDependencies: true,
@@ -741,7 +811,7 @@ export async function syncSingleTask(
   if (res.dependencySync) {
     updateRepoDependencyWarning(
       db,
-      repo,
+      scope.scopeKey,
       res.dependencySync.ok ? '' : res.dependencySync.warning || '',
       nowMs
     );
@@ -878,12 +948,14 @@ export async function checkFactoryConfigDrift(
   repoConfig,
   { nowMs = Date.now(), execFn = execFileAsync, remoteCheckIntervalMs = 5 * 60_000, ...ghOpts } = {}
 ) {
-  const slug = normalizeRepoSlug(repoConfig?.repo || repoConfig);
-  if (!db || !slug) {
+  const scope = resolveSyncRepoScope(repoConfig, ghOpts);
+  const slug = scope?.repo || '';
+  const scopeKey = scope?.scopeKey || '';
+  if (!db || !slug || !scopeKey) {
     return { checked: false, hasUpdate: false, latestHash: '' };
   }
   const store = db.getKv('factory_config_sync', {});
-  const entry = store && typeof store === 'object' ? store[slug] : null;
+  const entry = store && typeof store === 'object' ? store[scopeKey] : null;
   if (!entry?.lastImportedHash) {
     return { checked: false, hasUpdate: false, latestHash: '' };
   }
@@ -948,8 +1020,12 @@ export async function checkFactoryConfigDrift(
 
   const nextStore = {
     ...(store && typeof store === 'object' ? store : {}),
-    [slug]: {
+    [scopeKey]: {
       ...entry,
+      scopeKey,
+      gitHost: scope.gitHost,
+      accountId: scope.accountId,
+      repo: slug,
       latestHash,
       latestSource,
       lastCheckedRemoteSha,

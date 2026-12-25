@@ -96,7 +96,7 @@ test('label epoch tracks re-entry when Judge rejects stage:judge -> stage:work',
     assert.equal(t1.triggered, true);
     assert.equal(t1.epoch, 1);
     assert.equal(t1.reason, 'stage_enter');
-    assert.equal(t1.eventKey, 'rule:sub:worker:acme/repo#77:e1');
+    assert.equal(t1.eventKey, 'rule:sub:worker:github.com|default|acme/repo#77:e1');
 
     // 2. Still in stage:work -> no duplicate trigger
     const t2 = evaluateLabelTransition(db, sub, { ...baseItem, labels: ['stage:work'] }, 2000);
@@ -113,7 +113,7 @@ test('label epoch tracks re-entry when Judge rejects stage:judge -> stage:work',
     assert.equal(t4.triggered, true);
     assert.equal(t4.epoch, 2);
     assert.equal(t4.reason, 'stage_reentry');
-    assert.equal(t4.eventKey, 'rule:sub:worker:acme/repo#77:e2');
+    assert.equal(t4.eventKey, 'rule:sub:worker:github.com|default|acme/repo#77:e2');
   } finally {
     cleanup();
   }
@@ -267,10 +267,10 @@ test('maxRework defaults to 3 for worker/judge/sensor, trips on e5, and stays ac
       assert.equal(broken.reworkCount, 4);
       assert.equal(broken.maxRework, 3);
       assert.equal(broken.reason, 'rework_limit_exceeded');
-      assert.equal(broken.eventKey, `rule:${sub.id}:acme/repo#88:e5`);
+      assert.equal(broken.eventKey, `rule:${sub.id}:github.com|default|acme/repo#88:e5`);
 
       // label_epochs is marked active=1 and dispatch_log records circuit_broken
-      const epochRow = db.getLabelEpoch(sub.id, 'acme/repo', 88, 'stage_rule');
+      const epochRow = db.getLabelEpoch(sub.id, 'github.com|default|acme/repo', 88, 'stage_rule');
       assert.equal(epochRow.is_active, 1);
       assert.equal(epochRow.epoch, 5);
       const logRow = db.getDispatchByEventKey(broken.eventKey);
@@ -339,13 +339,13 @@ test('control role is exempt from maxRework and custom rules.maxRework overrides
     assert.equal(broken.maxRework, 2);
 
     // Explicit reset allows fresh e5 dispatch (monotonic eventKey, reworkCount=0)
-    resetReworkCounter(db, { subscriptionId: customWorker.id, repo: 'acme/repo', number: 91, nowMs: 4500 });
+    resetReworkCounter(db, { subscriptionId: customWorker.id, scopeKey: 'github.com|default|acme/repo', repo: 'acme/repo', number: 91, nowMs: 4500 });
     const resumed = evaluateLabelTransition(db, customWorker, { ...item, labels: ['stage:work'] }, 5000);
     assert.equal(resumed.triggered, true);
     assert.equal(resumed.circuitBroken, false);
     assert.equal(resumed.epoch, 5);
     assert.equal(resumed.reworkCount, 0);
-    assert.equal(resumed.eventKey, `rule:${customWorker.id}:acme/repo#91:e5`);
+    assert.equal(resumed.eventKey, `rule:${customWorker.id}:github.com|default|acme/repo#91:e5`);
   } finally {
     cleanup();
   }

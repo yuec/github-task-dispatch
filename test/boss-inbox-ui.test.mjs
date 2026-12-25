@@ -1908,7 +1908,10 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     const T4 = 1_750_000_400_000;
 
     // Seed Issue #41 (stage:human-gate, anchored thread 1700.41)
+    const scopeKey = `github.com|default|${repo}`;
+    const otherScopeKey = `github.com|default|${otherRepo}`;
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 41,
       kind: 'issue',
@@ -1921,6 +1924,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 41,
       subscriptionId: controlSubId,
@@ -1931,6 +1935,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Seed PR #42 linked to Issue #41 (inherits 1700.41)
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 42,
       kind: 'pr',
@@ -1946,6 +1951,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Seed Issue #43 (stage:human-gate, NO label_epochs, NO thread) & #44 (epoch=e1, NO thread)
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 43,
       kind: 'issue',
@@ -1958,6 +1964,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       updated_at_ms: T1,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 44,
       kind: 'issue',
@@ -1972,6 +1979,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Seed otherRepo #41 with a newer human reply -> must NEVER leak into acme/app#41
     db.upsertRepoItem({
+      scopeKey: otherScopeKey,
       repo: otherRepo,
       number: 41,
       kind: 'issue',
@@ -1982,6 +1990,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread({
+      scopeKey: otherScopeKey,
       repo: otherRepo,
       number: 41,
       subscriptionId: otherControlSubId,
@@ -2005,9 +2014,9 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     ]);
 
     // Round 1 entry at T1 for #41, #42, #44
-    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(controlSubId, repo, 42, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(controlSubId, repo, 44, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 42, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 44, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
 
     // Seed pre-entry human message (T0 < T1) + post-entry Bot message (T1 + 5000, isBot=true)
     db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
@@ -2109,8 +2118,8 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     assert.ok(todos2.some((t) => t.number === 44), '#44 without anchored thread must stay');
 
     // Control exits stage:human-gate -> stage:merge-queue at T2 + 10s (stage_rule stays active from T1!)
-    db.setLabelEpoch(controlSubId, repo, 41, 'stage_rule', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: false, epoch: 1 }, T2 + 10_000);
+    db.setLabelEpoch(controlSubId, scopeKey, 41, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 41, 'escalation:stage:human-gate', { isActive: false, epoch: 1 }, T2 + 10_000);
 
     // Before escalation pushes for round 2, stale stage_rule (T1 <= T2 + 10s) must NOT falsely dismiss round 2
     const stateMid = stateRuntime.buildUiState(db, cfg, {});
@@ -2121,7 +2130,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     );
 
     // Re-enter stage:human-gate at T3 > T2 (epoch=2, last_transition_at=T3)
-    db.setLabelEpoch(controlSubId, repo, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
+    db.setLabelEpoch(controlSubId, scopeKey, 41, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
     const state3 = stateRuntime.buildUiState(db, cfg, {});
     const task41_3 = state3.tasks.find((t) => t.repo === repo && t.number === 41);
     assert.equal(task41_3?.humanGateEnteredAt, T3);
@@ -2167,6 +2176,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Broad Control stage_rule (anyLabels includes stage:spec/stage:human-gate/...) must NOT be used as fallback + stale channel isolation (C_OLD ignored)
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 45,
       kind: 'issue',
@@ -2176,8 +2186,9 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       labels: ['stage:human-gate'],
       updated_at_ms: T1,
     });
-    db.setLabelEpoch(controlSubId, repo, 45, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 45, 'stage_rule', { isActive: true, epoch: 1 }, T1);
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 45,
       subscriptionId: controlSubId,
@@ -2213,6 +2224,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Regression Scenario A: stage:spec (T0) -> historical human clarification (T1) -> stage:human-gate (T2, no escalation row) must NOT falsely dismiss
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 46,
       kind: 'issue',
@@ -2224,8 +2236,9 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       priority_rank: 1,
       updated_at_ms: T2,
     });
-    db.setLabelEpoch(controlSubId, repo, 46, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.setLabelEpoch(controlSubId, scopeKey, 46, 'stage_rule', { isActive: true, epoch: 1 }, T0);
     db.upsertTaskChannelThread({
+      scopeKey,
       repo,
       number: 46,
       subscriptionId: controlSubId,
@@ -2332,7 +2345,10 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       subscriptions: [...cfg.subscriptions, customControlSub, strictControlSub, strictSensorSub],
     };
 
+    const customScopeKey = `github.com|default|${customRepo}`;
+    const strictGateScopeKey = `github.com|default|${strictGateRepo}`;
     db.upsertRepoItem({
+      scopeKey: customScopeKey,
       repo: customRepo,
       number: 47,
       kind: 'issue',
@@ -2342,8 +2358,9 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       labels: ['stage:human-gate'],
       updated_at_ms: T2,
     });
-    db.setLabelEpoch(customControlSub.id, customRepo, 47, 'stage_rule', { isActive: true, epoch: 1 }, T0);
+    db.setLabelEpoch(customControlSub.id, customScopeKey, 47, 'stage_rule', { isActive: true, epoch: 1 }, T0);
     db.upsertTaskChannelThread({
+      scopeKey: customScopeKey,
       repo: customRepo,
       number: 47,
       subscriptionId: customControlSub.id,
@@ -2367,6 +2384,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     ]);
 
     db.upsertRepoItem({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 48,
       kind: 'issue',
@@ -2376,8 +2394,9 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       labels: ['stage:human-gate'],
       updated_at_ms: T1,
     });
-    db.setLabelEpoch(strictControlSub.id, strictGateRepo, 48, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(strictControlSub.id, strictGateScopeKey, 48, 'stage_rule', { isActive: true, epoch: 1 }, T1);
     db.upsertTaskChannelThread({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 48,
       subscriptionId: strictControlSub.id,
@@ -2387,6 +2406,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
     }, T0);
     // Sensor thread has NEWER updated_at than Control thread, but Control thread must win consistently in both state and UI
     db.upsertTaskChannelThread({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 48,
       subscriptionId: strictSensorSub.id,
@@ -2433,6 +2453,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
 
     // Verify UI resolveThreadForTask also prioritizes control over newer sensor thread when not yet dismissed
     db.upsertRepoItem({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 49,
       kind: 'issue',
@@ -2443,6 +2464,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 49,
       subscriptionId: strictControlSub.id,
@@ -2451,6 +2473,7 @@ test('server buildUiState + buildBossTodos: full label_epochs lifecycle (entry, 
       threadId: '1700.49.ctrl',
     }, T0);
     db.upsertTaskChannelThread({
+      scopeKey: strictGateScopeKey,
       repo: strictGateRepo,
       number: 49,
       subscriptionId: strictSensorSub.id,
@@ -4177,7 +4200,11 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
     const T5 = 1_750_000_500_000;
 
     // #601 & #602 share thread 1700.600, both in stage:blocked at T1
+    const scopeKey = `github.com|default|${repo}`;
+    const strictScopeKey = `github.com|default|${strictRepo}`;
+    const broadScopeKey = `github.com|default|${broadRepo}`;
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 601,
       kind: 'issue',
@@ -4190,6 +4217,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       updated_at_ms: T1,
     });
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 602,
       kind: 'issue',
@@ -4202,18 +4230,19 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread(
-      { repo, number: 601, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
+      { scopeKey, repo, number: 601, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
       T0
     );
     db.upsertTaskChannelThread(
-      { repo, number: 602, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
+      { scopeKey, repo, number: 602, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.600' },
       T0
     );
-    db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(controlSubId, repo, 602, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 601, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 602, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
 
     // #603: independent 1:1 thread with BOTH escalation:stage:human-gate and escalation:stage:blocked
     db.upsertRepoItem({
+      scopeKey,
       repo,
       number: 603,
       kind: 'issue',
@@ -4226,14 +4255,15 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       updated_at_ms: T1,
     });
     db.upsertTaskChannelThread(
-      { repo, number: 603, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.603' },
+      { scopeKey, repo, number: 603, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.603' },
       T0
     );
-    db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
-    db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 603, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(controlSubId, scopeKey, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
 
     // #604 (strict stage:blocked subscription) & #605 (broad Control subscription) with stage_rule only
     db.upsertRepoItem({
+      scopeKey: strictScopeKey,
       repo: strictRepo,
       number: 604,
       kind: 'issue',
@@ -4243,9 +4273,9 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       labels: ['stage:blocked', 'P2'],
       updated_at_ms: T1,
     });
-    db.setLabelEpoch(strictControlSub.id, strictRepo, 604, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(strictControlSub.id, strictScopeKey, 604, 'stage_rule', { isActive: true, epoch: 1 }, T1);
     db.upsertTaskChannelThread(
-      { repo: strictRepo, number: 604, subscriptionId: strictControlSub.id, provider: 'slack', channelId: 'C_STRICT_BLK', threadId: '1700.604' },
+      { scopeKey: strictScopeKey, repo: strictRepo, number: 604, subscriptionId: strictControlSub.id, provider: 'slack', channelId: 'C_STRICT_BLK', threadId: '1700.604' },
       T0
     );
     db.upsertChannelMessages(strictControlSub.id, 'slack', 'C_STRICT_BLK', [
@@ -4264,6 +4294,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
     ]);
 
     db.upsertRepoItem({
+      scopeKey: broadScopeKey,
       repo: broadRepo,
       number: 605,
       kind: 'issue',
@@ -4273,9 +4304,9 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       labels: ['stage:blocked', 'P2'],
       updated_at_ms: T1,
     });
-    db.setLabelEpoch(broadControlSub.id, broadRepo, 605, 'stage_rule', { isActive: true, epoch: 1 }, T1);
+    db.setLabelEpoch(broadControlSub.id, broadScopeKey, 605, 'stage_rule', { isActive: true, epoch: 1 }, T1);
     db.upsertTaskChannelThread(
-      { repo: broadRepo, number: 605, subscriptionId: broadControlSub.id, provider: 'slack', channelId: 'C_BROAD_BLK', threadId: '1700.605' },
+      { scopeKey: broadScopeKey, repo: broadRepo, number: 605, subscriptionId: broadControlSub.id, provider: 'slack', channelId: 'C_BROAD_BLK', threadId: '1700.605' },
       T0
     );
     db.upsertChannelMessages(broadControlSub.id, 'slack', 'C_BROAD_BLK', [
@@ -4361,7 +4392,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       assert.equal(todos2.some((t) => t.number === 601), false, '#601 must fade out after targeted ui_sent reply');
       assert.equal(todos2.some((t) => t.number === 602), true, 'Shared thread reply to #601 must NOT dismiss #602');
       assert.equal(todos2.some((t) => t.number === 603), true, '#603 stays');
-      assert.ok(db.getRepoItem(repo, 601)?.labels.includes('stage:blocked'), 'GitHub stage:blocked label must stay untouched');
+      assert.ok(db.getRepoItem(scopeKey, 601)?.labels.includes('stage:blocked'), 'GitHub stage:blocked label must stay untouched');
 
       currentState = state2;
       ui.__mockAppControl.lastApp.ontoolresult({
@@ -4389,8 +4420,8 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       );
 
       // Case 4a: #601 exits and re-enters stage:blocked (epoch=2 at T3 > T2) -> immediately reappears!
-      db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: false, epoch: 1 }, T2 + 5_000);
-      db.setLabelEpoch(controlSubId, repo, 601, 'escalation:stage:blocked', { isActive: true, epoch: 2 }, T3);
+      db.setLabelEpoch(controlSubId, scopeKey, 601, 'escalation:stage:blocked', { isActive: false, epoch: 1 }, T2 + 5_000);
+      db.setLabelEpoch(controlSubId, scopeKey, 601, 'escalation:stage:blocked', { isActive: true, epoch: 2 }, T3);
 
       // Case 4b: Reply to #602 at T2 + 2_000 -> #602 dismisses; then advance #602 decision_baseline_at to T4 -> #602 reappears!
       db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
@@ -4417,7 +4448,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
       assert.equal(todosBeforeBaseline.some((t) => t.number === 601), true, '#601 must reappear on epoch=2 at T3');
       assert.equal(todosBeforeBaseline.some((t) => t.number === 602), false, '#602 dismissed at T2 + 2_000');
 
-      db.advanceTaskChannelDecisionBaseline({ repo, number: 602, subscriptionId: controlSubId, baselineAt: T4 });
+      db.advanceTaskChannelDecisionBaseline({ scopeKey, number: 602, subscriptionId: controlSubId, baselineAt: T4 });
       const stateAfterBaseline = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
       assert.equal(stateAfterBaseline.tasks.find((t) => t.repo === repo && t.number === 602)?.blockedEnteredAt, T4);
       const todosAfterBaseline = buildBossTodos({
@@ -4477,7 +4508,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
           nowMs: T3,
           secretsPath,
         });
-        db.setLabelEpoch(controlSubId, repo, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
+        db.setLabelEpoch(controlSubId, scopeKey, 603, 'escalation:stage:human-gate', { isActive: true, epoch: 2 }, T3);
 
         const stateDual = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
         const task603 = stateDual.tasks.find((t) => t.repo === repo && t.number === 603);
@@ -4533,6 +4564,7 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
         // Reverse direction regression (#606): dual-label task dismissed at T2, then stage:blocked + decisionRequest: true at T3
         // (even with >100 subsequent outbound messages) must advance blockedEnteredAt to T3 WITHOUT polluting humanGateEnteredAt (stays T1)!
         db.upsertRepoItem({
+          scopeKey,
           repo,
           number: 606,
           kind: 'issue',
@@ -4545,11 +4577,11 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
           updated_at_ms: T1,
         });
         db.upsertTaskChannelThread(
-          { repo, number: 606, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.606' },
+          { scopeKey, repo, number: 606, subscriptionId: controlSubId, provider: 'slack', channelId: 'C_CTRL', threadId: '1700.606' },
           T0
         );
-        db.setLabelEpoch(controlSubId, repo, 606, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
-        db.setLabelEpoch(controlSubId, repo, 606, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
+        db.setLabelEpoch(controlSubId, scopeKey, 606, 'escalation:stage:blocked', { isActive: true, epoch: 1 }, T1);
+        db.setLabelEpoch(controlSubId, scopeKey, 606, 'escalation:stage:human-gate', { isActive: true, epoch: 1 }, T1);
         db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
           {
             messageId: '1700.606.1',

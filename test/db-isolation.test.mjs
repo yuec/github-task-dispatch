@@ -24,11 +24,13 @@ test('2-layer SQLite shares Layer 1 facts while 100% isolating Layer 2 across 4 
   const { db, cleanup } = createTempDb();
   try {
     const repo = 'acme/factory-app';
+    const scopeKey = `github.com|default|${repo}`;
     const now = Date.now();
 
     // Insert 1 shared Layer 1 issue & 1 event
     db.upsertRepoItem(
       {
+        scopeKey,
         repo,
         number: 42,
         kind: 'issue',
@@ -45,7 +47,7 @@ test('2-layer SQLite shares Layer 1 facts while 100% isolating Layer 2 across 4 
       now
     );
 
-    db.upsertRepoEvents(repo, 42, [
+    db.upsertRepoEvents(scopeKey, 42, [
       {
         event_uid: 'comment:1001',
         event_type: 'comment',
@@ -123,20 +125,20 @@ test('2-layer SQLite shares Layer 1 facts while 100% isolating Layer 2 across 4 
     });
 
     // Verify Layer 1 contains only ONE row for (acme/factory-app, 42)
-    assert.equal(db.listRepoItems({ repo }).length, 1);
+    assert.equal(db.listRepoItems({ scopeKey }).length, 1);
 
     // Control matched wake:control:audit -> conv-control
     // Worker matched stage:work -> conv-worker-a (and wake:worker:auto hits cooldown cleanly)
-    const sentLogs = db.listDispatchLogs({ repo, number: 42 }).filter((l) => l.status === 'sent');
+    const sentLogs = db.listDispatchLogs({ scopeKey, number: 42 }).filter((l) => l.status === 'sent');
     const targetConvs = new Set(sentLogs.map((l) => l.target_conversation_id));
     assert.equal(targetConvs.has('conv-control'), true);
     assert.equal(targetConvs.has('conv-worker-a'), true);
 
     // Layer 2 subscription_items are isolated: marking Control read does NOT affect Worker unread
-    db.upsertSubscriptionItem('sub:control', repo, 42, { unread_count: 0, last_read_at: now + 10 }, now + 10);
-    const ctrlSubState = db.getSubscriptionItem('sub:control', repo, 42);
-    const workerSubState = db.getSubscriptionItem('sub:worker', repo, 42);
-    const plannerSubState = db.getSubscriptionItem('sub:planner', repo, 42);
+    db.upsertSubscriptionItem('sub:control', scopeKey, 42, { unread_count: 0, last_read_at: now + 10 }, now + 10);
+    const ctrlSubState = db.getSubscriptionItem('sub:control', scopeKey, 42);
+    const workerSubState = db.getSubscriptionItem('sub:worker', scopeKey, 42);
+    const plannerSubState = db.getSubscriptionItem('sub:planner', scopeKey, 42);
 
     assert.equal(ctrlSubState.unread_count, 0);
     assert.equal(workerSubState.unread_count, 1);
@@ -153,35 +155,38 @@ test('db.deleteRepoData purges all cached tables & active_pane_owners for delete
   try {
     const now = Date.now();
     for (const r of ['acme/old-repo', 'acme/keep-repo']) {
-      db.upsertRepoSyncState(r, { etag: '"e1"', last_poll_at: now }, now);
-      db.upsertRepoItem({ repo: r, number: 1, kind: 'issue', title: `Task ${r}`, state: 'open' }, now);
-      db.upsertRepoEvents(r, 1, [{ event_uid: 'c1', author_login: 'alice', body: 'hi', created_at_ms: now }]);
-      db.upsertSubscriptionItem(`sub:${r}:coder`, r, 1, { unread_count: 2 }, now);
-      db.setLabelEpoch(`sub:${r}:coder`, r, 1, 'stage_rule', { isActive: true, epoch: 1 }, now);
-      db.acquireOccupancy({ memberId: `m:${r}`, subscriptionId: `sub:${r}:coder`, repo: r, number: 1, slot: 'default', unit: 'Coder', nowMs: now });
-      db.claimDispatchEvent({ eventKey: `ev:${r}:1`, subscriptionId: `sub:${r}:coder`, repo: r, number: 1, nowMs: now });
-      db.registerActivePaneOwner(r, 'pane-1', { conversationId: 'conv-1', nowMs: now });
+      const sk = `github.com|default|${r}`;
+      db.upsertRepoSyncState(sk, { etag: '"e1"', last_poll_at: now }, now);
+      db.upsertRepoItem({ scopeKey: sk, repo: r, number: 1, kind: 'issue', title: `Task ${r}`, state: 'open' }, now);
+      db.upsertRepoEvents(sk, 1, [{ event_uid: 'c1', author_login: 'alice', body: 'hi', created_at_ms: now }]);
+      db.upsertSubscriptionItem(`sub:${r}:coder`, sk, 1, { unread_count: 2 }, now);
+      db.setLabelEpoch(`sub:${r}:coder`, sk, 1, 'stage_rule', { isActive: true, epoch: 1 }, now);
+      db.acquireOccupancy({ memberId: `m:${r}`, subscriptionId: `sub:${r}:coder`, scopeKey: sk, repo: r, number: 1, slot: 'default', unit: 'Coder', nowMs: now });
+      db.claimDispatchEvent({ eventKey: `ev:${r}:1`, subscriptionId: `sub:${r}:coder`, scopeKey: sk, repo: r, number: 1, nowMs: now });
+      db.registerActivePaneOwner(sk, 'pane-1', { conversationId: 'conv-1', nowMs: now });
     }
 
-    const purged = db.deleteRepoData('acme/old-repo');
+    const oldScope = 'github.com|default|acme/old-repo';
+    const keepScope = 'github.com|default|acme/keep-repo';
+    const purged = db.deleteRepoData(oldScope);
     assert.equal(purged.deletedItems, 1);
     assert.equal(purged.deletedEvents, 1);
     assert.equal(purged.deletedLogs, 1);
     assert.equal(purged.deletedOccupancies, 1);
 
-    assert.equal(db.listRepoItems({ repo: 'acme/old-repo' }).length, 0);
-    assert.equal(db.listRepoEvents('acme/old-repo', 1).length, 0);
-    assert.equal(db.listDispatchLogs({ repo: 'acme/old-repo' }).length, 0);
-    assert.equal(db.listActiveOccupancy({ repo: 'acme/old-repo' }).length, 0);
-    assert.equal(db.getLabelEpoch('sub:acme/old-repo:coder', 'acme/old-repo', 1, 'stage_rule').epoch, 0);
-    assert.equal(db.hasLiveActivePaneOwner('acme/old-repo', now), false);
+    assert.equal(db.listRepoItems({ scopeKey: oldScope }).length, 0);
+    assert.equal(db.listRepoEvents(oldScope, 1).length, 0);
+    assert.equal(db.listDispatchLogs({ scopeKey: oldScope }).length, 0);
+    assert.equal(db.listActiveOccupancy({ scopeKey: oldScope }).length, 0);
+    assert.equal(db.getLabelEpoch('sub:acme/old-repo:coder', oldScope, 1, 'stage_rule').epoch, 0);
+    assert.equal(db.hasLiveActivePaneOwner(oldScope, now), false);
 
     // Other repo remains completely intact
-    assert.equal(db.listRepoItems({ repo: 'acme/keep-repo' }).length, 1);
-    assert.equal(db.listRepoEvents('acme/keep-repo', 1).length, 1);
-    assert.equal(db.listDispatchLogs({ repo: 'acme/keep-repo' }).length, 1);
-    assert.equal(db.listActiveOccupancy({ repo: 'acme/keep-repo' }).length, 1);
-    assert.equal(db.hasLiveActivePaneOwner('acme/keep-repo', now), true);
+    assert.equal(db.listRepoItems({ scopeKey: keepScope }).length, 1);
+    assert.equal(db.listRepoEvents(keepScope, 1).length, 1);
+    assert.equal(db.listDispatchLogs({ scopeKey: keepScope }).length, 1);
+    assert.equal(db.listActiveOccupancy({ scopeKey: keepScope }).length, 1);
+    assert.equal(db.hasLiveActivePaneOwner(keepScope, now), true);
 
     // removeRepo supports both owner/name and repo:owner/name id
     const cfg = normalizeConfig({
@@ -223,7 +228,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
   ]) {
     assert.ok(key in dbMod, `src/shared/db.mjs must export ${key}`);
   }
-  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 7);
+  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 8);
   assert.equal(dbMod.PANE_OWNER_TTL_MS, 90_000);
   assert.equal(dbMod.PANE_CLAIM_TTL_MS, 60_000);
 
@@ -232,6 +237,9 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
   const expectedFiles = [
     'schema.mjs',
     'migrations.mjs',
+    'migration-v8.mjs',
+    'migration-v8-context.mjs',
+    'migration-v8-kv.mjs',
     'coordination.mjs',
     'layer1-repos.mjs',
     'layer2-subscriptions.mjs',

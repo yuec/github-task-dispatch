@@ -1,19 +1,22 @@
-import { parseJsonSafe } from './coordination.mjs';
+import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
 
 // ---------- Task <-> Channel Thread Anchors ----------
-export function upsertTaskChannelThread(
-  conn,
-  { repo, number, subscriptionId, provider, channelId, threadId, decisionBaselineAt = undefined },
-  nowMs = Date.now()
-) {
-  const cleanRepo = String(repo || '').trim();
+export function upsertTaskChannelThread(conn, opts = {}, nowMs = Date.now()) {
+  const {
+    number,
+    subscriptionId,
+    provider,
+    channelId,
+    threadId,
+    decisionBaselineAt = undefined,
+  } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
   const cleanProvider = String(provider || '').trim();
   const cleanChannel = String(channelId || '').trim();
   const cleanThread = String(threadId || '').trim();
   if (
-    !cleanRepo ||
+    (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) ||
     !Number.isFinite(num) ||
     num <= 0 ||
     !cleanSub ||
@@ -22,9 +25,10 @@ export function upsertTaskChannelThread(
     !cleanThread
   ) {
     throw new Error(
-      'upsertTaskChannelThread requires repo, positive number, subscriptionId, provider, channelId, and threadId'
+      'upsertTaskChannelThread requires scopeKey, positive number, subscriptionId, provider, channelId, and threadId'
     );
   }
+  const scope = requireScopeParts(opts, 'upsertTaskChannelThread');
 
   const ts = Number(nowMs) || Date.now();
   const hasExplicitBaseline = decisionBaselineAt !== undefined && decisionBaselineAt !== null;
@@ -33,10 +37,13 @@ export function upsertTaskChannelThread(
   conn
     .prepare(
       `INSERT INTO task_channel_threads (
-         repo, number, subscription_id, provider, channel_id, thread_id,
+         scope_key, git_host, account_id, repo, number, subscription_id, provider, channel_id, thread_id,
          progress_message_id, progress_state_hash, decision_baseline_at, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
-       ON CONFLICT(repo, number, subscription_id) DO UPDATE SET
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?)
+       ON CONFLICT(scope_key, number, subscription_id) DO UPDATE SET
+         git_host = excluded.git_host,
+         account_id = excluded.account_id,
+         repo = excluded.repo,
          provider = excluded.provider,
          channel_id = excluded.channel_id,
          thread_id = excluded.thread_id,
@@ -68,7 +75,10 @@ export function upsertTaskChannelThread(
          updated_at = excluded.updated_at`
     )
     .run(
-      cleanRepo,
+      scope.scopeKey,
+      scope.gitHost,
+      scope.accountId,
+      scope.repo,
       num,
       cleanSub,
       cleanProvider,
@@ -81,25 +91,23 @@ export function upsertTaskChannelThread(
     );
 
   return getTaskChannelThread(conn, {
-    repo: cleanRepo,
+    scopeKey: scope.scopeKey,
     number: num,
     subscriptionId: cleanSub,
   });
 }
 
-export function advanceTaskChannelDecisionBaseline(
-  conn,
-  { repo, number, subscriptionId = '', baselineAt = Date.now() } = {}
-) {
-  const cleanRepo = String(repo || '').trim();
+export function advanceTaskChannelDecisionBaseline(conn, opts = {}) {
+  const { number, subscriptionId = '', baselineAt = Date.now() } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
   const nextBaseline = Number(baselineAt) || 0;
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || nextBaseline <= 0) {
+  if ((!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0 || nextBaseline <= 0) {
     return 0;
   }
-  const where = ['repo = ?', 'number = ?'];
-  const params = [nextBaseline, nextBaseline, cleanRepo, num];
+  const scope = requireScopeParts(opts, 'advanceTaskChannelDecisionBaseline');
+  const where = ['scope_key = ?', 'number = ?'];
+  const params = [nextBaseline, nextBaseline, scope.scopeKey, num];
   if (cleanSub) {
     where.push('subscription_id = ?');
     params.push(cleanSub);
@@ -117,63 +125,62 @@ export function advanceTaskChannelDecisionBaseline(
   return Number(res?.changes || 0);
 }
 
-export function updateTaskChannelThreadProgress(
-  conn,
-  { repo, number, subscriptionId, progressMessageId = '', progressStateHash = '' } = {},
-  nowMs = Date.now()
-) {
-  const cleanRepo = String(repo || '').trim();
+export function updateTaskChannelThreadProgress(conn, opts = {}, nowMs = Date.now()) {
+  const { number, subscriptionId, progressMessageId = '', progressStateHash = '' } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
+  if ((!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0 || !cleanSub) {
     return null;
   }
+  const scope = requireScopeParts(opts, 'updateTaskChannelThreadProgress');
   const ts = Number(nowMs) || Date.now();
   conn
     .prepare(
       `UPDATE task_channel_threads
        SET progress_message_id = ?, progress_state_hash = ?, updated_at = ?
-       WHERE repo = ? AND number = ? AND subscription_id = ?`
+       WHERE scope_key = ? AND number = ? AND subscription_id = ?`
     )
     .run(
       String(progressMessageId || '').trim(),
       String(progressStateHash || '').trim(),
       ts,
-      cleanRepo,
+      scope.scopeKey,
       num,
       cleanSub
     );
-  return getTaskChannelThread(conn, { repo: cleanRepo, number: num, subscriptionId: cleanSub });
+  return getTaskChannelThread(conn, { scopeKey: scope.scopeKey, number: num, subscriptionId: cleanSub });
 }
 
-export function clearTaskChannelThreadProgress(conn, { repo, number, subscriptionId } = {}, nowMs = Date.now()) {
+export function clearTaskChannelThreadProgress(conn, opts = {}, nowMs = Date.now()) {
   return updateTaskChannelThreadProgress(
     conn,
-    { repo, number, subscriptionId, progressMessageId: '', progressStateHash: '' },
+    { ...opts, progressMessageId: '', progressStateHash: '' },
     nowMs
   );
 }
 
-export function deleteTaskChannelThread(conn, { repo, number, subscriptionId } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function deleteTaskChannelThread(conn, opts = {}) {
+  const { number, subscriptionId } = opts || {};
   const num = Number(number);
   const cleanSub = String(subscriptionId || '').trim();
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0 || !cleanSub) {
+  if ((!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0 || !cleanSub) {
     return 0;
   }
+  const scope = requireScopeParts(opts, 'deleteTaskChannelThread');
   const res = conn
-    .prepare('DELETE FROM task_channel_threads WHERE repo = ? AND number = ? AND subscription_id = ?')
-    .run(cleanRepo, num, cleanSub);
+    .prepare('DELETE FROM task_channel_threads WHERE scope_key = ? AND number = ? AND subscription_id = ?')
+    .run(scope.scopeKey, num, cleanSub);
   return Number(res?.changes || 0);
 }
 
-export function getTaskChannelThread(conn, { repo, number, subscriptionId = '', provider = '', channelId = '' } = {}) {
-  const cleanRepo = String(repo || '').trim();
+export function getTaskChannelThread(conn, opts = {}) {
+  const { number, subscriptionId = '', provider = '', channelId = '' } = opts || {};
   const num = Number(number);
-  if (!cleanRepo || !Number.isFinite(num) || num <= 0) return null;
+  if ((!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) || !Number.isFinite(num) || num <= 0) return null;
+  const scope = requireScopeParts(opts, 'getTaskChannelThread');
 
-  const where = ['repo = ?', 'number = ?'];
-  const params = [cleanRepo, num];
+  const where = ['scope_key = ?', 'number = ?'];
+  const params = [scope.scopeKey, num];
   const cleanSub = String(subscriptionId || '').trim();
   const cleanProvider = String(provider || '').trim();
   const cleanChannel = String(channelId || '').trim();
@@ -220,18 +227,19 @@ export function getTaskByChannelThread(conn, { subscriptionId, provider = '', ch
   return row || null;
 }
 
-export function listTaskChannelThreads(conn, { subscriptionId = '', repo = '', limit = 100 } = {}) {
+export function listTaskChannelThreads(conn, opts = {}) {
+  const { subscriptionId = '', limit = 100 } = opts || {};
+  const scopeKey = optionalScopeKey(opts, 'listTaskChannelThreads');
   const where = [];
   const params = [];
   const cleanSub = String(subscriptionId || '').trim();
-  const cleanRepo = String(repo || '').trim();
   if (cleanSub) {
     where.push('subscription_id = ?');
     params.push(cleanSub);
   }
-  if (cleanRepo) {
-    where.push('repo = ?');
-    params.push(cleanRepo);
+  if (scopeKey) {
+    where.push('scope_key = ?');
+    params.push(scopeKey);
   }
   const maxLimit = Math.max(1, Math.min(500, Number(limit) || 100));
   params.push(maxLimit);

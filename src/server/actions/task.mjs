@@ -5,6 +5,7 @@ import { getSharedDb } from '../../shared/db.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
 import { postGitHubComment, syncRepo, syncSingleTask } from '../../shared/github-sync.mjs';
 import { performManualTrigger } from '../../shared/operations.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { runTickOnce } from '../../shared/orchestrator.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -14,27 +15,34 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     {
       title: 'UI Read Task',
       description: 'App-only task timeline reader.',
-      inputSchema: { repo: z.string(), number: z.number(), refresh: z.boolean().optional() },
+      inputSchema: { repo: z.string(), scopeKey: z.string().optional(), number: z.number(), refresh: z.boolean().optional() },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       const db = getSharedDb();
       const cfg = loadConfig();
-      const slug = normalizeRepoSlug(args.repo);
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolved?.repo || normalizeRepoSlug(args.repo);
       const num = Number(args.number);
-      const existing = db.getRepoItem(slug, num);
+      const repoCfg = resolved?.repoConfig || null;
+      const resolvedScopeKey = resolved?.scopeKey || '';
+      const existing = db.getRepoItem(resolvedScopeKey, num);
       if (args.refresh || !existing || !existing.events_synced_at) {
-        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
-        await syncSingleTask(db, slug, num, {
+        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
+        await syncSingleTask(db, repoCfg || { scopeKey: resolvedScopeKey, repo: slug }, num, {
           cfg,
           ...(scoped?.id ? { accountId: scoped.id } : {}),
         });
       }
-      db.clearUnreadForItem(slug, num);
-      const rawItem = db.getRepoItem(slug, num);
+      db.clearUnreadForItem(resolvedScopeKey, num);
+      const rawItem = db.getRepoItem(resolvedScopeKey, num);
       const item = rawItem ? attachDependencyStateToTasks(db, [rawItem])[0] : null;
-      const events = db.listRepoEvents(slug, num);
-      const logs = db.listDispatchLogs({ repo: slug, number: num, limit: 30 });
+      const events = db.listRepoEvents(resolvedScopeKey, num);
+      const logs = db.listDispatchLogs({ scopeKey: resolvedScopeKey, number: num, limit: 30 });
       return jsonToolResponse({ item, events, dispatchLogs: logs });
     }
   );
@@ -44,24 +52,25 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     {
       title: 'UI Sync Now',
       description: 'App-only sync trigger.',
-      inputSchema: { repo: z.string().optional() },
+      inputSchema: { repo: z.string().optional(), scopeKey: z.string().optional() },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
       const db = getSharedDb();
       const cfg = loadConfig();
       const rawRepo = String(args?.repo || '').trim();
-      let slug = '';
-      if (rawRepo) {
-        slug = normalizeRepoSlug(rawRepo);
-        if (!slug) {
-          throw new Error(`Invalid repository slug (expected owner/name): ${args.repo}`);
-        }
-      }
-      const res = slug
+      const rawScopeKey = String(args?.scopeKey || '').trim();
+      const resolved = (rawRepo || rawScopeKey)
+        ? resolveConfiguredRepoScope(cfg, {
+            repo: rawRepo,
+            scopeKey: rawScopeKey,
+            allowUnconfigured: true,
+          })
+        : null;
+      const res = resolved
         ? await syncRepo(
             db,
-            cfg.repos.find((r) => r.repo === slug) || { repo: slug },
+            resolved.repoConfig || resolved.scope,
             { forceFull: true, cfg }
           )
         : await runTickOnce(db, cfg);
@@ -80,6 +89,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only manual dispatch / dry-run preview.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         number: z.number(),
         subscriptionId: z.string().optional(),
         slot: z.string().optional(),
@@ -92,6 +102,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       const cfg = loadConfig();
       const res = await performManualTrigger(db, cfg, {
         repo: args.repo,
+        scopeKey: args.scopeKey || '',
         number: args.number,
         subscriptionId: args.subscriptionId || '',
         slot: args.slot || '',
@@ -113,6 +124,7 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only slot release.',
       inputSchema: {
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         number: z.number().optional(),
         subscriptionId: z.string().optional(),
         memberId: z.string().optional(),
@@ -122,14 +134,22 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
     },
     async (args, extra) => {
       const db = getSharedDb();
+      const cfg = loadConfig();
+      const rawRepo = String(args?.repo || '').trim();
+      const scopeKey = rawRepo || args?.scopeKey
+        ? resolveConfiguredRepoScope(cfg, {
+            repo: rawRepo,
+            scopeKey: args?.scopeKey || '',
+            allowUnconfigured: true,
+          })?.scopeKey || ''
+        : '';
       const released = db.releaseOccupancy({
-        repo: args?.repo || '',
+        ...(scopeKey ? { scopeKey } : {}),
         number: args?.number,
         subscriptionId: args?.subscriptionId || '',
         memberId: args?.memberId || '',
         slot: args?.slot || '',
       });
-      const cfg = loadConfig();
       return jsonToolResponse({
         released,
         state: await stateRuntime.buildStateForCall(db, cfg, extra),
@@ -144,28 +164,36 @@ export function registerTaskActions(registerUiAction, { stateRuntime }) {
       description: 'App-only GitHub comment poster.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         number: z.number(),
         body: z.string(),
       },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
-      const slug = normalizeRepoSlug(args.repo);
-      const num = Number(args.number);
       const cfg = loadConfig();
-      const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolved?.repo || normalizeRepoSlug(args.repo);
+      const num = Number(args.number);
+      const repoCfg = resolved?.repoConfig || null;
+      const resolvedScopeKey = resolved?.scopeKey || '';
+      const scoped = resolveScopedGithubAccountStrict(cfg, { repo: repoCfg || slug });
       const ghOpts = { cfg, ...(scoped?.id ? { accountId: scoped.id } : {}) };
       const comment = await postGitHubComment(slug, num, args.body, ghOpts);
       const db = getSharedDb();
       let syncWarning = '';
       try {
-        await syncSingleTask(db, slug, num, ghOpts);
+        await syncSingleTask(db, repoCfg || { scopeKey: resolvedScopeKey, repo: slug }, num, ghOpts);
       } catch (err) {
         syncWarning = String(err?.message || err || 'Sync after comment failed');
       }
-      const rawPostItem = db.getRepoItem(slug, num);
+      const rawPostItem = db.getRepoItem(resolvedScopeKey, num);
       const item = rawPostItem ? attachDependencyStateToTasks(db, [rawPostItem])[0] : null;
-      const postEvents = db.listRepoEvents(slug, num);
+      const postEvents = db.listRepoEvents(resolvedScopeKey, num);
       const latestCfg = loadConfig();
       return jsonToolResponse({
         posted: true,

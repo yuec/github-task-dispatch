@@ -890,7 +890,7 @@ test('P1-21b & P2-12: sendControlChannelMessage pending anchor resolution and th
     });
     assert.equal(sentWithThread.pending, true);
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 12, subscriptionId: sub.id })?.thread_id,
+      env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 12, subscriptionId: sub.id })?.thread_id,
       'T_EXIST_1'
     );
 
@@ -920,7 +920,7 @@ test('P1-21b & P2-12: sendControlChannelMessage pending anchor resolution and th
       },
     });
     assert.equal(sentNoThread.pending, true);
-    assert.equal(env.db.getTaskChannelThread({ repo: 'acme/app', number: 13, subscriptionId: sub.id }), null);
+    assert.equal(env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 13, subscriptionId: sub.id }), null);
     assert.equal(env.db.getKv('pending_thread_anchors', []).length, 1);
 
     await readControlChannelHistory(env.db, cfg, {
@@ -946,7 +946,7 @@ test('P1-21b & P2-12: sendControlChannelMessage pending anchor resolution and th
       },
     });
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 13, subscriptionId: sub.id })?.thread_id,
+      env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 13, subscriptionId: sub.id })?.thread_id,
       '1700000555.000100'
     );
     assert.equal(env.db.getKv('pending_thread_anchors', null), null);
@@ -976,7 +976,7 @@ test('P1-21b & P2-12: sendControlChannelMessage pending anchor resolution and th
     assert.equal(postedBodies[1].thread_ts, undefined);
     assert.equal(recovered.messageId, '1700000666.000100');
     assert.equal(
-      env.db.getTaskChannelThread({ repo: 'acme/app', number: 13, subscriptionId: sub.id })?.thread_id,
+      env.db.getTaskChannelThread({ scopeKey: 'github.com|default|acme/app', number: 13, subscriptionId: sub.id })?.thread_id,
       '1700000666.000100'
     );
   } finally {

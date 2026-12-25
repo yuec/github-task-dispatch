@@ -191,14 +191,16 @@ export function classifyDependencyApiFailure(err, status = 0) {
   };
 }
 
-export function updateRepoDependencyWarning(db, repo, warning, nowMs = Date.now()) {
-  if (!db || typeof db.getKv !== 'function' || typeof db.setKv !== 'function') return;
+export function updateRepoDependencyWarning(db, scopeKey, warning, nowMs = Date.now()) {
+  if (!db || typeof db.getKv !== 'function' || typeof db.setKv !== 'function' || !scopeKey) return;
+  const key = String(scopeKey?.scopeKey || scopeKey?.scope_key || scopeKey || '').trim();
+  if (!key) return;
   const store = db.getKv('repo_dependency_warnings', {});
   const next = store && typeof store === 'object' ? { ...store } : {};
   if (warning) {
-    next[repo] = { warning, updatedAt: nowMs };
-  } else if (Object.prototype.hasOwnProperty.call(next, repo)) {
-    delete next[repo];
+    next[key] = { warning, updatedAt: nowMs };
+  } else if (Object.prototype.hasOwnProperty.call(next, key)) {
+    delete next[key];
   } else {
     return;
   }

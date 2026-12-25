@@ -211,6 +211,7 @@ test('AC-1 & AC-3 (server): single-repo reading, symlink/traversal rejection, 4-
 
   // SQLite open items: repoA has concurrent Flow-Impact; repoB must NOT leak into repoA
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/alpha',
     repo: 'acme/alpha',
     number: 21,
     kind: 'issue',
@@ -222,6 +223,7 @@ test('AC-1 & AC-3 (server): single-repo reading, symlink/traversal rejection, 4-
     html_url: 'https://github.com/acme/alpha/issues/21',
   });
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/alpha',
     repo: 'acme/alpha',
     number: 22,
     kind: 'pr',
@@ -233,6 +235,7 @@ test('AC-1 & AC-3 (server): single-repo reading, symlink/traversal rejection, 4-
     html_url: 'https://github.com/acme/alpha/pull/22',
   });
   db.upsertRepoItem({
+    scopeKey: 'github.com|default|acme/beta',
     repo: 'acme/beta',
     number: 99,
     kind: 'issue',
@@ -1419,7 +1422,7 @@ test('AC-2 & AC-3 (server): ui_init_business_flow, ui_confirm_business_flow, and
   assert.match(bodyArg, /## Flow-Impact/);
   assert.match(bodyArg, /flow: refund-flow/);
   assert.match(bodyArg, /假如 \/ 当 \/ 那么/);
-  const cachedCreated = db.getRepoItem('acme/alpha', 301);
+  const cachedCreated = db.getRepoItem('github.com|default|acme/alpha', 301);
   assert.ok(cachedCreated && cachedCreated.updated_at_ms > 0, 'upserted draft issue must populate updated_at_ms');
   assert.ok(cachedCreated && cachedCreated.updated_at_iso.length > 0, 'upserted draft issue must populate updated_at_iso');
 

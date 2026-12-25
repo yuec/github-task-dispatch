@@ -1,24 +1,4 @@
-import { getKv, setKv } from './coordination.mjs';
-
-function normalizeRepoKey(raw) {
-  let s = String(raw || '').trim();
-  if (!s) return '';
-  s = s.replace(/^git@github\.com:/i, '');
-  s = s.replace(/^https?:\/\/github\.com\//i, '');
-  s = s.replace(/\.git$/i, '');
-  s = s.replace(/^\/+|\/+$/g, '');
-  const parts = s.split('/').filter(Boolean);
-  if (parts.length < 2) return '';
-  return `${parts[0]}/${parts[1]}`.toLowerCase();
-}
-
-function matchesRepoSlug(candidate, slug, slugLower) {
-  const raw = String(candidate || '').trim();
-  if (!raw) return false;
-  if (raw === slug) return true;
-  if (slugLower && normalizeRepoKey(raw) === slugLower) return true;
-  return false;
-}
+import { getKv, requireScopeParts, setKv } from './coordination.mjs';
 
 const SUB_ID_COLLECT_TABLES = [
   'subscription_items',
@@ -43,15 +23,32 @@ const SUB_DELETE_TABLES = [
   'lease_watchdog_log',
 ];
 
+function cleanObjectKvByScope(conn, key, matcherFn, ts) {
+  const cur = getKv(conn, key, null);
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return;
+  let changed = false;
+  const next = {};
+  for (const [k, v] of Object.entries(cur)) {
+    if (matcherFn(k, v)) {
+      changed = true;
+      continue;
+    }
+    next[k] = v;
+  }
+  if (changed) {
+    setKv(conn, key, next, ts);
+  }
+}
+
 /**
- * Purge all cached Layer 1, Layer 2, channel, and KV records for a removed repository atomically.
+ * Purge all cached Layer 1, Layer 2, channel, and all 10 repo-keyed KV records
+ * for a removed repository scopeKey atomically (outbound-only for issue_dependencies).
  */
-export function deleteRepoData(conn, repo, { subscriptionIds = [], nowMs = Date.now() } = {}) {
-  const slug = String(repo || '').trim();
-  if (!slug) {
+export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs = Date.now() } = {}) {
+  if (!scopeInput) {
     return { deletedItems: 0, deletedEvents: 0, deletedLogs: 0, deletedOccupancies: 0 };
   }
-  const slugLower = normalizeRepoKey(slug);
+  const { scopeKey } = requireScopeParts(scopeInput, 'deleteRepoData');
   const ts = Number(nowMs) || Date.now();
 
   conn.exec('BEGIN IMMEDIATE');
@@ -63,82 +60,92 @@ export function deleteRepoData(conn, repo, { subscriptionIds = [], nowMs = Date.
     );
     for (const table of SUB_ID_COLLECT_TABLES) {
       const rows = conn
-        .prepare(`SELECT DISTINCT subscription_id FROM ${table} WHERE repo = ?`)
-        .all(slug);
+        .prepare(`SELECT DISTINCT subscription_id FROM ${table} WHERE scope_key = ?`)
+        .all(scopeKey);
       for (const row of rows) {
         const sid = String(row?.subscription_id || '').trim();
         if (sid) subIdSet.add(sid);
       }
     }
 
-    conn.prepare('DELETE FROM repos_sync_state WHERE repo = ?').run(slug);
-    const itemsRes = conn.prepare('DELETE FROM repo_items WHERE repo = ?').run(slug);
-    const eventsRes = conn.prepare('DELETE FROM repo_events WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM issue_dependencies WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM github_project_mirrors WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM subscription_items WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM label_epochs WHERE repo = ?').run(slug);
-    const occRes = conn.prepare('DELETE FROM worker_occupancy WHERE repo = ?').run(slug);
-    const logsRes = conn.prepare('DELETE FROM dispatch_log WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM task_channel_threads WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM channel_escalation_log WHERE repo = ?').run(slug);
-    conn.prepare('DELETE FROM lease_watchdog_log WHERE repo = ?').run(slug);
+    conn.prepare('DELETE FROM repos_sync_state WHERE scope_key = ?').run(scopeKey);
+    const itemsRes = conn.prepare('DELETE FROM repo_items WHERE scope_key = ?').run(scopeKey);
+    const eventsRes = conn.prepare('DELETE FROM repo_events WHERE scope_key = ?').run(scopeKey);
+    // Outbound only: preserve inbound rows where other repos depend on this scopeKey.
+    conn.prepare('DELETE FROM issue_dependencies WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM github_project_mirrors WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM subscription_items WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM label_epochs WHERE scope_key = ?').run(scopeKey);
+    const occRes = conn.prepare('DELETE FROM worker_occupancy WHERE scope_key = ?').run(scopeKey);
+    const logsRes = conn.prepare('DELETE FROM dispatch_log WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM task_channel_threads WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM channel_escalation_log WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM lease_watchdog_log WHERE scope_key = ?').run(scopeKey);
 
+    conn.prepare('DELETE FROM channel_cursors WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM channel_inbox WHERE scope_key = ?').run(scopeKey);
     for (const sid of subIdSet) {
       conn.prepare('DELETE FROM channel_cursors WHERE subscription_id = ?').run(sid);
       conn.prepare('DELETE FROM channel_messages WHERE subscription_id = ?').run(sid);
       conn.prepare('DELETE FROM channel_inbox WHERE subscription_id = ?').run(sid);
     }
 
-    const owners = getKv(conn, 'active_pane_owners', null);
-    if (owners && typeof owners === 'object' && !Array.isArray(owners)) {
-      let ownersChanged = false;
-      const cleanedOwners = {};
-      for (const [k, v] of Object.entries(owners)) {
-        if (v && matchesRepoSlug(v.repo, slug, slugLower)) {
-          ownersChanged = true;
-          continue;
-        }
-        cleanedOwners[k] = v;
-      }
-      if (ownersChanged) {
-        setKv(conn, 'active_pane_owners', cleanedOwners, ts);
+    for (const directKey of [
+      'repo_local_paths',
+      'repo_dependency_warnings',
+      'factory_config_sync',
+      'github_identity_mismatches',
+      'github_project_sync_state',
+    ]) {
+      cleanObjectKvByScope(conn, directKey, (k, v) => k === scopeKey || v?.scopeKey === scopeKey, ts);
+    }
+
+    cleanObjectKvByScope(
+      conn,
+      'active_pane_owners',
+      (k, v) => k.startsWith(`${scopeKey}:`) || v?.scopeKey === scopeKey,
+      ts
+    );
+
+    cleanObjectKvByScope(
+      conn,
+      'conversation_repo_bindings',
+      (_k, v) => Boolean(v && typeof v === 'object' && v.scopeKey === scopeKey),
+      ts
+    );
+
+    const pendingAnchors = getKv(conn, 'pending_thread_anchors', null);
+    if (Array.isArray(pendingAnchors)) {
+      const nextAnchors = pendingAnchors.filter(
+        (item) => !(item && typeof item === 'object' && (item.scopeKey === scopeKey || subIdSet.has(String(item.subscriptionId || '').trim())))
+      );
+      if (nextAnchors.length !== pendingAnchors.length) {
+        setKv(conn, 'pending_thread_anchors', nextAnchors, ts);
       }
     }
 
-    const syncStore = getKv(conn, 'factory_config_sync', null);
-    if (syncStore && typeof syncStore === 'object' && !Array.isArray(syncStore)) {
-      let syncChanged = false;
-      const cleanedSync = {};
-      for (const [k, v] of Object.entries(syncStore)) {
-        if (matchesRepoSlug(k, slug, slugLower)) {
-          syncChanged = true;
-          continue;
-        }
-        cleanedSync[k] = v;
-      }
-      if (syncChanged) {
-        setKv(conn, 'factory_config_sync', cleanedSync, ts);
-      }
-    }
+    cleanObjectKvByScope(
+      conn,
+      'dag_alert_dedup',
+      (k, v) =>
+        k === scopeKey ||
+        k.startsWith(`cycle:${scopeKey}:`) ||
+        k.startsWith(`inflight:${scopeKey}#`) ||
+        v?.scopeKey === scopeKey,
+      ts
+    );
 
-    const bindings = getKv(conn, 'conversation_repo_bindings', null);
-    if (bindings && typeof bindings === 'object' && !Array.isArray(bindings)) {
-      let bindingsChanged = false;
-      const cleanedBindings = {};
-      for (const [convId, entry] of Object.entries(bindings)) {
-        if (entry && matchesRepoSlug(entry.repo, slug, slugLower)) {
-          bindingsChanged = true;
-          continue;
-        }
-        if (entry && typeof entry === 'object') {
-          cleanedBindings[convId] = entry;
-        }
-      }
-      if (bindingsChanged) {
-        setKv(conn, 'conversation_repo_bindings', cleanedBindings, ts);
-      }
-    }
+    cleanObjectKvByScope(
+      conn,
+      'pr_misplaced_work_alert_dedup',
+      (k, v) =>
+        k === scopeKey ||
+        k.startsWith(`pr_misplaced_work:${scopeKey}#`) ||
+        k.startsWith(`pr_misplaced_stage:${scopeKey}#`) ||
+        k.startsWith(`pr_misplaced_wake:${scopeKey}#`) ||
+        v?.scopeKey === scopeKey,
+      ts
+    );
 
     conn.exec('COMMIT');
 

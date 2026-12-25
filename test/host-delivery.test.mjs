@@ -164,11 +164,16 @@ test('receipt support is optional and existing dispatch history migrates in plac
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const file = path.join(root, 'db');
   const old = new DispatchDb(file);
-  old.claimDispatchEvent({ eventKey: 'keep', subscriptionId: 'sub', repo: 'acme/app', number: 1 });
+  old.claimDispatchEvent({ eventKey: 'keep', subscriptionId: 'sub', scopeKey: 'github.com|default|acme/app', repo: 'acme/app', number: 1 });
   old.updateDispatchStatus('keep', 'sent', { detail: 'legacy' });
   old.conn.exec('DROP INDEX idx_dispatch_receipts; ALTER TABLE dispatch_log DROP COLUMN delivery_id; ALTER TABLE worker_occupancy DROP COLUMN delivery_id; PRAGMA user_version = 0');
   old.close();
-  const migrated = new DispatchDb(file);
+  const migrated = new DispatchDb(file, {
+    scopeMapping: {
+      repos: { 'acme/app': 'github.com|default|acme/app' },
+      subscriptions: { sub: 'github.com|default|acme/app' },
+    },
+  });
   t.after(() => migrated.close());
   const row = migrated.getDispatchByEventKey('keep');
   assert.equal(row.delivery_id, '');

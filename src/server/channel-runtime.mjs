@@ -141,6 +141,7 @@ export function recordLiveSlackError(db, cfg, { sub = null, channelId = '', err 
   if (isChannelErr) {
     if (targetChannel) {
       db.upsertChannelCursor(sub.id, providerId, targetChannel, {
+        scopeKey: sub.scopeKey || '',
         lastPollAt: nowMs,
         lastError: errMsg,
         nowMs,
@@ -152,6 +153,7 @@ export function recordLiveSlackError(db, cfg, { sub = null, channelId = '', err 
   if (isAccountFatal) {
     if (targetChannel) {
       db.upsertChannelCursor(sub.id, providerId, targetChannel, {
+        scopeKey: sub.scopeKey || '',
         lastPollAt: nowMs,
         lastError: errMsg,
         nowMs,

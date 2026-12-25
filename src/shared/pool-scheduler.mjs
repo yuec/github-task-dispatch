@@ -74,10 +74,11 @@ export function selectDispatchTargets(
         ],
       };
     }
+    const scopeKey = item.scope_key || item.scopeKey || subscription.scopeKey || subscription.scope_key;
     const existingLocal = db
       .listActiveOccupancy({
         subscriptionId: subscription.id,
-        repo: item.repo,
+        scopeKey,
         number: item.number,
         nowMs,
       })
@@ -142,9 +143,10 @@ export function selectDispatchTargets(
         ],
       };
     }
+    const scopeKey = item.scope_key || item.scopeKey || subscription.scopeKey || subscription.scope_key;
     const existingLocal = db.listActiveOccupancy({
       subscriptionId: subscription.id,
-      repo: item.repo,
+      scopeKey,
       number: item.number,
       slot,
       nowMs,
@@ -236,9 +238,10 @@ export function selectDispatchTargets(
   const allMembers = Array.isArray(subscription.poolMembers) ? subscription.poolMembers : [];
   const memberById = new Map(allMembers.map((m) => [m.memberId, m]));
 
+  const scopeKey = item.scope_key || item.scopeKey || subscription.scopeKey || subscription.scope_key;
   const allLocalForItem = db.listActiveOccupancy({
     subscriptionId: subscription.id,
-    repo: item.repo,
+    scopeKey,
     number: item.number,
     nowMs,
   });

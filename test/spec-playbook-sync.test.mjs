@@ -492,6 +492,7 @@ test('help output, boolean flag positions, and module line budgets hold', async 
     const db = new DispatchDb(path.join(env.dataDir, 'dispatch.db'));
     db.upsertRepoItem(
       {
+        scopeKey: 'github.com|ghacct:spec-bot|acme/sync-demo',
         repo: 'acme/sync-demo',
         number: 18,
         kind: 'issue',

@@ -79,6 +79,7 @@ function seedPr(db, repo, number, {
   const stage = labels.find((l) => l.startsWith('stage:')) || '';
   db.upsertRepoItem(
     {
+      scopeKey: `github.com|default|${repo}`,
       repo,
       number,
       kind: 'pr',
@@ -240,7 +241,7 @@ test('orchestrator alerts once on PR wake:worker marker, avoids re-alert when st
       labels: ['stage:work'],
       updatedAtMs: 1000,
     });
-    env.db.upsertRepoEvents(repo, 202, [
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 202, [
       {
         event_uid: 'review-99',
         author_login: 'judge-bot',
@@ -307,7 +308,7 @@ test('orchestrator alerts once on PR wake:worker marker, avoids re-alert when st
       labels: ['stage:work'],
       updatedAtMs: 25_000,
     });
-    env.db.upsertRepoEvents(repo, 203, [
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 203, [
       {
         event_uid: 'review-closed',
         author_login: 'judge-bot',
@@ -341,7 +342,7 @@ test('orchestrator does not false-alert when worker subscription explicitly enab
       labels: ['stage:work'],
       updatedAtMs: 1000,
     });
-    env.db.upsertRepoEvents(repo, 305, [
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 305, [
       {
         event_uid: 'c-305',
         author_login: 'judge-bot',
@@ -396,7 +397,7 @@ test('orchestrator alerts on PR with wake:worker alone (even in simple preset wh
       labels: [],
       updatedAtMs: 1000,
     });
-    env.db.upsertRepoEvents(repo, 88, [
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 88, [
       {
         event_uid: 'c-wake-88',
         author_login: 'reviewer-bot',

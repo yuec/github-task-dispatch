@@ -671,8 +671,9 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
 
   const db = new DispatchDb(env.dbPath);
   db.setKv('github_identity_mismatches', {
-    'acme/app': {
+    'github.com|default|acme/app': {
       '12:pr_author:pr:12:worker-bot:other': {
+        scopeKey: 'github.com|default|acme/app',
         repo: 'acme/app',
         number: 12,
         kind: 'pr',
@@ -688,8 +689,9 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
         blocked: true,
       },
     },
-    'removed/other': {
+    'github.com|default|removed/other': {
       '99:pr_author:pr:99:a:b': {
+        scopeKey: 'github.com|default|removed/other',
         repo: 'removed/other',
         number: 99,
         kind: 'pr',
@@ -797,6 +799,45 @@ test('MCP ui_action GitHub account lifecycle (discover/add/list/verify/remove), 
     assert.equal(badPatText.includes(expiredPat), false, 'Failed PAT error must never leak raw token');
 
     // 6. List accounts & ui_get_state check (mismatch filtered to configuredRepos, zero tokens)
+    const boundRepoScope = addCliJson.state.config.repos.find((r) => r.repo === 'acme/app')?.scopeKey;
+    const mismatchDb = new DispatchDb(env.dbPath);
+    mismatchDb.setKv('github_identity_mismatches', {
+      [boundRepoScope]: {
+        '12:pr_author:pr:12:worker-bot:other': {
+          scopeKey: boundRepoScope,
+          repo: 'acme/app',
+          number: 12,
+          kind: 'pr',
+          actionType: 'pr_author',
+          entityUid: 'pr:12',
+          unit: 'Worker',
+          role: 'worker',
+          subscriptionId: 'sub:acme__app:worker',
+          accountId: 'ghacct:x',
+          expectedLogin: 'worker-bot',
+          actualLogin: 'other',
+          dedupKey: '12:pr_author:pr:12:worker-bot:other',
+          blocked: true,
+        },
+      },
+      'github.com|default|removed/other': {
+        '99:pr_author:pr:99:a:b': {
+          scopeKey: 'github.com|default|removed/other',
+          repo: 'removed/other',
+          number: 99,
+          kind: 'pr',
+          actionType: 'pr_author',
+          entityUid: 'pr:99',
+          accountId: 'ghacct:y',
+          expectedLogin: 'a',
+          actualLogin: 'b',
+          dedupKey: '99:pr_author:pr:99:a:b',
+          blocked: false,
+        },
+      },
+    });
+    mismatchDb.close();
+
     const listRes = await client.rpc(7, 'tools/call', {
       name: 'ui_action',
       arguments: { action: 'ui_list_github_accounts', params: {} },

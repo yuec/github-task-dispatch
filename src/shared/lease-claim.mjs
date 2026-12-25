@@ -12,6 +12,7 @@ import {
   removeIssueAssignees,
 } from './github-sync.mjs';
 import { matchesAssigneeRule, normalizeItemAssignees } from './rule-engine.mjs';
+import { resolveScopeComponents } from './scope-key.mjs';
 
 const INSTANCE_ID_KV_KEY = 'sidecar_instance_id';
 
@@ -71,10 +72,12 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
       refreshedSignals: extractItemSignals(rawIssue || item, events, nowMs),
     };
   }
+  const itemScopeKey = item.scope_key || item.scopeKey || resolveScopeComponents(item)?.scopeKey || '';
+  const scopedTarget = itemScopeKey ? { ...item, scopeKey: itemScopeKey } : item;
   if (Array.isArray(events) && events.length > 0) {
-    db.upsertRepoEvents(item.repo, item.number, events);
+    db.upsertRepoEvents(itemScopeKey ? scopedTarget : item.repo, item.number, events);
   }
-  const allEvents = db.listRepoEvents(item.repo, item.number);
+  const allEvents = db.listRepoEvents(itemScopeKey ? scopedTarget : item.repo, item.number);
   const sourceItem = rawIssue || item;
   const signals = extractItemSignals(sourceItem, allEvents, nowMs);
   const assignees = rawIssue
@@ -85,7 +88,7 @@ async function persistItemReadbackSnapshot(db, item, rawIssue, events, nowMs) {
 
   const saved = db.upsertRepoItem(
     {
-      ...item,
+      ...scopedTarget,
       ...(rawIssue
         ? {
             title: rawIssue.title ?? item.title ?? '',
@@ -140,6 +143,7 @@ async function releaseClaimBestEffort(
     // Best-effort GitHub lease release during backoff
   }
   if (db) {
+    const itemScope = item.scope_key || item.scopeKey ? item : item.repo;
     const releaseEvent = {
       event_uid: commentRes?.id
         ? `comment:${commentRes.id}`
@@ -150,8 +154,8 @@ async function releaseClaimBestEffort(
       created_at_iso: commentRes?.created_at || new Date(nowMs).toISOString(),
       created_at_ms: nowMs,
     };
-    db.upsertRepoEvents(item.repo, item.number, [releaseEvent]);
-    const allEvents = db.listRepoEvents(item.repo, item.number);
+    db.upsertRepoEvents(itemScope, item.number, [releaseEvent]);
+    const allEvents = db.listRepoEvents(itemScope, item.number);
     const signals = extractItemSignals(item, allEvents, nowMs);
     db.upsertRepoItem(
       {
@@ -295,10 +299,17 @@ async function verifyReadbackStep(
     };
   }
 
+  const itemScopeKey =
+    item.scope_key ||
+    item.scopeKey ||
+    subscription?.scopeKey ||
+    resolveScopeComponents(subscription || item)?.scopeKey ||
+    '';
+  const scopedItem = itemScopeKey && !item.scope_key && !item.scopeKey ? { ...item, scopeKey: itemScopeKey } : item;
   const readbackEvents = Array.isArray(snapshot?.events) ? [...snapshot.events] : [];
   const { refreshedItem, refreshedEvents, refreshedSignals } = await persistItemReadbackSnapshot(
     db,
-    item,
+    scopedItem,
     snapshot?.rawIssue || null,
     readbackEvents,
     nowMs
@@ -506,7 +517,7 @@ export async function claimAndVerifyLeaseWithReadback(
   }
 
   const firstReadback = await verifyReadbackStep(db, {
-    item,
+    item: item.scope_key || item.scopeKey || !subscription?.scopeKey ? item : { ...item, scopeKey: subscription.scopeKey },
     subscription,
     slot,
     nonce,
