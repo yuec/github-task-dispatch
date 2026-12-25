@@ -24,6 +24,7 @@ import {
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import {
   assertValidScopeKey,
+  parseGitRemoteUrl,
   resolveSubscriptionScopeKey,
 } from '../../shared/scope-key.mjs';
 import {
@@ -230,10 +231,27 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       const db = getSharedDb();
       const validatedLocalPath = assertValidLocalDirIfProvided(args.localPath);
       const localPathPatch = validatedLocalPath !== undefined ? { localPath: validatedLocalPath } : {};
+      const rawScopeKey = String(args.scopeKey || '').trim();
+      let normalizedScopeKey = '';
+      if (rawScopeKey) {
+        const parsedScope = assertValidScopeKey(rawScopeKey);
+        normalizedScopeKey = parsedScope.scopeKey;
+        const slug = normalizeRepoSlug(args.repo);
+        if (!slug) {
+          throw new Error(`Invalid repository slug: ${args.repo}`);
+        }
+        if (parsedScope.repo !== slug.toLowerCase()) {
+          throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+        }
+        const remoteParsed = parseGitRemoteUrl(args.repo);
+        if (remoteParsed && remoteParsed.gitHost !== parsedScope.gitHost) {
+          throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+        }
+      }
       const { saved, savedRepo } = await withConfigLock(async () => {
         const cfg = loadConfig();
-        const existingByScope = args.scopeKey
-          ? (cfg.repos || []).find((r) => r.scopeKey === args.scopeKey) || null
+        const existingByScope = normalizedScopeKey
+          ? (cfg.repos || []).find((r) => r.scopeKey === normalizedScopeKey) || null
           : null;
         const isRescoping =
           Boolean(existingByScope) &&
@@ -247,6 +265,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
             }
           : {
               ...args,
+              ...(normalizedScopeKey ? { scopeKey: normalizedScopeKey } : {}),
               ...localPathPatch,
             };
         const { config: nextCfg, repo } = upsertRepo(cfg, upsertInput);

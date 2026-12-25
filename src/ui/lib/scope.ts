@@ -235,7 +235,8 @@ export function resolveStateScopeKey(
 ): string {
   const raw = String(scopeKeyOrRepo || '').trim();
   if (!raw) return '';
-  if (parseScopeKeyUi(raw)) return raw;
+  const parsed = parseScopeKeyUi(raw);
+  if (parsed) return parsed.scopeKey;
   const matches = (state?.config?.repos || []).filter(
     (r) => String(r?.repo || '').trim().toLowerCase() === raw.toLowerCase()
   );

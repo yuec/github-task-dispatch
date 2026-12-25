@@ -537,7 +537,7 @@ export async function handleRequestBusinessFlowDraft(
         existingIssue: {
           number: Number(dup.number),
           title: String(dup.title || `#${dup.number}`),
-          htmlUrl: String(dup.html_url || '').trim() || `https://github.com/${repoSlug}/issues/${dup.number}`,
+          htmlUrl: String(dup.html_url || '').trim() || `https://${draftScope.gitHost}/${repoSlug}/issues/${dup.number}`,
         },
       }
     );
@@ -565,7 +565,7 @@ export async function handleRequestBusinessFlowDraft(
       throw new Error('GitHub API 未返回有效的 Issue 编号');
     }
 
-    const issueHtmlUrl = String(createdIssue?.html_url || '').trim() || `https://github.com/${repoSlug}/issues/${issueNumber}`;
+    const issueHtmlUrl = String(createdIssue?.html_url || '').trim() || `https://${draftScope.gitHost}/${repoSlug}/issues/${issueNumber}`;
     const issueTitle = String(createdIssue?.title || spec.title);
     const nowMs = Date.now();
     const updatedIso = String(createdIssue?.updated_at || new Date(nowMs).toISOString());

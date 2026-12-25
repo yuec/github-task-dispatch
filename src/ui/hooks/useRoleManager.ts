@@ -135,7 +135,7 @@ export function useRoleManager({
           ? res.labelSyncResult.created
           : [];
         if (createdLabels.length > 0) {
-          const labelCacheKey = resolveEntryScopeKey(sub) || sub.repo;
+          const labelCacheKey = resolveEntryScopeKey(sub) || activeScopeKey || sub.repo;
           setRepoLabelsMap((prev) => {
             const existing = prev[labelCacheKey] || [];
             const seen = new Set(existing.map((l) => l.name.toLowerCase()));

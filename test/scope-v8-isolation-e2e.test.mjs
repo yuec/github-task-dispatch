@@ -21,6 +21,7 @@ import { opApplyPreset, opInitFactory } from '../src/shared/operations/factory.m
 import { opReleaseSlot } from '../src/shared/operations/tasks.mjs';
 import { setConversationRepoBinding } from '../src/shared/operations/session.mjs';
 import { importFactoryConfig } from '../src/shared/workspace.mjs';
+import { buildDefaultFactoryConfigJson } from '../src/shared/factory-init.mjs';
 import { collectRepoOpenFlowImpacts } from '../src/server/actions/business-flows-view.mjs';
 import { handleGetBusinessFlows } from '../src/server/actions/business-flows.mjs';
 import { registerChannelAccountActions } from '../src/server/actions/channel-accounts.mjs';
@@ -1265,6 +1266,26 @@ test('AC-1/AC-2 regression: ui_save_repo atomic re-scoping migrates subscription
         /target scope already has database records/i
       );
       assert.equal(loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/solo').scopeKey, newScope);
+
+      // Fail-closed when repo conflicts with scopeKey on isRescoping path or scopeKey is malformed
+      await assert.rejects(
+        () => handlers.get('ui_save_repo')({
+          repo: 'acme/other',
+          scopeKey: newScope,
+          githubAccountId: 'acct_b',
+        }, {}),
+        /conflicts with scopeKey/i
+      );
+      await assert.rejects(
+        () => handlers.get('ui_save_repo')({
+          repo: 'acme/solo',
+          scopeKey: 'bad-scope',
+          githubAccountId: 'acct_b',
+        }, {}),
+        /Invalid scopeKey/i
+      );
+      assert.equal(loadConfig(cfgPath).repos.find((r) => r.repo === 'acme/solo').scopeKey, newScope);
+      assert.equal(Object.prototype.hasOwnProperty.call(buildDefaultFactoryConfigJson('acme/solo'), 'rules'), false);
     } finally {
       closeSharedDb();
       db.close();

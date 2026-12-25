@@ -79,10 +79,6 @@ export function buildDefaultFactoryConfigJson(repo, { authLogin = '' } = {}) {
       ttlMinutes: 45,
       maxRetries: 2,
     },
-    rules: {
-      autoOpenIssuesWithNoStage: false,
-      allowSelfWakeMarkers: true,
-    },
     strictPriorityBarrier: false,
   };
 }
@@ -245,7 +241,7 @@ export function renderJudgePlaybook(repo) {
 
 ## 状态机单一实体契约
 
-- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\` 或贴 \`wake:worker\`**。
+- **唯一载体规则**：任务生命周期标签（\`stage:*\` / \`rc:*\`）与 \`<!-- wake:worker:... -->\` / \`<!-- wake:planner:... -->\` 等上游返工标记，**一律以关联 Issue 为唯一真相源**（先从 PR 正文 \`Closes/Fixes/Resolves #N\` 或标题 \`(#N)\` 定位关联 Issue）；PR 仅承载评审正文、CI 检查与合并状态，**严禁仅在 PR 上打回 \`stage:work\`，也禁止在 PR 正文/评审/评论中粘贴或用反引号引用任何 \`wake:*\` 注释字面量（统一使用「返工标记」文字说明）**。
 
 ## 核验清单
 
@@ -264,7 +260,7 @@ export function renderJudgePlaybook(repo) {
 3. 输出结构化评审意见与 **\`rc:*\` 上游分流**：
    - **全部通过**：签批意见并将关联 Issue 推进到 \`stage:merge-queue\`（高风险或 UI 变更可先交 \`stage:human-gate\`）。
    - **存在缺陷（精准归因并上游分流）**：明确列出阻断项，将主因 \`rc:*\` 标签、目标 \`stage:*\` 标签与唤醒注释打在**关联 Issue** 上（并同步清理 PR 上误贴的 \`stage:*\`）：
-     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒，严禁仅在 PR 上贴 \`stage:work\`）
+     - \`rc:code\` / \`rc:ui\` / \`rc:ci-ops\` -> 在关联 Issue 上打回 \`stage:work\`（在关联 Issue 评论附上 \`<!-- wake:worker:rework from=Judge -->\` 方便精确唤醒；PR 评审正文严禁粘贴或反引号引用 \`wake:*\` 注释字面量，统一以「返工标记」说明）
      - \`rc:spec\` -> 在关联 Issue 上打回 \`stage:spec\`（交由 Control 澄清需求口径，不直接打回 Worker）
      - \`rc:split\` -> 在关联 Issue 上打回 \`stage:plan\`（交由 Planner 重拆切片与热区边界，不让 Worker 空转）
 4. **\`maxRework\` 熔断提示**：系统对 \`worker\` / \`judge\` / \`sensor\` 默认启用 \`maxRework = 3\`（允许 \`e1\` 初派 + 最多 \`3\` 轮返工 \`e2/e3/e4\`；第 \`e5\` 次重入将触发 \`rework_limit_exceeded\` 硬熔断并自动标记 \`stage:blocked\`）。打回时务必一次性列清全部阻断项并分流至正确上游，避免无效乒乓返工。

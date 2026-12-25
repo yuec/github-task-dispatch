@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
+import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
 import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
+
+export { stripMarkdownCodeRegions };
 
 export const LEASE_RE = /<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/g;
 export const WAKE_RE =
@@ -250,8 +253,9 @@ export function normalizeLabels(rawLabels = []) {
 export function parseLeaseRecords(events = []) {
   const records = [];
   for (const ev of events) {
-    const body = typeof ev === 'string' ? ev : ev?.body || '';
-    if (!body) continue;
+    const rawBody = typeof ev === 'string' ? ev : ev?.body || '';
+    if (!rawBody) continue;
+    const body = stripMarkdownCodeRegions(rawBody);
     for (const match of body.matchAll(LEASE_RE)) {
       try {
         const obj = JSON.parse(match[1]);
@@ -389,7 +393,7 @@ export function getExpiredLeases(events = [], nowMs = Date.now()) {
 
 export function parseWakeMarkers(text = '') {
   const markers = [];
-  const raw = String(text || '');
+  const raw = stripMarkdownCodeRegions(text);
   if (!raw) return markers;
   for (const m of raw.matchAll(WAKE_RE)) {
     markers.push({
@@ -403,7 +407,7 @@ export function parseWakeMarkers(text = '') {
 }
 
 export function hasHumanOverride(text = '') {
-  return HUMAN_OVERRIDE_RE.test(String(text || ''));
+  return HUMAN_OVERRIDE_RE.test(stripMarkdownCodeRegions(text));
 }
 
 export function extractHumanOverrides(events = []) {
