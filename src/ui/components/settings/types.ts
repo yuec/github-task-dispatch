@@ -5,6 +5,8 @@ import type {
   ChannelCursorInfo,
   ChannelProviderMeta,
   ChannelRuntimeStatus,
+  ClusterDiagnosticItem,
+  ControlConnectionState,
   DispatcherConfig,
   EphemeralSessionCleanupMode,
   GithubAccountAuthEntry,
@@ -20,7 +22,7 @@ import type {
 } from '@/types';
 import type { SlackDialogFocus } from '@/components/slack/types';
 
-export type SettingsTabId = 'repo' | 'accounts' | 'session';
+export type SettingsTabId = 'repo' | 'accounts' | 'session' | 'connection';
 
 export interface OpenSettingsOptions {
   tab?: SettingsTabId;
@@ -57,6 +59,15 @@ export interface SettingsDialogProps {
   ephemeralSessionCleanup?: EphemeralSessionCleanupMode;
   globalConfig?: Partial<DispatcherConfig>;
   hostInfo?: HostAdapterInfo;
+  controlMode?: string;
+  connectionState?: ControlConnectionState | string;
+  readonlySnapshot?: boolean;
+  lastSyncedAt?: number;
+  offlineReason?: string;
+  centerNodeId?: string;
+  controlEpoch?: number;
+  networkDiagnostics?: ClusterDiagnosticItem[];
+  readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onStateUpdated: (next: AppState) => void;
   onClose: () => void;

@@ -278,8 +278,28 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         !allowClearConversationId &&
         Boolean(prevSnapshot?.currentConversationId);
 
+      const isOfflineSnapshot =
+        next.connectionState === 'control_offline' || Boolean(next.readonlySnapshot);
+      const keepPrevCachedSnapshot =
+        isOfflineSnapshot &&
+        Boolean(prevSnapshot?.config?.repos?.length) &&
+        !(next.config?.repos?.length) &&
+        !next.lastSyncedAt;
+
       const mergedNext: AppState = {
         ...next,
+        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true } : {}),
+        ...(keepPrevCachedSnapshot
+          ? {
+              config: prevSnapshot!.config,
+              tasks: prevSnapshot!.tasks,
+              occupancies: prevSnapshot!.occupancies,
+              dispatchLogs: prevSnapshot!.dispatchLogs,
+              agentStates: prevSnapshot!.agentStates,
+              syncSummary: prevSnapshot!.syncSummary,
+              lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
+            }
+          : {}),
         currentConversationId: resolvedConvId,
         workspaceContext:
           shouldPreservePrevContext && !next.workspaceContext
@@ -301,6 +321,9 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
       stateRef.current = mergedNext;
       setState(mergedNext);
+      if (isOfflineSnapshot) {
+        setErrorMsg('');
+      }
 
       const resolvedScopeKey = resolveActiveScopeKey(
         mergedNext,
@@ -420,7 +443,20 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
         throw new Error('未获取到有效插件状态');
       }
     } catch (err: any) {
-      setErrorMsg(err?.message || '连接 MCP App Host 失败');
+      const prev = stateRef.current;
+      if (prev) {
+        const offlineFallback: AppState = {
+          ...prev,
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
+        };
+        stateRef.current = offlineFallback;
+        setState(offlineFallback);
+        setErrorMsg('');
+      } else {
+        setErrorMsg(err?.message || '连接 MCP App Host 失败');
+      }
     }
   }, [applyHostTheme]);
 
@@ -464,11 +500,27 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
   }, [applyHostTheme, connectAndLoadInitialState]);
 
   const refreshState = React.useCallback(async () => {
-    const res = await callUiTool('ui_get_state');
-    if (res?.config) {
-      applyNextState(res as AppState);
+    try {
+      const res = await callUiTool('ui_get_state');
+      if (res?.config) {
+        applyNextState(res as AppState);
+      }
+      return res;
+    } catch (err: any) {
+      const prev = stateRef.current;
+      if (prev) {
+        const offlineFallback: AppState = {
+          ...prev,
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
+        };
+        stateRef.current = offlineFallback;
+        setState(offlineFallback);
+        return offlineFallback;
+      }
+      throw err;
     }
-    return res;
   }, [callUiTool, applyNextState]);
 
   const repos = state?.config.repos || [];

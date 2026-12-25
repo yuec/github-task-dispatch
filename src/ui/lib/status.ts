@@ -12,6 +12,7 @@ import type {
   DispatchLogItem,
   GithubAccountAuthEntry,
   GithubAccountConfig,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
   PipelineStepState,
@@ -67,19 +68,39 @@ export function getDispatchStatusMeta(status: string): { label: string; variant:
 }
 
 export interface RoleReadiness {
-  state: 'ready' | 'needs_bind' | 'binding' | 'disabled' | 'other';
+  state: 'ready' | 'needs_bind' | 'binding' | 'disabled' | 'offline' | 'other';
   label: string;
   variant: BadgeVariant;
   ready: number;
   total: number;
 }
 
+export function isTargetHostOffline(
+  sub: Pick<SubscriptionConfig, 'nodeId' | 'hostId'>,
+  hostRuntimes?: HostRuntimeItem[]
+): boolean {
+  const cleanNode = String(sub?.nodeId || '').trim();
+  const cleanHost = String(sub?.hostId || '').trim();
+  if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) return false;
+  const matched = hostRuntimes.filter(
+    (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
+  );
+  if (matched.length > 0) {
+    return !matched.some((r) => (r.online !== undefined ? Boolean(r.online) : r.status === 'online'));
+  }
+  return Boolean(cleanNode);
+}
+
 export function getRoleReadiness(
   sub: SubscriptionConfig,
-  bindingWait: BindingWaitState | null
+  bindingWait: BindingWaitState | null,
+  hostRuntimes?: HostRuntimeItem[]
 ): RoleReadiness {
   if (!sub.enabled) {
     return { state: 'disabled', label: '已停用', variant: 'secondary', ready: 0, total: 0 };
+  }
+  if (isTargetHostOffline(sub, hostRuntimes)) {
+    return { state: 'offline', label: '目标离线', variant: 'warning', ready: 0, total: 1 };
   }
 
   if (sub.routeMode === 'per-role') {

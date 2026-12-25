@@ -944,3 +944,34 @@ test('360px narrow-screen responsive guards exist in HostTargetSelect, ControlSt
   assert.match(formSrc, /flex-wrap/);
   assert.match(formSrc, /min-w-0/);
 });
+
+test('ControlConnectionTab runtime validation rejects http:// and invalid expectedPubKeyFp and accepts valid https:// + 64-hex', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { validateControlConnectionDraft } from '@/components/settings/ControlConnectionTab';`
+  );
+  const badUrl = ui.validateControlConnectionDraft({
+    discoveryMode: 'manual',
+    manualUrl: 'http://192.168.1.10:49889',
+    expectedPubKeyFp: '',
+  });
+  assert.equal(badUrl.ok, false);
+  assert.equal(badUrl.field, 'manualUrl');
+
+  const badFp = ui.validateControlConnectionDraft({
+    discoveryMode: 'manual',
+    manualUrl: 'https://192.168.1.10:49889',
+    expectedPubKeyFp: 'not-a-hex-fp',
+  });
+  assert.equal(badFp.ok, false);
+  assert.equal(badFp.field, 'expectedPubKeyFp');
+
+  const valid = ui.validateControlConnectionDraft({
+    discoveryMode: 'manual',
+    manualUrl: 'https://192.168.1.10:49889/',
+    expectedPubKeyFp: 'a'.repeat(64),
+  });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.parsed.manualUrl, 'https://192.168.1.10:49889');
+  assert.equal(valid.parsed.expectedPubKeyFp, 'a'.repeat(64));
+});

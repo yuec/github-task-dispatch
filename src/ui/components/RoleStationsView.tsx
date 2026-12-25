@@ -13,6 +13,7 @@ import type {
   AgentRoleState,
   GithubAccountAuthEntry,
   GithubAccountConfig,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   PoolMemberRuntimeState,
   RepoConfig,
@@ -25,6 +26,7 @@ import {
   buildTaskGithubUrl,
   filterMismatchesForRole,
   filterMismatchesForTask,
+  isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
@@ -66,6 +68,7 @@ export interface RoleStationsViewProps {
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   agentStates: AgentRoleState[];
   channelAccountAvatars?: Record<string, string>;
+  hostRuntimes?: HostRuntimeItem[];
   hasActiveFilter?: boolean;
   matchesFilter?: (candidate: {
     number: number;
@@ -451,6 +454,7 @@ export function RoleStationsView({
   identityMismatches = {},
   agentStates,
   channelAccountAvatars = {},
+  hostRuntimes = [],
   hasActiveFilter = false,
   matchesFilter,
   taskSheetOpen = false,
@@ -974,6 +978,14 @@ export function RoleStationsView({
             </span>
           ) : null}
           <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
+          {sub && (sub.nodeId || sub.hostId) && (
+            <Badge
+              variant={isTargetHostOffline(sub, hostRuntimes) ? 'warning' : 'outline'}
+              className="hidden sm:inline-flex px-1.5 py-0 font-mono text-[10px]"
+            >
+              {isTargetHostOffline(sub, hostRuntimes) ? '目标离线' : sub.hostId || sub.nodeId}
+            </Badge>
+          )}
           {canOpenDrawer && (
             <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
           )}

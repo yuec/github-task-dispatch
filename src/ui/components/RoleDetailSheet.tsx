@@ -7,6 +7,7 @@ import type {
   GithubAccountAuthEntry,
   GithubAccountConfig,
   HostAdapterInfo,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
   RepoConfig,
@@ -18,6 +19,7 @@ import {
   buildRoleBindTarget,
   filterMismatchesForRole,
   getRoleReadiness,
+  isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAccount,
@@ -73,6 +75,10 @@ interface RoleDetailSheetProps {
   bindingWait: BindingWaitState | null;
   bindingSlow?: boolean;
   hostInfo?: HostAdapterInfo;
+  controlNodeId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  availableHostAdapters?: HostAdapterInfo[];
+  readonly?: boolean;
   thisWindowConvId?: string;
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
@@ -103,6 +109,10 @@ export function RoleDetailSheet({
   bindingWait,
   bindingSlow = false,
   hostInfo,
+  controlNodeId = '',
+  hostRuntimes = [],
+  availableHostAdapters = [],
+  readonly = false,
   thisWindowConvId = '',
   channelAccounts = [],
   channelAccountAvatars = {},
@@ -121,7 +131,8 @@ export function RoleDetailSheet({
   const [confirmUnbind, setConfirmUnbind] = React.useState<BindWindowTarget | null>(null);
   const [unbinding, setUnbinding] = React.useState(false);
   const isNewRole = Boolean(sub && !sub.id);
-  const readiness = sub ? getRoleReadiness(sub, bindingWait) : null;
+  const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes) : null;
+  const targetOffline = sub ? isTargetHostOffline(sub, hostRuntimes) : false;
   const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
   const roleEffectiveAccount = sub
     ? resolveEffectiveGithubAccount({
@@ -153,6 +164,11 @@ export function RoleDetailSheet({
                 {readiness.label}
               </Badge>
             )}
+            {!isNewRole && (sub?.nodeId || sub?.hostId) && (
+              <Badge variant={targetOffline ? 'warning' : 'outline'} className="shrink-0 font-mono text-[10px]">
+                {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
+              </Badge>
+            )}
             {!isNewRole && roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
               <Badge variant="destructive" className="shrink-0">
                 鉴权失效
@@ -181,6 +197,10 @@ export function RoleDetailSheet({
             defaultAuth={defaultAuth}
             identityMismatches={identityMismatches}
             hostInfo={hostInfo}
+            controlNodeId={controlNodeId}
+            hostRuntimes={hostRuntimes}
+            availableHostAdapters={availableHostAdapters}
+            readonly={readonly}
             repoLabels={repoLabels}
             loadingRepoLabels={loadingRepoLabels}
             onRefreshRepoLabels={onRefreshRepoLabels}
@@ -314,6 +334,7 @@ export function RoleDetailSheet({
                                 <Button
                                   size="xs"
                                   variant={needsBind ? 'default' : 'outline'}
+                                  disabled={readonly}
                                   onClick={() =>
                                     onOpenBindDialog({
                                       subscriptionId: sub.id,
@@ -330,7 +351,7 @@ export function RoleDetailSheet({
                                   <Button
                                     size="xs"
                                     variant="ghost"
-                                    disabled={unbinding}
+                                    disabled={readonly || unbinding}
                                     onClick={() =>
                                       setConfirmUnbind(buildMemberBindTarget(sub, m))
                                     }
@@ -393,6 +414,7 @@ export function RoleDetailSheet({
                             <div className="flex items-center gap-1">
                               <Button
                                 size="xs"
+                                disabled={readonly}
                                 variant={
                                   sub.routeMode === 'per-role' && !sub.conversationId
                                     ? 'default'
@@ -416,7 +438,7 @@ export function RoleDetailSheet({
                                 <Button
                                   size="xs"
                                   variant="ghost"
-                                  disabled={unbinding}
+                                  disabled={readonly || unbinding}
                                   onClick={() => setConfirmUnbind(buildRoleBindTarget(sub))}
                                 >
                                   解除
@@ -560,6 +582,10 @@ export function RoleDetailSheet({
                 defaultAuth={defaultAuth}
                 identityMismatches={identityMismatches}
                 hostInfo={hostInfo}
+                controlNodeId={controlNodeId}
+                hostRuntimes={hostRuntimes}
+                availableHostAdapters={availableHostAdapters}
+                readonly={readonly}
                 repoLabels={repoLabels}
                 loadingRepoLabels={loadingRepoLabels}
                 onRefreshRepoLabels={onRefreshRepoLabels}

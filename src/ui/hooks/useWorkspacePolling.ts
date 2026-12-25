@@ -50,6 +50,7 @@ export function useWorkspacePolling({
   const paneClaimRetryAtRef = React.useRef(0);
   const paneFinalizeRef = React.useRef<{
     eventKey: string;
+    deliveryId?: string;
     success: boolean;
     detail: string;
   } | null>(null);
@@ -62,17 +63,24 @@ export function useWorkspacePolling({
     const scopeKey = activeScopeKeyRef?.current || '';
     const conversationId = verifiedConvIdRef.current;
     const app = appRef.current;
+    const transport = currentState?.hostInfo?.capabilities?.dispatchTransport;
+    const isOffline =
+      currentState?.connectionState === 'control_offline' ||
+      Boolean(currentState?.readonlySnapshot);
     if (
       !currentState ||
+      isOffline ||
       !repo ||
       !conversationId ||
-      currentState.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      (transport !== 'pull-only' && transport !== 'cli-session') ||
       !currentState.pendingPaneCount ||
       !app ||
       !canMessageConversation
     ) {
       return;
     }
+
+    const isPullOnly = transport === 'pull-only';
 
     paneClaimInFlightRef.current = true;
     try {
@@ -90,25 +98,28 @@ export function useWorkspacePolling({
       const claimed = await callUiTool('ui_claim_pending_dispatch', {
         repo,
         ...(scopeKey ? { scopeKey } : {}),
+        ...(isPullOnly ? {} : { routeModes: ['active-pane'] }),
       });
       const dispatch = claimed?.dispatches?.[0];
       if (!dispatch?.eventKey || !dispatch.prompt) return;
 
       let success = false;
-      let detail = 'DeepSeek 侧栏已注入当前会话';
+      let detail = '侧栏已注入当前会话';
       try {
         const sendRes = await app.sendMessage({
           role: 'user',
           content: [{ type: 'text', text: String(dispatch.prompt) }],
         });
         success = !sendRes?.isError;
-        if (!success) detail = 'DeepSeek 宿主拒绝了侧栏消息';
+        if (!success) detail = '宿主拒绝了侧栏消息';
       } catch (err: any) {
-        detail = String(err?.message || err || 'DeepSeek 侧栏消息注入失败').trim();
+        detail = String(err?.message || err || '侧栏消息注入失败').trim();
       }
 
+      const deliveryId = dispatch.deliveryId ? String(dispatch.deliveryId) : '';
       const finalize = {
         eventKey: String(dispatch.eventKey),
+        ...(deliveryId ? { deliveryId } : {}),
         success,
         detail,
       };
@@ -129,9 +140,13 @@ export function useWorkspacePolling({
     }
   }, [callUiTool, canMessageConversation]);
 
-  // Keep the pull-only host pane alive independently from the regular board refresh.
+  const isControlOffline =
+    state?.connectionState === 'control_offline' || Boolean(state?.readonlySnapshot);
+  const dispatchTransport = state?.hostInfo?.capabilities?.dispatchTransport;
+
+  // Keep the pull-only host pane (and Thin Client active panes) alive independently from board refresh.
   React.useEffect(() => {
-    if (!state || state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only') return;
+    if (!state || isControlOffline || dispatchTransport !== 'pull-only') return;
     let cancelled = false;
     const beat = async () => {
       if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
@@ -150,14 +165,15 @@ export function useWorkspacePolling({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [state?.hostInfo?.capabilities?.dispatchTransport, callUiTool]);
+  }, [Boolean(state), isControlOffline, dispatchTransport, callUiTool]);
 
-  // Pull one pending dispatch at a time and inject it into the active DeepSeek conversation.
+  // Pull one pending dispatch at a time and inject it into the active conversation.
   React.useEffect(() => {
     if (
       !state ||
+      isControlOffline ||
       !showRepoWorkspace ||
-      state.hostInfo?.capabilities?.dispatchTransport !== 'pull-only' ||
+      (dispatchTransport !== 'pull-only' && dispatchTransport !== 'cli-session') ||
       !thisWindowConvId ||
       !activeRepo
     ) {
@@ -176,7 +192,8 @@ export function useWorkspacePolling({
     };
   }, [
     Boolean(state),
-    state?.hostInfo?.capabilities?.dispatchTransport,
+    isControlOffline,
+    dispatchTransport,
     Boolean(state?.pendingPaneCount),
     showRepoWorkspace,
     activeScopeKey,
@@ -185,9 +202,9 @@ export function useWorkspacePolling({
     claimPendingPaneDispatch,
   ]);
 
-  // Lightweight 4s workspace polling (pauses when page is hidden, refreshes immediately on visible)
+  // Lightweight 4s workspace polling (pauses when page is hidden or control_offline)
   React.useEffect(() => {
-    if (!shouldLivePoll) return;
+    if (!shouldLivePoll || isControlOffline) return;
     let cancelled = false;
 
     const pollOnce = async () => {

@@ -7,6 +7,7 @@ import type {
   ChannelRuntimeStatus,
   GithubAccountAuthEntry,
   GithubAccountConfig,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   RepoConfig,
   SubscriptionConfig,
@@ -17,6 +18,7 @@ import {
   filterMismatchesForRole,
   getControlChannelHealth,
   getRoleReadiness,
+  isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
@@ -64,6 +66,8 @@ interface TeamSheetProps {
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
+  hostRuntimes?: HostRuntimeItem[];
+  readonly?: boolean;
   onBindThisWindow: (to: BindWindowTarget) => Promise<void> | void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
   onOpenRoleDetail: (sub: SubscriptionConfig) => void;
@@ -95,6 +99,8 @@ export function TeamSheet({
   channelRuntimeStatus = {},
   channelAccounts = [],
   channelAccountAvatars = {},
+  hostRuntimes = [],
+  readonly = false,
   onBindThisWindow,
   onOpenBindDialog,
   onOpenRoleDetail,
@@ -142,7 +148,8 @@ export function TeamSheet({
           ) : (
             <ItemGroup>
               {subscriptions.map((sub) => {
-                const readiness = getRoleReadiness(sub, bindingWait);
+                const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes);
+                const targetOffline = isTargetHostOffline(sub, hostRuntimes);
                 const chHealth =
                   sub.role === 'control'
                     ? getControlChannelHealth(
@@ -201,6 +208,14 @@ export function TeamSheet({
                           {readiness.state === 'binding' && <Spinner className="h-2.5 w-2.5" />}
                           <span>{readiness.label}</span>
                         </Badge>
+                        {(sub.nodeId || sub.hostId) && (
+                          <Badge
+                            variant={targetOffline ? 'warning' : 'outline'}
+                            className="shrink-0 font-mono text-[10px]"
+                          >
+                            {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
+                          </Badge>
+                        )}
                         {roleEff.authFailed ? (
                           <Badge variant="destructive" className="shrink-0">
                             鉴权失效
@@ -288,6 +303,7 @@ export function TeamSheet({
                           return (
                             <Button
                               size="xs"
+                              disabled={readonly}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onOpenChange(false);
@@ -322,6 +338,7 @@ export function TeamSheet({
             type="button"
             variant="outline"
             size="sm"
+            disabled={readonly}
             className="w-full"
             onClick={() => {
               onOpenChange(false);

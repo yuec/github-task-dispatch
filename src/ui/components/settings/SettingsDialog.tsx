@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AccountsAndChannelsTab } from './AccountsAndChannelsTab';
+import { ControlConnectionTab } from './ControlConnectionTab';
 import { RepoGeneralTab } from './RepoGeneralTab';
 import { SessionScheduleTab } from './SessionScheduleTab';
 import type { SettingsDialogProps, SettingsTabId } from './types';
@@ -43,6 +44,15 @@ export function SettingsDialog({
   ephemeralSessionCleanup = 'archive',
   globalConfig,
   hostInfo,
+  controlMode = 'control',
+  connectionState = 'online',
+  readonlySnapshot = false,
+  lastSyncedAt = 0,
+  offlineReason = '',
+  centerNodeId = '',
+  controlEpoch = 0,
+  networkDiagnostics = [],
+  readonly = false,
   callUiTool,
   onStateUpdated,
   onClose,
@@ -155,12 +165,16 @@ export function SettingsDialog({
                 全局
               </Badge>
             </TabsTrigger>
+            <TabsTrigger value="connection" className="px-2 text-[11px]">
+              <span>连接与诊断</span>
+            </TabsTrigger>
           </TabsList>
 
           <TabsContent
             value="repo"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <RepoGeneralTab
               open={open}
               repoConfig={repoConfig}
@@ -173,12 +187,14 @@ export function SettingsDialog({
               onDeleteRepo={onDeleteRepo}
               onOpenExternalUrl={onOpenExternalUrl}
             />
+            </fieldset>
           </TabsContent>
 
           <TabsContent
             value="accounts"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <AccountsAndChannelsTab
               open={open}
               repoConfig={repoConfig}
@@ -208,12 +224,14 @@ export function SettingsDialog({
               onOpenExternalUrl={onOpenExternalUrl}
               onChannelSaved={onChannelSaved}
             />
+            </fieldset>
           </TabsContent>
 
           <TabsContent
             value="session"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <SessionScheduleTab
               open={open}
               activeRepo={repoConfig?.repo || ''}
@@ -222,6 +240,28 @@ export function SettingsDialog({
               channelPollIntervalSec={channelPollIntervalSec}
               ephemeralSessionCleanup={ephemeralSessionCleanup}
               hostInfo={hostInfo}
+              callUiTool={callUiTool}
+              onStateUpdated={onStateUpdated}
+            />
+            </fieldset>
+          </TabsContent>
+
+          <TabsContent
+            value="connection"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
+          >
+            <ControlConnectionTab
+              open={open}
+              controlMode={controlMode}
+              connectionState={connectionState}
+              readonlySnapshot={readonlySnapshot}
+              lastSyncedAt={lastSyncedAt}
+              offlineReason={offlineReason}
+              centerNodeId={centerNodeId}
+              controlEpoch={controlEpoch}
+              controlClient={globalConfig?.controlClient}
+              diagnostics={networkDiagnostics}
+              readonly={readonly}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
             />

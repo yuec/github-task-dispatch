@@ -8,6 +8,7 @@ import type {
   DispatchLogItem,
   GithubAccountAuthEntry,
   GithubAccountConfig,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
   RepoConfig,
@@ -57,6 +58,7 @@ interface TasksViewProps {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelAccountAvatars?: Record<string, string>;
+  hostRuntimes?: HostRuntimeItem[];
   agentStates?: AgentRoleState[];
   syncSummary?: RepoSyncSummary;
   scopeKey?: string;
@@ -156,6 +158,7 @@ export function TasksView({
   channelCursors = [],
   channelRuntimeStatus = {},
   channelAccountAvatars = {},
+  hostRuntimes = [],
   agentStates,
   syncSummary,
   scopeKey = '',
@@ -612,6 +615,7 @@ export function TasksView({
             identityMismatches={identityMismatches}
             agentStates={resolvedAgentStates}
             channelAccountAvatars={channelAccountAvatars}
+            hostRuntimes={hostRuntimes}
             hasActiveFilter={hasActiveFilter}
             matchesFilter={matchesFilterCandidate}
             taskSheetOpen={taskSheetOpen}
