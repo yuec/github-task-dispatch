@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { HOST_ID_RE } from './cluster/target-binding.mjs';
+import { MAX_HOST_RUNTIME_TTL_MS } from './db/host-runtimes.mjs';
 import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { getDefaultHostRegistry } from './hosts/index.mjs';
 import { parseScopeKey } from './scope-key.mjs';
@@ -32,10 +33,14 @@ export function parseHeartbeatActivePanes(rawPanes) {
     if (!parsedScope) return { error: { code: 'INVALID_SCOPE_KEY', message: 'Invalid scopeKey in activePanes' } };
     const paneId = typeof item.paneId === 'string' ? item.paneId.trim() : '';
     if (!paneId) return { error: { code: 'INVALID_HEARTBEAT', message: 'paneId is required in activePanes' } };
-    const ttlMs = item.ttlMs !== undefined ? Number(item.ttlMs) : undefined;
-    if (ttlMs !== undefined && (!Number.isFinite(ttlMs) || ttlMs <= 0)) {
+    const rawTtl = item.ttlMs !== undefined ? Number(item.ttlMs) : undefined;
+    if (rawTtl !== undefined && (!Number.isFinite(rawTtl) || rawTtl <= 0)) {
       return { error: { code: 'INVALID_HEARTBEAT', message: 'Invalid ttlMs in activePanes' } };
     }
+    const ttlMs =
+      rawTtl !== undefined
+        ? Math.max(1000, Math.min(MAX_HOST_RUNTIME_TTL_MS, Math.floor(rawTtl)))
+        : undefined;
     panes.push({
       scopeKey: parsedScope.scopeKey,
       paneId,

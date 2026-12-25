@@ -169,13 +169,20 @@ test('POST /v1/clients/heartbeat persists activePanes and rejects >50 entries, i
     displayName: 'AGY',
     capabilities: validCaps,
     runtimeAvailable: true,
-    activePanes: [{ scopeKey: SCOPE_A, paneId: 'pane-1', conversationId: CONV_A, ttlMs: 60_000 }],
+    activePanes: [{ scopeKey: SCOPE_A, paneId: 'pane-1', conversationId: CONV_A, ttlMs: 86_400_000_000 }],
   });
   assert.equal(okRes.status, 200);
   const panes = db.listLiveActivePanes({ scopeKey: SCOPE_A, nodeId: peerA.nodeId, hostId: 'antigravity' });
   assert.equal(panes.length, 1);
   assert.equal(panes[0].pane_id, 'pane-1');
   assert.equal(panes[0].conversation_id, CONV_A);
+  assert.equal(panes[0].ttl_ms, 300_000);
+
+  const badTtlRes = await signedPost(peerA, '/v1/clients/heartbeat', {
+    hostId: 'antigravity', capabilities: validCaps, runtimeAvailable: true,
+    activePanes: [{ scopeKey: SCOPE_A, paneId: 'p-bad', conversationId: CONV_A, ttlMs: 0 }],
+  });
+  assert.equal(badTtlRes.status, 400);
 
   const tooMany = Array.from({ length: 51 }, (_, i) => ({
     scopeKey: SCOPE_A,
@@ -408,6 +415,30 @@ test('POST /v1/dispatches/ack requires matching deliveryId, updates occupancy, r
   assert.equal(failAck.status, 200);
   assert.equal(db.getDispatchByEventKey('evt:ack-fail').status, 'failed');
   assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 22, nowMs: 3500 }).length, 0);
+
+  // Stale ack must NOT overwrite a newer task's worker_occupancy on the same slot.
+  seedPendingDispatch(db, {
+    eventKey: 'evt:ack-old', targetNodeId: peerA.nodeId, targetHostId: 'codex',
+    routeMode: 'per-role', number: 23, preOccupy: true, nowMs: 4000,
+  });
+  const oldClaim = (await signedPost(peerA, '/v1/dispatches/claim', {
+    scopeKey: SCOPE_A, hostId: 'codex', conversationId: CONV_A, routeModes: ['per-role'],
+  })).body.dispatch;
+  db.acquireOccupancy({
+    memberId: 'sub:acme__app:worker', subscriptionId: 'sub:acme__app:worker', scopeKey: SCOPE_A,
+    gitHost: 'github.com', accountId: 'default', repo: 'acme/app', number: 23, slot: 'default',
+    conversationId: CONV_B, deliveryId: 'pane-newer-9999', unit: 'Worker-A',
+    targetNodeId: peerA.nodeId, targetHostId: 'codex', nowMs: 9000,
+  });
+  const staleAck = await signedPost(peerA, '/v1/dispatches/ack', {
+    eventKey: 'evt:ack-old', deliveryId: oldClaim.deliveryId, conversationId: CONV_A,
+    hostId: 'codex', status: 'sent', success: true,
+  });
+  assert.equal(staleAck.status, 200);
+  const newerOccs = db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 23, nowMs: 9500 });
+  assert.equal(newerOccs.length, 1);
+  assert.equal(newerOccs[0].conversation_id, CONV_B);
+  assert.equal(newerOccs[0].delivery_id, 'pane-newer-9999');
 });
 
 test('control-client.mjs completes heartbeat(activePanes) -> claim -> ack(unconfirmed/sent) E2E without touching local DB', async (t) => {
@@ -505,7 +536,7 @@ test('pane.mjs allows cli-session sidebar claim restricted to active-pane and op
   });
 
   const cfg = createDefaultConfig();
-  cfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }];
+  cfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }, { scopeKey: 'github.com|default|acme/other', repo: 'acme/other' }];
   cfg.subscriptions = [{
     id: 'sub:acme__app:worker',
     scopeKey: SCOPE_A,
@@ -615,7 +646,7 @@ test('pane.mjs Thin Client routes heartbeat/claim/complete over control-client H
   });
 
   const cfg = createDefaultConfig();
-  cfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }];
+  cfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }, { scopeKey: 'github.com|default|acme/other', repo: 'acme/other' }];
   cfg.controlClient = {
     manualUrl: server.url,
     expectedPubKeyFp: server.pubKeyFp,
@@ -648,6 +679,10 @@ test('pane.mjs Thin Client routes heartbeat/claim/complete over control-client H
     },
     getControlClient: () => client,
   });
+
+  const hbMismatch = JSON.parse((await handlers.get('ui_heartbeat')({ repo: 'acme/other' }, {})).content[0].text);
+  assert.equal(hbMismatch.ok, false);
+  assert.equal(hbMismatch.reason, 'repo_mismatch');
 
   const hbRes = await handlers.get('ui_heartbeat')({ scopeKey: SCOPE_A, repo: 'acme/app' }, {});
   assert.equal(JSON.parse(hbRes.content[0].text).ok, true);
@@ -691,10 +726,13 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
   });
 
   const sentCalls = [];
+  let nextMode = 'sent';
   const customAdapter = {
     ...antigravityAdapter,
     sendMessage: async (opts) => {
       sentCalls.push(opts);
+      if (nextMode === 'throw') throw new Error('adapter exploded');
+      if (nextMode === 'failed') return { status: 'failed', stderr: '', stdout: '{"status":"failed"}' };
       return { status: 'sent', detail: 'ok' };
     },
   };
@@ -720,6 +758,28 @@ test('control-client.mjs runCliDispatchOnce isolates cli-session modes from acti
   assert.equal(db.getDispatchByEventKey('evt:cli-bg-ok').status, 'sent');
   // active-pane must remain unclaimed for sidebar UI
   assert.equal(db.getDispatchByEventKey('evt:cli-only-ap').status, 'pending_pane');
+
+  seedPendingDispatch(db, {
+    eventKey: 'evt:cli-ret-fail', targetNodeId: peerA.nodeId, targetHostId: 'antigravity',
+    routeMode: 'per-role', number: 63, preOccupy: true,
+  });
+  nextMode = 'failed';
+  const ackRetFail = await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A });
+  assert.equal(ackRetFail?.status, 'failed');
+  assert.equal(db.getDispatchByEventKey('evt:cli-ret-fail').status, 'failed');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 63 }).length, 0);
+
+  seedPendingDispatch(db, {
+    eventKey: 'evt:cli-throw', targetNodeId: peerA.nodeId, targetHostId: 'antigravity',
+    routeMode: 'per-role', number: 64, preOccupy: true,
+  });
+  nextMode = 'throw';
+  await assert.rejects(
+    () => client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A }),
+    /adapter exploded/
+  );
+  assert.equal(db.getDispatchByEventKey('evt:cli-throw').status, 'failed');
+  assert.equal(db.listActiveOccupancy({ scopeKey: SCOPE_A, number: 64 }).length, 0);
 
   const noMore = await client.runCliDispatchOnce({ scopeKey: SCOPE_A, conversationId: CONV_A });
   assert.equal(noMore, null);

@@ -482,12 +482,28 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
         return { status: 409, body: { ok: false, code: 'ACK_REJECTED', error: 'Dispatch claim not found or mismatched deliveryId/nodeId/hostId/conversationId' } };
       }
       if (['sent', 'queued', 'started', 'unconfirmed'].includes(settled.status)) {
+        const createdAt = Number(settled.created_at);
+        const hasValidCreatedAt = Number.isFinite(createdAt) && createdAt > 0;
+        const guardSql = hasValidCreatedAt
+          ? `AND (delivery_id = ? OR (delivery_id = '' AND acquired_at <= ?))`
+          : `AND delivery_id = ?`;
+        const params = [
+          conversationId,
+          deliveryId,
+          settled.subscription_id,
+          settled.scope_key,
+          Number(settled.number),
+          settled.slot || 'default',
+          deliveryId,
+          ...(hasValidCreatedAt ? [createdAt] : []),
+        ];
         conn
           .prepare(
             `UPDATE worker_occupancy SET conversation_id = ?, delivery_id = ?
-             WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND status = 'busy'`
+             WHERE subscription_id = ? AND scope_key = ? AND number = ? AND slot = ? AND status = 'busy'
+               ${guardSql}`
           )
-          .run(conversationId, deliveryId, settled.subscription_id, settled.scope_key, Number(settled.number), settled.slot || 'default');
+          .run(...params);
       }
       events.publish({ type: 'dispatch_acked', data: { eventKey: settled.event_key, scopeKey: settled.scope_key, status: settled.status, nodeId: ctx.senderNodeId, hostId } });
       return { status: 200, body: { ok: true, proto: 1, eventKey: settled.event_key, status: settled.status, detail: settled.detail } };

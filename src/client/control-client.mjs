@@ -460,23 +460,25 @@ export function createControlClient({
     const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId });
     if (!adapter || adapter.capabilities.dispatchTransport !== 'cli-session') return null;
     const claimed = await claimPendingDispatch({
-      scopeKey,
-      hostId: adapter.id,
-      conversationId,
-      paneId,
-      routeModes: ['pool', 'per-role', 'ephemeral'],
+      scopeKey, hostId: adapter.id, conversationId, paneId, routeModes: ['pool', 'per-role', 'ephemeral'],
     });
     const dispatch = claimed?.dispatch || claimed?.dispatches?.[0] || null;
     if (!dispatch) return null;
+    const ack = (status, detail) => ackPendingDispatch({
+      eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, conversationId,
+      hostId: adapter.id, status, success: status !== 'failed', detail,
+    });
     try {
-      const res =
-        dispatch.routeMode === 'ephemeral'
-          ? await adapter.createSession({ prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn })
-          : await adapter.sendMessage({ conversationId, prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn });
-      const nextStatus = res?.status === 'queued' || res?.status === 'started' || res?.status === 'unconfirmed' ? res.status : 'sent';
-      return await ackPendingDispatch({ eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, conversationId, hostId: adapter.id, status: nextStatus, success: nextStatus !== 'failed', detail: res?.detail || '' });
+      const invokeArgs = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn };
+      const res = dispatch.routeMode === 'ephemeral'
+        ? await adapter.createSession(invokeArgs)
+        : await adapter.sendMessage({ conversationId, ...invokeArgs });
+      const nextStatus = ['queued', 'started', 'unconfirmed', 'failed'].includes(res?.status) ? res.status : 'sent';
+      return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
     } catch (err) {
-      await ackPendingDispatch({ eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, conversationId, hostId: adapter.id, status: 'failed', success: false, detail: String(err?.message || err) });
+      await ack('failed', String(err?.message || err)).catch((ackErr) => {
+        if (err && typeof err === 'object') err.ackError = ackErr?.message || String(ackErr);
+      });
       throw err;
     }
   }

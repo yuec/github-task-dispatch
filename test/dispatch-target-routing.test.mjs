@@ -234,6 +234,33 @@ test('config.mjs preserves dynamic nodeId/hostId and bindConversation isolates d
     sameScopeRes.config.subscriptions.find((s) => s.id === 'sub:pool').poolMembers.find((m) => m.memberId === 'm2').conversationId,
     CONV_SHARED
   );
+
+  // Pool member inheriting parent (NODE_A, 'codex') with explicit nodeId: '' must displace peer on (NODE_A, 'codex').
+  const inheritCfg = createDefaultConfig();
+  inheritCfg.repos = [{ scopeKey: SCOPE_A, repo: 'acme/app' }];
+  inheritCfg.subscriptions = [
+    makeSub({
+      id: 'sub:p',
+      unit: 'Pool',
+      routeMode: 'pool',
+      nodeId: NODE_A,
+      hostId: 'codex',
+      conversationId: '',
+      poolMembers: [
+        { memberId: 'm1', unit: 'Coder-1', windowMode: 'bound', nodeId: '', hostId: '', conversationId: '' },
+        { memberId: 'm2', unit: 'Coder-2', windowMode: 'bound', nodeId: NODE_A, hostId: 'codex', conversationId: CONV_SHARED },
+      ],
+    }),
+  ];
+  const inheritRes = bindConversation(inheritCfg, {
+    subscriptionId: 'sub:p',
+    memberId: 'm1',
+    conversationId: CONV_SHARED,
+    nodeId: '',
+  });
+  assert.equal(inheritRes.displaced.length, 1);
+  assert.equal(inheritRes.displaced[0].memberId, 'm2');
+  assert.equal(inheritRes.config.subscriptions[0].poolMembers.find((m) => m.memberId === 'm2').conversationId, '');
 });
 
 test('factory-protocol and opUpsertRole preserve configured nodeId/hostId without wiping', (t) => {

@@ -88,6 +88,15 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       const { thinMode, client } = resolveThinTarget(cfg, getControlClient);
       if (thinMode) {
         const pane = await resolvePaneCallContext(null, cfg, args, extra, stateRuntime);
+        if (pane.repoMismatch) {
+          return jsonToolResponse({
+            ok: false,
+            reason: 'repo_mismatch',
+            repo: pane.repo,
+            conversationId: pane.convId,
+            pendingPaneCount: 0,
+          });
+        }
         if (!client) {
           return jsonToolResponse({
             ok: false,

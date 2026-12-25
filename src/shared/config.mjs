@@ -1052,22 +1052,22 @@ export function bindConversation(
           : `No pool member available in subscription ${sub.id}`
       );
     }
-    const baseScope = resolveTargetScope(sub, member);
-    const hasExplicitTarget = nodeId !== undefined || hostId !== undefined;
-    const targetScope = hasExplicitTarget
-      ? normalizeTargetBinding({ nodeId: nodeId ?? baseScope.nodeId, hostId: hostId ?? baseScope.hostId })
-      : baseScope;
+    const nextBinding = normalizeTargetBinding({
+      nodeId: nodeId !== undefined ? nodeId : member.nodeId,
+      hostId: hostId !== undefined ? hostId : member.hostId,
+    });
+    const effectiveScope = resolveTargetScope(sub, nextBinding);
     const displaced =
       targetMode !== 'ephemeral' && cleanConvId
         ? displaceConflictingBindings(next.subscriptions, {
             targetSubId: sub.id,
             targetMemberId: member.memberId,
             conversationId: cleanConvId,
-            ...targetScope,
+            ...effectiveScope,
           })
         : [];
-    if (nodeId !== undefined) member.nodeId = targetScope.nodeId;
-    if (hostId !== undefined) member.hostId = targetScope.hostId;
+    if (nodeId !== undefined) member.nodeId = nextBinding.nodeId;
+    if (hostId !== undefined) member.hostId = nextBinding.hostId;
     if (targetMode === 'ephemeral') {
       member.windowMode = 'ephemeral';
       member.conversationId = '';
@@ -1081,21 +1081,20 @@ export function bindConversation(
     return { config: next, subscription: sub, member, displaced };
   }
 
-  const baseScope = resolveTargetScope(sub);
-  const hasExplicitTarget = nodeId !== undefined || hostId !== undefined;
-  const targetScope = hasExplicitTarget
-    ? normalizeTargetBinding({ nodeId: nodeId ?? baseScope.nodeId, hostId: hostId ?? baseScope.hostId })
-    : baseScope;
+  const nextBinding = normalizeTargetBinding({
+    nodeId: nodeId !== undefined ? nodeId : sub.nodeId,
+    hostId: hostId !== undefined ? hostId : sub.hostId,
+  });
   const displaced =
     targetMode !== 'ephemeral' && cleanConvId
       ? displaceConflictingBindings(next.subscriptions, {
           targetSubId: sub.id,
           conversationId: cleanConvId,
-          ...targetScope,
+          ...nextBinding,
         })
       : [];
-  if (nodeId !== undefined) sub.nodeId = targetScope.nodeId;
-  if (hostId !== undefined) sub.hostId = targetScope.hostId;
+  if (nodeId !== undefined) sub.nodeId = nextBinding.nodeId;
+  if (hostId !== undefined) sub.hostId = nextBinding.hostId;
   if (targetMode === 'ephemeral') {
     sub.routeMode = 'ephemeral';
     sub.conversationId = '';
