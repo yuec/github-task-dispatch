@@ -1,3 +1,4 @@
+import { matchesRepoScope, resolveEntryScopeKey } from '@/lib/scope';
 import type {
   AgentActiveTask,
   AgentRoleState,
@@ -49,6 +50,7 @@ export interface BossTodoItem {
 
 export interface BuildBossTodosParams {
   repo: string;
+  scopeKey?: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
   agentStates?: AgentRoleState[];
@@ -142,21 +144,39 @@ function isClosedOrDoneTask(task: Partial<TaskItem> | undefined): boolean {
 
 function extractMismatchesForRepo(
   raw: BuildBossTodosParams['identityMismatches'],
-  repo: string
+  repo: string,
+  scopeKey = ''
 ): IdentityMismatchEntry[] {
   if (!raw || typeof raw !== 'object') return [];
-  const maybeRepoBucket = (raw as Record<string, unknown>)[repo];
-  const entries: unknown[] =
+  const rawRecord = raw as Record<string, unknown>;
+  const repoLower = String(repo || '').trim().toLowerCase();
+  const hasScopedForRepo =
+    Boolean(scopeKey) &&
+    Object.keys(rawRecord).some((k) => k.toLowerCase().endsWith(`|${repoLower}`));
+  const maybeRepoBucket =
+    (scopeKey && rawRecord[scopeKey]) || (!hasScopedForRepo && rawRecord[repo]) || undefined;
+  if (hasScopedForRepo && !maybeRepoBucket) return [];
+  const isBucketed = Boolean(
     maybeRepoBucket &&
-    typeof maybeRepoBucket === 'object' &&
-    !('number' in (maybeRepoBucket as Record<string, unknown>))
-      ? Object.values(maybeRepoBucket as Record<string, unknown>)
-      : Object.values(raw);
+      typeof maybeRepoBucket === 'object' &&
+      !('number' in (maybeRepoBucket as Record<string, unknown>))
+  );
+  const entries: unknown[] = isBucketed
+    ? Object.values(maybeRepoBucket as Record<string, unknown>)
+    : Object.values(rawRecord);
+  const cleanScopeLower = String(scopeKey || '').trim().toLowerCase();
   return entries.filter((item): item is IdentityMismatchEntry => {
     if (!item || typeof item !== 'object') return false;
-    const entry = item as IdentityMismatchEntry;
+    const entry = item as IdentityMismatchEntry & { scope_key?: string };
     if (!Number(entry.number)) return false;
-    return !entry.repo || entry.repo === repo;
+    const explicitScope = String(entry.scopeKey || entry.scope_key || '').trim();
+    if (cleanScopeLower) {
+      if (explicitScope) return explicitScope.toLowerCase() === cleanScopeLower;
+      if (isBucketed) return !entry.repo || entry.repo.toLowerCase() === repoLower;
+      const derived = entry.repo ? resolveEntryScopeKey(entry).toLowerCase() : '';
+      return Boolean(derived && derived === cleanScopeLower);
+    }
+    return !entry.repo || entry.repo.toLowerCase() === repoLower;
   });
 }
 
@@ -248,6 +268,7 @@ function addReason(list: string[], reason: string) {
 
 export function buildBossTodos({
   repo,
+  scopeKey = '',
   tasks,
   subscriptions,
   agentStates,
@@ -255,19 +276,19 @@ export function buildBossTodos({
   identityMismatches,
   channelInboxItems = [],
 }: BuildBossTodosParams): BossTodoItem[] {
-  if (!repo) return [];
+  if (!repo && !scopeKey) return [];
 
-  const repoSubs = (subscriptions || []).filter((s) => s && s.repo === repo);
+  const repoSubs = (subscriptions || []).filter((s) => matchesRepoScope(s, scopeKey, repo));
   const subMap = new Map(repoSubs.map((s) => [s.id, s]));
   const subIds = new Set(repoSubs.map((s) => s.id));
 
-  const repoTasks = (tasks || []).filter((t) => t && t.repo === repo);
+  const repoTasks = (tasks || []).filter((t) => matchesRepoScope(t, scopeKey, repo));
   const taskByNumber = new Map<number, TaskItem>();
   for (const t of repoTasks) {
     taskByNumber.set(Number(t.number), t);
   }
 
-  const repoThreads = (taskChannelThreads || []).filter((t) => t && t.repo === repo);
+  const repoThreads = (taskChannelThreads || []).filter((t) => matchesRepoScope(t, scopeKey, repo));
 
   const draftsByNumber = new Map<number, TaskTodoDraft>();
 
@@ -369,7 +390,7 @@ export function buildBossTodos({
   }
 
   // 2. Scan agentStates for stalled active tasks
-  const repoAgents = (agentStates || []).filter((a) => a && a.repo === repo);
+  const repoAgents = (agentStates || []).filter((a) => a && subIds.has(a.subscriptionId) || (a && a.repo === repo && !scopeKey));
   const handleActiveTask = (at: AgentActiveTask, unitHint: string, parentStalled: boolean) => {
     const isStalled = Boolean(at.isStalled || at.liveness === 'stalled' || parentStalled);
     if (!isStalled) return;
@@ -404,8 +425,8 @@ export function buildBossTodos({
     }
   }
 
-  // 3. Scan identityMismatches for activeRepo
-  const mismatches = extractMismatchesForRepo(identityMismatches, repo);
+  // 3. Scan identityMismatches for activeScopeKey / activeRepo
+  const mismatches = extractMismatchesForRepo(identityMismatches, repo, scopeKey);
   for (const m of mismatches) {
     const num = Number(m.number);
     if (!Number.isFinite(num) || num <= 0) continue;

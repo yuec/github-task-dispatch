@@ -4,6 +4,7 @@ import type { AppState } from '@/types';
 
 export interface UseWorkspacePollingParams {
   state: AppState | null;
+  activeScopeKey?: string;
   activeRepo: string;
   showRepoWorkspace: boolean;
   shouldLivePoll: boolean;
@@ -11,6 +12,7 @@ export interface UseWorkspacePollingParams {
   canMessageConversation: boolean;
   appRef: React.MutableRefObject<McpExtApp | null>;
   stateRef: React.MutableRefObject<AppState | null>;
+  activeScopeKeyRef?: React.MutableRefObject<string>;
   activeRepoRef: React.MutableRefObject<string>;
   verifiedConvIdRef: React.MutableRefObject<string>;
   stateEpochRef: React.MutableRefObject<number>;
@@ -26,6 +28,7 @@ export interface UseWorkspacePollingParams {
 
 export function useWorkspacePolling({
   state,
+  activeScopeKey = '',
   activeRepo,
   showRepoWorkspace,
   shouldLivePoll,
@@ -33,6 +36,7 @@ export function useWorkspacePolling({
   canMessageConversation,
   appRef,
   stateRef,
+  activeScopeKeyRef,
   activeRepoRef,
   verifiedConvIdRef,
   stateEpochRef,
@@ -55,6 +59,7 @@ export function useWorkspacePolling({
     if (Date.now() < paneClaimRetryAtRef.current) return;
     const currentState = stateRef.current;
     const repo = activeRepoRef.current;
+    const scopeKey = activeScopeKeyRef?.current || '';
     const conversationId = verifiedConvIdRef.current;
     const app = appRef.current;
     if (
@@ -82,7 +87,10 @@ export function useWorkspacePolling({
         }
       }
 
-      const claimed = await callUiTool('ui_claim_pending_dispatch', { repo });
+      const claimed = await callUiTool('ui_claim_pending_dispatch', {
+        repo,
+        ...(scopeKey ? { scopeKey } : {}),
+      });
       const dispatch = claimed?.dispatches?.[0];
       if (!dispatch?.eventKey || !dispatch.prompt) return;
 
@@ -128,7 +136,10 @@ export function useWorkspacePolling({
     const beat = async () => {
       if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
       try {
-        await callUiTool('ui_heartbeat', { repo: activeRepoRef.current || undefined });
+        await callUiTool('ui_heartbeat', {
+          repo: activeRepoRef.current || undefined,
+          ...(activeScopeKeyRef?.current ? { scopeKey: activeScopeKeyRef.current } : {}),
+        });
       } catch {
         // A transient heartbeat failure must not interrupt the board.
       }
@@ -168,6 +179,7 @@ export function useWorkspacePolling({
     state?.hostInfo?.capabilities?.dispatchTransport,
     Boolean(state?.pendingPaneCount),
     showRepoWorkspace,
+    activeScopeKey,
     activeRepo,
     thisWindowConvId,
     claimPendingPaneDispatch,

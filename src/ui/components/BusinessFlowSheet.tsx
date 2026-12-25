@@ -19,6 +19,7 @@ import type {
   BusinessFlowMutationResponse,
   BusinessFlowsListResponse,
 } from '@/types';
+import { matchesFlowResponseTarget } from '@/lib/scope';
 import { cn, copyTextToClipboard } from '@/lib/utils';
 import {
   BusinessFlowCreatePanel,
@@ -68,6 +69,7 @@ export interface BusinessFlowSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   repo: string;
+  scopeKey?: string;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onOpenTask?: (repo: string, number: number) => void;
 }
@@ -76,6 +78,7 @@ export function BusinessFlowSheet({
   open,
   onOpenChange,
   repo,
+  scopeKey = '',
   callUiTool,
   onOpenTask,
 }: BusinessFlowSheetProps) {
@@ -106,12 +109,14 @@ export function BusinessFlowSheet({
   const listReqRef = React.useRef(0);
   const detailReqRef = React.useRef(0);
   const mutationReqRef = React.useRef(0);
-  const repoRef = React.useRef(repo);
-  const prevRepoRef = React.useRef(repo);
-  repoRef.current = repo;
+  const scopeGuard = scopeKey || repo;
+  const repoRef = React.useRef(scopeGuard);
+  const prevRepoRef = React.useRef(scopeGuard);
+  repoRef.current = scopeGuard;
 
   const loadFlows = React.useCallback(async () => {
     const targetRepo = repo;
+    const targetGuard = scopeKey || targetRepo;
     if (!targetRepo) return;
     const reqId = ++listReqRef.current;
     detailReqRef.current += 1;
@@ -122,9 +127,10 @@ export function BusinessFlowSheet({
     try {
       const res = (await callUiTool('ui_get_business_flows', {
         repo: targetRepo,
+        ...(scopeKey ? { scopeKey } : {}),
       })) as BusinessFlowsListResponse;
-      if (reqId !== listReqRef.current || targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (reqId !== listReqRef.current || targetGuard !== repoRef.current) return;
+      if (!matchesFlowResponseTarget(res, targetGuard)) return;
       setListData(res);
       setDetailMap({});
       setSelectedFlowId((prev) => {
@@ -132,18 +138,19 @@ export function BusinessFlowSheet({
         return res.flows?.[0]?.flow.id || '';
       });
     } catch (err: any) {
-      if (reqId !== listReqRef.current || targetRepo !== repoRef.current) return;
+      if (reqId !== listReqRef.current || targetGuard !== repoRef.current) return;
       setLoadError(err?.message || '读取业务地图失败');
     } finally {
-      if (reqId === listReqRef.current && targetRepo === repoRef.current) setLoading(false);
+      if (reqId === listReqRef.current && targetGuard === repoRef.current) setLoading(false);
     }
-  }, [repo, callUiTool]);
+  }, [repo, scopeKey, callUiTool]);
 
   const loadFlowDetail = React.useCallback(
     async (flowId: string, force = false) => {
       const targetRepo = repo;
+      const targetGuard = scopeKey || targetRepo;
       if (!targetRepo || !flowId) return;
-      const cacheKey = `${targetRepo}::${flowId}`;
+      const cacheKey = `${targetGuard}::${flowId}`;
       if (!force && detailMap[cacheKey]) return;
       const reqId = ++detailReqRef.current;
       setDetailLoading(true);
@@ -151,28 +158,29 @@ export function BusinessFlowSheet({
       try {
         const res = (await callUiTool('ui_get_business_flow_detail', {
           repo: targetRepo,
+          ...(scopeKey ? { scopeKey } : {}),
           flowId,
           limit: 50,
         })) as BusinessFlowDetailResponse;
-        if (reqId !== detailReqRef.current || targetRepo !== repoRef.current) return;
-        if (res?.repo && res.repo !== targetRepo) return;
+        if (reqId !== detailReqRef.current || targetGuard !== repoRef.current) return;
+        if (!matchesFlowResponseTarget(res, targetGuard)) return;
         setDetailMap((prev) => ({ ...prev, [cacheKey]: res }));
       } catch (err: any) {
-        if (reqId !== detailReqRef.current || targetRepo !== repoRef.current) return;
+        if (reqId !== detailReqRef.current || targetGuard !== repoRef.current) return;
         setDetailError(err?.message || '加载变更历史失败');
       } finally {
-        if (reqId === detailReqRef.current && targetRepo === repoRef.current) {
+        if (reqId === detailReqRef.current && targetGuard === repoRef.current) {
           setDetailLoading(false);
         }
       }
     },
-    [repo, callUiTool, detailMap]
+    [repo, scopeKey, callUiTool, detailMap]
   );
 
   React.useEffect(() => {
-    if (prevRepoRef.current === repo) return;
-    prevRepoRef.current = repo;
-    repoRef.current = repo;
+    if (prevRepoRef.current === scopeGuard) return;
+    prevRepoRef.current = scopeGuard;
+    repoRef.current = scopeGuard;
     listReqRef.current += 1;
     detailReqRef.current += 1;
     mutationReqRef.current += 1;
@@ -192,7 +200,7 @@ export function BusinessFlowSheet({
     setActionNotice(null);
     setLoadError('');
     setDetailError('');
-  }, [repo]);
+  }, [scopeGuard]);
 
   React.useEffect(() => {
     if (!open) {
@@ -205,7 +213,7 @@ export function BusinessFlowSheet({
     if (repo) {
       void loadFlows();
     }
-  }, [open, repo, loadFlows]);
+  }, [open, repo, scopeGuard, loadFlows]);
 
   React.useEffect(() => {
     if (open && activeTab === 'history' && selectedFlowId) {
@@ -221,7 +229,7 @@ export function BusinessFlowSheet({
   );
 
   const selectedDetail =
-    selectedFlow && repo ? detailMap[`${repo}::${selectedFlow.flow.id}`] || null : null;
+    selectedFlow && scopeGuard ? detailMap[`${scopeGuard}::${selectedFlow.flow.id}`] || null : null;
   const activeHistory = selectedDetail?.history || null;
 
   const handleCopyMermaid = React.useCallback(
@@ -245,7 +253,7 @@ export function BusinessFlowSheet({
   const handleCreateSuccess = React.useCallback(
     (res: BusinessFlowMutationResponse, mode: 'draft' | 'init', targetRepo = repoRef.current) => {
       if (targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (!matchesFlowResponseTarget(res, targetRepo)) return;
       listReqRef.current += 1;
       setActionError('');
       setActionErrorIssueNumber(0);
@@ -281,7 +289,7 @@ export function BusinessFlowSheet({
   const handleDraftPartialFailure = React.useCallback(
     (res: BusinessFlowMutationResponse, targetRepo = repoRef.current) => {
       if (targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (!matchesFlowResponseTarget(res, targetRepo)) return;
       listReqRef.current += 1;
       if (Array.isArray(res?.flows)) {
         setListData(res);
@@ -315,6 +323,7 @@ export function BusinessFlowSheet({
   const handleConfirmBaseline = React.useCallback(
     async (flowId: string) => {
       const targetRepo = repo;
+      const targetGuard = scopeKey || targetRepo;
       if (!targetRepo || !flowId || confirmingFlowId) return;
       const reqId = ++mutationReqRef.current;
       setConfirmingFlowId(flowId);
@@ -323,10 +332,11 @@ export function BusinessFlowSheet({
       try {
         const res = (await callUiTool('ui_confirm_business_flow', {
           repo: targetRepo,
+          ...(scopeKey ? { scopeKey } : {}),
           flowId,
         })) as BusinessFlowMutationResponse;
-        if (reqId !== mutationReqRef.current || targetRepo !== repoRef.current) return;
-        if (res?.repo && res.repo !== targetRepo) return;
+        if (reqId !== mutationReqRef.current || targetGuard !== repoRef.current) return;
+        if (!matchesFlowResponseTarget(res, targetGuard)) return;
         if (res && res.ok === false) {
           throw new Error(res.error || '确认基线失败');
         }
@@ -341,7 +351,7 @@ export function BusinessFlowSheet({
         });
         toast({ title: `已确认业务线 ${flowId} 基线` });
       } catch (err: any) {
-        if (reqId !== mutationReqRef.current || targetRepo !== repoRef.current) return;
+        if (reqId !== mutationReqRef.current || targetGuard !== repoRef.current) return;
         const msg = err?.message || '确认基线失败';
         setActionError(msg);
         toast({
@@ -350,12 +360,12 @@ export function BusinessFlowSheet({
           description: msg,
         });
       } finally {
-        if (reqId === mutationReqRef.current && targetRepo === repoRef.current) {
+        if (reqId === mutationReqRef.current && targetGuard === repoRef.current) {
           setConfirmingFlowId('');
         }
       }
     },
-    [repo, confirmingFlowId, callUiTool, toast]
+    [repo, scopeKey, confirmingFlowId, callUiTool, toast]
   );
 
   const nodeLabelMap = React.useMemo(() => {
@@ -520,6 +530,7 @@ export function BusinessFlowSheet({
           ) : flows.length === 0 ? (
             <BusinessFlowEmptyState
               repo={repo}
+              scopeKey={scopeKey}
               localPathMissing={Boolean(listData?.localPathMissing)}
               existingFlowIds={existingFlowIds}
               confirmedFlowIds={confirmedFlowIds}
@@ -771,6 +782,7 @@ export function BusinessFlowSheet({
         open={createOpen}
         onOpenChange={setCreateOpen}
         repo={repo}
+        scopeKey={scopeKey}
         localPathMissing={Boolean(listData?.localPathMissing)}
         existingFlowIds={existingFlowIds}
         confirmedFlowIds={confirmedFlowIds}

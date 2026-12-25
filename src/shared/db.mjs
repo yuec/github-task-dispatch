@@ -49,6 +49,7 @@ import {
   listActiveOccupancy,
   listDispatchLogs,
   listEphemeralDispatchSessions,
+  listLabelEpochScopeKeysForRepo,
   listLabelEpochSubscriptions,
   listLabelEpochsForItem,
   listPendingDeliveries,
@@ -132,7 +133,7 @@ import {
   listEscalationPushes,
   updateEscalationPushStatus,
 } from './db/escalations.mjs';
-import { deleteRepoData, deleteSubscriptionData } from './db/purge.mjs';
+import { deleteRepoData, deleteSubscriptionData, rescopeRepoData } from './db/purge.mjs';
 
 export {
   LATEST_SCHEMA_VERSION,
@@ -287,6 +288,10 @@ export class DispatchDb {
     return listLabelEpochSubscriptions(this.conn, scopeKey, number);
   }
 
+  listLabelEpochScopeKeysForRepo(repo, number = null) {
+    return listLabelEpochScopeKeysForRepo(this.conn, repo, number);
+  }
+
   // ---------- Worker Occupancy ----------
   reapExpiredOccupancy(nowMs = Date.now()) {
     return reapExpiredOccupancy(this.conn, nowMs);
@@ -383,6 +388,13 @@ export class DispatchDb {
    */
   deleteRepoData(scopeKey, { subscriptionIds = [], nowMs = Date.now() } = {}) {
     return deleteRepoData(this.conn, scopeKey, { subscriptionIds, nowMs });
+  }
+
+  /**
+   * Atomically migrate all 18-table records, locks, and 10 KV entries from oldScopeKey to newScopeKey.
+   */
+  rescopeRepoData(oldScopeKey, newScopeKey, { nowMs = Date.now() } = {}) {
+    return rescopeRepoData(this.conn, oldScopeKey, newScopeKey, { nowMs });
   }
 
   /**

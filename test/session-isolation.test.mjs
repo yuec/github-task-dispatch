@@ -1253,32 +1253,37 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
         ),
       {}
     );
-    await new Promise((r) => setTimeout(r, 30));
-    connectMounted.settle();
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      connectMounted.settle();
 
-    // Workspace repo row must appear immediately even while ghRepos are still loading
-    const loadingText = connectMounted.textOf();
-    assert.ok(loadingText.includes('接入当前对话仓库'));
-    assert.ok(loadingText.includes('当前对话工作区'));
-    assert.ok(loadingText.includes('acme/unconnected'));
+      // Workspace repo row must appear immediately even while ghRepos are still loading
+      const loadingText = connectMounted.textOf();
+      assert.ok(loadingText.includes('接入当前对话仓库'));
+      assert.ok(loadingText.includes('当前对话工作区'));
+      assert.ok(loadingText.includes('acme/unconnected'));
 
-    await new Promise((r) => setTimeout(r, 40));
-    connectMounted.settle();
+      await new Promise((r) => setTimeout(r, 40));
+      connectMounted.settle();
 
-    const connectText = connectMounted.textOf();
-    assert.ok(connectText.includes('重新识别'));
-    assert.ok(connectText.includes('Unconnected Session'));
+      const connectText = connectMounted.textOf();
+      assert.ok(connectText.includes('重新识别'));
+      assert.ok(connectText.includes('Unconnected Session'));
 
-    const linkExistingBtn = connectMounted.findAll(
-      (el) => el.tag === 'button' && connectMounted.textOf(el).trim() === '关联本对话'
-    )[0];
-    assert.ok(linkExistingBtn, 'Existing configured repo must offer 关联本对话 button');
-    connectMounted.clickElement(linkExistingBtn);
-    await new Promise((r) => setTimeout(r, 30));
-    connectMounted.settle();
-    assert.deepEqual(bindRepoCalls, [{ repo: 'acme/repo-a' }]);
-    assert.ok(connectMounted.textOf().includes('acme/repo-a'));
-    connectMounted.unmount();
+      const linkExistingBtn = connectMounted.findAll(
+        (el) => el.tag === 'button' && connectMounted.textOf(el).trim() === '关联本对话'
+      )[0];
+      assert.ok(linkExistingBtn, 'Existing configured repo must offer 关联本对话 button');
+      connectMounted.clickElement(linkExistingBtn);
+      await new Promise((r) => setTimeout(r, 30));
+      connectMounted.settle();
+      assert.deepEqual(bindRepoCalls, [
+        { repo: 'acme/repo-a', scopeKey: 'github.com|default|acme/repo-a' },
+      ]);
+      assert.ok(connectMounted.textOf().includes('acme/repo-a'));
+    } finally {
+      connectMounted.unmount();
+    }
 
     // --- Case U4: Global sidebar entrypoint (no message capability) shows strict isolation screen ---
     ui.__mockAppControl.hostCapabilities = { serverTools: {} };
@@ -1304,16 +1309,19 @@ test('Session isolation 4: UI aux_pane gate ignores legacy identifiedWindow and 
         ),
       {}
     );
-    await new Promise((r) => setTimeout(r, 30));
-    globalMounted.settle();
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      globalMounted.settle();
 
-    const globalText = globalMounted.textOf();
-    assert.ok(globalText.includes('会话隔离模式'));
-    assert.equal(globalText.includes('识别当前对话'), false);
-    assert.equal(globalText.includes('acme/repo-a'), false);
-    assert.equal(globalText.includes('acme/repo-b'), false);
-    assert.equal(globalText.includes('Control-A'), false);
-    globalMounted.unmount();
+      const globalText = globalMounted.textOf();
+      assert.ok(globalText.includes('会话隔离模式'));
+      assert.equal(globalText.includes('识别当前对话'), false);
+      assert.equal(globalText.includes('acme/repo-a'), false);
+      assert.equal(globalText.includes('acme/repo-b'), false);
+      assert.equal(globalText.includes('Control-A'), false);
+    } finally {
+      globalMounted.unmount();
+    }
   } finally {
     if (prevWin === undefined) delete globalThis.window;
     else globalThis.window = prevWin;

@@ -39,6 +39,8 @@ import {
   syncSlackAccountAvatar,
 } from '../channel-runtime.mjs';
 import { APP_ONLY_META, jsonToolResponse } from '../mcp-utils.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 
 function assertControlChannelBindable(cfg, subscriptionId) {
   const cleanSubId = String(subscriptionId || '').trim();
@@ -817,6 +819,7 @@ export function registerChannelAccountActions(registerUiAction, { stateRuntime }
         subscriptionId: z.string().optional(),
         subscriptionIds: z.array(z.string()).optional(),
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -834,18 +837,27 @@ export function registerChannelAccountActions(registerUiAction, { stateRuntime }
           missingTargetId = true;
         }
       }
-      const hasRepoFilter = Boolean(String(args?.repo || '').trim());
+      const hasRepoFilter = Boolean(String(args?.scopeKey || args?.repo || '').trim());
       const hasSubIdsFilter = args?.subscriptionIds !== undefined;
       let scopedSubIds;
       if (!singleSubId && (hasSubIdsFilter || hasRepoFilter)) {
         let repoSubIds = null;
         if (hasRepoFilter) {
-          const slug = normalizeRepoSlug(args.repo);
-          repoSubIds = slug
-            ? (cfg.subscriptions || [])
-                .filter((s) => s.repo === slug)
-                .map((s) => s.id)
-            : [];
+          const resolved = resolveConfiguredRepoScope(cfg, {
+            repo: args?.repo || '',
+            scopeKey: args?.scopeKey || '',
+            allowUnconfigured: true,
+          });
+          const targetScopeKey = resolved?.scopeKey || '';
+          const slug = resolved?.repo || normalizeRepoSlug(args?.repo || '');
+          repoSubIds =
+            targetScopeKey || slug
+              ? (cfg.subscriptions || [])
+                  .filter((s) =>
+                    targetScopeKey ? resolveSubscriptionScopeKey(s) === targetScopeKey : s.repo === slug
+                  )
+                  .map((s) => s.id)
+              : [];
         }
         let explicitSubIds = null;
         if (hasSubIdsFilter) {

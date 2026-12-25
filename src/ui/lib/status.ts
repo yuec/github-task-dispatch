@@ -27,52 +27,20 @@ import type {
   TaskPipelineStep,
 } from '@/types';
 
+import {
+  extractScopedMapValue,
+  matchesRepoScope,
+  resolveActiveRepoFromScope,
+} from '@/lib/scope';
+
 export function resolveActiveRepo(
   next: Pick<
     AppState,
-    'config' | 'initialFocus' | 'workspaceContext' | 'sessionRepo' | 'currentConversationId'
+    'config' | 'initialFocus' | 'workspaceContext' | 'sessionRepo' | 'sessionScopeKey' | 'currentConversationId'
   >,
   currentActiveRepo = ''
 ): string {
-  const configured = new Set((next?.config?.repos || []).map((r) => r.repo).filter(Boolean));
-  if (configured.size === 0) return '';
-
-  const convId = String(next?.currentConversationId || '').trim();
-  const subRepos: string[] = [];
-  if (convId) {
-    for (const sub of next?.config?.subscriptions || []) {
-      if (!sub?.repo || !configured.has(sub.repo)) continue;
-      const matchedDirect = sub.conversationId === convId;
-      const matchedPool =
-        sub.routeMode === 'pool' &&
-        Array.isArray(sub.poolMembers) &&
-        sub.poolMembers.some((m) => m?.conversationId === convId);
-      if ((matchedDirect || matchedPool) && !subRepos.includes(sub.repo)) {
-        subRepos.push(sub.repo);
-      }
-    }
-  }
-  const boundSubRepo =
-    subRepos.length > 0
-      ? next?.workspaceContext?.repo && subRepos.includes(next.workspaceContext.repo)
-        ? next.workspaceContext.repo
-        : subRepos[0]
-      : '';
-
-  const candidates = [
-    next?.initialFocus?.repo,
-    currentActiveRepo,
-    next?.sessionRepo,
-    boundSubRepo,
-    convId ? next?.workspaceContext?.repo : '',
-  ];
-  for (const candidate of candidates) {
-    const slug = String(candidate || '').trim();
-    if (slug && configured.has(slug)) {
-      return slug;
-    }
-  }
-  return '';
+  return resolveActiveRepoFromScope(next, currentActiveRepo);
 }
 
 export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'warning' | 'info' | 'destructive';
@@ -899,28 +867,23 @@ function matchesItemForAgentFrontend(
 
 export function extractRepoAgentStates(
   state: AppState | null | undefined,
-  repo: string
+  scopeKeyOrRepo: string
 ): AgentRoleState[] | undefined {
-  if (!state || !repo) return undefined;
-  const map = (state as { agentStates?: Record<string, AgentRoleState[]> })?.agentStates;
-  if (!map || typeof map !== 'object') return undefined;
-  const list = map[repo];
+  const list = extractScopedMapValue(state?.agentStates, scopeKeyOrRepo, state);
   return Array.isArray(list) ? list : undefined;
 }
 
 export function extractRepoSyncSummary(
   state: AppState | null | undefined,
-  repo: string
+  scopeKeyOrRepo: string
 ): RepoSyncSummary | undefined {
-  if (!state || !repo) return undefined;
-  const map = (state as { syncSummary?: Record<string, RepoSyncSummary> })?.syncSummary;
-  if (!map || typeof map !== 'object') return undefined;
-  const entry = map[repo];
+  const entry = extractScopedMapValue(state?.syncSummary, scopeKeyOrRepo, state);
   return entry && typeof entry === 'object' ? entry : undefined;
 }
 
 export interface ResolveAgentStatesInput {
   repo: string;
+  scopeKey?: string;
   subscriptions: SubscriptionConfig[];
   tasks: TaskItem[];
   occupancies?: OccupancyItem[];
@@ -932,6 +895,7 @@ export interface ResolveAgentStatesInput {
 
 export function resolveRepoAgentStates({
   repo,
+  scopeKey = '',
   subscriptions,
   tasks,
   occupancies = [],
@@ -945,20 +909,15 @@ export function resolveRepoAgentStates({
   }
 
   const repoLower = String(repo || '').trim().toLowerCase();
-  if (!repoLower) return [];
+  if (!repoLower && !scopeKey) return [];
 
-  const repoSubs = (subscriptions || []).filter(
-    (s) => s && String(s.repo || '').trim().toLowerCase() === repoLower
-  );
-  const repoTasks = (tasks || []).filter(
-    (t) => t && String(t.repo || '').trim().toLowerCase() === repoLower
-  );
+  const repoSubs = (subscriptions || []).filter((s) => matchesRepoScope(s, scopeKey, repo));
+  const repoTasks = (tasks || []).filter((t) => matchesRepoScope(t, scopeKey, repo));
   const openTasks = repoTasks.filter((t) => t.state === 'open');
   const taskByNumber = new Map(repoTasks.map((t) => [Number(t.number), t]));
 
   const activeOccupancies = (occupancies || []).filter((occ) => {
-    if (!occ) return false;
-    if (String(occ.repo || '').trim().toLowerCase() !== repoLower) return false;
+    if (!matchesRepoScope(occ, scopeKey, repo)) return false;
     if (occ.status && occ.status !== 'busy') return false;
     if (occ.expires_at !== undefined && occ.expires_at !== null) {
       const exp = Number(occ.expires_at);
@@ -1199,6 +1158,7 @@ export function resolveUnmatchedOpenTasks(
 
 export interface ResolveSyncSummaryInput {
   repo: string;
+  scopeKey?: string;
   agentStates: AgentRoleState[];
   subscriptions: SubscriptionConfig[];
   syncStates?: Record<string, { repo: string; last_poll_at: number; last_error: string }>;
@@ -1210,6 +1170,7 @@ export interface ResolveSyncSummaryInput {
 
 export function resolveRepoSyncSummary({
   repo,
+  scopeKey = '',
   agentStates,
   subscriptions,
   syncStates,
@@ -1223,7 +1184,7 @@ export function resolveRepoSyncSummary({
   }
 
   const repoSubs = (subscriptions || []).filter(
-    (s) => s && s.repo === repo && s.enabled !== false
+    (s) => matchesRepoScope(s, scopeKey, repo) && s.enabled !== false
   );
   const subIds = new Set(repoSubs.map((s) => s.id));
   const accountIds = new Set(
@@ -1246,9 +1207,16 @@ export function resolveRepoSyncSummary({
   }
 
   const enabledAgents = (agentStates || []).filter((a) => a.enabled !== false && a.status !== 'disabled');
+  const repoLower = String(repo || '').trim().toLowerCase();
+  const scopedKeys = Object.keys(syncStates || {}).filter((k) =>
+    k.toLowerCase().endsWith(`|${repoLower}`)
+  );
+  const syncEntry = scopeKey
+    ? syncStates?.[scopeKey] ?? (scopedKeys.length === 0 ? syncStates?.[repo] : undefined)
+    : syncStates?.[repo] ?? (scopedKeys.length === 1 ? syncStates?.[scopedKeys[0]] : undefined);
 
   return {
-    githubLastPollAt: Number(syncStates?.[repo]?.last_poll_at || 0),
+    githubLastPollAt: Number(syncEntry?.last_poll_at || 0),
     sidecarLastTickAt: Number(sidecar?.lastTickAt || 0),
     sidecarRunning: Boolean(sidecar?.running),
     channelLastPollAt,

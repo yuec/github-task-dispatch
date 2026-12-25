@@ -23,6 +23,7 @@ import {
   computeFactoryConfigHash,
 } from '../factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../github-accounts.mjs';
+import { resolveSubscriptionScopeKey } from '../scope-key.mjs';
 import { checkGhAuth, getGhAuthCacheEntry, listRepoLabels } from '../github-sync.mjs';
 import { getConfigPath } from '../paths.mjs';
 import {
@@ -31,6 +32,7 @@ import {
 } from '../workspace.mjs';
 import {
   detectWorkspaceContext,
+  resolveConfiguredRepoScope,
   resolveLocalPathForRepo,
 } from './repos.mjs';
 
@@ -197,23 +199,37 @@ async function resolveAuthLoginWithFallback(db, { execFn, cfg = null, repo = '',
 export async function opApplyPreset(
   db,
   cfg,
-  { repo, preset, replaceExisting = false, hostPaths = [], configPath = '', execFn }
+  { repo, scopeKey = '', preset, replaceExisting = false, hostPaths = [], configPath = '', execFn }
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const resolvedScope = resolveConfiguredRepoScope(cfg, {
+    repo,
+    scopeKey,
+    allowUnconfigured: true,
+  });
+  const slug = resolvedScope?.repo || normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
-  const authLogin = await resolveAuthLoginWithFallback(db, { execFn, cfg, repo: slug });
-  const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
+  const targetScopeKey = resolvedScope?.scopeKey || '';
+  const authLogin = await resolveAuthLoginWithFallback(db, {
+    execFn,
+    cfg,
+    repo: resolvedScope?.repoConfig || targetScopeKey || slug,
+  });
+  const { localPath } = await resolveLocalPathForRepo(db, cfg, slug, {
+    scopeKey: targetScopeKey,
+    hostPaths,
+  });
   const targetConfigPath = configPath || getConfigPath();
   const { res, prevSubIds } = await withConfigLock(
     () => {
       const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
       const oldSubIds = (currentCfg.subscriptions || [])
-        .filter((s) => s.repo === slug)
+        .filter((s) => (targetScopeKey ? resolveSubscriptionScopeKey(s) === targetScopeKey : s.repo === slug))
         .map((s) => s.id);
       const applied = applyRepoPreset(currentCfg, {
         repo: slug,
+        ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
         preset,
         localPath,
         authLogin,
@@ -242,6 +258,7 @@ export async function opInitFactory(
   cfg,
   {
     repo,
+    scopeKey = '',
     localPath = '',
     syncLabels = true,
     writeScaffold = true,
@@ -254,18 +271,28 @@ export async function opInitFactory(
     execFn,
   }
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const resolvedInitScope = resolveConfiguredRepoScope(cfg, {
+    repo,
+    scopeKey,
+    allowUnconfigured: true,
+  });
+  const slug = resolvedInitScope?.repo || normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
+  const resolvedScopeKey = resolvedInitScope?.scopeKey || '';
   const ws = await detectWorkspaceContext(db, { hostPaths });
   const { localPath: resolvedLocalPath, autoDetected } = await resolveLocalPathForRepo(
     db,
     cfg,
     slug,
-    { explicitLocalPath: localPath || '', hostPaths }
+    { scopeKey: resolvedScopeKey, explicitLocalPath: localPath || '', hostPaths }
   );
-  const authLogin = await resolveAuthLoginWithFallback(db, { execFn, cfg, repo: slug });
+  const authLogin = await resolveAuthLoginWithFallback(db, {
+    execFn,
+    cfg,
+    repo: resolvedInitScope?.repoConfig || resolvedScopeKey || slug,
+  });
   const targetConfigPath = configPath || getConfigPath();
 
   let res;
@@ -273,6 +300,7 @@ export async function opInitFactory(
   if (dryRun) {
     res = await initFactoryRepository(cfg, {
       repo: slug,
+      ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
       localPath: resolvedLocalPath,
       authLogin,
       syncLabels: syncLabels !== false,
@@ -289,10 +317,11 @@ export async function opInitFactory(
       async () => {
         const currentCfg = fs.existsSync(targetConfigPath) ? loadConfig(targetConfigPath) : cfg;
         const oldSubIds = (currentCfg.subscriptions || [])
-          .filter((s) => s.repo === slug)
+          .filter((s) => (resolvedScopeKey ? resolveSubscriptionScopeKey(s) === resolvedScopeKey : s.repo === slug))
           .map((s) => s.id);
         const initRes = await initFactoryRepository(currentCfg, {
           repo: slug,
+          ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
           localPath: resolvedLocalPath,
           authLogin,
           syncLabels: syncLabels !== false,
@@ -319,8 +348,14 @@ export async function opInitFactory(
     }
   }
   if (!dryRun && res.localPath) {
+    const postCfg = loadConfig(targetConfigPath);
     const repoScope =
-      (loadConfig(targetConfigPath)?.repos || []).find((r) => r.repo === (res.repo || slug)) ||
+      resolveConfiguredRepoScope(postCfg, {
+        repo: res.repo || slug,
+        scopeKey: resolvedInitScope?.isConfigured || scopeKey ? resolvedScopeKey : '',
+        allowUnconfigured: true,
+      })?.repoConfig ||
+      resolvedInitScope?.repoConfig ||
       res.repo ||
       slug;
     rememberRepoLocalPath(db, repoScope, res.localPath);
@@ -412,6 +447,7 @@ export async function opSyncLabels(
   cfg,
   {
     repo,
+    scopeKey = '',
     labels = [],
     includeStandard = false,
     dryRun = false,
@@ -419,23 +455,32 @@ export async function opSyncLabels(
     execFn,
   } = {}
 ) {
-  const slug = normalizeRepoSlug(repo);
+  const currentCfg = cfg || loadConfig();
+  const resolved = resolveConfiguredRepoScope(currentCfg, {
+    repo,
+    scopeKey,
+    allowUnconfigured: true,
+  });
+  const slug = resolved?.repo || normalizeRepoSlug(repo);
   if (!slug) {
     throw new Error('Invalid repository slug (expected owner/name)');
   }
-  const currentCfg = cfg || loadConfig();
-  const repoEntry = (currentCfg.repos || []).find((r) => r.repo === slug) || null;
+  const repoEntry = resolved?.repoConfig || null;
+  const resolvedScopeKey = resolved?.scopeKey || '';
   const subscriptions = (currentCfg.subscriptions || []).filter(
-    (s) => s.repo === slug && s.enabled !== false
+    (s) =>
+      (resolvedScopeKey ? resolveSubscriptionScopeKey(s) === resolvedScopeKey : s.repo === slug) &&
+      s.enabled !== false
   );
 
   let factoryConfig = null;
   let localPath = String(repoEntry?.localPath || '').trim();
   if (!localPath && db) {
-    const resolved = await resolveLocalPathForRepo(db, currentCfg, slug, { hostPaths }).catch(
-      () => null
-    );
-    localPath = String(resolved?.localPath || '').trim();
+    const resolvedPath = await resolveLocalPathForRepo(db, currentCfg, slug, {
+      scopeKey: resolvedScopeKey,
+      hostPaths,
+    }).catch(() => null);
+    localPath = String(resolvedPath?.localPath || '').trim();
   }
   const relFactoryPath = String(repoEntry?.factoryConfigPath || 'factory/config.json').trim() || 'factory/config.json';
   if (localPath) {

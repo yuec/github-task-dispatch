@@ -11,21 +11,22 @@ import {
   withConfigLock,
 } from '../../shared/config.mjs';
 import { getSharedDb } from '../../shared/db.mjs';
+import { rescopeSubscriptionsInConfig } from '../../shared/db/purge.mjs';
 import { initFactoryRepository, syncMissingRepoLabels } from '../../shared/factory-init.mjs';
 import { computeFactoryConfigHash } from '../../shared/factory-protocol.mjs';
 import { resolveScopedGithubAccountStrict } from '../../shared/github-accounts.mjs';
-import {
-  ensureRepoGithubProject,
-  importRepoItemsToProject,
-  MISSING_PROJECT_SCOPE_HINT,
-  redactSensitiveText,
-} from '../../shared/github-projects.mjs';
-import { listAccessibleRepos, syncRepo } from '../../shared/github-sync.mjs';
+import { listAccessibleRepos } from '../../shared/github-sync.mjs';
+import { attachInitGithubProject, registerRepoProjectActions } from './repo-project.mjs';
 import {
   clearConversationRepoBinding,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import {
+  assertValidScopeKey,
+  parseGitRemoteUrl,
+  resolveSubscriptionScopeKey,
+} from '../../shared/scope-key.mjs';
 import {
   persistRepoHostProjectId,
   resolveHostProjectId,
@@ -59,14 +60,6 @@ function assertValidLocalDirIfProvided(localPath) {
     }
   }
   return trimmed;
-}
-
-function listRepoItemsForProjectSync(db, scopeKey, { includeClosed = false, maxClosed = 20 } = {}) {
-  const openItems = db.listRepoItems({ scopeKey, state: 'open', limit: 250 });
-  if (!includeClosed) return openItems;
-  const closedLimit = Math.max(1, Math.min(100, Number(maxClosed) || 20));
-  const closedItems = db.listRepoItems({ scopeKey, state: 'closed', limit: closedLimit });
-  return [...openItems, ...closedItems];
 }
 
 export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntime }) {
@@ -131,6 +124,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       inputSchema: {
         localPath: z.string().optional(),
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         dryRun: z.boolean().optional(),
         syncMissingLabels: z.boolean().optional(),
       },
@@ -141,12 +135,22 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       const cfg = loadConfig();
       let effectivePath = String(args?.localPath || '').trim();
       const rawRepo = String(args?.repo || '').trim();
-      const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
-      if (rawRepo && !slug) {
-        throw new Error(`Invalid repository slug: ${args.repo}`);
-      }
-      if (!effectivePath && slug) {
-        const resolved = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, { extra });
+      const rawScopeKey = String(args?.scopeKey || '').trim();
+      const resolvedTarget =
+        rawRepo || rawScopeKey
+          ? resolveConfiguredRepoScope(cfg, {
+              repo: rawRepo,
+              scopeKey: rawScopeKey,
+              allowUnconfigured: true,
+            })
+          : null;
+      const slug = resolvedTarget?.repo || (rawRepo ? normalizeRepoSlug(rawRepo) : '');
+      const resolvedScopeKey = resolvedTarget?.isConfigured ? resolvedTarget.scopeKey : rawScopeKey;
+      if (!effectivePath && (slug || resolvedScopeKey)) {
+        const resolved = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, {
+          scopeKey: resolvedScopeKey,
+          extra,
+        });
         if (resolved?.localPath) {
           effectivePath = resolved.localPath;
         }
@@ -156,6 +160,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         ? await importFactoryConfig(cfg, {
             localPath: effectivePath,
             repo: slug || '',
+            ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
             dryRun: true,
           })
         : await withConfigLock(async () => {
@@ -163,6 +168,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
             return importFactoryConfig(currentCfg, {
               localPath: effectivePath,
               repo: slug || '',
+              ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
               dryRun: false,
             });
           });
@@ -210,6 +216,8 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only repo upsert.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
+        gitHost: z.string().optional(),
         alias: z.string().optional(),
         localPath: z.string().optional(),
         enabled: z.boolean().optional(),
@@ -223,16 +231,53 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       const db = getSharedDb();
       const validatedLocalPath = assertValidLocalDirIfProvided(args.localPath);
       const localPathPatch = validatedLocalPath !== undefined ? { localPath: validatedLocalPath } : {};
+      const rawScopeKey = String(args.scopeKey || '').trim();
+      let normalizedScopeKey = '';
+      if (rawScopeKey) {
+        const parsedScope = assertValidScopeKey(rawScopeKey);
+        normalizedScopeKey = parsedScope.scopeKey;
+        const slug = normalizeRepoSlug(args.repo);
+        if (!slug) {
+          throw new Error(`Invalid repository slug: ${args.repo}`);
+        }
+        if (parsedScope.repo !== slug.toLowerCase()) {
+          throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+        }
+        const remoteParsed = parseGitRemoteUrl(args.repo);
+        if (remoteParsed && remoteParsed.gitHost !== parsedScope.gitHost) {
+          throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+        }
+      }
       const { saved, savedRepo } = await withConfigLock(async () => {
         const cfg = loadConfig();
-        const { config: nextCfg, repo } = upsertRepo(cfg, {
-          ...args,
-          ...localPathPatch,
-        });
+        const existingByScope = normalizedScopeKey
+          ? (cfg.repos || []).find((r) => r.scopeKey === normalizedScopeKey) || null
+          : null;
+        const isRescoping =
+          Boolean(existingByScope) &&
+          (args.githubAccountId !== undefined || args.gitHost !== undefined);
+        const upsertInput = isRescoping
+          ? {
+              ...args,
+              id: existingByScope.id,
+              scopeKey: undefined,
+              ...localPathPatch,
+            }
+          : {
+              ...args,
+              ...(normalizedScopeKey ? { scopeKey: normalizedScopeKey } : {}),
+              ...localPathPatch,
+            };
+        const { config: nextCfg, repo } = upsertRepo(cfg, upsertInput);
         if (repo.githubAccountId) {
           resolveScopedGithubAccountStrict(nextCfg, { repo });
         }
-        return { saved: saveConfig(nextCfg), savedRepo: repo };
+        let finalCfg = nextCfg;
+        if (existingByScope && repo && existingByScope.scopeKey !== repo.scopeKey) {
+          finalCfg = rescopeSubscriptionsInConfig(nextCfg, existingByScope, repo);
+          db.rescopeRepoData(existingByScope.scopeKey, repo.scopeKey);
+        }
+        return { saved: saveConfig(finalCfg), savedRepo: repo };
       });
       if (savedRepo?.localPath) {
         rememberRepoLocalPath(db, savedRepo, savedRepo.localPath);
@@ -248,11 +293,24 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
     {
       title: 'UI Delete Repo',
       description: 'App-only repo delete.',
-      inputSchema: { repo: z.string() },
+      inputSchema: { repo: z.string(), scopeKey: z.string().optional() },
       _meta: APP_ONLY_META,
     },
     async (args, extra) => {
       const db = getSharedDb();
+      const rawScopeKey = String(args.scopeKey || '').trim();
+      if (rawScopeKey) {
+        const parsedScope = assertValidScopeKey(rawScopeKey);
+        if (args.repo) {
+          const slug = normalizeRepoSlug(args.repo);
+          if (!slug) {
+            throw new Error(`Invalid repository slug: ${args.repo}`);
+          }
+          if (parsedScope.repo !== slug.toLowerCase()) {
+            throw new Error(`Repo "${args.repo}" conflicts with scopeKey "${rawScopeKey}"`);
+          }
+        }
+      }
       const { saved, removed, removedRepo, removedScopeKey, removedSubIds } = await withConfigLock(async () => {
         const cfg = loadConfig();
         const {
@@ -260,10 +318,10 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
           removed: didRemove,
           removedRepo: delRepo,
           removedScopeKey: delScopeKey,
-        } = removeRepo(cfg, args.repo);
+        } = removeRepo(cfg, rawScopeKey || args.repo);
         const oldSubIds = didRemove && (delScopeKey || delRepo)
           ? cfg.subscriptions
-              .filter((s) => (delScopeKey && s.scopeKey ? s.scopeKey === delScopeKey : s.repo === delRepo))
+              .filter((s) => (delScopeKey ? resolveSubscriptionScopeKey(s) === delScopeKey : s.repo === delRepo))
               .map((s) => s.id)
           : [];
         const persisted = didRemove ? saveConfig(nextCfg) : cfg;
@@ -290,6 +348,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         'App-only helper to associate the active conversation with an already-configured repository.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         conversationId: z.string().optional(),
       },
       _meta: APP_ONLY_META,
@@ -297,8 +356,13 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
     async (args, extra) => {
       const db = getSharedDb();
       const cfg = loadConfig();
-      const canonicalSlug = findConfiguredRepoSlug(cfg, args.repo);
-      if (!canonicalSlug) {
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const canonicalSlug = resolved?.isConfigured ? resolved.repo : findConfiguredRepoSlug(cfg, args.repo);
+      if (!canonicalSlug || !resolved?.isConfigured) {
         throw new Error(`Repository not configured: ${args.repo}`);
       }
       const { convId, identifyNonce, identifiedSession } = stateRuntime.resolveCallConversationIdentity(
@@ -309,21 +373,24 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (!convId) {
         throw new Error('No conversationId available to bind repository');
       }
-      setConversationRepoBinding(db, convId, canonicalSlug);
+      const bindTarget = resolved.repoConfig || resolved.scope || canonicalSlug;
+      setConversationRepoBinding(db, convId, bindTarget);
       const detectedProjectId = await resolveHostProjectId({
         hostAdapter,
         conversationId: convId,
         env: process.env,
       });
       const updatedProjectId = detectedProjectId
-        ? await persistRepoHostProjectId(canonicalSlug, detectedProjectId)
+        ? await persistRepoHostProjectId(resolved.scopeKey || canonicalSlug, detectedProjectId)
         : false;
       const latestCfg = updatedProjectId ? loadConfig() : cfg;
       return jsonToolResponse({
         sessionRepo: canonicalSlug,
+        sessionScopeKey: resolved.scopeKey,
         state: await stateRuntime.buildStateForCall(db, latestCfg, extra, {
           currentConversationId: convId,
           sessionRepo: canonicalSlug,
+          sessionScopeKey: resolved.scopeKey,
           identifyNonce,
           identifiedSession,
         }),
@@ -373,6 +440,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only Factory v3 repository initializer.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         localPath: z.string().optional(),
         syncLabels: z.boolean().optional(),
         writeScaffold: z.boolean().optional(),
@@ -395,14 +463,20 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         conversationId: callerConvId,
         allowGlobalFallback: false,
       });
-      const slug = normalizeRepoSlug(args.repo);
+      const initScope = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = initScope?.repo || normalizeRepoSlug(args.repo);
+      const targetScopeKey = initScope?.scopeKey || '';
       const { localPath: resolvedLocalPath, autoDetected } = await stateRuntime.resolveLocalPathForRepo(
         db,
         cfg,
         slug,
-        { explicitLocalPath: args?.localPath || '', extra }
+        { scopeKey: targetScopeKey, explicitLocalPath: args?.localPath || '', extra }
       );
-      const authLogin = await resolveAuthLogin(db, { cfg, repo: slug });
+      const authLogin = await resolveAuthLogin(db, { cfg, repo: initScope?.repoConfig || targetScopeKey || slug });
       const dryRun = Boolean(args.dryRun);
       const createGithubProject = Boolean(args.createGithubProject);
 
@@ -411,6 +485,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       if (dryRun) {
         res = await initFactoryRepository(cfg, {
           repo: args.repo,
+          ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
           localPath: resolvedLocalPath,
           authLogin,
           syncLabels: args.syncLabels !== false,
@@ -426,12 +501,18 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         const locked = await withConfigLock(
           async () => {
             const currentCfg = loadConfig();
-            const targetScope = resolveConfiguredRepoScope(currentCfg, { repo: args.repo, allowUnconfigured: true });
+            const targetScope = resolveConfiguredRepoScope(currentCfg, {
+              repo: args.repo,
+              scopeKey: args.scopeKey || '',
+              allowUnconfigured: true,
+            });
+            const effectiveScope = targetScope?.scopeKey || targetScopeKey;
             const oldSubIds = (currentCfg.subscriptions || [])
-              .filter((s) => (targetScope?.scopeKey && s.scopeKey ? s.scopeKey === targetScope.scopeKey : s.repo === slug))
+              .filter((s) => (effectiveScope ? resolveSubscriptionScopeKey(s) === effectiveScope : s.repo === slug))
               .map((s) => s.id);
             const initRes = await initFactoryRepository(currentCfg, {
               repo: args.repo,
+              ...(effectiveScope ? { scopeKey: effectiveScope } : {}),
               localPath: resolvedLocalPath,
               authLogin,
               syncLabels: args.syncLabels !== false,
@@ -450,235 +531,44 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         prevSubIds = locked.oldSubIds;
 
         if (createGithubProject) {
-          if (!Array.isArray(res.warnings)) res.warnings = [];
-          try {
-            const latestCfgForProj = loadConfig();
-            const currentRepo =
-              resolveConfiguredRepoScope(latestCfgForProj, { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
-            const scopedProjAcct = resolveScopedGithubAccountStrict(latestCfgForProj, {
-              repo: currentRepo || slug,
-            });
-            const projectRes = await ensureRepoGithubProject({
-              repo: slug,
-              mode: 'factory-v3',
-              title: args.githubProjectTitle || '',
-              existingProject: currentRepo?.githubProject || null,
-              cfg: latestCfgForProj,
-              ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
-            });
-            if (projectRes?.ok && projectRes.project) {
-              await withConfigLock(
-                async () => {
-                  const latest = loadConfig();
-                  const { config: patched } = upsertRepo(latest, {
-                    repo: slug,
-                    githubProject: projectRes.project,
-                  });
-                  saveConfig(patched);
-                },
-                { timeoutMs: 10_000 }
-              );
-              const latestRepoCfg =
-                resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || null;
-              const items = listRepoItemsForProjectSync(db, latestRepoCfg?.scopeKey || slug, {
-                includeClosed: Boolean(args.includeClosedProjectItems),
-              });
-              let importResult = null;
-              if (items.length > 0) {
-                importResult = await importRepoItemsToProject({
-                  repo: slug,
-                  project: projectRes.project,
-                  items,
-                  mode: 'factory-v3',
-                  includeClosed: Boolean(args.includeClosedProjectItems),
-                  cfg: loadConfig(),
-                  ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
-                });
-                if (Array.isArray(importResult?.warnings) && importResult.warnings.length > 0) {
-                  res.warnings.push(
-                    `部分任务同步到 GitHub 看板失败: ${importResult.warnings.slice(0, 3).join('; ')}`
-                  );
-                }
-              }
-              res.githubProjectResult = { ...projectRes, importResult };
-            } else {
-              const hint = projectRes?.hint || MISSING_PROJECT_SCOPE_HINT;
-              const reasonText = projectRes?.error || '未获得 project 权限或看板创建失败';
-              res.warnings.push(`已跳过 GitHub Projects 看板创建（${reasonText}；可执行 ${hint}）`);
-              res.githubProjectResult = projectRes || {
-                ok: false,
-                skipped: true,
-                reason: 'github_project_error',
-                hint,
-              };
-            }
-          } catch (projErr) {
-            const msg = redactSensitiveText(
-              String(projErr?.stderr || projErr?.message || projErr || 'GitHub Project setup failed')
-            ).trim();
-            res.warnings.push(`已跳过 GitHub Projects 看板创建（${msg}；可执行 ${MISSING_PROJECT_SCOPE_HINT}）`);
-            res.githubProjectResult = {
-              ok: false,
-              skipped: true,
-              reason: 'github_project_error',
-              hint: MISSING_PROJECT_SCOPE_HINT,
-              error: msg,
-            };
-          }
+          await attachInitGithubProject(db, {
+            repo: args.repo,
+            slug,
+            targetScopeKey,
+            githubProjectTitle: args.githubProjectTitle || '',
+            includeClosedProjectItems: Boolean(args.includeClosedProjectItems),
+            res,
+          });
         }
       }
       res.autoDetected = autoDetected;
 
       if (!dryRun && res.localPath) {
-        const repoScope =
-          resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, allowUnconfigured: true })?.repoConfig || slug;
+        const repoScope = resolveConfiguredRepoScope(loadConfig(), { repo: args.repo, scopeKey: targetScopeKey, allowUnconfigured: true })?.repoConfig || slug;
         rememberRepoLocalPath(db, repoScope, res.localPath);
         const localCfgPath = path.join(path.resolve(res.localPath), 'factory', 'config.json');
         if (fs.existsSync(localCfgPath)) {
           try {
             const parsed = JSON.parse(fs.readFileSync(localCfgPath, 'utf8'));
             const configHash = computeFactoryConfigHash(parsed);
-            if (configHash) {
-              recordFactoryConfigSyncBaseline(db, repoScope, { configHash, source: 'local' });
-            }
+            if (configHash) recordFactoryConfigSyncBaseline(db, repoScope, { configHash, source: 'local' });
           } catch {
             // non-fatal
           }
         }
         if (workspaceContext?.repo === res.repo) {
-          workspaceContext = await stateRuntime.detectWorkspaceContext(db, {
-            workspacePath: res.localPath,
-            extra,
-            conversationId: callerConvId,
-            allowGlobalFallback: false,
-          });
+          workspaceContext = await stateRuntime.detectWorkspaceContext(db, { workspacePath: res.localPath, extra, conversationId: callerConvId, allowGlobalFallback: false });
         }
       }
-
       if (!dryRun && args.replaceExisting) {
-        for (const oldSubId of prevSubIds) {
-          db.deleteSubscriptionData(oldSubId);
-        }
+        for (const oldSubId of prevSubIds) db.deleteSubscriptionData(oldSubId);
       }
       const latestCfg = dryRun ? res.config || cfg : loadConfig();
-      return jsonToolResponse({
-        initResult: res,
-        state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }),
-      });
+      return jsonToolResponse({ initResult: res, state: await stateRuntime.buildStateForCall(db, latestCfg, extra, { workspaceContext }) });
     }
   );
 
-  registerUiAction(
-    'ui_setup_github_project',
-    {
-      title: 'UI Setup GitHub Project',
-      description: 'App-only one-way GitHub Projects v2 board creator and item syncer.',
-      inputSchema: {
-        repo: z.string(),
-        mode: z.enum(['factory-v3', 'simple']).optional(),
-        title: z.string().optional(),
-        syncItems: z.boolean().optional(),
-        includeClosed: z.boolean().optional(),
-      },
-      _meta: APP_ONLY_META,
-    },
-    async (args, extra) => {
-      const slug = normalizeRepoSlug(args.repo);
-      if (!slug) {
-        throw new Error(`Invalid repository slug: ${args.repo}`);
-      }
-      const db = getSharedDb();
-      const cfg = loadConfig();
-      const resolvedTarget = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
-      const existingRepo = resolvedTarget?.repoConfig || null;
-      const repoSubs = (cfg.subscriptions || []).filter((s) =>
-        resolvedTarget?.scopeKey && s.scopeKey ? s.scopeKey === resolvedTarget.scopeKey : s.repo === slug
-      );
-      const inferredMode =
-        repoSubs.length > 0 && repoSubs.every((s) => s.rules?.matchAllOpen)
-          ? 'simple'
-          : 'factory-v3';
-      const mode = args.mode || existingRepo?.githubProject?.mode || inferredMode;
-
-      const scopedProjAcct = resolveScopedGithubAccountStrict(cfg, { repo: existingRepo || slug });
-      const projGhOpts = {
-        cfg,
-        ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
-      };
-      const projectRes = await ensureRepoGithubProject({
-        repo: slug,
-        mode,
-        title: args.title || '',
-        existingProject: existingRepo?.githubProject || null,
-        ...projGhOpts,
-      });
-
-      if (!projectRes?.ok || !projectRes.project) {
-        return jsonToolResponse({
-          ok: false,
-          skipped: Boolean(projectRes?.skipped ?? true),
-          reason: projectRes?.reason || 'github_project_error',
-          hint: projectRes?.hint || MISSING_PROJECT_SCOPE_HINT,
-          error: projectRes?.error || '创建或同步 GitHub Projects 看板失败',
-          projectResult: projectRes,
-          state: await stateRuntime.buildStateForCall(db, cfg, extra),
-        });
-      }
-
-      const savedCfg = await withConfigLock(
-        async () => {
-          const latest = loadConfig();
-          const { config: patched } = upsertRepo(latest, {
-            repo: slug,
-            githubProject: projectRes.project,
-          });
-          return saveConfig(patched);
-        },
-        { timeoutMs: 10_000 }
-      );
-
-      let importResult = null;
-      if (args.syncItems !== false) {
-        const savedRepo =
-          resolveConfiguredRepoScope(savedCfg, {
-            repo: existingRepo?.scopeKey || args.repo,
-            allowUnconfigured: true,
-          })?.repoConfig || null;
-        const repoScopeKey = savedRepo?.scopeKey || resolvedTarget?.scopeKey || slug;
-        let items = listRepoItemsForProjectSync(db, repoScopeKey, {
-          includeClosed: Boolean(args.includeClosed),
-        });
-        if (items.length === 0) {
-          if (savedRepo) {
-            await syncRepo(db, savedRepo, { skipDetails: true, cfg: savedCfg }).catch(() => {});
-            items = listRepoItemsForProjectSync(db, repoScopeKey, {
-              includeClosed: Boolean(args.includeClosed),
-            });
-          }
-        }
-        importResult = await importRepoItemsToProject({
-          repo: slug,
-          project: projectRes.project,
-          items,
-          mode,
-          includeClosed: Boolean(args.includeClosed),
-          cfg: savedCfg,
-          ...(scopedProjAcct?.id ? { accountId: scopedProjAcct.id } : {}),
-        });
-      }
-
-      const latestCfg = loadConfig();
-      return jsonToolResponse({
-        ok: true,
-        skipped: false,
-        projectResult: projectRes,
-        project: projectRes.project,
-        importResult,
-        hint: projectRes.hint,
-        state: await stateRuntime.buildStateForCall(db, latestCfg, extra),
-      });
-    }
-  );
+  registerRepoProjectActions(registerUiAction, { stateRuntime });
 
   registerUiAction(
     'ui_pick_directory',
@@ -707,6 +597,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only dismissal for remote or local factory/config.json update alerts.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         hash: z.string().optional(),
       },
       _meta: APP_ONLY_META,
@@ -714,11 +605,15 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
     async (args, extra) => {
       const db = getSharedDb();
       const cfg = loadConfig();
-      const slug = normalizeRepoSlug(args.repo);
+      const resolvedDrift = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolvedDrift?.repo || normalizeRepoSlug(args.repo);
       if (!slug) {
         throw new Error(`Invalid repository slug: ${args.repo}`);
       }
-      const resolvedDrift = resolveConfiguredRepoScope(cfg, { repo: args.repo, allowUnconfigured: true });
       const storeKey = resolvedDrift?.scopeKey || slug;
       const store = db.getKv('factory_config_sync', {});
       if (store && typeof store === 'object' && store[storeKey]) {
@@ -751,6 +646,7 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
       inputSchema: {
         accountId: z.string().optional(),
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
       },
       _meta: APP_ONLY_META,
     },
@@ -763,8 +659,15 @@ export function registerRepoActions(registerUiAction, { hostAdapter, stateRuntim
         if (!exists) {
           throw new Error(`github_account_auth_failed: GitHub account "${resolvedAccountId}" not found`);
         }
-      } else if (args?.repo) {
-        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: args.repo });
+      } else if (args?.repo || args?.scopeKey) {
+        const resolvedRepo = resolveConfiguredRepoScope(cfg, {
+          repo: args.repo || '',
+          scopeKey: args.scopeKey || '',
+          allowUnconfigured: true,
+        });
+        const scoped = resolveScopedGithubAccountStrict(cfg, {
+          repo: resolvedRepo?.repoConfig || resolvedRepo?.scopeKey || args.repo,
+        });
         resolvedAccountId = scoped?.id || '';
       }
       const repos = await listAccessibleRepos({

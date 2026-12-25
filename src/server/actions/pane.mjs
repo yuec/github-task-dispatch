@@ -4,6 +4,7 @@ import { getSharedDb } from '../../shared/db.mjs';
 import { openInSystemBrowser } from '../../shared/hosts/index.mjs';
 import { resolveConversationRepo } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { resolveConversationScopeKey } from '../../shared/operations/session.mjs';
 import { safeChannelText } from '../channel-runtime.mjs';
 import { APP_ONLY_META, findConfiguredRepoSlug, jsonToolResponse } from '../mcp-utils.mjs';
 
@@ -15,14 +16,43 @@ async function resolvePullOnlyPaneCall(db, cfg, args, extra, stateRuntime) {
     conversationId: convId,
     allowGlobalFallback: false,
   });
+  const sessionScopeKey = convId
+    ? resolveConversationScopeKey(db, cfg, convId, { workspaceContext })
+    : '';
   const sessionRepo = convId
     ? resolveConversationRepo(db, cfg, convId, { workspaceContext })
     : '';
-  const requestedRepo = args?.repo ? findConfiguredRepoSlug(cfg, args.repo) : '';
-  const boundRepo = findConfiguredRepoSlug(cfg, sessionRepo || workspaceContext?.repo || '');
-  const repoMismatch = Boolean(requestedRepo && boundRepo && requestedRepo !== boundRepo);
+  let requestedScopeKey = '';
+  let requestedRepo = '';
+  if (args?.repo || args?.scopeKey) {
+    const resolved = resolveConfiguredRepoScope(cfg, {
+      repo: args.repo || '',
+      scopeKey: args.scopeKey || '',
+      allowUnconfigured: true,
+    });
+    if (resolved?.isConfigured) {
+      requestedScopeKey = resolved.scopeKey;
+      requestedRepo = resolved.repo;
+    }
+  }
+  const boundScopeKey = sessionScopeKey;
+  const boundRepo = sessionRepo || findConfiguredRepoSlug(cfg, workspaceContext?.repo || '');
+  const repoMismatch = Boolean(
+    (requestedScopeKey && boundScopeKey && requestedScopeKey !== boundScopeKey) ||
+      (requestedRepo && boundRepo && requestedRepo !== boundRepo)
+  );
+  const currentScopeKey = requestedScopeKey || boundScopeKey;
   const currentRepo = requestedRepo || boundRepo;
-  return { convId, workspaceContext, sessionRepo, repo: currentRepo, boundRepo, repoMismatch };
+  return {
+    convId,
+    workspaceContext,
+    sessionRepo,
+    sessionScopeKey,
+    scopeKey: currentScopeKey,
+    repo: currentRepo,
+    boundRepo,
+    repoMismatch,
+  };
 }
 
 export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntime }) {
@@ -33,6 +63,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only active pane heartbeat for pull-only hosts.',
       inputSchema: {
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         workspacePath: z.string().optional(),
       },
       _meta: APP_ONLY_META,
@@ -45,6 +76,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
         conversationId: pane.convId,
         workspaceContext: pane.workspaceContext,
         sessionRepo: pane.repo || pane.sessionRepo,
+        sessionScopeKey: pane.scopeKey || pane.sessionScopeKey,
       });
       return jsonToolResponse({
         ok: Boolean(registeredRepo),
@@ -62,6 +94,7 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only atomic claim of the next pull-only pane dispatch.',
       inputSchema: {
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         workspacePath: z.string().optional(),
       },
       _meta: APP_ONLY_META,
@@ -88,9 +121,14 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
         conversationId: pane.convId,
         workspaceContext: pane.workspaceContext,
         sessionRepo: pane.repo,
+        sessionScopeKey: pane.scopeKey || pane.sessionScopeKey,
       });
-      const resolvedPane = resolveConfiguredRepoScope(cfg, { repo: pane.repo, allowUnconfigured: true });
-      const paneScopeKey = resolvedPane?.scopeKey || '';
+      const resolvedPane = resolveConfiguredRepoScope(cfg, {
+        repo: pane.repo,
+        scopeKey: pane.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const paneScopeKey = pane.scopeKey || resolvedPane?.scopeKey || '';
       const row = db.claimPendingPaneDispatch({
         scopeKey: paneScopeKey,
         repo: pane.repo,

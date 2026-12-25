@@ -20,6 +20,8 @@ import {
   opSyncLabels,
   setConversationRepoBinding,
 } from '../../shared/operations.mjs';
+import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
+import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
@@ -33,6 +35,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only role preset template applier.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         preset: z.enum(['simple', 'factory-v3']),
         replaceExisting: z.boolean().optional(),
       },
@@ -41,16 +44,26 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
     async (args, extra) => {
       const db = getSharedDb();
       const cfg = loadConfig();
-      const slug = normalizeRepoSlug(args.repo);
-      const authLogin = await resolveAuthLogin(db, { cfg, repo: slug });
-      const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, { extra });
+      const resolvedScope = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolvedScope?.repo || normalizeRepoSlug(args.repo);
+      const targetScopeKey = resolvedScope?.scopeKey || '';
+      const authLogin = await resolveAuthLogin(db, { cfg, repo: resolvedScope?.repoConfig || targetScopeKey || slug });
+      const { localPath } = await stateRuntime.resolveLocalPathForRepo(db, cfg, slug, {
+        scopeKey: targetScopeKey,
+        extra,
+      });
       const { res, prevSubIds } = await withConfigLock(async () => {
         const currentCfg = loadConfig();
         const oldSubIds = (currentCfg.subscriptions || [])
-          .filter((s) => s.repo === slug)
+          .filter((s) => (targetScopeKey ? resolveSubscriptionScopeKey(s) === targetScopeKey : s.repo === slug))
           .map((s) => s.id);
         const applied = applyRepoPreset(currentCfg, {
-          repo: args.repo,
+          repo: slug,
+          ...(targetScopeKey ? { scopeKey: targetScopeKey } : {}),
           preset: args.preset,
           localPath,
           authLogin,
@@ -135,17 +148,24 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
     {
       title: 'UI List Repository Labels',
       description: 'App-only repository GitHub labels fetcher for rule autocomplete.',
-      inputSchema: { repo: z.string() },
+      inputSchema: { repo: z.string(), scopeKey: z.string().optional() },
       _meta: APP_ONLY_META,
     },
     async (args) => {
-      const slug = normalizeRepoSlug(args.repo);
+      const cfg = loadConfig();
+      const resolved = resolveConfiguredRepoScope(cfg, {
+        repo: args.repo,
+        scopeKey: args.scopeKey || '',
+        allowUnconfigured: true,
+      });
+      const slug = resolved?.repo || normalizeRepoSlug(args.repo);
       if (!slug) {
         throw new Error(`Invalid repository slug: ${args.repo}`);
       }
       try {
-        const cfg = loadConfig();
-        const scoped = resolveScopedGithubAccountStrict(cfg, { repo: slug });
+        const scoped = resolveScopedGithubAccountStrict(cfg, {
+          repo: resolved?.repoConfig || resolved?.scopeKey || slug,
+        });
         const labels = await listRepoLabels(slug, {
           cfg,
           ...(scoped?.id ? { accountId: scoped.id } : {}),
@@ -168,6 +188,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       description: 'App-only additive sync for missing workflow and role labels.',
       inputSchema: {
         repo: z.string(),
+        scopeKey: z.string().optional(),
         labels: z.array(z.string()).optional(),
         includeStandard: z.boolean().optional(),
         dryRun: z.boolean().optional(),
@@ -179,6 +200,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
       const cfg = loadConfig();
       const labelSyncResult = await opSyncLabels(db, cfg, {
         repo: args.repo,
+        scopeKey: args.scopeKey || '',
         labels: args.labels || [],
         includeStandard: Boolean(args.includeStandard),
         dryRun: Boolean(args.dryRun),
@@ -196,13 +218,22 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
     {
       title: 'UI Get Label Sync Workflow Template',
       description: 'App-only generator for optional GitHub Actions additive label-sync YAML.',
-      inputSchema: { repo: z.string().optional() },
+      inputSchema: { repo: z.string().optional(), scopeKey: z.string().optional() },
       _meta: APP_ONLY_META,
     },
     async (args) => {
       const cfg = loadConfig();
-      const slug = args?.repo ? normalizeRepoSlug(args.repo) : '';
-      const repoEntry = slug ? (cfg.repos || []).find((r) => r.repo === slug) : null;
+      const rawRepo = String(args?.repo || '').trim();
+      const rawScopeKey = String(args?.scopeKey || '').trim();
+      const resolved =
+        rawRepo || rawScopeKey
+          ? resolveConfiguredRepoScope(cfg, {
+              repo: rawRepo,
+              scopeKey: rawScopeKey,
+              allowUnconfigured: true,
+            })
+          : null;
+      const repoEntry = resolved?.repoConfig || null;
       return jsonToolResponse(
         opFactoryLabelWorkflowTemplate({
           factoryConfigPath: repoEntry?.factoryConfigPath || 'factory/config.json',
@@ -298,7 +329,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         boundAt
       );
       if (windowMode !== 'ephemeral' && convId) {
-        setConversationRepoBinding(db, convId, res.subscription.repo, { nowMs: boundAt });
+        setConversationRepoBinding(db, convId, res.subscription, { nowMs: boundAt });
         if (!args?.conversationId) {
           db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
         }

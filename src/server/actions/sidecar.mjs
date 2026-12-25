@@ -68,6 +68,7 @@ export function registerSidecarActions(
       description: 'App-only preview or cleanup of finished ephemeral dispatch sessions.',
       inputSchema: {
         repo: z.string().optional(),
+        scopeKey: z.string().optional(),
         mode: z.enum(['archive', 'delete']).optional(),
         dryRun: z.boolean().optional(),
       },
@@ -83,6 +84,7 @@ export function registerSidecarActions(
         nowMs,
         hostAdapter,
         repo: args?.repo || '',
+        scopeKey: args?.scopeKey || '',
         mode: effectiveMode,
         dryRun: Boolean(args?.dryRun),
         maxPerTick: 200,

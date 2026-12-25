@@ -59,6 +59,7 @@ interface TasksViewProps {
   channelAccountAvatars?: Record<string, string>;
   agentStates?: AgentRoleState[];
   syncSummary?: RepoSyncSummary;
+  scopeKey?: string;
   taskSheetOpen?: boolean;
   onInspectTask: (task: TaskItem) => void;
   onOpenTaskByNumber?: (repo: string, number: number) => void;
@@ -157,6 +158,7 @@ export function TasksView({
   channelAccountAvatars = {},
   agentStates,
   syncSummary,
+  scopeKey = '',
   taskSheetOpen = false,
   onInspectTask,
   onOpenTaskByNumber,
@@ -172,17 +174,18 @@ export function TasksView({
   const [stageSeg, setStageSeg] = React.useState<StageSegment>('all');
   const [simpleSeg, setSimpleSeg] = React.useState<SimpleSegment>('all');
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
-  const prevRepoRef = React.useRef(repo);
+  const activeScopeGuard = scopeKey || repo;
+  const prevRepoRef = React.useRef(activeScopeGuard);
 
   React.useEffect(() => {
-    if (prevRepoRef.current !== repo) {
-      prevRepoRef.current = repo;
+    if (prevRepoRef.current !== activeScopeGuard) {
+      prevRepoRef.current = activeScopeGuard;
       setQuery('');
       setSearchOpen(false);
       setStageSeg('all');
       setSimpleSeg('all');
     }
-  }, [repo]);
+  }, [activeScopeGuard]);
 
   React.useEffect(() => {
     if (searchOpen) {
@@ -316,6 +319,7 @@ export function TasksView({
     () =>
       resolveRepoAgentStates({
         repo,
+        scopeKey: scopeKey || repoConfig?.scopeKey,
         subscriptions,
         tasks,
         occupancies,
@@ -323,13 +327,24 @@ export function TasksView({
         inboxItems,
         agentStates,
       }),
-    [repo, subscriptions, tasks, occupancies, dispatchLogs, inboxItems, agentStates]
+    [
+      repo,
+      scopeKey,
+      repoConfig?.scopeKey,
+      subscriptions,
+      tasks,
+      occupancies,
+      dispatchLogs,
+      inboxItems,
+      agentStates,
+    ]
   );
 
   const resolvedSyncSummary = React.useMemo(
     () =>
       resolveRepoSyncSummary({
         repo,
+        scopeKey: scopeKey || repoConfig?.scopeKey,
         agentStates: resolvedAgentStates,
         subscriptions,
         syncStates,
@@ -340,6 +355,8 @@ export function TasksView({
       }),
     [
       repo,
+      scopeKey,
+      repoConfig?.scopeKey,
       resolvedAgentStates,
       subscriptions,
       syncStates,

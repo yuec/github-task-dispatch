@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { normalizeHandleArray, normalizeRepoSlug, ROLES } from './config.mjs';
+import { stripMarkdownCodeRegions } from './factory-protocol-markdown.mjs';
+import { buildScopeId, parseScopeKey, resolveSubscriptionScopeKey } from './scope-key.mjs';
+
+export { stripMarkdownCodeRegions };
 
 export const LEASE_RE = /<!--\s*factory:lease\s*(\{[\s\S]*?\})\s*-->/g;
 export const WAKE_RE =
@@ -244,61 +248,6 @@ export function normalizeLabels(rawLabels = []) {
     .map((l) => (typeof l === 'string' ? l : l?.name || ''))
     .map((s) => s.trim())
     .filter(Boolean);
-}
-
-function countBackticks(text, idx) {
-  let n = 0;
-  while (text[idx + n] === '`') n += 1;
-  return n;
-}
-
-function stripInlineBackticksInParagraph(para) {
-  let out = '';
-  for (let i = 0; i < para.length; ) {
-    if (para[i] === '\\' && (para[i + 1] === '`' || para[i + 1] === '\\')) {
-      out += para.slice(i, i + 2);
-      i += 2;
-    } else if (para[i] === '`') {
-      const openLen = countBackticks(para, i);
-      let j = i + openLen;
-      let closeIdx = -1;
-      while (j < para.length) {
-        if (para[j] !== '`') { j += 1; continue; }
-        const len = countBackticks(para, j);
-        if (len === openLen) { closeIdx = j; break; }
-        j += len;
-      }
-      out += closeIdx !== -1 ? ' ' : para.slice(i, i + openLen);
-      i = closeIdx !== -1 ? closeIdx + openLen : i + openLen;
-    } else {
-      out += para[i++];
-    }
-  }
-  return out;
-}
-
-/** Strip Markdown fenced blocks (3+ backticks/tildes; unclosed left intact) & inline code spans. */
-export function stripMarkdownCodeRegions(text = '') {
-  const normalized = String(text || '').replace(/\r\n?/g, '\n');
-  if (!normalized) return '';
-  const lines = normalized.split('\n');
-  const kept = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const open = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(lines[i]);
-    const fenceChar = open?.[1][0];
-    const fenceLen = open?.[1].length || 0;
-    if (open && (fenceChar !== '`' || !open[2].includes('`'))) {
-      const closeIdx = lines.findIndex((ln, j) => {
-        if (j <= i) return false;
-        const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(ln);
-        return Boolean(close && close[1][0] === fenceChar && close[1].length >= fenceLen);
-      });
-      if (closeIdx !== -1) { kept.push(''); i = closeIdx; continue; }
-    }
-    kept.push(lines[i]);
-  }
-  return kept.join('\n').split(/(\n[ \t]*\n)/)
-    .map((part, idx) => (idx % 2 === 1 ? part : stripInlineBackticksInParagraph(part))).join('');
 }
 
 export function parseLeaseRecords(events = []) {
@@ -577,17 +526,25 @@ function mergeTerritoryRules(rawRole, prevSub) {
  */
 export function parseFactoryConfigToSubscriptions(
   factoryConfig,
-  { repo = '', localPath = '', existingSubscriptions = [] } = {}
+  { repo = '', scopeKey = '', localPath = '', existingSubscriptions = [] } = {}
 ) {
-  const resolvedRepo = normalizeRepoSlug(repo || factoryConfig?.repo);
+  const parsedScope = scopeKey ? parseScopeKey(scopeKey) : null;
+  const resolvedRepo = normalizeRepoSlug(repo || parsedScope?.repo || factoryConfig?.repo);
   if (!resolvedRepo) {
     throw new Error('Cannot determine owner/repo from factory/config.json or argument');
   }
   const units = factoryConfig?.units || {};
   const identityInfo = detectIdentityMode(units);
   const allowSelfWakeMarkers = identityInfo.mode === 'single-account';
-  const repoSlugKey = resolvedRepo.replace('/', '__');
-  const existingForRepo = existingSubscriptions.filter((s) => s.repo === resolvedRepo);
+  const useScopedId = Boolean(
+    parsedScope && (parsedScope.gitHost !== 'github.com' || !parsedScope.isDefaultAccount)
+  );
+  const repoSlugKey = useScopedId
+    ? buildScopeId(parsedScope.scopeKey)
+    : resolvedRepo.replace('/', '__');
+  const existingForRepo = existingSubscriptions.filter((s) =>
+    parsedScope ? resolveSubscriptionScopeKey(s) === parsedScope.scopeKey : s.repo === resolvedRepo
+  );
 
   const built = [];
 
@@ -632,8 +589,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 2. Planner
   if (units.planner) {
-    const id = `sub:${repoSlugKey}:planner`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'planner');
+    const canonicalId = `sub:${repoSlugKey}:planner`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'planner');
+    const id = prev?.id || canonicalId;
     built.push({
       id,
       repo: resolvedRepo,
@@ -669,8 +627,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 3. Sensor
   if (units.sensor) {
-    const id = `sub:${repoSlugKey}:sensor`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'sensor');
+    const canonicalId = `sub:${repoSlugKey}:sensor`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'sensor');
+    const id = prev?.id || canonicalId;
     built.push({
       id,
       repo: resolvedRepo,
@@ -706,8 +665,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 4. Worker Pool
   {
-    const id = `sub:${repoSlugKey}:worker-pool`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'worker');
+    const canonicalId = `sub:${repoSlugKey}:worker-pool`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'worker');
+    const id = prev?.id || canonicalId;
     const prevMembersById = new Map(
       (prev?.poolMembers || []).map((m) => [m.memberId.toLowerCase(), m])
     );
@@ -771,8 +731,9 @@ export function parseFactoryConfigToSubscriptions(
 
   // 5. Judge
   if (Array.isArray(units.judges) && units.judges.length > 0) {
-    const id = `sub:${repoSlugKey}:judge`;
-    const prev = findExistingSub(existingForRepo, resolvedRepo, id, 'judge');
+    const canonicalId = `sub:${repoSlugKey}:judge`;
+    const prev = findExistingSub(existingForRepo, resolvedRepo, canonicalId, 'judge');
+    const id = prev?.id || canonicalId;
     const judges = units.judges;
     const isPool = judges.length > 1;
     const prevMembersById = new Map(

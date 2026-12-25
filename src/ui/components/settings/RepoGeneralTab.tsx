@@ -89,7 +89,7 @@ export function RepoGeneralTab({
     setSettingUpProject(false);
     setProjectNotice(null);
     setErrorMsg('');
-  }, [open, repoConfig?.repo, workspaceLocalPath]);
+  }, [open, repoConfig?.scopeKey, repoConfig?.repo, workspaceLocalPath]);
 
   if (!repoConfig) {
     return (
@@ -148,6 +148,7 @@ export function RepoGeneralTab({
     try {
       const res = await callUiTool('ui_save_repo', {
         repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         alias: repoConfig.alias,
         localPath: trimmedInputPath,
         enabled: repoConfig.enabled,
@@ -170,6 +171,7 @@ export function RepoGeneralTab({
     try {
       const res = await callUiTool('ui_apply_preset', {
         repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         preset: 'simple',
         replaceExisting: true,
       });
@@ -188,7 +190,10 @@ export function RepoGeneralTab({
     setSyncingLabels(true);
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_sync_repo_labels', { repo: repoConfig.repo });
+      const res = await callUiTool('ui_sync_repo_labels', {
+        repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
+      });
       if (res?.state) onStateUpdated(res.state);
       const r = res?.labelSyncResult;
       if (r?.failedCount > 0) {
@@ -230,6 +235,7 @@ export function RepoGeneralTab({
     try {
       const res = await callUiTool('ui_import_factory', {
         repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         syncMissingLabels: true,
       });
       if (res?.state) onStateUpdated(res.state);
@@ -263,7 +269,10 @@ export function RepoGeneralTab({
     setLoadingWorkflow(true);
     setErrorMsg('');
     try {
-      const res = await callUiTool('ui_get_label_workflow_template', { repo: repoConfig.repo });
+      const res = await callUiTool('ui_get_label_workflow_template', {
+        repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
+      });
       if (res?.yaml) {
         setWorkflowTemplate({
           path: res.path || '.github/workflows/factory-labels-sync.yml',
@@ -298,6 +307,7 @@ export function RepoGeneralTab({
     try {
       const res = await callUiTool('ui_setup_github_project', {
         repo: repoConfig.repo,
+        ...(repoConfig.scopeKey ? { scopeKey: repoConfig.scopeKey } : {}),
         mode: isSimpleMode ? 'simple' : 'factory-v3',
         syncItems: true,
       });
@@ -437,7 +447,7 @@ export function RepoGeneralTab({
             size="sm"
             onClick={() => {
               onClose();
-              onOpenFactoryInit(repoConfig.repo);
+              onOpenFactoryInit(repoConfig.scopeKey || repoConfig.repo);
             }}
             className="shrink-0"
           >
@@ -660,7 +670,7 @@ export function RepoGeneralTab({
                   setDeleting(true);
                   setErrorMsg('');
                   try {
-                    await onDeleteRepo(repoConfig.repo);
+                    await onDeleteRepo(repoConfig.scopeKey || repoConfig.repo);
                     onClose();
                   } catch (err: any) {
                     setErrorMsg(err?.message || '移除仓库失败');

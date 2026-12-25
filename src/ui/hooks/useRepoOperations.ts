@@ -1,15 +1,19 @@
 import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
+import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 import { resolveEffectiveGithubAccount } from '@/lib/status';
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
+  activeScopeKey?: string;
+  activeScopeKeyRef?: React.MutableRefObject<string>;
   activeRepo: string;
   activeRepoRef: React.MutableRefObject<string>;
   stateEpochRef: React.MutableRefObject<number>;
   dispatchTogglingRef: React.MutableRefObject<boolean>;
   thisWindowConvId: string;
+  setActiveScopeKey?: (scopeKey: string) => void;
   setActiveRepo: (repo: string) => void;
   setErrorMsg: (msg: string) => void;
   onResetTransientOnRepoSwitch: () => void;
@@ -26,11 +30,14 @@ export interface UseRepoOperationsParams {
 
 export function useRepoOperations({
   state,
+  activeScopeKey = '',
+  activeScopeKeyRef,
   activeRepo,
   activeRepoRef,
   stateEpochRef,
   dispatchTogglingRef,
   thisWindowConvId,
+  setActiveScopeKey,
   setActiveRepo,
   setErrorMsg,
   onResetTransientOnRepoSwitch,
@@ -97,13 +104,23 @@ export function useRepoOperations({
           ...(localPath ? { localPath } : {}),
         });
         const targetRepo = res?.connectResult?.repo?.repo || res?.state?.sessionRepo || repo;
+        const targetScopeKey =
+          res?.connectResult?.repo?.scopeKey ||
+          resolveEntryScopeKey(res?.connectResult?.repo) ||
+          res?.state?.sessionScopeKey ||
+          '';
         if (res?.state) {
           applyNextState(res.state as AppState);
         } else {
           await refreshState();
         }
         activeRepoRef.current = targetRepo;
-        setActiveRepoRef.current(targetRepo);
+        if (targetScopeKey && activeScopeKeyRef) {
+          activeScopeKeyRef.current = targetScopeKey;
+          setActiveScopeKey?.(targetScopeKey);
+        } else {
+          setActiveRepoRef.current(targetRepo);
+        }
         setChangingRepo(false);
         toast({ title: '仓库已接入', description: targetRepo });
       } catch (err: any) {
@@ -118,20 +135,36 @@ export function useRepoOperations({
   );
 
   const handleLinkExistingRepo = React.useCallback(
-    async (repo: string) => {
+    async (repoOrScope: string, explicitScopeKey?: string) => {
+      const parsed = parseScopeKeyUi(repoOrScope);
+      const repo = parsed ? parsed.repo : repoOrScope;
+      const scopeKey = explicitScopeKey || (parsed ? parsed.scopeKey : '');
       setErrorMsgRef.current('');
       setConnectError('');
-      setConnectingRepo(repo);
+      setConnectingRepo(scopeKey || repo);
       try {
-        const res = await callUiTool('ui_bind_conversation_repo', { repo });
+        const res = await callUiTool('ui_bind_conversation_repo', {
+          repo,
+          ...(scopeKey ? { scopeKey } : {}),
+        });
         const targetRepo = res?.sessionRepo || res?.state?.sessionRepo || repo;
+        const targetScope = res?.sessionScopeKey || res?.state?.sessionScopeKey || scopeKey;
+        if (targetScope && activeScopeKeyRef) {
+          activeScopeKeyRef.current = targetScope;
+          setActiveScopeKey?.(targetScope);
+        }
         if (res?.state) {
           applyNextState(res.state as AppState);
         } else {
           await refreshState();
         }
         activeRepoRef.current = targetRepo;
-        setActiveRepoRef.current(targetRepo);
+        if (targetScope && activeScopeKeyRef) {
+          activeScopeKeyRef.current = targetScope;
+          setActiveScopeKey?.(targetScope);
+        } else {
+          setActiveRepoRef.current(targetRepo);
+        }
         setChangingRepo(false);
         toast({ title: '已关联到当前对话', description: targetRepo });
       } catch (err: any) {
@@ -158,7 +191,11 @@ export function useRepoOperations({
     setErrorMsgRef.current('');
     const opId = beginBusy('套用模板中...');
     try {
-      const res = await callUiTool('ui_apply_preset', { repo: activeRepo, preset: 'simple' });
+      const res = await callUiTool('ui_apply_preset', {
+        repo: activeRepo,
+        ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
+        preset: 'simple',
+      });
       if (res?.state) applyNextState(res.state as AppState);
       toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
     } catch (err: any) {
@@ -168,7 +205,7 @@ export function useRepoOperations({
     } finally {
       endBusy(opId);
     }
-  }, [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]);
+  }, [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]);
 
   const handleToggleDispatch = React.useCallback(
     async (nextVal: boolean) => {
@@ -199,7 +236,14 @@ export function useRepoOperations({
     setErrorMsgRef.current('');
     const opId = beginBusy('同步中...');
     try {
-      const res = await callUiTool('ui_sync_now', activeRepo ? { repo: activeRepo } : {});
+      const res = await callUiTool(
+        'ui_sync_now',
+        activeScopeKey
+          ? { repo: activeRepo, scopeKey: activeScopeKey }
+          : activeRepo
+            ? { repo: activeRepo }
+            : {}
+      );
       if (res?.state) applyNextState(res.state as AppState);
       const sr = res?.syncResult;
       const syncErr =
@@ -223,14 +267,20 @@ export function useRepoOperations({
     } finally {
       endBusy(opId);
     }
-  }, [beginBusy, endBusy, callUiTool, activeRepo, applyNextState, toast]);
+  }, [beginBusy, endBusy, callUiTool, activeRepo, activeScopeKey, applyNextState, toast]);
 
   const handleDeleteRepo = React.useCallback(
     async (repo: string) => {
       setErrorMsgRef.current('');
       const opId = beginBusy('移除仓库...');
       try {
-        const res = await callUiTool('ui_delete_repo', { repo });
+        const parsed = parseScopeKeyUi(repo);
+        const repoSlug = parsed ? parsed.repo : repo;
+        const targetScope = parsed ? parsed.scopeKey : activeScopeKey;
+        const res = await callUiTool('ui_delete_repo', {
+          repo: repoSlug,
+          ...(targetScope ? { scopeKey: targetScope } : {}),
+        });
         if (res?.state) applyNextState(res.state as AppState);
         setChangingRepo(false);
         toast({ title: '已移除仓库接入', description: repo });
@@ -242,7 +292,7 @@ export function useRepoOperations({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, activeScopeKey, applyNextState, toast]
   );
 
   const canStartSidecar =
@@ -300,11 +350,15 @@ export function useRepoOperations({
 
   let healthIssue = '';
   if (state) {
-    const activeRepoConfig = activeRepo
-      ? (state.config?.repos || []).find((r) => r.repo === activeRepo) || null
-      : null;
-    const activeSubs = activeRepo
-      ? (state.config?.subscriptions || []).filter((s) => s.repo === activeRepo && s.enabled !== false)
+    const activeRepoConfig = activeScopeKey
+      ? (state.config?.repos || []).find((r) => resolveEntryScopeKey(r) === activeScopeKey) || null
+      : activeRepo
+        ? (state.config?.repos || []).find((r) => r.repo === activeRepo) || null
+        : null;
+    const activeSubs = activeRepo || activeScopeKey
+      ? (state.config?.subscriptions || []).filter(
+          (s) => s.enabled !== false && matchesRepoScope(s, activeScopeKey, activeRepo)
+        )
       : [];
     const githubAccounts = state.config?.githubAccounts || [];
     const githubAccountsAuth = state.githubAccountsAuth || {};

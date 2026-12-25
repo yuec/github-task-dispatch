@@ -234,6 +234,9 @@ export interface ChannelInboxSummary {
 
 export interface SubscriptionConfig {
   id: string;
+  scopeKey?: string;
+  gitHost?: string;
+  accountId?: string;
   repo: string;
   name: string;
   description?: string;
@@ -269,6 +272,9 @@ export interface RepoGithubProjectConfig {
 
 export interface RepoConfig {
   id: string;
+  scopeKey?: string;
+  gitHost?: string;
+  accountId?: string;
   repo: string;
   alias: string;
   localPath: string;
@@ -312,6 +318,8 @@ export interface DiscoveredGhAccount {
 }
 
 export interface IdentityMismatchEntry {
+  scopeKey?: string;
+  gitHost?: string;
   repo: string;
   number: number;
   kind: 'issue' | 'pr';
@@ -378,6 +386,8 @@ export interface BlockedByRef {
 }
 
 export interface TaskItem {
+  scope_key?: string;
+  scopeKey?: string;
   repo: string;
   number: number;
   kind: 'issue' | 'pr';
@@ -422,6 +432,8 @@ export interface TaskEvent {
 }
 
 export interface OccupancyItem {
+  scope_key?: string;
+  scopeKey?: string;
   member_id: string;
   subscription_id: string;
   repo: string;
@@ -435,6 +447,8 @@ export interface OccupancyItem {
 }
 
 export interface DispatchLogItem {
+  scope_key?: string;
+  scopeKey?: string;
   id: number;
   event_key: string;
   subscription_id: string;
@@ -458,6 +472,8 @@ export interface DispatchLogItem {
 
 export interface WorkspaceContext {
   localPath: string;
+  gitHost?: string;
+  scopeKey?: string;
   repo: string;
   hasFactoryConfig: boolean;
   factoryConfigPath: string;
@@ -555,6 +571,8 @@ export interface ChannelUserItem {
 }
 
 export interface TaskChannelThreadItem {
+  scope_key?: string;
+  scopeKey?: string;
   repo: string;
   number: number;
   subscription_id: string;
@@ -636,6 +654,9 @@ export interface LabelSyncResult {
 }
 
 export interface FactoryConfigDriftInfo {
+  scopeKey?: string;
+  gitHost?: string;
+  accountId?: string;
   repo?: string;
   lastImportedHash?: string;
   latestHash?: string;
@@ -804,9 +825,11 @@ export interface HostRuntimeStatus {
 export interface AppState {
   version: string;
   config: DispatcherConfig;
+  configuredScopeKeys?: string[];
   currentConversationId: string;
   workspaceContext: WorkspaceContext | null;
   sessionRepo?: string;
+  sessionScopeKey?: string;
   identifiedSession?: IdentifiedSessionInfo | null;
   factoryConfigDrift?: Record<string, FactoryConfigDriftInfo>;
   conversationTitles?: Record<string, string>;
@@ -856,7 +879,7 @@ export interface AppState {
   pendingPaneCount?: number;
   agentStates?: Record<string, AgentRoleState[]>;
   syncSummary?: Record<string, RepoSyncSummary>;
-  initialFocus?: { repo?: string; subscriptionId?: string; view?: string };
+  initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
 }
 
 export type BusinessFlowReceiptState = 'verified' | 'failed' | 'stale' | 'unverified';

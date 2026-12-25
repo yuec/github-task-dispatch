@@ -415,6 +415,7 @@ export async function opImportFactory(
   {
     localPath = '',
     repo = '',
+    scopeKey = '',
     dryRun = false,
     syncMissingLabels = false,
     hostPaths = [],
@@ -425,12 +426,22 @@ export async function opImportFactory(
 ) {
   let effectivePath = String(localPath || '').trim();
   const rawRepo = String(repo || '').trim();
-  const slug = rawRepo ? normalizeRepoSlug(rawRepo) : '';
-  if (rawRepo && !slug) {
-    throw new Error(`Invalid repository slug: ${repo}`);
-  }
-  if (!effectivePath && slug) {
-    const resolved = await resolveLocalPathForRepo(db, cfg, slug, { hostPaths });
+  const rawScopeKey = String(scopeKey || '').trim();
+  const resolvedTarget =
+    rawRepo || rawScopeKey
+      ? resolveConfiguredRepoScope(cfg, {
+          repo: rawRepo,
+          scopeKey: rawScopeKey,
+          allowUnconfigured: true,
+        })
+      : null;
+  const slug = resolvedTarget?.repo || (rawRepo ? normalizeRepoSlug(rawRepo) : '');
+  const resolvedScopeKey = resolvedTarget?.isConfigured ? resolvedTarget.scopeKey : rawScopeKey || (rawRepo && parseScopeKey(rawRepo)?.scopeKey) || '';
+  if (!effectivePath && (slug || resolvedScopeKey)) {
+    const resolved = await resolveLocalPathForRepo(db, cfg, slug, {
+      scopeKey: resolvedScopeKey,
+      hostPaths,
+    });
     if (resolved?.localPath) effectivePath = resolved.localPath;
   } else if (!effectivePath && !slug) {
     const ws = await detectWorkspaceContext(db, { hostPaths });
@@ -441,6 +452,7 @@ export async function opImportFactory(
     importFactoryConfig(baseCfg, {
       localPath: effectivePath,
       repo: slug || '',
+      ...(resolvedScopeKey ? { scopeKey: resolvedScopeKey } : {}),
       dryRun: Boolean(dryRun),
       configPath: targetConfigPath,
       execFn,

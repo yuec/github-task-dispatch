@@ -12,6 +12,7 @@ import {
   findWindowAssignments,
   type ThisWindowInfo,
 } from '@/lib/status';
+import { resolveEntryScopeKey } from '@/lib/scope';
 import { generatePaneNonce } from './useMcpSession';
 import {
   HANDSHAKE_WAIT_WINDOW_MS,
@@ -41,6 +42,7 @@ export {
 
 export interface UseWindowHandshakeParams {
   state: AppState | null;
+  activeScopeKey?: string;
   activeRepo: string;
   thisWindow: ThisWindowInfo;
   appRef: React.MutableRefObject<McpExtApp | null>;
@@ -64,6 +66,7 @@ export interface UseWindowHandshakeParams {
 
 export function useWindowHandshake({
   state,
+  activeScopeKey = '',
   activeRepo,
   thisWindow,
   appRef,
@@ -444,9 +447,13 @@ export function useWindowHandshake({
         )
     );
     return assignments
-      .map((a) => `${a.sub.repo !== activeRepo ? `${a.sub.repo} ` : ''}${a.label}`)
+      .map((a) => {
+        const subScope = resolveEntryScopeKey(a.sub);
+        const sameScope = activeScopeKey ? subScope === activeScopeKey : a.sub.repo === activeRepo;
+        return `${!sameScope ? `${a.sub.repo} ` : ''}${a.label}`;
+      })
       .join('、');
-  }, [bindTarget, thisWindow.convId, state?.config.subscriptions, activeRepo]);
+  }, [bindTarget, thisWindow.convId, state?.config.subscriptions, activeScopeKey, activeRepo]);
 
   const openBindDialog = (target: BindWindowTarget) => {
     setBindPaneUnavailable(false);

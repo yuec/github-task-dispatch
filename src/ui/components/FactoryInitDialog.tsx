@@ -22,6 +22,7 @@ const FACTORY_INIT_STEPS = [{ label: '选项' }, { label: '确认' }];
 
 interface FactoryInitDialogProps {
   repo: string;
+  scopeKey?: string;
   initialLocalPath: string;
   hasExistingSubs: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
@@ -31,6 +32,7 @@ interface FactoryInitDialogProps {
 
 export function FactoryInitDialog({
   repo,
+  scopeKey = '',
   initialLocalPath,
   hasExistingSubs,
   callUiTool,
@@ -67,6 +69,7 @@ export function FactoryInitDialog({
     try {
       const res = await callUiTool('ui_init_factory', {
         repo,
+        ...(scopeKey ? { scopeKey } : {}),
         localPath,
         syncLabels,
         writeScaffold,
@@ -101,6 +104,7 @@ export function FactoryInitDialog({
   }, [
     callUiTool,
     repo,
+    scopeKey,
     localPath,
     syncLabels,
     writeScaffold,
@@ -150,6 +154,7 @@ export function FactoryInitDialog({
     try {
       const res = await callUiTool('ui_init_factory', {
         repo,
+        ...(scopeKey ? { scopeKey } : {}),
         localPath,
         syncLabels,
         writeScaffold,

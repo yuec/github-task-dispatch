@@ -766,14 +766,17 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
     assert.ok(Array.isArray(state.tasks));
     assert.ok(Array.isArray(state.occupancies));
     assert.ok(Array.isArray(state.dispatchLogs));
-    assert.ok(state.syncStates[repo]);
+    assert.ok(Array.isArray(state.configuredScopeKeys) && state.configuredScopeKeys.includes(scopeKey));
+    assert.ok(state.syncStates[scopeKey]);
+    assert.equal(state.syncStates[repo], undefined);
     assert.ok(state.sidecar);
 
-    // New agentStates and syncSummary fields
-    assert.ok(Array.isArray(state.agentStates?.[repo]));
-    assert.equal(state.agentStates[repo].length, 5);
+    // New agentStates and syncSummary fields (keyed by scopeKey)
+    assert.ok(Array.isArray(state.agentStates?.[scopeKey]));
+    assert.equal(state.agentStates[repo], undefined);
+    assert.equal(state.agentStates[scopeKey].length, 5);
 
-    const worker = state.agentStates[repo].find((a) => a.role === 'worker');
+    const worker = state.agentStates[scopeKey].find((a) => a.role === 'worker');
     assert.equal(worker.status, 'busy');
     assert.equal(worker.busyCount, 1);
     assert.equal(worker.memberStates.find((m) => m.unit === 'Worker-A').status, 'busy');
@@ -783,11 +786,11 @@ test('MCP ui_get_state includes agentStates and syncSummary while preserving exi
       [[14, true]]
     );
 
-    const ctrl = state.agentStates[repo].find((a) => a.role === 'control');
+    const ctrl = state.agentStates[scopeKey].find((a) => a.role === 'control');
     assert.equal(ctrl.pendingInboxCount, 1);
     assert.equal(ctrl.pendingCount, 1);
 
-    const summary = state.syncSummary?.[repo];
+    const summary = state.syncSummary?.[scopeKey];
     assert.ok(summary);
     assert.equal(summary.githubLastPollAt, nowMs - 5_000);
     assert.equal(summary.sidecarLastTickAt, nowMs - 2_000);
@@ -1164,27 +1167,28 @@ test('MCP ui_get_state reflects stalled worker when Antigravity ListConversation
       arguments: {},
     });
     assert.equal(res.result?.isError, undefined);
+    const scopeKey = 'github.com|default|acme/live-probe-repo';
     const state = res.result?.structuredContent;
-    const worker = state.agentStates[repo].find((a) => a.role === 'worker');
+    const worker = state.agentStates[scopeKey].find((a) => a.role === 'worker');
     const workerA = worker.memberStates.find((m) => m.unit === 'Worker-A');
     assert.equal(worker.status, 'stalled');
     assert.equal(workerA.status, 'stalled');
     assert.equal(workerA.activeTasks[0].isStalled, true);
     assert.equal(workerA.activeTasks[0].conversationRunState, 'RUN_STATE_IDLE');
-    assert.equal(state.syncSummary[repo].activeAgentCount, 0);
+    assert.equal(state.syncSummary[scopeKey].activeAgentCount, 0);
 
     // Quick release via ui_release_slot returns state with Worker-A idle
     const releaseRes = await client.rpc(3, 'tools/call', {
       name: 'ui_action',
       arguments: {
         action: 'ui_release_slot',
-        params: { repo, number: 57, memberId: 'worker-a', slot: 'default' },
+        params: { repo, scopeKey, number: 57, memberId: 'worker-a', slot: 'default' },
       },
     });
     assert.equal(releaseRes.result?.isError, undefined);
     assert.equal(releaseRes.result?.structuredContent?.released, 1);
     const afterState = releaseRes.result?.structuredContent?.state;
-    const afterWorker = afterState.agentStates[repo].find((a) => a.role === 'worker');
+    const afterWorker = afterState.agentStates[scopeKey].find((a) => a.role === 'worker');
     assert.equal(afterWorker.status, 'idle');
     assert.equal(afterWorker.memberStates.find((m) => m.unit === 'Worker-A').status, 'idle');
   } finally {

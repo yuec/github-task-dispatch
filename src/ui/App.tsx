@@ -50,6 +50,11 @@ import { useWindowHandshake } from '@/hooks/useWindowHandshake';
 import { useRepoOperations } from '@/hooks/useRepoOperations';
 import { useRoleManager } from '@/hooks/useRoleManager';
 import { useTaskInspector } from '@/hooks/useTaskInspector';
+import {
+  deriveScopedWorkspaceSlice,
+  resolveEntryScopeKey,
+  resolveFactoryInitTarget,
+} from '@/lib/scope';
 
 export function App() {
   const { toast } = useToast();
@@ -141,6 +146,9 @@ export function App() {
   const session = useMcpSession({ onInitialFocus, toast });
   const {
     state,
+    activeScopeKey,
+    setActiveScopeKey,
+    activeScopeKeyRef,
     activeRepo,
     setActiveRepo,
     activeRepoRef,
@@ -174,25 +182,20 @@ export function App() {
     workspaceLocalPathForRepo,
   } = session;
 
-  // Derived active-repo slices
-  const activeRepoConfig = React.useMemo(
-    () => repos.find((r) => r.repo === activeRepo) || null,
-    [repos, activeRepo]
-  );
-
-  const activeSubs = React.useMemo(
-    () => (state?.config.subscriptions || []).filter((s) => s.repo === activeRepo),
-    [state, activeRepo]
-  );
-
-  const activeTasks = React.useMemo(
-    () => (state?.tasks || []).filter((t) => t.repo === activeRepo),
-    [state, activeRepo]
-  );
-
-  const activeOccupancies = React.useMemo(
-    () => (state?.occupancies || []).filter((o) => o.repo === activeRepo),
-    [state, activeRepo]
+  // Derived active-repo slices (scoped by activeScopeKey)
+  const {
+    activeRepoConfig,
+    effectiveScopeKey,
+    activeSubs,
+    activeTasks,
+    activeOccupancies,
+    activeDispatchLogs,
+    activeIdentityMismatches,
+    activeFactoryDrift,
+    activeWorkspaceLocalPath,
+  } = React.useMemo(
+    () => deriveScopedWorkspaceSlice(state, activeScopeKey, activeRepo),
+    [state, activeScopeKey, activeRepo]
   );
 
   const activeInboxItems = React.useMemo(() => {
@@ -222,19 +225,14 @@ export function App() {
     [activeChannelSubs]
   );
 
-  const activeDispatchLogs = React.useMemo(
-    () => (state?.dispatchLogs || []).filter((l) => l.repo === activeRepo),
-    [state, activeRepo]
-  );
-
   const activeControlSubId = React.useMemo(
     () => activeSubs.find((s) => s.role === 'control')?.id || '',
     [activeSubs]
   );
 
   const activeAgentStates = React.useMemo(
-    () => (state ? extractRepoAgentStates(state, activeRepo) : undefined),
-    [state, activeRepo]
+    () => (state ? extractRepoAgentStates(state, effectiveScopeKey || activeRepo) : undefined),
+    [state, effectiveScopeKey, activeRepo]
   );
 
   const bossTodos = React.useMemo(
@@ -242,23 +240,16 @@ export function App() {
       activeRepo
         ? buildBossTodos({
             repo: activeRepo,
+            scopeKey: effectiveScopeKey,
             tasks: activeTasks,
             subscriptions: activeSubs,
             agentStates: activeAgentStates,
             taskChannelThreads: state?.taskChannelThreads || [],
-            identityMismatches: state?.identityMismatches?.[activeRepo] || {},
+            identityMismatches: activeIdentityMismatches,
             channelInboxItems: activeInboxItems,
           })
         : [],
-    [
-      activeRepo,
-      activeTasks,
-      activeSubs,
-      activeAgentStates,
-      state?.taskChannelThreads,
-      state?.identityMismatches,
-      activeInboxItems,
-    ]
+    [activeRepo, effectiveScopeKey, activeTasks, activeSubs, activeAgentStates, state?.taskChannelThreads, activeIdentityMismatches, activeInboxItems]
   );
 
   const navigableBossTodos = React.useMemo(
@@ -279,6 +270,7 @@ export function App() {
 
   const roleMgr = useRoleManager({
     state,
+    activeScopeKey: effectiveScopeKey,
     activeRepo,
     activeSubs,
     setErrorMsg,
@@ -292,6 +284,7 @@ export function App() {
 
   const taskInspector = useTaskInspector({
     state,
+    activeScopeKey: effectiveScopeKey,
     activeRepo,
     activeTasks,
     activeSubs,
@@ -308,11 +301,14 @@ export function App() {
 
   const repoOps = useRepoOperations({
     state,
+    activeScopeKey: effectiveScopeKey,
+    activeScopeKeyRef,
     activeRepo,
     activeRepoRef,
     stateEpochRef,
     dispatchTogglingRef,
     thisWindowConvId: thisWindow.convId,
+    setActiveScopeKey,
     setActiveRepo,
     setErrorMsg,
     onResetTransientOnRepoSwitch: () => resetForRepoChangeRef.current(),
@@ -326,6 +322,7 @@ export function App() {
 
   const handshake = useWindowHandshake({
     state,
+    activeScopeKey: effectiveScopeKey,
     activeRepo,
     thisWindow,
     appRef,
@@ -378,6 +375,7 @@ export function App() {
 
   useWorkspacePolling({
     state,
+    activeScopeKey: effectiveScopeKey,
     activeRepo,
     showRepoWorkspace,
     shouldLivePoll,
@@ -385,6 +383,7 @@ export function App() {
     canMessageConversation,
     appRef,
     stateRef,
+    activeScopeKeyRef,
     activeRepoRef,
     verifiedConvIdRef,
     stateEpochRef,
@@ -395,11 +394,12 @@ export function App() {
     applyNextState,
   });
 
-  const prevActiveRepoRef = React.useRef<string>('');
+  const prevActiveScopeRef = React.useRef<string>('');
+  const activeScopeGuard = effectiveScopeKey || activeRepo;
   React.useEffect(() => {
-    const prev = prevActiveRepoRef.current;
-    prevActiveRepoRef.current = activeRepo;
-    if (prev && prev !== activeRepo) {
+    const prev = prevActiveScopeRef.current;
+    prevActiveScopeRef.current = activeScopeGuard;
+    if (prev && prev !== activeScopeGuard) {
       setErrorMsg('');
       repoOps.setConnectError('');
       repoOps.setGhReposError('');
@@ -407,7 +407,7 @@ export function App() {
       closeSettings();
       setHistoryOpen(false);
     }
-  }, [activeRepo]);
+  }, [activeScopeGuard]);
 
   React.useEffect(() => {
     if (activeChannelSubs.length === 0 && historyOpen) {
@@ -686,7 +686,7 @@ export function App() {
         </div>
       )}
 
-      {showRepoWorkspace && state.factoryConfigDrift?.[activeRepo]?.hasUpdate && (
+      {showRepoWorkspace && activeFactoryDrift?.hasUpdate && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
           <span className="min-w-0 flex-1 truncate">
             检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签
@@ -708,7 +708,7 @@ export function App() {
               disabled={roleMgr.syncingFactoryDrift}
               onClick={() =>
                 void roleMgr.handleDismissFactoryDrift(
-                  state.factoryConfigDrift?.[activeRepo]?.latestHash || ''
+                  activeFactoryDrift?.latestHash || ''
                 )
               }
             >
@@ -760,7 +760,9 @@ export function App() {
                   errorMsg={repoOps.connectError || repoOps.ghReposError || errorMsg}
                   onRefreshGithubRepos={repoOps.refreshGithubRepos}
                   onConnectRepo={repoOps.handleConnectRepo}
-                  onLinkExistingRepo={(repo) => void repoOps.handleLinkExistingRepo(repo)}
+                  onLinkExistingRepo={(repo, scopeKey) =>
+                    void repoOps.handleLinkExistingRepo(repo, scopeKey)
+                  }
                   sessionIsolated
                   isFirstRun={!hasRepos}
                 />
@@ -791,7 +793,7 @@ export function App() {
                 repo={activeRepo}
                 busy={Boolean(busyMsg)}
                 onApplySimple={() => void repoOps.handleApplySimplePreset()}
-                onOpenFactoryInit={() => setFactoryInitRepo(activeRepo)}
+                onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
                 onOpenCreateCustom={roleMgr.openCreateCustomRole}
               />
             </div>
@@ -824,15 +826,16 @@ export function App() {
                   officeActions={officeActions}
                   onOpenMessages={activeChannelSubs.length ? () => setHistoryOpen(true) : undefined}
                   onOpenActivity={() => setActivitySheetOpen(true)}
-                  key={activeRepo}
+                  key={effectiveScopeKey || activeRepo}
                   repo={activeRepo}
+                  scopeKey={effectiveScopeKey}
                   tasks={activeTasks}
                   subscriptions={activeSubs}
                   repoConfig={activeRepoConfig}
                   githubAccounts={state.config.githubAccounts || []}
                   githubAccountsAuth={state.githubAccountsAuth || {}}
                   defaultAuth={state.auth}
-                  identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+                  identityMismatches={activeIdentityMismatches}
                   occupancies={activeOccupancies}
                   dispatchLogs={activeDispatchLogs}
                   inboxItems={activeInboxItems}
@@ -842,7 +845,7 @@ export function App() {
                   channelRuntimeStatus={state.channelRuntimeStatus}
                   channelAccountAvatars={state.channelAccountAvatars || {}}
                   agentStates={activeAgentStates}
-                  syncSummary={extractRepoSyncSummary(state, activeRepo)}
+                  syncSummary={extractRepoSyncSummary(state, effectiveScopeKey || activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
                   onInspectTask={(t) => {
                     setActiveBossTodoId(null);
@@ -907,15 +910,11 @@ export function App() {
         repoConfig={showRepoWorkspace ? activeRepoConfig : null}
         subscriptions={showRepoWorkspace ? activeSubs : []}
         allSubscriptions={state.config.subscriptions || []}
-        workspaceLocalPath={
-          showRepoWorkspace && state.workspaceContext?.repo === activeRepo
-            ? state.workspaceContext.localPath
-            : ''
-        }
+        workspaceLocalPath={showRepoWorkspace ? activeWorkspaceLocalPath : ''}
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
-        identityMismatches={showRepoWorkspace ? state.identityMismatches?.[activeRepo] || {} : {}}
+        identityMismatches={showRepoWorkspace ? activeIdentityMismatches : {}}
         channelProviders={state.channelProviders || []}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
@@ -959,22 +958,24 @@ export function App() {
       />
 
       {/* Factory v3 Init Wizard Dialog */}
-      {factoryInitRepo && (
-        <FactoryInitDialog
-          repo={factoryInitRepo}
-          initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
-          hasExistingSubs={(state?.config.subscriptions || []).some(
-            (s) => s.repo === factoryInitRepo
-          )}
-          callUiTool={callUiTool}
-          onClose={() => setFactoryInitRepo('')}
-          onSuccess={(nextState, summary) => {
-            if (nextState) applyNextState(nextState);
-            setFactoryInitRepo('');
-            toast({ title: 'Factory v3 初始化完成', description: summary });
-          }}
-        />
-      )}
+      {factoryInitRepo && (() => {
+        const initTarget = resolveFactoryInitTarget(factoryInitRepo, state?.config.subscriptions || []);
+        return (
+          <FactoryInitDialog
+            repo={initTarget.repo}
+            scopeKey={initTarget.scopeKey}
+            initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
+            hasExistingSubs={initTarget.hasExistingSubs}
+            callUiTool={callUiTool}
+            onClose={() => setFactoryInitRepo('')}
+            onSuccess={(nextState, summary) => {
+              if (nextState) applyNextState(nextState);
+              setFactoryInitRepo('');
+              toast({ title: 'Factory v3 初始化完成', description: summary });
+            }}
+          />
+        );
+      })()}
 
       {/* Activity & Runtime Sheet */}
       <ActivitySheet
@@ -989,7 +990,7 @@ export function App() {
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
         onBindSubscription={handshake.openBindForSubscription}
       />
-      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
+      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} scopeKey={showRepoWorkspace ? effectiveScopeKey : ''} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
 
       {/* Team Management Sheet */}
       <TeamSheet
@@ -1000,7 +1001,7 @@ export function App() {
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
-        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+        identityMismatches={activeIdentityMismatches}
         bindingWait={handshake.bindingWait}
         thisWindow={thisWindow}
         thisWindowHasRole={handshake.thisWindowHasRole}
@@ -1029,7 +1030,7 @@ export function App() {
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
-        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+        identityMismatches={activeIdentityMismatches}
         occupancies={activeOccupancies}
         conversationTitles={state.conversationTitles || {}}
         bindingWait={handshake.bindingWait}
@@ -1038,15 +1039,9 @@ export function App() {
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
-        repoLabels={
-          roleMgr.detailSub?.repo ? roleMgr.repoLabelsMap[roleMgr.detailSub.repo] || [] : []
-        }
+        repoLabels={roleMgr.detailSub?.repo ? roleMgr.repoLabelsMap[resolveEntryScopeKey(roleMgr.detailSub) || roleMgr.detailSub.repo] || [] : []}
         loadingRepoLabels={roleMgr.loadingRepoLabels}
-        onRefreshRepoLabels={
-          roleMgr.detailSub?.repo
-            ? () => void roleMgr.loadRepoLabels(roleMgr.detailSub!.repo, true)
-            : undefined
-        }
+        onRefreshRepoLabels={roleMgr.detailSub?.repo ? () => void roleMgr.loadRepoLabels(resolveEntryScopeKey(roleMgr.detailSub!) || roleMgr.detailSub!.repo, true) : undefined}
         activeTab={roleMgr.detailTab}
         onTabChange={roleMgr.setDetailTab}
         onClose={roleMgr.closeRoleDetail}
@@ -1067,7 +1062,7 @@ export function App() {
         githubAccounts={state.config.githubAccounts || []}
         githubAccountsAuth={state.githubAccountsAuth || {}}
         defaultAuth={state.auth}
-        identityMismatches={state.identityMismatches?.[activeRepo] || {}}
+        identityMismatches={activeIdentityMismatches}
         triggerSubId={taskInspector.triggerSubId}
         triggerSlot={taskInspector.triggerSlot}
         dryRunResult={taskInspector.dryRunResult}

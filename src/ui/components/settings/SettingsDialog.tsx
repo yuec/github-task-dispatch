@@ -217,6 +217,7 @@ export function SettingsDialog({
             <SessionScheduleTab
               open={open}
               activeRepo={repoConfig?.repo || ''}
+              activeScopeKey={repoConfig?.scopeKey || ''}
               globalConfig={globalConfig}
               channelPollIntervalSec={channelPollIntervalSec}
               ephemeralSessionCleanup={ephemeralSessionCleanup}

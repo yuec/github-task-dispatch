@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AlertCircle, AlertTriangle, CheckCircle2, FilePlus2, Layers, ShieldAlert, Sparkles, X } from 'lucide-react';
 import type { BusinessFlowMutationResponse, BusinessFlowValidationFailure } from '@/types';
+import { matchesFlowResponseTarget } from '@/lib/scope';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
@@ -20,6 +21,7 @@ const FLOW_ID_RE = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 
 export interface BusinessFlowCreateFormProps {
   repo: string;
+  scopeKey?: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
   confirmedFlowIds?: string[];
@@ -33,6 +35,7 @@ export interface BusinessFlowCreateFormProps {
 
 export function BusinessFlowCreateForm({
   repo,
+  scopeKey = '',
   localPathMissing,
   existingFlowIds,
   confirmedFlowIds = [],
@@ -48,12 +51,13 @@ export function BusinessFlowCreateForm({
   const [goal, setGoal] = React.useState('');
   const [submittingMode, setSubmittingMode] = React.useState<'' | 'draft' | 'init'>('');
   const [formError, setFormError] = React.useState('');
-  const repoRef = React.useRef(repo);
-  const prevRepoRef = React.useRef(repo);
+  const scopeGuard = scopeKey || repo;
+  const repoRef = React.useRef(scopeGuard);
+  const prevRepoRef = React.useRef(scopeGuard);
   const submitReqRef = React.useRef(0);
-  repoRef.current = repo;
-  if (prevRepoRef.current !== repo) {
-    prevRepoRef.current = repo;
+  repoRef.current = scopeGuard;
+  if (prevRepoRef.current !== scopeGuard) {
+    prevRepoRef.current = scopeGuard;
     submitReqRef.current += 1;
   }
 
@@ -63,7 +67,7 @@ export function BusinessFlowCreateForm({
     setGoal('');
     setFormError('');
     setSubmittingMode('');
-  }, [repo, defaultFlowId]);
+  }, [scopeGuard, defaultFlowId]);
 
   const submitting = submittingMode !== '';
 
@@ -100,6 +104,7 @@ export function BusinessFlowCreateForm({
 
   const handleSubmit = async (mode: 'draft' | 'init') => {
     const targetRepo = repo;
+    const targetGuard = scopeKey || targetRepo;
     if (localPathMissing || submitting || !targetRepo) return;
     const validated = validateInputs(mode);
     if (!validated.ok) {
@@ -115,14 +120,15 @@ export function BusinessFlowCreateForm({
         mode === 'draft' ? 'ui_request_business_flow_draft' : 'ui_init_business_flow';
       const payload: Record<string, any> = {
         repo: targetRepo,
+        ...(scopeKey ? { scopeKey } : {}),
         flowId: validated.cleanId,
       };
       if (validated.cleanTitle) payload.title = validated.cleanTitle;
       if (validated.cleanGoal) payload.goal = validated.cleanGoal;
 
       const res = (await callUiTool(toolName, payload)) as BusinessFlowMutationResponse;
-      if (reqId !== submitReqRef.current || targetRepo !== repoRef.current) return;
-      if (res?.repo && res.repo !== targetRepo) return;
+      if (reqId !== submitReqRef.current || targetGuard !== repoRef.current) return;
+      if (!matchesFlowResponseTarget(res, targetGuard)) return;
       if (res && res.ok === false) {
         const msg = res.error || (mode === 'draft' ? '创建 GitHub 起草单失败' : '创建空白草案失败');
         if (
@@ -133,18 +139,18 @@ export function BusinessFlowCreateForm({
           res.flows.length > 0 &&
           onDraftPartialFailure
         ) {
-          onDraftPartialFailure(res, targetRepo);
+          onDraftPartialFailure(res, targetGuard);
           return;
         }
         setFormError(msg);
         return;
       }
-      onSuccess(res, mode, targetRepo);
+      onSuccess(res, mode, targetGuard);
     } catch (err: any) {
-      if (reqId !== submitReqRef.current || targetRepo !== repoRef.current) return;
+      if (reqId !== submitReqRef.current || targetGuard !== repoRef.current) return;
       setFormError(err?.message || (mode === 'draft' ? '发起 Control 起草失败' : '创建空白草案失败'));
     } finally {
-      if (reqId === submitReqRef.current && targetRepo === repoRef.current) {
+      if (reqId === submitReqRef.current && targetGuard === repoRef.current) {
         setSubmittingMode('');
       }
     }
@@ -259,6 +265,7 @@ export interface BusinessFlowCreatePanelProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   repo: string;
+  scopeKey?: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
   confirmedFlowIds?: string[];
@@ -271,6 +278,7 @@ export function BusinessFlowCreatePanel({
   open,
   onOpenChange,
   repo,
+  scopeKey = '',
   localPathMissing,
   existingFlowIds,
   confirmedFlowIds = [],
@@ -279,8 +287,9 @@ export function BusinessFlowCreatePanel({
   onDraftPartialFailure,
 }: BusinessFlowCreatePanelProps) {
   const defaultFlowId = existingFlowIds.includes('core-flow') ? '' : 'core-flow';
-  const repoRef = React.useRef(repo);
-  repoRef.current = repo;
+  const scopeGuard = scopeKey || repo;
+  const repoRef = React.useRef(scopeGuard);
+  repoRef.current = scopeGuard;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-md p-4">
@@ -292,17 +301,18 @@ export function BusinessFlowCreatePanel({
         </DialogHeader>
         <BusinessFlowCreateForm
           repo={repo}
+          scopeKey={scopeKey}
           localPathMissing={localPathMissing}
           existingFlowIds={existingFlowIds}
           confirmedFlowIds={confirmedFlowIds}
           defaultFlowId={defaultFlowId}
           callUiTool={callUiTool}
-          onSuccess={(res, mode, targetRepo = repo) => {
+          onSuccess={(res, mode, targetRepo = scopeGuard) => {
             if (targetRepo !== repoRef.current) return;
             onOpenChange(false);
             onSuccess(res, mode, targetRepo);
           }}
-          onDraftPartialFailure={(res, targetRepo = repo) => {
+          onDraftPartialFailure={(res, targetRepo = scopeGuard) => {
             if (targetRepo !== repoRef.current) return;
             onOpenChange(false);
             onDraftPartialFailure?.(res, targetRepo);
@@ -415,6 +425,7 @@ export function BusinessFlowStatusBanners({
 
 export function BusinessFlowEmptyState({
   repo,
+  scopeKey = '',
   localPathMissing,
   existingFlowIds,
   confirmedFlowIds = [],
@@ -423,6 +434,7 @@ export function BusinessFlowEmptyState({
   onDraftPartialFailure,
 }: {
   repo: string;
+  scopeKey?: string;
   localPathMissing: boolean;
   existingFlowIds: string[];
   confirmedFlowIds?: string[];
@@ -445,6 +457,7 @@ export function BusinessFlowEmptyState({
       <Card className="p-3.5">
         <BusinessFlowCreateForm
           repo={repo}
+          scopeKey={scopeKey}
           localPathMissing={localPathMissing}
           existingFlowIds={existingFlowIds}
           confirmedFlowIds={confirmedFlowIds}

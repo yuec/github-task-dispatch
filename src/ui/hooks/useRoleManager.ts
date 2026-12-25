@@ -1,8 +1,10 @@
 import * as React from 'react';
 import type { AppState, RepoLabelInfo, SubscriptionConfig } from '@/types';
+import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 
 export interface UseRoleManagerParams {
   state: AppState | null;
+  activeScopeKey?: string;
   activeRepo: string;
   activeSubs: SubscriptionConfig[];
   setErrorMsg: (msg: string) => void;
@@ -18,6 +20,7 @@ export interface UseRoleManagerParams {
 
 export function useRoleManager({
   state,
+  activeScopeKey = '',
   activeRepo,
   activeSubs,
   setErrorMsg,
@@ -65,6 +68,7 @@ export function useRoleManager({
     setNewRoleDraft({
       id: '',
       repo: activeRepo,
+      ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
       name: 'New Role',
       unit: 'Worker',
       role: 'worker',
@@ -95,7 +99,7 @@ export function useRoleManager({
       poolMembers: [],
     });
     setDetailTab('settings');
-  }, [activeRepo]);
+  }, [activeRepo, activeScopeKey]);
 
   const handleSaveSub = React.useCallback(
     async (sub: SubscriptionConfig, opts?: { syncMissingLabels?: boolean }) => {
@@ -111,10 +115,14 @@ export function useRoleManager({
         });
         const nextState = res?.state as AppState | undefined;
         if (nextState) applyNextState(nextState);
+        const subScope = resolveEntryScopeKey(sub) || activeScopeKey;
         const created = !sub.id
           ? (nextState?.config?.subscriptions || []).find((s) => !prevIds.has(s.id)) ||
             (nextState?.config?.subscriptions || []).find(
-              (s) => s.repo === sub.repo && s.unit === sub.unit && s.name === sub.name
+              (s) =>
+                (subScope ? resolveEntryScopeKey(s) === subScope : s.repo === sub.repo) &&
+                s.unit === sub.unit &&
+                s.name === sub.name
             )
           : null;
         const savedId = sub.id || created?.id || '';
@@ -127,8 +135,9 @@ export function useRoleManager({
           ? res.labelSyncResult.created
           : [];
         if (createdLabels.length > 0) {
+          const labelCacheKey = resolveEntryScopeKey(sub) || activeScopeKey || sub.repo;
           setRepoLabelsMap((prev) => {
-            const existing = prev[sub.repo] || [];
+            const existing = prev[labelCacheKey] || [];
             const seen = new Set(existing.map((l) => l.name.toLowerCase()));
             const merged = [...existing];
             for (const name of createdLabels) {
@@ -137,7 +146,7 @@ export function useRoleManager({
                 merged.push({ name, color: '0EA5E9', description: '' });
               }
             }
-            return { ...prev, [sub.repo]: merged };
+            return { ...prev, [labelCacheKey]: merged };
           });
           toast({
             title: `角色设置已保存，并自动补齐 ${createdLabels.length} 个标签`,
@@ -159,18 +168,25 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [state, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const loadRepoLabels = React.useCallback(
-    async (targetRepo: string, force = false) => {
-      if (!targetRepo) return;
-      if (!force && repoLabelsMap[targetRepo]) return;
+    async (targetRepoOrScope: string, force = false) => {
+      if (!targetRepoOrScope) return;
+      const parsed = parseScopeKeyUi(targetRepoOrScope);
+      const targetRepo = parsed ? parsed.repo : targetRepoOrScope;
+      const targetScope = parsed ? parsed.scopeKey : activeScopeKey;
+      const cacheKey = targetScope || targetRepo;
+      if (!force && repoLabelsMap[cacheKey]) return;
       setLoadingRepoLabels(true);
       try {
-        const res = await callUiTool('ui_list_repo_labels', { repo: targetRepo });
+        const res = await callUiTool('ui_list_repo_labels', {
+          repo: targetRepo,
+          ...(targetScope ? { scopeKey: targetScope } : {}),
+        });
         if (Array.isArray(res?.labels)) {
-          setRepoLabelsMap((prev) => ({ ...prev, [targetRepo]: res.labels }));
+          setRepoLabelsMap((prev) => ({ ...prev, [cacheKey]: res.labels }));
         }
       } catch {
         // non-fatal autocomplete fetch failure
@@ -178,14 +194,14 @@ export function useRoleManager({
         setLoadingRepoLabels(false);
       }
     },
-    [repoLabelsMap, callUiTool]
+    [repoLabelsMap, callUiTool, activeScopeKey]
   );
 
   React.useEffect(() => {
     if (detailSub?.repo && detailTab === 'settings') {
-      void loadRepoLabels(detailSub.repo, false);
+      void loadRepoLabels(resolveEntryScopeKey(detailSub) || detailSub.repo, false);
     }
-  }, [detailSub?.repo, detailTab, loadRepoLabels]);
+  }, [detailSub?.repo, detailSub?.scopeKey, detailTab, loadRepoLabels]);
 
   const handleSyncFactoryDrift = React.useCallback(async () => {
     if (!activeRepo) return;
@@ -194,6 +210,7 @@ export function useRoleManager({
     try {
       const res = await callUiTool('ui_import_factory', {
         repo: activeRepo,
+        ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         syncMissingLabels: true,
       });
       if (res?.state) applyNextState(res.state as AppState);
@@ -210,7 +227,7 @@ export function useRoleManager({
       }
       toast({ title: 'Factory 配置已同步', description: parts.join('，') });
       if (createdLabels.length > 0) {
-        void loadRepoLabels(activeRepo, true);
+        void loadRepoLabels(activeScopeKey || activeRepo, true);
       }
     } catch (err: any) {
       const msg = err?.message || '同步 Factory 配置失败';
@@ -219,7 +236,7 @@ export function useRoleManager({
     } finally {
       setSyncingFactoryDrift(false);
     }
-  }, [activeRepo, callUiTool, applyNextState, toast, loadRepoLabels]);
+  }, [activeRepo, activeScopeKey, callUiTool, applyNextState, toast, loadRepoLabels]);
 
   const handleDismissFactoryDrift = React.useCallback(
     async (hash = '') => {
@@ -227,6 +244,7 @@ export function useRoleManager({
       try {
         const res = await callUiTool('ui_dismiss_factory_drift', {
           repo: activeRepo,
+          ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
           hash,
         });
         if (res?.state) applyNextState(res.state as AppState);
@@ -234,7 +252,7 @@ export function useRoleManager({
         // non-fatal
       }
     },
-    [activeRepo, callUiTool, applyNextState]
+    [activeRepo, activeScopeKey, callUiTool, applyNextState]
   );
 
   const handleDeleteSub = React.useCallback(
@@ -259,11 +277,27 @@ export function useRoleManager({
   );
 
   const handleReleaseSlot = React.useCallback(
-    async (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => {
+    async (args: {
+      repo?: string;
+      scopeKey?: string;
+      number?: number;
+      memberId?: string;
+      slot?: string;
+    }) => {
       setErrorMsgRef.current('');
       const opId = beginBusy('释放中...');
       try {
-        const res = await callUiTool('ui_release_slot', args);
+        const payload =
+          !args.scopeKey && !args.repo && activeRepo
+            ? {
+                ...args,
+                repo: activeRepo,
+                ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
+              }
+            : !args.scopeKey && activeScopeKey && args.repo === activeRepo
+              ? { ...args, scopeKey: activeScopeKey }
+              : args;
+        const res = await callUiTool('ui_release_slot', payload);
         if (res?.state) applyNextState(res.state as AppState);
         toast('已释放槽位占用');
       } catch (err: any) {
@@ -274,7 +308,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleRetryChannelInbox = React.useCallback(
@@ -293,7 +327,11 @@ export function useRoleManager({
           args.subscriptionIds !== undefined;
         const payload =
           !hasExplicitScope && !args.repo && activeRepo
-            ? { ...args, repo: activeRepo }
+            ? {
+                ...args,
+                repo: activeRepo,
+                ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
+              }
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
         if (res?.state) applyNextState(res.state as AppState);
@@ -339,7 +377,7 @@ export function useRoleManager({
         endBusy(opId);
       }
     },
-    [activeRepo, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [activeRepo, activeScopeKey, beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleDismissChannelInbox = React.useCallback(

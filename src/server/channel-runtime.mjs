@@ -26,6 +26,7 @@ import {
 } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
 import { redactSensitiveText } from '../shared/github-projects.mjs';
+import { parseScopeKey, resolveSubscriptionScopeKey } from '../shared/scope-key.mjs';
 
 const AVATAR_WARM_TTL_MS = 5 * 60_000;
 const avatarWarmAttemptAt = new Map();
@@ -316,11 +317,16 @@ export function safeChannelText(text) {
   );
 }
 
-export function getDeskPreview(db, cfg, repo) {
-  if (!repo) return null;
+export function getDeskPreview(db, cfg, repoOrScope) {
+  if (!repoOrScope) return null;
+  const parsedScope = parseScopeKey(repoOrScope);
+  const targetScopeKey = parsedScope?.scopeKey || '';
+  const targetRepo = parsedScope?.repo || repoOrScope;
   const ready = cfg.subscriptions.filter(
     (s) =>
-      s.repo === repo &&
+      (targetScopeKey
+        ? (s.scopeKey || resolveSubscriptionScopeKey(s)) === targetScopeKey
+        : s.repo === targetRepo) &&
       s.humanChannel?.enabled &&
       s.humanChannel.provider &&
       s.humanChannel.accountId &&
@@ -334,7 +340,8 @@ export function getDeskPreview(db, cfg, repo) {
   const snippet = (value) =>
     safeChannelText(value).replace(/https?:\/\/\S+/gi, '[链接]').replace(/\s+/g, ' ').trim();
   return {
-    repo,
+    repo: sub.repo || targetRepo,
+    ...(sub.scopeKey || targetScopeKey ? { scopeKey: sub.scopeKey || targetScopeKey } : {}),
     subscriptionId: sub.id,
     accountId,
     channelId,

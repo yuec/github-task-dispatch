@@ -214,6 +214,20 @@ export function listLabelEpochSubscriptions(conn, scopeInput, number) {
     .filter(Boolean);
 }
 
+export function listLabelEpochScopeKeysForRepo(conn, repo, number = null) {
+  const slug = String(repo || '').trim();
+  if (!slug) return [];
+  const hasNum = number !== undefined && number !== null && Number.isFinite(Number(number));
+  const rows = hasNum
+    ? conn
+        .prepare('SELECT DISTINCT scope_key FROM label_epochs WHERE LOWER(repo) = LOWER(?) AND number = ?')
+        .all(slug, Number(number))
+    : conn
+        .prepare('SELECT DISTINCT scope_key FROM label_epochs WHERE LOWER(repo) = LOWER(?)')
+        .all(slug);
+  return rows.map((r) => String(r?.scope_key || '').trim()).filter(Boolean);
+}
+
 // ---------- Worker Occupancy ----------
 export function reapExpiredOccupancy(conn, nowMs = Date.now()) {
   const res = conn

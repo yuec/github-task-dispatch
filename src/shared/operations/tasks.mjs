@@ -27,7 +27,7 @@ function resolveTaskOpScope(cfg = null, { repo = '', scopeKey = '', subscription
     subscriptionId,
     allowUnconfigured: true,
   });
-  return resolved ? { ...resolved.scope, repoConfig: resolved.repoConfig } : null;
+  return resolved ? { ...resolved.scope, repoConfig: resolved.repoConfig, isConfigured: resolved.isConfigured } : null;
 }
 
 export async function performManualTrigger(
@@ -266,7 +266,17 @@ export function opReleaseSlot(
           `Ambiguous repository "${slug}" has active occupancies across ${scopeKeys.length} scopes (${scopeKeys.join(', ')}); pass --scope-key`
         );
       }
-      targetScopeKey = scopeKeys[0] || resolvedScope?.scopeKey || '';
+      if (resetRework && scopeKeys.length === 0 && typeof db.listLabelEpochScopeKeysForRepo === 'function') {
+        const epochScopeKeys = db.listLabelEpochScopeKeysForRepo(slug, hasNumber ? number : null);
+        if (epochScopeKeys.length >= 2) {
+          throw new Error(
+            `Ambiguous repository "${slug}" has label_epochs across ${epochScopeKeys.length} scopes (${epochScopeKeys.join(', ')}); pass --scope-key`
+          );
+        }
+        targetScopeKey = epochScopeKeys[0] || resolvedScope?.scopeKey || '';
+      } else {
+        targetScopeKey = scopeKeys[0] || resolvedScope?.scopeKey || '';
+      }
     }
   }
   const released = db.releaseOccupancy({

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { AlertCircle, FolderGit2, RefreshCw, Search } from 'lucide-react';
 import type { RepoConfig, WorkspaceContext } from '@/types';
+import { resolveEntryScopeKey } from '@/lib/scope';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -34,7 +35,7 @@ interface ConnectRepoViewProps {
   errorMsg?: string;
   onRefreshGithubRepos: () => void;
   onConnectRepo: (repo: string, localPath?: string) => void;
-  onLinkExistingRepo?: (repo: string) => void;
+  onLinkExistingRepo?: (repo: string, scopeKey?: string) => void;
   sessionIsolated?: boolean;
   isFirstRun?: boolean;
 }
@@ -101,22 +102,34 @@ export function ConnectRepoView({
     : filtered;
 
   const renderRepoRow = (r: GithubRepoSummary, isPrimary = false) => {
-    const matchedConfigured =
-      repos.find((cr) => cr.repo.toLowerCase() === r.nameWithOwner.toLowerCase()) || null;
-    const already = Boolean(matchedConfigured);
-    const linkSlug = matchedConfigured?.repo || r.nameWithOwner;
-    const isWorkspaceFactory = Boolean(
-      workspaceContext?.hasFactoryConfig &&
-        r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase()
+    const matchingConfigured = repos.filter(
+      (cr) => cr.repo.toLowerCase() === r.nameWithOwner.toLowerCase()
     );
-    const isBusyThis =
-      connectingRepo.toLowerCase() === linkSlug.toLowerCase() ||
-      connectingRepo.toLowerCase() === r.nameWithOwner.toLowerCase();
     const localHint =
       workspaceContext &&
       String(workspaceContext.repo || '').toLowerCase() === r.nameWithOwner.toLowerCase()
         ? workspaceContext.localPath
         : '';
+    const matchedConfigured =
+      (localHint &&
+        matchingConfigured.find(
+          (cr) => String(cr.localPath || '').trim() === String(localHint).trim()
+        )) ||
+      (workspaceContext?.scopeKey &&
+        matchingConfigured.find((cr) => resolveEntryScopeKey(cr) === workspaceContext.scopeKey)) ||
+      matchingConfigured[0] ||
+      null;
+    const already = Boolean(matchedConfigured);
+    const linkSlug = matchedConfigured?.repo || r.nameWithOwner;
+    const linkScopeKey = matchedConfigured ? resolveEntryScopeKey(matchedConfigured) : '';
+    const isWorkspaceFactory = Boolean(
+      workspaceContext?.hasFactoryConfig &&
+        r.nameWithOwner.toLowerCase() === String(workspaceContext.repo || '').toLowerCase()
+    );
+    const isBusyThis =
+      (linkScopeKey && connectingRepo === linkScopeKey) ||
+      connectingRepo.toLowerCase() === linkSlug.toLowerCase() ||
+      connectingRepo.toLowerCase() === r.nameWithOwner.toLowerCase();
 
     return (
       <Item key={r.nameWithOwner}>
@@ -140,7 +153,7 @@ export function ConnectRepoView({
                 size="sm"
                 variant={isPrimary ? 'default' : 'outline'}
                 disabled={Boolean(connectingRepo)}
-                onClick={() => onLinkExistingRepo(linkSlug)}
+                onClick={() => onLinkExistingRepo(linkSlug, linkScopeKey || undefined)}
               >
                 {isBusyThis ? '关联中...' : '关联本对话'}
               </Button>
@@ -244,7 +257,12 @@ export function ConnectRepoView({
                   <Button
                     size="sm"
                     disabled={Boolean(connectingRepo)}
-                    onClick={() => onLinkExistingRepo(manualMatched?.repo || trimmedQuery)}
+                    onClick={() =>
+                      onLinkExistingRepo(
+                        manualMatched?.repo || trimmedQuery,
+                        manualMatched ? resolveEntryScopeKey(manualMatched) || undefined : undefined
+                      )
+                    }
                   >
                     {connectingRepo.toLowerCase() ===
                     (manualMatched?.repo || trimmedQuery).toLowerCase()
