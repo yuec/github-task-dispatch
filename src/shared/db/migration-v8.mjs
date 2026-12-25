@@ -516,21 +516,61 @@ function enableWalModeSafe(conn, dbPath) {
   }
 }
 
+function runFreshInitializationTx(conn, options, runMigrationsFn) {
+  let inTx = false;
+  try {
+    conn.exec('BEGIN IMMEDIATE');
+    inTx = true;
+    if (!isFreshEmptyDatabase(conn)) {
+      conn.exec('ROLLBACK');
+      inTx = false;
+      return { freshV8: false };
+    }
+    initV8Schema(conn);
+    conn.exec('PRAGMA user_version = 8');
+    runMigrationsFn(conn, { ...options, inTransaction: true });
+    conn.exec('COMMIT');
+    inTx = false;
+    return { freshV8: true };
+  } catch (err) {
+    if (inTx) {
+      try {
+        conn.exec('ROLLBACK');
+      } catch (rbErr) {
+        err.rollbackError = rbErr?.message || String(rbErr);
+      }
+      inTx = false;
+    }
+    throw err;
+  }
+}
+
 export function initializeDatabaseWithV8Guard(conn, dbPath, options = {}, { targetVersion, runMigrationsFn }) {
   const configPath = String(options.configPath || '').trim();
   return runWithConfigLockIfPresent(configPath, () => {
     enableWalModeSafe(conn, dbPath);
-    const currentVersion = readUserVersion(conn);
-    assertNoV8CrashState({ configPath, dbAlreadyV8: currentVersion >= targetVersion });
-
-    if (isFreshEmptyDatabase(conn)) {
-      initV8Schema(conn);
-      conn.exec(`PRAGMA user_version = ${targetVersion}`);
-      return { freshV8: true };
-    }
+    let currentVersion = readUserVersion(conn);
+    assertNoV8CrashState({ configPath, dbAlreadyV8: currentVersion >= 8 });
 
     if (currentVersion >= targetVersion) {
       return { alreadyCurrent: true };
+    }
+
+    if (isFreshEmptyDatabase(conn)) {
+      const freshRes = runFreshInitializationTx(conn, options, runMigrationsFn);
+      if (freshRes.freshV8) {
+        return { freshV8: true };
+      }
+      currentVersion = readUserVersion(conn);
+      assertNoV8CrashState({ configPath, dbAlreadyV8: currentVersion >= 8 });
+      if (currentVersion >= targetVersion) {
+        return { alreadyCurrent: true };
+      }
+    }
+
+    if (currentVersion >= 8) {
+      const nowMs = Number(options.nowMs) || Date.now();
+      return runMigrationsFn(conn, { ...options, nowMs });
     }
 
     const nowMs = Number(options.nowMs) || Date.now();
@@ -574,8 +614,13 @@ export function initializeDatabaseWithV8Guard(conn, dbPath, options = {}, { targ
       }
       return res;
     } catch (err) {
-      if (stagedPath && fs.existsSync(stagedPath) && readUserVersion(conn) < targetVersion) {
-        fs.rmSync(stagedPath, { force: true });
+      if (stagedPath && fs.existsSync(stagedPath)) {
+        if (readUserVersion(conn) >= 8) {
+          fs.chmodSync(stagedPath, 0o600);
+          fs.renameSync(stagedPath, configPath);
+        } else {
+          fs.rmSync(stagedPath, { force: true });
+        }
       }
       throw err;
     }

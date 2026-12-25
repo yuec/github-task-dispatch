@@ -1,4 +1,5 @@
 import { migrateToSchemaV8 } from './migration-v8.mjs';
+import { migrateToSchemaV9 } from './migration-v9.mjs';
 import { ensureColumn, initPreV6BaselineSchema, readUserVersion } from './schema.mjs';
 
 export { ensureColumn, readUserVersion };
@@ -104,6 +105,13 @@ export const SCHEMA_MIGRATIONS = Object.freeze([
       migrateToSchemaV8(conn, options);
     },
   },
+  {
+    version: 9,
+    name: 'cluster_trust_and_nonce_cache_v9',
+    up(conn) {
+      migrateToSchemaV9(conn);
+    },
+  },
 ]);
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce(
@@ -132,8 +140,62 @@ function validateAndSortMigrations(migrations) {
   return sorted;
 }
 
+export function runImmediateWithRetry(conn, fn, { maxBusyRetries = 5, retryDelayMs = 25 } = {}) {
+  const retries = Math.max(0, Number(maxBusyRetries) || 0);
+  if (conn.isTransaction) {
+    return fn();
+  }
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    let inTx = false;
+    try {
+      conn.exec('BEGIN IMMEDIATE');
+      inTx = true;
+      const result = fn();
+      conn.exec('COMMIT');
+      inTx = false;
+      return result;
+    } catch (err) {
+      if (inTx) {
+        try {
+          conn.exec('ROLLBACK');
+        } catch (rbErr) {
+          err.rollbackError = rbErr?.message || String(rbErr);
+        }
+        inTx = false;
+      }
+      if (!isSqliteBusyError(err) || attempt >= retries) throw err;
+      syncSleepMs(retryDelayMs * (attempt + 1));
+    }
+  }
+}
+
 function applyMigrationWithRetry(conn, migration, options = {}) {
   const { maxBusyRetries = 3, retryDelayMs = 25 } = options;
+  const useSavepoint = Boolean(options.inTransaction || conn.isTransaction);
+  if (useSavepoint) {
+    const spName = `mig_v${migration.version}`;
+    conn.exec(`SAVEPOINT ${spName}`);
+    try {
+      const current = readUserVersion(conn);
+      if (current >= migration.version) {
+        conn.exec(`RELEASE SAVEPOINT ${spName}`);
+        return { version: migration.version, name: migration.name || '', status: 'skipped_concurrent' };
+      }
+      migration.up(conn, options);
+      conn.exec(`PRAGMA user_version = ${migration.version}`);
+      conn.exec(`RELEASE SAVEPOINT ${spName}`);
+      return { version: migration.version, name: migration.name || '', status: 'applied' };
+    } catch (err) {
+      try {
+        conn.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+        conn.exec(`RELEASE SAVEPOINT ${spName}`);
+      } catch (rbErr) {
+        err.rollbackError = rbErr?.message || String(rbErr);
+      }
+      throw err;
+    }
+  }
+
   const retries = Math.max(0, Number(maxBusyRetries) || 0);
   for (let attempt = 0; attempt <= retries; attempt++) {
     let inTx = false;

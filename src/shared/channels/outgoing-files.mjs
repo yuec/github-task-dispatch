@@ -12,6 +12,7 @@ const SECRET_FILE_NAMES = [
   /^.*\.env(\.(?!example$|sample$|template$|dist$).*)?$/i,
   /\.(p12|pfx|jks|keystore|kdbx|ppk|keychain|keychain-db)$/i,
   /^id_(rsa|dsa|ecdsa|ed25519)[^.]*$/i,
+  /^node\.key$/i,
   /^\.(npmrc|netrc|pgpass|pypirc|htpasswd|git-credentials|credentials\.json|claude\.json)$/i,
   /^(credentials|credentials\.json|auth\.json|oauth_creds\.json)$/i,
   /^\.?(bash|zsh|python|node_repl|psql|mysql)_history$/i,

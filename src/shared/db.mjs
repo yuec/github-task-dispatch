@@ -134,6 +134,13 @@ import {
   updateEscalationPushStatus,
 } from './db/escalations.mjs';
 import { deleteRepoData, deleteSubscriptionData, rescopeRepoData } from './db/purge.mjs';
+import {
+  getClusterState,
+  getTrustedPeer,
+  initOrGetClusterState,
+  listTrustedPeers,
+  revokePeerAndRotateSalt,
+} from './db/cluster-state.mjs';
 
 export {
   LATEST_SCHEMA_VERSION,
@@ -641,6 +648,27 @@ export class DispatchDb {
 
   listIssueDependencies(opts = {}) {
     return listIssueDependencies(this.conn, opts);
+  }
+
+  // ---------- Cluster Trust & Pairing State ----------
+  initOrGetClusterState(opts = {}) {
+    return initOrGetClusterState(this.conn, opts);
+  }
+
+  getClusterState() {
+    return getClusterState(this.conn);
+  }
+
+  getTrustedPeer(nodeId) {
+    return getTrustedPeer(this.conn, nodeId);
+  }
+
+  listTrustedPeers(opts = {}) {
+    return listTrustedPeers(this.conn, opts);
+  }
+
+  revokePeerAndRotateSalt(nodeId, opts = {}) {
+    return revokePeerAndRotateSalt(this.conn, nodeId, opts);
   }
 }
 

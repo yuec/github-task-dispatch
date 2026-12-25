@@ -102,7 +102,7 @@ function isManagedRepoOrScope(rawValue, schemaVersion, managed, { strictScopeKey
   if (!raw) return false;
   const parsedScope = parseScopeKey(raw);
   if (parsedScope) {
-    if (schemaVersion === 8 || strictScopeKeyOnV8) {
+    if (schemaVersion >= 8 || strictScopeKeyOnV8) {
       return managed.managedScopeKeys.has(parsedScope.scopeKey);
     }
     return (
@@ -110,7 +110,7 @@ function isManagedRepoOrScope(rawValue, schemaVersion, managed, { strictScopeKey
       managed.managedRepoSlugs.has(parsedScope.repo)
     );
   }
-  if (strictScopeKeyOnV8 && schemaVersion === 8) {
+  if (strictScopeKeyOnV8 && schemaVersion >= 8) {
     return false;
   }
   const normSlug = normalizeRepoSlug(raw);
@@ -121,7 +121,7 @@ function isManagedRepoOrScope(rawValue, schemaVersion, managed, { strictScopeKey
 function normalizeOrphanRepoLabel(rawValue, schemaVersion) {
   const raw = String(rawValue ?? '').trim();
   if (!raw) return '(empty)';
-  if (schemaVersion === 8) {
+  if (schemaVersion >= 8) {
     const parsed = parseScopeKey(raw);
     if (parsed) return parsed.scopeKey;
   }
@@ -218,12 +218,24 @@ function inspectKvEntry(key, rawJson, schemaVersion, managed, orphanReposSet, or
         isOrphan = !isManagedRepoOrScope(labelTarget, schemaVersion, managed, {
           strictScopeKeyOnV8: true,
         });
-      } else if (schemaVersion === 8) {
+      } else if (schemaVersion >= 8) {
         const matchedScope = [...managed.managedScopeKeys].find(
           (sk) => entryKey === sk || entryKey.startsWith(`${sk}:`)
         );
         isOrphan = !matchedScope;
-        labelTarget = entryKey;
+        if (isOrphan) {
+          const directParsed = parseScopeKey(entryKey);
+          if (directParsed) {
+            labelTarget = directParsed.scopeKey;
+          } else {
+            const lastColon = entryKey.lastIndexOf(':');
+            const candidate = lastColon > 0 ? entryKey.slice(0, lastColon) : '';
+            const candidateParsed = candidate ? parseScopeKey(candidate) : null;
+            labelTarget = candidateParsed ? candidateParsed.scopeKey : entryKey;
+          }
+        } else {
+          labelTarget = entryKey;
+        }
       } else {
         labelTarget = entryKey.split(':')[0];
         isOrphan = !isManagedRepoOrScope(labelTarget, schemaVersion, managed);
@@ -307,14 +319,14 @@ function inspectKvEntry(key, rawJson, schemaVersion, managed, orphanReposSet, or
 
 function scanDatabaseOrphans(conn, managed) {
   const schemaVersion = readUserVersion(conn);
-  if (schemaVersion !== 7 && schemaVersion !== 8) {
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 7) {
     throw new Error(
-      `Unsupported database schema version ${schemaVersion}; db prune-orphans supports Schema v7 and v8`
+      `Unsupported database schema version ${schemaVersion}; db prune-orphans supports Schema v7 and v8+`
     );
   }
 
   const existingTables = listExistingTables(conn);
-  const repoKeyCol = schemaVersion === 8 ? 'scope_key' : 'repo';
+  const repoKeyCol = schemaVersion >= 8 ? 'scope_key' : 'repo';
 
   const orphanReposSet = new Set();
   const orphanSubsSet = new Set();
@@ -513,7 +525,7 @@ export function assertNoActiveSidecarLock(dataDir, { isPidAlive = isProcessAlive
 
 /**
  * Inspect (default dry-run) or atomically prune orphan repository, subscription,
- * and KV rows from a Schema v7 or v8 database without triggering `DispatchDb` auto-migration.
+ * and KV rows from a Schema v7 or v8+ database without triggering `DispatchDb` auto-migration.
  */
 export function pruneOrphans({
   dataDir = '',
