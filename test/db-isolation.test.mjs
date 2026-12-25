@@ -228,7 +228,7 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
   ]) {
     assert.ok(key in dbMod, `src/shared/db.mjs must export ${key}`);
   }
-  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 9);
+  assert.equal(dbMod.LATEST_SCHEMA_VERSION, 10);
   assert.equal(dbMod.PANE_OWNER_TTL_MS, 90_000);
   assert.equal(dbMod.PANE_CLAIM_TTL_MS, 60_000);
 
@@ -241,6 +241,8 @@ test('src/shared/db.mjs facade preserves exports and src/shared/db/*.mjs remain 
     'migration-v8-context.mjs',
     'migration-v8-kv.mjs',
     'migration-v9.mjs',
+    'migration-v10.mjs',
+    'host-runtimes.mjs',
     'cluster-state.mjs',
     'coordination.mjs',
     'layer1-repos.mjs',

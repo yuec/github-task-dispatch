@@ -1,5 +1,6 @@
 import { migrateToSchemaV8 } from './migration-v8.mjs';
 import { migrateToSchemaV9 } from './migration-v9.mjs';
+import { migrateToSchemaV10 } from './migration-v10.mjs';
 import { ensureColumn, initPreV6BaselineSchema, readUserVersion } from './schema.mjs';
 
 export { ensureColumn, readUserVersion };
@@ -110,6 +111,13 @@ export const SCHEMA_MIGRATIONS = Object.freeze([
     name: 'cluster_trust_and_nonce_cache_v9',
     up(conn) {
       migrateToSchemaV9(conn);
+    },
+  },
+  {
+    version: 10,
+    name: 'host_runtimes_v10',
+    up(conn) {
+      migrateToSchemaV10(conn);
     },
   },
 ]);

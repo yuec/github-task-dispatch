@@ -179,12 +179,27 @@ function parseSseFrames(text) {
 
 function startRawTlsServer(t, { certPem, keyPem, onAppData }) {
   return new Promise((resolve) => {
+    const handshakenSockets = new Set();
     let handshakes = 0;
+    const recordHandshake = (tlsSocket) => {
+      if (tlsSocket && !handshakenSockets.has(tlsSocket)) {
+        handshakenSockets.add(tlsSocket);
+        handshakes += 1;
+      }
+    };
     const server = tls.createServer({ cert: certPem, key: keyPem }, (socket) => {
-      handshakes += 1;
+      recordHandshake(socket);
       socket.on('data', (chunk) => onAppData(chunk));
       socket.on('error', () => { return; });
     });
+    // In TLS 1.3, when a client aborts immediately inside `secureConnect` before sending ClientFinished,
+    // `secureConnection` may not fire on the server even though the TLS handshake & certificate exchange occurred.
+    server.on('keylog', (line, tlsSocket) => {
+      if (line.includes('SERVER_HANDSHAKE_TRAFFIC_SECRET')) {
+        recordHandshake(tlsSocket);
+      }
+    });
+    server.on('tlsClientError', () => { return; });
     server.listen(0, '127.0.0.1', () => {
       t.after(() => new Promise((done) => server.close(() => done())));
       resolve({ port: server.address().port, getHandshakes: () => handshakes });

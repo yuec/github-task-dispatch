@@ -331,8 +331,8 @@ test('AC-4: empty/missing repo returns zeros, mid-transaction throw rolls back t
     cleanup();
   }
 
-  // Verify line counts against scripts/file-size-baseline.json and schema version === 9
-  assert.equal(LATEST_SCHEMA_VERSION, 9);
+  // Verify line counts against scripts/file-size-baseline.json and schema version === 10
+  assert.equal(LATEST_SCHEMA_VERSION, 10);
   const baseline = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, 'scripts/file-size-baseline.json'), 'utf8'));
   const lineCount = (rel) => {
     const text = fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf8');

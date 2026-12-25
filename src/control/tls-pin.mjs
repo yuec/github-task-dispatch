@@ -157,6 +157,82 @@ export function createConnection(opts, cb) {
 }
 
 /**
+ * Prepare validated HTTPS request options, serialized body buffer, and pinned TLS agent.
+ */
+function preparePinnedRequest({
+  url,
+  expectedPubKeyFp,
+  method = 'GET',
+  path: reqPath = '',
+  body,
+  envelope,
+  headers = {},
+  callerName = 'pinnedHttpsRequest',
+  signal = null,
+}) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(url || ''));
+  } catch {
+    throw new Error(`Invalid Control URL: ${String(url || '')}`);
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    throw new Error(`${callerName} requires https:// URL, got "${parsedUrl.protocol}"`);
+  }
+
+  const expectedFpHex = normalizePubKeyFp(expectedPubKeyFp);
+  const targetPath = reqPath || `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`;
+  const canonicalPath = buildCanonicalPath(targetPath);
+
+  let bodyBuf = null;
+  if (body !== undefined && body !== null) {
+    if (Buffer.isBuffer(body)) bodyBuf = body;
+    else if (typeof body === 'string') bodyBuf = Buffer.from(body, 'utf8');
+    else bodyBuf = Buffer.from(JSON.stringify(body), 'utf8');
+  }
+
+  const reqHeaders = { ...headers, Connection: 'close' };
+  if (bodyBuf !== null) {
+    if (!reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
+      reqHeaders['Content-Type'] = 'application/json';
+    }
+    reqHeaders['Content-Length'] = String(bodyBuf.length);
+  }
+  if (envelope !== undefined && envelope !== null) {
+    reqHeaders[CONTROL_ENVELOPE_HEADER] = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url');
+  }
+
+  const connectHost = stripIpv6Brackets(parsedUrl.hostname);
+  const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const internalAc = new AbortController();
+  const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
+  agent.createConnection = (connOpts, cb) =>
+    createConnection({ ...connOpts, expectedPubKeyFp: expectedFpHex, signal: internalAc.signal }, cb);
+
+  const reqOpts = {
+    protocol: 'https:',
+    host: connectHost,
+    port,
+    method: upperMethod,
+    path: canonicalPath,
+    headers: reqHeaders,
+    agent,
+  };
+  if (net.isIP(connectHost) === 0) {
+    reqOpts.servername = connectHost;
+  }
+
+  if (signal?.aborted) {
+    agent.destroy();
+    const reason = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'Request aborted'));
+    throw reason;
+  }
+
+  return { reqOpts, bodyBuf, agent, internalAc };
+}
+
+/**
  * Send an HTTPS request pinned to `expectedPubKeyFp` with TLS session reuse disabled.
  * Rejects non-HTTPS URLs immediately and preserves raw Buffer payloads verbatim.
  */
@@ -171,86 +247,30 @@ export function pinnedHttpsRequest({
   headers = {},
 } = {}) {
   return new Promise((resolve, reject) => {
-    let parsedUrl;
-    try {
-      parsedUrl = new URL(String(url || ''));
-    } catch {
-      reject(new Error(`Invalid Control URL: ${String(url || '')}`));
-      return;
-    }
-
-    if (parsedUrl.protocol !== 'https:') {
-      reject(new Error(`pinnedHttpsRequest requires https:// URL, got "${parsedUrl.protocol}"`));
-      return;
-    }
-
-    let expectedFpHex;
-    try {
-      expectedFpHex = normalizePubKeyFp(expectedPubKeyFp);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
-    let canonicalPath;
-    try {
-      const targetPath = reqPath || `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`;
-      canonicalPath = buildCanonicalPath(targetPath);
-    } catch (err) {
-      reject(err);
-      return;
-    }
-
     const effectiveTimeout = Number(timeoutMs);
     if (!Number.isFinite(effectiveTimeout) || effectiveTimeout <= 0) {
       reject(new Error('timeoutMs must be a positive number'));
       return;
     }
 
-    let bodyBuf = null;
-    if (body !== undefined && body !== null) {
-      if (Buffer.isBuffer(body)) {
-        bodyBuf = body;
-      } else if (typeof body === 'string') {
-        bodyBuf = Buffer.from(body, 'utf8');
-      } else {
-        bodyBuf = Buffer.from(JSON.stringify(body), 'utf8');
-      }
+    let prepared;
+    try {
+      prepared = preparePinnedRequest({
+        url,
+        expectedPubKeyFp,
+        method,
+        path: reqPath,
+        body,
+        envelope,
+        headers,
+        callerName: 'pinnedHttpsRequest',
+      });
+    } catch (err) {
+      reject(err);
+      return;
     }
 
-    const reqHeaders = { ...headers, Connection: 'close' };
-    if (bodyBuf !== null) {
-      if (!reqHeaders['Content-Type'] && !reqHeaders['content-type']) {
-        reqHeaders['Content-Type'] = 'application/json';
-      }
-      reqHeaders['Content-Length'] = String(bodyBuf.length);
-    }
-    if (envelope !== undefined && envelope !== null) {
-      reqHeaders[CONTROL_ENVELOPE_HEADER] = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64url');
-    }
-
-    const connectHost = stripIpv6Brackets(parsedUrl.hostname);
-    const port = parsedUrl.port ? Number(parsedUrl.port) : 443;
-    const upperMethod = String(method || 'GET').toUpperCase();
-
-    const abortController = new AbortController();
-    const agent = new https.Agent({ keepAlive: false, maxCachedSessions: 0 });
-    agent.createConnection = (connOpts, cb) =>
-      createConnection({ ...connOpts, expectedPubKeyFp: expectedFpHex, signal: abortController.signal }, cb);
-
-    const reqOpts = {
-      protocol: 'https:',
-      host: connectHost,
-      port,
-      method: upperMethod,
-      path: canonicalPath,
-      headers: reqHeaders,
-      agent,
-    };
-    if (net.isIP(connectHost) === 0) {
-      reqOpts.servername = connectHost;
-    }
-
+    const { reqOpts, bodyBuf, agent, internalAc } = prepared;
     let settled = false;
     let req = null;
 
@@ -272,7 +292,7 @@ export function pinnedHttpsRequest({
 
     const timer = setTimeout(() => {
       const err = new Error(`pinnedHttpsRequest timed out after ${effectiveTimeout}ms`);
-      abortController.abort(err);
+      internalAc.abort(err);
       if (req && !req.destroyed) {
         req.destroy(err);
       }
@@ -304,11 +324,126 @@ export function pinnedHttpsRequest({
     });
 
     req.on('error', finishReject);
+    if (bodyBuf !== null) req.end(bodyBuf);
+    else req.end();
+  });
+}
 
-    if (bodyBuf !== null) {
-      req.end(bodyBuf);
-    } else {
-      req.end();
+/**
+ * Open a streaming HTTPS request (e.g. SSE) pinned to `expectedPubKeyFp` with TLS session reuse disabled.
+ * Resolves with `{ status, headers, stream, destroy }` once response headers arrive.
+ */
+export function pinnedHttpsStreamRequest({
+  url,
+  expectedPubKeyFp,
+  method = 'GET',
+  path: reqPath = '',
+  body,
+  envelope,
+  timeoutMs = DEFAULT_PINNED_REQUEST_TIMEOUT_MS,
+  headers = {},
+  signal = null,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    const effectiveTimeout = Number(timeoutMs);
+    if (!Number.isFinite(effectiveTimeout) || effectiveTimeout <= 0) {
+      reject(new Error('timeoutMs must be a positive number'));
+      return;
     }
+
+    let prepared;
+    try {
+      prepared = preparePinnedRequest({
+        url,
+        expectedPubKeyFp,
+        method,
+        path: reqPath,
+        body,
+        envelope,
+        headers,
+        callerName: 'pinnedHttpsStreamRequest',
+        signal,
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    const { reqOpts, bodyBuf, agent, internalAc } = prepared;
+    let settled = false;
+    let destroyed = false;
+    let req = null;
+    let resRef = null;
+    const swallowLateError = () => {};
+
+    const cleanupSignal = () => {
+      signal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    const destroy = () => {
+      if (destroyed) return;
+      destroyed = true;
+      cleanupSignal();
+      if (resRef && !resRef.destroyed) resRef.destroy();
+      if (req && !req.destroyed) req.destroy();
+      agent.destroy();
+    };
+
+    const failBeforeHeaders = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupSignal();
+      agent.destroy();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    function onExternalAbort() {
+      const reason =
+        signal?.reason instanceof Error ? signal.reason : new Error(String(signal?.reason || 'Stream aborted'));
+      internalAc.abort(reason);
+      if (!settled) {
+        if (req && !req.destroyed) req.destroy(reason);
+        failBeforeHeaders(reason);
+        return;
+      }
+      destroy();
+    }
+
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      const err = new Error(`pinnedHttpsStreamRequest timed out after ${effectiveTimeout}ms`);
+      internalAc.abort(err);
+      if (req && !req.destroyed) req.destroy(err);
+      failBeforeHeaders(err);
+    }, effectiveTimeout);
+    timer.unref?.();
+
+    req = https.request(reqOpts, (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resRef = res;
+      req.removeListener('error', failBeforeHeaders);
+      req.on('error', swallowLateError);
+      res.once('close', () => {
+        cleanupSignal();
+        agent.destroy();
+      });
+      resolve({
+        status: res.statusCode ?? 0,
+        headers: res.headers,
+        stream: res,
+        destroy,
+      });
+    });
+
+    req.on('error', failBeforeHeaders);
+    if (bodyBuf !== null) req.end(bodyBuf);
+    else req.end();
   });
 }
