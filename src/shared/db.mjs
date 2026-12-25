@@ -141,6 +141,7 @@ import {
   listTrustedPeers,
   revokePeerAndRotateSalt,
 } from './db/cluster-state.mjs';
+import { getHostRuntime, listHostRuntimes, upsertHostRuntime } from './db/host-runtimes.mjs';
 
 export {
   LATEST_SCHEMA_VERSION,
@@ -669,6 +670,19 @@ export class DispatchDb {
 
   revokePeerAndRotateSalt(nodeId, opts = {}) {
     return revokePeerAndRotateSalt(this.conn, nodeId, opts);
+  }
+
+  // ---------- Global Host Runtimes ----------
+  upsertHostRuntime(entry, nowMs = Date.now()) {
+    return upsertHostRuntime(this.conn, entry, nowMs);
+  }
+
+  getHostRuntime(nodeId, hostId, opts = {}) {
+    return getHostRuntime(this.conn, nodeId, hostId, opts);
+  }
+
+  listHostRuntimes(opts = {}) {
+    return listHostRuntimes(this.conn, opts);
   }
 }
 

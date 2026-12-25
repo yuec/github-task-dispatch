@@ -358,6 +358,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     envelope: stateEnv,
   });
   assert.equal(stateRes.status, 200);
+  assert.equal(typeof stateRes.body.serverTimeMs, 'number');
   assert.deepEqual(stateRes.body, {
     ok: true,
     proto: 1,
@@ -365,6 +366,10 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     controlEpoch: 1,
     saltEpoch: 1,
     instanceBootId: srv.instanceBootId,
+    controlOnline: true,
+    serverTimeMs: stateRes.body.serverTimeMs,
+    hostRuntimes: [],
+    scope: null,
   });
 
   // 5. Signed GET /v1/cluster/salt returns clusterSalt

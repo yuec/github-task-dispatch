@@ -6,7 +6,20 @@ import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.m
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
 import { redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
+import { listHostRuntimes, upsertHostRuntime } from '../shared/db/host-runtimes.mjs';
+import { parseScopeKey } from '../shared/scope-key.mjs';
+import {
+  DEFAULT_SSE_KEEPALIVE_MS,
+  buildSanitizedScopeProjection,
+  createControlEventBus,
+  deriveLocalityFromRemoteAddress,
+  handleControlEventsRequest,
+  isAllowedHostHeader,
+  normalizeAllowedHostEntries,
+} from './events.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
+
+export { deriveLocalityFromRemoteAddress };
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
@@ -74,63 +87,43 @@ function assertStrictJsonText(rawText) {
   let i = 0;
 
   const skipWs = () => {
-    while (i < n) {
-      const c = rawText.charCodeAt(i);
-      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i += 1;
-      else break;
-    }
+    while (i < n && (rawText[i] === ' ' || rawText[i] === '\t' || rawText[i] === '\n' || rawText[i] === '\r')) i += 1;
   };
-
   const readString = () => {
     if (rawText[i] !== '"') throw new Error('Expected JSON string');
     i += 1;
     let out = '';
     while (i < n) {
       const ch = rawText[i];
-      const code = rawText.charCodeAt(i);
-      if (ch === '"') {
-        i += 1;
-        return out;
-      }
-      if (code < 0x20) throw new Error('Unescaped control character in JSON string');
+      if (ch === '"') { i += 1; return out; }
+      if (rawText.charCodeAt(i) < 0x20) throw new Error('Unescaped control character in JSON string');
       if (ch === '\\') {
         i += 1;
         if (i >= n) throw new Error('Unterminated escape in JSON string');
         const esc = rawText[i];
         i += 1;
-        if (Object.prototype.hasOwnProperty.call(SIMPLE_JSON_ESCAPES, esc)) {
-          out += SIMPLE_JSON_ESCAPES[esc];
-        } else if (esc === 'u') {
+        if (Object.prototype.hasOwnProperty.call(SIMPLE_JSON_ESCAPES, esc)) out += SIMPLE_JSON_ESCAPES[esc];
+        else if (esc === 'u') {
           const hex = rawText.slice(i, i + 4);
           if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('Invalid unicode escape in JSON string');
           out += String.fromCharCode(parseInt(hex, 16));
           i += 4;
-        } else {
-          throw new Error(`Invalid escape sequence \\${esc} in JSON string`);
-        }
-      } else {
-        out += ch;
-        i += 1;
-      }
+        } else throw new Error(`Invalid escape sequence \\${esc} in JSON string`);
+      } else { out += ch; i += 1; }
     }
     throw new Error('Unterminated JSON string');
   };
-
   const readDigits = (errMsg) => {
     if (!(rawText[i] >= '0' && rawText[i] <= '9')) throw new Error(errMsg);
     while (i < n && rawText[i] >= '0' && rawText[i] <= '9') i += 1;
   };
-
   const readNumber = () => {
     const start = i;
     if (rawText[i] === '-') i += 1;
     if (rawText[i] === '0') i += 1;
     else if (rawText[i] >= '1' && rawText[i] <= '9') readDigits('Invalid JSON number');
     else throw new Error('Invalid JSON number');
-    if (rawText[i] === '.') {
-      i += 1;
-      readDigits('Invalid JSON fraction');
-    }
+    if (rawText[i] === '.') { i += 1; readDigits('Invalid JSON fraction'); }
     if (rawText[i] === 'e' || rawText[i] === 'E') {
       i += 1;
       if (rawText[i] === '+' || rawText[i] === '-') i += 1;
@@ -138,14 +131,10 @@ function assertStrictJsonText(rawText) {
     }
     if (i === start) throw new Error('Invalid JSON number');
   };
-
   const readObject = (depth) => {
     i += 1;
     skipWs();
-    if (rawText[i] === '}') {
-      i += 1;
-      return;
-    }
+    if (rawText[i] === '}') { i += 1; return; }
     const seenKeys = new Set();
     while (true) {
       skipWs();
@@ -158,34 +147,23 @@ function assertStrictJsonText(rawText) {
       i += 1;
       readValue(depth + 1);
       skipWs();
-      if (rawText[i] === '}') {
-        i += 1;
-        return;
-      }
+      if (rawText[i] === '}') { i += 1; return; }
       if (rawText[i] !== ',') throw new Error('Expected "," or "}" in JSON object');
       i += 1;
     }
   };
-
   const readArray = (depth) => {
     i += 1;
     skipWs();
-    if (rawText[i] === ']') {
-      i += 1;
-      return;
-    }
+    if (rawText[i] === ']') { i += 1; return; }
     while (true) {
       readValue(depth + 1);
       skipWs();
-      if (rawText[i] === ']') {
-        i += 1;
-        return;
-      }
+      if (rawText[i] === ']') { i += 1; return; }
       if (rawText[i] !== ',') throw new Error('Expected "," or "]" in JSON array');
       i += 1;
     }
   };
-
   const readValue = (depth) => {
     if (depth > MAX_JSON_DEPTH) throw new Error(`JSON nesting exceeds max depth (${MAX_JSON_DEPTH})`);
     skipWs();
@@ -195,10 +173,7 @@ function assertStrictJsonText(rawText) {
     if (ch === '{') return void readObject(depth);
     if (ch === '[') return void readArray(depth);
     for (const lit of ['true', 'false', 'null']) {
-      if (rawText.startsWith(lit, i)) {
-        i += lit.length;
-        return;
-      }
+      if (rawText.startsWith(lit, i)) { i += lit.length; return; }
     }
     readNumber();
   };
@@ -211,130 +186,6 @@ function assertStrictJsonText(rawText) {
 function parseStrictJson(rawText) {
   assertStrictJsonText(rawText);
   return JSON.parse(rawText);
-}
-
-function expandIpv6Groups(ip) {
-  const halves = String(ip || '').split('%')[0].toLowerCase().split('::');
-  if (halves.length > 2) return null;
-
-  const parsePart = (part) => {
-    if (!part) return [];
-    const tokens = part.split(':');
-    const groups = [];
-    for (let idx = 0; idx < tokens.length; idx += 1) {
-      const tok = tokens[idx];
-      if (tok.includes('.')) {
-        if (idx !== tokens.length - 1 || !net.isIPv4(tok)) return null;
-        const o = tok.split('.').map(Number);
-        groups.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
-      } else {
-        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
-        groups.push(parseInt(tok, 16));
-      }
-    }
-    return groups;
-  };
-
-  const left = parsePart(halves[0]);
-  const right = halves.length === 2 ? parsePart(halves[1]) : [];
-  if (!left || !right) return null;
-  if (halves.length === 2) {
-    const missing = 8 - (left.length + right.length);
-    return missing >= 1 ? [...left, ...new Array(missing).fill(0), ...right] : null;
-  }
-  return left.length === 8 ? left : null;
-}
-
-function canonicalizeIpv6(ip) {
-  const groups = expandIpv6Groups(ip);
-  return groups ? groups.map((g) => g.toString(16)).join(':') : '';
-}
-
-function normalizeRemoteIp(remoteAddress) {
-  const raw = String(remoteAddress || '').split('%')[0].trim().toLowerCase();
-  if (!raw) return '';
-  if (raw.startsWith('::ffff:')) {
-    const rest = raw.slice('::ffff:'.length);
-    if (net.isIPv4(rest)) return rest;
-    const g = expandIpv6Groups(raw);
-    if (g) return [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff].join('.');
-  }
-  return raw;
-}
-
-/**
- * Derive pairing locality (`local` | `lan` | `remote`) strictly from socket peer IP.
- */
-export function deriveLocalityFromRemoteAddress(remoteAddress) {
-  const ip = normalizeRemoteIp(remoteAddress);
-  if (!ip) return 'remote';
-
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 127) return 'local';
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) {
-      return 'lan';
-    }
-    return 'remote';
-  }
-
-  if (net.isIPv6(ip)) {
-    const groups = expandIpv6Groups(ip);
-    if (!groups) return 'remote';
-    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return 'local';
-    if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80) return 'lan';
-  }
-
-  return 'remote';
-}
-
-function isAllowedHostHeader(hostHeader, { boundHost, boundPort, localAddress }) {
-  if (!hostHeader || typeof hostHeader !== 'string') return false;
-  const trimmed = hostHeader.trim();
-  if (!trimmed || /[\s/\\@]/.test(trimmed)) return false;
-
-  const isPortAllowed = (portStr) => portStr === String(boundPort) || (boundPort === 443 && portStr === '');
-  const cleanBound = String(boundHost || '').trim().toLowerCase();
-
-  if (trimmed.startsWith('[')) {
-    const match = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
-    if (!match) return false;
-    const inside = match[1].toLowerCase();
-    if (!net.isIPv6(inside) || !isPortAllowed(match[2] ?? '')) return false;
-
-    const canonInside = canonicalizeIpv6(inside);
-    if (canonInside === canonicalizeIpv6('::1')) return true;
-    const mappedIpv4 = normalizeRemoteIp(inside);
-    if (net.isIPv4(mappedIpv4)) {
-      if (mappedIpv4 === '127.0.0.1') return true;
-      if (net.isIPv4(cleanBound) && cleanBound !== '0.0.0.0' && mappedIpv4 === cleanBound) return true;
-      if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress) {
-        return normalizeRemoteIp(localAddress) === mappedIpv4;
-      }
-      return false;
-    }
-    if (net.isIPv6(cleanBound) && cleanBound !== '::') return canonInside === canonicalizeIpv6(cleanBound);
-    if (cleanBound === '::' || cleanBound === '0.0.0.0') {
-      const localIp = normalizeRemoteIp(localAddress);
-      return net.isIPv6(localIp) && canonInside === canonicalizeIpv6(localIp);
-    }
-    return false;
-  }
-
-  // Unbracketed IPv6 (multiple colons) is strictly rejected.
-  const firstColon = trimmed.indexOf(':');
-  if (firstColon >= 0 && trimmed.indexOf(':', firstColon + 1) >= 0) return false;
-
-  const hostname = (firstColon >= 0 ? trimmed.slice(0, firstColon) : trimmed).toLowerCase();
-  const portStr = firstColon >= 0 ? trimmed.slice(firstColon + 1) : '';
-  if ((portStr && !/^\d+$/.test(portStr)) || !isPortAllowed(portStr)) return false;
-  if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
-  if (net.isIPv4(cleanBound) && cleanBound !== '0.0.0.0' && hostname === cleanBound) return true;
-  if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress) {
-    const localIp = normalizeRemoteIp(localAddress);
-    return net.isIPv4(localIp) && hostname === localIp;
-  }
-  return false;
 }
 
 function readRawBodyStream(req, res, maxBodyBytes) {
@@ -462,54 +313,31 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes) {
+function buildRouteTable(conn, instanceBootId, routes, { events, configPath, keepaliveIntervalMs }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
     authMode: 'public',
-    handler: async () => ({
-      status: 200,
-      body: { ok: true, proto: 1, status: 'ok', instanceBootId },
-    }),
+    handler: async () => ({ status: 200, body: { ok: true, proto: 1, status: 'ok', instanceBootId } }),
   });
 
   routeTable.set('POST /v1/pair/accept', {
     authMode: 'pairing',
     handler: async (ctx) => {
       const parsed = PairAcceptBodySchema.safeParse(ctx.json);
-      if (!parsed.success) {
-        return {
-          status: 400,
-          body: { ok: false, code: 'INVALID_PAIR_PAYLOAD', error: 'Invalid pairing acceptance payload' },
-        };
-      }
+      if (!parsed.success) return { status: 400, body: { ok: false, code: 'INVALID_PAIR_PAYLOAD', error: 'Invalid pairing acceptance payload' } };
       const p = parsed.data;
       try {
         const redeemed = redeemPairingVoucher(conn, {
-          voucherId: p.voucherId,
-          pairingToken: p.pairingToken,
-          nodeId: p.nodeId,
-          pubKeyPem: p.pubKeyPem,
-          displayName: p.displayName,
-          locality: ctx.locality,
-          tsMs: p.tsMs,
-          nonce: p.nonce,
-          signature: p.signature,
+          voucherId: p.voucherId, pairingToken: p.pairingToken, nodeId: p.nodeId, pubKeyPem: p.pubKeyPem,
+          displayName: p.displayName, locality: ctx.locality, tsMs: p.tsMs, nonce: p.nonce, signature: p.signature,
         });
         return {
           status: 200,
           body: {
             ok: true,
-            peer: {
-              nodeId: redeemed.peer.nodeId,
-              pubKeyFp: redeemed.peer.pubKeyFp,
-              displayName: redeemed.peer.displayName,
-              locality: redeemed.peer.locality,
-              pairedAt: redeemed.peer.pairedAt,
-            },
-            clusterId: redeemed.clusterId,
-            controlEpoch: redeemed.controlEpoch,
-            saltEpoch: redeemed.saltEpoch,
+            peer: { nodeId: redeemed.peer.nodeId, pubKeyFp: redeemed.peer.pubKeyFp, displayName: redeemed.peer.displayName, locality: redeemed.peer.locality, pairedAt: redeemed.peer.pairedAt },
+            clusterId: redeemed.clusterId, controlEpoch: redeemed.controlEpoch, saltEpoch: redeemed.saltEpoch,
           },
         };
       } catch (err) {
@@ -519,31 +347,112 @@ function buildRouteTable(conn, instanceBootId, routes) {
     },
   });
 
+  routeTable.set('POST /v1/clients/heartbeat', {
+    authMode: 'envelope',
+    handler: async (ctx) => {
+      const payload = ctx.json;
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_HEARTBEAT', error: 'Heartbeat body must be a JSON object' },
+        };
+      }
+      for (const rawBodyNodeId of [payload.nodeId, payload.node_id]) {
+        if (rawBodyNodeId !== undefined) {
+          if (typeof rawBodyNodeId !== 'string' || rawBodyNodeId.trim() !== ctx.senderNodeId) {
+            return {
+              status: 403,
+              body: {
+                ok: false,
+                code: 'NODE_ID_MISMATCH',
+                error: 'Body nodeId does not match authenticated senderNodeId',
+              },
+            };
+          }
+        }
+      }
+      try {
+        const nowMs = Date.now();
+        const sanitizedPayload = { ...payload };
+        delete sanitizedPayload.node_id;
+        delete sanitizedPayload.last_heartbeat_at;
+        const runtime = upsertHostRuntime(
+          conn,
+          { ...sanitizedPayload, nodeId: ctx.senderNodeId, lastHeartbeatAt: nowMs },
+          nowMs
+        );
+        events.publish({ type: 'host_runtime', data: runtime });
+        return { status: 200, body: { ok: true, proto: 1, runtime } };
+      } catch (err) {
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_HEARTBEAT', error: String(err?.message || err) },
+        };
+      }
+    },
+  });
+
   routeTable.set('GET /v1/state', {
     authMode: 'envelope',
-    handler: async (ctx) => ({
-      status: 200,
-      body: {
-        ok: true,
-        proto: 1,
-        centerNodeId: ctx.clusterState.centerNodeId,
-        controlEpoch: ctx.clusterState.controlEpoch,
-        saltEpoch: ctx.clusterState.saltEpoch,
-        instanceBootId,
-      },
-    }),
+    handler: async (ctx) => {
+      const nowMs = Date.now();
+      let scope = null;
+      if (ctx.query.has('scopeKey')) {
+        const scopeKeys = ctx.query.getAll('scopeKey');
+        if (scopeKeys.length > 1) {
+          return {
+            status: 400,
+            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Duplicate scopeKey query parameter' },
+          };
+        }
+        const parsedScope = parseScopeKey(scopeKeys[0]);
+        if (!parsedScope) {
+          return {
+            status: 400,
+            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' },
+          };
+        }
+        try {
+          scope = buildSanitizedScopeProjection(conn, configPath, parsedScope.scopeKey, nowMs);
+        } catch (err) {
+          return {
+            status: Number(err?.status) || 500,
+            body: {
+              ok: false,
+              code: err?.code || 'CONFIG_READ_ERROR',
+              error: String(err?.message || err),
+            },
+          };
+        }
+      }
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          proto: 1,
+          centerNodeId: ctx.clusterState.centerNodeId,
+          controlEpoch: ctx.clusterState.controlEpoch,
+          saltEpoch: ctx.clusterState.saltEpoch,
+          instanceBootId,
+          controlOnline: true,
+          serverTimeMs: nowMs,
+          hostRuntimes: listHostRuntimes(conn, { nowMs }),
+          scope,
+        },
+      };
+    },
+  });
+
+  routeTable.set('GET /v1/events', {
+    authMode: 'envelope',
+    handler: (ctx) => handleControlEventsRequest(ctx, events, { keepaliveIntervalMs, sendJson, sendError }),
   });
 
   routeTable.set('GET /v1/cluster/salt', {
     authMode: 'envelope',
     handler: async (ctx) => ({
       status: 200,
-      body: {
-        ok: true,
-        clusterId: ctx.clusterState.clusterId,
-        saltEpoch: ctx.clusterState.saltEpoch,
-        clusterSalt: ctx.clusterState.clusterSalt,
-      },
+      body: { ok: true, clusterId: ctx.clusterState.clusterId, saltEpoch: ctx.clusterState.saltEpoch, clusterSalt: ctx.clusterState.clusterSalt },
     }),
   });
 
@@ -551,17 +460,11 @@ function buildRouteTable(conn, instanceBootId, routes) {
   for (const [rawKey, entry] of extraEntries) {
     const cleanKey = String(rawKey || '').trim();
     const spaceIdx = cleanKey.indexOf(' ');
-    if (spaceIdx <= 0) {
-      throw new Error(`Invalid route key "${cleanKey}": expected "<METHOD> <pathname>"`);
-    }
+    if (spaceIdx <= 0) throw new Error(`Invalid route key "${cleanKey}": expected "<METHOD> <pathname>"`);
     const normKey = `${cleanKey.slice(0, spaceIdx).toUpperCase()} ${cleanKey.slice(spaceIdx + 1).trim()}`;
-    if (routeTable.has(normKey)) {
-      throw new Error(`Cannot override built-in control route "${normKey}"`);
-    }
+    if (routeTable.has(normKey)) throw new Error(`Cannot override built-in control route "${normKey}"`);
     const handler = typeof entry === 'function' ? entry : entry?.handler;
-    if (typeof handler !== 'function') {
-      throw new Error(`Route "${normKey}" requires a handler function`);
-    }
+    if (typeof handler !== 'function') throw new Error(`Route "${normKey}" requires a handler function`);
     let authMode = 'envelope';
     if (entry && typeof entry === 'object' && entry.authMode !== undefined) {
       if (typeof entry.authMode !== 'string' || !ALLOWED_AUTH_MODES.has(entry.authMode)) {
@@ -587,47 +490,48 @@ export async function createControlServer({
   port = 0,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   routes = new Map(),
+  configPath = '',
+  allowedHosts = [],
+  maxEventsBuffer,
+  keepaliveIntervalMs = DEFAULT_SSE_KEEPALIVE_MS,
+  onPeerRevoked = null,
 } = {}) {
   const conn = db?.conn || db;
-  if (!conn || typeof conn.prepare !== 'function') {
-    throw new Error('createControlServer requires a DispatchDb instance or SQLite connection');
-  }
+  if (!conn || typeof conn.prepare !== 'function') throw new Error('createControlServer requires a DispatchDb instance or SQLite connection');
   if (!identity?.nodeId || !identity?.pubKeyFp || !identity?.pubKeyPem || !identity?.privKeyPem) {
     throw new Error('createControlServer requires a valid Ed25519 node identity');
   }
   const effectiveMaxBodyBytes = Number(maxBodyBytes);
-  if (!Number.isInteger(effectiveMaxBodyBytes) || effectiveMaxBodyBytes <= 0) {
-    throw new Error('maxBodyBytes must be a positive integer');
-  }
+  if (!Number.isInteger(effectiveMaxBodyBytes) || effectiveMaxBodyBytes <= 0) throw new Error('maxBodyBytes must be a positive integer');
 
-  resolveClusterStateOrInit(db, conn, identity, clusterId);
+  const initialClusterState = resolveClusterStateOrInit(db, conn, identity, clusterId);
 
   const cleanHost = String(host || '127.0.0.1').trim();
-  const extraIps =
-    net.isIP(cleanHost) !== 0 && cleanHost !== '0.0.0.0' && cleanHost !== '::' ? [cleanHost] : [];
-  const tlsCert = createSelfSignedTlsCert({
-    privKeyPem: identity.privKeyPem,
-    pubKeyPem: identity.pubKeyPem,
-    nodeId: identity.nodeId,
-    extraIps,
-  });
+  const extraIps = net.isIP(cleanHost) !== 0 && cleanHost !== '0.0.0.0' && cleanHost !== '::' ? [cleanHost] : [];
+  const tlsCert = createSelfSignedTlsCert({ privKeyPem: identity.privKeyPem, pubKeyPem: identity.pubKeyPem, nodeId: identity.nodeId, extraIps });
 
   const instanceBootId = crypto.randomUUID();
-  const routeTable = buildRouteTable(conn, instanceBootId, routes);
+  const events = createControlEventBus({
+    instanceBootId,
+    controlEpoch: initialClusterState.controlEpoch,
+    maxBufferSize: maxEventsBuffer,
+    onPeerRevoked,
+  });
+  const allowedHostEntries = normalizeAllowedHostEntries(allowedHosts);
+  const routeTable = buildRouteTable(conn, instanceBootId, routes, {
+    events,
+    configPath: String(configPath || '').trim(),
+    keepaliveIntervalMs,
+  });
 
   let boundPort = 0;
   let boundHost = cleanHost;
 
   const server = https.createServer(
-    {
-      key: identity.privKeyPem,
-      cert: tlsCert.certPem,
-      minVersion: 'TLSv1.2',
-      handshakeTimeout: DEFAULT_HEADERS_TIMEOUT_MS,
-    },
+    { key: identity.privKeyPem, cert: tlsCert.certPem, minVersion: 'TLSv1.2', handshakeTimeout: DEFAULT_HEADERS_TIMEOUT_MS },
     async (req, res) => {
       try {
-        if (!isAllowedHostHeader(req.headers.host, { boundHost, boundPort, localAddress: req.socket?.localAddress })) {
+        if (!isAllowedHostHeader(req.headers.host, { boundHost, boundPort, localAddress: req.socket?.localAddress, allowedHostEntries })) {
           return void sendError(res, 403, 'HOST_REJECTED', 'Rejected Host header');
         }
 
@@ -648,15 +552,11 @@ export async function createControlServer({
         const query = new URLSearchParams(qIdx >= 0 ? canonicalPath.slice(qIdx + 1) : '');
         const method = String(req.method || 'GET').toUpperCase();
         const route = routeTable.get(`${method} ${pathname}`);
-        if (!route) {
-          return void sendError(res, 404, 'NOT_FOUND', `Unknown route ${method} ${pathname}`);
-        }
+        if (!route) return void sendError(res, 404, 'NOT_FOUND', `Unknown route ${method} ${pathname}`);
 
         if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
           const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-          if (contentType !== 'application/json') {
-            return void sendError(res, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json');
-          }
+          if (contentType !== 'application/json') return void sendError(res, 415, 'UNSUPPORTED_MEDIA_TYPE', 'Content-Type must be application/json');
         }
 
         const rawBody = await readRawBodyStream(req, res, effectiveMaxBodyBytes);
@@ -664,9 +564,7 @@ export async function createControlServer({
 
         let json = null;
         if (method === 'POST' || method === 'PUT' || method === 'PATCH' || rawBody.length > 0) {
-          if (rawBody.length === 0) {
-            return void sendError(res, 400, 'INVALID_JSON', 'Request body must be valid JSON');
-          }
+          if (rawBody.length === 0) return void sendError(res, 400, 'INVALID_JSON', 'Request body must be valid JSON');
           try {
             json = parseStrictJson(rawBody.toString('utf8'));
           } catch (err) {
@@ -677,34 +575,19 @@ export async function createControlServer({
         const liveClusterState = db?.getClusterState ? db.getClusterState() : getClusterState(conn);
         let authInfo = null;
         if (route.authMode === 'envelope') {
-          if (!liveClusterState) {
-            return void sendError(res, 503, 'CLUSTER_UNINITIALIZED', 'cluster_state is not initialized');
-          }
+          if (!liveClusterState) return void sendError(res, 503, 'CLUSTER_UNINITIALIZED', 'cluster_state is not initialized');
           const parsedEnv = parseEnvelopeHeader(req.headers[CONTROL_ENVELOPE_HEADER]);
-          if (parsedEnv.error) {
-            return void sendError(res, parsedEnv.error.status, parsedEnv.error.code, parsedEnv.error.message);
-          }
+          if (parsedEnv.error) return void sendError(res, parsedEnv.error.status, parsedEnv.error.code, parsedEnv.error.message);
           if (parsedEnv.envelope.targetNodeId !== identity.nodeId) {
-            return void sendError(
-              res,
-              403,
-              'WRONG_TARGET_NODE',
-              'Envelope targetNodeId does not match local control node'
-            );
+            return void sendError(res, 403, 'WRONG_TARGET_NODE', 'Envelope targetNodeId does not match local control node');
           }
           const verified = verifyEnvelope(conn, {
-            envelope: parsedEnv.envelope,
-            method,
-            path: canonicalPath,
-            rawBody,
-            localCenterNodeId: liveClusterState.centerNodeId,
-            localControlEpoch: liveClusterState.controlEpoch,
+            envelope: parsedEnv.envelope, method, path: canonicalPath, rawBody,
+            localCenterNodeId: liveClusterState.centerNodeId, localControlEpoch: liveClusterState.controlEpoch,
           });
           if (!verified.ok) {
             return void sendError(
-              res,
-              mapVerifyFailureToStatus(verified.code),
-              verified.code,
+              res, mapVerifyFailureToStatus(verified.code), verified.code,
               `Envelope verification failed: ${verified.code}`,
               verified.clockSkewMs !== undefined ? { clockSkewMs: verified.clockSkewMs } : {}
             );
@@ -716,23 +599,11 @@ export async function createControlServer({
 
         const locality = deriveLocalityFromRemoteAddress(req.socket?.remoteAddress);
         const result = await route.handler({
-          req,
-          method,
-          pathname,
-          canonicalPath,
-          query,
-          rawBody,
-          json,
-          locality,
-          senderNodeId: authInfo?.senderNodeId || '',
-          peer: authInfo?.peer || null,
-          envelope: authInfo?.envelope || null,
-          clusterState: liveClusterState,
-          db,
-          conn,
-          identity,
-          instanceBootId,
+          req, res, method, pathname, canonicalPath, query, rawBody, json, locality,
+          senderNodeId: authInfo?.senderNodeId || '', peer: authInfo?.peer || null, envelope: authInfo?.envelope || null,
+          clusterState: liveClusterState, db, conn, identity, instanceBootId,
         });
+        if (result?.handled) return;
 
         const status = Number(result?.status) || 200;
         const body = result && Object.prototype.hasOwnProperty.call(result, 'body') ? result.body : result;
@@ -745,20 +616,13 @@ export async function createControlServer({
     }
   );
 
-  // Slowloris & idle connection timeouts
   server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
   server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
   server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
 
   await new Promise((resolve, reject) => {
-    const onError = (err) => {
-      server.removeListener('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.removeListener('error', onError);
-      resolve();
-    };
+    const onError = (err) => { server.removeListener('listening', onListening); reject(err); };
+    const onListening = () => { server.removeListener('error', onError); resolve(); };
     server.once('error', onError);
     server.once('listening', onListening);
     server.listen(port, cleanHost);
@@ -774,10 +638,8 @@ export async function createControlServer({
   const close = () => {
     if (!closePromise) {
       closePromise = new Promise((resolve) => {
-        if (!server.listening) {
-          resolve();
-          return;
-        }
+        events.close();
+        if (!server.listening) { resolve(); return; }
         server.close(() => resolve());
         server.closeAllConnections?.();
       });
@@ -785,5 +647,14 @@ export async function createControlServer({
     return closePromise;
   };
 
-  return { url, host: boundHost, port: boundPort, instanceBootId, pubKeyFp: identity.pubKeyFp, close };
+  return {
+    url, host: boundHost, port: boundPort, instanceBootId, pubKeyFp: identity.pubKeyFp,
+    events: {
+      publish: events.publish,
+      getLatestSeq: events.getLatestSeq,
+      getEventsSince: events.getEventsSince,
+      closePeer: events.closePeer,
+    },
+    close,
+  };
 }
