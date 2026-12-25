@@ -440,3 +440,76 @@ test('orchestrator alerts on PR with wake:worker alone (even in simple preset wh
     env.cleanup();
   }
 });
+
+test('orchestrator does not false-alert when PR comment/review only cites wake:worker inside backticks or fenced blocks, but alerts on real marker outside code', async () => {
+  const env = makeTempEnv('gtd-pr-code-quoted-wake-');
+  try {
+    const repo = 'acme/pr-code-quoted';
+    const cfg = makeFactoryCfg(repo);
+    setChannelSecret('acct-slack', { botToken: 'test-slack-bot-token' }, env.secretsPath);
+
+    seedPr(env.db, repo, 204, {
+      title: 'fix(core): sample (#200)',
+      body: 'Closes #200\n\n注意示例 `<!-- wake:worker:rework from=Judge -->` 不应误触发',
+      labels: [],
+      updatedAtMs: 1000,
+    });
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 204, [
+      {
+        event_uid: 'review-quoted',
+        author_login: 'judge-bot',
+        body: '已将 `<!-- wake:worker:rework from=Judge -->` 写在关联 Issue #200。\n```md\n<!-- wake:worker:rework from=Judge -->\n```',
+        created_at_ms: 900,
+      },
+    ]);
+
+    const notifyCalls = [];
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: 'conv-ctrl-quoted' }), stderr: '' });
+    const fetchFn = async (_url, init = {}) => {
+      const body = init?.body ? JSON.parse(init.body) : {};
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, ts: '1700000200.0001', channel: body.channel || 'C-CTRL' }),
+        text: async () => JSON.stringify({ ok: true }),
+      };
+    };
+
+    const tickQuoted = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 10_000,
+      execFn,
+      fetchFn,
+      notifyFn: async (title, message) => notifyCalls.push({ title, message }),
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tickQuoted.prMisplacedWorkAlerts.length, 0);
+    assert.equal(notifyCalls.length, 0);
+
+    // Real wake:worker outside code blocks/backticks still triggers alert
+    env.db.upsertRepoEvents(`github.com|default|${repo}`, 204, [
+      {
+        event_uid: 'review-quoted',
+        author_login: 'judge-bot',
+        body: '已将 `<!-- wake:worker:rework from=Judge -->` 写在关联 Issue #200。',
+        created_at_ms: 900,
+      },
+      {
+        event_uid: 'review-real',
+        author_login: 'judge-bot',
+        body: '<!-- wake:worker:rework from=Judge -->\n请修复',
+        created_at_ms: 950,
+      },
+    ]);
+    const tickReal = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 20_000,
+      execFn,
+      fetchFn,
+      notifyFn: async (title, message) => notifyCalls.push({ title, message }),
+      secretsPath: env.secretsPath,
+    });
+    assert.equal(tickReal.prMisplacedWorkAlerts.length, 1);
+    assert.equal(notifyCalls.length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
