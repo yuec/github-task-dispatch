@@ -104,11 +104,11 @@ test('Schema v9: fresh empty DB initializes at user_version=9 with 4 global tabl
   const { dir, cleanup } = makeTmpDir('gtd-v9-fresh-');
   try {
     const dbPath = path.join(dir, 'fresh.db');
-    assert.equal(LATEST_SCHEMA_VERSION, 10);
+    assert.equal(LATEST_SCHEMA_VERSION, 11);
 
     const db = new DispatchDb(dbPath);
     try {
-      assert.equal(db.getSchemaVersion(), 10);
+      assert.equal(db.getSchemaVersion(), 11);
       assert.equal(db.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
 
       const tables = listTables(db.conn);
@@ -198,7 +198,7 @@ test('Schema v9: non-empty v8 DB upgrades losslessly without configPath, backups
 
     const db = new DispatchDb(dbPath);
     try {
-      assert.equal(db.getSchemaVersion(), 10);
+      assert.equal(db.getSchemaVersion(), 11);
       assert.equal(db.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
       assert.equal(db.getRepoItem('github.com|default|acme/alpha', 42)?.title, 'Keep V8 Row');
       assert.equal(db.getRepoSyncState('github.com|default|acme/alpha')?.etag, '"etag-v8"');
@@ -525,7 +525,7 @@ test('prune-orphans: supports Schema v9 via API and CLI without touching global 
     db.close();
 
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 10);
+    assert.equal(dry.schemaVersion, 11);
     assert.deepEqual(dry.orphanRepos, [orphanScope]);
     assert.equal(dry.tables.repo_items.orphanRows, 1);
     assert.equal(dry.tables.kv_store.orphanRows, 1);
@@ -541,7 +541,7 @@ test('prune-orphans: supports Schema v9 via API and CLI without touching global 
     });
     assert.equal(cliProc.status, 0, cliProc.stderr);
     const cliOut = JSON.parse(cliProc.stdout);
-    assert.equal(cliOut.schemaVersion, 10);
+    assert.equal(cliOut.schemaVersion, 11);
     assert.deepEqual(cliOut.orphanRepos, [orphanScope]);
 
     const applied = pruneOrphans({ dataDir, apply: true });

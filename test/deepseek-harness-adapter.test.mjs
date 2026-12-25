@@ -1495,11 +1495,10 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
   assert.equal(stateRes.result?.structuredContent?.pendingPaneCount, 1);
 
   const ownerDb = new DispatchDb(path.join(tmpData, 'dispatch.db'));
-  const owners = ownerDb.getKv('active_pane_owners', {});
-  assert.equal(
-    owners['github.com|default|acme/app:conversation:dsh-conversation-1']?.conversationId,
-    'dsh-conversation-1'
-  );
+  const owners = ownerDb.listLiveActivePanes({ scopeKey: 'github.com|default|acme/app' });
+  assert.equal(owners.length, 1);
+  assert.equal(owners[0].pane_id, 'conversation:dsh-conversation-1');
+  assert.equal(owners[0].conversation_id, 'dsh-conversation-1');
   ownerDb.close();
 
   const claimRes = await client.rpc(3, 'tools/call', {

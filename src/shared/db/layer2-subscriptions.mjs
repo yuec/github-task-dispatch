@@ -1,4 +1,5 @@
 import { optionalScopeKey, parseJsonSafe, requireScopeParts } from './coordination.mjs';
+import { buildPaneDispatchTargetWhere } from './pane-dispatch.mjs';
 
 // ---------- Subscription-Isolated State ----------
 export function getSubscriptionItem(conn, subscriptionId, scopeInput, number) {
@@ -295,10 +296,14 @@ export function acquireOccupancy(conn, opts = {}) {
     conversationId = '',
     deliveryId = '',
     unit = '',
+    targetNodeId = '',
+    targetHostId = '',
     ttlMs = 45 * 60_000,
     nowMs = Date.now(),
   } = opts;
   const scope = requireScopeParts(opts, 'acquireOccupancy');
+  const cleanTargetNodeId = String(targetNodeId || '').trim();
+  const cleanTargetHostId = String(targetHostId || '').trim();
   const expiresAt = nowMs + Math.max(60_000, Number(ttlMs));
   conn.exec('BEGIN IMMEDIATE');
   try {
@@ -312,8 +317,8 @@ export function acquireOccupancy(conn, opts = {}) {
       .prepare(
         `INSERT INTO worker_occupancy (
            member_id, subscription_id, scope_key, git_host, account_id, repo, number, slot,
-           conversation_id, delivery_id, unit, acquired_at, expires_at, status
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
+           conversation_id, delivery_id, unit, target_node_id, target_host_id, acquired_at, expires_at, status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'busy')
          ON CONFLICT(member_id, scope_key, number, slot) DO UPDATE SET
            subscription_id = excluded.subscription_id,
            git_host = excluded.git_host,
@@ -322,6 +327,8 @@ export function acquireOccupancy(conn, opts = {}) {
            conversation_id = excluded.conversation_id,
            delivery_id = excluded.delivery_id,
            unit = excluded.unit,
+           target_node_id = excluded.target_node_id,
+           target_host_id = excluded.target_host_id,
            acquired_at = excluded.acquired_at,
            expires_at = excluded.expires_at,
            status = 'busy'`
@@ -338,6 +345,8 @@ export function acquireOccupancy(conn, opts = {}) {
         conversationId,
         deliveryId,
         unit,
+        cleanTargetNodeId,
+        cleanTargetHostId,
         nowMs,
         expiresAt
       );
@@ -387,12 +396,16 @@ export function claimDispatchEvent(conn, opts = {}) {
     unit = '',
     slot = 'default',
     routeMode = '',
+    targetNodeId = '',
+    targetHostId = '',
     ruleReason = '',
     modelRequested = '',
     promptPreview = '',
     nowMs = Date.now(),
   } = opts;
   const scope = requireScopeParts(opts, 'claimDispatchEvent');
+  const cleanTargetNodeId = String(targetNodeId || '').trim();
+  const cleanTargetHostId = String(targetHostId || '').trim();
   conn.exec('BEGIN IMMEDIATE');
   try {
     const existing = conn
@@ -406,8 +419,8 @@ export function claimDispatchEvent(conn, opts = {}) {
       .prepare(
         `INSERT INTO dispatch_log (
            event_key, subscription_id, scope_key, git_host, account_id, repo, number, unit, slot, route_mode,
-           model_requested, rule_reason, status, prompt_preview, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)`
+           target_node_id, target_host_id, model_requested, rule_reason, status, prompt_preview, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?)`
       )
       .run(
         eventKey,
@@ -420,6 +433,8 @@ export function claimDispatchEvent(conn, opts = {}) {
         unit,
         slot,
         routeMode,
+        cleanTargetNodeId,
+        cleanTargetHostId,
         modelRequested,
         ruleReason,
         promptPreview,
@@ -459,6 +474,10 @@ export function updateDispatchStatus(
     unit,
     slot,
     routeMode,
+    targetNodeId,
+    targetHostId,
+    claimedNodeId,
+    claimedHostId,
   } = {},
   nowMs = Date.now()
 ) {
@@ -507,6 +526,22 @@ export function updateDispatchStatus(
   if (routeMode !== undefined) {
     sets.push('route_mode = ?');
     params.push(String(routeMode));
+  }
+  if (targetNodeId !== undefined) {
+    sets.push('target_node_id = ?');
+    params.push(String(targetNodeId));
+  }
+  if (targetHostId !== undefined) {
+    sets.push('target_host_id = ?');
+    params.push(String(targetHostId));
+  }
+  if (claimedNodeId !== undefined) {
+    sets.push('claimed_node_id = ?');
+    params.push(String(claimedNodeId));
+  }
+  if (claimedHostId !== undefined) {
+    sets.push('claimed_host_id = ?');
+    params.push(String(claimedHostId));
   }
   params.push(eventKey);
   conn.prepare(`UPDATE dispatch_log SET ${sets.join(', ')} WHERE event_key = ?`).run(...params);
@@ -670,10 +705,15 @@ export function hasProcessedDispatchForPrefix(conn, baseEventKey) {
   return Boolean(row?.found);
 }
 
-export function countPendingPaneDispatches(conn) {
+export function countPendingPaneDispatches(conn, opts = {}) {
+  const target = buildPaneDispatchTargetWhere(opts, {
+    defaultMatchAll: true,
+    label: 'countPendingPaneDispatches',
+  });
+  const where = [`status IN ('pending_pane', 'pane_claimed')`, ...target.where];
   const row = conn
-    .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE status IN ('pending_pane', 'pane_claimed')`)
-    .get();
+    .prepare(`SELECT COUNT(*) AS cnt FROM dispatch_log WHERE ${where.join(' AND ')}`)
+    .get(...target.params);
   return Number(row?.cnt || 0);
 }
 

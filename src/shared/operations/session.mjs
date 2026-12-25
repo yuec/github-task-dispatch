@@ -9,7 +9,6 @@ import {
   upsertRepo,
   withConfigLock,
 } from '../config.mjs';
-import { PANE_OWNER_TTL_MS } from '../db.mjs';
 import { emitHandshakeSignal } from '../handshake-events.mjs';
 import { getHostAdapter, getHostAdapters, resolveActiveHostAdapter } from '../hosts/index.mjs';
 import { getConfigPath } from '../paths.mjs';
@@ -772,14 +771,10 @@ export function collectProtectedSessionIds(db, cfg, { nowMs = Date.now() } = {})
     const occConv = String(occ?.conversation_id || '').trim();
     if (occConv) protectedIds.add(occConv);
   }
-  const owners = db.getKv('active_pane_owners', null);
-  if (owners && typeof owners === 'object' && !Array.isArray(owners)) {
-    for (const owner of Object.values(owners)) {
-      const ownerConv = String(owner?.conversationId || '').trim();
-      const updatedAt = Number(owner?.updatedAt || 0);
-      if (ownerConv && updatedAt + PANE_OWNER_TTL_MS > nowMs) {
-        protectedIds.add(ownerConv);
-      }
+  for (const pane of db.listLiveActivePanes({ nowMs })) {
+    const ownerConv = String(pane?.conversation_id || pane?.conversationId || '').trim();
+    if (ownerConv) {
+      protectedIds.add(ownerConv);
     }
   }
   return protectedIds;

@@ -154,36 +154,104 @@ export function releaseDeadOwnerLock(conn, lockKey, isPidAliveFn) {
 }
 
 // ---------- Active Pane Ownership ----------
-export function registerActivePaneOwner(conn, scopeInput, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
-  if (!scopeInput || !paneId) return;
+export function registerActivePaneOwner(
+  conn,
+  scopeInput,
+  paneId,
+  { nodeId = '', hostId = '', conversationId = '', ttlMs = PANE_OWNER_TTL_MS, nowMs = Date.now() } = {}
+) {
+  const cleanPaneId = String(paneId || '').trim();
+  if (!scopeInput || !cleanPaneId) return;
   const scope = requireScopeParts(scopeInput, 'registerActivePaneOwner');
-  const cur = getKv(conn, 'active_pane_owners', {});
-  const clean = {};
-  for (const [k, v] of Object.entries(cur || {})) {
-    if (v && Number(v.updatedAt || 0) + PANE_OWNER_TTL_MS > nowMs) {
-      clean[k] = v;
+  const cleanNodeId = String(nodeId || '').trim();
+  const cleanHostId = String(hostId || '').trim();
+  const cleanConvId = String(conversationId || '').trim();
+  const cleanTtl = Math.max(1000, Number(ttlMs) || PANE_OWNER_TTL_MS);
+  const ts = Number(nowMs) || Date.now();
+
+  const manageTx = !conn.isTransaction;
+  if (manageTx) conn.exec('BEGIN IMMEDIATE');
+  try {
+    conn.prepare('DELETE FROM active_panes WHERE updated_at + ttl_ms <= ?').run(ts);
+    conn
+      .prepare(
+        `INSERT INTO active_panes (
+           scope_key, node_id, host_id, pane_id, conversation_id, updated_at, ttl_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_key, node_id, host_id, pane_id) DO UPDATE SET
+           conversation_id = excluded.conversation_id,
+           updated_at = excluded.updated_at,
+           ttl_ms = excluded.ttl_ms`
+      )
+      .run(scope.scopeKey, cleanNodeId, cleanHostId, cleanPaneId, cleanConvId, ts, cleanTtl);
+    if (manageTx) conn.exec('COMMIT');
+  } catch (err) {
+    if (manageTx) {
+      try {
+        conn.exec('ROLLBACK');
+      } catch (rbErr) {
+        err.rollbackError = rbErr?.message || String(rbErr);
+      }
     }
+    throw err;
   }
-  clean[`${scope.scopeKey}:${paneId}`] = {
-    scopeKey: scope.scopeKey,
-    gitHost: scope.gitHost,
-    accountId: scope.accountId,
-    repo: scope.repo,
-    paneId,
-    conversationId,
-    updatedAt: nowMs,
-  };
-  setKv(conn, 'active_pane_owners', clean, nowMs);
 }
 
-export function hasLiveActivePaneOwner(conn, scopeInput, nowMs = Date.now()) {
+export function hasLiveActivePaneOwner(
+  conn,
+  scopeInput,
+  nowMs = Date.now(),
+  { nodeId = '', hostId = '' } = {}
+) {
   if (!scopeInput) return false;
   const scope = requireScopeParts(scopeInput, 'hasLiveActivePaneOwner');
-  const cur = getKv(conn, 'active_pane_owners', {});
-  for (const v of Object.values(cur || {})) {
-    if (v && v.scopeKey === scope.scopeKey && Number(v.updatedAt || 0) + PANE_OWNER_TTL_MS > nowMs) {
-      return true;
-    }
+  const ts = Number(nowMs) || Date.now();
+  const cleanNodeId = String(nodeId || '').trim();
+  const cleanHostId = String(hostId || '').trim();
+  const where = ['scope_key = ?', 'updated_at + ttl_ms > ?'];
+  const params = [scope.scopeKey, ts];
+  if (cleanNodeId) {
+    where.push('node_id = ?');
+    params.push(cleanNodeId);
   }
-  return false;
+  if (cleanHostId) {
+    where.push("(host_id = ? OR host_id = '')");
+    params.push(cleanHostId);
+  }
+  const row = conn
+    .prepare(`SELECT 1 AS found FROM active_panes WHERE ${where.join(' AND ')} LIMIT 1`)
+    .get(...params);
+  return Boolean(row?.found);
+}
+
+export function listLiveActivePanes(
+  conn,
+  { scopeKey = '', nodeId = '', hostId = '', nowMs = Date.now() } = {}
+) {
+  const cleanScope = optionalScopeKey({ scopeKey }, 'listLiveActivePanes');
+  const cleanNodeId = String(nodeId || '').trim();
+  const cleanHostId = String(hostId || '').trim();
+  const ts = Number(nowMs) || Date.now();
+  const where = ['updated_at + ttl_ms > ?'];
+  const params = [ts];
+  if (cleanScope) {
+    where.push('scope_key = ?');
+    params.push(cleanScope);
+  }
+  if (cleanNodeId) {
+    where.push('node_id = ?');
+    params.push(cleanNodeId);
+  }
+  if (cleanHostId) {
+    where.push('host_id = ?');
+    params.push(cleanHostId);
+  }
+  return conn
+    .prepare(
+      `SELECT scope_key, node_id, host_id, pane_id, conversation_id, updated_at, ttl_ms
+       FROM active_panes
+       WHERE ${where.join(' AND ')}
+       ORDER BY updated_at DESC`
+    )
+    .all(...params);
 }

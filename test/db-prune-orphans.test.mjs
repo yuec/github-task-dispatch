@@ -542,9 +542,10 @@ test('AC-3: --apply creates 0o600 backup, atomically prunes orphans (and rolls b
     assert.equal(fs.statSync(res.configBackupPath).mode & 0o777, 0o600);
     assert.equal(fs.readFileSync(cfgPath, 'utf8'), beforeCfg);
 
-    for (const tbl of PRUNE_REPO_TABLES) {
+    for (const tbl of PRUNE_REPO_TABLES.filter((t) => t !== 'active_panes')) {
       assert.ok(res.deleted[tbl] >= 1, `expected deleted rows in ${tbl}`);
     }
+    assert.equal(res.deleted.active_panes, 0);
     assert.equal(res.deleted.channel_cursors, 1);
     assert.equal(res.deleted.channel_messages, 1);
     assert.equal(res.deleted.channel_inbox, 6);
@@ -570,7 +571,7 @@ test('AC-3: --apply creates 0o600 backup, atomically prunes orphans (and rolls b
     // Immediately open DispatchDb -> Schema v7 -> v10 lossless migration succeeds!
     const db = new DispatchDb(dbPath, { configPath: cfgPath });
     try {
-      assert.equal(db.getSchemaVersion(), 10);
+      assert.equal(db.getSchemaVersion(), 11);
       const alphaScope = 'github.com|ghacct:work|acme/alpha';
       const pausedScope = 'github.com|default|acme/paused';
       assert.equal(db.getRepoItem(alphaScope, 10)?.title, 'Managed Alpha');
@@ -624,7 +625,7 @@ test('Schema v8 pruning isolates dual-account same-slug scopes accurately withou
     db.close();
 
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 10);
+    assert.equal(dry.schemaVersion, 11);
     assert.deepEqual(dry.orphanRepos, [scopeB]);
     assert.deepEqual(dry.orphanSubscriptions, ['sub:b']);
     assert.equal(dry.tables.repo_items.orphanRows, 1);
@@ -757,7 +758,7 @@ test('AC-1 & AC-3: nested dag_alert_dedup and pr_misplaced_work_alert_dedup buck
     // After pruning, v7 -> v10 migration succeeds and retains managed nested entries
     const db = new DispatchDb(dbPath, { configPath: cfgPath });
     try {
-      assert.equal(db.getSchemaVersion(), 10);
+      assert.equal(db.getSchemaVersion(), 11);
       const alphaScope = 'github.com|ghacct:work|acme/alpha';
       assert.deepEqual(db.getKv('dag_alert_dedup', {}), {
         [alphaScope]: {
@@ -843,7 +844,7 @@ test('AC-1 & AC-3: GHE gitHost with :port and accountId with : in flat and neste
     db.close();
 
     const dry = pruneOrphans({ dataDir, apply: false });
-    assert.equal(dry.schemaVersion, 10);
+    assert.equal(dry.schemaVersion, 11);
     assert.deepEqual(dry.orphanRepos, [orphanPortScope]);
     assert.equal(dry.tables.kv_store.orphanRows, 3);
 

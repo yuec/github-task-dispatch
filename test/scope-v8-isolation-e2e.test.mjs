@@ -622,7 +622,8 @@ test('AC-2 E2E: deleteRepoData & opDeleteRepo isolate 18 tables, 10 KV entries, 
     // Seed all 10 REPO_KV_KEYS
     assert.equal(REPO_KV_KEYS.length, 10);
     db.setKv('repo_local_paths', { [scopeA]: '/tmp/ws-a', [scopeA2]: '/tmp/ws-a2' }, now);
-    db.setKv('active_pane_owners', { [`${scopeA}:p1`]: { scopeKey: scopeA }, [`${scopeA2}:p2`]: { scopeKey: scopeA2 } }, now);
+    db.registerActivePaneOwner(scopeA, 'p1', { conversationId: 'conv-p1', nowMs: now });
+    db.registerActivePaneOwner(scopeA2, 'p2', { conversationId: 'conv-p2', nowMs: now });
     db.setKv('repo_dependency_warnings', { [scopeA]: { count: 1 }, [scopeA2]: { count: 2 } }, now);
     db.setKv('factory_config_sync', { [scopeA]: { scopeKey: scopeA, hasUpdate: true }, [scopeA2]: { scopeKey: scopeA2, hasUpdate: false } }, now);
     db.setKv('github_identity_mismatches', { [scopeA]: { m1: { scopeKey: scopeA } }, [scopeA2]: { m2: { scopeKey: scopeA2 } } }, now);
@@ -675,7 +676,8 @@ test('AC-2 E2E: deleteRepoData & opDeleteRepo isolate 18 tables, 10 KV entries, 
 
     // Verify all 10 KV keys preserved scopeA2 and purged scopeA
     assert.deepEqual(db.getKv('repo_local_paths'), { [scopeA2]: '/tmp/ws-a2' });
-    assert.deepEqual(Object.keys(db.getKv('active_pane_owners')), [`${scopeA2}:p2`]);
+    assert.equal(db.hasLiveActivePaneOwner(scopeA, now), false);
+    assert.equal(db.hasLiveActivePaneOwner(scopeA2, now), true);
     assert.deepEqual(Object.keys(db.getKv('repo_dependency_warnings')), [scopeA2]);
     assert.deepEqual(Object.keys(db.getKv('factory_config_sync')), [scopeA2]);
     assert.deepEqual(Object.keys(db.getKv('github_identity_mismatches')), [scopeA2]);

@@ -82,6 +82,7 @@ export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs =
     conn.prepare('DELETE FROM task_channel_threads WHERE scope_key = ?').run(scopeKey);
     conn.prepare('DELETE FROM channel_escalation_log WHERE scope_key = ?').run(scopeKey);
     conn.prepare('DELETE FROM lease_watchdog_log WHERE scope_key = ?').run(scopeKey);
+    conn.prepare('DELETE FROM active_panes WHERE scope_key = ?').run(scopeKey);
 
     conn.prepare('DELETE FROM channel_cursors WHERE scope_key = ?').run(scopeKey);
     conn.prepare('DELETE FROM channel_inbox WHERE scope_key = ?').run(scopeKey);
@@ -100,13 +101,6 @@ export function deleteRepoData(conn, scopeInput, { subscriptionIds = [], nowMs =
     ]) {
       cleanObjectKvByScope(conn, directKey, (k, v) => k === scopeKey || v?.scopeKey === scopeKey, ts);
     }
-
-    cleanObjectKvByScope(
-      conn,
-      'active_pane_owners',
-      (k, v) => k.startsWith(`${scopeKey}:`) || v?.scopeKey === scopeKey,
-      ts
-    );
 
     cleanObjectKvByScope(
       conn,
@@ -198,7 +192,7 @@ const FULL_SCOPED_TABLES = [
   'issue_dependencies',
 ];
 
-const SCOPE_KEY_ONLY_TABLES = ['channel_cursors', 'channel_inbox'];
+const SCOPE_KEY_ONLY_TABLES = ['channel_cursors', 'channel_inbox', 'active_panes'];
 
 function rewriteScopedTextKey(rawKey, oldScopeKey, newScopeKey) {
   const key = String(rawKey || '');
@@ -362,15 +356,6 @@ export function rescopeRepoData(conn, oldScopeInput, newScopeInput, { nowMs = Da
         return { key: nextKey, value: nextVal };
       });
     }
-
-    migrateObjectKvKey(conn, 'active_pane_owners', oldParts.scopeKey, newParts.scopeKey, ts, (k, v) => {
-      if (!k.startsWith(`${oldParts.scopeKey}:`) && v?.scopeKey !== oldParts.scopeKey) return null;
-      const nextKey = k.startsWith(`${oldParts.scopeKey}:`)
-        ? `${newParts.scopeKey}:${k.slice(oldParts.scopeKey.length + 1)}`
-        : k;
-      const nextVal = v && typeof v === 'object' ? { ...v, scopeKey: newParts.scopeKey } : v;
-      return { key: nextKey, value: nextVal };
-    });
 
     migrateObjectKvKey(
       conn,
