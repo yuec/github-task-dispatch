@@ -96,6 +96,20 @@ export function formatHostRuntimeRow(row, nowMs = Date.now()) {
   };
 }
 
+function resolveConsistentCapabilityField(entry, camelKey, snakeKey, capValue) {
+  if (entry[camelKey] !== undefined && entry[camelKey] !== capValue) {
+    throw new Error(
+      `Conflicting ${camelKey}="${String(entry[camelKey])}" vs capabilities.${camelKey}="${capValue}"`
+    );
+  }
+  if (entry[snakeKey] !== undefined && entry[snakeKey] !== capValue) {
+    throw new Error(
+      `Conflicting ${snakeKey}="${String(entry[snakeKey])}" vs capabilities.${camelKey}="${capValue}"`
+    );
+  }
+  return capValue;
+}
+
 /**
  * Validate and normalize a `host_runtimes` entry before persistence.
  */
@@ -103,32 +117,45 @@ export function validateAndNormalizeHostRuntime(entry = {}, nowMs = Date.now()) 
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new Error('host_runtime entry must be a plain object');
   }
-  const nodeId = String(entry.nodeId ?? entry.node_id ?? '').trim();
+  const hasCamelNodeId = entry.nodeId !== undefined;
+  const hasSnakeNodeId = entry.node_id !== undefined;
+  const camelNodeId = hasCamelNodeId ? String(entry.nodeId ?? '').trim() : '';
+  const snakeNodeId = hasSnakeNodeId ? String(entry.node_id ?? '').trim() : '';
+  if (hasCamelNodeId && hasSnakeNodeId && camelNodeId !== snakeNodeId) {
+    throw new Error('Conflicting nodeId and node_id');
+  }
+  const nodeId = hasCamelNodeId ? camelNodeId : snakeNodeId;
   if (!nodeId) {
     throw new Error('nodeId is required for host_runtime');
   }
 
-  const hostId = entry.hostId ?? entry.host_id;
+  if (entry.hostId !== undefined && entry.host_id !== undefined && entry.hostId !== entry.host_id) {
+    throw new Error('Conflicting hostId and host_id');
+  }
+  const hostId = entry.hostId !== undefined ? entry.hostId : entry.host_id;
   if (typeof hostId !== 'string' || !HOST_ID_RE.test(hostId)) {
     throw new Error(`Invalid hostId "${String(hostId ?? '')}": must match ${HOST_ID_RE}`);
   }
 
   const capabilities = validateHostCapabilities(entry.capabilities);
-  const dispatchTransport =
-    entry.dispatchTransport ?? entry.dispatch_transport ?? capabilities.dispatchTransport;
-  const uiSurface = entry.uiSurface ?? entry.ui_surface ?? capabilities.uiSurface;
-  const sidecarControl =
-    entry.sidecarControl ?? entry.sidecar_control ?? capabilities.sidecarControl;
-
-  if (!HOST_CAPABILITY_ENUMS.dispatchTransport.includes(dispatchTransport)) {
-    throw new Error(`Invalid capability dispatchTransport="${String(dispatchTransport)}"`);
-  }
-  if (!HOST_CAPABILITY_ENUMS.uiSurface.includes(uiSurface)) {
-    throw new Error(`Invalid capability uiSurface="${String(uiSurface)}"`);
-  }
-  if (!HOST_CAPABILITY_ENUMS.sidecarControl.includes(sidecarControl)) {
-    throw new Error(`Invalid capability sidecarControl="${String(sidecarControl)}"`);
-  }
+  const dispatchTransport = resolveConsistentCapabilityField(
+    entry,
+    'dispatchTransport',
+    'dispatch_transport',
+    capabilities.dispatchTransport
+  );
+  const uiSurface = resolveConsistentCapabilityField(
+    entry,
+    'uiSurface',
+    'ui_surface',
+    capabilities.uiSurface
+  );
+  const sidecarControl = resolveConsistentCapabilityField(
+    entry,
+    'sidecarControl',
+    'sidecar_control',
+    capabilities.sidecarControl
+  );
 
   const rawPid = entry.pid;
   let pid = 0;

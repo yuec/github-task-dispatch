@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
-import os from 'node:os';
 import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
@@ -13,9 +12,14 @@ import {
   DEFAULT_SSE_KEEPALIVE_MS,
   buildSanitizedScopeProjection,
   createControlEventBus,
+  deriveLocalityFromRemoteAddress,
   handleControlEventsRequest,
+  isAllowedHostHeader,
+  normalizeAllowedHostEntries,
 } from './events.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
+
+export { deriveLocalityFromRemoteAddress };
 
 export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
@@ -184,189 +188,6 @@ function parseStrictJson(rawText) {
   return JSON.parse(rawText);
 }
 
-function expandIpv6Groups(ip) {
-  const halves = String(ip || '').split('%')[0].toLowerCase().split('::');
-  if (halves.length > 2) return null;
-
-  const parsePart = (part) => {
-    if (!part) return [];
-    const tokens = part.split(':');
-    const groups = [];
-    for (let idx = 0; idx < tokens.length; idx += 1) {
-      const tok = tokens[idx];
-      if (tok.includes('.')) {
-        if (idx !== tokens.length - 1 || !net.isIPv4(tok)) return null;
-        const o = tok.split('.').map(Number);
-        groups.push((o[0] << 8) | o[1], (o[2] << 8) | o[3]);
-      } else {
-        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
-        groups.push(parseInt(tok, 16));
-      }
-    }
-    return groups;
-  };
-
-  const left = parsePart(halves[0]);
-  const right = halves.length === 2 ? parsePart(halves[1]) : [];
-  if (!left || !right) return null;
-  if (halves.length === 2) {
-    const missing = 8 - (left.length + right.length);
-    return missing >= 1 ? [...left, ...new Array(missing).fill(0), ...right] : null;
-  }
-  return left.length === 8 ? left : null;
-}
-
-function canonicalizeIpv6(ip) {
-  const groups = expandIpv6Groups(ip);
-  return groups ? groups.map((g) => g.toString(16)).join(':') : '';
-}
-
-function normalizeRemoteIp(remoteAddress) {
-  const raw = String(remoteAddress || '').split('%')[0].trim().toLowerCase();
-  if (!raw) return '';
-  if (raw.startsWith('::ffff:')) {
-    const rest = raw.slice('::ffff:'.length);
-    if (net.isIPv4(rest)) return rest;
-    const g = expandIpv6Groups(raw);
-    if (g) return [(g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff].join('.');
-  }
-  return raw;
-}
-
-/**
- * Derive pairing locality (`local` | `lan` | `remote`) strictly from socket peer IP.
- */
-export function deriveLocalityFromRemoteAddress(remoteAddress) {
-  const ip = normalizeRemoteIp(remoteAddress);
-  if (!ip) return 'remote';
-
-  if (net.isIPv4(ip)) {
-    const [a, b] = ip.split('.').map(Number);
-    if (a === 127) return 'local';
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254)) {
-      return 'lan';
-    }
-    return 'remote';
-  }
-
-  if (net.isIPv6(ip)) {
-    const groups = expandIpv6Groups(ip);
-    if (!groups) return 'remote';
-    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return 'local';
-    if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80) return 'lan';
-  }
-
-  return 'remote';
-}
-
-function isLoopbackBindHost(cleanBound) {
-  if (!cleanBound) return true;
-  if (cleanBound === 'localhost' || cleanBound === '127.0.0.1' || cleanBound === '::1') return true;
-  if (net.isIPv4(cleanBound)) return cleanBound.startsWith('127.');
-  if (net.isIPv6(cleanBound)) return canonicalizeIpv6(cleanBound) === '0:0:0:0:0:0:0:1';
-  return false;
-}
-
-function normalizeAllowedHostEntries(allowedHosts = []) {
-  const entries = [];
-  for (const raw of Array.isArray(allowedHosts) ? allowedHosts : []) {
-    const trimmed = String(raw || '').trim();
-    if (!trimmed || /[\s/\\@]/.test(trimmed)) continue;
-    if (trimmed.startsWith('[')) {
-      const m = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
-      if (!m || !net.isIPv6(m[1])) continue;
-      entries.push({ kind: 'ipv6', addr: canonicalizeIpv6(m[1]), mapped: normalizeRemoteIp(m[1]), port: m[2] || '' });
-      continue;
-    }
-    if (net.isIPv6(trimmed)) {
-      entries.push({ kind: 'ipv6', addr: canonicalizeIpv6(trimmed), mapped: normalizeRemoteIp(trimmed), port: '' });
-      continue;
-    }
-    const colon = trimmed.indexOf(':');
-    if (colon >= 0 && trimmed.indexOf(':', colon + 1) >= 0) continue;
-    const host = (colon >= 0 ? trimmed.slice(0, colon) : trimmed).toLowerCase();
-    const port = colon >= 0 ? trimmed.slice(colon + 1) : '';
-    if (host && (!port || /^\d+$/.test(port))) entries.push({ kind: 'host', host, port });
-  }
-  return entries;
-}
-
-function getLocalInterfaceIps() {
-  const ipv4 = new Set();
-  const ipv6 = new Set();
-  for (const addrs of Object.values(os.networkInterfaces())) {
-    for (const addr of addrs || []) {
-      const raw = String(addr?.address || '').split('%')[0].trim().toLowerCase();
-      if (!raw) continue;
-      if (net.isIPv4(raw)) ipv4.add(raw);
-      else if (net.isIPv6(raw)) {
-        const canon = canonicalizeIpv6(raw);
-        if (canon) ipv6.add(canon);
-        const mapped = normalizeRemoteIp(raw);
-        if (net.isIPv4(mapped)) ipv4.add(mapped);
-      }
-    }
-  }
-  return { ipv4, ipv6 };
-}
-
-function isAllowedHostHeader(hostHeader, { boundHost, boundPort, localAddress, allowedHostEntries = [] }) {
-  if (!hostHeader || typeof hostHeader !== 'string') return false;
-  const trimmed = hostHeader.trim();
-  if (!trimmed || /[\s/\\@]/.test(trimmed)) return false;
-
-  const isPortAllowed = (portStr) => portStr === String(boundPort) || (boundPort === 443 && portStr === '');
-  const cleanBound = String(boundHost || '').trim().toLowerCase();
-  const loopbackOnly = isLoopbackBindHost(cleanBound);
-
-  if (trimmed.startsWith('[')) {
-    const match = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
-    if (!match) return false;
-    const inside = match[1].toLowerCase();
-    const portStr = match[2] ?? '';
-    if (!net.isIPv6(inside) || !isPortAllowed(portStr)) return false;
-
-    const canonInside = canonicalizeIpv6(inside);
-    if (canonInside === '0:0:0:0:0:0:0:1') return true;
-    const mappedIpv4 = normalizeRemoteIp(inside);
-    const matchesAllowed = allowedHostEntries.some((e) => {
-      if (e.port && e.port !== portStr) return false;
-      if (e.kind === 'ipv6') return e.addr === canonInside || (net.isIPv4(mappedIpv4) && e.mapped === mappedIpv4);
-      return net.isIPv4(mappedIpv4) && e.host === mappedIpv4;
-    });
-    if (matchesAllowed) return true;
-
-    if (net.isIPv4(mappedIpv4)) {
-      if (mappedIpv4 === '127.0.0.1') return true;
-      if (net.isIPv4(cleanBound) && cleanBound !== '0.0.0.0' && mappedIpv4 === cleanBound) return true;
-      if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress && normalizeRemoteIp(localAddress) === mappedIpv4) return true;
-      return !loopbackOnly && getLocalInterfaceIps().ipv4.has(mappedIpv4);
-    }
-    if (net.isIPv6(cleanBound) && cleanBound !== '::' && canonInside === canonicalizeIpv6(cleanBound)) return true;
-    if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress) {
-      const localIp = normalizeRemoteIp(localAddress);
-      if (net.isIPv6(localIp) && canonInside === canonicalizeIpv6(localIp)) return true;
-    }
-    return !loopbackOnly && getLocalInterfaceIps().ipv6.has(canonInside);
-  }
-
-  // Unbracketed IPv6 (multiple colons) is strictly rejected.
-  const firstColon = trimmed.indexOf(':');
-  if (firstColon >= 0 && trimmed.indexOf(':', firstColon + 1) >= 0) return false;
-
-  const hostname = (firstColon >= 0 ? trimmed.slice(0, firstColon) : trimmed).toLowerCase();
-  const portStr = firstColon >= 0 ? trimmed.slice(firstColon + 1) : '';
-  if ((portStr && !/^\d+$/.test(portStr)) || !isPortAllowed(portStr)) return false;
-  if (hostname === 'localhost' || hostname === '127.0.0.1') return true;
-  if (allowedHostEntries.some((e) => e.kind === 'host' && e.host === hostname && (!e.port || e.port === portStr))) return true;
-  if (net.isIPv4(cleanBound) && cleanBound !== '0.0.0.0' && hostname === cleanBound) return true;
-  if ((cleanBound === '::' || cleanBound === '0.0.0.0') && localAddress) {
-    const localIp = normalizeRemoteIp(localAddress);
-    if (net.isIPv4(localIp) && hostname === localIp) return true;
-  }
-  return !loopbackOnly && getLocalInterfaceIps().ipv4.has(hostname);
-}
-
 function readRawBodyStream(req, res, maxBodyBytes) {
   return new Promise((resolve) => {
     const contentLenRaw = req.headers['content-length'];
@@ -531,19 +352,42 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
     handler: async (ctx) => {
       const payload = ctx.json;
       if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-        return { status: 400, body: { ok: false, code: 'INVALID_HEARTBEAT', error: 'Heartbeat body must be a JSON object' } };
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_HEARTBEAT', error: 'Heartbeat body must be a JSON object' },
+        };
       }
-      const bodyNodeId = payload.nodeId !== undefined ? payload.nodeId : payload.node_id;
-      if (bodyNodeId !== undefined && String(bodyNodeId ?? '').trim() !== ctx.senderNodeId) {
-        return { status: 403, body: { ok: false, code: 'NODE_ID_MISMATCH', error: 'Body nodeId does not match authenticated senderNodeId' } };
+      for (const rawBodyNodeId of [payload.nodeId, payload.node_id]) {
+        if (rawBodyNodeId !== undefined) {
+          if (typeof rawBodyNodeId !== 'string' || rawBodyNodeId.trim() !== ctx.senderNodeId) {
+            return {
+              status: 403,
+              body: {
+                ok: false,
+                code: 'NODE_ID_MISMATCH',
+                error: 'Body nodeId does not match authenticated senderNodeId',
+              },
+            };
+          }
+        }
       }
       try {
         const nowMs = Date.now();
-        const runtime = upsertHostRuntime(conn, { ...payload, nodeId: ctx.senderNodeId }, nowMs);
+        const sanitizedPayload = { ...payload };
+        delete sanitizedPayload.node_id;
+        delete sanitizedPayload.last_heartbeat_at;
+        const runtime = upsertHostRuntime(
+          conn,
+          { ...sanitizedPayload, nodeId: ctx.senderNodeId, lastHeartbeatAt: nowMs },
+          nowMs
+        );
         events.publish({ type: 'host_runtime', data: runtime });
         return { status: 200, body: { ok: true, proto: 1, runtime } };
       } catch (err) {
-        return { status: 400, body: { ok: false, code: 'INVALID_HEARTBEAT', error: String(err?.message || err) } };
+        return {
+          status: 400,
+          body: { ok: false, code: 'INVALID_HEARTBEAT', error: String(err?.message || err) },
+        };
       }
     },
   });
@@ -554,18 +398,44 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
       const nowMs = Date.now();
       let scope = null;
       if (ctx.query.has('scopeKey')) {
-        const parsedScope = parseScopeKey(ctx.query.get('scopeKey'));
-        if (!parsedScope) {
-          return { status: 400, body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' } };
+        const scopeKeys = ctx.query.getAll('scopeKey');
+        if (scopeKeys.length > 1) {
+          return {
+            status: 400,
+            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Duplicate scopeKey query parameter' },
+          };
         }
-        scope = buildSanitizedScopeProjection(conn, configPath, parsedScope.scopeKey, nowMs);
+        const parsedScope = parseScopeKey(scopeKeys[0]);
+        if (!parsedScope) {
+          return {
+            status: 400,
+            body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' },
+          };
+        }
+        try {
+          scope = buildSanitizedScopeProjection(conn, configPath, parsedScope.scopeKey, nowMs);
+        } catch (err) {
+          return {
+            status: Number(err?.status) || 500,
+            body: {
+              ok: false,
+              code: err?.code || 'CONFIG_READ_ERROR',
+              error: String(err?.message || err),
+            },
+          };
+        }
       }
       return {
         status: 200,
         body: {
-          ok: true, proto: 1,
-          centerNodeId: ctx.clusterState.centerNodeId, controlEpoch: ctx.clusterState.controlEpoch,
-          saltEpoch: ctx.clusterState.saltEpoch, instanceBootId, controlOnline: true, serverTimeMs: nowMs,
+          ok: true,
+          proto: 1,
+          centerNodeId: ctx.clusterState.centerNodeId,
+          controlEpoch: ctx.clusterState.controlEpoch,
+          saltEpoch: ctx.clusterState.saltEpoch,
+          instanceBootId,
+          controlOnline: true,
+          serverTimeMs: nowMs,
           hostRuntimes: listHostRuntimes(conn, { nowMs }),
           scope,
         },

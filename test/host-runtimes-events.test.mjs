@@ -341,6 +341,14 @@ test('host_runtimes: validates HOST_ID_RE, HOST_CAPABILITY_ENUMS, TTL clamping, 
   for (const badStatus of ['idle', 'busy', '']) {
     assert.throws(() => hrMod.upsertHostRuntime(db.conn, { nodeId, ...makeHeartbeatPayload({ status: badStatus }) }, nowMs), /status/i);
   }
+  assert.throws(
+    () => hrMod.upsertHostRuntime(db.conn, { nodeId, ...makeHeartbeatPayload({ dispatchTransport: 'cli-session', capabilities: makeValidCapabilities({ dispatchTransport: 'pull-only' }) }) }, nowMs),
+    /conflicting.*dispatchTransport/i
+  );
+  assert.throws(
+    () => hrMod.upsertHostRuntime(db.conn, { nodeId, ...makeHeartbeatPayload({ ui_surface: 'external-or-none', capabilities: makeValidCapabilities({ uiSurface: 'mcp-apps-sidebar' }) }) }, nowMs),
+    /conflicting.*ui_surface/i
+  );
 
   // TTL clamping [15_000, 300_000], default 90_000
   db.upsertHostRuntime({ nodeId, ...makeHeartbeatPayload({ hostId: 'h.low', ttlMs: 1_000 }) }, nowMs);
@@ -431,29 +439,50 @@ test('heartbeat & GET /v1/state: auth, NODE_ID_MISMATCH, validation, query-bound
 
   await pairPeer(db, pairingMod, tlsPinMod, { srv, clusterId, center, peer: client });
 
-  // Spoofed nodeId -> 403 NODE_ID_MISMATCH; invalid capabilities -> 400
-  const mismatchRes = await signedPostJson({
-    tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
-    payload: makeHeartbeatPayload({ nodeId: 'node:deadbeefdeadbeef' }),
-  });
-  assert.equal(mismatchRes.status, 403);
-  assert.equal(mismatchRes.body?.code, 'NODE_ID_MISMATCH');
+  // Spoofed nodeId (including dual nodeId + node_id) -> 403 NODE_ID_MISMATCH; capability conflict -> 400
+  for (const spoofed of [{ nodeId: 'node:deadbeefdeadbeef' }, { nodeId: client.nodeId, node_id: 'node:deadbeefdeadbeef' }]) {
+    const mismatchRes = await signedPostJson({
+      tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
+      payload: makeHeartbeatPayload(spoofed),
+    });
+    assert.equal(mismatchRes.status, 403);
+    assert.equal(mismatchRes.body?.code, 'NODE_ID_MISMATCH');
+  }
 
-  const badCapRes = await signedPostJson({
-    tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
-    payload: makeHeartbeatPayload({ capabilities: { ...makeValidCapabilities(), dispatchTransport: 'carrier-pigeon' } }),
-  });
-  assert.equal(badCapRes.status, 400);
+  for (const badPayload of [
+    { capabilities: { ...makeValidCapabilities(), dispatchTransport: 'carrier-pigeon' } },
+    { dispatchTransport: 'cli-session', uiSurface: 'external-or-none', capabilities: makeValidCapabilities() },
+    { sidecar_control: 'external-or-none', capabilities: makeValidCapabilities() },
+  ]) {
+    const badCapRes = await signedPostJson({
+      tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
+      payload: makeHeartbeatPayload(badPayload),
+    });
+    assert.equal(badCapRes.status, 400);
+    assert.equal(badCapRes.body?.code, 'INVALID_HEARTBEAT');
+  }
   assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM host_runtimes').get().cnt, 0);
 
-  // Valid heartbeat derives node_id from senderNodeId and clamps ttlMs
+  // Valid heartbeat derives node_id from senderNodeId, clamps ttlMs, and ignores client lastHeartbeatAt
+  const hbBefore = Date.now();
   const hbRes = await signedPostJson({
     tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
-    payload: makeHeartbeatPayload({ ttlMs: 5_000 }),
+    payload: makeHeartbeatPayload({ ttlMs: 5_000, lastHeartbeatAt: 4_102_444_800_000, last_heartbeat_at: 4_102_444_800_000 }),
   });
   assert.equal(hbRes.status, 200);
   assert.equal(hbRes.body.ok, true);
-  assert.equal(db.getHostRuntime(client.nodeId, 'custom.host_1-a')?.ttlMs, 15_000);
+  const storedHb = db.getHostRuntime(client.nodeId, 'custom.host_1-a');
+  assert.equal(storedHb?.ttlMs, 15_000);
+  assert.ok(storedHb.lastHeartbeatAt >= hbBefore && storedHb.lastHeartbeatAt <= Date.now() + 1000);
+  assert.equal(db.getHostRuntime(client.nodeId, 'custom.host_1-a', { nowMs: storedHb.lastHeartbeatAt + 365 * 86_400_000 }).online, false);
+
+  const zeroHbRes = await signedPostJson({
+    tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat',
+    payload: makeHeartbeatPayload({ hostId: 'custom.zero', lastHeartbeatAt: 0, last_heartbeat_at: 0 }),
+  });
+  assert.equal(zeroHbRes.status, 200);
+  assert.equal(zeroHbRes.body.runtime.online, true);
+  assert.ok(zeroHbRes.body.runtime.lastHeartbeatAt >= hbBefore);
 
   // Query-bound signature tamper check & invalid scopeKey check
   const alphaPath = `/v1/state?scopeKey=${encodeURIComponent(alphaScope)}`;
@@ -465,14 +494,19 @@ test('heartbeat & GET /v1/state: auth, NODE_ID_MISMATCH, validation, query-bound
   assert.ok(tamperedRes.status === 401 || tamperedRes.status === 403);
   assert.equal(tamperedRes.body?.code, 'BAD_SIGNATURE');
 
-  const invalidScopePath = '/v1/state?scopeKey=NOT_A_VALID_SCOPE_KEY';
-  const invalidScopeRes = await tlsPinMod.pinnedHttpsRequest({
-    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: invalidScopePath,
-    envelope: signFor(envelopeMod, { method: 'GET', reqPath: invalidScopePath, sender: client, center }),
-  });
-  assert.equal(invalidScopeRes.status, 400);
+  for (const badPath of ['/v1/state?scopeKey=NOT_A_VALID_SCOPE_KEY', `/v1/state?scopeKey=${encodeURIComponent(alphaScope)}&scopeKey=${encodeURIComponent(betaScope)}`]) {
+    const invalidScopeRes = await tlsPinMod.pinnedHttpsRequest({
+      url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: badPath,
+      envelope: signFor(envelopeMod, { method: 'GET', reqPath: badPath, sender: client, center }),
+    });
+    assert.equal(invalidScopeRes.status, 400);
+    assert.equal(invalidScopeRes.body?.code, 'INVALID_SCOPE_KEY');
+  }
 
-  // Valid sanitized scope projection
+  // Exact SQL stageSummary aggregation (> 200 open items) and corrupt config.json -> 500 CONFIG_READ_ERROR
+  for (let i = 1000; i < 1205; i += 1) {
+    db.upsertRepoItem({ scopeKey: alphaScope, repo: 'acme/alpha', number: i, kind: 'issue', title: `Item ${i}`, state: 'open', stage: 'stage:work' }, nowMs);
+  }
   const stateRes = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: alphaPath,
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: alphaPath, sender: client, center }),
@@ -487,13 +521,21 @@ test('heartbeat & GET /v1/state: auth, NODE_ID_MISMATCH, validation, query-bound
   assert.equal(stateRes.body.controlOnline, true);
   assert.equal(typeof stateRes.body.serverTimeMs, 'number');
   assert.ok(stateRes.body.hostRuntimes.some((r) => r.nodeId === client.nodeId && r.hostId === 'custom.host_1-a'));
-  assert.ok(stateRes.body.scope && typeof stateRes.body.scope === 'object');
+  assert.equal(stateRes.body.scope?.stageSummary?.['stage:work'], 206);
   const serialized = JSON.stringify(stateRes.body);
   for (const forbidden of [secretToken, 'app-marker', 'downloadUrl', 'clusterSalt', 'acme/beta', 'Beta Secret Issue']) {
     assert.equal(serialized.includes(forbidden), false, `state projection leaked ${forbidden}`);
   }
   assert.equal(serialized.includes('custom.host_1-a'), true);
   assert.equal(serialized.includes('stage:work'), true);
+
+  fs.writeFileSync(cfgPath, '{CORRUPT JSON', 'utf8');
+  const corruptRes = await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: alphaPath,
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: alphaPath, sender: client, center }),
+  });
+  assert.equal(corruptRes.status, 500);
+  assert.equal(corruptRes.body?.code, 'CONFIG_READ_ERROR');
 
   const bareState = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: '/v1/state',
@@ -556,6 +598,14 @@ test('events: ring buffer resync, SSE keepalive/live push, long-poll timeout/wak
   const eventSeen = readSseUntil(sseConn, ({ frames }) => frames.some((f) => f.kind === 'event' && f.data?.hostId === 'custom.sse'), 2000);
   assert.equal((await signedPostJson({ tlsPinMod, envelopeMod, srv, center, sender: client, reqPath: '/v1/clients/heartbeat', payload: makeHeartbeatPayload({ hostId: 'custom.sse' }) })).status, 200);
   await eventSeen;
+  // Envelope metadata (seq, type, tsMs) cannot be overwritten by evt.data
+  const spoofSeen = readSseUntil(sseConn, ({ frames }) => frames.some((f) => f.event === 'custom_evt' && f.data?.hostId === 'h1'), 2000);
+  const publishedSpoof = srv.events.publish({ type: 'custom_evt', data: { seq: 999, type: 'resync', tsMs: 0, hostId: 'h1' } });
+  const spoofRes = await spoofSeen;
+  const spoofFrame = spoofRes.frames.find((f) => f.event === 'custom_evt');
+  assert.equal(spoofFrame?.data?.seq, publishedSpoof.seq);
+  assert.equal(spoofFrame?.data?.type, 'custom_evt');
+  assert.equal(spoofFrame?.data?.tsMs, publishedSpoof.tsMs);
   ac.abort();
 
   // Reconnect reusing old nonce rejected
@@ -627,40 +677,59 @@ test('revocation: events.closePeer and cross-process DB revoked_at cut SSE (push
   srv.events.closePeer(client.nodeId);
   assert.equal((await closeWait1).ended || (await closeWait1).closed, true);
 
-  // 2. Cross-process DB revocation cuts SSE on keepalive tick without any event published
+  // 2. Cross-process DB revocation + salt_epoch rotation: revoked B disconnects, active A gets salt_epoch_changed resync
   const seqBefore = srv.events.getLatestSeq();
   const ssePath2 = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=sse&sinceSeq=${seqBefore}`;
-  const sse2 = await tlsPinMod.pinnedHttpsStreamRequest({
+  const sseB = await tlsPinMod.pinnedHttpsStreamRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath2,
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath2, sender: client, center }),
   });
-  const keepaliveCut = readSseUntil(sse2, ({ ended, closed }) => ended || closed, 2000);
+  const sseA = await tlsPinMod.pinnedHttpsStreamRequest({
+    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: ssePath2,
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: ssePath2, sender: other, center }),
+  });
+  const keepaliveCutB = readSseUntil(sseB, ({ ended, closed }) => ended || closed, 2000);
+  const resyncWaitA = readSseUntil(sseA, ({ frames }) => frames.some((f) => f.event === 'resync'), 2000);
   const pollPath = `/v1/events?bootId=${encodeURIComponent(srv.instanceBootId)}&mode=poll&sinceSeq=${seqBefore}&timeoutMs=5000`;
   const pollStart = Date.now();
-  const pollPromise = tlsPinMod.pinnedHttpsRequest({
+  const pollB = tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: pollPath,
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: client, center }),
+  });
+  const pollA = tlsPinMod.pinnedHttpsRequest({
+    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: pollPath,
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: pollPath, sender: other, center }),
   });
   await new Promise((r) => setTimeout(r, 60));
 
   const extConn = new DatabaseSync(dbPath);
   try {
     extConn.prepare('UPDATE trusted_peers SET revoked_at = ? WHERE node_id = ?').run(Date.now(), client.nodeId);
+    extConn.prepare('UPDATE cluster_state SET salt_epoch = salt_epoch + 1 WHERE id = 1').run();
   } finally {
     extConn.close();
   }
 
-  // Keepalive tick alone disconnects SSE even before any new event
-  const cutRes = await keepaliveCut;
+  // Keepalive tick disconnects B and sends salt_epoch_changed resync to active A
+  const cutRes = await keepaliveCutB;
   assert.equal(cutRes.ended || cutRes.closed, true, 'keepalive tick must detect cross-process revocation and cut SSE');
+  assert.equal(cutRes.frames.some((f) => f.event === 'resync'), false);
+  const resyncARes = await resyncWaitA;
+  const resyncAFrame = resyncARes.frames.find((f) => f.event === 'resync');
+  assert.equal(resyncAFrame?.data?.reason, 'salt_epoch_changed');
+  assert.equal(resyncAFrame?.data?.saltEpoch, 2);
 
-  // Event from `other` wakes/cuts revoked peer's long-poll without leaking `other.secret`
+  // Event from `other` wakes/cuts revoked B long-poll without leaking `other.secret`, while A gets salt_epoch_changed resync
   assert.equal((await signedPostJson({ tlsPinMod, envelopeMod, srv, center, sender: other, reqPath: '/v1/clients/heartbeat', payload: makeHeartbeatPayload({ hostId: 'other.secret' }) })).status, 200);
-  const pollRes = await pollPromise;
+  const [pollBRes, pollARes] = await Promise.all([pollB, pollA]);
   assert.ok(Date.now() - pollStart < 2000);
-  assert.equal(pollRes.status, 403);
-  assert.equal(pollRes.body?.code, 'PEER_REVOKED');
-  assert.equal(JSON.stringify(pollRes.body).includes('other.secret'), false);
+  assert.equal(pollBRes.status, 403);
+  assert.equal(pollBRes.body?.code, 'PEER_REVOKED');
+  assert.equal(JSON.stringify(pollBRes.body).includes('other.secret'), false);
+  assert.equal(pollARes.status, 200);
+  assert.equal(pollARes.body?.resync, true);
+  assert.equal(pollARes.body?.reason, 'salt_epoch_changed');
+  assert.equal(pollARes.body?.saltEpoch, 2);
 });
 
 test('Host whitelist: loopback-strict vs non-loopback LAN interfaces, allowedHosts, IPv6 brackets, and Origin block', async (t) => {
