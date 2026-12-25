@@ -32,6 +32,7 @@ interface ConnectRepoViewProps {
   ghRepos: GithubRepoSummary[];
   ghReposLoading: boolean;
   connectingRepo: string;
+  readonly?: boolean;
   errorMsg?: string;
   onRefreshGithubRepos: () => void;
   onConnectRepo: (repo: string, localPath?: string) => void;
@@ -46,6 +47,7 @@ export function ConnectRepoView({
   ghRepos,
   ghReposLoading,
   connectingRepo,
+  readonly = false,
   errorMsg = '',
   onRefreshGithubRepos,
   onConnectRepo,
@@ -152,7 +154,7 @@ export function ConnectRepoView({
               <Button
                 size="sm"
                 variant={isPrimary ? 'default' : 'outline'}
-                disabled={Boolean(connectingRepo)}
+                disabled={readonly || Boolean(connectingRepo)}
                 onClick={() => onLinkExistingRepo(linkSlug, linkScopeKey || undefined)}
               >
                 {isBusyThis ? '关联中...' : '关联本对话'}
@@ -164,7 +166,7 @@ export function ConnectRepoView({
             <Button
               size="sm"
               variant={isPrimary ? 'default' : 'outline'}
-              disabled={Boolean(connectingRepo)}
+              disabled={readonly || Boolean(connectingRepo)}
               onClick={() => onConnectRepo(r.nameWithOwner, localHint)}
             >
               {isBusyThis ? '接入中...' : '接入'}
@@ -220,7 +222,7 @@ export function ConnectRepoView({
               variant="outline"
               size="icon"
               onClick={onRefreshGithubRepos}
-              disabled={ghReposLoading}
+              disabled={readonly || ghReposLoading}
               aria-label="刷新 GitHub 仓库列表"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${ghReposLoading ? 'animate-spin' : ''}`} />
@@ -256,7 +258,7 @@ export function ConnectRepoView({
                 {manualAlready && onLinkExistingRepo ? (
                   <Button
                     size="sm"
-                    disabled={Boolean(connectingRepo)}
+                    disabled={readonly || Boolean(connectingRepo)}
                     onClick={() =>
                       onLinkExistingRepo(
                         manualMatched?.repo || trimmedQuery,
@@ -272,7 +274,7 @@ export function ConnectRepoView({
                 ) : (
                   <Button
                     size="sm"
-                    disabled={Boolean(connectingRepo)}
+                    disabled={readonly || Boolean(connectingRepo)}
                     onClick={() => onConnectRepo(trimmedQuery)}
                   >
                     {connectingRepo === trimmedQuery ? '接入中...' : `接入 ${trimmedQuery}`}
@@ -339,6 +341,7 @@ interface ConnectRepoFooterProps {
   activeRepo: string;
   identifying: boolean;
   identifySlow: boolean;
+  readonly?: boolean;
   onReturnToRepo: () => void;
   onReidentify: () => void;
   onCancelIdentify: () => void;
@@ -350,6 +353,7 @@ export function ConnectRepoFooter({
   activeRepo,
   identifying,
   identifySlow,
+  readonly = false,
   onReturnToRepo,
   onReidentify,
   onCancelIdentify,
@@ -390,6 +394,7 @@ export function ConnectRepoFooter({
               type="button"
               size="xs"
               variant="ghost"
+              disabled={readonly}
               onClick={onReidentify}
               className="shrink-0"
             >

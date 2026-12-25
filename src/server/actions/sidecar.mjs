@@ -55,6 +55,7 @@ export function registerSidecarActions(
         notifyDesktop: z.boolean().optional(),
         defaultOccupancyTtlMin: z.number().optional(),
         ephemeralSessionCleanup: z.enum(EPHEMERAL_SESSION_CLEANUP_MODES).optional(),
+        controlClient: z.record(z.string(), z.any()).optional(),
       },
       _meta: APP_ONLY_META,
     },

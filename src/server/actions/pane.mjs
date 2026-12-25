@@ -316,7 +316,8 @@ export function registerPaneActions(registerUiAction, { hostAdapter, stateRuntim
       const targetHostId = String(hostAdapter?.id || '').trim();
       const result = db.settlePendingPaneDispatch({
         eventKey: args.eventKey,
-        ...(args.deliveryId ? { deliveryId: args.deliveryId } : {}),
+        deliveryId: args.deliveryId || '',
+        requireDeliveryId: true,
         conversationId: stateRuntime.resolveCallConversationIdentity(db, extra).convId,
         nodeId: targetNodeId,
         hostId: targetHostId,

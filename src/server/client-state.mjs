@@ -1,6 +1,7 @@
 import { getPluginVersion, buildHostInfo } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.mjs';
+import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../shared/config.mjs';
 
 /**
  * Determine whether a normalized config runs this host in Thin Client mode.
@@ -74,5 +75,36 @@ export function buildClientUiState({
     syncSummary: snapshot.syncSummary || {},
     ...(effectiveHostAdapter ? { hostInfo: buildHostInfo(effectiveHostAdapter) } : {}),
     toolchain: snapshot.toolchain || getToolchainStatus(),
+  };
+}
+
+/**
+ * Persist global config changes on a Thin Client without touching local SQLite.
+ */
+export async function saveThinClientConfigPatch({
+  parsedParams,
+  hostAdapter,
+  currentConversationId = '',
+  resolveThinClientState,
+  detachActiveThinClient,
+}) {
+  const saved = await withConfigLock(async () => {
+    const latest = loadConfig();
+    return saveConfig(applyGlobalConfigPatch(latest, parsedParams, { nowMs: Date.now() }));
+  });
+  if (!isThinClientConfig(saved)) {
+    await detachActiveThinClient();
+    return { thinClient: false, saved };
+  }
+  const nextClientState = await resolveThinClientState(saved);
+  return {
+    thinClient: true,
+    saved,
+    state: buildClientUiState({
+      clientState: nextClientState,
+      cfg: saved,
+      hostAdapter,
+      currentConversationId,
+    }),
   };
 }

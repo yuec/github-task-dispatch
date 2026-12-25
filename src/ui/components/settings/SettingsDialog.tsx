@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AccountsAndChannelsTab } from './AccountsAndChannelsTab';
+import { ControlConnectionTab } from './ControlConnectionTab';
 import { RepoGeneralTab } from './RepoGeneralTab';
 import { SessionScheduleTab } from './SessionScheduleTab';
 import type { SettingsDialogProps, SettingsTabId } from './types';
@@ -43,6 +44,15 @@ export function SettingsDialog({
   ephemeralSessionCleanup = 'archive',
   globalConfig,
   hostInfo,
+  controlMode = 'control',
+  connectionState = 'online',
+  readonlySnapshot = false,
+  lastSyncedAt = 0,
+  offlineReason = '',
+  centerNodeId = '',
+  controlEpoch = 0,
+  networkDiagnostics = [],
+  readonly = false,
   callUiTool,
   onStateUpdated,
   onClose,
@@ -128,32 +138,35 @@ export function SettingsDialog({
           onValueChange={(val) => handleTabChange(val as SettingsTabId)}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <TabsList className="shrink-0 overflow-x-auto">
+          <TabsList className="h-auto shrink-0 flex-wrap gap-x-1 gap-y-0.5 py-1 sm:flex-nowrap">
             <TabsTrigger
               value="repo"
               disabled={!repoConfig}
               className={cn(
-                'px-2 text-[11px]',
+                'px-1.5 py-1.5 text-[11px] sm:px-2',
                 !repoConfig && 'cursor-not-allowed opacity-50'
               )}
               title={!repoConfig ? '无活跃仓库时仅可配置全局设置' : undefined}
             >
               <span>常规与仓库</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 仓库级
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value="accounts" className="px-2 text-[11px]">
+            <TabsTrigger value="accounts" className="px-1.5 py-1.5 text-[11px] sm:px-2">
               <span>账户与渠道</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 全局/仓库
               </Badge>
             </TabsTrigger>
-            <TabsTrigger value="session" className="px-2 text-[11px]">
+            <TabsTrigger value="session" className="px-1.5 py-1.5 text-[11px] sm:px-2">
               <span>会话与调度</span>
-              <Badge variant="secondary" className="px-1 py-0 text-[9px]">
+              <Badge variant="secondary" className="hidden px-1 py-0 text-[9px] sm:inline-flex">
                 全局
               </Badge>
+            </TabsTrigger>
+            <TabsTrigger value="connection" className="px-1.5 py-1.5 text-[11px] sm:px-2">
+              <span>连接与诊断</span>
             </TabsTrigger>
           </TabsList>
 
@@ -161,6 +174,7 @@ export function SettingsDialog({
             value="repo"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <RepoGeneralTab
               open={open}
               repoConfig={repoConfig}
@@ -173,12 +187,14 @@ export function SettingsDialog({
               onDeleteRepo={onDeleteRepo}
               onOpenExternalUrl={onOpenExternalUrl}
             />
+            </fieldset>
           </TabsContent>
 
           <TabsContent
             value="accounts"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <AccountsAndChannelsTab
               open={open}
               repoConfig={repoConfig}
@@ -208,12 +224,14 @@ export function SettingsDialog({
               onOpenExternalUrl={onOpenExternalUrl}
               onChannelSaved={onChannelSaved}
             />
+            </fieldset>
           </TabsContent>
 
           <TabsContent
             value="session"
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
           >
+            <fieldset disabled={Boolean(readonly)} className={cn('min-w-0', readonly && 'pointer-events-none opacity-60')}>
             <SessionScheduleTab
               open={open}
               activeRepo={repoConfig?.repo || ''}
@@ -222,6 +240,28 @@ export function SettingsDialog({
               channelPollIntervalSec={channelPollIntervalSec}
               ephemeralSessionCleanup={ephemeralSessionCleanup}
               hostInfo={hostInfo}
+              callUiTool={callUiTool}
+              onStateUpdated={onStateUpdated}
+            />
+            </fieldset>
+          </TabsContent>
+
+          <TabsContent
+            value="connection"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-xs"
+          >
+            <ControlConnectionTab
+              open={open}
+              controlMode={controlMode}
+              connectionState={connectionState}
+              readonlySnapshot={readonlySnapshot}
+              lastSyncedAt={lastSyncedAt}
+              offlineReason={offlineReason}
+              centerNodeId={centerNodeId}
+              controlEpoch={controlEpoch}
+              controlClient={globalConfig?.controlClient}
+              diagnostics={networkDiagnostics}
+              readonly={readonly}
               callUiTool={callUiTool}
               onStateUpdated={onStateUpdated}
             />

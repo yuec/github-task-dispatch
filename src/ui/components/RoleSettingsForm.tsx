@@ -4,6 +4,7 @@ import type {
   GithubAccountAuthEntry,
   GithubAccountConfig,
   HostAdapterInfo,
+  HostRuntimeItem,
   IdentityMismatchEntry,
   PoolMemberConfig,
   RepoConfig,
@@ -11,6 +12,14 @@ import type {
   RouteMode,
   SubscriptionConfig,
 } from '@/types';
+import { HostTargetSelect } from '@/components/HostTargetSelect';
+import {
+  applyExternalSubscriptionSync,
+  buildRoleSubmitPayload,
+  createDirtyBindings,
+  resolveSelectedTargetTransport,
+  type DirtyBindingsState,
+} from '@/components/role-settings-bindings';
 import {
   detectJudgeWorkerSameLoginHint,
   filterMismatchesForRole,
@@ -58,6 +67,10 @@ interface RoleSettingsFormProps {
   defaultAuth?: { ok: boolean; login: string; error: string };
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   hostInfo?: HostAdapterInfo;
+  controlNodeId?: string;
+  hostRuntimes?: HostRuntimeItem[];
+  availableHostAdapters?: HostAdapterInfo[];
+  readonly?: boolean;
   repoLabels?: RepoLabelInfo[];
   loadingRepoLabels?: boolean;
   onRefreshRepoLabels?: () => void;
@@ -75,15 +88,27 @@ export function RoleSettingsForm({
   defaultAuth,
   identityMismatches = {},
   hostInfo,
+  controlNodeId = '',
+  hostRuntimes = [],
+  availableHostAdapters = [],
+  readonly = false,
   repoLabels = [],
   loadingRepoLabels = false,
   onRefreshRepoLabels,
   onSave,
   onDelete,
 }: RoleSettingsFormProps) {
-  const isPullOnlyHost = hostInfo?.capabilities?.dispatchTransport === 'pull-only';
   const formId = React.useId();
   const [form, setForm] = React.useState<SubscriptionConfig>(() => structuredClone(sub));
+  const selectedTargetTransport = resolveSelectedTargetTransport({
+    nodeId: form.nodeId,
+    hostId: form.hostId,
+    controlNodeId,
+    hostInfo,
+    hostRuntimes,
+    availableHostAdapters,
+  });
+  const isPullOnlyHost = selectedTargetTransport === 'pull-only';
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
   );
@@ -113,26 +138,11 @@ export function RoleSettingsForm({
   const [activeLabelField, setActiveLabelField] = React.useState<'all' | 'any' | 'exclude'>('all');
 
   const lastSyncedSubRef = React.useRef<SubscriptionConfig>(structuredClone(sub));
-  const dirtyBindingsRef = React.useRef<{
-    conversationId: boolean;
-    routeMode: boolean;
-    poolStructure: boolean;
-    memberIds: Set<string>;
-  }>({
-    conversationId: false,
-    routeMode: false,
-    poolStructure: false,
-    memberIds: new Set(),
-  });
+  const dirtyBindingsRef = React.useRef<DirtyBindingsState>(createDirtyBindings());
 
   const resetDirtyBindings = React.useCallback((source: SubscriptionConfig) => {
     lastSyncedSubRef.current = structuredClone(source);
-    dirtyBindingsRef.current = {
-      conversationId: false,
-      routeMode: false,
-      poolStructure: false,
-      memberIds: new Set(),
-    };
+    dirtyBindingsRef.current = createDirtyBindings();
   }, []);
 
   const syncFromSub = React.useCallback(
@@ -166,89 +176,10 @@ export function RoleSettingsForm({
 
     const prevSynced = lastSyncedSubRef.current;
     const dirty = dirtyBindingsRef.current;
-    const convChanged = (sub.conversationId || '') !== (prevSynced.conversationId || '');
-    const modeChanged = sub.routeMode !== prevSynced.routeMode;
-
-    const prevMembersById = new Map(
-      (prevSynced.poolMembers || []).map((m) => [m.memberId, m])
-    );
-    const nextMembersById = new Map(
-      (sub.poolMembers || []).map((m) => [m.memberId, m])
-    );
-
-    const changedMemberBindings = new Map<
-      string,
-      { conversationId: string; windowMode?: 'ephemeral' | 'bound' }
-    >();
-    for (const nextM of sub.poolMembers || []) {
-      const prevM = prevMembersById.get(nextM.memberId);
-      const nextMode = nextM.windowMode || (nextM.conversationId ? 'bound' : 'ephemeral');
-      const prevMode = prevM
-        ? prevM.windowMode || (prevM.conversationId ? 'bound' : 'ephemeral')
-        : undefined;
-      if (
-        !prevM ||
-        (prevM.conversationId || '') !== (nextM.conversationId || '') ||
-        prevMode !== nextMode
-      ) {
-        if (!dirty.memberIds.has(nextM.memberId)) {
-          changedMemberBindings.set(nextM.memberId, {
-            conversationId: nextM.conversationId || '',
-            windowMode: nextM.windowMode,
-          });
-        }
-      }
-    }
-
-    const structureChangedExternally =
-      !dirty.poolStructure &&
-      ((sub.poolMembers || []).length !== (prevSynced.poolMembers || []).length ||
-        (sub.poolMembers || []).some((m, idx) => prevSynced.poolMembers?.[idx]?.memberId !== m.memberId));
-
-    if (
-      (convChanged && !dirty.conversationId) ||
-      (modeChanged && !dirty.routeMode) ||
-      changedMemberBindings.size > 0 ||
-      structureChangedExternally
-    ) {
-      setForm((prev) => {
-        let updated = prev;
-        if (convChanged && !dirty.conversationId) {
-          updated = { ...updated, conversationId: sub.conversationId || '' };
-        }
-        if (modeChanged && !dirty.routeMode) {
-          updated = { ...updated, routeMode: sub.routeMode };
-        }
-        if (structureChangedExternally) {
-          const prevFormById = new Map(prev.poolMembers.map((m) => [m.memberId, m]));
-          const nextPool = (sub.poolMembers || []).map((sm) => {
-            const existing = prevFormById.get(sm.memberId);
-            if (!existing) return structuredClone(sm);
-            if (dirty.memberIds.has(sm.memberId)) return existing;
-            return {
-              ...existing,
-              windowMode: sm.windowMode,
-              conversationId: sm.conversationId || '',
-            };
-          });
-          updated = { ...updated, poolMembers: nextPool };
-        } else if (changedMemberBindings.size > 0) {
-          updated = {
-            ...updated,
-            poolMembers: prev.poolMembers.map((m) => {
-              const patch = changedMemberBindings.get(m.memberId);
-              if (!patch || !nextMembersById.has(m.memberId)) return m;
-              return {
-                ...m,
-                windowMode: patch.windowMode,
-                conversationId: patch.conversationId,
-              };
-            }),
-          };
-        }
-        return updated;
-      });
-    }
+    setForm((prev) => {
+      const updated = applyExternalSubscriptionSync({ prevForm: prev, sub, prevSynced, dirty });
+      return updated ?? prev;
+    });
 
     lastSyncedSubRef.current = structuredClone(sub);
   }, [sub.id, sub, syncFromSub]);
@@ -266,59 +197,24 @@ export function RoleSettingsForm({
     });
   };
 
-  const buildSubmitPayload = (): SubscriptionConfig => {
-    const dirty = dirtyBindingsRef.current;
-    const latestMembersById = new Map(
-      (sub.poolMembers || []).map((m) => [m.memberId, m])
-    );
-    const prevSyncedMembersById = new Map(
-      (lastSyncedSubRef.current.poolMembers || []).map((m) => [m.memberId, m])
-    );
-    const convChangedExternally =
-      !dirty.conversationId &&
-      (sub.conversationId || '') !== (lastSyncedSubRef.current.conversationId || '');
-    const modeChangedExternally =
-      !dirty.routeMode && sub.routeMode !== lastSyncedSubRef.current.routeMode;
-
-    return {
-      ...form,
-      routeMode: modeChangedExternally ? sub.routeMode : form.routeMode,
-      conversationId: convChangedExternally ? sub.conversationId || '' : form.conversationId,
-      fallbackModels: splitCsv(fallbackModelsDraft),
-      rules: {
-        ...form.rules,
-        allLabels: splitCsv(allLabelsDraft),
-        anyLabels: splitCsv(anyLabelsDraft),
-        excludeLabels: splitCsv(excludeLabelsDraft),
-        wakeAgentIds: splitCsv(wakeAgentIdsDraft),
-        assignees: splitCsv(assigneesDraft).map((s) => s.replace(/^@+/, '').toLowerCase()),
-        unassignedOnly: Boolean(form.rules.unassignedOnly),
-      },
-      poolMembers: form.poolMembers.map((m) => {
-        const latestMember = latestMembersById.get(m.memberId);
-        const prevSyncedMember = prevSyncedMembersById.get(m.memberId);
-        const latestBindingChanged =
-          latestMember &&
-          !dirty.memberIds.has(m.memberId) &&
-          (!prevSyncedMember ||
-            (prevSyncedMember.conversationId || '') !== (latestMember.conversationId || '') ||
-            prevSyncedMember.windowMode !== latestMember.windowMode);
-        return {
-          ...m,
-          ...(latestBindingChanged
-            ? {
-                windowMode: latestMember.windowMode,
-                conversationId: latestMember.conversationId || '',
-              }
-            : {}),
-          capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),
-        };
-      }),
-    };
-  };
+  const buildSubmitPayload = (): SubscriptionConfig =>
+    buildRoleSubmitPayload({
+      form,
+      sub,
+      lastSyncedSub: lastSyncedSubRef.current,
+      dirty: dirtyBindingsRef.current,
+      fallbackModelsDraft,
+      allLabelsDraft,
+      anyLabelsDraft,
+      excludeLabelsDraft,
+      wakeAgentIdsDraft,
+      assigneesDraft,
+      memberCapsDrafts,
+    });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readonly) return;
     const payload = buildSubmitPayload();
     setSaving(true);
     setErrorMsg('');
@@ -533,6 +429,7 @@ export function RoleSettingsForm({
             </div>
           </Alert>
         )}
+        <fieldset disabled={Boolean(readonly)} className="min-w-0 space-y-3 disabled:opacity-75">
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
             <Label>所属仓库</Label>
@@ -581,11 +478,27 @@ export function RoleSettingsForm({
             </Select>
             {isPullOnlyHost && (
               <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                当前宿主 ({hostInfo?.name || hostInfo?.id}) 仅支持拉取模式 (pull-only)，暂不支持自动创建或注入对话窗口；已保存的旧模式将保留。
+                当前目标宿主 ({form.hostId || hostInfo?.name || hostInfo?.id}) 仅支持拉取模式 (pull-only)，暂不支持自动创建或注入对话窗口；已保存的旧模式将保留。
               </p>
             )}
           </div>
         </div>
+
+        <HostTargetSelect
+          id={`${formId}-host-target`}
+          nodeId={form.nodeId || ''}
+          hostId={form.hostId || ''}
+          controlNodeId={controlNodeId}
+          hostInfo={hostInfo}
+          hostRuntimes={hostRuntimes}
+          availableHostAdapters={availableHostAdapters}
+          disabled={readonly}
+          onChange={({ nodeId, hostId }) => {
+            dirtyBindingsRef.current.nodeId = true;
+            dirtyBindingsRef.current.hostId = true;
+            setForm((prev) => ({ ...prev, nodeId, hostId }));
+          }}
+        />
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
@@ -1209,6 +1122,7 @@ export function RoleSettingsForm({
             })}
           </div>
         )}
+        </fieldset>
       </SheetBody>
 
       <SheetFooter className="justify-between">
@@ -1220,7 +1134,7 @@ export function RoleSettingsForm({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={saving}
+                  disabled={readonly || saving}
                   className="text-destructive hover:bg-destructive/10 hover:text-destructive"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -1258,7 +1172,7 @@ export function RoleSettingsForm({
           )}
         </div>
 
-        <Button type="submit" size="sm" disabled={saving}>
+        <Button type="submit" size="sm" disabled={readonly || saving}>
           {saving ? '保存中...' : '保存'}
         </Button>
       </SheetFooter>

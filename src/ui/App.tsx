@@ -25,6 +25,7 @@ import {
 } from '@/components/ChannelMessageShared';
 import { ChannelMessagesView } from '@/components/ChannelMessagesView';
 import { ConnectRepoFooter, ConnectRepoView } from '@/components/ConnectRepoView';
+import { ControlStatusBanner } from '@/components/ControlStatusBanner';
 import { FactoryInitDialog } from '@/components/FactoryInitDialog';
 import type { SlackDialogFocus } from '@/components/slack/types';
 import { ModeSetupView } from '@/components/ModeSetupView';
@@ -573,6 +574,9 @@ export function App() {
     );
   }
 
+  const isReadonlyOffline = Boolean(state.readonlySnapshot || state.connectionState === 'control_offline');
+  const clusterDiagnostics = state.networkDiagnostics || state.discoveryDiagnostics || [];
+
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <AppHeader
@@ -580,39 +584,41 @@ export function App() {
         activeRepo={showRepoWorkspace ? activeRepo : ''}
         activeSubs={activeSubs}
         busyMsg={busyMsg}
-        dispatchToggling={repoOps.dispatchToggling}
+        dispatchToggling={repoOps.dispatchToggling || isReadonlyOffline}
         highlightDispatch={
           showRepoWorkspace &&
           activeSubs.length > 0 &&
           setupProgress.nextAction?.kind === 'enable_dispatch'
         }
+        readonly={isReadonlyOffline}
         alertCount={alertCount}
         onOpenSettings={() => openSettings()}
-        onChangeRepo={thisWindow.convId ? () => repoOps.handleChangeConversationRepo() : undefined}
+        onChangeRepo={thisWindow.convId && !isReadonlyOffline ? () => repoOps.handleChangeConversationRepo() : undefined}
         onToggleDispatch={repoOps.handleToggleDispatch}
         onSyncNow={repoOps.handleSyncNow}
         onOpenActivity={() => setActivitySheetOpen(true)}
         onOpenBusinessFlow={() => setBusinessFlowOpen(true)}
       />
 
+      <ControlStatusBanner
+        connectionState={state.connectionState}
+        readonlySnapshot={state.readonlySnapshot}
+        lastSyncedAt={state.lastSyncedAt}
+        offlineReason={state.offlineReason}
+        diagnostics={clusterDiagnostics}
+        retrying={repoOps.checkingHealth}
+        onRetryHealth={() => void repoOps.handleCheckHealth()}
+        onOpenSettings={() => openSettings({ tab: 'connection' })}
+      />
+
       {showRepoWorkspace && activeSubs.length > 0 && !thisWindow.convId && (
-        <div
-          role="region"
-          aria-label="窗口识别提示"
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/[0.06] px-3 py-1.5 text-[11px]"
-        >
+        <div role="region" aria-label="窗口识别提示" className="flex shrink-0 items-center justify-between gap-2 border-b border-primary/25 bg-primary/[0.06] px-3 py-1.5 text-[11px]">
           <span className="min-w-0 truncate font-medium text-foreground">
             {handshake.identifyWait && handshake.identifySlow
               ? '尚未识别本窗口 | 当前模型耗时较长，完成后将自动刷新进入'
               : '尚未识别本窗口'}
           </span>
-          <Button
-            type="button"
-            size="xs"
-            disabled={Boolean(handshake.identifyWait)}
-            onClick={() => void handshake.startIdentifyWindow()}
-            className="shrink-0"
-          >
+          <Button type="button" size="xs" disabled={isReadonlyOffline || Boolean(handshake.identifyWait)} onClick={() => void handshake.startIdentifyWindow()} className="shrink-0">
             {handshake.identifyWait ? (
               <>
                 <Spinner className="h-3 w-3" />
@@ -627,39 +633,17 @@ export function App() {
 
       {repoOps.healthIssue && (
         <Alert
-          variant={
-            repoOps.sidecarOptional || repoOps.sidecarStarting || repoOps.sidecarPaused
-              ? 'default'
-              : 'destructive'
-          }
+          variant={repoOps.sidecarOptional || repoOps.sidecarStarting || repoOps.sidecarPaused ? 'default' : 'destructive'}
           className="shrink-0 items-center gap-1.5 rounded-none border-x-0 border-t-0 py-1.5"
         >
           {repoOps.sidecarStarting ? <RefreshCw className="animate-spin" /> : <AlertCircle />}
-          <span
-            className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]"
-            title={repoOps.healthIssue}
-          >
+          <span className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]" title={repoOps.healthIssue}>
             {repoOps.healthIssue}
           </span>
           {!repoOps.sidecarStarting && (
-            <Button
-              type="button"
-              variant="outline"
-              size="xs"
-              disabled={repoOps.checkingHealth}
-              onClick={() => void repoOps.handleCheckHealth()}
-              className="shrink-0"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${repoOps.checkingHealth ? 'animate-spin' : ''}`}
-              />
-              <span>
-                {repoOps.checkingHealth
-                  ? '检查中...'
-                  : repoOps.canStartSidecar
-                    ? '启动 Sidecar'
-                    : '重新检查'}
-              </span>
+            <Button type="button" variant="outline" size="xs" disabled={repoOps.checkingHealth} onClick={() => void repoOps.handleCheckHealth()} className="shrink-0">
+              <RefreshCw className={`h-3 w-3 ${repoOps.checkingHealth ? 'animate-spin' : ''}`} />
+              <span>{repoOps.checkingHealth ? '检查中...' : repoOps.canStartSidecar ? '启动 Sidecar' : '重新检查'}</span>
             </Button>
           )}
         </Alert>
@@ -669,18 +653,9 @@ export function App() {
         <div className="flex shrink-0 items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
           <div className="flex min-w-0 flex-1 items-start gap-1.5">
             <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 break-words leading-snug" title={errorMsg}>
-              {errorMsg}
-            </span>
+            <span className="min-w-0 flex-1 break-words leading-snug" title={errorMsg}>{errorMsg}</span>
           </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            onClick={() => setErrorMsg('')}
-            aria-label="关闭错误提示"
-            className="shrink-0 text-destructive/80 hover:bg-destructive/15 hover:text-destructive"
-          >
+          <Button type="button" variant="ghost" size="icon-xs" onClick={() => setErrorMsg('')} aria-label="关闭错误提示" className="shrink-0 text-destructive/80 hover:bg-destructive/15 hover:text-destructive">
             <X className="h-3.5 w-3.5" />
           </Button>
         </div>
@@ -688,30 +663,12 @@ export function App() {
 
       {showRepoWorkspace && activeFactoryDrift?.hasUpdate && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-amber-500/25 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
-          <span className="min-w-0 flex-1 truncate">
-            检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签
-          </span>
+          <span className="min-w-0 flex-1 truncate">检测到仓库 factory/config.json 已更新，可同步新角色与缺失标签</span>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              disabled={roleMgr.syncingFactoryDrift}
-              onClick={() => void roleMgr.handleSyncFactoryDrift()}
-            >
+            <Button type="button" size="xs" variant="outline" disabled={isReadonlyOffline || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleSyncFactoryDrift()}>
               {roleMgr.syncingFactoryDrift ? '同步中...' : '一键同步'}
             </Button>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              disabled={roleMgr.syncingFactoryDrift}
-              onClick={() =>
-                void roleMgr.handleDismissFactoryDrift(
-                  activeFactoryDrift?.latestHash || ''
-                )
-              }
-            >
+            <Button type="button" size="xs" variant="ghost" disabled={isReadonlyOffline || roleMgr.syncingFactoryDrift} onClick={() => void roleMgr.handleDismissFactoryDrift(activeFactoryDrift?.latestHash || '')}>
               忽略
             </Button>
           </div>
@@ -725,7 +682,7 @@ export function App() {
           bindingWait={handshake.bindingWait}
           bindingSlow={handshake.bindingSlow}
           thisWindowHasRole={handshake.thisWindowHasRole}
-          busy={Boolean(busyMsg)}
+          busy={Boolean(busyMsg) || isReadonlyOffline}
           onBindRole={(sub) => void handshake.startBindCurrentHandshake(buildRoleBindTarget(sub))}
           onBindMember={(sub, member) =>
             void handshake.startBindCurrentHandshake(buildMemberBindTarget(sub, member))
@@ -757,6 +714,7 @@ export function App() {
                   ghRepos={repoOps.ghRepos}
                   ghReposLoading={repoOps.ghReposLoading}
                   connectingRepo={repoOps.connectingRepo}
+                  readonly={isReadonlyOffline}
                   errorMsg={repoOps.connectError || repoOps.ghReposError || errorMsg}
                   onRefreshGithubRepos={repoOps.refreshGithubRepos}
                   onConnectRepo={repoOps.handleConnectRepo}
@@ -776,6 +734,7 @@ export function App() {
               activeRepo={activeRepo}
               identifying={Boolean(handshake.identifyWait)}
               identifySlow={handshake.identifySlow}
+              readonly={isReadonlyOffline}
               onReturnToRepo={() => {
                 setErrorMsg('');
                 repoOps.setConnectError('');
@@ -791,7 +750,7 @@ export function App() {
             <div className="mx-auto w-full max-w-lg p-3">
               <ModeSetupView
                 repo={activeRepo}
-                busy={Boolean(busyMsg)}
+                busy={Boolean(busyMsg) || isReadonlyOffline}
                 onApplySimple={() => void repoOps.handleApplySimplePreset()}
                 onOpenFactoryInit={() => setFactoryInitRepo(effectiveScopeKey || activeRepo)}
                 onOpenCreateCustom={roleMgr.openCreateCustomRole}
@@ -844,6 +803,8 @@ export function App() {
                   channelCursors={state.channelCursors}
                   channelRuntimeStatus={state.channelRuntimeStatus}
                   channelAccountAvatars={state.channelAccountAvatars || {}}
+                  hostRuntimes={state.hostRuntimes || []}
+                  readonly={isReadonlyOffline}
                   agentStates={activeAgentStates}
                   syncSummary={extractRepoSyncSummary(state, effectiveScopeKey || activeRepo)}
                   taskSheetOpen={Boolean(taskInspector.inspectedTask)}
@@ -856,8 +817,8 @@ export function App() {
                     taskInspector.openTaskByRepoAndNumber(r, num);
                   }}
                   onOpenExternalUrl={openExternalUrl}
-                  onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
-                  onSyncNow={() => void repoOps.handleSyncNow()}
+                  onReleaseSlot={isReadonlyOffline ? undefined : (args) => void roleMgr.handleReleaseSlot(args)}
+                  onSyncNow={isReadonlyOffline ? undefined : () => void repoOps.handleSyncNow()}
                 />
               </div>
             </div>
@@ -877,6 +838,7 @@ export function App() {
                 tasks={activeTasks}
                 bossTodos={bossTodos}
                 active
+                readonly={isReadonlyOffline}
                 onBack={() => setHistoryOpen(false)}
                 onOpenExternalUrl={openExternalUrl}
                 requestedThread={requestedThread}
@@ -928,6 +890,15 @@ export function App() {
         ephemeralSessionCleanup={state.config.ephemeralSessionCleanup}
         globalConfig={state.config}
         hostInfo={state.hostInfo}
+        controlMode={state.controlMode}
+        connectionState={state.connectionState}
+        readonlySnapshot={state.readonlySnapshot}
+        lastSyncedAt={state.lastSyncedAt}
+        offlineReason={state.offlineReason}
+        centerNodeId={state.centerNodeId || state.controlNodeId}
+        controlEpoch={state.controlEpoch}
+        networkDiagnostics={clusterDiagnostics}
+        readonly={isReadonlyOffline}
         callUiTool={callUiTool}
         onStateUpdated={applyNextState}
         onClose={closeSettings}
@@ -942,6 +913,7 @@ export function App() {
         target={handshake.bindTarget}
         currentWindowOccupiedBy={handshake.currentWindowOccupiedBy}
         currentPaneUnavailable={handshake.bindPaneUnavailable}
+        readonly={isReadonlyOffline}
         callUiTool={callUiTool}
         onClose={() => {
           handshake.setBindTarget(null);
@@ -966,6 +938,7 @@ export function App() {
             scopeKey={initTarget.scopeKey}
             initialLocalPath={workspaceLocalPathForRepo(factoryInitRepo)}
             hasExistingSubs={initTarget.hasExistingSubs}
+            readonly={isReadonlyOffline}
             callUiTool={callUiTool}
             onClose={() => setFactoryInitRepo('')}
             onSuccess={(nextState, summary) => {
@@ -985,6 +958,7 @@ export function App() {
         channelInboxItems={activeInboxItems}
         occupancies={activeOccupancies}
         dispatchLogs={activeDispatchLogs}
+        readonly={isReadonlyOffline}
         onReleaseSlot={(args) => void roleMgr.handleReleaseSlot(args)}
         onRetryChannelInbox={(args) => void roleMgr.handleRetryChannelInbox(args)}
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
@@ -1010,6 +984,8 @@ export function App() {
         channelRuntimeStatus={state.channelRuntimeStatus || {}}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
+        hostRuntimes={state.hostRuntimes || []}
+        readonly={isReadonlyOffline}
         onBindThisWindow={(to) =>
           thisWindow.convId
             ? handshake.handleSwitchWindowMode(to, 'bound', thisWindow.convId).catch(() => {})
@@ -1036,6 +1012,10 @@ export function App() {
         bindingWait={handshake.bindingWait}
         bindingSlow={handshake.bindingSlow}
         hostInfo={state.hostInfo}
+        controlNodeId={state.controlNodeId || state.centerNodeId || ''}
+        hostRuntimes={state.hostRuntimes || []}
+        availableHostAdapters={state.availableHostAdapters || []}
+        readonly={isReadonlyOffline}
         thisWindowConvId={thisWindow.convId}
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
@@ -1066,7 +1046,7 @@ export function App() {
         triggerSubId={taskInspector.triggerSubId}
         triggerSlot={taskInspector.triggerSlot}
         dryRunResult={taskInspector.dryRunResult}
-        busy={Boolean(busyMsg)}
+        busy={Boolean(busyMsg) || isReadonlyOffline}
         taskLoading={taskInspector.taskLoading}
         taskRefreshing={taskInspector.taskRefreshing}
         isPlaceholder={taskInspector.isTaskPlaceholder}
@@ -1175,6 +1155,7 @@ export function App() {
             oauthStatus={state.channelOAuthStatus || null}
             taskContext={taskContext}
             todoNav={bossTodoNav}
+            readonly={isReadonlyOffline}
             previews={bossAttachments.previews}
             onLoadAttachment={bossAttachments.handleLoadAttachment}
             onPreviewImage={bossAttachments.openPreviewImage}

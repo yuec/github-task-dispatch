@@ -98,7 +98,7 @@ export function ModeSetupView({
           </CollapsibleTrigger>
         </div>
         <CollapsibleContent className="pt-1.5 text-center">
-          <Button variant="link" size="xs" onClick={onOpenCreateCustom}>
+          <Button variant="link" size="xs" disabled={busy} onClick={onOpenCreateCustom}>
             手动创建自定义角色
           </Button>
         </CollapsibleContent>

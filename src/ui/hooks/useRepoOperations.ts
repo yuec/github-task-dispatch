@@ -313,6 +313,30 @@ export function useRepoOperations({
         canStartSidecar ? { startSidecar: true } : {}
       );
       if (res?.state) applyNextState(res.state as AppState);
+      const isThinClientRes =
+        res?.controlMode === 'thin-client' ||
+        res?.state?.controlMode === 'thin-client' ||
+        state?.controlMode === 'thin-client';
+      if (isThinClientRes) {
+        const nextOffline =
+          res?.connectionState === 'control_offline' ||
+          Boolean(res?.readonlySnapshot) ||
+          res?.state?.connectionState === 'control_offline' ||
+          Boolean(res?.state?.readonlySnapshot);
+        toast(
+          nextOffline
+            ? {
+                variant: 'destructive',
+                title: 'Control 仍处于离线状态',
+                description:
+                  res?.offlineReason ||
+                  res?.state?.offlineReason ||
+                  '请检查 Control 进程或手动 HTTPS 地址',
+              }
+            : { title: '连接状态正常' }
+        );
+        return;
+      }
       const sidecarOk = Boolean(res?.sidecar?.running ?? res?.state?.sidecar?.running);
       const authOk = Boolean(res?.auth?.ok ?? res?.state?.auth?.ok);
       if (authOk && showConnectView && ghReposStatus === 'error') void refreshGithubRepos();
@@ -342,6 +366,7 @@ export function useRepoOperations({
     callUiTool,
     applyNextState,
     canStartSidecar,
+    state?.controlMode,
     showConnectView,
     ghReposStatus,
     refreshGithubRepos,
@@ -399,14 +424,30 @@ export function useRepoOperations({
       if (scopedRoleAuthError) break;
     }
 
-    if (sidecarStarting) healthIssue = '正在启动 Sidecar…';
+    const isControlOfflineState =
+      state.connectionState === 'control_offline' || Boolean(state.readonlySnapshot);
+    const isThinClientMode = state.controlMode === 'thin-client';
+
+    if (isControlOfflineState) {
+      healthIssue = '';
+    } else if (isThinClientMode) {
+      if (activeRepoConfig?.githubAccountId) {
+        healthIssue = activeRepoEffective.authFailed
+          ? activeRepoEffective.error
+          : scopedRoleAuthError;
+      } else if (state.auth && !state.auth.ok) {
+        healthIssue = state.auth.error || 'GitHub CLI 登录状态待检查';
+      } else {
+        healthIssue = scopedRoleAuthError;
+      }
+    } else if (sidecarStarting) healthIssue = '正在启动 Sidecar…';
     else if (sidecarPaused) healthIssue = 'Sidecar 已手动停止，自动恢复已暂停';
     else if (sidecarOptional) healthIssue = 'Sidecar 未运行，仍可手动操作';
-    else if (state.sidecar.status === 'unresponsive')
+    else if (state.sidecar?.status === 'unresponsive')
       healthIssue = 'Sidecar 进程仍在，暂未收到心跳';
-    else if (!state.sidecar.running) {
+    else if (!state.sidecar?.running) {
       healthIssue =
-        state.sidecar.status === 'retrying'
+        state.sidecar?.status === 'retrying'
           ? 'Sidecar 暂未就绪，将自动重试'
           : 'Sidecar 未运行，自动派发暂不可用';
     } else if (activeRepoConfig?.githubAccountId) {

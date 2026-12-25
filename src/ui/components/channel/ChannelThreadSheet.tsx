@@ -74,6 +74,7 @@ export interface ChannelThreadSheetProps {
   oauthStatus?: SlackOAuthStatus | null;
   taskContext?: ChannelThreadTaskContext | null;
   todoNav?: TodoDetailNavProps | null;
+  readonly?: boolean;
   previews: Record<string, ChannelAttachmentPreview>;
   onLoadAttachment: (att: ChannelAttachmentItem, msg: ChannelMessageItem, refresh?: boolean) => void;
   onPreviewImage: (att: ChannelAttachmentItem, msg: ChannelMessageItem) => void;
@@ -110,6 +111,7 @@ export function ChannelThreadSheet({
   oauthStatus = null,
   taskContext = null,
   todoNav = null,
+  readonly = false,
   previews,
   onLoadAttachment,
   onPreviewImage,
@@ -443,7 +445,7 @@ export function ChannelThreadSheet({
                     size="icon"
                     variant="ghost"
                     className="h-7 w-7"
-                    disabled={refreshing}
+                    disabled={refreshing || readonly}
                     onClick={() => void fetchThread(true)}
                     aria-label="同步 Slack 线程"
                   >
@@ -599,6 +601,7 @@ export function ChannelThreadSheet({
                     type="button"
                     size="xs"
                     variant="outline"
+                    disabled={readonly}
                     title={phrase}
                     className="h-6 max-w-full truncate px-2 text-[11px]"
                     onClick={() =>
@@ -621,6 +624,7 @@ export function ChannelThreadSheet({
               scopeGap={scopeGap}
               userAuth={userAuth}
               oauthStatus={oauthStatus}
+              readonly={readonly}
               prefillText={prefill.text}
               prefillToken={prefill.token}
               replyTarget={replyTarget}

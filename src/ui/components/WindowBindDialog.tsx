@@ -27,6 +27,7 @@ interface WindowBindDialogProps {
   target: BindWindowTarget | null;
   currentWindowOccupiedBy?: string;
   currentPaneUnavailable?: boolean;
+  readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onClose: () => void;
   onBindCurrent: (target: BindWindowTarget) => void;
@@ -38,6 +39,7 @@ export function WindowBindDialog({
   target,
   currentWindowOccupiedBy = '',
   currentPaneUnavailable = false,
+  readonly = false,
   callUiTool,
   onClose,
   onBindCurrent,
@@ -120,12 +122,13 @@ export function WindowBindDialog({
 
   const effectiveExistingId = showManual && manualId.trim() ? manualId.trim() : selectedConvId;
   const canConfirm =
+    !readonly &&
     !busyAction &&
     !(choice === 'current' && currentPaneUnavailable) &&
     (choice !== 'existing' || Boolean(effectiveExistingId.trim()));
 
   const handleConfirm = async () => {
-    if (!target || !canConfirm) return;
+    if (readonly || !target || !canConfirm) return;
     if (choice === 'current') {
       onClose();
       onBindCurrent(target);
@@ -168,6 +171,7 @@ export function WindowBindDialog({
             )}
             <RadioGroup
               value={choice}
+              disabled={readonly}
               onValueChange={(v) => {
                 if (v === 'current' && currentPaneUnavailable) return;
                 setChoice(v as 'current' | 'existing' | 'ephemeral');
@@ -176,7 +180,7 @@ export function WindowBindDialog({
               className="gap-2.5"
             >
               {/* Option 1: Current conversation */}
-              <RadioCard value="current" disabled={currentPaneUnavailable}>
+              <RadioCard value="current" disabled={readonly || currentPaneUnavailable}>
                 <div className="space-y-0.5">
                   <div className="flex items-center gap-1.5 text-xs font-semibold">
                     <span>当前对话</span>
@@ -298,6 +302,7 @@ export function WindowBindDialog({
                         <CollapsibleContent className="pt-1.5">
                           <Input
                             value={manualId}
+                            disabled={readonly}
                             onChange={(e) => setManualId(e.target.value)}
                             placeholder="粘贴会话 UUID..."
                             className="font-mono"

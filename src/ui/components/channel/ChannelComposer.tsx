@@ -49,7 +49,7 @@ export interface ChannelComposerProps {
   openTasks: TaskItem[];
   scopeGap?: SlackScopeGap | null;
   userAuth?: SlackUserAuthMeta | null;
-  oauthStatus?: SlackOAuthStatus | null;
+  oauthStatus?: SlackOAuthStatus | null; readonly?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
   prefillText?: string;
@@ -74,7 +74,7 @@ export function ChannelComposer({
   openTasks,
   scopeGap = null,
   userAuth = null,
-  oauthStatus = null,
+  oauthStatus = null, readonly = false,
   placeholder,
   autoFocus = false,
   prefillText = '',
@@ -535,7 +535,7 @@ export function ChannelComposer({
 
   const handleSend = async () => {
     const cleanText = text.trim();
-    if (!isUserAuthorized || (!cleanText && pendingFiles.length === 0) || sending) return;
+    if (readonly || !isUserAuthorized || (!cleanText && pendingFiles.length === 0) || sending) return;
     setSending(true);
     setMissingScopeError('');
     setSendError('');
@@ -638,7 +638,7 @@ export function ChannelComposer({
   };
 
   const canSend =
-    isUserAuthorized && (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
+    !readonly && isUserAuthorized && (text.trim().length > 0 || pendingFiles.length > 0) && !sending;
 
   return (
     <div
@@ -987,7 +987,7 @@ export function ChannelComposer({
             <Textarea
               ref={textareaRef}
               value={text}
-              autoFocus={autoFocus}
+              autoFocus={autoFocus} disabled={readonly}
               rows={2}
               placeholder={
                 placeholder ||
@@ -1073,7 +1073,7 @@ export function ChannelComposer({
                       type="button"
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7"
+                      className="h-7 w-7" disabled={readonly}
                       onClick={() => fileInputRef.current?.click()}
                       aria-label="添加附件"
                     >
@@ -1089,7 +1089,7 @@ export function ChannelComposer({
                       type="button"
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7"
+                      className="h-7 w-7" disabled={readonly}
                       onClick={() => {
                         const next = text && !text.endsWith(' ') && !text.endsWith('\n') ? `${text} @` : `${text}@`;
                         setText(next);
@@ -1121,7 +1121,7 @@ export function ChannelComposer({
                         type="button"
                         size="icon"
                         variant={linkedIssue ? 'secondary' : 'ghost'}
-                        className="h-7 w-7"
+                        className="h-7 w-7" disabled={readonly}
                         aria-label="关联 GitHub 任务"
                       >
                         <Hash className="h-3.5 w-3.5" />

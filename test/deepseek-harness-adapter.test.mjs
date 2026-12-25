@@ -1524,8 +1524,9 @@ test('pull-only pane dispatch is atomically claimed, injected, acknowledged, and
       action: 'ui_complete_pending_dispatch',
       params: {
         eventKey: 'pane-event-1',
+        deliveryId: claimed.dispatches[0].deliveryId,
         success: true,
-        detail: 'DeepSeek 侧栏已注入当前会话',
+        detail: '侧栏已注入当前会话',
       },
       conversationId: 'dsh-conversation-1',
     },

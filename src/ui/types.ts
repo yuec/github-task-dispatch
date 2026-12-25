@@ -1,6 +1,8 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
+import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, HostRuntimeItem } from './types-cluster';
+export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, HostRuntimeItem, HostTargetOption } from './types-cluster';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -14,6 +16,7 @@ export interface PoolMemberConfig {
   maxConcurrent: number;
   enabled: boolean;
   githubAccountId?: string;
+  nodeId?: string; hostId?: string;
 }
 
 export interface SubscriptionRulesConfig {
@@ -255,6 +258,7 @@ export interface SubscriptionConfig {
   poolMembers: PoolMemberConfig[];
   humanChannel?: HumanChannelConfig;
   githubAccountId?: string;
+  nodeId?: string; hostId?: string;
 }
 
 export interface RepoGithubProjectConfig {
@@ -355,6 +359,7 @@ export interface DispatcherConfig {
   subscriptions: SubscriptionConfig[];
   githubAccounts?: GithubAccountConfig[];
   channelAccounts?: ChannelAccountConfig[];
+  controlClient?: ControlClientConfig;
   channelFactoryMeta?: {
     slack?: {
       oauthRedirectUri?: string;
@@ -880,6 +885,10 @@ export interface AppState {
   agentStates?: Record<string, AgentRoleState[]>;
   syncSummary?: Record<string, RepoSyncSummary>;
   initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
+  controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean;
+  lastSyncedAt?: number; offlineReason?: string; centerNodeId?: string; controlNodeId?: string; controlEpoch?: number;
+  hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
+  networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];
 }
 
 export type BusinessFlowReceiptState = 'verified' | 'failed' | 'stale' | 'unverified';

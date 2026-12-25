@@ -1,0 +1,135 @@
+import { AlertTriangle, RefreshCw, Settings2, WifiOff } from 'lucide-react';
+import type { ClusterDiagnosticItem, ControlConnectionState } from '@/types';
+import { formatTimeAgo } from '@/lib/utils';
+import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+
+export interface ControlStatusBannerProps {
+  connectionState?: ControlConnectionState | string;
+  readonlySnapshot?: boolean;
+  lastSyncedAt?: number;
+  offlineReason?: string;
+  diagnostics?: ClusterDiagnosticItem[];
+  retrying?: boolean;
+  onRetryHealth?: () => void;
+  onOpenSettings?: () => void;
+}
+
+const DIAGNOSTIC_HINTS: Record<string, string> = {
+  EPERM: '本地网络权限受限，请在系统设置授权本地网络或配置手动 HTTPS 地址',
+  EACCES: '局域网发现权限被拒绝，请检查本地网络权限或改用手动地址',
+  ENETUNREACH: '网络接口不可达，请检查 VPN 或局域网连接',
+  salt_epoch_mismatch: '集群盐值轮换或节点配对已失效，请重新配对节点',
+  ONE_WAY_UNREACHABLE: '已配对节点单向不可达，请排查 AP 隔离或改用手动 HTTPS 直连',
+};
+
+export function ControlStatusBanner({
+  connectionState = 'online',
+  readonlySnapshot = false,
+  lastSyncedAt = 0,
+  offlineReason = '',
+  diagnostics = [],
+  retrying = false,
+  onRetryHealth,
+  onOpenSettings,
+}: ControlStatusBannerProps) {
+  const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
+  const diagList = Array.isArray(diagnostics) ? diagnostics : [];
+  const primaryDiag = diagList[0];
+
+  if (isOffline) {
+    const syncText = lastSyncedAt > 0 ? `最后同步 ${formatTimeAgo(lastSyncedAt)}` : '尚无历史同步时间';
+    const reasonText = offlineReason ? ` | ${offlineReason}` : '';
+    return (
+      <Alert
+        variant="warning"
+        role="status"
+        className="shrink-0 flex-wrap items-start justify-between gap-2 rounded-none border-x-0 border-t-0 py-1.5"
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <WifiOff className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <div className="min-w-0 flex-1 space-y-0.5 text-[11px] leading-snug [overflow-wrap:anywhere]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                只读快照
+              </Badge>
+              <span className="font-medium">Control 离线，自动重连中</span>
+            </div>
+            <div className="text-[10px] text-muted-foreground">
+              {syncText}
+              {reasonText}
+            </div>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1 self-center">
+          {onRetryHealth && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={retrying}
+              onClick={onRetryHealth}
+              className="shrink-0"
+            >
+              <RefreshCw className={`h-3 w-3 ${retrying ? 'animate-spin' : ''}`} />
+              <span>{retrying ? '重连中...' : '重试'}</span>
+            </Button>
+          )}
+          {onOpenSettings && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={onOpenSettings}
+              className="shrink-0"
+            >
+              <Settings2 className="h-3 w-3" />
+              <span>连接诊断</span>
+            </Button>
+          )}
+        </div>
+      </Alert>
+    );
+  }
+
+  if (!primaryDiag) return null;
+
+  const code = String(primaryDiag.code || 'LAN_DIAG');
+  const ifaceSuffix = primaryDiag.iface ? ` (${primaryDiag.iface})` : '';
+  const hint = DIAGNOSTIC_HINTS[code] || primaryDiag.guidance || primaryDiag.message || code;
+
+  return (
+    <Alert
+      variant="warning"
+      role="status"
+      className="shrink-0 flex-wrap items-center justify-between gap-2 rounded-none border-x-0 border-t-0 py-1.5"
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+        <span
+          className="min-w-0 flex-1 text-[11px] leading-snug [overflow-wrap:anywhere]"
+          title={primaryDiag.guidance || primaryDiag.message || code}
+        >
+          <span className="font-mono font-semibold">
+            {code}
+            {ifaceSuffix}
+          </span>
+          <span> | {hint}</span>
+        </span>
+      </div>
+      {onOpenSettings && (
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          onClick={onOpenSettings}
+          className="shrink-0"
+        >
+          <Settings2 className="h-3 w-3" />
+          <span>排查详情</span>
+        </Button>
+      )}
+    </Alert>
+  );
+}
