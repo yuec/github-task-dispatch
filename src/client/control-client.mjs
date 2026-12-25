@@ -39,10 +39,7 @@ async function readStreamErrorBody(handle, maxBytes = 16_384, timeoutMs = 1000) 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      stream.off('data', onData);
-      stream.off('end', onEnd);
-      stream.off('close', onEnd);
-      stream.off('error', onError);
+      stream.off('data', onData).off('end', onEnd).off('close', onEnd).off('error', onError);
       handle.destroy();
       resolve(parsed);
     };
@@ -60,10 +57,7 @@ async function readStreamErrorBody(handle, maxBytes = 16_384, timeoutMs = 1000) 
     const onError = () => finish(null);
     const timer = setTimeout(() => finish(null), timeoutMs);
     timer.unref?.();
-    stream.on('data', onData);
-    stream.on('end', onEnd);
-    stream.on('close', onEnd);
-    stream.on('error', onError);
+    stream.on('data', onData).on('end', onEnd).on('close', onEnd).on('error', onError);
   });
 }
 
@@ -267,12 +261,7 @@ export function createControlClient({
   }
 
   function getState() {
-    return {
-      ...state,
-      hostRuntimes: state.hostRuntimes.map((r) => ({ ...r })),
-      networkDiagnostics: readDiagnostics(),
-      resolvedTarget: getResolvedTarget(),
-    };
+    return { ...state, hostRuntimes: state.hostRuntimes.map((r) => ({ ...r })), networkDiagnostics: readDiagnostics(), resolvedTarget: getResolvedTarget() };
   }
 
   function scheduleReconnect(myEpoch) {
@@ -311,59 +300,32 @@ export function createControlClient({
     }
     const envelopeEpoch = activeEpoch > 0 ? activeEpoch : state.controlEpoch > 0 ? state.controlEpoch : 1;
     return signEnvelope({
-      method,
-      path: reqPath,
-      rawBody,
-      senderNodeId: identity.nodeId,
-      targetNodeId: cleanCenterNodeId,
-      centerNodeId: cleanCenterNodeId,
-      controlEpoch: envelopeEpoch,
-      privKeyPem: identity.privKeyPem,
+      method, path: reqPath, rawBody, senderNodeId: identity.nodeId,
+      targetNodeId: cleanCenterNodeId, centerNodeId: cleanCenterNodeId, controlEpoch: envelopeEpoch, privKeyPem: identity.privKeyPem,
     });
   }
 
   async function sendSignedJson(targetUrl, method, reqPath, bodyObj = undefined) {
-    const rawBody =
-      bodyObj === undefined || bodyObj === null
-        ? Buffer.alloc(0)
-        : Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const rawBody = bodyObj === undefined || bodyObj === null ? Buffer.alloc(0) : Buffer.from(JSON.stringify(bodyObj), 'utf8');
     const envelope = buildSignedHeaders({ method, path: reqPath, rawBody });
     return pinnedHttpsRequest({
-      url: targetUrl,
-      expectedPubKeyFp: cleanExpectedFp,
-      method,
-      path: reqPath,
-      body: rawBody.length > 0 ? rawBody : undefined,
-      envelope,
-      timeoutMs: effectiveRequestTimeoutMs,
+      url: targetUrl, expectedPubKeyFp: cleanExpectedFp, method, path: reqPath,
+      body: rawBody.length > 0 ? rawBody : undefined, envelope, timeoutMs: effectiveRequestTimeoutMs,
     });
   }
 
-  function buildHeartbeatPayload() {
+  function buildHeartbeatPayload({ activePanes } = {}) {
     const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId });
-    if (!adapter) {
-      throw new Error('No HostAdapter available in HostAdapterRegistry');
-    }
+    if (!adapter) throw new Error('No HostAdapter available in HostAdapterRegistry');
     const runtimeStatus = typeof adapter.getRuntimeStatus === 'function' ? adapter.getRuntimeStatus() : {};
-    const runtimeAvailable =
-      runtimeStatus?.available !== undefined
-        ? Boolean(runtimeStatus.available)
-        : runtimeStatus?.found !== undefined
-          ? Boolean(runtimeStatus.found)
-          : true;
+    const runtimeAvailable = runtimeStatus?.available !== undefined ? Boolean(runtimeStatus.available) : runtimeStatus?.found !== undefined ? Boolean(runtimeStatus.found) : true;
     const ttlMs = Math.max(15_000, Math.min(300_000, Math.round(effectiveHeartbeatMs * 3)));
     return {
-      nodeId: identity.nodeId,
-      hostId: adapter.id,
-      displayName: adapter.name || adapter.id,
-      dispatchTransport: adapter.capabilities.dispatchTransport,
-      uiSurface: adapter.capabilities.uiSurface,
-      sidecarControl: adapter.capabilities.sidecarControl,
-      pid: Number(pid) || process.pid,
-      runtimeAvailable,
-      capabilities: { ...adapter.capabilities },
-      ttlMs,
-      status: 'online',
+      nodeId: identity.nodeId, hostId: adapter.id, displayName: adapter.name || adapter.id,
+      dispatchTransport: adapter.capabilities.dispatchTransport, uiSurface: adapter.capabilities.uiSurface,
+      sidecarControl: adapter.capabilities.sidecarControl, pid: Number(pid) || process.pid, runtimeAvailable,
+      capabilities: { ...adapter.capabilities }, ttlMs, status: 'online',
+      ...(Array.isArray(activePanes) ? { activePanes: activePanes.slice(0, 50) } : {}),
     };
   }
 
@@ -455,12 +417,71 @@ export function createControlClient({
     );
   }
 
-  async function sendHeartbeat(targetUrl) {
-    const res = await sendSignedJson(targetUrl, 'POST', '/v1/clients/heartbeat', buildHeartbeatPayload());
+  function requireControlTarget() {
+    const target = getResolvedTarget();
+    if (!target.url || target.passive) throw failWithCode('CONTROL_OFFLINE', 'Control target is unavailable');
+    return target.url;
+  }
+
+  async function postControlAction(reqPath, bodyObj, errCode, targetUrl = requireControlTarget()) {
+    const res = await sendSignedJson(targetUrl, 'POST', reqPath, bodyObj);
     if (res.status !== 200 || !res.body?.ok) {
-      throw failWithCode(res.body?.code || 'HEARTBEAT_FAILED', res.body?.error || `Heartbeat failed (${res.status})`);
+      throw failWithCode(res.body?.code || errCode, res.body?.error || `${reqPath} failed (${res.status})`);
     }
-    return res.body.runtime;
+    return res.body;
+  }
+
+  async function sendHeartbeat(targetUrl, opts = {}) {
+    return (await postControlAction('/v1/clients/heartbeat', buildHeartbeatPayload(opts), 'HEARTBEAT_FAILED', targetUrl)).runtime;
+  }
+
+  async function heartbeat(opts = {}) {
+    return await sendHeartbeat(requireControlTarget(), opts);
+  }
+
+  async function claimPendingDispatch({ scopeKey, hostId: reqHostId, conversationId, paneId, routeModes } = {}) {
+    const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId: reqHostId || hostId });
+    return await postControlAction('/v1/dispatches/claim', {
+      nodeId: identity?.nodeId || '', scopeKey, hostId: String(reqHostId || adapter?.id || '').trim(),
+      conversationId, ...(paneId ? { paneId } : {}), ...(Array.isArray(routeModes) ? { routeModes } : {}),
+    }, 'CLAIM_FAILED');
+  }
+
+  async function ackPendingDispatch({ eventKey, deliveryId, conversationId, hostId: reqHostId, status, success, detail } = {}) {
+    const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId: reqHostId || hostId });
+    return await postControlAction('/v1/dispatches/ack', {
+      nodeId: identity?.nodeId || '', eventKey, deliveryId, conversationId,
+      hostId: String(reqHostId || adapter?.id || '').trim(),
+      ...(status !== undefined ? { status } : {}), success: Boolean(success), ...(detail !== undefined ? { detail } : {}),
+    }, 'ACK_FAILED');
+  }
+
+  async function runCliDispatchOnce({ scopeKey, conversationId, paneId, env = process.env, execFn = null } = {}) {
+    const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId });
+    if (!adapter || adapter.capabilities.dispatchTransport !== 'cli-session') return null;
+    const claimed = await claimPendingDispatch({
+      scopeKey, hostId: adapter.id, conversationId, paneId, routeModes: ['pool', 'per-role', 'ephemeral'],
+    });
+    const dispatch = claimed?.dispatch || claimed?.dispatches?.[0] || null;
+    if (!dispatch) return null;
+    const ack = (status, detail) => ackPendingDispatch({
+      eventKey: dispatch.eventKey, deliveryId: dispatch.deliveryId, conversationId,
+      hostId: adapter.id, status, success: status !== 'failed', detail,
+    });
+    let res;
+    try {
+      const invokeArgs = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn };
+      res = dispatch.routeMode === 'ephemeral'
+        ? await adapter.createSession(invokeArgs)
+        : await adapter.sendMessage({ conversationId, ...invokeArgs });
+    } catch (err) {
+      await ack('failed', String(err?.message || err)).catch((ackErr) => {
+        if (err && typeof err === 'object') err.ackError = ackErr?.message || String(ackErr);
+      });
+      throw err;
+    }
+    const nextStatus = ['queued', 'started', 'unconfirmed', 'failed'].includes(res?.status) ? res.status : 'sent';
+    return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
   }
 
   async function pullState(targetUrl) {
@@ -757,5 +778,9 @@ export function createControlClient({
     getState,
     getResolvedTarget,
     nudgeDiscovery,
+    heartbeat,
+    claimPendingDispatch,
+    ackPendingDispatch,
+    runCliDispatchOnce,
   };
 }

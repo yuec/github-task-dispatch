@@ -21,6 +21,8 @@ export function selectDispatchTargets(
   const mode = subscription.routeMode || 'per-role';
   const rules = subscription.rules || {};
   const activeLeases = signals?.activeLeases || {};
+  const subNodeId = String(subscription.nodeId || '').trim();
+  const subHostId = String(subscription.hostId || '').trim();
 
   // Non-pool single-target modes
   if (mode === 'notify-only') {
@@ -33,6 +35,8 @@ export function selectDispatchTargets(
           unit: subscription.unit,
           conversationId: '',
           memberId: '',
+          nodeId: subNodeId,
+          hostId: subHostId,
           model: subscription.model || 'inherit',
           fallbackModels: subscription.fallbackModels || [],
           isEphemeral: false,
@@ -51,6 +55,8 @@ export function selectDispatchTargets(
           unit: subscription.unit,
           conversationId: '',
           memberId: '',
+          nodeId: subNodeId,
+          hostId: subHostId,
           model: subscription.model || 'inherit',
           fallbackModels: subscription.fallbackModels || [],
           isEphemeral: false,
@@ -120,6 +126,8 @@ export function selectDispatchTargets(
           unit: subscription.unit,
           conversationId: '',
           memberId: `ephemeral:${subscription.id}`,
+          nodeId: subNodeId,
+          hostId: subHostId,
           model: subscription.model || 'inherit',
           fallbackModels: subscription.fallbackModels || [],
           isEphemeral: true,
@@ -201,6 +209,8 @@ export function selectDispatchTargets(
           unit: subscription.unit,
           conversationId: subscription.conversationId,
           memberId: subscription.id,
+          nodeId: subNodeId,
+          hostId: subHostId,
           model: subscription.model || 'inherit',
           fallbackModels: subscription.fallbackModels || [],
           isEphemeral: false,
@@ -374,6 +384,8 @@ export function selectDispatchTargets(
       unit: chosen.unit,
       memberId: chosen.memberId,
       conversationId: useEphemeral ? '' : chosen.conversationId,
+      nodeId: String(chosen.nodeId || '').trim() || subNodeId,
+      hostId: String(chosen.hostId || '').trim() || subHostId,
       model:
         chosen.model && chosen.model !== 'inherit'
           ? chosen.model

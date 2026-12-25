@@ -587,6 +587,7 @@ const actionContext = {
   sidecarWatch: sidecarLifecycle.sidecarWatch,
   startManagedSidecar: sidecarLifecycle.startManagedSidecar,
   stateRuntime,
+  getControlClient: () => activeThinClient,
 };
 
 registerPaneActions(registerUiAction, actionContext);

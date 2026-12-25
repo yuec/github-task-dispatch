@@ -4,9 +4,10 @@ import { promisify } from 'node:util';
 import {
   QUOTA_ERROR_RE,
   extractSessionIdFromOutput,
+  getDefaultHostRegistry,
   isQuotaOrCapacityError,
-  resolveActiveHostAdapter,
 } from './hosts/index.mjs';
+import { resolveDispatchRouteTarget } from './dispatch-routing.mjs';
 import {
   DELIVERY_DETAILS,
   classifyDeliveryError,
@@ -154,6 +155,9 @@ export async function executeDispatchTarget(
     promptOverride = '',
     beforeDispatch = null,
     onDispatchAbort = null,
+    controlNodeId = undefined,
+    env = process.env,
+    hostRegistry = getDefaultHostRegistry(),
     nowMs = Date.now(),
     execFn = null,
     notifyFn = null,
@@ -192,11 +196,20 @@ export async function executeDispatchTarget(
       });
 
   const modelChain = buildModelTryChain(target.model ?? subscription.model, target.fallbackModels ?? subscription.fallbackModels, cfg);
-
-  const hostAdapter = resolveActiveHostAdapter(process.env);
+  const effectiveControlNodeId =
+    controlNodeId !== undefined
+      ? String(controlNodeId || '').trim()
+      : String(db?.getClusterState?.()?.centerNodeId || '').trim();
+  const routeDecision = resolveDispatchRouteTarget({
+    cfg,
+    subscription,
+    target,
+    controlNodeId: effectiveControlNodeId,
+    env,
+    hostRegistry,
+  });
+  const { targetNodeId, targetHostId } = routeDecision;
   const isCliRoute = routeMode !== 'active-pane' && routeMode !== 'notify-only';
-  const isPullOnlyDegraded =
-    isCliRoute && hostAdapter.capabilities.dispatchTransport === 'pull-only';
 
   if (dryRun) {
     return {
@@ -204,10 +217,12 @@ export async function executeDispatchTarget(
       dryRun: true,
       status: target.status,
       routeMode,
-      ...(isPullOnlyDegraded
+      targetNodeId,
+      targetHostId,
+      ...(isCliRoute
         ? {
-            effectiveRouteMode: 'pending_pane',
-            degradedReason: `Host "${hostAdapter.id}" uses pull-only dispatchTransport`,
+            effectiveRouteMode: routeDecision.effectiveRouteMode,
+            ...(routeDecision.degradedReason ? { degradedReason: routeDecision.degradedReason } : {}),
           }
         : {}),
       unit,
@@ -261,6 +276,8 @@ export async function executeDispatchTarget(
       unit,
       slot,
       routeMode,
+      targetNodeId,
+      targetHostId,
       ruleReason: triggerReason,
       modelRequested: modelChain[0] || 'inherit',
       promptPreview: prompt,
@@ -275,6 +292,8 @@ export async function executeDispatchTarget(
           unit,
           slot,
           routeMode,
+          targetNodeId,
+          targetHostId,
           promptPreview: prompt,
         },
         nowMs
@@ -332,6 +351,10 @@ export async function executeDispatchTarget(
       'claimed',
       {
         deliveryId: '',
+        targetNodeId,
+        targetHostId,
+        claimedNodeId: '',
+        claimedHostId: '',
         unit,
         slot,
         routeMode,
@@ -351,6 +374,8 @@ export async function executeDispatchTarget(
       unit,
       slot,
       routeMode,
+      targetNodeId,
+      targetHostId,
       ruleReason: triggerReason,
       modelRequested: modelChain[0] || 'inherit',
       promptPreview: prompt,
@@ -457,45 +482,6 @@ export async function executeDispatchTarget(
     }
   }
 
-  // active-pane mode
-  if (routeMode === 'active-pane') {
-    const hasOwner = db.hasLiveActivePaneOwner(dispatchScope.scopeKey, nowMs);
-    db.updateDispatchStatus(
-      effectiveEventKey,
-      'pending_pane',
-      {
-        detail: hasOwner ? 'Waiting for live active pane' : 'Waiting for active pane (none online)',
-        promptPreview: prompt,
-      },
-      nowMs
-    );
-    db.upsertSubscriptionItem(
-      subscription.id,
-      dispatchScope,
-      item.number,
-      { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
-      nowMs
-    );
-    if (!hasOwner && cfg?.notifyDesktop !== false) {
-      try {
-        await notifyRunner(
-          `[${unit}] ${item.repo} #${item.number}`,
-          `${item.title} (open GitHub Task Dispatch pane to receive)`
-        );
-      } catch {
-        // desktop notify failure must not abort
-      }
-    }
-    return {
-      dispatched: true,
-      status: 'pending_pane',
-      routeMode,
-      unit,
-      slot,
-      eventKey: effectiveEventKey,
-    };
-  }
-
   // notify-only mode
   if (routeMode === 'notify-only') {
     if (cfg?.notifyDesktop !== false) {
@@ -521,22 +507,53 @@ export async function executeDispatchTarget(
       dispatched: true,
       status: 'notified',
       routeMode,
+      targetNodeId,
+      targetHostId,
       unit,
       slot,
       eventKey: effectiveEventKey,
     };
   }
 
-  // pull-only host degradation for pool | per-role | ephemeral
-  if (hostAdapter.capabilities.dispatchTransport === 'pull-only') {
-    const hasOwner = db.hasLiveActivePaneOwner(dispatchScope.scopeKey, nowMs);
+  // Unified pending_pane sink for active-pane, pull-only hosts, remote nodes, and non-direct cli-session targets
+  if (routeMode === 'active-pane' || !routeDecision.directLocal) {
+    const isActivePane = routeMode === 'active-pane';
+    const hasOwner = db.hasLiveActivePaneOwner(dispatchScope.scopeKey, nowMs, {
+      nodeId: targetNodeId,
+      hostId: targetHostId,
+    });
+    const isLocalTarget =
+      !targetNodeId || (Boolean(effectiveControlNodeId) && targetNodeId === effectiveControlNodeId);
+    const isPullOnlyTarget = routeDecision.targetAdapter?.capabilities?.dispatchTransport === 'pull-only';
+    if (!isActivePane && trackOccupancy && !(isLocalTarget && isPullOnlyTarget)) {
+      const baseTtlMs = Math.max(5, Number(cfg?.defaultOccupancyTtlMin || 45)) * 60_000;
+      const anchorCreatedAt = Number(prevLog?.created_at || nowMs);
+      const occNowMs = anchorCreatedAt <= nowMs ? anchorCreatedAt : nowMs;
+      db.acquireOccupancy({
+        memberId: target.memberId || subscription.id,
+        subscriptionId: subscription.id,
+        scopeKey: dispatchScope.scopeKey,
+        gitHost: dispatchScope.gitHost,
+        accountId: dispatchScope.accountId,
+        repo: dispatchScope.repo,
+        number: item.number,
+        slot,
+        conversationId: target.conversationId || '',
+        deliveryId: '',
+        unit,
+        targetNodeId,
+        targetHostId,
+        ttlMs: baseTtlMs + Math.max(0, nowMs - occNowMs),
+        nowMs: occNowMs,
+      });
+    }
+    const pendingDetail = isActivePane
+      ? hasOwner ? 'Waiting for live active pane' : 'Waiting for active pane (none online)'
+      : routeDecision.degradedReason || 'Queued for pane pull';
     db.updateDispatchStatus(
       effectiveEventKey,
       'pending_pane',
-      {
-        detail: `Host "${hostAdapter.id}" uses pull-only dispatchTransport; queued for pane pull`,
-        promptPreview: prompt,
-      },
+      { detail: pendingDetail, promptPreview: prompt },
       nowMs
     );
     db.upsertSubscriptionItem(
@@ -560,13 +577,16 @@ export async function executeDispatchTarget(
       dispatched: true,
       status: 'pending_pane',
       routeMode,
-      effectiveRouteMode: 'pending_pane',
+      ...(isActivePane ? {} : { effectiveRouteMode: 'pending_pane' }),
+      targetNodeId,
+      targetHostId,
       unit,
       slot,
       eventKey: effectiveEventKey,
     };
   }
 
+  const hostAdapter = routeDecision.hostAdapter;
   // cli-session delivery modes: pool | per-role | ephemeral
   const attempts = [];
   let lastError = '';
@@ -581,7 +601,7 @@ export async function executeDispatchTarget(
     const model = modelChain[i];
     try {
       const invocation = {
-        prompt, model, env: process.env, execFn: runExec,
+        prompt, model, env, execFn: runExec,
         // A user retry after a confirmed failure needs a new correlation ID.
         eventKey: prevLog?.delivery_id && prevLog.status === 'failed'
           ? `${effectiveEventKey}:retry:${prevLog.delivery_id}`
@@ -710,6 +730,8 @@ export async function executeDispatchTarget(
         conversationId: sentConvId,
         deliveryId: delivery?.deliveryId,
         unit,
+        targetNodeId,
+        targetHostId,
         ttlMs,
         nowMs,
       });

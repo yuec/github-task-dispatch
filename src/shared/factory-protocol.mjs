@@ -583,6 +583,8 @@ export function parseFactoryConfigToSubscriptions(
         ...mergeTerritoryRules(units.control, prev),
       },
       poolMembers: [],
+      nodeId: units.control?.nodeId ?? prev?.nodeId ?? '',
+      hostId: units.control?.hostId ?? prev?.hostId ?? '',
       ...(prev?.humanChannel ? { humanChannel: prev.humanChannel } : {}),
     });
   }
@@ -622,6 +624,8 @@ export function parseFactoryConfigToSubscriptions(
         ...mergeTerritoryRules(units.planner, prev),
       },
       poolMembers: [],
+      nodeId: units.planner?.nodeId ?? prev?.nodeId ?? '',
+      hostId: units.planner?.hostId ?? prev?.hostId ?? '',
     });
   }
 
@@ -660,6 +664,8 @@ export function parseFactoryConfigToSubscriptions(
         ...mergeTerritoryRules(units.sensor, prev),
       },
       poolMembers: [],
+      nodeId: units.sensor?.nodeId ?? prev?.nodeId ?? '',
+      hostId: units.sensor?.hostId ?? prev?.hostId ?? '',
     });
   }
 
@@ -693,6 +699,8 @@ export function parseFactoryConfigToSubscriptions(
         capabilities: Array.isArray(w.capabilities) ? w.capabilities : [],
         maxConcurrent: prevMem?.maxConcurrent || 1,
         enabled: prevMem ? prevMem.enabled !== false : true,
+        nodeId: w.nodeId ?? prevMem?.nodeId ?? '',
+        hostId: w.hostId ?? prevMem?.hostId ?? '',
       };
     });
 
@@ -726,6 +734,8 @@ export function parseFactoryConfigToSubscriptions(
         ...mergeTerritoryRules(units.workerPool, prev),
       },
       poolMembers,
+      nodeId: units.workerPool?.nodeId ?? prev?.nodeId ?? '',
+      hostId: units.workerPool?.hostId ?? prev?.hostId ?? '',
     });
   }
 
@@ -785,9 +795,13 @@ export function parseFactoryConfigToSubscriptions(
               capabilities: Array.isArray(j.capabilities) ? j.capabilities : [],
               maxConcurrent: prevMem?.maxConcurrent || 1,
               enabled: prevMem ? prevMem.enabled !== false : true,
+              nodeId: j.nodeId ?? prevMem?.nodeId ?? '',
+              hostId: j.hostId ?? prevMem?.hostId ?? '',
             };
           })
         : [],
+      nodeId: (!isPool ? judges[0]?.nodeId : undefined) ?? prev?.nodeId ?? '',
+      hostId: (!isPool ? judges[0]?.hostId : undefined) ?? prev?.hostId ?? '',
     });
   }
 
@@ -859,6 +873,8 @@ export function parseFactoryConfigToSubscriptions(
         capabilities: normalizeList(m?.capabilities),
         maxConcurrent: prevMem?.maxConcurrent || Number(m?.maxConcurrent) || 1,
         enabled: prevMem ? prevMem.enabled !== false : m?.enabled !== false,
+        nodeId: m?.nodeId ?? prevMem?.nodeId ?? '',
+        hostId: m?.hostId ?? prevMem?.hostId ?? '',
       };
     });
 
@@ -919,6 +935,8 @@ export function parseFactoryConfigToSubscriptions(
         ...mergeTerritoryRules(cr, prev),
       },
       poolMembers,
+      nodeId: cr.nodeId ?? prev?.nodeId ?? '',
+      hostId: cr.hostId ?? prev?.hostId ?? '',
     });
   }
 

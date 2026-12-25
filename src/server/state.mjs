@@ -26,6 +26,7 @@ import {
   resolveConversationRepo,
 } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
+import { listHostAdapters } from '../shared/hosts/index.mjs';
 import { getDeskPreview } from './channel-runtime.mjs';
 import { buildClientUiState } from './client-state.mjs';
 import {
@@ -419,7 +420,6 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     cfg,
     { conversationId = '', workspaceContext = null, sessionRepo = '', sessionScopeKey = '' } = {}
   ) {
-    if (hostAdapter.capabilities.dispatchTransport !== 'pull-only') return '';
     const convId = normalizeConversationId(conversationId);
     if (!convId) return '';
     let scopeKey = inferConfiguredScopeKey(cfg, {
@@ -438,7 +438,11 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       }
     }
     if (!scopeKey) return '';
+    const nodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+    const hostId = String(hostAdapter?.id || '').trim();
     db.registerActivePaneOwner(scopeKey, `conversation:${convId}`, {
+      nodeId,
+      hostId,
       conversationId: convId,
     });
     return parseScopeKey(scopeKey)?.repo || sessionRepo || '';
@@ -457,6 +461,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       localConversations = null,
       livenessProbe = hostAdapter.capabilities.livenessProbe,
       livenessObservations = null,
+      discoveryDiagnostics = null,
     } = {}
   ) {
     const resolvedSessionScopeKey =
@@ -516,7 +521,18 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       }
     }
 
-    const pendingPaneCount = db.countPendingPaneDispatches();
+    const controlNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+    const isPullOnly = hostAdapter.capabilities.dispatchTransport === 'pull-only';
+    const pendingPaneCount = db.countPendingPaneDispatches({
+      ...(resolvedSessionScopeKey ? { scopeKey: resolvedSessionScopeKey } : {}),
+      targetNodeId: controlNodeId,
+      targetHostId: hostAdapter.id,
+      isControlLocal: true,
+      ...(isPullOnly ? {} : { routeModes: ['active-pane'] }),
+    });
+    const hostRuntimes = typeof db?.listHostRuntimes === 'function' ? db.listHostRuntimes({ nowMs }) : [];
+    const availableHostAdapters = listHostAdapters();
+    const resolvedDiscoveryDiagnostics = Array.isArray(discoveryDiagnostics) ? discoveryDiagnostics : [];
     const { subIds, channelCursors, channelRuntimeStatus, channelInboxSummary } =
       buildChannelRuntimeSnapshot(db, cfg);
 
@@ -635,6 +651,10 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       occupancies,
       dispatchLogs,
       pendingPaneCount,
+      controlNodeId,
+      hostRuntimes,
+      availableHostAdapters,
+      discoveryDiagnostics: resolvedDiscoveryDiagnostics,
       agentStates,
       syncSummary,
     };
