@@ -7,7 +7,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
 import { runCli } from '../src/cli/run-cli.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
-import { evaluateRepoDag, evaluateRepoDagFromDb } from '../src/shared/dag.mjs';
+import {
+  DAG_EXEMPT_ROLES,
+  DAG_GATED_STAGES,
+  evaluateRepoDag,
+  evaluateRepoDagFromDb,
+  isDagDependencyGated,
+} from '../src/shared/dag.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 import { buildFactoryScaffoldFiles } from '../src/shared/factory-init.mjs';
 import { syncIssueDependencies, syncRepo } from '../src/shared/github-sync.mjs';
@@ -868,7 +874,7 @@ test('evaluateRepoDag handles cross-repo blockers and self-loops cleanly', () =>
   assert.equal(emptyDag.metaByNumber.get(1)?.dependencyState, 'ready');
 });
 
-test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on blocked or cyclic stage:work issues while still gating worker and stage:work custom subscriptions', async () => {
+test('DAG gate blocks planner/sensor/worker/stage:work-custom on blocked or cyclic issues while exempting control, judge, and mention-only custom without altering strictPriorityBarrier scope', async () => {
   const env = makeTempEnv('gtd-dag-wake-role-');
   try {
     const repo = 'acme/dag-wake-role';
@@ -894,10 +900,38 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         rules: {
           itemKinds: ['issue'],
           matchAllOpen: false,
-          allLabels: [],
-          anyLabels: ['stage:spec'],
-          excludeLabels: ['叫停'],
+          allLabels: ['stage:plan'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
           wakeAgentIds: ['planner'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:judge`,
+        repo,
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-judge',
+        maxConcurrent: 1,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/judge.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          matchAllOpen: false,
+          allLabels: [],
+          anyLabels: ['stage:judge'],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['judge'],
           watchMentions: [],
           allowSelfWakeMarkers: true,
           respectLeases: false,
@@ -963,9 +997,10 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
     );
 
     // #1: P0 ready & running (creates strictPriorityBarrier rank 0)
-    // #2: P2 stage:work blocked by #1, receives <!-- wake:control:... --> and <!-- wake:planner:... -->
+    // #2: P2 stage:work blocked by #1, receives <!-- wake:control:... -->, <!-- wake:judge:... -->, and <!-- wake:planner:... -->
     // #3: P2 stage:work in cycle with #4, receives <!-- wake:control:... --> and <!-- wake:security:... -->
     // #5: P2 stage:work ready (NOT blocked), receives <!-- wake:control:... --> while P0 #1 is active (tests strictPriorityBarrier)
+    // #7: P2 stage:plan ready (NOT blocked) while P0 #1 is active -> strictPriorityBarrier must NOT defer planner
     seedIssue(env.db, repo, 1, { stage: 'stage:work', priority: 'P0', priorityRank: 0, updatedAtMs: 1000 });
     seedIssue(env.db, repo, 2, {
       stage: 'stage:work',
@@ -977,6 +1012,7 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
     seedIssue(env.db, repo, 3, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1002 });
     seedIssue(env.db, repo, 4, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1003 });
     seedIssue(env.db, repo, 5, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 1004 });
+    seedIssue(env.db, repo, 7, { stage: 'stage:plan', priority: 'P2', priorityRank: 2, updatedAtMs: 1005 });
 
     const scopeKey = `github.com|default|${repo}`;
     env.db.replaceIssueDependencies(scopeKey, 2, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 1000);
@@ -994,13 +1030,22 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         created_at_ms: 1500,
       },
       {
+        event_uid: 'comment:wake-judge-2',
+        event_type: 'comment',
+        author_login: 'control',
+        is_bot: false,
+        body: '<!-- wake:judge:audit from=Control -->\n请 Judge 复核阻塞态',
+        created_at_iso: new Date(1501).toISOString(),
+        created_at_ms: 1501,
+      },
+      {
         event_uid: 'comment:wake-plan-2',
         event_type: 'comment',
         author_login: 'judge',
         is_bot: false,
         body: '<!-- wake:planner:replan from=Judge -->\n请 Planner 评估前置拆分',
-        created_at_iso: new Date(1501).toISOString(),
-        created_at_ms: 1501,
+        created_at_iso: new Date(1502).toISOString(),
+        created_at_ms: 1502,
       },
     ]);
     env.db.upsertRepoEvents(scopeKey, 3, [
@@ -1010,8 +1055,8 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         author_login: 'sensor',
         is_bot: false,
         body: '<!-- wake:control:cycle from=Sensor -->\n检测到循环依赖请解环',
-        created_at_iso: new Date(1502).toISOString(),
-        created_at_ms: 1502,
+        created_at_iso: new Date(1503).toISOString(),
+        created_at_ms: 1503,
       },
       {
         event_uid: 'comment:wake-sec-3',
@@ -1019,8 +1064,8 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         author_login: 'alice',
         is_bot: false,
         body: '<!-- wake:security:review from=Alice -->\n顺便检查安全影响',
-        created_at_iso: new Date(1503).toISOString(),
-        created_at_ms: 1503,
+        created_at_iso: new Date(1504).toISOString(),
+        created_at_ms: 1504,
       },
     ]);
     env.db.upsertRepoEvents(scopeKey, 5, [
@@ -1030,8 +1075,8 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
         author_login: 'alice',
         is_bot: false,
         body: '<!-- wake:control:triage from=Alice -->\n低优先级任务在 barrier 下仍需唤醒 Control',
-        created_at_iso: new Date(1504).toISOString(),
-        created_at_ms: 1504,
+        created_at_iso: new Date(1505).toISOString(),
+        created_at_ms: 1505,
       },
     ]);
 
@@ -1043,43 +1088,54 @@ test('DAG gate and strictPriorityBarrier never block non-worker wake/retry on bl
       .filter((d) => d.status === 'sent' || d.status === 'queued_busy')
       .map((d) => `${d.subscriptionId.split(':').pop()}#${d.number}`);
 
-    // Control wakes on blocked #2, cyclic #3, and barrier-deferred #5 all fire; Planner on #2 and custom mention-only Security on #3 fire
+    // Control, Judge, and custom mention-only Security fire; ready stage:plan Planner #7 is NOT blocked by strictPriorityBarrier
     assert.ok(sentBySubAndNum.includes('control#2'), `expected control#2 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('judge#2'), `expected judge#2 in ${sentBySubAndNum}`);
     assert.ok(sentBySubAndNum.includes('control#3'), `expected control#3 in ${sentBySubAndNum}`);
     assert.ok(sentBySubAndNum.includes('control#5'), `expected control#5 in ${sentBySubAndNum}`);
-    assert.ok(sentBySubAndNum.includes('planner#2'), `expected planner#2 in ${sentBySubAndNum}`);
     assert.ok(sentBySubAndNum.includes('custom-mention#3'), `expected custom-mention#3 in ${sentBySubAndNum}`);
+    assert.ok(sentBySubAndNum.includes('planner#7'), `expected planner#7 in ${sentBySubAndNum}`);
 
-    // Worker and stage:work-targeting custom subscription are still gated by DAG / strictPriorityBarrier
+    // Control, Judge, and custom-mention are exempt from DAG gating; Planner on blocked #2 IS gated
     assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':control')), false);
-    assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':planner')), false);
+    assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':judge')), false);
     assert.equal(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':custom-mention')), false);
     assert.equal(tick.deferredByPriorityBarrier.some((d) => d.subscriptionId.endsWith(':control')), false);
+    assert.equal(tick.deferredByPriorityBarrier.some((d) => d.subscriptionId.endsWith(':planner')), false);
 
+    assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':planner') && d.number === 2));
     assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 2));
     assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':custom-worker') && d.number === 2));
     assert.ok(tick.deferredByDependency.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 3));
     assert.ok(tick.deferredByPriorityBarrier.some((d) => d.subscriptionId.endsWith(':worker-pool') && d.number === 5));
 
-    // processDueRetries reuses isWorkCandidateForDagGate: Control retry on blocked #6 succeeds, Worker retry on blocked #6 stays deferred
+    // processDueRetries reuses isDagDependencyGated: Control & Judge retries on blocked #6 succeed, Worker retry stays deferred
     seedIssue(env.db, repo, 6, { stage: 'stage:work', priority: 'P2', priorityRank: 2, updatedAtMs: 2500 });
     env.db.replaceIssueDependencies(scopeKey, 6, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 1, blocked_by_state: 'open' }], 2500);
 
     const ctrlSub = cfg.subscriptions.find((s) => s.role === 'control');
+    const judgeSub = cfg.subscriptions.find((s) => s.role === 'judge');
     const workerSub = cfg.subscriptions.find((s) => s.role === 'worker');
     env.db.releaseOccupancy({ subscriptionId: ctrlSub.id });
+    env.db.releaseOccupancy({ subscriptionId: judgeSub.id });
     const ctrlRetryKey = `wake:${ctrlSub.id}:${scopeKey}#6:retry-test`;
+    const judgeRetryKey = `wake:${judgeSub.id}:${scopeKey}#6:retry-test`;
     const workerRetryKey = `rule:${workerSub.id}:${scopeKey}#6:retry-test`;
 
     env.db.claimDispatchEvent({ eventKey: ctrlRetryKey, subscriptionId: ctrlSub.id, scopeKey, repo, number: 6, unit: 'Control', slot: 'default', nowMs: 3000 });
     env.db.updateDispatchStatus(ctrlRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
+    env.db.claimDispatchEvent({ eventKey: judgeRetryKey, subscriptionId: judgeSub.id, scopeKey, repo, number: 6, unit: 'Judge', slot: 'default', nowMs: 3000 });
+    env.db.updateDispatchStatus(judgeRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
     env.db.claimDispatchEvent({ eventKey: workerRetryKey, subscriptionId: workerSub.id, scopeKey, repo, number: 6, unit: 'Worker-B', slot: 'default', nowMs: 3000 });
     env.db.updateDispatchStatus(workerRetryKey, 'failed', { nextRetryAt: 3100, retryCount: 1 }, 3000);
 
     const retried = await processDueRetries(env.db, cfg, { nowMs: 4000, execFn });
     assert.deepEqual(
       retried.map((r) => ({ eventKey: r.eventKey, status: r.status })),
-      [{ eventKey: ctrlRetryKey, status: 'sent' }]
+      [
+        { eventKey: ctrlRetryKey, status: 'sent' },
+        { eventKey: judgeRetryKey, status: 'sent' },
+      ]
     );
 
     // Once blocker #1 reaches stage:done, Worker retry on #6 proceeds!
@@ -1146,6 +1202,397 @@ test('syncRepo treats 403 rate-limit errors on blocked_by as transient instead o
     assert.equal(syncRes.error, undefined);
     assert.ok(syncRes.dependencyWarning && syncRes.dependencyWarning.includes('同步失败'));
     assert.equal(syncRes.dependencyWarning.includes('不可用或权限不足'), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('isDagDependencyGated predicate enforces kind, exempt roles, gated stages, worker fallback, and custom stage:work boundary', () => {
+  assert.deepEqual([...DAG_GATED_STAGES].sort(), ['stage:plan', 'stage:sensor', 'stage:work']);
+  assert.deepEqual([...DAG_EXEMPT_ROLES].sort(), ['control', 'judge']);
+
+  // Positive cases
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:plan', role: 'planner' }), true);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:sensor', role: 'sensor' }), true);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:work', role: 'worker' }), true);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: '', role: 'worker' }), true);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:plan', role: '' }), true);
+  assert.equal(
+    isDagDependencyGated({ kind: 'issue', stage: 'stage:work', role: 'custom', customTargetsStageWork: true }),
+    true
+  );
+
+  // Negative & boundary cases
+  assert.equal(isDagDependencyGated({ kind: 'pr', stage: 'stage:work', role: 'worker' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'pr', stage: 'stage:plan', role: 'planner' }), false);
+  assert.equal(isDagDependencyGated({ kind: '', stage: 'stage:work', role: 'worker' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:work', role: 'control' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:plan', role: 'control' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:work', role: 'judge' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:judge', role: 'judge' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: '', role: 'planner' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:spec', role: 'planner' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: '', role: 'sensor' }), false);
+  assert.equal(isDagDependencyGated({ kind: 'issue', stage: 'stage:done', role: 'planner' }), false);
+  assert.equal(
+    isDagDependencyGated({ kind: 'issue', stage: 'stage:work', role: 'custom', customTargetsStageWork: false }),
+    false
+  );
+});
+
+test('DAG admission gates blocked/cyclic planner (stage:plan) and sensor (stage:sensor) and auto-unlocks on blocker completion', async () => {
+  const env = makeTempEnv('gtd-dag-plan-sensor-');
+  try {
+    const repo = 'acme/dag-plan-sensor';
+    const cfg = makeRepoAndSubs(repo);
+    cfg.subscriptions.push(
+      {
+        id: `sub:${repo.replace('/', '__')}:planner`,
+        repo,
+        name: 'Planner',
+        unit: 'Planner',
+        role: 'planner',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        maxConcurrent: 2,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/planner.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: ['stage:plan'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['planner'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:sensor`,
+        repo,
+        name: 'Sensor',
+        unit: 'Sensor',
+        role: 'sensor',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        maxConcurrent: 2,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/sensor.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: ['stage:sensor'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['sensor'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      }
+    );
+
+    // #217 upstream open worker; #219 stage:plan blocked_by #217; #220 stage:sensor blocked_by #219
+    // #230 & #231 cyclic stage:plan / stage:sensor
+    seedIssue(env.db, repo, 217, { stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 219, { stage: 'stage:plan', priority: 'P0', priorityRank: 0 });
+    seedIssue(env.db, repo, 220, { stage: 'stage:sensor', priority: 'P0', priorityRank: 0 });
+    seedIssue(env.db, repo, 230, { stage: 'stage:plan', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 231, { stage: 'stage:sensor', priority: 'P1', priorityRank: 1 });
+
+    const scopeKey = `github.com|default|${repo}`;
+    env.db.replaceIssueDependencies(scopeKey, 219, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 217, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 220, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 219, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 230, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 231, blocked_by_state: 'open' }], 1000);
+    env.db.replaceIssueDependencies(scopeKey, 231, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 230, blocked_by_state: 'open' }], 1000);
+
+    let seq = 0;
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: `conv-ps-${++seq}` }), stderr: '' });
+
+    const tick1 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 10_000, execFn });
+    const sentNums1 = tick1.dispatched.filter((d) => d.status === 'sent').map((d) => d.number);
+    assert.deepEqual(sentNums1, [217]);
+    assert.deepEqual(
+      tick1.deferredByDependency.map((d) => d.number).sort((a, b) => a - b),
+      [219, 220, 230, 231]
+    );
+    for (const gatedNum of [219, 220, 230, 231]) {
+      assert.equal(env.db.listActiveOccupancy({ scopeKey, number: gatedNum, nowMs: 10_000 }).length, 0);
+      assert.equal(
+        env.db
+          .listDispatchLogs({ scopeKey, number: gatedNum })
+          .filter((l) => !String(l.subscription_id || '').endsWith(':control')).length,
+        0
+      );
+    }
+    assert.equal(env.db.listDispatchLogs({ scopeKey, number: 219 }).length, 0);
+    assert.equal(env.db.listDispatchLogs({ scopeKey, number: 220 }).length, 0);
+
+    // Also verify processDueRetries blocks planner/sensor retries while blocked
+    const plannerSub = cfg.subscriptions.find((s) => s.role === 'planner');
+    const sensorSub = cfg.subscriptions.find((s) => s.role === 'sensor');
+    const planRetryKey = `rule:${plannerSub.id}:${scopeKey}#219:retry`;
+    const sensorRetryKey = `rule:${sensorSub.id}:${scopeKey}#220:retry`;
+    env.db.claimDispatchEvent({ eventKey: planRetryKey, subscriptionId: plannerSub.id, scopeKey, repo, number: 219, unit: 'Planner', slot: 'default', nowMs: 11_000 });
+    env.db.updateDispatchStatus(planRetryKey, 'failed', { nextRetryAt: 11_100, retryCount: 1 }, 11_000);
+    env.db.claimDispatchEvent({ eventKey: sensorRetryKey, subscriptionId: sensorSub.id, scopeKey, repo, number: 220, unit: 'Sensor', slot: 'default', nowMs: 11_000 });
+    env.db.updateDispatchStatus(sensorRetryKey, 'failed', { nextRetryAt: 11_100, retryCount: 1 }, 11_000);
+    const blockedRetries = await processDueRetries(env.db, cfg, { nowMs: 12_000, execFn });
+    assert.equal(blockedRetries.length, 0);
+
+    // #217 finishes -> #219 (stage:plan) retry unlocks while #220 (still blocked by #219) stays deferred!
+    seedIssue(env.db, repo, 217, { stage: 'stage:done', priority: 'P1', priorityRank: 1, updatedAtMs: 20_000 });
+    const unlockedPlanRetries = await processDueRetries(env.db, cfg, { nowMs: 20_000, execFn });
+    assert.deepEqual(
+      unlockedPlanRetries.map((r) => ({ eventKey: r.eventKey, status: r.status })),
+      [{ eventKey: planRetryKey, status: 'sent' }]
+    );
+
+    // Next sync tick keeps #220 deferred while #219 is still in stage:plan
+    const tick2 = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], { nowMs: 25_000, execFn });
+    assert.equal(tick2.deferredByDependency.some((d) => d.number === 220), true);
+    assert.equal(tick2.deferredByDependency.some((d) => d.number === 219), false);
+
+    // #219 reaches stage:done -> #220 (stage:sensor) retry unlocks!
+    seedIssue(env.db, repo, 219, { stage: 'stage:done', priority: 'P0', priorityRank: 0, updatedAtMs: 30_000 });
+    const unlockedSensorRetries = await processDueRetries(env.db, cfg, { nowMs: 30_000, execFn });
+    assert.deepEqual(
+      unlockedSensorRetries.map((r) => ({ eventKey: r.eventKey, status: r.status })),
+      [{ eventKey: sensorRetryKey, status: 'sent' }]
+    );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('inflight_dependency_added ignores parent tracking issues after stage:plan removal and exempt roles while still alerting stage:plan/stage:sensor and label-stripped active worker leases', async () => {
+  const env = makeTempEnv('gtd-dag-inflight-unified-');
+  try {
+    const repo = 'acme/dag-inflight-unified';
+    const cfg = makeRepoAndSubs(repo);
+    cfg.subscriptions.push(
+      {
+        id: `sub:${repo.replace('/', '__')}:planner`,
+        repo,
+        name: 'Planner',
+        unit: 'Planner',
+        role: 'planner',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        maxConcurrent: 2,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/planner.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: ['stage:plan'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['planner'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:sensor`,
+        repo,
+        name: 'Sensor',
+        unit: 'Sensor',
+        role: 'sensor',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        maxConcurrent: 2,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/sensor.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue'],
+          matchAllOpen: false,
+          allLabels: ['stage:sensor'],
+          anyLabels: [],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['sensor'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      },
+      {
+        id: `sub:${repo.replace('/', '__')}:judge`,
+        repo,
+        name: 'Judge',
+        unit: 'Judge',
+        role: 'judge',
+        enabled: true,
+        routeMode: 'per-role',
+        conversationId: 'conv-judge',
+        maxConcurrent: 1,
+        model: 'pro',
+        fallbackModels: ['flash'],
+        playbookPath: 'factory/playbooks/judge.md',
+        promptTemplate: '',
+        cooldownSec: 0,
+        rules: {
+          itemKinds: ['issue', 'pr'],
+          matchAllOpen: false,
+          allLabels: [],
+          anyLabels: ['stage:judge'],
+          excludeLabels: ['stage:blocked', '叫停'],
+          wakeAgentIds: ['judge'],
+          watchMentions: [],
+          allowSelfWakeMarkers: true,
+          respectLeases: false,
+        },
+        poolMembers: [],
+      }
+    );
+
+    const scopeKey = `github.com|default|${repo}`;
+    const plannerSubId = `sub:${repo.replace('/', '__')}:planner`;
+    const sensorSubId = `sub:${repo.replace('/', '__')}:sensor`;
+    const judgeSubId = `sub:${repo.replace('/', '__')}:judge`;
+
+    // 1. Parent tracking issue #100: Planner finished splitting, removed stage:plan (stage=''), attached blocked_by #101,
+    //    even while Planner occupancy / Planner lease has not yet released -> MUST NOT emit inflight_dependency_added!
+    seedIssue(env.db, repo, 101, { title: 'Child slice', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    seedIssue(env.db, repo, 100, {
+      title: 'Parent tracking issue',
+      stage: '',
+      labels: ['P1', 'track:full'],
+      priority: 'P1',
+      priorityRank: 1,
+    });
+    env.db.replaceIssueDependencies(scopeKey, 100, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 101, blocked_by_state: 'open' }], 1000);
+    env.db.acquireOccupancy({
+      memberId: 'planner',
+      subscriptionId: plannerSubId,
+      scopeKey,
+      repo,
+      number: 100,
+      slot: 'default',
+      unit: 'Planner',
+      ttlMinutes: 45,
+      nowMs: 1000,
+    });
+    env.db.upsertRepoEvents(scopeKey, 100, [
+      {
+        event_uid: 'comment:planner-lease-100',
+        event_type: 'comment',
+        author_login: 'alice',
+        is_bot: false,
+        body: `<!-- factory:lease ${JSON.stringify({ issue: 100, slot: 'default', unit: 'Planner', nonce: 'plan100', acquiredAt: new Date(1000).toISOString(), expiresAt: new Date(1000 + 45 * 60_000).toISOString(), status: 'active' })} -->`,
+        created_at_iso: new Date(1000).toISOString(),
+        created_at_ms: 1000,
+      },
+    ]);
+
+    // 2. Exempt role Judge running on #102 (stage:work) with blocked_by #101 -> MUST NOT emit inflight_dependency_added!
+    seedIssue(env.db, repo, 102, { title: 'Judge exempt task', stage: 'stage:work', priority: 'P1', priorityRank: 1 });
+    env.db.replaceIssueDependencies(scopeKey, 102, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 101, blocked_by_state: 'open' }], 1000);
+    env.db.acquireOccupancy({
+      memberId: 'judge',
+      subscriptionId: judgeSubId,
+      scopeKey,
+      repo,
+      number: 102,
+      slot: 'default',
+      unit: 'Judge',
+      ttlMinutes: 45,
+      nowMs: 1000,
+    });
+
+    // 3. In-flight stage:plan (#103) with Planner occupancy, stage:sensor (#104) with Sensor occupancy,
+    //    and label-stripped #105 (stage='') with active Worker-A lease -> ALL THREE MUST emit inflight_dependency_added!
+    seedIssue(env.db, repo, 103, { title: 'Active plan', stage: 'stage:plan', priority: 'P1', priorityRank: 1 });
+    env.db.replaceIssueDependencies(scopeKey, 103, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 101, blocked_by_state: 'open' }], 1000);
+    env.db.acquireOccupancy({
+      memberId: 'planner',
+      subscriptionId: plannerSubId,
+      scopeKey,
+      repo,
+      number: 103,
+      slot: 'default',
+      unit: 'Planner',
+      ttlMinutes: 45,
+      nowMs: 1000,
+    });
+
+    seedIssue(env.db, repo, 104, { title: 'Active sensor', stage: 'stage:sensor', priority: 'P1', priorityRank: 1 });
+    env.db.replaceIssueDependencies(scopeKey, 104, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 101, blocked_by_state: 'open' }], 1000);
+    env.db.acquireOccupancy({
+      memberId: 'sensor',
+      subscriptionId: sensorSubId,
+      scopeKey,
+      repo,
+      number: 104,
+      slot: 'default',
+      unit: 'Sensor',
+      ttlMinutes: 45,
+      nowMs: 1000,
+    });
+
+    seedIssue(env.db, repo, 105, {
+      title: 'Label stripped worker task',
+      stage: '',
+      labels: ['P1'],
+      priority: 'P1',
+      priorityRank: 1,
+    });
+    env.db.replaceIssueDependencies(scopeKey, 105, [{ blocked_by_scope_key: scopeKey, blocked_by_repo: repo, blocked_by_number: 101, blocked_by_state: 'open' }], 1000);
+    env.db.upsertRepoEvents(scopeKey, 105, [
+      {
+        event_uid: 'comment:worker-lease-105',
+        event_type: 'comment',
+        author_login: 'alice',
+        is_bot: false,
+        body: `<!-- factory:lease ${JSON.stringify({ issue: 105, slot: 'default', unit: 'Worker-A', nonce: 'wrk105', acquiredAt: new Date(1000).toISOString(), expiresAt: new Date(1000 + 45 * 60_000).toISOString(), status: 'active' })} -->`,
+        created_at_iso: new Date(1000).toISOString(),
+        created_at_ms: 1000,
+      },
+    ]);
+
+    const notifyCalls = [];
+    const execFn = async () => ({ stdout: JSON.stringify({ conversationId: 'conv-inf-1' }), stderr: '' });
+    const tick = await evaluateAndDispatchRepo(env.db, cfg, cfg.repos[0], {
+      nowMs: 2000,
+      execFn,
+      notifyFn: async (title, body) => notifyCalls.push({ title, body }),
+    });
+
+    const inflightNumbers = tick.dependencyAlerts
+      .filter((a) => a.kind === 'inflight_dependency_added')
+      .map((a) => a.number)
+      .sort((a, b) => a - b);
+    assert.deepEqual(inflightNumbers, [103, 104, 105]);
+    assert.equal(inflightNumbers.includes(100), false);
+    assert.equal(inflightNumbers.includes(102), false);
+    assert.equal(notifyCalls.length, 3);
+    assert.deepEqual(
+      tick.dependencyAlerts.find((a) => a.number === 105)?.activeUnits,
+      ['Worker-A']
+    );
   } finally {
     env.cleanup();
   }
