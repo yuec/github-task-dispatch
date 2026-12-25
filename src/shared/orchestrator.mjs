@@ -20,6 +20,8 @@ import { executeDispatchTarget, sendDesktopNotification } from './dispatcher.mjs
 import {
   computeStrictPriorityBarrierRank,
   evaluateRepoDagFromDb,
+  isDagDependencyGated,
+  resolveItemStageValue,
   resolveStrictPriorityBarrier,
 } from './dag.mjs';
 import { extractItemSignals, normalizeLabels, parseLeaseRecords } from './factory-protocol.mjs';
@@ -903,7 +905,7 @@ async function handleWatchdogRecovery(
   });
 }
 
-const NON_WORKER_DAG_ROLES = new Set(['control', 'planner', 'sensor', 'judge']);
+const PRIORITY_BARRIER_EXEMPT_ROLES = new Set(['control', 'planner', 'sensor', 'judge']);
 
 function subscriptionTargetsStageWork(sub) {
   const all = Array.isArray(sub?.rules?.allLabels) ? sub.rules.allLabels : [];
@@ -916,8 +918,49 @@ function isWorkCandidateForDagGate(cand) {
   const sub = cand.subscription || cand.sub;
   const role = String(sub?.role || '').trim().toLowerCase();
   if (role === 'worker') return true;
-  if (NON_WORKER_DAG_ROLES.has(role)) return false;
+  if (PRIORITY_BARRIER_EXEMPT_ROLES.has(role)) return false;
   return cand.signals?.stage === 'stage:work' && subscriptionTargetsStageWork(sub);
+}
+
+function isCandidateDagDependencyGated(cand) {
+  if (!cand || !cand.item) return false;
+  const sub = cand.subscription || cand.sub;
+  const role = String(sub?.role || '').trim().toLowerCase();
+  const stage = resolveItemStageValue(cand.item) || cand.signals?.stage || '';
+  return isDagDependencyGated({
+    kind: cand.item.kind === 'pr' ? 'pr' : 'issue',
+    stage,
+    role,
+    customTargetsStageWork: subscriptionTargetsStageWork(sub),
+  });
+}
+
+function resolveDagRoleForActiveRun(subs = [], { subscriptionId = '', unit = '' } = {}) {
+  const cleanSubId = String(subscriptionId || '').trim();
+  const unitLower = String(unit || '').trim().toLowerCase();
+  const sub =
+    (cleanSubId ? subs.find((s) => s.id === cleanSubId) : null) ||
+    (unitLower ? subs.find((s) => subscriptionOwnsUnit(s, unitLower)) : null) ||
+    (unitLower.startsWith('worker')
+      ? subs.find((s) => String(s.role || '').trim().toLowerCase() === 'worker')
+      : null) ||
+    null;
+  if (sub) {
+    return {
+      role: String(sub.role || '').trim().toLowerCase(),
+      customTargetsStageWork: subscriptionTargetsStageWork(sub),
+    };
+  }
+  if (unitLower.startsWith('worker')) return { role: 'worker', customTargetsStageWork: false };
+  if (
+    unitLower === 'control' ||
+    unitLower === 'judge' ||
+    unitLower === 'planner' ||
+    unitLower === 'sensor'
+  ) {
+    return { role: unitLower, customTargetsStageWork: false };
+  }
+  return { role: '', customTargetsStageWork: false };
 }
 
 function buildCycleAlertText(repo, cycle, itemsByNumber) {
@@ -1880,7 +1923,7 @@ export async function evaluateAndDispatchRepo(
     if (candRole !== 'control' && blockedIdentityNumbers.has(Number(cand.item.number))) {
       continue;
     }
-    if (isWorkCandidateForDagGate(cand)) {
+    if (isCandidateDagDependencyGated(cand)) {
       const depMeta = dag.metaByNumber.get(Number(cand.item.number)) || {
         dependencyState: 'ready',
         blockedByOpen: [],
@@ -2139,7 +2182,16 @@ export async function evaluateAndDispatchRepo(
     }
   }
 
-  // 2. Non-destructive warning when open blockers are dynamically added to an already-running Worker task
+  // 2. Non-destructive warning when open blockers are dynamically added to an already-running DAG-gated task
+  const allRepoSubs = [
+    ...subsForEval,
+    ...(Array.isArray(cfg.subscriptions) ? cfg.subscriptions : []).filter(
+      (s) =>
+        s &&
+        !subsForEval.some((e) => e.id === s.id) &&
+        (resolveOrchScope(s)?.scopeKey || s.repo) === scopeKey
+    ),
+  ];
   for (const item of allRepoItems) {
     if (item.state !== 'open' || item.kind === 'pr') continue;
     const num = Number(item.number);
@@ -2148,19 +2200,42 @@ export async function evaluateAndDispatchRepo(
       continue;
     }
     const signals = signalsByNumber.get(num) || {};
-    const leaseUnits = Object.values(signals.activeLeases || {})
-      .map((l) => String(l?.unit || '').trim())
-      .filter(Boolean);
-    const occList = activeOccupancyByNumber.get(num) || [];
-    const occUnits = occList.map((o) => String(o.unit || '').trim()).filter(Boolean);
-    const isRunning = leaseUnits.length > 0 || occList.length > 0;
-    if (!isRunning) continue;
+    const itemStage = resolveItemStageValue(item) || signals.stage || '';
+    const itemKind = item.kind === 'pr' ? 'pr' : 'issue';
+    const gatedUnits = [];
+    let hasGatedRunning = false;
+
+    const activeRuns = [
+      ...(activeOccupancyByNumber.get(num) || []).map((occ) => ({
+        subscriptionId: occ?.subscription_id,
+        unit: String(occ?.unit || '').trim(),
+        requireUnit: false,
+      })),
+      ...Object.values(signals.activeLeases || {}).map((lease) => ({
+        subscriptionId: lease?.subscriptionId,
+        unit: String(lease?.unit || '').trim(),
+        requireUnit: true,
+      })),
+    ];
+    for (const run of activeRuns) {
+      if (run.requireUnit && !run.unit) continue;
+      const { role, customTargetsStageWork } = resolveDagRoleForActiveRun(allRepoSubs, {
+        subscriptionId: run.subscriptionId,
+        unit: run.unit,
+      });
+      if (isDagDependencyGated({ kind: itemKind, stage: itemStage, role, customTargetsStageWork })) {
+        hasGatedRunning = true;
+        if (run.unit) gatedUnits.push(run.unit);
+      }
+    }
+
+    if (!hasGatedRunning) continue;
 
     const blockerSig = depMeta.blockedByOpen.map((b) => `${b.repo}#${b.number}`).join(',');
     const alertKey = `inflight:${scopeKey}#${num}:${blockerSig}`;
     activeDagAlertKeys.add(alertKey);
     if (!repoDedupMap[alertKey]) {
-      const activeUnits = Array.from(new Set([...leaseUnits, ...occUnits]));
+      const activeUnits = Array.from(new Set(gatedUnits));
       const { title, text } = buildInflightDependencyAlertText(
         repo,
         item,
@@ -2402,7 +2477,7 @@ export async function processDueRetries(
     }
     const events = db.listRepoEvents(rowScopeKey, row.number);
     const signals = extractItemSignals(item, events, nowMs);
-    if (isWorkCandidateForDagGate({ subscription: sub, item, signals })) {
+    if (isCandidateDagDependencyGated({ subscription: sub, item, signals })) {
       const dag = evaluateRepoDagFromDb(db, rowScopeKey);
       const depMeta = dag.metaByNumber.get(Number(item.number));
       if (depMeta && depMeta.dependencyState !== 'ready') {

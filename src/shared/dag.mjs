@@ -2,12 +2,38 @@ import { normalizeLabels, PRIORITY_ORDER } from './factory-protocol.mjs';
 import { parseScopeKey, resolveScopeComponents } from './scope-key.mjs';
 
 const BARRIER_STAGES = new Set(['stage:work', 'stage:judge', 'stage:merge-queue']);
+export const DAG_GATED_STAGES = new Set(['stage:plan', 'stage:sensor', 'stage:work']);
+export const DAG_EXEMPT_ROLES = new Set(['control', 'judge']);
 
 export function resolveItemStageValue(item) {
   const explicit = String(item?.stage || '').trim();
   if (explicit) return explicit;
   const labels = normalizeLabels(item?.labels ?? item?.labels_json);
   return labels.find((l) => l.startsWith('stage:')) || '';
+}
+
+/**
+ * Single source of truth for whether an item + role pair is subject to
+ * native `blocked_by` / `cycle` DAG dependency gating.
+ */
+export function isDagDependencyGated({
+  kind = '',
+  stage = '',
+  role = '',
+  customTargetsStageWork = false,
+} = {}) {
+  const normalizedKind = String(kind || '').trim().toLowerCase();
+  if (normalizedKind !== 'issue') return false;
+
+  const normalizedRole = String(role || '').trim().toLowerCase();
+  if (DAG_EXEMPT_ROLES.has(normalizedRole)) return false;
+
+  const normalizedStage = String(stage || '').trim().toLowerCase();
+  if (normalizedRole === 'worker') return true;
+  if (normalizedRole === 'custom') {
+    return normalizedStage === 'stage:work' && Boolean(customTargetsStageWork);
+  }
+  return DAG_GATED_STAGES.has(normalizedStage);
 }
 
 export function isItemClosedOrDone(item) {
