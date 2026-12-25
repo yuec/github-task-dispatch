@@ -16,10 +16,16 @@ function failWithCode(code, message) {
 }
 
 function parseNonNegativeSeq(raw) {
-  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
-  if (typeof raw === 'string' && raw.trim() === '') return null;
-  const num = typeof raw === 'number' ? raw : Number(raw);
-  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) return null;
+    return raw === 0 ? 0 : raw;
+  }
+  if (typeof raw === 'string') {
+    if (!/^\d+$/.test(raw)) return null;
+    const num = Number(raw);
+    return Number.isSafeInteger(num) && num >= 0 ? num : null;
+  }
+  return null;
 }
 
 async function readStreamErrorBody(handle, maxBytes = 16_384, timeoutMs = 1000) {
@@ -535,8 +541,9 @@ export function createControlClient({
 
     if (handle.status !== 200) {
       const errBody = await readStreamErrorBody(handle);
-      activeStreamCtrl = null;
-      activeStreamHandle = null;
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      if (activeStreamCtrl === streamAc) activeStreamCtrl = null;
+      if (activeStreamHandle === handle) activeStreamHandle = null;
       const parsedCode = typeof errBody?.code === 'string' ? errBody.code.trim() : '';
       const parsedMsg = typeof errBody?.error === 'string' ? errBody.error.trim() : '';
       const fallbackCode = handle.status === 409 ? 'STALE_CONTROL_EPOCH' : handle.status === 403 ? 'FORBIDDEN' : 'SSE_REJECTED';
@@ -558,7 +565,7 @@ export function createControlClient({
       let processing = Promise.resolve();
       const enqueue = (block) => {
         processing = processing.then(async () => {
-          if (!isConnAlive(myEpoch, myConnEpoch)) return;
+          if (needsResync || !isConnAlive(myEpoch, myConnEpoch)) return;
           const parsed = parseSseBlock(block);
           if (!parsed) return;
           const parsedIdSeq = parseNonNegativeSeq(parsed.id);
@@ -583,9 +590,10 @@ export function createControlClient({
       };
 
       const onData = (chunk) => {
+        if (needsResync) return;
         buffer += chunk.toString('utf8');
         let sepIdx;
-        while ((sepIdx = buffer.search(/\r?\n\r?\n/)) >= 0) {
+        while (!needsResync && (sepIdx = buffer.search(/\r?\n\r?\n/)) >= 0) {
           const block = buffer.slice(0, sepIdx);
           const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
           buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
@@ -607,8 +615,8 @@ export function createControlClient({
       handle.stream.on('error', onError);
     });
 
-    activeStreamCtrl = null;
-    activeStreamHandle = null;
+    if (activeStreamCtrl === streamAc) activeStreamCtrl = null;
+    if (activeStreamHandle === handle) activeStreamHandle = null;
 
     if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (needsResync) {

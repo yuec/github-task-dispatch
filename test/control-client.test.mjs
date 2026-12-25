@@ -100,6 +100,7 @@ function createFakeScheduler() {
   const timers = [];
   return {
     timers,
+    hasPending: () => timers.some((item) => !item.cancelled && !item.fired),
     delays: () => timers.map((item) => item.delayMs),
     scheduleFn(fn, delayMs) {
       const entry = { id: nextId++, fn, delayMs, cancelled: false, fired: false };
@@ -1209,6 +1210,8 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
   let heartbeatRelease = null;
   let failFirstHeartbeatSlowly = false;
   let sendInvalidResyncSeq = false;
+  const invalidResyncPayloads = [[], {}, true, false, null, '', '0x10', '1e2', -1, '-1'];
+  let nextInvalidResyncIdx = 0;
   const openSseResponses = new Set();
 
   const mockSrv = https.createServer({ key: center2.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
@@ -1279,7 +1282,12 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
         res.write(`id: 3\nevent: host_runtime\ndata: ${JSON.stringify({ seq: 3 })}\n\n`);
       } else if (sendInvalidResyncSeq) {
         sendInvalidResyncSeq = false;
-        res.write(`event: resync\ndata: ${JSON.stringify({ latestSeq: null, controlEpoch: serverEpoch })}\n\n`);
+        const badSeq = invalidResyncPayloads[nextInvalidResyncIdx % invalidResyncPayloads.length];
+        nextInvalidResyncIdx += 1;
+        res.write(
+          `event: resync\ndata: ${JSON.stringify({ latestSeq: badSeq, controlEpoch: serverEpoch })}\n\n` +
+            `id: 99\nevent: host_runtime\ndata: ${JSON.stringify({ seq: 99 })}\n\n`
+        );
       }
     }
   });
@@ -1318,17 +1326,32 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
   failFirstHeartbeatSlowly = true;
   sendInvalidResyncSeq = true;
   // Flush the heartbeat timer to start the hanging heartbeat from connEpoch 1.
-  await scheduler.flushNext();
+  assert.equal(await scheduler.flushNext(), true);
   await waitForCondition(() => typeof heartbeatRelease === 'function');
 
   // Drop SSE on connEpoch 1 -> enters control_offline and schedules reconnect.
   for (const r of [...openSseResponses]) r.destroy();
   await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
 
-  // Flush reconnect timer -> connEpoch 2 comes online and receives resync(latestSeq: null).
-  await scheduler.flushNext();
+  // Flush reconnect timer -> connEpoch 2 comes online and receives resync(latestSeq: []) + trailing id:99.
+  assert.equal(await scheduler.flushNext(), true);
   await waitForCondition(() => raceClient.getState().connectionState === 'online' && seenSinceSeqs.length >= 3);
-  assert.equal(seenSinceSeqs[2], '3', 'resync with latestSeq: null must not overwrite lastSeq=3 to 0');
+  assert.equal(seenSinceSeqs[2], '3', 'resync with latestSeq: [] and trailing event must not overwrite lastSeq=3');
+
+  // Verify remaining invalid latestSeq payloads ({}, true, false, null, '', '0x10', '1e2', -1, '-1') all preserve lastSeq=3.
+  for (let i = 1; i < invalidResyncPayloads.length; i += 1) {
+    const prevCount = seenSinceSeqs.length;
+    sendInvalidResyncSeq = true;
+    for (const r of [...openSseResponses]) r.destroy();
+    await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
+    assert.equal(await scheduler.flushNext(), true);
+    await waitForCondition(() => raceClient.getState().connectionState === 'online' && seenSinceSeqs.length >= prevCount + 2);
+    assert.equal(
+      seenSinceSeqs[seenSinceSeqs.length - 1],
+      '3',
+      `invalid latestSeq=${JSON.stringify(invalidResyncPayloads[i])} must not overwrite lastSeq=3`
+    );
+  }
 
   // Now release the stale connEpoch 1 heartbeat with HTTP 500!
   heartbeatRelease();
@@ -1343,7 +1366,7 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
   serverEpoch = 7;
   for (const r of [...openSseResponses]) r.destroy();
   await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
-  await scheduler.flushNext();
+  assert.equal(await scheduler.flushNext(), true);
   await waitForCondition(() => raceClient.getState().connectionState === 'online');
   assert.equal(raceClient.getState().controlEpoch, 7, 'must recover from epoch 2 -> 7 on RECONNECT_0');
 
@@ -1352,14 +1375,15 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
   serverEpoch = 3;
   for (const r of [...openSseResponses]) r.destroy();
   await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
-  await scheduler.flushNext();
-  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await scheduler.flushNext(), true, 'round 1 reconnect timer must exist');
+  await waitForCondition(() => scheduler.hasPending());
   const round1Epochs = [...observedEpochs];
   observedEpochs.length = 0;
-  await scheduler.flushNext();
-  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(await scheduler.flushNext(), true, 'round 2 reconnect timer must exist');
+  await waitForCondition(() => scheduler.hasPending());
   const round2Epochs = [...observedEpochs];
-  assert.ok(round1Epochs.length > 0 && round2Epochs.length > 0);
+  assert.equal(round1Epochs.length, 16);
+  assert.equal(round2Epochs.length, 16);
   assert.equal(round1Epochs[0], 7);
   assert.equal(round2Epochs[0], 7, 'activeEpoch must reset to state.controlEpoch=7 on enterOffline (zero drift)');
   assert.deepEqual(round2Epochs, round1Epochs);
@@ -1386,4 +1410,176 @@ test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED,
   assert.equal(highEpochClient.getState().connectionState, 'control_offline');
   assert.equal(highEpochClient.getState().offlineReason, 'STALE_CONTROL_EPOCH');
   assert.ok(observedEpochs.length <= 16, `bounded probe must not exceed 16 requests (got ${observedEpochs.length})`);
+
+  // 3. runSseOnce post-readStreamErrorBody isConnAlive guard: slow non-200 SSE error stream stopped mid-read
+  //    must not call enterOffline or clobber a subsequent start().
+  let releaseSlowSseError = null;
+  let sseMode = 'slow-503';
+  const sseGuardSrv = https.createServer({ key: center2.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center2.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          proto: 1,
+          centerNodeId: center2.nodeId,
+          controlEpoch: 2,
+          saltEpoch: 1,
+          instanceBootId: 'boot-sse-guard',
+          hostRuntimes: [],
+          scope: null,
+        })
+      );
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { hostId: 'custom.sse-guard' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      if (sseMode === 'slow-503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        releaseSlowSseError = () => {
+          res.end(JSON.stringify({ ok: false, code: 'SLOW_503_LATE', error: 'late' }));
+        };
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+      openSseResponses.add(res);
+      res.on('close', () => openSseResponses.delete(res));
+    }
+  });
+  await new Promise((resolve) => sseGuardSrv.listen(0, '127.0.0.1', resolve));
+  const sseGuardUrl = `https://127.0.0.1:${sseGuardSrv.address().port}`;
+  t.after(() => {
+    sseGuardSrv.closeAllConnections?.();
+    return new Promise((resolve) => sseGuardSrv.close(() => resolve()));
+  });
+
+  const sseGuardClient = mods.clientMod.createControlClient({
+    identity: client2,
+    centerNodeId: center2.nodeId,
+    expectedPubKeyFp: center2.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: sseGuardUrl,
+      expectedPubKeyFp: center2.pubKeyFp,
+      registryUrl: '',
+    },
+    hostAdapter: makeCustomHostAdapter('custom.sse-guard'),
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 2000,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => sseGuardClient.stop());
+  await sseGuardClient.start();
+  await waitForCondition(() => typeof releaseSlowSseError === 'function');
+  sseGuardClient.stop();
+  sseMode = 'ok';
+  await sseGuardClient.start();
+  await waitForCondition(() => sseGuardClient.getState().connectionState === 'online');
+  releaseSlowSseError();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    sseGuardClient.getState().connectionState,
+    'online',
+    'late non-200 readStreamErrorBody completion from stopped connection must not disrupt new stream'
+  );
+});
+
+test('regression: mcp-server resolveThinClientState concurrent A->A->B config switch does not roll back B', async (t) => {
+  const mods = await loadClusterModules();
+  const envB = await seedPairedServer(t, mods, { clusterId: 'cluster-switch-b', epoch: 2 });
+
+  const centerA = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-hold-a-'));
+  const certA = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: centerA.privKeyPem,
+    pubKeyPem: centerA.pubKeyPem,
+    nodeId: centerA.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+  let releaseHealthA = null;
+  const holdSrvA = https.createServer({ key: centerA.privKeyPem, cert: certA.certPem }, (req, res) => {
+    if (req.url === '/v1/health') {
+      releaseHealthA = () => {
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'SWITCHED_AWAY' }));
+      };
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => holdSrvA.listen(0, '127.0.0.1', resolve));
+  const holdUrlA = `https://127.0.0.1:${holdSrvA.address().port}`;
+  t.after(() => {
+    releaseHealthA?.();
+    holdSrvA.closeAllConnections?.();
+    return new Promise((resolve) => holdSrvA.close(() => resolve()));
+  });
+
+  const dataDir = makeTmpDir(t, 'gtd-mcp-switch-');
+  const idDir = path.join(dataDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), envB.client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), envB.client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const cfgPath = path.join(dataDir, 'config.json');
+  const writeCfg = (cc) => {
+    fs.writeFileSync(
+      cfgPath,
+      `${JSON.stringify({ version: 3, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: cc }, null, 2)}\n`,
+      'utf8'
+    );
+  };
+  writeCfg({
+    discoveryMode: 'manual',
+    manualUrl: holdUrlA,
+    expectedPubKeyFp: centerA.pubKeyFp,
+    registryUrl: '',
+  });
+
+  const mcp = startMcpStdioClient(t, { dataDir });
+  await mcp.init();
+
+  // Req 1 enters config A and blocks on holdSrvA /v1/health.
+  const p1 = mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }).then(parseToolPayload);
+  await waitForCondition(() => typeof releaseHealthA === 'function');
+
+  // Req 2 also sees config A and awaits activeThinClientStartPromise (startPromiseA).
+  const p2 = mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }).then(parseToolPayload);
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Req 3 switches config to B while Req 2 is still awaiting startPromiseA.
+  writeCfg({
+    discoveryMode: 'manual',
+    manualUrl: envB.srv.url,
+    expectedPubKeyFp: envB.center.pubKeyFp,
+    registryUrl: '',
+  });
+  const r3 = parseToolPayload(await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }));
+  assert.equal(r3.body?.connectionState, 'online');
+  assert.equal(r3.body?.centerNodeId, envB.center.nodeId);
+
+  // Release A so Req 1 and Req 2 wake up: neither may detach B or roll back to A.
+  releaseHealthA();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  for (const res of [r1, r2]) {
+    assert.equal(res.body?.connectionState, 'online');
+    assert.equal(res.body?.centerNodeId, envB.center.nodeId);
+  }
+
+  const r4 = parseToolPayload(await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }));
+  assert.equal(r4.body?.connectionState, 'online');
+  assert.equal(r4.body?.centerNodeId, envB.center.nodeId);
 });

@@ -79,6 +79,15 @@ function detachActiveThinClient() {
   return Promise.resolve();
 }
 
+async function waitForLatestThinClientState() {
+  for (let i = 0; i < 4 && activeThinClientStartPromise; i += 1) {
+    const pending = activeThinClientStartPromise;
+    await pending.catch(() => null);
+    if (pending === activeThinClientStartPromise) break;
+  }
+  return activeThinClient ? activeThinClient.getState() : null;
+}
+
 async function resolveThinClientState(cfg) {
   if (!isThinClientConfig(cfg)) {
     await detachActiveThinClient();
@@ -90,7 +99,10 @@ async function resolveThinClientState(cfg) {
     if (activeThinClientStartPromise) {
       await activeThinClientStartPromise;
     }
-    if (activeThinClient && activeThinClientConfigKey === nextKey) {
+    if (activeThinClientConfigKey !== nextKey) {
+      return await waitForLatestThinClientState();
+    }
+    if (activeThinClient) {
       return activeThinClient.getState();
     }
   }
@@ -194,6 +206,9 @@ async function resolveThinClientState(cfg) {
     const res = await startPromise;
     if (myGen === thinClientGeneration && activeThinClient) {
       return activeThinClient.getState();
+    }
+    if (myGen !== thinClientGeneration) {
+      return await waitForLatestThinClientState();
     }
     return res;
   } catch (err) {
