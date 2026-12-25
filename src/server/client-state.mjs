@@ -12,8 +12,7 @@ export function isThinClientConfig(cfg) {
   if (!cc || typeof cc !== 'object') return false;
   return Boolean(
     String(cc.manualUrl || '').trim() ||
-      String(cc.expectedPubKeyFp || '').trim() ||
-      String(cc.registryUrl || '').trim()
+      String(cc.expectedPubKeyFp || '').trim()
   );
 }
 

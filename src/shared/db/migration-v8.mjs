@@ -545,10 +545,6 @@ function runFreshInitializationTx(conn, options, runMigrationsFn) {
   }
 }
 
-export function ensureV8NoPendingErrors(conn) {
-  return Boolean(conn);
-}
-
 /**
  * Pure read-only preflight check for pending Schema v8 migrations.
  * Validates config/crash state, repo/subscription/blocker scopes, and kv_store

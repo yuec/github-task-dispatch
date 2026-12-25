@@ -7,6 +7,59 @@ const BACKOFF_STEPS_MS = [1000, 2000, 5000, 15_000];
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_TIMEOUT_MS = 20_000;
+const MAX_EPOCH_PROBE_ATTEMPTS = 16;
+
+function failWithCode(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function parseNonNegativeSeq(raw) {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+}
+
+async function readStreamErrorBody(handle, maxBytes = 16_384, timeoutMs = 1000) {
+  const stream = handle?.stream;
+  if (!stream || stream.destroyed) { handle?.destroy?.(); return null; }
+  return await new Promise((resolve) => {
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (parsed) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('close', onEnd);
+      stream.off('error', onError);
+      handle.destroy();
+      resolve(parsed);
+    };
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes <= maxBytes) chunks.push(buf);
+      else finish(null);
+    };
+    const onEnd = () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return finish(null);
+      try { finish(JSON.parse(raw)); } catch { finish(null); }
+    };
+    const onError = () => finish(null);
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref?.();
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('close', onEnd);
+    stream.on('error', onError);
+  });
+}
 
 function formatEndpointHost(address) {
   const clean = String(address || '').trim();
@@ -99,23 +152,20 @@ export function createControlClient({
   const cleanCenterNodeId = String(centerNodeId || '').trim();
   const cleanExpectedFp = normalizeFp(expectedPubKeyFp || controlClient?.expectedPubKeyFp || '');
   const cleanScopeKey = String(scopeKey || '').trim();
-  const effectiveHeartbeatMs =
-    Number.isFinite(Number(heartbeatIntervalMs)) && Number(heartbeatIntervalMs) > 0
-      ? Number(heartbeatIntervalMs)
-      : DEFAULT_HEARTBEAT_INTERVAL_MS;
-  const effectiveRequestTimeoutMs =
-    Number.isFinite(Number(requestTimeoutMs)) && Number(requestTimeoutMs) > 0
-      ? Number(requestTimeoutMs)
-      : DEFAULT_REQUEST_TIMEOUT_MS;
-  const effectivePollTimeoutMs =
-    Number.isFinite(Number(pollTimeoutMs)) && Number(pollTimeoutMs) >= 0
-      ? Number(pollTimeoutMs)
-      : DEFAULT_POLL_TIMEOUT_MS;
+  const positiveNum = (val, fallback, allowZero = false) => {
+    const n = Number(val);
+    return Number.isFinite(n) && (allowZero ? n >= 0 : n > 0) ? n : fallback;
+  };
+  const effectiveHeartbeatMs = positiveNum(heartbeatIntervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS);
+  const effectiveRequestTimeoutMs = positiveNum(requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
+  const effectivePollTimeoutMs = positiveNum(pollTimeoutMs, DEFAULT_POLL_TIMEOUT_MS, true);
   const preferredEventMode = String(eventMode || 'sse').trim().toLowerCase() === 'poll' ? 'poll' : 'sse';
 
   let running = false;
   let stopped = false;
+  let connecting = false;
   let lifecycleEpoch = 0;
+  let connEpoch = 0;
   let activeEpoch = 0;
   let lastSeq = 0;
   let reconnectAttempt = 0;
@@ -123,6 +173,10 @@ export function createControlClient({
   let heartbeatTimer = null;
   let activeStreamCtrl = null;
   let activeStreamHandle = null;
+
+  const isLifecycleAlive = (myEpoch) => running && !stopped && myEpoch === lifecycleEpoch;
+  const isConnAlive = (myEpoch, myConnEpoch) =>
+    running && !stopped && myEpoch === lifecycleEpoch && myConnEpoch === connEpoch;
 
   const state = {
     controlMode: 'thin-client',
@@ -139,39 +193,18 @@ export function createControlClient({
     networkDiagnostics: [],
   };
 
-  function clearReconnectTimer() {
-    if (reconnectTimer !== null) {
-      clearScheduleFn(reconnectTimer);
-      reconnectTimer = null;
-    }
-  }
-
-  function clearHeartbeatTimer() {
-    if (heartbeatTimer !== null) {
-      clearScheduleFn(heartbeatTimer);
-      heartbeatTimer = null;
-    }
-  }
+  const clearReconnectTimer = () => { if (reconnectTimer !== null) { clearScheduleFn(reconnectTimer); reconnectTimer = null; } };
+  const clearHeartbeatTimer = () => { if (heartbeatTimer !== null) { clearScheduleFn(heartbeatTimer); heartbeatTimer = null; } };
 
   function abortActiveStream() {
     if (activeStreamCtrl) {
-      try {
-        activeStreamCtrl.abort(new Error('Stream closed'));
-      } catch (err) {
-        if (err?.name !== 'AbortError') {
-          state.offlineReason = state.offlineReason || String(err?.message || err);
-        }
-      }
+      try { activeStreamCtrl.abort(new Error('Stream closed')); }
+      catch (err) { if (err?.name !== 'AbortError') state.offlineReason = state.offlineReason || String(err?.message || err); }
       activeStreamCtrl = null;
     }
     if (activeStreamHandle) {
-      try {
-        activeStreamHandle.destroy();
-      } catch (err) {
-        if (err?.code !== 'ERR_STREAM_DESTROYED') {
-          state.offlineReason = state.offlineReason || String(err?.message || err);
-        }
-      }
+      try { activeStreamHandle.destroy(); }
+      catch (err) { if (err?.code !== 'ERR_STREAM_DESTROYED') state.offlineReason = state.offlineReason || String(err?.message || err); }
       activeStreamHandle = null;
     }
   }
@@ -193,73 +226,37 @@ export function createControlClient({
   function getResolvedTarget() {
     const rawManual = String(controlClient?.manualUrl || '').trim();
     if (rawManual) {
-      try {
-        return {
-          source: 'manual',
-          url: normalizeHttpsEndpointUrl(rawManual, 'controlClient.manualUrl'),
-          passive: false,
-        };
-      } catch {
-        return { source: 'none', url: '', passive: false };
-      }
+      try { return { source: 'manual', url: normalizeHttpsEndpointUrl(rawManual, 'controlClient.manualUrl'), passive: false }; }
+      catch { return { source: 'none', url: '', passive: false }; }
     }
 
     const mode = String(controlClient?.discoveryMode || 'lan').trim().toLowerCase();
     if (mode !== 'disabled' && discovery) {
-      const rawCandidates =
-        typeof discovery.getCandidates === 'function'
-          ? discovery.getCandidates()
-          : typeof discovery.getPeers === 'function'
-            ? discovery.getPeers()
-            : [];
+      const rawCandidates = typeof discovery.getCandidates === 'function'
+        ? discovery.getCandidates()
+        : typeof discovery.getPeers === 'function' ? discovery.getPeers() : [];
       const matching = (Array.isArray(rawCandidates) ? rawCandidates : [])
         .filter((c) => {
           if (!c || typeof c !== 'object') return false;
-          const cNode = String(c.centerNodeId || '').trim();
-          const cFp = normalizeFp(c.pubKeyFp);
           const cPort = Number(c.httpsPort);
-          const cAddr = formatEndpointHost(c.address);
           return (
-            Boolean(cleanCenterNodeId) &&
-            cNode === cleanCenterNodeId &&
-            Boolean(cleanExpectedFp) &&
-            cFp === cleanExpectedFp &&
-            Number.isInteger(cPort) &&
-            cPort >= 1 &&
-            cPort <= 65535 &&
-            Boolean(cAddr)
+            Boolean(cleanCenterNodeId) && String(c.centerNodeId || '').trim() === cleanCenterNodeId &&
+            Boolean(cleanExpectedFp) && normalizeFp(c.pubKeyFp) === cleanExpectedFp &&
+            Number.isInteger(cPort) && cPort >= 1 && cPort <= 65535 && Boolean(formatEndpointHost(c.address))
           );
         })
-        .sort(
-          (a, b) =>
-            Number(b.controlEpoch || 0) - Number(a.controlEpoch || 0) ||
-            Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0)
-        );
+        .sort((a, b) => Number(b.controlEpoch || 0) - Number(a.controlEpoch || 0) || Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0));
       if (matching.length > 0) {
         const best = matching[0];
-        const hostPart = formatEndpointHost(best.address);
-        return {
-          source: 'lan',
-          url: `https://${hostPart}:${Number(best.httpsPort)}`,
-          passive: false,
-          candidate: { ...best },
-        };
+        return { source: 'lan', url: `https://${formatEndpointHost(best.address)}:${Number(best.httpsPort)}`, passive: false, candidate: { ...best } };
       }
     }
 
     const rawRegistry = String(controlClient?.registryUrl || '').trim();
     if (rawRegistry) {
-      try {
-        return {
-          source: 'registry',
-          url: normalizeHttpsEndpointUrl(rawRegistry, 'controlClient.registryUrl'),
-          passive: true,
-        };
-      } catch {
-        return { source: 'none', url: '', passive: false };
-      }
+      try { return { source: 'registry', url: normalizeHttpsEndpointUrl(rawRegistry, 'controlClient.registryUrl'), passive: true }; }
+      catch { return { source: 'none', url: '', passive: false }; }
     }
-
     return { source: 'none', url: '', passive: false };
   }
 
@@ -273,22 +270,27 @@ export function createControlClient({
   }
 
   function scheduleReconnect(myEpoch) {
-    if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+    if (!isLifecycleAlive(myEpoch)) return;
     clearReconnectTimer();
     const delayMs = computeJitteredBackoffMs(reconnectAttempt, randomFn);
     reconnectAttempt += 1;
     const handle = scheduleFn(() => {
       reconnectTimer = null;
-      if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+      if (!isLifecycleAlive(myEpoch)) return;
       void connectAndRun(myEpoch);
     }, delayMs);
     handle?.unref?.();
     reconnectTimer = handle;
   }
 
-  function enterOffline(reason, myEpoch, { scheduleRetry = true } = {}) {
+  function enterOffline(reason, myEpoch, myConnEpoch = undefined, { scheduleRetry = true } = {}) {
+    if (!isLifecycleAlive(myEpoch)) return;
+    if (myConnEpoch !== undefined && myConnEpoch !== connEpoch) return;
+    connEpoch += 1;
+    connecting = false;
     clearHeartbeatTimer();
     abortActiveStream();
+    activeEpoch = state.controlEpoch > 0 ? state.controlEpoch : 0;
     state.connectionState = 'control_offline';
     state.readonlySnapshot = true;
     state.offlineReason = String(reason || 'CONTROL_UNREACHABLE');
@@ -299,9 +301,7 @@ export function createControlClient({
 
   function buildSignedHeaders({ method, path: reqPath, rawBody }) {
     if (!identity?.nodeId || !identity?.privKeyPem) {
-      const err = new Error('Missing Thin Client Ed25519 identity');
-      err.code = 'NODE_NOT_PAIRED';
-      throw err;
+      throw failWithCode('NODE_NOT_PAIRED', 'Missing Thin Client Ed25519 identity');
     }
     const envelopeEpoch = activeEpoch > 0 ? activeEpoch : state.controlEpoch > 0 ? state.controlEpoch : 1;
     return signEnvelope({
@@ -364,20 +364,14 @@ export function createControlClient({
   function applyStatePayload(body, { markOnline = true } = {}) {
     const srvCenter = String(body?.centerNodeId || '').trim();
     if (!srvCenter || srvCenter !== cleanCenterNodeId) {
-      const err = new Error(`CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter || 'empty'}`);
-      err.code = 'CENTER_NODE_MISMATCH';
-      throw err;
+      throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter || 'empty'}`);
     }
     const srvEpoch = Number(body?.controlEpoch);
     if (!Number.isInteger(srvEpoch) || srvEpoch < 1) {
-      const err = new Error('INVALID_CONTROL_EPOCH');
-      err.code = 'INVALID_CONTROL_EPOCH';
-      throw err;
+      throw failWithCode('INVALID_CONTROL_EPOCH', 'INVALID_CONTROL_EPOCH');
     }
     if (state.controlEpoch > 0 && srvEpoch < state.controlEpoch) {
-      const err = new Error(`CONTROL_EPOCH_ROLLBACK: received ${srvEpoch} < ${state.controlEpoch}`);
-      err.code = 'CONTROL_EPOCH_ROLLBACK';
-      throw err;
+      throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: received ${srvEpoch} < ${state.controlEpoch}`);
     }
     activeEpoch = srvEpoch;
     state.controlEpoch = srvEpoch;
@@ -402,48 +396,41 @@ export function createControlClient({
       timeoutMs: effectiveRequestTimeoutMs,
     });
     if (healthRes.status !== 200 || !healthRes.body?.ok) {
-      const err = new Error(healthRes.body?.error || `Health check failed (${healthRes.status})`);
-      err.code = healthRes.body?.code || 'HEALTH_CHECK_FAILED';
-      throw err;
+      throw failWithCode(healthRes.body?.code || 'HEALTH_CHECK_FAILED', healthRes.body?.error || `Health check failed (${healthRes.status})`);
     }
     const srvCenter = String(healthRes.body.centerNodeId || '').trim();
     if (srvCenter && srvCenter !== cleanCenterNodeId) {
-      const err = new Error(`CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter}`);
-      err.code = 'CENTER_NODE_MISMATCH';
-      throw err;
+      throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter}`);
     }
     const srvEpoch = Number(healthRes.body.controlEpoch || 0);
-    if (Number.isInteger(srvEpoch) && srvEpoch > 0) {
-      if (state.controlEpoch > 0 && srvEpoch < state.controlEpoch) {
-        const err = new Error(`CONTROL_EPOCH_ROLLBACK: received ${srvEpoch} < ${state.controlEpoch}`);
-        err.code = 'CONTROL_EPOCH_ROLLBACK';
-        throw err;
+    const candEpoch = Number(target?.candidate?.controlEpoch || 0);
+    const hintedEpoch = Number.isInteger(srvEpoch) && srvEpoch > 0
+      ? srvEpoch
+      : Number.isInteger(candEpoch) && candEpoch > 0
+        ? candEpoch
+        : 0;
+    if (hintedEpoch > 0) {
+      if (state.controlEpoch > 0 && hintedEpoch < state.controlEpoch) {
+        throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: received ${hintedEpoch} < ${state.controlEpoch}`);
       }
-      activeEpoch = srvEpoch;
-    } else if (Number.isInteger(Number(target?.candidate?.controlEpoch)) && Number(target.candidate.controlEpoch) > 0) {
-      const candEpoch = Number(target.candidate.controlEpoch);
-      if (state.controlEpoch > 0 && candEpoch < state.controlEpoch) {
-        const err = new Error(`CONTROL_EPOCH_ROLLBACK: candidate ${candEpoch} < ${state.controlEpoch}`);
-        err.code = 'CONTROL_EPOCH_ROLLBACK';
-        throw err;
-      }
-      activeEpoch = candEpoch;
+      activeEpoch = hintedEpoch;
     } else if (activeEpoch <= 0) {
       activeEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
     }
     return healthRes.body;
   }
 
-  async function pullStateWithEpochSync(targetUrl, { markOnline = true } = {}) {
-    const statePath = cleanScopeKey
-      ? `/v1/state?scopeKey=${encodeURIComponent(cleanScopeKey)}`
-      : '/v1/state';
+  const getStatePath = () => (cleanScopeKey ? `/v1/state?scopeKey=${encodeURIComponent(cleanScopeKey)}` : '/v1/state');
+
+  async function pullStateWithEpochSync(targetUrl, { markOnline = true, myEpoch, myConnEpoch } = {}) {
+    const statePath = getStatePath();
     const minEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
-    const maxAttempts = state.controlEpoch > 0 ? 4 : 32;
     if (activeEpoch < minEpoch) activeEpoch = minEpoch;
 
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    for (let attempt = 0; attempt < MAX_EPOCH_PROBE_ATTEMPTS; attempt += 1) {
+      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
       const res = await sendSignedJson(targetUrl, 'GET', statePath);
+      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
       if (res.status === 200 && res.body?.ok) {
         applyStatePayload(res.body, { markOnline });
         return;
@@ -452,55 +439,46 @@ export function createControlClient({
         activeEpoch += 1;
         continue;
       }
-      const err = new Error(res.body?.error || `State sync failed (${res.status})`);
-      err.code = res.body?.code || 'STATE_SYNC_FAILED';
-      throw err;
+      throw failWithCode(res.body?.code || 'STATE_SYNC_FAILED', res.body?.error || `State sync failed (${res.status})`);
     }
-    const err = new Error(
+    throw failWithCode(
+      'STALE_CONTROL_EPOCH',
       state.controlEpoch > 0
-        ? `CONTROL_EPOCH_ROLLBACK_OR_STALE: server rejected epoch >= ${state.controlEpoch}`
-        : 'STALE_CONTROL_EPOCH: failed to synchronize controlEpoch'
+        ? `STALE_CONTROL_EPOCH: server rejected epoch in [${minEpoch}, ${minEpoch + MAX_EPOCH_PROBE_ATTEMPTS - 1}]`
+        : `STALE_CONTROL_EPOCH: controlEpoch exceeds bounded probe window (${MAX_EPOCH_PROBE_ATTEMPTS})`
     );
-    err.code = 'STALE_CONTROL_EPOCH';
-    throw err;
   }
 
   async function sendHeartbeat(targetUrl) {
-    const payload = buildHeartbeatPayload();
-    const res = await sendSignedJson(targetUrl, 'POST', '/v1/clients/heartbeat', payload);
+    const res = await sendSignedJson(targetUrl, 'POST', '/v1/clients/heartbeat', buildHeartbeatPayload());
     if (res.status !== 200 || !res.body?.ok) {
-      const err = new Error(res.body?.error || `Heartbeat failed (${res.status})`);
-      err.code = res.body?.code || 'HEARTBEAT_FAILED';
-      throw err;
+      throw failWithCode(res.body?.code || 'HEARTBEAT_FAILED', res.body?.error || `Heartbeat failed (${res.status})`);
     }
     return res.body.runtime;
   }
 
   async function pullState(targetUrl) {
-    const statePath = cleanScopeKey
-      ? `/v1/state?scopeKey=${encodeURIComponent(cleanScopeKey)}`
-      : '/v1/state';
-    const res = await sendSignedJson(targetUrl, 'GET', statePath);
+    const res = await sendSignedJson(targetUrl, 'GET', getStatePath());
     if (res.status !== 200 || !res.body?.ok) {
-      const err = new Error(res.body?.error || `State sync failed (${res.status})`);
-      err.code = res.body?.code || 'STATE_SYNC_FAILED';
-      throw err;
+      throw failWithCode(res.body?.code || 'STATE_SYNC_FAILED', res.body?.error || `State sync failed (${res.status})`);
     }
     applyStatePayload(res.body);
   }
 
-  function startHeartbeatLoop(targetUrl, myEpoch) {
+  function startHeartbeatLoop(targetUrl, myEpoch, myConnEpoch) {
     clearHeartbeatTimer();
     const scheduleNext = () => {
-      if (!running || stopped || myEpoch !== lifecycleEpoch || state.connectionState !== 'online') return;
+      if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
       const handle = scheduleFn(async () => {
         heartbeatTimer = null;
-        if (!running || stopped || myEpoch !== lifecycleEpoch || state.connectionState !== 'online') return;
+        if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
         try {
           await sendHeartbeat(targetUrl);
+          if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
           scheduleNext();
         } catch (err) {
-          enterOffline(err?.code || err?.message || 'HEARTBEAT_FAILED', myEpoch);
+          if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
+          enterOffline(err?.code || err?.message || 'HEARTBEAT_FAILED', myEpoch, myConnEpoch);
         }
       }, effectiveHeartbeatMs);
       handle?.unref?.();
@@ -519,24 +497,22 @@ export function createControlClient({
     return `/v1/events?${params.toString()}`;
   }
 
-  async function handleEventItem(targetUrl, evtType, evtData) {
+  async function handleEventItem(targetUrl, evtType, evtData, myEpoch, myConnEpoch) {
+    if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
     const incomingEpoch = Number(evtData?.controlEpoch);
     if (Number.isInteger(incomingEpoch) && incomingEpoch > 0 && incomingEpoch < state.controlEpoch) {
-      const err = new Error(`CONTROL_EPOCH_ROLLBACK: event epoch ${incomingEpoch} < ${state.controlEpoch}`);
-      err.code = 'CONTROL_EPOCH_ROLLBACK';
-      throw err;
+      throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: event epoch ${incomingEpoch} < ${state.controlEpoch}`);
     }
-    const seqNum = Number(evtData?.seq);
-    if (Number.isInteger(seqNum) && seqNum > lastSeq) {
-      lastSeq = seqNum;
-    }
+    const seqNum = parseNonNegativeSeq(evtData?.seq);
+    if (seqNum !== null && seqNum > lastSeq) lastSeq = seqNum;
     if (evtType === 'resync' || evtType === 'host_runtime_updated' || evtType === 'host_runtime' || evtType === 'binding_updated' || evtType === 'scope_updated') {
       await verifyHealthAndEpoch(targetUrl);
+      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
     }
   }
 
-  async function runSseOnce(targetUrl, myEpoch) {
+  async function runSseOnce(targetUrl, myEpoch, myConnEpoch) {
     const reqPath = buildEventsPath('sse');
     const envelope = buildSignedHeaders({ method: 'GET', path: reqPath, rawBody: Buffer.alloc(0) });
     const streamAc = new AbortController();
@@ -551,13 +527,20 @@ export function createControlClient({
       timeoutMs: effectiveRequestTimeoutMs,
       signal: streamAc.signal,
     });
+    if (!isConnAlive(myEpoch, myConnEpoch)) {
+      handle.destroy();
+      return;
+    }
     activeStreamHandle = handle;
 
     if (handle.status !== 200) {
-      handle.destroy();
-      const err = new Error(`SSE stream rejected with status ${handle.status}`);
-      err.code = handle.status === 403 || handle.status === 409 ? 'STALE_CONTROL_EPOCH' : 'SSE_REJECTED';
-      throw err;
+      const errBody = await readStreamErrorBody(handle);
+      activeStreamCtrl = null;
+      activeStreamHandle = null;
+      const parsedCode = typeof errBody?.code === 'string' ? errBody.code.trim() : '';
+      const parsedMsg = typeof errBody?.error === 'string' ? errBody.error.trim() : '';
+      const fallbackCode = handle.status === 409 ? 'STALE_CONTROL_EPOCH' : handle.status === 403 ? 'FORBIDDEN' : 'SSE_REJECTED';
+      throw failWithCode(parsedCode || fallbackCode, parsedMsg || `SSE stream rejected with status ${handle.status}`);
     }
 
     let buffer = '';
@@ -575,26 +558,23 @@ export function createControlClient({
       let processing = Promise.resolve();
       const enqueue = (block) => {
         processing = processing.then(async () => {
+          if (!isConnAlive(myEpoch, myConnEpoch)) return;
           const parsed = parseSseBlock(block);
           if (!parsed) return;
-          if (parsed.id && Number.isInteger(Number(parsed.id))) {
-            lastSeq = Math.max(lastSeq, Number(parsed.id));
-          }
+          const parsedIdSeq = parseNonNegativeSeq(parsed.id);
+          if (parsedIdSeq !== null) lastSeq = Math.max(lastSeq, parsedIdSeq);
           if (parsed.event === 'resync') {
             const incomingEpoch = Number(parsed.data?.controlEpoch);
             if (Number.isInteger(incomingEpoch) && incomingEpoch > 0 && incomingEpoch < state.controlEpoch) {
-              const err = new Error(`CONTROL_EPOCH_ROLLBACK: resync epoch ${incomingEpoch} < ${state.controlEpoch}`);
-              err.code = 'CONTROL_EPOCH_ROLLBACK';
-              throw err;
+              throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: resync epoch ${incomingEpoch} < ${state.controlEpoch}`);
             }
-            if (Number.isInteger(Number(parsed.data?.latestSeq))) {
-              lastSeq = Number(parsed.data.latestSeq);
-            }
+            const nextLatestSeq = parseNonNegativeSeq(parsed.data?.latestSeq);
+            if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
             needsResync = true;
             handle.destroy();
             return;
           }
-          await handleEventItem(targetUrl, parsed.event, parsed.data);
+          await handleEventItem(targetUrl, parsed.event, parsed.data, myEpoch, myConnEpoch);
         });
         processing.catch((err) => {
           handle.destroy();
@@ -612,19 +592,8 @@ export function createControlClient({
           if (block.trim()) enqueue(block);
         }
       };
-
-      const onEnd = () => {
-        processing.then(() => done(resolve)).catch((err) => done(reject, err));
-      };
-
-      const onError = (err) => {
-        if (needsResync) {
-          processing.then(() => done(resolve)).catch((pErr) => done(reject, pErr));
-          return;
-        }
-        done(reject, err);
-      };
-
+      const onEnd = () => processing.then(() => done(resolve)).catch((err) => done(reject, err));
+      const onError = (err) => (needsResync ? onEnd() : done(reject, err));
       const cleanup = () => {
         handle.stream.off('data', onData);
         handle.stream.off('end', onEnd);
@@ -641,18 +610,17 @@ export function createControlClient({
     activeStreamCtrl = null;
     activeStreamHandle = null;
 
-    if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+    if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (needsResync) {
       await verifyHealthAndEpoch(targetUrl);
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
       return;
     }
-    const err = new Error('Control SSE stream disconnected');
-    err.code = 'SSE_DISCONNECTED';
-    throw err;
+    throw failWithCode('SSE_DISCONNECTED', 'Control SSE stream disconnected');
   }
 
-  async function runPollOnce(targetUrl, myEpoch) {
+  async function runPollOnce(targetUrl, myEpoch, myConnEpoch) {
     const reqPath = buildEventsPath('poll');
     const envelope = buildSignedHeaders({ method: 'GET', path: reqPath, rawBody: Buffer.alloc(0) });
     const res = await pinnedHttpsRequest({
@@ -663,90 +631,95 @@ export function createControlClient({
       envelope,
       timeoutMs: Math.max(effectiveRequestTimeoutMs, effectivePollTimeoutMs + 5000),
     });
-    if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+    if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || `POLL_HTTP_${res.status}`;
       if (code === 'STALE_CONTROL_EPOCH') {
-        activeEpoch = (state.controlEpoch > 0 ? state.controlEpoch : activeEpoch) + 1;
-        await pullStateWithEpochSync(targetUrl);
+        activeEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
+        await pullStateWithEpochSync(targetUrl, { markOnline: true, myEpoch, myConnEpoch });
         return;
       }
-      const err = new Error(res.body?.error || `Poll failed (${res.status})`);
-      err.code = code;
-      throw err;
+      throw failWithCode(code, res.body?.error || `Poll failed (${res.status})`);
     }
     if (res.body.resync) {
       await verifyHealthAndEpoch(targetUrl);
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
-      if (Number.isInteger(Number(res.body.latestSeq))) {
-        lastSeq = Number(res.body.latestSeq);
-      }
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
+      if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
       return;
     }
-    if (Number.isInteger(Number(res.body.latestSeq)) && Number(res.body.latestSeq) > lastSeq) {
-      lastSeq = Number(res.body.latestSeq);
-    }
-    const evts = Array.isArray(res.body.events) ? res.body.events : [];
-    for (const evt of evts) {
-      await handleEventItem(targetUrl, evt?.type || 'message', evt?.data || evt);
+    const nextLatestSeq = parseNonNegativeSeq(res.body.latestSeq);
+    if (nextLatestSeq !== null && nextLatestSeq > lastSeq) lastSeq = nextLatestSeq;
+    for (const evt of Array.isArray(res.body.events) ? res.body.events : []) {
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      await handleEventItem(targetUrl, evt?.type || 'message', evt?.data || evt, myEpoch, myConnEpoch);
     }
   }
 
-  async function runEventLoop(targetUrl, myEpoch) {
+  async function runEventLoop(targetUrl, myEpoch, myConnEpoch) {
     let mode = preferredEventMode;
-    while (running && !stopped && myEpoch === lifecycleEpoch && state.connectionState === 'online') {
+    while (isConnAlive(myEpoch, myConnEpoch) && state.connectionState === 'online') {
       try {
         if (mode === 'sse') {
-          await runSseOnce(targetUrl, myEpoch);
+          await runSseOnce(targetUrl, myEpoch, myConnEpoch);
         } else {
-          await runPollOnce(targetUrl, myEpoch);
+          await runPollOnce(targetUrl, myEpoch, myConnEpoch);
         }
       } catch (err) {
-        if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+        if (!isConnAlive(myEpoch, myConnEpoch)) return;
         const code = err?.code || '';
-        if (mode === 'sse' && code === 'SSE_REJECTED') {
+        if (mode === 'sse' && (code === 'SSE_REJECTED' || code === 'INVALID_MODE')) {
           mode = 'poll';
           continue;
         }
-        enterOffline(code || err?.message || 'CONTROL_UNREACHABLE', myEpoch);
+        enterOffline(code || err?.message || 'CONTROL_UNREACHABLE', myEpoch, myConnEpoch);
         return;
       }
     }
   }
 
   async function connectAndRun(myEpoch) {
-    if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+    if (!isLifecycleAlive(myEpoch)) return;
+    const myConnEpoch = ++connEpoch;
+    connecting = true;
     const target = getResolvedTarget();
     if (!target.url || target.passive) {
-      enterOffline(target.passive ? 'REGISTRY_PASSIVE_ONLY' : 'NO_CONTROL_TARGET', myEpoch);
+      enterOffline(target.passive ? 'REGISTRY_PASSIVE_ONLY' : 'NO_CONTROL_TARGET', myEpoch, myConnEpoch);
       return;
     }
     if (!cleanExpectedFp || !cleanCenterNodeId) {
-      enterOffline('MISSING_TRUST_PIN', myEpoch);
+      enterOffline('MISSING_TRUST_PIN', myEpoch, myConnEpoch);
       return;
     }
 
     try {
       await verifyHealthAndEpoch(target.url, target);
-      await pullStateWithEpochSync(target.url, { markOnline: false });
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      await pullStateWithEpochSync(target.url, { markOnline: false, myEpoch, myConnEpoch });
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await sendHeartbeat(target.url);
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(target.url);
-      if (!running || stopped || myEpoch !== lifecycleEpoch) return;
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      connecting = false;
       reconnectAttempt = 0;
-      startHeartbeatLoop(target.url, myEpoch);
-      void runEventLoop(target.url, myEpoch);
+      startHeartbeatLoop(target.url, myEpoch, myConnEpoch);
+      void runEventLoop(target.url, myEpoch, myConnEpoch);
     } catch (err) {
-      if (!running || stopped || myEpoch !== lifecycleEpoch) return;
-      if (err?.code === 'STALE_CONTROL_EPOCH') {
-        try {
-          await verifyHealthAndEpoch(target.url);
-        } catch (healthErr) {
-          enterOffline(healthErr?.code || healthErr?.message || 'STALE_CONTROL_EPOCH', myEpoch);
-          return;
-        }
-      }
-      enterOffline(err?.code || err?.message || 'CONTROL_UNREACHABLE', myEpoch);
+      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      enterOffline(err?.code || err?.message || 'CONTROL_UNREACHABLE', myEpoch, myConnEpoch);
     }
+  }
+
+  function nudgeDiscovery() {
+    if (!running || stopped || connecting) return;
+    if (state.connectionState !== 'control_offline' || state.offlineReason !== 'NO_CONTROL_TARGET') return;
+    const target = getResolvedTarget();
+    if (!target.url || target.passive) return;
+    clearReconnectTimer();
+    void connectAndRun(lifecycleEpoch);
   }
 
   async function start() {
@@ -762,7 +735,9 @@ export function createControlClient({
   function stop() {
     stopped = true;
     running = false;
+    connecting = false;
     lifecycleEpoch += 1;
+    connEpoch += 1;
     clearReconnectTimer();
     clearHeartbeatTimer();
     abortActiveStream();
@@ -773,5 +748,6 @@ export function createControlClient({
     stop,
     getState,
     getResolvedTarget,
+    nudgeDiscovery,
   };
 }

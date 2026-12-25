@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -29,6 +31,8 @@ const CLIENT_STATE_URL = urlFor('src/server/client-state.mjs');
 const CLUSTER_IDENTITY_URL = urlFor('src/shared/cluster/identity.mjs');
 const CLUSTER_PAIRING_URL = urlFor('src/shared/cluster/pairing.mjs');
 const CLUSTER_ENVELOPE_URL = urlFor('src/shared/cluster/envelope.mjs');
+const CLUSTER_LAN_URL = urlFor('src/shared/cluster/lan-discovery.mjs');
+const CLUSTER_STATE_URL = urlFor('src/shared/db/cluster-state.mjs');
 const CONTROL_SERVER_URL = urlFor('src/control/server.mjs');
 const CONTROL_TLS_PIN_URL = urlFor('src/control/tls-pin.mjs');
 
@@ -899,6 +903,15 @@ test('mcp-server thin-client offline gate: dual-Map default-deny CONTROL_OFFLINE
     );
   }
 
+  // Redundant ui_get_state passed via ui_action must fail closed with CONTROL_OFFLINE rather than throwing Unknown UI action.
+  const uiGetViaAction = parseToolPayload(
+    await client.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: { action: 'ui_get_state', params: {} },
+    })
+  );
+  assert.equal(uiGetViaAction.body?.code || uiGetViaAction.body?.errorCode, 'CONTROL_OFFLINE');
+
   // 5. Prove pre-existing dispatch.db stayed byte-identical with zero -wal/-shm side effects.
   assert.equal(sha256File(dbPath), dbHashBefore, 'offline MCP server must not mutate dispatch.db');
   assert.equal(fs.existsSync(`${dbPath}-wal`), false, 'offline MCP server must not create -wal');
@@ -946,4 +959,431 @@ test('client-state projection returns required Thin Client fields cleanly', asyn
   assert.equal(projected.offlineReason, 'CONTROL_UNREACHABLE');
   assert.equal(projected.hostRuntimes.length, 1);
   assert.equal(projected.networkDiagnostics.length, 1);
+});
+
+test('regression: isThinClientConfig ignores passive registryUrl and passive-only MCP boots in local mode', async (t) => {
+  const clientStateMod = await import(CLIENT_STATE_URL);
+  assert.equal(
+    clientStateMod.isThinClientConfig({
+      controlClient: {
+        discoveryMode: 'lan',
+        manualUrl: '',
+        expectedPubKeyFp: '',
+        registryUrl: 'https://reg.example.com',
+      },
+    }),
+    false,
+    'passive registryUrl metadata alone must NOT lock host into thin-client mode'
+  );
+  assert.equal(
+    clientStateMod.isThinClientConfig({
+      controlClient: {
+        discoveryMode: 'lan',
+        manualUrl: '',
+        expectedPubKeyFp: TEST_FAKE_FP,
+        registryUrl: '',
+      },
+    }),
+    true
+  );
+  assert.equal(
+    clientStateMod.isThinClientConfig({
+      controlServer: { enabled: true },
+      controlClient: {
+        discoveryMode: 'manual',
+        manualUrl: 'https://127.0.0.1:49443',
+        expectedPubKeyFp: TEST_FAKE_FP,
+      },
+    }),
+    false
+  );
+
+  const dataDir = makeTmpDir(t, 'gtd-mcp-passive-reg-');
+  fs.writeFileSync(
+    path.join(dataDir, 'config.json'),
+    `${JSON.stringify(
+      {
+        version: 3,
+        dispatchEnabled: false,
+        repos: [],
+        subscriptions: [],
+        controlClient: {
+          discoveryMode: 'lan',
+          manualUrl: '',
+          expectedPubKeyFp: '',
+          registryUrl: 'https://reg.example.com',
+        },
+      },
+      null,
+      2
+    )}\n`,
+    'utf8'
+  );
+  const client = startMcpStdioClient(t, { dataDir });
+  await client.init();
+  const res = parseToolPayload(
+    await client.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} })
+  );
+  assert.notEqual(res.body?.controlMode, 'thin-client');
+  assert.notEqual(res.body?.offlineReason, 'REGISTRY_PASSIVE_ONLY');
+});
+
+test('regression: mcp-server wires createLanDiscovery and avoids concurrent start NOT_STARTED race', async (t) => {
+  const mods = await loadClusterModules();
+  const lanMod = await import(CLUSTER_LAN_URL);
+  const { center, client, srv } = await seedPairedServer(t, mods, { epoch: 2 });
+
+  // Reserve an ephemeral UDP port for isolated LAN discovery testing.
+  const probeSock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  await new Promise((resolve, reject) => {
+    probeSock.once('error', reject);
+    probeSock.bind(0, '127.0.0.1', () => {
+      probeSock.off('error', reject);
+      resolve();
+    });
+  });
+  const lanPort = probeSock.address().port;
+  await new Promise((resolve) => probeSock.close(() => resolve()));
+
+  const dataDir = makeTmpDir(t, 'gtd-mcp-lan-');
+  // Persist client Ed25519 identity inside dataDir/identity/node.key.
+  const idDir = path.join(dataDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const cfgPath = path.join(dataDir, 'config.json');
+  fs.writeFileSync(
+    cfgPath,
+    `${JSON.stringify(
+      {
+        version: 3,
+        dispatchEnabled: false,
+        repos: [],
+        subscriptions: [],
+        controlClient: {
+          discoveryMode: 'lan',
+          manualUrl: '',
+          expectedPubKeyFp: center.pubKeyFp,
+          registryUrl: '',
+        },
+      },
+      null,
+      2
+    )}\n`,
+    'utf8'
+  );
+
+  // Broadcast LAN beacon periodically on loopback to lanPort.
+  const sender = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  t.after(() => new Promise((resolve) => sender.close(() => resolve())));
+  const beaconBuf = Buffer.from(
+    JSON.stringify(
+      lanMod.buildBeaconPayload({
+        nodeId: center.nodeId,
+        pubKeyFp: center.pubKeyFp,
+        centerNodeId: center.nodeId,
+        controlEpoch: 2,
+        instanceBootId: srv.instanceBootId,
+        httpsPort: srv.port,
+      })
+    ),
+    'utf8'
+  );
+  const beaconTimer = setInterval(() => {
+    sender.send(beaconBuf, lanPort, '127.0.0.1', () => {});
+  }, 40);
+  beaconTimer.unref?.();
+  t.after(() => clearInterval(beaconTimer));
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir,
+    extraEnv: { GITHUB_TASK_DISPATCH_LAN_PORT: String(lanPort) },
+  });
+  await mcp.init();
+
+  // Wait until LAN discovery + Thin Client come online.
+  await waitForCondition(async () => {
+    const r = parseToolPayload(await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }));
+    return r.body?.connectionState === 'online';
+  }, 5000, 50);
+
+  // Trigger a config switch and immediately fire two concurrent open_task_dispatch requests:
+  // neither may ever observe NOT_STARTED from an unawaited start().
+  fs.writeFileSync(
+    cfgPath,
+    `${JSON.stringify(
+      {
+        version: 3,
+        dispatchEnabled: false,
+        repos: [],
+        subscriptions: [],
+        controlClient: {
+          discoveryMode: 'manual',
+          manualUrl: srv.url,
+          expectedPubKeyFp: center.pubKeyFp,
+          registryUrl: '',
+        },
+      },
+      null,
+      2
+    )}\n`,
+    'utf8'
+  );
+  const [cA, cB] = await Promise.all([
+    mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }).then(parseToolPayload),
+    mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }).then(parseToolPayload),
+  ]);
+  for (const res of [cA, cB]) {
+    assert.equal(res.body?.controlMode, 'thin-client');
+    assert.notEqual(res.body?.offlineReason, 'NOT_STARTED');
+    assert.equal(res.body?.connectionState, 'online');
+  }
+});
+
+test('regression: control-client connEpoch heartbeat race, SSE 403 PEER_REVOKED, latestSeq bounds, and epoch drift reset', async (t) => {
+  const mods = await loadClusterModules();
+  const clusterStateMod = await import(CLUSTER_STATE_URL);
+
+  // 1. SSE 403 { code: 'PEER_REVOKED' } preserves real error code instead of STALE_CONTROL_EPOCH.
+  const revokedEnv = await seedPairedServer(t, mods, { epoch: 2 });
+  const revokedClient = mods.clientMod.createControlClient({
+    identity: revokedEnv.client,
+    centerNodeId: revokedEnv.center.nodeId,
+    expectedPubKeyFp: revokedEnv.center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: revokedEnv.srv.url,
+      expectedPubKeyFp: revokedEnv.center.pubKeyFp,
+      registryUrl: '',
+    },
+    eventMode: 'sse',
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 2000,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => revokedClient.stop());
+  await revokedClient.start();
+  await waitForCondition(() => revokedClient.getState().connectionState === 'online');
+
+  clusterStateMod.revokePeerAndRotateSalt(revokedEnv.db.conn, revokedEnv.client.nodeId, { nowMs: Date.now() });
+  revokedEnv.srv.events.closePeer(revokedEnv.client.nodeId, 'PEER_REVOKED');
+  await waitForCondition(() => revokedClient.getState().connectionState === 'control_offline');
+  // Re-connect attempt on SSE hits 403 { code: 'PEER_REVOKED' }.
+  const revokedClient2 = mods.clientMod.createControlClient({
+    identity: revokedEnv.client,
+    centerNodeId: revokedEnv.center.nodeId,
+    expectedPubKeyFp: revokedEnv.center.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: revokedEnv.srv.url,
+      expectedPubKeyFp: revokedEnv.center.pubKeyFp,
+      registryUrl: '',
+    },
+    eventMode: 'sse',
+    requestTimeoutMs: 2000,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => revokedClient2.stop());
+  await revokedClient2.start();
+  assert.equal(revokedClient2.getState().connectionState, 'control_offline');
+  assert.equal(revokedClient2.getState().offlineReason, 'PEER_REVOKED');
+
+  // 2. Rollback 5 -> 3 must reset activeEpoch to 5 on enterOffline (no unbounded drift across retries),
+  //    and epoch jump 2 -> 7 must succeed on RECONNECT_0.
+  const observedEpochs = [];
+  const seenSinceSeqs = [];
+  const center2 = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-mock-center-'));
+  const client2 = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-mock-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center2.privKeyPem,
+    pubKeyPem: center2.pubKeyPem,
+    nodeId: center2.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  let serverEpoch = 2;
+  let sseConnCount = 0;
+  let heartbeatRelease = null;
+  let failFirstHeartbeatSlowly = false;
+  let sendInvalidResyncSeq = false;
+  const openSseResponses = new Set();
+
+  const mockSrv = https.createServer({ key: center2.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    const rawEnv = req.headers['x-gtd-envelope'];
+    let env = null;
+    if (typeof rawEnv === 'string' && rawEnv) {
+      try {
+        env = JSON.parse(Buffer.from(rawEnv, 'base64url').toString('utf8'));
+      } catch {
+        env = null;
+      }
+    }
+    if (env && url.pathname === '/v1/state') {
+      observedEpochs.push(env.controlEpoch);
+    }
+
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, status: 'ok', instanceBootId: 'boot-1' }));
+      return;
+    }
+
+    if (env && env.controlEpoch !== serverEpoch) {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, code: 'STALE_CONTROL_EPOCH', error: 'stale epoch' }));
+      return;
+    }
+
+    if (url.pathname === '/v1/state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          proto: 1,
+          centerNodeId: center2.nodeId,
+          controlEpoch: serverEpoch,
+          saltEpoch: 1,
+          instanceBootId: 'boot-1',
+          hostRuntimes: [],
+          scope: null,
+        })
+      );
+      return;
+    }
+
+    if (url.pathname === '/v1/clients/heartbeat') {
+      if (failFirstHeartbeatSlowly) {
+        failFirstHeartbeatSlowly = false;
+        heartbeatRelease = () => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'STALE_HEARTBEAT_FAIL', error: 'late fail' }));
+        };
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { hostId: 'custom.a' } }));
+      return;
+    }
+
+    if (url.pathname === '/v1/events') {
+      seenSinceSeqs.push(url.searchParams.get('sinceSeq'));
+      sseConnCount += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+      openSseResponses.add(res);
+      res.on('close', () => openSseResponses.delete(res));
+      if (sseConnCount === 1) {
+        res.write(`id: 3\nevent: host_runtime\ndata: ${JSON.stringify({ seq: 3 })}\n\n`);
+      } else if (sendInvalidResyncSeq) {
+        sendInvalidResyncSeq = false;
+        res.write(`event: resync\ndata: ${JSON.stringify({ latestSeq: null, controlEpoch: serverEpoch })}\n\n`);
+      }
+    }
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    for (const r of openSseResponses) r.destroy();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  const scheduler = createFakeScheduler();
+  const raceClient = mods.clientMod.createControlClient({
+    identity: client2,
+    centerNodeId: center2.nodeId,
+    expectedPubKeyFp: center2.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: mockUrl,
+      expectedPubKeyFp: center2.pubKeyFp,
+      registryUrl: '',
+    },
+    hostAdapter: makeCustomHostAdapter('custom.race'),
+    eventMode: 'sse',
+    heartbeatIntervalMs: 50,
+    requestTimeoutMs: 2000,
+    scheduleFn: scheduler.scheduleFn,
+    clearScheduleFn: scheduler.clearScheduleFn,
+  });
+  t.after(() => raceClient.stop());
+
+  await raceClient.start();
+  await waitForCondition(() => raceClient.getState().connectionState === 'online');
+
+  // 2a + 2d: Trigger an in-flight heartbeat that hangs, then drop SSE, reconnect (getting resync with latestSeq: null),
+  // restore online, and THEN fail the old connection's in-flight heartbeat -> must stay online and keep sinceSeq=3!
+  failFirstHeartbeatSlowly = true;
+  sendInvalidResyncSeq = true;
+  // Flush the heartbeat timer to start the hanging heartbeat from connEpoch 1.
+  await scheduler.flushNext();
+  await waitForCondition(() => typeof heartbeatRelease === 'function');
+
+  // Drop SSE on connEpoch 1 -> enters control_offline and schedules reconnect.
+  for (const r of [...openSseResponses]) r.destroy();
+  await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
+
+  // Flush reconnect timer -> connEpoch 2 comes online and receives resync(latestSeq: null).
+  await scheduler.flushNext();
+  await waitForCondition(() => raceClient.getState().connectionState === 'online' && seenSinceSeqs.length >= 3);
+  assert.equal(seenSinceSeqs[2], '3', 'resync with latestSeq: null must not overwrite lastSeq=3 to 0');
+
+  // Now release the stale connEpoch 1 heartbeat with HTTP 500!
+  heartbeatRelease();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    raceClient.getState().connectionState,
+    'online',
+    'late heartbeat failure from prior connEpoch must NOT knock new online connection offline'
+  );
+
+  // 2b: Server jumps 2 -> 7; drop SSE -> first reconnect must immediately recover to epoch 7!
+  serverEpoch = 7;
+  for (const r of [...openSseResponses]) r.destroy();
+  await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
+  await scheduler.flushNext();
+  await waitForCondition(() => raceClient.getState().connectionState === 'online');
+  assert.equal(raceClient.getState().controlEpoch, 7, 'must recover from epoch 2 -> 7 on RECONNECT_0');
+
+  // 2b: Server rolls back 7 -> 3; across 2 reconnect ticks, probe always starts at 7 (zero unbounded drift!).
+  observedEpochs.length = 0;
+  serverEpoch = 3;
+  for (const r of [...openSseResponses]) r.destroy();
+  await waitForCondition(() => raceClient.getState().connectionState === 'control_offline');
+  await scheduler.flushNext();
+  await new Promise((r) => setTimeout(r, 40));
+  const round1Epochs = [...observedEpochs];
+  observedEpochs.length = 0;
+  await scheduler.flushNext();
+  await new Promise((r) => setTimeout(r, 40));
+  const round2Epochs = [...observedEpochs];
+  assert.ok(round1Epochs.length > 0 && round2Epochs.length > 0);
+  assert.equal(round1Epochs[0], 7);
+  assert.equal(round2Epochs[0], 7, 'activeEpoch must reset to state.controlEpoch=7 on enterOffline (zero drift)');
+  assert.deepEqual(round2Epochs, round1Epochs);
+
+  // 2b: Fresh client connecting to epoch 40 via manualUrl without LAN fails closed cleanly in bounded attempts.
+  serverEpoch = 40;
+  observedEpochs.length = 0;
+  const highEpochClient = mods.clientMod.createControlClient({
+    identity: client2,
+    centerNodeId: center2.nodeId,
+    expectedPubKeyFp: center2.pubKeyFp,
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: mockUrl,
+      expectedPubKeyFp: center2.pubKeyFp,
+      registryUrl: '',
+    },
+    requestTimeoutMs: 2000,
+    scheduleFn: () => 0,
+    clearScheduleFn: () => undefined,
+  });
+  t.after(() => highEpochClient.stop());
+  await highEpochClient.start();
+  assert.equal(highEpochClient.getState().connectionState, 'control_offline');
+  assert.equal(highEpochClient.getState().offlineReason, 'STALE_CONTROL_EPOCH');
+  assert.ok(observedEpochs.length <= 16, `bounded probe must not exceed 16 requests (got ${observedEpochs.length})`);
 });

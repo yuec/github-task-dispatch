@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { createControlClient } from '../client/control-client.mjs';
 import { readAgentRules } from '../shared/channels/control-contract.mjs';
 import { deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
+import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
 import { loadConfig, normalizeConversationId } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { getHostAdapters, resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
@@ -49,7 +50,6 @@ import { createManagedSidecarLifecycle } from './sidecar-lifecycle.mjs';
 import { createStateRuntime } from './state.mjs';
 
 const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
-  'ui_get_state',
   'ui_check_health',
   'ui_open_external_url',
   'ui_list_conversations',
@@ -57,25 +57,52 @@ const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
 ]);
 
 let activeThinClient = null;
+let activeThinClientDiscovery = null;
 let activeThinClientConfigKey = '';
+let activeThinClientStartPromise = null;
+let thinClientGeneration = 0;
 
-function stopActiveThinClient() {
-  if (activeThinClient) {
-    activeThinClient.stop();
-    activeThinClient = null;
-    activeThinClientConfigKey = '';
+function detachActiveThinClient() {
+  thinClientGeneration += 1;
+  const clientToStop = activeThinClient;
+  const discoveryToStop = activeThinClientDiscovery;
+  activeThinClient = null;
+  activeThinClientDiscovery = null;
+  activeThinClientConfigKey = '';
+  activeThinClientStartPromise = null;
+  if (clientToStop) {
+    clientToStop.stop();
   }
+  if (discoveryToStop) {
+    return discoveryToStop.stop().catch(() => {});
+  }
+  return Promise.resolve();
 }
 
 async function resolveThinClientState(cfg) {
   if (!isThinClientConfig(cfg)) {
-    stopActiveThinClient();
+    await detachActiveThinClient();
     return null;
   }
   const cc = cfg.controlClient || {};
   const nextKey = JSON.stringify(cc);
-  if (!activeThinClient || activeThinClientConfigKey !== nextKey) {
-    stopActiveThinClient();
+  if (activeThinClientConfigKey === nextKey) {
+    if (activeThinClientStartPromise) {
+      await activeThinClientStartPromise;
+    }
+    if (activeThinClient && activeThinClientConfigKey === nextKey) {
+      return activeThinClient.getState();
+    }
+  }
+
+  const prevStopPromise = detachActiveThinClient();
+  const myGen = ++thinClientGeneration;
+  activeThinClientConfigKey = nextKey;
+
+  const startPromise = (async () => {
+    await prevStopPromise;
+    if (myGen !== thinClientGeneration) return null;
+
     const dataDir = getDataDir();
     const keyPath = path.join(dataDir, 'identity', 'node.key');
     const identity = fs.existsSync(keyPath) ? loadOrCreateNodeIdentity(dataDir) : null;
@@ -83,18 +110,102 @@ async function resolveThinClientState(cfg) {
     const centerNodeId = /^[0-9a-f]{64}$/.test(expectedPubKeyFp)
       ? deriveNodeId(expectedPubKeyFp)
       : '';
-    activeThinClient = createControlClient({
+
+    let client = null;
+    let discovery = null;
+    const discoveryMode = String(cc.discoveryMode || 'lan').trim().toLowerCase();
+    if (discoveryMode === 'lan') {
+      const envLanPort = Number(process.env.GITHUB_TASK_DISPATCH_LAN_PORT || 0);
+      const rawDiscovery = createLanDiscovery({
+        nodeId: identity?.nodeId || '',
+        pubKeyFp: identity?.pubKeyFp || '',
+        centerNodeId,
+        broadcastIntervalMs: 0,
+        ...(Number.isInteger(envLanPort) && envLanPort > 0 && envLanPort <= 65535
+          ? { port: envLanPort }
+          : {}),
+        onBeacon: (peer) => {
+          if (
+            client &&
+            myGen === thinClientGeneration &&
+            peer?.centerNodeId === centerNodeId &&
+            peer?.pubKeyFp === expectedPubKeyFp
+          ) {
+            client.nudgeDiscovery?.();
+          }
+        },
+      });
+      try {
+        await rawDiscovery.start();
+        if (myGen !== thinClientGeneration) {
+          await rawDiscovery.stop().catch(() => {});
+          return null;
+        }
+        discovery = rawDiscovery;
+      } catch (err) {
+        await rawDiscovery.stop().catch(() => {});
+        if (myGen !== thinClientGeneration) return null;
+        const startErrDiag = {
+          code: String(err?.code || 'DISCOVERY_START_FAILED'),
+          iface: 'udp4',
+          family: 'IPv4',
+          message: String(err?.message || err),
+          guidance:
+            'LAN UDP discovery failed to start; configure manualUrl or check local network permissions.',
+          tsMs: Date.now(),
+        };
+        discovery = {
+          getPeers: () => [],
+          getDiagnostics: () => [startErrDiag],
+          stop: async () => {},
+        };
+      }
+    }
+
+    client = createControlClient({
       identity,
       centerNodeId,
       expectedPubKeyFp,
       controlClient: cc,
       hostAdapter,
+      discovery,
       requestTimeoutMs: 1500,
     });
-    activeThinClientConfigKey = nextKey;
-    await activeThinClient.start();
+    if (myGen !== thinClientGeneration) {
+      client.stop();
+      if (discovery) await discovery.stop().catch(() => {});
+      return null;
+    }
+
+    await client.start();
+    if (myGen !== thinClientGeneration) {
+      client.stop();
+      if (discovery) await discovery.stop().catch(() => {});
+      return null;
+    }
+
+    activeThinClientDiscovery = discovery;
+    activeThinClient = client;
+    return client.getState();
+  })();
+
+  activeThinClientStartPromise = startPromise;
+  try {
+    const res = await startPromise;
+    if (myGen === thinClientGeneration && activeThinClient) {
+      return activeThinClient.getState();
+    }
+    return res;
+  } catch (err) {
+    if (myGen === thinClientGeneration) {
+      await detachActiveThinClient();
+    }
+    throw err;
+  } finally {
+    if (activeThinClientStartPromise === startPromise) {
+      activeThinClientStartPromise = null;
+    }
   }
-  return activeThinClient.getState();
 }
 
 function buildControlOfflineResponse(action = '') {
@@ -618,8 +729,8 @@ server.registerTool(
   }
 );
 
-function handleExit() {
-  stopActiveThinClient();
+async function handleExit() {
+  await detachActiveThinClient();
   cancelAllActiveHandshakeWaits('shutdown');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
@@ -631,19 +742,22 @@ function handleExit() {
 process.on('SIGINT', handleExit);
 process.on('SIGTERM', handleExit);
 process.on('exit', () => {
-  stopActiveThinClient();
+  void detachActiveThinClient();
   cancelAllActiveHandshakeWaits('exit');
   sidecarLifecycle.releaseManagedSidecarLifecycle();
   sidecarLifecycle.sidecarWatch.close();
   slackOAuthManager.close();
 });
 
-const bootThinClient = isThinClientConfig(loadConfig());
+const bootCfg = loadConfig();
+const bootThinClient = isThinClientConfig(bootCfg);
 if (!bootThinClient) {
   await sidecarLifecycle.prepareManagedSidecarLifecycle();
 }
 const transport = new StdioServerTransport();
 await server.connect(transport);
-if (!bootThinClient) {
+if (bootThinClient) {
+  void resolveThinClientState(bootCfg).catch(() => {});
+} else {
   sidecarLifecycle.resumeAfterConnect();
 }
