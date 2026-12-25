@@ -106,6 +106,9 @@ test('Spec Contract v1 sections are embedded in Control, Worker, and Judge playb
   // AC-3: Judge Spec Contract v1 adversarial critic + 4 media slices + 3 hard blocking rules + order assertion
   const judgeSectionIdx = judgeMd.indexOf('## Spec Contract v1 独立验收与硬阻断红线');
   assert.ok(judgeSectionIdx >= 0);
+  assert.match(judgeMd, /禁止在 PR 正文\/评审\/评论中粘贴或用反引号引用任何 `wake:\*` 注释字面量/);
+  assert.match(judgeMd, /统一使用「返工标记」文字说明/);
+  assert.match(judgeMd, /PR 评审正文严禁粘贴或反引号引用 `wake:\*` 注释字面量/);
   const judgeSection = judgeMd.slice(judgeSectionIdx);
   assert.match(judgeSection, /UI\/后端\/接口\/DB\/Bug 全类型/);
   assert.match(judgeSection, /dist\/app\.html.*真实截图.*三方对照证据/s);
