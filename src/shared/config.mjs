@@ -22,6 +22,7 @@ import {
   validateGlobalConfigDraft,
 } from './global-config-rules.mjs';
 import { getConfigPath } from './paths.mjs';
+import { createDefaultControlClientConfig, normalizeControlClientConfig } from './cluster/discovery-config.mjs';
 
 export {
   GLOBAL_CONFIG_LIMITS,
@@ -367,6 +368,7 @@ export function createDefaultConfig() {
     ephemeralSessionCleanup: DEFAULT_EPHEMERAL_SESSION_CLEANUP,
     ephemeralSessionCleanupUpdatedAt: 0,
     controlServer: normalizeControlServerConfig(),
+    controlClient: createDefaultControlClientConfig(),
     repos: [],
     subscriptions: [],
     githubAccounts: [],
@@ -482,6 +484,7 @@ export function normalizeConfig(raw = {}) {
     }),
     ephemeralSessionCleanupUpdatedAt,
     controlServer: normalizeControlServerConfig(raw.controlServer, base.controlServer),
+    controlClient: normalizeControlClientConfig(raw.controlClient, base.controlClient),
     repos,
     subscriptions,
     githubAccounts,
@@ -549,6 +552,7 @@ export function applyGlobalConfigPatch(currentCfg, patch = {}, { nowMs = Date.no
           ),
         }
       : {}),
+    ...(patch.controlClient !== undefined ? { controlClient: normalizeControlClientConfig(patch.controlClient, normalizeControlClientConfig(base.controlClient)) } : {}),
   };
 
   if (patch.ephemeralSessionCleanup !== undefined) {

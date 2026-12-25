@@ -3,9 +3,10 @@ import path from 'node:path';
 import { createControlServer } from '../control/server.mjs';
 import { isChannelScopedSlackError } from '../shared/channels/index.mjs';
 import { loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
+import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
 import { loadConfig, selectActiveControlChannelSubs } from '../shared/config.mjs';
 import { getSharedDb } from '../shared/db.mjs';
-import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
+import { getClusterState, initOrGetClusterState, listTrustedPeers } from '../shared/db/cluster-state.mjs';
 import { getDataDir } from '../shared/paths.mjs';
 
 /**
@@ -46,7 +47,7 @@ export function parseExplicitControlPort(raw, label = '--port') {
 
 function clearControlRuntimeKv(db) {
   if (!db) return;
-  if (db.conn && db.conn.open !== false && typeof db.conn.prepare === 'function') {
+  if (db.conn && db.conn.open !== false && db.conn.isOpen !== false && typeof db.conn.prepare === 'function') {
     db.conn.prepare('DELETE FROM kv_store WHERE key = ?').run('control_runtime');
     return;
   }
@@ -69,8 +70,10 @@ export function createControlHost({
   forceEnable = mode === 'standalone-control',
   host: hostOverride = undefined,
   port: portOverride = undefined,
+  createDiscoveryFn = createLanDiscovery,
 } = {}) {
   let activeServer = null;
+  let activeDiscovery = null;
   let activeRuntime = null;
   let startPromise = null;
   let stopPromise = null;
@@ -149,6 +152,68 @@ export function createControlHost({
       };
       activeServer = server;
       activeRuntime = runtime;
+
+      const discoveryMode = cfg?.controlClient?.discoveryMode || 'lan';
+      if (discoveryMode === 'lan' && typeof createDiscoveryFn === 'function') {
+        const discovery = createDiscoveryFn({
+          nodeId: identity.nodeId,
+          pubKeyFp: server.pubKeyFp,
+          centerNodeId: clusterState.centerNodeId,
+          controlEpoch: Number(clusterState.controlEpoch || 1),
+          instanceBootId: server.instanceBootId,
+          httpsPort: server.port,
+          getBeaconSnapshot: () => {
+            const curConn = db?.conn || db;
+            let curState = null;
+            if (curConn && curConn.open !== false && curConn.isOpen !== false) {
+              try {
+                curState = db?.getClusterState ? db.getClusterState() : getClusterState(curConn);
+              } catch (err) {
+                console.error('[control-host] failed reading cluster_state:', err?.message || err);
+                curState = null;
+              }
+            }
+            let curCfg = null;
+            try {
+              curCfg = readConfig();
+            } catch (err) {
+              console.error('[control-host] failed reading config for beacon snapshot:', err?.message || err);
+            }
+            const scopeKeys = Array.isArray(curCfg?.repos)
+              ? curCfg.repos.map((r) => r?.scopeKey).filter(Boolean)
+              : [];
+            return {
+              onlineHostIds: [],
+              scopeKeys,
+              clusterSalt: curState?.clusterSalt || '',
+              saltEpoch: Number(curState?.saltEpoch ?? clusterState.saltEpoch ?? 1),
+              centerNodeId: curState?.centerNodeId || clusterState.centerNodeId,
+              controlEpoch: Number(curState?.controlEpoch ?? clusterState.controlEpoch ?? 1),
+              httpsPort: server.port,
+            };
+          },
+          getPairedPeerIdsFn: () => {
+            const curConn = db?.conn || db;
+            if (!curConn || curConn.open === false || curConn.isOpen === false) return [];
+            try {
+              return listTrustedPeers(curConn).map((p) => p.nodeId);
+            } catch (err) {
+              console.error('[control-host] failed reading trusted_peers:', err?.message || err);
+              return [];
+            }
+          },
+        });
+        try {
+          await discovery.start();
+          activeDiscovery = discovery;
+        } catch (err) {
+          activeServer = null;
+          activeRuntime = null;
+          await server.close();
+          throw err;
+        }
+      }
+
       if (typeof db?.setKv === 'function') {
         db.setKv('control_runtime', runtime, startedAt);
       }
@@ -173,10 +238,15 @@ export function createControlHost({
           console.error('[control-host] pending start failed during stop:', err?.message || err);
         });
       }
+      const discoveryToStop = activeDiscovery;
       const serverToClose = activeServer;
-      const hadStarted = Boolean(serverToClose || activeRuntime);
+      const hadStarted = Boolean(serverToClose || activeRuntime || discoveryToStop);
+      activeDiscovery = null;
       activeServer = null;
       activeRuntime = null;
+      if (discoveryToStop) {
+        await discoveryToStop.stop();
+      }
       if (serverToClose) {
         await serverToClose.close();
       }

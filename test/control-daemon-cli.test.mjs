@@ -140,6 +140,12 @@ function runCliSubprocess(args, { dataDir, env = {}, timeout = 20_000 } = {}) {
 
 function makeDaemonServerDir(t, prefix = 'gtd-cli-srv-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  writeControlConfig(dir, {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 0,
+    displayName: '',
+  });
   const trackedPids = new Set();
   t.after(() => {
     try {
@@ -177,11 +183,21 @@ function makeDaemonServerDir(t, prefix = 'gtd-cli-srv-') {
   };
 }
 
-function writeControlConfig(dataDir, controlServer) {
+function writeControlConfig(
+  dataDir,
+  controlServer,
+  controlClient = {
+    discoveryMode: 'disabled',
+    manualUrl: '',
+    expectedPubKeyFp: '',
+    registryUrl: '',
+  }
+) {
   const cfgPath = path.join(dataDir, 'config.json');
   const cfg = createDefaultConfig();
   cfg.dispatchEnabled = false;
   cfg.controlServer = controlServer;
+  cfg.controlClient = controlClient;
   saveConfig(cfg, cfgPath);
   return cfgPath;
 }
