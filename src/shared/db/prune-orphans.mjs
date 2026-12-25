@@ -129,13 +129,27 @@ function normalizeOrphanRepoLabel(rawValue, schemaVersion) {
   return normSlug ? normSlug.toLowerCase() : raw;
 }
 
+const CYCLE_SCOPED_RE = /^cycle:([^|#]+\|[^|#]+\|[^:|#]+\/[^:|#]+):/;
+const CYCLE_SLUG_RE = /^cycle:([^:|#]+\/[^:|#]+):/;
+const CYCLE_FALLBACK_RE = /^cycle:([^:#]+):/;
+const ITEM_ALERT_PREFIX_RE = /^(?:inflight|pr_misplaced_work|pr_misplaced_stage|pr_misplaced_wake):/;
+const ITEM_ALERT_TARGET_RE =
+  /^(?:inflight|pr_misplaced_work|pr_misplaced_stage|pr_misplaced_wake):([^#]+?)(?:#.*)?$/;
+
+function isFlatAlertDedupKey(key) {
+  const k = String(key || '');
+  return k.startsWith('cycle:') || ITEM_ALERT_PREFIX_RE.test(k);
+}
+
 function extractAlertDedupTarget(key, val) {
   const k = String(key || '');
-  const cycleMatch = k.match(/^cycle:([^:#]+):/);
-  if (cycleMatch) return cycleMatch[1];
-  const itemMatch = k.match(
-    /^(?:inflight|pr_misplaced_work|pr_misplaced_stage|pr_misplaced_wake):([^:#]+)(?:#\d+.*)?$/
-  );
+  const cycleScoped = k.match(CYCLE_SCOPED_RE);
+  if (cycleScoped) return cycleScoped[1];
+  const cycleSlug = k.match(CYCLE_SLUG_RE);
+  if (cycleSlug) return cycleSlug[1];
+  const cycleFallback = k.match(CYCLE_FALLBACK_RE);
+  if (cycleFallback) return cycleFallback[1];
+  const itemMatch = k.match(ITEM_ALERT_TARGET_RE);
   if (itemMatch) return itemMatch[1];
   if (val && typeof val === 'object' && !Array.isArray(val)) {
     if (val.scopeKey || val.repo) return val.scopeKey || val.repo;
@@ -170,7 +184,7 @@ function inspectKvEntry(key, rawJson, schemaVersion, managed, orphanReposSet, or
         continue;
       }
       const target = item.scopeKey || item.repo || '';
-      if (!isManagedRepoOrScope(target, schemaVersion, managed)) {
+      if (!isManagedRepoOrScope(target, schemaVersion, managed, { strictScopeKeyOnV8: true })) {
         orphanCount += 1;
         orphanReposSet.add(normalizeOrphanRepoLabel(target, schemaVersion));
         continue;
@@ -222,8 +236,58 @@ function inspectKvEntry(key, rawJson, schemaVersion, managed, orphanReposSet, or
         });
       }
     } else if (ALERT_DEDUP_KV_KEYS.has(key)) {
-      labelTarget = extractAlertDedupTarget(entryKey, entryVal);
-      if (labelTarget) {
+      if (isFlatAlertDedupKey(entryKey)) {
+        labelTarget = extractAlertDedupTarget(entryKey, entryVal);
+        isOrphan =
+          !labelTarget ||
+          !isManagedRepoOrScope(labelTarget, schemaVersion, managed, {
+            strictScopeKeyOnV8: true,
+          });
+      } else if (entryVal && typeof entryVal === 'object' && !Array.isArray(entryVal)) {
+        labelTarget =
+          (typeof entryVal.scopeKey === 'string' && entryVal.scopeKey) ||
+          (typeof entryVal.repo === 'string' && entryVal.repo) ||
+          entryKey;
+        const outerManaged = isManagedRepoOrScope(labelTarget, schemaVersion, managed, {
+          strictScopeKeyOnV8: true,
+        });
+        if (!outerManaged) {
+          isOrphan = true;
+        } else {
+          const innerNext = {};
+          for (const [innerKey, innerVal] of Object.entries(entryVal)) {
+            let innerIsOrphan = false;
+            let innerTarget = '';
+            if (isFlatAlertDedupKey(innerKey)) {
+              innerTarget = extractAlertDedupTarget(innerKey, innerVal);
+              innerIsOrphan =
+                !innerTarget ||
+                !isManagedRepoOrScope(innerTarget, schemaVersion, managed, {
+                  strictScopeKeyOnV8: true,
+                });
+            } else if (innerVal && typeof innerVal === 'object' && !Array.isArray(innerVal)) {
+              innerTarget =
+                (typeof innerVal.scopeKey === 'string' && innerVal.scopeKey) ||
+                (typeof innerVal.repo === 'string' && innerVal.repo) ||
+                '';
+              if (innerTarget) {
+                innerIsOrphan = !isManagedRepoOrScope(innerTarget, schemaVersion, managed, {
+                  strictScopeKeyOnV8: true,
+                });
+              }
+            }
+            if (innerIsOrphan) {
+              orphanCount += 1;
+              orphanReposSet.add(normalizeOrphanRepoLabel(innerTarget || innerKey, schemaVersion));
+              continue;
+            }
+            innerNext[innerKey] = innerVal;
+          }
+          next[entryKey] = innerNext;
+          continue;
+        }
+      } else {
+        labelTarget = entryKey;
         isOrphan = !isManagedRepoOrScope(labelTarget, schemaVersion, managed, {
           strictScopeKeyOnV8: true,
         });
@@ -552,7 +616,7 @@ export function pruneOrphans({
   const rwConn = new DatabaseSync(resolvedDbPath);
   try {
     rwConn.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-    assertWalCheckpointClean(rwConn, resolvedDbPath);
+    assertWalCheckpointClean(rwConn, resolvedDbPath, { operation: 'db prune-orphans' });
 
     const backupPath = pickUniqueBackupPath(resolvedBackupDir, `dispatch.db.prune-bak.${ts}`);
     writePrivateBackup(resolvedDbPath, backupPath);
@@ -571,6 +635,34 @@ export function pruneOrphans({
       inTx = true;
 
       finalScan = scanDatabaseOrphans(rwConn, managed);
+      if (finalScan.totalOrphanRows === 0) {
+        rwConn.exec('ROLLBACK');
+        inTx = false;
+        fs.rmSync(backupPath, { force: true });
+        if (configBackupPath) {
+          fs.rmSync(configBackupPath, { force: true });
+        }
+        return {
+          ok: true,
+          dataDir: resolvedDataDir,
+          dbPath: resolvedDbPath,
+          configPath: resolvedConfigPath,
+          schemaVersion: finalScan.schemaVersion,
+          dryRun: false,
+          applied: false,
+          orphanRepos: [],
+          orphanSubscriptions: [],
+          pendingInboxRows: 0,
+          pendingInboxStatuses: {},
+          totalOrphanRows: 0,
+          totalDeleted: 0,
+          backupPath: null,
+          configBackupPath: null,
+          integrityCheck: 'ok',
+          deleted: buildDeletedMap(finalScan.tables),
+          tables: finalScan.tables,
+        };
+      }
       if (finalScan.pendingInboxRows > 0 && !allowPendingInbox) {
         throw buildPendingInboxGuardError(finalScan);
       }

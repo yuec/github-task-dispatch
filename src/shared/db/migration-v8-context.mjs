@@ -386,12 +386,12 @@ export function buildV8MigrationContext({ configPath = '', cfg = null, scopeMapp
   };
 }
 
-export function assertWalCheckpointClean(conn, dbPath) {
+export function assertWalCheckpointClean(conn, dbPath, { operation = 'Schema v8 migration' } = {}) {
   if (!dbPath || dbPath === ':memory:' || !fs.existsSync(dbPath)) return;
   const row = conn.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
   if (Number(row?.busy || 0) > 0) {
     throw new Error(
-      `Schema v8 migration aborted: PRAGMA wal_checkpoint(TRUNCATE) reported busy=${row.busy}. Close other DB connections before upgrading.`
+      `${operation} aborted: PRAGMA wal_checkpoint(TRUNCATE) reported busy=${row.busy}. Close other DB connections before proceeding.`
     );
   }
 }

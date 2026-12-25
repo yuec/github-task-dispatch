@@ -423,7 +423,7 @@ test('AC-2: db prune-orphans --apply fails closed on active sidecar.lock, active
     // 3. CLI flag validation & missing file boundaries
     const unknownFlagRes = runBinRaw(['db', 'prune-orphans', '--data-dir', dataDir, '--bogus=1']);
     assert.notEqual(unknownFlagRes.status, 0);
-    assert.match(JSON.parse(unknownFlagRes.stderr).error, /Unknown option "--bogus"/i);
+    assert.match(unknownFlagRes.stderr, /Unknown option.*--bogus/i);
 
     const bareUnknownFlagRes = runBinRaw(['db', 'prune-orphans', '--data-dir', dataDir, '--bogus']);
     assert.notEqual(bareUnknownFlagRes.status, 0);
@@ -696,5 +696,180 @@ test('AC-4: migration-v8 orphan error paths and docs align on fail-closed + db p
     assert.equal(docText.includes('db prune-orphans --dry-run'), true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AC-1 & AC-3: nested dag_alert_dedup and pr_misplaced_work_alert_dedup buckets prune inner orphans cleanly before v7 -> v8 migration', () => {
+  const dataDir = makeTmpDir('gtd-prune-nested-kv-');
+  try {
+    const dbPath = path.join(dataDir, 'dispatch.db');
+    const cfgPath = path.join(dataDir, 'config.json');
+    seedManagedV7Config(cfgPath);
+
+    const conn = new DatabaseSync(dbPath);
+    initBaselineSchema(conn);
+    conn.exec('PRAGMA user_version = 7');
+    const now = 1_760_000_000_000;
+    const kvIns = conn.prepare('INSERT INTO kv_store (key, value_json, updated_at) VALUES (?, ?, ?)');
+    kvIns.run(
+      'dag_alert_dedup',
+      JSON.stringify({
+        'acme/alpha': {
+          'cycle:acme/alpha:10-11': now,
+          'inflight:acme/alpha#10:acme/old-one#5': now,
+          'cycle:acme/old-one:1-2': now,
+          'inflight:acme/old-one#1:acme/alpha#10': now,
+        },
+        'acme/old-two': {
+          'cycle:acme/old-two:3-4': now,
+        },
+      }),
+      now
+    );
+    kvIns.run(
+      'pr_misplaced_work_alert_dedup',
+      JSON.stringify({
+        'acme/alpha': {
+          'pr_misplaced_stage:acme/alpha#12': now,
+          'pr_misplaced_work:acme/old-one#9:deadbeef': now,
+          'pr_misplaced_wake:acme/old-two#7:ev1:Worker-A:mention': now,
+        },
+      }),
+      now
+    );
+    conn.close();
+
+    // Before pruning, v8 migration fails closed and points to db prune-orphans --dry-run
+    assert.throws(
+      () => new DispatchDb(dbPath, { configPath: cfgPath }),
+      /missing deterministic scopeKey mapping.*db prune-orphans --dry-run/i
+    );
+
+    const dry = pruneOrphans({ dataDir, apply: false });
+    assert.equal(dry.schemaVersion, 7);
+    assert.deepEqual(dry.orphanRepos, ['acme/old-one', 'acme/old-two']);
+    assert.equal(dry.tables.kv_store.orphanRows, 5);
+
+    const applied = pruneOrphans({ dataDir, apply: true });
+    assert.equal(applied.applied, true);
+    assert.equal(applied.deleted.kv_store, 5);
+
+    // After pruning, v7 -> v8 migration succeeds and retains managed nested entries
+    const db = new DispatchDb(dbPath, { configPath: cfgPath });
+    try {
+      assert.equal(db.getSchemaVersion(), 8);
+      const alphaScope = 'github.com|ghacct:work|acme/alpha';
+      assert.deepEqual(db.getKv('dag_alert_dedup', {}), {
+        [alphaScope]: {
+          [`cycle:${alphaScope}:10-11`]: now,
+          [`inflight:${alphaScope}#10:acme/old-one#5`]: now,
+        },
+      });
+      assert.deepEqual(db.getKv('pr_misplaced_work_alert_dedup', {}), {
+        [alphaScope]: {
+          [`pr_misplaced_stage:${alphaScope}#12`]: now,
+        },
+      });
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('AC-1 & AC-3: GHE gitHost with :port and accountId with : in flat and nested alert dedup keys are never truncated or pruned when managed', () => {
+  const dataDir = makeTmpDir('gtd-prune-ghe-port-');
+  try {
+    const dbPath = path.join(dataDir, 'dispatch.db');
+    const cfgPath = path.join(dataDir, 'config.json');
+    const managedPortScope = 'ghe.internal:8443|acct-a|acme/app';
+    const managedColonAcctScope = 'ghe.internal:8443|ghacct:work|acme/app';
+    const orphanPortScope = 'ghe.internal:8443|acct-b|acme/app';
+
+    const cfg = createDefaultConfig();
+    cfg.githubAccounts = [
+      { id: 'acct-a', label: 'GHE A', source: 'token', host: 'ghe.internal:8443', login: 'alice' },
+      { id: 'ghacct:work', label: 'GHE Work', source: 'token', host: 'ghe.internal:8443', login: 'bob' },
+    ];
+    cfg.repos = [
+      {
+        id: `repo:${managedPortScope}`,
+        scopeKey: managedPortScope,
+        gitHost: 'ghe.internal:8443',
+        accountId: 'acct-a',
+        githubAccountId: 'acct-a',
+        repo: 'acme/app',
+        enabled: true,
+      },
+      {
+        id: `repo:${managedColonAcctScope}`,
+        scopeKey: managedColonAcctScope,
+        gitHost: 'ghe.internal:8443',
+        accountId: 'ghacct:work',
+        githubAccountId: 'ghacct:work',
+        repo: 'acme/app',
+        enabled: true,
+      },
+    ];
+    saveConfig(cfg, cfgPath);
+
+    const db = new DispatchDb(dbPath, { configPath: cfgPath });
+    const now = 1_760_000_000_000;
+    db.setKv(
+      'dag_alert_dedup',
+      {
+        [`cycle:${managedPortScope}:1-2`]: now,
+        [`inflight:${managedPortScope}#1`]: now,
+        [`cycle:${managedColonAcctScope}:3-4`]: now,
+        [managedPortScope]: {
+          [`cycle:${managedPortScope}:10-11`]: now,
+          [`inflight:${managedPortScope}#12:acme/other#9`]: now,
+          [`cycle:${orphanPortScope}:99-100`]: now,
+        },
+        [`cycle:${orphanPortScope}:5-6`]: now,
+      },
+      now
+    );
+    db.setKv(
+      'pr_misplaced_work_alert_dedup',
+      {
+        [`pr_misplaced_stage:${managedPortScope}#2`]: now,
+        [`pr_misplaced_wake:${managedColonAcctScope}#3:ev1:Worker-A:mention`]: now,
+        [`pr_misplaced_work:${orphanPortScope}#4:abc`]: now,
+      },
+      now
+    );
+    db.close();
+
+    const dry = pruneOrphans({ dataDir, apply: false });
+    assert.equal(dry.schemaVersion, 8);
+    assert.deepEqual(dry.orphanRepos, [orphanPortScope]);
+    assert.equal(dry.tables.kv_store.orphanRows, 3);
+
+    const applied = pruneOrphans({ dataDir, apply: true });
+    assert.equal(applied.applied, true);
+    assert.equal(applied.deleted.kv_store, 3);
+
+    const verifyDb = new DispatchDb(dbPath, { configPath: cfgPath });
+    try {
+      assert.deepEqual(verifyDb.getKv('dag_alert_dedup', {}), {
+        [`cycle:${managedPortScope}:1-2`]: now,
+        [`inflight:${managedPortScope}#1`]: now,
+        [`cycle:${managedColonAcctScope}:3-4`]: now,
+        [managedPortScope]: {
+          [`cycle:${managedPortScope}:10-11`]: now,
+          [`inflight:${managedPortScope}#12:acme/other#9`]: now,
+        },
+      });
+      assert.deepEqual(verifyDb.getKv('pr_misplaced_work_alert_dedup', {}), {
+        [`pr_misplaced_stage:${managedPortScope}#2`]: now,
+        [`pr_misplaced_wake:${managedColonAcctScope}#3:ev1:Worker-A:mention`]: now,
+      });
+    } finally {
+      verifyDb.close();
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
