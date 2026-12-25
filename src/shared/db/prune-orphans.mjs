@@ -24,6 +24,7 @@ export const PRUNE_REPO_TABLES = Object.freeze([
   'lease_watchdog_log',
   'github_project_mirrors',
   'issue_dependencies',
+  'active_panes',
 ]);
 
 export const PRUNE_CHANNEL_TABLES = Object.freeze([

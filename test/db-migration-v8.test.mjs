@@ -98,8 +98,8 @@ test('Schema v8: fresh empty DB initializes directly at user_version=8 with all 
     const raw = new DatabaseSync(dbPath);
     try {
       const uv = raw.prepare('PRAGMA user_version').get().user_version;
-      assert.equal(LATEST_SCHEMA_VERSION, 10);
-      assert.equal(uv, 10);
+      assert.equal(LATEST_SCHEMA_VERSION, 11);
+      assert.equal(uv, 11);
 
       const tables = raw
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -368,11 +368,12 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
 
       const inspectConn = new DatabaseSync(dbPath);
       try {
-        assert.equal(inspectConn.prepare('PRAGMA user_version').get().user_version, 10);
+        assert.equal(inspectConn.prepare('PRAGMA user_version').get().user_version, 11);
         assert.equal(inspectConn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
         for (const t of all18Tables) {
           const afterCnt = Number(inspectConn.prepare(`SELECT COUNT(*) AS cnt FROM ${t}`).get().cnt);
-          assert.equal(afterCnt, countsBefore[t], `row count parity mismatch on table ${t}`);
+          const expectedCnt = t === 'kv_store' ? countsBefore[t] - 1 : countsBefore[t];
+          assert.equal(afterCnt, expectedCnt, `row count parity mismatch on table ${t}`);
         }
         const escRow1 = inspectConn
           .prepare('SELECT dedup_key FROM channel_escalation_log WHERE stage = ?')
@@ -413,7 +414,7 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
 
       // All 10 KV entries upgraded cleanly (including nested inner keys)
       assert.deepEqual(Object.keys(db.getKv('repo_local_paths', {})), [expectedAlphaScope]);
-      assert.deepEqual(Object.keys(db.getKv('active_pane_owners', {})), [`${expectedAlphaScope}:default`]);
+      assert.equal(db.getKv('active_pane_owners', null), null);
       assert.deepEqual(Object.keys(db.getKv('repo_dependency_warnings', {})), [expectedAlphaScope]);
       assert.deepEqual(Object.keys(db.getKv('factory_config_sync', {})), [expectedAlphaScope]);
       const mismatchesStore = db.getKv('github_identity_mismatches', {});
@@ -478,9 +479,11 @@ test('Schema v7 -> v8 lossless migration upgrades all 18 tables, all 10 KV entri
       assert.equal(db.listIssueDependencies({ scopeKey: expectedAlphaScope, issueNumber: 10 }).length, 0);
       assert.equal(db.listIssueDependencies({ scopeKey: expectedAlphaScope, issueNumber: 20 }).length, 0);
       assert.equal(db.listIssueDependencies({ scopeKey: expectedUpstreamScope, issueNumber: 99 }).length, 1);
-      for (const kvKey of ['repo_local_paths', 'active_pane_owners', 'dag_alert_dedup', 'pr_misplaced_work_alert_dedup']) {
+      for (const kvKey of ['repo_local_paths', 'dag_alert_dedup', 'pr_misplaced_work_alert_dedup']) {
         assert.deepEqual(db.getKv(kvKey, {}), {}, `${kvKey} must be emptied after deleteRepoData`);
       }
+      assert.equal(db.getKv('active_pane_owners', null), null);
+      assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM active_panes WHERE scope_key = ?').get(expectedAlphaScope).cnt, 0);
       for (const preservedKvKey of [
         'repo_dependency_warnings',
         'factory_config_sync',
@@ -798,8 +801,8 @@ test('Schema v8 concurrent DispatchDb opens serialize cleanly across processes w
     const [r1, r2] = await Promise.all([runChild(), runChild()]);
     assert.equal(r1.code, 0, `child 1 failed: ${r1.stderr}`);
     assert.equal(r2.code, 0, `child 2 failed: ${r2.stderr}`);
-    assert.equal(JSON.parse(r1.stdout.trim()).uv, 10);
-    assert.equal(JSON.parse(r2.stdout.trim()).uv, 10);
+    assert.equal(JSON.parse(r1.stdout.trim()).uv, 11);
+    assert.equal(JSON.parse(r2.stdout.trim()).uv, 11);
     assert.equal(JSON.parse(r1.stdout.trim()).cnt, 50);
     assert.equal(JSON.parse(r2.stdout.trim()).cnt, 50);
     assert.equal(fs.existsSync(getStagedConfigPath(cfgPath)), false);

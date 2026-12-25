@@ -240,12 +240,12 @@ function readSseUntil(streamResult, predicate, timeoutMs = 3000) {
 }
 
 test('Schema v10: fresh empty DB, v7->v10 lossless upgrade, and v9->v10 without config.json', async (t) => {
-  assert.equal(LATEST_SCHEMA_VERSION, 10);
+  assert.equal(LATEST_SCHEMA_VERSION, 11);
 
-  // 1. Fresh empty DB initializes at user_version = 10 with v9 4 tables + global host_runtimes
+  // 1. Fresh empty DB initializes at user_version = 11 with v9 4 tables + global host_runtimes
   const freshDb = new DispatchDb(path.join(makeTmpDir(t, 'gtd-v10-fresh-'), 'fresh.db'));
   t.after(() => freshDb.close());
-  assert.equal(freshDb.getSchemaVersion(), 10);
+  assert.equal(freshDb.getSchemaVersion(), 11);
   assert.equal(freshDb.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   for (const tbl of [...V9_GLOBAL_TABLES, 'host_runtimes']) {
     assert.equal(listTables(freshDb.conn).includes(tbl), true, `missing table ${tbl}`);
@@ -274,7 +274,7 @@ test('Schema v10: fresh empty DB, v7->v10 lossless upgrade, and v9->v10 without 
 
   const upgradedV7 = new DispatchDb(v7DbPath, { configPath: v7CfgPath, nowMs: 1_750_000_000_000 });
   t.after(() => upgradedV7.close());
-  assert.equal(upgradedV7.getSchemaVersion(), 10);
+  assert.equal(upgradedV7.getSchemaVersion(), 11);
   assert.equal(upgradedV7.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.equal(upgradedV7.getRepoItem('github.com|default|acme/alpha', 7)?.title, 'Keep V7 Row');
   for (const tbl of [...V9_GLOBAL_TABLES, 'host_runtimes']) {
@@ -295,7 +295,7 @@ test('Schema v10: fresh empty DB, v7->v10 lossless upgrade, and v9->v10 without 
 
   const upgradedV9 = new DispatchDb(v9DbPath);
   t.after(() => upgradedV9.close());
-  assert.equal(upgradedV9.getSchemaVersion(), 10);
+  assert.equal(upgradedV9.getSchemaVersion(), 11);
   assert.equal(upgradedV9.conn.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.equal(upgradedV9.getClusterState()?.clusterId, 'c-v9');
   assert.equal(upgradedV9.getRepoSyncState('github.com|default|acme/alpha')?.etag, '"e9"');

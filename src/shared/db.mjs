@@ -12,6 +12,7 @@ import {
   PANE_OWNER_TTL_MS,
   getKv,
   hasLiveActivePaneOwner,
+  listLiveActivePanes,
   registerActivePaneOwner,
   releaseDeadOwnerLock,
   releaseLock,
@@ -211,12 +212,16 @@ export class DispatchDb {
   }
 
   // ---------- Active Pane Ownership ----------
-  registerActivePaneOwner(scopeKey, paneId, { conversationId = '', nowMs = Date.now() } = {}) {
-    return registerActivePaneOwner(this.conn, scopeKey, paneId, { conversationId, nowMs });
+  registerActivePaneOwner(scopeKey, paneId, opts = {}) {
+    return registerActivePaneOwner(this.conn, scopeKey, paneId, opts);
   }
 
-  hasLiveActivePaneOwner(scopeKey, nowMs = Date.now()) {
-    return hasLiveActivePaneOwner(this.conn, scopeKey, nowMs);
+  hasLiveActivePaneOwner(scopeKey, nowMs = Date.now(), opts = {}) {
+    return hasLiveActivePaneOwner(this.conn, scopeKey, nowMs, opts);
+  }
+
+  listLiveActivePanes(opts = {}) {
+    return listLiveActivePanes(this.conn, opts);
   }
 
   // ---------- Pull-only Pane Dispatch ----------
@@ -232,14 +237,8 @@ export class DispatchDb {
     return claimPendingPaneDispatch(this.conn, opts);
   }
 
-  settlePendingPaneDispatch({
-    eventKey = '',
-    conversationId = '',
-    success = false,
-    detail = '',
-    nowMs = Date.now(),
-  } = {}) {
-    return settlePendingPaneDispatch(this.conn, { eventKey, conversationId, success, detail, nowMs });
+  settlePendingPaneDispatch(opts = {}) {
+    return settlePendingPaneDispatch(this.conn, opts);
   }
 
   // ---------- Layer 1: Repo Sync State, Items & Events ----------
@@ -374,8 +373,8 @@ export class DispatchDb {
     return hasProcessedDispatchForPrefix(this.conn, baseEventKey);
   }
 
-  countPendingPaneDispatches() {
-    return countPendingPaneDispatches(this.conn);
+  countPendingPaneDispatches(opts = {}) {
+    return countPendingPaneDispatches(this.conn, opts);
   }
 
   countUnconfirmedDeliveries(opts = {}) {
