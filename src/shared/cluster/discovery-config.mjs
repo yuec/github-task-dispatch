@@ -37,6 +37,15 @@ export function normalizeHttpsEndpointUrl(raw, fieldName = 'url') {
   if (trimmed.includes('?') || trimmed.includes('#')) {
     throw new Error(`Invalid ${fieldName}: query strings and fragments are forbidden`);
   }
+  if (trimmed.includes('\\')) {
+    throw new Error(`Invalid ${fieldName}: backslashes are forbidden`);
+  }
+  if (!/^https:\/\//i.test(trimmed) || /^https:\/\/\//i.test(trimmed)) {
+    throw new Error(`Invalid ${fieldName}: only https:// is allowed`);
+  }
+  if (/^https:\/\/[^/]*@/i.test(trimmed)) {
+    throw new Error(`Invalid ${fieldName}: embedded credentials are forbidden`);
+  }
 
   let parsed;
   try {
@@ -48,7 +57,7 @@ export function normalizeHttpsEndpointUrl(raw, fieldName = 'url') {
   if (parsed.protocol !== 'https:') {
     throw new Error(`Invalid ${fieldName}: only https:// is allowed`);
   }
-  if (parsed.username || parsed.password || /^https:\/\/[^/]*@/.test(trimmed)) {
+  if (parsed.username || parsed.password) {
     throw new Error(`Invalid ${fieldName}: embedded credentials are forbidden`);
   }
   if (!parsed.hostname) {
@@ -58,7 +67,8 @@ export function normalizeHttpsEndpointUrl(raw, fieldName = 'url') {
     throw new Error(`Invalid ${fieldName}: query strings and fragments are forbidden`);
   }
 
-  return trimmed.replace(/\/+$/, '');
+  const normalizedScheme = `https://${trimmed.slice('https://'.length)}`;
+  return normalizedScheme.replace(/\/+$/, '');
 }
 
 /**

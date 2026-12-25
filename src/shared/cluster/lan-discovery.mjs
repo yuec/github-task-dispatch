@@ -298,10 +298,10 @@ export function parseBeaconPacket(raw, rinfo) {
     instanceBootId,
     httpsPort: obj.httpsPort,
     address: sourceAddress,
-    rinfoPort: Number.isInteger(rinfo?.port) && rinfo.port > 0 ? rinfo.port : 0,
+    rinfoPort: Number.isInteger(rinfo?.port) && rinfo.port > 0 && rinfo.port <= 65535 ? rinfo.port : 0,
     onlineHostIds,
     ...(scopeHashes ? { scopeHashes } : {}),
-    ...(obj.scopeHashesTruncated ? { scopeHashesTruncated: true } : {}),
+    ...(obj.scopeHashesTruncated === true ? { scopeHashesTruncated: true } : {}),
   };
 }
 
@@ -362,7 +362,11 @@ function closeUdpSocket(sock) {
       resolve();
     };
     try {
-      sock.close(finish);
+      if (typeof sock.close === 'function') {
+        sock.close(finish);
+      } else {
+        finish();
+      }
     } catch {
       finish();
     }
@@ -403,6 +407,9 @@ export function createLanDiscovery(opts = {}) {
   let intervalTimer = null;
   let started = false;
   let startedAtMs = 0;
+  let startPromise = null;
+  let stopPromise = null;
+  let lifecycleEpoch = 0;
 
   function recordDiagnostic(key, diag) {
     const entry = {
@@ -463,6 +470,7 @@ export function createLanDiscovery(opts = {}) {
             '检测到远端信标 saltEpoch 与本地不一致，已忽略过期 scopeHashes；请通过已签名 HTTPS 控制通道同步刷新 clusterSalt。',
         });
       } else {
+        diagnostics.delete(`salt_epoch_mismatch:${parsed.nodeId}`);
         const localHashes = computeScopeHashes(localSalt, snapshot.scopeKeys || []);
         const localSet = new Set(localHashes || []);
         matchedScopeHashes = parsed.scopeHashes.hashes.filter((h) => localSet.has(h));
@@ -549,60 +557,85 @@ export function createLanDiscovery(opts = {}) {
 
   async function start() {
     if (started) return { port: boundPort };
-    startedAtMs = nowFn();
-
-    const sock = createSocketFn({ type: 'udp4', reuseAddr: true });
-    sock.on('message', (raw, rinfo) => {
-      evaluateIncomingBeacon(raw, rinfo);
-    });
-    await bindSocketWithLoopbackFallback(sock, port);
-    sock.on('error', (err) => {
-      recordInterfaceError(err, 'udp4');
-    });
-
-    try {
-      const addr = sock.address?.();
-      if (addr && Number.isInteger(addr.port) && addr.port > 0) {
-        boundPort = addr.port;
-      }
-    } catch (err) {
-      recordInterfaceError(err, 'udp4');
+    if (startPromise) return startPromise;
+    if (stopPromise) {
+      await stopPromise;
     }
 
-    try {
-      sock.setMulticastLoopback?.(true);
-    } catch (err) {
-      recordInterfaceError(err, 'loopback');
-    }
-    try {
-      sock.setBroadcast?.(true);
-    } catch (err) {
-      recordInterfaceError(err, 'broadcast');
-    }
-    sock.unref?.();
+    const myEpoch = ++lifecycleEpoch;
+    startPromise = (async () => {
+      startedAtMs = nowFn();
 
-    const { lanIfaces } = collectIpv4Targets(listInterfacesFn);
-    for (const item of lanIfaces) {
+      const sock = createSocketFn({ type: 'udp4', reuseAddr: true });
+      sock.on('message', (raw, rinfo) => {
+        evaluateIncomingBeacon(raw, rinfo);
+      });
       try {
-        sock.addMembership?.(multicastGroup, item.address);
+        await bindSocketWithLoopbackFallback(sock, port);
       } catch (err) {
-        recordInterfaceError(err, item.iface);
+        await closeUdpSocket(sock);
+        throw err;
       }
+
+      if (myEpoch !== lifecycleEpoch) {
+        await closeUdpSocket(sock);
+        return { port: boundPort };
+      }
+
+      sock.on('error', (err) => {
+        recordInterfaceError(err, 'udp4');
+      });
+
+      try {
+        const addr = sock.address?.();
+        if (addr && Number.isInteger(addr.port) && addr.port > 0) {
+          boundPort = addr.port;
+        }
+      } catch (err) {
+        recordInterfaceError(err, 'udp4');
+      }
+
+      try {
+        sock.setMulticastLoopback?.(true);
+      } catch (err) {
+        recordInterfaceError(err, 'loopback');
+      }
+      try {
+        sock.setBroadcast?.(true);
+      } catch (err) {
+        recordInterfaceError(err, 'broadcast');
+      }
+      sock.unref?.();
+
+      const { loopbackAddrs, lanIfaces } = collectIpv4Targets(listInterfacesFn);
+      for (const item of [...loopbackAddrs, ...lanIfaces]) {
+        try {
+          sock.addMembership?.(multicastGroup, item.address);
+        } catch (err) {
+          recordInterfaceError(err, item.iface);
+        }
+      }
+
+      socket = sock;
+      started = true;
+
+      if (Number.isFinite(broadcastIntervalMs) && broadcastIntervalMs > 0) {
+        intervalTimer = setInterval(() => {
+          announceNow().catch((err) => {
+            console.error('[lan-discovery] periodic announce failed:', err?.message || err);
+          });
+        }, broadcastIntervalMs);
+        intervalTimer.unref?.();
+      }
+
+      return { port: boundPort };
+    })();
+
+    try {
+      return await startPromise;
+    } finally {
+      startPromise = null;
     }
-
-    socket = sock;
-    started = true;
-
-    if (Number.isFinite(broadcastIntervalMs) && broadcastIntervalMs > 0) {
-      intervalTimer = setInterval(() => {
-        announceNow().catch((err) => {
-          console.error('[lan-discovery] periodic announce failed:', err?.message || err);
-        });
-      }, broadcastIntervalMs);
-      intervalTimer.unref?.();
-    }
-
-    return { port: boundPort };
   }
 
   async function announceNow() {
@@ -631,17 +664,21 @@ export function createLanDiscovery(opts = {}) {
       recordInterfaceError(loErr, loopbackAddrs[0]?.iface || 'lo0');
     }
 
-    if (lanIfaces.length > 0) {
-      for (const item of lanIfaces) {
+    const multicastIfaces = [...loopbackAddrs, ...lanIfaces];
+    if (multicastIfaces.length > 0) {
+      for (const item of multicastIfaces) {
+        let multicastIfaceReady = true;
         try {
           socket.setMulticastInterface?.(item.address);
         } catch (err) {
+          multicastIfaceReady = false;
           recordInterfaceError(err, item.iface);
-          continue;
         }
-        const mErr = await sendUdpBuffer(socket, buf, targetPort, multicastGroup);
-        if (mErr) {
-          recordInterfaceError(mErr, item.iface);
+        if (multicastIfaceReady) {
+          const mErr = await sendUdpBuffer(socket, buf, targetPort, multicastGroup);
+          if (mErr) {
+            recordInterfaceError(mErr, item.iface);
+          }
         }
         if (item.broadcast) {
           const bErr = await sendUdpBuffer(socket, buf, targetPort, item.broadcast);
@@ -650,7 +687,7 @@ export function createLanDiscovery(opts = {}) {
           }
         }
       }
-    } else if (loopbackAddrs.length === 0) {
+    } else {
       const mErr = await sendUdpBuffer(socket, buf, targetPort, multicastGroup);
       if (mErr && INTERFACE_ERR_CODES.has(String(mErr?.code || ''))) {
         recordInterfaceError(mErr, 'multicast');
@@ -662,14 +699,30 @@ export function createLanDiscovery(opts = {}) {
   }
 
   async function stop() {
-    if (intervalTimer) {
-      clearInterval(intervalTimer);
-      intervalTimer = null;
+    if (stopPromise) {
+      return stopPromise;
     }
-    const sockToClose = socket;
-    socket = null;
-    started = false;
-    await closeUdpSocket(sockToClose);
+    lifecycleEpoch += 1;
+    stopPromise = (async () => {
+      if (startPromise) {
+        await startPromise.catch((err) => {
+          console.error('[lan-discovery] pending start failed during stop:', err?.message || err);
+        });
+      }
+      if (intervalTimer) {
+        clearInterval(intervalTimer);
+        intervalTimer = null;
+      }
+      const sockToClose = socket;
+      socket = null;
+      started = false;
+      await closeUdpSocket(sockToClose);
+    })();
+    try {
+      return await stopPromise;
+    } finally {
+      stopPromise = null;
+    }
   }
 
   return {

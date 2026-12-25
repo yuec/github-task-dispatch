@@ -503,11 +503,25 @@ test('lan-discovery: invalid clusterSalt omits scopeHashes, unpaired decodes met
   assert.match(String(mismatch.guidance || ''), /https|同步|salt/i);
   assert.deepEqual(paired.getPeers()[0].matchedScopeHashes ?? [], []);
 
-  // Malformed packets rejected cleanly
+  // Re-matching saltEpoch clears stale salt_epoch_mismatch diagnostic
+  rxSocket(pairedSockets).emitPacket(
+    sampleBeacon({ nodeId: 'node:eeeef00011112222', scopeHashes: { saltEpoch: 3, hashes: [remoteHash] } }),
+    { address: '192.168.10.21', family: 'IPv4', port: 49890 }
+  );
+  assert.deepEqual(paired.getPeers()[0].matchedScopeHashes, [remoteHash]);
+  assert.equal(paired.getDiagnostics().some((d) => d.code === 'salt_epoch_mismatch'), false);
+
+  // Malformed packets & strict field boundary checks
   assert.equal(mod.parseBeaconPacket(Buffer.from('{not-json'), { address: '127.0.0.1' }), null);
   assert.equal(mod.parseBeaconPacket(Buffer.from(JSON.stringify(sampleBeacon({ proto: 2 }))), { address: '127.0.0.1' }), null);
   assert.equal(mod.parseBeaconPacket(Buffer.from(JSON.stringify(sampleBeacon({ httpsPort: 70000 }))), { address: '127.0.0.1' }), null);
   assert.equal(mod.parseBeaconPacket(Buffer.from(JSON.stringify(sampleBeacon({ pubKeyFp: 'BAD' }))), { address: '127.0.0.1' }), null);
+  const strictParsed = mod.parseBeaconPacket(
+    Buffer.from(JSON.stringify({ ...sampleBeacon(), scopeHashesTruncated: 'false' })),
+    { address: '127.0.0.1', port: 99999 }
+  );
+  assert.equal(strictParsed.scopeHashesTruncated, undefined);
+  assert.equal(strictParsed.rinfoPort, 0);
 });
 
 test('lan-discovery: isolates EPERM/EACCES/ENETUNREACH per interface, keeps loopback alive, and reports ONE_WAY_UNREACHABLE', async (t) => {
@@ -615,6 +629,11 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
     'http://127.0.0.1:8443',
     'http://registry.example.com',
     'https://user:pass@control.local:8443',
+    'HTTPS://@control.local:8443',
+    'https://@control.local:8443',
+    'https:control.local:8443',
+    'https:///control.local:8443',
+    'https://control.local:8443\\foo',
     'https://control.local:8443?token=abc',
     'https://control.local:8443#fragment',
     'https://control.local:8443/\x00bad',
@@ -626,6 +645,12 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
     assert.throws(() => mod.normalizeControlClientConfig({ manualUrl: badUrl }), `manualUrl must reject ${badUrl}`);
     assert.throws(() => mod.normalizeControlClientConfig({ registryUrl: badUrl }), `registryUrl must reject ${badUrl}`);
   }
+  const upperNormalized = mod.normalizeControlClientConfig({
+    manualUrl: 'HTTPS://control.local:8443/',
+    registryUrl: 'HTTPS://registry.example.com:8443/',
+  });
+  assert.equal(upperNormalized.manualUrl, 'https://control.local:8443');
+  assert.equal(upperNormalized.registryUrl, 'https://registry.example.com:8443');
   for (const badFp of ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), 'z'.repeat(64)]) {
     assert.throws(() => mod.normalizeControlClientConfig({ expectedPubKeyFp: badFp }));
   }
@@ -707,10 +732,90 @@ test('control-host: starts and stops lan-discovery strictly with controlServer l
       assert.ok(tracker.state.lastOpts?.httpsPort > 0);
       assert.match(tracker.state.lastOpts?.pubKeyFp || '', /^[0-9a-f]{64}$/);
       assert.equal(typeof tracker.state.lastOpts?.getBeaconSnapshot, 'function');
+      assert.ok(tracker.state.lastOpts.getBeaconSnapshot().clusterSalt);
+      db.close();
+      assert.equal(tracker.state.lastOpts.getBeaconSnapshot().clusterSalt, '');
+      assert.deepEqual(tracker.state.lastOpts.getPairedPeerIdsFn(), []);
     }
     await host.stop();
     assert.equal(tracker.state.stopped, expectDiscovery, label);
   }
+});
+
+test('lan-discovery regression: setMulticastInterface EPERM still broadcasts subnet, loopback-only tries multicast, and start/stop cleans up sockets', async (t) => {
+  const mod = await import(LAN_DISCOVERY_URL);
+
+  // 1. setMulticastInterface EPERM skips multicastGroup for that iface but still sends directed subnet broadcast
+  const ifSockets = [];
+  const ifDisc = mod.createLanDiscovery({
+    ...sampleBeacon(),
+    port: 49892,
+    multicastGroup: TEST_MULTICAST_GROUP,
+    broadcastIntervalMs: 0,
+    listInterfacesFn: () => ({
+      lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }],
+      en0: [{ address: '192.168.1.10', netmask: '255.255.255.0', family: 'IPv4', internal: false }],
+    }),
+    createSocketFn: (opts) => {
+      const s = makeFakeSocket(ifSockets, opts);
+      s.setMulticastInterface = (addr) => {
+        if (addr === '192.168.1.10') throw makeErrno('EPERM', 'Operation not permitted');
+        ifSockets[ifSockets.length - 1].multicastInterface = addr;
+      };
+      return s;
+    },
+  });
+  t.after(async () => { await ifDisc.stop(); });
+  await ifDisc.start();
+  await ifDisc.announceNow();
+  assert.ok(ifSockets[0].memberships.some((m) => m.ifaceAddr === '127.0.0.1'));
+  const sentPairs = ifSockets[0].sends.map((x) => x.addr);
+  assert.ok(sentPairs.includes('127.0.0.1'));
+  assert.ok(sentPairs.includes(TEST_MULTICAST_GROUP));
+  assert.ok(sentPairs.includes('192.168.1.255'), 'expected directed broadcast even when setMulticastInterface fails');
+  assert.ok(ifDisc.getDiagnostics().some((d) => d.code === 'EPERM' && d.iface === 'en0'));
+
+  // 2. Loopback-only (no physical LAN) still attempts multicast membership + send on 127.0.0.1
+  const loOnlySockets = [];
+  const loOnlyDisc = mod.createLanDiscovery({
+    ...sampleBeacon(),
+    port: 49892,
+    multicastGroup: TEST_MULTICAST_GROUP,
+    broadcastIntervalMs: 0,
+    listInterfacesFn: () => ({ lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }] }),
+    createSocketFn: (opts) => makeFakeSocket(loOnlySockets, opts),
+  });
+  t.after(async () => { await loOnlyDisc.stop(); });
+  await loOnlyDisc.start();
+  await loOnlyDisc.announceNow();
+  assert.ok(loOnlySockets[0].memberships.some((m) => m.ifaceAddr === '127.0.0.1'));
+  assert.ok(loOnlySockets[0].sends.some((s) => s.addr === TEST_MULTICAST_GROUP));
+  assert.ok(loOnlySockets[0].sends.some((s) => s.addr === '127.0.0.1'));
+
+  // 3. Bind failure closes socket without leak; concurrent stop() during start() closes socket cleanly
+  const failSockets = [];
+  failSockets.onBindError = () => makeErrno('EADDRINUSE', 'Address already in use');
+  const failDisc = mod.createLanDiscovery({
+    ...sampleBeacon(),
+    port: 49893,
+    broadcastIntervalMs: 5000,
+    createSocketFn: (opts) => makeFakeSocket(failSockets, opts),
+  });
+  await assert.rejects(() => failDisc.start(), { code: 'EADDRINUSE' });
+  assert.equal(failSockets[0].closed, true);
+
+  const raceSockets = [];
+  const raceDisc = mod.createLanDiscovery({
+    ...sampleBeacon(),
+    port: 49894,
+    broadcastIntervalMs: 5000,
+    listInterfacesFn: () => ({ lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', internal: true }] }),
+    createSocketFn: (opts) => makeFakeSocket(raceSockets, opts),
+  });
+  const startP = raceDisc.start();
+  await raceDisc.stop();
+  await startP;
+  assert.equal(raceSockets[0].closed, true);
 });
 
 test('architecture hygiene: zero UDS/node:net/endpoint.json/host-runtimes coupling, passive registryUrl, line ratchets, and 3 prod deps', () => {

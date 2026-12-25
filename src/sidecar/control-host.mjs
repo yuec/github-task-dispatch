@@ -47,7 +47,7 @@ export function parseExplicitControlPort(raw, label = '--port') {
 
 function clearControlRuntimeKv(db) {
   if (!db) return;
-  if (db.conn && db.conn.open !== false && typeof db.conn.prepare === 'function') {
+  if (db.conn && db.conn.open !== false && db.conn.isOpen !== false && typeof db.conn.prepare === 'function') {
     db.conn.prepare('DELETE FROM kv_store WHERE key = ?').run('control_runtime');
     return;
   }
@@ -164,15 +164,28 @@ export function createControlHost({
           httpsPort: server.port,
           getBeaconSnapshot: () => {
             const curConn = db?.conn || db;
-            const curState = db?.getClusterState ? db.getClusterState() : getClusterState(curConn);
-            const curCfg = readConfig();
+            let curState = null;
+            if (curConn && curConn.open !== false && curConn.isOpen !== false) {
+              try {
+                curState = db?.getClusterState ? db.getClusterState() : getClusterState(curConn);
+              } catch (err) {
+                console.error('[control-host] failed reading cluster_state:', err?.message || err);
+                curState = null;
+              }
+            }
+            let curCfg = null;
+            try {
+              curCfg = readConfig();
+            } catch (err) {
+              console.error('[control-host] failed reading config for beacon snapshot:', err?.message || err);
+            }
             const scopeKeys = Array.isArray(curCfg?.repos)
               ? curCfg.repos.map((r) => r?.scopeKey).filter(Boolean)
               : [];
             return {
               onlineHostIds: [],
               scopeKeys,
-              clusterSalt: curState?.clusterSalt || clusterState.clusterSalt || '',
+              clusterSalt: curState?.clusterSalt || '',
               saltEpoch: Number(curState?.saltEpoch ?? clusterState.saltEpoch ?? 1),
               centerNodeId: curState?.centerNodeId || clusterState.centerNodeId,
               controlEpoch: Number(curState?.controlEpoch ?? clusterState.controlEpoch ?? 1),
@@ -181,7 +194,7 @@ export function createControlHost({
           },
           getPairedPeerIdsFn: () => {
             const curConn = db?.conn || db;
-            if (!curConn || curConn.open === false) return [];
+            if (!curConn || curConn.open === false || curConn.isOpen === false) return [];
             try {
               return listTrustedPeers(curConn).map((p) => p.nodeId);
             } catch (err) {
