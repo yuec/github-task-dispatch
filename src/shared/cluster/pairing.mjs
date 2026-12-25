@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
+import { formatTrustedPeerRow } from '../db/cluster-state.mjs';
 import { runImmediateWithRetry } from '../db/migrations.mjs';
-import { computePublicKeyFingerprint, deriveNodeId } from './identity.mjs';
+import { computePublicKeyFingerprint, decodeEd25519Signature, deriveNodeId } from './identity.mjs';
 
 export const DEFAULT_PAIRING_TTL_MS = 300_000;
 export const DEFAULT_PAIRING_MAX_ATTEMPTS = 5;
@@ -13,18 +14,6 @@ function sha256Hex(value) {
 
 function sha256Bytes(value) {
   return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest();
-}
-
-function decodeEd25519Signature(signature) {
-  if (Buffer.isBuffer(signature)) {
-    return signature;
-  }
-  const text = String(signature || '').trim();
-  if (!text) return Buffer.alloc(0);
-  if (/^[0-9a-f]{128}$/i.test(text)) {
-    return Buffer.from(text, 'hex');
-  }
-  return Buffer.from(text, 'base64');
 }
 
 function buildPairingProofPayload({ voucherId, centerNodeId, nodeId, pubKeyFp, tsMs, nonce }) {
@@ -59,6 +48,9 @@ export function createPairingVoucher(
   const cleanPubKeyFp = String(pubKeyFp || '').trim().toLowerCase();
   if (!cleanClusterId || !cleanCenterNodeId || !/^[0-9a-f]{64}$/.test(cleanPubKeyFp)) {
     throw new Error('createPairingVoucher requires clusterId, centerNodeId, and 64-hex pubKeyFp');
+  }
+  if (!Number.isFinite(nowMs)) {
+    throw new Error('nowMs must be a finite number');
   }
   const effectiveTtl = Number(ttlMs);
   const effectiveMaxAttempts = Number(maxAttempts);
@@ -131,6 +123,9 @@ export function redeemPairingVoucher(
     nowMs = Date.now(),
   } = {}
 ) {
+  if (!Number.isFinite(nowMs)) {
+    throw new Error('nowMs must be a finite number');
+  }
   const cleanLocality = String(locality || '').trim();
   if (!VALID_PAIRING_LOCALITIES.has(cleanLocality)) {
     throw new Error(`Invalid pairing locality "${cleanLocality}": expected local, lan, or remote`);
@@ -204,7 +199,14 @@ export function redeemPairingVoucher(
       throw new Error(`Peer ${cleanNodeId} is already paired and active`);
     }
 
-    if (!cleanNonce || !Number.isFinite(numericTs) || Math.abs(nowMs - numericTs) > PAIRING_TIME_WINDOW_MS) {
+    if (
+      !cleanNonce ||
+      tsMs === null ||
+      tsMs === '' ||
+      typeof tsMs === 'boolean' ||
+      !Number.isFinite(numericTs) ||
+      Math.abs(nowMs - numericTs) > PAIRING_TIME_WINDOW_MS
+    ) {
       throw new Error('Pairing proof timestamp out of 60s window or missing nonce');
     }
 
@@ -277,7 +279,9 @@ export function redeemPairingVoucher(
         nowMs
       );
 
-    const peer = conn.prepare('SELECT * FROM trusted_peers WHERE node_id = ?').get(cleanNodeId);
+    const peer = formatTrustedPeerRow(
+      conn.prepare('SELECT * FROM trusted_peers WHERE node_id = ?').get(cleanNodeId)
+    );
     return {
       peer,
       clusterId: voucher.cluster_id,

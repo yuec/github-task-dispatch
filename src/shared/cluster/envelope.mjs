@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { runImmediateWithRetry } from '../db/migrations.mjs';
+import { decodeEd25519Signature } from './identity.mjs';
 
 export const ENVELOPE_PROTO_VERSION = 1;
 export const ENVELOPE_TIME_WINDOW_MS = 60_000;
@@ -33,6 +34,9 @@ export function buildCanonicalPath(rawUrlOrPath) {
   if (pathname.includes('//')) {
     throw new Error(`Canonical path must not contain '//': ${raw}`);
   }
+  if (pathname.includes('\\')) {
+    throw new Error(`Canonical path must not contain '\\': ${raw}`);
+  }
 
   const segments = pathname.split('/');
   for (const seg of segments) {
@@ -47,6 +51,9 @@ export function buildCanonicalPath(rawUrlOrPath) {
     }
     if (decodedSeg === '..') {
       throw new Error(`Canonical path must not contain encoded '..' segment: ${raw}`);
+    }
+    if (decodedSeg.includes('/') || decodedSeg.includes('\\')) {
+      throw new Error(`Canonical path segment must not contain encoded separator: ${raw}`);
     }
   }
 
@@ -109,18 +116,6 @@ function buildCanonicalEnvelopeHeader({
     String(nonce || ''),
     String(bodySha256 || ''),
   ].join('\n');
-}
-
-function decodeEd25519Signature(signature) {
-  if (Buffer.isBuffer(signature)) {
-    return signature;
-  }
-  const text = String(signature || '').trim();
-  if (!text) return Buffer.alloc(0);
-  if (/^[0-9a-f]{128}$/i.test(text)) {
-    return Buffer.from(text, 'hex');
-  }
-  return Buffer.from(text, 'base64');
 }
 
 /**
@@ -188,7 +183,7 @@ export function verifyEnvelope(
     nowMs = Date.now(),
   } = {}
 ) {
-  if (!envelope || typeof envelope !== 'object' || Number(envelope.proto) !== ENVELOPE_PROTO_VERSION) {
+  if (!envelope || typeof envelope !== 'object' || envelope.proto !== ENVELOPE_PROTO_VERSION) {
     return { ok: false, code: 'BAD_SIGNATURE' };
   }
 
@@ -210,14 +205,18 @@ export function verifyEnvelope(
   if (String(envelope.centerNodeId || '') !== String(localCenterNodeId || '')) {
     return { ok: false, code: 'WRONG_CENTER_NODE' };
   }
-  if (Number(envelope.controlEpoch) !== Number(localControlEpoch)) {
+  if (
+    typeof envelope.controlEpoch !== 'number' ||
+    !Number.isFinite(envelope.controlEpoch) ||
+    envelope.controlEpoch !== Number(localControlEpoch)
+  ) {
     return { ok: false, code: 'STALE_CONTROL_EPOCH' };
   }
 
   // Step 3: time window, body hash, and Ed25519 signature
-  const tsMs = Number(envelope.tsMs);
-  const clockSkewMs = nowMs - tsMs;
-  if (!Number.isFinite(tsMs) || Math.abs(clockSkewMs) > ENVELOPE_TIME_WINDOW_MS) {
+  const tsMs = typeof envelope.tsMs === 'number' ? envelope.tsMs : Number.NaN;
+  const clockSkewMs = Number.isFinite(nowMs) && Number.isFinite(tsMs) ? nowMs - tsMs : Number.NaN;
+  if (!Number.isFinite(nowMs) || !Number.isFinite(tsMs) || Math.abs(clockSkewMs) > ENVELOPE_TIME_WINDOW_MS) {
     return {
       ok: false,
       code: 'TS_OUT_OF_WINDOW',

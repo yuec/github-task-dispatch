@@ -15,7 +15,7 @@ function formatClusterStateRow(row) {
   };
 }
 
-function formatTrustedPeerRow(row) {
+export function formatTrustedPeerRow(row) {
   if (!row) return null;
   return {
     nodeId: row.node_id,

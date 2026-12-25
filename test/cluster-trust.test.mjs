@@ -360,6 +360,15 @@ test('pairing: stores only sha256 token_hash, enforces PoP + single-use + no clu
         buildPairingReq(pairingMod, { voucher: expiredV, center, node: other, nowMs: nowMs + 2_000, displayName: 'Expired', locality: 'local' })
       )
     );
+
+    // Non-finite nowMs (NaN / Infinity / null) must fail-closed even on expired vouchers
+    for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, '1760000000000']) {
+      assert.throws(() =>
+        pairingMod.redeemPairingVoucher(db.conn, buildPairingReq(pairingMod, {
+          voucher: expiredV, center, node: other, nowMs, displayName: 'NonFiniteNow', locality: 'local', overrides: { nowMs: badNow },
+        })), /finite/i
+      );
+    }
   } finally {
     db.close();
     cleanup();
@@ -495,6 +504,11 @@ test('envelope: buildCanonicalPath rejects #fragment, .., and //, and sorts quer
   assert.throws(() => buildCanonicalPath('/v1/state#frag'), /fragment|#/i);
   assert.throws(() => buildCanonicalPath('/v1/../etc/passwd'), /\.\./);
   assert.throws(() => buildCanonicalPath('/v1//state'), /\/\//);
+
+  // Encoded path separators and traversal segments must be rejected fail-closed
+  for (const badPath of ['/v1/..%2fadmin', '/v1/foo%2f..%2fbar', '/v1/foo%2f%2fbar', '/v1/..%5cadmin', '/v1/..\\admin', '/v1/%2e%2e/admin', '/v1/%ZZ']) {
+    assert.throws(() => buildCanonicalPath(badPath));
+  }
 });
 
 test('envelope: sign/verify succeeds, enforces 4-step fail-closed checks, never writes nonce on bad signature, and persists nonce across DB reopen', async () => {
@@ -611,6 +625,21 @@ test('envelope: sign/verify succeeds, enforces 4-step fail-closed checks, never 
     assert.equal(skewRes.code, 'TS_OUT_OF_WINDOW');
     assert.equal(typeof skewRes.clockSkewMs, 'number');
     assert.ok(Math.abs(skewRes.clockSkewMs) > 60_000);
+
+    // Strict proto === 1, numeric controlEpoch, and finite nowMs checks
+    const baseVerify = { method: 'POST', path: '/v1/dispatches/claim?a=1&z=9', rawBody, localCenterNodeId: ctx.center.nodeId, localControlEpoch: 1 };
+    for (const badProto of [true, '1', [1], 2, null]) {
+      const r = envelopeMod.verifyEnvelope(db.conn, { ...baseVerify, envelope: { ...envelope, proto: badProto }, nowMs });
+      assert.deepEqual([r.ok, r.code], [false, 'BAD_SIGNATURE']);
+    }
+    for (const badEpoch of [true, '1', [1]]) {
+      const r = envelopeMod.verifyEnvelope(db.conn, { ...baseVerify, envelope: { ...envelope, controlEpoch: badEpoch }, nowMs });
+      assert.deepEqual([r.ok, r.code], [false, 'STALE_CONTROL_EPOCH']);
+    }
+    for (const badNow of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null]) {
+      const r = envelopeMod.verifyEnvelope(db.conn, { ...baseVerify, envelope, nowMs: badNow });
+      assert.deepEqual([r.ok, r.code, r.clockSkewMs], [false, 'TS_OUT_OF_WINDOW', 0]);
+    }
 
     // Still zero rows in nonce_cache after all rejected requests
     assert.equal(db.conn.prepare('SELECT COUNT(*) AS cnt FROM nonce_cache').get().cnt, 0);

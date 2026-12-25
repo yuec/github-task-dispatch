@@ -42,6 +42,18 @@ function toPrivateKeyObject(privateKey) {
   return assertEd25519KeyObject(keyObj, 'private key');
 }
 
+export function decodeEd25519Signature(signature) {
+  if (Buffer.isBuffer(signature)) {
+    return signature;
+  }
+  const text = String(signature || '').trim();
+  if (!text) return Buffer.alloc(0);
+  if (/^[0-9a-f]{128}$/i.test(text)) {
+    return Buffer.from(text, 'hex');
+  }
+  return Buffer.from(text, 'base64');
+}
+
 /**
  * Compute lowercase hex SHA-256 fingerprint of an Ed25519 SPKI DER public key.
  */
