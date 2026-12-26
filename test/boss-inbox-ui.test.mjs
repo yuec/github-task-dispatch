@@ -1518,7 +1518,7 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
     try {
       await mounted.settle(30);
 
-      // 1. BossDesk sits above TeamOffice (6 seats in 3x2 room), and stays visible when TeamOffice collapses or switches to 阶段列表
+      // 1. BossDesk sits above TeamOffice (6 seats in 3x2 room), and TeamOffice stays permanently expanded without a collapse button
       const officeRoom = mounted.findAll((el) => String(el.props?.className || '').includes('gtd-office-room'))[0];
       assert.ok(officeRoom, 'TeamOffice room should render');
       assert.equal(officeRoom.props?.['data-seats'], 6, 'TeamOffice must remain 6 workstations');
@@ -1528,13 +1528,12 @@ test('App + BossDesk + BossInboxSheet + ChannelThreadSheet: end-to-end thread ju
       assert.ok(bossText.includes('#118 Approve boss inbox design'), 'BossDesk should preview top urgent #118');
       assert.ok(bossText.includes('待办 2'), 'BossDesk should show 待办 2 button');
 
-      // Collapse 团队工位 -> BossDesk still visible
+      // 团队工位 header has no collapse toggle button and TeamOffice room remains visible
       const teamToggleBtn = mounted.findAll(
         (el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')
-      )[0];
-      assert.ok(teamToggleBtn);
-      mounted.clickElement(teamToggleBtn);
-      assert.ok(mounted.textOf().includes('待办 2'), 'BossDesk must stay visible when TeamOffice collapses');
+      );
+      assert.equal(teamToggleBtn.length, 0, 'TeamOffice header must NOT render a collapse toggle button');
+      assert.ok(mounted.textOf().includes('待办 2'), 'BossDesk must stay visible above TeamOffice');
 
       // Switch to 阶段列表 -> BossDesk still visible
       const stageListBtn = mounted.findAll(

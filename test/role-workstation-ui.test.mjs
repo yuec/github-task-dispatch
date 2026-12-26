@@ -1203,6 +1203,7 @@ test('Workstation 2: STAGE_META supports stage:done and computeTaskPipelineProgr
 
 test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工位, preserves tablist[0], and filters/searches both views', async () => {
   const env = makeTempEnv('gtd-ws-view-switch-');
+  const browser = setupMockBrowserEnv();
   try {
     const ui = await loadUiHarness(env.dir);
     const subs = makeFactorySubs('acme/app');
@@ -1463,21 +1464,12 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
 
     assert.ok(text.includes('Worker-A'), 'Default view must be 角色工位');
 
-    const blockedTrigger = mounted.findAll(
-      (el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞 2')
+    // In TeamOffice mode, Control desk opens Blocked Task drawer & Worker Pool shared bubble opens Paused Task drawer
+    const ctrlDeskBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === subs[0].id
     )[0];
-    assert.ok(blockedTrigger);
-    mounted.clickElement(blockedTrigger);
-    const blockedViewText = mounted.textOf();
-    assert.equal(blockedViewText.includes('Work Active Task'), false, 'Blocked filter must hide non-blocked active task');
-
-    // Roles with matching blocked/paused pending tasks stay visible with 1 待办 and open in Sheet drawer
-    const ctrlBlockedBtn = mounted.findAll(
-      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
-    )[0];
-    assert.ok(ctrlBlockedBtn);
-    assert.ok(mounted.textOf(ctrlBlockedBtn).includes('1 待办'));
-    mounted.clickElement(ctrlBlockedBtn);
+    assert.ok(ctrlDeskBtn, 'Control desk must render in TeamOffice');
+    mounted.clickElement(ctrlDeskBtn);
     assert.ok(mounted.textOf(mounted.findAll(isSheetContent)[0]).includes('Blocked Task'));
     mounted.clickElement(
       findInSubtree(
@@ -1486,12 +1478,10 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
       )[0]
     );
 
-    const poolBlockedBtn = mounted.findAll(
-      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Worker Pool')
-    )[0];
-    assert.ok(poolBlockedBtn);
-    assert.ok(mounted.textOf(poolBlockedBtn).includes('1 待办'));
-    mounted.clickElement(poolBlockedBtn);
+    const poolBubble = officeBubble(mounted, (p) => p['aria-label']?.includes('Worker Pool 共享'));
+    assert.ok(poolBubble.trigger, 'Worker Pool shared queue bubble must render');
+    mounted.clickElement(poolBubble.trigger);
+    mounted.clickElement(poolBubble.detail);
     assert.ok(mounted.textOf(mounted.findAll(isSheetContent)[0]).includes('Paused Task'));
     mounted.clickElement(
       findInSubtree(
@@ -1499,6 +1489,16 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
         (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
       )[0]
     );
+
+    const blockedTrigger = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞 2')
+    )[0];
+    assert.ok(blockedTrigger);
+    mounted.clickElement(blockedTrigger);
+    const blockedViewText = mounted.textOf();
+    assert.equal(blockedViewText.includes('Work Active Task'), false, 'Blocked filter must hide non-blocked active task');
+    assert.ok(blockedViewText.includes('Blocked Task'), 'Blocked filter must render matching Control pending task');
+    assert.ok(blockedViewText.includes('Paused Task'), 'Blocked filter must render matching Worker Pool pending task');
 
     const allTrigger = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('全部 3')
@@ -1552,6 +1552,7 @@ test('Workstation 3: TasksView renders readonly sync bar, defaults to 角色工�
 
     mounted.unmount();
   } finally {
+    browser.restore();
     env.cleanup();
   }
 });
@@ -1906,107 +1907,82 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
     );
 
     const text = mounted.textOf();
-    for (const label of ['Control', 'Planner', 'Sensor', 'Worker-A', 'Worker-B', 'Judge', 'SecurityBot']) {
-      assert.ok(text.includes(label), `RoleStationsView must render role/member ${label}`);
+    for (const label of ['Control', 'Planner', 'Sensor', 'Worker-A', 'Worker-B', 'Judge']) {
+      assert.ok(text.includes(label), `TeamOffice must render desk ${label}`);
     }
     assert.equal(
-      text.includes('当前空闲，等待任务触发'),
-      false,
-      'Idle role/member Tabs must remain compact without placeholder card'
+      mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true').length,
+      0,
+      'Deleted showList idle pool pills must not render'
+    );
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')).length,
+      0,
+      'TeamOffice header must not render a collapse toggle button'
     );
 
-    // Pixel-art workstation SVG contract (viewBox="0 0 32 20", crispEdges, h-7/h-6 aspect-[32/20] transparent backdrop)
-    const initialSvgs = mounted.findAll(isWorkstationSvg);
-    const busySvgs = initialSvgs.filter((svg) => svg.props?.['data-busy'] === 'true');
-    assert.ok(busySvgs.length >= 4, 'Busy role/member Tabs must render workstation SVGs while collapsed');
-    for (const svg of initialSvgs) {
+    // Reveal 7th+ seats (SecurityBot, DisabledRole) via 再看 2 个工位
+    const moreSeatsBtn = mounted.findAll(
+      (el) => el.tag === 'button' && mounted.textOf(el).includes('再看')
+    )[0];
+    assert.ok(moreSeatsBtn, 'TeamOffice must show 再看 N 个工位 button when > 6 desks');
+    mounted.clickElement(moreSeatsBtn);
+    const expandedText = mounted.textOf();
+    assert.ok(expandedText.includes('SecurityBot'));
+    assert.ok(expandedText.includes('DisabledRole'));
+
+    // Active bubbles show task titles and pipeline step progress; Worker-A bubble shows 4/6 实施
+    assert.ok(expandedText.includes('Plan Architecture'));
+    assert.ok(expandedText.includes('Implement Station UI'));
+    assert.ok(expandedText.includes('Verify Station PR'));
+    assert.ok(expandedText.includes('Security Audit PR'));
+    assert.ok(expandedText.includes('4/6'), 'Worker-A bubble must display step progress 4/6');
+    assert.ok(expandedText.includes('实施'));
+
+    // Search filter activates showResults with ActiveWorkstationCard + RoleWorkstationSvg (32x20, crispEdges, transparent)
+    const searchBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务'
+    )[0];
+    assert.ok(searchBtn);
+    mounted.clickElement(searchBtn);
+    const searchInput = mounted.findAll((el) => el.tag === 'input')[0];
+    mounted.changeValue(searchInput, 'Implement');
+
+    const resultSvgs = mounted.findAll(isWorkstationSvg);
+    assert.ok(resultSvgs.length >= 1, 'Filtered showResults must render ActiveWorkstationCard RoleWorkstationSvg');
+    for (const svg of resultSvgs) {
       const cls = String(svg.props?.className || '');
-      const expectedHeightCls = svg.props?.['data-busy'] === 'false' ? 'h-6' : 'h-7';
       assert.equal(svg.props?.viewBox, '0 0 32 20', 'Pixel workstation SVG must use 32x20 grid');
       assert.equal(svg.props?.shapeRendering, 'crispEdges', 'Pixel workstation SVG must use crispEdges');
-      assert.ok(
-        cls.includes(expectedHeightCls) && cls.includes('aspect-[32/20]'),
-        `Expected ${expectedHeightCls} aspect-[32/20] pixel SVG, got: ${cls}`
-      );
-      assert.ok(cls.includes('bg-transparent'), `Expected transparent viewport backdrop, got: ${cls}`);
-      assert.equal(cls.includes('bg-slate-950'), false, `Must not render dark bg-slate-950 backdrop, got: ${cls}`);
-      assert.equal(cls.includes('border-slate-700/80'), false, `Must not render dark border frame, got: ${cls}`);
-      assert.equal(cls.includes('shadow-xs'), false, `Must not render box shadow frame, got: ${cls}`);
+      assert.ok(cls.includes('h-7') && cls.includes('aspect-[32/20]'));
+      assert.ok(cls.includes('bg-transparent'));
+      assert.equal(cls.includes('bg-slate-950'), false);
     }
-
-    // Active roles & Pool members display active task, progress, elapsed time & external link directly on Tab
-    // Zero-pending top-level role Tabs must be disabled and hide ChevronRight; Pool member headers use semantic <div>
-    for (const [roleLabel, taskTitle] of [
-      ['Planner', 'Plan Architecture'],
-      ['Judge', 'Verify Station PR'],
-      ['SecurityBot', 'Security Audit PR'],
-    ]) {
-      const headerBtn = mounted.findAll(
-        (el) =>
-          el.tag === 'button' &&
-          el.props?.onClick === undefined &&
-          mounted.textOf(el).includes(roleLabel)
-      )[0];
-      assert.ok(headerBtn, `${roleLabel} header button must exist`);
-      assert.equal(headerBtn.props.disabled, true, `${roleLabel} with 0 pending must be disabled`);
-      assert.equal(
-        hasClassInSubtree(headerBtn, 'lucide-chevron-right'),
-        false,
-        `${roleLabel} with 0 pending must hide ChevronRight`
-      );
-      assert.ok(text.includes(taskTitle), `${roleLabel} active task "${taskTitle}" must be visible in Tab`);
-    }
-    assert.ok(text.includes('Implement Station UI'), 'Worker-A active task must be visible in Tab');
-    assert.equal(
-      mounted.findAll(
-        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes('Worker-A')
-      ).length,
-      0,
-      'Non-interactive Pool member header must use semantic <div> instead of <button disabled>'
-    );
-    assert.ok(text.includes('4/6'), 'Worker-A active task must display real step progress 4/6');
-    assert.ok(text.includes('实施'));
-    assert.match(text, /7m|07:0|已耗时|已运行/, 'Busy workstation must display elapsed time');
+    assert.match(mounted.textOf(), /7m|07:0|已耗时|已运行/, 'Busy ActiveWorkstationCard must display elapsed time');
     assert.ok(
       mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '在 GitHub 打开 #401').length === 1,
-      'Worker-A Tab must expose GitHub external link button for active task #401'
+      'ActiveWorkstationCard must expose GitHub external link button for #401'
     );
 
-    // Clicking disabled 0-pending Planner, Control, Worker Pool must NOT open any drawer or render 暂无待处理任务
-    for (const emptyLabel of ['Planner', 'Control', 'Worker Pool']) {
-      const emptyBtn = mounted.findAll(
-        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes(emptyLabel)
-      )[0];
-      assert.ok(emptyBtn, `0-pending ${emptyLabel} button must be disabled`);
-      assert.equal(hasClassInSubtree(emptyBtn, 'lucide-chevron-right'), false);
-      mounted.clickElement(emptyBtn);
-      assert.equal(
-        mounted.findAll(isSheetContent).length,
-        0,
-        `Clicking 0-pending ${emptyLabel} must NOT open a Sheet drawer`
-      );
-    }
-    assert.equal(
-      mounted.textOf().includes('暂无待处理任务'),
-      false,
-      'Main panel must never render inline 暂无待处理任务 accordion body'
-    );
-
-    // Sensor has 5 pending tasks: shows 5 待办 + ChevronRight, tasks hidden until Sheet drawer opens
-    const sensorBtn = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        !el.props?.disabled &&
-        mounted.textOf(el).includes('Sensor')
+    const closeSearchBtn = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭搜索'
     )[0];
-    assert.ok(sensorBtn, 'Sensor with 5 pending tasks must be clickable');
-    assert.ok(mounted.textOf(sensorBtn).includes('5 待办'));
-    assert.equal(hasClassInSubtree(sensorBtn, 'lucide-chevron-right'), true, 'Sensor header must show ChevronRight');
-    assert.equal(text.includes('Sensor Spec 1'), false, 'Sensor pending tasks must stay hidden before drawer opens');
+    mounted.clickElement(closeSearchBtn);
 
-    mounted.clickElement(sensorBtn);
+    // 0-pending Planner, Control desks do NOT open Sheet drawer
+    const plannerDesk = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === subs[1].id)[0];
+    assert.ok(plannerDesk);
+    mounted.clickElement(plannerDesk);
+    assert.equal(mounted.findAll(isSheetContent).length, 0, 'Clicking 0-pending Planner desk must NOT open Sheet drawer');
+
+    // Sensor has 5 pending tasks: 4th/5th tasks stay hidden until Sheet drawer opens via Sensor desk
+    assert.equal(mounted.textOf().includes('Sensor Spec 4'), false, 'Sensor 4th pending task must stay hidden before drawer opens');
+    assert.equal(mounted.textOf().includes('Sensor Spec 5'), false, 'Sensor 5th pending task must stay hidden before drawer opens');
+    const sensorDesk = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === subs[2].id)[0];
+    assert.ok(sensorDesk, 'Sensor desk with 5 pending tasks must be clickable');
+    mounted.clickElement(sensorDesk);
     const sheetContents = mounted.findAll(isSheetContent);
-    assert.equal(sheetContents.length, 1, 'Clicking Sensor must open right-side Sheet drawer');
+    assert.equal(sheetContents.length, 1, 'Clicking Sensor desk must open right-side Sheet drawer');
     const drawerText = mounted.textOf(sheetContents[0]);
     assert.ok(drawerText.includes('Sensor'));
     assert.ok(drawerText.includes('5 待办'));
@@ -2031,8 +2007,9 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
     assert.ok(closeSensorBtn);
     mounted.clickElement(closeSensorBtn);
     assert.equal(mounted.findAll(isSheetContent).length, 0);
-    assert.equal(mounted.textOf().includes('Sensor Spec 1'), false);
+    assert.equal(mounted.textOf().includes('Sensor Spec 4'), false);
 
+    // When all 6 active roles are busy, TeamOffice shows 忙碌 on each desk and DisabledRole stays 已停用
     mounted.update({
       repo: 'acme/app',
       tasks,
@@ -2042,52 +2019,13 @@ test('Workstation 4: renders all 5 Factory roles + custom, animated vs idle SVGs
       onSyncNow: () => {},
       onOpenExternalUrl: () => {},
     });
-
-    // Busy Sensor with both active task #301 and 5 pending tasks: opening drawer must NOT duplicate ActiveWorkstationCard
-    const busySensorBtn = mounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        !el.props?.disabled &&
-        mounted.textOf(el).includes('Sensor')
+    const busyText = mounted.textOf();
+    assert.ok(busyText.includes('忙碌'));
+    const disabledDesk = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === subs[6].id
     )[0];
-    assert.ok(busySensorBtn);
-    mounted.clickElement(busySensorBtn);
-    const busySheet = mounted.findAll(isSheetContent)[0];
-    assert.ok(busySheet);
-    assert.equal(
-      findInSubtree(busySheet, isWorkstationSvg).length,
-      0,
-      'Busy role drawer must NOT duplicate ActiveWorkstationCard / RoleWorkstationSvg'
-    );
-    const closeBusySensorBtn = findInSubtree(
-      busySheet,
-      (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭'
-    )[0];
-    mounted.clickElement(closeBusySensorBtn);
-
-    const workstationSvgs = mounted.findAll(isWorkstationSvg);
-    const animatedSvgs = workstationSvgs.filter(
-      (svg) =>
-        hasAnimationInSubtree(svg, cssAnimClasses) ||
-        hasAnimationInSubtree(svg.parent, cssAnimClasses)
-    );
-    assert.ok(
-      animatedSvgs.length >= 6,
-      `Expected animated workstation SVGs for all 6 busy roles (5 core + custom), got ${animatedSvgs.length}`
-    );
-    const uniqueShapes = new Set(animatedSvgs.map(serializeElShape));
-    assert.ok(
-      uniqueShapes.size >= 5,
-      `Expected distinct SVG scenes per role, got ${uniqueShapes.size}`
-    );
-
-    const disabledCard = mounted.findAll(
-      (el) => el.tag === 'div' && mounted.textOf(el).includes('DisabledRole')
-    );
-    for (const node of disabledCard) {
-      if (mounted.textOf(node).includes('Planner')) continue;
-      assert.equal(mounted.textOf(node).includes('忙碌'), false, 'Disabled role must never be busy');
-    }
+    assert.ok(disabledDesk);
+    assert.equal(disabledDesk.props?.['data-status'], 'disabled', 'Disabled role desk must remain disabled');
 
     mounted.unmount();
   } finally {
@@ -2267,20 +2205,14 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     );
     assert.equal(nestedButtons.length, 0, 'Must never nest <button> inside <button>');
 
-    // 0. Worker-A active task #401 dual entry on Tab does NOT open any drawer, and member header is semantic <div>
-    const workerAHeaderDiv = mounted.findAll(
-      (el) =>
-        el.tag === 'div' &&
-        String(el.props?.className || '').includes('min-h-[32px]') &&
-        mounted.textOf(el).includes('Worker-A')
+    // 0. Search #401 -> ActiveWorkstationCard dual entry in showResults does NOT open any drawer
+    const searchBtn5 = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务'
     )[0];
-    assert.ok(workerAHeaderDiv, 'Worker-A pool member header must be a semantic <div>');
-    assert.equal(
-      mounted.findAll(
-        (el) => el.tag === 'button' && el.props?.disabled === true && mounted.textOf(el).includes('Worker-A')
-      ).length,
-      0
-    );
+    assert.ok(searchBtn5);
+    mounted.clickElement(searchBtn5);
+    const searchInput5 = mounted.findAll((el) => el.tag === 'input')[0];
+    mounted.changeValue(searchInput5, '#401');
 
     const workerTaskBtn = mounted.findAll(
       (el) =>
@@ -2289,9 +2221,9 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
         el.props?.['aria-haspopup'] === undefined &&
         mounted.textOf(el).includes('Active Worker Issue')
     )[0];
-    assert.ok(workerTaskBtn, 'Busy workstation card task #401 must be clickable on Tab');
+    assert.ok(workerTaskBtn, 'ActiveWorkstationCard task #401 must be clickable in search results');
     const extBtn401 = findSiblingExternalBtn(workerTaskBtn);
-    assert.ok(extBtn401, 'Busy workstation active task #401 must render ExternalLink button');
+    assert.ok(extBtn401, 'ActiveWorkstationCard task #401 must render ExternalLink button');
     const res401Ext = mounted.clickElement(extBtn401);
     assert.equal(res401Ext.stopped, true);
     assert.deepEqual(externalUrls, [task401.html_url]);
@@ -2303,25 +2235,31 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     assert.equal(
       mounted.findAll(isSheetContent).length,
       0,
-      'Clicking #401 or ExternalLink on Tab must NOT open any Sheet drawer'
+      'Clicking #401 or ExternalLink must NOT open any Sheet drawer'
     );
 
-    // Open Sensor drawer to inspect pending TaskRows (#301, #999, #998)
+    mounted.clickElement(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭搜索')[0]
+    );
+
+    // Open Sensor drawer via Sensor desk to inspect pending TaskRows (#301, #999, #998)
     const sensorBtn = mounted.findAll(
       (el) =>
         el.tag === 'button' &&
-        !el.props?.disabled &&
-        mounted.textOf(el).includes('Sensor')
+        el.props?.['data-desk'] === subs[2].id
     )[0];
     assert.ok(sensorBtn);
     mounted.clickElement(sensorBtn);
     assert.equal(mounted.findAll(isSheetContent).length, 1);
 
     // 1. Distinct icons on TaskRow for Issue (#998) vs PR (#301) inside drawer
-    const prRowBtn = mounted.findAll(
+    const sensorSheet = mounted.findAll(isSheetContent)[0];
+    const prRowBtn = findInSubtree(
+      sensorSheet,
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Pending Sensor PR')
     )[0];
-    const issueTaskRowBtn = mounted.findAll(
+    const issueTaskRowBtn = findInSubtree(
+      sensorSheet,
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Detached Issue Not In Tasks')
     )[0];
     assert.ok(prRowBtn && issueTaskRowBtn);
@@ -2360,7 +2298,8 @@ test('Workstation 5: dual-entry clicks open TaskSheet or GitHub URL with stopPro
     );
 
     // 4. Detached task #999 (not in tasks, htmlUrl='') -> main click triggers onOpenTaskByNumber, ext click builds /pull/999
-    const row999Btn = mounted.findAll(
+    const row999Btn = findInSubtree(
+      sensorSheet,
       (el) => el.tag === 'button' && mounted.textOf(el).includes('Detached PR Not In Tasks')
     )[0];
     assert.ok(row999Btn);
@@ -2459,23 +2398,23 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
     assert.ok(fbText.includes('Worker-A'), 'Fallback derivation must show Worker-A');
     assert.ok(fbText.includes('Worker Occupied Task'), 'Fallback must derive Worker-A active task from occupancies');
     assert.ok(fbText.includes('待绑定'), 'Unbound per-role Control must reflect unbound status');
-    assert.ok(
-      fbText.includes('Unmatched Stage Task'),
-      'Open tasks matching no subscription must render in bottom fallback section'
-    );
-    const sensorHeaderBtn = fallbackMounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        el.props?.disabled !== undefined &&
-        fallbackMounted.textOf(el).includes('Sensor')
+    const sensorDeskBtn = fallbackMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === subs[2].id
     )[0];
-    assert.ok(sensorHeaderBtn, 'Sensor role header button must exist');
+    assert.ok(sensorDeskBtn, 'Sensor desk must exist in TeamOffice');
     assert.equal(
-      sensorHeaderBtn.props.disabled,
+      sensorDeskBtn.props.disabled,
       true,
-      'Sensor with only stage:blocked / 叫停 tasks must have 0 pending tasks and stay disabled'
+      'Sensor with only stage:blocked / 叫停 tasks must have 0 pending tasks and stay disabled when no detail handler'
     );
-    assert.equal(hasClassInSubtree(sensorHeaderBtn, 'lucide-chevron-right'), false);
+    fallbackMounted.clickElement(
+      fallbackMounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务')[0]
+    );
+    fallbackMounted.changeValue(fallbackMounted.findAll((el) => el.tag === 'input')[0], '#888');
+    assert.ok(
+      fallbackMounted.textOf().includes('Unmatched Stage Task'),
+      'Open tasks matching no subscription must render when searched'
+    );
     fallbackMounted.unmount();
 
     // 6b. Control busy with 0 activeTasks (claimedInboxCount > 0 + pendingInboxCount > 0)
@@ -2517,9 +2456,11 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
       }
     );
     const ctrlText = ctrlBusyMounted.textOf();
-    assert.match(ctrlText, /正在投递渠道消息|窗口对话运行中/);
-    assert.match(ctrlText, /2\s*条渠道消息待处理/);
-    assert.ok(ctrlBusyMounted.findAll(isWorkstationSvg).length >= 1);
+    assert.match(ctrlText, /投递中|对话中/);
+    const ctrlDeskBtn6b = ctrlBusyMounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === ctrlSub.id
+    )[0];
+    assert.ok(ctrlDeskBtn6b);
     ctrlBusyMounted.unmount();
 
     // 6c. 2-role simple mode (matchAllOpen) with 1 task -> shown under both roles; 0 tasks -> empty & no busy anim
@@ -2547,20 +2488,13 @@ test('Workstation 6: degrades safely without agentStates/syncSummary, handles Co
       }
     );
     const coderBtn = simpleMounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        !el.props?.disabled &&
-        simpleMounted.textOf(el).includes('Coder')
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === simpleSubs[0].id
     )[0];
     const reviewerBtn = simpleMounted.findAll(
-      (el) =>
-        el.tag === 'button' &&
-        !el.props?.disabled &&
-        simpleMounted.textOf(el).includes('Reviewer')
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === simpleSubs[1].id
     )[0];
     assert.ok(coderBtn && reviewerBtn);
-    assert.ok(simpleMounted.textOf(coderBtn).includes('1 待办'));
-    assert.ok(simpleMounted.textOf(reviewerBtn).includes('1 待办'));
+    assert.ok(simpleMounted.textOf().includes('1 待办'));
 
     simpleMounted.clickElement(coderBtn);
     const coderDrawer = simpleMounted.findAll(isSheetContent)[0];
@@ -3125,6 +3059,7 @@ test('Workstation 8: narrow 360px viewport classes, no Card onClick, and zero U+
 
 test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matched pending tabs, taskSheetOpen return stack, and repo switch reset', async () => {
   const env = makeTempEnv('gtd-ws-drawer-');
+  const browser = setupMockBrowserEnv();
   try {
     const ui = await loadUiHarness(env.dir);
     const subs = makeFactorySubs('acme/alpha');
@@ -3296,12 +3231,11 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
       }
     );
 
-    // 1. Control with 0 pending tasks + 3 pendingInboxCount: enabled with ChevronRight, opens drawer with inbox banner
+    // 1. Control with 0 pending tasks + 3 pendingInboxCount: desk opens drawer with inbox banner
     const ctrlBtn = mounted.findAll(
-      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === subs[0].id
     )[0];
-    assert.ok(ctrlBtn, 'Control with pendingInboxCount > 0 must be clickable');
-    assert.equal(hasClassInSubtree(ctrlBtn, 'lucide-chevron-right'), true);
+    assert.ok(ctrlBtn, 'Control desk with pendingInboxCount > 0 must be clickable');
     mounted.clickElement(ctrlBtn);
     const ctrlSheet = mounted.findAll(isSheetContent)[0];
     assert.ok(ctrlSheet);
@@ -3310,7 +3244,7 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
       findInSubtree(ctrlSheet, (el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭')[0]
     );
 
-    // 2. Filter matching ONLY Planner's pending task #202: Planner stays visible with updated "1 待办"
+    // 2. Filter matching ONLY Planner's pending task #202: showResults displays Plan Urgent Needle directly
     const searchBtn = mounted.findAll(
       (el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务'
     )[0];
@@ -3318,18 +3252,22 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
     const input = mounted.findAll((el) => el.tag === 'input')[0];
     mounted.changeValue(input, 'Needle');
 
-    const plannerFilteredBtn = mounted.findAll(
-      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Planner')
-    )[0];
-    assert.ok(plannerFilteredBtn, 'Planner with matching pending task must stay visible during search');
-    assert.ok(mounted.textOf(plannerFilteredBtn).includes('1 待办'));
-    assert.equal(mounted.textOf().includes('Plan Active Item'), false);
+    const filteredText = mounted.textOf();
+    assert.ok(filteredText.includes('Planner'), 'Planner group with matching pending task must stay visible during search');
+    assert.ok(filteredText.includes('Plan Urgent Needle'));
+    assert.equal(filteredText.includes('Plan Active Item'), false);
+    assert.equal(filteredText.includes('Plan Secondary Item'), false);
 
-    mounted.clickElement(plannerFilteredBtn);
+    // Clear filter and open Worker Pool pending drawer to test taskSheetOpen return stack
+    mounted.clickElement(
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === '关闭搜索')[0]
+    );
+    const poolQBubble = officeBubble(mounted, (p) => p['aria-label']?.includes('Worker Pool 共享'));
+    mounted.clickElement(poolQBubble.trigger);
+    mounted.clickElement(poolQBubble.detail);
     const filteredSheet = mounted.findAll(isSheetContent)[0];
     assert.ok(filteredSheet);
-    assert.ok(mounted.textOf(filteredSheet).includes('Plan Urgent Needle'));
-    assert.equal(mounted.textOf(filteredSheet).includes('Plan Secondary Item'), false);
+    assert.ok(mounted.textOf(filteredSheet).includes('Pool Pending Item'));
 
     // 3. taskSheetOpen return stack: true hides Sheet while keeping target, false restores exact Sheet
     mounted.update({
@@ -3360,8 +3298,8 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
     });
     const restoredSheet = mounted.findAll(isSheetContent)[0];
     assert.ok(restoredSheet, 'Setting taskSheetOpen=false must restore the original role drawer');
-    assert.ok(mounted.textOf(restoredSheet).includes('Planner'));
-    assert.ok(mounted.textOf(restoredSheet).includes('Plan Urgent Needle'));
+    assert.ok(mounted.textOf(restoredSheet).includes('Worker Pool'));
+    assert.ok(mounted.textOf(restoredSheet).includes('Pool Pending Item'));
 
     // 4. Switching repo must reset drawerTarget to null (returning to alpha keeps drawer closed)
     mounted.update({
@@ -3393,6 +3331,7 @@ test('Workstation 9: Sheet drawer handles Control pendingInboxCount, filter-matc
 
     mounted.unmount();
   } finally {
+    browser.restore();
     env.cleanup();
   }
 });
@@ -3661,11 +3600,11 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
       }
     );
 
-    // 1. P2-3: Control Bot avatar rendered from channelAccountAvatars
+    // 1. P2-3: Control Bot avatar rendered from channelAccountAvatars on TeamOffice desk
     const botImgs = mounted.findAll(
       (el) => el.tag === 'img' && el.props?.src === 'https://avatars.example.test/bot1.png'
     );
-    assert.equal(botImgs.length, 1, 'Control role row must render channelAccountAvatars image');
+    assert.equal(botImgs.length, 1, 'Control desk must render channelAccountAvatars image');
 
     // 2. RoleAvatar status="none" removes redundant green dot (no bg-emerald-500 dot inside avatar spans)
     const greenDots = mounted.findAll(
@@ -3674,31 +3613,11 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
         String(el.props?.className || '').includes('rounded-full ring-2 ring-background') &&
         String(el.props?.className || '').includes('bg-emerald-500')
     );
-    assert.equal(greenDots.length, 0, 'RoleStationsView must pass status="none" to remove redundant green dots');
+    assert.equal(greenDots.length, 0, 'RoleStationsView/TeamOffice must pass status="none" to remove redundant green dots');
 
-    // 3. Flat hierarchy: busy Judge card has left accent bar
-    const judgeBtn = mounted.findAll(
-      (el) => el.tag === 'button' && mounted.textOf(el).includes('Judge')
-    )[0];
-    assert.ok(judgeBtn);
-    assert.ok(
-      String(judgeBtn.parent?.props?.className || '').includes('border-l-[3px]'),
-      'Busy role card must have left accent indicator bar'
-    );
-
-    // 4. PipelineProgressBar keyboard focusable steps + shimmer class on active step
-    const stepSpans = mounted.findAll(
-      (el) => el.tag === 'span' && el.props?.tabIndex === 0 && Boolean(el.props?.['aria-label'])
-    );
-    assert.ok(stepSpans.length >= 6, 'PipelineProgressBar segments must be keyboard-focusable (tabIndex=0)');
-    assert.ok(
-      mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('gtd-pipe-shimmer')).length >= 1,
-      'Active pipeline segment must render shimmer animation class'
-    );
-
-    // 5. P2-1: Control drawer header shows "4 消息" (not "0 待办") + clickable quick buttons
+    // 3. P2-1: Control drawer header shows "4 消息" (not "0 待办") + clickable quick buttons
     const ctrlBtn = mounted.findAll(
-      (el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control')
+      (el) => el.tag === 'button' && el.props?.['data-desk'] === subs[0].id
     )[0];
     assert.ok(ctrlBtn);
     mounted.clickElement(ctrlBtn);
@@ -3720,13 +3639,13 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     assert.equal(mounted.findAll(isSheetContent).length, 0, 'Quick navigation must close drawer');
 
     mounted.clickElement(
-      mounted.findAll((el) => el.tag === 'button' && !el.props?.disabled && mounted.textOf(el).includes('Control'))[0]
+      mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === subs[0].id)[0]
     );
     const goMsgBtn2 = mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('前往消息'))[0];
     mounted.clickElement(goMsgBtn2);
     assert.equal(msgClicks, 1);
 
-    // 6. P1-1: Switching to "阻塞" filter hides empty Worker Pool, busy Judge without match, and Control inbox
+    // 4. P1-1: Switching to "阻塞" filter hides empty Worker Pool, busy Judge without match, and Control inbox
     const blockedTab = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('阻塞 1')
     )[0];
@@ -3738,7 +3657,7 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     assert.equal(blockedText.includes('Judge'), false, 'P1-1: busy Judge without matching task must be hidden');
     assert.equal(blockedText.includes('Control'), false, 'P1-1: Control without matching task must be hidden when filtered');
 
-    // 7. P2-2: "进行中" filter excludes stageless open issue (#701) in RoleStationsView too
+    // 5. P2-2: "进行中" filter excludes stageless open issue (#701) in RoleStationsView showResults too
     const activeTab = mounted.findAll(
       (el) => el.tag === 'button' && mounted.textOf(el).includes('进行中 1')
     )[0];
@@ -3748,9 +3667,19 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
     assert.ok(activeText.includes('Active Coding Work'));
     assert.equal(activeText.includes('Unstaged Open Issue'), false, 'P2-2: unstaged issue #701 must be excluded under 进行中 filter in stations view');
 
+    // 6. PipelineProgressBar keyboard focusable steps + shimmer class on active step in showResults
+    const stepSpans = mounted.findAll(
+      (el) => el.tag === 'span' && el.props?.tabIndex === 0 && Boolean(el.props?.['aria-label'])
+    );
+    assert.ok(stepSpans.length >= 6, 'PipelineProgressBar segments must be keyboard-focusable (tabIndex=0)');
+    assert.ok(
+      mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('gtd-pipe-shimmer')).length >= 1,
+      'Active pipeline segment must render shimmer animation class'
+    );
+
     mounted.unmount();
 
-    // 8. Regression: RoleStationsView filter-aware poolHasVisibleWork hides left accent bar when Pool only matches pending task under active filter
+    // 7. Regression: RoleStationsView filter-aware showResults hides running section when Pool only matches pending task under active filter
     const poolPendingOnlyState = {
       ...agentStates[3],
       pendingTasks: [
@@ -3782,15 +3711,10 @@ test('Workstation 10: Slice A pixel-art stepped CSS, flat card hierarchy, RoleAv
         onSyncNow: () => {},
       }
     );
-    const poolBtn = poolFilteredMounted.findAll(
-      (el) => el.tag === 'button' && poolFilteredMounted.textOf(el).includes('Worker Pool')
-    )[0];
-    assert.ok(poolBtn, 'Worker Pool with matching pending task must stay visible under filter');
-    assert.equal(
-      String(poolBtn.parent?.props?.className || '').includes('border-l-[3px]'),
-      false,
-      'Filtered Worker Pool with only pending match and no visible active task must NOT show busy left accent bar'
-    );
+    const filteredPoolText = poolFilteredMounted.textOf();
+    assert.ok(filteredPoolText.includes('Worker Pool'), 'Worker Pool with matching pending task must stay visible under filter');
+    assert.ok(filteredPoolText.includes('Filtered Pending Work'));
+    assert.equal(filteredPoolText.includes('正在执行'), false, 'Filtered Worker Pool with only pending match must NOT show 正在执行');
     poolFilteredMounted.unmount();
 
     // 9. Regression: RoleWorkstationSvg md/sm keeps 32:20 aspect lock, transparent backdrop, crispEdges & gtd-px-* animations across all 6 roles
@@ -4016,6 +3940,8 @@ test('Workstation 12: pixel character tracks latest pipeline node (1/4 -> 2/4 ->
           repo: 'acme/app',
           tasks: [makeTask('acme/app', 26, { title: 'Pixel Character Node Tracking', stage: 'stage:work' })],
           subscriptions: [subs[0], subs[3]],
+          hasActiveFilter: true,
+          matchesFilter: () => true,
           agentStates: [
             ...(overrides.includeControlBusy
               ? [
@@ -4200,22 +4126,6 @@ test('Workstation 12: pixel character tracks latest pipeline node (1/4 -> 2/4 ->
     assert.equal(Number.isFinite(pNull.leftPercent), true);
     assert.equal(pNull.leftStyle.includes('NaN'), false);
     mNullProgress.unmount();
-
-    // 4. Inline RoleWorkstationSvg preserved when activeTask is absent (运行中 placeholder) and Control busy strip
-    const mInline = mountWithProgress(null, { noActiveTask: true, includeControlBusy: true });
-    assert.equal(
-      mInline.findAll((el) => el.props?.['data-pipeline-character-track'] === 'true').length,
-      0,
-      'Placeholder / Control busy strips without activeTask must NOT render pipeline character track'
-    );
-    assert.equal(
-      mInline.findAll(isWorkstationSvg).length,
-      2,
-      'Both Control busy strip and Worker-A 运行中 placeholder must preserve inline RoleWorkstationSvg'
-    );
-    assert.ok(mInline.textOf().includes('运行中'));
-    assert.ok(mInline.textOf().includes('窗口对话运行中'));
-    mInline.unmount();
   } finally {
     env.cleanup();
   }
@@ -4350,13 +4260,37 @@ test('Workstation 13: Issue #38 compact single-layer busy cards, compact track/b
       }
     );
 
-    // 1. Busy Judge card has single-layer surface (no nested bg-background/75 inner box)
+    // 1. TeamOffice mode renders desks permanently without deleted showList / idle pills / collapse toggle
+    assert.equal(
+      mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true').length,
+      0,
+      'Deleted showList idle pill strip must not render'
+    );
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')).length,
+      0,
+      'TeamOffice header must not render collapse toggle button'
+    );
+    const officeText = mounted.textOf();
+    assert.ok(officeText.includes('Control') && officeText.includes('Worker-A') && officeText.includes('Worker-B') && officeText.includes('Judge'));
+
+    // 2. In filtered showResults mode, ActiveWorkstationCard keeps single-layer surface & compact track/bar
+    mounted.update({
+      repo: 'acme/app',
+      tasks: [makeTask('acme/app', 38, { kind: 'pr', title: 'Compact UI Redesign', stage: 'stage:judge' })],
+      subscriptions: [subs[0], subs[3], subs[4]],
+      agentStates: makeAllIdleStates(),
+      hasActiveFilter: true,
+      matchesFilter: () => true,
+      onInspectTask: () => {},
+      onSyncNow: () => {},
+    });
+
     const nestedBoxes = mounted.findAll((el) =>
       String(el.props?.className || '').includes('bg-background/75')
     );
     assert.equal(nestedBoxes.length, 0, 'Busy cards must remove nested bg-background/75 inner box');
 
-    // 2. Compact track (h-7, -mb-0.5, no h-10) and compact progress bar (h-1.5)
     const track = mounted.findAll((el) => el.props?.['data-pipeline-character-track'] === 'true')[0];
     assert.ok(track);
     const trackCls = String(track.props?.className || '');
@@ -4371,30 +4305,7 @@ test('Workstation 13: Issue #38 compact single-layer busy cards, compact track/b
       assert.ok(String(seg.props?.className || '').includes('h-1.5'), 'Progress segments must use h-1.5');
     }
 
-    // 3. Idle role row tightened to min-h-[34px] py-1 px-2.5
-    const idleCtrlBtn = mounted.findAll(
-      (el) => el.tag === 'button' && mounted.textOf(el).includes('Control')
-    )[0];
-    assert.ok(idleCtrlBtn);
-    const idleBtnCls = String(idleCtrlBtn.props?.className || '');
-    assert.ok(
-      idleBtnCls.includes('min-h-[34px]') && idleBtnCls.includes('py-1') && idleBtnCls.includes('px-2.5'),
-      `Expected compact idle role row classes, got: ${idleBtnCls}`
-    );
-
-    // 4. All-idle Worker Pool collapses members into inline status pills
-    const pillRow = mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true');
-    assert.equal(pillRow.length, 1, 'All-idle Worker Pool must render inline pill strip');
-    const pillText = mounted.textOf(pillRow[0]);
-    assert.ok(pillText.includes('Worker-A') && pillText.includes('Worker-B'));
-    assert.ok(pillText.includes('空闲'));
-    assert.equal(
-      mounted.findAll((el) => String(el.props?.className || '').includes('min-h-[32px]')).length,
-      0,
-      'All-idle Worker Pool must not render expanded member rows'
-    );
-
-    // 5. Once Worker-A becomes busy, Worker-A expands into compact workstation card while Worker-B stays compact pill
+    // 3. Once Worker-A becomes busy in filtered mode, Expand Busy Member Only card renders cleanly
     const mixedStates = makeAllIdleStates();
     mixedStates[1].status = 'busy';
     mixedStates[1].busyCount = 1;
@@ -4425,20 +4336,13 @@ test('Workstation 13: Issue #38 compact single-layer busy cards, compact track/b
       ],
       subscriptions: [subs[0], subs[3], subs[4]],
       agentStates: mixedStates,
+      hasActiveFilter: true,
+      matchesFilter: () => true,
       onInspectTask: () => {},
       onSyncNow: () => {},
     });
 
-    assert.equal(
-      mounted.findAll((el) => String(el.props?.className || '').includes('min-h-[32px]')).length,
-      1,
-      'Busy Worker-A must expand its compact member header'
-    );
     assert.ok(mounted.textOf().includes('Expand Busy Member Only'));
-    const remainingPills = mounted.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true');
-    assert.equal(remainingPills.length, 1);
-    assert.ok(mounted.textOf(remainingPills[0]).includes('Worker-B'));
-    assert.equal(mounted.textOf(remainingPills[0]).includes('Worker-A'), false);
 
     mounted.unmount();
   } finally {
@@ -4734,33 +4638,19 @@ test('Workstation 14: Issue #38 idle slacking pixel characters (xs, 6 distinct a
       }
     );
 
-    const idleSvgsInView = mountedView.findAll(isWorkstationSvg);
+    // RoleStationsView now renders TeamOffice permanently (no idle role list rows / pills)
     assert.equal(
-      idleSvgsInView.length,
-      7,
-      'Must render 5 idle role row xs SVGs + 2 idle Worker Pool pill xs SVGs = 7'
+      mountedView.findAll((el) => String(el.props?.className || '').includes('gtd-office-room')).length,
+      1,
+      'RoleStationsView must always render TeamOffice room'
     );
-    for (const svg of idleSvgsInView) {
-      const cls = String(svg.props?.className || '');
-      assert.equal(svg.props?.['data-busy'], 'false');
-      assert.equal(svg.props?.['data-size'], 'xs');
-      assert.ok(cls.includes('h-6') && cls.includes('aspect-[32/20]') && cls.includes('bg-transparent'));
-    }
-
-    for (const label of ['Control', 'Planner', 'Sensor', 'Judge', 'SecurityBot']) {
-      const rowBtn = mountedView.findAll(
-        (el) => el.tag === 'button' && mountedView.textOf(el).includes(label)
-      )[0];
-      assert.ok(rowBtn, `Idle row button must exist for ${label}`);
-      assert.ok(
-        String(rowBtn.props?.className || '').includes('min-h-[34px]'),
-        `Idle row ${label} must preserve min-h-[34px]`
-      );
-      assert.equal(
-        findInSubtree(rowBtn, isWorkstationSvg).length,
-        1,
-        `Idle row ${label} must render 1 xs idle pixel character`
-      );
+    assert.equal(
+      mountedView.findAll((el) => el.props?.['data-pool-idle-pills'] === 'true').length,
+      0,
+      'RoleStationsView must not render deleted idle pool pills'
+    );
+    for (const label of ['Control', 'Planner', 'Sensor', 'Worker-A', 'Worker-B', 'Judge']) {
+      assert.ok(mountedView.textOf().includes(label), `TeamOffice must render idle desk ${label}`);
     }
 
     mountedView.unmount();
@@ -4960,10 +4850,10 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     assert.match(view.textOf(view.findAll(isSheetContent)[0]), /Task #12/);
     assert.match(view.textOf(view.findAll(isSheetContent)[0]), /1 阻塞/);
     view.clickElement(view.findAll(el => el.props?.['aria-label'] === '关闭')[0]);
-    view.clickElement(button('团队工位'));
-    assert.equal(desks().length, 0);
-    assert.ok(button('Task #11') && button('Worker Pool'));
-    view.clickElement(button('团队工位'));
+    // 团队工位 has no collapse button; TeamOffice room stays mounted with all 6 desks
+    assert.equal(button('团队工位'), undefined, 'TeamOffice header must not render collapse toggle button');
+    assert.equal(view.findAll(el => el.props?.className === 'gtd-office-room').length, 1);
+    assert.equal(desks().length, 6);
     view.update({ ...props, occupancies: [] });
     assert.deepEqual(desks().map(el => el.props['data-desk']), ids);
     assert.equal(desks()[3].props['data-status'], 'idle');
@@ -4971,6 +4861,52 @@ test('Team desks keep member order and route busy, idle, unbound and disabled se
     view.unmount();
   } finally {
     browser.restore();
+    env.cleanup();
+  }
+});
+
+test('RoleStationsView forwards hostRuntimes to TeamOffice and renders hostId / 目标离线 badges visibly on desks', async () => {
+  const env = makeTempEnv('gtd-office-host-target-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    subs[1].nodeId = 'node:online01';
+    subs[1].hostId = 'mac-mini-01';
+    subs[4].nodeId = 'node:offline02';
+    subs[4].hostId = 'remote-judge';
+    const hostRuntimes = [
+      { nodeId: 'node:online01', hostId: 'mac-mini-01', displayName: 'Mac Mini', status: 'online', online: true, lastSeenAt: Date.now() },
+      { nodeId: 'node:offline02', hostId: 'remote-judge', displayName: 'Remote Judge', status: 'offline', online: false, lastSeenAt: Date.now() - 300_000 },
+    ];
+    const agentStates = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: subs,
+      tasks: [],
+    });
+    const mounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo,
+        tasks: [],
+        subscriptions: subs,
+        agentStates,
+        hostRuntimes,
+        onInspectTask: () => {},
+      }
+    );
+    const text = mounted.textOf();
+    assert.ok(text.includes('mac-mini-01'), 'Online target host desk must display hostId badge');
+    assert.ok(text.includes('目标离线'), 'Offline target host desk must display 目标离线 badge');
+    const offlineBadge = mounted.findAll((el) => el.props?.['data-target-offline'] === 'true')[0];
+    assert.ok(offlineBadge, 'Offline desk must expose data-target-offline="true"');
+    assert.equal(
+      mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')).length,
+      0,
+      'TeamOffice must stay expanded without collapse toggle button'
+    );
+    mounted.unmount();
+  } finally {
     env.cleanup();
   }
 });
@@ -5260,9 +5196,20 @@ test('Workstation 15: Issue #57 stalled worker displays 停滞待确认, last ac
     const fullText = mounted.textOf();
     assert.ok(fullText.includes('1/5 忙碌'), 'Summary bar must show 1/5 忙碌 (excluding stalled worker)');
     assert.ok(fullText.includes('1 停滞'), 'Summary bar must show 1 停滞');
-    assert.ok(fullText.includes('停滞待确认'), 'Must show 停滞待确认 badge for stalled worker');
-    assert.ok(fullText.includes('持有租约但会话已停滞'), 'Must show stalled notice');
-    assert.ok(fullText.includes('最后活跃'), 'Must show last active time');
+    assert.ok(fullText.includes('停滞待确认'), 'Must show 停滞待确认 status for stalled worker');
+    assert.ok(fullText.includes('最后活跃'), 'Must show last active time in TeamOffice bubble');
+
+    // Filter to search results so ActiveWorkstationCard renders stalled banner, non-busy sprite, and 释放占用 action
+    const searchBtn15 = mounted.findAll(
+      (el) => el.tag === 'button' && el.props?.['aria-label'] === '搜索任务'
+    )[0];
+    assert.ok(searchBtn15);
+    mounted.clickElement(searchBtn15);
+    mounted.changeValue(mounted.findAll((el) => el.tag === 'input')[0], 'task');
+
+    const filtered15Text = mounted.textOf();
+    assert.ok(filtered15Text.includes('持有租约但会话已停滞'), 'Must show stalled notice in filtered ActiveWorkstationCard');
+    assert.ok(filtered15Text.includes('最后活跃'), 'Must show last active time in stalled notice');
 
     // Verify Sensor sprite is busy while Worker-A sprite is non-busy
     const workerSvgs = mounted.findAll(
@@ -5271,7 +5218,7 @@ test('Workstation 15: Issue #57 stalled worker displays 停滞待确认, last ac
     assert.ok(workerSvgs.length >= 1);
     assert.ok(
       workerSvgs.every((s) => s.props?.['data-busy'] === 'false'),
-      'Stalled Worker-A and idle Worker-B must not animate as busy'
+      'Stalled Worker-A must not animate as busy'
     );
 
     const sensorSvgs = mounted.findAll(
@@ -5522,6 +5469,8 @@ test('RoleStationsView attaches Radix Tooltip on truncated stalled notice and re
         tasks: [sensorTask, controlTask, plannerTask],
         subscriptions: [sensorSub, controlSub, plannerSub],
         agentStates,
+        hasActiveFilter: true,
+        matchesFilter: () => true,
         onInspectTask: () => {},
         onReleaseSlot: (args) => releasedCalls.push(args),
         onSyncNow: () => {},

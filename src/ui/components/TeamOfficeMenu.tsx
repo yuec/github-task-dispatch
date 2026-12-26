@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { BindWindowTarget, SubscriptionConfig } from '@/types';
 import {

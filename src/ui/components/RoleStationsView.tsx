@@ -1,7 +1,6 @@
 import * as React from 'react';
 import {
   AlertTriangle,
-  ChevronRight,
   Clock,
   ExternalLink,
   Inbox,
@@ -15,7 +14,6 @@ import type {
   GithubAccountConfig,
   HostRuntimeItem,
   IdentityMismatchEntry,
-  PoolMemberRuntimeState,
   RepoConfig,
   RoleKind,
   SubscriptionConfig,
@@ -24,11 +22,8 @@ import type {
 } from '@/types';
 import {
   buildTaskGithubUrl,
-  filterMismatchesForRole,
   filterMismatchesForTask,
-  isTargetHostOffline,
   listRepoIdentityMismatches,
-  resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
   resolveTaskTerritoryStatus,
   resolveUnmatchedOpenTasks,
@@ -104,24 +99,6 @@ const STATUS_BADGE_MAP: Record<
   disabled: { label: '已停用', variant: 'outline' },
 };
 
-const ROLE_STALLED_ACCENT_CLASS =
-  'border-l-[3px] border-l-amber-500 bg-amber-500/[0.04] dark:bg-amber-500/[0.08]';
-
-const ROLE_BUSY_ACCENT_CLASSES: Record<RoleKind, string> = {
-  control:
-    'border-l-[3px] border-l-indigo-500 bg-indigo-500/[0.04] dark:bg-indigo-500/[0.08]',
-  planner:
-    'border-l-[3px] border-l-sky-500 bg-sky-500/[0.04] dark:bg-sky-500/[0.08]',
-  sensor:
-    'border-l-[3px] border-l-amber-500 bg-amber-500/[0.04] dark:bg-amber-500/[0.08]',
-  worker:
-    'border-l-[3px] border-l-emerald-500 bg-emerald-500/[0.04] dark:bg-emerald-500/[0.08]',
-  judge:
-    'border-l-[3px] border-l-rose-500 bg-rose-500/[0.04] dark:bg-rose-500/[0.08]',
-  custom:
-    'border-l-[3px] border-l-cyan-500 bg-cyan-500/[0.04] dark:bg-cyan-500/[0.08]',
-};
-
 function resolvePipelineCharacterTarget(progress?: TaskPipelineProgress | null): {
   activeIdx: number;
   total: number;
@@ -181,8 +158,8 @@ function PipelineProgressBar({
 }) {
   const elapsed = acquiredAt > 0 ? formatElapsedDuration(acquiredAt) : '';
   const steps = Array.isArray(progress?.steps) ? progress.steps : [];
-  const stepIndex = Number.isFinite(Number(progress?.stepIndex)) ? Number(progress.stepIndex) : 0;
-  const totalSteps = Number.isFinite(Number(progress?.totalSteps)) ? Number(progress.totalSteps) : 0;
+  const stepIndex = Number.isFinite(Number(progress?.stepIndex)) ? Number(progress?.stepIndex) : 0;
+  const totalSteps = Number.isFinite(Number(progress?.totalSteps)) ? Number(progress?.totalSteps) : 0;
   const stageLabel = progress?.stageLabel || '';
   const { activeIdx, total, leftPercent } = resolvePipelineCharacterTarget(progress);
   const characterLeft = `clamp(24px, ${leftPercent}%, calc(100% - 24px))`;
@@ -260,8 +237,6 @@ function resolveFallbackMemberId(agent: AgentRoleState, task?: AgentActiveTask):
 function ActiveWorkstationCard({
   repo,
   role,
-  unitLabel,
-  model,
   memberId,
   activeTask,
   owner,
@@ -275,10 +250,8 @@ function ActiveWorkstationCard({
 }: {
   repo: string;
   role: AgentRoleState['role'];
-  unitLabel?: string;
-  model?: string;
   memberId?: string;
-  activeTask?: AgentActiveTask | null;
+  activeTask: AgentActiveTask;
   owner?: string;
   matchedTask?: TaskItem | null;
   busy: boolean;
@@ -288,53 +261,23 @@ function ActiveWorkstationCard({
   onOpenActivity?: () => void;
   onReleaseSlot?: (args: { repo?: string; number?: number; memberId?: string; slot?: string }) => void;
 }) {
-  const isCardStalled = Boolean(stalled || activeTask?.isStalled);
+  const isCardStalled = Boolean(stalled || activeTask.isStalled);
   const stalledNoticeText = isCardStalled
     ? `持有租约但会话已停滞${
-        activeTask?.lastActiveAt && activeTask.lastActiveAt > 0
+        activeTask.lastActiveAt && activeTask.lastActiveAt > 0
           ? ` | 最后活跃 ${formatTimeAgo(activeTask.lastActiveAt)}`
           : ' | 请核查或释放占用'
       }`
     : '';
-  const resolvedUrl = activeTask
-    ? buildTaskGithubUrl(
-        repo,
-        activeTask.number,
-        activeTask.kind,
-        activeTask.htmlUrl || matchedTask?.html_url || ''
-      )
-    : '';
-
-  const unitHeader = unitLabel ? (
-    <div className="mb-0.5 flex min-w-0 items-center justify-between gap-1.5">
-      <span className="truncate text-[11px] font-medium text-foreground">
-        {unitLabel}
-      </span>
-      {model && (
-        <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-          {model}
-        </span>
-      )}
-    </div>
-  ) : null;
-
-  if (!activeTask) {
-    return (
-      <div className="flex min-w-0 items-center gap-2 py-0.5 transition-colors">
-        <RoleWorkstationSvg role={role} busy={busy && !isCardStalled} />
-        <div className="min-w-0 flex-1">
-          {unitHeader}
-          <div className="truncate text-[11px] font-medium text-foreground">
-            {isCardStalled ? '持有租约但会话已停滞' : '运行中'}
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const resolvedUrl = buildTaskGithubUrl(
+    repo,
+    activeTask.number,
+    activeTask.kind,
+    activeTask.htmlUrl || matchedTask?.html_url || ''
+  );
 
   return (
     <div className="min-w-0 transition-colors">
-      {unitHeader}
       <div className="min-w-0">
         <div className="flex min-w-0 items-center gap-1.5">
           <button
@@ -377,7 +320,7 @@ function ActiveWorkstationCard({
           </div>
         </div>
         <PipelineProgressBar
-          role={owner ? undefined : role}
+          role={role}
           busy={busy && !isCardStalled}
           progress={activeTask.progress}
           acquiredAt={activeTask.acquiredAt}
@@ -448,10 +391,6 @@ export function RoleStationsView({
   repo,
   tasks,
   subscriptions,
-  repoConfig = null,
-  githubAccounts = [],
-  githubAccountsAuth = {},
-  defaultAuth,
   identityMismatches = {},
   agentStates,
   channelAccountAvatars = {},
@@ -469,11 +408,9 @@ export function RoleStationsView({
   onSyncNow,
 }: RoleStationsViewProps) {
   const [drawerTarget, setDrawerTarget] = React.useState<{ subscriptionId: string } | null>(null);
-  const [officeExpanded, setOfficeExpanded] = React.useState(true);
-  const showOffice = officeActions && !hasActiveFilter && agentStates.length > 0;
-  const blocked = React.useMemo(() => new Set(blockedTasks.map(t => t.number)), [blockedTasks]);
-  const showResults = Boolean(officeActions && hasActiveFilter);
-  const showList = !officeActions || (!hasActiveFilter && !officeExpanded);
+  const showOffice = !hasActiveFilter && agentStates.length > 0;
+  const blocked = React.useMemo(() => new Set(blockedTasks.map((t) => t.number)), [blockedTasks]);
+  const showResults = Boolean(hasActiveFilter);
   const prevRepoRef = React.useRef(repo);
 
   React.useEffect(() => {
@@ -560,7 +497,11 @@ export function RoleStationsView({
   const totalFilteredCount = React.useMemo(() => {
     let count = unmatchedOpenTasks.length;
     for (const agent of agentStates) {
-      count += agent.activeTasks.filter(filterTaskCandidate).length;
+      const rawActive =
+        agent.activeTasks.length > 0
+          ? agent.activeTasks
+          : agent.memberStates.flatMap((m) => m.activeTasks || []);
+      count += rawActive.filter(filterTaskCandidate).length;
       count += agent.pendingTasks.filter(filterTaskCandidate).length;
     }
     return count;
@@ -599,7 +540,12 @@ export function RoleStationsView({
           title={`${repo} 暂无匹配的开放 Issue 或 PR`}
           description={hasActiveFilter ? '当前筛选没有匹配结果，清除后可查看全部任务。' : '同步 GitHub 后，开放的任务会出现在这里。'}
           action={
-            <Button variant="outline" size="sm" disabled={!(hasActiveFilter && onResetFilters) && (readonly || !onSyncNow)} onClick={hasActiveFilter && onResetFilters ? onResetFilters : onSyncNow}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!(hasActiveFilter && onResetFilters) && (readonly || !onSyncNow)}
+              onClick={hasActiveFilter && onResetFilters ? onResetFilters : onSyncNow}
+            >
               {hasActiveFilter && onResetFilters ? '清除筛选' : '立即同步'}
             </Button>
           }
@@ -608,260 +554,25 @@ export function RoleStationsView({
     );
   }
 
-  const isPoolMemberActive = (agent: AgentRoleState, member: PoolMemberRuntimeState) => {
-    const visibleActive = member.activeTasks.filter(filterTaskCandidate);
-    const isMemberStalled = member.enabled && agent.enabled && member.status === 'stalled';
-    const isMemberBusy =
-      member.enabled &&
-      agent.enabled &&
-      (member.status === 'busy' || (!isMemberStalled && visibleActive.length > 0));
-    const showMemberActiveStrip =
-      visibleActive.length > 0 || ((isMemberBusy || isMemberStalled) && !hasActiveFilter);
-    return { visibleActive, isMemberBusy, isMemberStalled, showMemberActiveStrip };
-  };
-
-  const renderBusyPoolMember = (
-    agent: AgentRoleState,
-    member: PoolMemberRuntimeState,
-    visibleActive: AgentActiveTask[],
-    isMemberBusy: boolean,
-    isMemberStalled: boolean
-  ) => {
-    const memberKey = `${agent.subscriptionId}:member:${member.memberId}`;
-    const statusInfo = STATUS_BADGE_MAP[member.status] || STATUS_BADGE_MAP.idle;
-    const sub = subById.get(agent.subscriptionId);
-    const memberCfg = sub?.poolMembers?.find((m) => m.memberId === member.memberId) || null;
-    const memberEff = resolveEffectiveGithubAccount({
-      repoConfig,
-      subscription: sub,
-      member: memberCfg,
-      githubAccounts,
-      githubAccountsAuth,
-      defaultAuth,
-    });
-    const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, memberCfg);
-
-    return (
-      <div
-        key={memberKey}
-        className={cn(
-          'min-w-0 transition-colors',
-          isMemberStalled
-            ? 'bg-amber-500/[0.05] dark:bg-amber-500/[0.08]'
-            : isMemberBusy
-              ? 'bg-emerald-500/[0.04] dark:bg-emerald-500/[0.07]'
-              : ''
-        )}
-      >
-        <div className="flex min-h-[32px] w-full min-w-0 items-center justify-between gap-2 px-2.5 py-1">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <RoleAvatar
-              role={agent.role}
-              size="sm"
-              status={member.enabled && member.status === 'unbound' ? 'needs_bind' : 'none'}
-              label={member.unit}
-            />
-            <span className="min-w-0 truncate text-[12px] font-medium text-foreground">
-              {member.unit}
-            </span>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            {memberEff.authFailed ? (
-              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-                鉴权失效
-              </Badge>
-            ) : memberMismatches.length > 0 ? (
-              <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-                串号告警
-              </Badge>
-            ) : memberEff.login && (githubAccounts.length > 0 || memberEff.scope !== 'default') ? (
-              <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
-                @{memberEff.login}
-              </Badge>
-            ) : null}
-            <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-          </div>
-        </div>
-
-        <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
-          {visibleActive.length > 0 ? (
-            visibleActive.map((at) => (
-              <ActiveWorkstationCard
-                key={`${memberKey}:active:${at.number}`}
-                repo={repo}
-                role={agent.role}
-                model={member.model}
-                memberId={member.memberId}
-                activeTask={at}
-                matchedTask={taskByNumber.get(Number(at.number))}
-                busy={isMemberBusy}
-                stalled={Boolean(isMemberStalled || at.isStalled)}
-                onInspect={() => inspectByNumber(at.number)}
-                onOpenExternalUrl={onOpenExternalUrl}
-                onOpenActivity={onOpenActivity}
-                onReleaseSlot={onReleaseSlot}
-              />
-            ))
-          ) : (
-            <ActiveWorkstationCard
-              repo={repo}
-              role={agent.role}
-              model={member.model}
-              memberId={member.memberId}
-              busy={isMemberBusy}
-              stalled={isMemberStalled}
-              onOpenActivity={onOpenActivity}
-              onReleaseSlot={onReleaseSlot}
-            />
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  const renderIdlePoolPills = (
-    agent: AgentRoleState,
-    members: PoolMemberRuntimeState[],
-    hasBusySiblings: boolean
-  ) => (
-    <div
-      className={cn(
-        'flex flex-wrap items-center gap-1.5 px-2.5',
-        hasBusySiblings ? 'bg-muted/10 py-1.5' : 'pb-1.5 pt-0.5'
-      )}
-      data-pool-idle-pills="true"
-    >
-      {members.map((member) => {
-        const memberKey = `${agent.subscriptionId}:pill:${member.memberId}`;
-        const statusInfo =
-          STATUS_BADGE_MAP[member.enabled ? member.status : 'disabled'] || STATUS_BADGE_MAP.idle;
-        const isUnbound = member.enabled && member.status === 'unbound';
-        const sub = subById.get(agent.subscriptionId);
-        const memberCfg = sub?.poolMembers?.find((m) => m.memberId === member.memberId) || null;
-        const memberEff = resolveEffectiveGithubAccount({
-          repoConfig,
-          subscription: sub,
-          member: memberCfg,
-          githubAccounts,
-          githubAccountsAuth,
-          defaultAuth,
-        });
-        const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, memberCfg);
-        const hasGhAlert = memberEff.authFailed || memberMismatches.length > 0;
-        return (
-          <span
-            key={memberKey}
-            className={cn(
-              'inline-flex items-center gap-1 rounded-md border px-1.5 py-0 text-[10px] leading-none',
-              hasGhAlert
-                ? 'border-destructive/50 bg-destructive/10 text-destructive'
-                : isUnbound
-                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                  : member.enabled
-                    ? 'border-border/70 bg-muted/40 text-muted-foreground'
-                    : 'border-border/50 bg-transparent text-muted-foreground/60'
-            )}
-          >
-            <RoleWorkstationSvg
-              role={agent.role}
-              busy={false}
-              size="xs"
-              className={!member.enabled ? 'opacity-45' : undefined}
-            />
-            <span
-              className={cn(
-                'h-1.5 w-1.5 shrink-0 rounded-full',
-                hasGhAlert
-                  ? 'bg-destructive'
-                  : isUnbound
-                    ? 'bg-amber-500'
-                    : member.enabled
-                      ? 'bg-emerald-500/75'
-                      : 'bg-muted-foreground/35'
-              )}
-            />
-            <span className="font-medium text-foreground/85">{member.unit}</span>
-            {memberEff.login && (githubAccounts.length > 0 || memberEff.scope !== 'default') && (
-              <span className="font-mono text-[10px]">@{memberEff.login}</span>
-            )}
-            <span>
-              {memberEff.authFailed
-                ? '鉴权失效'
-                : memberMismatches.length > 0
-                  ? '串号告警'
-                  : statusInfo.label}
-            </span>
-          </span>
-        );
-      })}
-    </div>
-  );
-
-  type PreparedAgent = {
-    agent: AgentRoleState;
-    sub: SubscriptionConfig | undefined;
-    isPool: boolean;
-    visibleActive: AgentActiveTask[];
-    visiblePending: AgentPendingTask[];
-    isBusy: boolean;
-    isStalled: boolean;
-    hasControlInbox: boolean;
-    canOpenDrawer: boolean;
-    statusInfo: { label: string; variant: 'info' | 'secondary' | 'warning' | 'outline' };
-    botAvatar: string;
-    showControlBusyStrip: boolean;
-    showRoleActiveStrip: boolean;
-    isElevated: boolean;
-  };
-
-  const preparedAgents: PreparedAgent[] = [];
-  for (const agent of agentStates) {
-    const sub = subById.get(agent.subscriptionId);
-    const isPool = agent.routeMode === 'pool' && agent.memberStates.length > 0;
-    const visibleActive = agent.activeTasks.filter(filterTaskCandidate);
+  const preparedAgents = agentStates.map((agent) => {
+    const rawActive =
+      agent.activeTasks.length > 0
+        ? agent.activeTasks
+        : agent.memberStates.flatMap((m) => m.activeTasks || []);
+    const visibleActive = rawActive.filter(filterTaskCandidate);
     const visiblePending = agent.pendingTasks.filter(filterTaskCandidate);
-    const isBusy = agent.enabled && agent.status === 'busy';
-    const isStalled = agent.enabled && agent.status === 'stalled';
     const hasControlInbox = agent.role === 'control' && agent.pendingInboxCount > 0 && !hasActiveFilter;
-    const hasWork = visibleActive.length > 0 || visiblePending.length > 0;
-
-    if (hasActiveFilter && !hasWork) {
-      continue;
-    }
-
     const canOpenDrawer = visiblePending.length > 0 || hasControlInbox;
-    const statusInfo =
-      STATUS_BADGE_MAP[agent.enabled ? agent.status : 'disabled'] || STATUS_BADGE_MAP.idle;
-    const botAvatar = resolveRoleBotAvatar(sub, channelAccountAvatars);
-    const showControlBusyStrip =
-      !isPool && agent.role === 'control' && isBusy && visibleActive.length === 0 && !hasActiveFilter;
-    const showRoleActiveStrip =
-      !isPool &&
-      (visibleActive.length > 0 || showControlBusyStrip || ((isBusy || isStalled) && !hasActiveFilter));
-    const isElevated = isPool || showRoleActiveStrip;
-
-    preparedAgents.push({
+    return {
       agent,
-      sub,
-      isPool,
       visibleActive,
       visiblePending,
-      isBusy,
-      isStalled,
-      hasControlInbox,
       canOpenDrawer,
-      statusInfo,
-      botAvatar,
-      showControlBusyStrip,
-      showRoleActiveStrip,
-      isElevated,
-    });
-  }
+    };
+  });
 
-  const elevatedAgents = preparedAgents.filter((item) => item.isElevated);
-  const idleAgents = preparedAgents.filter((item) => !item.isElevated);
-  const queues = preparedAgents.filter(item => item.canOpenDrawer);
-  const running = preparedAgents.filter(item => item.visibleActive.length);
+  const queues = preparedAgents.filter((item) => item.visiblePending.length > 0);
+  const running = preparedAgents.filter((item) => item.visibleActive.length > 0);
 
   const renderPending = (pt: AgentPendingTask) => {
     const matched = taskByNumber.get(Number(pt.number));
@@ -895,107 +606,6 @@ export function RoleStationsView({
     );
   };
 
-  const renderRoleHeaderButton = (
-    item: PreparedAgent,
-    compactRow = false,
-    poolExpanded = false
-  ) => {
-    const {
-      agent,
-      sub,
-      isPool,
-      visiblePending,
-      hasControlInbox,
-      canOpenDrawer,
-      statusInfo,
-      botAvatar,
-    } = item;
-    const roleEff = resolveEffectiveGithubAccount({
-      repoConfig,
-      subscription: sub,
-      githubAccounts,
-      githubAccountsAuth,
-      defaultAuth,
-    });
-    const roleMismatches = filterMismatchesForRole(repoMismatchList, sub);
-
-    return (
-      <button
-        type="button"
-        disabled={!canOpenDrawer}
-        aria-haspopup={canOpenDrawer ? 'dialog' : undefined}
-        onClick={
-          canOpenDrawer
-            ? () => setDrawerTarget({ subscriptionId: agent.subscriptionId })
-            : undefined
-        }
-        className={cn(
-          'flex w-full min-w-0 items-center justify-between gap-2 px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-          compactRow ? 'min-h-[34px] py-1' : 'py-0.5',
-          canOpenDrawer ? 'cursor-pointer hover:bg-muted/40' : 'cursor-default',
-          isPool && poolExpanded && 'border-b border-border/50 bg-muted/20'
-        )}
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <RoleAvatar
-            role={agent.role}
-            size="sm"
-            imageUrl={botAvatar}
-            status={agent.enabled && agent.status === 'unbound' ? 'needs_bind' : 'none'}
-            label={agent.name || agent.unit}
-          />
-          <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">
-            {agent.name || agent.unit}
-          </span>
-        </div>
-        <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
-          {compactRow && (
-            <RoleWorkstationSvg
-              role={agent.role}
-              busy={false}
-              size="xs"
-              className={!agent.enabled ? 'opacity-45' : undefined}
-            />
-          )}
-          {roleEff.authFailed ? (
-            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-              鉴权失效
-            </Badge>
-          ) : roleMismatches.length > 0 ? (
-            <Badge variant="destructive" className="px-1.5 py-0 text-[10px]">
-              串号告警
-            </Badge>
-          ) : !isPool && roleEff.login && (githubAccounts.length > 0 || roleEff.scope !== 'default') ? (
-            <Badge variant="outline" className="px-1.5 py-0 font-mono text-[10px]">
-              @{roleEff.login}
-            </Badge>
-          ) : null}
-          {visiblePending.length > 0 ? (
-            <span className="tabular-nums text-[11px] text-muted-foreground">
-              {visiblePending.length} 待办
-            </span>
-          ) : hasControlInbox ? (
-            <span className="tabular-nums text-[11px] text-amber-700 dark:text-amber-300">
-              {agent.pendingInboxCount} 消息
-            </span>
-          ) : null}
-          <Badge variant={statusInfo.variant}>{statusInfo.label}</Badge>
-          {sub && (sub.nodeId || sub.hostId) && (
-            <Badge
-              variant={isTargetHostOffline(sub, hostRuntimes) ? 'warning' : 'outline'}
-              className="inline-flex max-w-[96px] truncate px-1.5 py-0 font-mono text-[10px]"
-            >
-              {isTargetHostOffline(sub, hostRuntimes) ? '目标离线' : sub.hostId || sub.nodeId}
-            </Badge>
-          )}
-          {canOpenDrawer && (
-            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
-          )}
-        </div>
-      </button>
-    );
-  };
-
   return (
     <div className="flex min-w-0 flex-col gap-2 p-2.5">
       {repoMismatchList.length > 0 && (
@@ -1022,13 +632,12 @@ export function RoleStationsView({
         <TeamOffice
           {...officeActions}
           blocked={blocked}
-          expanded={officeExpanded}
-          onToggle={() => setOfficeExpanded(value => !value)}
           agents={agentStates}
           subscriptions={subById}
           channelAccountAvatars={channelAccountAvatars}
+          hostRuntimes={hostRuntimes}
           onInspect={inspectByNumber}
-          onQueue={subscriptionId => setDrawerTarget({ subscriptionId })}
+          onQueue={(subscriptionId) => setDrawerTarget({ subscriptionId })}
           onActivity={onOpenActivity}
         />
       )}
@@ -1036,22 +645,34 @@ export function RoleStationsView({
         <section className="min-w-0">
           <h3 className="px-1 py-1.5 text-[12px] font-semibold">正在执行</h3>
           <ItemGroup className="min-w-0">
-            {running.map(({ agent, visibleActive }) => visibleActive.map(task => (
-              <div className="min-w-0 px-2.5 py-2" key={JSON.stringify([agent.subscriptionId, task.number, task.memberId, task.slot])}>
-                <ActiveWorkstationCard
-                  repo={repo}
-                  role={agent.role}
-                  busy
-                  memberId={resolveFallbackMemberId(agent, task)}
-                  owner={agent.memberStates.find(member => member.memberId === task.memberId)?.unit
-                    || task.unit || agent.name || agent.unit}
-                  activeTask={task}
-                  matchedTask={taskByNumber.get(task.number)}
-                  onInspect={() => inspectByNumber(task.number)}
-                  onOpenExternalUrl={onOpenExternalUrl}
-                />
-              </div>
-            )))}
+            {running.map(({ agent, visibleActive }) =>
+              visibleActive.map((task) => (
+                <div
+                  className="min-w-0 px-2.5 py-2"
+                  key={JSON.stringify([agent.subscriptionId, task.number, task.memberId, task.slot])}
+                >
+                  <ActiveWorkstationCard
+                    repo={repo}
+                    role={agent.role}
+                    busy={agent.enabled && agent.status === 'busy'}
+                    stalled={Boolean(task.isStalled || (agent.enabled && agent.status === 'stalled'))}
+                    memberId={resolveFallbackMemberId(agent, task)}
+                    owner={
+                      agent.memberStates.find((member) => member.memberId === task.memberId)?.unit ||
+                      task.unit ||
+                      agent.name ||
+                      agent.unit
+                    }
+                    activeTask={task}
+                    matchedTask={taskByNumber.get(task.number)}
+                    onInspect={() => inspectByNumber(task.number)}
+                    onOpenExternalUrl={onOpenExternalUrl}
+                    onOpenActivity={onOpenActivity}
+                    onReleaseSlot={onReleaseSlot}
+                  />
+                </div>
+              ))
+            )}
           </ItemGroup>
         </section>
       )}
@@ -1059,7 +680,7 @@ export function RoleStationsView({
         <section className="min-w-0">
           <h3 className="px-1 py-1.5 text-[12px] font-semibold">匹配的待办</h3>
           <ItemGroup>
-            {queues.map(item => (
+            {queues.map((item) => (
               <div key={item.agent.subscriptionId}>
                 <div className="bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
                   {item.agent.name || item.agent.unit}
@@ -1070,130 +691,7 @@ export function RoleStationsView({
           </ItemGroup>
         </section>
       )}
-      {showList && elevatedAgents.map((item) => {
-        const {
-          agent,
-          isPool,
-          visibleActive,
-          isBusy,
-          isStalled,
-          showControlBusyStrip,
-          showRoleActiveStrip,
-        } = item;
-        const roleKey = agent.subscriptionId;
-        const poolMembersEval = isPool
-          ? agent.memberStates.map((m) => ({ member: m, ...isPoolMemberActive(agent, m) }))
-          : [];
-        const activePoolMembers = poolMembersEval.filter((m) => m.showMemberActiveStrip);
-        const idlePoolMembers = poolMembersEval.filter((m) => !m.showMemberActiveStrip);
-        const poolExpanded = activePoolMembers.length > 0;
-        const poolHasVisibleWork =
-          isPool && (visibleActive.length > 0 || ((isBusy || isStalled) && !hasActiveFilter));
-        const poolHasStalledOnly = isPool && !isBusy && isStalled && !hasActiveFilter;
-        const accentClass =
-          (!isPool && isStalled) || poolHasStalledOnly
-            ? ROLE_STALLED_ACCENT_CLASS
-            : (!isPool && showRoleActiveStrip) || poolHasVisibleWork
-              ? ROLE_BUSY_ACCENT_CLASSES[agent.role] || ROLE_BUSY_ACCENT_CLASSES.custom
-              : '';
-
-        return (
-          <Card key={roleKey} className={cn('min-w-0 overflow-hidden shadow-none', accentClass)}>
-            {renderRoleHeaderButton(item, false, poolExpanded)}
-
-            {showRoleActiveStrip && (
-              <div className="min-w-0 space-y-1 px-2.5 pb-1 pt-0">
-                {showControlBusyStrip ? (
-                  <div className="flex min-w-0 items-center gap-2 py-0.5">
-                    <RoleWorkstationSvg role={agent.role} busy={true} />
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="truncate text-[12px] font-medium text-foreground">
-                        {(agent.claimedInboxCount || 0) > 0
-                          ? '正在投递渠道消息'
-                          : '窗口对话运行中'}
-                      </div>
-                      {agent.pendingInboxCount > 0 && (
-                        <div className="inline-flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300">
-                          <Inbox className="h-3 w-3 shrink-0" />
-                          <span>{agent.pendingInboxCount} 条渠道消息待处理</span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ) : visibleActive.length > 0 ? (
-                  visibleActive.map((at) => (
-                    <ActiveWorkstationCard
-                      key={`${roleKey}:active:${at.number}`}
-                      repo={repo}
-                      role={agent.role}
-                      model={agent.model}
-                      memberId={resolveFallbackMemberId(agent, at)}
-                      activeTask={at}
-                      matchedTask={taskByNumber.get(Number(at.number))}
-                      busy={isBusy}
-                      stalled={Boolean(isStalled || at.isStalled)}
-                      onInspect={() => inspectByNumber(at.number)}
-                      onOpenExternalUrl={onOpenExternalUrl}
-                      onOpenActivity={onOpenActivity}
-                      onReleaseSlot={onReleaseSlot}
-                    />
-                  ))
-                ) : (
-                  <ActiveWorkstationCard
-                    repo={repo}
-                    role={agent.role}
-                    model={agent.model}
-                    memberId={resolveFallbackMemberId(agent)}
-                    busy={isBusy}
-                    stalled={isStalled}
-                    onOpenActivity={onOpenActivity}
-                    onReleaseSlot={onReleaseSlot}
-                  />
-                )}
-              </div>
-            )}
-
-            {isPool &&
-              (poolExpanded ? (
-                <div className="min-w-0 divide-y divide-border/50">
-                  {activePoolMembers.map((entry) =>
-                    renderBusyPoolMember(
-                      agent,
-                      entry.member,
-                      entry.visibleActive,
-                      entry.isMemberBusy,
-                      entry.isMemberStalled
-                    )
-                  )}
-                  {idlePoolMembers.length > 0 &&
-                    renderIdlePoolPills(
-                      agent,
-                      idlePoolMembers.map((entry) => entry.member),
-                      true
-                    )}
-                </div>
-              ) : (
-                renderIdlePoolPills(
-                  agent,
-                  idlePoolMembers.map((entry) => entry.member),
-                  false
-                )
-              ))}
-          </Card>
-        );
-      })}
-
-      {showList && idleAgents.length > 0 && (
-        <Card className="min-w-0 divide-y divide-border/50 overflow-hidden shadow-none">
-          {idleAgents.map((item) => (
-            <div key={item.agent.subscriptionId} className="min-w-0">
-              {renderRoleHeaderButton(item, true)}
-            </div>
-          ))}
-        </Card>
-      )}
-
-      {!showOffice && unmatchedOpenTasks.length > 0 && (
+      {(showResults || agentStates.length === 0) && unmatchedOpenTasks.length > 0 && (
         <Card className="min-w-0 overflow-hidden shadow-none">
           <div className="flex items-center justify-between gap-2 border-b border-border/50 bg-muted/20 px-3 py-2">
             <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">
