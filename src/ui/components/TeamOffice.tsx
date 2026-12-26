@@ -18,6 +18,7 @@ import type {
   AgentRoleState,
   AgentRuntimeStatus,
   BindWindowTarget,
+  HostRuntimeItem,
   PoolMemberRuntimeState,
   RoleKind,
   SubscriptionConfig,
@@ -26,12 +27,14 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   findWindowAssignments,
+  isTargetHostOffline,
   resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { formatElapsedDuration } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { DeskConfirmDialogs, DeskMoreMenu } from '@/components/TeamOfficeMenu';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
@@ -44,8 +47,8 @@ export interface OfficeActions {
   onSwitchRole?: (from: BindWindowTarget | null, to: BindWindowTarget) => Promise<void> | void;
   onUnbind?: (target: BindWindowTarget) => Promise<void> | void;
   onOpenHumanChannel?: (subscription: SubscriptionConfig) => void;
-  onOpenRoleDetail: (subscription: SubscriptionConfig) => void;
-  onOpenBindDialog: (target: BindWindowTarget) => void;
+  onOpenRoleDetail?: (subscription: SubscriptionConfig) => void;
+  onOpenBindDialog?: (target: BindWindowTarget) => void;
 }
 
 const statusMeta = {
@@ -90,8 +93,7 @@ interface OfficeProps extends OfficeActions {
   blocked: ReadonlySet<number>;
   subscriptions: Map<string, SubscriptionConfig>;
   channelAccountAvatars: Record<string, string>;
-  expanded: boolean;
-  onToggle: () => void;
+  hostRuntimes?: HostRuntimeItem[];
   onInspect: (number: number) => void;
   onQueue: (subscriptionId: string) => void;
   onActivity?: () => void;
@@ -125,10 +127,11 @@ function deskAction(desk: Desk, props: OfficeProps) {
   const sub = props.subscriptions.get(agent.subscriptionId);
   if (status === 'unbound' && sub) {
     const target = member && sub.poolMembers?.find(m => m.memberId === member.memberId);
-    if (target || sub.routeMode === 'per-role') {
+    if ((target || sub.routeMode === 'per-role') && props.onOpenBindDialog) {
+      const openBindDialog = props.onOpenBindDialog;
       return {
         label: '绑定对话',
-        open: () => props.onOpenBindDialog(target ? buildMemberBindTarget(sub, target) : buildRoleBindTarget(sub)),
+        open: () => openBindDialog(target ? buildMemberBindTarget(sub, target) : buildRoleBindTarget(sub)),
       };
     }
   }
@@ -142,7 +145,8 @@ function deskAction(desk: Desk, props: OfficeProps) {
   if (!member && status !== 'disabled' && (agent.pendingTasks.length || messages)) {
     return { label: '查看 ' + queueLabel(agent.pendingTasks, props.blocked, messages), open: () => props.onQueue(agent.subscriptionId) };
   }
-  return { label: '查看角色详情', open: sub ? () => props.onOpenRoleDetail(sub) : undefined };
+  const openRoleDetail = props.onOpenRoleDetail;
+  return { label: '查看角色详情', open: sub && openRoleDetail ? () => openRoleDetail(sub) : undefined };
 }
 
 type Job = AgentActiveTask | AgentPendingTask;
@@ -365,21 +369,52 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
   );
 }
 
+function resolveDeskHostTarget(
+  desk: Desk,
+  subscriptions: Map<string, SubscriptionConfig>,
+  hostRuntimes?: HostRuntimeItem[]
+): {
+  sub: SubscriptionConfig | undefined;
+  memberCfg: SubscriptionConfig['poolMembers'] extends Array<infer T> ? T | undefined : never;
+  targetHostLabel: string;
+  targetOffline: boolean;
+} {
+  const sub = subscriptions.get(desk.agent.subscriptionId);
+  const memberCfg =
+    desk.member && sub ? sub.poolMembers?.find((m) => m.memberId === desk.member?.memberId) : undefined;
+  const targetHost =
+    memberCfg && (memberCfg.nodeId || memberCfg.hostId)
+      ? memberCfg
+      : sub;
+  const targetHostLabel = targetHost
+    ? String(targetHost.hostId || targetHost.nodeId || '').trim()
+    : '';
+  const targetOffline =
+    targetHost && targetHostLabel
+      ? isTargetHostOffline(targetHost, hostRuntimes)
+      : false;
+  return { sub, memberCfg, targetHostLabel, targetOffline };
+}
+
 function MemberDesk({
   desk,
   office,
   menuHandlers,
+  reserveHostSlot,
 }: {
   desk: Desk;
   office: OfficeProps;
   menuHandlers: DeskMenuHandlers;
+  reserveHostSlot: boolean;
 }) {
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
-  const sub = office.subscriptions.get(agent.subscriptionId);
-  const memberCfg =
-    member && sub ? sub.poolMembers?.find((m) => m.memberId === member.memberId) : undefined;
+  const { sub, memberCfg, targetHostLabel, targetOffline } = resolveDeskHostTarget(
+    desk,
+    office.subscriptions,
+    office.hostRuntimes
+  );
   const isFixedMode = sub
     ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
     : false;
@@ -403,7 +438,13 @@ function MemberDesk({
       (sub?.routeMode !== 'pool' || Boolean(member))
   );
 
-  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + '，' + action.label;
+  const hostNote = targetHostLabel
+    ? targetOffline
+      ? `，目标离线 (${targetHostLabel})`
+      : `，目标宿主 ${targetHostLabel}`
+    : '';
+
+  const detail = (isThisWindow ? '当前窗口，' : '') + name + '，' + label + hostNote + '，' + action.label;
   const avatar = resolveRoleBotAvatar(sub, office.channelAccountAvatars);
   const hasQueue = !member && (agent.pendingTasks.length > 0 || (agent.role === 'control' && agent.pendingInboxCount > 0));
   const queue = hasQueue && <PendingBubble agent={agent} compact={tasks.length > 0} office={office} />;
@@ -459,10 +500,32 @@ function MemberDesk({
               {status === 'busy' && !tasks.length ? (agent.claimedInboxCount ? '投递中' : '对话中') : label}
               {tasks.length > 1 && <span>{tasks.length} 项</span>}
             </span>
+            {reserveHostSlot && (
+              targetHostLabel ? (
+                <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
+                  <Badge
+                    variant={targetOffline ? 'warning' : 'outline'}
+                    data-target-host={targetHostLabel}
+                    data-target-offline={targetOffline ? 'true' : undefined}
+                    className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 font-mono text-[9px] leading-none"
+                  >
+                    <span className="min-w-0 truncate">
+                      {targetOffline ? '目标离线' : targetHostLabel}
+                    </span>
+                  </Badge>
+                </span>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  data-host-slot="placeholder"
+                  className="gtd-office-host-slot mt-0.5 block h-4 max-w-full"
+                />
+              )
+            )}
           </span>
         </Button>
 
-        {sub && (
+        {sub && office.onOpenRoleDetail && office.onOpenBindDialog && (
           <DeskMoreMenu
             name={name}
             isUnbound={status === 'unbound'}
@@ -492,7 +555,7 @@ function MemberDesk({
 }
 
 export function TeamOffice(props: OfficeProps) {
-  const { agents, expanded, onToggle } = props;
+  const { agents } = props;
   const desks = React.useMemo(() => getOfficeDesks(agents), [agents]);
   const [showAll, setShowAll] = React.useState(false);
   const [pendingSwitch, setPendingSwitch] = React.useState<{
@@ -503,6 +566,9 @@ export function TeamOffice(props: OfficeProps) {
   const [working, setWorking] = React.useState(false);
 
   const visible = showAll ? desks : desks.slice(0, 6);
+  const hasAnyTargetHost = visible.some((desk) =>
+    Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes).targetHostLabel)
+  );
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
     .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
     .filter(item => item.count);
@@ -550,17 +616,8 @@ export function TeamOffice(props: OfficeProps) {
     <>
       <section className="gtd-office min-w-0" aria-label="团队工位">
         <div className="flex items-center gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            className="h-auto min-h-[32px] min-w-0 flex-1 flex-wrap justify-start gap-x-2 gap-y-1 px-1 py-1 text-[12px]"
-            aria-expanded={expanded}
-            onClick={onToggle}
-          >
-            <span className="inline-flex items-center gap-1 font-semibold">
-              团队工位
-              {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            </span>
+          <div className="flex min-h-[32px] min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 px-1 py-1 text-[12px]">
+            <h3 className="font-semibold text-foreground">团队工位</h3>
             <span className="inline-flex flex-wrap items-center gap-2 text-[11px] font-normal tabular-nums text-muted-foreground">
               {counts.map(({ status, count }) => (
                 <span key={status} className="inline-flex items-center gap-1">
@@ -569,7 +626,7 @@ export function TeamOffice(props: OfficeProps) {
                 </span>
               ))}
             </span>
-          </Button>
+          </div>
           {props.onOpenTeam && (
             <Tooltip>
               <TooltipTrigger asChild>
@@ -598,38 +655,37 @@ export function TeamOffice(props: OfficeProps) {
             </Tooltip>
           )}
         </div>
-        {expanded && (
-          <JobGroup>
-            {agents.filter(a => a.routeMode === 'pool' && a.memberStates.length > 0).map(agent => {
-              // A lease can outlive the worker that held it. Keep its task reachable.
-              const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(t => t.number)));
-              return (
-                <React.Fragment key={agent.subscriptionId}>
-                  <PendingBubble agent={agent} shared office={props} />
-                  {agent.activeTasks.filter(t => !assigned.has(t.number)).map(task => (
-                    <ActiveBubble key={task.number + ':' + task.slot} task={task} name={agent.name} office={props} />
-                  ))}
-                </React.Fragment>
-              );
-            })}
-            <div className="gtd-office-room" data-seats={visible.length} role="group" aria-label="成员工位">
-              {visible.map(desk => (
-                <MemberDesk
-                  key={JSON.stringify([desk.agent.subscriptionId, desk.member?.memberId])}
-                  desk={desk}
-                  office={props}
-                  menuHandlers={menuHandlers}
-                />
-              ))}
-            </div>
-            {desks.length > 6 && (
-              <Button variant="ghost" size="sm" className="mt-1 w-full text-muted-foreground" onClick={() => setShowAll(!showAll)}>
-                {showAll ? '仅显示前 6 个工位' : '再看 ' + (desks.length - 6) + ' 个工位'}
-                {showAll ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-              </Button>
-            )}
-          </JobGroup>
-        )}
+        <JobGroup>
+          {agents.filter(a => a.routeMode === 'pool' && a.memberStates.length > 0).map(agent => {
+            // A lease can outlive the worker that held it. Keep its task reachable.
+            const assigned = new Set(agent.memberStates.flatMap(m => m.activeTasks.map(t => t.number)));
+            return (
+              <React.Fragment key={agent.subscriptionId}>
+                <PendingBubble agent={agent} shared office={props} />
+                {agent.activeTasks.filter(t => !assigned.has(t.number)).map(task => (
+                  <ActiveBubble key={task.number + ':' + task.slot} task={task} name={agent.name} office={props} />
+                ))}
+              </React.Fragment>
+            );
+          })}
+          <div className="gtd-office-room" data-seats={visible.length} role="group" aria-label="成员工位">
+            {visible.map(desk => (
+              <MemberDesk
+                key={JSON.stringify([desk.agent.subscriptionId, desk.member?.memberId])}
+                desk={desk}
+                office={props}
+                menuHandlers={menuHandlers}
+                reserveHostSlot={hasAnyTargetHost}
+              />
+            ))}
+          </div>
+          {desks.length > 6 && (
+            <Button variant="ghost" size="sm" className="mt-1 w-full text-muted-foreground" onClick={() => setShowAll(!showAll)}>
+              {showAll ? '仅显示前 6 个工位' : '再看 ' + (desks.length - 6) + ' 个工位'}
+              {showAll ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
+            </Button>
+          )}
+        </JobGroup>
       </section>
 
       <DeskConfirmDialogs

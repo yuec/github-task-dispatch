@@ -1035,8 +1035,6 @@ test('P1-6(1) & P3-3: BossDesk compacts Slack pill on narrow layout and TeamOffi
             blocked: new Set(),
             subscriptions: new Map(subsList.map((s) => [s.id, s])),
             channelAccountAvatars: {},
-            expanded: true,
-            onToggle: () => {},
             onInspect: () => {},
             onQueue: () => {},
             thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
@@ -1073,6 +1071,10 @@ test('P1-6(1) & P3-3: BossDesk compacts Slack pill on narrow layout and TeamOffi
 
     const allText = officeMounted.textOf();
     assert.equal(allText.includes('切换本窗口为 DisabledRole'), false, 'Disabled role must not offer switch');
+    const toggleBtn = officeMounted.findAll(
+      (el) => el.tag === 'button' && officeMounted.textOf(el).includes('团队工位')
+    );
+    assert.equal(toggleBtn.length, 0, 'TeamOffice header must not render collapse button');
     assert.equal(allText.includes('切换本窗口为 Worker-Disabled'), false, 'Disabled pool member must not offer switch');
     assert.equal(allText.includes('切换本窗口为 Sensor'), false, 'active-pane role must not offer switch');
     assert.equal(allText.includes('切换本窗口为 Notifier'), false, 'notify-only role must not offer switch');
@@ -1515,8 +1517,6 @@ test('Issue #178: office warm glow has no hard ring, BossDesk right actions vert
             blocked: new Set(),
             subscriptions: new Map([[controlSub.id, controlSub]]),
             channelAccountAvatars: { 'acct-slack': 'https://example.com/bot.png' },
-            expanded: true,
-            onToggle: () => {},
             onInspect: () => {},
             onQueue: () => {},
             thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },

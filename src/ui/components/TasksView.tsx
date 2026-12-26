@@ -6,8 +6,6 @@ import type {
   ChannelInboxItem,
   ChannelRuntimeStatus,
   DispatchLogItem,
-  GithubAccountAuthEntry,
-  GithubAccountConfig,
   HostRuntimeItem,
   IdentityMismatchEntry,
   OccupancyItem,
@@ -46,9 +44,6 @@ interface TasksViewProps {
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
   repoConfig?: RepoConfig | null;
-  githubAccounts?: GithubAccountConfig[];
-  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
-  defaultAuth?: { ok: boolean; login: string; error: string };
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   occupancies?: OccupancyItem[];
   dispatchLogs?: DispatchLogItem[];
@@ -147,9 +142,6 @@ export function TasksView({
   tasks,
   subscriptions,
   repoConfig = null,
-  githubAccounts = [],
-  githubAccountsAuth = {},
-  defaultAuth,
   identityMismatches = {},
   occupancies = [],
   dispatchLogs = [],
@@ -610,10 +602,6 @@ export function TasksView({
             repo={repo}
             tasks={tasks}
             subscriptions={subscriptions}
-            repoConfig={repoConfig}
-            githubAccounts={githubAccounts}
-            githubAccountsAuth={githubAccountsAuth}
-            defaultAuth={defaultAuth}
             identityMismatches={identityMismatches}
             agentStates={resolvedAgentStates}
             channelAccountAvatars={channelAccountAvatars}

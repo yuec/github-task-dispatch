@@ -1447,8 +1447,8 @@ test('TaskSheet, TaskRow, RoleStationsView, and DispatchTaskDialog render @login
     );
     try {
       const stText = stationsMounted.textOf();
-      assert.ok(stText.includes('@worker-bot'), 'RoleStationsView must show target @worker-bot');
-      assert.ok(stText.includes('鉴权失效'), 'RoleStationsView must highlight expired Judge account');
+      assert.ok(stText.includes('Worker'), 'RoleStationsView TeamOffice must render Worker desk');
+      assert.ok(stText.includes('Judge'), 'RoleStationsView TeamOffice must render Judge desk');
       assert.ok(stText.includes('身份回读串号告警'), 'RoleStationsView must show mismatch banner');
     } finally {
       stationsMounted.unmount();
@@ -1743,11 +1743,11 @@ test('PR #114 UI closures: RoleStationsView pending drawer TaskRow mismatches, f
       }
     );
     try {
-      const roleHeaderBtn = stationsMounted.findAll(
-        (el) => el.tag === 'button' && el.props?.['aria-haspopup'] === 'dialog'
+      const deskBtn = stationsMounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['data-desk'] && el.props?.['aria-haspopup'] === 'dialog'
       )[0];
-      assert.ok(roleHeaderBtn, 'Role header button must open pending drawer');
-      stationsMounted.clickElement(roleHeaderBtn);
+      assert.ok(deskBtn, 'Judge desk must open pending drawer');
+      stationsMounted.clickElement(deskBtn);
       const sheetContent = stationsMounted.findAll(
         (el) => el.props?.['data-stub-content'] === '1'
       )[0];

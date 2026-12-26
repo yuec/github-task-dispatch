@@ -588,12 +588,21 @@ test('App, views, sheets, and dialogs enforce control_offline readonly guards an
   }
 
   const stationsSrc = readSrc('src/ui/components/RoleStationsView.tsx');
+  const officeSrc = readSrc('src/ui/components/TeamOffice.tsx');
   assert.equal(
     stationsSrc.includes('hidden sm:inline-flex'),
     false,
     'RoleStationsView must NOT hide target host/offline badge on 360px-480px sidebars'
   );
-  assert.match(stationsSrc, /目标离线/);
+  assert.equal(
+    officeSrc.includes('hidden sm:inline-flex'),
+    false,
+    'TeamOffice must NOT hide target host/offline badge on 360px-480px sidebars'
+  );
+  assert.match(officeSrc, /目标离线/);
+  assert.match(stationsSrc, /hostRuntimes=\{hostRuntimes\}/);
+  assert.equal(stationsSrc.includes('officeExpanded'), false, 'RoleStationsView must remove officeExpanded');
+  assert.equal(stationsSrc.includes('showList'), false, 'RoleStationsView must remove showList');
 
   const detailSrc = readSrc('src/ui/components/RoleDetailSheet.tsx');
   assert.match(detailSrc, /flex-wrap/);
