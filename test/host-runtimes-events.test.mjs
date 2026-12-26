@@ -533,6 +533,15 @@ test('heartbeat & GET /v1/state: auth, NODE_ID_MISMATCH, validation, query-bound
   assert.equal(serialized.includes('custom.host_1-a'), true);
   assert.equal(serialized.includes('stage:work'), true);
 
+  const bareState = await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: '/v1/state',
+    envelope: signFor(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: client, center }),
+  });
+  assert.equal(bareState.status, 200);
+  assert.equal(bareState.body.controlOnline, true);
+  assert.equal(bareState.body.scope ?? null, null);
+  assert.deepEqual(bareState.body.configuredScopeKeys, [alphaScope, betaScope]);
+
   fs.writeFileSync(cfgPath, '{CORRUPT JSON', 'utf8');
   const corruptRes = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: alphaPath,
@@ -541,13 +550,12 @@ test('heartbeat & GET /v1/state: auth, NODE_ID_MISMATCH, validation, query-bound
   assert.equal(corruptRes.status, 500);
   assert.equal(corruptRes.body?.code, 'CONFIG_READ_ERROR');
 
-  const bareState = await tlsPinMod.pinnedHttpsRequest({
+  const bareCorruptRes = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET', path: '/v1/state',
     envelope: signFor(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: client, center }),
   });
-  assert.equal(bareState.status, 200);
-  assert.equal(bareState.body.controlOnline, true);
-  assert.equal(bareState.body.scope ?? null, null);
+  assert.equal(bareCorruptRes.status, 500);
+  assert.equal(bareCorruptRes.body?.code, 'CONFIG_READ_ERROR');
 });
 
 test('events: ring buffer resync, SSE keepalive/live push, long-poll timeout/wake, replay block, and zero-byte TLS stream pin', async (t) => {

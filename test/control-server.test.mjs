@@ -10,6 +10,7 @@ import path from 'node:path';
 import test from 'node:test';
 import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
+import { listChannelProviders } from '../src/shared/channels/index.mjs';
 import { DispatchDb } from '../src/shared/db.mjs';
 
 const WORKTREE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
@@ -348,7 +349,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
   assert.equal(typeof pairRes.body.peer.pairedAt, 'number');
   assert.equal('clusterSalt' in pairRes.body.peer, false);
 
-  // 4. Signed GET /v1/state returns slim control state
+  // 4. Signed GET /v1/state returns sanitized authoritative directory state
   const stateEnv = signForRequest(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: client, center });
   const stateRes = await tlsPinMod.pinnedHttpsRequest({
     url: srv.url,
@@ -359,6 +360,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
   });
   assert.equal(stateRes.status, 200);
   assert.equal(typeof stateRes.body.serverTimeMs, 'number');
+  assert.match(String(stateRes.body.directoryHash || ''), /^[0-9a-f]{64}$/);
   assert.deepEqual(stateRes.body, {
     ok: true,
     proto: 1,
@@ -369,6 +371,28 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     controlOnline: true,
     serverTimeMs: stateRes.body.serverTimeMs,
     hostRuntimes: [],
+    directoryHash: stateRes.body.directoryHash,
+    configuredScopeKeys: [],
+    repos: [],
+    dispatchEnabled: false,
+    pollIntervalSec: 30,
+    channelPollIntervalSec: 3,
+    channelProviders: listChannelProviders(),
+    channelAccounts: [],
+    channelAccountAvatars: {},
+    channelScopeGaps: {},
+    githubAccounts: [],
+    sidecar: {
+      running: false,
+      status: 'not_started',
+      lastTickAt: 0,
+      lastError: '',
+      updatedAt: 0,
+      stale: false,
+    },
+    auth: { ok: false, login: '', error: '' },
+    githubAccountsAuth: {},
+    pairedPeersCount: 1,
     scope: null,
   });
 

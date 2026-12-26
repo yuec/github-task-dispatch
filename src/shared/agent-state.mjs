@@ -733,19 +733,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       return buildActiveTaskEntry(occ, taskByNumber, livenessInfo, dag);
     });
     const activeNumberSet = new Set(activeTasks.map((t) => t.number));
-
-    const subInbox = channelInboxItems.filter(
-      (i) => i && i.subscription_id === sub.id
-    );
-    const claimedInboxCount = subInbox.filter(
-      (i) => i.status === 'claimed' || i.status === 'started'
-    ).length;
-    const pendingInboxCount =
-      role === 'control'
-        ? subInbox.filter(
-            (i) => ['pending', 'waiting_target', 'queued'].includes(i.status)
-          ).length
-        : 0;
+    const subInbox = channelInboxItems.filter((i) => i && i.subscription_id === sub.id);
+    const claimedInboxCount = subInbox.filter((i) => i.status === 'claimed' || i.status === 'started').length;
+    const pendingInboxCount = role === 'control' ? subInbox.filter((i) => ['pending', 'waiting_target', 'queued'].includes(i.status)).length : 0;
 
     let memberStates = [];
     let status = 'idle';
@@ -757,6 +747,8 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     let conversationRunState = '';
     let isConversationActive = false;
     let lastActiveAt = 0;
+    const subBoundNodeId = String(sub.boundNodeId ?? sub.nodeId ?? '');
+    const subBoundHostId = String(sub.boundHostId ?? sub.hostId ?? '');
 
     if (!enabled) {
       status = 'disabled';
@@ -767,6 +759,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
           unit: m.unit,
           windowMode: m.windowMode || 'bound',
           conversationId: m.conversationId || '',
+          windowBound: m.windowBound !== undefined ? Boolean(m.windowBound) : Boolean(m.conversationId),
+          boundNodeId: String(m.boundNodeId ?? m.nodeId ?? ''),
+          boundHostId: String(m.boundHostId ?? m.hostId ?? ''),
           model: m.model || sub.model || 'inherit',
           modelFamily: m.modelFamily || '',
           capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
@@ -786,16 +781,13 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       memberStates = members.map((m) => {
         const memEnabled = m.enabled !== false;
         const memUnitLower = String(m.unit || '').trim().toLowerCase();
-        const memActiveTasks = activeTasks.filter((at) => {
-          if (at.memberId) return at.memberId === m.memberId;
-          return memUnitLower && String(at.unit || '').trim().toLowerCase() === memUnitLower;
-        });
+        const memActiveTasks = activeTasks.filter((at) => (at.memberId ? at.memberId === m.memberId : Boolean(memUnitLower && String(at.unit || '').trim().toLowerCase() === memUnitLower)));
         const memConvId = String(m.conversationId || '').trim();
         const memConv = memConvId ? convById.get(memConvId) : null;
         const memBoundRunState = String(memConv?.runState || '');
         const memConvActive = livenessEnabled && isConversationRunStateBusy(memBoundRunState);
-        const memConfigured =
-          m.windowMode === 'ephemeral' || Boolean(memConvId);
+        const memWindowBound = m.windowBound !== undefined ? Boolean(m.windowBound) : Boolean(memConvId);
+        const memConfigured = m.windowMode === 'ephemeral' || memWindowBound;
 
         const memHasRunningTask = memActiveTasks.some((t) => !t.isStalled);
         const memStalledTasks = memActiveTasks.filter((t) => t.isStalled);
@@ -826,6 +818,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
           unit: m.unit,
           windowMode: m.windowMode || 'bound',
           conversationId: memConvId,
+          windowBound: memWindowBound,
+          boundNodeId: String(m.boundNodeId ?? m.nodeId ?? ''),
+          boundHostId: String(m.boundHostId ?? m.hostId ?? ''),
           model: m.model || sub.model || 'inherit',
           modelFamily: m.modelFamily || '',
           capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
@@ -871,19 +866,13 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       const occConvId = String(subOccupancies[0]?.conversation_id || '').trim();
       const occConv = occConvId ? convById.get(occConvId) : null;
       const effectiveConv = boundConv || occConv;
-      conversationRunState = String(
-        effectiveConv?.runState ||
-          activeTasks.find((t) => t.conversationRunState)?.conversationRunState ||
-          ''
-      );
+      conversationRunState = String(effectiveConv?.runState || activeTasks.find((t) => t.conversationRunState)?.conversationRunState || '');
       isConversationActive = livenessEnabled && isConversationRunStateBusy(conversationRunState);
-      const needsBind = routeMode === 'per-role' && !convId;
+      const subWindowBound = sub.windowBound !== undefined ? Boolean(sub.windowBound) : Boolean(convId);
+      const needsBind = routeMode === 'per-role' && !subWindowBound;
       const hasRunningOcc = activeTasks.some((t) => !t.isStalled);
       const hasStalledOcc = activeTasks.length > 0 && activeTasks.every((t) => t.isStalled);
-      const isBusy =
-        hasRunningOcc ||
-        claimedInboxCount > 0 ||
-        isConversationActive;
+      const isBusy = hasRunningOcc || claimedInboxCount > 0 || isConversationActive;
 
       if (isBusy) {
         status = 'busy';
@@ -906,20 +895,14 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
     }
 
     const effectiveRules = buildEffectiveRulesForAgent(sub);
-    const matchedOpen = openTasks.filter(
-      (item) =>
-        !activeNumberSet.has(Number(item.number)) &&
-        matchesItemForAgent(item, sub, effectiveRules)
-    );
-    const sortedCandidates = sortCandidatesByPriority(
-      matchedOpen.map((item) => ({ item }))
-    );
-    const queuedBusyNumbers = buildQueuedBusyNumberSet(
-      dispatchLogs,
-      queuedBusyLogs,
-      sub.id,
-      repoLower
-    );
+    const matchedOpen = openTasks.filter((item) => !activeNumberSet.has(Number(item.number)) && matchesItemForAgent(item, sub, effectiveRules));
+    const sortedCandidates = sortCandidatesByPriority(matchedOpen.map((item) => ({ item })));
+    const queuedBusyNumbers = buildQueuedBusyNumberSet(dispatchLogs, queuedBusyLogs, sub.id, repoLower);
+    const agentWindowBound = sub.windowBound !== undefined
+      ? Boolean(sub.windowBound)
+      : routeMode === 'pool'
+        ? memberStates.some((m) => m.windowBound)
+        : Boolean(String(sub.conversationId || '').trim());
 
     const pendingTasks = sortedCandidates.map(({ item }) => {
       const labels = normalizeLabels(item.labels ?? item.labels_json);
@@ -959,6 +942,9 @@ export function buildAgentStatesForRepo(repoOrOpts = {}, maybeOpts = {}) {
       enabled,
       model: sub.model || 'inherit',
       conversationId: sub.conversationId || '',
+      windowBound: agentWindowBound,
+      boundNodeId: subBoundNodeId,
+      boundHostId: subBoundHostId,
       maxConcurrent: Number(sub.maxConcurrent || 1),
       status,
       conversationRunState,
