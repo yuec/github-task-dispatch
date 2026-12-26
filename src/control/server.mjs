@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
+import path from 'node:path';
 import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
@@ -19,7 +20,6 @@ import {
 import { parseScopeKey } from '../shared/scope-key.mjs';
 import {
   DEFAULT_SSE_KEEPALIVE_MS,
-  buildSanitizedScopeProjection,
   createControlEventBus,
   deriveLocalityFromRemoteAddress,
   handleControlEventsRequest,
@@ -27,6 +27,11 @@ import {
   normalizeAllowedHostEntries,
 } from './events.mjs';
 import { createScopesCheckHandler } from './scopes-check.mjs';
+import {
+  buildSanitizedDirectoryProjection,
+  buildSanitizedScopeProjection,
+  sanitizeProjectionText,
+} from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
 
 export { deriveLocalityFromRemoteAddress };
@@ -210,7 +215,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { events, configPath, keepaliveIntervalMs }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -401,7 +406,7 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
     authMode: 'envelope',
     handler: async (ctx) => {
       const nowMs = Date.now();
-      let scope = null;
+      let requestedScopeKey = '';
       if (ctx.query.has('scopeKey')) {
         const scopeKeys = ctx.query.getAll('scopeKey');
         if (scopeKeys.length > 1) {
@@ -417,34 +422,51 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
             body: { ok: false, code: 'INVALID_SCOPE_KEY', error: 'Invalid scopeKey query parameter' },
           };
         }
-        try {
-          scope = buildSanitizedScopeProjection(conn, configPath, parsedScope.scopeKey, nowMs);
-        } catch (err) {
-          return {
-            status: Number(err?.status) || 500,
-            body: {
-              ok: false,
-              code: err?.code || 'CONFIG_READ_ERROR',
-              error: String(err?.message || err),
-            },
-          };
-        }
+        requestedScopeKey = parsedScope.scopeKey;
       }
-      return {
-        status: 200,
-        body: {
-          ok: true,
-          proto: 1,
-          centerNodeId: ctx.clusterState.centerNodeId,
-          controlEpoch: ctx.clusterState.controlEpoch,
-          saltEpoch: ctx.clusterState.saltEpoch,
-          instanceBootId,
-          controlOnline: true,
-          serverTimeMs: nowMs,
-          hostRuntimes: listHostRuntimes(conn, { nowMs }),
-          scope,
-        },
-      };
+      try {
+        const connOrDb = db || conn;
+        const directory = buildSanitizedDirectoryProjection(connOrDb, configPath, {
+          scopeKey: requestedScopeKey,
+          nowMs,
+        });
+        const scope = requestedScopeKey
+          ? buildSanitizedScopeProjection(connOrDb, configPath, requestedScopeKey, nowMs, {
+              db,
+              senderNodeId: ctx.senderNodeId,
+              centerNodeId: ctx.clusterState.centerNodeId,
+            })
+          : null;
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            proto: 1,
+            centerNodeId: ctx.clusterState.centerNodeId,
+            controlEpoch: ctx.clusterState.controlEpoch,
+            saltEpoch: ctx.clusterState.saltEpoch,
+            instanceBootId,
+            controlOnline: true,
+            serverTimeMs: nowMs,
+            hostRuntimes: listHostRuntimes(conn, { nowMs }),
+            ...directory,
+            scope,
+          },
+        };
+      } catch (err) {
+        const extraPrefixes = configPath ? [configPath, path.dirname(path.resolve(configPath))] : [];
+        const safeError = err?.code === 'CONFIG_READ_ERROR'
+          ? String(err.message || 'Failed to read config file')
+          : sanitizeProjectionText(String(err?.message || err), { extraPrefixes });
+        return {
+          status: Number(err?.status) || 500,
+          body: {
+            ok: false,
+            code: err?.code || 'CONFIG_READ_ERROR',
+            error: safeError,
+          },
+        };
+      }
     },
   });
 
@@ -529,6 +551,7 @@ export async function createControlServer({
   });
   const allowedHostEntries = normalizeAllowedHostEntries(allowedHosts);
   const routeTable = buildRouteTable(conn, instanceBootId, routes, {
+    db: db && typeof db.getKv === 'function' ? db : null,
     events,
     configPath: String(configPath || '').trim(),
     keepaliveIntervalMs,

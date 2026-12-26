@@ -1,10 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
-import { listRepoItems } from '../shared/db/layer1-repos.mjs';
-import { listActiveOccupancy } from '../shared/db/layer2-subscriptions.mjs';
-import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
+
+export { buildSanitizedScopeProjection } from './state-projection.mjs';
 
 export const DEFAULT_EVENTS_BUFFER_SIZE = 256;
 export const DEFAULT_SSE_KEEPALIVE_MS = 20_000;
@@ -464,134 +462,6 @@ export async function handleControlEventsRequest(
   keepaliveTimer.unref?.();
 
   return { handled: true };
-}
-
-function resolveSubscriptionScope(sub) {
-  if (!sub || typeof sub !== 'object') return '';
-  if (typeof sub.scopeKey === 'string' && sub.scopeKey.trim()) {
-    return parseScopeKey(sub.scopeKey.trim())?.scopeKey || '';
-  }
-  try {
-    return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || '';
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Project sanitized Control binding, role/pool `(nodeId, hostId)` targets,
- * active `worker_occupancy`, and open item stages strictly for `scopeKey`.
- * Never exposes tokens, private download URLs, clusterSalt, or unrelated scopes.
- */
-export function buildSanitizedScopeProjection(conn, configPath, scopeKey, nowMs = Date.now()) {
-  let rawCfg = null;
-  if (configPath) {
-    let rawText = null;
-    try {
-      rawText = fs.readFileSync(configPath, 'utf8');
-    } catch (err) {
-      if (err?.code !== 'ENOENT') {
-        const readErr = new Error(`Failed to read config file "${configPath}": ${String(err?.message || err)}`);
-        readErr.code = 'CONFIG_READ_ERROR';
-        readErr.status = 500;
-        throw readErr;
-      }
-    }
-    if (rawText !== null) {
-      try {
-        rawCfg = JSON.parse(rawText);
-      } catch (err) {
-        const parseErr = new Error(`Failed to parse config file "${configPath}": ${String(err?.message || err)}`);
-        parseErr.code = 'CONFIG_READ_ERROR';
-        parseErr.status = 500;
-        throw parseErr;
-      }
-      if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {
-        const shapeErr = new Error(`Invalid config JSON root in "${configPath}": expected object`);
-        shapeErr.code = 'CONFIG_READ_ERROR';
-        shapeErr.status = 500;
-        throw shapeErr;
-      }
-    }
-  }
-  const rawSubs = Array.isArray(rawCfg?.subscriptions) ? rawCfg.subscriptions : [];
-  const subscriptions = [];
-  for (const sub of rawSubs) {
-    if (resolveSubscriptionScope(sub) !== scopeKey) continue;
-    subscriptions.push({
-      id: String(sub.id || ''),
-      unit: String(sub.unit || ''),
-      role: String(sub.role || ''),
-      enabled: sub.enabled !== false,
-      routeMode: String(sub.routeMode || 'per-role'),
-      nodeId: String(sub.nodeId || ''),
-      hostId: String(sub.hostId || ''),
-      poolMembers: (Array.isArray(sub.poolMembers) ? sub.poolMembers : []).map((m) => ({
-        memberId: String(m?.memberId || ''),
-        displayName: String(m?.displayName || m?.unit || ''),
-        unit: String(m?.unit || ''),
-        nodeId: String(m?.nodeId || ''),
-        hostId: String(m?.hostId || ''),
-        enabled: m?.enabled !== false,
-      })),
-      ...(sub.humanChannel?.enabled
-        ? {
-            humanChannel: {
-              enabled: true,
-              provider: String(sub.humanChannel.provider || ''),
-              channelId: String(sub.humanChannel.channelId || ''),
-            },
-          }
-        : {}),
-    });
-  }
-
-  const controlSub =
-    subscriptions.find((s) => s.role === 'control' && s.enabled) ||
-    subscriptions.find((s) => s.role === 'control') ||
-    null;
-  const control = controlSub
-    ? {
-        bound: controlSub.enabled,
-        subscriptionId: controlSub.id,
-        nodeId: controlSub.nodeId,
-        hostId: controlSub.hostId,
-        humanChannel: controlSub.humanChannel || null,
-      }
-    : null;
-
-  const occupancy = listActiveOccupancy(conn, { scopeKey, nowMs }).map((o) => ({
-    memberId: String(o.member_id || ''),
-    subscriptionId: String(o.subscription_id || ''),
-    number: Number(o.number || 0),
-    slot: String(o.slot || 'default'),
-    unit: String(o.unit || ''),
-    acquiredAt: Number(o.acquired_at || 0),
-    expiresAt: Number(o.expires_at || 0),
-  }));
-
-  const items = listRepoItems(conn, { scopeKey, state: 'open', limit: 200 }).map((it) => ({
-    number: Number(it.number),
-    kind: String(it.kind || 'issue'),
-    title: String(it.title || ''),
-    state: String(it.state || 'open'),
-    stage: String(it.stage || ''),
-    priority: String(it.priority || ''),
-  }));
-  const stageSummary = {};
-  const stageRows = conn
-    .prepare(
-      `SELECT stage, COUNT(*) AS cnt
-         FROM repo_items
-        WHERE scope_key = ? AND state = 'open' AND stage <> ''
-        GROUP BY stage`
-    )
-    .all(scopeKey);
-  for (const row of stageRows) {
-    if (row?.stage) stageSummary[String(row.stage)] = Number(row.cnt || 0);
-  }
-
-  return { scopeKey, control, subscriptions, occupancy, items, stageSummary };
 }
 
 function expandIpv6Groups(ip) {
