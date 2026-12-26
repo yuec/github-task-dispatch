@@ -1,38 +1,36 @@
 import * as React from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, RefreshCw, ShieldCheck, WifiOff } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, RefreshCw, Terminal, WifiOff, X } from 'lucide-react';
 import type {
   AppState,
   ClusterDiagnosticItem,
   ControlClientConfig,
   ControlConnectionState,
+  ControlRuntimeSummary,
+  ControlServerConfig,
 } from '@/types';
 import { formatTimeAgo } from '@/lib/utils';
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
 import { Separator } from '@/components/ui/separator';
-import { Spinner } from '@/components/ui/spinner';
 import { useToast } from '@/components/ui/toaster';
 import {
   DISCOVERY_MODES,
   normalizeExpectedPubKeyFp,
   normalizeHttpsEndpointUrl,
 } from '../../../shared/cluster/discovery-config.mjs';
+import { ControlAdvancedSection } from './ControlAdvancedSection';
+import { ControlCenterCard } from './ControlCenterCard';
+import { ThinClientPairCard } from './ThinClientPairCard';
 
 export interface ControlConnectionTabProps {
   open: boolean;
   controlMode?: string;
   connectionState?: ControlConnectionState | string;
   readonlySnapshot?: boolean;
+  controlServer?: ControlServerConfig;
+  controlRuntime?: ControlRuntimeSummary | null;
+  pairedPeersCount?: number;
   lastSyncedAt?: number;
   offlineReason?: string;
   centerNodeId?: string;
@@ -52,20 +50,93 @@ const DIAGNOSTIC_GUIDANCE_MAP: Record<string, string> = {
   ONE_WAY_UNREACHABLE: 'LAN 信标单向不可达，常见于 Wi-Fi AP 客户端隔离或跨子网隔离，建议改用手动 HTTPS URL 直连。',
 };
 
+const FORBIDDEN_HOST_CHAR_RE = /[/?#@\\\s\x00-\x1f\x7f\u00b7]/;
+const FORBIDDEN_DISPLAY_NAME_RE = /[\x00-\x1f\x7f\u00b7]/;
+
+export function formatShortFp(fp?: string): string {
+  const clean = String(fp || '').trim();
+  if (!clean || clean.length <= 16) return clean;
+  return `${clean.slice(0, 8)}...${clean.slice(-6)}`;
+}
+
+export function isLoopbackHostUi(host: string): boolean {
+  const bare = String(host || '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .split('%')[0]
+    .toLowerCase();
+  if (!bare) return false;
+  return bare === 'localhost' || bare === '::1' || bare.startsWith('127.') || bare.startsWith('::ffff:127.');
+}
+
+export function validateControlServerDraft({
+  host,
+  port,
+  displayName,
+}: {
+  host: string;
+  port: string;
+  displayName: string;
+}):
+  | { ok: true; parsed: { host: string; port: number; displayName: string } }
+  | { ok: false; field: 'host' | 'port' | 'displayName'; error: string } {
+  const cleanHost = String(host || '').trim();
+  if (cleanHost && (cleanHost.includes('://') || FORBIDDEN_HOST_CHAR_RE.test(cleanHost))) {
+    return {
+      ok: false,
+      field: 'host',
+      error: '监听 Host 格式无效：禁止包含协议头、路径、空白或控制字符',
+    };
+  }
+  const rawPort = String(port ?? '').trim();
+  let parsedPort = 0;
+  if (rawPort) {
+    if (!/^\d+$/.test(rawPort)) {
+      return { ok: false, field: 'port', error: '监听端口必须为 0..65535 的整数' };
+    }
+    parsedPort = Number(rawPort);
+    if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
+      return { ok: false, field: 'port', error: '监听端口必须为 0..65535 的整数' };
+    }
+  }
+  const rawName = String(displayName ?? '');
+  if (rawName.length > 128) {
+    return { ok: false, field: 'displayName', error: 'Control 显示名称不能超过 128 个字符' };
+  }
+  if (FORBIDDEN_DISPLAY_NAME_RE.test(rawName)) {
+    return { ok: false, field: 'displayName', error: 'Control 显示名称包含非法控制字符或中点符号' };
+  }
+  return {
+    ok: true,
+    parsed: { host: cleanHost, port: parsedPort, displayName: rawName.trim() },
+  };
+}
+
 export function validateControlConnectionDraft({
   discoveryMode,
   manualUrl,
   expectedPubKeyFp,
+  registryUrl,
 }: {
   discoveryMode: string;
   manualUrl: string;
   expectedPubKeyFp: string;
+  registryUrl?: string;
 }):
   | {
       ok: true;
-      parsed: { discoveryMode: string; manualUrl: string; expectedPubKeyFp: string };
+      parsed: {
+        discoveryMode: string;
+        manualUrl: string;
+        expectedPubKeyFp: string;
+        registryUrl?: string;
+      };
     }
-  | { ok: false; field: 'discoveryMode' | 'manualUrl' | 'expectedPubKeyFp'; error: string } {
+  | {
+      ok: false;
+      field: 'discoveryMode' | 'manualUrl' | 'expectedPubKeyFp' | 'registryUrl';
+      error: string;
+    } {
   const mode = String(discoveryMode || 'lan').trim();
   if (!DISCOVERY_MODES.includes(mode)) {
     return { ok: false, field: 'discoveryMode', error: `不支持的发现模式: ${mode}` };
@@ -97,14 +168,59 @@ export function validateControlConnectionDraft({
       error: err?.message || 'expectedPubKeyFp 必须为 64 位小写十六进制 SHA-256 指纹',
     };
   }
+  let cleanRegistryUrl: string | undefined;
+  if (registryUrl !== undefined) {
+    try {
+      cleanRegistryUrl = normalizeHttpsEndpointUrl(registryUrl, 'registryUrl');
+    } catch (err: any) {
+      return {
+        ok: false,
+        field: 'registryUrl',
+        error: err?.message || 'Registry URL 必须使用合法的 https:// 地址',
+      };
+    }
+  }
   return {
     ok: true,
     parsed: {
       discoveryMode: mode,
       manualUrl: cleanUrl,
       expectedPubKeyFp: cleanFp,
+      ...(cleanRegistryUrl !== undefined ? { registryUrl: cleanRegistryUrl } : {}),
     },
   };
+}
+
+function sanitizeMessageSecret(msg: string, secret: string): string {
+  const raw = String(msg || '');
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) return raw;
+  return raw.replaceAll(cleanSecret, '[REDACTED]');
+}
+
+function formatControlFailureMessage(res: any, fallback: string): string {
+  const code = String(res?.code || '').trim();
+  const detail = String(res?.error || res?.hint || '').trim();
+  const savedPrefix = res?.configSaved ? '配置已保存，但操作未完全生效：' : '';
+  if (code === 'STANDALONE_CONTROL_ACTIVE') {
+    return `${savedPrefix}检测到独立 Control 守护进程（standalone-control）正在运行，请先执行 "dispatch control daemon stop"。${detail ? ` (${detail})` : ''}`;
+  }
+  if (code === 'SIDECAR_NOT_RUNNING') {
+    return `${savedPrefix}宿主 Sidecar 当前未运行，请启动或重载宿主后重试。${detail ? ` (${detail})` : ''}`;
+  }
+  if (code === 'CONTROL_START_FAILED') {
+    return `${savedPrefix}Control 服务启动失败${detail ? `：${detail}` : '，请检查端口或监听地址。'}`;
+  }
+  if (code === 'CONTROL_STOP_TIMEOUT') {
+    return `${savedPrefix}等待 Control 服务停止超时${detail ? `：${detail}` : '，请稍后点击重新检测。'}`;
+  }
+  if (code === 'NO_LAN_CANDIDATE_URL') {
+    return '未检测到可用的局域网 IPv4 地址（NO_LAN_CANDIDATE_URL），请切换为仅本机 (local) 模式或在高级配置中指定显式地址。';
+  }
+  if (detail) {
+    return `${savedPrefix}${detail}${code ? ` [${code}]` : ''}`;
+  }
+  return `${savedPrefix}${code || fallback}`;
 }
 
 export function ControlConnectionTab({
@@ -112,6 +228,9 @@ export function ControlConnectionTab({
   controlMode = 'control',
   connectionState = 'online',
   readonlySnapshot = false,
+  controlServer,
+  controlRuntime = null,
+  pairedPeersCount = 0,
   lastSyncedAt = 0,
   offlineReason = '',
   centerNodeId = '',
@@ -125,34 +244,87 @@ export function ControlConnectionTab({
   const { toast } = useToast();
   const baseId = React.useId();
 
+  const savedServerHost = String(controlServer?.host || '');
+  const savedServerPort =
+    controlServer?.port !== undefined && controlServer?.port !== null ? String(controlServer.port) : '0';
+  const savedServerDisplayName = String(controlServer?.displayName || '');
+
   const savedMode = String(controlClient?.discoveryMode || 'lan');
   const savedUrl = String(controlClient?.manualUrl || '');
   const savedFp = String(controlClient?.expectedPubKeyFp || '');
+  const savedRegistryUrl = String(controlClient?.registryUrl || '');
+
+  const deriveInitialScope = (h: string): 'local' | 'lan' =>
+    h === '0.0.0.0' || (Boolean(h) && !isLoopbackHostUi(h)) ? 'lan' : 'local';
+
+  const [scope, setScope] = React.useState<'local' | 'lan'>(() => deriveInitialScope(savedServerHost));
+  const [hostDraft, setHostDraft] = React.useState(savedServerHost);
+  const [portDraft, setPortDraft] = React.useState(savedServerPort);
+  const [displayNameDraft, setDisplayNameDraft] = React.useState(savedServerDisplayName);
+  const [scopeSyncHint, setScopeSyncHint] = React.useState('');
 
   const [discoveryMode, setDiscoveryMode] = React.useState(savedMode);
   const [manualUrl, setManualUrl] = React.useState(savedUrl);
   const [expectedPubKeyFp, setExpectedPubKeyFp] = React.useState(savedFp);
-  const [errorMsg, setErrorMsg] = React.useState('');
+  const [registryUrl, setRegistryUrl] = React.useState(savedRegistryUrl);
+
   const [checking, setChecking] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
+  const [toggling, setToggling] = React.useState(false);
+  const [serverErrorMsg, setServerErrorMsg] = React.useState('');
+  const [standaloneControlAlert, setStandaloneControlAlert] = React.useState('');
+
+  const mountedRef = React.useRef(true);
+  const openRef = React.useRef(open);
+  openRef.current = open;
+  const inFlightRef = React.useRef(false);
+  const serverDirtyRef = React.useRef(false);
+  const clientDirtyRef = React.useRef(false);
+  const postPairSeqRef = React.useRef(0);
 
   React.useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!open) {
+      serverDirtyRef.current = false;
+      clientDirtyRef.current = false;
+      setStandaloneControlAlert('');
+      setServerErrorMsg('');
+      setScopeSyncHint('');
+      return;
+    }
+    if (!serverDirtyRef.current) {
+      setScope(deriveInitialScope(savedServerHost));
+      setHostDraft(savedServerHost);
+      setPortDraft(savedServerPort);
+      setDisplayNameDraft(savedServerDisplayName);
+    }
+  }, [open, savedServerHost, savedServerPort, savedServerDisplayName]);
+
+  React.useEffect(() => {
+    if (!open || clientDirtyRef.current) return;
     setDiscoveryMode(savedMode);
     setManualUrl(savedUrl);
     setExpectedPubKeyFp(savedFp);
-    setErrorMsg('');
-  }, [open, savedMode, savedUrl, savedFp]);
+    setRegistryUrl(savedRegistryUrl);
+  }, [open, savedMode, savedUrl, savedFp, savedRegistryUrl]);
 
   const isOffline = connectionState === 'control_offline' || Boolean(readonlySnapshot);
   const isReadonly = Boolean(readonly || isOffline);
+  const isThinClient = controlMode === 'thin-client';
+  const isCenterRunning = !isThinClient && controlRuntime?.listening === true;
   const diagList = Array.isArray(diagnostics) ? diagnostics : [];
 
   const handleCheckConnection = async () => {
+    if (checking) return;
     setChecking(true);
-    setErrorMsg('');
     try {
       const res = await callUiTool('ui_check_health', {});
+      if (!mountedRef.current) return;
       if (res?.state) onStateUpdated(res.state);
       const nextOffline = res?.connectionState === 'control_offline' || Boolean(res?.readonlySnapshot);
       toast(
@@ -165,82 +337,222 @@ export function ControlConnectionTab({
           : { title: '连接状态正常' }
       );
     } catch (err: any) {
-      setErrorMsg(err?.message || '重新检测连接失败');
+      if (!mountedRef.current) return;
+      toast({
+        variant: 'destructive',
+        title: '重新检测连接失败',
+        description: err?.message || '未知错误',
+      });
     } finally {
-      setChecking(false);
+      if (mountedRef.current) setChecking(false);
     }
   };
 
-  const handleSaveManualTarget = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isReadonly) return;
-    const validation = validateControlConnectionDraft({
-      discoveryMode,
-      manualUrl,
-      expectedPubKeyFp,
+  const handleScopeChange = (nextScope: 'local' | 'lan') => {
+    serverDirtyRef.current = true;
+    const syncedHost = nextScope === 'lan' ? '0.0.0.0' : '127.0.0.1';
+    setScope(nextScope);
+    setHostDraft(syncedHost);
+    const cleanPort = portDraft.trim();
+    setScopeSyncHint(
+      `已同步监听地址为 ${syncedHost}${cleanPort && cleanPort !== '0' ? `（保留端口 ${cleanPort}）` : ''}`
+    );
+  };
+
+  const executeToggleServer = async (enabled: boolean): Promise<boolean> => {
+    if (isReadonly || inFlightRef.current) return false;
+    const serverCheck = validateControlServerDraft({
+      host: hostDraft,
+      port: portDraft,
+      displayName: displayNameDraft,
     });
-    if (!validation.ok) {
-      setErrorMsg(validation.error);
-      return;
+    if (enabled && !serverCheck.ok) {
+      setServerErrorMsg(serverCheck.error);
+      return false;
     }
-    setSaving(true);
-    setErrorMsg('');
+
+    inFlightRef.current = true;
+    setToggling(true);
+    setServerErrorMsg('');
     try {
-      const res = await callUiTool('ui_save_config', {
-        controlClient: validation.parsed,
-      });
+      const payload: Record<string, any> = enabled
+        ? {
+            enabled: true,
+            ...(serverCheck.ok && serverCheck.parsed.host ? { host: serverCheck.parsed.host } : { scope }),
+            port: serverCheck.ok ? serverCheck.parsed.port : 0,
+            displayName: serverCheck.ok ? serverCheck.parsed.displayName : '',
+          }
+        : { enabled: false };
+
+      const res = await callUiTool('ui_control_server_toggle', payload);
+      if (!mountedRef.current) return false;
       if (res?.state) onStateUpdated(res.state);
-      toast({ title: '连接配置已校验并更新' });
+      if (res?.ok === false) {
+        const msg = formatControlFailureMessage(res, enabled ? '启动 Control 中心失败' : '停止 Control 中心失败');
+        setServerErrorMsg(msg);
+        toast({ variant: 'destructive', title: enabled ? '启动未完成' : '停止未完成', description: msg });
+        return false;
+      }
+      serverDirtyRef.current = false;
+      setScopeSyncHint('');
+      if (enabled) {
+        setStandaloneControlAlert('');
+        toast({ title: 'Control 中心已启动' });
+      } else {
+        toast({ title: '已停止 Control 中心' });
+      }
+      return true;
     } catch (err: any) {
-      setErrorMsg(err?.message || '保存连接配置失败');
+      if (!mountedRef.current) return false;
+      setServerErrorMsg(err?.message || (enabled ? '启动 Control 中心失败' : '停止 Control 中心失败'));
+      return false;
     } finally {
-      setSaving(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) setToggling(false);
     }
+  };
+
+  const handlePairSuccess = React.useCallback(
+    async (res: any) => {
+      clientDirtyRef.current = false;
+      serverDirtyRef.current = false;
+      if (res?.standaloneControlActive === true) {
+        setStandaloneControlAlert(
+          String(res.hint || '本机仍有 standalone-control 守护进程正在运行，如需停止可执行 "dispatch control daemon stop"。')
+        );
+      }
+      if (res?.state) onStateUpdated(res.state);
+      const seq = ++postPairSeqRef.current;
+      try {
+        const freshState = await callUiTool('ui_get_state', {});
+        if (mountedRef.current && openRef.current && seq === postPairSeqRef.current && freshState?.config) {
+          onStateUpdated(freshState as AppState);
+        }
+      } catch {
+        setServerErrorMsg((prev) => prev);
+      }
+    },
+    [callUiTool, onStateUpdated]
+  );
+
+  const handleDisconnectSuccess = React.useCallback(
+    (res: any) => {
+      clientDirtyRef.current = false;
+      setStandaloneControlAlert('');
+      if (res?.state) onStateUpdated(res.state);
+    },
+    [onStateUpdated]
+  );
+
+  const renderTopStatusBadge = () => {
+    if (isOffline) {
+      return (
+        <Badge variant="warning">
+          <WifiOff className="mr-1 h-3 w-3" />
+          <span>control_offline (只读)</span>
+        </Badge>
+      );
+    }
+    if (isThinClient) {
+      return (
+        <Badge variant="info">
+          <CheckCircle2 className="mr-1 h-3 w-3" />
+          <span>已接入 Thin Client</span>
+        </Badge>
+      );
+    }
+    if (isCenterRunning) {
+      return (
+        <Badge variant="success">
+          <CheckCircle2 className="mr-1 h-3 w-3" />
+          <span>Control 中心运行中</span>
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant="secondary">
+        <span>单机模式</span>
+      </Badge>
+    );
   };
 
   return (
     <div className="space-y-3.5 text-xs">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-3">
-        <div className="min-w-0 space-y-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {isOffline ? (
-              <Badge variant="warning">
-                <WifiOff className="mr-1 h-3 w-3" />
-                <span>control_offline (只读)</span>
-              </Badge>
-            ) : (
-              <Badge variant="success">
-                <CheckCircle2 className="mr-1 h-3 w-3" />
-                <span>online</span>
-              </Badge>
-            )}
-            <Badge variant="outline" className="font-mono text-[10px]">
-              {controlMode}
-            </Badge>
-            {controlEpoch > 0 && (
-              <Badge variant="secondary" className="font-mono text-[10px]">
-                epoch {controlEpoch}
-              </Badge>
-            )}
+      <div className="space-y-2 rounded-lg border border-border p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {renderTopStatusBadge()}
+              {!isOffline && !isThinClient && isCenterRunning && controlRuntime?.mode === 'standalone-control' && (
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  standalone-control
+                </Badge>
+              )}
+              {controlEpoch > 0 && (
+                <Badge variant="secondary" className="font-mono text-[10px]">
+                  epoch {controlEpoch}
+                </Badge>
+              )}
+            </div>
+            <div className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
+              <span>最后同步: {lastSyncedAt > 0 ? formatTimeAgo(lastSyncedAt) : '尚未同步'}</span>
+              {centerNodeId ? ` | Center: ${formatShortFp(centerNodeId)}` : ''}
+              {offlineReason ? ` | 原因: ${offlineReason}` : ''}
+            </div>
           </div>
-          <div className="text-[11px] text-muted-foreground [overflow-wrap:anywhere]">
-            <span>最后同步: {lastSyncedAt > 0 ? formatTimeAgo(lastSyncedAt) : '尚未同步'}</span>
-            {centerNodeId ? ` | Center: ${centerNodeId}` : ''}
-            {offlineReason ? ` | 原因: ${offlineReason}` : ''}
-          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={checking}
+            onClick={() => void handleCheckConnection()}
+            className="shrink-0"
+          >
+            <RefreshCw className={`h-3 w-3 ${checking ? 'animate-spin' : ''}`} />
+            <span>{checking ? '检测中...' : '重新检测'}</span>
+          </Button>
         </div>
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          disabled={checking}
-          onClick={() => void handleCheckConnection()}
-          className="shrink-0"
-        >
-          <RefreshCw className={`h-3 w-3 ${checking ? 'animate-spin' : ''}`} />
-          <span>{checking ? '检测中...' : '重新检测'}</span>
-        </Button>
+
+        {!isOffline && !isThinClient && isCenterRunning && controlRuntime?.mode === 'standalone-control' && (
+          <Alert variant="info" className="py-2">
+            <Terminal />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              当前由独立守护进程托管（standalone-control）；如需在终端停止，请运行{' '}
+              <code className="font-mono">dispatch control daemon stop</code>。
+            </AlertDescription>
+          </Alert>
+        )}
+
+        {Boolean(controlRuntime?.lastError?.trim()) && (
+          <Alert variant="destructive" className="py-2">
+            <AlertCircle />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              最近运行异常: {controlRuntime?.lastError}
+            </AlertDescription>
+          </Alert>
+        )}
       </div>
+
+      {standaloneControlAlert && (
+        <Alert variant="warning" className="items-start justify-between py-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              {standaloneControlAlert}
+            </AlertDescription>
+          </div>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label="关闭独立进程提示"
+            onClick={() => setStandaloneControlAlert('')}
+            className="shrink-0"
+          >
+            <X className="h-3 w-3" />
+          </Button>
+        </Alert>
+      )}
 
       {diagList.length > 0 && (
         <div className="space-y-2 rounded-lg border border-border p-3">
@@ -268,80 +580,107 @@ export function ControlConnectionTab({
         </div>
       )}
 
+      <ControlCenterCard
+        baseId={baseId}
+        open={open}
+        isOffline={isOffline}
+        isReadonly={isReadonly}
+        isThinClient={isThinClient}
+        isCenterRunning={isCenterRunning}
+        controlRuntime={controlRuntime}
+        scope={scope}
+        scopeSyncHint={scopeSyncHint}
+        toggling={toggling}
+        errorMsg={serverErrorMsg}
+        pairedPeersCount={pairedPeersCount}
+        inFlightRef={inFlightRef}
+        mountedRef={mountedRef}
+        openRef={openRef}
+        callUiTool={callUiTool}
+        onStateUpdated={onStateUpdated}
+        onScopeChange={handleScopeChange}
+        onExecuteToggleServer={executeToggleServer}
+        onClearServerError={() => setServerErrorMsg('')}
+        onSetServerError={setServerErrorMsg}
+        formatControlFailureMessage={formatControlFailureMessage}
+        formatShortFp={formatShortFp}
+      />
+
+      <ThinClientPairCard
+        baseId={baseId}
+        open={open}
+        isOffline={isOffline}
+        isReadonly={isReadonly}
+        isThinClient={isThinClient}
+        centerNodeId={centerNodeId}
+        inFlightRef={inFlightRef}
+        mountedRef={mountedRef}
+        callUiTool={callUiTool}
+        onPairSuccess={handlePairSuccess}
+        onDisconnectSuccess={handleDisconnectSuccess}
+        formatControlFailureMessage={formatControlFailureMessage}
+        sanitizeMessageSecret={sanitizeMessageSecret}
+        formatShortFp={formatShortFp}
+      />
+
       <Separator />
 
-      <form noValidate onSubmit={handleSaveManualTarget} className="space-y-3 rounded-lg border border-border p-3">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 font-medium">
-            <ShieldCheck className="h-3.5 w-3.5 text-primary" />
-            <span>手动 Control HTTPS URL 与证书指纹校验</span>
-          </div>
-          {saving && <Spinner className="h-3 w-3" />}
-        </div>
-
-        {errorMsg && (
-          <Alert variant="destructive">
-            <AlertCircle />
-            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
-              {errorMsg}
-            </AlertDescription>
-          </Alert>
-        )}
-
-        <div className="space-y-1">
-          <Label htmlFor={`${baseId}-discovery-mode`}>发现模式</Label>
-          <Select value={discoveryMode} disabled={isReadonly || saving} onValueChange={setDiscoveryMode}>
-            <SelectTrigger id={`${baseId}-discovery-mode`} className="w-full min-w-0">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="lan">lan (局域网广播 + 手动兜底)</SelectItem>
-              <SelectItem value="manual">manual (仅手动 HTTPS 直连)</SelectItem>
-              <SelectItem value="disabled">disabled (停用集群发现)</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div className="space-y-1">
-          <Label htmlFor={`${baseId}-manual-url`}>Control HTTPS URL (强校验 https://)</Label>
-          <Input
-            id={`${baseId}-manual-url`}
-            value={manualUrl}
-            disabled={isReadonly || saving}
-            onChange={(e) => setManualUrl(e.target.value)}
-            placeholder="https://192.168.1.10:49889"
-            className="w-full min-w-0 font-mono"
-          />
-          <p className="text-[10px] text-muted-foreground">
-            仅允许 https://，禁止查询串、片段或内嵌凭证。
-          </p>
-        </div>
-
-        <div className="space-y-1">
-          <Label htmlFor={`${baseId}-pub-fp`}>expectedPubKeyFp (64 位小写 Hex)</Label>
-          <Input
-            id={`${baseId}-pub-fp`}
-            value={expectedPubKeyFp}
-            disabled={isReadonly || saving}
-            onChange={(e) => setExpectedPubKeyFp(e.target.value)}
-            placeholder="64 位 SHA-256 公钥指纹"
-            className="w-full min-w-0 font-mono"
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          {isReadonly ? (
-            <span className="text-[11px] text-amber-600 dark:text-amber-400">
-              只读离线快照模式下已锁定配置写入，请恢复在线后保存或使用 CLI 修改。
-            </span>
-          ) : (
-            <span className="text-[10px] text-muted-foreground">保存前强校验 HTTPS 与指纹格式</span>
-          )}
-          <Button type="submit" size="xs" disabled={isReadonly || saving}>
-            {saving ? '保存中...' : '保存连接配置'}
-          </Button>
-        </div>
-      </form>
+      <ControlAdvancedSection
+        baseId={baseId}
+        open={open}
+        isOffline={isOffline}
+        isReadonly={isReadonly}
+        isThinClient={isThinClient}
+        isCenterRunning={isCenterRunning}
+        hostDraft={hostDraft}
+        portDraft={portDraft}
+        displayNameDraft={displayNameDraft}
+        serverErrorMsg={serverErrorMsg}
+        toggling={toggling}
+        onHostDraftChange={(val) => {
+          serverDirtyRef.current = true;
+          setScopeSyncHint('');
+          setHostDraft(val);
+        }}
+        onPortDraftChange={(val) => {
+          serverDirtyRef.current = true;
+          setPortDraft(val);
+        }}
+        onDisplayNameDraftChange={(val) => {
+          serverDirtyRef.current = true;
+          setDisplayNameDraft(val);
+        }}
+        onApplyAndRestartServer={() => void executeToggleServer(true)}
+        discoveryMode={discoveryMode}
+        manualUrl={manualUrl}
+        expectedPubKeyFp={expectedPubKeyFp}
+        registryUrl={registryUrl}
+        inFlightRef={inFlightRef}
+        mountedRef={mountedRef}
+        onDiscoveryModeChange={(val) => {
+          clientDirtyRef.current = true;
+          setDiscoveryMode(val);
+        }}
+        onManualUrlChange={(val) => {
+          clientDirtyRef.current = true;
+          setManualUrl(val);
+        }}
+        onExpectedPubKeyFpChange={(val) => {
+          clientDirtyRef.current = true;
+          setExpectedPubKeyFp(val);
+        }}
+        onRegistryUrlChange={(val) => {
+          clientDirtyRef.current = true;
+          setRegistryUrl(val);
+        }}
+        validateClientDraft={validateControlConnectionDraft}
+        callUiTool={callUiTool}
+        onStateUpdated={onStateUpdated}
+        onClientSavedSuccess={() => {
+          clientDirtyRef.current = false;
+        }}
+        formatControlFailureMessage={formatControlFailureMessage}
+      />
     </div>
   );
 }

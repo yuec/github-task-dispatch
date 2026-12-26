@@ -423,7 +423,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   );
   assert.equal(fs.existsSync(path.join(clientDir, 'identity', 'node.key')), false, 'Validation must fail before creating identity');
 
-  // Step 1: pair_accept succeeds on /v1/pair/accept, chunks 105 repos (100+5) on /v1/scopes/check, returns MISSING_REPOS_ON_CENTER without saving controlClient
+  // Step 1: pair_accept succeeds on /v1/pair/accept, chunks 105 repos (100+5) on /v1/scopes/check, returns MISSING_REPOS_ON_CENTER with non-secret url & pubKeyFp without saving controlClient
   const step1 = await clientCall('ui_control_pair_accept', { pairingCode: voucher1.body.pairingCode, displayName: 'Client Box' });
   assert.equal(fs.existsSync(path.join(clientDir, 'identity', 'node.key')), true, 'Fresh host identity must be initialized');
   assert.equal(fs.existsSync(path.join(clientDir, 'dispatch.db')), false, 'Thin Client pairing must not create dispatch.db');
@@ -433,7 +433,10 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   assert.equal(step1.body?.centerNodeId, centerEnv.center.nodeId);
   assert.equal(step1.body?.controlEpoch, 2);
   assert.equal(step1.body?.centerDisplayName, 'Center One');
+  assert.equal(step1.body?.url, centerEnv.srv.url);
+  assert.equal(step1.body?.pubKeyFp, centerEnv.center.pubKeyFp);
   assert.equal(step1.body?.missingCount, 104);
+  assert.equal(JSON.stringify(step1.body).includes(voucher1.body.pairingToken), false, 'MISSING_REPOS_ON_CENTER must not leak pairingToken');
   assert.equal(loadConfig(path.join(clientDir, 'config.json')).controlClient.manualUrl, '', 'Must not write controlClient before confirmation');
 
   // AC-6: confirmMissingRepos with stale controlEpoch fails closed without writing controlClient
@@ -444,9 +447,9 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   assert.equal(staleConfirm.body?.code, 'STALE_CONTROL_EPOCH');
   assert.equal(loadConfig(path.join(clientDir, 'config.json')).controlClient.manualUrl, '');
 
-  // Step 2: confirmMissingRepos with valid controlEpoch skips /v1/pair/accept, persists controlClient, disables controlServer
+  // Step 2: confirmMissingRepos with { url, pubKeyFp, confirmMissingRepos: true, controlEpoch } only (no pairingCode) completes switch
   const step2 = await clientCall('ui_control_pair_accept', {
-    pairingCode: voucher1.body.pairingCode, confirmMissingRepos: true, controlEpoch: 2,
+    url: step1.body.url, pubKeyFp: step1.body.pubKeyFp, confirmMissingRepos: true, controlEpoch: step1.body.controlEpoch,
   });
   assert.equal(fs.existsSync(path.join(clientDir, 'dispatch.db')), false, 'Thin Client confirmMissingRepos must not create dispatch.db');
   assert.equal(step2.body?.ok, true);
@@ -468,6 +471,26 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   assert.equal(revokedConfirm.body?.ok, false);
   assert.equal(revokedConfirm.body?.code, 'PEER_REVOKED');
   assert.equal(loadConfig(path.join(clientDir, 'config.json')).controlClient.manualUrl, '');
+
+  // SCOPES_CHECK_FAILED / non-2xx after pairingAccepted=true returns url & pubKeyFp without pairingToken
+  const failScopesDir = makeTmpDir(t, 'gtd-client-scope-fail-');
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [{ repo: 'org/shared-repo', enabled: true }], subscriptions: [] }, path.join(failScopesDir, 'config.json'));
+  const voucherFailScopes = await createCode();
+  const { callAction: failScopesCall } = createInProcessControlRegistry(t, { dataDir: failScopesDir, hostId: 'codex' });
+  const centerCfgPath = path.join(centerEnv.centerDir, 'config.json');
+  const origCenterCfg = fs.readFileSync(centerCfgPath, 'utf8');
+  fs.writeFileSync(centerCfgPath, '{not-valid-json', 'utf8');
+  let scopeFailRes;
+  try {
+    scopeFailRes = await failScopesCall('ui_control_pair_accept', { pairingCode: voucherFailScopes.body.pairingCode });
+  } finally {
+    fs.writeFileSync(centerCfgPath, origCenterCfg, 'utf8');
+  }
+  assert.equal(scopeFailRes.body?.ok, false);
+  assert.equal(scopeFailRes.body?.pairingAccepted, true);
+  assert.equal(scopeFailRes.body?.url, centerEnv.srv.url);
+  assert.equal(scopeFailRes.body?.pubKeyFp, centerEnv.center.pubKeyFp);
+  assert.equal(JSON.stringify(scopeFailRes.body).includes(voucherFailScopes.body.pairingToken), false);
 
   // AC-8: 0-repo client completes [] trust probe cleanly & reports standaloneControlActive when standalone-control holds sidecar.lock
   const zeroDir = makeTmpDir(t, 'gtd-client-zero-');

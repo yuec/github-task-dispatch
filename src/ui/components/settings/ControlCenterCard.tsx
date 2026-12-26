@@ -1,0 +1,638 @@
+import * as React from 'react';
+import { Check, Copy, KeyRound, Play, RefreshCw, Server, Square, Trash2 } from 'lucide-react';
+import type { AppState, ControlRuntimeSummary, PairedPeerItem } from '@/types';
+import { copyTextToClipboard } from '@/lib/utils';
+import { Alert, AlertDescription } from '@/components/ui/alert';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Separator } from '@/components/ui/separator';
+import { Spinner } from '@/components/ui/spinner';
+import { useToast } from '@/components/ui/toaster';
+
+export interface ActivePairingState {
+  pairingCode: string;
+  voucherId: string;
+  url: string;
+  candidateUrls: string[];
+  expiresAt: number;
+  switchedUrl?: boolean;
+}
+
+export interface ControlCenterCardProps {
+  baseId: string;
+  open: boolean;
+  isOffline: boolean;
+  isReadonly: boolean;
+  isThinClient: boolean;
+  isCenterRunning: boolean;
+  controlRuntime: ControlRuntimeSummary | null;
+  scope: 'local' | 'lan';
+  scopeSyncHint: string;
+  toggling: boolean;
+  errorMsg: string;
+  pairedPeersCount: number;
+  inFlightRef: React.MutableRefObject<boolean>;
+  mountedRef: React.MutableRefObject<boolean>;
+  openRef: React.MutableRefObject<boolean>;
+  callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onStateUpdated: (next: AppState) => void;
+  onScopeChange: (nextScope: 'local' | 'lan') => void;
+  onExecuteToggleServer: (enabled: boolean) => Promise<boolean>;
+  onClearServerError: () => void;
+  onSetServerError: (msg: string) => void;
+  formatControlFailureMessage: (res: any, fallback: string) => string;
+  formatShortFp: (fp?: string) => string;
+}
+
+function formatCountdown(expiresAt: number, nowMs: number): string {
+  const sec = Math.max(0, Math.ceil((expiresAt - nowMs) / 1000));
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${String(min).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+export function ControlCenterCard({
+  baseId,
+  open,
+  isOffline,
+  isReadonly,
+  isThinClient,
+  isCenterRunning,
+  controlRuntime,
+  scope,
+  scopeSyncHint,
+  toggling,
+  errorMsg,
+  pairedPeersCount,
+  inFlightRef,
+  mountedRef,
+  openRef,
+  callUiTool,
+  onStateUpdated,
+  onScopeChange,
+  onExecuteToggleServer,
+  onClearServerError,
+  onSetServerError,
+  formatControlFailureMessage,
+  formatShortFp,
+}: ControlCenterCardProps) {
+  const { toast } = useToast();
+  const [activePair, setActivePair] = React.useState<ActivePairingState | null>(null);
+  const [pairLoading, setPairLoading] = React.useState(false);
+  const [pairNotice, setPairNotice] = React.useState('');
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [copied, setCopied] = React.useState(false);
+  const [copyError, setCopyError] = React.useState('');
+
+  const [peers, setPeers] = React.useState<PairedPeerItem[]>([]);
+  const [peersLoading, setPeersLoading] = React.useState(false);
+  const [peersError, setPeersError] = React.useState('');
+  const [revokingNodeId, setRevokingNodeId] = React.useState('');
+  const [thinClientConfirmOpen, setThinClientConfirmOpen] = React.useState(false);
+  const [revokeTarget, setRevokeTarget] = React.useState<PairedPeerItem | null>(null);
+
+  const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const peersReqSeqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    setCopied(false);
+    setCopyError('');
+  }, [activePair?.voucherId, activePair?.pairingCode]);
+
+  React.useEffect(() => {
+    if (!open || !isCenterRunning) {
+      setActivePair(null);
+      setPairNotice('');
+      setRevokeTarget(null);
+    }
+    if (!open) {
+      setThinClientConfirmOpen(false);
+    }
+  }, [open, isCenterRunning]);
+
+  React.useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (!open || !isCenterRunning || !activePair) return;
+    const syncTick = () => {
+      const now = Date.now();
+      setNowMs(now);
+      if (now >= activePair.expiresAt) {
+        setActivePair(null);
+        setPairNotice('配对码已过期，请重新生成。');
+      }
+    };
+    syncTick();
+    const timer = setInterval(syncTick, 1000);
+    return () => clearInterval(timer);
+  }, [open, isCenterRunning, activePair?.expiresAt, activePair?.voucherId]);
+
+  const fetchPeersList = React.useCallback(async () => {
+    if (!openRef.current || isOffline || isThinClient || !isCenterRunning) return;
+    const seq = ++peersReqSeqRef.current;
+    setPeersLoading(true);
+    setPeersError('');
+    try {
+      const res = await callUiTool('ui_control_peers_list', {});
+      if (!mountedRef.current || !openRef.current || seq !== peersReqSeqRef.current) return;
+      if (res?.ok === false) {
+        setPeersError(formatControlFailureMessage(res, '加载已配对设备失败'));
+        return;
+      }
+      setPeers(Array.isArray(res?.peers) ? res.peers : []);
+    } catch (err: any) {
+      if (!mountedRef.current || !openRef.current || seq !== peersReqSeqRef.current) return;
+      setPeersError(err?.message || '加载已配对设备失败');
+    } finally {
+      if (mountedRef.current && seq === peersReqSeqRef.current) {
+        setPeersLoading(false);
+      }
+    }
+  }, [callUiTool, formatControlFailureMessage, isCenterRunning, isOffline, isThinClient, mountedRef, openRef]);
+
+  React.useEffect(() => {
+    if (!open || isOffline || isThinClient || !isCenterRunning) {
+      setPeers([]);
+      setPeersError('');
+      return;
+    }
+    void fetchPeersList();
+  }, [open, isOffline, isThinClient, isCenterRunning, pairedPeersCount, controlRuntime?.url, fetchPeersList]);
+
+  const handleRequestStart = () => {
+    if (isReadonly || inFlightRef.current) return;
+    if (isThinClient && !isOffline) {
+      setThinClientConfirmOpen(true);
+      return;
+    }
+    void onExecuteToggleServer(true);
+  };
+
+  const handleStopServer = async () => {
+    const ok = await onExecuteToggleServer(false);
+    if (ok && mountedRef.current) {
+      setActivePair(null);
+      setPairNotice('');
+    }
+  };
+
+  const handleCreatePairCode = async (overrideUrl?: string) => {
+    if (isReadonly || isThinClient || !isCenterRunning || inFlightRef.current) return;
+    inFlightRef.current = true;
+    setPairLoading(true);
+    onClearServerError();
+    setPairNotice('');
+    try {
+      const res = await callUiTool('ui_control_pair_create', overrideUrl ? { url: overrideUrl } : {});
+      if (!mountedRef.current || !openRef.current) return;
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.ok === false) {
+        onSetServerError(formatControlFailureMessage(res, '生成配对码失败'));
+        return;
+      }
+      setActivePair({
+        pairingCode: String(res.pairingCode || ''),
+        voucherId: String(res.voucherId || ''),
+        url: String(res.url || ''),
+        candidateUrls: Array.isArray(res.candidateUrls) ? res.candidateUrls : [],
+        expiresAt: Number(res.expiresAt || Date.now() + 300_000),
+        switchedUrl: Boolean(overrideUrl),
+      });
+    } catch (err: any) {
+      if (!mountedRef.current) return;
+      onSetServerError(err?.message || '生成配对码失败');
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) setPairLoading(false);
+    }
+  };
+
+  const handleRevokePeer = async (nodeId: string) => {
+    if (isReadonly || isThinClient || !isCenterRunning || inFlightRef.current) return;
+    inFlightRef.current = true;
+    setRevokingNodeId(nodeId);
+    onClearServerError();
+    try {
+      const res = await callUiTool('ui_control_peers_revoke', { nodeId });
+      if (!mountedRef.current) return;
+      if (res?.state) onStateUpdated(res.state);
+      if (res?.ok === false) {
+        onSetServerError(formatControlFailureMessage(res, '撤销已配对设备失败'));
+        return;
+      }
+      if (res?.status === 'already_revoked') {
+        toast({ title: '该设备此前已被撤销', description: '状态已刷新（未再次轮换盐值）' });
+      } else {
+        toast({
+          title: '已撤销配对设备',
+          description:
+            res?.saltEpoch !== undefined
+              ? `集群盐值已轮换至 saltEpoch ${res.saltEpoch}`
+              : undefined,
+        });
+      }
+      inFlightRef.current = false;
+      await fetchPeersList();
+    } catch (err: any) {
+      if (!mountedRef.current) return;
+      onSetServerError(err?.message || '撤销已配对设备失败');
+    } finally {
+      inFlightRef.current = false;
+      if (mountedRef.current) setRevokingNodeId('');
+    }
+  };
+
+  const handleCopyPairingCode = async () => {
+    if (!activePair?.pairingCode) return;
+    setCopyError('');
+    try {
+      await copyTextToClipboard(activePair.pairingCode);
+      setCopied(true);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
+      toast({ title: '配对码已复制' });
+    } catch {
+      const fallbackMsg = '自动复制失败，请手动选中下方输入框中的配对码复制';
+      setCopyError(fallbackMsg);
+      toast({
+        variant: 'destructive',
+        title: '复制配对码失败',
+        description: fallbackMsg,
+      });
+    }
+  };
+
+  return (
+    <>
+      <Card>
+        <CardHeader className="pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Server className="h-3.5 w-3.5 shrink-0 text-primary" />
+              <CardTitle className="text-xs">作为 Control 中心（本端托管）</CardTitle>
+            </div>
+            {isCenterRunning ? (
+              <Badge variant="success">运行中</Badge>
+            ) : (
+              <Badge variant="secondary">未启动</Badge>
+            )}
+          </div>
+          <CardDescription className="text-[11px]">
+            {isCenterRunning
+              ? '本机已作为 Control 中心监听请求，可生成一次性配对码供其他设备接入。'
+              : '默认一键启动即可作为中心协调其他设备；局域网设备接入请选择 0.0.0.0。'}
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent className="space-y-3">
+          {errorMsg && (
+            <Alert variant="destructive" className="py-2">
+              <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+                {errorMsg}
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {!isCenterRunning ? (
+            <div className="space-y-2.5">
+              <div className="space-y-1">
+                <Label htmlFor={`${baseId}-center-scope`}>监听范围</Label>
+                <Select
+                  value={scope}
+                  disabled={isReadonly || toggling}
+                  onValueChange={(val) => onScopeChange(val === 'lan' ? 'lan' : 'local')}
+                >
+                  <SelectTrigger id={`${baseId}-center-scope`} className="w-full min-w-0">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="local">仅本机多宿主 (127.0.0.1)</SelectItem>
+                    <SelectItem value="lan">允许局域网设备 (0.0.0.0)</SelectItem>
+                  </SelectContent>
+                </Select>
+                {scopeSyncHint && (
+                  <p className="text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
+                    {scopeSyncHint}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] text-muted-foreground">
+                  {isThinClient && !isOffline
+                    ? '当前已接入远程 Center，启动前将确认断开现有连接。'
+                    : '自动生成本机节点证书与集群身份'}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isReadonly || toggling}
+                  onClick={handleRequestStart}
+                  className="shrink-0"
+                >
+                  {toggling ? <Spinner className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                  <span>{toggling ? '启动中...' : '一键启动 Control 中心'}</span>
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="space-y-1.5 rounded-md border border-border bg-muted/30 p-2.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="font-mono font-medium [overflow-wrap:anywhere]">
+                    {controlRuntime?.url || '-'}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {controlRuntime?.mode && (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        {controlRuntime.mode}
+                      </Badge>
+                    )}
+                    {controlRuntime?.pubKeyFp && (
+                      <Badge variant="secondary" className="font-mono text-[10px]">
+                        FP: {formatShortFp(controlRuntime.pubKeyFp)}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+                {controlRuntime?.displayName && (
+                  <div className="text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
+                    节点名称: {controlRuntime.displayName}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={isReadonly || pairLoading || toggling}
+                  onClick={() => void handleCreatePairCode()}
+                >
+                  {pairLoading ? <Spinner className="h-3 w-3" /> : <KeyRound className="h-3 w-3" />}
+                  <span>{pairLoading ? '生成中...' : activePair ? '重新生成配对码' : '生成配对码'}</span>
+                </Button>
+
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isReadonly || toggling || pairLoading}
+                  onClick={() => void handleStopServer()}
+                >
+                  {toggling ? <Spinner className="h-3 w-3" /> : <Square className="h-3 w-3" />}
+                  <span>{toggling ? '停止中...' : '停止'}</span>
+                </Button>
+              </div>
+
+              {pairNotice && !activePair && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400 [overflow-wrap:anywhere]">
+                  {pairNotice}
+                </p>
+              )}
+
+              {activePair && (
+                <div className="space-y-2 rounded-md border border-border p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-medium">一次性配对码（5 分钟有效）</span>
+                    <Badge variant="info" className="font-mono text-[10px]">
+                      剩余 {formatCountdown(activePair.expiresAt, nowMs)}
+                    </Badge>
+                  </div>
+
+                  {activePair.switchedUrl && (
+                    <p className="text-[10px] text-sky-700 dark:text-sky-300">
+                      已按新地址生成新配对码，旧码不再显示。
+                    </p>
+                  )}
+
+                  {activePair.candidateUrls.length > 1 ? (
+                    <div className="space-y-1">
+                      <Label htmlFor={`${baseId}-candidate-url`} className="text-[11px]">
+                        网卡广播地址
+                      </Label>
+                      <Select
+                        value={activePair.url}
+                        disabled={isReadonly || pairLoading}
+                        onValueChange={(nextUrl) => {
+                          if (nextUrl && nextUrl !== activePair.url) {
+                            void handleCreatePairCode(nextUrl);
+                          }
+                        }}
+                      >
+                        <SelectTrigger
+                          id={`${baseId}-candidate-url`}
+                          className="h-7 w-full min-w-0 font-mono text-[11px]"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {activePair.candidateUrls.map((candidate) => (
+                            <SelectItem key={candidate} value={candidate} className="font-mono text-[11px]">
+                              {candidate}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  ) : (
+                    <div className="font-mono text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
+                      目标地址: {activePair.url}
+                    </div>
+                  )}
+
+                  {copyError && (
+                    <Alert variant="warning" className="py-1.5">
+                      <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+                        {copyError}
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      readOnly
+                      value={activePair.pairingCode}
+                      aria-label="一次性配对码"
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="h-7 min-w-0 flex-1 font-mono text-[11px]"
+                    />
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void handleCopyPairingCode()}
+                      className="shrink-0"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                      <span>{copied ? '已复制' : '复制'}</span>
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              <Separator />
+
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium">已配对设备 ({peers.length})</span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={isOffline || peersLoading}
+                    onClick={() => void fetchPeersList()}
+                    className="h-6 px-1.5"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${peersLoading ? 'animate-spin' : ''}`} />
+                    <span>刷新</span>
+                  </Button>
+                </div>
+
+                {peersError && (
+                  <Alert variant="destructive" className="py-1.5">
+                    <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+                      {peersError}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                {peers.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    {peersLoading
+                      ? '正在加载已配对设备...'
+                      : '暂无已配对设备，点击上方「生成配对码」接入新设备。'}
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {peers.map((peer) => {
+                      const isRevoked = Boolean(peer.revokedAt);
+                      return (
+                        <div
+                          key={peer.nodeId}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-2.5 py-2"
+                        >
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate font-medium">
+                                {peer.displayName || '未命名设备'}
+                              </span>
+                              <Badge variant="outline" className="font-mono text-[10px]">
+                                {peer.locality}
+                              </Badge>
+                              <Badge variant={isRevoked ? 'secondary' : 'success'} className="text-[10px]">
+                                {isRevoked ? '已撤销' : '已配对'}
+                              </Badge>
+                            </div>
+                            <div className="font-mono text-[10px] text-muted-foreground [overflow-wrap:anywhere]">
+                              {formatShortFp(peer.nodeId)}
+                            </div>
+                          </div>
+                          {!isRevoked && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={isReadonly || revokingNodeId === peer.nodeId}
+                              onClick={() => setRevokeTarget(peer)}
+                              className="shrink-0 text-destructive hover:text-destructive"
+                            >
+                              {revokingNodeId === peer.nodeId ? (
+                                <Spinner className="h-3 w-3" />
+                              ) : (
+                                <Trash2 className="h-3 w-3" />
+                              )}
+                              <span>撤销</span>
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <AlertDialog open={thinClientConfirmOpen} onOpenChange={setThinClientConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认切换为本机 Control 中心？</AlertDialogTitle>
+            <AlertDialogDescription>
+              启动本机 Control 中心将断开当前已接入的远程 Center，并清空本地 controlClient 目标地址（保留 discoveryMode 与 registryUrl）。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                setThinClientConfirmOpen(false);
+                void onExecuteToggleServer(true);
+              }}
+            >
+              确认断开并启动
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={Boolean(revokeTarget)} onOpenChange={(next) => !next && setRevokeTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认撤销已配对设备？</AlertDialogTitle>
+            <AlertDialogDescription>
+              撤销「{revokeTarget?.displayName || formatShortFp(revokeTarget?.nodeId)}」后，该设备将立即失去集群访问权限，且集群盐值（saltEpoch）将轮换。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (revokeTarget) {
+                  const id = revokeTarget.nodeId;
+                  setRevokeTarget(null);
+                  void handleRevokePeer(id);
+                }
+              }}
+            >
+              确认撤销
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
+  );
+}
