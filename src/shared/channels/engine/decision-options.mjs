@@ -103,7 +103,7 @@ export function normalizeQuickReplies(
   const out = [];
   const seen = new Set();
   for (const item of options) {
-    const clean = cleanSingleLine(item);
+    const clean = stripLeadingOptionPrefix(cleanSingleLine(item));
     if (!clean || isPlaceholderOption(clean)) continue;
     const clipped = clipChars(clean, maxLength);
     if (!clipped || isPlaceholderOption(clipped) || seen.has(clipped)) continue;
@@ -214,17 +214,7 @@ export function appendNumberedOptionsToText(text = '', options = [], { maxLength
   const normalized = normalizeQuickReplies(options);
   if (normalized.length === 0) return baseText;
 
-  const stripped = [];
-  const seen = new Set();
-  for (const opt of normalized) {
-    const clean = stripLeadingOptionPrefix(opt);
-    if (!clean || isPlaceholderOption(clean) || seen.has(clean)) continue;
-    seen.add(clean);
-    stripped.push(clean);
-  }
-  if (stripped.length === 0) return baseText;
-
-  const lines = stripped.map((opt, idx) => `${idx + 1}. ${opt}`);
+  const lines = normalized.map((opt, idx) => `${idx + 1}. ${opt}`);
   const numberedBlock = lines.join('\n');
 
   let combined = numberedBlock;

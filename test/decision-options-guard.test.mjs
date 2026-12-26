@@ -210,12 +210,14 @@ test('AC-2 & AC-3: fail-closed MISSING_DECISION_OPTIONS, exemptions, --no-decisi
   });
 
   let fetchCalls = 0;
+  const postedBodies = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
     fetchCalls += 1;
     const u = String(url);
     if (u.includes('chat.postMessage')) {
       const body = JSON.parse(String(init.body || '{}'));
+      postedBodies.push(body);
       return new Response(
         JSON.stringify({
           ok: true,
@@ -244,8 +246,25 @@ test('AC-2 & AC-3: fail-closed MISSING_DECISION_OPTIONS, exemptions, --no-decisi
     assert.equal(isPlaceholderOption(bad), true, `Expected placeholder for "${bad}"`);
   }
 
-  // AC-2: 0, 1, or placeholder-only options fail closed before dryRun & live send
-  for (const badOpts of [[], ['仅一个选项'], ['文案', '<xxx>', '[选项]', '1. 文案']]) {
+  // AC-2: 0, 1, placeholder-only, or numeric-prefixed duplicate options fail closed before dryRun & live send
+  for (const dupOpts of [
+    ['1. 方案 A', '方案 A'],
+    ['1. 方案 A', '2. 方案 A'],
+  ]) {
+    assert.deepEqual(normalizeQuickReplies(dupOpts), ['方案 A']);
+    assert.throws(
+      () => assertDecisionOptions(dupOpts, { stage: 'stage:blocked', issueNumber: 11 }),
+      (err) => err?.code === 'MISSING_DECISION_OPTIONS' && err?.validCount === 1
+    );
+  }
+
+  for (const badOpts of [
+    [],
+    ['仅一个选项'],
+    ['文案', '<xxx>', '[选项]', '1. 文案'],
+    ['1. 方案 A', '方案 A'],
+    ['1. 方案 A', '2. 方案 A'],
+  ]) {
     for (const dryRun of [true, false]) {
       await assert.rejects(
         () =>
@@ -262,6 +281,31 @@ test('AC-2 & AC-3: fail-closed MISSING_DECISION_OPTIONS, exemptions, --no-decisi
       );
     }
   }
+
+  // AC-1 & AC-2: prefixed distinct options normalize identically across quickReplies and Slack text (1:1 parity)
+  assert.deepEqual(assertDecisionOptions(['1. 同意', '2. 暂缓']), ['同意', '暂缓']);
+  const parityRes = await sendControlChannelMessage(db, cfg, {
+    subscriptionId: sub.id,
+    repo,
+    issueNumber: 11,
+    text: '请拍板处理',
+    options: ['1. 同意', '2. 暂缓'],
+    secretsPath: env.secretsPath,
+  });
+  assert.equal(parityRes.ok, true);
+  assert.equal(postedBodies.length, 1);
+  assert.equal(postedBodies[0].text, '请拍板处理\n\n1. 同意\n2. 暂缓');
+  const storedParity = db.getChannelMessage({
+    subscriptionId: sub.id,
+    provider: 'slack',
+    channelId: 'C_GUARD',
+    messageId: parityRes.messageId,
+  });
+  assert.equal(storedParity?.text, '请拍板处理\n\n1. 同意\n2. 暂缓');
+  assert.deepEqual(storedParity?.raw?.quickReplies, ['同意', '暂缓']);
+  // Reset counters before remaining AC-3 checks
+  fetchCalls = 0;
+  postedBodies.length = 0;
   // Labels-only blocked item (when item.stage is stale/empty), targetIssueNumber, and non-first --issues item
   await assert.rejects(
     () =>
@@ -776,8 +820,107 @@ test('AC-1 & AC-5: orchestrator alerts carry options, lease_watchdog_exhausted s
   assert.match(post306.text, /1\. \[推荐\] 同意按当前方案推进并解除 stage:human-gate/);
   assert.equal(/\n1\. /.test(post307.text), false, 'stage:done must not force numbered decision options');
 
-  // Verify unused import sanity check: normalizeQuickReplies
+  // Verify normalizeQuickReplies sanity check
   assert.deepEqual(normalizeQuickReplies(['  选项 A  ', '文案', '选项 B']), ['选项 A', '选项 B']);
+});
+
+test('AC-5 negative: notifyOnEscalation === false must NOT activate escalation:stage:blocked epoch for rework or identity mismatch', async (t) => {
+  const env = makeTempEnv('gtd-dec-noesc-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    env.cleanup();
+  });
+
+  const { db, cfg, sub: controlSub, repo, scopeKey } = setupSlackControlEnv(env, 'acme/guard-no-esc', {
+    notifyOnEscalation: false,
+  });
+  cfg.dispatchEnabled = true;
+  cfg.githubAccounts = [
+    { id: 'gh-work', label: 'Work', source: 'token', gitHost: 'github.com', login: 'bot-worker', verified: true },
+  ];
+  setChannelSecret(githubSecretKey('gh-work'), { token: 'test-scoped-token-value' }, env.secretsPath);
+
+  cfg.subscriptions.push({
+    id: `sub:${repo.replace('/', '__')}:worker`,
+    repo,
+    scopeKey,
+    gitHost: 'github.com',
+    accountId: 'default',
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'ephemeral',
+    cooldownSec: 0,
+    maxConcurrent: 2,
+    githubAccountId: 'gh-work',
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:work'],
+      excludeLabels: ['stage:blocked', 'stage:human-gate', 'stage:done'],
+      respectLeases: true,
+      maxRework: 1,
+    },
+  });
+  saveConfig(cfg, env.cfgPath);
+
+  let slackPostCalls = 0;
+  const fetchFn = async () => {
+    slackPostCalls += 1;
+    throw new Error('Slack should not be called when notifyOnEscalation is false');
+  };
+  const execFn = async (bin, args) => {
+    const binName = path.basename(String(bin || ''));
+    if (binName === 'gh' || String(bin).endsWith('/gh')) {
+      if (args.includes('/user') || args.includes('user')) {
+        return { stdout: JSON.stringify({ login: 'bot-worker', name: 'Bot' }), stderr: '' };
+      }
+      return { stdout: JSON.stringify({ id: 902, user: { login: 'bot-worker' } }), stderr: '' };
+    }
+    if (args[0] === 'new-conversation') {
+      return { stdout: JSON.stringify({ conversationId: 'conv-noesc-1' }), stderr: '' };
+    }
+    return { stdout: 'ok', stderr: '' };
+  };
+
+  const t0 = 1_750_100_000_000;
+  // 1. rework_limit_exceeded with notifyOnEscalation === false
+  db.upsertRepoItem(
+    { scopeKey, repo, number: 308, kind: 'issue', title: 'No-esc rework', state: 'open', stage: 'stage:work', labels: ['stage:work'], updated_at_ms: t0 },
+    t0
+  );
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 1000, execFn, fetchFn, secretsPath: env.secretsPath });
+  db.upsertRepoItem({ scopeKey, repo, number: 308, kind: 'issue', title: 'No-esc rework', state: 'open', stage: 'stage:judge', labels: ['stage:judge'], updated_at_ms: t0 + 2000 }, t0 + 2000);
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 2000, execFn, fetchFn, secretsPath: env.secretsPath });
+  db.upsertRepoItem({ scopeKey, repo, number: 308, kind: 'issue', title: 'No-esc rework', state: 'open', stage: 'stage:work', labels: ['stage:work'], updated_at_ms: t0 + 3000 }, t0 + 3000);
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 3000, execFn, fetchFn, secretsPath: env.secretsPath });
+  db.upsertRepoItem({ scopeKey, repo, number: 308, kind: 'issue', title: 'No-esc rework', state: 'open', stage: 'stage:judge', labels: ['stage:judge'], updated_at_ms: t0 + 4000 }, t0 + 4000);
+  await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 4000, execFn, fetchFn, secretsPath: env.secretsPath });
+  db.upsertRepoItem({ scopeKey, repo, number: 308, kind: 'issue', title: 'No-esc rework', state: 'open', stage: 'stage:work', labels: ['stage:work'], updated_at_ms: t0 + 5000 }, t0 + 5000);
+  const cbRes = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 5000, execFn, fetchFn, secretsPath: env.secretsPath });
+  assert.equal(cbRes.circuitBreaks.length, 1);
+  assert.equal(Boolean(db.getLabelEpoch(controlSub.id, scopeKey, 308, 'escalation:stage:blocked').is_active), false);
+
+  // 2. github_identity_mismatch with notifyOnEscalation === false
+  db.upsertRepoItem(
+    { scopeKey, repo, number: 309, kind: 'issue', title: 'No-esc mismatch', state: 'open', stage: 'stage:work', labels: ['stage:work'], updated_at_ms: t0 + 10_000 },
+    t0 + 10_000
+  );
+  db.upsertRepoEvents(scopeKey, 309, [
+    {
+      event_uid: 'lease-bad-user-309',
+      author_login: 'wrong-user',
+      body: `<!-- factory:lease {"issue":309,"slot":"default","unit":"Worker","nonce":"bad309","acquiredAt":"${new Date(t0 + 10_000).toISOString()}","expiresAt":"${new Date(t0 + 600_000).toISOString()}","status":"active"} -->`,
+      created_at_ms: t0 + 10_000,
+    },
+  ]);
+  const idRes = await evaluateAndDispatchRepo(db, cfg, cfg.repos[0], { nowMs: t0 + 11_000, execFn, fetchFn, secretsPath: env.secretsPath });
+  assert.equal(idRes.identityMismatches.length, 1);
+  assert.equal(Boolean(db.getLabelEpoch(controlSub.id, scopeKey, 309, 'escalation:stage:blocked').is_active), false);
+  assert.equal(slackPostCalls, 0);
 });
 
 test('AC-6: playbooks, dispatch-channel SKILL.md, line budgets, and pure-JS isolation hold', () => {
