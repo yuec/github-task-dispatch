@@ -2,6 +2,8 @@ export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'not
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
 import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem } from './types-cluster';
+import type { PendingQuickReplyThread } from '@/lib/boss-todos';
+export type { PendingQuickReplyThread };
 export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem, HostTargetOption, PairedPeerItem } from './types-cluster';
 
 export interface PoolMemberConfig {
@@ -550,13 +552,13 @@ export interface ChannelMessageItem {
   inboxError: string;
   attachments: ChannelAttachmentItem[];
   quickReplies?: string[];
-  source?: string;
+  source?: string; noDecision?: boolean;
   issueNumber?: number;
   targetIssueNumber?: number;
   replyToMessageId?: string;
   replyTo?: ChannelMessageReplyTo | null;
   raw?: {
-    source?: string;
+    source?: string; noDecision?: boolean;
     quickReplies?: string[];
     issueNumber?: number;
     targetIssueNumber?: number;
@@ -857,6 +859,7 @@ export interface AppState {
   } | null;
   channelScopeGaps?: Record<string, SlackScopeGap>;
   taskChannelThreads?: TaskChannelThreadItem[];
+  pendingQuickReplyThreads?: PendingQuickReplyThread[];
   channelAppFactory?: {
     slack?: SlackAppFactorySummary;
   };

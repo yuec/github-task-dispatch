@@ -1,5 +1,12 @@
-import { assertValidScopeKey } from '../scope-key.mjs';
+import { normalizeQuickReplies } from '../channels/engine/decision-options.mjs';
+import {
+  assertValidScopeKey,
+  normalizeRepoSlug,
+  parseScopeKey,
+  resolveScopeComponents,
+} from '../scope-key.mjs';
 import { parseJsonSafe } from './coordination.mjs';
+import { getRepoItem } from './layer1-repos.mjs';
 
 function compareWatermarkTs(a = '', b = '') {
   const sa = String(a || '').trim();
@@ -683,4 +690,204 @@ export function deleteChannelUsers(conn, accountId) {
   if (!cleanAcct) return 0;
   const res = conn.prepare('DELETE FROM channel_users WHERE account_id = ?').run(cleanAcct);
   return Number(res?.changes || 0);
+}
+
+function toPositiveIssueNum(val) {
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? Math.trunc(num) : 0;
+}
+
+function isRepoItemClosedOrDone(item) {
+  if (!item) return false;
+  if (item.state && item.state !== 'open') return true;
+  if (item.is_merged) return true;
+  if (String(item.stage || '').trim() === 'stage:done') return true;
+  return Array.isArray(item.labels) && item.labels.includes('stage:done');
+}
+
+function cleanQuickReplyTextPreview(text) {
+  const clean = String(text || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\u00b7/g, ' | ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean) return '';
+  const chars = Array.from(clean);
+  return chars.length > 120 ? `${chars.slice(0, 117).join('').trimEnd()}...` : clean;
+}
+
+export function listPendingQuickReplyThreads(
+  conn,
+  { subscriptionSpecs = [], perChannelLimit = 100, limit = 100 } = {}
+) {
+  if (!Array.isArray(subscriptionSpecs) || subscriptionSpecs.length === 0) return [];
+  const maxPerChannel = Math.max(1, Math.min(500, Number(perChannelLimit) || 100));
+  const maxTotal = Math.max(1, Math.min(500, Number(limit) || 100));
+
+  const uniqueSpecs = [];
+  const seenSpecKeys = new Set();
+  for (const rawSpec of subscriptionSpecs) {
+    const subscriptionId = String(rawSpec?.subscriptionId || '').trim();
+    const provider = String(rawSpec?.provider || '').trim();
+    const channelId = String(rawSpec?.channelId || '').trim();
+    if (!subscriptionId || !provider || !channelId) continue;
+    const dedupKey = `${subscriptionId}\0${provider}\0${channelId}`;
+    if (seenSpecKeys.has(dedupKey)) continue;
+    seenSpecKeys.add(dedupKey);
+    const repo =
+      normalizeRepoSlug(rawSpec?.repo || '') || String(rawSpec?.repo || '').trim();
+    const rawScopeKey = String(rawSpec?.scopeKey || '').trim();
+    const parsedScope = rawScopeKey ? parseScopeKey(rawScopeKey) : null;
+    let lookupScopeKey = parsedScope ? parsedScope.scopeKey : '';
+    if (!lookupScopeKey && !rawScopeKey && repo) {
+      try {
+        lookupScopeKey =
+          resolveScopeComponents({
+            repo,
+            gitHost: rawSpec?.gitHost,
+            accountId: rawSpec?.accountId,
+            githubAccountId: rawSpec?.githubAccountId,
+          })?.scopeKey || '';
+      } catch {
+        lookupScopeKey = '';
+      }
+    }
+    uniqueSpecs.push({
+      subscriptionId,
+      provider,
+      channelId,
+      channelName: String(rawSpec?.channelName || channelId).trim() || channelId,
+      repo,
+      scopeKey: parsedScope ? parsedScope.scopeKey : '',
+      lookupScopeKey,
+    });
+  }
+  if (uniqueSpecs.length === 0) return [];
+
+  const stmt = conn.prepare(
+    `SELECT message_id, thread_id, sender_id, sender_name, bot_id, is_bot, direction, text, raw_json, created_at_ms
+     FROM channel_messages
+     WHERE subscription_id = ? AND provider = ? AND channel_id = ?
+     ORDER BY created_at_ms DESC, message_id DESC
+     LIMIT ?`
+  );
+
+  const repoItemCache = new Map();
+  const readCachedRepoItem = (scopeKey, num) => {
+    if (!parseScopeKey(scopeKey) || !(num > 0)) return null;
+    const key = `${scopeKey}#${num}`;
+    if (!repoItemCache.has(key)) {
+      repoItemCache.set(key, getRepoItem(conn, scopeKey, num));
+    }
+    return repoItemCache.get(key);
+  };
+
+  const results = [];
+  for (const spec of uniqueSpecs) {
+    const rows = stmt.all(spec.subscriptionId, spec.provider, spec.channelId, maxPerChannel);
+    if (!Array.isArray(rows) || rows.length === 0) continue;
+
+    const byThread = new Map();
+    for (const row of rows) {
+      const threadId = String(row.thread_id || row.message_id || '').trim();
+      if (!threadId) continue;
+      let bucket = byThread.get(threadId);
+      if (!bucket) {
+        bucket = [];
+        byThread.set(threadId, bucket);
+      }
+      bucket.push(row);
+    }
+
+    const subRepoLower = spec.repo.toLowerCase();
+    for (const [threadId, threadRows] of byThread.entries()) {
+      threadRows.sort((a, b) => {
+        const ta = Number(a.created_at_ms || 0);
+        const tb = Number(b.created_at_ms || 0);
+        if (ta !== tb) return ta - tb;
+        return compareWatermarkTs(a.message_id, b.message_id);
+      });
+
+      const pendingByScope = new Map();
+      for (const row of threadRows) {
+        const raw = parseJsonSafe(row.raw_json, {}) || {};
+        const rawRepoStr = String(raw.repo || '').trim();
+        const normRawRepo = rawRepoStr ? normalizeRepoSlug(rawRepoStr) || rawRepoStr : '';
+        if (normRawRepo && subRepoLower && normRawRepo.toLowerCase() !== subRepoLower) {
+          continue;
+        }
+        const targetNum =
+          toPositiveIssueNum(raw.targetIssueNumber) || toPositiveIssueNum(raw.issueNumber);
+        const source = String(raw.source || '').trim();
+        const isHuman = !row.is_bot || source === 'ui_sent';
+
+        if (isHuman) {
+          if (targetNum === 0) {
+            pendingByScope.clear();
+          } else {
+            pendingByScope.delete(targetNum);
+          }
+          continue;
+        }
+
+        if (raw.noDecision === true) {
+          if (targetNum === 0) {
+            pendingByScope.clear();
+          } else {
+            pendingByScope.delete(targetNum);
+          }
+          continue;
+        }
+
+        const options = normalizeQuickReplies(raw.quickReplies);
+        if (options.length >= 2) {
+          pendingByScope.set(targetNum, {
+            row,
+            options,
+            targetNum,
+            repo: spec.repo || normRawRepo,
+          });
+        }
+      }
+
+      for (const [scopeNum, pending] of pendingByScope.entries()) {
+        let repoItem = null;
+        if (scopeNum > 0) {
+          let itemScopeKey = spec.lookupScopeKey;
+          if (!itemScopeKey && !spec.scopeKey && pending.repo) {
+            try {
+              itemScopeKey = resolveScopeComponents({ repo: pending.repo })?.scopeKey || '';
+            } catch {
+              itemScopeKey = '';
+            }
+          }
+          repoItem = readCachedRepoItem(itemScopeKey, scopeNum);
+          if (isRepoItemClosedOrDone(repoItem)) continue;
+        }
+        results.push({
+          subscriptionId: spec.subscriptionId,
+          provider: spec.provider,
+          channelId: spec.channelId,
+          channelName: spec.channelName,
+          threadId,
+          messageId: String(pending.row.message_id || ''),
+          repo: pending.repo,
+          ...(spec.scopeKey ? { scopeKey: spec.scopeKey } : {}),
+          ...(scopeNum > 0 ? { number: scopeNum } : {}),
+          ...(repoItem?.kind ? { kind: repoItem.kind } : {}),
+          ...(repoItem?.title ? { title: String(repoItem.title) } : {}),
+          ...(repoItem?.priority ? { priority: String(repoItem.priority) } : {}),
+          ...(Number.isFinite(Number(repoItem?.priority_rank))
+            ? { priorityRank: Number(repoItem.priority_rank) }
+            : {}),
+          options: pending.options,
+          textPreview: cleanQuickReplyTextPreview(pending.row.text),
+          createdAtMs: Number(pending.row.created_at_ms || 0),
+        });
+      }
+    }
+  }
+
+  results.sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
+  return results.slice(0, maxTotal);
 }

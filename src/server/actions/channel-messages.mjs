@@ -349,6 +349,7 @@ export function registerChannelMessageActions(registerUiAction, { stateRuntime }
           inboxError: inboxItem?.last_error || '',
           attachments,
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
+          ...(row.raw?.noDecision === true ? { noDecision: true } : {}),
           ...(source ? { source } : {}),
           ...(originThreadId ? { originThreadId } : {}),
           ...(explicitIssueNum > 0 ? { issueNumber: explicitIssueNum } : {}),

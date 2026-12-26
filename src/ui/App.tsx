@@ -246,11 +246,12 @@ export function App() {
             subscriptions: activeSubs,
             agentStates: activeAgentStates,
             taskChannelThreads: state?.taskChannelThreads || [],
+            pendingQuickReplyThreads: state?.pendingQuickReplyThreads || [],
             identityMismatches: activeIdentityMismatches,
             channelInboxItems: activeInboxItems,
           })
         : [],
-    [activeRepo, effectiveScopeKey, activeTasks, activeSubs, activeAgentStates, state?.taskChannelThreads, activeIdentityMismatches, activeInboxItems]
+    [activeRepo, effectiveScopeKey, activeTasks, activeSubs, activeAgentStates, state?.taskChannelThreads, state?.pendingQuickReplyThreads, activeIdentityMismatches, activeInboxItems]
   );
 
   const navigableBossTodos = React.useMemo(
