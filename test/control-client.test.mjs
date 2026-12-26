@@ -2686,7 +2686,13 @@ test('regression(#265-r2): double bare failure preserves multi-repo directory, b
   scopeGaps = {};
   seqCounter += 1;
   pendingEvents.push({ type: 'resync', data: { seq: seqCounter, controlEpoch: 2 } });
-  await waitForCondition(() => cc1.getState().auth?.login === 'recovered-after-inv', 3000, 20);
+  await waitForCondition(
+    () =>
+      cc1.getState().auth?.login === 'recovered-after-inv' &&
+      cc1.getState().channelAccountAvatars?.['ch-a'] === 'data:image/png;base64,RECOVERED',
+    3000,
+    20
+  );
   assert.equal(cc1.getState().channelAccountAvatars['ch-a'], 'data:image/png;base64,RECOVERED');
   assert.deepEqual(cc1.getState().channelScopeGaps, {});
 
