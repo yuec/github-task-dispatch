@@ -4,7 +4,7 @@ import net from 'node:net';
 import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
-import { redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
+import { parseStrictJson, redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
 import { ROUTE_MODES, normalizeConversationId } from '../shared/config.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
 import { registerActivePaneOwner } from '../shared/db/coordination.mjs';
@@ -26,6 +26,7 @@ import {
   isAllowedHostHeader,
   normalizeAllowedHostEntries,
 } from './events.mjs';
+import { createScopesCheckHandler } from './scopes-check.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
 
 export { deriveLocalityFromRemoteAddress };
@@ -34,11 +35,8 @@ export const DEFAULT_MAX_BODY_BYTES = 64 * 1024;
 export const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
-const MAX_JSON_DEPTH = 64;
-const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_AUTH_MODES = new Set(['public', 'pairing', 'envelope']);
 const ALLOWED_ACK_STATUSES = new Set(['sent', 'queued', 'started', 'unconfirmed', 'failed']);
-const SIMPLE_JSON_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 
 const PairAcceptBodySchema = z
   .object({
@@ -85,117 +83,6 @@ function sendError(res, status, code, error, extraFields = {}, extraHeaders = {}
 function rejectPayloadTooLarge(req, res, maxBodyBytes) {
   req.pause();
   sendError(res, 413, 'PAYLOAD_TOO_LARGE', `Payload exceeds ${maxBodyBytes} byte limit`, {}, { Connection: 'close' });
-}
-
-/**
- * Strict RFC 8259 recursive-descent JSON validator over raw UTF-8 text.
- * Rejects duplicate keys and prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
- * without false-positives on JSON-like content inside string values.
- */
-function assertStrictJsonText(rawText) {
-  const n = rawText.length;
-  let i = 0;
-
-  const skipWs = () => {
-    while (i < n && (rawText[i] === ' ' || rawText[i] === '\t' || rawText[i] === '\n' || rawText[i] === '\r')) i += 1;
-  };
-  const readString = () => {
-    if (rawText[i] !== '"') throw new Error('Expected JSON string');
-    i += 1;
-    let out = '';
-    while (i < n) {
-      const ch = rawText[i];
-      if (ch === '"') { i += 1; return out; }
-      if (rawText.charCodeAt(i) < 0x20) throw new Error('Unescaped control character in JSON string');
-      if (ch === '\\') {
-        i += 1;
-        if (i >= n) throw new Error('Unterminated escape in JSON string');
-        const esc = rawText[i];
-        i += 1;
-        if (Object.prototype.hasOwnProperty.call(SIMPLE_JSON_ESCAPES, esc)) out += SIMPLE_JSON_ESCAPES[esc];
-        else if (esc === 'u') {
-          const hex = rawText.slice(i, i + 4);
-          if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new Error('Invalid unicode escape in JSON string');
-          out += String.fromCharCode(parseInt(hex, 16));
-          i += 4;
-        } else throw new Error(`Invalid escape sequence \\${esc} in JSON string`);
-      } else { out += ch; i += 1; }
-    }
-    throw new Error('Unterminated JSON string');
-  };
-  const readDigits = (errMsg) => {
-    if (!(rawText[i] >= '0' && rawText[i] <= '9')) throw new Error(errMsg);
-    while (i < n && rawText[i] >= '0' && rawText[i] <= '9') i += 1;
-  };
-  const readNumber = () => {
-    const start = i;
-    if (rawText[i] === '-') i += 1;
-    if (rawText[i] === '0') i += 1;
-    else if (rawText[i] >= '1' && rawText[i] <= '9') readDigits('Invalid JSON number');
-    else throw new Error('Invalid JSON number');
-    if (rawText[i] === '.') { i += 1; readDigits('Invalid JSON fraction'); }
-    if (rawText[i] === 'e' || rawText[i] === 'E') {
-      i += 1;
-      if (rawText[i] === '+' || rawText[i] === '-') i += 1;
-      readDigits('Invalid JSON exponent');
-    }
-    if (i === start) throw new Error('Invalid JSON number');
-  };
-  const readObject = (depth) => {
-    i += 1;
-    skipWs();
-    if (rawText[i] === '}') { i += 1; return; }
-    const seenKeys = new Set();
-    while (true) {
-      skipWs();
-      const key = readString();
-      if (FORBIDDEN_JSON_KEYS.has(key)) throw new Error(`Forbidden prototype-pollution key "${key}" in JSON`);
-      if (seenKeys.has(key)) throw new Error(`Duplicate JSON key "${key}"`);
-      seenKeys.add(key);
-      skipWs();
-      if (rawText[i] !== ':') throw new Error('Expected ":" after JSON object key');
-      i += 1;
-      readValue(depth + 1);
-      skipWs();
-      if (rawText[i] === '}') { i += 1; return; }
-      if (rawText[i] !== ',') throw new Error('Expected "," or "}" in JSON object');
-      i += 1;
-    }
-  };
-  const readArray = (depth) => {
-    i += 1;
-    skipWs();
-    if (rawText[i] === ']') { i += 1; return; }
-    while (true) {
-      readValue(depth + 1);
-      skipWs();
-      if (rawText[i] === ']') { i += 1; return; }
-      if (rawText[i] !== ',') throw new Error('Expected "," or "]" in JSON array');
-      i += 1;
-    }
-  };
-  const readValue = (depth) => {
-    if (depth > MAX_JSON_DEPTH) throw new Error(`JSON nesting exceeds max depth (${MAX_JSON_DEPTH})`);
-    skipWs();
-    if (i >= n) throw new Error('Unexpected end of JSON input');
-    const ch = rawText[i];
-    if (ch === '"') return void readString();
-    if (ch === '{') return void readObject(depth);
-    if (ch === '[') return void readArray(depth);
-    for (const lit of ['true', 'false', 'null']) {
-      if (rawText.startsWith(lit, i)) { i += lit.length; return; }
-    }
-    readNumber();
-  };
-
-  readValue(0);
-  skipWs();
-  if (i !== n) throw new Error('Unexpected trailing characters after JSON value');
-}
-
-function parseStrictJson(rawText) {
-  assertStrictJsonText(rawText);
-  return JSON.parse(rawText);
 }
 
 function readRawBodyStream(req, res, maxBodyBytes) {
@@ -572,6 +459,11 @@ function buildRouteTable(conn, instanceBootId, routes, { events, configPath, kee
       status: 200,
       body: { ok: true, clusterId: ctx.clusterState.clusterId, saltEpoch: ctx.clusterState.saltEpoch, clusterSalt: ctx.clusterState.clusterSalt },
     }),
+  });
+
+  routeTable.set('POST /v1/scopes/check', {
+    authMode: 'envelope',
+    handler: createScopesCheckHandler({ configPath }),
   });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});

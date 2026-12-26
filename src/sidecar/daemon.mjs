@@ -114,6 +114,7 @@ export function createSidecarRunner({
   livenessGraceMs = undefined,
   unrefTimers = false,
   stopGraceMs = 2000,
+  controlHost = null,
 } = {}) {
   const activeHostAdapter = hostAdapter || resolveActiveHostAdapter(process.env);
   const hasExplicitConfigPath = Boolean(String(configPath || '').trim());
@@ -691,6 +692,11 @@ export function createSidecarRunner({
         }
         lastHeartbeatRefreshAt = Date.now();
         reconcileChannelServices(loadConfigFn());
+        if (!stopping && running && typeof controlHost?.syncWithConfig === 'function') {
+          await controlHost.syncWithConfig().catch((syncErr) => {
+            console.error('[sidecar] control-host sync failed:', syncErr?.message || syncErr);
+          });
+        }
       } catch (err) {
         try {
           const nowMs = Date.now();
@@ -735,6 +741,11 @@ export function createSidecarRunner({
       } catch {
         // ignore config reload errors during watch
       }
+    }
+    if (typeof controlHost?.syncWithConfig === 'function') {
+      void controlHost.syncWithConfig().catch((syncErr) => {
+        console.error('[sidecar] control-host config sync failed:', syncErr?.message || syncErr);
+      });
     }
   }
 
@@ -937,14 +948,15 @@ export function startDaemonProcess({
       return { started: false, reason: 'paused' };
     }
 
-    const runner = createRunnerFn({ hostAdapter: activeHost });
     const controlHost = createControlHostFn({
       getDbFn,
       getDataDirFn,
       ...(typeof loadConfigFn === 'function' ? { loadConfigFn } : {}),
+      hostAdapter: activeHost,
       mode: 'host-managed',
       pid: processObj.pid,
     });
+    const runner = createRunnerFn({ hostAdapter: activeHost, controlHost });
 
     async function shutdown(signal) {
       await controlHost.stop();

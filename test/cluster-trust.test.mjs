@@ -752,3 +752,171 @@ test('outgoing-files: blocks node.key and NODE.KEY by filename even without PEM 
     cleanup();
   }
 });
+
+test('pairingCode: encode/decode round-trip with optional displayName and strict JSON/wildcard helper reuse', async () => {
+  const pairingMod = await import(CLUSTER_PAIRING_URL);
+  const validFp = 'a1b2c3d4e5f60718'.repeat(4);
+  const baseInput = {
+    url: 'HTTPS://192.168.1.42:8443/',
+    voucherId: 'voucher-1234-abcd',
+    pairingToken: 'tok_secret_0123456789abcdef',
+    pubKeyFp: validFp,
+  };
+
+  const codeNoName = pairingMod.encodePairingCode(baseInput);
+  assert.equal(codeNoName.startsWith('gtd-pair://v1/'), true);
+  assert.equal(codeNoName.includes('='), false);
+  const decodedNoName = pairingMod.decodePairingCode(codeNoName);
+  assert.deepEqual(decodedNoName, {
+    v: 1,
+    url: 'https://192.168.1.42:8443',
+    voucherId: baseInput.voucherId,
+    pairingToken: baseInput.pairingToken,
+    pubKeyFp: validFp,
+    displayName: '',
+  });
+
+  const codeWithName = pairingMod.encodePairingCode({ ...baseInput, displayName: '  Studio Control  ' });
+  const decodedWithName = pairingMod.decodePairingCode(codeWithName);
+  assert.deepEqual(decodedWithName, {
+    v: 1,
+    url: 'https://192.168.1.42:8443',
+    voucherId: baseInput.voucherId,
+    pairingToken: baseInput.pairingToken,
+    pubKeyFp: validFp,
+    displayName: 'Studio Control',
+  });
+
+  // isWildcardHost covers all wildcard forms and leaves concrete hosts false
+  for (const wildcard of ['0.0.0.0', '::', '[::]', '::0', '[::0]', '0:0:0:0:0:0:0:0', '[0:0:0:0:0:0:0:0]', '::ffff:0.0.0.0']) {
+    assert.equal(pairingMod.isWildcardHost(wildcard), true, `expected wildcard for ${wildcard}`);
+  }
+  for (const concrete of ['127.0.0.1', '::1', '[::1]', '192.168.1.10', 'control.local', '']) {
+    assert.equal(pairingMod.isWildcardHost(concrete), false, `expected non-wildcard for ${concrete}`);
+  }
+
+  // server.mjs reuses assertStrictJsonText/parseStrictJson from pairing.mjs without duplicating implementation
+  const serverSrc = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/control/server.mjs'), 'utf8');
+  assert.equal(serverSrc.includes('function assertStrictJsonText'), false);
+  assert.equal(typeof pairingMod.assertStrictJsonText, 'function');
+  assert.throws(() => pairingMod.assertStrictJsonText('{"a":1,"a":2}'), /Duplicate JSON key/i);
+  assert.throws(() => pairingMod.assertStrictJsonText('{"__proto__":{}}'), /Forbidden prototype-pollution/i);
+});
+
+test('pairingCode: fail-closed rejects malformed, oversized, wildcard, non-HTTPS, and polluted inputs without echoing secrets', async () => {
+  const pairingMod = await import(CLUSTER_PAIRING_URL);
+  const validFp = '0123456789abcdef'.repeat(4);
+  const secretTok = 'super-secret-pairing-token-value-987654';
+
+  const makeCodeFromJson = (jsonStr) =>
+    `gtd-pair://v1/${Buffer.from(jsonStr, 'utf8').toString('base64url')}`;
+
+  const validObj = {
+    v: 1,
+    url: 'https://192.168.1.50:9443',
+    voucherId: 'v-1',
+    pairingToken: secretTok,
+    pubKeyFp: validFp,
+  };
+
+  const fakePemHeader = ['-----BEGIN', 'PRIVATE KEY-----abc'].join(' ');
+  const fakeSlackTok = ['xoxb', '123456789'].join('-');
+  const fakeGhTok = ['ghp', 'a'.repeat(36)].join('_');
+  const fakeGhPat = ['github', 'pat', 'b'.repeat(50)].join('_');
+  const secretKeySentinel = 'secret-json-key-never-echo-998877';
+
+  const badCodes = [
+    '',
+    'http://example.com',
+    'gtd-pair://v2/' + Buffer.from(JSON.stringify(validObj)).toString('base64url'),
+    ' ' + pairingMod.encodePairingCode(validObj),
+    pairingMod.encodePairingCode(validObj) + ' ',
+    pairingMod.encodePairingCode(validObj) + '=',
+    'gtd-pair://v1/not valid!',
+    // Non-canonical trailing bits in base64url (e.g. 'ab' -> 1 byte, 'b' has non-zero padding bits)
+    'gtd-pair://v1/ab',
+    // > 2048 UTF-8 bytes
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: 'x'.repeat(2050) })),
+    // Duplicate JSON keys (including secret-like key name that must never be echoed)
+    makeCodeFromJson(`{"v":1,"v":1,"url":"https://192.168.1.50:9443","voucherId":"v-1","pairingToken":"${secretTok}","pubKeyFp":"${validFp}"}`),
+    makeCodeFromJson(`{"${secretKeySentinel}":1,"${secretKeySentinel}":2,"v":1,"url":"https://192.168.1.50:9443","voucherId":"v-1","pairingToken":"${secretTok}","pubKeyFp":"${validFp}"}`),
+    // __proto__ / constructor / prototype
+    makeCodeFromJson(`{"__proto__":{},"v":1,"url":"https://192.168.1.50:9443","voucherId":"v-1","pairingToken":"${secretTok}","pubKeyFp":"${validFp}"}`),
+    // Unknown fields (privKey / ghToken / secret-like key name)
+    makeCodeFromJson(JSON.stringify({ ...validObj, privKey: 'leak' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, ghToken: 'leak' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, [secretKeySentinel]: 'leak' })),
+    // Wrong version
+    makeCodeFromJson(JSON.stringify({ ...validObj, v: 2 })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, v: '1' })),
+    // Non-HTTPS / embedded creds / query / fragment / backslash / non-root & dot-segment paths
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'http://192.168.1.50:9443' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://user:pass@192.168.1.50:9443' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443?q=1' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443#frag' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443\\bad' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443/subpath' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443/.' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443/..' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443/./' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443///' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://192.168.1.50:9443//' })),
+    // Wildcard hosts
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://0.0.0.0:9443' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://[::]:9443' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://[::0]:9443' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: 'https://[0:0:0:0:0:0:0:0]:9443' })),
+    // Empty url / empty or uppercase pubKeyFp
+    makeCodeFromJson(JSON.stringify({ ...validObj, url: '' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pubKeyFp: '' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pubKeyFp: validFp.toUpperCase() })),
+    // U+00B7 and control chars
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: 'bad\u00b7name' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: 'bad\x07name' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, voucherId: 'bad\u00b7id' })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pairingToken: `${secretTok}\u00b7` })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pairingToken: `${secretTok} space` })),
+    // Embedded PEM private key headers / Slack / GitHub tokens
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: fakePemHeader })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: fakeSlackTok })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: fakeGhTok })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, displayName: fakeGhPat })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pairingToken: fakeGhTok })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, pairingToken: fakeSlackTok })),
+    makeCodeFromJson(JSON.stringify({ ...validObj, voucherId: fakeGhTok })),
+  ];
+
+  for (const badCode of badCodes) {
+    let caught = null;
+    try {
+      pairingMod.decodePairingCode(badCode);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, `expected decodePairingCode to reject: ${badCode.slice(0, 60)}`);
+    assert.equal(caught.message.includes(secretTok), false, 'error must never echo pairingToken');
+    assert.equal(caught.message.includes(secretKeySentinel), false, 'error must never echo JSON key names');
+    assert.equal(caught.message.includes(fakeSlackTok), false, 'error must never echo Slack token');
+    assert.equal(caught.message.includes(fakeGhTok), false, 'error must never echo GitHub token');
+    assert.equal(caught.message.includes(fakeGhPat), false, 'error must never echo GitHub PAT');
+    assert.equal(caught.message.includes(fakePemHeader), false, 'error must never echo PEM header');
+    if (badCode.length > 20) {
+      assert.equal(caught.message.includes(badCode), false, 'error must never echo raw pairingCode');
+    }
+  }
+
+  // encodePairingCode also rejects wildcard / http / dot-segment / multi-slash / secrets / uppercase fp / U+00B7 / oversized
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'https://0.0.0.0:9443' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'https://[::]:9443' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'http://192.168.1.50:9443' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'https://192.168.1.50:9443/.' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'https://192.168.1.50:9443/..' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, url: 'https://192.168.1.50:9443///' }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, displayName: fakePemHeader }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, displayName: fakeSlackTok }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, displayName: fakeGhTok }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, pairingToken: fakeGhTok }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, voucherId: fakeSlackTok }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, pubKeyFp: validFp.toUpperCase() }));
+  assert.throws(() => pairingMod.encodePairingCode({ ...validObj, displayName: 'x'.repeat(129) }));
+});

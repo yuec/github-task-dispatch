@@ -30,6 +30,7 @@ const BIN_PATH = path.join(WORKTREE_ROOT, 'bin', 'dispatch.mjs');
 const CONTROL_HOST_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/sidecar/control-host.mjs')).href;
 const CONTROL_DAEMON_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/control/daemon.mjs')).href;
 const CLUSTER_IDENTITY_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/shared/cluster/identity.mjs')).href;
+const CLUSTER_PAIRING_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/shared/cluster/pairing.mjs')).href;
 const CLUSTER_ENVELOPE_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/shared/cluster/envelope.mjs')).href;
 const CONTROL_TLS_PIN_URL = pathToFileURL(path.join(WORKTREE_ROOT, 'src/control/tls-pin.mjs')).href;
 
@@ -1047,4 +1048,429 @@ test('structural: line budgets, help docs, new modules, zero control.lock, and z
     const text = fs.readFileSync(full, 'utf8');
     assert.equal(text.includes('control.lock'), false, `${rel} must not reference control.lock`);
   }
+});
+
+test('control-host: helpers, syncWithConfig hot-start/stop/restart/displayName-inplace, forceEnable stickiness, and double-revoke closePeer', async (t) => {
+  const [controlHostMod, identityMod, pairingMod, envelopeMod, tlsPinMod] = await Promise.all([
+    import(CONTROL_HOST_URL),
+    import(CLUSTER_IDENTITY_URL),
+    import(CLUSTER_PAIRING_URL),
+    import(CLUSTER_ENVELOPE_URL),
+    import(CONTROL_TLS_PIN_URL),
+  ]);
+
+  // 1. resolveDefaultControlDisplayName & collectLanCandidateUrls
+  const defaultName = controlHostMod.resolveDefaultControlDisplayName({
+    name: 'Antigravity\x07\u00b7Studio',
+    hostName: 'wrong-field-ignored',
+  });
+  assert.equal(defaultName.includes('\u00b7'), false);
+  assert.equal(/[\x00-\x1f\x7f]/.test(defaultName), false);
+  assert.equal(defaultName.startsWith('Antigravity Studio'), true);
+  assert.ok(defaultName.length <= 128);
+
+  const mockIfaces = () => ({
+    lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    utun0: [{ address: '0.0.0.0', family: 'IPv4', internal: false }],
+    en6: [{ address: 'fe80::1%en6', family: 'IPv6', internal: false }],
+    en0: [{ address: '192.168.10.25', family: 'IPv4', internal: false }],
+    en1: [{ address: '10.0.0.8', family: 'IPv4', internal: false }],
+  });
+  assert.deepEqual(
+    controlHostMod.collectLanCandidateUrls(8443, { listInterfacesFn: mockIfaces }),
+    ['https://192.168.10.25:8443', 'https://10.0.0.8:8443']
+  );
+  assert.deepEqual(controlHostMod.collectLanCandidateUrls(0, { listInterfacesFn: mockIfaces }), []);
+  assert.deepEqual(controlHostMod.collectLanCandidateUrls(70000, { listInterfacesFn: mockIfaces }), []);
+
+  // 2. syncWithConfig hot-start -> displayName in-place -> port hot-restart -> hot-stop
+  const dir = makeTmpDir(t, 'gtd-hot-sync-');
+  const cfgPath = writeControlConfig(dir, {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 0,
+    displayName: '',
+  });
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db.close());
+
+  const host = controlHostMod.createControlHost({
+    getDbFn: () => db,
+    getDataDirFn: () => dir,
+    configPath: cfgPath,
+    hostAdapter: { name: 'Antigravity' },
+    mode: 'host-managed',
+    createDiscoveryFn: null,
+  });
+  t.after(async () => {
+    await host.stop();
+  });
+
+  const s0 = await host.syncWithConfig();
+  assert.equal(s0.started, false);
+  assert.equal(db.getKv('control_runtime', null), null);
+
+  // Hot-start
+  writeControlConfig(dir, { enabled: true, host: '127.0.0.1', port: 0, displayName: '' });
+  const s1 = await host.syncWithConfig();
+  assert.equal(s1.started, true);
+  const rt1 = db.getKv('control_runtime', null);
+  assert.equal(rt1.listening, true);
+  assert.ok(rt1.nodeId?.startsWith('node:'));
+  assert.equal(rt1.displayName, controlHostMod.resolveDefaultControlDisplayName({ name: 'Antigravity' }));
+  assert.equal(rt1.lastError, '');
+
+  // displayName-only change updates in-place without restarting HTTPS server
+  writeControlConfig(dir, { enabled: true, host: '127.0.0.1', port: 0, displayName: 'Renamed Hub' });
+  const s2 = await host.syncWithConfig();
+  assert.equal(s2.started, true);
+  const rt2 = db.getKv('control_runtime', null);
+  assert.equal(rt2.instanceBootId, rt1.instanceBootId);
+  assert.equal(rt2.url, rt1.url);
+  assert.equal(rt2.displayName, 'Renamed Hub');
+
+  // host/port change restarts HTTPS server cleanly (even between two fixed ports)
+  const probeSrv1 = await import('node:net').then((m) =>
+    new Promise((resolve) => {
+      const srv = m.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => resolve(port));
+      });
+    })
+  );
+  const probeSrv2 = await import('node:net').then((m) =>
+    new Promise((resolve) => {
+      const srv = m.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const { port } = srv.address();
+        srv.close(() => resolve(port));
+      });
+    })
+  );
+  writeControlConfig(dir, { enabled: true, host: '127.0.0.1', port: probeSrv1, displayName: 'Renamed Hub' });
+  const s3 = await host.syncWithConfig();
+  assert.equal(s3.started, true);
+  assert.equal(s3.runtime.port, probeSrv1);
+  assert.notEqual(s3.runtime.instanceBootId, rt2.instanceBootId);
+
+  writeControlConfig(dir, { enabled: true, host: '127.0.0.1', port: probeSrv2, displayName: 'Renamed Hub' });
+  const s4 = await host.syncWithConfig();
+  assert.equal(s4.started, true);
+  assert.equal(s4.runtime.port, probeSrv2);
+  assert.notEqual(s4.runtime.instanceBootId, s3.runtime.instanceBootId);
+
+  // Cross-process revoke -> re-pair -> second revoke triggers closePeer immediately on SSE stream
+  const clientDir = makeTmpDir(t, 'gtd-sse-rev-cli-');
+  const client = identityMod.loadOrCreateNodeIdentity(clientDir);
+  const center = identityMod.loadOrCreateNodeIdentity(dir);
+  const db2 = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db2.close());
+
+  const pairAndOpenSse = async () => {
+    const cs = db2.getClusterState();
+    const voucher = pairingMod.createPairingVoucher(db2.conn, {
+      clusterId: cs.clusterId,
+      centerNodeId: center.nodeId,
+      pubKeyFp: center.pubKeyFp,
+    });
+    const tsMs = Date.now();
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const sig = pairingMod.signPairingProof({
+      voucherId: voucher.voucherId,
+      centerNodeId: center.nodeId,
+      nodeId: client.nodeId,
+      pubKeyFp: client.pubKeyFp,
+      tsMs,
+      nonce,
+      privKeyPem: client.privKeyPem,
+    });
+    const pairRes = await tlsPinMod.pinnedHttpsRequest({
+      url: s4.runtime.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      method: 'POST',
+      path: '/v1/pair/accept',
+      body: {
+        voucherId: voucher.voucherId,
+        pairingToken: voucher.pairingToken,
+        nodeId: client.nodeId,
+        pubKeyPem: client.pubKeyPem,
+        displayName: 'SSE Client',
+        tsMs,
+        nonce,
+        signature: sig,
+      },
+    });
+    assert.equal(pairRes.status, 200);
+    const ssePath = `/v1/events?bootId=${encodeURIComponent(s4.runtime.instanceBootId)}&mode=sse&sinceSeq=${s4.server.events.getLatestSeq()}`;
+    const streamPromise = tlsPinMod.pinnedHttpsStreamRequest({
+      url: s4.runtime.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      method: 'GET',
+      path: ssePath,
+      envelope: signGetRequest(envelopeMod, { reqPath: ssePath, sender: client, center }),
+    });
+    // Publish an event so Node flushes SSE 200 headers immediately without waiting for the 20s keepalive
+    const flushTimer = setTimeout(() => s4.server.events.publish({ type: 'probe' }), 50);
+    const streamRes = await streamPromise.finally(() => clearTimeout(flushTimer));
+    assert.equal(streamRes.status, 200);
+    const closedPromise = new Promise((resolve) => {
+      streamRes.stream.once('close', resolve);
+      streamRes.stream.once('end', resolve);
+    });
+    streamRes.stream.resume();
+    return { streamRes, closedPromise };
+  };
+
+  const sse1 = await pairAndOpenSse();
+  t.after(() => sse1.streamRes.destroy());
+  db2.revokePeerAndRotateSalt(client.nodeId);
+  await host.syncWithConfig();
+  await Promise.race([
+    sse1.closedPromise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('SSE stream 1 did not close on first revoke')), 2000)),
+  ]);
+
+  const sse2 = await pairAndOpenSse();
+  t.after(() => sse2.streamRes.destroy());
+  // Sync once while re-paired so revokedPeerTimes cleans up NULL entry
+  await host.syncWithConfig();
+  db2.revokePeerAndRotateSalt(client.nodeId);
+  await host.syncWithConfig();
+  await Promise.race([
+    sse2.closedPromise,
+    new Promise((_, rej) => setTimeout(() => rej(new Error('SSE stream 2 did not close on second revoke')), 2000)),
+  ]);
+
+  // Hot-stop when host-managed config sets enabled=false
+  writeControlConfig(dir, { enabled: false, host: '127.0.0.1', port: 0, displayName: '' });
+  const s5 = await host.syncWithConfig();
+  assert.equal(s5.started, false);
+  assert.equal(db.getKv('control_runtime', null), null);
+
+  // 3. standalone-control (forceEnable: true) ignores config enabled=false
+  const standaloneDir = makeTmpDir(t, 'gtd-force-enable-');
+  const standaloneCfg = writeControlConfig(standaloneDir, {
+    enabled: false,
+    host: '127.0.0.1',
+    port: 0,
+    displayName: 'Standalone',
+  });
+  const standaloneDb = new DispatchDb(path.join(standaloneDir, 'dispatch.db'));
+  t.after(() => standaloneDb.close());
+  const standaloneHost = controlHostMod.createControlHost({
+    getDbFn: () => standaloneDb,
+    getDataDirFn: () => standaloneDir,
+    configPath: standaloneCfg,
+    mode: 'standalone-control',
+    forceEnable: true,
+    createDiscoveryFn: null,
+  });
+  t.after(async () => {
+    await standaloneHost.stop();
+  });
+  const stStart = await standaloneHost.start();
+  assert.equal(stStart.started, true);
+  const stSync = await standaloneHost.syncWithConfig();
+  assert.equal(stSync.started, true);
+  assert.equal(stSync.runtime.instanceBootId, stStart.runtime.instanceBootId);
+});
+
+test('control-host & daemon: EADDRINUSE fail-closed without fallback/thrash, stop() terminal latch, and daemon start surfaces lastError', async (t) => {
+  const netMod = await import('node:net');
+  const controlHostMod = await import(CONTROL_HOST_URL);
+
+  // Occupy a fixed port on 127.0.0.1
+  const blocker = netMod.createServer();
+  await new Promise((resolve) => blocker.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => blocker.close(resolve)));
+  const occupiedPort = blocker.address().port;
+
+  const dir = makeTmpDir(t, 'gtd-eaddrinuse-');
+  const cfgPath = writeControlConfig(dir, {
+    enabled: true,
+    host: '127.0.0.1',
+    port: occupiedPort,
+    displayName: 'Conflicted Hub',
+  });
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db.close());
+
+  const host = controlHostMod.createControlHost({
+    getDbFn: () => db,
+    getDataDirFn: () => dir,
+    configPath: cfgPath,
+    mode: 'host-managed',
+    createDiscoveryFn: null,
+  });
+  t.after(async () => {
+    await host.stop();
+  });
+
+  await assert.rejects(() => host.start(), /EADDRINUSE/);
+  const errRuntime = db.getKv('control_runtime', null);
+  assert.equal(errRuntime.listening, false);
+  assert.equal(errRuntime.url, '');
+  assert.equal(errRuntime.port, occupiedPort);
+  assert.match(errRuntime.lastError, /EADDRINUSE/);
+
+  // Subsequent ticks with same failing tuple do not thrash or rewrite updatedAt
+  const retrySame = await host.syncWithConfig();
+  assert.equal(retrySame.skippedRetry, true);
+  assert.equal(db.getKv('control_runtime', null).updatedAt, errRuntime.updatedAt);
+
+  // stop() terminal latch prevents concurrent/subsequent syncWithConfig from rebinding or writing control_runtime
+  const latchDir = makeTmpDir(t, 'gtd-stop-latch-');
+  const latchCfg = writeControlConfig(latchDir, { enabled: true, host: '127.0.0.1', port: 0, displayName: 'Latch' });
+  const latchDb = new DispatchDb(path.join(latchDir, 'dispatch.db'));
+  t.after(() => latchDb.close());
+  const latchHost = controlHostMod.createControlHost({
+    getDbFn: () => latchDb,
+    getDataDirFn: () => latchDir,
+    configPath: latchCfg,
+    mode: 'host-managed',
+    createDiscoveryFn: null,
+  });
+  await latchHost.start();
+  const stopPromise = latchHost.stop();
+  const syncDuringStop = latchHost.syncWithConfig();
+  await Promise.all([stopPromise, syncDuringStop]);
+  const syncAfterStop = await latchHost.syncWithConfig();
+  assert.equal(syncAfterStop.stopped, true);
+  assert.equal(latchHost.getStatus(), null);
+  assert.equal(latchDb.getKv('control_runtime', null), null);
+
+  // CLI control daemon start surfaces control_runtime.lastError immediately on EADDRINUSE
+  const cliErrDir = makeTmpDir(t, 'gtd-cli-eaddr-');
+  writeControlConfig(cliErrDir, { enabled: false, host: '127.0.0.1', port: 0, displayName: '' });
+  const failStart = runCliSubprocess(
+    ['control', 'daemon', 'start', '--data-dir', cliErrDir, '--host', '127.0.0.1', '--port', String(occupiedPort)],
+    { dataDir: cliErrDir }
+  );
+  assert.notEqual(failStart.status, 0);
+  assert.match(`${failStart.stderr}\n${failStart.stdout}`, /EADDRINUSE/);
+});
+
+test('cli: pair create outputs pairingCode & candidateUrls; pair accept --code round-trips and enforces strict mutual exclusion and NO_LAN_CANDIDATE_URL', async (t) => {
+  const { runControlCliCommand } = await import(pathToFileURL(path.join(WORKTREE_ROOT, 'src/cli/control.mjs')).href);
+  const [identityMod, pairingMod] = await Promise.all([
+    import(CLUSTER_IDENTITY_URL),
+    import(CLUSTER_PAIRING_URL),
+  ]);
+
+  const { dir: serverDir, trackPid } = makeDaemonServerDir(t, 'gtd-code-cli-srv-');
+  const clientDir = makeTmpDir(t, 'gtd-code-cli-cli-');
+
+  const startRes = runCliSubprocess(['control', 'daemon', 'start', '--data-dir', serverDir], { dataDir: serverDir });
+  assert.equal(startRes.status, 0, startRes.stderr);
+  trackPid(startRes.json?.pid);
+
+  const created = runCliSubprocess(['control', 'pair', 'create', '--data-dir', serverDir], { dataDir: serverDir });
+  assert.equal(created.status, 0, created.stderr);
+  assert.match(created.json.pairingCode, /^gtd-pair:\/\/v1\/[A-Za-z0-9_-]+$/);
+  const decoded = pairingMod.decodePairingCode(created.json.pairingCode);
+  assert.equal(decoded.url, created.json.url);
+  assert.equal(decoded.voucherId, created.json.voucherId);
+  assert.equal(decoded.pairingToken, created.json.pairingToken);
+  assert.equal(decoded.pubKeyFp, created.json.pubKeyFp);
+
+  // Mutual exclusion with every explicit flag and alias
+  for (const extraArgs of [
+    ['--url', created.json.url],
+    ['--voucher-id', created.json.voucherId],
+    ['--voucher', created.json.voucherId],
+    ['--token', created.json.pairingToken],
+    ['--pairing-token', created.json.pairingToken],
+    ['--pub-key-fp', created.json.pubKeyFp],
+    ['--fingerprint', created.json.pubKeyFp],
+  ]) {
+    const conflictRes = runCliSubprocess(
+      ['control', 'pair', 'accept', '--data-dir', clientDir, '--code', created.json.pairingCode, ...extraArgs],
+      { dataDir: clientDir }
+    );
+    assert.notEqual(conflictRes.status, 0, `expected mutual exclusion failure for ${extraArgs.join(' ')}`);
+  }
+
+  // Successful pairing via --code + --display-name
+  const acceptCodeRes = runCliSubprocess(
+    [
+      'control',
+      'pair',
+      'accept',
+      '--data-dir',
+      clientDir,
+      '--code',
+      created.json.pairingCode,
+      '--display-name',
+      'Worker Thin Node',
+    ],
+    { dataDir: clientDir }
+  );
+  assert.equal(acceptCodeRes.status, 0, acceptCodeRes.stderr);
+  assert.equal(acceptCodeRes.json.peer.displayName, 'Worker Thin Node');
+  assert.equal(acceptCodeRes.json.nodeId, identityMod.loadOrCreateNodeIdentity(clientDir).nodeId);
+
+  // Wildcard runtime resolves candidateUrls and fails closed with NO_LAN_CANDIDATE_URL when none exist
+  const wildcardDir = makeTmpDir(t, 'gtd-wildcard-pair-');
+  const wildcardDb = new DispatchDb(path.join(wildcardDir, 'dispatch.db'));
+  t.after(() => wildcardDb.close());
+  wildcardDb.setKv('control_runtime', {
+    listening: true,
+    url: 'https://0.0.0.0:9443',
+    host: '0.0.0.0',
+    port: 9443,
+    displayName: 'Wildcard Hub',
+  });
+  wildcardDb.close();
+
+  const lanCreate = await runControlCliCommand('control pair create', {
+    flags: { 'data-dir': wildcardDir },
+    _listInterfacesFn: () => ({
+      lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+      en0: [{ address: '192.168.50.12', family: 'IPv4', internal: false }],
+    }),
+  });
+  assert.equal(lanCreate.data.url, 'https://192.168.50.12:9443');
+  assert.deepEqual(lanCreate.data.candidateUrls, ['https://192.168.50.12:9443']);
+  assert.equal(pairingMod.decodePairingCode(lanCreate.data.pairingCode).url, 'https://192.168.50.12:9443');
+
+  await assert.rejects(
+    () =>
+      runControlCliCommand('control pair create', {
+        flags: { 'data-dir': wildcardDir },
+        _listInterfacesFn: () => ({
+          lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+        }),
+      }),
+    (err) => err?.code === 'NO_LAN_CANDIDATE_URL'
+  );
+});
+
+test('sidecar runner: configWatchTimer tick and runGithubTick call controlHost.syncWithConfig() even without mtime change', async (t) => {
+  const { createSidecarRunner } = await import(pathToFileURL(path.join(WORKTREE_ROOT, 'src/sidecar/daemon.mjs')).href);
+  const dir = makeTmpDir(t, 'gtd-runner-sync-');
+  const cfgPath = writeControlConfig(dir, { enabled: false, host: '127.0.0.1', port: 0, displayName: '' });
+  const db = new DispatchDb(path.join(dir, 'dispatch.db'));
+  t.after(() => db.close());
+
+  let syncCalls = 0;
+  const runner = createSidecarRunner({
+    loadConfigFn: () => loadConfig(cfgPath),
+    getDbFn: () => db,
+    closeDbFn: () => {},
+    runTickFn: async () => {},
+    configPath: cfgPath,
+    configWatchIntervalMs: 50,
+    sleepWatchIntervalMs: 0,
+    controlHost: {
+      async syncWithConfig() {
+        syncCalls += 1;
+      },
+    },
+  });
+  t.after(() => runner.stop({ closeDb: false, writeStoppedHeartbeat: false }));
+
+  runner.start();
+  await new Promise((resolve) => setTimeout(resolve, 220));
+  assert.ok(syncCalls >= 2, `expected configWatchTimer + runGithubTick to call syncWithConfig >= 2 times, got ${syncCalls}`);
 });
