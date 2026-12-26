@@ -3,6 +3,89 @@ import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
 
+export function abortStreamResources(ctrl, handle) {
+  let fallbackReason = '';
+  if (ctrl) {
+    try { ctrl.abort(new Error('Stream closed')); }
+    catch (err) { if (err?.name !== 'AbortError') fallbackReason = String(err?.message || err); }
+  }
+  if (handle) {
+    try { handle.destroy(); }
+    catch (err) { if (err?.code !== 'ERR_STREAM_DESTROYED' && !fallbackReason) fallbackReason = String(err?.message || err); }
+  }
+  return fallbackReason;
+}
+
+export async function fetchAndValidateHealth({
+  targetUrl,
+  cleanExpectedFp,
+  timeoutMs,
+  cleanCenterNodeId,
+  currentControlEpoch,
+  activeEpoch,
+  target,
+}) {
+  const healthRes = await pinnedHttpsRequest({
+    url: targetUrl,
+    expectedPubKeyFp: cleanExpectedFp,
+    method: 'GET',
+    path: '/v1/health',
+    timeoutMs,
+  });
+  return validateHealthPayload(healthRes, { cleanCenterNodeId, currentControlEpoch, activeEpoch, target });
+}
+
+export const toPositiveNumber = (val, fallback, allowZero = false) => {
+  const n = Number(val);
+  return Number.isFinite(n) && (allowZero ? n >= 0 : n > 0) ? n : fallback;
+};
+
+export async function executeCliDispatchOnce({
+  adapter,
+  scopeKey,
+  conversationId,
+  paneId,
+  env = process.env,
+  execFn = null,
+  claimFn,
+  ackFn,
+}) {
+  if (!adapter || adapter.capabilities.dispatchTransport !== 'cli-session') return null;
+  const claimed = await claimFn({
+    scopeKey,
+    hostId: adapter.id,
+    conversationId,
+    paneId,
+    routeModes: ['pool', 'per-role', 'ephemeral'],
+  });
+  const dispatch = claimed?.dispatch || claimed?.dispatches?.[0] || null;
+  if (!dispatch) return null;
+  const ack = (status, detail) =>
+    ackFn({
+      eventKey: dispatch.eventKey,
+      deliveryId: dispatch.deliveryId,
+      conversationId,
+      hostId: adapter.id,
+      status,
+      success: status !== 'failed',
+      detail,
+    });
+  let res;
+  try {
+    const invokeArgs = { prompt: dispatch.prompt, model: dispatch.modelRequested, eventKey: dispatch.eventKey, env, execFn };
+    res = dispatch.routeMode === 'ephemeral'
+      ? await adapter.createSession(invokeArgs)
+      : await adapter.sendMessage({ conversationId, ...invokeArgs });
+  } catch (err) {
+    await ack('failed', String(err?.message || err)).catch((ackErr) => {
+      if (err && typeof err === 'object') err.ackError = ackErr?.message || String(ackErr);
+    });
+    throw err;
+  }
+  const nextStatus = ['queued', 'started', 'unconfirmed', 'failed'].includes(res?.status) ? res.status : 'sent';
+  return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
+}
+
 export function sendSignedClientRequest({
   targetUrl,
   method,
@@ -343,6 +426,23 @@ export function createEmptyChannelInboxSummary() {
   };
 }
 
+export function createInitialClientState(cleanCenterNodeId = '') {
+  return {
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    lastSyncedAt: 0,
+    offlineReason: 'NOT_STARTED',
+    centerNodeId: cleanCenterNodeId,
+    controlEpoch: 0,
+    saltEpoch: 0,
+    instanceBootId: '',
+    hostRuntimes: [],
+    scope: null,
+    networkDiagnostics: [],
+  };
+}
+
 export function createInitialDirectoryState() {
   return {
     directoryHash: '',
@@ -503,12 +603,13 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
   if (nextHash && prevHash && nextHash === prevHash) {
     next._bareLoaded = true;
   } else {
-    // Directory hash changed or missing: keep previous multi-repo directoryHash & collections and mark bare refresh needed.
+    // Directory hash changed or missing: keep previous multi-repo directoryHash, collections, and _bareLoaded = true
+    // so repeated bare refresh failures never fall back to single-repo truncation; bareDirectoryHash drives refresh.
     next.directoryHash = prevHash || nextHash;
     next.dispatchEnabled = Boolean(prevDirectory.dispatchEnabled);
     next.pollIntervalSec = Number(prevDirectory.pollIntervalSec ?? base.pollIntervalSec);
     next.channelPollIntervalSec = Number(prevDirectory.channelPollIntervalSec ?? base.channelPollIntervalSec);
-    next._bareLoaded = false;
+    next._bareLoaded = true;
   }
   return next;
 }

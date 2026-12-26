@@ -2492,3 +2492,299 @@ test('regression(#265): thin-client-runtime resolveThinClientState blocks pre-in
   assert.deepEqual(sOffline.tasks, []);
   assert.deepEqual(sOffline.occupancies, []);
 });
+
+test('regression(#265-r2): double bare failure preserves multi-repo directory, bare invalidation/seq guard blocks late rollback, and stale INVALID_SCOPE_KEY never evicts newer cache', async (t) => {
+  const mods = await loadClusterModules();
+  const runtimeMod = await import(urlFor('src/server/thin-client-runtime.mjs'));
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-265r2-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-265r2-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+  const SCOPE_G = 'github.com|default|acme/gamma';
+
+  let currentDirHash = 'hash-v1';
+  let currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+  ];
+  let failBareCount = 0;
+  let holdNextBareResolve = null;
+  let holdNextBareFlag = false;
+  let authState = { ok: false, login: '', error: 'expired' };
+  let avatars = { 'ch-a': '' };
+  let scopeGaps = { 'ch-a': { missing: ['reactions:read'] } };
+
+  let nextScopeAResponse = null;
+  let holdNextScopeAResolve = null;
+  let scopeATasks = [{ scope_key: SCOPE_A, number: 1, title: 'INITIAL_A' }];
+  let pendingEvents = [];
+  let seqCounter = 0;
+
+  const buildPayload = (sk) => ({
+    ok: true,
+    proto: 1,
+    centerNodeId: center.nodeId,
+    controlEpoch: 2,
+    saltEpoch: 1,
+    instanceBootId: 'boot-r2',
+    hostRuntimes: [{ nodeId: client.nodeId, hostId: 'custom.r2' }],
+    directoryHash: currentDirHash,
+    configuredScopeKeys: sk
+      ? currentRepos.filter((r) => r.scopeKey === sk).map((r) => r.scopeKey)
+      : currentRepos.map((r) => r.scopeKey),
+    repos: sk ? currentRepos.filter((r) => r.scopeKey === sk) : currentRepos,
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    channelAccounts: sk ? [] : [{ id: 'ch-a', provider: 'slack', label: 'AlphaSlack' }],
+    channelAccountAvatars: !sk && avatars['ch-a'] ? { 'ch-a': avatars['ch-a'] } : {},
+    channelScopeGaps: !sk && scopeGaps['ch-a'] ? { 'ch-a': scopeGaps['ch-a'] } : {},
+    githubAccounts: [],
+    auth: authState,
+    githubAccountsAuth: { default: authState },
+    scope: sk ? { scopeKey: sk, subscriptions: [], tasks: sk === SCOPE_A ? scopeATasks : [], occupancies: [] } : null,
+  });
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: 2 }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.r2' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      if (url.searchParams.get('mode') === 'sse') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
+        res.write(': ok\n\n');
+        return;
+      }
+      const evts = pendingEvents.splice(0, pendingEvents.length);
+      if (evts.length === 0) {
+        const timer = setTimeout(() => {
+          if (res.writableEnded) return;
+          const late = pendingEvents.splice(0, pendingEvents.length);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: seqCounter, events: late }));
+        }, 25);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: seqCounter, events: evts }));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      if (!sk && failBareCount > 0) {
+        failBareCount -= 1;
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'TEMP_BARE_FAIL', error: 'temporary failure' }));
+        return;
+      }
+      if (!sk && holdNextBareFlag) {
+        holdNextBareFlag = false;
+        const snapshot = buildPayload('');
+        holdNextBareResolve = () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(snapshot));
+        };
+        return;
+      }
+      if (sk === SCOPE_A && nextScopeAResponse === 'hold-invalid') {
+        nextScopeAResponse = null;
+        holdNextScopeAResolve = () => {
+          if (res.writableEnded) return;
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, code: 'INVALID_SCOPE_KEY', error: 'stale deleted scope' }));
+        };
+        return;
+      }
+      if (sk === SCOPE_A && nextScopeAResponse === '503') {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'TEMP_503', error: 'temporarily unavailable' }));
+        return;
+      }
+      if (sk === SCOPE_A && nextScopeAResponse === 'invalid') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'INVALID_SCOPE_KEY', error: 'deleted scope' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(buildPayload(sk)));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  // --- 1. Defect 1 (TEST_A_DOUBLE_BARE_FAIL): consecutive bare refresh failures must NOT truncate directory to 1 repo ---
+  const cc1 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.r2'),
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 40,
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => cc1.stop());
+  await cc1.start();
+  assert.equal(cc1.getState().directory.repos.length, 2);
+
+  currentDirHash = 'hash-v2';
+  currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+    { id: 'rg', scopeKey: SCOPE_G, repo: 'acme/gamma', enabled: true },
+  ];
+  failBareCount = 2;
+  await assert.rejects(() => cc1.fetchScopeState(SCOPE_A), (err) => err?.code === 'TEMP_BARE_FAIL');
+  assert.equal(cc1.getState().directory.repos.length, 2, '1st bare failure must preserve 2 repos');
+  assert.equal(cc1.getState().directoryHash, 'hash-v1');
+
+  await assert.rejects(() => cc1.fetchScopeState(SCOPE_A), (err) => err?.code === 'TEMP_BARE_FAIL');
+  assert.equal(cc1.getState().directory.repos.length, 2, '2nd consecutive bare failure must STILL preserve 2 repos (never truncate to 1)');
+  assert.deepEqual(cc1.getState().configuredScopeKeys.sort(), [SCOPE_A, SCOPE_B].sort());
+  assert.equal(cc1.getState().directoryHash, 'hash-v1');
+
+  const recoveredDir = await cc1.fetchScopeState(SCOPE_A);
+  assert.equal(recoveredDir.directory.repos.length, 3);
+  assert.equal(recoveredDir.directoryHash, 'hash-v2');
+  assert.deepEqual(recoveredDir.configuredScopeKeys.sort(), [SCOPE_A, SCOPE_B, SCOPE_G].sort());
+
+  // --- 2. Defect 2 (TEST_B_TRACE): delayed pre-invalidation bare GET /v1/state must NOT roll back post-resync auth/avatars ---
+  currentDirHash = 'hash-v3';
+  holdNextBareFlag = true;
+  const pHeldBare = cc1.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof holdNextBareResolve === 'function');
+
+  // While old bare (auth='expired') is held, auth recovers and resync triggers fresh bare fetch.
+  authState = { ok: true, login: 'recovered-after-inv', error: '' };
+  avatars = { 'ch-a': 'data:image/png;base64,RECOVERED' };
+  scopeGaps = {};
+  seqCounter += 1;
+  pendingEvents.push({ type: 'resync', data: { seq: seqCounter, controlEpoch: 2 } });
+  await waitForCondition(() => cc1.getState().auth?.login === 'recovered-after-inv', 3000, 20);
+  assert.equal(cc1.getState().channelAccountAvatars['ch-a'], 'data:image/png;base64,RECOVERED');
+  assert.deepEqual(cc1.getState().channelScopeGaps, {});
+
+  // Now release the held pre-invalidation bare response (carrying auth='expired').
+  const releaseHeldBare = holdNextBareResolve;
+  holdNextBareResolve = null;
+  releaseHeldBare();
+  await pHeldBare;
+
+  assert.equal(cc1.getState().auth?.ok, true, 'late pre-invalidation bare response must NOT roll back auth');
+  assert.equal(cc1.getState().auth?.login, 'recovered-after-inv');
+  assert.equal(cc1.getState().channelAccountAvatars['ch-a'], 'data:image/png;base64,RECOVERED');
+  assert.deepEqual(cc1.getState().channelScopeGaps, {});
+
+  // --- 3. Defect 3 (TEST_D_STALE_INVALID_EVICTS_NEWER): stale seq=1 INVALID_SCOPE_KEY must NOT evict newer seq=2 cache ---
+  // 3a. control-client fetchScopeState + setScopeKey
+  nextScopeAResponse = 'hold-invalid';
+  const pStaleInvalid = cc1.fetchScopeState(SCOPE_A, { updateActiveState: true });
+  await waitForCondition(() => typeof holdNextScopeAResolve === 'function');
+
+  scopeATasks = [{ scope_key: SCOPE_A, number: 7, title: 'NEW_RECREATED_A' }];
+  const r2Client = await cc1.setScopeKey(SCOPE_A);
+  assert.equal(r2Client.tasks?.[0]?.title, 'NEW_RECREATED_A');
+
+  const releaseStaleInvalid = holdNextScopeAResolve;
+  holdNextScopeAResolve = null;
+  releaseStaleInvalid();
+  await assert.rejects(() => pStaleInvalid, (err) => err?.code === 'INVALID_SCOPE_KEY');
+
+  // Active state and offline switch-back must retain NEW_RECREATED_A.
+  assert.equal(cc1.getState().tasks?.[0]?.title, 'NEW_RECREATED_A');
+  cc1.stop();
+  await cc1.setScopeKey(SCOPE_B);
+  const offlineBack = await cc1.setScopeKey(SCOPE_A);
+  assert.equal(offlineBack.tasks?.[0]?.title, 'NEW_RECREATED_A');
+
+  // 3b. thin-client-runtime resolveThinClientState
+  const thinDir = makeTmpDir(t, 'gtd-265r2-thin-');
+  const idDir = path.join(thinDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = thinDir;
+  t.after(async () => {
+    await runtimeMod.detachActiveThinClient();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const rtCfg = {
+    version: 3,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+  };
+  await runtimeMod.resolveThinClientState(rtCfg, { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.r2') });
+
+  nextScopeAResponse = 'hold-invalid';
+  const pRtStaleInvalid = runtimeMod.resolveThinClientState(rtCfg, {
+    scopeKey: SCOPE_A,
+    hostAdapter: makeCustomHostAdapter('custom.r2'),
+  });
+  await waitForCondition(() => typeof holdNextScopeAResolve === 'function');
+
+  scopeATasks = [{ scope_key: SCOPE_A, number: 7, title: 'NEW_RECREATED_A' }];
+  const rtR2 = await runtimeMod.resolveThinClientState(rtCfg, {
+    scopeKey: SCOPE_A,
+    hostAdapter: makeCustomHostAdapter('custom.r2'),
+  });
+  assert.equal(rtR2.tasks?.[0]?.title, 'NEW_RECREATED_A');
+
+  const releaseRtInvalid = holdNextScopeAResolve;
+  holdNextScopeAResolve = null;
+  releaseRtInvalid();
+  const rtR1 = await pRtStaleInvalid;
+  assert.equal(rtR1.tasks?.[0]?.title, 'NEW_RECREATED_A', 'stale INVALID_SCOPE_KEY must not wipe newer runtime snapshot');
+
+  // Offline fallback via resolveThinClientState (transient 503 on scope) must still return NEW_RECREATED_A.
+  nextScopeAResponse = '503';
+  const rtOfflineKept = await runtimeMod.resolveThinClientState(
+    rtCfg,
+    { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.r2') }
+  );
+  assert.equal(rtOfflineKept.connectionState, 'control_offline');
+  assert.equal(rtOfflineKept.tasks?.[0]?.title, 'NEW_RECREATED_A');
+
+  // Negative/boundary check: a fresh (seq=3 >= seq=2) INVALID_SCOPE_KEY MUST still evict.
+  nextScopeAResponse = 'invalid';
+  const rtFreshInvalid = await runtimeMod.resolveThinClientState(rtCfg, {
+    scopeKey: SCOPE_A,
+    hostAdapter: makeCustomHostAdapter('custom.r2'),
+  });
+  assert.deepEqual(rtFreshInvalid.tasks, []);
+  nextScopeAResponse = '503';
+  const rtOfflineEvicted = await runtimeMod.resolveThinClientState(
+    rtCfg,
+    { scopeKey: SCOPE_A, hostAdapter: makeCustomHostAdapter('custom.r2') }
+  );
+  assert.equal(rtOfflineEvicted.connectionState, 'control_offline');
+  assert.deepEqual(rtOfflineEvicted.tasks, []);
+});

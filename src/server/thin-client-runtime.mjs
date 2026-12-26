@@ -363,9 +363,32 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
         return await waitForLatestThinClientState();
       }
       const latestBase = clientAtCall.getState();
+      const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
       if (err?.code === 'INVALID_SCOPE_KEY') {
+        const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+        if (mySeq < prevCompleted) {
+          const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+          if (cachedSnap) return cachedSnap;
+          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+            return latestBase;
+          }
+          return buildEmptyScopedState(latestBase, targetScopeKey);
+        }
+        if (currentInvToken !== startInvToken) {
+          const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+          if (cachedSnap) return cachedSnap;
+          if (attempt === 0 && latestBase?.connectionState === 'online') {
+            continue;
+          }
+          return buildEmptyScopedState(latestBase, targetScopeKey);
+        }
+        scopeCompletedSeq.set(targetScopeKey, mySeq);
         invalidateScopeSnapshotCache(targetScopeKey);
         return buildEmptyScopedState(latestBase, targetScopeKey);
+      }
+      if (mySeq < prevCompleted) {
+        const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+        if (cachedSnap && latestBase?.connectionState === 'online') return cachedSnap;
       }
       return buildOfflineCachedScopeState(latestBase, targetScopeKey, err?.code || 'CONTROL_UNREACHABLE');
     }
