@@ -38,7 +38,7 @@ export function watchManagedSidecar(host, start) {
     try {
       const dir = getDataDir();
       const alive = () => isProcessAlive(readSidecarLockMetadata(path.join(dir, 'sidecar.lock'))?.pid);
-      if (alive() || isSidecarPaused(dir) || !loadConfig().dispatchEnabled) return;
+      if (alive() || isSidecarPaused(dir) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
       const db = getSharedDb();
       const owner = `${process.pid}:${randomUUID()}`;
       let acquired = db.tryAcquireLock(lockKey, owner, SIDECAR_BOOT_MS + CHECK_MS);
@@ -50,7 +50,7 @@ export function watchManagedSidecar(host, start) {
       try {
         const now = Date.now();
         const prev = db.getKv(attemptKey);
-        if (closed || alive() || isSidecarPaused(dir) || !loadConfig().dispatchEnabled) return;
+        if (closed || alive() || isSidecarPaused(dir) || !((c) => c?.dispatchEnabled || c?.controlServer?.enabled)(loadConfig())) return;
         if (prev && now >= prev.at && now < prev.retryAt) return;
         // A quick crash after a valid first heartbeat still counts toward backoff.
         const failures = prev && now >= prev.at && now - prev.at < 60_000 ? prev.failures + 1 : 0;
@@ -71,7 +71,7 @@ export function watchManagedSidecar(host, start) {
   }
 
   function health(db, cfg, current) {
-    if (!enabled || !cfg.dispatchEnabled || current.running) return current;
+    if (!enabled || !(cfg.dispatchEnabled || cfg.controlServer?.enabled) || current.running) return current;
     if (isSidecarPaused(getDataDir())) return { ...current, status: 'paused' };
     const attempt = db.getKv(attemptKey);
     const now = Date.now();

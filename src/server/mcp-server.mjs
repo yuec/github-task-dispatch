@@ -24,6 +24,7 @@ import {
 import { getDataDir } from '../shared/paths.mjs';
 import { registerBusinessFlowActions } from './actions/business-flows.mjs';
 import { registerChannelActions } from './actions/channel.mjs';
+import { registerControlActions } from './actions/control.mjs';
 import { registerGithubAccountActions } from './actions/github-accounts.mjs';
 import { cancelAllActiveHandshakeWaits } from './actions/handshake-wait.mjs';
 import { registerPaneActions } from './actions/pane.mjs';
@@ -598,6 +599,7 @@ registerSidecarActions(registerUiAction, actionContext);
 registerChannelActions(registerUiAction, actionContext);
 registerGithubAccountActions(registerUiAction, actionContext);
 registerBusinessFlowActions(registerUiAction, actionContext);
+registerControlActions(registerUiAction, actionContext);
 
 server.registerTool(
   'ui_get_state',
