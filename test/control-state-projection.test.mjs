@@ -308,6 +308,11 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     targetNodeId: other.nodeId, targetHostId: 'antigravity', nowMs,
   });
   db.acquireOccupancy({
+    memberId: '', subscriptionId: 'sub:alpha:worker', scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha',
+    repo: 'acme/alpha', number: 10, slot: 'default', unit: 'Worker-B', conversationId: 'conv-remote-w2',
+    targetNodeId: '', targetHostId: '', nowMs,
+  });
+  db.acquireOccupancy({
     memberId: 'beta-ctrl', subscriptionId: 'sub:beta:control', scopeKey: betaScope, gitHost: 'github.com', accountId: 'gh-beta',
     repo: 'acme/beta', number: 99, slot: 'default', unit: 'Control', conversationId: 'conv-beta-ctrl',
     targetNodeId: other.nodeId, targetHostId: 'antigravity', nowMs,
@@ -341,7 +346,30 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   db.updateDispatchStatus('evt-alpha-handoff', 'sent', {
     targetConversationId: 'conv-client-w1',
     detail: 'handoff from conv-remote-w2 to conv-client-w1',
+    fallbackAttempts: [
+      { model: 'pro', ok: false, error: `prior session conv-remote-w2 failed api_key=sk_fa_secret ${alphaLocalPath}/fa` },
+      { model: 'inherit', ok: true },
+    ],
   }, nowMs + 1);
+  db.claimDispatchEvent({
+    eventKey: 'evt-alpha-pool-legacy', subscriptionId: 'sub:alpha:worker', scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha',
+    repo: 'acme/alpha', number: 10, unit: 'Worker-B', targetNodeId: '', targetHostId: '',
+    promptPreview: 'legacy pool prompt conv-other-wb-adhoc', nowMs: nowMs + 2,
+  });
+  db.updateDispatchStatus('evt-alpha-pool-legacy', 'sent', {
+    targetConversationId: 'conv-other-wb-adhoc',
+    detail: 'sent to conv-other-wb-adhoc',
+    fallbackAttempts: [{ model: 'pro', ok: false, error: 'retry on conv-other-wb-adhoc' }],
+  }, nowMs + 2);
+  db.claimDispatchEvent({
+    eventKey: 'evt-alpha-pool-conv-only', subscriptionId: 'sub:alpha:worker', scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha',
+    repo: 'acme/alpha', number: 11, unit: '', targetNodeId: '', targetHostId: '',
+    promptPreview: 'conv-only pool prompt conv-remote-w2', nowMs: nowMs + 3,
+  });
+  db.updateDispatchStatus('evt-alpha-pool-conv-only', 'sent', {
+    targetConversationId: 'conv-remote-w2',
+    detail: 'conv-only sent to conv-remote-w2',
+  }, nowMs + 3);
   db.claimDispatchEvent({
     eventKey: 'evt-beta', subscriptionId: 'sub:beta:control', scopeKey: betaScope, gitHost: 'github.com', accountId: 'gh-beta',
     repo: 'acme/beta', number: 99, unit: 'Control', targetNodeId: other.nodeId, targetHostId: 'antigravity',
@@ -504,6 +532,10 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal(handoffLog.prompt_preview.includes('[REDACTED_CONV]'), true);
   assert.equal(handoffLog.detail.includes('[REDACTED_CONV]'), true);
   assert.equal(handoffLog.detail.includes('conv-client-w1'), true);
+  assert.equal(handoffLog.fallback_attempts[0].error.includes('[REDACTED_CONV]'), true);
+  assert.equal(handoffLog.fallback_attempts[0].error.includes('[REDACTED_TOKEN]'), true);
+  assert.equal(handoffLog.fallback_attempts[0].error.includes('[REDACTED_PATH]'), true);
+  assert.equal(handoffLog.fallback_attempts[0].error.includes('conv-remote-w2'), false);
 
   // Nested activeTasks[].blockedByOpen & pendingTasks[].blockedByOpen + allowlisted mismatches & drift path stripping
   const activeWithBlocker = mClient.activeTasks.find((t) => t.number === 4);
@@ -534,18 +566,29 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     'W/"secret-alpha-etag"', 'playbookPath', 'promptTemplate', 'SECRET_TASK_BODY', 'SECRET_INBOX_PROMPT',
     'sk_live_sidecar', 'sk_sync_secret', 'sk_prompt_1', 'sk_cursor', 'sk_opt',
     'sk_blocker_secret', '/opt/secret-alpha/file.js', 'sk_mismatch_secret', '/opt/secret-debug/token',
-    '/opt/other/factory/config.json',
+    '/opt/other/factory/config.json', 'sk_fa_secret', 'conv-other-wb-adhoc',
   ]) {
     assert.equal(scopedJson.includes(crossRepoForbidden), false, `scoped leaked "${crossRepoForbidden}"`);
   }
 
-  // 3. Center self-query preserves Center's historical nodeId='' conversationId while redacting client's
+  // 3. Center self-query preserves Center's historical nodeId='' conversationId while redacting client's & remote pool members'
   const centerProj = buildSanitizedScopeProjection(db, cfgPath, alphaScope, nowMs, {
     senderNodeId: center.nodeId,
     centerNodeId: center.nodeId,
   });
   assert.equal(centerProj.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId, 'conv-center-ctrl');
   assert.equal(centerProj.subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-client').conversationId, '');
+  const centerLegacyPoolLog = centerProj.dispatchLogs.find((l) => l.event_key === 'evt-alpha-pool-legacy');
+  const centerConvOnlyLog = centerProj.dispatchLogs.find((l) => l.event_key === 'evt-alpha-pool-conv-only');
+  const centerLegacyPoolOcc = centerProj.occupancies.find((o) => o.number === 10 && o.member_id === '');
+  assert.equal(centerLegacyPoolLog.target_conversation_id, '');
+  assert.equal(centerLegacyPoolLog.detail.includes('[REDACTED_CONV]'), true);
+  assert.equal(centerLegacyPoolLog.fallback_attempts[0].error.includes('[REDACTED_CONV]'), true);
+  assert.equal(centerConvOnlyLog.target_conversation_id, '');
+  assert.equal(centerLegacyPoolOcc.conversation_id, '');
+  assert.equal(JSON.stringify(centerProj).includes('conv-remote-w2'), false);
+  assert.equal(JSON.stringify(centerProj).includes('conv-other-wb-adhoc'), false);
+  assert.equal(JSON.stringify(centerProj).includes('conv-client-w1'), false);
 
   // Backward-compatible 4-arg events.mjs export with raw conn (exercises getTaskChannelThread for stage:human-gate & stage:blocked)
   const compatProj = eventsBuildProjection(db.conn, cfgPath, alphaScope, nowMs);

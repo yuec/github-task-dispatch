@@ -382,6 +382,8 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
   const rawSubs = [];
   const subOwnerById = new Map();
   const memberOwnerByKey = new Map();
+  const memberOwnerBySubConv = new Map();
+  const memberOwnerBySubUnit = new Map();
   for (const sub of Array.isArray(rawCfg?.subscriptions) ? rawCfg.subscriptions : []) {
     if (resolveSubscriptionScope(sub) !== cleanScopeKey) continue;
     const subId = String(sub.id || '');
@@ -399,6 +401,8 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       const boundHostId = windowBound ? (mHostId || subHostId) : '';
       const ownerNode = boundNodeId || mNodeId || subNodeId || effectiveCenterNodeId;
       memberOwnerByKey.set(`${subId}:${memberId}`, ownerNode);
+      if (convId) memberOwnerBySubConv.set(`${subId}:${convId}`, ownerNode);
+      if (unit) memberOwnerBySubUnit.set(`${subId}:${unit.toLowerCase()}`, ownerNode);
       return {
         memberId, displayName: sanitizeProjectionText(String(m?.displayName || unit), { extraPrefixes }), unit,
         windowMode: m?.windowMode === 'ephemeral' ? 'ephemeral' : 'bound', conversationId: convId, windowBound, boundNodeId,
@@ -433,7 +437,19 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       githubAccountId: String(sub.githubAccountId || '').trim(), poolMembers, ...(hc ? { humanChannel: hc } : {}), _ownerNode: ownerNode,
     });
   }
-  return { rawSubs, subOwnerById, memberOwnerByKey };
+  const resolveOwner = (entry, subIdOverride = '', fallback = effectiveCenterNodeId) => {
+    const sid = String(subIdOverride || entry?.subscription_id || '').trim();
+    const explicit = String(entry?.claimed_node_id || entry?.target_node_id || '').trim();
+    if (explicit) return explicit;
+    const mid = String(entry?.member_id || entry?.memberId || '').trim();
+    if (sid && mid && memberOwnerByKey.has(`${sid}:${mid}`)) return memberOwnerByKey.get(`${sid}:${mid}`);
+    const cid = String(entry?.target_conversation_id || entry?.conversation_id || entry?.conversationId || '').trim();
+    if (sid && cid && memberOwnerBySubConv.has(`${sid}:${cid}`)) return memberOwnerBySubConv.get(`${sid}:${cid}`);
+    const ul = String(entry?.unit || '').trim().toLowerCase();
+    if (sid && ul && memberOwnerBySubUnit.has(`${sid}:${ul}`)) return memberOwnerBySubUnit.get(`${sid}:${ul}`);
+    return String((sid && subOwnerById.get(sid)) || fallback || '').trim();
+  };
+  return { rawSubs, subOwnerById, memberOwnerByKey, resolveOwner };
 }
 
 function sanitizeLeaseMap(rawLeases, extraPrefixes) {
@@ -577,7 +593,7 @@ function buildChannelStateForScope(conn, rawSubs, cleanScopeKey, parsedScope, ex
   return { subIds, rawCursors, channelCursors, channelRuntimeStatus, taskChannelThreads, pendingQuickReplyThreads, channelInboxItems, channelInboxSummary };
 }
 
-function collectRemoteConversationIds(rawSubs, rawOccupancies, dispatchEntries, subOwnerById, memberOwnerByKey, effectiveCenterNodeId, isLocalNodeOwner) {
+function collectRemoteConversationIds(rawSubs, rawOccupancies, dispatchEntries, resolveOwner, isLocalNodeOwner) {
   const localIds = new Set();
   const allIds = new Set();
   const track = (convId, owner) => {
@@ -590,15 +606,8 @@ function collectRemoteConversationIds(rawSubs, rawOccupancies, dispatchEntries, 
     track(s.conversationId, s._ownerNode);
     for (const m of s.poolMembers) track(m.conversationId, m._ownerNode);
   }
-  for (const o of rawOccupancies) {
-    const mOwner = o.member_id ? memberOwnerByKey.get(`${o.subscription_id}:${o.member_id}`) : '';
-    const owner = String(o.target_node_id || mOwner || subOwnerById.get(o.subscription_id) || effectiveCenterNodeId).trim();
-    track(o.conversation_id, owner);
-  }
-  for (const l of dispatchEntries) {
-    const owner = String(l.claimed_node_id || l.target_node_id || subOwnerById.get(l.subscription_id) || effectiveCenterNodeId).trim();
-    track(l.target_conversation_id, owner);
-  }
+  for (const o of rawOccupancies) track(o.conversation_id, resolveOwner(o));
+  for (const l of dispatchEntries) track(l.target_conversation_id, resolveOwner(l));
   return [...allIds].filter((id) => !localIds.has(id)).sort((a, b) => b.length - a.length);
 }
 
@@ -634,7 +643,7 @@ function sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, ownerNode, isLo
     number: Number(l.number || 0), unit: String(l.unit || ''), slot: String(l.slot || 'default'), route_mode: String(l.route_mode || ''),
     target_conversation_id: keepConv ? rawConv : '', model_requested: String(l.model_requested || ''), model_used: String(l.model_used || ''),
     fallback_attempts: (Array.isArray(l.fallback_attempts) ? l.fallback_attempts : []).map((fa) => ({
-      model: String(fa?.model || ''), ok: Boolean(fa?.ok), ...(fa?.error ? { error: sanitizeProjectionText(fa.error, { extraPrefixes }) } : {}),
+      model: String(fa?.model || ''), ok: Boolean(fa?.ok), ...(fa?.error ? { error: scrub(fa.error) } : {}),
     })),
     rule_reason: String(l.rule_reason || ''), status: String(l.status || ''), detail: scrub(l.detail || ''),
     prompt_preview: scrub(l.prompt_preview || ''), retry_count: Number(l.retry_count || 0),
@@ -661,7 +670,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   const isLocalNodeOwner = (ownerNodeId) => Boolean(cleanSenderNodeId) && String(ownerNodeId || effectiveCenterNodeId || '').trim() === cleanSenderNodeId;
 
   const scopedRawRepo = (Array.isArray(rawCfg?.repos) ? rawCfg.repos : []).find((r) => buildSanitizedRepoEntry(r, extraPrefixes)?.scopeKey === cleanScopeKey) || null;
-  const { rawSubs, subOwnerById, memberOwnerByKey } = buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, extraPrefixes);
+  const { rawSubs, subOwnerById, memberOwnerByKey, resolveOwner } = buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, extraPrefixes);
 
   const totalOpenRow = conn.prepare("SELECT COUNT(*) AS cnt FROM repo_items WHERE scope_key = ? AND state = 'open'").get(cleanScopeKey);
   const rawOpenTasks = listRepoItems(conn, { scopeKey: cleanScopeKey, state: 'open', limit: MAX_SCOPE_TASKS });
@@ -719,8 +728,7 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   }));
   const occByKey = new Map();
   const occupancies = rawOccupancies.map((o) => {
-    const mOwner = o.member_id ? memberOwnerByKey.get(`${o.subscription_id}:${o.member_id}`) : '';
-    const owner = String(o.target_node_id || mOwner || subOwnerById.get(o.subscription_id) || effectiveCenterNodeId).trim();
+    const owner = resolveOwner(o);
     occByKey.set(`${o.subscription_id}:${o.number}:${o.slot || 'default'}:${o.member_id || ''}`, owner);
     return {
       scope_key: String(o.scope_key || cleanScopeKey), member_id: String(o.member_id || ''), subscription_id: String(o.subscription_id || ''),
@@ -730,16 +738,15 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
       acquired_at: Number(o.acquired_at || 0), expires_at: Number(o.expires_at || 0), status: String(o.status || 'busy'),
     };
   });
-  const remoteConvIds = collectRemoteConversationIds(rawSubs, rawOccupancies, [...rawDispatchLogs, ...queuedBusyLogs], subOwnerById, memberOwnerByKey, effectiveCenterNodeId, isLocalNodeOwner);
-  const dispatchLogs = rawDispatchLogs.map((l) => sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, String(l.claimed_node_id || l.target_node_id || subOwnerById.get(l.subscription_id) || effectiveCenterNodeId).trim(), isLocalNodeOwner, extraPrefixes, remoteConvIds));
+  const remoteConvIds = collectRemoteConversationIds(rawSubs, rawOccupancies, [...rawDispatchLogs, ...queuedBusyLogs], resolveOwner, isLocalNodeOwner);
+  const dispatchLogs = rawDispatchLogs.map((l) => sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, resolveOwner(l), isLocalNodeOwner, extraPrefixes, remoteConvIds));
 
   const sanitizeTaskLite = (t, extra = {}) => ({
     ...t, title: sanitizeProjectionText(t.title || '', { extraPrefixes }),
     blockedByOpen: sanitizeBlockedByOpen(t.blockedByOpen, extraPrefixes), ...extra,
   });
   const redactActiveTask = (t, subId, fallbackOwner) => {
-    const owner = occByKey.get(`${subId}:${t.number}:${t.slot || 'default'}:${t.memberId || ''}`) ||
-      (t.memberId ? memberOwnerByKey.get(`${subId}:${t.memberId}`) : '') || fallbackOwner;
+    const owner = occByKey.get(`${subId}:${t.number}:${t.slot || 'default'}:${t.memberId || ''}`) || resolveOwner(t, subId, fallbackOwner);
     return sanitizeTaskLite(t, { conversationId: isLocalNodeOwner(owner) ? String(t.conversationId || '') : '' });
   };
   const sanitizedAgents = agentStateRes.agents.map((a) => {
