@@ -1,12 +1,7 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { createControlClient } from '../client/control-client.mjs';
 import { readAgentRules } from '../shared/channels/control-contract.mjs';
-import { deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
-import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
 import { loadConfig, normalizeConversationId } from '../shared/config.mjs';
 import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { getHostAdapters, resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
@@ -21,7 +16,6 @@ import {
   resolveConversationRepo,
   setConversationRepoBinding,
 } from '../shared/operations.mjs';
-import { getDataDir } from '../shared/paths.mjs';
 import { registerBusinessFlowActions } from './actions/business-flows.mjs';
 import { registerChannelActions } from './actions/channel.mjs';
 import { registerControlActions } from './actions/control.mjs';
@@ -49,6 +43,11 @@ import {
 import { buildClientUiState, isThinClientConfig, saveThinClientConfigPatch } from './client-state.mjs';
 import { createManagedSidecarLifecycle } from './sidecar-lifecycle.mjs';
 import { createStateRuntime } from './state.mjs';
+import {
+  detachActiveThinClient,
+  getActiveThinClient,
+  resolveThinClientState,
+} from './thin-client-runtime.mjs';
 
 const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
   'ui_check_health',
@@ -57,172 +56,18 @@ const CONTROL_OFFLINE_ALLOWED_ACTIONS = new Set([
   'ui_pick_directory',
 ]);
 
-let activeThinClient = null;
-let activeThinClientDiscovery = null;
-let activeThinClientConfigKey = '';
-let activeThinClientStartPromise = null;
-let thinClientGeneration = 0;
+const CONTROL_ONLINE_ALLOWED_ACTIONS = new Set([
+  ...CONTROL_OFFLINE_ALLOWED_ACTIONS,
+  'ui_control_pair_accept',
+  'ui_control_server_toggle',
+  'ui_save_config',
+  'ui_heartbeat',
+  'ui_claim_pending_dispatch',
+  'ui_complete_pending_dispatch',
+]);
 
-function detachActiveThinClient() {
-  thinClientGeneration += 1;
-  const clientToStop = activeThinClient;
-  const discoveryToStop = activeThinClientDiscovery;
-  activeThinClient = null;
-  activeThinClientDiscovery = null;
-  activeThinClientConfigKey = '';
-  activeThinClientStartPromise = null;
-  if (clientToStop) {
-    clientToStop.stop();
-  }
-  if (discoveryToStop) {
-    return discoveryToStop.stop().catch(() => {});
-  }
-  return Promise.resolve();
-}
-
-async function waitForLatestThinClientState() {
-  for (let i = 0; i < 4 && activeThinClientStartPromise; i += 1) {
-    const pending = activeThinClientStartPromise;
-    await pending.catch(() => null);
-    if (pending === activeThinClientStartPromise) break;
-  }
-  return activeThinClient ? activeThinClient.getState() : null;
-}
-
-async function resolveThinClientState(cfg) {
-  if (!isThinClientConfig(cfg)) {
-    await detachActiveThinClient();
-    return null;
-  }
-  const cc = cfg.controlClient || {};
-  const nextKey = JSON.stringify(cc);
-  if (activeThinClientConfigKey === nextKey) {
-    if (activeThinClientStartPromise) {
-      await activeThinClientStartPromise;
-    }
-    if (activeThinClientConfigKey !== nextKey) {
-      return await waitForLatestThinClientState();
-    }
-    if (activeThinClient) {
-      return activeThinClient.getState();
-    }
-  }
-
-  const prevStopPromise = detachActiveThinClient();
-  const myGen = ++thinClientGeneration;
-  activeThinClientConfigKey = nextKey;
-
-  const startPromise = (async () => {
-    await prevStopPromise;
-    if (myGen !== thinClientGeneration) return null;
-
-    const dataDir = getDataDir();
-    const keyPath = path.join(dataDir, 'identity', 'node.key');
-    const identity = fs.existsSync(keyPath) ? loadOrCreateNodeIdentity(dataDir) : null;
-    const expectedPubKeyFp = String(cc.expectedPubKeyFp || '').trim().toLowerCase();
-    const centerNodeId = /^[0-9a-f]{64}$/.test(expectedPubKeyFp)
-      ? deriveNodeId(expectedPubKeyFp)
-      : '';
-
-    let client = null;
-    let discovery = null;
-    const discoveryMode = String(cc.discoveryMode || 'lan').trim().toLowerCase();
-    if (discoveryMode === 'lan') {
-      const envLanPort = Number(process.env.GITHUB_TASK_DISPATCH_LAN_PORT || 0);
-      const rawDiscovery = createLanDiscovery({
-        nodeId: identity?.nodeId || '',
-        pubKeyFp: identity?.pubKeyFp || '',
-        centerNodeId,
-        broadcastIntervalMs: 0,
-        ...(Number.isInteger(envLanPort) && envLanPort > 0 && envLanPort <= 65535
-          ? { port: envLanPort }
-          : {}),
-        onBeacon: (peer) => {
-          if (
-            client &&
-            myGen === thinClientGeneration &&
-            peer?.centerNodeId === centerNodeId &&
-            peer?.pubKeyFp === expectedPubKeyFp
-          ) {
-            client.nudgeDiscovery?.();
-          }
-        },
-      });
-      try {
-        await rawDiscovery.start();
-        if (myGen !== thinClientGeneration) {
-          await rawDiscovery.stop().catch(() => {});
-          return null;
-        }
-        discovery = rawDiscovery;
-      } catch (err) {
-        await rawDiscovery.stop().catch(() => {});
-        if (myGen !== thinClientGeneration) return null;
-        const startErrDiag = {
-          code: String(err?.code || 'DISCOVERY_START_FAILED'),
-          iface: 'udp4',
-          family: 'IPv4',
-          message: String(err?.message || err),
-          guidance:
-            'LAN UDP discovery failed to start; configure manualUrl or check local network permissions.',
-          tsMs: Date.now(),
-        };
-        discovery = {
-          getPeers: () => [],
-          getDiagnostics: () => [startErrDiag],
-          stop: async () => {},
-        };
-      }
-    }
-
-    client = createControlClient({
-      identity,
-      centerNodeId,
-      expectedPubKeyFp,
-      controlClient: cc,
-      hostAdapter,
-      discovery,
-      requestTimeoutMs: 1500,
-    });
-    if (myGen !== thinClientGeneration) {
-      client.stop();
-      if (discovery) await discovery.stop().catch(() => {});
-      return null;
-    }
-
-    await client.start();
-    if (myGen !== thinClientGeneration) {
-      client.stop();
-      if (discovery) await discovery.stop().catch(() => {});
-      return null;
-    }
-
-    activeThinClientDiscovery = discovery;
-    activeThinClient = client;
-    return client.getState();
-  })();
-
-  activeThinClientStartPromise = startPromise;
-  try {
-    const res = await startPromise;
-    if (myGen === thinClientGeneration && activeThinClient) {
-      return activeThinClient.getState();
-    }
-    if (myGen !== thinClientGeneration) {
-      return await waitForLatestThinClientState();
-    }
-    return res;
-  } catch (err) {
-    if (myGen === thinClientGeneration) {
-      await detachActiveThinClient();
-    }
-    throw err;
-  } finally {
-    if (activeThinClientStartPromise === startPromise) {
-      activeThinClientStartPromise = null;
-    }
-  }
-}
+// ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
+const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient']);
 
 function buildControlOfflineResponse(action = '') {
   return jsonToolResponse(
@@ -234,6 +79,21 @@ function buildControlOfflineResponse(action = '') {
       error: 'Control plane is offline; write actions are disabled in readonly snapshot mode.',
     },
     `CONTROL_OFFLINE${action ? ` (${action})` : ''}`
+  );
+}
+
+function buildControlWritePendingResponse(action = '', detail = '') {
+  return jsonToolResponse(
+    {
+      ok: false,
+      code: 'CONTROL_WRITE_PENDING',
+      errorCode: 'CONTROL_WRITE_PENDING',
+      ...(action ? { action } : {}),
+      error:
+        detail ||
+        'Thin Client write actions targeting cluster state are pending Wave 2; local DB/config mutations are blocked.',
+    },
+    `CONTROL_WRITE_PENDING${action ? ` (${action})` : ''}`
   );
 }
 
@@ -304,6 +164,7 @@ server.registerTool(
       'Open or focus the GitHub Task Dispatch Factory v3 kanban, worker pool manager, and task inspector UI.',
     inputSchema: {
       repo: z.string().optional().describe('Optional owner/repo filter to focus.'),
+      scopeKey: z.string().optional().describe('Optional repository scopeKey to focus.'),
       subscriptionId: z.string().optional().describe('Optional subscription ID to focus.'),
       view: z.enum(['board', 'roles', 'logs']).optional().describe('Optional initial UI view tab.'),
       workspacePath: z.string().optional().describe('Optional workspace directory path for auto-detecting factory/config.json.'),
@@ -317,7 +178,11 @@ server.registerTool(
   async (args, extra) => {
     let cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg);
+      const clientState = await resolveThinClientState(cfg, {
+        scopeKey: args?.scopeKey || '',
+        repo: args?.repo || '',
+        hostAdapter,
+      });
       const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
       const projected = buildClientUiState({
         clientState,
@@ -331,6 +196,7 @@ server.registerTool(
           ...projected,
           initialFocus: {
             repo: args?.repo || '',
+            ...(args?.scopeKey ? { scopeKey: args.scopeKey } : {}),
             subscriptionId: args?.subscriptionId || '',
             view: args?.view ?? hostAdapter.getDefaultView(),
           },
@@ -373,6 +239,7 @@ server.registerTool(
         ...state,
         initialFocus: {
           repo: args?.repo || '',
+          ...(args?.scopeKey ? { scopeKey: args.scopeKey } : {}),
           subscriptionId: args?.subscriptionId || '',
           view: args?.view ?? hostAdapter.getDefaultView(),
         },
@@ -416,10 +283,11 @@ server.registerTool(
   async (args, extra) => {
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg);
+      const clientState = await resolveThinClientState(cfg, { hostAdapter });
       if (clientState?.connectionState !== 'online') {
         return buildControlOfflineResponse('window_handshake');
       }
+      return buildControlWritePendingResponse('window_handshake');
     }
     const db = getSharedDb();
     const action = args?.action === 'bind' ? 'bind' : 'identify';
@@ -518,7 +386,6 @@ server.registerTool(
       if (!subscriptionId) {
         throw new Error('subscriptionId is required when action="bind"');
       }
-      const cfg = loadConfig();
       const res = await opBindConversation(db, cfg, {
         subscriptionId,
         memberId: String(args?.memberId || '').trim(),
@@ -587,8 +454,9 @@ const actionContext = {
   hostAdapter,
   sidecarWatch: sidecarLifecycle.sidecarWatch,
   startManagedSidecar: sidecarLifecycle.startManagedSidecar,
-  stateRuntime, detachThinClient: detachActiveThinClient,
-  getControlClient: () => activeThinClient,
+  stateRuntime,
+  detachThinClient: detachActiveThinClient,
+  getControlClient: getActiveThinClient,
 };
 
 registerPaneActions(registerUiAction, actionContext);
@@ -607,6 +475,8 @@ server.registerTool(
     title: 'UI Get State',
     description: 'App-only snapshot loader.',
     inputSchema: {
+      scopeKey: z.string().optional(),
+      repo: z.string().optional(),
       conversationId: z.string().optional(),
       identifyNonce: z.string().optional(),
       workspacePath: z.string().optional(),
@@ -616,7 +486,11 @@ server.registerTool(
   async (args, extra) => {
     let cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg);
+      const clientState = await resolveThinClientState(cfg, {
+        scopeKey: args?.scopeKey || '',
+        repo: args?.repo || '',
+        hostAdapter,
+      });
       const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
       return jsonToolResponse(
         buildClientUiState({
@@ -674,7 +548,7 @@ server.registerTool(
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg);
+      const clientState = await resolveThinClientState(cfg, { hostAdapter });
       if (clientState?.connectionState !== 'online' && !CONTROL_OFFLINE_ALLOWED_ACTIONS.has(action)) {
         return buildControlOfflineResponse(action);
       }
@@ -699,11 +573,35 @@ server.registerTool(
         });
       }
       if (action === 'ui_save_config') {
+        const rawSaveParams = args?.params && typeof args.params === 'object' ? args.params : {};
+        const submittedKeys = Object.entries(rawSaveParams)
+          .filter(([, v]) => v !== undefined)
+          .map(([k]) => k);
+        const disallowedKeys = submittedKeys.filter((k) => !THIN_CLIENT_CONFIG_ALLOWED_KEYS.has(k));
+        if (disallowedKeys.length > 0) {
+          return buildControlWritePendingResponse(
+            action,
+            `Thin Client ui_save_config updates are restricted to controlClient in Wave 1 (use ui_control_server_toggle for controlServer; blocked keys: ${disallowedKeys.join(', ')}).`
+          );
+        }
         const saveEntry = uiActionHandlers.get(action);
         if (!saveEntry) throw new Error(`Unknown UI action: ${action}`);
-        const parsedSave = saveEntry.schema.parse(args?.params && typeof args.params === 'object' ? args.params : {});
+        const parsedSave = saveEntry.schema.parse(rawSaveParams);
+        const strippedKeys = submittedKeys.filter((k) => parsedSave[k] === undefined);
+        if (strippedKeys.length > 0) {
+          return buildControlWritePendingResponse(
+            action,
+            `Thin Client ui_save_config rejected unsupported keys: ${strippedKeys.join(', ')}.`
+          );
+        }
         const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
-        const res = await saveThinClientConfigPatch({ parsedParams: parsedSave, hostAdapter, currentConversationId: convId, resolveThinClientState, detachActiveThinClient });
+        const res = await saveThinClientConfigPatch({
+          parsedParams: parsedSave,
+          hostAdapter,
+          currentConversationId: convId,
+          resolveThinClientState: (nextCfg) => resolveThinClientState(nextCfg, { hostAdapter }),
+          detachActiveThinClient,
+        });
         if (res.thinClient) return jsonToolResponse({ ok: true, state: res.state });
         const scopedExtra = buildScopedExtra(extra, args, hostAdapter);
         return saveEntry.handler(parsedSave, scopedExtra, {
@@ -713,6 +611,12 @@ server.registerTool(
       }
       if (action === 'ui_pick_directory' && process.env.GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT === '1') {
         return jsonToolResponse({ ok: false, canceled: true, path: '' });
+      }
+      if (action === 'ui_control_server_toggle' && args?.params?.enabled !== true) {
+        return buildControlWritePendingResponse(action);
+      }
+      if (!CONTROL_ONLINE_ALLOWED_ACTIONS.has(action)) {
+        return buildControlWritePendingResponse(action);
       }
     }
     const entry = uiActionHandlers.get(action);
@@ -744,10 +648,11 @@ server.registerTool(
     const action = String(args?.action || '').trim();
     const cfg = loadConfig();
     if (isThinClientConfig(cfg)) {
-      const clientState = await resolveThinClientState(cfg);
+      const clientState = await resolveThinClientState(cfg, { hostAdapter });
       if (clientState?.connectionState !== 'online' && !CONTROL_OFFLINE_ALLOWED_ACTIONS.has(action)) {
         return buildControlOfflineResponse(action);
       }
+      return buildControlWritePendingResponse(action);
     }
     const entry = uiChannelActionHandlers.get(action);
     if (!entry) {
@@ -788,7 +693,7 @@ if (!bootThinClient) {
 const transport = new StdioServerTransport();
 await server.connect(transport);
 if (bootThinClient) {
-  void resolveThinClientState(bootCfg).catch(() => {});
+  void resolveThinClientState(bootCfg, { hostAdapter }).catch(() => {});
 } else {
   sidecarLifecycle.resumeAfterConnect();
 }

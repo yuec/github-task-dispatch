@@ -193,11 +193,19 @@ function createManualScheduler() {
 
 async function waitForConnectionState(client, expected, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (client.getState().connectionState === expected) return client.getState();
+  while (Date.now() < deadline && client.getState().connectionState !== expected) {
     await new Promise((r) => setTimeout(r, 15));
   }
   return client.getState();
+}
+
+async function waitForCondition(predicate, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  return false;
 }
 
 async function setupMultiHostCluster(t) {
@@ -215,30 +223,8 @@ async function setupMultiHostCluster(t) {
 
   const cfg = createDefaultConfig();
   cfg.repos = [
-    {
-      id: 'repo-alpha',
-      scopeKey: SCOPE_A,
-      gitHost: 'github.com',
-      accountId: 'default',
-      repo: 'acme/alpha',
-      alias: 'Alpha',
-      localPath: '',
-      enabled: true,
-      factoryConfigPath: '',
-      allowSelfWakeMarkers: true,
-    },
-    {
-      id: 'repo-beta',
-      scopeKey: SCOPE_B,
-      gitHost: 'github.com',
-      accountId: 'default',
-      repo: 'acme/beta',
-      alias: 'Beta',
-      localPath: '',
-      enabled: true,
-      factoryConfigPath: '',
-      allowSelfWakeMarkers: true,
-    },
+    { id: 'repo-alpha', scopeKey: SCOPE_A, gitHost: 'github.com', accountId: 'default', repo: 'acme/alpha', alias: 'Alpha', localPath: '', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
+    { id: 'repo-beta', scopeKey: SCOPE_B, gitHost: 'github.com', accountId: 'default', repo: 'acme/beta', alias: 'Beta', localPath: '', enabled: true, factoryConfigPath: '', allowSelfWakeMarkers: true },
   ];
   saveConfig(cfg, configPath);
 
@@ -428,6 +414,7 @@ test('E2E: 1 Control + 3 zero-shared-DB Thin Clients collaborate with precise ro
   assert.ok(runtimeKeys.has(`${nodeC.nodeId}::pull-local`));
   assert.ok(runtimeKeys.has(`${nodeD.nodeId}::remote-ide`));
 
+  await waitForCondition(() => clientC.getState().hostRuntimes.length >= 3);
   const uiStateC = buildClientUiState({
     clientState: clientC.getState(),
     cfg,
@@ -435,8 +422,12 @@ test('E2E: 1 Control + 3 zero-shared-DB Thin Clients collaborate with precise ro
     currentConversationId: CONV_C_PULL,
   });
   assert.equal(uiStateC.controlMode, 'thin-client');
+  assert.equal(uiStateC.controlOnline, true);
+  assert.equal(uiStateC.localNodeId, nodeC.nodeId);
   assert.equal(uiStateC.connectionState, 'online');
   assert.equal(uiStateC.readonlySnapshot, false);
+  assert.equal(uiStateC.config.repos.length, 2);
+  assert.deepEqual(uiStateC.configuredScopeKeys.sort(), [SCOPE_A, SCOPE_B].sort());
   assert.ok(Array.isArray(uiStateC.hostRuntimes) && uiStateC.hostRuntimes.length >= 3);
   assert.ok(Array.isArray(uiStateC.availableHostAdapters));
 
@@ -698,13 +689,16 @@ test('E2E: control_offline enters readonly snapshot mode and automatically recov
 
   const uiOffline = buildClientUiState({
     clientState: offlineState,
-    cfg,
+    cfg: { ...cfg, repos: [{ scopeKey: 'github.com|default|stale/local', repo: 'stale/local', enabled: true }], dispatchEnabled: true },
     hostAdapter: cHost.adapter,
     currentConversationId: CONV_C_PULL,
   });
   assert.equal(uiOffline.connectionState, 'control_offline');
+  assert.equal(uiOffline.controlOnline, false);
   assert.equal(uiOffline.readonlySnapshot, true);
   assert.equal(uiOffline.lastSyncedAt, firstSyncedAt);
+  assert.equal(uiOffline.config.repos.some((r) => r.repo === 'stale/local'), false);
+  assert.equal(uiOffline.config.repos.length, 2);
 
   // Restart Control server on the same host/port/DB/identity and flush reconnect timer.
   const restartedServer = await createControlServer({

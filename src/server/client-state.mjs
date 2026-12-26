@@ -4,8 +4,48 @@ import { getDefaultHostRegistry, listHostAdapters } from '../shared/hosts/index.
 import { applyGlobalConfigPatch, loadConfig, saveConfig, withConfigLock } from '../shared/config.mjs';
 import { listChannelProviders } from '../shared/channels/index.mjs';
 
+const ALLOWED_THIN_CLIENT_CONFIG_KEYS = new Set(['controlClient', 'controlServer']);
+
 function isPlainObject(value) {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function pickPlainObject(...candidates) {
+  for (const c of candidates) {
+    if (isPlainObject(c)) return c;
+  }
+  return null;
+}
+
+function pickArray(...candidates) {
+  for (const c of candidates) {
+    if (Array.isArray(c)) return c;
+  }
+  return null;
+}
+
+function sanitizeLocalControlClient(raw) {
+  if (!isPlainObject(raw)) {
+    return { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: '' };
+  }
+  return {
+    discoveryMode: String(raw.discoveryMode || 'lan').trim() || 'lan',
+    manualUrl: String(raw.manualUrl || '').trim(),
+    expectedPubKeyFp: String(raw.expectedPubKeyFp || '').trim(),
+    registryUrl: String(raw.registryUrl || '').trim(),
+  };
+}
+
+function sanitizeLocalControlServer(raw) {
+  if (!isPlainObject(raw)) {
+    return { enabled: false, host: '127.0.0.1', port: 0, displayName: '' };
+  }
+  return {
+    enabled: Boolean(raw.enabled),
+    host: String(raw.host || '127.0.0.1'),
+    port: Number(raw.port ?? 0),
+    displayName: String(raw.displayName || ''),
+  };
 }
 
 /**
@@ -23,7 +63,9 @@ export function isThinClientConfig(cfg) {
 }
 
 /**
- * Project Thin Client runtime state into the UI state payload without touching local SQLite.
+ * Project Thin Client runtime state into the UI state payload using Center's authoritative
+ * projection (`cs.config` / `cs.directory` / `cs.snapshot` / `cs.scope`) without falling back
+ * to stale local `config.json` fields or touching local SQLite.
  */
 export function buildClientUiState({
   clientState = null,
@@ -34,16 +76,23 @@ export function buildClientUiState({
 } = {}) {
   const cs = isPlainObject(clientState) ? clientState : {};
   const connectionState = cs.connectionState === 'online' ? 'online' : 'control_offline';
+  const controlOnline = connectionState === 'online';
   const readonlySnapshot =
-    cs.readonlySnapshot !== undefined ? Boolean(cs.readonlySnapshot) : connectionState !== 'online';
+    cs.readonlySnapshot !== undefined ? Boolean(cs.readonlySnapshot) : !controlOnline;
   const lastSyncedAt = Number(cs.lastSyncedAt || 0);
   const offlineReason = String(
-    cs.offlineReason || (connectionState === 'control_offline' ? 'CONTROL_UNREACHABLE' : '')
+    cs.offlineReason || (!controlOnline ? 'CONTROL_UNREACHABLE' : '')
   );
   const hostRuntimes = Array.isArray(cs.hostRuntimes) ? cs.hostRuntimes : [];
   const networkDiagnostics = Array.isArray(cs.networkDiagnostics) ? cs.networkDiagnostics : [];
   const snapshot = isPlainObject(cs.snapshot) ? cs.snapshot : {};
+  const directory = isPlainObject(cs.directory) ? cs.directory : {};
   const scope = isPlainObject(cs.scope) ? cs.scope : {};
+  const authConfig = isPlainObject(cs.config)
+    ? cs.config
+    : isPlainObject(snapshot.config)
+      ? snapshot.config
+      : {};
 
   let effectiveHostAdapter = hostAdapter;
   if (!effectiveHostAdapter) {
@@ -54,55 +103,107 @@ export function buildClientUiState({
     }
   }
 
-  const rawConfig = isPlainObject(cfg)
-    ? cfg
-    : isPlainObject(snapshot.config)
-      ? snapshot.config
-      : {};
+  // Local cfg is strictly limited to cluster connection settings (controlClient/controlServer).
+  const localControlClient = sanitizeLocalControlClient(cfg?.controlClient);
+  const localControlServer = sanitizeLocalControlServer(
+    isPlainObject(cfg?.controlServer) ? cfg.controlServer : snapshot.controlServer
+  );
+
+  const repos = pickArray(directory.repos, authConfig.repos, cs.repos, snapshot.repos) || [];
+  const subscriptions =
+    pickArray(scope.subscriptions, authConfig.subscriptions, cs.subscriptions, snapshot.subscriptions) || [];
+  const githubAccounts =
+    pickArray(directory.githubAccounts, authConfig.githubAccounts, cs.githubAccounts, snapshot.githubAccounts) || [];
+  const channelAccounts =
+    pickArray(directory.channelAccounts, authConfig.channelAccounts, cs.channelAccounts, snapshot.channelAccounts) || [];
+  const rawDispatchEnabled =
+    directory.dispatchEnabled ?? authConfig.dispatchEnabled ?? cs.dispatchEnabled ?? snapshot.dispatchEnabled;
+  const rawPollInterval =
+    directory.pollIntervalSec ?? authConfig.pollIntervalSec ?? cs.pollIntervalSec ?? snapshot.pollIntervalSec;
+  const rawChannelPollInterval =
+    directory.channelPollIntervalSec ??
+    authConfig.channelPollIntervalSec ??
+    cs.channelPollIntervalSec ??
+    snapshot.channelPollIntervalSec;
+
   const config = {
-    repos: [],
-    subscriptions: [],
-    dispatchEnabled: false,
-    pollIntervalSec: 60,
-    channelPollIntervalSec: 3,
-    githubAccounts: [],
-    channelAccounts: [],
-    ...rawConfig,
+    ...authConfig,
+    repos,
+    subscriptions,
+    dispatchEnabled: Boolean(rawDispatchEnabled),
+    pollIntervalSec: Number(rawPollInterval ?? 60),
+    channelPollIntervalSec: Number(rawChannelPollInterval ?? 3),
+    githubAccounts,
+    channelAccounts,
+    controlClient: localControlClient,
+    controlServer: localControlServer,
   };
 
-  // Thin Client never fakes a local sidecar PID; sidecar status mirrors Control connectivity.
-  const sidecar = {
-    running: connectionState === 'online',
-    status: connectionState === 'online' ? 'ok' : 'control_offline',
-    lastTickAt: lastSyncedAt,
-    lastError: offlineReason,
-    updatedAt: lastSyncedAt,
-    stale: connectionState !== 'online',
-  };
+  const explicitConfiguredScopes = pickArray(
+    directory.configuredScopeKeys,
+    cs.configuredScopeKeys,
+    snapshot.configuredScopeKeys
+  );
+  const configuredScopeKeys = explicitConfiguredScopes
+    ? explicitConfiguredScopes
+    : repos.map((r) => String(r?.scopeKey || '').trim()).filter(Boolean);
 
-  const auth = isPlainObject(snapshot.auth)
+  // Thin Client never fakes a local sidecar PID; sidecar status reflects Control connectivity & Center health.
+  const rawSidecar = pickPlainObject(directory.sidecar, cs.sidecar, snapshot.sidecar);
+  const sidecar = !controlOnline
     ? {
-        ok: Boolean(snapshot.auth.ok),
-        login: String(snapshot.auth.login || ''),
-        error: String(snapshot.auth.error || ''),
+        running: false,
+        status: 'control_offline',
+        lastTickAt: lastSyncedAt,
+        lastError: offlineReason,
+        updatedAt: lastSyncedAt,
+        stale: true,
+      }
+    : rawSidecar
+      ? {
+          running: Boolean(rawSidecar.running),
+          status: String(rawSidecar.status || 'ok'),
+          lastTickAt: Number(rawSidecar.lastTickAt || 0),
+          lastError: String(rawSidecar.lastError || ''),
+          updatedAt: Number(rawSidecar.updatedAt || 0),
+          stale: Boolean(rawSidecar.stale),
+        }
+      : {
+          running: true,
+          status: 'ok',
+          lastTickAt: lastSyncedAt,
+          lastError: offlineReason,
+          updatedAt: lastSyncedAt,
+          stale: false,
+        };
+
+  const rawAuth = pickPlainObject(directory.auth, cs.auth, snapshot.auth);
+  const auth = rawAuth
+    ? {
+        ok: Boolean(rawAuth.ok),
+        login: String(rawAuth.login || ''),
+        ...(rawAuth.name ? { name: String(rawAuth.name) } : {}),
+        error: String(rawAuth.error || ''),
+        ...(rawAuth.code ? { code: String(rawAuth.code) } : {}),
+        ...(rawAuth.accountId ? { accountId: String(rawAuth.accountId) } : {}),
+        ...(rawAuth.checkedAt !== undefined ? { checkedAt: Number(rawAuth.checkedAt || 0) } : {}),
       }
     : { ok: false, login: '', error: '' };
 
-  const channelInboxItems = Array.isArray(scope.channelInboxItems)
-    ? scope.channelInboxItems
-    : Array.isArray(snapshot.channelInboxItems)
-      ? snapshot.channelInboxItems
-      : [];
-
-  const channelInboxSummary = isPlainObject(snapshot.channelInboxSummary)
+  const channelInboxItems =
+    pickArray(scope.channelInboxItems, cs.channelInboxItems, snapshot.channelInboxItems) || [];
+  const rawInboxSummary = pickPlainObject(
+    scope.channelInboxSummary,
+    cs.channelInboxSummary,
+    snapshot.channelInboxSummary
+  );
+  const channelInboxSummary = rawInboxSummary
     ? {
-        pendingCount: Number(snapshot.channelInboxSummary.pendingCount || 0),
-        waitingTargetCount: Number(snapshot.channelInboxSummary.waitingTargetCount || 0),
-        failedCount: Number(snapshot.channelInboxSummary.failedCount || 0),
-        blockedHopCount: Number(snapshot.channelInboxSummary.blockedHopCount || 0),
-        items: Array.isArray(snapshot.channelInboxSummary.items)
-          ? snapshot.channelInboxSummary.items
-          : channelInboxItems,
+        pendingCount: Number(rawInboxSummary.pendingCount || 0),
+        waitingTargetCount: Number(rawInboxSummary.waitingTargetCount || 0),
+        failedCount: Number(rawInboxSummary.failedCount || 0),
+        blockedHopCount: Number(rawInboxSummary.blockedHopCount || 0),
+        items: Array.isArray(rawInboxSummary.items) ? rawInboxSummary.items : channelInboxItems,
       }
     : {
         pendingCount: 0,
@@ -112,157 +213,128 @@ export function buildClientUiState({
         items: channelInboxItems,
       };
 
-  const controlServer = isPlainObject(snapshot.controlServer)
-    ? snapshot.controlServer
-    : isPlainObject(config.controlServer)
-      ? {
-          enabled: Boolean(config.controlServer.enabled),
-          host: String(config.controlServer.host || '127.0.0.1'),
-          port: Number(config.controlServer.port ?? 0),
-          displayName: String(config.controlServer.displayName || ''),
-        }
-      : { enabled: false, host: '127.0.0.1', port: 0, displayName: '' };
+  const rawDepSummary = pickPlainObject(
+    scope.dependencySummary,
+    cs.dependencySummary,
+    snapshot.dependencySummary
+  );
+  const dependencySummary = rawDepSummary
+    ? {
+        readyCount: Number(rawDepSummary.readyCount || 0),
+        blockedCount: Number(rawDepSummary.blockedCount || 0),
+        cycleCount: Number(rawDepSummary.cycleCount || 0),
+        cycles: Array.isArray(rawDepSummary.cycles) ? rawDepSummary.cycles : [],
+        blockedTasks: Array.isArray(rawDepSummary.blockedTasks) ? rawDepSummary.blockedTasks : [],
+        cycleTasks: Array.isArray(rawDepSummary.cycleTasks) ? rawDepSummary.cycleTasks : [],
+        ...(typeof rawDepSummary.strictPriorityBarrier === 'boolean'
+          ? { strictPriorityBarrier: rawDepSummary.strictPriorityBarrier }
+          : {}),
+        ...(rawDepSummary.warning ? { warning: String(rawDepSummary.warning) } : {}),
+      }
+    : {
+        readyCount: 0,
+        blockedCount: 0,
+        cycleCount: 0,
+        cycles: [],
+        blockedTasks: [],
+        cycleTasks: [],
+      };
+
+  const rawPause = pickPlainObject(cs.sidecarPause, snapshot.sidecarPause);
+  const activeScopeKey = String(scope.scopeKey || cs.activeScopeKey || cs.scopeKey || '');
 
   return {
-    ...snapshot,
-    version: snapshot.version || getPluginVersion(),
-    schemaVersion: Number(snapshot.schemaVersion ?? 0),
+    version: String(cs.version || snapshot.version || getPluginVersion()),
+    schemaVersion: Number(cs.schemaVersion ?? snapshot.schemaVersion ?? 0),
     controlMode: 'thin-client',
     connectionState,
+    controlOnline,
     readonlySnapshot,
     lastSyncedAt,
     offlineReason,
-    centerNodeId: String(cs.centerNodeId || ''),
-    controlNodeId: String(cs.centerNodeId || ''),
-    controlEpoch: Number(cs.controlEpoch || 0),
+    localNodeId: String(cs.localNodeId || snapshot.localNodeId || ''),
+    centerNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
+    controlNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
+    controlEpoch: Number(cs.controlEpoch || snapshot.controlEpoch || 0),
+    activeScopeKey,
+    ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
+    directoryHash: String(directory.directoryHash || cs.directoryHash || snapshot.directoryHash || ''),
     hostRuntimes,
     availableHostAdapters: listHostAdapters(),
     networkDiagnostics,
     discoveryDiagnostics: Array.isArray(cs.discoveryDiagnostics)
       ? cs.discoveryDiagnostics
       : networkDiagnostics,
-    currentConversationId: String(currentConversationId || snapshot.currentConversationId || ''),
-    workspaceContext: workspaceContext ?? snapshot.workspaceContext ?? null,
-    sessionRepo: String(snapshot.sessionRepo || ''),
-    sessionScopeKey: String(snapshot.sessionScopeKey || ''),
-    identifiedSession: snapshot.identifiedSession ?? null,
-    factoryConfigDrift: isPlainObject(snapshot.factoryConfigDrift)
-      ? snapshot.factoryConfigDrift
-      : {},
-    conversationTitles: isPlainObject(snapshot.conversationTitles)
-      ? snapshot.conversationTitles
-      : {},
-    lastBindEvent: snapshot.lastBindEvent ?? null,
+    currentConversationId: String(
+      currentConversationId || cs.currentConversationId || snapshot.currentConversationId || ''
+    ),
+    workspaceContext: workspaceContext ?? cs.workspaceContext ?? snapshot.workspaceContext ?? null,
+    sessionRepo: String(cs.sessionRepo || snapshot.sessionRepo || ''),
+    sessionScopeKey: String(cs.sessionScopeKey || snapshot.sessionScopeKey || ''),
+    identifiedSession: cs.identifiedSession ?? snapshot.identifiedSession ?? null,
+    factoryConfigDrift:
+      pickPlainObject(scope.factoryConfigDrift, cs.factoryConfigDrift, snapshot.factoryConfigDrift) || {},
+    conversationTitles:
+      pickPlainObject(cs.conversationTitles, snapshot.conversationTitles) || {},
+    lastBindEvent: cs.lastBindEvent ?? snapshot.lastBindEvent ?? null,
     config,
-    configuredScopeKeys: Array.isArray(snapshot.configuredScopeKeys)
-      ? snapshot.configuredScopeKeys
-      : [],
-    channelProviders: Array.isArray(snapshot.channelProviders)
-      ? snapshot.channelProviders
-      : listChannelProviders(),
-    channelAccountAvatars: isPlainObject(snapshot.channelAccountAvatars)
-      ? snapshot.channelAccountAvatars
-      : {},
-    channelCursors: Array.isArray(scope.channelCursors)
-      ? scope.channelCursors
-      : Array.isArray(snapshot.channelCursors)
-        ? snapshot.channelCursors
-        : [],
-    channelRuntimeStatus: isPlainObject(scope.channelRuntimeStatus)
-      ? scope.channelRuntimeStatus
-      : isPlainObject(snapshot.channelRuntimeStatus)
-        ? snapshot.channelRuntimeStatus
-        : {},
+    configuredScopeKeys,
+    channelProviders:
+      pickArray(directory.channelProviders, cs.channelProviders, snapshot.channelProviders) ||
+      listChannelProviders(),
+    channelAccountAvatars:
+      pickPlainObject(directory.channelAccountAvatars, cs.channelAccountAvatars, snapshot.channelAccountAvatars) || {},
+    channelCursors:
+      pickArray(scope.channelCursors, cs.channelCursors, snapshot.channelCursors) || [],
+    channelRuntimeStatus:
+      pickPlainObject(scope.channelRuntimeStatus, cs.channelRuntimeStatus, snapshot.channelRuntimeStatus) || {},
     channelInboxItems,
     channelInboxSummary,
-    channelPreview: snapshot.channelPreview ?? null,
-    channelScopeGaps: isPlainObject(snapshot.channelScopeGaps) ? snapshot.channelScopeGaps : {},
-    taskChannelThreads: Array.isArray(scope.taskChannelThreads)
-      ? scope.taskChannelThreads
-      : Array.isArray(snapshot.taskChannelThreads)
-        ? snapshot.taskChannelThreads
-        : [],
-    pendingQuickReplyThreads: Array.isArray(scope.pendingQuickReplyThreads)
-      ? scope.pendingQuickReplyThreads
-      : Array.isArray(snapshot.pendingQuickReplyThreads)
-        ? snapshot.pendingQuickReplyThreads
-        : [],
-    channelAppFactory: isPlainObject(snapshot.channelAppFactory) ? snapshot.channelAppFactory : {},
-    channelUserAuth: isPlainObject(snapshot.channelUserAuth)
-      ? snapshot.channelUserAuth
-      : { slack: {} },
-    channelOAuthStatus: snapshot.channelOAuthStatus ?? null,
+    channelPreview: scope.channelPreview ?? cs.channelPreview ?? snapshot.channelPreview ?? null,
+    channelScopeGaps:
+      pickPlainObject(directory.channelScopeGaps, cs.channelScopeGaps, snapshot.channelScopeGaps) || {},
+    taskChannelThreads:
+      pickArray(scope.taskChannelThreads, cs.taskChannelThreads, snapshot.taskChannelThreads) || [],
+    pendingQuickReplyThreads:
+      pickArray(scope.pendingQuickReplyThreads, cs.pendingQuickReplyThreads, snapshot.pendingQuickReplyThreads) || [],
+    // Wave 1: these host-local / OAuth fields are not projected from Center and stay at safe empty defaults (no SQLite fallback).
+    channelAppFactory: {},
+    channelUserAuth: { slack: {} },
+    channelOAuthStatus: null,
+    localConversations: [],
     sidecar,
-    sidecarPause: isPlainObject(snapshot.sidecarPause)
-      ? {
-          paused: Boolean(snapshot.sidecarPause.paused),
-          lifecyclePaused: Boolean(snapshot.sidecarPause.lifecyclePaused),
-        }
+    sidecarPause: rawPause
+      ? { paused: Boolean(rawPause.paused), lifecyclePaused: Boolean(rawPause.lifecyclePaused) }
       : { paused: false, lifecyclePaused: false },
-    unconfirmedDeliveries: Number(snapshot.unconfirmedDeliveries || 0),
+    unconfirmedDeliveries: Number(cs.unconfirmedDeliveries ?? snapshot.unconfirmedDeliveries ?? 0),
     auth,
-    githubAccountsAuth: isPlainObject(snapshot.githubAccountsAuth)
-      ? snapshot.githubAccountsAuth
-      : {},
-    identityMismatches: isPlainObject(snapshot.identityMismatches)
-      ? snapshot.identityMismatches
-      : {},
-    syncStates: isPlainObject(scope.syncStates)
-      ? scope.syncStates
-      : isPlainObject(snapshot.syncStates)
-        ? snapshot.syncStates
-        : {},
-    tasks: Array.isArray(scope.tasks)
-      ? scope.tasks
-      : Array.isArray(snapshot.tasks)
-        ? snapshot.tasks
-        : [],
-    occupancies: Array.isArray(scope.occupancies)
-      ? scope.occupancies
-      : Array.isArray(snapshot.occupancies)
-        ? snapshot.occupancies
-        : [],
-    dispatchLogs: Array.isArray(snapshot.dispatchLogs) ? snapshot.dispatchLogs : [],
-    pendingPaneCount: Number(snapshot.pendingPaneCount || 0),
-    agentStates: isPlainObject(scope.agentStates)
-      ? scope.agentStates
-      : isPlainObject(snapshot.agentStates)
-        ? snapshot.agentStates
-        : {},
-    syncSummary: isPlainObject(scope.syncSummary)
-      ? scope.syncSummary
-      : isPlainObject(snapshot.syncSummary)
-        ? snapshot.syncSummary
-        : {},
-    dependencySummary: isPlainObject(scope.dependencySummary)
-      ? scope.dependencySummary
-      : isPlainObject(snapshot.dependencySummary)
-        ? snapshot.dependencySummary
-        : {
-            readyCount: 0,
-            blockedCount: 0,
-            cycleCount: 0,
-            cycles: [],
-            blockedTasks: [],
-            cycleTasks: [],
-          },
-    localConversations: Array.isArray(snapshot.localConversations)
-      ? snapshot.localConversations
-      : [],
-    controlServer,
-    controlRuntime: isPlainObject(snapshot.controlRuntime) ? snapshot.controlRuntime : null,
-    pairedPeersCount: Number(snapshot.pairedPeersCount || 0),
+    githubAccountsAuth:
+      pickPlainObject(directory.githubAccountsAuth, cs.githubAccountsAuth, snapshot.githubAccountsAuth) || {},
+    identityMismatches:
+      pickPlainObject(scope.identityMismatches, cs.identityMismatches, snapshot.identityMismatches) || {},
+    syncStates: pickPlainObject(scope.syncStates, cs.syncStates, snapshot.syncStates) || {},
+    tasks: pickArray(scope.tasks, cs.tasks, snapshot.tasks) || [],
+    occupancies: pickArray(scope.occupancies, cs.occupancies, snapshot.occupancies) || [],
+    dispatchLogs: pickArray(scope.dispatchLogs, cs.dispatchLogs, snapshot.dispatchLogs) || [],
+    pendingPaneCount: Number(cs.pendingPaneCount ?? snapshot.pendingPaneCount ?? 0),
+    agentStates: pickPlainObject(scope.agentStates, cs.agentStates, snapshot.agentStates) || {},
+    syncSummary: pickPlainObject(scope.syncSummary, cs.syncSummary, snapshot.syncSummary) || {},
+    dependencySummary,
+    controlServer: localControlServer,
+    controlRuntime: pickPlainObject(cs.controlRuntime, snapshot.controlRuntime),
+    pairedPeersCount: Number(directory.pairedPeersCount ?? cs.pairedPeersCount ?? snapshot.pairedPeersCount ?? 0),
     ...(effectiveHostAdapter
       ? { hostInfo: buildHostInfo(effectiveHostAdapter) }
       : isPlainObject(snapshot.hostInfo)
         ? { hostInfo: snapshot.hostInfo }
         : {}),
-    toolchain: isPlainObject(snapshot.toolchain) ? snapshot.toolchain : getToolchainStatus(),
+    toolchain: pickPlainObject(cs.toolchain, snapshot.toolchain) || getToolchainStatus(),
   };
 }
 
 /**
- * Persist global config changes on a Thin Client without touching local SQLite.
+ * Persist Thin Client cluster connection changes (`controlClient` / `controlServer` only)
+ * without modifying non-cluster settings or touching local SQLite.
  */
 export async function saveThinClientConfigPatch({
   parsedParams,
@@ -271,10 +343,25 @@ export async function saveThinClientConfigPatch({
   resolveThinClientState,
   detachActiveThinClient,
 }) {
+  const entries = Object.entries(isPlainObject(parsedParams) ? parsedParams : {}).filter(
+    ([, val]) => val !== undefined
+  );
+  const disallowedKeys = entries
+    .map(([key]) => key)
+    .filter((key) => !ALLOWED_THIN_CLIENT_CONFIG_KEYS.has(key));
+  if (disallowedKeys.length > 0) {
+    throw Object.assign(
+      new Error(
+        `Thin Client config updates are restricted to controlClient/controlServer in Wave 1 (blocked keys: ${disallowedKeys.join(', ')})`
+      ),
+      { code: 'CONTROL_WRITE_PENDING', disallowedKeys }
+    );
+  }
+  const allowedPatch = Object.fromEntries(entries);
   const nowMs = Date.now();
   const saved = await withConfigLock(async () => {
     const latest = loadConfig();
-    return saveConfig(applyGlobalConfigPatch(latest, parsedParams, { nowMs }));
+    return saveConfig(applyGlobalConfigPatch(latest, allowedPatch, { nowMs }));
   });
   if (!isThinClientConfig(saved)) {
     await detachActiveThinClient();
