@@ -1,4 +1,5 @@
 import { matchesRepoScope, resolveEntryScopeKey } from '@/lib/scope';
+import { normalizeQuickReplyOptions } from '@/components/channel/quick-replies';
 import type {
   AgentActiveTask,
   AgentRoleState,
@@ -13,11 +14,31 @@ export type BossTodoCategory = 'approval' | 'blocked' | 'delivery';
 
 export type BossTodoSourceKind =
   | 'human-gate'
+  | 'pending-choice'
   | 'blocked'
   | 'cycle'
   | 'stalled'
   | 'identity-mismatch'
   | 'delivery';
+
+export interface PendingQuickReplyThread {
+  subscriptionId: string;
+  provider: string;
+  channelId: string;
+  channelName: string;
+  threadId: string;
+  messageId?: string;
+  repo: string;
+  scopeKey?: string;
+  number?: number;
+  kind?: 'issue' | 'pr';
+  title?: string;
+  priority?: string;
+  priorityRank?: number;
+  options: string[];
+  textPreview?: string;
+  createdAtMs: number;
+}
 
 export interface BossTodoThreadRef {
   subscriptionId: string;
@@ -55,6 +76,7 @@ export interface BuildBossTodosParams {
   subscriptions: SubscriptionConfig[];
   agentStates?: AgentRoleState[];
   taskChannelThreads?: TaskChannelThreadItem[];
+  pendingQuickReplyThreads?: PendingQuickReplyThread[];
   identityMismatches?:
     | Record<string, IdentityMismatchEntry>
     | Record<string, Record<string, IdentityMismatchEntry>>;
@@ -273,6 +295,7 @@ export function buildBossTodos({
   subscriptions,
   agentStates,
   taskChannelThreads = [],
+  pendingQuickReplyThreads = [],
   identityMismatches,
   channelInboxItems = [],
 }: BuildBossTodosParams): BossTodoItem[] {
@@ -450,6 +473,64 @@ export function buildBossTodos({
     addReason(draft.reasons, summary);
   }
 
+  // 3b. Scan pendingQuickReplyThreads (promote >= 2 valid quickReplies threads to approval / 待选择)
+  const validPendingChoiceEntries: Array<{
+    entry: PendingQuickReplyThread;
+    sub: SubscriptionConfig;
+    options: string[];
+  }> = [];
+  for (const entry of pendingQuickReplyThreads || []) {
+    if (!entry || !entry.subscriptionId || !entry.channelId || !entry.threadId) continue;
+    const sub = subMap.get(entry.subscriptionId);
+    if (!sub || sub.enabled === false || sub.humanChannel?.enabled === false) continue;
+    const activeChannelId = String(sub.humanChannel?.channelId || '').trim();
+    if (activeChannelId && activeChannelId !== entry.channelId) continue;
+    if ((entry.repo || entry.scopeKey) && !matchesRepoScope(entry, scopeKey, repo)) continue;
+    const options = normalizeQuickReplyOptions(entry.options);
+    if (options.length < 2) continue;
+    validPendingChoiceEntries.push({ entry, sub, options });
+  }
+
+  const standalonePendingChoiceThreads = new Map<
+    string,
+    { entry: PendingQuickReplyThread; sub: SubscriptionConfig; options: string[] }
+  >();
+  for (const item of validPendingChoiceEntries) {
+    const { entry, sub, options } = item;
+    const num = Number(entry.number || 0);
+    const threadRef: BossTodoThreadRef = {
+      subscriptionId: entry.subscriptionId,
+      provider: entry.provider || sub.humanChannel?.provider || 'slack',
+      channelId: entry.channelId,
+      channelName: entry.channelName || sub.humanChannel?.channelName || entry.channelId,
+      threadId: entry.threadId,
+    };
+    if (Number.isFinite(num) && num > 0) {
+      const cleanNum = Math.trunc(num);
+      const task = taskByNumber.get(cleanNum);
+      if (task && isClosedOrDoneTask(task)) continue;
+      const draft = ensureDraft(cleanNum, {
+        kind: entry.kind,
+        title: entry.title || entry.textPreview || `#${cleanNum}`,
+        priority: entry.priority,
+        priorityRank: entry.priorityRank,
+        waitingSinceMs: Number(entry.createdAtMs || 0),
+      });
+      if (!draft) continue;
+      draft.category = 'approval';
+      addSourceKind(draft.sourceKinds, 'pending-choice');
+      draft.waitingSinceMs = minPositiveMs(draft.waitingSinceMs, Number(entry.createdAtMs || 0));
+      draft.thread = threadRef;
+      addReason(draft.reasons, `待人工选择（${options.length} 项建议）`);
+    } else {
+      const id = `thread:${entry.subscriptionId}:${entry.channelId}:${entry.threadId}`;
+      const existing = standalonePendingChoiceThreads.get(id);
+      if (!existing || Number(entry.createdAtMs || 0) >= Number(existing.entry.createdAtMs || 0)) {
+        standalonePendingChoiceThreads.set(id, { entry, sub, options });
+      }
+    }
+  }
+
   // 4. Deduplicate PR + parent Issue when both hit todos (same threadId or PR references #N)
   const threadIdsByNumber = new Map<number, Set<string>>();
   for (const t of repoThreads) {
@@ -609,6 +690,31 @@ export function buildBossTodos({
     });
   }
 
+  // 5b. Add standalone (unnumbered) pending-choice channel threads
+  for (const [id, { entry, sub, options }] of standalonePendingChoiceThreads.entries()) {
+    todos.push({
+      id,
+      repo: repo || entry.repo,
+      category: 'approval',
+      categoryRank: CATEGORY_RANK.approval,
+      sourceKinds: ['pending-choice'],
+      priority: '',
+      priorityRank: 99,
+      title: String(entry.title || entry.textPreview || 'Slack 线程待选择').trim(),
+      reason: `待人工选择（${options.length} 项建议）`,
+      waitingSinceMs: Number(entry.createdAtMs || 0),
+      thread: {
+        subscriptionId: entry.subscriptionId,
+        provider: entry.provider || sub.humanChannel?.provider || 'slack',
+        channelId: entry.channelId,
+        channelName: entry.channelName || sub.humanChannel?.channelName || entry.channelId,
+        threadId: entry.threadId,
+      },
+      subscriptionId: entry.subscriptionId,
+      channelId: entry.channelId,
+    });
+  }
+
   // 6. Sort: approval -> blocked -> delivery; then priority P0..P3; then longest-waiting first; then stable id
   todos.sort((a, b) => {
     if (a.categoryRank !== b.categoryRank) return a.categoryRank - b.categoryRank;
@@ -626,7 +732,12 @@ export function buildBossTodos({
 }
 
 export function getBossTodoStatusLabel(todo: BossTodoItem): string {
-  if (todo.category === 'approval') return '需人工审批';
+  if (todo.category === 'approval') {
+    if (todo.sourceKinds.includes('pending-choice') && !todo.sourceKinds.includes('human-gate')) {
+      return '待选择';
+    }
+    return '需人工审批';
+  }
   if (todo.category === 'delivery') {
     if (todo.inboxStatus === 'waiting_target') return '待绑定窗口';
     if (todo.inboxStatus === 'blocked_hop_limit') return '防循环拦截';

@@ -6,6 +6,7 @@ import {
   resolveTaskThreadAnchor,
   getSafeSlackAppFactorySummary,
   getSafeSlackUserAuthSummary,
+  normalizeQuickReplies,
 } from '../shared/channels/index.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
@@ -27,7 +28,7 @@ import {
 } from '../shared/operations.mjs';
 import { getToolchainStatus } from '../shared/paths.mjs';
 import { listHostAdapters } from '../shared/hosts/index.mjs';
-import { getDeskPreview } from './channel-runtime.mjs';
+import { getDeskPreview, safeChannelText } from './channel-runtime.mjs';
 import { buildClientUiState } from './client-state.mjs';
 import {
   detectWorkspaceContext as detectWorkspaceContextBase,
@@ -557,6 +558,39 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       ? db.listTaskChannelThreads({ limit: 500 }).filter((t) => subIds.has(t.subscription_id))
       : [];
 
+    const pendingQuickReplySpecs = (cfg.subscriptions || [])
+      .filter((sub) => {
+        if (!sub || sub.enabled === false) return false;
+        const ch = sub.humanChannel;
+        if (!ch?.enabled || !ch.provider || !ch.accountId || !ch.channelId) return false;
+        const sk = sub.scopeKey || resolveScopeComponents(sub)?.scopeKey || '';
+        return !configuredScopeKeys.size || !sk || configuredScopeKeys.has(sk);
+      })
+      .map((sub) => ({
+        subscriptionId: sub.id,
+        provider: sub.humanChannel.provider,
+        channelId: sub.humanChannel.channelId,
+        channelName: sub.humanChannel.channelName || sub.humanChannel.channelId,
+        repo: sub.repo,
+        scopeKey: sub.scopeKey || resolveScopeComponents(sub)?.scopeKey || '',
+      }));
+
+    const pendingQuickReplyThreads =
+      pendingQuickReplySpecs.length > 0 && typeof db?.listPendingQuickReplyThreads === 'function'
+        ? db
+            .listPendingQuickReplyThreads({
+              subscriptionSpecs: pendingQuickReplySpecs,
+              perChannelLimit: 100,
+              limit: 100,
+            })
+            .map((entry) => ({
+              ...entry,
+              options: normalizeQuickReplies((entry.options || []).map((opt) => safeChannelText(opt))),
+              textPreview: safeChannelText(entry.textPreview || ''),
+            }))
+            .filter((entry) => entry.options.length >= 2)
+        : [];
+
     const rawSyncStore = db.getKv('factory_config_sync', {});
     const factoryConfigDrift = {};
     if (rawSyncStore && typeof rawSyncStore === 'object') {
@@ -645,6 +679,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       channelPreview: getDeskPreview(db, cfg, resolvedSessionScopeKey || resolvedSessionRepo),
       channelScopeGaps,
       taskChannelThreads,
+      pendingQuickReplyThreads,
       channelAppFactory: {
         slack: getSafeSlackAppFactorySummary({ db, cfg }),
       },

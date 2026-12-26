@@ -172,7 +172,7 @@ export function BossDesk({
       data-slot="boss-desk"
       data-urgency={topTodo ? (isUrgent ? 'urgent' : 'warning') : 'none'}
       className={cn(
-        'shrink-0 border-b border-border border-l-[3px] px-2 py-1',
+        'relative z-[1] shrink-0 border-b border-border border-l-[3px] bg-background px-2 py-1.5',
         !topTodo
           ? 'border-l-transparent'
           : isUrgent

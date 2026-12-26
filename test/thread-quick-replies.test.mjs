@@ -284,6 +284,50 @@ test('deriveThreadQuickReplies: structured priority, human hide, deterministic e
     }),
     []
   );
+
+  // 7. noDecision flag suppresses both structured quickReplies and earlier Bot options (even under human-gate)
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请决策', { quickReplies: ['方案A', '方案B'], created_at_ms: 1000 }),
+        makeBotMsg('已自动解除，无需介入', {
+          message_id: '1700.005',
+          created_at_ms: 2000,
+          noDecision: true,
+        }),
+      ],
+      taskContext: { stage: 'stage:human-gate', category: 'approval', statusLabel: '需人工审批' },
+    }),
+    []
+  );
+
+  // 8. Narrowed isHumanGateContext: pending-choice category:'approval' without human-gate must NOT inject fallback chips on empty/failed load
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [],
+      taskContext: { category: 'approval', statusLabel: '待选择' },
+    }),
+    []
+  );
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [],
+      taskContext: { category: 'approval', statusLabel: '需人工审批' },
+    }),
+    ['按当前建议推进', '补充说明：']
+  );
+
+  // 9. Placeholder parity with decision-options.mjs
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('选择', {
+          quickReplies: ['文案', '选项', '[推荐]', '<xxx>', '...', '具体执行方案'],
+        }),
+      ],
+    }),
+    ['具体执行方案']
+  );
 });
 
 test('channel send --option syncs numbered options to Slack text idempotently, persists raw.quickReplies, survives refresh, and exposes sanitized quickReplies to UI', async (t) => {
@@ -527,6 +571,30 @@ test('channel send --option syncs numbered options to Slack text idempotently, p
   assert.equal(payload.messages[1].raw, undefined);
   assert.equal(JSON.stringify(payload.messages[1]).includes('do-not-expose'), false);
   assert.equal(JSON.stringify(payload.messages[1]).includes('xoxb-mock-token-value'), false);
+  assert.equal(payload.messages[0].noDecision, undefined);
+
+  // Verify raw.noDecision === true is exposed cleanly as noDecision: true
+  db.upsertChannelMessages('sub:acme__app:control', 'slack', 'C_OPT', [
+    {
+      messageId: '1700000900.000300',
+      threadId: '1700000900.000100',
+      senderId: 'U_BOT',
+      senderName: 'Control',
+      botId: 'B_BOT',
+      isBot: true,
+      direction: 'outbound',
+      text: '已恢复，无需决策',
+      raw: { source: 'agent_sent', noDecision: true },
+      createdAtMs: Date.now() + 2000,
+    },
+  ]);
+  const uiResNoDecision = await listHandler({
+    subscriptionId: 'sub:acme__app:control',
+    threadId: '1700000900.000100',
+    refresh: false,
+  });
+  const payloadNoDecision = JSON.parse(uiResNoDecision.content[0].text);
+  assert.equal(payloadNoDecision.messages[2].noDecision, true);
 });
 
 test('UI: ChannelThreadSheet renders dynamic quickReplies, hides bar when empty/human-replied, and prefills without auto-send', async (t) => {

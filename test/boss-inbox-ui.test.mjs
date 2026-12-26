@@ -4655,3 +4655,465 @@ test('server buildUiState + buildBossTodos + App: stage:blocked per-round dismis
     env.cleanup();
   }
 });
+
+test('server listPendingQuickReplyThreads + buildBossTodos + App: promotes unreplied >=2 quickReplies to 待选择, isolates shared/cross-repo/closed items, and jumps to Thread', async () => {
+  const env = makeTempEnv('gtd-pending-choice-');
+  const uiEnv = makeTempEnv('gtd-pending-choice-ui-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
+  const mockEnv = setupMockBrowserEnv();
+
+  let db = null;
+  try {
+    const ui = await loadBossUiHarness(uiEnv.dir);
+    const { buildBossTodos, getBossTodoStatusLabel } = ui.BossTodosLib;
+    const { DispatchDb } = await import('../src/shared/db.mjs');
+    const { createStateRuntime } = await import('../src/server/state.mjs');
+    const { createDefaultConfig, saveConfig, upsertChannelAccount } = await import('../src/shared/config.mjs');
+    const { setChannelSecret } = await import('../src/shared/channels/index.mjs');
+
+    const repo = 'acme/app';
+    const scopeKey = `github.com|default|${repo}`;
+    const subs = makeFactorySubs(repo);
+    const controlSubId = subs[0].id;
+    const dbPath = path.join(env.dir, 'dispatch.db');
+    const cfgPath = path.join(env.dir, 'config.json');
+    const secretsPath = path.join(env.dir, 'channel-secrets.json');
+
+    let cfg = createDefaultConfig();
+    cfg.repos.push({
+      id: `repo:${repo}`,
+      scopeKey,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo,
+      alias: 'app',
+      localPath: env.dir,
+      enabled: true,
+      factoryConfigPath: '',
+      allowSelfWakeMarkers: true,
+    });
+    cfg = upsertChannelAccount(cfg, {
+      id: 'acct-1',
+      provider: 'slack',
+      label: 'CtrlBot',
+      workspaceId: 'T1',
+      workspaceName: 'TestWS',
+      accountId: 'U_BOT',
+      botId: 'B_BOT',
+      accountName: 'CtrlBot',
+      scopes: ['channels:history', 'chat:write'],
+      tokenMask: 'xoxb-***',
+    }).config;
+    cfg.subscriptions = subs;
+    saveConfig(cfg, cfgPath);
+    setChannelSecret('acct-1', { botToken: 'xoxb-mock-pending-choice', appId: 'A_TEST' }, secretsPath);
+
+    db = new DispatchDb(dbPath);
+    const now = 1_760_000_000_000;
+    const seedTask = (number, { kind = 'issue', state = 'open', isMerged = false, stage = 'stage:work', labels = [stage, 'P2'], title = `Task #${number}` } = {}) => {
+      db.upsertRepoItem({
+        scopeKey,
+        repo,
+        number,
+        kind,
+        title,
+        state,
+        is_merged: isMerged,
+        stage,
+        labels,
+        priority: 'P2',
+        priority_rank: 2,
+        updated_at_ms: now - 30 * 60_000,
+      });
+    };
+
+    seedTask(701, { stage: 'stage:work', title: 'Normal task awaiting choice' });
+    seedTask(702, { stage: 'stage:blocked', title: 'Blocked task with options' });
+    seedTask(703, { stage: 'stage:work', title: 'Shared peer dismissed' });
+    seedTask(704, { stage: 'stage:work', title: 'Shared peer kept' });
+    seedTask(705, { stage: 'stage:human-gate', title: 'Human gate with options' });
+    seedTask(706, { state: 'closed', stage: 'stage:work', title: 'Closed task' });
+    seedTask(707, { kind: 'pr', state: 'open', isMerged: true, stage: 'stage:done', title: 'Merged PR' });
+    seedTask(708, { stage: 'stage:work', title: 'Insufficient options' });
+    seedTask(709, { stage: 'stage:work', title: 'No decision cleared' });
+    seedTask(710, { stage: 'stage:work', title: 'UI sent dismissed' });
+    seedTask(711, { stage: 'stage:blocked', title: 'Plain blocked task' });
+
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1760.701',
+        threadId: '1760.701',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'inbound',
+        text: '请决策 #701 发布方案',
+        raw: { repo, issueNumber: 701, quickReplies: ['[推荐] 合并发布', '延后处理'] },
+        createdAtMs: now - 25 * 60_000,
+      },
+      {
+        messageId: '1760.702',
+        threadId: '1760.702',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '请拍板 #702 阻塞解阻策略',
+        raw: { source: 'agent_sent', repo, issueNumber: 702, quickReplies: ['[推荐] 重试授权', '人工接管'] },
+        createdAtMs: now - 40 * 60_000,
+      },
+      {
+        messageId: '1760.703.1',
+        threadId: '1760.703',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '请确认 #703',
+        raw: { source: 'agent_sent', repo, targetIssueNumber: 703, quickReplies: ['同意 #703', '跳过 #703'] },
+        createdAtMs: now - 20 * 60_000,
+      },
+      {
+        messageId: '1760.703.2',
+        threadId: '1760.703',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '请确认 #704',
+        raw: { source: 'agent_sent', repo, targetIssueNumber: 704, quickReplies: ['推进 #704', '暂停 #704'] },
+        createdAtMs: now - 18 * 60_000,
+      },
+      {
+        messageId: '1760.703.3',
+        threadId: '1760.703',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: '同意 #703',
+        raw: { source: 'ui_sent', repo, targetIssueNumber: 703 },
+        createdAtMs: now - 10 * 60_000,
+      },
+      {
+        messageId: '1760.705',
+        threadId: '1760.705',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '请审批 #705',
+        raw: { source: 'agent_sent', repo, issueNumber: 705, quickReplies: ['通过审批', '打回修改'] },
+        createdAtMs: now - 22 * 60_000,
+      },
+      {
+        messageId: '1760.706',
+        threadId: '1760.706',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '旧单 #706',
+        raw: { source: 'agent_sent', repo, issueNumber: 706, quickReplies: ['选项A', '选项B'] },
+        createdAtMs: now - 19 * 60_000,
+      },
+      {
+        messageId: '1760.707',
+        threadId: '1760.707',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '旧 PR #707',
+        raw: { source: 'agent_sent', repo, issueNumber: 707, quickReplies: ['选项A', '选项B'] },
+        createdAtMs: now - 17 * 60_000,
+      },
+      {
+        messageId: '1760.708',
+        threadId: '1760.708',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '只有一条有效',
+        raw: { source: 'agent_sent', repo, issueNumber: 708, quickReplies: ['唯一有效', '文案', '...'] },
+        createdAtMs: now - 16 * 60_000,
+      },
+      {
+        messageId: '1760.709.1',
+        threadId: '1760.709',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '旧选项 #709',
+        raw: { source: 'agent_sent', repo, issueNumber: 709, quickReplies: ['选项1', '选项2'] },
+        createdAtMs: now - 15 * 60_000,
+      },
+      {
+        messageId: '1760.709.2',
+        threadId: '1760.709',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '已恢复无需决策',
+        raw: { source: 'agent_sent', repo, issueNumber: 709, noDecision: true },
+        createdAtMs: now - 5 * 60_000,
+      },
+      {
+        messageId: '1760.710.1',
+        threadId: '1760.710',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '请选择 #710',
+        raw: { source: 'agent_sent', repo, issueNumber: 710, quickReplies: ['选A', '选B'] },
+        createdAtMs: now - 14 * 60_000,
+      },
+      {
+        messageId: '1760.710.2',
+        threadId: '1760.710',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: true,
+        direction: 'inbound',
+        text: '选A',
+        raw: { source: 'ui_sent', repo, issueNumber: 710 },
+        createdAtMs: now - 4 * 60_000,
+      },
+      {
+        messageId: '1760.999',
+        threadId: '1760.999',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'outbound',
+        text: '他仓消息',
+        raw: { source: 'agent_sent', repo: 'other/repo', issueNumber: 999, quickReplies: ['A', 'B'] },
+        createdAtMs: now - 12 * 60_000,
+      },
+      {
+        messageId: '1760.800',
+        threadId: '1760.800',
+        senderId: 'U_BOT',
+        senderName: 'CtrlBot',
+        botId: 'B_BOT',
+        isBot: true,
+        direction: 'inbound',
+        text: '是否开启夜间自动巡检？',
+        raw: { quickReplies: ['开启巡检', '暂不开启'] },
+        createdAtMs: now - 8 * 60_000,
+      },
+    ]);
+
+    const stateRuntime = createStateRuntime({
+      hostAdapter: {
+        id: 'antigravity',
+        capabilities: { livenessProbe: 'none', dispatchTransport: 'cli-session' },
+        parseConversationId: (v) => String(v || ''),
+      },
+      sidecarWatch: {
+        check: async () => ({}),
+        health: () => ({ running: true, status: 'running', lastTickAt: Date.now(), lastError: '', updatedAt: Date.now(), stale: false }),
+      },
+      slackOAuthManager: { getStatus: () => ({ status: 'idle' }) },
+      server: null,
+    });
+    const uiState = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+    const pendingList = uiState.pendingQuickReplyThreads || [];
+    const pendingIds = pendingList.map((p) => p.number || p.threadId).sort();
+    assert.deepEqual(
+      pendingIds,
+      ['1760.800', 701, 702, 704, 705].sort(),
+      `Unexpected pendingQuickReplyThreads: ${JSON.stringify(pendingList)}`
+    );
+
+    const todos = buildBossTodos({
+      repo,
+      scopeKey,
+      tasks: uiState.tasks,
+      subscriptions: cfg.subscriptions,
+      taskChannelThreads: uiState.taskChannelThreads,
+      pendingQuickReplyThreads: uiState.pendingQuickReplyThreads,
+    });
+
+    assert.equal(todos[todos.length - 1].number, 711);
+    assert.equal(todos[todos.length - 1].category, 'blocked');
+    assert.equal(todos.filter((item) => item.number === 702).length, 1, 'Merged #702 must appear only once');
+
+    const todo701 = todos.find((item) => item.number === 701);
+    const todo702 = todos.find((item) => item.number === 702);
+    const todo704 = todos.find((item) => item.number === 704);
+    const todo705 = todos.find((item) => item.number === 705);
+    const todoPure = todos.find((item) => item.id === `thread:${controlSubId}:C_CTRL:1760.800`);
+
+    assert.equal(todo701?.category, 'approval');
+    assert.equal(getBossTodoStatusLabel(todo701), '待选择');
+    assert.equal(todo701?.thread?.threadId, '1760.701');
+
+    assert.equal(todo702?.category, 'approval');
+    assert.ok(todo702?.sourceKinds.includes('blocked') && todo702?.sourceKinds.includes('pending-choice'));
+    assert.equal(getBossTodoStatusLabel(todo702), '待选择');
+    assert.equal(todo702?.thread?.threadId, '1760.702');
+
+    assert.equal(getBossTodoStatusLabel(todo704), '待选择');
+    assert.equal(todos.find((item) => item.number === 703), undefined, '#703 must be dismissed');
+    assert.equal(getBossTodoStatusLabel(todo705), '需人工审批', 'human-gate takes priority over pending-choice');
+
+    assert.ok(todoPure, 'Standalone pure channel thread must be promoted');
+    assert.equal(todoPure?.category, 'approval');
+    assert.equal(getBossTodoStatusLabel(todoPure), '待选择');
+
+    const legacyTodos = buildBossTodos({
+      repo,
+      scopeKey,
+      tasks: uiState.tasks.filter((item) => item.number === 701),
+      subscriptions: cfg.subscriptions,
+    });
+    assert.deepEqual(legacyTodos, []);
+
+    db.upsertChannelMessages(controlSubId, 'slack', 'C_CTRL', [
+      {
+        messageId: '1760.703.4',
+        threadId: '1760.703',
+        senderId: 'U_BOSS',
+        senderName: 'Boss',
+        botId: '',
+        isBot: false,
+        direction: 'inbound',
+        text: '全部确认完毕',
+        raw: { repo },
+        createdAtMs: now - 2 * 60_000,
+      },
+    ]);
+    const afterGeneralReply = stateRuntime.buildUiState(db, cfg, { sessionRepo: repo });
+    assert.equal(
+      (afterGeneralReply.pendingQuickReplyThreads || []).some((p) => p.threadId === '1760.703'),
+      false,
+      'General human reply without targetIssueNumber must dismiss all pending choices in that thread'
+    );
+
+    let listCalls = 0;
+    let returnMessages = false;
+    ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
+      if (name === 'ui_get_state') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                ...uiState,
+                pendingQuickReplyThreads: [pendingList.find((p) => p.number === 701)].filter(Boolean),
+                tasks: uiState.tasks.filter((item) => item.number === 701),
+              }),
+            },
+          ],
+        };
+      }
+      if (name === 'ui_channel_action' && args?.action === 'ui_channel_list_messages') {
+        listCalls += 1;
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                messages: returnMessages
+                  ? [
+                      {
+                        subscription_id: controlSubId,
+                        provider: 'slack',
+                        channel_id: 'C_CTRL',
+                        message_id: '1760.701',
+                        thread_id: '1760.701',
+                        sender_id: 'U_BOT',
+                        sender_name: 'CtrlBot',
+                        bot_id: 'B_BOT',
+                        is_bot: true,
+                        isSelfBot: true,
+                        direction: 'inbound',
+                        text: '请决策 #701 发布方案',
+                        quickReplies: ['[推荐] 合并发布', '延后处理'],
+                        created_at_ms: now - 25 * 60_000,
+                        replyCount: 0,
+                        latestReplyAtMs: 0,
+                        linkedTask: { repo, number: 701, kind: 'issue', title: 'Normal task awaiting choice', state: 'open' },
+                        inboxStatus: '',
+                        inboxId: null,
+                        inboxError: '',
+                        attachments: [],
+                      },
+                    ]
+                  : [],
+                hasMore: false,
+                knownUsers: [],
+              }),
+            },
+          ],
+        };
+      }
+      return { content: [{ type: 'text', text: '{}' }] };
+    };
+
+    const mounted = ui.__mount(() => wrapProviders(ui, ui.createElement(ui.App, null)), {});
+    try {
+      await mounted.settle(30);
+      const bossDesk = mounted.findAll((el) => el.props?.['data-slot'] === 'boss-desk')[0];
+      assert.ok(bossDesk);
+      assert.equal(bossDesk.props?.['data-urgency'], 'urgent');
+      assert.ok(String(bossDesk.props?.className || '').includes('border-l-destructive'));
+      assert.ok(mounted.textOf(bossDesk).includes('待选择'));
+
+      // Empty message load on pending-choice must NOT inject ['按当前建议推进', '补充说明：']
+      const deskTodoBtn = mounted.findAll(
+        (el) => el.tag === 'button' && mounted.textOf(el).includes('#701')
+      )[0];
+      assert.ok(deskTodoBtn);
+      mounted.clickElement(deskTodoBtn);
+      await mounted.settle(20);
+      assert.ok(listCalls >= 1);
+      assert.equal(mounted.textOf().includes('按当前建议推进'), false);
+
+      // Refresh with actual Bot message -> renders 快捷回复 chips
+      returnMessages = true;
+      const syncThreadBtn = mounted.findAll(
+        (el) => el.tag === 'button' && el.props?.['aria-label'] === '同步 Slack 线程'
+      )[0];
+      assert.ok(syncThreadBtn);
+      mounted.clickElement(syncThreadBtn);
+      await mounted.settle(20);
+      assert.ok(mounted.textOf().includes('快捷回复'));
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '[推荐] 合并发布')[0]
+      );
+      assert.ok(
+        mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).trim() === '延后处理')[0]
+      );
+    } finally {
+      mounted.unmount();
+    }
+  } finally {
+    db?.close();
+    mockEnv.restore();
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    uiEnv.cleanup();
+    env.cleanup();
+  }
+});

@@ -1,12 +1,17 @@
 import type { ChannelMessageItem } from '@/types';
+import {
+  MAX_QUICK_REPLIES,
+  MAX_QUICK_REPLY_LENGTH,
+  PLACEHOLDER_OPTION_RE,
+} from '../../../shared/channels/engine/decision-options.mjs';
 
-export const MAX_QUICK_REPLIES = 4;
-export const MAX_QUICK_REPLY_LENGTH = 60;
+export { MAX_QUICK_REPLIES, MAX_QUICK_REPLY_LENGTH };
 
 export interface QuickReplyTaskContext {
   number?: number;
   stage?: string;
   category?: string;
+  statusLabel?: string;
 }
 
 export interface DeriveThreadQuickRepliesInput {
@@ -14,9 +19,6 @@ export interface DeriveThreadQuickRepliesInput {
   taskContext?: QuickReplyTaskContext | null;
   targetIssueNumber?: number | null;
 }
-
-const PLACEHOLDER_OPTION_RE =
-  /^(?:[.…\-—_~\s]+|<[^<>]{1,40}>|\[[^[\]]{1,40}\]|文案|选项|内容|原因|说明|具体意见|xxx+)$/i;
 
 const NO_DECISION_RE =
   /(?:无需(?:人工)?(?:决策|介入|拍板|审批|处理|操作)|已合入|已完结)/;
@@ -78,8 +80,13 @@ export function normalizeQuickReplyOptions(
   return out;
 }
 
+function hasNoDecisionFlag(msg: ChannelMessageItem | null | undefined): boolean {
+  return Boolean(msg?.noDecision || msg?.raw?.noDecision);
+}
+
 function isValidThreadMessage(msg: ChannelMessageItem | null | undefined): msg is ChannelMessageItem {
   if (!msg || typeof msg !== 'object') return false;
+  if (hasNoDecisionFlag(msg)) return true;
   if (String(msg.text || '').trim()) return true;
   if (Array.isArray(msg.attachments) && msg.attachments.length > 0) return true;
   if (Array.isArray(msg.quickReplies) && msg.quickReplies.length > 0) return true;
@@ -219,7 +226,7 @@ export function deriveThreadQuickReplies({
   const latest = scopedMessages.length > 0 ? scopedMessages[scopedMessages.length - 1] : null;
 
   if (latest) {
-    if (isHumanSentMessage(latest)) {
+    if (isHumanSentMessage(latest) || hasNoDecisionFlag(latest)) {
       return [];
     }
 
@@ -248,7 +255,7 @@ export function deriveThreadQuickReplies({
     if (effectiveTargetNum > 0) {
       for (let i = scopedMessages.length - 2; i >= 0; i -= 1) {
         const prev = scopedMessages[i];
-        if (isHumanSentMessage(prev)) break;
+        if (isHumanSentMessage(prev) || hasNoDecisionFlag(prev)) break;
         const prevText = String(prev.text || '').trim();
         if (prevText && NO_DECISION_RE.test(prevText)) break;
         if (getBotMessageIssueNumber(prev) === effectiveTargetNum) {
@@ -262,7 +269,7 @@ export function deriveThreadQuickReplies({
   }
 
   const isHumanGateContext =
-    taskContext?.category === 'approval' || taskContext?.stage === 'stage:human-gate';
+    taskContext?.stage === 'stage:human-gate' || taskContext?.statusLabel === '需人工审批';
   if (isHumanGateContext) {
     return ['按当前建议推进', '补充说明：'];
   }

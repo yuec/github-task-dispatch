@@ -43,7 +43,7 @@ export function AppHeader({
 }: AppHeaderProps) {
   const hasActiveRepo = Boolean(activeRepo);
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3">
+    <header className="flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-background px-3 py-1">
       {hasActiveRepo ? (
         <div className="flex min-w-0 flex-1 items-center [&>button]:max-w-[min(195px,100%)]">
           <RepoSwitcher

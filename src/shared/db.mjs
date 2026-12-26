@@ -93,6 +93,7 @@ import {
   listChannelMessagePage,
   listChannelMessages,
   listChannelUsers,
+  listPendingQuickReplyThreads,
   resetChannelCursor,
   upsertChannelCursor,
   upsertChannelMessages,
@@ -507,6 +508,10 @@ export class DispatchDb {
 
   listChannelMessagePage(opts = {}) {
     return listChannelMessagePage(this.conn, opts);
+  }
+
+  listPendingQuickReplyThreads(opts = {}) {
+    return listPendingQuickReplyThreads(this.conn, opts);
   }
 
   getChannelThreadReplyCounts(subscriptionId, provider = '', channelId = '') {
