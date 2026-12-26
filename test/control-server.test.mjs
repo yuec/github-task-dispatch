@@ -1133,21 +1133,36 @@ test('control-server: POST /v1/scopes/check returns ordered deduplicated missing
   const extraFieldRes = await postScopes({ scopeKeys: [], extraField: true });
   assert.equal(extraFieldRes.status, 400);
 
-  // 5. ENOENT config treats as 0 enabled repos; corrupted JSON returns 500 CONFIG_READ_ERROR
+  // 5. ENOENT config treats as 0 enabled repos; corrupted JSON and non-ENOENT read errors return sanitized 500 CONFIG_READ_ERROR
   fs.rmSync(cfgPath);
   const enoentRes = await postScopes({ scopeKeys: ['github.com|default|acme/alpha'] });
   assert.equal(enoentRes.status, 200);
   assert.deepEqual(enoentRes.body, { ok: true, missingScopeKeys: ['github.com|default|acme/alpha'] });
 
-  fs.writeFileSync(cfgPath, '{not-valid-json', 'utf8');
+  fs.writeFileSync(cfgPath, '"secretorg/privaterepo_invalid_json', 'utf8');
   const badJsonRes = await postScopes({ scopeKeys: [] });
   assert.equal(badJsonRes.status, 500);
   assert.equal(badJsonRes.body.code, 'CONFIG_READ_ERROR');
+  assert.equal(badJsonRes.body.error, 'Failed to parse config file');
+  assert.equal(badJsonRes.text.includes('secretorg'), false);
+  assert.equal(badJsonRes.text.includes('privaterepo'), false);
+  assert.equal(badJsonRes.text.includes(cfgPath), false);
+
+  fs.rmSync(cfgPath);
+  fs.mkdirSync(cfgPath);
+  const dirReadRes = await postScopes({ scopeKeys: [] });
+  assert.equal(dirReadRes.status, 500);
+  assert.equal(dirReadRes.body.code, 'CONFIG_READ_ERROR');
+  assert.equal(dirReadRes.body.error, 'Failed to read config file');
+  assert.equal(dirReadRes.text.includes(cfgPath), false);
+  assert.equal(dirReadRes.text.includes('EISDIR'), false);
+  fs.rmdirSync(cfgPath);
 
   fs.writeFileSync(cfgPath, '[]', 'utf8');
   const arrayJsonRes = await postScopes({ scopeKeys: [] });
   assert.equal(arrayJsonRes.status, 500);
   assert.equal(arrayJsonRes.body.code, 'CONFIG_READ_ERROR');
+  assert.equal(arrayJsonRes.body.error, 'Invalid config JSON root: expected object');
 
   // 6. Revoked peer rejected (403)
   db.revokePeerAndRotateSalt(client.nodeId);

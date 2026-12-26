@@ -32,19 +32,19 @@ function readEnabledControlScopeKeys(configPath) {
       ok: false,
       status: 500,
       code: 'CONFIG_READ_ERROR',
-      error: `Failed to read config file: ${String(err?.message || err)}`,
+      error: 'Failed to read config file',
     };
   }
 
   let rawCfg;
   try {
     rawCfg = JSON.parse(rawText);
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       status: 500,
       code: 'CONFIG_READ_ERROR',
-      error: `Failed to parse config file: ${String(err?.message || err)}`,
+      error: 'Failed to parse config file',
     };
   }
   if (!rawCfg || typeof rawCfg !== 'object' || Array.isArray(rawCfg)) {

@@ -174,7 +174,7 @@ async function handlePairCreate({ flags, env, _listInterfacesFn }) {
     } else if (runtimeUrl) {
       const parsedUrl = new URL(runtimeUrl);
       if (isWildcardHost(parsedUrl.hostname)) {
-        const port = Number(runtime?.port || parsedUrl.port);
+        const port = Number(runtime?.port || parsedUrl.port || 443);
         candidateUrls = collectLanCandidateUrls(
           port,
           _listInterfacesFn ? { listInterfacesFn: _listInterfacesFn } : undefined

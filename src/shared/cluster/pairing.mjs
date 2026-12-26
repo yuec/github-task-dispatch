@@ -17,6 +17,8 @@ const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SIMPLE_JSON_ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 const BASE64URL_NO_PAD_RE = /^[A-Za-z0-9_-]+$/;
 const CONTROL_CHAR_OR_MID_DOT_RE = /[\x00-\x1f\x7f\u00b7]/;
+const SENSITIVE_PAIRING_VALUE_RE =
+  /(xoxb|xapp|xoxe-1|xoxp)-[0-9]{6,}|\bgh[opsur]_[A-Za-z0-9]{36,}|\bgithub_pat_[A-Za-z0-9_]{50,}|-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY(?:\s+BLOCK)?-----/i;
 const ALLOWED_PAIRING_CODE_KEYS = new Set([
   'v',
   'url',
@@ -209,6 +211,9 @@ function validateTokenField(value, fieldName) {
   if (/\s/.test(value) || CONTROL_CHAR_OR_MID_DOT_RE.test(value)) {
     throw new Error(`Invalid pairing code: ${fieldName} contains forbidden whitespace or control characters`);
   }
+  if (SENSITIVE_PAIRING_VALUE_RE.test(value)) {
+    throw new Error(`Invalid pairing code: ${fieldName} contains forbidden sensitive credentials`);
+  }
   return value;
 }
 
@@ -223,6 +228,9 @@ function validatePairingDisplayName(displayName) {
   if (displayName.length > 128) {
     throw new Error('Invalid pairing code: displayName exceeds 128 characters');
   }
+  if (SENSITIVE_PAIRING_VALUE_RE.test(displayName)) {
+    throw new Error('Invalid pairing code: displayName contains forbidden sensitive credentials');
+  }
   return displayName.trim();
 }
 
@@ -230,9 +238,16 @@ function validatePairingCodePayload({ url, voucherId, pairingToken, pubKeyFp, di
   if (typeof url !== 'string' || !url.trim()) {
     throw new Error('Invalid pairing code: url is required');
   }
-  const normalizedUrl = normalizeHttpsEndpointUrl(url, 'url');
+  const trimmedUrl = url.trim();
+  const normalizedUrl = normalizeHttpsEndpointUrl(trimmedUrl, 'url');
   if (!normalizedUrl) {
     throw new Error('Invalid pairing code: url is required');
+  }
+  const afterScheme = trimmedUrl.slice('https://'.length);
+  const slashIdx = afterScheme.indexOf('/');
+  const rawPath = slashIdx === -1 ? '' : afterScheme.slice(slashIdx);
+  if (rawPath !== '' && rawPath !== '/') {
+    throw new Error('Invalid pairing code: url must not include a non-root path');
   }
   let parsedUrl;
   try {
@@ -325,15 +340,15 @@ export function decodePairingCode(raw) {
   let parsed;
   try {
     parsed = parseStrictJson(jsonText);
-  } catch (err) {
-    throw new Error(`Invalid pairing code JSON: ${String(err?.message || 'malformed JSON')}`);
+  } catch {
+    throw new Error('Invalid pairing code: malformed JSON payload');
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Invalid pairing code: payload must be a JSON object');
   }
   for (const key of Object.keys(parsed)) {
     if (!ALLOWED_PAIRING_CODE_KEYS.has(key)) {
-      throw new Error(`Invalid pairing code: unsupported field "${key}"`);
+      throw new Error('Invalid pairing code: unsupported payload field');
     }
   }
   if (parsed.v !== 1) {
