@@ -1009,6 +1009,198 @@ test('control-server: source enforces HTTPS-only timeouts, zero plain HTTP, and 
   const cacheDir = path.join(tmpHome, 'codex-plugin-cache');
   for (const target of [agyDir, codexDir, cacheDir, dshDir]) {
     assert.equal(fs.existsSync(path.join(target, 'src', 'control', 'server.mjs')), true, `missing server.mjs in ${target}`);
+    assert.equal(fs.existsSync(path.join(target, 'src', 'control', 'scopes-check.mjs')), true, `missing scopes-check.mjs in ${target}`);
     assert.equal(fs.existsSync(path.join(target, 'src', 'control', 'tls-pin.mjs')), true, `missing tls-pin.mjs in ${target}`);
   }
+});
+
+test('control-server: POST /v1/scopes/check returns ordered deduplicated missingScopeKeys and enforces privacy + fail-closed guards', async (t) => {
+  const { identityMod, pairingMod, envelopeMod, serverMod, tlsPinMod } = await loadClusterModules();
+  const { db, center, client, other, clusterId } = seedCluster(t, identityMod);
+
+  const voucher = pairingMod.createPairingVoucher(db.conn, {
+    clusterId,
+    centerNodeId: center.nodeId,
+    pubKeyFp: center.pubKeyFp,
+  });
+  const cfgDir = makeTmpDir(t, 'gtd-scopes-cfg-');
+  const cfgPath = path.join(cfgDir, 'config.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 1,
+      repos: [
+        { id: 'r1', repo: 'Acme/Alpha', scopeKey: 'github.com|default|acme/alpha', enabled: true },
+        // Legacy repo entry without scopeKey
+        { id: 'r2', repo: 'Acme/LegacyRepo' },
+        // Disabled repo should count as missing
+        { id: 'r3', repo: 'Acme/Disabled', scopeKey: 'github.com|default|acme/disabled', enabled: false },
+        // Unqueried secret repo must never leak
+        { id: 'r4', repo: 'SecretOrg/PrivateRepo', scopeKey: 'github.com|default|secretorg/privaterepo', enabled: true },
+      ],
+    }),
+    'utf8'
+  );
+
+  const srv = await serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: cfgPath,
+  });
+  t.after(() => srv.close());
+
+  const pairRes = await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/pair/accept',
+    body: buildPairPayload(pairingMod, { voucher, center, node: client }),
+  });
+  assert.equal(pairRes.status, 200);
+
+  const postScopes = (bodyObj, signer = client) => {
+    const rawBody = Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    return tlsPinMod.pinnedHttpsRequest({
+      url: srv.url,
+      expectedPubKeyFp: center.pubKeyFp,
+      method: 'POST',
+      path: '/v1/scopes/check',
+      body: rawBody,
+      envelope: signForRequest(envelopeMod, {
+        method: 'POST',
+        reqPath: '/v1/scopes/check',
+        rawBody,
+        sender: signer,
+        center,
+      }),
+    });
+  };
+
+  // 1. Positive check: ordered deduplicated missingScopeKeys, zero leakage of unqueried repos
+  const res1 = await postScopes({
+    scopeKeys: [
+      'github.com|default|acme/missing-1',
+      'github.com|default|acme/alpha',
+      'github.com|default|acme/missing-2',
+      'github.com|default|acme/legacyrepo',
+      'github.com|default|acme/disabled',
+      'github.com|default|acme/missing-1',
+    ],
+  });
+  assert.equal(res1.status, 200);
+  assert.deepEqual(res1.body, {
+    ok: true,
+    missingScopeKeys: [
+      'github.com|default|acme/missing-1',
+      'github.com|default|acme/missing-2',
+      'github.com|default|acme/disabled',
+    ],
+  });
+  assert.equal(res1.text.includes('secretorg/privaterepo'), false);
+  assert.equal(res1.text.includes('acme/alpha'), false);
+
+  // 2. Empty array probe for 0-repo clients
+  const emptyRes = await postScopes({ scopeKeys: [] });
+  assert.equal(emptyRes.status, 200);
+  assert.deepEqual(emptyRes.body, { ok: true, missingScopeKeys: [] });
+
+  // 3. Reject missing envelope (401) and untrusted peer (403)
+  const unauthRes = await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/scopes/check',
+    body: { scopeKeys: [] },
+  });
+  assert.equal(unauthRes.status, 401);
+
+  const untrustedRes = await postScopes({ scopeKeys: [] }, other);
+  assert.equal(untrustedRes.status, 403);
+
+  // 4. Reject >100 items, non-canonical/uppercase scopeKey, and extra fields
+  const tooMany = Array.from({ length: 101 }, (_, i) => `github.com|default|org/repo-${i}`);
+  const overLimitRes = await postScopes({ scopeKeys: tooMany });
+  assert.equal(overLimitRes.status, 400);
+
+  for (const badKey of ['github.com|default|Acme/Alpha', 'not-a-scope-key', 'github.com|default|org/repo|extra']) {
+    const badKeyRes = await postScopes({ scopeKeys: [badKey] });
+    assert.equal(badKeyRes.status, 400);
+    assert.equal(badKeyRes.body.code, 'INVALID_SCOPE_KEY');
+  }
+
+  const extraFieldRes = await postScopes({ scopeKeys: [], extraField: true });
+  assert.equal(extraFieldRes.status, 400);
+
+  // 5. ENOENT config treats as 0 enabled repos; corrupted JSON returns 500 CONFIG_READ_ERROR
+  fs.rmSync(cfgPath);
+  const enoentRes = await postScopes({ scopeKeys: ['github.com|default|acme/alpha'] });
+  assert.equal(enoentRes.status, 200);
+  assert.deepEqual(enoentRes.body, { ok: true, missingScopeKeys: ['github.com|default|acme/alpha'] });
+
+  fs.writeFileSync(cfgPath, '{not-valid-json', 'utf8');
+  const badJsonRes = await postScopes({ scopeKeys: [] });
+  assert.equal(badJsonRes.status, 500);
+  assert.equal(badJsonRes.body.code, 'CONFIG_READ_ERROR');
+
+  fs.writeFileSync(cfgPath, '[]', 'utf8');
+  const arrayJsonRes = await postScopes({ scopeKeys: [] });
+  assert.equal(arrayJsonRes.status, 500);
+  assert.equal(arrayJsonRes.body.code, 'CONFIG_READ_ERROR');
+
+  // 6. Revoked peer rejected (403)
+  db.revokePeerAndRotateSalt(client.nodeId);
+  const revokedRes = await postScopes({ scopeKeys: [] });
+  assert.equal(revokedRes.status, 403);
+  assert.equal(revokedRes.body.code, 'PEER_REVOKED');
+
+  // 7. Empty configPath returns 503 CONFIG_UNAVAILABLE
+  const noCfgSrv = await serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: '',
+  });
+  t.after(() => noCfgSrv.close());
+  const voucher2 = pairingMod.createPairingVoucher(db.conn, {
+    clusterId,
+    centerNodeId: center.nodeId,
+    pubKeyFp: center.pubKeyFp,
+  });
+  await tlsPinMod.pinnedHttpsRequest({
+    url: noCfgSrv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/pair/accept',
+    body: buildPairPayload(pairingMod, { voucher: voucher2, center, node: other }),
+  });
+  const noCfgBody = Buffer.from(JSON.stringify({ scopeKeys: [] }), 'utf8');
+  const noCfgRes = await tlsPinMod.pinnedHttpsRequest({
+    url: noCfgSrv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/scopes/check',
+    body: noCfgBody,
+    envelope: signForRequest(envelopeMod, {
+      method: 'POST',
+      reqPath: '/v1/scopes/check',
+      rawBody: noCfgBody,
+      sender: other,
+      center,
+    }),
+  });
+  assert.equal(noCfgRes.status, 503);
+  assert.equal(noCfgRes.body.code, 'CONFIG_UNAVAILABLE');
+
+  // 8. Line budget checks
+  const scopesCheckLines = fs.readFileSync(path.join(WORKTREE_ROOT, 'src/control/scopes-check.mjs'), 'utf8')
+    .replace(/\r?\n$/, '')
+    .split(/\r?\n/).length;
+  const serverLines = fs.readFileSync(CONTROL_SERVER_PATH, 'utf8')
+    .replace(/\r?\n$/, '')
+    .split(/\r?\n/).length;
+  assert.ok(scopesCheckLines <= 150, `scopes-check.mjs must stay <= 150 lines (got ${scopesCheckLines})`);
+  assert.ok(serverLines <= 800, `server.mjs must stay <= 800 lines (got ${serverLines})`);
 });

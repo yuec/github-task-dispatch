@@ -5,7 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pinnedHttpsRequest } from '../control/tls-pin.mjs';
 import { createSelfSignedTlsCert, deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
-import { createPairingVoucher, signPairingProof } from '../shared/cluster/pairing.mjs';
+import {
+  createPairingVoucher,
+  decodePairingCode,
+  encodePairingCode,
+  signPairingProof,
+} from '../shared/cluster/pairing.mjs';
 import { DispatchDb } from '../shared/db.mjs';
 import { getClusterState, initOrGetClusterState, listTrustedPeers, revokePeerAndRotateSalt } from '../shared/db/cluster-state.mjs';
 import {
@@ -15,7 +20,12 @@ import {
   waitForManagedSidecarStopped,
 } from '../shared/hosts/sidecar-launcher.mjs';
 import { getDataDir } from '../shared/paths.mjs';
-import { parseExplicitControlHost, parseExplicitControlPort } from '../sidecar/control-host.mjs';
+import {
+  collectLanCandidateUrls,
+  isWildcardHost,
+  parseExplicitControlHost,
+  parseExplicitControlPort,
+} from '../sidecar/control-host.mjs';
 import { getNumFlag, getStrFlag } from './commands.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -58,6 +68,21 @@ function buildAlreadyRunningError(holder) {
   return err;
 }
 
+function readControlRuntimeForPid(dataDir, childPid) {
+  const dbPath = path.join(dataDir, 'dispatch.db');
+  if (!fs.existsSync(dbPath)) return null;
+  const db = new DispatchDb(dbPath);
+  try {
+    const runtime = db.getKv('control_runtime', null);
+    if (runtime && Number(runtime.pid) === Number(childPid)) {
+      return runtime;
+    }
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
 async function waitForDaemonReady({ dataDir, lockPath, childPid, getExitedState, timeoutMs = 10_000 }) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -67,19 +92,24 @@ async function waitForDaemonReady({ dataDir, lockPath, childPid, getExitedState,
       throw buildAlreadyRunningError(lockMeta);
     }
     if (exited) {
+      let runtime = null;
+      try {
+        runtime = readControlRuntimeForPid(dataDir, childPid);
+      } catch (readErr) {
+        runtime = null;
+        if (readErr?.message) console.error(`[control] failed reading control_runtime on exit: ${readErr.message}`);
+      }
+      if (runtime?.lastError) {
+        throw new Error(`Control daemon failed to start: ${runtime.lastError}`);
+      }
       throw new Error(
         `Control daemon exited before becoming ready (code=${exited.code ?? 'null'}, signal=${exited.signal ?? 'null'})`
       );
     }
     if (lockMeta?.pid === childPid && fs.existsSync(path.join(dataDir, 'dispatch.db'))) {
-      const db = new DispatchDb(path.join(dataDir, 'dispatch.db'));
-      try {
-        const runtime = db.getKv('control_runtime', null);
-        if (runtime && Number(runtime.pid) === Number(childPid) && runtime.url) {
-          return runtime;
-        }
-      } finally {
-        db.close();
+      const runtime = readControlRuntimeForPid(dataDir, childPid);
+      if (runtime && runtime.listening !== false && runtime.url) {
+        return runtime;
       }
     }
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -114,17 +144,54 @@ async function handleControlInit({ flags, env }) {
   }
 }
 
-async function handlePairCreate({ flags, env }) {
+async function handlePairCreate({ flags, env, _listInterfacesFn }) {
   const dataDir = resolveControlDataDir(flags, env, { ensureDir: true });
   const identity = loadOrCreateNodeIdentity(dataDir);
   const ttlMs = getNumFlag(flags, 'ttl-ms');
   const maxAttempts = getNumFlag(flags, 'max-attempts');
+  const hasExplicitUrl = Object.prototype.hasOwnProperty.call(flags, 'url');
   const explicitUrl = getStrFlag(flags, 'url');
+  if (hasExplicitUrl && (!explicitUrl || !explicitUrl.trim())) {
+    throw new Error('--url requires a non-empty https:// URL');
+  }
+
   const db = openControlDb(dataDir);
   try {
     const clusterState = ensureClusterState(db, identity);
     const runtime = db.getKv('control_runtime', null);
-    const url = explicitUrl ? explicitUrl.trim() : String(runtime?.url || '');
+    const runtimeUrl = runtime && runtime.listening !== false ? String(runtime.url || '').trim() : '';
+
+    let effectiveUrl = '';
+    let candidateUrls;
+    if (hasExplicitUrl) {
+      effectiveUrl = explicitUrl.trim();
+      encodePairingCode({
+        url: effectiveUrl,
+        voucherId: '00000000-0000-0000-0000-000000000000',
+        pairingToken: '0'.repeat(64),
+        pubKeyFp: identity.pubKeyFp,
+      });
+    } else if (runtimeUrl) {
+      const parsedUrl = new URL(runtimeUrl);
+      if (isWildcardHost(parsedUrl.hostname)) {
+        const port = Number(runtime?.port || parsedUrl.port);
+        candidateUrls = collectLanCandidateUrls(
+          port,
+          _listInterfacesFn ? { listInterfacesFn: _listInterfacesFn } : undefined
+        );
+        if (candidateUrls.length === 0) {
+          const err = new Error(
+            'NO_LAN_CANDIDATE_URL: Control server is listening on a wildcard address and no non-internal IPv4 candidate URL was found; pass --url <https://...> explicitly'
+          );
+          err.code = 'NO_LAN_CANDIDATE_URL';
+          throw err;
+        }
+        effectiveUrl = candidateUrls[0];
+      } else {
+        effectiveUrl = runtimeUrl;
+      }
+    }
+
     const voucher = createPairingVoucher(db.conn, {
       clusterId: clusterState.clusterId,
       centerNodeId: identity.nodeId,
@@ -132,15 +199,26 @@ async function handlePairCreate({ flags, env }) {
       ...(ttlMs !== undefined ? { ttlMs } : {}),
       ...(maxAttempts !== undefined ? { maxAttempts } : {}),
     });
+    const pairingCode = effectiveUrl
+      ? encodePairingCode({
+          url: effectiveUrl,
+          voucherId: voucher.voucherId,
+          pairingToken: voucher.pairingToken,
+          pubKeyFp: identity.pubKeyFp,
+          ...(runtime?.displayName ? { displayName: runtime.displayName } : {}),
+        })
+      : '';
     return {
       ok: true,
       exitCode: 0,
       data: {
         voucherId: voucher.voucherId,
-        url,
+        url: effectiveUrl,
         pubKeyFp: identity.pubKeyFp,
         pairingToken: voucher.pairingToken,
         expiresAt: voucher.expiresAt,
+        ...(pairingCode ? { pairingCode } : {}),
+        ...(candidateUrls ? { candidateUrls } : {}),
       },
       text: '',
     };
@@ -149,17 +227,54 @@ async function handlePairCreate({ flags, env }) {
   }
 }
 
+const EXPLICIT_PAIR_ACCEPT_FLAGS = [
+  'url',
+  'voucher-id',
+  'voucher',
+  'token',
+  'pairing-token',
+  'pub-key-fp',
+  'fingerprint',
+];
+
 async function handlePairAccept({ flags, env }) {
-  const url = String(getStrFlag(flags, 'url') || '').trim();
-  const voucherId = String(getStrFlag(flags, 'voucher-id', 'voucher') || '').trim();
-  const pairingToken = String(getStrFlag(flags, 'token', 'pairing-token') || '').trim();
-  const centerPubKeyFp = String(getStrFlag(flags, 'pub-key-fp', 'fingerprint') || '').trim().toLowerCase();
+  const hasCodeFlag = Object.prototype.hasOwnProperty.call(flags, 'code');
   const displayName = String(getStrFlag(flags, 'display-name', 'name') || '').trim();
 
-  if (!url) throw new Error('--url is required');
-  if (!voucherId) throw new Error('--voucher-id is required');
-  if (!pairingToken) throw new Error('--token is required');
-  if (!centerPubKeyFp) throw new Error('--pub-key-fp is required');
+  let url;
+  let voucherId;
+  let pairingToken;
+  let centerPubKeyFp;
+
+  if (hasCodeFlag) {
+    const conflicting = EXPLICIT_PAIR_ACCEPT_FLAGS.filter((flag) =>
+      Object.prototype.hasOwnProperty.call(flags, flag)
+    );
+    if (conflicting.length > 0) {
+      throw new Error(
+        `--code cannot be combined with explicit pairing flags (${conflicting.map((f) => `--${f}`).join(', ')})`
+      );
+    }
+    const rawCode = typeof flags.code === 'string' ? flags.code.trim() : '';
+    if (!rawCode) {
+      throw new Error('--code requires a non-empty pairing code');
+    }
+    const decoded = decodePairingCode(rawCode);
+    url = decoded.url;
+    voucherId = decoded.voucherId;
+    pairingToken = decoded.pairingToken;
+    centerPubKeyFp = decoded.pubKeyFp;
+  } else {
+    url = String(getStrFlag(flags, 'url') || '').trim();
+    voucherId = String(getStrFlag(flags, 'voucher-id', 'voucher') || '').trim();
+    pairingToken = String(getStrFlag(flags, 'token', 'pairing-token') || '').trim();
+    centerPubKeyFp = String(getStrFlag(flags, 'pub-key-fp', 'fingerprint') || '').trim().toLowerCase();
+
+    if (!url) throw new Error('--url is required');
+    if (!voucherId) throw new Error('--voucher-id is required');
+    if (!pairingToken) throw new Error('--token is required');
+    if (!centerPubKeyFp) throw new Error('--pub-key-fp is required');
+  }
 
   const centerNodeId = deriveNodeId(centerPubKeyFp);
   const dataDir = resolveControlDataDir(flags, env, { ensureDir: true });
@@ -347,18 +462,22 @@ async function handleDaemonStatus({ flags, env }) {
       db.close();
     }
   }
+  const listening = Boolean(running && runtime && runtime.listening !== false && runtime.url);
   return {
     ok: true,
     exitCode: 0,
     data: {
       running,
+      listening,
       mode: running ? holder.mode || runtime?.mode || 'host-managed' : null,
       pid: running ? holder.pid : null,
-      url: runtime?.url || null,
+      url: listening ? runtime.url : null,
       host: runtime?.host || null,
       port: runtime?.port ?? null,
       pubKeyFp: runtime?.pubKeyFp || null,
       instanceBootId: runtime?.instanceBootId || null,
+      displayName: runtime?.displayName || null,
+      lastError: runtime?.lastError || '',
       startedAt: runtime?.startedAt ?? (running ? holder?.startedAt ?? null : null),
       dataDir,
     },
@@ -418,6 +537,7 @@ const CONTROL_ALLOWED_FLAGS = {
   'control pair create': new Set(['data-dir', 'ttl-ms', 'max-attempts', 'url', 'help']),
   'control pair accept': new Set([
     'data-dir',
+    'code',
     'url',
     'voucher-id',
     'voucher',
@@ -445,7 +565,7 @@ const CONTROL_MAX_POSITIONALS = {
  */
 export async function runControlCliCommand(
   commandKey,
-  { flags = {}, extraPos = [], env = process.env, configPath = '', _spawnFn, _readyTimeoutMs } = {}
+  { flags = {}, extraPos = [], env = process.env, configPath = '', _spawnFn, _readyTimeoutMs, _listInterfacesFn } = {}
 ) {
   const handler = CONTROL_HANDLERS[commandKey];
   if (!handler) {
@@ -468,5 +588,6 @@ export async function runControlCliCommand(
     configPath,
     ...(_spawnFn ? { _spawnFn } : {}),
     ...(_readyTimeoutMs !== undefined ? { _readyTimeoutMs } : {}),
+    ...(_listInterfacesFn ? { _listInterfacesFn } : {}),
   });
 }

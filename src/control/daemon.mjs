@@ -129,6 +129,7 @@ export async function startControlDaemon({
     getDbFn: effectiveGetDbFn,
     getDataDirFn: () => resolvedDataDir,
     loadConfigFn: effectiveLoadConfigFn,
+    configPath: resolvedConfigPath,
     mode: STANDALONE_MODE,
     pid: processObj.pid,
     forceEnable: true,
@@ -145,6 +146,7 @@ export async function startControlDaemon({
       configPath: resolvedConfigPath,
       secretsPath: resolvedSecretsPath,
       unrefTimers,
+      controlHost,
     });
 
     const bootDb = effectiveGetDbFn();
