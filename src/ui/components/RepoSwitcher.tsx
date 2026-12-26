@@ -39,12 +39,20 @@ export function RepoSwitcher({
   const channelSubs = activeSubs.filter(
     (s) => s.role === 'control' && s.humanChannel?.enabled && s.humanChannel?.channelId
   );
-  const runtimeStatus = state.toolchain.hostRuntime || {
+  const toolchain = state.toolchain;
+  const runtimeStatus = toolchain?.hostRuntime || {
     id: state.hostInfo?.id || 'unknown',
     label: 'host-runtime',
-    bin: state.toolchain.agentapi?.bin || '',
-    found: Boolean(state.toolchain.agentapi?.found),
+    bin: toolchain?.agentapi?.bin || '',
+    found: Boolean(toolchain?.agentapi?.found),
   };
+  const sidecar = state.sidecar;
+  const auth = state.auth;
+  const isThinClient = state.controlMode === 'thin-client';
+  const isControlOnline = isThinClient
+    ? state.connectionState === 'online' && !state.readonlySnapshot
+    : Boolean(sidecar?.running);
+  const controlSyncTs = Number(state.lastSyncedAt || sidecar?.lastTickAt || 0);
 
   return (
     <DropdownMenu>
@@ -80,22 +88,42 @@ export function RepoSwitcher({
         <DropdownMenuLabel>运行状态</DropdownMenuLabel>
         <div className="space-y-1.5 px-2 py-1 text-[11px]">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">Sidecar</span>
-            <span
-              className={`font-medium ${!state.sidecar.running && !sidecarLabel[state.sidecar.status] ? 'text-destructive' : ''}`}
-            >
-              {state.sidecar.running
-                ? `运行中 | ${formatTimeAgo(state.sidecar.lastTickAt)}`
-                : state.sidecar.status === 'unresponsive' ? '心跳超时' : sidecarLabel[state.sidecar.status] || '未运行'}
-            </span>
+            <span className="text-muted-foreground">{isThinClient ? 'Control 中心' : 'Sidecar'}</span>
+            {isThinClient ? (
+              <span className={`font-medium ${!isControlOnline ? 'text-destructive' : ''}`}>
+                {isControlOnline
+                  ? controlSyncTs > 0
+                    ? `已连接 | ${formatTimeAgo(controlSyncTs)}`
+                    : '已连接'
+                  : state.offlineReason
+                    ? `离线 | ${state.offlineReason}`
+                    : '离线'}
+              </span>
+            ) : (
+              <span
+                className={`font-medium ${!sidecar?.running && !sidecarLabel[sidecar?.status || ''] ? 'text-destructive' : ''}`}
+              >
+                {sidecar?.running
+                  ? `运行中 | ${formatTimeAgo(sidecar.lastTickAt)}`
+                  : sidecar?.status === 'unresponsive'
+                    ? '心跳超时'
+                    : sidecarLabel[sidecar?.status || ''] || '未运行'}
+              </span>
+            )}
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">GitHub CLI</span>
-            <span
-              className={`font-mono font-medium ${!state.auth.ok ? 'text-destructive' : ''}`}
-            >
-              {state.auth.ok ? state.auth.login : '未登录'}
-            </span>
+            {isThinClient ? (
+              <span className="font-mono font-medium">
+                {auth?.ok ? auth.login : '由 Control 托管'}
+              </span>
+            ) : (
+              <span
+                className={`font-mono font-medium ${!auth?.ok ? 'text-destructive' : ''}`}
+              >
+                {auth?.ok ? auth.login : '未登录'}
+              </span>
+            )}
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">{runtimeStatus.label}</span>
@@ -106,7 +134,7 @@ export function RepoSwitcher({
           <div className="flex items-center justify-between gap-2">
             <span className="text-muted-foreground">轮询周期</span>
             <span className="font-mono">
-              GitHub {state.config.pollIntervalSec}s | 渠道 {state.config.channelPollIntervalSec ?? 3}s
+              GitHub {state.config?.pollIntervalSec ?? 60}s | 渠道 {state.config?.channelPollIntervalSec ?? 3}s
             </span>
           </div>
 
@@ -114,13 +142,13 @@ export function RepoSwitcher({
             const ch = sub.humanChannel!;
             const providerLabel =
               state.channelProviders?.find((p) => p.id === ch.provider)?.name || ch.provider;
-            const account = (state.config.channelAccounts || []).find((a) => a.id === ch.accountId);
+            const account = (state.config?.channelAccounts || []).find((a) => a.id === ch.accountId);
             const runtime = ch.accountId ? state.channelRuntimeStatus?.[ch.accountId] : undefined;
             const chHealth = getControlChannelHealth(
               sub,
               state.channelCursors,
               state.channelRuntimeStatus,
-              state.config.channelAccounts
+              state.config?.channelAccounts
             );
             const runtimeForBadge =
               runtime && chHealth.healthState !== 'error' && runtime.status === 'error'
