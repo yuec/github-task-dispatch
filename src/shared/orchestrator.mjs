@@ -11,6 +11,7 @@ import {
 import { extractLinkedIssueNumbers } from './channels/engine/anchoring.mjs';
 import { resolveTaskThreadAnchor, syncControlProgressCardsForRepo } from './channels/channel-engine.mjs';
 import {
+  getDefaultDecisionOptions,
   pollControlChannels,
   pushControlEscalationsForRepo,
   sendControlChannelMessage,
@@ -655,7 +656,7 @@ async function handleWatchdogRecovery(
     `标题: ${item.title || `#${item.number}`}`,
     `角色/槽位: ${unit} (slot=${slot}, nonce=${nonce})`,
     `原因: ${reasonLabel}，已重派 ${priorRetries} 次仍未闭环（上限 ${maxRetries} 次），已停止自动重派。`,
-    `建议: 请人工检查遗留 worktree / 分支（${branchHint}）与对话状态后介入处理。`,
+    `建议: 推荐先检查遗留 worktree / 分支（${branchHint}）后释放槽位重新派发；也可暂缓由人工接管排查或重置至 stage:plan 重新评估。`,
   ];
   if (item.html_url) {
     alertLines.push(`链接: ${item.html_url}`);
@@ -781,46 +782,78 @@ async function handleWatchdogRecovery(
       nowMs,
     });
     if (claimedEsc) {
+      let committedPrimary = false;
       try {
-        const sentRes = await sendControlChannelMessage(db, cfg, {
-          subscriptionId: controlSub.id,
+        const sentRes = await sendControlDecisionNotification(db, cfg, {
+          subscription: controlSub,
           channelId: controlSub.humanChannel.channelId,
-          threadId: anchor?.thread_id || '',
+          anchor,
           repo,
           issueNumber: item.number,
           item,
-          anchorInherited: Boolean(anchor?.inherited),
-          anchorOwnerNumber: anchor?.inheritedFromNumber || item.number,
-          threadFromAnchor: Boolean(anchor?.thread_id),
-          source: 'escalation_push',
+          stage: 'lease_watchdog_exhausted',
+          allowSplit: true,
+          options: getDefaultDecisionOptions('lease_watchdog_exhausted', {
+            item,
+            slot,
+            branchHint,
+          }),
           text: alertText,
+          nowMs,
           fetchFn,
           secretsPath,
-        });
-        slackStatus = 'sent';
-        slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
-        slackThreadId = String(
-          sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
-        ).trim();
-        slackMessageId = sentRes.messageId || '';
-        db.updateEscalationPushStatus(
-          escDedupKey,
-          'sent',
-          {
-            channelId: slackChannelId,
-            threadId: slackThreadId,
-            messageId: slackMessageId,
+          onPrimarySent: (primaryRes, meta) => {
+            committedPrimary = true;
+            slackStatus = 'sent';
+            slackChannelId = primaryRes.channelId || controlSub.humanChannel.channelId;
+            slackThreadId = String(
+              meta?.finalThreadId ||
+                primaryRes.anchoredThreadId ||
+                primaryRes.threadId ||
+                primaryRes.messageId ||
+                ''
+            ).trim();
+            slackMessageId = primaryRes.messageId || '';
+            db.updateEscalationPushStatus(
+              escDedupKey,
+              'sent',
+              {
+                channelId: slackChannelId,
+                threadId: slackThreadId,
+                messageId: slackMessageId,
+              },
+              nowMs
+            );
           },
-          nowMs
-        );
+        });
+        if (!committedPrimary) {
+          slackStatus = 'sent';
+          slackChannelId = sentRes.channelId || controlSub.humanChannel.channelId;
+          slackThreadId = String(
+            sentRes.finalThreadId || sentRes.anchoredThreadId || sentRes.threadId || sentRes.messageId || ''
+          ).trim();
+          slackMessageId = sentRes.messageId || '';
+          db.updateEscalationPushStatus(
+            escDedupKey,
+            'sent',
+            {
+              channelId: slackChannelId,
+              threadId: slackThreadId,
+              messageId: slackMessageId,
+            },
+            nowMs
+          );
+        }
       } catch (err) {
-        slackStatus = 'failed';
-        db.updateEscalationPushStatus(
-          escDedupKey,
-          'failed',
-          { detail: String(err?.message || err || 'Watchdog escalation send failed') },
-          nowMs
-        );
+        if (!committedPrimary) {
+          slackStatus = 'failed';
+          db.updateEscalationPushStatus(
+            escDedupKey,
+            'failed',
+            { detail: String(err?.message || err || 'Watchdog escalation send failed') },
+            nowMs
+          );
+        }
       }
     }
   }
@@ -976,7 +1009,7 @@ function buildCycleAlertText(repo, cycle, itemsByNumber) {
       `[DAG 循环依赖告警] 仓库 ${repo} 检测到循环依赖，相关任务已暂停自动派发:`,
       `涉及 Issue: ${numsText}`,
       ...edgeLines,
-      '建议: 请在 GitHub 解除上述循环 blocked_by 依赖边，下一同步周期将自动恢复 DAG Ready Queue 派发。',
+      '建议: 推荐由 Control 诊断并移除一条冗余 blocked_by 破环（下一同步周期将自动恢复 DAG Ready Queue 派发），或暂缓等待人工确认依赖顺序。',
     ].join('\n'),
   };
 }
@@ -992,7 +1025,7 @@ function buildInflightDependencyAlertText(repo, item, blockedByOpen, activeUnits
       `[DAG 在途依赖变更告警] Issue ${repo} #${item.number}${unitInfo}`,
       `标题: ${item.title || `#${item.number}`}`,
       `新增未满足前置依赖 (blocked_by): ${blockersText}`,
-      '处理策略: 已按安全约定保留当前运行中 Worker 与工作树不强杀，请人工决策是否继续或暂停。',
+      '处理策略: 已保留在途 Worker 与工作树不强杀；推荐保持在途 Worker 收尾、依赖单先行，也可暂停当前任务等待前置依赖合入或移除误挂 blocked_by。',
       ...(item.html_url ? [`链接: ${item.html_url}`] : []),
     ].join('\n'),
   };
@@ -1019,7 +1052,7 @@ function buildPrMisplacedWorkAlertText(repo, item, detection, linkedIssueNumbers
       : '未识别到（请检查 PR 正文 Closes/Fixes/Resolves #N 或标题 (#N)）';
   const targetIssueLabel =
     linkedIssueNumbers.length > 0 ? `关联 Issue #${linkedIssueNumbers[0]}` : '对应关联 Issue';
-  const remediation = `请将 \`stage:work\` 与返工标记移至${targetIssueLabel}，并移除 PR #${prNum} 上的 \`stage:work\``;
+  const remediation = `推荐将 \`stage:work\` 与返工标记移至${targetIssueLabel}，并移除 PR #${prNum} 上的 \`stage:work\``;
 
   return {
     title: `[PR 错贴告警] ${repo} PR #${prNum}`,
@@ -1124,6 +1157,7 @@ async function emitControlDependencyAlert(
           item: anchorItem,
           stage: kind,
           allowSplit: resolvedIssueNumber > 0,
+          options: getDefaultDecisionOptions(kind, { item: anchorItem, extra }),
           text: alertText,
           nowMs,
           fetchFn,
@@ -1152,6 +1186,30 @@ async function emitControlDependencyAlert(
               },
               nowMs
             );
+            if (
+              primaryRes?.ok !== false &&
+              (kind === 'rework_limit_exceeded' || kind === 'github_identity_mismatch') &&
+              resolvedIssueNumber > 0 &&
+              (anchorItem?.stage === 'stage:blocked' ||
+                (Array.isArray(anchorItem?.labels) && anchorItem.labels.includes('stage:blocked')))
+            ) {
+              const prevBlockedEpoch = db.getLabelEpoch(
+                controlSub.id,
+                scope.scopeKey,
+                resolvedIssueNumber,
+                'escalation:stage:blocked'
+              );
+              if (!prevBlockedEpoch.is_active) {
+                db.setLabelEpoch(
+                  controlSub.id,
+                  scope,
+                  resolvedIssueNumber,
+                  'escalation:stage:blocked',
+                  { isActive: true, epoch: Number(prevBlockedEpoch.epoch || 0) + 1 },
+                  nowMs
+                );
+              }
+            }
           },
         });
         if (!committedPrimary) {
@@ -1465,7 +1523,7 @@ async function handleReworkCircuitBreak(
     `标题: ${item.title || `#${num}`}`,
     `角色/订阅: ${unit} (${sub.id})`,
     `原因: rework_limit_exceeded（返工 ${transition.reworkCount} 次 > 上限 ${transition.maxRework} 次, epoch=e${transition.epoch}），已停止自动派发并${labelUpdateOk ? '标记 stage:blocked' : '在本地标记阻塞（远端标签同步失败，请人工检查）'}。`,
-    `恢复说明: 请人工定位根因并处理后，执行 "task release-slot --repo ${repo} --number ${num} --reset-rework"（或移除 stage:blocked 并切回目标 stage 标签）以重新入队。`,
+    `恢复说明: 推荐先复位返工计数并带明确根因打回重写（执行 "task release-slot --repo ${repo} --number ${num} --reset-rework" 并移除 stage:blocked），也可拆小退回 stage:plan 或暂缓由人工接管。`,
   ];
   if (labelUpdateError) {
     alertLines.push(`标签告警: ${labelUpdateError}`);

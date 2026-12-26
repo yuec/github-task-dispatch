@@ -484,7 +484,7 @@ function buildIdentityMismatchAlertText(m) {
       `[身份回读硬断言告警] ${kindLabel} ${m.repo} #${m.number} 检测到账号串号 (${actionLabel})`,
       `角色/工位: ${m.unit || m.role || 'scoped'} (account=${m.accountId})`,
       `预期账号: @${m.expectedLogin} | 实际账号: @${m.actualLogin}`,
-      `处置: 已自动标记 stage:blocked 并拦截后续验收与合入；请改用 "$GTD github exec --account ${m.accountId} -- <gh|git> ..." 重新提交后解除阻塞。`,
+      `处置: 已自动标记 stage:blocked 并拦截后续验收与合入；推荐切换正确绑定账号（"$GTD github exec --account ${m.accountId} -- <gh|git> ..."）重跑后解除 stage:blocked，或暂停自动派发核查账号配置。`,
     ].join('\n'),
   };
 }

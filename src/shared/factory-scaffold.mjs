@@ -104,6 +104,7 @@ export function renderControlPlaybook(repo, cliCommand) {
 - **纯等待前置依赖（禁止挂 \`stage:blocked\`）**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。
 - **人工拍板后立即摘除 \`stage:blocked\`**：一旦人类拍板“按前置顺序等待”，Control 须立即摘除 \`stage:blocked\`，保持目标阶段 + 原生 \`blocked_by\`。
 - **真实阻塞与 \`cycle\` 破环**：\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
+- **禁止裸阻塞/裸决策（Must-Provide-Options）**：向 Control 频道汇报 \`stage:blocked\`、\`stage:human-gate\` 或发起任何人工决策时，必须遵循「\`根因判断 -> 首选推荐方案与理由 -> 2-4 个可直接回复的 --option\`」（首条以 \`[推荐]\` 开头、单条 \`<= 60\` 字符、零占位文案、零 \`U+00B7\`），严禁发送不带可执行选项的裸告警/裸提问；\`--no-decision\` 仅限用于已解除/纯结项/纯进度同步说明，严禁滥用于阻塞提问。
 
 ## 状态机单一实体契约
 
@@ -167,7 +168,8 @@ function renderPlannerPlaybook(repo, cliCommand) {
    - **Non-Goals**：显式声明本期不做项，防止范围蔓延
    - **可独立验收闭环**：含优先级标签（\`P0\` / \`P1\` / \`P2\` / \`P3\`）、通道标签（\`track:fast\` 或 \`track:full\`）及正向/反向/边界验收例（至少各 1 条）
    - **\`blocked_by\`**：若子单之间存在代码或契约先后关系，使用 GitHub 原生 \`blocked_by\`（\`gh issue edit <子单号> --add-blocked-by <前置单号>\`）建立依赖边（严禁在正文自造 HTML 依赖注释；无前置依赖时显式标注 \`blocked_by: 无\`）
-5. 对已拆清、无高风险歧义的子单直接打 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）。
+5. 对已拆清、无高风险歧义的子单按**防建单抢跑顺序（Link-Before-Label）**推进至 \`stage:work\` 交由 DAG Ready Queue 自动按依赖顺序捡单（或 \`track:full\` 先流转到 \`stage:sensor\`）：
+   - **Link-Before-Label 三步建单顺序**：先**不带 \`stage:*\` 标签**创建全部子单 -> 立即挂载并 API 核验全部原生 \`blocked_by\` 依赖边 -> 核验通过后再补打 \`stage:work\` / \`stage:sensor\` / \`stage:plan\`，严禁先贴 \`stage:*\` 再补挂 \`blocked_by\` 导致瞬时抢跑派发。
    - **依赖与阻塞单一语义**：单纯等待前置依赖合入的子单，**禁止挂 \`stage:blocked\`**；应保持在目标执行阶段（\`stage:work\` / \`stage:sensor\`）并挂 GitHub 原生 \`blocked_by\`，由 DAG Ready Queue 自动解锁。\`stage:blocked\` 严格仅留给需要人工/外部介入的真实阻塞；\`cycle\` 循环依赖会进入老板席提醒人工调整 \`blocked_by\` 破环。
 6. **父跟踪单收口与下游核对**：拆单完成并移除父单 \`stage:plan\` 时，须在父跟踪单列出**全部子单编号**与**依赖末节点**，并显式标注其处于**跟踪态**（待全部子单合入后由 Control 汇总关闭并标记 \`stage:done\`）；拆解下游阶段前须先核对前置接口是否已合入 \`main\` 及父单闭环清单，避免下游卡在未闭环父单上。
 
