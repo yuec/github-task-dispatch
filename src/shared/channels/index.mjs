@@ -34,9 +34,17 @@ export {
 
 export {
   CHANNEL_INBOX_RETRY_DELAYS_MS,
+  DECISION_OPTIONS_MATRIX,
   DEFAULT_INBOX_MAX_RETRIES,
   ESCALATION_STAGES,
   INLINE_IMAGE_MAX_BYTES,
+  MAX_QUICK_REPLIES,
+  MAX_QUICK_REPLY_LENGTH,
+  MAX_SLACK_INITIAL_COMMENT_LENGTH,
+  PLACEHOLDER_OPTION_RE,
+  UNKNOWN_BLOCK_NOTICE,
+  appendNumberedOptionsToText,
+  assertDecisionOptions,
   buildCoalescedControlChannelPrompt,
   buildControlChannelPrompt,
   createChannelDispatchCoordinator,
@@ -44,19 +52,21 @@ export {
   drainChannelInbox,
   evaluateInboundChannelMessage,
   formatControlEscalationMessage,
+  getDefaultDecisionOptions,
+  isPlaceholderOption,
   isSharedTaskThread,
   listTasksAnchoredToThread,
+  normalizeQuickReplies,
   pollControlChannels,
   pushControlEscalationsForRepo,
   readControlChannelAttachment,
   readControlChannelHistory,
   relayAssistantChannelReply,
+  resolveDecisionSplitLabel,
   resolveTaskThreadAnchor,
   sendControlChannelMessage,
   sendControlDecisionNotification,
 } from './channel-engine.mjs';
-
-export { normalizeQuickReplies } from './engine/messaging.mjs';
 
 export {
   isControlChannelPrompt,

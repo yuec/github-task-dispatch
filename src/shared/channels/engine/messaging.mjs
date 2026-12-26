@@ -21,6 +21,35 @@ import {
   trySetReactionState,
 } from './assistant-state.mjs';
 import { INLINE_IMAGE_MAX_BYTES, inferMimeTypeFromName } from './coordinator.mjs';
+import {
+  MAX_QUICK_REPLIES,
+  MAX_QUICK_REPLY_LENGTH,
+  MAX_SLACK_INITIAL_COMMENT_LENGTH,
+  appendNumberedOptionsToText,
+  assertDecisionOptions,
+  normalizeQuickReplies,
+} from './decision-options.mjs';
+
+export { MAX_QUICK_REPLIES, MAX_QUICK_REPLY_LENGTH, normalizeQuickReplies };
+
+const DECISION_GATE_EXEMPT_SOURCES = new Set([
+  'ui_sent',
+  'decision_split_notice',
+  'assistant_relay',
+  'progress_card',
+  'project_sync_warning',
+]);
+
+const DECISION_REQUIRED_STAGES = new Set(['stage:human-gate', 'stage:blocked']);
+
+function extractItemDecisionStage(item) {
+  if (!item || typeof item !== 'object') return '';
+  const directStage = String(item.stage || '').trim();
+  if (DECISION_REQUIRED_STAGES.has(directStage)) return directStage;
+  const labels = Array.isArray(item.labels) ? item.labels.map((l) => String(l || '').trim()) : [];
+  const gateLabel = labels.find((l) => DECISION_REQUIRED_STAGES.has(l));
+  return gateLabel || directStage;
+}
 
 function assertSubscriptionRepoMatches(sub, explicitRepo) {
   const cleanExplicit = String(explicitRepo || '').trim();
@@ -38,35 +67,6 @@ function assertSubscriptionRepoMatches(sub, explicitRepo) {
     );
   }
   return normalizedSub || normalizedExplicit;
-}
-
-export const MAX_QUICK_REPLIES = 4;
-export const MAX_QUICK_REPLY_LENGTH = 60;
-
-/**
- * Normalize structured quick-reply options (trim, single-line, <= 60 chars, dedupe, max 4).
- */
-export function normalizeQuickReplies(
-  options,
-  { maxCount = MAX_QUICK_REPLIES, maxLength = MAX_QUICK_REPLY_LENGTH } = {}
-) {
-  if (!Array.isArray(options) || options.length === 0) return [];
-  const out = [];
-  const seen = new Set();
-  for (const item of options) {
-    const clean = String(item ?? '')
-      .replace(/[\r\n\t]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!clean) continue;
-    const chars = Array.from(clean);
-    const clipped = (chars.length > maxLength ? chars.slice(0, maxLength).join('') : clean).trim();
-    if (!clipped || seen.has(clipped)) continue;
-    seen.add(clipped);
-    out.push(clipped);
-    if (out.length >= maxCount) break;
-  }
-  return out;
 }
 
 /**
@@ -93,6 +93,8 @@ export async function sendControlChannelMessage(
     originThreadId = '',
     stage = '',
     decisionRequest = false,
+    noDecision = false,
+    checkIssueNumbers = [],
     nowMs = Date.now(),
     files = [],
     filePaths = [],
@@ -149,7 +151,7 @@ export async function sendControlChannelMessage(
   const cleanReplyToMessageId = String(replyToMessageId || '').trim();
   const resolvedRepo = num > 0 || targetNum > 0 ? subRepo : '';
   const targetTag = targetNum > 0 ? `[#${targetNum}]` : '';
-  const outboundText =
+  const taggedText =
     targetNum > 0 && cleanText
       ? cleanText.startsWith(targetTag)
         ? cleanText
@@ -194,25 +196,74 @@ export async function sendControlChannelMessage(
   const account = (cfg.channelAccounts || []).find((a) => a.id === ch.accountId);
   const cleanSource = String(source || 'agent_sent').trim();
   const isUiHumanSend = cleanSource === 'ui_sent';
-  const quickReplies = isUiHumanSend ? [] : normalizeQuickReplies(options);
+  const isNoDecision = Boolean(noDecision);
+  const quickReplies = isUiHumanSend || isNoDecision ? [] : normalizeQuickReplies(options);
+
+  if (isNoDecision && Boolean(decisionRequest)) {
+    throw new Error('Parameter conflict: --no-decision cannot be combined with --decision or --approval');
+  }
+  if (isNoDecision && !isUiHumanSend && normalizeQuickReplies(options).length > 0) {
+    throw new Error('Parameter conflict: --no-decision cannot be combined with --option');
+  }
+
   const cleanOriginThreadId = String(originThreadId || '').trim();
   const effectiveNowMs = Number(nowMs) || Date.now();
-  let resolvedStage = String(stage || item?.stage || '').trim();
-  if (!resolvedStage && Array.isArray(item?.labels) && item.labels.includes('stage:human-gate')) {
-    resolvedStage = 'stage:human-gate';
-  }
-  if (!resolvedStage && num > 0 && (resolvedScopeKey || resolvedRepo) && db && typeof db.getRepoItem === 'function') {
-    const cachedItem = db.getRepoItem(resolvedScopeKey || resolvedRepo, num);
-    resolvedStage = String(cachedItem?.stage || '').trim();
-    if (
-      !resolvedStage &&
-      Array.isArray(cachedItem?.labels) &&
-      cachedItem.labels.includes('stage:human-gate')
-    ) {
-      resolvedStage = 'stage:human-gate';
+  const explicitStage = String(stage || '').trim();
+  const itemStage = extractItemDecisionStage(item);
+  let resolvedStage = explicitStage || itemStage;
+  let gateStage = DECISION_REQUIRED_STAGES.has(explicitStage)
+    ? explicitStage
+    : DECISION_REQUIRED_STAGES.has(itemStage)
+      ? itemStage
+      : '';
+  let gateIssueNumber = gateStage ? num || targetNum : 0;
+
+  const numbersToCheck = [];
+  const seenCheckNums = new Set();
+  for (const rawN of [num, targetNum, ...(Array.isArray(checkIssueNumbers) ? checkIssueNumbers : [])]) {
+    const parsed = Number(rawN);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const cleanN = Math.trunc(parsed);
+      if (!seenCheckNums.has(cleanN)) {
+        seenCheckNums.add(cleanN);
+        numbersToCheck.push(cleanN);
+      }
     }
   }
+  const lookupScope = resolvedScopeKey || resolvedRepo || subRepo;
+  if (lookupScope && db && typeof db.getRepoItem === 'function') {
+    for (const checkNum of numbersToCheck) {
+      const cachedItem = db.getRepoItem(lookupScope, checkNum);
+      const cachedStage = extractItemDecisionStage(cachedItem);
+      if (!resolvedStage && (checkNum === num || (num === 0 && checkNum === targetNum))) {
+        resolvedStage = cachedStage;
+      }
+      if (!gateStage && DECISION_REQUIRED_STAGES.has(cachedStage)) {
+        gateStage = cachedStage;
+        gateIssueNumber = checkNum;
+      }
+    }
+  }
+
+  const isExemptSource = DECISION_GATE_EXEMPT_SOURCES.has(cleanSource);
+  if (!isExemptSource && !isNoDecision && (Boolean(decisionRequest) || Boolean(gateStage))) {
+    assertDecisionOptions(options, {
+      stage: gateStage || resolvedStage,
+      issueNumber: gateIssueNumber || num || targetNum,
+      decisionRequest: Boolean(decisionRequest),
+      source: cleanSource,
+    });
+  }
+
+  const outboundText =
+    !isUiHumanSend && !isNoDecision && quickReplies.length > 0
+      ? appendNumberedOptionsToText(taggedText, quickReplies, {
+          maxLength: outgoingFiles.length > 0 ? MAX_SLACK_INITIAL_COMMENT_LENGTH : 0,
+        })
+      : taggedText;
+
   const isExplicitDecisionBaseline =
+    !isNoDecision &&
     num > 0 &&
     updateAnchor !== false &&
     !isUiHumanSend &&
@@ -260,6 +311,7 @@ export async function sendControlChannelMessage(
       ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
       ...(quickReplies.length > 0 ? { quickReplies } : {}),
       ...(Boolean(decisionRequest) ? { decisionRequest: true } : {}),
+      ...(isNoDecision ? { noDecision: true } : {}),
       text: outboundText,
     };
   }
@@ -351,13 +403,14 @@ export async function sendControlChannelMessage(
           ...(isUiHumanSend ? { pendingEcho: true } : {}),
           ...(String(replyKey || '').trim() ? { replyKey: String(replyKey).trim() } : {}),
           ...(quickReplies.length > 0 ? { quickReplies } : {}),
-          ...(resolvedRepo ? { repo: resolvedRepo } : {}),
+          ...(subRepo ? { repo: subRepo } : {}),
           ...(num > 0 ? { issueNumber: num } : {}),
           ...(targetNum > 0 ? { targetIssueNumber: targetNum } : {}),
           ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
           ...(cleanOriginThreadId ? { originThreadId: cleanOriginThreadId } : {}),
           ...(resolvedStage ? { stage: resolvedStage } : {}),
           ...(decisionRequest ? { decisionRequest: true } : {}),
+          ...(isNoDecision ? { noDecision: true } : {}),
         },
       },
     ]);
@@ -475,6 +528,7 @@ export async function sendControlChannelMessage(
     threadId: resolvedThreadId,
     attachments: resolvedAttachments,
     ...(quickReplies.length > 0 ? { quickReplies } : {}),
+    ...(isNoDecision ? { noDecision: true } : {}),
     ...(cleanReplyToMessageId ? { replyToMessageId: cleanReplyToMessageId } : {}),
     ...(cleanOriginThreadId ? { originThreadId: cleanOriginThreadId } : {}),
     ...(targetNum > 0 ? { repo: resolvedRepo, targetIssueNumber: targetNum } : {}),

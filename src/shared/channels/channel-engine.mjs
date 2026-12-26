@@ -44,3 +44,18 @@ export {
   sendControlDecisionNotification,
   syncControlProgressCardsForRepo,
 } from './engine/notifications.mjs';
+
+export {
+  DECISION_OPTIONS_MATRIX,
+  MAX_QUICK_REPLIES,
+  MAX_QUICK_REPLY_LENGTH,
+  MAX_SLACK_INITIAL_COMMENT_LENGTH,
+  PLACEHOLDER_OPTION_RE,
+  UNKNOWN_BLOCK_NOTICE,
+  appendNumberedOptionsToText,
+  assertDecisionOptions,
+  getDefaultDecisionOptions,
+  isPlaceholderOption,
+  normalizeQuickReplies,
+  resolveDecisionSplitLabel,
+} from './engine/decision-options.mjs';

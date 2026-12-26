@@ -908,6 +908,11 @@ export async function runCli(
       const hasIssuesFlag = flags.issues !== undefined || flags['issue-numbers'] !== undefined;
       const issueNumbers = parseIssueNumbersFlags(flags, { required: false });
       const primaryIssue = issueNumbers[0] ?? null;
+      const decisionRequest = Boolean(flags.decision || flags.approval);
+      const noDecision = Boolean(flags['no-decision']);
+      if (noDecision && decisionRequest) {
+        throw new Error('Parameter conflict: --no-decision cannot be combined with --decision or --approval');
+      }
       const dryRun = Boolean(flags['dry-run']);
 
       data = await opChannelSend(db, cfg, {
@@ -919,7 +924,9 @@ export async function runCli(
         threadId: getStrFlag(flags, 'thread', 'thread-id') || '',
         repo: explicitRepo,
         issueNumber: primaryIssue,
-        decisionRequest: Boolean(flags.decision || flags.approval),
+        checkIssueNumbers: issueNumbers,
+        decisionRequest,
+        noDecision,
         dryRun,
       });
 

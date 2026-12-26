@@ -207,16 +207,30 @@ export function listChannelCursors(conn, { subscriptionId = '' } = {}) {
   return rows.map((r) => hydrateChannelCursor(r));
 }
 
-function buildPreserveRawScalarExpr(baseExpr, fieldName) {
+function buildPreserveRawScalarPatch(fieldName) {
   const path = `$.${fieldName}`;
   return `CASE
-    WHEN json_valid(channel_messages.raw_json)
-      AND json_valid(${baseExpr})
-      AND json_extract(channel_messages.raw_json, '${path}') IS NOT NULL
+    WHEN json_extract(channel_messages.raw_json, '${path}') IS NOT NULL
       AND json_extract(channel_messages.raw_json, '${path}') <> ''
       AND (json_extract(excluded.raw_json, '${path}') IS NULL OR json_extract(excluded.raw_json, '${path}') = '')
-    THEN json_set(${baseExpr}, '${path}', json_extract(channel_messages.raw_json, '${path}'))
-    ELSE ${baseExpr}
+    THEN json_object('${fieldName}', json_extract(channel_messages.raw_json, '${path}'))
+    ELSE '{}'
+  END`;
+}
+
+function buildPreserveRawBoolPatch(fieldName) {
+  const path = `$.${fieldName}`;
+  return `CASE
+    WHEN json_type(channel_messages.raw_json, '${path}') IN ('true', 'false')
+      AND (json_type(excluded.raw_json, '${path}') IS NULL OR json_type(excluded.raw_json, '${path}') = 'null')
+    THEN json_object(
+      '${fieldName}',
+      CASE json_type(channel_messages.raw_json, '${path}')
+        WHEN 'true' THEN json('true')
+        ELSE json('false')
+      END
+    )
+    ELSE '{}'
   END`;
 }
 
@@ -230,32 +244,45 @@ export function upsertChannelMessages(
   { clearPendingEcho = false } = {}
 ) {
   if (!Array.isArray(messages) || messages.length === 0) return 0;
-  let mergedBaseExpr = 'excluded.raw_json';
-  for (const field of ['source', 'repo', 'issueNumber', 'targetIssueNumber', 'replyToMessageId', 'replyKey']) {
-    mergedBaseExpr = buildPreserveRawScalarExpr(mergedBaseExpr, field);
+  let patchedExpr = 'excluded.raw_json';
+  for (const field of [
+    'source',
+    'repo',
+    'issueNumber',
+    'targetIssueNumber',
+    'replyToMessageId',
+    'replyKey',
+    'stage',
+    'originThreadId',
+  ]) {
+    patchedExpr = `json_patch(${patchedExpr}, ${buildPreserveRawScalarPatch(field)})`;
   }
-  const mergedMetaExpr = `CASE
-    WHEN json_valid(channel_messages.raw_json)
-      AND json_valid(${mergedBaseExpr})
-      AND json_type(channel_messages.raw_json, '$.quickReplies') = 'array'
+  for (const boolField of ['decisionRequest', 'noDecision']) {
+    patchedExpr = `json_patch(${patchedExpr}, ${buildPreserveRawBoolPatch(boolField)})`;
+  }
+  patchedExpr = `json_patch(${patchedExpr}, CASE
+    WHEN json_type(channel_messages.raw_json, '$.quickReplies') = 'array'
       AND json_array_length(json_extract(channel_messages.raw_json, '$.quickReplies')) > 0
       AND json_extract(excluded.raw_json, '$.quickReplies') IS NULL
-    THEN json_set(${mergedBaseExpr}, '$.quickReplies', json(json_extract(channel_messages.raw_json, '$.quickReplies')))
-    ELSE ${mergedBaseExpr}
+    THEN json_object('quickReplies', json(json_extract(channel_messages.raw_json, '$.quickReplies')))
+    ELSE '{}'
+  END)`;
+  if (!clearPendingEcho) {
+    patchedExpr = `json_patch(${patchedExpr}, CASE
+      WHEN json_extract(channel_messages.raw_json, '$.pendingEcho') = 1
+        AND json_extract(excluded.raw_json, '$.pendingEcho') IS NULL
+      THEN json_object('pendingEcho', json('true'))
+      ELSE '{}'
+    END)`;
+  }
+  const mergedExpr = `CASE
+    WHEN json_valid(channel_messages.raw_json) AND json_valid(excluded.raw_json)
+    THEN ${patchedExpr}
+    ELSE excluded.raw_json
   END`;
   const rawJsonExpr = clearPendingEcho
-    ? `CASE
-         WHEN json_valid(${mergedMetaExpr}) THEN json_remove(${mergedMetaExpr}, '$.pendingEcho')
-         ELSE ${mergedMetaExpr}
-       END`
-    : `CASE
-         WHEN json_valid(channel_messages.raw_json)
-           AND json_valid(excluded.raw_json)
-           AND json_extract(channel_messages.raw_json, '$.pendingEcho') = 1
-           AND json_extract(excluded.raw_json, '$.pendingEcho') IS NULL
-         THEN json_set(${mergedMetaExpr}, '$.pendingEcho', json('true'))
-         ELSE ${mergedMetaExpr}
-       END`;
+    ? `CASE WHEN json_valid(${mergedExpr}) THEN json_remove(${mergedExpr}, '$.pendingEcho') ELSE ${mergedExpr} END`
+    : mergedExpr;
   const stmt = conn.prepare(
     `INSERT INTO channel_messages (
        subscription_id, provider, channel_id, message_id, thread_id,

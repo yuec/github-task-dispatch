@@ -1015,6 +1015,7 @@ test('BossInboxSheet reflects independent thread_id per task after split & expli
       repo,
       issueNumber: 402,
       source: 'agent_sent',
+      noDecision: true,
       text: '[#402] 常规进度同步：需要人工审批状态继续观察中',
       nowMs: T3,
       fetchFn,
@@ -1221,6 +1222,7 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
         issueNumber: 501,
         source: 'escalation_push',
         stage: 'stage:human-gate',
+        options: ['同意发布 #501', '暂缓发布 #501'],
         text: '需要再次确认终审',
         nowMs: T3,
         secretsPath: env.secretsPath,
@@ -1234,6 +1236,7 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
         repo,
         issueNumber: 501,
         decisionRequest: true,
+        options: ['同意继续发布', '打回修改后再发'],
       });
       assert.equal(sent.ok, true);
       const anchor = db.getTaskChannelThread({ scopeKey, number: 501, subscriptionId: sub.id });
@@ -1249,7 +1252,7 @@ test('opChannelSend supports explicit --decision flag and escalation_push(stage:
         issueNumber: 501,
         source: 'agent_sent',
         stage: 'stage:blocked',
-        options: ['补充阻塞原因'],
+        options: ['补充阻塞原因', '暂缓等待处理'],
         text: '阻塞选项不应推进 human-gate 基线',
         nowMs: blockedCreatedAt,
         secretsPath: env.secretsPath,
@@ -1327,51 +1330,108 @@ test('runCli channel send parses --decision and --approval as boolean flags with
 
     // 1. --decision before --text with --dry-run must NOT swallow --text and must NOT call fetch
     const dryBeforeText = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--decision', '--text', '请审批发布', '--dry-run'],
+      [
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--issue',
+        '701',
+        '--decision',
+        '--option',
+        '同意发布 #701',
+        '--option',
+        '暂缓等待复核',
+        '--text',
+        '请审批发布',
+        '--dry-run',
+      ],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
     assert.equal(dryBeforeText.data.dryRun, true);
     assert.equal(dryBeforeText.data.decisionRequest, true);
-    assert.equal(dryBeforeText.data.text, '请审批发布');
+    assert.equal(dryBeforeText.data.text, '请审批发布\n\n1. 同意发布 #701\n2. 暂缓等待复核');
     assert.equal(fetchCalls, 0);
 
     // 2. --decision immediately before --dry-run must NOT swallow --dry-run and must NOT send live message
     const dryTrailing = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请审批发布', '--decision', '--dry-run'],
+      [
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--issue',
+        '701',
+        '--text',
+        '请审批发布',
+        '--option',
+        '同意发布 #701',
+        '--option',
+        '暂缓等待复核',
+        '--decision',
+        '--dry-run',
+      ],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
     assert.equal(dryTrailing.data.dryRun, true);
     assert.equal(dryTrailing.data.decisionRequest, true);
     assert.equal(fetchCalls, 0);
 
-    // 3. --decision=false must parse as false (no decisionRequest, no baseline advance)
-    const dryFalse = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--decision=false', '--dry-run'],
-      { configPath: cfgPath, secretsPath: env.secretsPath }
+    // 3. --decision=false must NOT exempt stage:human-gate from MISSING_DECISION_OPTIONS; --no-decision is the explicit exemption
+    await assert.rejects(
+      () =>
+        runCli(
+          ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--decision=false', '--dry-run'],
+          { configPath: cfgPath, secretsPath: env.secretsPath }
+        ),
+      (err) => err?.code === 'MISSING_DECISION_OPTIONS'
     );
-    assert.equal(dryFalse.data.dryRun, true);
-    assert.equal(dryFalse.data.decisionRequest, undefined);
     assert.equal(fetchCalls, 0);
 
-    const liveFalse = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--decision=false'],
+    const dryNoDecision = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--no-decision', '--dry-run'],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
-    assert.equal(liveFalse.data.ok, true);
+    assert.equal(dryNoDecision.data.dryRun, true);
+    assert.equal(dryNoDecision.data.noDecision, true);
+    assert.equal(dryNoDecision.data.decisionRequest, undefined);
+    assert.equal(fetchCalls, 0);
+
+    const liveNoDecision = await runCli(
+      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '普通同步', '--no-decision'],
+      { configPath: cfgPath, secretsPath: env.secretsPath }
+    );
+    assert.equal(liveNoDecision.data.ok, true);
+    assert.equal(liveNoDecision.data.noDecision, true);
     assert.equal(fetchCalls, 1);
-    const anchorAfterFalse = db.getTaskChannelThread({ scopeKey, number: 701, subscriptionId: sub.id });
-    assert.equal(Number(anchorAfterFalse?.decision_baseline_at || 0), 0);
-    const msgAfterFalse = db.getChannelMessage({
+    const anchorAfterNoDecision = db.getTaskChannelThread({ scopeKey, number: 701, subscriptionId: sub.id });
+    assert.equal(Number(anchorAfterNoDecision?.decision_baseline_at || 0), 0);
+    const msgAfterNoDecision = db.getChannelMessage({
       subscriptionId: sub.id,
       provider: 'slack',
       channelId: 'C_CTRL',
-      messageId: liveFalse.data.messageId,
+      messageId: liveNoDecision.data.messageId,
     });
-    assert.equal(Boolean(msgAfterFalse?.raw?.decisionRequest), false);
+    assert.equal(Boolean(msgAfterNoDecision?.raw?.decisionRequest), false);
+    assert.equal(msgAfterNoDecision?.raw?.noDecision, true);
 
     // 4. --decision at end (no value) succeeds and advances decision_baseline_at
     const liveDecision = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请拍板发布', '--decision'],
+      [
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--issue',
+        '701',
+        '--text',
+        '请拍板发布',
+        '--option',
+        '同意发布 #701',
+        '--option',
+        '暂缓等待复核',
+        '--decision',
+      ],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
     assert.equal(liveDecision.data.ok, true);
@@ -1389,7 +1449,22 @@ test('runCli channel send parses --decision and --approval as boolean flags with
 
     // 5. --approval works identically in both dry-run and live send
     const dryApproval = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--approval', '--text', '请审批 PR', '--dry-run'],
+      [
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--issue',
+        '701',
+        '--approval',
+        '--option',
+        '同意合并 PR',
+        '--option',
+        '打回修改 PR',
+        '--text',
+        '请审批 PR',
+        '--dry-run',
+      ],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
     assert.equal(dryApproval.data.dryRun, true);
@@ -1397,7 +1472,21 @@ test('runCli channel send parses --decision and --approval as boolean flags with
     assert.equal(fetchCalls, 2);
 
     const liveApproval = await runCli(
-      ['channel', 'send', '--sub', sub.id, '--issue', '701', '--text', '请审批 PR', '--approval'],
+      [
+        'channel',
+        'send',
+        '--sub',
+        sub.id,
+        '--issue',
+        '701',
+        '--text',
+        '请审批 PR',
+        '--option',
+        '同意合并 PR',
+        '--option',
+        '打回修改 PR',
+        '--approval',
+      ],
       { configPath: cfgPath, secretsPath: env.secretsPath }
     );
     assert.equal(liveApproval.data.ok, true);

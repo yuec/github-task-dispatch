@@ -286,7 +286,7 @@ test('deriveThreadQuickReplies: structured priority, human hide, deterministic e
   );
 });
 
-test('channel send --option persists raw.quickReplies without polluting Slack text, survives refresh, and exposes sanitized quickReplies to UI', async (t) => {
+test('channel send --option syncs numbered options to Slack text idempotently, persists raw.quickReplies, survives refresh, and exposes sanitized quickReplies to UI', async (t) => {
   const env = makeTempEnv('gtd-opt-cli-');
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = env.dir;
@@ -343,7 +343,7 @@ test('channel send --option persists raw.quickReplies without polluting Slack te
   const db = new DispatchDb(env.dbPath);
   t.after(() => db.close());
 
-  // 1. CLI --option dry-run keeps text untouched and preserves comma-containing options
+  // 1. CLI --option dry-run appends numbered options to outbound text and preserves comma-containing options
   const dryRes = await runCli(
     [
       'channel',
@@ -363,8 +363,33 @@ test('channel send --option persists raw.quickReplies without polluting Slack te
     { configPath: env.cfgPath, secretsPath: env.secretsPath }
   );
   assert.equal(dryRes.data.dryRun, true);
-  assert.equal(dryRes.data.text, '请确认 #128 处理策略');
+  assert.equal(
+    dryRes.data.text,
+    '请确认 #128 处理策略\n\n1. 方案A，先等 #126\n2. 方案B：强制先开 #128'
+  );
   assert.deepEqual(dryRes.data.quickReplies, ['方案A，先等 #126', '方案B：强制先开 #128']);
+
+  // Idempotent when body already ends with identical numbered block
+  const dryIdempotent = await runCli(
+    [
+      'channel',
+      'send',
+      '--sub',
+      'sub:acme__app:control',
+      '--text',
+      '请确认 #128 处理策略\n\n1. 方案A，先等 #126\n2. 方案B：强制先开 #128',
+      '--option',
+      '1. 方案A，先等 #126',
+      '--option',
+      '2. 方案B：强制先开 #128',
+      '--dry-run',
+    ],
+    { configPath: env.cfgPath, secretsPath: env.secretsPath }
+  );
+  assert.equal(
+    dryIdempotent.data.text,
+    '请确认 #128 处理策略\n\n1. 方案A，先等 #126\n2. 方案B：强制先开 #128'
+  );
 
   // 2. Engine sendControlChannelMessage sends clean text to Slack API and persists raw.quickReplies locally
   const postedPayloads = [];
@@ -409,8 +434,11 @@ test('channel send --option persists raw.quickReplies without polluting Slack te
 
   assert.equal(sentRes.ok, true);
   assert.equal(postedPayloads.length, 1);
-  assert.equal(postedPayloads[0].text, '请决策是否先开 #128');
-  assert.equal(postedPayloads[0].text.includes('先等 #126'), false);
+  assert.equal(
+    postedPayloads[0].text,
+    '请决策是否先开 #128\n\n1. 先等 #126 合入\n2. 强制先开 #128\n3. 暂缓处理\n4. 关闭此单'
+  );
+  assert.equal(postedPayloads[0].text.includes('第五个应被截断'), false);
   assert.equal(postedPayloads[0].quickReplies, undefined);
 
   // Subsequent Slack sync upsert lacking quickReplies must preserve raw.quickReplies

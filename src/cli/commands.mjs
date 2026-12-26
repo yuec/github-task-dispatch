@@ -90,6 +90,7 @@ export const BOOLEAN_FLAGS = new Set([
   'reset-rework',
   'decision',
   'approval',
+  'no-decision',
   'apply',
   'allow-pending-inbox',
   'write-md',
@@ -157,7 +158,7 @@ export function parseArgs(tokens) {
     const rawKey = eqIdx >= 0 ? tok.slice(2, eqIdx) : tok.slice(2);
     const explicitVal = eqIdx >= 0 ? tok.slice(eqIdx + 1) : undefined;
 
-    if (rawKey.startsWith('no-') && explicitVal === undefined) {
+    if (rawKey.startsWith('no-') && !BOOLEAN_FLAGS.has(rawKey) && explicitVal === undefined) {
       const baseKey = rawKey.slice(3);
       flags[baseKey] = false;
       continue;

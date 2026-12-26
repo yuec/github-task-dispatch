@@ -7,6 +7,7 @@ import { getChannelProvider } from '../registry.mjs';
 import { getChannelSecret } from '../secret-store.mjs';
 import { extractLinkedIssueNumbers, isSharedTaskThread, resolveTaskThreadAnchor } from './anchoring.mjs';
 import { resolveThreadHumanTargetMessageIds, trySetReactionState } from './assistant-state.mjs';
+import { getDefaultDecisionOptions, resolveDecisionSplitLabel } from './decision-options.mjs';
 import { sendControlChannelMessage } from './messaging.mjs';
 
 export const PROGRESS_CARD_STAGES = new Set([
@@ -21,29 +22,6 @@ export const PROGRESS_CARD_STAGES = new Set([
 
 export const ESCALATION_STAGES = new Set(['stage:human-gate', 'stage:blocked', 'stage:done']);
 export const DECISION_SPLIT_STAGES = new Set(['stage:human-gate', 'stage:blocked']);
-
-function resolveDecisionSplitLabel(stage = '', splitSummary = '') {
-  const cleanSummary = String(splitSummary || '').replace(/[\r\n\u00b7]+/g, ' ').trim();
-  if (cleanSummary) return cleanSummary;
-  switch (String(stage || '').trim()) {
-    case 'stage:human-gate':
-      return '需要人工审批';
-    case 'stage:blocked':
-      return '任务已阻塞';
-    case 'dependency_cycle':
-      return 'DAG 循环依赖告警';
-    case 'inflight_dependency_added':
-      return 'DAG 在途依赖变更告警';
-    case 'rework_limit_exceeded':
-      return '返工熔断告警';
-    case 'github_identity_mismatch':
-      return 'GitHub 身份校验异常';
-    case 'pr_misplaced_work':
-      return 'PR 错贴工作流标记';
-    default:
-      return String(stage || '需要人工决策').replace(/[\r\n\u00b7]+/g, ' ').trim();
-  }
-}
 
 /**
  * Send an independent human-decision notification (human-gate, blocked, or DAG/guardrail alert).
@@ -66,6 +44,7 @@ export async function sendControlDecisionNotification(
     allowSplit = true,
     options = [],
     decisionRequest = false,
+    noDecision = false,
     nowMs = Date.now(),
     fetchFn,
     secretsPath = '',
@@ -103,6 +82,7 @@ export async function sendControlDecisionNotification(
     source: 'escalation_push',
     stage,
     decisionRequest,
+    noDecision,
     options,
     text,
     nowMs,
@@ -229,11 +209,11 @@ export function formatControlEscalationMessage(item, signals = {}, events = []) 
     reasonText = `${reasonText.slice(0, 197)}...`;
   }
 
-  let nextStep = '可直接在本 Thread 回复处理意见，Control 将自动跟进。';
+  let nextStep = '待 Control 诊断上下文后补充定制选项；可先按下方默认选项回复或等待 Control 跟进。';
   if (stage === 'stage:human-gate') {
-    nextStep = '请确认审批或合并意见；可直接在本 Thread 回复，Control 将自动跟进。';
+    nextStep = '请按下方编号选项回复审批或合并意见（也可补充具体说明），Control 将自动跟进。';
   } else if (stage === 'stage:blocked') {
-    nextStep = '任务当前受阻需要人工介入；可直接在本 Thread 回复处理指令，Control 将自动跟进。';
+    nextStep = '任务当前受阻，请按下方推荐选项回复处理指令，Control 将自动跟进。';
   } else if (stage === 'stage:done') {
     nextStep = '任务已完结；如需补充说明或后续操作，可直接在本 Thread 回复。';
   }
@@ -244,6 +224,8 @@ export function formatControlEscalationMessage(item, signals = {}, events = []) 
   }
   if (reasonText) {
     lines.push(`原因/进展: ${reasonText}`);
+  } else if (stage === 'stage:blocked' || (stage !== 'stage:human-gate' && stage !== 'stage:done')) {
+    lines.push('原因/进展: 未知阻塞原因（待 Control 诊断上下文后补充定制选项）');
   }
   lines.push(`下一步: ${nextStep}`);
   return lines.join('\n');
@@ -410,6 +392,10 @@ export async function pushControlEscalationsForRepo(
             item,
             stage: s,
             allowSplit: DECISION_SPLIT_STAGES.has(s),
+            options:
+              s === 'stage:human-gate' || s === 'stage:blocked'
+                ? getDefaultDecisionOptions(s, { item, signals })
+                : [],
             text: formatControlEscalationMessage(item, signals, events),
             nowMs,
             fetchFn,
