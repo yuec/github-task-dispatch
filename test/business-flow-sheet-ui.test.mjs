@@ -1943,3 +1943,104 @@ test('AC-2 & AC-3 (UI): switching repo while draft/confirm mutation is in-flight
   assert.equal(gammaText.includes('BETA_LEAKED_CONFIRM'), false);
   assert.equal(gammaText.includes('已确认业务线 beta-flow 基线'), false);
 });
+
+test('BusinessFlowSheet readonly=true disables 确认基线 button and blocks confirm invocation', async (t) => {
+  const harness = createUiTestHarness(t, { prefix: 'gtd-bf-readonly-' });
+  const ui = await harness.loadBundle({
+    exports: [
+      `export { ToastProvider } from '@/components/ui/toaster';`,
+      `export { TooltipProvider } from '@/components/ui/tooltip';`,
+      `export { BusinessFlowSheet } from '@/components/BusinessFlowSheet';`,
+    ],
+  });
+  const wrap = (node) =>
+    ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, node));
+
+  const confirmCalls = [];
+  const mounted = await harness.mount(
+    (props) => wrap(ui.createElement(ui.BusinessFlowSheet, props)),
+    {
+      open: true,
+      onOpenChange: () => {},
+      repo: 'acme/alpha',
+      readonly: true,
+      callUiTool: async (name, args) => {
+        if (name === 'ui_get_business_flows') {
+          return {
+            ok: true,
+            repo: 'acme/alpha',
+            localPath: '/tmp/alpha',
+            localPathMissing: false,
+            flowsDirExists: true,
+            currentCommitSha: 'aaaa111',
+            flows: [
+              {
+                flow: makeSampleFlow({ id: 'core-flow', title: 'Core Flow', status: 'draft' }),
+                receiptPath: '',
+                receiptError: '',
+                receiptEvaluation: {
+                  flowId: 'core-flow',
+                  status: 'unverified',
+                  isStale: false,
+                  hasFailed: false,
+                  currentCommitSha: 'aaaa111',
+                  receiptCommitSha: null,
+                  counts: { verified: 0, failed: 0, stale: 0, unverified: 4, totalNodes: 4 },
+                  nodes: {},
+                  nodeList: [],
+                },
+                workingDiff: null,
+                inFlight: {
+                  hasInFlight: false,
+                  hasConflicts: false,
+                  counts: { add: 0, modify: 0, remove: 0, conflict: 0 },
+                  nodes: {},
+                  edges: {},
+                  virtualAddedNodes: [],
+                },
+                mermaid: 'flowchart TD\n  A-->B',
+                gitError: '',
+              },
+            ],
+            invalidFlows: [],
+            hasConflicts: false,
+          };
+        }
+        if (name === 'ui_confirm_business_flow') {
+          confirmCalls.push(args);
+          return { ok: true };
+        }
+        return { ok: true };
+      },
+    },
+    { ui }
+  );
+  await new Promise((r) => setTimeout(r, 15));
+  mounted.settle();
+
+  const confirmBtnDisabled = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('确认基线')
+  )[0];
+  assert.ok(confirmBtnDisabled, 'Expected 确认基线 button to render for draft flow');
+  assert.equal(
+    Boolean(confirmBtnDisabled.props?.disabled),
+    true,
+    '确认基线 button must be disabled when readonly=true'
+  );
+  mounted.clickElement(confirmBtnDisabled);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(confirmCalls.length, 0, 'readonly=true must block ui_confirm_business_flow');
+
+  mounted.update({ readonly: false });
+  await new Promise((r) => setTimeout(r, 15));
+  mounted.settle();
+  const confirmBtnEnabled = mounted.findAll(
+    (n) => n.tag === 'button' && mounted.textOf(n).includes('确认基线')
+  )[0];
+  assert.equal(
+    Boolean(confirmBtnEnabled?.props?.disabled),
+    false,
+    '确认基线 button must re-enable when readonly=false'
+  );
+  mounted.unmount();
+});

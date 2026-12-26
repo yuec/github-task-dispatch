@@ -88,18 +88,20 @@ export async function saveThinClientConfigPatch({
   resolveThinClientState,
   detachActiveThinClient,
 }) {
+  const nowMs = Date.now();
   const saved = await withConfigLock(async () => {
     const latest = loadConfig();
-    return saveConfig(applyGlobalConfigPatch(latest, parsedParams, { nowMs: Date.now() }));
+    return saveConfig(applyGlobalConfigPatch(latest, parsedParams, { nowMs }));
   });
   if (!isThinClientConfig(saved)) {
     await detachActiveThinClient();
-    return { thinClient: false, saved };
+    return { thinClient: false, saved, nowMs };
   }
   const nextClientState = await resolveThinClientState(saved);
   return {
     thinClient: true,
     saved,
+    nowMs,
     state: buildClientUiState({
       clientState: nextClientState,
       cfg: saved,

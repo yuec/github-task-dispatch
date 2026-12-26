@@ -27,7 +27,7 @@ export const REQUIRED_BASE_METHODS = Object.freeze([
   'getConversationEnvVar',
 ]);
 
-const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 export const DEFAULT_HOST_ID = 'antigravity';
 
 /**

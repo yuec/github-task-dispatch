@@ -252,7 +252,7 @@ export function ChannelComposer({
   );
 
   const handleStartUserOAuth = async () => {
-    if (startingUserOAuth) return;
+    if (readonly || startingUserOAuth) return;
     setStartingUserOAuth(true);
     setUserAuthError('');
     setUserAuthGuide(null);
@@ -754,7 +754,7 @@ export function ChannelComposer({
                 <Button
                   type="button"
                   size="xs"
-                  disabled={startingUserOAuth}
+                  disabled={Boolean(readonly) || startingUserOAuth}
                   onClick={() => void handleStartUserOAuth()}
                 >
                   {startingUserOAuth ? (
@@ -799,7 +799,7 @@ export function ChannelComposer({
                 type="button"
                 size="xs"
                 variant="outline"
-                disabled={startingUserOAuth}
+                disabled={Boolean(readonly) || startingUserOAuth}
                 onClick={() => void handleStartUserOAuth()}
               >
                 重新授权个人账号

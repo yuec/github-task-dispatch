@@ -1,6 +1,6 @@
-import { HOST_CAPABILITY_ENUMS } from '../hosts/registry.mjs';
+import { HOST_CAPABILITY_ENUMS, HOST_ID_RE } from '../hosts/registry.mjs';
 
-export const HOST_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+export { HOST_ID_RE };
 export const DEFAULT_HOST_RUNTIME_TTL_MS = 90_000;
 export const MIN_HOST_RUNTIME_TTL_MS = 15_000;
 export const MAX_HOST_RUNTIME_TTL_MS = 300_000;

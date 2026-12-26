@@ -166,7 +166,7 @@
 
 - **统一身份与信任模型前移**：同机与跨设备节点自 Phase 1 起全部使用同一套密码学鉴权机制（详细数据结构见 §4.1）：
   1. 各节点在私有目录生成 `Ed25519` 密钥对（`identity/node.key` `0o600`、`node.pub`）与 `nodeId = node:<sha256_hex_16>`；
-  2. 同机或跨机首次连接须完成**一次性本地/近场配对**：Control 生成 5 分钟 TTL 一次性配对凭证（含 `pairingToken` 与 `pubKeyFingerprint`），经用户在 Control UI / CLI 确认指纹一致后写入双方 `trusted_peers`（标记 `locality = 'local' | 'lan' | 'remote'`）并签发 `clusterSalt`；
+  2. 同机或跨机首次连接须完成**一次性本地/近场配对**：Control 生成 5 分钟 TTL 一次性配对凭证（含 `pairingToken` 与 `pubKeyFp`），经用户在 Control UI / CLI 确认指纹一致后写入双方 `trusted_peers`（标记 `locality = 'local' | 'lan' | 'remote'`）并签发 `clusterSalt`；
   3. 后续全部控制面请求均强制携带 **`proto: 1` `Ed25519` 签名信封**，并通过持久化 SQLite **`nonce_cache` 表**（`PRIMARY KEY (sender_node_id, nonce)`）与 `60_000ms` 时间窗防重放。
 
 #### 4. Control 中心托管模式
@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
    - 任意节点（含同机非 Control 宿主与跨机设备）首次初始化各自私有数据目录时，使用 Node 22 `node:crypto` 的 `generateKeyPairSync('ed25519')` 生成本端密钥对，私钥写入私有目录 `identity/node.key`（`0o600`），公钥写入 `node.pub`。
    - `nodeId` 由公钥 DER 字节的 SHA-256 摘要派生（`node:<sha256_hex_16>`），全球唯一且密码学可验证。
 2. **一次性配对与 `trusted_peers` 白名单**：
-   - 用户在 `Control` 发起配对，生成短时（默认 5 分钟失效）一次性配对凭证：`{ clusterId, centerNodeId, pairingToken, pubKeyFingerprint, expiresAt }`。
+   - 用户在 `Control` 发起配对，生成短时（默认 5 分钟失效）一次性配对凭证：`{ clusterId, centerNodeId, pairingToken, pubKeyFp, expiresAt }`。
    - 待配对节点（同机或跨机）提交自身 `Ed25519` 公钥并用 `pairingToken` 计算 HMAC 证明，经用户在 UI / CLI 确认指纹一致后，双方将其写入各自本地 DB 的 `trusted_peers` 表（`node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at`），并将对端 `pubKeyFp` 作为 HTTPS 证书指纹钉扎锚点。
    - 支持单键撤销（`revoked_at`），撤销后立即拒绝该 `nodeId` 的一切后续报文并触发 `clusterSalt` 轮换（见下）。
 3. **`clusterSalt` 生命周期管理**：
@@ -308,7 +308,7 @@ CREATE TABLE IF NOT EXISTS host_runtimes (
      1. 立刻停止 GitHub 轮询器与 Slack 频道轮询 / Socket 监听；
      2. 将本机角色降级为 `fenced_standby`（停止一切自动派发，保留本地正在运行的 Worker 安全收尾）；
      3. 在 UI 与桌面通知弹出高优先级告警：“检测到更高代际 Control (`epoch=6`, `node=B`)，本机已自动停止轮询以防双发 Slack”。
-   - **场景 2（配置目录误拷贝）**：若用户人为拷贝了包含 `config.json` / `dispatch.db` 的目录到第二台机器并同时启动，由于两台机器本地 `identity/node.key` 不同（或同一 `nodeId` 下各自内存生成的 `instanceBootId` 不同），一旦对等节点或 Registry 在同一 `(centerNodeId, controlEpoch)` 下收到来自不同 `pubKeyFingerprint` 或不同 `instanceBootId` 的 Control 宣言，立刻广播 `SPLIT_BRAIN_CONFLICT` 警报，双方进入 **fail-closed 暂停轮询态**，直到用户手动确认唯一 Control 并执行 `epoch + 1` 恢复。
+   - **场景 2（配置目录误拷贝）**：若用户人为拷贝了包含 `config.json` / `dispatch.db` 的目录到第二台机器并同时启动，由于两台机器本地 `identity/node.key` 不同（或同一 `nodeId` 下各自内存生成的 `instanceBootId` 不同），一旦对等节点或 Registry 在同一 `(centerNodeId, controlEpoch)` 下收到来自不同 `pubKeyFp` 或不同 `instanceBootId` 的 Control 宣言，立刻广播 `SPLIT_BRAIN_CONFLICT` 警报，双方进入 **fail-closed 暂停轮询态**，直到用户手动确认唯一 Control 并执行 `epoch + 1` 恢复。
 
 ### 4.4 统一发现入口与直连兜底机制（LAN `node:dgram` 含回环 + 可选 HTTPS Registry）
 

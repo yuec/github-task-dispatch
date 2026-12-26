@@ -231,8 +231,8 @@ async function seedPairedServer(t, mods, { clusterId = 'cluster-client-01', epoc
   return { db, dbDir, dbPath, center, client, rogue, clusterId, srv };
 }
 
-function startMcpStdioClient(t, { dataDir, extraEnv = {} }) {
-  const child = spawn(process.execPath, [MCP_SERVER_PATH], {
+function startMcpStdioClient(t, { dataDir, extraEnv = {}, nodeArgs = [] }) {
+  const child = spawn(process.execPath, [...nodeArgs, MCP_SERVER_PATH], {
     cwd: WORKTREE_ROOT,
     env: {
       ...process.env,
@@ -1582,4 +1582,89 @@ test('regression: mcp-server resolveThinClientState concurrent A->A->B config sw
   const r4 = parseToolPayload(await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }));
   assert.equal(r4.body?.connectionState, 'online');
   assert.equal(r4.body?.centerNodeId, envB.center.nodeId);
+});
+
+test('Thin Client ui_save_config switching back to standalone writes config.json once and returns standalone state', async (t) => {
+  const mods = await loadClusterModules();
+  const { srv, center, client } = await seedPairedServer(t, mods);
+
+  const dataDir = makeTmpDir(t, 'gtd-thin-to-standalone-');
+  const idDir = path.join(dataDir, 'identity');
+  fs.mkdirSync(idDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(idDir, 'node.key'), client.privKeyPem, { encoding: 'utf8', mode: 0o600 });
+  fs.writeFileSync(path.join(idDir, 'node.pub'), client.pubKeyPem, { encoding: 'utf8', mode: 0o644 });
+
+  const cfgPath = path.join(dataDir, 'config.json');
+  const writeCfg = (cc) => {
+    fs.writeFileSync(
+      cfgPath,
+      `${JSON.stringify({ version: 3, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: cc }, null, 2)}\n`,
+      'utf8'
+    );
+  };
+  writeCfg({
+    discoveryMode: 'manual',
+    manualUrl: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    registryUrl: '',
+  });
+
+  const renameLogPath = path.join(dataDir, 'config-renames.log');
+  const preloadPath = path.join(dataDir, 'track-config-writes.mjs');
+  fs.writeFileSync(
+    preloadPath,
+    `import fs from 'node:fs';
+const logPath = process.env.GTD_TEST_RENAME_LOG;
+const targetCfg = process.env.GTD_TEST_CFG_PATH;
+const origRenameSync = fs.renameSync;
+fs.renameSync = function patchedRenameSync(src, dest) {
+  if (dest === targetCfg) {
+    fs.appendFileSync(logPath, String(dest) + '\\n', 'utf8');
+  }
+  return origRenameSync.call(this, src, dest);
+};
+`,
+    'utf8'
+  );
+
+  const mcp = startMcpStdioClient(t, {
+    dataDir,
+    nodeArgs: ['--import', preloadPath],
+    extraEnv: {
+      GTD_TEST_RENAME_LOG: renameLogPath,
+      GTD_TEST_CFG_PATH: cfgPath,
+    },
+  });
+  await mcp.init();
+
+  const openRes = parseToolPayload(await mcp.rpc('tools/call', { name: 'open_task_dispatch', arguments: {} }));
+  assert.equal(openRes.body?.controlMode, 'thin-client');
+  assert.equal(openRes.body?.connectionState, 'online');
+
+  const saveRes = parseToolPayload(
+    await mcp.rpc('tools/call', {
+      name: 'ui_action',
+      arguments: {
+        action: 'ui_save_config',
+        params: {
+          dispatchEnabled: true,
+          controlClient: {
+            discoveryMode: 'lan',
+            manualUrl: '',
+            expectedPubKeyFp: '',
+            registryUrl: '',
+          },
+        },
+      },
+    })
+  );
+  assert.notEqual(saveRes.raw?.isError, true);
+  assert.notEqual(saveRes.body?.state?.controlMode, 'thin-client');
+  assert.equal(saveRes.body?.state?.config?.dispatchEnabled, true);
+  assert.equal(saveRes.body?.state?.config?.controlClient?.manualUrl, '');
+  assert.equal(saveRes.body?.state?.config?.controlClient?.expectedPubKeyFp, '');
+  assert.equal(fs.existsSync(path.join(dataDir, 'dispatch.db')), true, 'Standalone state must initialize dispatch.db');
+
+  const writes = fs.readFileSync(renameLogPath, 'utf8').trim().split('\n').filter(Boolean);
+  assert.equal(writes.length, 1, `Expected config.json to be written exactly ONCE when switching back to standalone, got ${writes.length}`);
 });

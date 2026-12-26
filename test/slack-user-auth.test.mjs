@@ -2366,3 +2366,131 @@ test('UI: SlackChannelDialog & ChannelComposer inline SlackUserAuthGuide on miss
   );
   composerMounted.unmount();
 });
+
+test('ChannelComposer readonly=true disables 授权个人 Slack 账号 and 重新授权个人账号 buttons and blocks OAuth start', async (t) => {
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  const origFileReader = globalThis.FileReader;
+  globalThis.FileReader = class MockFileReader {
+    readAsDataURL() {
+      this.result = 'data:text/plain;base64,SGVsbG8=';
+      if (typeof this.onload === 'function') this.onload();
+    }
+  };
+  t.after(() => {
+    globalThis.FileReader = origFileReader;
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRaf;
+  });
+
+  const harness = createUiTestHarness(t, { prefix: 'gtd-composer-readonly-' });
+  const ui = await harness.loadBundle({
+    entryCode: `
+      export { ToastProvider } from '@/components/ui/toaster';
+      export { TooltipProvider } from '@/components/ui/tooltip';
+      export { ChannelComposer } from '@/components/ChannelMessageShared';
+    `,
+  });
+  const wrapProviders = (child) =>
+    ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, child));
+  const flushUi = async (mounted) => {
+    await new Promise((r) => setTimeout(r, 20));
+    mounted.settle();
+  };
+
+  const oauthCalls = [];
+
+  const unauthBaseProps = {
+    subscriptionId: 'sub:acme__app:control',
+    channelId: 'C_1',
+    repo: 'acme/app',
+    knownUsers: [],
+    openTasks: [],
+    userAuth: { authorized: false },
+    readonly: true,
+    callUiTool: async (name, args) => {
+      oauthCalls.push({ name, args });
+      return { ok: true };
+    },
+    onSent: () => {},
+  };
+
+  // 1) Unauthorized user: 授权个人 Slack 账号 button must be disabled when readonly=true
+  const unauthMounted = await harness.mount(
+    (props) => wrapProviders(ui.createElement(ui.ChannelComposer, props)),
+    unauthBaseProps,
+    { ui }
+  );
+  await flushUi(unauthMounted);
+
+  const authBtnDisabled = unauthMounted.findAll(
+    (el) => el.tag === 'button' && unauthMounted.textOf(el).includes('授权个人 Slack 账号')
+  )[0];
+  assert.ok(authBtnDisabled, 'Expected 授权个人 Slack 账号 button');
+  assert.equal(Boolean(authBtnDisabled.props?.disabled), true);
+  unauthMounted.clickElement(authBtnDisabled);
+  await flushUi(unauthMounted);
+  assert.equal(oauthCalls.length, 0, 'readonly=true must block ui_channel_start_user_oauth');
+
+  unauthMounted.update({ ...unauthBaseProps, readonly: false });
+  await flushUi(unauthMounted);
+  const authBtnEnabled = unauthMounted.findAll(
+    (el) => el.tag === 'button' && unauthMounted.textOf(el).includes('授权个人 Slack 账号')
+  )[0];
+  assert.equal(Boolean(authBtnEnabled?.props?.disabled), false);
+  unauthMounted.unmount();
+
+  const reauthBaseProps = {
+    subscriptionId: 'sub:acme__app:control',
+    channelId: 'C_1',
+    repo: 'acme/app',
+    knownUsers: [],
+    openTasks: [],
+    userAuth: {
+      authorized: true,
+      userId: 'U_1',
+      displayName: 'Alice',
+      teamId: 'T_1',
+      scopes: ['chat:write'],
+    },
+    readonly: true,
+    callUiTool: async (name, args) => {
+      oauthCalls.push({ name, args });
+      return { ok: true };
+    },
+    onSent: () => {},
+  };
+
+  // 2) Authorized without files:write + pending attachment: 重新授权个人账号 must be disabled when readonly=true
+  const reauthMounted = await harness.mount(
+    (props) => wrapProviders(ui.createElement(ui.ChannelComposer, props)),
+    reauthBaseProps,
+    { ui }
+  );
+  await flushUi(reauthMounted);
+
+  const dropTarget = reauthMounted.findAll((el) => typeof el.props?.onDrop === 'function')[0];
+  assert.ok(dropTarget, 'Expected ChannelComposer drop container');
+  await dropTarget.props.onDrop({
+    preventDefault: () => {},
+    dataTransfer: { files: [{ name: 'test.txt', size: 5, type: 'text/plain' }] },
+  });
+  await flushUi(reauthMounted);
+
+  const reauthBtnDisabled = reauthMounted.findAll(
+    (el) => el.tag === 'button' && reauthMounted.textOf(el).includes('重新授权个人账号')
+  )[0];
+  assert.ok(reauthBtnDisabled, 'Expected 重新授权个人账号 button when files:write is missing');
+  assert.equal(Boolean(reauthBtnDisabled.props?.disabled), true);
+  reauthMounted.clickElement(reauthBtnDisabled);
+  await flushUi(reauthMounted);
+  assert.equal(oauthCalls.length, 0, 'readonly=true must block re-auth ui_channel_start_user_oauth');
+
+  reauthMounted.update({ ...reauthBaseProps, readonly: false });
+  await flushUi(reauthMounted);
+  const reauthBtnEnabled = reauthMounted.findAll(
+    (el) => el.tag === 'button' && reauthMounted.textOf(el).includes('重新授权个人账号')
+  )[0];
+  assert.equal(Boolean(reauthBtnEnabled?.props?.disabled), false);
+  reauthMounted.unmount();
+});

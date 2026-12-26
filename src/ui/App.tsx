@@ -964,7 +964,7 @@ export function App() {
         onDismissChannelInbox={(id) => void roleMgr.handleDismissChannelInbox(id)}
         onBindSubscription={handshake.openBindForSubscription}
       />
-      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} scopeKey={showRepoWorkspace ? effectiveScopeKey : ''} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
+      <BusinessFlowSheet open={businessFlowOpen} onOpenChange={setBusinessFlowOpen} repo={showRepoWorkspace ? activeRepo : ''} scopeKey={showRepoWorkspace ? effectiveScopeKey : ''} readonly={isReadonlyOffline} callUiTool={callUiTool} onOpenTask={taskInspector.openTaskByRepoAndNumber} />
 
       {/* Team Management Sheet */}
       <TeamSheet

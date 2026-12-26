@@ -24,13 +24,19 @@ export function registerSidecarActions(
   registerUiAction,
   { hostAdapter, sidecarWatch, startManagedSidecar, stateRuntime }
 ) {
-  const handleSaveGlobalConfig = async (args, extra) => {
+  const handleSaveGlobalConfig = async (
+    args,
+    extra,
+    { preSavedConfig = null, savedAtMs = 0 } = {}
+  ) => {
     const db = getSharedDb();
-    const nowMs = Date.now();
-    const saved = await withConfigLock(async () => {
-      const cfg = loadConfig();
-      return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
-    });
+    const nowMs = savedAtMs || Date.now();
+    const saved =
+      preSavedConfig ||
+      (await withConfigLock(async () => {
+        const cfg = loadConfig();
+        return saveConfig(applyGlobalConfigPatch(cfg, args, { nowMs }));
+      }));
     syncEphemeralDeleteBaseline(db, saved, {
       nowMs,
       cutoffMs: saved.ephemeralSessionCleanupUpdatedAt,
