@@ -254,7 +254,7 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     updatedAt: nowMs,
   }, nowMs);
   db.setKv('gh_auth_cache_by_account', {
-    default: { ok: true, login: 'default-user', error: '' },
+    default: { ok: true, login: 'default-user', error: 'default-secret-err' },
     'gh-alpha': { ok: false, login: 'alpha-bot', error: `bad auth ${ghSecret}` },
     'gh-beta': { ok: false, login: 'beta-bot', error: 'beta auth fail' },
   }, nowMs);
@@ -269,23 +269,26 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   // Tasks: 265 open items in alpha (1 blocked, 2 cycle, rest stage:work) + 1 in beta
   db.upsertRepoItem({
     scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
-    number: 1, kind: 'issue', title: 'Blocked task', body: 'SECRET_TASK_BODY', state: 'open', stage: 'stage:work', priority: 'P0', priority_rank: 0,
+    number: 1, kind: 'issue', title: 'Blocked task', body: 'SECRET_TASK_BODY', state: 'open', labels: ['stage:work', 'P0'], stage: 'stage:work', priority: 'P0', priority_rank: 0,
   }, nowMs);
   db.upsertRepoItem({
     scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
-    number: 2, kind: 'issue', title: 'Cycle A', body: 'SECRET_TASK_BODY', state: 'open', stage: 'stage:work', priority: 'P1', priority_rank: 1,
+    number: 2, kind: 'issue', title: 'Cycle A', body: 'SECRET_TASK_BODY', state: 'open', labels: ['stage:work', 'P1'], stage: 'stage:work', priority: 'P1', priority_rank: 1,
   }, nowMs);
   db.upsertRepoItem({
     scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
-    number: 3, kind: 'issue', title: 'Cycle B', body: 'SECRET_TASK_BODY', state: 'open', stage: 'stage:work', priority: 'P1', priority_rank: 1,
+    number: 3, kind: 'issue', title: 'Cycle B', body: 'SECRET_TASK_BODY', state: 'open', labels: ['stage:work', 'P1'], stage: 'stage:work', priority: 'P1', priority_rank: 1,
   }, nowMs);
   for (let i = 4; i <= 265; i += 1) {
+    const stage = i === 7 ? 'stage:human-gate' : i === 8 ? 'stage:blocked' : 'stage:work';
+    const title = i === 6 ? 'Blocker api_key=sk_blocker_secret /opt/secret-alpha/file.js' : `Alpha Task ${i}`;
     db.upsertRepoItem({
       scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
-      number: i, kind: 'issue', title: `Alpha Task ${i}`, body: 'SECRET_TASK_BODY', state: 'open', stage: 'stage:work', priority: 'P2', priority_rank: 2,
+      number: i, kind: 'issue', title, body: 'SECRET_TASK_BODY', state: 'open', labels: [stage, 'P2'], stage, priority: 'P2', priority_rank: 2,
     }, nowMs - i);
   }
-  db.replaceIssueDependencies(alphaScope, 1, [{ blocked_by_repo: 'acme/alpha', blocked_by_number: 4, blocked_by_state: 'open', blocked_by_title: 'Blocker 4' }], nowMs);
+  db.replaceIssueDependencies(alphaScope, 1, [{ blocked_by_repo: 'acme/alpha', blocked_by_number: 6, blocked_by_state: 'open', blocked_by_title: 'Blocker api_key=sk_blocker_secret /opt/secret-alpha/file.js' }], nowMs);
+  db.replaceIssueDependencies(alphaScope, 4, [{ blocked_by_repo: 'acme/alpha', blocked_by_number: 6, blocked_by_state: 'open', blocked_by_title: 'Blocker api_key=sk_blocker_secret /opt/secret-alpha/file.js' }], nowMs);
   db.replaceIssueDependencies(alphaScope, 2, [{ blocked_by_repo: 'acme/alpha', blocked_by_number: 3, blocked_by_state: 'open', blocked_by_title: 'Cycle B' }], nowMs);
   db.replaceIssueDependencies(alphaScope, 3, [{ blocked_by_repo: 'acme/alpha', blocked_by_number: 2, blocked_by_state: 'open', blocked_by_title: 'Cycle A' }], nowMs);
   db.upsertRepoItem({
@@ -330,6 +333,16 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     detail: '{"conversationId":"conv-remote-w2","downloadUrl":"https://files.slack.com/files-pri/T1-F2/b.png"}',
   }, nowMs);
   db.claimDispatchEvent({
+    eventKey: 'evt-alpha-handoff', subscriptionId: 'sub:alpha:worker', scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha',
+    repo: 'acme/alpha', number: 4, unit: 'Worker-A', targetNodeId: client.nodeId, targetHostId: 'codex',
+    ruleReason: 'session_dead_retry',
+    promptPreview: 'handoff (conversation=conv-remote-w2, unit=Worker-B)', nowMs: nowMs + 1,
+  });
+  db.updateDispatchStatus('evt-alpha-handoff', 'sent', {
+    targetConversationId: 'conv-client-w1',
+    detail: 'handoff from conv-remote-w2 to conv-client-w1',
+  }, nowMs + 1);
+  db.claimDispatchEvent({
     eventKey: 'evt-beta', subscriptionId: 'sub:beta:control', scopeKey: betaScope, gitHost: 'github.com', accountId: 'gh-beta',
     repo: 'acme/beta', number: 99, unit: 'Control', targetNodeId: other.nodeId, targetHostId: 'antigravity',
     promptPreview: 'Beta Secret Prompt', nowMs,
@@ -364,6 +377,14 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
     number: 4, subscriptionId: 'sub:alpha:control', provider: 'slack', channelId: 'C_ALPHA', threadId: '200.1',
   }, nowMs);
+  db.upsertTaskChannelThread({
+    scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
+    number: 7, subscriptionId: 'sub:alpha:control', provider: 'slack', channelId: 'C_ALPHA', threadId: '200.1', decisionBaselineAt: nowMs - 400,
+  }, nowMs);
+  db.upsertTaskChannelThread({
+    scopeKey: alphaScope, gitHost: 'github.com', accountId: 'gh-alpha', repo: 'acme/alpha',
+    number: 8, subscriptionId: 'sub:alpha:control', provider: 'slack', channelId: 'C_ALPHA', threadId: '200.1', decisionBaselineAt: nowMs - 300,
+  }, nowMs);
   db.enqueueChannelInbox({
     eventKey: 'ch:slack:C_ALPHA:200.2', subscriptionId: 'sub:alpha:control', scopeKey: alphaScope,
     provider: 'slack', channelId: 'C_ALPHA', messageId: '200.2', threadId: '200.1',
@@ -372,11 +393,18 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     prompt: 'SECRET_INBOX_PROMPT', status: 'failed', lastError: 'fail downloadUrl=https://files.slack.com/x',
   }, nowMs);
   db.setKv('github_identity_mismatches', {
-    [alphaScope]: { '4:lease': { repo: 'acme/alpha', number: 4, message: `mismatch ${alphaLocalPath}` } },
+    [alphaScope]: {
+      '4:lease': {
+        repo: 'acme/alpha', number: 4, kind: 'issue', actionType: 'factory_lease', entityUid: 'comment:1',
+        accountId: 'gh-alpha', expectedLogin: 'alpha-bot', actualLogin: 'other-bot', dedupKey: '4:lease',
+        message: `mismatch ${alphaLocalPath} api_key=sk_mismatch_secret`,
+        secretDebugPath: '/opt/secret-debug/token',
+      },
+    },
     [betaScope]: { '99:lease': { repo: 'acme/beta', number: 99, message: 'Beta Secret Mismatch' } },
   }, nowMs);
   db.setKv('factory_config_sync', {
-    [alphaScope]: { scopeKey: alphaScope, repo: 'acme/alpha', hasUpdate: true, latestSource: `${alphaLocalPath}/factory/config.json`, latestHash: 'h1' },
+    [alphaScope]: { scopeKey: alphaScope, repo: 'acme/alpha', hasUpdate: true, latestSource: '/opt/other/factory/config.json', latestHash: 'h1' },
     [betaScope]: { scopeKey: betaScope, repo: 'acme/beta', hasUpdate: true, latestSource: `${betaLocalPath}/factory/config.json` },
   }, nowMs);
 
@@ -401,6 +429,7 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.ok(Array.isArray(bareRes.body.channelScopeGaps['slack-shared']?.missing));
   assert.equal('pid' in bareRes.body.sidecar, false);
   assert.equal(bareRes.body.pairedPeersCount, 2);
+  assert.deepEqual(bareRes.body.auth, { ok: true, login: 'default-user', error: 'default-secret-err' });
 
   // 2. Scoped GET /v1/state?scopeKey=alpha as `client`
   const alphaPath = `/v1/state?scopeKey=${encodeURIComponent(alphaScope)}`;
@@ -416,6 +445,7 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.deepEqual(scopedRes.body.channelAccounts.map((a) => a.id), ['slack-shared']);
   assert.deepEqual(scopedRes.body.githubAccounts.map((g) => g.id), ['gh-alpha']);
   assert.deepEqual(Object.keys(scopedRes.body.githubAccountsAuth), ['gh-alpha']);
+  assert.deepEqual(scopedRes.body.auth, { ok: false, login: '', error: '' });
 
   const scope = scopedRes.body.scope;
   assert.equal('items' in scope, false);
@@ -423,7 +453,9 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal(scope.tasks.length, 250);
   assert.equal(scope.tasksTruncated, true);
   assert.equal(scope.tasks.every((task) => task.body === ''), true);
-  assert.equal(scope.stageSummary['stage:work'], 265);
+  assert.equal(scope.stageSummary['stage:work'], 263);
+  assert.equal(scope.stageSummary['stage:human-gate'], 1);
+  assert.equal(scope.stageSummary['stage:blocked'], 1);
   assert.equal(scope.syncStates[alphaScope].last_poll_at, nowMs - 2500);
   assert.equal('etag' in scope.syncStates[alphaScope], false);
   assert.equal(scope.control.bound, true);
@@ -434,10 +466,10 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal('thread_watermarks_json' in scope.channelCursors[0], false);
   assert.ok(scope.channelPreview);
   assert.equal(scope.pendingQuickReplyThreads.length, 1);
-  assert.equal(scope.taskChannelThreads.length, 1);
+  assert.equal(scope.taskChannelThreads.length, 3);
   assert.equal(scope.channelInboxItems.length, 1);
   assert.equal(scope.channelInboxSummary.failedCount, 1);
-  assert.equal(scope.dependencySummary.blockedCount, 1);
+  assert.equal(scope.dependencySummary.blockedCount, 2);
   assert.equal(scope.dependencySummary.cycleCount, 2);
 
   // Redact-AFTER-compute assertions
@@ -465,8 +497,23 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal(otherOcc.conversation_id, '');
   const clientLog = scope.dispatchLogs.find((l) => l.event_key === 'evt-alpha-client');
   const remoteLog = scope.dispatchLogs.find((l) => l.event_key === 'evt-alpha-remote');
+  const handoffLog = scope.dispatchLogs.find((l) => l.event_key === 'evt-alpha-handoff');
   assert.equal(clientLog.target_conversation_id, 'conv-client-w1');
   assert.equal(remoteLog.target_conversation_id, '');
+  assert.equal(handoffLog.target_conversation_id, 'conv-client-w1');
+  assert.equal(handoffLog.prompt_preview.includes('[REDACTED_CONV]'), true);
+  assert.equal(handoffLog.detail.includes('[REDACTED_CONV]'), true);
+  assert.equal(handoffLog.detail.includes('conv-client-w1'), true);
+
+  // Nested activeTasks[].blockedByOpen & pendingTasks[].blockedByOpen + allowlisted mismatches & drift path stripping
+  const activeWithBlocker = mClient.activeTasks.find((t) => t.number === 4);
+  const pendingWithBlocker = workerAgent.pendingTasks.find((t) => t.number === 1);
+  assert.equal(activeWithBlocker.blockedByOpen[0].title.includes('[REDACTED_TOKEN]'), true);
+  assert.equal(activeWithBlocker.blockedByOpen[0].title.includes('[REDACTED_PATH]'), true);
+  assert.equal(pendingWithBlocker.blockedByOpen[0].title.includes('[REDACTED_TOKEN]'), true);
+  assert.equal(pendingWithBlocker.blockedByOpen[0].title.includes('[REDACTED_PATH]'), true);
+  assert.equal('secretDebugPath' in scope.identityMismatches[alphaScope]['4:lease'], false);
+  assert.equal(scope.factoryConfigDrift[alphaScope].latestSource, '[REDACTED_PATH]');
 
   // Global serialization redaction & isolation check across BOTH bare and scoped
   for (const [label, body] of [['bare', bareRes.body], ['scoped', scopedRes.body]]) {
@@ -483,9 +530,11 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   const scopedJson = JSON.stringify(scopedRes.body);
   for (const crossRepoForbidden of [
     'acme/beta', 'Beta Secret Issue', 'slack-beta-only', 'gh-beta', 'sub:beta:control',
-    'conv-center-ctrl', 'conv-remote-w2', 'conv-beta-ctrl', 'W/"secret-alpha-etag"',
-    'playbookPath', 'promptTemplate', 'SECRET_TASK_BODY', 'SECRET_INBOX_PROMPT',
+    'default-user', 'default-secret-err', 'conv-center-ctrl', 'conv-remote-w2', 'conv-beta-ctrl',
+    'W/"secret-alpha-etag"', 'playbookPath', 'promptTemplate', 'SECRET_TASK_BODY', 'SECRET_INBOX_PROMPT',
     'sk_live_sidecar', 'sk_sync_secret', 'sk_prompt_1', 'sk_cursor', 'sk_opt',
+    'sk_blocker_secret', '/opt/secret-alpha/file.js', 'sk_mismatch_secret', '/opt/secret-debug/token',
+    '/opt/other/factory/config.json',
   ]) {
     assert.equal(scopedJson.includes(crossRepoForbidden), false, `scoped leaked "${crossRepoForbidden}"`);
   }
@@ -498,11 +547,13 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal(centerProj.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId, 'conv-center-ctrl');
   assert.equal(centerProj.subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-client').conversationId, '');
 
-  // Backward-compatible 4-arg events.mjs export with raw conn
+  // Backward-compatible 4-arg events.mjs export with raw conn (exercises getTaskChannelThread for stage:human-gate & stage:blocked)
   const compatProj = eventsBuildProjection(db.conn, cfgPath, alphaScope, nowMs);
   assert.equal(compatProj.scopeKey, alphaScope);
   assert.equal(compatProj.control.bound, true);
   assert.equal(compatProj.subscriptions.find((s) => s.id === 'sub:alpha:control').conversationId, '');
+  assert.equal(compatProj.tasks.find((t) => t.number === 7)?.humanGateEnteredAt, nowMs - 400);
+  assert.equal(compatProj.tasks.find((t) => t.number === 8)?.blockedEnteredAt, nowMs - 300);
 
   // 4. directoryHash changes when a repo is added/removed without leaking the new repo name in scoped mode
   const cfgWithGamma = {
@@ -535,7 +586,7 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
   assert.equal(unboundRes.body.scope.control.windowBound, false);
   assert.equal(unboundRes.body.scope.agentStates[alphaScope].find((a) => a.role === 'control').status, 'unbound');
 
-  // 6. Non-object JSON root and corrupt JSON both fail closed with 500 CONFIG_READ_ERROR on bare and scoped
+  // 6. Non-object JSON root and corrupt JSON both fail closed with 500 CONFIG_READ_ERROR on bare and scoped without leaking configPath
   for (const badBody of ['[]', '{BROKEN']) {
     fs.writeFileSync(cfgPath, badBody, 'utf8');
     for (const reqPath of ['/v1/state', alphaPath]) {
@@ -545,6 +596,8 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
       });
       assert.equal(errRes.status, 500);
       assert.equal(errRes.body?.code, 'CONFIG_READ_ERROR');
+      assert.equal(JSON.stringify(errRes.body).includes(cfgPath), false);
+      assert.equal(JSON.stringify(errRes.body).includes(centerDir), false);
     }
   }
 });

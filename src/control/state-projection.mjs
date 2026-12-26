@@ -3,24 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { buildAgentStatesForRepo } from '../shared/agent-state.mjs';
-import {
-  computeSlackScopeGap, listChannelProviders, normalizeQuickReplies,
-  readCachedAvatarDataUrl, resolveTaskThreadAnchor,
-} from '../shared/channels/index.mjs';
-import {
-  GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig,
-  normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules,
-} from '../shared/config.mjs';
-import {
-  attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier,
-} from '../shared/dag.mjs';
+import { computeSlackScopeGap, listChannelProviders, normalizeQuickReplies, readCachedAvatarDataUrl, resolveTaskThreadAnchor } from '../shared/channels/index.mjs';
+import { GLOBAL_CONFIG_LIMITS, normalizeConversationId, normalizeGithubAccountConfig, normalizeHumanChannelConfig, normalizeRepoGithubProject, normalizeSubscriptionRules } from '../shared/config.mjs';
+import { attachDependencyStateToTasks, evaluateRepoDagFromDb, resolveStrictPriorityBarrier } from '../shared/dag.mjs';
 import { listChannelInboxItems } from '../shared/db/channel-inbox.mjs';
 import { listChannelCursors, listChannelMessages, listPendingQuickReplyThreads } from '../shared/db/channels.mjs';
 import { getClusterState } from '../shared/db/cluster-state.mjs';
 import { getKv } from '../shared/db/coordination.mjs';
 import { getRepoItem, getRepoSyncState, listIssueDependencies, listRepoItems } from '../shared/db/layer1-repos.mjs';
 import { listActiveOccupancy, listDispatchLogs, listLabelEpochsForItem, listQueuedBusyDispatches } from '../shared/db/layer2-subscriptions.mjs';
-import { getLatestExplicitDecisionAtForThread, getLatestHumanReplyAtForThread, listTaskChannelThreads } from '../shared/db/task-threads.mjs';
+import { getLatestExplicitDecisionAtForThread, getLatestHumanReplyAtForThread, getTaskChannelThread, listTaskChannelThreads } from '../shared/db/task-threads.mjs';
 import { collectControlPathPrefixes } from '../shared/dispatch-routing.mjs';
 import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
 import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
@@ -60,8 +52,8 @@ function resolveSubscriptionScope(sub) {
   }
   try {
     return resolveScopeComponents(sub, { allowSubscriptionOverride: true })?.scopeKey || '';
-  } catch (err) {
-    return err ? '' : '';
+  } catch {
+    return '';
   }
 }
 
@@ -78,15 +70,15 @@ export function readControlConfig(configPath) {
     rawText = fs.readFileSync(cleanPath, 'utf8');
   } catch (err) {
     if (err?.code === 'ENOENT') return null;
-    throw fail(`Failed to read config file "${cleanPath}": ${String(err?.message || err)}`);
+    throw fail('Failed to read config file');
   }
   let rawCfg;
   try {
     rawCfg = JSON.parse(rawText);
-  } catch (err) {
-    throw fail(`Failed to parse config file "${cleanPath}": ${String(err?.message || err)}`);
+  } catch {
+    throw fail('Failed to parse config file');
   }
-  if (!isPlainObject(rawCfg)) throw fail(`Invalid config JSON root in "${cleanPath}": expected object`);
+  if (!isPlainObject(rawCfg)) throw fail('Invalid config JSON root: expected object');
   return rawCfg;
 }
 
@@ -95,9 +87,7 @@ export function collectProjectionPathPrefixes(conn, configPath = '', rawCfg = nu
   for (const r of Array.isArray(rawCfg?.repos) ? rawCfg.repos : []) {
     if (!isPlainObject(r)) continue;
     const lp = String(r.localPath || '').trim();
-    if (lp) {
-      prefixes.push(lp, path.dirname(path.resolve(lp)));
-    }
+    if (lp) prefixes.push(lp, path.dirname(path.resolve(lp)));
     const fcp = String(r.factoryConfigPath || '').trim();
     if (fcp && path.isAbsolute(fcp)) prefixes.push(fcp);
   }
@@ -111,24 +101,18 @@ export function sanitizeProjectionText(rawText = '', { extraPrefixes = [], slack
   let out = redactSensitiveText(String(rawText ?? ''))
     .replace(SECRET_KEY_RE, '[REDACTED_TOKEN]')
     .replace(DOWNLOAD_URL_KEY_RE, '[REDACTED_URL]')
-    .replace(/https?:\/\/(?:files|downloads)\.slack\.com\/[^\s"',;>|]*/gi, slackReplacement)
-    .replace(/https?:\/\/(?:files|downloads)\.[^\s"',;>|]+/gi, '[REDACTED_URL]');
-  const prefixes = new Set(
-    [os.homedir(), os.tmpdir(), ...extraPrefixes].map((p) => String(p || '').trim()).filter((p) => p.length >= 3)
-  );
+    .replace(/https?:\/\/(?:files|downloads)\.slack\.com\/[^\s"',;>|)\]]*/gi, slackReplacement)
+    .replace(/https?:\/\/(?:files|downloads)\.[^\s"',;>|)\]]+/gi, '[REDACTED_URL]');
+  const prefixes = new Set([os.homedir(), os.tmpdir(), ...extraPrefixes].map((p) => String(p || '').trim()).filter((p) => p.length >= 3));
   for (const p of [...prefixes]) {
     if (!fs.existsSync(p)) continue;
-    try {
-      prefixes.add(fs.realpathSync(p));
-    } catch (err) {
-      if (err) prefixes.add(path.resolve(p));
-    }
+    try { prefixes.add(fs.realpathSync(p)); } catch { prefixes.add(path.resolve(p)); }
   }
   for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
     out = out.replace(new RegExp(escapeRegExp(prefix), 'g'), '[REDACTED_PATH]');
   }
   return out
-    .replace(/(^|[\s"'=(])(\/(?:Users|home|private\/var\/folders|var\/folders|tmp)\/[^\s"':;,)>]+)/g, '$1[REDACTED_PATH]')
+    .replace(/(^|[\s"'=(])((?:\/(?:Users|home|private|var|tmp|opt|etc|mnt|srv|root|Volumes|Library|Applications|usr|workspace|workspaces|app|data)\/[^\s"':;,)>]+)|(?:[A-Za-z]:\\[^\s"':;,)>]+))/g, '$1[REDACTED_PATH]')
     .replace(/\bdownloadUrl\b/gi, '[REDACTED_URL]');
 }
 
@@ -141,28 +125,21 @@ export function safeChannelText(text = '', extraPrefixes = []) {
 
 function createConnDbFacade(conn) {
   return {
-    conn,
-    getKv: (k, fb = null) => getKv(conn, k, fb),
-    listRepoItems: (o = {}) => listRepoItems(conn, o),
-    getRepoItem: (sk, n) => getRepoItem(conn, sk, n),
-    listIssueDependencies: (o = {}) => listIssueDependencies(conn, o),
-    getRepoSyncState: (sk) => getRepoSyncState(conn, sk),
-    listActiveOccupancy: (o = {}) => listActiveOccupancy(conn, o),
-    listDispatchLogs: (o = {}) => listDispatchLogs(conn, o),
-    listQueuedBusyDispatches: (s, l, sk) => listQueuedBusyDispatches(conn, s, l, sk),
-    listLabelEpochsForItem: (sk, n, o = {}) => listLabelEpochsForItem(conn, sk, n, o),
-    listChannelMessages: (o = {}) => listChannelMessages(conn, o),
+    conn, getKv: (k, fb = null) => getKv(conn, k, fb), listRepoItems: (o = {}) => listRepoItems(conn, o),
+    getRepoItem: (sk, n) => getRepoItem(conn, sk, n), listIssueDependencies: (o = {}) => listIssueDependencies(conn, o),
+    getRepoSyncState: (sk) => getRepoSyncState(conn, sk), listActiveOccupancy: (o = {}) => listActiveOccupancy(conn, o),
+    listDispatchLogs: (o = {}) => listDispatchLogs(conn, o), listQueuedBusyDispatches: (s, l, sk) => listQueuedBusyDispatches(conn, s, l, sk),
+    listLabelEpochsForItem: (sk, n, o = {}) => listLabelEpochsForItem(conn, sk, n, o), listChannelMessages: (o = {}) => listChannelMessages(conn, o),
     getLatestExplicitDecisionAtForThread: (o = {}) => getLatestExplicitDecisionAtForThread(conn, o),
     getLatestHumanReplyAtForThread: (o = {}) => getLatestHumanReplyAtForThread(conn, o),
-    getTaskChannelThread: (o = {}) => getTaskChannelThread(conn, o),
-    listTaskChannelThreads: (o = {}) => listTaskChannelThreads(conn, o),
+    getTaskChannelThread: (o = {}) => getTaskChannelThread(conn, o), listTaskChannelThreads: (o = {}) => listTaskChannelThreads(conn, o),
   };
 }
 
 function buildSanitizedRepoEntry(r, extraPrefixes = []) {
   if (!isPlainObject(r)) return null;
   let scope = null;
-  try { scope = resolveScopeComponents(r); } catch (err) { return err ? null : null; }
+  try { scope = resolveScopeComponents(r); } catch { return null; }
   if (!scope) return null;
   const gp = normalizeRepoGithubProject(r.githubProject);
   return {
@@ -222,28 +199,26 @@ function buildSanitizedSidecar(conn, rawCfg, extraPrefixes = [], nowMs = Date.no
 function sanitizeGhAuthEntry(entry, extraPrefixes = []) {
   if (!isPlainObject(entry)) return { ok: false, login: '', error: '' };
   return {
-    ok: Boolean(entry.ok),
-    login: String(entry.login || ''),
-    ...(entry.name ? { name: String(entry.name) } : {}),
-    error: sanitizeProjectionText(entry.error || '', { extraPrefixes }),
-    ...(entry.code ? { code: String(entry.code) } : {}),
-    ...(entry.accountId ? { accountId: String(entry.accountId) } : {}),
-    ...(entry.checkedAt !== undefined ? { checkedAt: Number(entry.checkedAt || 0) } : {}),
+    ok: Boolean(entry.ok), login: String(entry.login || ''), ...(entry.name ? { name: String(entry.name) } : {}),
+    error: sanitizeProjectionText(entry.error || '', { extraPrefixes }), ...(entry.code ? { code: String(entry.code) } : {}),
+    ...(entry.accountId ? { accountId: String(entry.accountId) } : {}), ...(entry.checkedAt !== undefined ? { checkedAt: Number(entry.checkedAt || 0) } : {}),
   };
 }
 
 function readCachedAvatarSafe(avatarUrl, configPath = '', conn = null) {
   const cleanUrl = String(avatarUrl || '').trim();
   if (!cleanUrl) return '';
-  const candidates = [''];
-  if (configPath) candidates.push(path.dirname(path.resolve(configPath)));
+  const candidates = new Set(['']);
+  if (configPath) candidates.add(path.dirname(path.resolve(configPath)));
   if (conn && typeof conn.prepare === 'function') {
+    let rows = [];
     try {
-      for (const row of conn.prepare('PRAGMA database_list').all() || []) {
-        if (row?.file) candidates.push(path.dirname(row.file));
-      }
+      rows = conn.prepare('PRAGMA database_list').all() || [];
     } catch (err) {
-      if (err) candidates.push('');
+      console.warn('[state-projection] failed to inspect PRAGMA database_list:', err?.message || err);
+    }
+    for (const row of rows) {
+      if (row?.file) candidates.add(path.dirname(row.file));
     }
   }
   for (const dataDir of candidates) {
@@ -330,7 +305,9 @@ export function buildSanitizedDirectoryProjection(connOrDb, configPath = '', { s
   }
 
   const rawAuthMap = getKv(conn, 'gh_auth_cache_by_account', {}) || {};
-  const auth = sanitizeGhAuthEntry(isPlainObject(rawAuthMap) ? rawAuthMap.default : null, extraPrefixes);
+  const auth = allowedGithubAuthIds.has('default') && isPlainObject(rawAuthMap)
+    ? sanitizeGhAuthEntry(rawAuthMap.default, extraPrefixes)
+    : sanitizeGhAuthEntry(null, extraPrefixes);
   const githubAccountsAuth = isPlainObject(rawAuthMap)
     ? Object.fromEntries(Object.entries(rawAuthMap).filter(([k, v]) => allowedGithubAuthIds.has(k) && isPlainObject(v)).map(([k, v]) => [k, sanitizeGhAuthEntry(v, extraPrefixes)]))
     : {};
@@ -465,18 +442,22 @@ function sanitizeLeaseMap(rawLeases, extraPrefixes) {
   for (const [slot, rec] of Object.entries(rawLeases)) {
     if (!isPlainObject(rec)) continue;
     out[slot] = {
-      ...(rec.issue !== undefined ? { issue: Number(rec.issue) } : {}),
-      ...(rec.slot !== undefined ? { slot: String(rec.slot) } : {}),
-      ...(rec.unit !== undefined ? { unit: String(rec.unit) } : {}),
-      ...(rec.machine !== undefined ? { machine: sanitizeProjectionText(rec.machine, { extraPrefixes }) } : {}),
-      ...(rec.model !== undefined ? { model: String(rec.model) } : {}),
-      ...(rec.nonce !== undefined ? { nonce: String(rec.nonce) } : {}),
-      ...(rec.acquiredAt !== undefined ? { acquiredAt: String(rec.acquiredAt) } : {}),
-      ...(rec.expiresAt !== undefined ? { expiresAt: String(rec.expiresAt) } : {}),
+      ...(rec.issue !== undefined ? { issue: Number(rec.issue) } : {}), ...(rec.slot !== undefined ? { slot: String(rec.slot) } : {}),
+      ...(rec.unit !== undefined ? { unit: String(rec.unit) } : {}), ...(rec.machine !== undefined ? { machine: sanitizeProjectionText(rec.machine, { extraPrefixes }) } : {}),
+      ...(rec.model !== undefined ? { model: String(rec.model) } : {}), ...(rec.nonce !== undefined ? { nonce: String(rec.nonce) } : {}),
+      ...(rec.acquiredAt !== undefined ? { acquiredAt: String(rec.acquiredAt) } : {}), ...(rec.expiresAt !== undefined ? { expiresAt: String(rec.expiresAt) } : {}),
       ...(rec.status !== undefined ? { status: String(rec.status) } : {}),
     };
   }
   return out;
+}
+
+function sanitizeBlockedByOpen(list, extraPrefixes) {
+  return (Array.isArray(list) ? list : []).map((b) => ({
+    repo: String(b?.repo || ''), number: Number(b?.number || 0),
+    title: sanitizeProjectionText(b?.title || '', { extraPrefixes }),
+    state: String(b?.state || 'open'), stage: String(b?.stage || ''), htmlUrl: String(b?.htmlUrl || ''),
+  }));
 }
 
 function sanitizeTaskEntry(t, cleanScopeKey, parsedScope, extraPrefixes) {
@@ -495,10 +476,7 @@ function sanitizeTaskEntry(t, cleanScopeKey, parsedScope, extraPrefixes) {
     track: String(t.track || ''), is_best_of_2: Boolean(t.is_best_of_2),
     has_winner: Boolean(t.has_winner), has_human_override: Boolean(t.has_human_override),
     active_leases: sanitizeLeaseMap(t.active_leases, extraPrefixes), dependencyState: String(t.dependencyState || 'ready'),
-    blockedByOpen: (Array.isArray(t.blockedByOpen) ? t.blockedByOpen : []).map((b) => ({
-      repo: String(b?.repo || ''), number: Number(b?.number || 0), title: clean(b?.title),
-      state: String(b?.state || 'open'), stage: String(b?.stage || ''), htmlUrl: String(b?.htmlUrl || ''),
-    })),
+    blockedByOpen: sanitizeBlockedByOpen(t.blockedByOpen, extraPrefixes),
     ...(Array.isArray(t.cyclePeers) && t.cyclePeers.length ? { cyclePeers: t.cyclePeers.map(Number) } : {}),
     ...(t.humanGateEnteredAt !== undefined ? { humanGateEnteredAt: Number(t.humanGateEnteredAt || 0) } : {}),
     ...(t.blockedEnteredAt !== undefined ? { blockedEnteredAt: Number(t.blockedEnteredAt || 0) } : {}),
@@ -599,11 +577,54 @@ function buildChannelStateForScope(conn, rawSubs, cleanScopeKey, parsedScope, ex
   return { subIds, rawCursors, channelCursors, channelRuntimeStatus, taskChannelThreads, pendingQuickReplyThreads, channelInboxItems, channelInboxSummary };
 }
 
-function sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, ownerNode, isLocalNodeOwner, extraPrefixes) {
+function collectRemoteConversationIds(rawSubs, rawOccupancies, dispatchEntries, subOwnerById, memberOwnerByKey, effectiveCenterNodeId, isLocalNodeOwner) {
+  const localIds = new Set();
+  const allIds = new Set();
+  const track = (convId, owner) => {
+    const clean = String(convId || '').trim();
+    if (!clean) return;
+    allIds.add(clean);
+    if (isLocalNodeOwner(owner)) localIds.add(clean);
+  };
+  for (const s of rawSubs) {
+    track(s.conversationId, s._ownerNode);
+    for (const m of s.poolMembers) track(m.conversationId, m._ownerNode);
+  }
+  for (const o of rawOccupancies) {
+    const mOwner = o.member_id ? memberOwnerByKey.get(`${o.subscription_id}:${o.member_id}`) : '';
+    const owner = String(o.target_node_id || mOwner || subOwnerById.get(o.subscription_id) || effectiveCenterNodeId).trim();
+    track(o.conversation_id, owner);
+  }
+  for (const l of dispatchEntries) {
+    const owner = String(l.claimed_node_id || l.target_node_id || subOwnerById.get(l.subscription_id) || effectiveCenterNodeId).trim();
+    track(l.target_conversation_id, owner);
+  }
+  return [...allIds].filter((id) => !localIds.has(id)).sort((a, b) => b.length - a.length);
+}
+
+function sanitizeIdentityMismatchEntry(v, cleanScopeKey, parsedScope, extraPrefixes) {
+  if (!isPlainObject(v)) return null;
+  const clean = (s) => sanitizeProjectionText(String(s || ''), { extraPrefixes });
+  return {
+    scopeKey: cleanScopeKey, gitHost: String(v.gitHost || parsedScope.gitHost || ''), repo: String(v.repo || parsedScope.repo || ''),
+    number: Number(v.number || 0), kind: v.kind === 'pr' ? 'pr' : 'issue',
+    actionType: String(v.actionType || ''), entityUid: String(v.entityUid || ''),
+    ...(v.slot ? { slot: String(v.slot) } : {}), ...(v.unit ? { unit: clean(v.unit) } : {}),
+    ...(v.role ? { role: String(v.role) } : {}), ...(v.subscriptionId ? { subscriptionId: String(v.subscriptionId) } : {}),
+    accountId: String(v.accountId || ''), expectedLogin: String(v.expectedLogin || ''), actualLogin: String(v.actualLogin || ''),
+    ...(Array.isArray(v.linkedIssueNumbers) ? { linkedIssueNumbers: v.linkedIssueNumbers.map(Number).filter(Number.isFinite) } : {}),
+    dedupKey: String(v.dedupKey || ''), ...(v.message ? { message: clean(v.message) } : {}),
+    ...(v.detectedAt !== undefined ? { detectedAt: Number(v.detectedAt || 0) } : {}),
+    ...(v.blocked !== undefined ? { blocked: Boolean(v.blocked) } : {}),
+  };
+}
+
+function sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, ownerNode, isLocalNodeOwner, extraPrefixes, remoteConvIds = []) {
   const keepConv = isLocalNodeOwner(ownerNode);
   const rawConv = String(l.target_conversation_id || '');
   const scrub = (text) => {
-    const s = sanitizeProjectionText(text, { extraPrefixes });
+    let s = sanitizeProjectionText(text, { extraPrefixes });
+    for (const convId of remoteConvIds) s = s.split(convId).join('[REDACTED_CONV]');
     return !keepConv && rawConv ? s.split(rawConv).join('[REDACTED_CONV]') : s;
   };
   return {
@@ -693,14 +714,9 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     : null;
 
   const subscriptions = rawSubs.map(({ _ownerNode, poolMembers, ...restSub }) => ({
-    ...restSub,
-    conversationId: isLocalNodeOwner(_ownerNode) ? restSub.conversationId : '',
-    poolMembers: poolMembers.map(({ _ownerNode: mOwner, ...restMem }) => ({
-      ...restMem,
-      conversationId: isLocalNodeOwner(mOwner) ? restMem.conversationId : '',
-    })),
+    ...restSub, conversationId: isLocalNodeOwner(_ownerNode) ? restSub.conversationId : '',
+    poolMembers: poolMembers.map(({ _ownerNode: mOwner, ...restMem }) => ({ ...restMem, conversationId: isLocalNodeOwner(mOwner) ? restMem.conversationId : '' })),
   }));
-
   const occByKey = new Map();
   const occupancies = rawOccupancies.map((o) => {
     const mOwner = o.member_id ? memberOwnerByKey.get(`${o.subscription_id}:${o.member_id}`) : '';
@@ -709,21 +725,22 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
     return {
       scope_key: String(o.scope_key || cleanScopeKey), member_id: String(o.member_id || ''), subscription_id: String(o.subscription_id || ''),
       repo: String(o.repo || parsedScope.repo || ''), number: Number(o.number || 0), slot: String(o.slot || 'default'),
-      conversation_id: isLocalNodeOwner(owner) ? String(o.conversation_id || '') : '',
-      unit: String(o.unit || ''), target_node_id: String(o.target_node_id || ''), target_host_id: String(o.target_host_id || ''),
+      conversation_id: isLocalNodeOwner(owner) ? String(o.conversation_id || '') : '', unit: String(o.unit || ''),
+      target_node_id: String(o.target_node_id || ''), target_host_id: String(o.target_host_id || ''),
       acquired_at: Number(o.acquired_at || 0), expires_at: Number(o.expires_at || 0), status: String(o.status || 'busy'),
     };
   });
+  const remoteConvIds = collectRemoteConversationIds(rawSubs, rawOccupancies, [...rawDispatchLogs, ...queuedBusyLogs], subOwnerById, memberOwnerByKey, effectiveCenterNodeId, isLocalNodeOwner);
+  const dispatchLogs = rawDispatchLogs.map((l) => sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, String(l.claimed_node_id || l.target_node_id || subOwnerById.get(l.subscription_id) || effectiveCenterNodeId).trim(), isLocalNodeOwner, extraPrefixes, remoteConvIds));
 
-  const dispatchLogs = rawDispatchLogs.map((l) => {
-    const owner = String(l.claimed_node_id || l.target_node_id || subOwnerById.get(l.subscription_id) || effectiveCenterNodeId).trim();
-    return sanitizeDispatchLogEntry(l, parsedScope, cleanScopeKey, owner, isLocalNodeOwner, extraPrefixes);
+  const sanitizeTaskLite = (t, extra = {}) => ({
+    ...t, title: sanitizeProjectionText(t.title || '', { extraPrefixes }),
+    blockedByOpen: sanitizeBlockedByOpen(t.blockedByOpen, extraPrefixes), ...extra,
   });
-
   const redactActiveTask = (t, subId, fallbackOwner) => {
     const owner = occByKey.get(`${subId}:${t.number}:${t.slot || 'default'}:${t.memberId || ''}`) ||
       (t.memberId ? memberOwnerByKey.get(`${subId}:${t.memberId}`) : '') || fallbackOwner;
-    return { ...t, title: sanitizeProjectionText(t.title || '', { extraPrefixes }), conversationId: isLocalNodeOwner(owner) ? String(t.conversationId || '') : '' };
+    return sanitizeTaskLite(t, { conversationId: isLocalNodeOwner(owner) ? String(t.conversationId || '') : '' });
   };
   const sanitizedAgents = agentStateRes.agents.map((a) => {
     const aOwner = subOwnerById.get(a.subscriptionId) || String(a.boundNodeId || effectiveCenterNodeId);
@@ -734,28 +751,28 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
         return { ...m, conversationId: isLocalNodeOwner(mOwner) ? String(m.conversationId || '') : '', activeTasks: (m.activeTasks || []).map((t) => redactActiveTask(t, a.subscriptionId, mOwner)) };
       }),
       activeTasks: (a.activeTasks || []).map((t) => redactActiveTask(t, a.subscriptionId, aOwner)),
-      pendingTasks: (a.pendingTasks || []).map((pt) => ({ ...pt, title: sanitizeProjectionText(pt.title || '', { extraPrefixes }) })),
+      pendingTasks: (a.pendingTasks || []).map((pt) => sanitizeTaskLite(pt)),
     };
   });
-  const sanitizeDagTasks = (list) => (list || []).map((t) => ({
-    ...t, title: sanitizeProjectionText(t.title || '', { extraPrefixes }),
-    blockedByOpen: (t.blockedByOpen || []).map((b) => ({ ...b, title: sanitizeProjectionText(b.title || '', { extraPrefixes }) })),
-  }));
   const depWarn = (getKv(conn, 'repo_dependency_warnings', {}) || {})[cleanScopeKey];
   const dependencySummary = {
     readyCount: dag.summary.readyCount, blockedCount: dag.summary.blockedCount, cycleCount: dag.summary.cycleCount, cycles: dag.summary.cycles,
-    blockedTasks: sanitizeDagTasks(dag.summary.blockedTasks), cycleTasks: sanitizeDagTasks(dag.summary.cycleTasks),
+    blockedTasks: (dag.summary.blockedTasks || []).map((t) => sanitizeTaskLite(t)),
+    cycleTasks: (dag.summary.cycleTasks || []).map((t) => sanitizeTaskLite(t)),
     strictPriorityBarrier: resolveStrictPriorityBarrier(rawCfg || {}, scopedRawRepo),
     ...(depWarn?.warning ? { warning: sanitizeProjectionText(depWarn.warning, { extraPrefixes }) } : {}),
   };
-
   const rawRepoMismatches = (getKv(conn, 'github_identity_mismatches', {}) || {})[cleanScopeKey];
   const identityMismatches = isPlainObject(rawRepoMismatches)
-    ? { [cleanScopeKey]: Object.fromEntries(Object.entries(rawRepoMismatches).map(([k, v]) => [k, isPlainObject(v) && v.message ? { ...v, message: sanitizeProjectionText(v.message, { extraPrefixes }) } : v])) }
+    ? { [cleanScopeKey]: Object.fromEntries(Object.entries(rawRepoMismatches).map(([k, v]) => [k, sanitizeIdentityMismatchEntry(v, cleanScopeKey, parsedScope, extraPrefixes)]).filter(([, v]) => Boolean(v))) }
     : {};
+  const sanitizeDriftSource = (raw) => {
+    const s = String(raw || '').trim();
+    return !s ? '' : path.isAbsolute(s) || s.startsWith('/') || /^[A-Za-z]:[/\\]/.test(s) ? '[REDACTED_PATH]' : sanitizeProjectionText(s, { extraPrefixes });
+  };
   const rawDrift = (getKv(conn, 'factory_config_sync', {}) || {})[cleanScopeKey];
   const factoryConfigDrift = isPlainObject(rawDrift)
-    ? { [cleanScopeKey]: { scopeKey: cleanScopeKey, gitHost: String(rawDrift.gitHost || parsedScope.gitHost || ''), accountId: String(rawDrift.accountId || parsedScope.accountId || ''), repo: String(rawDrift.repo || parsedScope.repo || ''), lastImportedHash: String(rawDrift.lastImportedHash || ''), latestHash: String(rawDrift.latestHash || ''), latestSource: sanitizeProjectionText(rawDrift.latestSource || '', { extraPrefixes }), hasUpdate: Boolean(rawDrift.hasUpdate), dismissedHash: String(rawDrift.dismissedHash || ''), lastImportedAt: Number(rawDrift.lastImportedAt || 0), lastCheckedAt: Number(rawDrift.lastCheckedAt || 0) } }
+    ? { [cleanScopeKey]: { scopeKey: cleanScopeKey, gitHost: String(rawDrift.gitHost || parsedScope.gitHost || ''), accountId: String(rawDrift.accountId || parsedScope.accountId || ''), repo: String(rawDrift.repo || parsedScope.repo || ''), lastImportedHash: String(rawDrift.lastImportedHash || ''), latestHash: String(rawDrift.latestHash || ''), latestSource: sanitizeDriftSource(rawDrift.latestSource), hasUpdate: Boolean(rawDrift.hasUpdate), dismissedHash: String(rawDrift.dismissedHash || ''), lastImportedAt: Number(rawDrift.lastImportedAt || 0), lastCheckedAt: Number(rawDrift.lastCheckedAt || 0) } }
     : {};
 
   return {

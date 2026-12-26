@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import https from 'node:https';
 import net from 'node:net';
+import path from 'node:path';
 import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
@@ -29,6 +30,7 @@ import { createScopesCheckHandler } from './scopes-check.mjs';
 import {
   buildSanitizedDirectoryProjection,
   buildSanitizedScopeProjection,
+  sanitizeProjectionText,
 } from './state-projection.mjs';
 import { CONTROL_ENVELOPE_HEADER } from './tls-pin.mjs';
 
@@ -452,12 +454,16 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
           },
         };
       } catch (err) {
+        const extraPrefixes = configPath ? [configPath, path.dirname(path.resolve(configPath))] : [];
+        const safeError = err?.code === 'CONFIG_READ_ERROR'
+          ? String(err.message || 'Failed to read config file')
+          : sanitizeProjectionText(String(err?.message || err), { extraPrefixes });
         return {
           status: Number(err?.status) || 500,
           body: {
             ok: false,
             code: err?.code || 'CONFIG_READ_ERROR',
-            error: String(err?.message || err),
+            error: safeError,
           },
         };
       }
