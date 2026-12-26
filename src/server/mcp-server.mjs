@@ -703,6 +703,11 @@ server.registerTool(
         const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
         const res = await saveThinClientConfigPatch({ parsedParams: parsedSave, hostAdapter, currentConversationId: convId, resolveThinClientState, detachActiveThinClient });
         if (res.thinClient) return jsonToolResponse({ ok: true, state: res.state });
+        const scopedExtra = buildScopedExtra(extra, args, hostAdapter);
+        return saveEntry.handler(parsedSave, scopedExtra, {
+          preSavedConfig: res.saved,
+          savedAtMs: res.nowMs,
+        });
       }
       if (action === 'ui_pick_directory' && process.env.GITHUB_TASK_DISPATCH_DISABLE_OSASCRIPT === '1') {
         return jsonToolResponse({ ok: false, canceled: true, path: '' });

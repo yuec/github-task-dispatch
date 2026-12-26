@@ -70,6 +70,7 @@ export interface BusinessFlowSheetProps {
   onOpenChange: (open: boolean) => void;
   repo: string;
   scopeKey?: string;
+  readonly?: boolean;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
   onOpenTask?: (repo: string, number: number) => void;
 }
@@ -79,6 +80,7 @@ export function BusinessFlowSheet({
   onOpenChange,
   repo,
   scopeKey = '',
+  readonly = false,
   callUiTool,
   onOpenTask,
 }: BusinessFlowSheetProps) {
@@ -324,7 +326,7 @@ export function BusinessFlowSheet({
     async (flowId: string) => {
       const targetRepo = repo;
       const targetGuard = scopeKey || targetRepo;
-      if (!targetRepo || !flowId || confirmingFlowId) return;
+      if (readonly || !targetRepo || !flowId || confirmingFlowId) return;
       const reqId = ++mutationReqRef.current;
       setConfirmingFlowId(flowId);
       setActionError('');
@@ -365,7 +367,7 @@ export function BusinessFlowSheet({
         }
       }
     },
-    [repo, scopeKey, confirmingFlowId, callUiTool, toast]
+    [repo, scopeKey, readonly, confirmingFlowId, callUiTool, toast]
   );
 
   const nodeLabelMap = React.useMemo(() => {
@@ -581,7 +583,7 @@ export function BusinessFlowSheet({
                     <Button
                       type="button"
                       size="xs"
-                      disabled={confirmingFlowId === selectedFlow.flow.id || Boolean(listData?.localPathMissing)}
+                      disabled={Boolean(readonly) || confirmingFlowId === selectedFlow.flow.id || Boolean(listData?.localPathMissing)}
                       onClick={() => void handleConfirmBaseline(selectedFlow.flow.id)}
                     >
                       {confirmingFlowId === selectedFlow.flow.id ? (

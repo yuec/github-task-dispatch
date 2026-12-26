@@ -319,7 +319,11 @@ test('Schema v10: fresh empty DB, v7->v10 lossless upgrade, and v9->v10 without 
 });
 
 test('host_runtimes: validates HOST_ID_RE, HOST_CAPABILITY_ENUMS, TTL clamping, status, strict isHostRuntimeOnline, and purge isolation', async (t) => {
-  const hrMod = await import(HOST_RUNTIMES_URL);
+  const [hrMod, registryMod] = await Promise.all([
+    import(HOST_RUNTIMES_URL),
+    import(pathToFileURL(path.join(WORKTREE_ROOT, 'src', 'shared', 'hosts', 'registry.mjs')).href),
+  ]);
+  assert.equal(hrMod.HOST_ID_RE, registryMod.HOST_ID_RE, 'host-runtimes.mjs must reuse registry.mjs HOST_ID_RE');
   const db = new DispatchDb(path.join(makeTmpDir(t, 'gtd-hr-unit-'), 'hr.db'));
   t.after(() => db.close());
   const nowMs = 1_750_000_000_000;

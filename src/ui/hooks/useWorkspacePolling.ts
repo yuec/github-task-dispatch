@@ -260,16 +260,25 @@ export function useWorkspacePolling({
 
     const scheduleNext = () => {
       if (cancelled) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       const delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
       attempt += 1;
       timer = setTimeout(() => {
+        timer = null;
         void probeOnce();
       }, delay);
     };
 
     const probeOnce = async () => {
-      if (cancelled || pollInFlightRef.current) return;
+      if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (pollInFlightRef.current) {
+        scheduleNext();
+        return;
+      }
 
       pollInFlightRef.current = true;
       const pollEpoch = stateEpochRef.current;
@@ -295,7 +304,6 @@ export function useWorkspacePolling({
         }
       } catch (err) {
         if (cancelled) return;
-        attempt = Math.min(attempt + 1, BACKOFF_MS.length);
         void err;
       } finally {
         pollInFlightRef.current = false;

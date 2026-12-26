@@ -581,6 +581,7 @@ test('App, views, sheets, and dialogs enforce control_offline readonly guards an
     'src/ui/components/ChannelMessagesView.tsx',
     'src/ui/components/channel/ChannelThreadSheet.tsx',
     'src/ui/components/channel/ChannelComposer.tsx',
+    'src/ui/components/BusinessFlowSheet.tsx',
   ]) {
     const src = readSrc(relPath);
     assert.match(src, /\breadonly\b/, `${relPath} must support readonly offline locking`);
@@ -600,4 +601,180 @@ test('App, views, sheets, and dialogs enforce control_offline readonly guards an
   const settingsSrc = readSrc('src/ui/components/settings/SettingsDialog.tsx');
   assert.match(settingsSrc, /ControlConnectionTab/);
   assert.match(settingsSrc, /hidden.*sm:inline-flex/);
+});
+
+test('useWorkspacePolling reschedules backoff probe when pollInFlightRef is busy and keeps exact 10s -> 20s -> 30s -> 60s backoff on errors', async (t) => {
+  const ui = await bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react'; export { useWorkspacePolling } from '@/hooks/useWorkspacePolling';`
+  );
+
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const origDocument = globalThis.document;
+  const timeouts = [];
+  const intervals = new Map();
+  let nextTimerId = 1;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (Number(ms) >= 1000) {
+      const id = nextTimerId++;
+      const entry = { id, fn: () => fn(...args), ms: Number(ms), cleared: false };
+      timeouts.push(entry);
+      return id;
+    }
+    return origSetTimeout(fn, ms, ...args);
+  };
+  globalThis.clearTimeout = (id) => {
+    const hit = timeouts.find((tEntry) => tEntry.id === id);
+    if (hit) {
+      hit.cleared = true;
+      return;
+    }
+    origClearTimeout(id);
+  };
+  const docListeners = new Map();
+  let docHidden = false;
+  globalThis.document = {
+    get hidden() {
+      return docHidden;
+    },
+    addEventListener(ev, fn) {
+      docListeners.set(ev, fn);
+    },
+    removeEventListener(ev) {
+      docListeners.delete(ev);
+    },
+  };
+  t.after(() => {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    globalThis.document = origDocument;
+  });
+
+  const healthCalls = [];
+  let shouldThrow = true;
+  const offlineState = {
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    pendingPaneCount: 0,
+    hostInfo: { id: 'pull-local', name: 'Pull Local', capabilities: { dispatchTransport: 'pull-only' } },
+    config: { repos: [], subscriptions: [], dispatchEnabled: false },
+  };
+  const pollInFlightRef = { current: true };
+  const m = ui.__mount(
+    (props) => {
+      ui.useWorkspacePolling(props);
+      return null;
+    },
+    {
+      state: offlineState,
+      activeScopeKey: 'github.com|default|acme/app',
+      activeRepo: 'acme/app',
+      showRepoWorkspace: true,
+      shouldLivePoll: true,
+      thisWindowConvId: 'conv-1',
+      canMessageConversation: true,
+      appRef: { current: null },
+      stateRef: { current: offlineState },
+      activeScopeKeyRef: { current: 'github.com|default|acme/app' },
+      activeRepoRef: { current: 'acme/app' },
+      verifiedConvIdRef: { current: 'conv-1' },
+      stateEpochRef: { current: 1 },
+      pollInFlightRef,
+      busyOpsCountRef: { current: 0 },
+      dispatchTogglingRef: { current: false },
+      callUiTool: async (name) => {
+        if (name === 'ui_check_health') {
+          healthCalls.push(Date.now());
+          if (shouldThrow) throw new Error('network timeout');
+          return { ok: false, state: offlineState };
+        }
+        return { ok: true };
+      },
+      applyNextState: () => {},
+    }
+  );
+  await new Promise((r) => origSetTimeout(r, 20));
+
+  // Initial schedule: 10_000ms
+  assert.equal(timeouts.filter((x) => !x.cleared).length, 1);
+  assert.equal(timeouts[0].ms, 10_000);
+
+  // 1) Fire timer while pollInFlightRef.current === true -> must NOT call ui_check_health, MUST reschedule next timer (20_000ms)
+  await timeouts[0].fn();
+  assert.equal(healthCalls.length, 0, 'busy pollInFlightRef must skip ui_check_health');
+  assert.equal(timeouts.filter((x) => !x.cleared).length, 2, 'busy pollInFlightRef must reschedule next timer instead of breaking chain');
+  assert.equal(timeouts[1].ms, 20_000);
+
+  // 2) Fire timer while document.hidden === true -> must NOT call ui_check_health and must NOT spin timers
+  pollInFlightRef.current = false;
+  docHidden = true;
+  await timeouts[1].fn();
+  assert.equal(healthCalls.length, 0, 'hidden document must skip ui_check_health');
+  assert.equal(timeouts.length, 2, 'hidden document must pause loop until visibilitychange');
+
+  // 3) visibilitychange back to visible resumes probing, and consecutive throws follow 30s -> 60s -> 60s (reset with fresh mount for exact full [10s, 20s, 30s, 60s, 60s])
+  m.unmount();
+  timeouts.length = 0;
+  healthCalls.length = 0;
+  docHidden = false;
+  pollInFlightRef.current = false;
+  shouldThrow = true;
+
+  const m2 = ui.__mount(
+    (props) => {
+      ui.useWorkspacePolling(props);
+      return null;
+    },
+    {
+      state: offlineState,
+      activeScopeKey: 'github.com|default|acme/app',
+      activeRepo: 'acme/app',
+      showRepoWorkspace: true,
+      shouldLivePoll: true,
+      thisWindowConvId: 'conv-1',
+      canMessageConversation: true,
+      appRef: { current: null },
+      stateRef: { current: offlineState },
+      activeScopeKeyRef: { current: 'github.com|default|acme/app' },
+      activeRepoRef: { current: 'acme/app' },
+      verifiedConvIdRef: { current: 'conv-1' },
+      stateEpochRef: { current: 1 },
+      pollInFlightRef,
+      busyOpsCountRef: { current: 0 },
+      dispatchTogglingRef: { current: false },
+      callUiTool: async (name) => {
+        if (name === 'ui_check_health') {
+          healthCalls.push(Date.now());
+          throw new Error('offline still');
+        }
+        return { ok: true };
+      },
+      applyNextState: () => {},
+    }
+  );
+  await new Promise((r) => origSetTimeout(r, 20));
+  for (let i = 0; i < 4; i += 1) {
+    await timeouts[i].fn();
+  }
+  assert.equal(healthCalls.length, 4);
+  assert.deepEqual(
+    timeouts.map((x) => x.ms),
+    [10_000, 20_000, 30_000, 60_000, 60_000],
+    'Error catch branch must NOT double-increment attempt; backoff must follow 10s -> 20s -> 30s -> 60s'
+  );
+  m2.unmount();
 });
