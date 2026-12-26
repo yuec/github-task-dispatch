@@ -791,9 +791,6 @@ export function App() {
                   tasks={activeTasks}
                   subscriptions={activeSubs}
                   repoConfig={activeRepoConfig}
-                  githubAccounts={state.config.githubAccounts || []}
-                  githubAccountsAuth={state.githubAccountsAuth || {}}
-                  defaultAuth={state.auth}
                   identityMismatches={activeIdentityMismatches}
                   occupancies={activeOccupancies}
                   dispatchLogs={activeDispatchLogs}

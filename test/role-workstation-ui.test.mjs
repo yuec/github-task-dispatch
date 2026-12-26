@@ -4900,12 +4900,100 @@ test('RoleStationsView forwards hostRuntimes to TeamOffice and renders hostId / 
     assert.ok(text.includes('目标离线'), 'Offline target host desk must display 目标离线 badge');
     const offlineBadge = mounted.findAll((el) => el.props?.['data-target-offline'] === 'true')[0];
     assert.ok(offlineBadge, 'Offline desk must expose data-target-offline="true"');
+    const placeholders = mounted.findAll((el) => el.props?.['data-host-slot'] === 'placeholder');
+    assert.equal(
+      placeholders.length,
+      4,
+      'Local desks in a room with remote hosts must reserve equal-height host slot placeholders'
+    );
     assert.equal(
       mounted.findAll((el) => el.tag === 'button' && mounted.textOf(el).includes('团队工位')).length,
       0,
       'TeamOffice must stay expanded without collapse toggle button'
     );
     mounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('TeamOffice prioritizes pool member hostId over subscription hostId, truncates long hostId, and omits placeholder in all-local rooms', async () => {
+  const env = makeTempEnv('gtd-office-host-member-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    const workerSub = subs.find((s) => s.role === 'worker');
+    assert.ok(workerSub && workerSub.poolMembers?.length >= 2);
+    workerSub.nodeId = 'node:role-default';
+    workerSub.hostId = 'role-fallback-host';
+    const longMemberHost = 'very-long-worker-a-remote-host-identifier-0123456789';
+    workerSub.poolMembers[0].nodeId = 'node:worker-a';
+    workerSub.poolMembers[0].hostId = longMemberHost;
+    workerSub.poolMembers[1].nodeId = '';
+    workerSub.poolMembers[1].hostId = '';
+    const hostRuntimes = [
+      { nodeId: 'node:role-default', hostId: 'role-fallback-host', displayName: 'Role Host', status: 'online', online: true, lastSeenAt: Date.now() },
+      { nodeId: 'node:worker-a', hostId: longMemberHost, displayName: 'Worker A Host', status: 'online', online: true, lastSeenAt: Date.now() },
+    ];
+    const agentStates = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: subs,
+      tasks: [],
+    });
+    const mounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo,
+        tasks: [],
+        subscriptions: subs,
+        agentStates,
+        hostRuntimes,
+        onInspectTask: () => {},
+      }
+    );
+    const workerADesk = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === workerSub.poolMembers[0].memberId)[0];
+    const workerBDesk = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === workerSub.poolMembers[1].memberId)[0];
+    assert.ok(workerADesk && workerBDesk);
+    const longBadge = mounted.findAll((el) => el.props?.['data-target-host'] === longMemberHost, workerADesk)[0];
+    assert.ok(longBadge, 'Pool member hostId must override role-level hostId');
+    assert.ok(String(longBadge.props?.className || '').includes('max-w-full'), 'Host badge must constrain max-w-full');
+    const longBadgeLabel = mounted.findAll((el) => el.tag === 'span' && String(el.props?.className || '').includes('truncate'), longBadge)[0];
+    assert.ok(longBadgeLabel && mounted.textOf(longBadgeLabel).includes(longMemberHost), 'Long hostId text must be wrapped in truncate span');
+    const fallbackBadge = mounted.findAll((el) => el.props?.['data-target-host'] === 'role-fallback-host', workerBDesk)[0];
+    assert.ok(fallbackBadge, 'Pool member without member-level host must inherit role-level hostId');
+    assert.equal(
+      mounted.findAll((el) => el.props?.['data-host-slot'] === 'placeholder').length,
+      4,
+      'Remaining local desks must keep alignment placeholder slots'
+    );
+    mounted.unmount();
+
+    // All-local default room: zero placeholders and zero host badges
+    const localSubs = makeFactorySubs(repo);
+    const localAgents = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: localSubs,
+      tasks: [],
+    });
+    const localMounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo,
+        tasks: [],
+        subscriptions: localSubs,
+        agentStates: localAgents,
+        hostRuntimes: [],
+        onInspectTask: () => {},
+      }
+    );
+    assert.equal(localMounted.findAll((el) => el.props?.['data-target-host']).length, 0);
+    assert.equal(
+      localMounted.findAll((el) => el.props?.['data-host-slot'] === 'placeholder').length,
+      0,
+      'All-local room must NOT render extra host slot placeholders'
+    );
+    localMounted.unmount();
   } finally {
     env.cleanup();
   }

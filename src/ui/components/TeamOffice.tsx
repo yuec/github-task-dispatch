@@ -369,21 +369,52 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
   );
 }
 
+function resolveDeskHostTarget(
+  desk: Desk,
+  subscriptions: Map<string, SubscriptionConfig>,
+  hostRuntimes?: HostRuntimeItem[]
+): {
+  sub: SubscriptionConfig | undefined;
+  memberCfg: SubscriptionConfig['poolMembers'] extends Array<infer T> ? T | undefined : never;
+  targetHostLabel: string;
+  targetOffline: boolean;
+} {
+  const sub = subscriptions.get(desk.agent.subscriptionId);
+  const memberCfg =
+    desk.member && sub ? sub.poolMembers?.find((m) => m.memberId === desk.member?.memberId) : undefined;
+  const targetHost =
+    memberCfg && (memberCfg.nodeId || memberCfg.hostId)
+      ? memberCfg
+      : sub;
+  const targetHostLabel = targetHost
+    ? String(targetHost.hostId || targetHost.nodeId || '').trim()
+    : '';
+  const targetOffline =
+    targetHost && targetHostLabel
+      ? isTargetHostOffline(targetHost, hostRuntimes)
+      : false;
+  return { sub, memberCfg, targetHostLabel, targetOffline };
+}
+
 function MemberDesk({
   desk,
   office,
   menuHandlers,
+  reserveHostSlot,
 }: {
   desk: Desk;
   office: OfficeProps;
   menuHandlers: DeskMenuHandlers;
+  reserveHostSlot: boolean;
 }) {
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
-  const sub = office.subscriptions.get(agent.subscriptionId);
-  const memberCfg =
-    member && sub ? sub.poolMembers?.find((m) => m.memberId === member.memberId) : undefined;
+  const { sub, memberCfg, targetHostLabel, targetOffline } = resolveDeskHostTarget(
+    desk,
+    office.subscriptions,
+    office.hostRuntimes
+  );
   const isFixedMode = sub
     ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
     : false;
@@ -407,17 +438,6 @@ function MemberDesk({
       (sub?.routeMode !== 'pool' || Boolean(member))
   );
 
-  const targetHost =
-    memberCfg && (memberCfg.nodeId || memberCfg.hostId)
-      ? memberCfg
-      : sub;
-  const targetHostLabel = targetHost
-    ? String(targetHost.hostId || targetHost.nodeId || '').trim()
-    : '';
-  const targetOffline =
-    targetHost && targetHostLabel
-      ? isTargetHostOffline(targetHost, office.hostRuntimes)
-      : false;
   const hostNote = targetHostLabel
     ? targetOffline
       ? `，目标离线 (${targetHostLabel})`
@@ -480,19 +500,27 @@ function MemberDesk({
               {status === 'busy' && !tasks.length ? (agent.claimedInboxCount ? '投递中' : '对话中') : label}
               {tasks.length > 1 && <span>{tasks.length} 项</span>}
             </span>
-            {targetHostLabel && (
-              <span className="mt-0.5 flex max-w-full justify-center">
-                <Badge
-                  variant={targetOffline ? 'warning' : 'outline'}
-                  data-target-host={targetHostLabel}
-                  data-target-offline={targetOffline ? 'true' : undefined}
-                  className="max-w-full overflow-hidden px-1 py-0.5 font-mono text-[9px] leading-none"
-                >
-                  <span className="truncate">
-                    {targetOffline ? '目标离线' : targetHostLabel}
-                  </span>
-                </Badge>
-              </span>
+            {reserveHostSlot && (
+              targetHostLabel ? (
+                <span className="gtd-office-host-slot mt-0.5 flex h-4 max-w-full min-w-0 items-center justify-center">
+                  <Badge
+                    variant={targetOffline ? 'warning' : 'outline'}
+                    data-target-host={targetHostLabel}
+                    data-target-offline={targetOffline ? 'true' : undefined}
+                    className="h-4 max-w-full min-w-0 overflow-hidden px-1 py-0 font-mono text-[9px] leading-none"
+                  >
+                    <span className="min-w-0 truncate">
+                      {targetOffline ? '目标离线' : targetHostLabel}
+                    </span>
+                  </Badge>
+                </span>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  data-host-slot="placeholder"
+                  className="gtd-office-host-slot mt-0.5 block h-4 max-w-full"
+                />
+              )
             )}
           </span>
         </Button>
@@ -538,6 +566,9 @@ export function TeamOffice(props: OfficeProps) {
   const [working, setWorking] = React.useState(false);
 
   const visible = showAll ? desks : desks.slice(0, 6);
+  const hasAnyTargetHost = visible.some((desk) =>
+    Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes).targetHostLabel)
+  );
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
     .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
     .filter(item => item.count);
@@ -644,6 +675,7 @@ export function TeamOffice(props: OfficeProps) {
                 desk={desk}
                 office={props}
                 menuHandlers={menuHandlers}
+                reserveHostSlot={hasAnyTargetHost}
               />
             ))}
           </div>

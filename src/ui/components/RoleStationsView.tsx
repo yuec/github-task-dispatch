@@ -10,11 +10,8 @@ import type {
   AgentActiveTask,
   AgentPendingTask,
   AgentRoleState,
-  GithubAccountAuthEntry,
-  GithubAccountConfig,
   HostRuntimeItem,
   IdentityMismatchEntry,
-  RepoConfig,
   RoleKind,
   SubscriptionConfig,
   TaskItem,
@@ -56,10 +53,6 @@ export interface RoleStationsViewProps {
   repo: string;
   tasks: TaskItem[];
   subscriptions: SubscriptionConfig[];
-  repoConfig?: RepoConfig | null;
-  githubAccounts?: GithubAccountConfig[];
-  githubAccountsAuth?: Record<string, GithubAccountAuthEntry>;
-  defaultAuth?: { ok: boolean; login: string; error: string };
   identityMismatches?: Record<string, IdentityMismatchEntry>;
   agentStates: AgentRoleState[];
   channelAccountAvatars?: Record<string, string>;
@@ -561,13 +554,10 @@ export function RoleStationsView({
         : agent.memberStates.flatMap((m) => m.activeTasks || []);
     const visibleActive = rawActive.filter(filterTaskCandidate);
     const visiblePending = agent.pendingTasks.filter(filterTaskCandidate);
-    const hasControlInbox = agent.role === 'control' && agent.pendingInboxCount > 0 && !hasActiveFilter;
-    const canOpenDrawer = visiblePending.length > 0 || hasControlInbox;
     return {
       agent,
       visibleActive,
       visiblePending,
-      canOpenDrawer,
     };
   });
 
