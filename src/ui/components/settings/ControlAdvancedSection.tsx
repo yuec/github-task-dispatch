@@ -310,7 +310,11 @@ export function ControlAdvancedSection({
                 disabled={clientInputsDisabled}
                 onValueChange={onDiscoveryModeChange}
               >
-                <SelectTrigger id={`${baseId}-discovery-mode`} className="w-full min-w-0">
+                <SelectTrigger
+                  id={`${baseId}-discovery-mode`}
+                  disabled={clientInputsDisabled}
+                  className="w-full min-w-0"
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

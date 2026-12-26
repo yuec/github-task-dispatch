@@ -272,6 +272,7 @@ export function ControlConnectionTab({
   const [toggling, setToggling] = React.useState(false);
   const [serverErrorMsg, setServerErrorMsg] = React.useState('');
   const [standaloneControlAlert, setStandaloneControlAlert] = React.useState('');
+  const [postPairRefreshWarning, setPostPairRefreshWarning] = React.useState('');
 
   const mountedRef = React.useRef(true);
   const openRef = React.useRef(open);
@@ -293,6 +294,7 @@ export function ControlConnectionTab({
       serverDirtyRef.current = false;
       clientDirtyRef.current = false;
       setStandaloneControlAlert('');
+      setPostPairRefreshWarning('');
       setServerErrorMsg('');
       setScopeSyncHint('');
       return;
@@ -327,6 +329,7 @@ export function ControlConnectionTab({
       if (!mountedRef.current) return;
       if (res?.state) onStateUpdated(res.state);
       const nextOffline = res?.connectionState === 'control_offline' || Boolean(res?.readonlySnapshot);
+      if (!nextOffline) setPostPairRefreshWarning('');
       toast(
         nextOffline
           ? {
@@ -416,6 +419,7 @@ export function ControlConnectionTab({
     async (res: any) => {
       clientDirtyRef.current = false;
       serverDirtyRef.current = false;
+      setPostPairRefreshWarning('');
       if (res?.standaloneControlActive === true) {
         setStandaloneControlAlert(
           String(res.hint || '本机仍有 standalone-control 守护进程正在运行，如需停止可执行 "dispatch control daemon stop"。')
@@ -425,24 +429,42 @@ export function ControlConnectionTab({
       const seq = ++postPairSeqRef.current;
       try {
         const freshState = await callUiTool('ui_get_state', {});
-        if (mountedRef.current && openRef.current && seq === postPairSeqRef.current && freshState?.config) {
+        if (!mountedRef.current || !openRef.current || seq !== postPairSeqRef.current) return;
+        if (freshState?.ok === false) {
+          setPostPairRefreshWarning(
+            '已接入 Control 中心，但刷新完整节点快照失败，请点击上方「重新检测」同步最新状态。'
+          );
+          toast({
+            variant: 'destructive',
+            title: '刷新 Center 快照失败',
+            description: '请点击「重新检测」同步完整状态',
+          });
+          return;
+        }
+        if (freshState?.config) {
           onStateUpdated(freshState as AppState);
         }
       } catch {
-        setServerErrorMsg((prev) => prev);
+        if (mountedRef.current && openRef.current && seq === postPairSeqRef.current) {
+          setPostPairRefreshWarning(
+            '已接入 Control 中心，但刷新完整节点快照失败，请点击上方「重新检测」同步最新状态。'
+          );
+          toast({
+            variant: 'destructive',
+            title: '刷新 Center 快照失败',
+            description: '请点击「重新检测」同步完整状态',
+          });
+        }
       }
     },
-    [callUiTool, onStateUpdated]
+    [callUiTool, onStateUpdated, toast]
   );
 
-  const handleDisconnectSuccess = React.useCallback(
-    (res: any) => {
-      clientDirtyRef.current = false;
-      setStandaloneControlAlert('');
-      if (res?.state) onStateUpdated(res.state);
-    },
-    [onStateUpdated]
-  );
+  const handleDisconnectSuccess = React.useCallback(() => {
+    clientDirtyRef.current = false;
+    setStandaloneControlAlert('');
+    setPostPairRefreshWarning('');
+  }, []);
 
   const renderTopStatusBadge = () => {
     if (isOffline) {
@@ -533,6 +555,27 @@ export function ControlConnectionTab({
         )}
       </div>
 
+      {postPairRefreshWarning && (
+        <Alert variant="warning" className="items-start justify-between py-2">
+          <div className="flex min-w-0 flex-1 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <AlertDescription className="text-[11px] [overflow-wrap:anywhere]">
+              {postPairRefreshWarning}
+            </AlertDescription>
+          </div>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label="关闭快照刷新提示"
+            onClick={() => setPostPairRefreshWarning('')}
+            className="shrink-0"
+          >
+            <X className="h-3 w-3" />
+          </Button>
+        </Alert>
+      )}
+
       {standaloneControlAlert && (
         <Alert variant="warning" className="items-start justify-between py-2">
           <div className="flex min-w-0 flex-1 items-start gap-2">
@@ -616,6 +659,7 @@ export function ControlConnectionTab({
         inFlightRef={inFlightRef}
         mountedRef={mountedRef}
         callUiTool={callUiTool}
+        onStateUpdated={onStateUpdated}
         onPairSuccess={handlePairSuccess}
         onDisconnectSuccess={handleDisconnectSuccess}
         formatControlFailureMessage={formatControlFailureMessage}

@@ -113,6 +113,7 @@ export function ControlCenterCard({
 
   const copiedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const peersReqSeqRef = React.useRef(0);
+  const suppressedPeersCountRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     setCopied(false);
@@ -179,9 +180,15 @@ export function ControlCenterCard({
 
   React.useEffect(() => {
     if (!open || isOffline || isThinClient || !isCenterRunning) {
+      suppressedPeersCountRef.current = null;
       setPeers([]);
       setPeersError('');
       return;
+    }
+    if (suppressedPeersCountRef.current !== null) {
+      const target = suppressedPeersCountRef.current;
+      suppressedPeersCountRef.current = null;
+      if (target === pairedPeersCount) return;
     }
     void fetchPeersList();
   }, [open, isOffline, isThinClient, isCenterRunning, pairedPeersCount, controlRuntime?.url, fetchPeersList]);
@@ -242,7 +249,16 @@ export function ControlCenterCard({
     try {
       const res = await callUiTool('ui_control_peers_revoke', { nodeId });
       if (!mountedRef.current) return;
-      if (res?.state) onStateUpdated(res.state);
+      if (res?.state) {
+        if (
+          res?.ok !== false &&
+          typeof res.state.pairedPeersCount === 'number' &&
+          res.state.pairedPeersCount !== pairedPeersCount
+        ) {
+          suppressedPeersCountRef.current = res.state.pairedPeersCount;
+        }
+        onStateUpdated(res.state);
+      }
       if (res?.ok === false) {
         onSetServerError(formatControlFailureMessage(res, '撤销已配对设备失败'));
         return;
@@ -274,14 +290,16 @@ export function ControlCenterCard({
     setCopyError('');
     try {
       await copyTextToClipboard(activePair.pairingCode);
+      if (!mountedRef.current) return;
       setCopied(true);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => {
         copiedTimerRef.current = null;
-        setCopied(false);
+        if (mountedRef.current) setCopied(false);
       }, 2000);
       toast({ title: '配对码已复制' });
     } catch {
+      if (!mountedRef.current) return;
       const fallbackMsg = '自动复制失败，请手动选中下方输入框中的配对码复制';
       setCopyError(fallbackMsg);
       toast({
@@ -332,7 +350,11 @@ export function ControlCenterCard({
                   disabled={isReadonly || toggling}
                   onValueChange={(val) => onScopeChange(val === 'lan' ? 'lan' : 'local')}
                 >
-                  <SelectTrigger id={`${baseId}-center-scope`} className="w-full min-w-0">
+                  <SelectTrigger
+                    id={`${baseId}-center-scope`}
+                    disabled={isReadonly || toggling}
+                    className="w-full min-w-0"
+                  >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -452,6 +474,7 @@ export function ControlCenterCard({
                       >
                         <SelectTrigger
                           id={`${baseId}-candidate-url`}
+                          disabled={isReadonly || pairLoading}
                           className="h-7 w-full min-w-0 font-mono text-[11px]"
                         >
                           <SelectValue />

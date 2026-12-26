@@ -187,11 +187,14 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
   const calls = [];
   const intervals = new Map();
   let nextTimerId = 1;
+  let fakeNow = 1_700_000_000_000;
+  const origDateNow = Date.now;
   const origSetInterval = globalThis.setInterval;
   const origClearInterval = globalThis.clearInterval;
   const origNavigator = globalThis.navigator;
   const origDocument = globalThis.document;
 
+  Date.now = () => fakeNow;
   globalThis.setInterval = (fn, ms) => {
     const id = nextTimerId++;
     intervals.set(id, { fn, ms });
@@ -209,6 +212,7 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
     value: undefined,
   });
   t.after(() => {
+    Date.now = origDateNow;
     globalThis.setInterval = origSetInterval;
     globalThis.clearInterval = origClearInterval;
     Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNavigator });
@@ -241,9 +245,10 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
       if (name === 'ui_control_peers_list') {
         return {
           ok: true,
-          count: 1,
+          count: 2,
           peers: [
-            { nodeId: 'node:abcdef1234567890', pubKeyFp: FAKE_FP, displayName: 'Worker Mac', locality: 'lan', pairedAt: Date.now(), revokedAt: null },
+            { nodeId: 'node:abcdef1234567890', pubKeyFp: FAKE_FP, displayName: 'Worker Mac', locality: 'lan', pairedAt: fakeNow, revokedAt: null },
+            { nodeId: 'node:1111000022223333', pubKeyFp: FAKE_FP, displayName: 'Backup Mac', locality: 'lan', pairedAt: fakeNow, revokedAt: null },
           ],
         };
       }
@@ -257,7 +262,7 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
           pubKeyFp: FAKE_FP,
           pairingToken: 'secret-tok-should-never-appear',
           pairingCode: `${FAKE_PAIR_CODE}-${createCount}`,
-          expiresAt: Date.now() + 300_000,
+          expiresAt: createCount === 1 ? fakeNow + 300_000 : fakeNow + 180_000,
         };
       }
       if (name === 'ui_control_peers_revoke') {
@@ -294,8 +299,13 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
   assert.equal(pairInput1.props.value, `${FAKE_PAIR_CODE}-1`);
   assert.equal(pairInput1.props.title, undefined);
   assert.equal(m.textOf().includes('secret-tok-should-never-appear'), false);
+  assert.match(m.textOf(), /剩余 05:00/);
+  fakeNow += 60_000;
+  for (const tmr of Array.from(intervals.values())) tmr.fn();
+  m.settle();
+  assert.match(m.textOf(), /剩余 04:00/);
 
-  // Switch candidate URL -> atomically replaces code & notifies old code is no longer shown
+  // Switch candidate URL -> atomically replaces code & resets countdown to new expiresAt (03:00)
   const cand2Btn = m.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === 'https://10.0.0.5:9443')[0];
   m.clickElement(cand2Btn);
   await new Promise((r) => setTimeout(r, 15));
@@ -304,6 +314,7 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
   const pairInput2 = m.findAll((n) => n.tag === 'input' && n.props?.readOnly)[0];
   assert.equal(pairInput2.props.value, `${FAKE_PAIR_CODE}-2`);
   assert.match(m.textOf(), /旧码不再显示/);
+  assert.match(m.textOf(), /剩余 03:00/);
 
   // 4s polling update with new object references must NOT wipe active unexpired pairing code
   m.update({
@@ -321,22 +332,56 @@ test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate
   assert.match(afterCopyErr, /自动复制失败/);
   assert.equal(afterCopyErr.includes(`${FAKE_PAIR_CODE}-2`), false, 'Error/toast must never leak pairingCode');
 
-  // Revoke peer -> confirm AlertDialog -> handles already_revoked without falsely reporting salt rotation
-  revokeStatus = 'already_revoked';
-  m.clickElement(findButtonByText(m, /^撤销$/));
+  // Countdown reaches zero -> clears pairingCode, shows expiry notice & clears timer
+  fakeNow += 181_000;
+  for (const tmr of Array.from(intervals.values())) tmr.fn();
+  m.settle();
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
+  assert.match(m.textOf(), /配对码已过期，请重新生成/);
+  assert.equal(intervals.size, 0);
+
+  // Revoke peer 1 (revoked + saltEpoch) -> then peer 2 (already_revoked)
+  const revokeBtns = findButtonsByText(m, /^撤销$/);
+  m.clickElement(revokeBtns[0]);
   assert.match(m.textOf(), /saltEpoch/);
+  m.clickElement(findButtonByText(m, /确认撤销/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /已撤销配对设备/);
+  assert.match(m.textOf(), /saltEpoch 3/);
+
+  revokeStatus = 'already_revoked';
+  m.clickElement(findButtonsByText(m, /^撤销$/)[1]);
   m.clickElement(findButtonByText(m, /确认撤销/));
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
   assert.match(m.textOf(), /未再次轮换盐值/);
 
-  // Closing dialog clears active pairing code & interval timers
+  // Generate code then click Stop -> clears pairingCode & timer; then test open=false and direct unmount()
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.ok(intervals.size > 0);
+  m.clickElement(findButtonByText(m, /^停止$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
+  assert.equal(intervals.size, 0);
+
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
   assert.ok(intervals.size > 0);
   m.update({ ...baseProps, open: false });
-  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
-  assert.equal(intervals.size, 0, 'All countdown timers must be cleared when dialog closes');
+  assert.equal(intervals.size, 0, 'Countdown timers must clear when dialog closes');
 
+  m.update({ ...baseProps, open: true });
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.ok(intervals.size > 0);
   m.unmount();
+  assert.equal(intervals.size, 0, 'Direct unmount() must clear active countdown timer');
 });
 
 test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repos), PEER_REVOKED keeps dialog open, SCOPES_CHECK_FAILED & standaloneControlAlert', async (t) => {
@@ -345,8 +390,9 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
   const appliedStates = [];
   const missing105 = Array.from({ length: 105 }, (_, i) => `github.com|default|org/repo-${i + 1}`);
 
-  let step2Mode = 'error';
+  let step2Mode = 'peer_revoked';
   let step1Mode = 'missing';
+  let getStateReject = false;
   const m = mountTab(ui, {
     open: true,
     controlMode: 'control',
@@ -355,8 +401,11 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
       calls.push({ name, args });
       if (name === 'ui_control_pair_accept') {
         if (args.confirmMissingRepos) {
-          if (step2Mode === 'error') {
+          if (step2Mode === 'peer_revoked') {
             return { ok: false, code: 'PEER_REVOKED', error: 'Peer was revoked on center' };
+          }
+          if (step2Mode === 'stale_epoch') {
+            return { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'Control epoch changed on center' };
           }
           return {
             ok: true,
@@ -384,6 +433,18 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
             controlEpoch: 4,
           };
         }
+        if (step1Mode === 'ok_refresh_fail') {
+          return {
+            ok: true,
+            url: 'https://192.168.1.20:49889',
+            pubKeyFp: FAKE_FP,
+            state: {
+              controlMode: 'thin-client',
+              connectionState: 'online',
+              config: { repos: [], subscriptions: [], dispatchEnabled: false },
+            },
+          };
+        }
         return {
           ok: false,
           code: 'MISSING_REPOS_ON_CENTER',
@@ -398,6 +459,7 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
         };
       }
       if (name === 'ui_get_state') {
+        if (getStateReject) throw new Error('Snapshot RPC timeout');
         return {
           controlMode: 'thin-client',
           connectionState: 'online',
@@ -428,13 +490,23 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
   const scrollBox = m.findAll((n) => n.tag === 'div' && String(n.props?.className || '').includes('max-h-36'))[0];
   assert.ok(scrollBox, 'Missing repos list must be height-bounded scrollable');
 
-  // Step 2 returns PEER_REVOKED -> AlertDialog stays open and displays error inside dialog
+  // Step 2 returns PEER_REVOKED and then STALE_CONTROL_EPOCH -> AlertDialog stays open & config untouched
   assert.match(readSrc('src/ui/components/settings/ThinClientPairCard.tsx'), /e\.preventDefault\(\)/);
   m.clickElement(findButtonByText(m, /仍要切换/));
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
   assert.match(m.textOf(), /Peer was revoked on center/);
   assert.match(m.textOf(), /Center 缺少部分本地仓库/);
+  assert.equal(appliedStates.length, 0);
+
+  step2Mode = 'stale_epoch';
+  m.clickElement(findButtonByText(m, /仍要切换/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /STALE_CONTROL_EPOCH/);
+  assert.match(m.textOf(), /Control epoch changed on center/);
+  assert.match(m.textOf(), /Center 缺少部分本地仓库/);
+  assert.equal(appliedStates.length, 0);
 
   // Step 2 call must NOT include pairingCode
   const step2Call = calls.filter((c) => c.name === 'ui_control_pair_accept' && c.args.confirmMissingRepos)[0];
@@ -452,15 +524,25 @@ test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repo
   assert.equal(appliedStates.length >= 2, true);
   assert.match(m.textOf(), /dispatch control daemon stop/);
 
-  // SCOPES_CHECK_FAILED with pairingAccepted=true also clears pairingCode and shows trust reminder
+  // SCOPES_CHECK_FAILED with pairingAccepted=true also clears pairingCode and shows trust reminder + code
   step1Mode = 'scopes_failed';
   m.changeValue(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
   m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
   await new Promise((r) => setTimeout(r, 15));
   m.settle();
   assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.value, '');
-  assert.match(m.textOf(), /Scope check unreachable/);
+  assert.match(m.textOf(), /Scope check unreachable \[SCOPES_CHECK_FAILED\]/);
   assert.match(m.textOf(), /已完成 Center 侧信任注册/);
+
+  // Post-pair ui_get_state rejection shows visible recheck warning without leaking pairingCode
+  step1Mode = 'ok_refresh_fail';
+  getStateReject = true;
+  m.changeValue(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 20));
+  m.settle();
+  assert.match(m.textOf(), /刷新完整节点快照失败.*重新检测/);
+  assert.equal(m.textOf().includes(FAKE_PAIR_CODE), false);
   m.unmount();
 });
 
@@ -487,11 +569,18 @@ test('AC-4, AC-5 & AC-6: control_offline lock, Thin Client forbids DB actions, d
   assert.match(offlineMount.textOf(), /control_offline \(只读\)/);
   const recheckBtn = findButtonByText(offlineMount, /重新检测/);
   assert.equal(Boolean(recheckBtn.props.disabled), false, '重新检测 must stay enabled in control_offline');
-  offlineMount.clickElement(findButtonByText(offlineMount, /高级自定义网络配置/));
-  const regInput = offlineMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-registry-url'))[0];
-  assert.equal(regInput?.props?.value, 'https://reg.example.com');
-  assert.equal(findButtonByText(offlineMount, /保存客户端配置/).props.disabled, true);
+  assert.equal(offlineMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.disabled, true);
+  assert.equal(findButtonByText(offlineMount, /一键配对并接入/).props.disabled, true);
+  assert.equal(offlineMount.findAll((n) => n.tag === 'button' && String(n.props?.id || '').endsWith('-center-scope'))[0].props.disabled, true);
   assert.equal(findButtonByText(offlineMount, /一键启动 Control 中心/).props.disabled, true);
+  offlineMount.clickElement(findButtonByText(offlineMount, /高级自定义网络配置/));
+  for (const suffix of ['-ctrl-host', '-ctrl-port', '-ctrl-display-name', '-manual-url', '-pub-fp', '-registry-url']) {
+    const inp = offlineMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith(suffix))[0];
+    assert.equal(inp?.props?.disabled, true, `${suffix} must be disabled in control_offline`);
+  }
+  assert.equal(offlineMount.findAll((n) => n.tag === 'button' && String(n.props?.id || '').endsWith('-discovery-mode'))[0].props.disabled, true);
+  assert.equal(offlineMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-registry-url'))[0]?.props?.value, 'https://reg.example.com');
+  assert.equal(findButtonByText(offlineMount, /保存客户端配置/).props.disabled, true);
   assert.equal(calls.length, 0, 'Must never call ui_control_peers_list or any DB action when control_offline');
   offlineMount.unmount();
 
@@ -630,7 +719,7 @@ test('AC-4, AC-6 & AC-8: 4s polling dirty-draft protection, double-click mutex, 
     onStateUpdated: () => {},
   });
   await new Promise((r) => setTimeout(r, 15));
-  m.settle();
+  runMount.settle();
   runMount.clickElement(findButtonByText(runMount, /^生成配对码$/));
   await new Promise((r) => setTimeout(r, 15));
   runMount.settle();

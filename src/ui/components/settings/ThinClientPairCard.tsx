@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Link2, Unplug } from 'lucide-react';
+import type { AppState } from '@/types';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -40,8 +41,9 @@ export interface ThinClientPairCardProps {
   inFlightRef: React.MutableRefObject<boolean>;
   mountedRef: React.MutableRefObject<boolean>;
   callUiTool: (name: string, args?: Record<string, any>) => Promise<any>;
+  onStateUpdated: (next: AppState) => void;
   onPairSuccess: (res: any) => Promise<void>;
-  onDisconnectSuccess: (res: any) => void;
+  onDisconnectSuccess: () => void;
   formatControlFailureMessage: (res: any, fallback: string) => string;
   sanitizeMessageSecret: (msg: string, secret: string) => string;
   formatShortFp: (fp?: string) => string;
@@ -57,6 +59,7 @@ export function ThinClientPairCard({
   inFlightRef,
   mountedRef,
   callUiTool,
+  onStateUpdated,
   onPairSuccess,
   onDisconnectSuccess,
   formatControlFailureMessage,
@@ -138,7 +141,7 @@ export function ThinClientPairCard({
         return;
       }
 
-      const rawErr = res?.error || res?.hint || res?.code || '配对接入失败';
+      const rawErr = formatControlFailureMessage(res, '配对接入失败');
       setErrorMsg(sanitizeMessageSecret(rawErr, trimmed));
     } catch (err: any) {
       if (!mountedRef.current) return;
@@ -194,12 +197,13 @@ export function ThinClientPairCard({
         controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
       });
       if (!mountedRef.current) return;
+      if (res?.state) onStateUpdated(res.state);
       if (res?.ok === false) {
         setErrorMsg(formatControlFailureMessage(res, '断开 Thin Client 失败'));
         return;
       }
       setTrustRegisteredNotice('');
-      onDisconnectSuccess(res);
+      onDisconnectSuccess();
       toast({ title: '已断开 Thin Client，返回单机模式' });
     } catch (err: any) {
       if (!mountedRef.current) return;
