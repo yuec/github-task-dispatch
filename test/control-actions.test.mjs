@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -116,7 +117,7 @@ function startMcpStdioClient(t, { dataDir, hostId = 'antigravity', extraEnv = {}
   };
 }
 
-function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startManagedSidecar, getControlClient, listInterfacesFn } = {}) {
+function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startManagedSidecar, detachThinClient, listInterfacesFn } = {}) {
   closeSharedDb();
   const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
   process.env.GITHUB_TASK_DISPATCH_DATA_DIR = dataDir;
@@ -132,7 +133,7 @@ function createInProcessControlRegistry(t, { dataDir, hostId = 'codex', startMan
   const handlers = new Map();
   registerControlActions(
     (name, meta, handler) => handlers.set(name, { meta, handler }),
-    { hostAdapter, startManagedSidecar, stateRuntime, getControlClient, listInterfacesFn }
+    { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, listInterfacesFn }
   );
   const callAction = async (name, params = {}) => {
     const entry = handlers.get(name);
@@ -168,11 +169,30 @@ test('AC-1 & AC-5: ui_control_server_toggle validates inputs, rejects standalone
   // AC-5: invalid parameters fail closed
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, scope: 'local', host: '0.0.0.0' }), /Conflicting scope/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, scope: 'lan', host: '127.0.0.1' }), /Conflicting scope/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, scope: 'lan', host: '[::1]' }), /Conflicting scope/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, scope: 'local', host: '[::]' }), /Conflicting scope/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, host: 'https://127.0.0.1' }), /Invalid host/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, host: '127.0.0.1%eth0' }), /Invalid host/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, host: '[127.0.0.1]' }), /Invalid host/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, host: '[::1' }), /Invalid host/);
+  await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, host: 'fe80::1%' }), /Invalid host/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, port: 70_000 }), /Invalid port/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, displayName: 'bad\u00b7name' }), /Invalid displayName/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, displayName: 'bad\nname' }), /Invalid displayName/);
   await assert.rejects(() => callAction('ui_control_server_toggle', { enabled: true, displayName: 'x'.repeat(129) }), /exceeds 128/);
+
+  // BLCK-1: bracketed IPv6 hosts normalize to unwrapped bindable addresses in config.json
+  for (const [scope, rawHost, expectedHost] of [['local', '[::1]', '::1'], ['lan', '[::]', '::']]) {
+    const normRes = await callAction('ui_control_server_toggle', { enabled: true, scope, host: rawHost });
+    assert.equal(normRes.body?.code, 'SIDECAR_NOT_RUNNING');
+    assert.equal(loadConfig(path.join(dataDir, 'config.json')).controlServer.host, expectedHost);
+    const v6Srv = await createControlServer({
+      db, identity: loadOrCreateNodeIdentity(dataDir), clusterId: db.getClusterState().clusterId, host: expectedHost, port: 0,
+      configPath: path.join(dataDir, 'config.json'),
+    });
+    assert.ok(v6Srv.port > 0);
+    await v6Srv.close();
+  }
 
   // AC-5: native-sidecar without alive sidecar fails fast (< 2s) with SIDECAR_NOT_RUNNING
   const t0 = Date.now();
@@ -326,12 +346,14 @@ test('AC-2 & AC-6: ui_control_pair_create handles non-wildcard, wildcard LAN can
   assert.equal(notListening.body?.ok, false);
   assert.equal(notListening.body?.code, 'CONTROL_NOT_LISTENING');
 
-  // Non-wildcard listener returns candidateUrls: []
+  // Non-wildcard listener returns candidateUrls: [] and ~5min TTL
   db.setKv('control_runtime', { listening: true, url: 'https://127.0.0.1:8443', host: '127.0.0.1', port: 8443, displayName: 'Local Ctrl', updatedAt: Date.now() });
+  const beforeCreateMs = Date.now();
   const localCreate = await callAction('ui_control_pair_create', {});
   assert.equal(localCreate.body?.ok, true);
   assert.deepEqual(localCreate.body?.candidateUrls, []);
   assert.equal(localCreate.body?.url, 'https://127.0.0.1:8443');
+  assert.ok(localCreate.body.expiresAt >= beforeCreateMs + 290_000 && localCreate.body.expiresAt <= beforeCreateMs + 310_000);
   const decodedLocal = decodePairingCode(localCreate.body?.pairingCode);
   assert.equal(decodedLocal.displayName, 'Local Ctrl');
 
@@ -404,6 +426,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   // Step 1: pair_accept succeeds on /v1/pair/accept, chunks 105 repos (100+5) on /v1/scopes/check, returns MISSING_REPOS_ON_CENTER without saving controlClient
   const step1 = await clientCall('ui_control_pair_accept', { pairingCode: voucher1.body.pairingCode, displayName: 'Client Box' });
   assert.equal(fs.existsSync(path.join(clientDir, 'identity', 'node.key')), true, 'Fresh host identity must be initialized');
+  assert.equal(fs.existsSync(path.join(clientDir, 'dispatch.db')), false, 'Thin Client pairing must not create dispatch.db');
   assert.equal(step1.body?.ok, false);
   assert.equal(step1.body?.code, 'MISSING_REPOS_ON_CENTER');
   assert.equal(step1.body?.pairingAccepted, true);
@@ -425,6 +448,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   const step2 = await clientCall('ui_control_pair_accept', {
     pairingCode: voucher1.body.pairingCode, confirmMissingRepos: true, controlEpoch: 2,
   });
+  assert.equal(fs.existsSync(path.join(clientDir, 'dispatch.db')), false, 'Thin Client confirmMissingRepos must not create dispatch.db');
   assert.equal(step2.body?.ok, true);
   assert.equal(step2.body?.confirmedMissingRepos, true);
   assert.equal(step2.body?.state?.controlMode, 'thin-client');
@@ -454,6 +478,7 @@ test('AC-3, AC-6 & AC-8: ui_control_pair_accept covers fresh host, >100 repos ch
   const zeroCall = createInProcessControlRegistry(t, { dataDir: zeroDir, hostId: 'codex' }).callAction;
   const zeroRes = await zeroCall('ui_control_pair_accept', { pairingCode: voucher2.body.pairingCode });
   assert.equal(zeroRes.body?.ok, true);
+  assert.equal(fs.existsSync(path.join(zeroDir, 'dispatch.db')), false, '0-repo Thin Client pairing must not create dispatch.db');
   assert.equal(zeroRes.body?.missingCount, 0);
   assert.equal(zeroRes.body?.standaloneControlActive, true);
   assert.equal(loadConfig(path.join(zeroDir, 'config.json')).controlClient.manualUrl, centerEnv.srv.url);
@@ -542,4 +567,73 @@ test('AC-4, AC-6 & AC-8: peers list/revoke, state.mjs secret-free projection, CO
     assert.equal(res.body?.code, 'CONTROL_OFFLINE', `${action} must be rejected when control_offline`);
     assert.equal(res.body?.ok, false);
   }
+});
+
+test('BLCK-2 & BLCK-4: discoveryMode=lan switch detaches UDP discovery & module state, and startManagedSidecar cancels race timer', async (t) => {
+  // BLCK-4: startManagedSidecar race must cancel its 10s Timeout handle immediately
+  const raceDir = makeTmpDir(t, 'gtd-race-timer-');
+  const raceDb = new DispatchDb(path.join(raceDir, 'dispatch.db'));
+  t.after(() => raceDb.close());
+  let detachedCount = 0;
+  const { callAction } = createInProcessControlRegistry(t, {
+    dataDir: raceDir, hostId: 'codex',
+    detachThinClient: async () => { detachedCount += 1; },
+    startManagedSidecar: async (db) => {
+      db.setKv('control_runtime', {
+        listening: true, url: 'https://127.0.0.1:44444', host: '127.0.0.1', port: 44444,
+        pid: process.pid, mode: 'host-managed', displayName: 'Fast', updatedAt: Date.now() + 5, lastError: '',
+      });
+    },
+  });
+  saveConfig({
+    version: 1, dispatchEnabled: false, repos: [], subscriptions: [],
+    controlClient: { discoveryMode: 'lan', manualUrl: 'https://127.0.0.1:1', expectedPubKeyFp: 'a'.repeat(64) },
+  }, path.join(raceDir, 'config.json'));
+  const timeoutsBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const raceRes = await callAction('ui_control_server_toggle', { enabled: true, scope: 'local', displayName: 'Fast' });
+  assert.equal(raceRes.body?.ok, true);
+  assert.equal(detachedCount, 1, 'detachThinClient must be awaited when switching from Thin Client');
+  const timeoutsAfter = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  assert.equal(timeoutsAfter <= timeoutsBefore, true, 'Promise.race delay timer must be cancelled immediately');
+
+  // BLCK-2: stdio MCP with discoveryMode=lan releases UDP discovery socket & clears activeThinClient state
+  const probeSock = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+  await new Promise((resolve) => probeSock.bind(0, '0.0.0.0', resolve));
+  const lanPort = probeSock.address().port;
+  await new Promise((resolve) => probeSock.close(resolve));
+
+  const tryBindExclusive = () =>
+    new Promise((resolve) => {
+      const s = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+      s.once('error', (err) => { try { s.close(); } catch { resolve(err.code || 'ERR'); return; } resolve(err.code || 'ERR'); });
+      s.bind(lanPort, '0.0.0.0', () => s.close(() => resolve('OK')));
+    });
+
+  const center = await createCenterServer(t, { repos: [] });
+  const mcpDir = makeTmpDir(t, 'gtd-lan-detach-');
+  const clientIdentity = loadOrCreateNodeIdentity(mcpDir);
+  center.db.conn.prepare(
+    `INSERT INTO trusted_peers (node_id, pub_key_pem, pub_key_fp, display_name, cluster_id, locality, paired_at, revoked_at)
+     VALUES (?, ?, ?, 'LAN Toggle Client', ?, 'local', ?, NULL)`
+  ).run(clientIdentity.nodeId, clientIdentity.pubKeyPem, clientIdentity.pubKeyFp, center.db.getClusterState().clusterId, Date.now());
+  const lanClientCfg = { discoveryMode: 'lan', manualUrl: center.srv.url, expectedPubKeyFp: center.center.pubKeyFp, registryUrl: 'https://reg.example.com' };
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: lanClientCfg }, path.join(mcpDir, 'config.json'));
+
+  const mcp = startMcpStdioClient(t, { dataDir: mcpDir, hostId: 'codex', extraEnv: { GITHUB_TASK_DISPATCH_LAN_PORT: String(lanPort) } });
+  await mcp.init();
+  const s1 = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(s1.body?.connectionState, 'online');
+  assert.equal(await tryBindExclusive(), 'EADDRINUSE', 'LAN discovery UDP socket must be active while Thin Client is running');
+
+  const toggled = parseToolPayload(await mcp.rpc('tools/call', {
+    name: 'ui_action', arguments: { action: 'ui_control_server_toggle', params: { enabled: true, scope: 'local' } },
+  }, 15_000));
+  assert.equal(toggled.body?.ok, true);
+  assert.equal(toggled.body?.wasThinClient, true);
+  assert.equal(await tryBindExclusive(), 'OK', 'LAN discovery UDP socket must be closed after toggling to Control Center');
+
+  // Re-applying identical controlClient config must spin up a fresh ControlClient instead of returning stopped cache
+  saveConfig({ version: 1, dispatchEnabled: false, repos: [], subscriptions: [], controlClient: lanClientCfg }, path.join(mcpDir, 'config.json'));
+  const s2 = parseToolPayload(await mcp.rpc('tools/call', { name: 'ui_get_state', arguments: {} }));
+  assert.equal(s2.body?.connectionState, 'online');
 });

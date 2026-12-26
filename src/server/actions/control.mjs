@@ -37,13 +37,19 @@ function validateControlHostValue(rawHost) {
   const host = parseExplicitControlHost(rawHost, 'host');
   if (/[/?#@\\]/.test(host) || host.includes('://')) throw new Error('Invalid host: forbidden URL or path characters');
   const unwrapped = unwrapHost(host);
+  const [base, zone, ...extra] = unwrapped.split('%');
+  const validZone = !unwrapped.includes('%') || (extra.length === 0 && /^[a-zA-Z0-9._-]+$/.test(zone || ''));
   if (host.startsWith('[') || host.endsWith(']')) {
-    if (!host.startsWith('[') || !host.endsWith(']') || !net.isIPv6(unwrapped.split('%')[0])) throw new Error('Invalid host: malformed IPv6');
-    return host;
+    if (!host.startsWith('[') || !host.endsWith(']') || !net.isIPv6(base) || !validZone) throw new Error('Invalid host: malformed IPv6');
+    return unwrapped;
   }
-  if (net.isIP(unwrapped.split('%')[0]) !== 0) return host;
+  if (unwrapped.includes('%')) {
+    if (!net.isIPv6(base) || !validZone) throw new Error('Invalid host: invalid IPv6 zone');
+    return unwrapped;
+  }
+  if (net.isIP(unwrapped) !== 0) return unwrapped;
   if (/^\d+(?:\.\d+)*$/.test(unwrapped) || !/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(unwrapped)) throw new Error('Invalid host: invalid IP or hostname');
-  return host;
+  return unwrapped;
 }
 
 function validateControlDisplayName(rawName) {
@@ -130,18 +136,10 @@ async function runChunkedScopesCheck({ url, centerPubKeyFp, centerNodeId, identi
   return { ok: true, missingScopeKeys };
 }
 
-export function registerControlActions(
-  registerUiAction,
-  { hostAdapter, startManagedSidecar, stateRuntime, getControlClient, listInterfacesFn }
-) {
+export function registerControlActions(registerUiAction, { hostAdapter, startManagedSidecar, stateRuntime, detachThinClient, listInterfacesFn }) {
   registerUiAction(
     'ui_control_server_toggle',
-    {
-      title: 'UI Toggle Control Server',
-      description: 'Enable or disable the local proto: 1 Control HTTPS server.',
-      inputSchema: { enabled: z.boolean(), scope: z.enum(['local', 'lan']).optional(), host: z.string().optional(), port: z.union([z.number(), z.string()]).optional(), displayName: z.string().optional() },
-      _meta: APP_ONLY_META,
-    },
+    { title: 'UI Toggle Control Server', description: 'Enable or disable the local proto: 1 Control HTTPS server.', inputSchema: { enabled: z.boolean(), scope: z.enum(['local', 'lan']).optional(), host: z.string().optional(), port: z.union([z.number(), z.string()]).optional(), displayName: z.string().optional() }, _meta: APP_ONLY_META },
     async (args, extra) => {
       const explicitHost = args.host !== undefined ? validateControlHostValue(args.host) : undefined;
       const explicitPort = args.port !== undefined ? parseExplicitControlPort(args.port, 'port') : undefined;
@@ -184,7 +182,7 @@ export function registerControlActions(
         return saveConfig(applyGlobalConfigPatch(cfg, patch, { nowMs: toggleStartedAt }));
       });
 
-      if (wasThinClient) getControlClient?.()?.stop?.();
+      if (wasThinClient) await detachThinClient?.();
       const reply = async (payload) => jsonToolResponse({ ...payload, configSaved: true, state: await stateRuntime.buildStateForCall(db, saved, extra) });
 
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
@@ -226,11 +224,15 @@ export function registerControlActions(
         if (!isPanelManaged || typeof startManagedSidecar !== 'function') {
           return reply({ ok: false, code: 'SIDECAR_NOT_RUNNING', hint: 'Host Sidecar is not running; start or reload the host Sidecar and retry.' });
         }
+        const ac = new AbortController();
         try {
-          await Promise.race([startManagedSidecar(db, true), delay(Math.max(1, deadline - Date.now())).then(() => { throw new Error('Timed out starting panel-managed Sidecar'); })]);
+          await Promise.race([
+            startManagedSidecar(db, true),
+            delay(Math.max(1, deadline - Date.now()), undefined, { signal: ac.signal }).then(() => { throw new Error('Timed out starting panel-managed Sidecar'); }),
+          ]);
         } catch (startErr) {
           return reply({ ok: false, code: 'SIDECAR_NOT_RUNNING', error: String(startErr?.message || startErr), hint: 'Failed to start panel-managed Sidecar; inspect Sidecar health and retry.' });
-        }
+        } finally { ac.abort(); }
       }
 
       while (Date.now() < deadline) {
@@ -255,12 +257,7 @@ export function registerControlActions(
 
   registerUiAction(
     'ui_control_pair_create',
-    {
-      title: 'UI Create Pairing Voucher',
-      description: 'Create a single-use pairing voucher and gtd-pair://v1 pairing code.',
-      inputSchema: { ttlMs: z.number().int().positive().max(86_400_000).optional(), url: z.string().optional() },
-      _meta: APP_ONLY_META,
-    },
+    { title: 'UI Create Pairing Voucher', description: 'Create a single-use pairing voucher and gtd-pair://v1 pairing code.', inputSchema: { ttlMs: z.number().int().positive().max(86_400_000).optional(), url: z.string().optional() }, _meta: APP_ONLY_META },
     async (args) => {
       const db = getSharedDb();
       const runtime = db.getKv('control_runtime', null);
@@ -389,7 +386,7 @@ export function registerControlActions(
 
       const lockMeta = readSidecarLockMetadata(path.join(dataDir, 'sidecar.lock'));
       const standaloneControlActive = Boolean(lockMeta?.mode === 'standalone-control' && isProcessAlive(lockMeta.pid));
-      const state = await stateRuntime.buildStateForCall(getSharedDb(), saved, extra, {
+      const state = await stateRuntime.buildStateForCall(null, saved, extra, {
         clientState: { connectionState: 'online', readonlySnapshot: false, centerNodeId, controlEpoch, lastSyncedAt: Date.now() },
       });
       return jsonToolResponse({
@@ -404,12 +401,7 @@ export function registerControlActions(
 
   registerUiAction(
     'ui_control_peers_list',
-    {
-      title: 'UI List Trusted Peers',
-      description: 'List paired peer nodes without exposing public key PEMs.',
-      inputSchema: { includeRevoked: z.boolean().optional() },
-      _meta: APP_ONLY_META,
-    },
+    { title: 'UI List Trusted Peers', description: 'List paired peer nodes without exposing public key PEMs.', inputSchema: { includeRevoked: z.boolean().optional() }, _meta: APP_ONLY_META },
     async (args) => {
       const db = getSharedDb();
       const peers = db.listTrustedPeers({ includeRevoked: Boolean(args.includeRevoked) }).map((p) => ({
@@ -422,12 +414,7 @@ export function registerControlActions(
 
   registerUiAction(
     'ui_control_peers_revoke',
-    {
-      title: 'UI Revoke Trusted Peer',
-      description: 'Revoke a paired peer node and rotate cluster salt.',
-      inputSchema: { nodeId: z.string().trim().min(1) },
-      _meta: APP_ONLY_META,
-    },
+    { title: 'UI Revoke Trusted Peer', description: 'Revoke a paired peer node and rotate cluster salt.', inputSchema: { nodeId: z.string().trim().min(1) }, _meta: APP_ONLY_META },
     async (args, extra) => {
       const nodeId = String(args.nodeId || '').trim();
       if (!NODE_ID_RE.test(nodeId)) throw new Error('Invalid nodeId: expected node:<16 hex chars>');

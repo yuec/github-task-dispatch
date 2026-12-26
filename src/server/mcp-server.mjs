@@ -587,7 +587,7 @@ const actionContext = {
   hostAdapter,
   sidecarWatch: sidecarLifecycle.sidecarWatch,
   startManagedSidecar: sidecarLifecycle.startManagedSidecar,
-  stateRuntime,
+  stateRuntime, detachThinClient: detachActiveThinClient,
   getControlClient: () => activeThinClient,
 };
 
