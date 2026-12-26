@@ -1,8 +1,8 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
-import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, HostRuntimeItem } from './types-cluster';
-export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, HostRuntimeItem, HostTargetOption } from './types-cluster';
+import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem } from './types-cluster';
+export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem, HostTargetOption, PairedPeerItem } from './types-cluster';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -359,6 +359,7 @@ export interface DispatcherConfig {
   subscriptions: SubscriptionConfig[];
   githubAccounts?: GithubAccountConfig[];
   channelAccounts?: ChannelAccountConfig[];
+  controlServer?: ControlServerConfig;
   controlClient?: ControlClientConfig;
   channelFactoryMeta?: {
     slack?: {
@@ -886,6 +887,7 @@ export interface AppState {
   syncSummary?: Record<string, RepoSyncSummary>;
   initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
   controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean;
+  controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
   lastSyncedAt?: number; offlineReason?: string; centerNodeId?: string; controlNodeId?: string; controlEpoch?: number;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];

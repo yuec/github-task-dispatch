@@ -47,6 +47,9 @@ export function SettingsDialog({
   controlMode = 'control',
   connectionState = 'online',
   readonlySnapshot = false,
+  controlServer,
+  controlRuntime = null,
+  pairedPeersCount = 0,
   lastSyncedAt = 0,
   offlineReason = '',
   centerNodeId = '',
@@ -255,6 +258,9 @@ export function SettingsDialog({
               controlMode={controlMode}
               connectionState={connectionState}
               readonlySnapshot={readonlySnapshot}
+              controlServer={controlServer ?? globalConfig?.controlServer}
+              controlRuntime={controlRuntime}
+              pairedPeersCount={pairedPeersCount}
               lastSyncedAt={lastSyncedAt}
               offlineReason={offlineReason}
               centerNodeId={centerNodeId}

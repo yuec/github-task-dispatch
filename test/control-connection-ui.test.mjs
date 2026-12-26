@@ -1,0 +1,758 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { bundleUiModule, readSrc } from './helpers/host-target-ui-harness.mjs';
+
+const FAKE_FP = 'a1b2c3d4'.repeat(8);
+const FAKE_PAIR_CODE = 'gtd-pair://v1/fakeSyntheticPayloadForUnitTestsOnly';
+
+async function loadTabUi(t) {
+  return bundleUiModule(
+    t,
+    `export { __mount, createElement } from 'react';
+     export { ToastProvider } from '@/components/ui/toaster';
+     export { ControlConnectionTab, formatShortFp, validateControlConnectionDraft, validateControlServerDraft } from '@/components/settings/ControlConnectionTab';`
+  );
+}
+
+function mountTab(ui, props) {
+  return ui.__mount(
+    (p) =>
+      ui.createElement(
+        ui.ToastProvider,
+        null,
+        ui.createElement(ui.ControlConnectionTab, p)
+      ),
+    props
+  );
+}
+
+function findButtonByText(m, textRe) {
+  return m.findAll(
+    (n) => n.tag === 'button' && textRe.test(m.textOf(n))
+  )[0];
+}
+
+function findButtonsByText(m, textRe) {
+  return m.findAll((n) => n.tag === 'button' && textRe.test(m.textOf(n)));
+}
+
+test('formatShortFp, validateControlConnectionDraft backward-compat & registryUrl, and validateControlServerDraft boundaries', async (t) => {
+  const ui = await loadTabUi(t);
+
+  assert.equal(ui.formatShortFp(''), '');
+  assert.equal(ui.formatShortFp('short16chars'), 'short16chars');
+  assert.equal(ui.formatShortFp('0123456789abcdef'), '0123456789abcdef');
+  assert.equal(ui.formatShortFp(FAKE_FP), 'a1b2c3d4...b2c3d4');
+
+  const legacy3 = ui.validateControlConnectionDraft({
+    discoveryMode: 'manual',
+    manualUrl: 'https://192.168.1.10:49889/',
+    expectedPubKeyFp: FAKE_FP,
+  });
+  assert.equal(legacy3.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(legacy3.parsed, 'registryUrl'), false);
+
+  const badReg = ui.validateControlConnectionDraft({
+    discoveryMode: 'lan',
+    manualUrl: '',
+    expectedPubKeyFp: '',
+    registryUrl: 'http://insecure.example.com',
+  });
+  assert.equal(badReg.ok, false);
+  assert.equal(badReg.field, 'registryUrl');
+
+  const goodReg = ui.validateControlConnectionDraft({
+    discoveryMode: 'lan',
+    manualUrl: '',
+    expectedPubKeyFp: '',
+    registryUrl: 'https://registry.example.com:8443/',
+  });
+  assert.equal(goodReg.ok, true);
+  assert.equal(goodReg.parsed.registryUrl, 'https://registry.example.com:8443');
+
+  assert.equal(ui.validateControlServerDraft({ host: '', port: '', displayName: '' }).ok, true);
+  assert.equal(ui.validateControlServerDraft({ host: 'https://bad', port: '0', displayName: '' }).field, 'host');
+  assert.equal(ui.validateControlServerDraft({ host: '', port: '70000', displayName: '' }).field, 'port');
+  assert.equal(ui.validateControlServerDraft({ host: '', port: '8443', displayName: 'x'.repeat(129) }).field, 'displayName');
+  assert.equal(ui.validateControlServerDraft({ host: '', port: '8443', displayName: 'a\u00b7b' }).field, 'displayName');
+});
+
+test('AC-1 & AC-7: single-host minimal layout, scope->host sync preserving port, empty host keeps scope=lan, and Thin Client start confirmation', async (t) => {
+  const ui = await loadTabUi(t);
+  const calls = [];
+  const updatedStates = [];
+
+  const m = mountTab(ui, {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    controlServer: { enabled: false, host: '', port: 0, displayName: '' },
+    controlRuntime: { listening: false, lastError: 'Previous bind error', url: '', host: '', port: 0, pid: null, mode: '', nodeId: '', instanceBootId: '', pubKeyFp: '', displayName: '' },
+    diagnostics: [{ code: 'EPERM', iface: 'en0' }],
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_server_toggle') {
+        return {
+          ok: true,
+          state: {
+            config: { repos: [], subscriptions: [], dispatchEnabled: false },
+            controlRuntime: {
+              listening: true,
+              url: 'https://0.0.0.0:9443',
+              host: '0.0.0.0',
+              port: 9443,
+              pid: 42,
+              mode: 'standalone-control',
+              nodeId: 'node:1111222233334444',
+              instanceBootId: 'boot-1',
+              pubKeyFp: FAKE_FP,
+              displayName: 'Studio Center',
+              lastError: '',
+            },
+          },
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: (next) => updatedStates.push(next),
+  });
+
+  const initialText = m.textOf();
+  assert.match(initialText, /单机模式/);
+  assert.match(initialText, /Previous bind error/);
+  assert.match(initialText, /EPERM \(en0\)/);
+  assert.match(initialText, /一键启动 Control 中心/);
+  assert.match(initialText, /一键配对并接入/);
+  assert.match(initialText, /高级自定义网络配置/);
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password').length, 1);
+  // Collapsible is collapsed by default: advanced inputs are absent from DOM
+  assert.equal(/Control 显示名称/.test(initialText), false);
+
+  // Open advanced section, set custom port=9443 with empty host, switch scope to 'lan', then clear host back to ''
+  m.clickElement(findButtonByText(m, /高级自定义网络配置/));
+  assert.match(m.textOf(), /Control 显示名称/);
+  assert.equal(Boolean(findButtonByText(m, /应用并重启/)), false, 'Must not show duplicate save button when stopped');
+
+  const portInput = m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-ctrl-port'))[0];
+  m.changeValue(portInput, '9443');
+
+  // Switch Card A scope to 'lan' -> syncs host draft to 0.0.0.0 while preserving port 9443
+  const lanOpt = m.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === 'lan' && /允许局域网/.test(m.textOf(n)))[0];
+  m.clickElement(lanOpt);
+  assert.match(m.textOf(), /0\.0\.0\.0/);
+  assert.match(m.textOf(), /保留端口 9443/);
+
+  // Clear host draft back to '' -> clicking Start MUST pass scope: 'lan' and port: 9443 (never downgrade to 127.0.0.1)
+  const hostInput = m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-ctrl-host'))[0];
+  m.changeValue(hostInput, '');
+
+  m.clickElement(findButtonByText(m, /一键启动 Control 中心/));
+  await new Promise((r) => setTimeout(r, 10));
+  m.settle();
+
+  const toggleCall = calls.find((c) => c.name === 'ui_control_server_toggle');
+  assert.ok(toggleCall);
+  assert.equal(toggleCall.args.enabled, true);
+  assert.equal(toggleCall.args.scope, 'lan');
+  assert.equal(toggleCall.args.host, undefined);
+  assert.equal(toggleCall.args.port, 9443);
+  assert.equal(updatedStates.length, 1);
+
+  // Switch to Thin Client mode and verify Card A start opens confirmation AlertDialog first
+  calls.length = 0;
+  m.update({
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+    controlRuntime: null,
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  });
+  assert.match(m.textOf(), /已接入 Thin Client/);
+  m.clickElement(findButtonByText(m, /一键启动 Control 中心/));
+  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle'), false, 'Must wait for confirmation before disconnecting Thin Client');
+  assert.match(m.textOf(), /确认切换为本机 Control 中心/);
+  m.clickElement(findButtonByText(m, /确认断开并启动/));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === true), true);
+  m.unmount();
+});
+
+test('AC-2, AC-6 & AC-8: running Center card, pairing code generation, candidate URL switch, clipboard error, revoke & countdown cleanup', async (t) => {
+  const ui = await loadTabUi(t);
+  const calls = [];
+  const intervals = new Map();
+  let nextTimerId = 1;
+  let fakeNow = 1_700_000_000_000;
+  const origDateNow = Date.now;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origNavigator = globalThis.navigator;
+  const origDocument = globalThis.document;
+
+  Date.now = () => fakeNow;
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async () => { throw new Error('Clipboard denied'); } } },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: undefined,
+  });
+  t.after(() => {
+    Date.now = origDateNow;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNavigator });
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
+  });
+
+  let createCount = 0;
+  let revokeStatus = 'revoked';
+  const baseProps = {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    controlServer: { enabled: true, host: '0.0.0.0', port: 9443, displayName: 'Main Center' },
+    controlRuntime: {
+      listening: true,
+      url: 'https://0.0.0.0:9443',
+      host: '0.0.0.0',
+      port: 9443,
+      pid: 100,
+      mode: 'standalone-control',
+      nodeId: 'node:1111222233334444',
+      instanceBootId: 'b1',
+      pubKeyFp: FAKE_FP,
+      displayName: 'Main Center',
+      lastError: '',
+    },
+    pairedPeersCount: 1,
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_peers_list') {
+        return {
+          ok: true,
+          count: 2,
+          peers: [
+            { nodeId: 'node:abcdef1234567890', pubKeyFp: FAKE_FP, displayName: 'Worker Mac', locality: 'lan', pairedAt: fakeNow, revokedAt: null },
+            { nodeId: 'node:1111000022223333', pubKeyFp: FAKE_FP, displayName: 'Backup Mac', locality: 'lan', pairedAt: fakeNow, revokedAt: null },
+          ],
+        };
+      }
+      if (name === 'ui_control_pair_create') {
+        createCount += 1;
+        return {
+          ok: true,
+          voucherId: `v-${createCount}`,
+          url: args?.url || 'https://192.168.1.10:9443',
+          candidateUrls: ['https://192.168.1.10:9443', 'https://10.0.0.5:9443'],
+          pubKeyFp: FAKE_FP,
+          pairingToken: 'secret-tok-should-never-appear',
+          pairingCode: `${FAKE_PAIR_CODE}-${createCount}`,
+          expiresAt: createCount === 1 ? fakeNow + 300_000 : fakeNow + 180_000,
+        };
+      }
+      if (name === 'ui_control_peers_revoke') {
+        return {
+          ok: true,
+          status: revokeStatus,
+          nodeId: args.nodeId,
+          ...(revokeStatus === 'revoked' ? { saltEpoch: 3 } : {}),
+          state: { config: { repos: [], subscriptions: [], dispatchEnabled: false }, pairedPeersCount: 0 },
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  };
+
+  const m = mountTab(ui, baseProps);
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+
+  const runText = m.textOf();
+  assert.match(runText, /Control 中心运行中/);
+  assert.match(runText, /standalone-control/);
+  assert.match(runText, /dispatch control daemon stop/);
+  assert.match(runText, /a1b2c3d4\.\.\.b2c3d4/);
+  assert.match(runText, /Worker Mac/);
+
+  // Generate pairing code
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+
+  const pairInput1 = m.findAll((n) => n.tag === 'input' && n.props?.readOnly)[0];
+  assert.equal(pairInput1.props.value, `${FAKE_PAIR_CODE}-1`);
+  assert.equal(pairInput1.props.title, undefined);
+  assert.equal(m.textOf().includes('secret-tok-should-never-appear'), false);
+  assert.match(m.textOf(), /剩余 05:00/);
+  fakeNow += 60_000;
+  for (const tmr of Array.from(intervals.values())) tmr.fn();
+  m.settle();
+  assert.match(m.textOf(), /剩余 04:00/);
+
+  // Switch candidate URL -> atomically replaces code & resets countdown to new expiresAt (03:00)
+  const cand2Btn = m.findAll((n) => n.tag === 'button' && n.props?.['data-value'] === 'https://10.0.0.5:9443')[0];
+  m.clickElement(cand2Btn);
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+
+  const pairInput2 = m.findAll((n) => n.tag === 'input' && n.props?.readOnly)[0];
+  assert.equal(pairInput2.props.value, `${FAKE_PAIR_CODE}-2`);
+  assert.match(m.textOf(), /旧码不再显示/);
+  assert.match(m.textOf(), /剩余 03:00/);
+
+  // 4s polling update with new object references must NOT wipe active unexpired pairing code
+  m.update({
+    ...baseProps,
+    controlServer: { ...baseProps.controlServer },
+    controlRuntime: { ...baseProps.controlRuntime },
+  });
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly)[0].props.value, `${FAKE_PAIR_CODE}-2`);
+
+  // Clipboard failure shows error without leaking pairingCode
+  m.clickElement(findButtonByText(m, /^复制$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  const afterCopyErr = m.textOf();
+  assert.match(afterCopyErr, /自动复制失败/);
+  assert.equal(afterCopyErr.includes(`${FAKE_PAIR_CODE}-2`), false, 'Error/toast must never leak pairingCode');
+
+  // Countdown reaches zero -> clears pairingCode, shows expiry notice & clears timer
+  fakeNow += 181_000;
+  for (const tmr of Array.from(intervals.values())) tmr.fn();
+  m.settle();
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
+  assert.match(m.textOf(), /配对码已过期，请重新生成/);
+  assert.equal(intervals.size, 0);
+
+  // Revoke peer 1 (revoked + saltEpoch) -> then peer 2 (already_revoked)
+  const revokeBtns = findButtonsByText(m, /^撤销$/);
+  m.clickElement(revokeBtns[0]);
+  assert.match(m.textOf(), /saltEpoch/);
+  m.clickElement(findButtonByText(m, /确认撤销/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /已撤销配对设备/);
+  assert.match(m.textOf(), /saltEpoch 3/);
+
+  revokeStatus = 'already_revoked';
+  m.clickElement(findButtonsByText(m, /^撤销$/)[1]);
+  m.clickElement(findButtonByText(m, /确认撤销/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /未再次轮换盐值/);
+
+  // Generate code then click Stop -> clears pairingCode & timer; then test open=false and direct unmount()
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.ok(intervals.size > 0);
+  m.clickElement(findButtonByText(m, /^停止$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.readOnly).length, 0);
+  assert.equal(intervals.size, 0);
+
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.ok(intervals.size > 0);
+  m.update({ ...baseProps, open: false });
+  assert.equal(intervals.size, 0, 'Countdown timers must clear when dialog closes');
+
+  m.update({ ...baseProps, open: true });
+  m.clickElement(findButtonByText(m, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.ok(intervals.size > 0);
+  m.unmount();
+  assert.equal(intervals.size, 0, 'Direct unmount() must clear active countdown timer');
+});
+
+test('AC-3, AC-7 & AC-8: Thin Client pairing, MISSING_REPOS_ON_CENTER (100+ repos), PEER_REVOKED keeps dialog open, SCOPES_CHECK_FAILED & standaloneControlAlert', async (t) => {
+  const ui = await loadTabUi(t);
+  const calls = [];
+  const appliedStates = [];
+  const missing105 = Array.from({ length: 105 }, (_, i) => `github.com|default|org/repo-${i + 1}`);
+
+  let step2Mode = 'peer_revoked';
+  let step1Mode = 'missing';
+  let getStateReject = false;
+  const m = mountTab(ui, {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_pair_accept') {
+        if (args.confirmMissingRepos) {
+          if (step2Mode === 'peer_revoked') {
+            return { ok: false, code: 'PEER_REVOKED', error: 'Peer was revoked on center' };
+          }
+          if (step2Mode === 'stale_epoch') {
+            return { ok: false, code: 'STALE_CONTROL_EPOCH', error: 'Control epoch changed on center' };
+          }
+          return {
+            ok: true,
+            confirmedMissingRepos: true,
+            url: args.url,
+            pubKeyFp: args.pubKeyFp,
+            standaloneControlActive: true,
+            hint: 'Standalone daemon still active; run dispatch control daemon stop.',
+            state: {
+              controlMode: 'thin-client',
+              connectionState: 'online',
+              config: { repos: [], subscriptions: [], dispatchEnabled: false },
+            },
+          };
+        }
+        if (step1Mode === 'scopes_failed') {
+          return {
+            ok: false,
+            code: 'SCOPES_CHECK_FAILED',
+            error: 'Scope check unreachable',
+            pairingAccepted: true,
+            url: 'https://192.168.1.20:49889',
+            pubKeyFp: FAKE_FP,
+            centerNodeId: 'node:9999888877776666',
+            controlEpoch: 4,
+          };
+        }
+        if (step1Mode === 'ok_refresh_fail') {
+          return {
+            ok: true,
+            url: 'https://192.168.1.20:49889',
+            pubKeyFp: FAKE_FP,
+            state: {
+              controlMode: 'thin-client',
+              connectionState: 'online',
+              config: { repos: [], subscriptions: [], dispatchEnabled: false },
+            },
+          };
+        }
+        return {
+          ok: false,
+          code: 'MISSING_REPOS_ON_CENTER',
+          pairingAccepted: true,
+          url: 'https://192.168.1.20:49889',
+          pubKeyFp: FAKE_FP,
+          centerNodeId: 'node:9999888877776666',
+          centerDisplayName: 'Remote Center',
+          controlEpoch: 4,
+          missingScopeKeys: missing105,
+          missingCount: 105,
+        };
+      }
+      if (name === 'ui_get_state') {
+        if (getStateReject) throw new Error('Snapshot RPC timeout');
+        return {
+          controlMode: 'thin-client',
+          connectionState: 'online',
+          centerNodeId: 'node:9999888877776666',
+          config: { repos: [], subscriptions: [], dispatchEnabled: false },
+        };
+      }
+      return { ok: true };
+    },
+    onStateUpdated: (next) => appliedStates.push(next),
+  });
+
+  const pwInput = m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0];
+  assert.equal(pwInput.props.autoComplete, 'off');
+  m.changeValue(pwInput, FAKE_PAIR_CODE);
+  const pairForm = m.findAll((n) => n.tag === 'form')[0];
+  m.submitForm(pairForm);
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+
+  // Pairing code must be cleared immediately after Step 1 pairingAccepted=true
+  const pwAfterStep1 = m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0];
+  assert.equal(pwAfterStep1.props.value, '', 'pairingCode must be cleared immediately on pairingAccepted=true');
+  const dialogText = m.textOf();
+  assert.match(dialogText, /Center 缺少部分本地仓库/);
+  assert.match(dialogText, /已完成 Center 侧信任注册/);
+  assert.match(dialogText, /org\/repo-105/);
+  const scrollBox = m.findAll((n) => n.tag === 'div' && String(n.props?.className || '').includes('max-h-36'))[0];
+  assert.ok(scrollBox, 'Missing repos list must be height-bounded scrollable');
+
+  // Step 2 returns PEER_REVOKED and then STALE_CONTROL_EPOCH -> AlertDialog stays open & config untouched
+  assert.match(readSrc('src/ui/components/settings/ThinClientPairCard.tsx'), /e\.preventDefault\(\)/);
+  m.clickElement(findButtonByText(m, /仍要切换/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /Peer was revoked on center/);
+  assert.match(m.textOf(), /Center 缺少部分本地仓库/);
+  assert.equal(appliedStates.length, 0);
+
+  step2Mode = 'stale_epoch';
+  m.clickElement(findButtonByText(m, /仍要切换/));
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.match(m.textOf(), /STALE_CONTROL_EPOCH/);
+  assert.match(m.textOf(), /Control epoch changed on center/);
+  assert.match(m.textOf(), /Center 缺少部分本地仓库/);
+  assert.equal(appliedStates.length, 0);
+
+  // Step 2 call must NOT include pairingCode
+  const step2Call = calls.filter((c) => c.name === 'ui_control_pair_accept' && c.args.confirmMissingRepos)[0];
+  assert.equal(step2Call.args.pairingCode, undefined);
+  assert.equal(step2Call.args.url, 'https://192.168.1.20:49889');
+  assert.equal(step2Call.args.pubKeyFp, FAKE_FP);
+  assert.equal(step2Call.args.controlEpoch, 4);
+
+  // Retry Step 2 -> success -> triggers ui_get_state & shows persistent standaloneControlAlert
+  step2Mode = 'ok';
+  m.clickElement(findButtonByText(m, /仍要切换/));
+  await new Promise((r) => setTimeout(r, 20));
+  m.settle();
+  assert.equal(calls.some((c) => c.name === 'ui_get_state'), true);
+  assert.equal(appliedStates.length >= 2, true);
+  assert.match(m.textOf(), /dispatch control daemon stop/);
+
+  // SCOPES_CHECK_FAILED with pairingAccepted=true also clears pairingCode and shows trust reminder + code
+  step1Mode = 'scopes_failed';
+  m.changeValue(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 15));
+  m.settle();
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.value, '');
+  assert.match(m.textOf(), /Scope check unreachable \[SCOPES_CHECK_FAILED\]/);
+  assert.match(m.textOf(), /已完成 Center 侧信任注册/);
+
+  // Post-pair ui_get_state rejection shows visible recheck warning without leaking pairingCode
+  step1Mode = 'ok_refresh_fail';
+  getStateReject = true;
+  m.changeValue(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0], FAKE_PAIR_CODE);
+  m.submitForm(m.findAll((n) => n.tag === 'form')[0]);
+  await new Promise((r) => setTimeout(r, 20));
+  m.settle();
+  assert.match(m.textOf(), /刷新完整节点快照失败.*重新检测/);
+  assert.equal(m.textOf().includes(FAKE_PAIR_CODE), false);
+  m.unmount();
+});
+
+test('AC-4, AC-5 & AC-6: control_offline lock, Thin Client forbids DB actions, disconnect flow, and toggle ok:false configSaved sync', async (t) => {
+  const ui = await loadTabUi(t);
+  const calls = [];
+  const applied = [];
+
+  // 1. control_offline locks all write buttons while keeping 重新检测 & CollapsibleTrigger active
+  const offlineMount = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    readonly: true,
+    controlClient: { discoveryMode: 'manual', manualUrl: 'https://192.168.1.5:49889', expectedPubKeyFp: FAKE_FP, registryUrl: 'https://reg.example.com' },
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  });
+
+  assert.match(offlineMount.textOf(), /control_offline \(只读\)/);
+  const recheckBtn = findButtonByText(offlineMount, /重新检测/);
+  assert.equal(Boolean(recheckBtn.props.disabled), false, '重新检测 must stay enabled in control_offline');
+  assert.equal(offlineMount.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.disabled, true);
+  assert.equal(findButtonByText(offlineMount, /一键配对并接入/).props.disabled, true);
+  assert.equal(offlineMount.findAll((n) => n.tag === 'button' && String(n.props?.id || '').endsWith('-center-scope'))[0].props.disabled, true);
+  assert.equal(findButtonByText(offlineMount, /一键启动 Control 中心/).props.disabled, true);
+  offlineMount.clickElement(findButtonByText(offlineMount, /高级自定义网络配置/));
+  for (const suffix of ['-ctrl-host', '-ctrl-port', '-ctrl-display-name', '-manual-url', '-pub-fp', '-registry-url']) {
+    const inp = offlineMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith(suffix))[0];
+    assert.equal(inp?.props?.disabled, true, `${suffix} must be disabled in control_offline`);
+  }
+  assert.equal(offlineMount.findAll((n) => n.tag === 'button' && String(n.props?.id || '').endsWith('-discovery-mode'))[0].props.disabled, true);
+  assert.equal(offlineMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-registry-url'))[0]?.props?.value, 'https://reg.example.com');
+  assert.equal(findButtonByText(offlineMount, /保存客户端配置/).props.disabled, true);
+  assert.equal(calls.length, 0, 'Must never call ui_control_peers_list or any DB action when control_offline');
+  offlineMount.unmount();
+
+  // 2. Online Thin Client forbids ui_control_peers_list / pair_create / toggle({enabled:false}) and supports disconnect
+  calls.length = 0;
+  const thinMount = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    centerNodeId: 'node:1111222233334444',
+    controlRuntime: { listening: true, url: 'https://127.0.0.1:1', host: '127.0.0.1', port: 1, pid: 1, mode: 'host-managed', nodeId: 'x', instanceBootId: 'y', pubKeyFp: FAKE_FP, displayName: 'X', lastError: '' },
+    controlClient: { discoveryMode: 'manual', manualUrl: 'https://192.168.1.5:49889', expectedPubKeyFp: FAKE_FP, registryUrl: 'https://reg.example.com' },
+    callUiTool: async (name, args) => {
+      calls.push({ name, args });
+      return { ok: true, state: { config: { repos: [], subscriptions: [], dispatchEnabled: false } } };
+    },
+    onStateUpdated: (next) => applied.push(next),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(calls.length, 0, 'Online Thin Client must never call ui_control_peers_list even if controlRuntime exists');
+  assert.equal(findButtonsByText(thinMount, /生成配对码/).length, 0);
+
+  thinMount.clickElement(findButtonByText(thinMount, /断开并返回单机/));
+  thinMount.clickElement(findButtonByText(thinMount, /确认断开/));
+  await new Promise((r) => setTimeout(r, 15));
+  const disconnectCall = calls.find((c) => c.name === 'ui_save_config');
+  assert.ok(disconnectCall);
+  assert.deepEqual(disconnectCall.args, {
+    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '' },
+  });
+  thinMount.unmount();
+
+  // 3. ui_control_server_toggle ok:false with configSaved:true syncs res.state & shows reason/guidance
+  for (const code of ['STANDALONE_CONTROL_ACTIVE', 'SIDECAR_NOT_RUNNING', 'CONTROL_START_FAILED', 'CONTROL_STOP_TIMEOUT']) {
+    const syncStates = [];
+    const errMount = mountTab(ui, {
+      open: true,
+      controlMode: 'control',
+      connectionState: 'online',
+      controlRuntime: code === 'CONTROL_STOP_TIMEOUT'
+        ? { listening: true, url: 'https://127.0.0.1:4444', host: '127.0.0.1', port: 4444, pid: 2, mode: 'host-managed', nodeId: 'node:1111222233334444', instanceBootId: 'b', pubKeyFp: FAKE_FP, displayName: 'C', lastError: '' }
+        : null,
+      callUiTool: async () => ({
+        ok: false,
+        code,
+        configSaved: true,
+        hint: `Hint for ${code}`,
+        state: { config: { repos: [], subscriptions: [], dispatchEnabled: false }, marker: code },
+      }),
+      onStateUpdated: (next) => syncStates.push(next),
+    });
+    const btn = findButtonByText(errMount, code === 'CONTROL_STOP_TIMEOUT' ? /^停止$/ : /一键启动 Control 中心/);
+    errMount.clickElement(btn);
+    await new Promise((r) => setTimeout(r, 15));
+    errMount.settle();
+    assert.equal(syncStates.length, 1, `${code} must still sync res.state`);
+    assert.equal(syncStates[0].marker, code);
+    assert.match(errMount.textOf(), /配置已保存/);
+    errMount.unmount();
+  }
+
+  // 4. Control advanced config never passes controlServer to ui_save_config
+  const advSrc = readSrc('src/ui/components/settings/ControlAdvancedSection.tsx');
+  assert.equal(advSrc.includes('controlServer'), false);
+  const tabSrc = readSrc('src/ui/components/settings/ControlConnectionTab.tsx');
+  assert.equal(tabSrc.includes('pairing.mjs'), false);
+});
+
+test('AC-4, AC-6 & AC-8: 4s polling dirty-draft protection, double-click mutex, NO_LAN_CANDIDATE_URL, and running Apply & Restart / Thin Client clear-confirm', async (t) => {
+  const ui = await loadTabUi(t);
+  let resolveToggle;
+  const calls = [];
+
+  const initialProps = {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: 'OldName' },
+    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: '' },
+    callUiTool: (name, args) => {
+      calls.push({ name, args });
+      if (name === 'ui_control_server_toggle') {
+        return new Promise((r) => {
+          resolveToggle = r;
+        });
+      }
+      return Promise.resolve({ ok: true });
+    },
+    onStateUpdated: () => {},
+  };
+
+  const m = mountTab(ui, initialProps);
+  m.clickElement(findButtonByText(m, /高级自定义网络配置/));
+  const nameInput = m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-ctrl-display-name'))[0];
+  const regInput = m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-registry-url'))[0];
+  const pwInput = m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0];
+  m.changeValue(nameInput, 'Dirty Name');
+  m.changeValue(regInput, 'https://dirty-registry.example.com');
+  m.changeValue(pwInput, 'gtd-pair://v1/userTypingInProgress');
+
+  // Simulate 4s poll with new object references -> dirty drafts & pairingCode input MUST survive
+  m.update({
+    ...initialProps,
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: 'PolledName' },
+    controlClient: { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: 'https://polled.example.com' },
+  });
+  assert.equal(m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-ctrl-display-name'))[0].props.value, 'Dirty Name');
+  assert.equal(m.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-registry-url'))[0].props.value, 'https://dirty-registry.example.com');
+  assert.equal(m.findAll((n) => n.tag === 'input' && n.props?.type === 'password')[0].props.value, 'gtd-pair://v1/userTypingInProgress');
+
+  // Double-click start mutex: second click while in-flight must be ignored
+  const startBtn = findButtonByText(m, /一键启动 Control 中心/);
+  m.clickElement(startBtn);
+  m.clickElement(startBtn);
+  assert.equal(calls.filter((c) => c.name === 'ui_control_server_toggle').length, 1);
+  resolveToggle({ ok: true, state: { config: { repos: [], subscriptions: [], dispatchEnabled: false } } });
+  await new Promise((r) => setTimeout(r, 15));
+  m.unmount();
+
+  // Running Center Apply & Restart + NO_LAN_CANDIDATE_URL
+  const runCalls = [];
+  const runMount = mountTab(ui, {
+    open: true,
+    controlMode: 'control',
+    connectionState: 'online',
+    controlServer: { enabled: true, host: '0.0.0.0', port: 8443, displayName: 'Center' },
+    controlRuntime: { listening: true, url: 'https://0.0.0.0:8443', host: '0.0.0.0', port: 8443, pid: 5, mode: 'host-managed', nodeId: 'node:1111222233334444', instanceBootId: 'b', pubKeyFp: FAKE_FP, displayName: 'Center', lastError: '' },
+    callUiTool: async (name, args) => {
+      runCalls.push({ name, args });
+      if (name === 'ui_control_pair_create') {
+        return { ok: false, code: 'NO_LAN_CANDIDATE_URL', candidateUrls: [] };
+      }
+      return { ok: true, peers: [] };
+    },
+    onStateUpdated: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  runMount.settle();
+  runMount.clickElement(findButtonByText(runMount, /^生成配对码$/));
+  await new Promise((r) => setTimeout(r, 15));
+  runMount.settle();
+  assert.match(runMount.textOf(), /NO_LAN_CANDIDATE_URL/);
+  runMount.clickElement(findButtonByText(runMount, /高级自定义网络配置/));
+  runMount.clickElement(findButtonByText(runMount, /应用并重启/));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(runCalls.some((c) => c.name === 'ui_control_server_toggle' && c.args.enabled === true && c.args.host === '0.0.0.0' && c.args.port === 8443), true);
+  runMount.unmount();
+
+  // Online Thin Client clearing manualUrl + expectedPubKeyFp in Advanced section prompts confirmation
+  const clearCalls = [];
+  const thinClearMount = mountTab(ui, {
+    open: true,
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    controlClient: { discoveryMode: 'lan', manualUrl: 'https://192.168.1.5:49889', expectedPubKeyFp: FAKE_FP, registryUrl: '' },
+    callUiTool: async (name, args) => {
+      clearCalls.push({ name, args });
+      return { ok: true };
+    },
+    onStateUpdated: () => {},
+  });
+  thinClearMount.clickElement(findButtonByText(thinClearMount, /高级自定义网络配置/));
+  thinClearMount.changeValue(thinClearMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-manual-url'))[0], '');
+  thinClearMount.changeValue(thinClearMount.findAll((n) => n.tag === 'input' && String(n.props?.id || '').endsWith('-pub-fp'))[0], '');
+  thinClearMount.submitForm(thinClearMount.findAll((n) => n.tag === 'form')[1]);
+  assert.equal(clearCalls.length, 0);
+  assert.match(thinClearMount.textOf(), /确认清空 Thin Client 连接配置/);
+  assert.match(thinClearMount.textOf(), /断开并返回单机/);
+  thinClearMount.clickElement(findButtonByText(thinClearMount, /仍要清空并保存/));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(clearCalls.some((c) => c.name === 'ui_save_config'), true);
+  thinClearMount.unmount();
+});
+

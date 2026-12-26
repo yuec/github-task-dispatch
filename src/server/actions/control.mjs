@@ -363,15 +363,15 @@ export function registerControlActions(registerUiAction, { hostAdapter, startMan
       try {
         scopeCheckRes = await runChunkedScopesCheck({ url, centerPubKeyFp, centerNodeId, identity, controlEpoch, scopeKeys: localScopeKeys });
       } catch (err) {
-        return failOut(err?.code || 'SCOPES_CHECK_FAILED', err?.message || err, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName });
+        return failOut(err?.code || 'SCOPES_CHECK_FAILED', err?.message || err, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp });
       }
       if (!scopeCheckRes.ok) {
-        return failOut(scopeCheckRes.code, scopeCheckRes.error, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName });
+        return failOut(scopeCheckRes.code, scopeCheckRes.error, { pairingAccepted: !confirmMissing, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp });
       }
       if (!confirmMissing && scopeCheckRes.missingScopeKeys.length > 0) {
         return jsonToolResponse({
           ok: false, code: 'MISSING_REPOS_ON_CENTER', missingScopeKeys: scopeCheckRes.missingScopeKeys,
-          missingCount: scopeCheckRes.missingScopeKeys.length, pairingAccepted: true, centerNodeId, controlEpoch, centerDisplayName,
+          missingCount: scopeCheckRes.missingScopeKeys.length, pairingAccepted: true, centerNodeId, controlEpoch, centerDisplayName, url, pubKeyFp: centerPubKeyFp,
         });
       }
 

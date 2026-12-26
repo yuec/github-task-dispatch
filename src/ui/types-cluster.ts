@@ -54,3 +54,35 @@ export interface ControlClientConfig {
   expectedPubKeyFp?: string;
   registryUrl?: string;
 }
+
+export interface ControlServerConfig {
+  enabled: boolean;
+  host?: string;
+  port?: number;
+  displayName?: string;
+}
+
+export interface ControlRuntimeSummary {
+  listening: boolean;
+  url: string;
+  host: string;
+  port: number;
+  pid: number | null;
+  mode: string;
+  nodeId: string;
+  instanceBootId: string;
+  pubKeyFp: string;
+  displayName: string;
+  lastError: string;
+  startedAt?: number;
+  updatedAt?: number;
+}
+
+export interface PairedPeerItem {
+  nodeId: string;
+  pubKeyFp: string;
+  displayName: string;
+  locality: string;
+  pairedAt: number;
+  revokedAt: number | null;
+}

@@ -893,6 +893,9 @@ export function App() {
         controlMode={state.controlMode}
         connectionState={state.connectionState}
         readonlySnapshot={state.readonlySnapshot}
+        controlServer={state.controlServer ?? state.config.controlServer}
+        controlRuntime={state.controlRuntime ?? null}
+        pairedPeersCount={state.pairedPeersCount}
         lastSyncedAt={state.lastSyncedAt}
         offlineReason={state.offlineReason}
         centerNodeId={state.centerNodeId || state.controlNodeId}

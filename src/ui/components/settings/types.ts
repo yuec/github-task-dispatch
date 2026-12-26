@@ -7,6 +7,8 @@ import type {
   ChannelRuntimeStatus,
   ClusterDiagnosticItem,
   ControlConnectionState,
+  ControlRuntimeSummary,
+  ControlServerConfig,
   DispatcherConfig,
   EphemeralSessionCleanupMode,
   GithubAccountAuthEntry,
@@ -62,6 +64,9 @@ export interface SettingsDialogProps {
   controlMode?: string;
   connectionState?: ControlConnectionState | string;
   readonlySnapshot?: boolean;
+  controlServer?: ControlServerConfig;
+  controlRuntime?: ControlRuntimeSummary | null;
+  pairedPeersCount?: number;
   lastSyncedAt?: number;
   offlineReason?: string;
   centerNodeId?: string;
