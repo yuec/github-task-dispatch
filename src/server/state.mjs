@@ -610,6 +610,20 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       syncSummary[sk] = res.syncSummary;
     }
 
+    const rt = typeof db?.getKv === 'function' ? db.getKv('control_runtime', null) : null;
+    const controlRuntime = rt && typeof rt === 'object' && !Array.isArray(rt) ? {
+      listening: Boolean(rt.listening), url: String(rt.url || ''), host: String(rt.host || ''),
+      port: Number(rt.port ?? 0), pid: rt.pid != null ? Number(rt.pid) : null,
+      mode: String(rt.mode || ''), nodeId: String(rt.nodeId || ''),
+      instanceBootId: String(rt.instanceBootId || ''), pubKeyFp: String(rt.pubKeyFp || ''),
+      displayName: String(rt.displayName || ''), lastError: String(rt.lastError || ''),
+      ...(rt.startedAt != null ? { startedAt: Number(rt.startedAt) } : {}),
+      ...(rt.updatedAt != null ? { updatedAt: Number(rt.updatedAt) } : {}),
+    } : null;
+    const cs = cfg?.controlServer || {};
+    const controlServer = { enabled: Boolean(cs.enabled), host: String(cs.host || '127.0.0.1'), port: Number(cs.port ?? 0), displayName: String(cs.displayName || '') };
+    const pairedPeersCount = typeof db?.listTrustedPeers === 'function' ? db.listTrustedPeers().length : 0;
+
     return {
       version: getPluginVersion(),
       schemaVersion: readSchemaVersion(db),
@@ -652,6 +666,9 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       dispatchLogs,
       pendingPaneCount,
       controlNodeId,
+      controlServer,
+      controlRuntime,
+      pairedPeersCount,
       hostRuntimes,
       availableHostAdapters,
       discoveryDiagnostics: resolvedDiscoveryDiagnostics,

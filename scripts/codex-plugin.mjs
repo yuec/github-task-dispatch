@@ -184,6 +184,7 @@ function registerCodexPlugin(targetRoot, dataDir, { homeDir = os.homedir() } = {
       'src/shared/factory-spec-contract.mjs', 'src/cli/spec-sync.mjs', 'src/cli/playbook-sync.mjs',
       'src/control/server.mjs', 'src/control/scopes-check.mjs', 'src/control/tls-pin.mjs', 'src/control/events.mjs',
       'src/control/daemon.mjs', 'src/client/control-client.mjs', 'src/server/client-state.mjs',
+      'src/server/actions/control.mjs',
       ...SKILLS.map(s => 'skills/' + s + '/SKILL.md'),
     ]) {
       if (!fs.readFileSync(path.join(cache, rel)).equals(fs.readFileSync(path.join(targetRoot, rel)))) {
