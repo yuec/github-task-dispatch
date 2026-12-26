@@ -2,30 +2,12 @@ import { pinnedHttpsRequest, pinnedHttpsStreamRequest } from '../control/tls-pin
 import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { getDefaultHostRegistry, getHostAdapter } from '../shared/hosts/index.mjs';
 import {
-  abortStreamResources,
-  buildClientEventsPath,
-  buildClientHeartbeatPayload,
-  buildClientSnapshotState,
-  computeJitteredBackoffMs,
-  consumeSseStream,
-  createBoundedScopeCache,
-  createInitialClientState,
-  createInitialDirectoryState,
-  executeCliDispatchOnce,
-  extractDirectoryPayload,
-  extractScopePayload,
-  failWithCode,
-  fetchAndValidateHealth,
-  mergeHostRuntimeEntry,
-  normalizeFp,
-  normalizeScopeKeyInput,
-  parseNonNegativeSeq,
-  readStreamErrorBody,
-  resolveClientHostAdapter,
-  resolveControlTarget,
-  sendSignedClientRequest,
-  toPositiveNumber,
-  validateStateHeaderPayload,
+  abortStreamResources, buildClientEventsPath, buildClientHeartbeatPayload, buildClientSnapshotState,
+  computeJitteredBackoffMs, consumeSseStream, createBoundedScopeCache, createInitialClientState,
+  createInitialDirectoryState, executeCliDispatchOnce, extractDirectoryPayload, extractScopePayload,
+  failWithCode, fetchAndValidateHealth, mergeHostRuntimeEntry, normalizeFp, normalizeScopeKeyInput,
+  parseNonNegativeSeq, readStreamErrorBody, resolveClientHostAdapter, resolveControlTarget,
+  sendSignedClientRequest, toPositiveNumber, validateStateHeaderPayload,
 } from './control-client-state.mjs';
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -167,6 +149,8 @@ export function createControlClient({
     if (myConnEpoch !== undefined && myConnEpoch !== connEpoch) return;
     connEpoch += 1;
     connecting = false;
+    bareInvalidationGen += 1;
+    globalInvalidationGen += 1;
     bareDirectoryInFlight = null;
     clearHeartbeatTimer();
     abortActiveStream();
@@ -218,6 +202,9 @@ export function createControlClient({
     if (validated.hostRuntimes) state.hostRuntimes = validated.hostRuntimes;
   }
 
+  const isOnlineMarkAllowed = (markOnline) =>
+    Boolean(markOnline) && running && !stopped && state.connectionState === 'online';
+
   function applyStatePayload(
     body,
     { requestedScopeKey = '', isBare = false, updateActiveScope = true, markOnline = true, validatedHeader = null } = {}
@@ -239,7 +226,7 @@ export function createControlClient({
         state.scope = nextScope;
       }
     }
-    if (markOnline) {
+    if (isOnlineMarkAllowed(markOnline)) {
       state.lastSyncedAt = Date.now();
       state.connectionState = 'online';
       state.readonlySnapshot = false;
@@ -285,32 +272,38 @@ export function createControlClient({
     );
   }
 
-  async function ensureBareDirectory(targetUrl, responseDirectoryHash, { markOnline = true, myEpoch, myConnEpoch } = {}) {
+  async function ensureBareDirectory(
+    targetUrl,
+    responseDirectoryHash,
+    { markOnline = true, myEpoch, myConnEpoch, callerInvalidated = null } = {}
+  ) {
     const cleanHash = typeof responseDirectoryHash === 'string' ? responseDirectoryHash.trim() : '';
-    if (!cleanHash || (directory._bareLoaded && bareDirectoryHash === cleanHash)) return;
+    const isCallerBlocked = () =>
+      stopped || Boolean(callerInvalidated?.()) || (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch));
+    if (!cleanHash || (directory._bareLoaded && bareDirectoryHash === cleanHash) || isCallerBlocked()) return;
+    const entryGen = captureInvalidationToken('');
     if (bareDirectoryInFlight && bareDirectoryInFlight.targetUrl === targetUrl) {
       await bareDirectoryInFlight.promise.catch(() => {});
-      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
+      if (isCallerBlocked() || isInvalidatedSince('', entryGen)) return;
       if (directory._bareLoaded && bareDirectoryHash === cleanHash) return;
     }
     const startGen = captureInvalidationToken('');
     const myBareSeq = ++bareRequestSeq;
     const p = (async () => {
       const bareBody = await sendStateGetWithEpochSync(targetUrl, '/v1/state', { myEpoch, myConnEpoch });
-      if (!bareBody || (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch))) return;
+      if (!bareBody || isCallerBlocked()) return;
       const validatedHeader = assertValidStateHeader(bareBody);
-      if (isInvalidatedSince('', startGen) || myBareSeq < bareCompletedSeq) return;
+      if (isCallerBlocked() || isInvalidatedSince('', startGen) || myBareSeq < bareCompletedSeq) return;
       bareCompletedSeq = myBareSeq;
       // Bare directory refresh NEVER clears active state.scope.
-      applyStatePayload(bareBody, { isBare: true, updateActiveScope: false, markOnline, validatedHeader });
+      applyStatePayload(bareBody, {
+        isBare: true, updateActiveScope: false, markOnline: isOnlineMarkAllowed(markOnline), validatedHeader,
+      });
     })();
     const entry = { targetUrl, targetHash: cleanHash, promise: p };
     bareDirectoryInFlight = entry;
-    try {
-      await p;
-    } finally {
-      if (bareDirectoryInFlight === entry) bareDirectoryInFlight = null;
-    }
+    try { await p; }
+    finally { if (bareDirectoryInFlight === entry) bareDirectoryInFlight = null; }
   }
 
   function handlePullInvalidScope(sk, startGen, myScopeSeq) {
@@ -333,9 +326,10 @@ export function createControlClient({
   }
 
   async function finalizePulledState(targetUrl, body, reqScope, startGen, { markOnline = true, myEpoch, myConnEpoch, myBareSeq = null, myScopeSeq = null } = {}) {
-    if (!body) return;
+    const isDead = () => stopped || (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch));
+    if (!body || isDead()) return;
     const validatedHeader = assertValidStateHeader(body);
-    if (isInvalidatedSince(reqScope, startGen)) return;
+    if (isDead() || isInvalidatedSince(reqScope, startGen)) return;
     const isBare = !reqScope;
     if (isBare && myBareSeq !== null) {
       if (myBareSeq < bareCompletedSeq) return;
@@ -345,14 +339,12 @@ export function createControlClient({
       scopeCompletedSeqMap.set(reqScope, myScopeSeq);
     }
     applyStatePayload(body, {
-      requestedScopeKey: reqScope,
-      isBare,
-      updateActiveScope: reqScope === activeScopeKey,
-      markOnline,
-      validatedHeader,
+      requestedScopeKey: reqScope, isBare, updateActiveScope: reqScope === activeScopeKey,
+      markOnline: isOnlineMarkAllowed(markOnline), validatedHeader,
     });
-    if (!isBare && !isInvalidatedSince(reqScope, startGen)) {
-      await ensureBareDirectory(targetUrl, body.directoryHash, { markOnline, myEpoch, myConnEpoch });
+    const callerInvalidated = () => isInvalidatedSince(reqScope, startGen);
+    if (!isBare && !isDead() && !callerInvalidated()) {
+      await ensureBareDirectory(targetUrl, body.directoryHash, { markOnline, myEpoch, myConnEpoch, callerInvalidated });
     }
   }
 
@@ -367,15 +359,19 @@ export function createControlClient({
     }
   }
 
-  async function pullState(targetUrl) {
+  async function pullState(targetUrl, { myEpoch, myConnEpoch } = {}) {
+    if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
     const { reqScope, startGen, myBareSeq, myScopeSeq } = beginPullRequest();
     const res = await sendSignedJson(targetUrl, 'GET', buildStatePath(reqScope));
+    if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
     if (res.status !== 200 || !res.body?.ok) {
       const code = res.body?.code || 'STATE_SYNC_FAILED';
       if (code === 'INVALID_SCOPE_KEY') handlePullInvalidScope(reqScope, startGen, myScopeSeq);
       throw failWithCode(code, res.body?.error || `State sync failed (${res.status})`);
     }
-    await finalizePulledState(targetUrl, res.body, reqScope, startGen, { markOnline: true, myBareSeq, myScopeSeq });
+    await finalizePulledState(targetUrl, res.body, reqScope, startGen, {
+      markOnline: true, myEpoch, myConnEpoch, myBareSeq, myScopeSeq,
+    });
   }
 
   function requireControlTarget() {
@@ -433,7 +429,10 @@ export function createControlClient({
       syncedAt: Date.now(),
       seq: mySeq,
     });
-    await ensureBareDirectory(targetUrl, body?.directoryHash, { markOnline: state.connectionState === 'online' });
+    await ensureBareDirectory(targetUrl, body?.directoryHash, {
+      markOnline: state.connectionState === 'online',
+      callerInvalidated: () => isInvalidatedSince(targetScopeKey, startGen),
+    });
 
     const postInvalidated = isInvalidatedSince(targetScopeKey, startGen);
     if (postInvalidated || mySeq < (scopeCompletedSeqMap.get(targetScopeKey) || 0)) {
@@ -570,7 +569,7 @@ export function createControlClient({
     invalidateCaches(type, evtData);
     await verifyHealthAndEpoch(targetUrl);
     if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return false;
-    await pullState(targetUrl);
+    await pullState(targetUrl, { myEpoch, myConnEpoch });
     return myEpoch === undefined || isConnAlive(myEpoch, myConnEpoch);
   }
 
@@ -760,6 +759,8 @@ export function createControlClient({
     stopped = true;
     running = false;
     connecting = false;
+    bareInvalidationGen += 1;
+    globalInvalidationGen += 1;
     bareDirectoryInFlight = null;
     lifecycleEpoch += 1;
     connEpoch += 1;

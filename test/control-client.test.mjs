@@ -2689,7 +2689,8 @@ test('regression(#265-r2): double bare failure preserves multi-repo directory, b
   await waitForCondition(
     () =>
       cc1.getState().auth?.login === 'recovered-after-inv' &&
-      cc1.getState().channelAccountAvatars?.['ch-a'] === 'data:image/png;base64,RECOVERED',
+      cc1.getState().channelAccountAvatars?.['ch-a'] === 'data:image/png;base64,RECOVERED' &&
+      Object.keys(cc1.getState().channelScopeGaps || {}).length === 0,
     3000,
     20
   );
@@ -2793,4 +2794,268 @@ test('regression(#265-r2): double bare failure preserves multi-repo directory, b
   );
   assert.equal(rtOfflineEvicted.connectionState, 'control_offline');
   assert.deepEqual(rtOfflineEvicted.tasks, []);
+});
+
+test('regression(#265-r4): late in-flight bare/resync responses after offline or stop never flip online or mutate stopped state', async (t) => {
+  const mods = await loadClusterModules();
+  const center = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-265r4-center-'));
+  const client = mods.identityMod.loadOrCreateNodeIdentity(makeTmpDir(t, 'gtd-265r4-client-'));
+  const tlsCert = mods.identityMod.createSelfSignedTlsCert({
+    privKeyPem: center.privKeyPem,
+    pubKeyPem: center.pubKeyPem,
+    nodeId: center.nodeId,
+    extraIps: ['127.0.0.1'],
+  });
+
+  const SCOPE_A = 'github.com|default|acme/alpha';
+  const SCOPE_B = 'github.com|default|acme/beta';
+
+  let serverEpoch = 2;
+  let bareServerEpoch = null;
+  let currentDirHash = 'hash-v1';
+  let currentRepos = [
+    { id: 'ra', scopeKey: SCOPE_A, repo: 'acme/alpha', enabled: true },
+    { id: 'rb', scopeKey: SCOPE_B, repo: 'acme/beta', enabled: true },
+  ];
+  let scopeATasks = [{ scope_key: SCOPE_A, number: 1, title: 'INITIAL_A' }];
+  let runtimeHostNode = client.nodeId;
+  let bareHostNode = '';
+  let failHeartbeats = false;
+  let holdNextBareFlag = false;
+  let holdNextBareResolve = null;
+  let holdNextScopeAFlag = false;
+  let holdNextScopeAResolve = null;
+  let seqCounter = 1;
+  const pendingEvents = [];
+
+  const buildPayload = (sk) => ({
+    ok: true,
+    proto: 1,
+    centerNodeId: center.nodeId,
+    controlEpoch: !sk && bareServerEpoch !== null ? bareServerEpoch : serverEpoch,
+    saltEpoch: 1,
+    instanceBootId: 'boot-r4',
+    hostRuntimes: [{ nodeId: !sk && bareHostNode ? bareHostNode : runtimeHostNode, hostId: 'custom.r4' }],
+    directoryHash: currentDirHash,
+    configuredScopeKeys: sk ? [sk] : currentRepos.map((r) => r.scopeKey),
+    repos: sk ? currentRepos.filter((r) => r.scopeKey === sk) : currentRepos,
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    channelAccounts: [],
+    githubAccounts: [],
+    auth: { ok: true, login: 'octocat', error: '' },
+    githubAccountsAuth: { default: { ok: true, login: 'octocat', error: '' } },
+    scope: sk ? { scopeKey: sk, subscriptions: [], tasks: sk === SCOPE_A ? scopeATasks : [], occupancies: [] } : null,
+  });
+
+  const mockSrv = https.createServer({ key: center.privKeyPem, cert: tlsCert.certPem }, (req, res) => {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    if (url.pathname === '/v1/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, centerNodeId: center.nodeId, controlEpoch: serverEpoch }));
+      return;
+    }
+    if (url.pathname === '/v1/clients/heartbeat') {
+      if (failHeartbeats) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, code: 'HEARTBEAT_DOWN', error: 'heartbeat down' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, runtime: { nodeId: client.nodeId, hostId: 'custom.r4' } }));
+      return;
+    }
+    if (url.pathname === '/v1/events') {
+      const evts = pendingEvents.splice(0, pendingEvents.length);
+      if (evts.length === 0) {
+        const timer = setTimeout(() => {
+          if (res.writableEnded) return;
+          const late = pendingEvents.splice(0, pendingEvents.length);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: seqCounter, events: late }));
+        }, 25);
+        res.on('close', () => clearTimeout(timer));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, proto: 1, resync: false, latestSeq: seqCounter, events: evts }));
+      return;
+    }
+    if (url.pathname === '/v1/state') {
+      const sk = url.searchParams.get('scopeKey') || '';
+      if (!sk && holdNextBareFlag) {
+        holdNextBareFlag = false;
+        const snap = buildPayload('');
+        holdNextBareResolve = () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(snap));
+        };
+        return;
+      }
+      if (sk === SCOPE_A && holdNextScopeAFlag) {
+        holdNextScopeAFlag = false;
+        const snap = buildPayload(SCOPE_A);
+        holdNextScopeAResolve = () => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(snap));
+        };
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(buildPayload(sk)));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockUrl = `https://127.0.0.1:${mockSrv.address().port}`;
+  t.after(() => {
+    mockSrv.closeAllConnections?.();
+    return new Promise((resolve) => mockSrv.close(() => resolve()));
+  });
+
+  // 1. PROBE_1_OFFLINE_THEN_LATE_BARE: heartbeat failure -> control_offline; releasing held bare response must NOT flip back to online.
+  const cc1 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.r4'),
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 40,
+    heartbeatIntervalMs: 60,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => cc1.stop());
+  await cc1.start();
+  assert.equal(cc1.getState().connectionState, 'online');
+
+  currentDirHash = 'hash-v2';
+  bareServerEpoch = 3;
+  bareHostNode = 'node:late-bare';
+  holdNextBareFlag = true;
+  const pLateBare1 = cc1.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof holdNextBareResolve === 'function');
+
+  failHeartbeats = true;
+  await waitForCondition(() => cc1.getState().connectionState === 'control_offline', 3000, 20);
+  const offlineBeforeBare = cc1.getState();
+  assert.equal(offlineBeforeBare.readonlySnapshot, true);
+  assert.equal(offlineBeforeBare.offlineReason, 'HEARTBEAT_DOWN');
+  assert.equal(offlineBeforeBare.tasks?.[0]?.title, 'INITIAL_A', 'offline must retain cached scope snapshot');
+
+  const releaseBare1 = holdNextBareResolve;
+  holdNextBareResolve = null;
+  releaseBare1();
+  await pLateBare1;
+
+  const offlineAfterBare = cc1.getState();
+  assert.equal(offlineAfterBare.connectionState, 'control_offline');
+  assert.equal(offlineAfterBare.readonlySnapshot, true);
+  assert.equal(offlineAfterBare.offlineReason, 'HEARTBEAT_DOWN');
+  assert.equal(offlineAfterBare.directoryHash, offlineBeforeBare.directoryHash);
+  assert.equal(offlineAfterBare.controlEpoch, offlineBeforeBare.controlEpoch);
+  assert.equal(offlineAfterBare.lastSyncedAt, offlineBeforeBare.lastSyncedAt);
+  assert.equal(offlineAfterBare.hostRuntimes.some((h) => h.nodeId === 'node:late-bare'), false);
+  cc1.stop();
+
+  // 2. PROBE_2_STOP_THEN_LATE_BARE: stop() before held bare resolves must NOT mutate directoryHash or lastSyncedAt.
+  failHeartbeats = false;
+  serverEpoch = 2;
+  bareServerEpoch = null;
+  bareHostNode = '';
+  currentDirHash = 'hash-v1';
+  runtimeHostNode = client.nodeId;
+
+  const cc2 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.r4'),
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 60_000,
+    heartbeatIntervalMs: 60_000,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => cc2.stop());
+  await cc2.start();
+  assert.equal(cc2.getState().directoryHash, 'hash-v1');
+
+  currentDirHash = 'hash-v3';
+  serverEpoch = 4;
+  holdNextBareFlag = true;
+  const pLateBare2 = cc2.fetchScopeState(SCOPE_A);
+  await waitForCondition(() => typeof holdNextBareResolve === 'function');
+
+  const beforeStop = cc2.getState();
+  cc2.stop();
+
+  const releaseBare2 = holdNextBareResolve;
+  holdNextBareResolve = null;
+  releaseBare2();
+  await pLateBare2;
+
+  const afterStopBare = cc2.getState();
+  assert.equal(afterStopBare.directoryHash, 'hash-v1');
+  assert.equal(afterStopBare.lastSyncedAt, beforeStop.lastSyncedAt);
+  assert.equal(afterStopBare.controlEpoch, beforeStop.controlEpoch);
+
+  // 3. PROBE_3_OFFLINE_THEN_LATE_RESYNC_PULL: resync -> pullState in-flight, heartbeat fails -> control_offline; late pullState must NOT flip back to online.
+  serverEpoch = 2;
+  currentDirHash = 'hash-v1';
+  scopeATasks = [{ scope_key: SCOPE_A, number: 1, title: 'BEFORE_RESYNC' }];
+  const cc3 = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: mockUrl, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('custom.r4'),
+    scopeKey: SCOPE_A,
+    eventMode: 'poll',
+    pollTimeoutMs: 40,
+    heartbeatIntervalMs: 60,
+    requestTimeoutMs: 3000,
+  });
+  t.after(() => cc3.stop());
+  await cc3.start();
+  assert.equal(cc3.getState().tasks?.[0]?.title, 'BEFORE_RESYNC');
+
+  scopeATasks = [{ scope_key: SCOPE_A, number: 9, title: 'LATE_RESYNC_TASK' }];
+  serverEpoch = 5;
+  holdNextScopeAFlag = true;
+  seqCounter += 1;
+  pendingEvents.push({ type: 'resync', data: { seq: seqCounter, controlEpoch: 2 } });
+  await waitForCondition(() => typeof holdNextScopeAResolve === 'function', 3000, 20);
+
+  failHeartbeats = true;
+  await waitForCondition(() => cc3.getState().connectionState === 'control_offline', 3000, 20);
+  const offlineBeforeResyncPull = cc3.getState();
+  assert.equal(offlineBeforeResyncPull.readonlySnapshot, true);
+  assert.equal(offlineBeforeResyncPull.offlineReason, 'HEARTBEAT_DOWN');
+
+  const releaseLateResync = holdNextScopeAResolve;
+  holdNextScopeAResolve = null;
+  releaseLateResync();
+  await new Promise((r) => setTimeout(r, 60));
+
+  const offlineAfterResyncPull = cc3.getState();
+  assert.equal(offlineAfterResyncPull.connectionState, 'control_offline');
+  assert.equal(offlineAfterResyncPull.readonlySnapshot, true);
+  assert.equal(offlineAfterResyncPull.offlineReason, 'HEARTBEAT_DOWN');
+  assert.equal(offlineAfterResyncPull.controlEpoch, offlineBeforeResyncPull.controlEpoch);
+  assert.equal(offlineAfterResyncPull.lastSyncedAt, offlineBeforeResyncPull.lastSyncedAt);
+  assert.notEqual(offlineAfterResyncPull.tasks?.[0]?.title, 'LATE_RESYNC_TASK');
+
+  // Positive check: when heartbeat recovers and client reconnects, it transitions cleanly back to online.
+  failHeartbeats = false;
+  await waitForCondition(() => cc3.getState().connectionState === 'online', 5000, 25);
+  assert.equal(cc3.getState().readonlySnapshot, false);
+  assert.equal(cc3.getState().tasks?.[0]?.title, 'LATE_RESYNC_TASK');
 });
