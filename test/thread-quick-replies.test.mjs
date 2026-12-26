@@ -85,7 +85,7 @@ async function loadQuickReplyUiBundle(session) {
       `export { ToastProvider } from '@/components/ui/toaster';`,
       `export { TooltipProvider } from '@/components/ui/tooltip';`,
       `export { ChannelThreadSheet } from '@/components/ChannelMessageShared';`,
-      `export { deriveThreadQuickReplies } from '@/components/channel/quick-replies';`,
+      `export { deriveThreadQuickReplies, normalizeQuickReplyOptions } from '@/components/channel/quick-replies';`,
     ],
   });
 }
@@ -93,7 +93,7 @@ async function loadQuickReplyUiBundle(session) {
 test('deriveThreadQuickReplies: structured priority, human hide, deterministic extraction, closed hide, dedupe/cap, and safe fallback', async (t) => {
   const session = createUiTestHarness(t, { installGlobals: false, installTimers: false });
   const ui = await loadQuickReplyUiBundle(session);
-  const { deriveThreadQuickReplies } = ui;
+  const { deriveThreadQuickReplies, normalizeQuickReplyOptions } = ui;
 
   // 1. Structured quickReplies takes top priority over text extraction and fallback
   assert.deepEqual(
@@ -317,7 +317,7 @@ test('deriveThreadQuickReplies: structured priority, human hide, deterministic e
     ['按当前建议推进', '补充说明：']
   );
 
-  // 9. Placeholder parity with decision-options.mjs
+  // 9. Placeholder parity with decision-options.mjs (including numbered prefixes & U+00B7)
   assert.deepEqual(
     deriveThreadQuickReplies({
       messages: [
@@ -327,6 +327,149 @@ test('deriveThreadQuickReplies: structured priority, human hide, deterministic e
       ],
     }),
     ['具体执行方案']
+  );
+  const { normalizeQuickReplies } = await import('../src/shared/channels/engine/decision-options.mjs');
+  const driftSample = ['1. 文案', '2. 选项', '1) ...', 'foo\u00b7bar'];
+  assert.deepEqual(normalizeQuickReplyOptions(driftSample), ['foo | bar']);
+  assert.deepEqual(normalizeQuickReplyOptions(driftSample), normalizeQuickReplies(driftSample));
+
+  // 10. Pure channel thread (effectiveTargetNum === 0) backtracks past plain Bot follow-up notes,
+  //     stopping on human reply, noDecision: true, or NO_DECISION_RE
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请确认是否启用巡检', {
+          message_id: '400.1',
+          thread_id: '400.1',
+          created_at_ms: 1000,
+          quickReplies: ['Yes', 'No'],
+        }),
+        makeBotMsg('补充说明：当前巡检频率为每小时一次', {
+          message_id: '400.2',
+          thread_id: '400.1',
+          created_at_ms: 2000,
+        }),
+      ],
+    }),
+    ['Yes', 'No']
+  );
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请确认是否启用巡检', {
+          message_id: '400.1',
+          thread_id: '400.1',
+          created_at_ms: 1000,
+          quickReplies: ['Yes', 'No'],
+        }),
+        makeHumanMsg('已确认', {
+          message_id: '400.2',
+          thread_id: '400.1',
+          created_at_ms: 2000,
+        }),
+        makeBotMsg('后续状态补充', {
+          message_id: '400.3',
+          thread_id: '400.1',
+          created_at_ms: 3000,
+        }),
+      ],
+    }),
+    []
+  );
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请确认是否启用巡检', {
+          message_id: '400.1',
+          thread_id: '400.1',
+          created_at_ms: 1000,
+          quickReplies: ['Yes', 'No'],
+        }),
+        makeBotMsg('自动恢复', {
+          message_id: '400.2',
+          thread_id: '400.1',
+          created_at_ms: 2000,
+          noDecision: true,
+        }),
+        makeBotMsg('后续状态补充', {
+          message_id: '400.3',
+          thread_id: '400.1',
+          created_at_ms: 3000,
+        }),
+      ],
+    }),
+    []
+  );
+
+  // 11. Task thread (#701) dismisses when subsequent unnumbered Bot message carries noDecision: true
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请选择 #701 方案', {
+          message_id: '500.1',
+          thread_id: '500.1',
+          issueNumber: 701,
+          created_at_ms: 1000,
+          quickReplies: ['Opt A', 'Opt B'],
+        }),
+        makeBotMsg('整条线程已完结', {
+          message_id: '500.2',
+          thread_id: '500.1',
+          created_at_ms: 2000,
+          noDecision: true,
+        }),
+      ],
+      taskContext: { number: 701, category: 'approval', statusLabel: '待选择' },
+    }),
+    []
+  );
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('请选择 #701 方案', {
+          message_id: '500.1',
+          thread_id: '500.1',
+          issueNumber: 701,
+          created_at_ms: 1000,
+          quickReplies: ['Opt A', 'Opt B'],
+        }),
+        makeBotMsg('整条线程已完结', {
+          message_id: '500.2',
+          thread_id: '500.1',
+          created_at_ms: 2000,
+          noDecision: true,
+        }),
+        makeBotMsg('补充日志 #701', {
+          message_id: '500.3',
+          thread_id: '500.1',
+          issueNumber: 701,
+          created_at_ms: 3000,
+        }),
+      ],
+      taskContext: { number: 701, category: 'approval', statusLabel: '待选择' },
+    }),
+    []
+  );
+  assert.deepEqual(
+    deriveThreadQuickReplies({
+      messages: [
+        makeBotMsg('旧消息无需决策', {
+          message_id: '500.0',
+          thread_id: '500.1',
+          created_at_ms: 500,
+          noDecision: true,
+        }),
+        makeBotMsg('请选择 #701 新方案', {
+          message_id: '500.1',
+          thread_id: '500.1',
+          issueNumber: 701,
+          created_at_ms: 1000,
+          quickReplies: ['Opt A', 'Opt B'],
+        }),
+      ],
+      taskContext: { number: 701, category: 'approval', statusLabel: '待选择' },
+    }),
+    ['Opt A', 'Opt B']
   );
 });
 

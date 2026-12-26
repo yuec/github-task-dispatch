@@ -1,5 +1,10 @@
 import { normalizeQuickReplies } from '../channels/engine/decision-options.mjs';
-import { assertValidScopeKey, normalizeRepoSlug } from '../scope-key.mjs';
+import {
+  assertValidScopeKey,
+  normalizeRepoSlug,
+  parseScopeKey,
+  resolveScopeComponents,
+} from '../scope-key.mjs';
 import { parseJsonSafe } from './coordination.mjs';
 import { getRepoItem } from './layer1-repos.mjs';
 
@@ -731,13 +736,30 @@ export function listPendingQuickReplyThreads(
     seenSpecKeys.add(dedupKey);
     const repo =
       normalizeRepoSlug(rawSpec?.repo || '') || String(rawSpec?.repo || '').trim();
+    const rawScopeKey = String(rawSpec?.scopeKey || '').trim();
+    const parsedScope = rawScopeKey ? parseScopeKey(rawScopeKey) : null;
+    let lookupScopeKey = parsedScope ? parsedScope.scopeKey : '';
+    if (!lookupScopeKey && !rawScopeKey && repo) {
+      try {
+        lookupScopeKey =
+          resolveScopeComponents({
+            repo,
+            gitHost: rawSpec?.gitHost,
+            accountId: rawSpec?.accountId,
+            githubAccountId: rawSpec?.githubAccountId,
+          })?.scopeKey || '';
+      } catch {
+        lookupScopeKey = '';
+      }
+    }
     uniqueSpecs.push({
       subscriptionId,
       provider,
       channelId,
       channelName: String(rawSpec?.channelName || channelId).trim() || channelId,
       repo,
-      scopeKey: String(rawSpec?.scopeKey || '').trim(),
+      scopeKey: parsedScope ? parsedScope.scopeKey : '',
+      lookupScopeKey,
     });
   }
   if (uniqueSpecs.length === 0) return [];
@@ -751,11 +773,11 @@ export function listPendingQuickReplyThreads(
   );
 
   const repoItemCache = new Map();
-  const readCachedRepoItem = (scopeOrRepo, num) => {
-    if (!scopeOrRepo || !(num > 0)) return null;
-    const key = `${scopeOrRepo}#${num}`;
+  const readCachedRepoItem = (scopeKey, num) => {
+    if (!parseScopeKey(scopeKey) || !(num > 0)) return null;
+    const key = `${scopeKey}#${num}`;
     if (!repoItemCache.has(key)) {
-      repoItemCache.set(key, getRepoItem(conn, scopeOrRepo, num));
+      repoItemCache.set(key, getRepoItem(conn, scopeKey, num));
     }
     return repoItemCache.get(key);
   };
@@ -831,7 +853,15 @@ export function listPendingQuickReplyThreads(
       for (const [scopeNum, pending] of pendingByScope.entries()) {
         let repoItem = null;
         if (scopeNum > 0) {
-          repoItem = readCachedRepoItem(spec.scopeKey || pending.repo, scopeNum);
+          let itemScopeKey = spec.lookupScopeKey;
+          if (!itemScopeKey && !spec.scopeKey && pending.repo) {
+            try {
+              itemScopeKey = resolveScopeComponents({ repo: pending.repo })?.scopeKey || '';
+            } catch {
+              itemScopeKey = '';
+            }
+          }
+          repoItem = readCachedRepoItem(itemScopeKey, scopeNum);
           if (isRepoItemClosedOrDone(repoItem)) continue;
         }
         results.push({

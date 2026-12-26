@@ -2,7 +2,7 @@ import type { ChannelMessageItem } from '@/types';
 import {
   MAX_QUICK_REPLIES,
   MAX_QUICK_REPLY_LENGTH,
-  PLACEHOLDER_OPTION_RE,
+  normalizeQuickReplies,
 } from '../../../shared/channels/engine/decision-options.mjs';
 
 export { MAX_QUICK_REPLIES, MAX_QUICK_REPLY_LENGTH };
@@ -64,20 +64,7 @@ export function normalizeQuickReplyOptions(
     maxLength = MAX_QUICK_REPLY_LENGTH,
   }: { maxCount?: number; maxLength?: number } = {}
 ): string[] {
-  if (!Array.isArray(options) || options.length === 0) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of options) {
-    const clean = cleanOptionText(item);
-    if (!clean || PLACEHOLDER_OPTION_RE.test(clean)) continue;
-    const chars = Array.from(clean);
-    const clipped = (chars.length > maxLength ? chars.slice(0, maxLength).join('') : clean).trim();
-    if (!clipped || PLACEHOLDER_OPTION_RE.test(clipped) || seen.has(clipped)) continue;
-    seen.add(clipped);
-    out.push(clipped);
-    if (out.length >= maxCount) break;
-  }
-  return out;
+  return normalizeQuickReplies(options as unknown[], { maxCount, maxLength });
 }
 
 function hasNoDecisionFlag(msg: ChannelMessageItem | null | undefined): boolean {
@@ -219,6 +206,7 @@ export function deriveThreadQuickReplies({
         return humanTarget === 0 || humanTarget === effectiveTargetNum;
       }
       const botIssue = getBotMessageIssueNumber(m);
+      if (botIssue === 0 && hasNoDecisionFlag(m)) return true;
       return hasTargetBotMsg ? botIssue === effectiveTargetNum : botIssue === 0;
     });
   }
@@ -252,17 +240,15 @@ export function deriveThreadQuickReplies({
       }
     }
 
-    if (effectiveTargetNum > 0) {
-      for (let i = scopedMessages.length - 2; i >= 0; i -= 1) {
-        const prev = scopedMessages[i];
-        if (isHumanSentMessage(prev) || hasNoDecisionFlag(prev)) break;
-        const prevText = String(prev.text || '').trim();
-        if (prevText && NO_DECISION_RE.test(prevText)) break;
-        if (getBotMessageIssueNumber(prev) === effectiveTargetNum) {
-          const prevStructured = getStructuredQuickReplies(prev);
-          if (prevStructured.length > 0) {
-            return prevStructured;
-          }
+    for (let i = scopedMessages.length - 2; i >= 0; i -= 1) {
+      const prev = scopedMessages[i];
+      if (isHumanSentMessage(prev) || hasNoDecisionFlag(prev)) break;
+      const prevText = String(prev.text || '').trim();
+      if (prevText && NO_DECISION_RE.test(prevText)) break;
+      if (getBotMessageIssueNumber(prev) === effectiveTargetNum) {
+        const prevStructured = getStructuredQuickReplies(prev);
+        if (prevStructured.length > 0) {
+          return prevStructured;
         }
       }
     }

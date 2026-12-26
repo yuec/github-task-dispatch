@@ -491,6 +491,7 @@ export function buildBossTodos({
     validPendingChoiceEntries.push({ entry, sub, options });
   }
 
+  const latestPendingChoiceMsByNumber = new Map<number, number>();
   const standalonePendingChoiceThreads = new Map<
     string,
     { entry: PendingQuickReplyThread; sub: SubscriptionConfig; options: string[] }
@@ -498,6 +499,7 @@ export function buildBossTodos({
   for (const item of validPendingChoiceEntries) {
     const { entry, sub, options } = item;
     const num = Number(entry.number || 0);
+    const entryCreatedAtMs = Number(entry.createdAtMs || 0);
     const threadRef: BossTodoThreadRef = {
       subscriptionId: entry.subscriptionId,
       provider: entry.provider || sub.humanChannel?.provider || 'slack',
@@ -514,18 +516,23 @@ export function buildBossTodos({
         title: entry.title || entry.textPreview || `#${cleanNum}`,
         priority: entry.priority,
         priorityRank: entry.priorityRank,
-        waitingSinceMs: Number(entry.createdAtMs || 0),
+        waitingSinceMs: entryCreatedAtMs,
       });
       if (!draft) continue;
       draft.category = 'approval';
       addSourceKind(draft.sourceKinds, 'pending-choice');
-      draft.waitingSinceMs = minPositiveMs(draft.waitingSinceMs, Number(entry.createdAtMs || 0));
-      draft.thread = threadRef;
-      addReason(draft.reasons, `待人工选择（${options.length} 项建议）`);
+      draft.waitingSinceMs = minPositiveMs(draft.waitingSinceMs, entryCreatedAtMs);
+      const prevLatestMs = latestPendingChoiceMsByNumber.get(cleanNum);
+      if (prevLatestMs === undefined || entryCreatedAtMs >= prevLatestMs) {
+        latestPendingChoiceMsByNumber.set(cleanNum, entryCreatedAtMs);
+        draft.thread = threadRef;
+        draft.reasons = draft.reasons.filter((r) => !r.startsWith('待人工选择（'));
+        addReason(draft.reasons, `待人工选择（${options.length} 项建议）`);
+      }
     } else {
       const id = `thread:${entry.subscriptionId}:${entry.channelId}:${entry.threadId}`;
       const existing = standalonePendingChoiceThreads.get(id);
-      if (!existing || Number(entry.createdAtMs || 0) >= Number(existing.entry.createdAtMs || 0)) {
+      if (!existing || entryCreatedAtMs >= Number(existing.entry.createdAtMs || 0)) {
         standalonePendingChoiceThreads.set(id, { entry, sub, options });
       }
     }

@@ -5010,6 +5010,109 @@ test('server listPendingQuickReplyThreads + buildBossTodos + App: promotes unrep
       'General human reply without targetIssueNumber must dismiss all pending choices in that thread'
     );
 
+    // B1: Same #N with multiple unreplied pending-choice threads keeps latest threadId and earliest waitingSinceMs
+    const multiTodosDesc = buildBossTodos({
+      repo,
+      scopeKey,
+      tasks: uiState.tasks.filter((item) => item.number === 701),
+      subscriptions: cfg.subscriptions,
+      pendingQuickReplyThreads: [
+        {
+          subscriptionId: controlSubId,
+          provider: 'slack',
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-acme-app',
+          threadId: '300.1',
+          repo,
+          scopeKey,
+          number: 701,
+          options: ['最新A', '最新B'],
+          createdAtMs: 5000,
+        },
+        {
+          subscriptionId: controlSubId,
+          provider: 'slack',
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-acme-app',
+          threadId: '200.1',
+          repo,
+          scopeKey,
+          number: 701,
+          options: ['旧A', '旧B', '旧C'],
+          createdAtMs: 1000,
+        },
+      ],
+    });
+    assert.equal(multiTodosDesc.length, 1);
+    assert.equal(multiTodosDesc[0].thread?.threadId, '300.1');
+    assert.equal(multiTodosDesc[0].waitingSinceMs, 1000);
+    assert.ok(multiTodosDesc[0].reason.includes('待人工选择（2 项建议）'));
+    assert.equal(multiTodosDesc[0].reason.includes('3 项建议'), false);
+
+    const multiTodosAsc = buildBossTodos({
+      repo,
+      scopeKey,
+      tasks: uiState.tasks.filter((item) => item.number === 701),
+      subscriptions: cfg.subscriptions,
+      pendingQuickReplyThreads: [
+        {
+          subscriptionId: controlSubId,
+          provider: 'slack',
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-acme-app',
+          threadId: '200.1',
+          repo,
+          scopeKey,
+          number: 701,
+          options: ['旧A', '旧B', '旧C'],
+          createdAtMs: 1000,
+        },
+        {
+          subscriptionId: controlSubId,
+          provider: 'slack',
+          channelId: 'C_CTRL',
+          channelName: 'ctrl-acme-app',
+          threadId: '300.1',
+          repo,
+          scopeKey,
+          number: 701,
+          options: ['最新A', '最新B'],
+          createdAtMs: 5000,
+        },
+      ],
+    });
+    assert.equal(multiTodosAsc[0].thread?.threadId, '300.1');
+    assert.equal(multiTodosAsc[0].waitingSinceMs, 1000);
+    assert.ok(multiTodosAsc[0].reason.includes('待人工选择（2 项建议）'));
+    assert.equal(multiTodosAsc[0].reason.includes('3 项建议'), false);
+
+    // B4: Direct listPendingQuickReplyThreads call omitting scopeKey or passing invalid scopeKey must not throw
+    const noScopePending = db.listPendingQuickReplyThreads({
+      subscriptionSpecs: [
+        {
+          subscriptionId: controlSubId,
+          provider: 'slack',
+          channelId: 'C_CTRL',
+          repo,
+        },
+      ],
+    });
+    assert.ok(noScopePending.some((p) => p.number === 701));
+    assert.equal(noScopePending.some((p) => p.number === 706), false, 'Closed #706 still suppressed via default scope lookup');
+    assert.doesNotThrow(() =>
+      db.listPendingQuickReplyThreads({
+        subscriptionSpecs: [
+          {
+            subscriptionId: controlSubId,
+            provider: 'slack',
+            channelId: 'C_CTRL',
+            repo,
+            scopeKey: repo,
+          },
+        ],
+      })
+    );
+
     let listCalls = 0;
     let returnMessages = false;
     ui.__mockAppControl.toolHandler = async ({ name, arguments: args }) => {
