@@ -1,76 +1,27 @@
 import { pinnedHttpsRequest, pinnedHttpsStreamRequest } from '../control/tls-pin.mjs';
 import { signEnvelope } from '../shared/cluster/envelope.mjs';
-import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
 import { getDefaultHostRegistry, getHostAdapter } from '../shared/hosts/index.mjs';
+import {
+  buildClientSnapshotState,
+  computeJitteredBackoffMs,
+  consumeSseStream,
+  createBoundedScopeCache,
+  createInitialDirectoryState,
+  extractDirectoryPayload,
+  extractScopePayload,
+  failWithCode,
+  mergeHostRuntimeEntry,
+  normalizeFp,
+  normalizeScopeKeyInput,
+  parseNonNegativeSeq,
+  readStreamErrorBody,
+  resolveControlTarget,
+} from './control-client-state.mjs';
 
-const BACKOFF_STEPS_MS = [1000, 2000, 5000, 15_000];
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
 const DEFAULT_POLL_TIMEOUT_MS = 20_000;
 const MAX_EPOCH_PROBE_ATTEMPTS = 16;
-
-function failWithCode(code, message) {
-  const err = new Error(message);
-  err.code = code;
-  return err;
-}
-
-function parseNonNegativeSeq(raw) {
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) return null;
-    return raw === 0 ? 0 : raw;
-  }
-  if (typeof raw === 'string') {
-    if (!/^\d+$/.test(raw)) return null;
-    const num = Number(raw);
-    return Number.isSafeInteger(num) && num >= 0 ? num : null;
-  }
-  return null;
-}
-
-async function readStreamErrorBody(handle, maxBytes = 16_384, timeoutMs = 1000) {
-  const stream = handle?.stream;
-  if (!stream || stream.destroyed) { handle?.destroy?.(); return null; }
-  return await new Promise((resolve) => {
-    const chunks = [];
-    let totalBytes = 0;
-    let settled = false;
-    const finish = (parsed) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      stream.off('data', onData).off('end', onEnd).off('close', onEnd).off('error', onError);
-      handle.destroy();
-      resolve(parsed);
-    };
-    const onData = (chunk) => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes <= maxBytes) chunks.push(buf);
-      else finish(null);
-    };
-    const onEnd = () => {
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return finish(null);
-      try { finish(JSON.parse(raw)); } catch { finish(null); }
-    };
-    const onError = () => finish(null);
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    timer.unref?.();
-    stream.on('data', onData).on('end', onEnd).on('close', onEnd).on('error', onError);
-  });
-}
-
-function formatEndpointHost(address) {
-  const clean = String(address || '').trim();
-  if (!clean) return '';
-  return clean.includes(':') && !clean.startsWith('[') ? `[${clean}]` : clean;
-}
-
-function normalizeFp(fp) {
-  const clean = String(fp || '').trim().toLowerCase();
-  return /^[0-9a-f]{64}$/.test(clean) ? clean : '';
-}
 
 function resolveAdapter({ hostRegistry, hostAdapter, hostId }) {
   if (hostAdapter && typeof hostAdapter === 'object') {
@@ -88,40 +39,6 @@ function resolveAdapter({ hostRegistry, hostAdapter, hostId }) {
     const all = typeof registry.listAdapters === 'function' ? registry.listAdapters() : [];
     return all[0] || null;
   }
-}
-
-function computeJitteredBackoffMs(attemptIndex, randomFn = Math.random) {
-  const idx = Math.max(0, Math.min(BACKOFF_STEPS_MS.length - 1, attemptIndex));
-  const base = BACKOFF_STEPS_MS[idx];
-  const roll = Number(typeof randomFn === 'function' ? randomFn() : Math.random());
-  const clampedRoll = Number.isFinite(roll) ? Math.max(0, Math.min(1, roll)) : 0.5;
-  const factor = 0.8 + clampedRoll * 0.4;
-  return Math.max(1, Math.round(base * factor));
-}
-
-function parseSseBlock(blockText) {
-  let id = '';
-  let event = 'message';
-  const dataLines = [];
-  for (const rawLine of blockText.split(/\r?\n/)) {
-    if (!rawLine || rawLine.startsWith(':')) continue;
-    const colonIdx = rawLine.indexOf(':');
-    const field = colonIdx >= 0 ? rawLine.slice(0, colonIdx) : rawLine;
-    let value = colonIdx >= 0 ? rawLine.slice(colonIdx + 1) : '';
-    if (value.startsWith(' ')) value = value.slice(1);
-    if (field === 'id') id = value;
-    else if (field === 'event') event = value;
-    else if (field === 'data') dataLines.push(value);
-  }
-  if (dataLines.length === 0) return null;
-  const rawData = dataLines.join('\n');
-  let parsed = null;
-  try {
-    parsed = JSON.parse(rawData);
-  } catch {
-    parsed = { raw: rawData };
-  }
-  return { id, event, data: parsed };
 }
 
 /**
@@ -148,10 +65,10 @@ export function createControlClient({
   clearScheduleFn = clearTimeout,
   randomFn = Math.random,
   pid = process.pid,
+  onStateInvalidated = null,
 } = {}) {
   const cleanCenterNodeId = String(centerNodeId || '').trim();
   const cleanExpectedFp = normalizeFp(expectedPubKeyFp || controlClient?.expectedPubKeyFp || '');
-  const cleanScopeKey = String(scopeKey || '').trim();
   const positiveNum = (val, fallback, allowZero = false) => {
     const n = Number(val);
     return Number.isFinite(n) && (allowZero ? n >= 0 : n > 0) ? n : fallback;
@@ -161,6 +78,8 @@ export function createControlClient({
   const effectivePollTimeoutMs = positiveNum(pollTimeoutMs, DEFAULT_POLL_TIMEOUT_MS, true);
   const preferredEventMode = String(eventMode || 'sse').trim().toLowerCase() === 'poll' ? 'poll' : 'sse';
 
+  let activeScopeKey = normalizeScopeKeyInput(scopeKey);
+  let activeScopeGeneration = 0;
   let running = false;
   let stopped = false;
   let connecting = false;
@@ -173,6 +92,14 @@ export function createControlClient({
   let heartbeatTimer = null;
   let activeStreamCtrl = null;
   let activeStreamHandle = null;
+  let cacheGeneration = 0;
+  let bareDirectoryHash = '';
+  let bareDirectoryInFlight = null;
+
+  let directory = createInitialDirectoryState();
+  const scopeCache = createBoundedScopeCache();
+  const scopeRequestSeqMap = new Map();
+  const scopeCompletedSeqMap = new Map();
 
   const isLifecycleAlive = (myEpoch) => running && !stopped && myEpoch === lifecycleEpoch;
   const isConnAlive = (myEpoch, myConnEpoch) =>
@@ -217,51 +144,22 @@ export function createControlClient({
     return Array.isArray(list) ? list.map((d) => ({ ...d })) : [];
   }
 
-  /**
-   * Resolve Control URL with strict priority:
-   * 1. explicit `controlClient.manualUrl`
-   * 2. trusted LAN discovery candidate (matching BOTH `centerNodeId` and `pubKeyFp`)
-   * 3. passive `controlClient.registryUrl` metadata (no active Phase 1B requests)
-   */
-  function getResolvedTarget() {
-    const rawManual = String(controlClient?.manualUrl || '').trim();
-    if (rawManual) {
-      try { return { source: 'manual', url: normalizeHttpsEndpointUrl(rawManual, 'controlClient.manualUrl'), passive: false }; }
-      catch { return { source: 'none', url: '', passive: false }; }
-    }
+  const getResolvedTarget = () =>
+    resolveControlTarget({ controlClient, discovery, cleanCenterNodeId, cleanExpectedFp });
 
-    const mode = String(controlClient?.discoveryMode || 'lan').trim().toLowerCase();
-    if (mode !== 'disabled' && discovery) {
-      const rawCandidates = typeof discovery.getCandidates === 'function'
-        ? discovery.getCandidates()
-        : typeof discovery.getPeers === 'function' ? discovery.getPeers() : [];
-      const matching = (Array.isArray(rawCandidates) ? rawCandidates : [])
-        .filter((c) => {
-          if (!c || typeof c !== 'object') return false;
-          const cPort = Number(c.httpsPort);
-          return (
-            Boolean(cleanCenterNodeId) && String(c.centerNodeId || '').trim() === cleanCenterNodeId &&
-            Boolean(cleanExpectedFp) && normalizeFp(c.pubKeyFp) === cleanExpectedFp &&
-            Number.isInteger(cPort) && cPort >= 1 && cPort <= 65535 && Boolean(formatEndpointHost(c.address))
-          );
-        })
-        .sort((a, b) => Number(b.controlEpoch || 0) - Number(a.controlEpoch || 0) || Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0));
-      if (matching.length > 0) {
-        const best = matching[0];
-        return { source: 'lan', url: `https://${formatEndpointHost(best.address)}:${Number(best.httpsPort)}`, passive: false, candidate: { ...best } };
-      }
-    }
-
-    const rawRegistry = String(controlClient?.registryUrl || '').trim();
-    if (rawRegistry) {
-      try { return { source: 'registry', url: normalizeHttpsEndpointUrl(rawRegistry, 'controlClient.registryUrl'), passive: true }; }
-      catch { return { source: 'none', url: '', passive: false }; }
-    }
-    return { source: 'none', url: '', passive: false };
-  }
+  const projectSnapshot = (scopeValue, scopeKeyValue) =>
+    buildClientSnapshotState({
+      state,
+      directory,
+      scope: scopeValue,
+      activeScopeKey: scopeKeyValue,
+      localNodeId: identity?.nodeId || '',
+      networkDiagnostics: readDiagnostics(),
+      resolvedTarget: getResolvedTarget(),
+    });
 
   function getState() {
-    return { ...state, hostRuntimes: state.hostRuntimes.map((r) => ({ ...r })), networkDiagnostics: readDiagnostics(), resolvedTarget: getResolvedTarget() };
+    return projectSnapshot(state.scope, activeScopeKey);
   }
 
   function scheduleReconnect(myEpoch) {
@@ -329,7 +227,7 @@ export function createControlClient({
     };
   }
 
-  function applyStatePayload(body, { markOnline = true } = {}) {
+  function validateStateHeader(body) {
     const srvCenter = String(body?.centerNodeId || '').trim();
     if (!srvCenter || srvCenter !== cleanCenterNodeId) {
       throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter || 'empty'}`);
@@ -345,8 +243,27 @@ export function createControlClient({
     state.controlEpoch = srvEpoch;
     state.saltEpoch = Number(body?.saltEpoch || 0);
     state.instanceBootId = String(body?.instanceBootId || '');
-    state.hostRuntimes = Array.isArray(body?.hostRuntimes) ? body.hostRuntimes : [];
-    state.scope = body?.scope ?? null;
+    if (Array.isArray(body?.hostRuntimes)) state.hostRuntimes = body.hostRuntimes;
+  }
+
+  function applyStatePayload(body, { requestedScopeKey = '', isBare = false, updateActiveScope = true, markOnline = true } = {}) {
+    validateStateHeader(body);
+    directory = extractDirectoryPayload(body, directory, { isBare });
+    if (isBare && directory.directoryHash) {
+      bareDirectoryHash = directory.directoryHash;
+    }
+    if (!isBare && requestedScopeKey) {
+      const nextScope = extractScopePayload(body, requestedScopeKey);
+      scopeCache.set(requestedScopeKey, {
+        scopeKey: requestedScopeKey,
+        scope: nextScope,
+        directoryHash: String(body?.directoryHash || ''),
+        syncedAt: Date.now(),
+      });
+      if (updateActiveScope && requestedScopeKey === activeScopeKey) {
+        state.scope = nextScope;
+      }
+    }
     if (markOnline) {
       state.lastSyncedAt = Date.now();
       state.connectionState = 'online';
@@ -388,21 +305,16 @@ export function createControlClient({
     return healthRes.body;
   }
 
-  const getStatePath = () => (cleanScopeKey ? `/v1/state?scopeKey=${encodeURIComponent(cleanScopeKey)}` : '/v1/state');
+  const buildStatePath = (sk = activeScopeKey) => (sk ? `/v1/state?scopeKey=${encodeURIComponent(sk)}` : '/v1/state');
 
-  async function pullStateWithEpochSync(targetUrl, { markOnline = true, myEpoch, myConnEpoch } = {}) {
-    const statePath = getStatePath();
+  async function sendStateGetWithEpochSync(targetUrl, statePath, { myEpoch, myConnEpoch } = {}) {
     const minEpoch = state.controlEpoch > 0 ? state.controlEpoch : 1;
     if (activeEpoch < minEpoch) activeEpoch = minEpoch;
-
     for (let attempt = 0; attempt < MAX_EPOCH_PROBE_ATTEMPTS; attempt += 1) {
-      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
+      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return null;
       const res = await sendSignedJson(targetUrl, 'GET', statePath);
-      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
-      if (res.status === 200 && res.body?.ok) {
-        applyStatePayload(res.body, { markOnline });
-        return;
-      }
+      if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return null;
+      if (res.status === 200 && res.body?.ok) return res.body;
       if (res.body?.code === 'STALE_CONTROL_EPOCH') {
         activeEpoch += 1;
         continue;
@@ -417,10 +329,130 @@ export function createControlClient({
     );
   }
 
+  async function ensureBareDirectory(targetUrl, responseDirectoryHash, { markOnline = true, myEpoch, myConnEpoch } = {}) {
+    const cleanHash = typeof responseDirectoryHash === 'string' ? responseDirectoryHash.trim() : '';
+    if (!cleanHash || (directory._bareLoaded && bareDirectoryHash === cleanHash)) return;
+    if (bareDirectoryInFlight && bareDirectoryInFlight.targetUrl === targetUrl) {
+      await bareDirectoryInFlight.promise.catch(() => {});
+      if (directory._bareLoaded && bareDirectoryHash === cleanHash) return;
+    }
+    const p = (async () => {
+      const bareBody = await sendStateGetWithEpochSync(targetUrl, '/v1/state', { myEpoch, myConnEpoch });
+      if (!bareBody) return;
+      // Bare directory refresh NEVER clears active state.scope.
+      applyStatePayload(bareBody, { isBare: true, updateActiveScope: false, markOnline });
+    })();
+    const entry = { targetUrl, targetHash: cleanHash, promise: p };
+    bareDirectoryInFlight = entry;
+    try {
+      await p;
+    } finally {
+      if (bareDirectoryInFlight === entry) bareDirectoryInFlight = null;
+    }
+  }
+
+  async function pullStateWithEpochSync(targetUrl, { markOnline = true, myEpoch, myConnEpoch } = {}) {
+    const reqScope = activeScopeKey;
+    const body = await sendStateGetWithEpochSync(targetUrl, buildStatePath(reqScope), { myEpoch, myConnEpoch });
+    if (!body) return;
+    const isBare = !reqScope;
+    applyStatePayload(body, {
+      requestedScopeKey: reqScope,
+      isBare,
+      updateActiveScope: reqScope === activeScopeKey,
+      markOnline,
+    });
+    if (!isBare) {
+      await ensureBareDirectory(targetUrl, body.directoryHash, { markOnline, myEpoch, myConnEpoch });
+    }
+  }
+
+  async function pullState(targetUrl) {
+    const reqScope = activeScopeKey;
+    const res = await sendSignedJson(targetUrl, 'GET', buildStatePath(reqScope));
+    if (res.status !== 200 || !res.body?.ok) {
+      throw failWithCode(res.body?.code || 'STATE_SYNC_FAILED', res.body?.error || `State sync failed (${res.status})`);
+    }
+    const isBare = !reqScope;
+    applyStatePayload(res.body, {
+      requestedScopeKey: reqScope,
+      isBare,
+      updateActiveScope: reqScope === activeScopeKey,
+      markOnline: true,
+    });
+    if (!isBare) {
+      await ensureBareDirectory(targetUrl, res.body.directoryHash, { markOnline: true });
+    }
+  }
+
   function requireControlTarget() {
     const target = getResolvedTarget();
     if (!target.url || target.passive) throw failWithCode('CONTROL_OFFLINE', 'Control target is unavailable');
     return target.url;
+  }
+
+  async function fetchScopeState(requestedScopeKey, { updateActiveState = false, expectedSetGen = null } = {}) {
+    const targetScopeKey = normalizeScopeKeyInput(requestedScopeKey);
+    if (!targetScopeKey) {
+      if (updateActiveState && expectedSetGen === activeScopeGeneration) state.scope = null;
+      return projectSnapshot(null, '');
+    }
+    const targetUrl = requireControlTarget();
+    const mySeq = (scopeRequestSeqMap.get(targetScopeKey) || 0) + 1;
+    scopeRequestSeqMap.set(targetScopeKey, mySeq);
+
+    const body = await sendStateGetWithEpochSync(targetUrl, buildStatePath(targetScopeKey));
+    validateStateHeader(body);
+    directory = extractDirectoryPayload(body, directory, { isBare: false });
+
+    const prevCompletedSeq = scopeCompletedSeqMap.get(targetScopeKey) || 0;
+    if (mySeq < prevCompletedSeq) {
+      return projectSnapshot(scopeCache.get(targetScopeKey)?.scope ?? null, targetScopeKey);
+    }
+    scopeCompletedSeqMap.set(targetScopeKey, mySeq);
+
+    const nextScope = extractScopePayload(body, targetScopeKey);
+    scopeCache.set(targetScopeKey, {
+      scopeKey: targetScopeKey,
+      scope: nextScope,
+      directoryHash: String(body?.directoryHash || ''),
+      syncedAt: Date.now(),
+      seq: mySeq,
+    });
+    await ensureBareDirectory(targetUrl, body?.directoryHash, { markOnline: state.connectionState === 'online' });
+
+    if (updateActiveState && expectedSetGen === activeScopeGeneration && activeScopeKey === targetScopeKey) {
+      state.scope = nextScope;
+      state.lastSyncedAt = Date.now();
+    }
+    return projectSnapshot(nextScope, targetScopeKey);
+  }
+
+  async function setScopeKey(nextScopeKey) {
+    const targetScopeKey = normalizeScopeKeyInput(nextScopeKey);
+    activeScopeGeneration += 1;
+    const mySetGen = activeScopeGeneration;
+    activeScopeKey = targetScopeKey;
+
+    if (!targetScopeKey) {
+      state.scope = null;
+      return getState();
+    }
+    const cached = scopeCache.get(targetScopeKey);
+    state.scope = cached ? cached.scope : null;
+
+    if (running && !stopped && state.connectionState === 'online') {
+      try {
+        await fetchScopeState(targetScopeKey, { updateActiveState: true, expectedSetGen: mySetGen });
+      } catch (err) {
+        if (err?.code === 'INVALID_SCOPE_KEY' && mySetGen === activeScopeGeneration) {
+          state.scope = null;
+          return getState();
+        }
+        throw err;
+      }
+    }
+    return getState();
   }
 
   async function postControlAction(reqPath, bodyObj, errCode, targetUrl = requireControlTarget()) {
@@ -439,10 +471,10 @@ export function createControlClient({
     return await sendHeartbeat(requireControlTarget(), opts);
   }
 
-  async function claimPendingDispatch({ scopeKey, hostId: reqHostId, conversationId, paneId, routeModes } = {}) {
+  async function claimPendingDispatch({ scopeKey: reqScopeKey, hostId: reqHostId, conversationId, paneId, routeModes } = {}) {
     const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId: reqHostId || hostId });
     return await postControlAction('/v1/dispatches/claim', {
-      nodeId: identity?.nodeId || '', scopeKey, hostId: String(reqHostId || adapter?.id || '').trim(),
+      nodeId: identity?.nodeId || '', scopeKey: reqScopeKey, hostId: String(reqHostId || adapter?.id || '').trim(),
       conversationId, ...(paneId ? { paneId } : {}), ...(Array.isArray(routeModes) ? { routeModes } : {}),
     }, 'CLAIM_FAILED');
   }
@@ -456,11 +488,11 @@ export function createControlClient({
     }, 'ACK_FAILED');
   }
 
-  async function runCliDispatchOnce({ scopeKey, conversationId, paneId, env = process.env, execFn = null } = {}) {
+  async function runCliDispatchOnce({ scopeKey: reqScopeKey, conversationId, paneId, env = process.env, execFn = null } = {}) {
     const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId });
     if (!adapter || adapter.capabilities.dispatchTransport !== 'cli-session') return null;
     const claimed = await claimPendingDispatch({
-      scopeKey, hostId: adapter.id, conversationId, paneId, routeModes: ['pool', 'per-role', 'ephemeral'],
+      scopeKey: reqScopeKey, hostId: adapter.id, conversationId, paneId, routeModes: ['pool', 'per-role', 'ephemeral'],
     });
     const dispatch = claimed?.dispatch || claimed?.dispatches?.[0] || null;
     if (!dispatch) return null;
@@ -484,12 +516,15 @@ export function createControlClient({
     return await ack(nextStatus, res?.detail || res?.error || res?.stderr || '');
   }
 
-  async function pullState(targetUrl) {
-    const res = await sendSignedJson(targetUrl, 'GET', getStatePath());
-    if (res.status !== 200 || !res.body?.ok) {
-      throw failWithCode(res.body?.code || 'STATE_SYNC_FAILED', res.body?.error || `State sync failed (${res.status})`);
+  function invalidateCaches(type, evtData = null) {
+    const rawScope = evtData && typeof evtData === 'object' ? String(evtData.scopeKey || '').trim() : '';
+    if ((type === 'scope_updated' || type === 'binding_updated') && rawScope) {
+      scopeCache.delete(normalizeScopeKeyInput(rawScope));
+    } else {
+      scopeCache.clear();
     }
-    applyStatePayload(res.body);
+    cacheGeneration += 1;
+    onStateInvalidated?.({ type, scopeKey: rawScope ? normalizeScopeKeyInput(rawScope) : '', cacheGeneration });
   }
 
   function startHeartbeatLoop(targetUrl, myEpoch, myConnEpoch) {
@@ -500,8 +535,9 @@ export function createControlClient({
         heartbeatTimer = null;
         if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
         try {
-          await sendHeartbeat(targetUrl);
+          const runtime = await sendHeartbeat(targetUrl);
           if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
+          state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, runtime);
           scheduleNext();
         } catch (err) {
           if (!isConnAlive(myEpoch, myConnEpoch) || state.connectionState !== 'online') return;
@@ -532,7 +568,11 @@ export function createControlClient({
     }
     const seqNum = parseNonNegativeSeq(evtData?.seq);
     if (seqNum !== null && seqNum > lastSeq) lastSeq = seqNum;
+    if (evtType === 'host_runtime' || evtType === 'host_runtime_updated') {
+      state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, evtData);
+    }
     if (evtType === 'resync' || evtType === 'host_runtime_updated' || evtType === 'host_runtime' || evtType === 'binding_updated' || evtType === 'scope_updated') {
+      invalidateCaches(evtType, evtData);
       await verifyHealthAndEpoch(targetUrl);
       if (myEpoch !== undefined && !isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
@@ -571,69 +611,14 @@ export function createControlClient({
       throw failWithCode(parsedCode || fallbackCode, parsedMsg || `SSE stream rejected with status ${handle.status}`);
     }
 
-    let buffer = '';
-    let needsResync = false;
-
-    await new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (fn, arg) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        fn(arg);
-      };
-
-      let processing = Promise.resolve();
-      const enqueue = (block) => {
-        processing = processing.then(async () => {
-          if (needsResync || !isConnAlive(myEpoch, myConnEpoch)) return;
-          const parsed = parseSseBlock(block);
-          if (!parsed) return;
-          const parsedIdSeq = parseNonNegativeSeq(parsed.id);
-          if (parsedIdSeq !== null) lastSeq = Math.max(lastSeq, parsedIdSeq);
-          if (parsed.event === 'resync') {
-            const incomingEpoch = Number(parsed.data?.controlEpoch);
-            if (Number.isInteger(incomingEpoch) && incomingEpoch > 0 && incomingEpoch < state.controlEpoch) {
-              throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: resync epoch ${incomingEpoch} < ${state.controlEpoch}`);
-            }
-            const nextLatestSeq = parseNonNegativeSeq(parsed.data?.latestSeq);
-            if (nextLatestSeq !== null) lastSeq = nextLatestSeq;
-            needsResync = true;
-            handle.destroy();
-            return;
-          }
-          await handleEventItem(targetUrl, parsed.event, parsed.data, myEpoch, myConnEpoch);
-        });
-        processing.catch((err) => {
-          handle.destroy();
-          done(reject, err);
-        });
-      };
-
-      const onData = (chunk) => {
-        if (needsResync) return;
-        buffer += chunk.toString('utf8');
-        let sepIdx;
-        while (!needsResync && (sepIdx = buffer.search(/\r?\n\r?\n/)) >= 0) {
-          const block = buffer.slice(0, sepIdx);
-          const sepMatch = buffer.slice(sepIdx).match(/^\r?\n\r?\n/);
-          buffer = buffer.slice(sepIdx + (sepMatch ? sepMatch[0].length : 2));
-          if (block.trim()) enqueue(block);
-        }
-      };
-      const onEnd = () => processing.then(() => done(resolve)).catch((err) => done(reject, err));
-      const onError = (err) => (needsResync ? onEnd() : done(reject, err));
-      const cleanup = () => {
-        handle.stream.off('data', onData);
-        handle.stream.off('end', onEnd);
-        handle.stream.off('close', onEnd);
-        handle.stream.off('error', onError);
-      };
-
-      handle.stream.on('data', onData);
-      handle.stream.on('end', onEnd);
-      handle.stream.on('close', onEnd);
-      handle.stream.on('error', onError);
+    const { needsResync } = await consumeSseStream({
+      handle,
+      getControlEpoch: () => state.controlEpoch,
+      isAlive: () => isConnAlive(myEpoch, myConnEpoch),
+      onSeq: (seqVal, { force = false } = {}) => {
+        lastSeq = force ? seqVal : Math.max(lastSeq, seqVal);
+      },
+      onEvent: (evtType, evtData) => handleEventItem(targetUrl, evtType, evtData, myEpoch, myConnEpoch),
     });
 
     if (activeStreamCtrl === streamAc) activeStreamCtrl = null;
@@ -641,6 +626,7 @@ export function createControlClient({
 
     if (!isConnAlive(myEpoch, myConnEpoch)) return;
     if (needsResync) {
+      invalidateCaches('resync');
       await verifyHealthAndEpoch(targetUrl);
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
@@ -671,6 +657,7 @@ export function createControlClient({
       throw failWithCode(code, res.body?.error || `Poll failed (${res.status})`);
     }
     if (res.body.resync) {
+      invalidateCaches('resync');
       await verifyHealthAndEpoch(targetUrl);
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullState(targetUrl);
@@ -728,10 +715,13 @@ export function createControlClient({
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       await pullStateWithEpochSync(target.url, { markOnline: false, myEpoch, myConnEpoch });
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
-      await sendHeartbeat(target.url);
+      const runtime = await sendHeartbeat(target.url);
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
-      await pullState(target.url);
-      if (!isConnAlive(myEpoch, myConnEpoch)) return;
+      state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, runtime);
+      state.lastSyncedAt = Date.now();
+      state.connectionState = 'online';
+      state.readonlySnapshot = false;
+      state.offlineReason = '';
       connecting = false;
       reconnectAttempt = 0;
       startHeartbeatLoop(target.url, myEpoch, myConnEpoch);
@@ -782,5 +772,8 @@ export function createControlClient({
     claimPendingDispatch,
     ackPendingDispatch,
     runCliDispatchOnce,
+    fetchScopeState,
+    setScopeKey,
+    getCacheGeneration: () => cacheGeneration,
   };
 }
