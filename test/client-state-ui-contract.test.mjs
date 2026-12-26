@@ -1,0 +1,838 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import esbuild from 'esbuild';
+import { buildClientUiState } from '../src/server/client-state.mjs';
+import { registerControlActions } from '../src/server/actions/control.mjs';
+import { createControlServer } from '../src/control/server.mjs';
+import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
+import { createPairingVoucher, encodePairingCode } from '../src/shared/cluster/pairing.mjs';
+import { DispatchDb } from '../src/shared/db.mjs';
+import { getHostAdapter } from '../src/shared/hosts/index.mjs';
+import { createRadixInlineStubPlugin, PROJECT_ROOT } from './helpers/host-target-ui-harness.mjs';
+
+function makeTmpDir(t, prefix = 'gtd-client-ui-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function bundleFullAppAndBoundary(t) {
+  const dir = makeTmpDir(t, 'gtd-app-bundle-');
+  const reactShimPath = path.join(dir, 'react-shim.mjs');
+  const entryPath = path.join(dir, 'entry.ts');
+  const outPath = path.join(dir, 'bundle.mjs');
+
+  fs.writeFileSync(
+    reactShimPath,
+    `
+export const Fragment = Symbol.for('react.fragment');
+const ELEMENT_TYPE = Symbol.for('react.transitional.element');
+let currentCtx = null;
+let rootState = null;
+
+function areDepsEqual(prev, next) {
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) if (!Object.is(prev[i], next[i])) return false;
+  return true;
+}
+
+export class Component {
+  constructor(props) {
+    this.props = props || {};
+    this.state = null;
+  }
+  setState(partial) {
+    const next = typeof partial === 'function' ? partial(this.state, this.props) : partial;
+    this.state = { ...(this.state || {}), ...(next || {}) };
+    if (rootState) rootState.dirty = true;
+  }
+  render() {
+    return null;
+  }
+}
+Component.prototype.isReactComponent = {};
+
+export function createElement(type, props, ...children) {
+  const finalProps = { ...(props || {}) };
+  if (children.length === 1) finalProps.children = children[0];
+  else if (children.length > 1) finalProps.children = children;
+  return { $$typeof: ELEMENT_TYPE, type, props: finalProps, key: finalProps.key ?? null };
+}
+export function isValidElement(node) {
+  return Boolean(node && typeof node === 'object' && node.$$typeof === ELEMENT_TYPE);
+}
+export function cloneElement(el, extraProps = {}, ...children) {
+  if (!isValidElement(el)) return el;
+  const merged = { ...el.props, ...extraProps };
+  if (children.length === 1) merged.children = children[0];
+  else if (children.length > 1) merged.children = children;
+  return { ...el, props: merged };
+}
+export function forwardRef(renderFn) {
+  const comp = (props) => renderFn(props, props?.ref ?? null);
+  comp.__isForwardRef = true;
+  return comp;
+}
+export const memo = (Comp) => Comp;
+export const StrictMode = ({ children }) => children;
+export const Children = {
+  toArray(children) {
+    if (children === null || children === undefined || typeof children === 'boolean') return [];
+    return Array.isArray(children) ? children.flat(Infinity) : [children];
+  },
+};
+export function createContext(defaultValue) {
+  const ctx = { _currentValue: defaultValue };
+  ctx.Provider = ({ value, children }) => ({
+    $$typeof: ELEMENT_TYPE,
+    type: '__CONTEXT_PROVIDER__',
+    props: { ctx, value, children },
+    key: null,
+  });
+  return ctx;
+}
+export const useContext = (ctx) => ctx?._currentValue;
+export function useState(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) c.hooks[idx] = typeof initial === 'function' ? initial() : initial;
+  const setState = (updater) => {
+    const prev = c.hooks[idx];
+    const next = typeof updater === 'function' ? updater(prev) : updater;
+    if (!Object.is(prev, next)) {
+      c.hooks[idx] = next;
+      if (rootState) rootState.dirty = true;
+    }
+  };
+  return [c.hooks[idx], setState];
+}
+export function useRef(initial) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  if (idx >= c.hooks.length) c.hooks[idx] = { current: initial };
+  return c.hooks[idx];
+}
+export function useMemo(factory, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (prev && areDepsEqual(prev.deps, deps)) return prev.value;
+  const value = factory();
+  c.hooks[idx] = { deps, value };
+  return value;
+}
+export const useCallback = (fn, deps) => useMemo(() => fn, deps);
+export function useEffect(effect, deps) {
+  const c = currentCtx;
+  const idx = c.hookIdx++;
+  const prev = c.hooks[idx];
+  if (!prev || !deps || !areDepsEqual(prev.deps, deps)) {
+    const rec = { deps, cleanup: prev?.cleanup || null, effect };
+    c.hooks[idx] = rec;
+    if (rootState) rootState.pendingEffects.push(rec);
+  }
+}
+export function useId() {
+  const ref = useRef(null);
+  if (!ref.current) ref.current = 'id-' + Math.random().toString(36).slice(2, 8);
+  return ref.current;
+}
+
+export function __mount(Comp, initialProps = {}) {
+  const instances = new Map();
+  let currentProps = initialProps;
+  const state = { dirty: false, pendingEffects: [] };
+
+  function renderNode(node, pathKey, parentDom = null) {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((child, i) => renderNode(child, pathKey + '.' + i, parentDom));
+    if (!isValidElement(node)) return null;
+    if (node.type === Fragment) return renderNode(node.props?.children, pathKey + '.frag', parentDom);
+    if (node.type === '__CONTEXT_PROVIDER__') {
+      const { ctx, value, children } = node.props;
+      const prevVal = ctx._currentValue;
+      ctx._currentValue = value;
+      try { return renderNode(children, pathKey + '.ctx', parentDom); }
+      finally { ctx._currentValue = prevVal; }
+    }
+    if (typeof node.type === 'function') {
+      const key = node.key !== null ? pathKey + ':' + String(node.key) : pathKey;
+      const isClass = Boolean(node.type.prototype && node.type.prototype.isReactComponent);
+      if (isClass) {
+        let inst = instances.get(key);
+        if (!inst || inst.type !== node.type) {
+          inst = { type: node.type, hooks: [], classInst: new node.type(node.props || {}) };
+          instances.set(key, inst);
+        } else {
+          inst.classInst.props = node.props || {};
+        }
+        try {
+          const rendered = inst.classInst.render();
+          return renderNode(rendered, key + '.c', parentDom);
+        } catch (err) {
+          if (typeof node.type.getDerivedStateFromError === 'function') {
+            const derived = node.type.getDerivedStateFromError(err);
+            inst.classInst.state = { ...(inst.classInst.state || {}), ...(derived || {}) };
+            if (typeof inst.classInst.componentDidCatch === 'function') {
+              inst.classInst.componentDidCatch(err, { componentStack: pathKey });
+            }
+            return renderNode(inst.classInst.render(), key + '.c-fallback', parentDom);
+          }
+          throw err;
+        }
+      }
+      let inst = instances.get(key);
+      if (!inst || inst.type !== node.type) {
+        inst = { type: node.type, hooks: [] };
+        instances.set(key, inst);
+      }
+      inst.hookIdx = 0;
+      const prevCtx = currentCtx;
+      currentCtx = inst;
+      let rendered;
+      try { rendered = node.type(node.props || {}); }
+      finally { currentCtx = prevCtx; }
+      return renderNode(rendered, key + '.f', parentDom);
+    }
+    if (typeof node.type === 'string') {
+      const el = { tag: node.type, props: { ...(node.props || {}) }, parent: parentDom, children: [] };
+      const childTree = renderNode(node.props?.children, pathKey + '.' + node.type, el);
+      const flat = Array.isArray(childTree) ? childTree.flat(Infinity) : [childTree];
+      el.children = flat.filter((x) => x !== null && x !== undefined);
+      return el;
+    }
+    return null;
+  }
+
+  let tree = null;
+  function flush() {
+    rootState = state;
+    for (let pass = 0; pass < 12; pass++) {
+      state.dirty = false;
+      state.pendingEffects = [];
+      tree = renderNode(createElement(Comp, currentProps), 'root');
+      const effects = state.pendingEffects.splice(0);
+      for (const rec of effects) {
+        if (typeof rec.cleanup === 'function') {
+          try { rec.cleanup(); } catch (err) { state.lastCleanupError = err; }
+        }
+        const cleanup = rec.effect();
+        rec.cleanup = typeof cleanup === 'function' ? cleanup : null;
+      }
+      if (!state.dirty) break;
+    }
+  }
+
+  function findAll(pred, node = tree, out = []) {
+    if (!node) return out;
+    if (Array.isArray(node)) { for (const n of node) findAll(pred, n, out); return out; }
+    if (typeof node === 'object') {
+      if (pred(node)) out.push(node);
+      findAll(pred, node.children, out);
+    }
+    return out;
+  }
+
+  function textOf(node = tree) {
+    if (node === null || node === undefined) return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((n) => textOf(n)).join(' ');
+    if (typeof node === 'object') return textOf(node.children);
+    return '';
+  }
+
+  flush();
+  return {
+    get tree() { return tree; },
+    findAll,
+    textOf,
+    update(nextProps) { currentProps = nextProps; flush(); },
+    settle() { flush(); },
+    clickElement(el) {
+      el?.props?.onClick?.({ preventDefault() {}, stopPropagation() {} });
+      flush();
+    },
+    unmount() {
+      for (const inst of instances.values()) {
+        for (const h of inst.hooks) {
+          if (h && typeof h.cleanup === 'function') {
+            try { h.cleanup(); } catch (err) { state.lastCleanupError = err; }
+          }
+        }
+      }
+      instances.clear();
+    },
+  };
+}
+export default {
+  Fragment, Component, createElement, isValidElement, cloneElement, forwardRef, memo,
+  StrictMode, Children, createContext, useContext, useState, useRef, useMemo, useCallback,
+  useEffect, useId,
+};
+`,
+    'utf8'
+  );
+
+  const jsxRuntimeSrc = `
+import { Fragment, createElement } from 'react';
+export { Fragment };
+export function jsx(type, props, key) {
+  return createElement(type, key !== undefined ? { ...props, key } : props);
+}
+export const jsxs = jsx;
+export const jsxDEV = jsx;
+`;
+
+  const extAppsSrc = `
+export const __mockAppControl = {
+  toolHandler: async () => ({ content: [{ type: 'text', text: '{}' }] }),
+  sendMessageHandler: async () => ({ isError: false }),
+  hostContext: undefined,
+  hostCapabilities: { message: {} },
+  latestApp: null,
+};
+export class App {
+  constructor() {
+    this.ontoolresult = null;
+    this.onhostcontextchanged = null;
+    this.onerror = null;
+    __mockAppControl.latestApp = this;
+  }
+  async connect() {}
+  getHostContext() { return __mockAppControl.hostContext; }
+  getHostCapabilities() { return __mockAppControl.hostCapabilities; }
+  async callServerTool(req) { return __mockAppControl.toolHandler(req); }
+  async sendMessage(msg) { return __mockAppControl.sendMessageHandler(msg); }
+  async openLink() { return { isError: false }; }
+}
+export function applyDocumentTheme() {}
+export function applyHostFonts() {}
+export function applyHostStyleVariables() {}
+`;
+
+  fs.writeFileSync(
+    entryPath,
+    `
+export { __mount, createElement } from 'react';
+export { __mockAppControl } from '@modelcontextprotocol/ext-apps';
+export { TooltipProvider } from '@/components/ui/tooltip';
+export { ToastProvider } from '@/components/ui/toaster';
+export { App } from '@/App';
+export { AppErrorBoundary, sanitizeErrorBoundaryMessage } from '@/components/AppErrorBoundary';
+export { RepoSwitcher } from '@/components/RepoSwitcher';
+export { useRepoOperations } from '@/hooks/useRepoOperations';
+`,
+    'utf8'
+  );
+
+  const shimPlugin = {
+    name: 'react-and-ext-apps-shim',
+    setup(build) {
+      build.onResolve({ filter: /^react$/ }, () => ({
+        path: 'react-shim',
+        namespace: 'test-react-shim',
+      }));
+      build.onResolve({ filter: /^react\/jsx-runtime$|^react\/jsx-dev-runtime$/ }, () => ({
+        path: 'jsx-runtime-shim',
+        namespace: 'test-jsx-runtime',
+      }));
+      build.onResolve({ filter: /^@modelcontextprotocol\/ext-apps$/ }, () => ({
+        path: 'ext-apps-shim',
+        namespace: 'test-ext-apps',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-react-shim' }, () => ({
+        contents: fs.readFileSync(reactShimPath, 'utf8'),
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-jsx-runtime' }, () => ({
+        contents: jsxRuntimeSrc,
+        loader: 'js',
+      }));
+      build.onLoad({ filter: /.*/, namespace: 'test-ext-apps' }, () => ({
+        contents: extAppsSrc,
+        loader: 'js',
+      }));
+    },
+  };
+
+  await esbuild.build({
+    entryPoints: [entryPath],
+    outfile: outPath,
+    bundle: true,
+    format: 'esm',
+    platform: 'node',
+    target: ['node22'],
+    jsx: 'automatic',
+    tsconfig: path.join(PROJECT_ROOT, 'tsconfig.json'),
+    alias: { '@': path.join(PROJECT_ROOT, 'src', 'ui') },
+    plugins: [shimPlugin, createRadixInlineStubPlugin()],
+    define: { __GTD_VERSION__: '"1.0.0"' },
+  });
+
+  return import(pathToFileURL(outPath).href);
+}
+
+test('buildClientUiState fulfills complete AppState contract without faking local pid or auth', () => {
+  const codexAdapter = getHostAdapter('codex');
+  const coldOffline = buildClientUiState({ hostAdapter: codexAdapter });
+
+  assert.equal(coldOffline.controlMode, 'thin-client');
+  assert.equal(coldOffline.connectionState, 'control_offline');
+  assert.equal(coldOffline.readonlySnapshot, true);
+  assert.equal(coldOffline.offlineReason, 'CONTROL_UNREACHABLE');
+  assert.deepEqual(coldOffline.sidecar, {
+    running: false,
+    status: 'control_offline',
+    lastTickAt: 0,
+    lastError: 'CONTROL_UNREACHABLE',
+    updatedAt: 0,
+    stale: true,
+  });
+  assert.equal('pid' in coldOffline.sidecar, false, 'Thin Client sidecar must not fake local pid');
+  assert.deepEqual(coldOffline.auth, { ok: false, login: '', error: '' });
+  assert.deepEqual(coldOffline.syncStates, {});
+  assert.deepEqual(coldOffline.channelCursors, []);
+  assert.deepEqual(coldOffline.channelRuntimeStatus, {});
+  assert.deepEqual(coldOffline.channelInboxItems, []);
+  assert.ok(Array.isArray(coldOffline.channelInboxSummary?.items));
+  assert.ok(Array.isArray(coldOffline.channelProviders) && coldOffline.channelProviders.length > 0);
+  assert.deepEqual(coldOffline.channelAccountAvatars, {});
+  assert.deepEqual(coldOffline.taskChannelThreads, []);
+  assert.deepEqual(coldOffline.pendingQuickReplyThreads, []);
+  assert.deepEqual(coldOffline.identityMismatches, {});
+  assert.equal(typeof coldOffline.dependencySummary, 'object');
+  assert.deepEqual(coldOffline.localConversations, []);
+  assert.equal(coldOffline.hostInfo?.id, 'codex');
+
+  const syncedAt = 1798264000000;
+  const online = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: 'node:1111222233334444',
+      controlEpoch: 3,
+      lastSyncedAt: syncedAt,
+      offlineReason: '',
+    },
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-codex-online',
+  });
+  assert.equal(online.sidecar.running, true);
+  assert.equal(online.sidecar.status, 'ok');
+  assert.equal(online.sidecar.lastTickAt, syncedAt);
+  assert.equal(online.sidecar.lastError, '');
+  assert.equal(online.sidecar.stale, false);
+  assert.equal('pid' in online.sidecar, false);
+  assert.deepEqual(online.auth, { ok: false, login: '', error: '' });
+});
+
+test('real buildClientUiState output (online, control_offline, and ui_control_pair_accept confirmMissingRepos) renders <App /> and <RepoSwitcher /> with zero exceptions', async (t) => {
+  const ui = await bundleFullAppAndBoundary(t);
+  const codexAdapter = getHostAdapter('codex');
+
+  // Spin up a real Control Center server & invoke real ui_control_pair_accept(confirmMissingRepos: true)
+  const centerDir = makeTmpDir(t, 'gtd-pair-center-');
+  const clientDir = makeTmpDir(t, 'gtd-pair-client-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+  });
+
+  const centerIdentity = loadOrCreateNodeIdentity(centerDir);
+  const db = new DispatchDb(path.join(centerDir, 'dispatch.db'));
+  t.after(() => {
+    try {
+      db.close();
+    } catch (err) {
+      assert.match(String(err?.message || err), /closed|not open/i);
+    }
+  });
+  db.initOrGetClusterState({
+    clusterId: 'cluster:issue260',
+    centerNodeId: centerIdentity.nodeId,
+    nowMs: Date.now(),
+  });
+  const centerConfigPath = path.join(centerDir, 'config.json');
+  fs.writeFileSync(centerConfigPath, JSON.stringify({ version: 3, repos: [], subscriptions: [] }), 'utf8');
+
+  const srv = await createControlServer({
+    db,
+    identity: centerIdentity,
+    clusterId: 'cluster:issue260',
+    host: '127.0.0.1',
+    port: 0,
+    configPath: centerConfigPath,
+  });
+  t.after(() => srv.close());
+
+  const voucher = createPairingVoucher(db.conn, {
+    clusterId: 'cluster:issue260',
+    centerNodeId: centerIdentity.nodeId,
+    pubKeyFp: centerIdentity.pubKeyFp,
+  });
+
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = clientDir;
+  fs.writeFileSync(
+    path.join(clientDir, 'config.json'),
+    JSON.stringify({
+      version: 3,
+      dispatchEnabled: false,
+      repos: [
+        {
+          repo: 'acme/codex-client',
+          scopeKey: 'github.com|default|acme/codex-client',
+          enabled: true,
+        },
+      ],
+      subscriptions: [],
+    }),
+    'utf8'
+  );
+
+  const actions = new Map();
+  registerControlActions((name, _schema, handler) => actions.set(name, handler), {
+    hostAdapter: codexAdapter,
+    startManagedSidecar: async () => {},
+    stateRuntime: {
+      buildStateForCall: async (_db, savedCfg, _extra, overrides) =>
+        buildClientUiState({
+          clientState: overrides?.clientState,
+          cfg: savedCfg,
+          hostAdapter: codexAdapter,
+          currentConversationId: 'conv-codex-pair',
+        }),
+    },
+    detachThinClient: async () => {},
+  });
+  const pairAcceptHandler = actions.get('ui_control_pair_accept');
+  const pairCode = encodePairingCode({
+    url: srv.url,
+    voucherId: voucher.voucherId,
+    pairingToken: voucher.pairingToken,
+    pubKeyFp: centerIdentity.pubKeyFp,
+    displayName: 'Antigravity Control',
+  });
+
+  const step1Raw = await pairAcceptHandler({ pairingCode: pairCode }, {});
+  const step1 = JSON.parse(step1Raw.content[0].text);
+  assert.equal(step1.code, 'MISSING_REPOS_ON_CENTER');
+
+  const step2Raw = await pairAcceptHandler(
+    {
+      url: step1.url,
+      pubKeyFp: step1.pubKeyFp,
+      confirmMissingRepos: true,
+      controlEpoch: step1.controlEpoch,
+    },
+    {}
+  );
+  const step2 = JSON.parse(step2Raw.content[0].text);
+  assert.equal(step2.ok, true);
+  assert.equal(step2.state.controlMode, 'thin-client');
+  assert.equal(step2.state.connectionState, 'online');
+  assert.equal(step2.state.sidecar.running, true);
+  assert.equal('pid' in step2.state.sidecar, false);
+  assert.deepEqual(step2.state.auth, { ok: false, login: '', error: '' });
+
+  // Prepare real buildClientUiState outputs for online & control_offline with zero manual sidecar/auth patching
+  const repoCfg = {
+    version: 3,
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    repos: [
+      {
+        repo: 'acme/codex-client',
+        scopeKey: 'github.com|default|acme/codex-client',
+        enabled: true,
+      },
+    ],
+    subscriptions: [
+      {
+        id: 'sub:acme__codex-client:worker',
+        repo: 'acme/codex-client',
+        scopeKey: 'github.com|default|acme/codex-client',
+        name: 'Worker',
+        unit: 'Worker',
+        role: 'worker',
+        enabled: true,
+        routeMode: 'ephemeral',
+        conversationId: '',
+        model: 'inherit',
+        fallbackModels: ['flash'],
+        maxConcurrent: 1,
+        rules: { itemKinds: ['issue'], allLabels: ['stage:work'], anyLabels: [], excludeLabels: [] },
+      },
+    ],
+  };
+
+  const realOnlineState = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      readonlySnapshot: false,
+      centerNodeId: centerIdentity.nodeId,
+      controlEpoch: 2,
+      lastSyncedAt: Date.now() - 5000,
+    },
+    cfg: repoCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-codex-online',
+    workspaceContext: {
+      repo: 'acme/codex-client',
+      scopeKey: 'github.com|default|acme/codex-client',
+      localPath: '/tmp/codex-client',
+    },
+  });
+
+  const realOfflineState = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      readonlySnapshot: true,
+      centerNodeId: centerIdentity.nodeId,
+      controlEpoch: 2,
+      lastSyncedAt: Date.now() - 30_000,
+      offlineReason: 'CONTROL_UNREACHABLE',
+    },
+    cfg: repoCfg,
+    hostAdapter: codexAdapter,
+    currentConversationId: 'conv-codex-online',
+    workspaceContext: {
+      repo: 'acme/codex-client',
+      scopeKey: 'github.com|default|acme/codex-client',
+      localPath: '/tmp/codex-client',
+    },
+  });
+
+  // 1. Mount <App /> wrapped in <AppErrorBoundary> receiving REAL step2.state from ui_control_pair_accept
+  const boundaryErrors = [];
+  let activeStatePayload = step2.state;
+  ui.__mockAppControl.hostContext = { conversationId: 'conv-codex-pair', theme: 'light' };
+  ui.__mockAppControl.toolHandler = async (req) => {
+    if (req.name === 'ui_get_state') {
+      return { content: [{ type: 'text', text: JSON.stringify(activeStatePayload) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+
+  const appMount = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.AppErrorBoundary,
+        { onError: (err) => boundaryErrors.push(err) },
+        ui.createElement(
+          ui.TooltipProvider,
+          { delayDuration: 300 },
+          ui.createElement(ui.ToastProvider, null, ui.createElement(ui.App, null))
+        )
+      ),
+    {}
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  appMount.settle();
+
+  const pairText = appMount.textOf();
+  assert.equal(boundaryErrors.length, 0, 'ui_control_pair_accept transient state must not throw in <App />');
+  assert.equal(/界面渲染异常/.test(pairText), false);
+  assert.match(pairText, /GitHub Task Dispatch/);
+  assert.equal(/GitHub CLI 登录状态待检查/.test(pairText), false);
+  assert.equal(/Sidecar 未运行/.test(pairText), false);
+
+  // 2. Push REAL online Thin Client state into <App /> via ontoolresult
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(realOnlineState) }],
+  });
+  appMount.settle();
+  const onlineText = appMount.textOf();
+  assert.equal(boundaryErrors.length, 0);
+  assert.equal(/界面渲染异常/.test(onlineText), false);
+  assert.match(onlineText, /acme\/codex-client/);
+  assert.equal(/GitHub CLI 登录状态待检查/.test(onlineText), false);
+  assert.equal(/Sidecar 未运行/.test(onlineText), false);
+
+  // 3. Push REAL control_offline Thin Client state into <App /> via ontoolresult
+  ui.__mockAppControl.latestApp.ontoolresult({
+    content: [{ type: 'text', text: JSON.stringify(realOfflineState) }],
+  });
+  appMount.settle();
+  const offlineText = appMount.textOf();
+  assert.equal(boundaryErrors.length, 0);
+  assert.equal(/界面渲染异常/.test(offlineText), false);
+  assert.match(offlineText, /Control 离线，自动重连中/);
+  assert.match(offlineText, /只读快照/);
+  assert.match(offlineText, /CONTROL_UNREACHABLE/);
+  appMount.unmount();
+
+  // 4. Mount <RepoSwitcher /> directly with REAL online & offline buildClientUiState() payloads
+  const rsOnline = ui.__mount(
+    (p) => ui.createElement(ui.RepoSwitcher, p),
+    {
+      state: realOnlineState,
+      activeRepo: 'acme/codex-client',
+      activeSubs: repoCfg.subscriptions,
+      busy: false,
+      onSyncNow: () => {},
+    }
+  );
+  const rsOnlineText = rsOnline.textOf();
+  assert.match(rsOnlineText, /Control 中心/);
+  assert.match(rsOnlineText, /已连接/);
+  assert.match(rsOnlineText, /由 Control 托管/);
+  assert.equal(/Sidecar/.test(rsOnlineText), false);
+  assert.equal(/未登录/.test(rsOnlineText), false);
+
+  rsOnline.update({
+    state: realOfflineState,
+    activeRepo: 'acme/codex-client',
+    activeSubs: repoCfg.subscriptions,
+    busy: false,
+    readonly: true,
+    onSyncNow: () => {},
+  });
+  const rsOfflineText = rsOnline.textOf();
+  assert.match(rsOfflineText, /Control 中心/);
+  assert.match(rsOfflineText, /离线 \| CONTROL_UNREACHABLE/);
+  assert.match(rsOfflineText, /由 Control 托管/);
+
+  // 5. Boundary test: legacy partial Thin Client state missing sidecar/auth/toolchain/hostInfo must not crash RepoSwitcher or useRepoOperations
+  const partialLegacyState = {
+    version: '1.0.0',
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    config: repoCfg,
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+    syncStates: {},
+    currentConversationId: 'conv-legacy',
+    workspaceContext: null,
+  };
+  rsOnline.update({
+    state: partialLegacyState,
+    activeRepo: 'acme/codex-client',
+    activeSubs: repoCfg.subscriptions,
+    busy: false,
+    onSyncNow: () => {},
+  });
+  assert.match(rsOnline.textOf(), /Control 中心/);
+  rsOnline.unmount();
+
+  let hookVal = null;
+  const hookMount = ui.__mount(
+    (p) => {
+      hookVal = ui.useRepoOperations(p);
+      return null;
+    },
+    {
+      state: realOnlineState,
+      activeScopeKey: 'github.com|default|acme/codex-client',
+      activeRepo: 'acme/codex-client',
+      activeRepoRef: { current: 'acme/codex-client' },
+      stateEpochRef: { current: 0 },
+      dispatchTogglingRef: { current: false },
+      thisWindowConvId: 'conv-codex-online',
+      setActiveRepo: () => {},
+      setErrorMsg: () => {},
+      onResetTransientOnRepoSwitch: () => {},
+      beginBusy: () => 1,
+      endBusy: () => {},
+      callUiTool: async () => ({ ok: true }),
+      applyNextState: () => {},
+      refreshState: async () => ({}),
+      toast: () => {},
+    }
+  );
+  assert.equal(hookVal.canStartSidecar, false, 'Codex Thin Client must never try to start local sidecar');
+  assert.equal(hookVal.healthIssue, '', 'Online Thin Client with unpopulated local auth must not show false-positive auth alert');
+  hookMount.update({
+    state: partialLegacyState,
+    activeScopeKey: 'github.com|default|acme/codex-client',
+    activeRepo: 'acme/codex-client',
+    activeRepoRef: { current: 'acme/codex-client' },
+    stateEpochRef: { current: 0 },
+    dispatchTogglingRef: { current: false },
+    thisWindowConvId: 'conv-legacy',
+    setActiveRepo: () => {},
+    setErrorMsg: () => {},
+    onResetTransientOnRepoSwitch: () => {},
+    beginBusy: () => 1,
+    endBusy: () => {},
+    callUiTool: async () => ({ ok: true }),
+    applyNextState: () => {},
+    refreshState: async () => ({}),
+    toast: () => {},
+  });
+  assert.equal(hookVal.canStartSidecar, false);
+  assert.equal(hookVal.healthIssue, '');
+  hookMount.unmount();
+});
+
+test('AppErrorBoundary catches render errors, redacts secrets/stacks, and recovers on reload click', async (t) => {
+  const ui = await bundleFullAppAndBoundary(t);
+
+  // Unit assertions on sanitizeErrorBoundaryMessage
+  assert.match(ui.sanitizeErrorBoundaryMessage(null), /界面遇到未预期的渲染异常/);
+  const redacted = ui.sanitizeErrorBoundaryMessage(
+    new Error('Crash token=xoxb-fake-secret Bearer abc.def.ghi gtd-pair://v1/secretPayload\n    at Bomb (App.tsx:99)')
+  );
+  assert.equal(redacted.includes('xoxb-fake-secret'), false);
+  assert.equal(redacted.includes('abc.def.ghi'), false);
+  assert.equal(redacted.includes('secretPayload'), false);
+  assert.equal(redacted.includes('at Bomb'), false);
+  assert.match(redacted, /\[REDACTED\]/);
+
+  const longMsg = ui.sanitizeErrorBoundaryMessage(new Error('x'.repeat(300)));
+  assert.ok(longMsg.length <= 220);
+
+  // Component boundary catch + reload recovery
+  let shouldThrow = true;
+  let reloadCount = 0;
+  const caught = [];
+
+  function FragileChild() {
+    if (shouldThrow) {
+      throw new Error('Render crashed with token=xoxb-demo-12345\n    at FragileChild (Demo.tsx:12)');
+    }
+    return ui.createElement('div', null, 'Recovered Workspace Ready');
+  }
+
+  const m = ui.__mount(
+    () =>
+      ui.createElement(
+        ui.AppErrorBoundary,
+        {
+          onError: (err) => caught.push(err),
+          onReload: () => {
+            reloadCount += 1;
+          },
+        },
+        ui.createElement(FragileChild, null)
+      ),
+    {}
+  );
+
+  const fallbackText = m.textOf();
+  assert.equal(caught.length, 1);
+  assert.match(fallbackText, /界面渲染异常/);
+  assert.match(fallbackText, /重新加载/);
+  assert.match(fallbackText, /\[REDACTED\]/);
+  assert.equal(fallbackText.includes('xoxb-demo-12345'), false);
+  assert.equal(fallbackText.includes('at FragileChild'), false);
+
+  shouldThrow = false;
+  const reloadBtn = m.findAll((n) => n.tag === 'button' && /重新加载/.test(m.textOf(n)))[0];
+  assert.ok(reloadBtn, 'AppErrorBoundary must render 重新加载 button');
+  m.clickElement(reloadBtn);
+
+  assert.equal(reloadCount, 1);
+  assert.match(m.textOf(), /Recovered Workspace Ready/);
+  assert.equal(/界面渲染异常/.test(m.textOf()), false);
+  m.unmount();
+});

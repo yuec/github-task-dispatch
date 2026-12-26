@@ -847,6 +847,7 @@ export interface AppState {
   channelCursors?: ChannelCursorInfo[];
   channelRuntimeStatus?: Record<string, ChannelRuntimeStatus>;
   channelInboxSummary?: ChannelInboxSummary;
+  channelInboxItems?: ChannelInboxItem[];
   channelPreview?: {
     repo: string;
     subscriptionId: string;
@@ -888,6 +889,8 @@ export interface AppState {
   pendingPaneCount?: number;
   agentStates?: Record<string, AgentRoleState[]>;
   syncSummary?: Record<string, RepoSyncSummary>;
+  dependencySummary?: Record<string, unknown>;
+  localConversations?: unknown[];
   initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
   controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean;
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;

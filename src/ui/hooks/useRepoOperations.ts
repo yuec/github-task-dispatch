@@ -295,14 +295,17 @@ export function useRepoOperations({
     [beginBusy, endBusy, callUiTool, activeScopeKey, applyNextState, toast]
   );
 
+  const capabilities = state?.hostInfo?.capabilities;
+  const sidecar = state?.sidecar;
   const canStartSidecar =
-    state?.hostInfo?.capabilities?.sidecarControl === 'panel-managed' &&
-    state.hostInfo.capabilities.sidecarHost === 'managed-child' &&
-    !state.sidecar.running &&
-    state.sidecar.status !== 'unresponsive';
-  const sidecarStarting = canStartSidecar && state.sidecar.status === 'starting';
-  const sidecarPaused = canStartSidecar && state.sidecar.status === 'paused';
-  const sidecarOptional = canStartSidecar && !state.config.dispatchEnabled;
+    state?.controlMode !== 'thin-client' &&
+    capabilities?.sidecarControl === 'panel-managed' &&
+    capabilities?.sidecarHost === 'managed-child' &&
+    !sidecar?.running &&
+    sidecar?.status !== 'unresponsive';
+  const sidecarStarting = canStartSidecar && sidecar?.status === 'starting';
+  const sidecarPaused = canStartSidecar && sidecar?.status === 'paused';
+  const sidecarOptional = canStartSidecar && !state?.config?.dispatchEnabled;
 
   const handleCheckHealth = React.useCallback(async () => {
     setCheckingHealth(true);
@@ -435,8 +438,8 @@ export function useRepoOperations({
         healthIssue = activeRepoEffective.authFailed
           ? activeRepoEffective.error
           : scopedRoleAuthError;
-      } else if (state.auth && !state.auth.ok) {
-        healthIssue = state.auth.error || 'GitHub CLI 登录状态待检查';
+      } else if (state.auth && !state.auth.ok && String(state.auth.error || '').trim()) {
+        healthIssue = state.auth.error;
       } else {
         healthIssue = scopedRoleAuthError;
       }
@@ -455,9 +458,9 @@ export function useRepoOperations({
         ? activeRepoEffective.error
         : scopedRoleAuthError;
     } else {
-      healthIssue = state.auth.ok
+      healthIssue = state.auth?.ok
         ? scopedRoleAuthError
-        : state.auth.error || 'GitHub CLI 登录状态待检查';
+        : state.auth?.error || 'GitHub CLI 登录状态待检查';
     }
   }
 
