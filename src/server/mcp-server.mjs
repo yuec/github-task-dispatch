@@ -66,7 +66,8 @@ const CONTROL_ONLINE_ALLOWED_ACTIONS = new Set([
   'ui_complete_pending_dispatch',
 ]);
 
-const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient', 'controlServer']);
+// ui_save_config only accepts controlClient; controlServer transitions use ui_control_server_toggle.
+const THIN_CLIENT_CONFIG_ALLOWED_KEYS = new Set(['controlClient']);
 
 function buildControlOfflineResponse(action = '') {
   return jsonToolResponse(
@@ -573,18 +574,26 @@ server.registerTool(
       }
       if (action === 'ui_save_config') {
         const rawSaveParams = args?.params && typeof args.params === 'object' ? args.params : {};
-        const disallowedKeys = Object.entries(rawSaveParams)
-          .filter(([k, v]) => v !== undefined && !THIN_CLIENT_CONFIG_ALLOWED_KEYS.has(k))
+        const submittedKeys = Object.entries(rawSaveParams)
+          .filter(([, v]) => v !== undefined)
           .map(([k]) => k);
+        const disallowedKeys = submittedKeys.filter((k) => !THIN_CLIENT_CONFIG_ALLOWED_KEYS.has(k));
         if (disallowedKeys.length > 0) {
           return buildControlWritePendingResponse(
             action,
-            `Thin Client config updates are restricted to controlClient/controlServer in Wave 1 (blocked keys: ${disallowedKeys.join(', ')}).`
+            `Thin Client ui_save_config updates are restricted to controlClient in Wave 1 (use ui_control_server_toggle for controlServer; blocked keys: ${disallowedKeys.join(', ')}).`
           );
         }
         const saveEntry = uiActionHandlers.get(action);
         if (!saveEntry) throw new Error(`Unknown UI action: ${action}`);
         const parsedSave = saveEntry.schema.parse(rawSaveParams);
+        const strippedKeys = submittedKeys.filter((k) => parsedSave[k] === undefined);
+        if (strippedKeys.length > 0) {
+          return buildControlWritePendingResponse(
+            action,
+            `Thin Client ui_save_config rejected unsupported keys: ${strippedKeys.join(', ')}.`
+          );
+        }
         const convId = stateRuntime.extractCallConversationId(extra, args?.conversationId);
         const res = await saveThinClientConfigPatch({
           parsedParams: parsedSave,

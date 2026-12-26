@@ -23,6 +23,13 @@ let thinClientGeneration = 0;
 const scopeSnapshotCache = new Map();
 const scopeRequestSeq = new Map();
 const scopeCompletedSeq = new Map();
+let globalSnapshotInvalidationGen = 0;
+const scopeSnapshotInvalidationGen = new Map();
+
+function captureSnapshotInvalidationToken(scopeKey) {
+  const clean = String(scopeKey || '').trim();
+  return `${globalSnapshotInvalidationGen}:${clean ? scopeSnapshotInvalidationGen.get(clean) || 0 : 0}`;
+}
 
 function setBoundedScopeSnapshot(scopeKey, snapshot, seq) {
   if (!scopeKey) return;
@@ -39,8 +46,10 @@ export function invalidateScopeSnapshotCache(scopeKey = '') {
   const clean = String(scopeKey || '').trim();
   if (clean) {
     scopeSnapshotCache.delete(clean);
+    scopeSnapshotInvalidationGen.set(clean, (scopeSnapshotInvalidationGen.get(clean) || 0) + 1);
   } else {
     scopeSnapshotCache.clear();
+    globalSnapshotInvalidationGen += 1;
   }
 }
 
@@ -59,6 +68,8 @@ export function detachActiveThinClient() {
   scopeSnapshotCache.clear();
   scopeRequestSeq.clear();
   scopeCompletedSeq.clear();
+  scopeSnapshotInvalidationGen.clear();
+  globalSnapshotInvalidationGen += 1;
   if (clientToStop) {
     clientToStop.stop();
   }
@@ -101,8 +112,9 @@ export function resolveRequestedScopeKey(baseState, { scopeKey = '', repo = '' }
   try {
     const resolved = resolveScopeComponents({ repo: rawRepo });
     if (resolved?.scopeKey) return resolved.scopeKey;
-  } catch (err) {
-    return err ? rawRepo : '';
+  } catch {
+    // Pass unparseable repo strings through so Center fails closed with INVALID_SCOPE_KEY.
+    return rawRepo;
   }
   return rawRepo;
 }
@@ -312,29 +324,51 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
     return buildOfflineCachedScopeState(baseState, targetScopeKey);
   }
 
-  const mySeq = (scopeRequestSeq.get(targetScopeKey) || 0) + 1;
-  scopeRequestSeq.set(targetScopeKey, mySeq);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const startInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+    const startCacheGen =
+      typeof clientAtCall.getCacheGeneration === 'function' ? clientAtCall.getCacheGeneration() : 0;
+    const mySeq = (scopeRequestSeq.get(targetScopeKey) || 0) + 1;
+    scopeRequestSeq.set(targetScopeKey, mySeq);
 
-  try {
-    const scopedState = await clientAtCall.fetchScopeState(targetScopeKey);
-    if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
-      return await waitForLatestThinClientState();
+    try {
+      const scopedState = await clientAtCall.fetchScopeState(targetScopeKey);
+      if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
+        return await waitForLatestThinClientState();
+      }
+      const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+      const currentCacheGen =
+        typeof clientAtCall.getCacheGeneration === 'function' ? clientAtCall.getCacheGeneration() : 0;
+      const wasInvalidated =
+        currentInvToken !== startInvToken ||
+        (currentCacheGen !== startCacheGen && scopedState?.scope == null);
+      const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
+      if (wasInvalidated || mySeq < prevCompleted) {
+        const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+        if (cachedSnap) return cachedSnap;
+        if (wasInvalidated && attempt === 0 && clientAtCall.getState()?.connectionState === 'online') {
+          continue;
+        }
+        const latestBase = clientAtCall.getState();
+        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+          return latestBase;
+        }
+        return wasInvalidated ? buildEmptyScopedState(latestBase, targetScopeKey) : scopedState;
+      }
+      scopeCompletedSeq.set(targetScopeKey, mySeq);
+      setBoundedScopeSnapshot(targetScopeKey, scopedState, mySeq);
+      return scopedState;
+    } catch (err) {
+      if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
+        return await waitForLatestThinClientState();
+      }
+      const latestBase = clientAtCall.getState();
+      if (err?.code === 'INVALID_SCOPE_KEY') {
+        invalidateScopeSnapshotCache(targetScopeKey);
+        return buildEmptyScopedState(latestBase, targetScopeKey);
+      }
+      return buildOfflineCachedScopeState(latestBase, targetScopeKey, err?.code || 'CONTROL_UNREACHABLE');
     }
-    const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
-    if (mySeq < prevCompleted) {
-      return scopeSnapshotCache.get(targetScopeKey)?.snapshot || scopedState;
-    }
-    scopeCompletedSeq.set(targetScopeKey, mySeq);
-    setBoundedScopeSnapshot(targetScopeKey, scopedState, mySeq);
-    return scopedState;
-  } catch (err) {
-    if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
-      return await waitForLatestThinClientState();
-    }
-    const latestBase = clientAtCall.getState();
-    if (err?.code === 'INVALID_SCOPE_KEY') {
-      return buildEmptyScopedState(latestBase, targetScopeKey);
-    }
-    return buildOfflineCachedScopeState(latestBase, targetScopeKey, err?.code || 'CONTROL_UNREACHABLE');
   }
+  return buildEmptyScopedState(clientAtCall.getState(), targetScopeKey);
 }

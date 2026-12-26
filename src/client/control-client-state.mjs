@@ -1,5 +1,104 @@
+import { pinnedHttpsRequest } from '../control/tls-pin.mjs';
+import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
+
+export function sendSignedClientRequest({
+  targetUrl,
+  method,
+  reqPath,
+  bodyObj = undefined,
+  identity,
+  cleanCenterNodeId,
+  cleanExpectedFp,
+  envelopeEpoch,
+  timeoutMs,
+}) {
+  if (!identity?.nodeId || !identity?.privKeyPem) {
+    throw failWithCode('NODE_NOT_PAIRED', 'Missing Thin Client Ed25519 identity');
+  }
+  const rawBody =
+    bodyObj === undefined || bodyObj === null
+      ? Buffer.alloc(0)
+      : Buffer.from(JSON.stringify(bodyObj), 'utf8');
+  const envelope = signEnvelope({
+    method,
+    path: reqPath,
+    rawBody,
+    senderNodeId: identity.nodeId,
+    targetNodeId: cleanCenterNodeId,
+    centerNodeId: cleanCenterNodeId,
+    controlEpoch: envelopeEpoch,
+    privKeyPem: identity.privKeyPem,
+  });
+  return pinnedHttpsRequest({
+    url: targetUrl,
+    expectedPubKeyFp: cleanExpectedFp,
+    method,
+    path: reqPath,
+    body: rawBody.length > 0 ? rawBody : undefined,
+    envelope,
+    timeoutMs,
+  });
+}
+
+export function resolveClientHostAdapter({ hostRegistry, hostAdapter, hostId, getDefaultHostRegistry, getHostAdapter } = {}) {
+  if (hostAdapter && typeof hostAdapter === 'object') return hostAdapter;
+  const registry = hostRegistry || getDefaultHostRegistry();
+  const cleanHostId = String(hostId || '').trim().toLowerCase();
+  if (cleanHostId) {
+    const found = getHostAdapter(cleanHostId, registry);
+    if (found) return found;
+  }
+  try {
+    return registry.resolveActive(process.env);
+  } catch (err) {
+    const all = typeof registry.listAdapters === 'function' ? registry.listAdapters() : [];
+    return err ? all[0] || null : all[0] || null;
+  }
+}
+
+export function buildClientEventsPath({ mode, lastSeq, instanceBootId, saltEpoch, effectivePollTimeoutMs }) {
+  const params = new URLSearchParams();
+  params.set('mode', mode);
+  params.set('sinceSeq', String(lastSeq));
+  if (instanceBootId) params.set('bootId', instanceBootId);
+  if (saltEpoch > 0) params.set('saltEpoch', String(saltEpoch));
+  if (mode === 'poll') params.set('timeoutMs', String(effectivePollTimeoutMs));
+  return `/v1/events?${params.toString()}`;
+}
+
+export function buildClientHeartbeatPayload({
+  adapter,
+  identity,
+  effectiveHeartbeatMs,
+  pid = process.pid,
+  activePanes,
+} = {}) {
+  if (!adapter) throw new Error('No HostAdapter available in HostAdapterRegistry');
+  const runtimeStatus = typeof adapter.getRuntimeStatus === 'function' ? adapter.getRuntimeStatus() : {};
+  const runtimeAvailable =
+    runtimeStatus?.available !== undefined
+      ? Boolean(runtimeStatus.available)
+      : runtimeStatus?.found !== undefined
+        ? Boolean(runtimeStatus.found)
+        : true;
+  const ttlMs = Math.max(15_000, Math.min(300_000, Math.round(effectiveHeartbeatMs * 3)));
+  return {
+    nodeId: identity.nodeId,
+    hostId: adapter.id,
+    displayName: adapter.name || adapter.id,
+    dispatchTransport: adapter.capabilities.dispatchTransport,
+    uiSurface: adapter.capabilities.uiSurface,
+    sidecarControl: adapter.capabilities.sidecarControl,
+    pid: Number(pid) || process.pid,
+    runtimeAvailable,
+    capabilities: { ...adapter.capabilities },
+    ttlMs,
+    status: 'online',
+    ...(Array.isArray(activePanes) ? { activePanes: activePanes.slice(0, 50) } : {}),
+  };
+}
 
 export const MAX_CACHED_SCOPES = 32;
 const BACKOFF_STEPS_MS = [1000, 2000, 5000, 15_000];
@@ -264,11 +363,103 @@ export function createInitialDirectoryState() {
   };
 }
 
+export function validateHealthPayload(healthRes, { cleanCenterNodeId = '', currentControlEpoch = 0, activeEpoch = 0, target = null } = {}) {
+  if (healthRes.status !== 200 || !healthRes.body?.ok) {
+    throw failWithCode(healthRes.body?.code || 'HEALTH_CHECK_FAILED', healthRes.body?.error || `Health check failed (${healthRes.status})`);
+  }
+  const srvCenter = String(healthRes.body.centerNodeId || '').trim();
+  if (srvCenter && srvCenter !== cleanCenterNodeId) {
+    throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter}`);
+  }
+  const srvEpoch = Number(healthRes.body.controlEpoch || 0);
+  const candEpoch = Number(target?.candidate?.controlEpoch || 0);
+  const hintedEpoch = Number.isInteger(srvEpoch) && srvEpoch > 0
+    ? srvEpoch
+    : Number.isInteger(candEpoch) && candEpoch > 0
+      ? candEpoch
+      : 0;
+  let nextActiveEpoch = activeEpoch;
+  if (hintedEpoch > 0) {
+    if (currentControlEpoch > 0 && hintedEpoch < currentControlEpoch) {
+      throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: received ${hintedEpoch} < ${currentControlEpoch}`);
+    }
+    nextActiveEpoch = hintedEpoch;
+  } else if (nextActiveEpoch <= 0) {
+    nextActiveEpoch = currentControlEpoch > 0 ? currentControlEpoch : 1;
+  }
+  return { body: healthRes.body, nextActiveEpoch };
+}
+
+export function validateStateHeaderPayload(body, { cleanCenterNodeId = '', currentControlEpoch = 0 } = {}) {
+  const srvCenter = String(body?.centerNodeId || '').trim();
+  if (!srvCenter || srvCenter !== cleanCenterNodeId) {
+    throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter || 'empty'}`);
+  }
+  const srvEpoch = Number(body?.controlEpoch);
+  if (!Number.isInteger(srvEpoch) || srvEpoch < 1) {
+    throw failWithCode('INVALID_CONTROL_EPOCH', 'INVALID_CONTROL_EPOCH');
+  }
+  if (currentControlEpoch > 0 && srvEpoch < currentControlEpoch) {
+    throw failWithCode('CONTROL_EPOCH_ROLLBACK', `CONTROL_EPOCH_ROLLBACK: received ${srvEpoch} < ${currentControlEpoch}`);
+  }
+  return {
+    srvEpoch,
+    saltEpoch: Number(body?.saltEpoch || 0),
+    instanceBootId: String(body?.instanceBootId || ''),
+    hostRuntimes: Array.isArray(body?.hostRuntimes) ? body.hostRuntimes : null,
+  };
+}
+
+function collectScopedChannelIds(body) {
+  const ids = new Set();
+  for (const acct of Array.isArray(body?.channelAccounts) ? body.channelAccounts : []) {
+    const id = String(acct?.id || '').trim();
+    if (id) ids.add(id);
+  }
+  for (const sub of Array.isArray(body?.scope?.subscriptions) ? body.scope.subscriptions : []) {
+    const id = String(sub?.humanChannel?.accountId || '').trim();
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+function collectScopedGithubIds(body) {
+  const ids = new Set();
+  for (const r of Array.isArray(body?.repos) ? body.repos : []) {
+    if (r?.accountId) ids.add(String(r.accountId).trim());
+    if (r?.githubAccountId) ids.add(String(r.githubAccountId).trim());
+  }
+  for (const g of Array.isArray(body?.githubAccounts) ? body.githubAccounts : []) {
+    if (g?.id) ids.add(String(g.id).trim());
+  }
+  for (const sub of Array.isArray(body?.scope?.subscriptions) ? body.scope.subscriptions : []) {
+    if (sub?.githubAccountId) ids.add(String(sub.githubAccountId).trim());
+    for (const m of Array.isArray(sub?.poolMembers) ? sub.poolMembers : []) {
+      if (m?.githubAccountId) ids.add(String(m.githubAccountId).trim());
+    }
+  }
+  return ids;
+}
+
+function mergeScopedRecord(prevMap, nextMap, scopedIds, { cloneValues = false } = {}) {
+  const merged = { ...(isPlainObject(prevMap) ? prevMap : {}) };
+  if (!isPlainObject(nextMap)) return merged;
+  for (const id of scopedIds) {
+    delete merged[id];
+  }
+  for (const [key, val] of Object.entries(nextMap)) {
+    merged[key] = cloneValues && isPlainObject(val) ? { ...val } : val;
+  }
+  return merged;
+}
+
 export function extractDirectoryPayload(body, prevDirectory = createInitialDirectoryState(), { isBare = false } = {}) {
   if (!isPlainObject(body)) return prevDirectory;
   const base = createInitialDirectoryState();
+  const nextHash = typeof body.directoryHash === 'string' ? body.directoryHash : '';
+  const prevHash = String(prevDirectory.directoryHash || '');
   const next = {
-    directoryHash: typeof body.directoryHash === 'string' ? body.directoryHash : prevDirectory.directoryHash || '',
+    directoryHash: nextHash || prevHash,
     configuredScopeKeys: Array.isArray(body.configuredScopeKeys) ? [...body.configuredScopeKeys] : [...(prevDirectory.configuredScopeKeys || [])],
     repos: Array.isArray(body.repos) ? body.repos.map((r) => ({ ...r })) : [...(prevDirectory.repos || [])],
     dispatchEnabled: body.dispatchEnabled !== undefined ? Boolean(body.dispatchEnabled) : Boolean(prevDirectory.dispatchEnabled),
@@ -284,21 +475,40 @@ export function extractDirectoryPayload(body, prevDirectory = createInitialDirec
     githubAccountsAuth: isPlainObject(body.githubAccountsAuth) ? { ...body.githubAccountsAuth } : { ...(prevDirectory.githubAccountsAuth || {}) },
     pairedPeersCount: Number(body.pairedPeersCount ?? prevDirectory.pairedPeersCount ?? 0),
   };
-  // When a full bare directory with matching hash is already loaded, keep multi-repo collections intact.
-  if (!isBare && prevDirectory._bareLoaded && next.directoryHash && next.directoryHash === prevDirectory.directoryHash) {
-    next.configuredScopeKeys = [...prevDirectory.configuredScopeKeys];
-    next.repos = prevDirectory.repos.map((r) => ({ ...r }));
-    next.channelAccounts = prevDirectory.channelAccounts.map((a) => ({ ...a }));
-    next.channelAccountAvatars = { ...prevDirectory.channelAccountAvatars };
-    next.channelScopeGaps = { ...prevDirectory.channelScopeGaps };
-    next.githubAccounts = prevDirectory.githubAccounts.map((g) => ({ ...g }));
-    next.auth = { ...prevDirectory.auth };
-    next.githubAccountsAuth = { ...prevDirectory.githubAccountsAuth };
+  if (isBare) {
     next._bareLoaded = true;
-  } else if (isBare) {
+    return next;
+  }
+  if (!prevDirectory._bareLoaded) {
+    next._bareLoaded = false;
+    return next;
+  }
+  // Already have a full bare directory loaded: never truncate multi-repo collections on scoped responses.
+  next.configuredScopeKeys = [...prevDirectory.configuredScopeKeys];
+  next.repos = prevDirectory.repos.map((r) => ({ ...r }));
+  next.channelAccounts = prevDirectory.channelAccounts.map((a) => ({ ...a }));
+  next.githubAccounts = prevDirectory.githubAccounts.map((g) => ({ ...g }));
+
+  const scopedChanIds = collectScopedChannelIds(body);
+  const scopedGhIds = collectScopedGithubIds(body);
+  next.channelAccountAvatars = mergeScopedRecord(prevDirectory.channelAccountAvatars, body.channelAccountAvatars, scopedChanIds);
+  next.channelScopeGaps = mergeScopedRecord(prevDirectory.channelScopeGaps, body.channelScopeGaps, scopedChanIds);
+  next.githubAccountsAuth = mergeScopedRecord(prevDirectory.githubAccountsAuth, body.githubAccountsAuth, scopedGhIds, { cloneValues: true });
+  const hasExplicitDefaultAuth =
+    scopedGhIds.has('default') ||
+    (isPlainObject(body.githubAccountsAuth) && 'default' in body.githubAccountsAuth) ||
+    (isPlainObject(body.auth) && Boolean(body.auth.ok || body.auth.login || body.auth.error || body.auth.code || body.auth.checkedAt !== undefined));
+  next.auth = hasExplicitDefaultAuth ? { ...next.auth } : { ...prevDirectory.auth };
+
+  if (nextHash && prevHash && nextHash === prevHash) {
     next._bareLoaded = true;
   } else {
-    next._bareLoaded = Boolean(prevDirectory._bareLoaded);
+    // Directory hash changed or missing: keep previous multi-repo directoryHash & collections and mark bare refresh needed.
+    next.directoryHash = prevHash || nextHash;
+    next.dispatchEnabled = Boolean(prevDirectory.dispatchEnabled);
+    next.pollIntervalSec = Number(prevDirectory.pollIntervalSec ?? base.pollIntervalSec);
+    next.channelPollIntervalSec = Number(prevDirectory.channelPollIntervalSec ?? base.channelPollIntervalSec);
+    next._bareLoaded = false;
   }
   return next;
 }
