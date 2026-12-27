@@ -894,9 +894,10 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   assert.ok(confirmUnbindBtn, 'RoleDetailSheet AlertDialog must render 确认解除 button');
   confirmUnbindBtn.props.onClick();
   await waitUntil(() =>
+    unbindToasts.length > 0 &&
+    latestClientAppliedState !== alphaThinState &&
     recordedCalls.some((c) => c.name === 'ui_action' && c.arguments?.action === 'ui_bind_conversation')
   );
-  await new Promise((r) => setTimeout(r, 30));
   detailUnbindMount.unmount();
   assert.ok(
     recordedCalls.some((c) => c.name === 'ui_action' && c.arguments?.action === 'ui_bind_conversation' && c.arguments?.params?.windowMode === 'unbind'),
