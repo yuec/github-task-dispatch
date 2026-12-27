@@ -378,6 +378,7 @@ export function createControlHost({
         host: listenHost,
         port: listenPort,
         configPath: effectiveConfigPath,
+        centerHostId: hostAdapter?.id || '',
       });
 
       if (closed) {

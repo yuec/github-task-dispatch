@@ -644,3 +644,161 @@ test('GET /v1/state: full sanitized directory + scoped projection, isolation, re
     }
   }
 });
+
+test('target-binding & state-projection: centerHostId backfill, remote isolation, mixed pool guard, and fail-closed validation', async (t) => {
+  const { resolveEffectiveBoundHostId, resolveSubscriptionBoundHostId, normalizeCenterHostId } = await import(
+    '../src/shared/cluster/target-binding.mjs'
+  );
+  const { centerDir, db, center, client, other, clusterId } = seedPairedClusterClean(t);
+  const scopeKey = 'github.com|default|acme/proj';
+
+  // Pure helper unit cases (AC-2, AC-4, AC-5, AC-6)
+  assert.equal(normalizeCenterHostId(undefined), '');
+  assert.equal(normalizeCenterHostId(null), '');
+  assert.equal(normalizeCenterHostId('   '), '');
+  assert.equal(normalizeCenterHostId(' antigravity '), 'antigravity');
+  for (const bad of ['Bad Host', 'ANTIGRAVITY', 123, {}]) {
+    assert.throws(() => normalizeCenterHostId(bad), (err) => err?.code === 'INVALID_CENTER_HOST_ID');
+  }
+
+  assert.equal(
+    resolveEffectiveBoundHostId({
+      windowBound: false, boundNodeId: center.nodeId, subHostId: 'antigravity', centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveEffectiveBoundHostId({
+      windowBound: true, boundNodeId: center.nodeId, subNodeId: '', subHostId: '', centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    'antigravity'
+  );
+  // Member on different node must NOT inherit parent subHostId nor backfill centerHostId
+  assert.equal(
+    resolveEffectiveBoundHostId({
+      windowBound: true, boundNodeId: other.nodeId, subNodeId: center.nodeId, subHostId: 'antigravity',
+      memberNodeId: other.nodeId, memberHostId: '', centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    ''
+  );
+  // Member on same remote node inherits subHostId
+  assert.equal(
+    resolveEffectiveBoundHostId({
+      windowBound: true, boundNodeId: other.nodeId, subNodeId: other.nodeId, subHostId: 'codex',
+      memberNodeId: other.nodeId, memberHostId: '', centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    'codex'
+  );
+  // Pool parent mixed vs center-only
+  assert.equal(
+    resolveSubscriptionBoundHostId({
+      routeMode: 'pool', windowBound: true, boundNodeId: center.nodeId, subNodeId: '', subHostId: '',
+      poolMembers: [{ windowBound: true, boundNodeId: center.nodeId }, { windowBound: true, boundNodeId: other.nodeId }],
+      centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    ''
+  );
+  assert.equal(
+    resolveSubscriptionBoundHostId({
+      routeMode: 'pool', windowBound: true, boundNodeId: center.nodeId, subNodeId: '', subHostId: '',
+      poolMembers: [{ windowBound: true, boundNodeId: center.nodeId }, { windowBound: false, boundNodeId: '' }],
+      centerNodeId: center.nodeId, centerHostId: 'antigravity',
+    }),
+    'antigravity'
+  );
+
+  // Projection integration with Control (center node, empty nodeId/hostId), remote Judge, unbound role, mixed pool, center-only pool
+  const cfgPath = path.join(centerDir, 'config.json');
+  const cfg = {
+    version: 3,
+    repos: [{ id: `repo:${scopeKey}`, scopeKey, repo: 'acme/proj', enabled: true }],
+    subscriptions: [
+      {
+        id: 'sub:ctrl', scopeKey, repo: 'acme/proj', unit: 'Control', role: 'control', routeMode: 'per-role',
+        nodeId: '', hostId: '', conversationId: 'conv-center-ctrl', enabled: true,
+      },
+      {
+        id: 'sub:judge', scopeKey, repo: 'acme/proj', unit: 'Judge', role: 'judge', routeMode: 'per-role',
+        nodeId: client.nodeId, hostId: 'codex', conversationId: 'conv-remote-judge', enabled: true,
+      },
+      {
+        id: 'sub:unbound', scopeKey, repo: 'acme/proj', unit: 'Planner', role: 'planner', routeMode: 'per-role',
+        nodeId: '', hostId: '', conversationId: '', enabled: true,
+      },
+      {
+        id: 'sub:pool-mixed', scopeKey, repo: 'acme/proj', unit: 'WorkerMix', role: 'worker', routeMode: 'pool', enabled: true,
+        nodeId: '', hostId: '',
+        poolMembers: [
+          { memberId: 'm-center', unit: 'W-1', windowMode: 'bound', nodeId: '', hostId: '', conversationId: 'conv-m1', enabled: true },
+          { memberId: 'm-remote', unit: 'W-2', windowMode: 'bound', nodeId: other.nodeId, hostId: '', conversationId: 'conv-m2', enabled: true },
+        ],
+      },
+      {
+        id: 'sub:pool-center', scopeKey, repo: 'acme/proj', unit: 'WorkerCenter', role: 'worker', routeMode: 'pool', enabled: true,
+        nodeId: '', hostId: '',
+        poolMembers: [
+          { memberId: 'mc-1', unit: 'WC-1', windowMode: 'bound', nodeId: '', hostId: '', conversationId: 'conv-mc1', enabled: true },
+          { memberId: 'mc-2', unit: 'WC-2', windowMode: 'bound', nodeId: '', hostId: '', conversationId: '', enabled: true },
+        ],
+      },
+    ],
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+  const nowMs = Date.now();
+
+  assert.throws(
+    () => buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, { centerNodeId: center.nodeId, centerHostId: 'INVALID!' }),
+    (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+  );
+
+  const proj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, {
+    senderNodeId: client.nodeId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+  });
+
+  // Raw nodeId/hostId never mutated; boundHostId accurately backfilled
+  assert.equal(proj.control.nodeId, '');
+  assert.equal(proj.control.hostId, '');
+  assert.equal(proj.control.boundNodeId, center.nodeId);
+  assert.equal(proj.control.boundHostId, 'antigravity');
+
+  const ctrlSub = proj.subscriptions.find((s) => s.id === 'sub:ctrl');
+  assert.equal(ctrlSub.nodeId, '');
+  assert.equal(ctrlSub.hostId, '');
+  assert.equal(ctrlSub.boundHostId, 'antigravity');
+
+  const judgeSub = proj.subscriptions.find((s) => s.id === 'sub:judge');
+  assert.equal(judgeSub.boundHostId, 'codex');
+
+  const unboundSub = proj.subscriptions.find((s) => s.id === 'sub:unbound');
+  assert.equal(unboundSub.windowBound, false);
+  assert.equal(unboundSub.boundHostId, '');
+
+  const mixedPool = proj.subscriptions.find((s) => s.id === 'sub:pool-mixed');
+  assert.equal(mixedPool.boundHostId, '', 'mixed pool parent must keep empty boundHostId');
+  assert.equal(mixedPool.poolMembers.find((m) => m.memberId === 'm-center').boundHostId, 'antigravity');
+  assert.equal(mixedPool.poolMembers.find((m) => m.memberId === 'm-remote').boundHostId, '');
+
+  const centerPool = proj.subscriptions.find((s) => s.id === 'sub:pool-center');
+  assert.equal(centerPool.boundHostId, 'antigravity');
+
+  const agents = proj.agentStates[scopeKey];
+  assert.equal(agents.find((a) => a.subscriptionId === 'sub:ctrl').boundHostId, 'antigravity');
+  assert.equal(agents.find((a) => a.subscriptionId === 'sub:judge').boundHostId, 'codex');
+  assert.equal(agents.find((a) => a.subscriptionId === 'sub:unbound').boundHostId, '');
+  assert.equal(agents.find((a) => a.subscriptionId === 'sub:pool-mixed').boundHostId, '');
+  assert.equal(agents.find((a) => a.subscriptionId === 'sub:pool-center').boundHostId, 'antigravity');
+
+  // Standalone (empty centerHostId) + GET /v1/state wire check
+  const srv = await createControlServer({ db, identity: center, clusterId, port: 0, configPath: cfgPath, centerHostId: 'antigravity' });
+  t.after(() => srv.close());
+  const stateRes = await pinnedHttpsRequest({
+    url: srv.url, expectedPubKeyFp: center.pubKeyFp, method: 'GET',
+    path: `/v1/state?scopeKey=${encodeURIComponent(scopeKey)}`,
+    envelope: signGet('GET', `/v1/state?scopeKey=${encodeURIComponent(scopeKey)}`, client, center),
+  });
+  assert.equal(stateRes.status, 200);
+  assert.equal(stateRes.body.centerHostId, 'antigravity');
+  assert.equal(stateRes.body.scope.control.boundHostId, 'antigravity');
+});

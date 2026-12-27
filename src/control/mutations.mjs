@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { collectTargetBindingWarnings } from '../shared/cluster/target-binding.mjs';
+import { collectTargetBindingWarnings, normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import {
   bindConversation,
   normalizeConversationId,
@@ -41,7 +41,7 @@ import {
   resolveCachedAuthLogin,
 } from './mutation-helpers.mjs';
 
-async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, allowNonce = false }) {
+async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId = '', allowNonce = false }) {
   const payload = ctx.json;
   if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', 'Bind payload must be a JSON object');
   const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
@@ -224,6 +224,7 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
   const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
     senderNodeId: ctx.senderNodeId,
     centerNodeId,
+    centerHostId,
     nowMs,
   });
 
@@ -253,7 +254,8 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
  * Register Center `proto: 1` envelope-authenticated handshake, role/subscription, preset,
  * and slot-release mutation routes onto the Control server route table.
  */
-export function registerControlMutationRoutes(routeTable, { conn, db = null, events, configPath = '', instanceBootId = '' }) {
+export function registerControlMutationRoutes(routeTable, { conn, db = null, events, configPath = '', instanceBootId = '', centerHostId = '' }) {
+  const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   routeTable.set('POST /v1/handshakes/identify', {
     authMode: 'envelope',
     handler: async (ctx) => {
@@ -306,7 +308,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, allowNonce: true });
+        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: true });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -382,7 +384,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, allowNonce: false });
+        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: false });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -441,6 +443,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
         const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
           senderNodeId: ctx.senderNodeId,
           centerNodeId,
+          centerHostId: cleanCenterHostId,
           nowMs,
         });
         const sanitizedSub = (scope?.subscriptions || []).find((s) => s.id === savedSub.id) || null;
@@ -505,6 +508,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
         const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
           senderNodeId: ctx.senderNodeId,
           centerNodeId,
+          centerHostId: cleanCenterHostId,
           nowMs,
         });
         return {
@@ -580,6 +584,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
         const { directoryHash, directory, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
           senderNodeId: ctx.senderNodeId,
           centerNodeId,
+          centerHostId: cleanCenterHostId,
           nowMs,
         });
         return {
@@ -647,6 +652,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
         const { directoryHash, scope } = buildScopeAndDirectory(conn, db, configPath, targetScopeKey, {
           senderNodeId: ctx.senderNodeId,
           centerNodeId: ctx.clusterState.centerNodeId,
+          centerHostId: cleanCenterHostId,
           nowMs,
         });
         return {

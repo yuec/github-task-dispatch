@@ -63,11 +63,11 @@ export function createKvTarget(conn, db) {
   };
 }
 
-export function buildScopeAndDirectory(conn, db, configPath, scopeKey, { senderNodeId, centerNodeId, nowMs }) {
+export function buildScopeAndDirectory(conn, db, configPath, scopeKey, { senderNodeId, centerNodeId, centerHostId = '', nowMs }) {
   const connOrDb = db || conn;
   const dir = buildSanitizedDirectoryProjection(connOrDb, configPath, { scopeKey, nowMs });
   const scope = scopeKey
-    ? buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, nowMs, { db, senderNodeId, centerNodeId })
+    ? buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, nowMs, { db, senderNodeId, centerNodeId, centerHostId })
     : null;
   return { directoryHash: dir.directoryHash, directory: dir, scope };
 }

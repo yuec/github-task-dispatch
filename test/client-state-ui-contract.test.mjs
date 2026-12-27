@@ -1018,3 +1018,57 @@ test('buildClientUiState ignores stale local config.json in online & offline sta
   assert.equal(diskCfg.dispatchEnabled, true);
   assert.equal(diskCfg.pollIntervalSec, 5);
 });
+
+test('AC-1/AC-5/AC-6: buildClientUiState propagates authoritative centerHostId without hostInfo fallback or snapshot shadowing', () => {
+  const codexAdapter = getHostAdapter('codex');
+  const baseCfg = {
+    controlClient: { discoveryMode: 'lan', manualUrl: 'https://127.0.0.1:49443', expectedPubKeyFp: 'a'.repeat(64) },
+    controlServer: { enabled: false },
+  };
+
+  // 1. Center centerHostId='antigravity' wins even when Thin Client runs on codex
+  const fromCenter = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      centerNodeId: 'node:center-001',
+      centerHostId: 'antigravity',
+      snapshot: { centerHostId: 'other-host' },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+  });
+  assert.equal(fromCenter.centerHostId, 'antigravity');
+  assert.equal(fromCenter.hostInfo.id, 'codex');
+
+  // 2. Explicit empty cs.centerHostId === '' (Standalone Center) is NOT shadowed by stale snapshot.centerHostId and never falls back to hostAdapter.id
+  const fromStandalone = buildClientUiState({
+    clientState: {
+      connectionState: 'online',
+      centerNodeId: 'node:center-001',
+      centerHostId: '',
+      snapshot: { centerHostId: 'antigravity' },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+  });
+  assert.equal(fromStandalone.centerHostId, '');
+
+  // 3. Cold offline / partial state with cs.centerHostId === undefined falls back to snapshot.centerHostId, NOT hostAdapter.id
+  const fromSnapshot = buildClientUiState({
+    clientState: {
+      connectionState: 'control_offline',
+      centerNodeId: 'node:center-001',
+      snapshot: { centerHostId: 'antigravity' },
+    },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+  });
+  assert.equal(fromSnapshot.centerHostId, 'antigravity');
+
+  const bothEmpty = buildClientUiState({
+    clientState: { connectionState: 'control_offline', centerNodeId: 'node:center-001' },
+    cfg: baseCfg,
+    hostAdapter: codexAdapter,
+  });
+  assert.equal(bothEmpty.centerHostId, '');
+});
