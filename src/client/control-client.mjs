@@ -192,8 +192,8 @@ export function createControlClient({
   function commitStateHeader(validated) {
     activeEpoch = validated.srvEpoch;
     state.controlEpoch = validated.srvEpoch;
-    state.saltEpoch = validated.saltEpoch;
-    state.instanceBootId = validated.instanceBootId;
+    if (validated.saltEpoch !== undefined) state.saltEpoch = validated.saltEpoch;
+    if (validated.instanceBootId !== undefined) state.instanceBootId = validated.instanceBootId;
     if (validated.hostRuntimes) state.hostRuntimes = validated.hostRuntimes;
   }
 
@@ -736,6 +736,7 @@ export function createControlClient({
   }
 
   function commitMutationState({ targetScopeKey, nextScope, hasScopeField, directoryHash, validatedHeader }) {
+    if (stopped || state.connectionState !== 'online') return;
     if (validatedHeader) commitStateHeader(validatedHeader);
     let nextSeq = null;
     if (targetScopeKey) {
@@ -756,9 +757,7 @@ export function createControlClient({
     }
     const prevDirHash = String(bareDirectoryHash || directory.directoryHash || '').trim();
     if (directoryHash && directoryHash !== prevDirHash) {
-      bareDirectoryHash = '';
-      bareDirectoryInFlight = null;
-      bareInvalidationGen += 1;
+      bareDirectoryHash = ''; bareDirectoryInFlight = null; bareInvalidationGen += 1;
     }
     state.lastSyncedAt = Date.now();
     onStateInvalidated?.({ type: 'mutation', scopeKey: targetScopeKey, cacheGeneration });
@@ -768,21 +767,32 @@ export function createControlClient({
     const sk = normalizeScopeKeyInput(requestedScopeKey);
     if (!sk) return getState();
     if (sk === activeScopeKey && state.scope) return getState();
-    const cached = scopeCache.get(sk);
-    return projectSnapshot(cached ? cached.scope : null, sk);
+    return projectSnapshot(scopeCache.get(sk)?.scope ?? null, sk);
+  }
+
+  function findSubscriptionScopeKey(subscriptionId = '') {
+    const cleanId = String(subscriptionId || '').trim();
+    if (!cleanId) return '';
+    const hasSub = (s) => Array.isArray(s?.subscriptions) && s.subscriptions.some((sub) => sub?.id === cleanId);
+    if (activeScopeKey && hasSub(state.scope)) return activeScopeKey;
+    for (const sk of [...(directory.configuredScopeKeys || []), ...(directory.repos || []).map((r) => r?.scopeKey)]) {
+      if (sk && hasSub(scopeCache.get(sk)?.scope)) return sk;
+    }
+    return '';
   }
 
   const mutations = createControlClientMutations({
     identity, cleanCenterNodeId, cleanExpectedFp, writeTimeoutMs: effectiveWriteTimeoutMs,
     getEnvelopeEpoch, getControlEpoch: () => state.controlEpoch, requireControlTarget,
     isStopped: () => stopped, getConnectionState: () => state.connectionState,
+    getLifecycleEpoch: () => lifecycleEpoch,
     resolveHostId: () => resolveAdapter({ hostRegistry, hostAdapter, hostId })?.id || '',
     commitMutationState,
   });
 
   return {
-    start, stop, getState, getScopeSnapshot, getResolvedTarget, nudgeDiscovery, heartbeat,
-    claimPendingDispatch, ackPendingDispatch, runCliDispatchOnce, fetchScopeState, setScopeKey,
+    start, stop, getState, getScopeSnapshot, findSubscriptionScopeKey, getResolvedTarget, nudgeDiscovery,
+    heartbeat, claimPendingDispatch, ackPendingDispatch, runCliDispatchOnce, fetchScopeState, setScopeKey,
     subscribeEvents, getCacheGeneration: () => cacheGeneration, ...mutations,
   };
 }

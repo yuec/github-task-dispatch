@@ -639,9 +639,7 @@ server.registerTool(
           extra,
           cfg,
           hostAdapter,
-          clientState,
           getActiveThinClient,
-          stateRuntime,
         });
       }
       if (!CONTROL_ONLINE_ALLOWED_ACTIONS.has(action)) {

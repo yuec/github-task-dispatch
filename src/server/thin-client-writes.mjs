@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import {
   DEFAULT_WRITE_TIMEOUT_MS,
   stripThinClientLocalFields,
@@ -11,12 +10,12 @@ import {
   normalizeIdentifyNonce,
 } from '../shared/operations.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
-import {
-  buildHandshakeWaitKey,
-  resolveHandshakeWaitTimeoutMs,
-} from './actions/handshake-wait.mjs';
 import { buildClientUiState } from './client-state.mjs';
 import { extractMetaConversationId, jsonToolResponse } from './mcp-utils.mjs';
+import {
+  cancelAllThinClientHandshakeWaits,
+  handleThinClientWaitHandshake,
+} from './thin-client-handshake-wait.mjs';
 import {
   commitThinClientScopeSnapshot,
   resolveRequestedScopeKey,
@@ -31,16 +30,7 @@ export const THIN_CLIENT_WRITE_ACTIONS = new Set([
   'ui_release_slot',
 ]);
 
-const activeThinWaits = new Map();
-
-/**
- * Cancel all active Thin Client `ui_wait_handshake` waits (called on MCP server shutdown/exit).
- */
-export function cancelAllThinClientHandshakeWaits(reason = 'shutdown') {
-  for (const entry of [...activeThinWaits.values()]) {
-    entry.cancel(reason);
-  }
-}
+export { cancelAllThinClientHandshakeWaits };
 
 export function buildControlOfflineResponse(action = '', detail = '') {
   return jsonToolResponse(
@@ -100,7 +90,9 @@ function buildMutationUiState({ client, cfg, hostAdapter, extra, args, scopeKey 
     scopeKey && typeof client.getScopeSnapshot === 'function'
       ? client.getScopeSnapshot(scopeKey)
       : client.getState();
-  const convId = extractCallConversationIdCompat(extra, args?.conversationId, hostAdapter);
+  const convId =
+    extractCallConversationIdCompat(extra, args?.conversationId, hostAdapter) ||
+    normalizeConversationId(extraClientFields?.identifiedSession?.conversationId || '');
   return {
     clientSnapshot: baseClientState,
     uiState: buildClientUiState({
@@ -254,7 +246,12 @@ export async function handleThinClientWindowHandshake({
         ...(args?.fallbackModels !== undefined ? { fallbackModels: args.fallbackModels } : {}),
       });
       const targetScopeKey = resolveMutationScopeKey(res, '');
-      if (targetScopeKey && typeof client.getScopeSnapshot === 'function') {
+      if (
+        targetScopeKey &&
+        getActiveThinClient() === client &&
+        client.getState?.()?.connectionState === 'online' &&
+        typeof client.getScopeSnapshot === 'function'
+      ) {
         commitThinClientScopeSnapshot(targetScopeKey, client.getScopeSnapshot(targetScopeKey));
       }
       return jsonToolResponse(
@@ -295,302 +292,6 @@ export async function handleThinClientWindowHandshake({
   }
 }
 
-async function handleThinClientWaitHandshake({
-  params,
-  args,
-  extra,
-  cfg,
-  hostAdapter,
-  client,
-  stateRuntime,
-}) {
-  const action = params?.action === 'bind' ? 'bind' : 'identify';
-  const cleanNonce = normalizeIdentifyNonce(params?.nonce || '');
-  const stateNonce = cleanNonce || normalizeIdentifyNonce(extra?._gtdIdentifyNonce || '');
-  const subscriptionId = String(params?.subscriptionId || '').trim();
-  const memberId = String(params?.memberId || '').trim();
-  const prevConvId = normalizeConversationId(params?.prevConvId || '');
-  const startedAt = Number.isFinite(Number(params?.startedAt)) ? Number(params.startedAt) : 0;
-  const waitTimeoutMs = resolveHandshakeWaitTimeoutMs(params?.waitTimeoutMs);
-
-  if (action === 'identify' && !cleanNonce) {
-    return buildThinClientErrorResponse(
-      'ui_wait_handshake',
-      Object.assign(new Error('nonce is required when action="identify"'), { code: 'INVALID_NONCE' })
-    );
-  }
-  if (action === 'bind' && !subscriptionId) {
-    return buildThinClientErrorResponse(
-      'ui_wait_handshake',
-      Object.assign(new Error('subscriptionId is required when action="bind"'), {
-        code: 'INVALID_SUBSCRIPTION_ID',
-      })
-    );
-  }
-  if (extra?.signal?.aborted) {
-    return jsonToolResponse({
-      matched: false,
-      timedOut: false,
-      cancelled: true,
-      reason: 'aborted',
-      action,
-      state: null,
-    });
-  }
-
-  const waitKey = buildHandshakeWaitKey({ action, nonce: cleanNonce, subscriptionId, memberId });
-  const existingWait = activeThinWaits.get(waitKey);
-  if (existingWait) existingWait.cancel('superseded');
-
-  const expectedNonceHash = cleanNonce
-    ? crypto.createHash('sha256').update(cleanNonce, 'utf8').digest('hex')
-    : '';
-
-  const buildState = (scopeHint = '', extraFields = {}) =>
-    buildMutationUiState({
-      client,
-      cfg,
-      hostAdapter,
-      extra,
-      args,
-      scopeKey: scopeHint,
-      extraClientFields: extraFields,
-    }).uiState;
-
-  const checkMatchAsync = async () => {
-    if (action === 'identify') {
-      const statusRes = await client.getHandshakeStatus({ action: 'identify', nonce: cleanNonce });
-      const sess = statusRes?.identifiedSession || null;
-      const matchedConvId = normalizeConversationId(sess?.conversationId || '');
-      if (!matchedConvId) return null;
-      return { action: 'identify', conversationId: matchedConvId, identifiedSession: sess };
-    }
-    const statusRes = await client.getHandshakeStatus({
-      action: 'bind',
-      subscriptionId,
-      ...(memberId ? { memberId } : {}),
-    });
-    const bindEvent = statusRes?.lastBindEvent || statusRes?.bindEvent || null;
-    const latestClient = client.getState();
-    const targetSub = (latestClient?.config?.subscriptions || []).find((s) => s.id === subscriptionId);
-    const currentConvId = memberId
-      ? (targetSub?.poolMembers || []).find((m) => m.memberId === memberId)?.conversationId || ''
-      : targetSub?.conversationId || '';
-    const matchedBindEvent = Boolean(
-      bindEvent &&
-        bindEvent.subscriptionId === subscriptionId &&
-        (bindEvent.memberId || '') === memberId &&
-        Number(bindEvent.boundAt || 0) >= startedAt &&
-        (Boolean(bindEvent.conversationId) || (statusRes?.windowBound && bindEvent.windowMode === 'bound'))
-    );
-    if (!((currentConvId && currentConvId !== prevConvId) || matchedBindEvent)) {
-      return null;
-    }
-    const finalConvId = normalizeConversationId(currentConvId || bindEvent?.conversationId || '');
-    return {
-      action: 'bind',
-      conversationId: finalConvId,
-      lastBindEvent: bindEvent,
-      scopeHint: targetSub?.scopeKey || '',
-    };
-  };
-
-  const buildMatchedPayload = (match) => {
-    if (match.action === 'identify') {
-      const state = buildState('', { identifiedSession: match.identifiedSession });
-      return {
-        matched: true,
-        timedOut: false,
-        cancelled: false,
-        action: 'identify',
-        conversationId: match.conversationId,
-        identifiedSession: match.identifiedSession,
-        state,
-      };
-    }
-    const state = buildState(match.scopeHint, { lastBindEvent: match.lastBindEvent });
-    return {
-      matched: true,
-      timedOut: false,
-      cancelled: false,
-      action: 'bind',
-      conversationId: match.conversationId,
-      lastBindEvent: match.lastBindEvent,
-      state,
-    };
-  };
-
-  const buildTimeoutPayload = async () => {
-    let identifiedSession = null;
-    if (stateNonce) {
-      try {
-        const res = await client.getHandshakeStatus({ action: 'identify', nonce: stateNonce });
-        identifiedSession = res?.identifiedSession || null;
-      } catch (err) {
-        if (process.env.GTD_DEBUG === '1') {
-          console.error('[thin-client-writes] timeout identify probe failed:', err?.message || err);
-        }
-        identifiedSession = null;
-      }
-    }
-    return {
-      matched: false,
-      timedOut: true,
-      cancelled: false,
-      action,
-      state: buildState('', { identifiedSession }),
-    };
-  };
-
-  const makeErrorPayload = (err) => ({
-    matched: false,
-    timedOut: false,
-    cancelled: true,
-    reason: 'error',
-    ...(err?.code ? { code: err.code, errorCode: err.code } : {}),
-    action,
-    error: String(err?.message || err || 'Handshake wait failed'),
-    state: null,
-  });
-
-  return await new Promise((resolve) => {
-    let settled = false;
-    let timer = null;
-    let unsub = null;
-    let checking = false;
-    let recheckQueued = false;
-    const abortSignal = extra?.signal;
-
-    const cleanup = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (unsub) {
-        unsub();
-        unsub = null;
-      }
-      if (abortSignal && typeof abortSignal.removeEventListener === 'function') {
-        abortSignal.removeEventListener('abort', onAbort);
-      }
-      if (activeThinWaits.get(waitKey) === waitEntry) {
-        activeThinWaits.delete(waitKey);
-      }
-    };
-
-    const finish = (payloadPromiseOrValue) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      Promise.resolve(payloadPromiseOrValue)
-        .then((payload) => resolve(jsonToolResponse(payload)))
-        .catch((err) => resolve(jsonToolResponse(makeErrorPayload(err))));
-    };
-
-    const onAbort = () => {
-      finish({
-        matched: false,
-        timedOut: false,
-        cancelled: true,
-        reason: 'aborted',
-        action,
-        state: null,
-      });
-    };
-
-    const waitEntry = {
-      cancel: (reason = 'cancelled') => {
-        finish({
-          matched: false,
-          timedOut: false,
-          cancelled: true,
-          reason,
-          action,
-          state: null,
-        });
-      },
-    };
-    activeThinWaits.set(waitKey, waitEntry);
-
-    if (abortSignal && typeof abortSignal.addEventListener === 'function') {
-      abortSignal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    const runCheck = async () => {
-      if (settled) return;
-      if (checking) {
-        recheckQueued = true;
-        return;
-      }
-      checking = true;
-      try {
-        do {
-          recheckQueued = false;
-          const match = await checkMatchAsync();
-          if (settled) return;
-          if (match) {
-            finish(buildMatchedPayload(match));
-            return;
-          }
-        } while (recheckQueued && !settled);
-      } catch (err) {
-        if (!settled) finish(makeErrorPayload(err));
-      } finally {
-        checking = false;
-      }
-    };
-
-    unsub = client.subscribeEvents((evt) => {
-      if (settled || !evt) return;
-      if (evt.type === 'control_offline') {
-        finish(
-          makeErrorPayload(
-            Object.assign(new Error(String(evt.data?.reason || 'Control plane is offline')), {
-              code: 'CONTROL_OFFLINE',
-            })
-          )
-        );
-        return;
-      }
-      if (action === 'identify') {
-        if (evt.type === 'handshake_updated') {
-          if (evt.data?.kind && evt.data.kind !== 'identify') return;
-          if (expectedNonceHash && evt.data?.nonceHash && evt.data.nonceHash !== expectedNonceHash) return;
-          void runCheck();
-        } else if (evt.type === 'resync') {
-          void runCheck();
-        }
-        return;
-      }
-      if (
-        (evt.type === 'binding_updated' &&
-          (!evt.data?.subscriptionId || evt.data.subscriptionId === subscriptionId)) ||
-        (evt.type === 'handshake_updated' && evt.data?.kind === 'bind') ||
-        evt.type === 'scope_updated' ||
-        evt.type === 'resync'
-      ) {
-        void runCheck();
-      }
-    });
-
-    timer = setTimeout(() => {
-      if (settled) return;
-      checkMatchAsync()
-        .then((match) => {
-          if (settled) return;
-          if (match) finish(buildMatchedPayload(match));
-          else finish(buildTimeoutPayload());
-        })
-        .catch((err) => {
-          if (!settled) finish(makeErrorPayload(err));
-        });
-    }, waitTimeoutMs);
-    timer.unref?.();
-
-    void runCheck();
-  });
-}
-
 /**
  * Handle Thin Client online `ui_action` mutations (`ui_wait_handshake`,
  * `ui_bind_conversation`, `ui_save_subscription`, `ui_delete_subscription`,
@@ -603,7 +304,6 @@ export async function handleThinClientUiAction({
   cfg,
   hostAdapter,
   getActiveThinClient,
-  stateRuntime,
 }) {
   const client = getActiveThinClient();
   if (!client || client.getState()?.connectionState !== 'online') {
@@ -619,7 +319,8 @@ export async function handleThinClientUiAction({
       cfg,
       hostAdapter,
       client,
-      stateRuntime,
+      buildMutationUiState,
+      buildThinClientErrorResponse,
     });
   }
 
@@ -628,7 +329,13 @@ export async function handleThinClientUiAction({
     const { clientSnapshot, uiState } = buildMutationUiState({
       client, cfg, hostAdapter, extra, args, scopeKey, extraClientFields,
     });
-    if (scopeKey) commitThinClientScopeSnapshot(scopeKey, clientSnapshot);
+    if (
+      scopeKey &&
+      getActiveThinClient() === client &&
+      client.getState?.()?.connectionState === 'online'
+    ) {
+      commitThinClientScopeSnapshot(scopeKey, clientSnapshot);
+    }
     return uiState;
   };
 

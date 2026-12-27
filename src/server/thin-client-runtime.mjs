@@ -365,9 +365,6 @@ export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', ho
         if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
           return latestBase;
         }
-        if (scopedState?.activeScopeKey === targetScopeKey && scopedState?.scope) {
-          return scopedState;
-        }
         return wasInvalidated ? buildEmptyScopedState(latestBase, targetScopeKey) : scopedState;
       }
       scopeCompletedSeq.set(targetScopeKey, mySeq);

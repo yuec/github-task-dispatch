@@ -93,8 +93,10 @@ export function validateMutationHeader(body, { cleanCenterNodeId = '', currentCo
   }
   return {
     srvEpoch,
-    saltEpoch: Number(body?.saltEpoch || 0),
-    instanceBootId: String(body?.instanceBootId || ''),
+    ...(body?.saltEpoch !== undefined && body?.saltEpoch !== null ? { saltEpoch: Number(body.saltEpoch || 0) } : {}),
+    ...(typeof body?.instanceBootId === 'string' && body.instanceBootId.trim()
+      ? { instanceBootId: body.instanceBootId.trim() }
+      : {}),
   };
 }
 
@@ -112,10 +114,18 @@ export function createControlClientMutations({
   requireControlTarget,
   isStopped,
   getConnectionState,
+  getLifecycleEpoch = null,
   resolveHostId,
   commitMutationState,
 }) {
-  function commitMutationResponse(resBody, fallbackScopeKey = '') {
+  function commitMutationResponse(resBody, fallbackScopeKey = '', startLifecycleEpoch = null) {
+    if (
+      isStopped() ||
+      getConnectionState() !== 'online' ||
+      (startLifecycleEpoch !== null && typeof getLifecycleEpoch === 'function' && getLifecycleEpoch() !== startLifecycleEpoch)
+    ) {
+      return;
+    }
     const validatedHeader = validateMutationHeader(resBody, {
       cleanCenterNodeId,
       currentControlEpoch: getControlEpoch(),
@@ -201,8 +211,9 @@ export function createControlClientMutations({
   async function bindHandshake(payload = {}) {
     const windowMode = payload?.windowMode === undefined ? 'bound' : String(payload.windowMode || '').trim();
     const body = withDefaultNodeAndHost(payload, { requireHost: windowMode === 'bound' });
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation('POST', '/v1/handshakes/bind', body, 'BIND_FAILED');
-    commitMutationResponse(resBody, body.scopeKey || '');
+    commitMutationResponse(resBody, body.scopeKey || '', startEpoch);
     return resBody;
   }
 
@@ -233,8 +244,9 @@ export function createControlClientMutations({
   async function bindRole(payload = {}) {
     const windowMode = payload?.windowMode === undefined ? 'bound' : String(payload.windowMode || '').trim();
     const body = withDefaultNodeAndHost(payload, { requireHost: windowMode === 'bound' });
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation('POST', '/v1/roles/bind', body, 'ROLE_BIND_FAILED');
-    commitMutationResponse(resBody, body.scopeKey || '');
+    commitMutationResponse(resBody, body.scopeKey || '', startEpoch);
     return resBody;
   }
 
@@ -243,21 +255,23 @@ export function createControlClientMutations({
     const cleanSub = sanitizeSubscriptionPayload(rawSub);
     const body = { subscription: cleanSub };
     const fallbackScope = normalizeScopeKeyInput(cleanSub?.scopeKey || '');
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation('POST', '/v1/subscriptions/save', body, 'SAVE_SUBSCRIPTION_FAILED');
-    commitMutationResponse(resBody, fallbackScope);
+    commitMutationResponse(resBody, fallbackScope, startEpoch);
     return resBody;
   }
 
   async function deleteSubscription(payload = {}) {
     const clean = stripThinClientLocalFields(payload);
     const subscriptionId = typeof clean.subscriptionId === 'string' ? clean.subscriptionId.trim() : '';
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation(
       'POST',
       '/v1/subscriptions/delete',
       { subscriptionId },
       'DELETE_SUBSCRIPTION_FAILED'
     );
-    commitMutationResponse(resBody, clean.scopeKey || '');
+    commitMutationResponse(resBody, clean.scopeKey || '', startEpoch);
     return resBody;
   }
 
@@ -268,8 +282,9 @@ export function createControlClientMutations({
       preset: clean.preset,
       ...(clean.replaceExisting !== undefined ? { replaceExisting: Boolean(clean.replaceExisting) } : {}),
     };
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation('POST', '/v1/repos/preset', body, 'APPLY_PRESET_FAILED');
-    commitMutationResponse(resBody, clean.scopeKey || '');
+    commitMutationResponse(resBody, clean.scopeKey || '', startEpoch);
     return resBody;
   }
 
@@ -282,8 +297,9 @@ export function createControlClientMutations({
       ...(clean.number !== undefined ? { number: clean.number } : {}),
       ...(clean.slot !== undefined ? { slot: clean.slot } : {}),
     };
+    const startEpoch = typeof getLifecycleEpoch === 'function' ? getLifecycleEpoch() : null;
     const resBody = await sendSignedMutation('POST', '/v1/slots/release', body, 'RELEASE_SLOT_FAILED');
-    commitMutationResponse(resBody, clean.scopeKey || '');
+    commitMutationResponse(resBody, clean.scopeKey || '', startEpoch);
     return resBody;
   }
 
