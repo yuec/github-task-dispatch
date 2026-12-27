@@ -365,6 +365,7 @@ test('control-server: health, pairing, signed state, cluster salt, and extensibl
     ok: true,
     proto: 1,
     centerNodeId: center.nodeId,
+    centerHostId: '',
     controlEpoch: 1,
     saltEpoch: 1,
     instanceBootId: srv.instanceBootId,
@@ -1242,4 +1243,110 @@ test('control-server: POST /v1/scopes/check returns ordered deduplicated missing
     .split(/\r?\n/).length;
   assert.ok(scopesCheckLines <= 150, `scopes-check.mjs must stay <= 150 lines (got ${scopesCheckLines})`);
   assert.ok(serverLines <= 800, `server.mjs must stay <= 800 lines (got ${serverLines})`);
+});
+
+test('control-server: centerHostId validation (AC-1/AC-4/AC-6) and control-host wiring', async (t) => {
+  const { identityMod, pairingMod, envelopeMod, serverMod, tlsPinMod } = await loadClusterModules();
+  const { db, center, client, clusterId } = seedCluster(t, identityMod);
+  const tmpDir = makeTmpDir(t, 'gtd-ctrl-host-');
+  const { createControlHost } = await import('../src/sidecar/control-host.mjs');
+
+  // 1. Invalid non-empty or non-string centerHostId fails closed on createControlServer
+  for (const badHostId of ['Bad Host!', 'ANTIGRAVITY', 123, { id: 'codex' }, 'a'.repeat(33)]) {
+    await assert.rejects(
+      () => serverMod.createControlServer({ db, identity: center, clusterId, port: 0, centerHostId: badHostId }),
+      (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+    );
+  }
+
+  // 2. Trims valid centerHostId and exposes on GET /v1/state
+  const srv = await serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    centerHostId: ' antigravity ',
+  });
+  t.after(() => srv.close());
+  const v1 = pairingMod.createPairingVoucher(db.conn, {
+    clusterId,
+    centerNodeId: center.nodeId,
+    pubKeyFp: center.pubKeyFp,
+  });
+  await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'POST',
+    path: '/v1/pair/accept',
+    body: buildPairPayload(pairingMod, { voucher: v1, center, node: client }),
+  });
+  const stateRes = await tlsPinMod.pinnedHttpsRequest({
+    url: srv.url,
+    expectedPubKeyFp: center.pubKeyFp,
+    method: 'GET',
+    path: '/v1/state',
+    envelope: signForRequest(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: client, center }),
+  });
+  assert.equal(stateRes.status, 200);
+  assert.equal(stateRes.body.centerHostId, 'antigravity');
+
+  // 3. control-host wires hostAdapter.id when present and '' when absent (Standalone)
+  const hostDir1 = path.join(tmpDir, 'host-with-adapter');
+  const hostDir2 = path.join(tmpDir, 'host-standalone');
+  fs.mkdirSync(hostDir1, { recursive: true });
+  fs.mkdirSync(hostDir2, { recursive: true });
+  const { DispatchDb } = await import('../src/shared/db.mjs');
+  const db1 = new DispatchDb(path.join(hostDir1, 'dispatch.db'));
+  const db2 = new DispatchDb(path.join(hostDir2, 'dispatch.db'));
+  t.after(() => { db1.close(); db2.close(); });
+
+  const chWithAdapter = createControlHost({
+    getDbFn: () => db1,
+    getDataDirFn: () => hostDir1,
+    loadConfigFn: () => ({ controlServer: { enabled: true, host: '127.0.0.1', port: 0 } }),
+    hostAdapter: { id: 'antigravity', name: 'Antigravity' },
+    createDiscoveryFn: null,
+  });
+  t.after(() => chWithAdapter.stop());
+  const started1 = await chWithAdapter.start();
+  assert.equal(started1.started, true);
+  const { loadOrCreateNodeIdentity } = await import('../src/shared/cluster/identity.mjs');
+  const id1 = loadOrCreateNodeIdentity(hostDir1);
+  const peer1 = loadOrCreateNodeIdentity(path.join(tmpDir, 'peer-1'));
+  const vHost1 = pairingMod.createPairingVoucher(db1.conn, { clusterId: db1.getClusterState().clusterId, centerNodeId: id1.nodeId, pubKeyFp: id1.pubKeyFp });
+  await tlsPinMod.pinnedHttpsRequest({
+    url: started1.runtime.url, expectedPubKeyFp: id1.pubKeyFp, method: 'POST', path: '/v1/pair/accept',
+    body: buildPairPayload(pairingMod, { voucher: vHost1, center: id1, node: peer1 }),
+  });
+  const hostState1 = await tlsPinMod.pinnedHttpsRequest({
+    url: started1.runtime.url, expectedPubKeyFp: id1.pubKeyFp, method: 'GET', path: '/v1/state',
+    envelope: signForRequest(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: peer1, center: id1 }),
+  });
+  assert.equal(hostState1.status, 200);
+  assert.equal(hostState1.body.centerHostId, 'antigravity');
+
+  const chStandalone = createControlHost({
+    getDbFn: () => db2,
+    getDataDirFn: () => hostDir2,
+    loadConfigFn: () => ({ controlServer: { enabled: true, host: '127.0.0.1', port: 0 } }),
+    hostAdapter: null,
+    mode: 'standalone-control',
+    createDiscoveryFn: null,
+  });
+  t.after(() => chStandalone.stop());
+  const started2 = await chStandalone.start();
+  assert.equal(started2.started, true);
+  const id2 = loadOrCreateNodeIdentity(hostDir2);
+  const peer2 = loadOrCreateNodeIdentity(path.join(tmpDir, 'peer-2'));
+  const vHost2 = pairingMod.createPairingVoucher(db2.conn, { clusterId: db2.getClusterState().clusterId, centerNodeId: id2.nodeId, pubKeyFp: id2.pubKeyFp });
+  await tlsPinMod.pinnedHttpsRequest({
+    url: started2.runtime.url, expectedPubKeyFp: id2.pubKeyFp, method: 'POST', path: '/v1/pair/accept',
+    body: buildPairPayload(pairingMod, { voucher: vHost2, center: id2, node: peer2 }),
+  });
+  const hostState2 = await tlsPinMod.pinnedHttpsRequest({
+    url: started2.runtime.url, expectedPubKeyFp: id2.pubKeyFp, method: 'GET', path: '/v1/state',
+    envelope: signForRequest(envelopeMod, { method: 'GET', reqPath: '/v1/state', sender: peer2, center: id2 }),
+  });
+  assert.equal(hostState2.status, 200);
+  assert.equal(hostState2.body.centerHostId, '');
 });

@@ -4311,3 +4311,152 @@ test('Wave 2/2 (#271) real MCP stdio ui_wait_handshake: identify, bind (with/wit
   assert.deepEqual(timeoutRes.body?.state?.config?.subscriptions?.map((s) => s.id), ['sub:a:w1']);
   assert.deepEqual(timeoutRes.body?.state?.tasks?.map((x) => x.number), [101]);
 });
+
+test('AC-1/AC-3/AC-4/AC-6: control-client validates centerHostId, preserves across mutations, and clears on Standalone switch', async (t) => {
+  const mods = await loadClusterModules();
+  const stateMod = await import('../src/client/control-client-state.mjs');
+  const tmpDir = makeTmpDir(t, 'gtd-cc-centerhost-');
+  const centerDir = path.join(tmpDir, 'center');
+  const clientDir = path.join(tmpDir, 'client');
+  fs.mkdirSync(centerDir, { recursive: true });
+  fs.mkdirSync(clientDir, { recursive: true });
+
+  const center = mods.identityMod.loadOrCreateNodeIdentity(centerDir);
+  const client = mods.identityMod.loadOrCreateNodeIdentity(clientDir);
+  const clusterId = 'cluster-centerhost-test';
+  const db = new DispatchDb(path.join(centerDir, 'dispatch.db'));
+  t.after(() => db.close());
+  db.initOrGetClusterState({ clusterId, centerNodeId: center.nodeId, nowMs: Date.now() });
+
+  // Unit validation of createInitialClientState & validateStateHeaderPayload
+  assert.equal(stateMod.createInitialClientState(center.nodeId).centerHostId, '');
+  assert.equal(
+    stateMod.validateStateHeaderPayload({ centerNodeId: center.nodeId, controlEpoch: 1 }, { cleanCenterNodeId: center.nodeId }).centerHostId,
+    ''
+  );
+  assert.equal(
+    stateMod.validateStateHeaderPayload(
+      { centerNodeId: center.nodeId, controlEpoch: 1, centerHostId: ' antigravity ' },
+      { cleanCenterNodeId: center.nodeId }
+    ).centerHostId,
+    'antigravity'
+  );
+  for (const badCenterHost of ['Bad Host!', 'ANTIGRAVITY', 123, { id: 'codex' }]) {
+    assert.throws(
+      () =>
+        stateMod.validateStateHeaderPayload(
+          { centerNodeId: center.nodeId, controlEpoch: 1, centerHostId: badCenterHost },
+          { cleanCenterNodeId: center.nodeId }
+        ),
+      (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+    );
+  }
+
+  const SCOPE = 'github.com|default|acme/centerhost';
+  const cfgPath = path.join(centerDir, 'config.json');
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 3,
+      repos: [{ id: `repo:${SCOPE}`, scopeKey: SCOPE, repo: 'acme/centerhost', enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:ch:ctrl',
+          scopeKey: SCOPE,
+          repo: 'acme/centerhost',
+          unit: 'Control',
+          role: 'control',
+          routeMode: 'per-role',
+          nodeId: '',
+          hostId: '',
+          conversationId: 'conv-center-ctrl',
+          enabled: true,
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  // Start host-managed Center (antigravity) and pair client (codex)
+  const srvHost = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: cfgPath,
+    centerHostId: 'antigravity',
+  });
+  let activeSrv = srvHost;
+  t.after(() => activeSrv?.close());
+
+  const voucher = mods.pairingMod.createPairingVoucher(db.conn, { clusterId, centerNodeId: center.nodeId, pubKeyFp: center.pubKeyFp });
+  const nowMs = Date.now();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const sig = mods.pairingMod.signPairingProof({
+    voucherId: voucher.voucherId,
+    centerNodeId: center.nodeId,
+    nodeId: client.nodeId,
+    pubKeyFp: client.pubKeyFp,
+    tsMs: nowMs,
+    nonce,
+    privKeyPem: client.privKeyPem,
+  });
+  const pairRes = await mods.tlsPinMod.pinnedHttpsRequest({
+    url: srvHost.url, expectedPubKeyFp: center.pubKeyFp, method: 'POST', path: '/v1/pair/accept',
+    body: { voucherId: voucher.voucherId, pairingToken: voucher.pairingToken, nodeId: client.nodeId, pubKeyPem: client.pubKeyPem, displayName: 'Client', locality: 'local', tsMs: nowMs, nonce, signature: sig },
+  });
+  assert.equal(pairRes.status, 200);
+
+  let manualUrl = srvHost.url;
+  const cc = mods.clientMod.createControlClient({
+    identity: client,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', get manualUrl() { return manualUrl; }, expectedPubKeyFp: center.pubKeyFp },
+    hostAdapter: makeCustomHostAdapter('codex'),
+    scopeKey: SCOPE,
+    eventMode: 'poll',
+    pollTimeoutMs: 50,
+    heartbeatIntervalMs: 60_000,
+    writeTimeoutMs: 5000,
+  });
+  t.after(() => cc.stop());
+  await cc.start();
+
+  // AC-1 & AC-2: centerHostId is 'antigravity' (not client's 'codex'), boundHostId is 'antigravity'
+  const st1 = cc.getState();
+  assert.equal(st1.connectionState, 'online');
+  assert.equal(st1.centerHostId, 'antigravity');
+  assert.equal(st1.scope.control.boundHostId, 'antigravity');
+  assert.equal(st1.config.subscriptions[0].boundHostId, 'antigravity');
+
+  // AC-3: mutation response keeps centerHostId and boundHostId without flicker
+  const saveRes = await cc.saveSubscription({
+    subscription: { scopeKey: SCOPE, repo: 'acme/centerhost', unit: 'Worker', role: 'worker', routeMode: 'ephemeral' },
+  });
+  assert.equal(saveRes.ok, true);
+  const stAfterMut = cc.getState();
+  assert.equal(stAfterMut.centerHostId, 'antigravity');
+  assert.equal(stAfterMut.scope.control.boundHostId, 'antigravity');
+  assert.equal(stAfterMut.config.subscriptions.find((s) => s.id === 'sub:ch:ctrl').boundHostId, 'antigravity');
+
+  // AC-6: restart Center as Standalone (centerHostId: '') -> state.centerHostId resets to ''
+  const hostPort = new URL(srvHost.url).port;
+  await srvHost.close();
+  const srvStandalone = await mods.serverMod.createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: Number(hostPort),
+    configPath: cfgPath,
+    centerHostId: '',
+  });
+  activeSrv = srvStandalone;
+  manualUrl = srvStandalone.url;
+  await waitForCondition(
+    () => cc.getState().connectionState === 'online' && cc.getState().instanceBootId === srvStandalone.instanceBootId
+  );
+  const stStandalone = cc.getState();
+  assert.equal(stStandalone.centerHostId, '');
+  assert.equal(stStandalone.scope.control.boundHostId, '');
+});

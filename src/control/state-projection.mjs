@@ -13,6 +13,7 @@ import { getKv } from '../shared/db/coordination.mjs';
 import { getRepoItem, getRepoSyncState, listIssueDependencies, listRepoItems } from '../shared/db/layer1-repos.mjs';
 import { listActiveOccupancy, listDispatchLogs, listLabelEpochsForItem, listQueuedBusyDispatches } from '../shared/db/layer2-subscriptions.mjs';
 import { getLatestExplicitDecisionAtForThread, getLatestHumanReplyAtForThread, getTaskChannelThread, listTaskChannelThreads } from '../shared/db/task-threads.mjs';
+import { normalizeCenterHostId, resolveEffectiveBoundHostId, resolveSubscriptionBoundHostId } from '../shared/cluster/target-binding.mjs';
 import { collectControlPathPrefixes } from '../shared/dispatch-routing.mjs';
 import { redactSensitiveText } from '../shared/github-projects-helpers.mjs';
 import { matchesLabelCompoundRule } from '../shared/rule-engine.mjs';
@@ -378,7 +379,7 @@ function attachDecisionStateToTasks(db, scopedSubs, tasks = []) {
   });
 }
 
-function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, extraPrefixes) {
+function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, effectiveCenterHostId, extraPrefixes) {
   const rawSubs = [];
   const subOwnerById = new Map();
   const memberOwnerByKey = new Map();
@@ -398,7 +399,7 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
       const mNodeId = String(m?.nodeId || '').trim();
       const mHostId = String(m?.hostId || '').trim();
       const boundNodeId = windowBound ? (mNodeId || subNodeId || effectiveCenterNodeId) : '';
-      const boundHostId = windowBound ? (mHostId || subHostId) : '';
+      const boundHostId = resolveEffectiveBoundHostId({ windowBound, boundNodeId, subNodeId, subHostId, memberNodeId: mNodeId, memberHostId: mHostId, centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId });
       const ownerNode = boundNodeId || mNodeId || subNodeId || effectiveCenterNodeId;
       memberOwnerByKey.set(`${subId}:${memberId}`, ownerNode);
       if (convId) memberOwnerBySubConv.set(`${subId}:${convId}`, ownerNode);
@@ -416,7 +417,7 @@ function buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effecti
     const subConvId = normalizeConversationId(sub.conversationId);
     const windowBound = routeMode === 'pool' ? poolMembers.some((m) => m.windowBound) : Boolean(subConvId);
     const boundNodeId = windowBound ? (subNodeId || effectiveCenterNodeId) : '';
-    const boundHostId = windowBound ? subHostId : '';
+    const boundHostId = resolveSubscriptionBoundHostId({ routeMode, windowBound, boundNodeId, subNodeId, subHostId, poolMembers, centerNodeId: effectiveCenterNodeId, centerHostId: effectiveCenterHostId });
     const ownerNode = boundNodeId || subNodeId || effectiveCenterNodeId;
     subOwnerById.set(subId, ownerNode);
     const hc = isPlainObject(sub.humanChannel)
@@ -666,11 +667,12 @@ export function buildSanitizedScopeProjection(connOrDb, configPath, scopeKey, no
   const rawCfg = readControlConfig(configPath);
   const extraPrefixes = collectProjectionPathPrefixes(conn, configPath, rawCfg);
   const effectiveCenterNodeId = String(opts.centerNodeId || getClusterState(conn)?.centerNodeId || '').trim();
+  const effectiveCenterHostId = normalizeCenterHostId(opts.centerHostId);
   const cleanSenderNodeId = String(opts.senderNodeId || '').trim();
   const isLocalNodeOwner = (ownerNodeId) => Boolean(cleanSenderNodeId) && String(ownerNodeId || effectiveCenterNodeId || '').trim() === cleanSenderNodeId;
 
   const scopedRawRepo = (Array.isArray(rawCfg?.repos) ? rawCfg.repos : []).find((r) => buildSanitizedRepoEntry(r, extraPrefixes)?.scopeKey === cleanScopeKey) || null;
-  const { rawSubs, subOwnerById, memberOwnerByKey, resolveOwner } = buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, extraPrefixes);
+  const { rawSubs, subOwnerById, memberOwnerByKey, resolveOwner } = buildSanitizedSubscriptions(rawCfg, cleanScopeKey, parsedScope, effectiveCenterNodeId, effectiveCenterHostId, extraPrefixes);
 
   const totalOpenRow = conn.prepare("SELECT COUNT(*) AS cnt FROM repo_items WHERE scope_key = ? AND state = 'open'").get(cleanScopeKey);
   const rawOpenTasks = listRepoItems(conn, { scopeKey: cleanScopeKey, state: 'open', limit: MAX_SCOPE_TASKS });

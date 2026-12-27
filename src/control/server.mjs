@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { buildCanonicalPath, verifyEnvelope } from '../shared/cluster/envelope.mjs';
 import { createSelfSignedTlsCert } from '../shared/cluster/identity.mjs';
 import { parseStrictJson, redeemPairingVoucher } from '../shared/cluster/pairing.mjs';
+import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import { ROUTE_MODES, normalizeConversationId } from '../shared/config.mjs';
 import { getClusterState, initOrGetClusterState } from '../shared/db/cluster-state.mjs';
 import { registerActivePaneOwner } from '../shared/db/coordination.mjs';
@@ -216,7 +217,7 @@ function resolveClusterStateOrInit(db, conn, identity, clusterId) {
   return existing;
 }
 
-function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs }) {
+function buildRouteTable(conn, instanceBootId, routes, { db = null, events, configPath, keepaliveIntervalMs, centerHostId = '' }) {
   const routeTable = new Map();
 
   routeTable.set('GET /v1/health', {
@@ -436,6 +437,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
               db,
               senderNodeId: ctx.senderNodeId,
               centerNodeId: ctx.clusterState.centerNodeId,
+              centerHostId,
             })
           : null;
         return {
@@ -444,6 +446,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
             ok: true,
             proto: 1,
             centerNodeId: ctx.clusterState.centerNodeId,
+            centerHostId,
             controlEpoch: ctx.clusterState.controlEpoch,
             saltEpoch: ctx.clusterState.saltEpoch,
             instanceBootId,
@@ -489,7 +492,7 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     handler: createScopesCheckHandler({ configPath }),
   });
 
-  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId });
+  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId, centerHostId });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {
@@ -530,7 +533,9 @@ export async function createControlServer({
   maxEventsBuffer,
   keepaliveIntervalMs = DEFAULT_SSE_KEEPALIVE_MS,
   onPeerRevoked = null,
+  centerHostId = '',
 } = {}) {
+  const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   const conn = db?.conn || db;
   if (!conn || typeof conn.prepare !== 'function') throw new Error('createControlServer requires a DispatchDb instance or SQLite connection');
   if (!identity?.nodeId || !identity?.pubKeyFp || !identity?.pubKeyPem || !identity?.privKeyPem) {
@@ -558,6 +563,7 @@ export async function createControlServer({
     events,
     configPath: String(configPath || '').trim(),
     keepaliveIntervalMs,
+    centerHostId: cleanCenterHostId,
   });
 
   let boundPort = 0;

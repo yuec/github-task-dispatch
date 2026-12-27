@@ -985,3 +985,136 @@ test('Boundary-1: concurrent binds preserve bind_events buckets, cross-node/host
   const hygiene = runStaticHygiene({ rootDir: WORKTREE_ROOT, checkGitFactory: false });
   assert.equal(hygiene.ok, true, `Static hygiene violations:\n${(hygiene.violations || []).join('\n')}`);
 });
+
+test('AC-1..AC-6: mutation routes preserve boundHostId and applyControlBindingProjection validates centerHostId without hostInfo leak', async (t) => {
+  const { applyControlBindingProjection } = await import('../src/server/control-binding-projection.mjs');
+  const { cfgPath, db, center, nodeA, nodeB, clusterId } = seedFixture(t);
+  // Clear sub:alpha:control hostId to '' so we verify Center backfill (not pre-existing hostId)
+  const rawSeedCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  rawSeedCfg.subscriptions = rawSeedCfg.subscriptions.map((s) =>
+    s.id === 'sub:alpha:control' ? { ...s, nodeId: '', hostId: '' } : s
+  );
+  fs.writeFileSync(cfgPath, JSON.stringify(rawSeedCfg, null, 2), 'utf8');
+  const srv = await createControlServer({
+    db,
+    identity: center,
+    clusterId,
+    port: 0,
+    configPath: cfgPath,
+    centerHostId: 'antigravity',
+  });
+  t.after(() => srv.close());
+
+  // 1. Mutation responses (/v1/subscriptions/save, /v1/roles/bind, /v1/handshakes/bind, /v1/slots/release, /v1/subscriptions/delete)
+  // keep boundHostId: 'antigravity' on Center-bound Control (nodeId='', hostId='') without mutating raw fields.
+  const saveRes = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Reviewer',
+      role: 'reviewer',
+      routeMode: 'per-role',
+      enabled: true,
+    },
+  });
+  assert.equal(saveRes.status, 200);
+  const ctrlAfterSave = saveRes.body.scope.subscriptions.find((s) => s.id === 'sub:alpha:control');
+  assert.equal(ctrlAfterSave.nodeId, '');
+  assert.equal(ctrlAfterSave.hostId, '');
+  assert.equal(ctrlAfterSave.boundHostId, 'antigravity');
+  assert.equal(saveRes.body.scope.control.boundHostId, 'antigravity');
+  assert.equal(saveRes.body.scope.agentStates[SCOPE_ALPHA].find((a) => a.subscriptionId === 'sub:alpha:control').boundHostId, 'antigravity');
+
+  const createdSubId = saveRes.body.subscription.id;
+  const bindRes = await signedPost(srv, center, nodeA, '/v1/roles/bind', {
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    subscriptionId: createdSubId,
+    conversationId: 'conv-rev-a1',
+  });
+  assert.equal(bindRes.status, 200);
+  assert.equal(bindRes.body.scope.control.boundHostId, 'antigravity');
+  assert.equal(bindRes.body.scope.subscriptions.find((s) => s.id === createdSubId).boundHostId, 'codex');
+
+  const hsBindRes = await signedPost(srv, center, nodeA, '/v1/handshakes/bind', {
+    nodeId: nodeA.nodeId,
+    hostId: 'codex',
+    subscriptionId: 'sub:alpha:planner',
+    conversationId: 'conv-plan-a1',
+  });
+  assert.equal(hsBindRes.status, 200);
+  assert.equal(hsBindRes.body.scope.control.boundHostId, 'antigravity');
+
+  const relRes = await signedPost(srv, center, nodeA, '/v1/slots/release', {
+    scopeKey: SCOPE_ALPHA,
+    number: 101,
+  });
+  assert.equal(relRes.status, 200);
+  assert.equal(relRes.body.scope.control.boundHostId, 'antigravity');
+
+  const delRes = await signedPost(srv, center, nodeA, '/v1/subscriptions/delete', {
+    subscriptionId: createdSubId,
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.body.scope.control.boundHostId, 'antigravity');
+
+  // 2. applyControlBindingProjection: 2-arg compatibility, never leaks hostInfo.id, rejects bad centerHostId, non-mutating
+  const baseCfg = {
+    subscriptions: [
+      { id: 's-ctrl', unit: 'Control', role: 'control', routeMode: 'per-role', nodeId: '', hostId: '', conversationId: 'conv-c' },
+      {
+        id: 's-pool', unit: 'Worker', role: 'worker', routeMode: 'pool', nodeId: '', hostId: '',
+        poolMembers: [
+          { memberId: 'm1', unit: 'W1', nodeId: '', hostId: '', conversationId: 'conv-m1' },
+          { memberId: 'm2', unit: 'W2', nodeId: nodeB.nodeId, hostId: '', conversationId: 'conv-m2' },
+        ],
+      },
+    ],
+  };
+  const baseAgents = {
+    [SCOPE_ALPHA]: [
+      { subscriptionId: 's-ctrl', unit: 'Control', memberStates: [] },
+      { subscriptionId: 's-pool', unit: 'Worker', memberStates: [{ memberId: 'm1' }, { memberId: 'm2' }] },
+    ],
+  };
+  const snapshotBefore = JSON.stringify(baseCfg);
+
+  // 2a. 2-arg without centerHostId: MUST NOT read hostInfo.id
+  const noCenterHost = applyControlBindingProjection(
+    { centerNodeId: center.nodeId, hostInfo: { id: 'codex' }, config: baseCfg, agentStates: baseAgents },
+    db
+  );
+  assert.equal(noCenterHost.centerHostId, '');
+  assert.equal(noCenterHost.config.subscriptions.find((s) => s.id === 's-ctrl').boundHostId, '');
+  assert.equal(noCenterHost.agentStates[SCOPE_ALPHA][0].boundHostId, '');
+  assert.equal(JSON.stringify(baseCfg), snapshotBefore);
+
+  // 2b. 3-arg opts.centerHostId='antigravity' + mixed pool guard
+  const withCenterHost = applyControlBindingProjection(
+    { centerNodeId: center.nodeId, hostInfo: { id: 'codex' }, config: baseCfg, agentStates: baseAgents },
+    db,
+    { centerHostId: 'antigravity' }
+  );
+  assert.equal(withCenterHost.centerHostId, 'antigravity');
+  const projCtrl = withCenterHost.config.subscriptions.find((s) => s.id === 's-ctrl');
+  assert.equal(projCtrl.boundHostId, 'antigravity');
+  assert.equal(projCtrl.nodeId, '');
+  assert.equal(projCtrl.hostId, '');
+  const projPool = withCenterHost.config.subscriptions.find((s) => s.id === 's-pool');
+  assert.equal(projPool.boundHostId, '', 'mixed pool parent must stay empty');
+  assert.equal(projPool.poolMembers.find((m) => m.memberId === 'm1').boundHostId, 'antigravity');
+  assert.equal(projPool.poolMembers.find((m) => m.memberId === 'm2').boundHostId, '');
+  assert.equal(withCenterHost.agentStates[SCOPE_ALPHA][0].boundHostId, 'antigravity');
+  assert.equal(withCenterHost.agentStates[SCOPE_ALPHA][1].boundHostId, '');
+  assert.equal(JSON.stringify(baseCfg), snapshotBefore);
+
+  // 2c. Invalid centerHostId throws fail-closed
+  assert.throws(
+    () => applyControlBindingProjection({ centerNodeId: center.nodeId, centerHostId: 'Bad Host!', config: baseCfg }, db),
+    (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+  );
+  assert.throws(
+    () => applyControlBindingProjection({ centerNodeId: center.nodeId, config: baseCfg }, db, { centerHostId: 42 }),
+    (err) => err?.code === 'INVALID_CENTER_HOST_ID'
+  );
+});

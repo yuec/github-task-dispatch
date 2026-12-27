@@ -1,6 +1,7 @@
 import { pinnedHttpsRequest } from '../control/tls-pin.mjs';
 import { signEnvelope } from '../shared/cluster/envelope.mjs';
 import { normalizeHttpsEndpointUrl } from '../shared/cluster/discovery-config.mjs';
+import { normalizeCenterHostId } from '../shared/cluster/target-binding.mjs';
 import { parseScopeKey } from '../shared/scope-key.mjs';
 
 export function abortStreamResources(ctrl, handle) {
@@ -434,6 +435,7 @@ export function createInitialClientState(cleanCenterNodeId = '') {
     lastSyncedAt: 0,
     offlineReason: 'NOT_STARTED',
     centerNodeId: cleanCenterNodeId,
+    centerHostId: '',
     controlEpoch: 0,
     saltEpoch: 0,
     instanceBootId: '',
@@ -495,6 +497,7 @@ export function validateStateHeaderPayload(body, { cleanCenterNodeId = '', curre
   if (!srvCenter || srvCenter !== cleanCenterNodeId) {
     throw failWithCode('CENTER_NODE_MISMATCH', `CENTER_NODE_MISMATCH: expected ${cleanCenterNodeId}, got ${srvCenter || 'empty'}`);
   }
+  const centerHostId = normalizeCenterHostId(body?.centerHostId);
   const srvEpoch = Number(body?.controlEpoch);
   if (!Number.isInteger(srvEpoch) || srvEpoch < 1) {
     throw failWithCode('INVALID_CONTROL_EPOCH', 'INVALID_CONTROL_EPOCH');
@@ -504,6 +507,7 @@ export function validateStateHeaderPayload(body, { cleanCenterNodeId = '', curre
   }
   return {
     srvEpoch,
+    centerHostId,
     saltEpoch: Number(body?.saltEpoch || 0),
     instanceBootId: String(body?.instanceBootId || ''),
     hostRuntimes: Array.isArray(body?.hostRuntimes) ? body.hostRuntimes : null,

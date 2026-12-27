@@ -1,37 +1,62 @@
+import { normalizeCenterHostId, resolveEffectiveBoundHostId, resolveSubscriptionBoundHostId } from '../shared/cluster/target-binding.mjs';
 import { normalizeConversationId } from '../shared/config.mjs';
 
-function projectPoolMemberBinding(member, subNodeId, subHostId, effectiveCenterNodeId) {
+function projectPoolMemberBinding(member, subNodeId, subHostId, effectiveCenterNodeId, effectiveCenterHostId) {
   const convId = normalizeConversationId(member?.conversationId);
   const windowBound = Boolean(convId);
   const mNodeId = String(member?.nodeId || '').trim();
   const mHostId = String(member?.hostId || '').trim();
+  const boundNodeId = windowBound ? (mNodeId || subNodeId || effectiveCenterNodeId) : '';
+  const boundHostId = resolveEffectiveBoundHostId({
+    windowBound,
+    boundNodeId,
+    subNodeId,
+    subHostId,
+    memberNodeId: mNodeId,
+    memberHostId: mHostId,
+    centerNodeId: effectiveCenterNodeId,
+    centerHostId: effectiveCenterHostId,
+  });
   return {
     ...member,
     conversationId: convId,
     windowBound,
-    boundNodeId: windowBound ? (mNodeId || subNodeId || effectiveCenterNodeId) : '',
-    boundHostId: windowBound ? (mHostId || subHostId) : '',
+    boundNodeId,
+    boundHostId,
     nodeId: mNodeId,
     hostId: mHostId,
   };
 }
 
-function projectSubscriptionBinding(sub, effectiveCenterNodeId) {
+function projectSubscriptionBinding(sub, effectiveCenterNodeId, effectiveCenterHostId) {
   if (!sub || typeof sub !== 'object') return sub;
   const subNodeId = String(sub.nodeId || '').trim();
   const subHostId = String(sub.hostId || '').trim();
   const routeMode = String(sub.routeMode || 'per-role').trim();
   const poolMembers = Array.isArray(sub.poolMembers)
-    ? sub.poolMembers.map((m) => projectPoolMemberBinding(m, subNodeId, subHostId, effectiveCenterNodeId))
+    ? sub.poolMembers.map((m) =>
+        projectPoolMemberBinding(m, subNodeId, subHostId, effectiveCenterNodeId, effectiveCenterHostId)
+      )
     : [];
   const subConvId = normalizeConversationId(sub.conversationId);
   const windowBound = routeMode === 'pool' ? poolMembers.some((m) => m.windowBound) : Boolean(subConvId);
+  const boundNodeId = windowBound ? (subNodeId || effectiveCenterNodeId) : '';
+  const boundHostId = resolveSubscriptionBoundHostId({
+    routeMode,
+    windowBound,
+    boundNodeId,
+    subNodeId,
+    subHostId,
+    poolMembers,
+    centerNodeId: effectiveCenterNodeId,
+    centerHostId: effectiveCenterHostId,
+  });
   return {
     ...sub,
     conversationId: subConvId,
     windowBound,
-    boundNodeId: windowBound ? (subNodeId || effectiveCenterNodeId) : '',
-    boundHostId: windowBound ? subHostId : '',
+    boundNodeId,
+    boundHostId,
     nodeId: subNodeId,
     hostId: subHostId,
     poolMembers,
@@ -40,9 +65,9 @@ function projectSubscriptionBinding(sub, effectiveCenterNodeId) {
 
 /**
  * Purely clone and enrich Control UI state (`config.subscriptions`, `agentStates`, `localNodeId`,
- * `centerNodeId`) with `windowBound` / `boundNodeId` / `boundHostId` matching `state-projection.mjs`.
+ * `centerNodeId`, `centerHostId`) with `windowBound` / `boundNodeId` / `boundHostId` matching `state-projection.mjs`.
  */
-export function applyControlBindingProjection(uiState, db = null) {
+export function applyControlBindingProjection(uiState, db = null, opts = null) {
   if (!uiState || typeof uiState !== 'object') return uiState;
   const centerNodeId = String(
     uiState.centerNodeId ||
@@ -51,11 +76,16 @@ export function applyControlBindingProjection(uiState, db = null) {
       uiState.controlRuntime?.nodeId ||
       ''
   ).trim();
+  const validatedUiCenterHostId = normalizeCenterHostId(uiState.centerHostId);
+  const centerHostId =
+    opts && opts.centerHostId !== undefined
+      ? normalizeCenterHostId(opts.centerHostId)
+      : validatedUiCenterHostId;
   const localNodeId = String(uiState.localNodeId || centerNodeId || '').trim();
 
   const rawCfg = uiState.config && typeof uiState.config === 'object' ? uiState.config : {};
   const rawSubs = Array.isArray(rawCfg.subscriptions) ? rawCfg.subscriptions : [];
-  const projectedSubs = rawSubs.map((sub) => projectSubscriptionBinding(sub, centerNodeId));
+  const projectedSubs = rawSubs.map((sub) => projectSubscriptionBinding(sub, centerNodeId, centerHostId));
   const subById = new Map(projectedSubs.map((sub) => [sub.id, sub]));
 
   let nextAgentStates = uiState.agentStates;
@@ -97,6 +127,7 @@ export function applyControlBindingProjection(uiState, db = null) {
     ...uiState,
     localNodeId,
     centerNodeId,
+    centerHostId,
     controlNodeId: centerNodeId,
     config: {
       ...rawCfg,

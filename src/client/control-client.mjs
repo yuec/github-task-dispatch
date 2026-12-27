@@ -192,6 +192,7 @@ export function createControlClient({
   function commitStateHeader(validated) {
     activeEpoch = validated.srvEpoch;
     state.controlEpoch = validated.srvEpoch;
+    if (validated.centerHostId !== undefined) state.centerHostId = validated.centerHostId;
     if (validated.saltEpoch !== undefined) state.saltEpoch = validated.saltEpoch;
     if (validated.instanceBootId !== undefined) state.instanceBootId = validated.instanceBootId;
     if (validated.hostRuntimes) state.hostRuntimes = validated.hostRuntimes;

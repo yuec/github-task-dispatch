@@ -710,7 +710,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       discoveryDiagnostics: resolvedDiscoveryDiagnostics,
       agentStates,
       syncSummary,
-    }, db);
+    }, db, { centerHostId: hostAdapter?.id || '' });
   }
 
   async function buildStateForCall(db, cfg, extra, overrides = {}) {

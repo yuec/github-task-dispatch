@@ -5,6 +5,105 @@ export { HOST_ID_RE };
 export const NODE_ID_RE = /^node:[0-9a-f]{16}$/;
 
 /**
+ * Validate and normalize optional `centerHostId` (`undefined`/`null`/empty -> `""`).
+ * Rejects non-strings and non-empty values not matching `HOST_ID_RE` with `INVALID_CENTER_HOST_ID`.
+ */
+export function normalizeCenterHostId(raw) {
+  if (raw === undefined || raw === null) return '';
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('Invalid centerHostId: must be a string'), {
+      code: 'INVALID_CENTER_HOST_ID',
+    });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (!HOST_ID_RE.test(trimmed)) {
+    throw Object.assign(new Error(`Invalid centerHostId "${trimmed}": must match ${HOST_ID_RE}`), {
+      code: 'INVALID_CENTER_HOST_ID',
+    });
+  }
+  return trimmed;
+}
+
+/**
+ * Compute projected `boundHostId` for a subscription or pool member without mutating
+ * original `(nodeId, hostId)` config fields.
+ */
+export function resolveEffectiveBoundHostId({
+  windowBound = false,
+  boundNodeId = '',
+  subNodeId = '',
+  subHostId = '',
+  memberNodeId = '',
+  memberHostId = '',
+  centerNodeId = '',
+  centerHostId = '',
+} = {}) {
+  if (!windowBound) return '';
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+  const cleanBoundNode = clean(boundNodeId);
+  const cleanSubNode = clean(subNodeId);
+  const cleanSubHost = clean(subHostId);
+  const cleanMemberNode = clean(memberNodeId);
+  const cleanMemberHost = clean(memberHostId);
+  const cleanCenterNode = clean(centerNodeId);
+  const cleanCenterHost = clean(centerHostId);
+
+  const explicitHost =
+    cleanMemberNode && cleanMemberNode !== cleanSubNode
+      ? cleanMemberHost
+      : cleanMemberHost || cleanSubHost;
+  if (explicitHost) return explicitHost;
+
+  const isCenterBound = cleanCenterNode
+    ? cleanBoundNode === cleanCenterNode
+    : cleanBoundNode === '';
+  if (isCenterBound && cleanCenterHost && HOST_ID_RE.test(cleanCenterHost)) {
+    return cleanCenterHost;
+  }
+  return '';
+}
+
+/**
+ * Compute projected `boundHostId` for a subscription, guarding `pool` parents against
+ * misleading Center fallback when bound members target remote or mixed nodes.
+ */
+export function resolveSubscriptionBoundHostId({
+  routeMode = 'per-role',
+  windowBound = false,
+  boundNodeId = '',
+  subNodeId = '',
+  subHostId = '',
+  poolMembers = [],
+  centerNodeId = '',
+  centerHostId = '',
+} = {}) {
+  if (!windowBound) return '';
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '');
+  const cleanSubNode = clean(subNodeId);
+  const cleanSubHost = clean(subHostId);
+  const cleanCenterNode = clean(centerNodeId);
+  if (routeMode === 'pool' && !cleanSubHost) {
+    const boundMembers = (Array.isArray(poolMembers) ? poolMembers : []).filter((m) => m?.windowBound);
+    const allCenterBound =
+      boundMembers.length > 0 &&
+      boundMembers.every((m) => {
+        const mBoundNode = clean(m?.boundNodeId);
+        return cleanCenterNode ? mBoundNode === cleanCenterNode : mBoundNode === '';
+      });
+    if (!allCenterBound) return '';
+  }
+  return resolveEffectiveBoundHostId({
+    windowBound,
+    boundNodeId,
+    subNodeId: cleanSubNode,
+    subHostId: cleanSubHost,
+    centerNodeId: cleanCenterNode,
+    centerHostId,
+  });
+}
+
+/**
  * Validate and normalize optional `(nodeId, hostId)` target binding fields.
  * Uses `HOST_ID_RE` without hardcoding a closed list of host IDs.
  */

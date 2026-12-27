@@ -254,6 +254,7 @@ export function buildClientUiState({
     offlineReason,
     localNodeId: String(cs.localNodeId || snapshot.localNodeId || ''),
     centerNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
+    centerHostId: cs.centerHostId !== undefined ? String(cs.centerHostId || '') : String(snapshot.centerHostId || ''),
     controlNodeId: String(cs.centerNodeId || snapshot.centerNodeId || ''),
     controlEpoch: Number(cs.controlEpoch || snapshot.controlEpoch || 0),
     activeScopeKey,
