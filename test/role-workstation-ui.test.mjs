@@ -5609,3 +5609,72 @@ test('RoleStationsView attaches Radix Tooltip on truncated stalled notice and re
     env.cleanup();
   }
 });
+
+test('TeamOffice shows centerHostId on implicit ephemeral/bound desks while keeping unbound per-role and active-pane empty with alignment placeholders', async () => {
+  const env = makeTempEnv('gtd-office-center-host-');
+  try {
+    const ui = await loadUiHarness(env.dir);
+    const repo = 'acme/app';
+    const subs = makeFactorySubs(repo);
+    // Control (bound, implicit), Planner (ephemeral), Sensor (ephemeral), Worker (pool: bound unbound + ephemeral), Judge (per-role unbound), ActivePane
+    subs[0].conversationId = 'conv-ctrl';
+    subs[0].windowBound = true;
+    subs[0].boundNodeId = 'node:center';
+    subs[0].boundHostId = 'antigravity';
+    subs[3].poolMembers[0].windowMode = 'bound';
+    subs[3].poolMembers[0].conversationId = '';
+    subs[3].poolMembers[0].windowBound = false;
+    subs[3].poolMembers[1].windowMode = 'ephemeral';
+    subs[3].poolMembers[1].conversationId = '';
+    subs[4].routeMode = 'per-role';
+    subs[4].conversationId = '';
+    subs[4].windowBound = false;
+    subs.push(makeSub(repo, 'ActivePane', 'custom', { id: 'sub:active-pane', routeMode: 'active-pane' }));
+    const agentStates = ui.StatusLib.resolveRepoAgentStates({
+      repo,
+      subscriptions: subs,
+      tasks: [],
+    });
+    const mounted = ui.__mount(
+      (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.RoleStationsView, p)),
+      {
+        repo,
+        tasks: [],
+        subscriptions: subs,
+        agentStates,
+        hostRuntimes: [],
+        officeActions: {
+          centerNodeId: 'node:center',
+          centerHostId: 'antigravity',
+          controlOnline: true,
+          localNodeId: 'node:center',
+          thisWindow: { convId: 'conv-ctrl', source: 'host', identifiedAt: 0 },
+        },
+        onInspectTask: () => {},
+      }
+    );
+    const deskBadge = (id) => {
+      const d = mounted.findAll((el) => el.tag === 'button' && el.props?.['data-desk'] === id)[0];
+      assert.ok(d, `Missing desk ${id}`);
+      return {
+        desk: d,
+        host: mounted.findAll((el) => el.props?.['data-target-host'] !== undefined, d)[0]?.props?.['data-target-host'],
+        placeholder: mounted.findAll((el) => el.props?.['data-host-slot'] === 'placeholder', d).length,
+      };
+    };
+    assert.equal(deskBadge(subs[0].id).host, 'antigravity');
+    assert.equal(deskBadge(subs[0].id).desk.props?.['data-this-window'], 'true');
+    assert.equal(deskBadge(subs[1].id).host, 'antigravity');
+    assert.equal(deskBadge(subs[1].id).desk.props?.['data-this-window'], undefined);
+    assert.equal(deskBadge(subs[2].id).host, 'antigravity');
+    assert.equal(deskBadge(subs[3].poolMembers[0].memberId).host, undefined);
+    assert.equal(deskBadge(subs[3].poolMembers[0].memberId).placeholder, 1);
+    assert.equal(deskBadge(subs[3].poolMembers[1].memberId).host, 'antigravity');
+    assert.equal(deskBadge(subs[4].id).host, undefined);
+    assert.equal(deskBadge(subs[4].id).placeholder, 1);
+    assert.equal(mounted.textOf().includes('目标离线'), false);
+    mounted.unmount();
+  } finally {
+    env.cleanup();
+  }
+});

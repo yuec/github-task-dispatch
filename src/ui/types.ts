@@ -873,7 +873,7 @@ export interface AppState {
   initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
   controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean; controlOnline?: boolean;
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
-  lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; controlNodeId?: string; controlEpoch?: number;
+  lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; centerHostId?: string; controlNodeId?: string; controlEpoch?: number;
   activeScopeKey?: string; scopeKey?: string; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];

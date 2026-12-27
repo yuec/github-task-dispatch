@@ -662,3 +662,497 @@ test('Boundary: isTargetHostOffline, isBoundToLocalWindow, TeamOffice/TeamSheet/
     assert.equal(html.includes(MIDDLE_DOT), false, 'dist/app.html must contain zero U+00B7 middle-dot');
   }
 });
+
+test('Boundary: resolveRoleHostDisplay truth table, TeamOffice/TeamSheet/RoleDetailSheet alignment, offline safety, and useMcpSession centerHostId cache fallback', async (t) => {
+  const ui = await bundleThinClientUiHarness(t);
+  const centerNodeId = 'node:center00001111';
+  const codexNodeId = 'node:codex00002222';
+  const baseRules = {
+    itemKinds: ['issue'],
+    allLabels: [],
+    anyLabels: [],
+    excludeLabels: [],
+    wakeAgentIds: [],
+    watchMentions: [],
+    allowSelfWakeMarkers: true,
+    respectLeases: true,
+    bestOf2Enabled: false,
+    bestOf2Slots: [],
+  };
+  const mkSub = (overrides = {}) => ({
+    id: overrides.id || 'sub:role',
+    repo: 'acme/alpha',
+    scopeKey: SCOPE_ALPHA,
+    name: overrides.name || 'Role',
+    unit: overrides.unit || 'Role',
+    role: overrides.role || 'custom',
+    enabled: overrides.enabled !== false,
+    routeMode: overrides.routeMode || 'per-role',
+    conversationId: overrides.conversationId ?? '',
+    windowBound: overrides.windowBound,
+    boundNodeId: overrides.boundNodeId ?? '',
+    boundHostId: overrides.boundHostId ?? '',
+    nodeId: overrides.nodeId ?? '',
+    hostId: overrides.hostId ?? '',
+    maxConcurrent: 1,
+    model: 'inherit',
+    fallbackModels: [],
+    playbookPath: '',
+    promptTemplate: '',
+    cooldownSec: 20,
+    rules: baseRules,
+    poolMembers: overrides.poolMembers || [],
+  });
+  const mkMember = (overrides = {}) => ({
+    memberId: overrides.memberId || 'm-1',
+    unit: overrides.unit || 'Worker-1',
+    windowMode: overrides.windowMode || 'bound',
+    conversationId: overrides.conversationId ?? '',
+    windowBound: overrides.windowBound,
+    boundNodeId: overrides.boundNodeId ?? '',
+    boundHostId: overrides.boundHostId ?? '',
+    nodeId: overrides.nodeId ?? '',
+    hostId: overrides.hostId ?? '',
+    model: 'inherit',
+    fallbackModels: [],
+    modelFamily: '',
+    capabilities: [],
+    maxConcurrent: 1,
+    enabled: overrides.enabled !== false,
+  });
+
+  // 1. Explicit configuration & cross-node inheritance guard
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ nodeId: centerNodeId, hostId: 'antigravity' }),
+      member: mkMember({ nodeId: codexNodeId, hostId: '' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: true,
+    }),
+    { label: codexNodeId, source: 'explicit', offline: false, rawNodeId: codexNodeId, rawHostId: '' },
+    'Member targeting another node must NOT inherit parent sub.hostId or guess hostId from hostRuntimes'
+  );
+
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ nodeId: centerNodeId, hostId: '' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [],
+      controlOnline: true,
+    }),
+    { label: 'antigravity', source: 'center-default', offline: false, rawNodeId: centerNodeId, rawHostId: '' },
+    'Explicit centerNodeId with empty hostId resolves to centerHostId when available'
+  );
+
+  // 2. Bound roles without explicit nodeId/hostId
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', windowBound: true, boundNodeId: centerNodeId, boundHostId: 'antigravity' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: true,
+    }),
+    { label: 'antigravity', source: 'bound', offline: false, rawNodeId: '', rawHostId: '' }
+  );
+
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', windowBound: true, boundNodeId: codexNodeId, boundHostId: '' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [],
+      controlOnline: true,
+    }),
+    { label: codexNodeId, source: 'bound', offline: false, rawNodeId: '', rawHostId: '' },
+    'Remote boundNodeId with empty boundHostId must NOT fall back to centerHostId'
+  );
+
+  // 3. Ephemeral, notify-only, active-pane, unbound per-role/member, disabled
+  assert.deepEqual(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'ephemeral', enabled: false }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: true,
+    }),
+    { label: 'antigravity', source: 'center-default', offline: false, rawNodeId: '', rawHostId: '' },
+    'Disabled ephemeral role retains centerHostId display without false offline alert'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'notify-only' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+    }).label,
+    'antigravity'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'ephemeral' }),
+      centerNodeId,
+      centerHostId: '',
+    }).label,
+    '',
+    'Empty centerHostId must yield empty label (never hardcode antigravity)'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'active-pane' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+    }).label,
+    ''
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', windowBound: false }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+    }).label,
+    ''
+  );
+
+  // 4. Offline safety redline: control_online vs control_offline & legacy offline-thin
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'ephemeral' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: false,
+    }).offline,
+    false,
+    'Implicit nodeId="" / hostId="" role must NOT be flagged offline even when controlOnline=false'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', nodeId: centerNodeId, hostId: 'antigravity' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [],
+      controlOnline: false,
+    }).offline,
+    true,
+    'Explicit Center-bound role must be flagged offline when controlOnline=false'
+  );
+  assert.equal(
+    ui.resolveRoleHostDisplay({
+      sub: mkSub({ routeMode: 'per-role', nodeId: '', hostId: 'offline-thin' }),
+      centerNodeId,
+      centerHostId: 'antigravity',
+      hostRuntimes: [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }],
+      controlOnline: true,
+    }).offline,
+    true,
+    'Legacy explicit hostId="offline-thin" must remain flagged offline'
+  );
+
+  // 5. Pool parent aggregation: homogeneous vs mixed vs disabled member
+  const mixedPoolSub = mkSub({
+    id: 'sub:mixed-pool',
+    name: 'Worker',
+    unit: 'Worker',
+    role: 'worker',
+    routeMode: 'pool',
+    windowBound: true,
+    poolMembers: [
+      mkMember({ memberId: 'worker-a', unit: 'Worker-A', windowMode: 'bound', windowBound: true, boundNodeId: codexNodeId, boundHostId: 'codex', nodeId: codexNodeId, hostId: 'codex' }),
+      mkMember({ memberId: 'worker-b', unit: 'Worker-B', windowMode: 'ephemeral', windowBound: false }),
+      mkMember({ memberId: 'worker-c', unit: 'Worker-C', windowMode: 'bound', windowBound: false }),
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: mixedPoolSub, centerNodeId, centerHostId: 'antigravity' }).label,
+    '',
+    'Mixed-host pool parent must return empty label'
+  );
+
+  const homogeneousEphemPool = mkSub({
+    id: 'sub:ephem-pool',
+    name: 'EphemWorker',
+    unit: 'Worker',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      mkMember({ memberId: 'w1', unit: 'Worker-1', windowMode: 'ephemeral' }),
+      mkMember({ memberId: 'w2', unit: 'Worker-2', windowMode: 'ephemeral' }),
+      mkMember({ memberId: 'w3', unit: 'Worker-3', windowMode: 'bound', nodeId: codexNodeId, hostId: 'codex', enabled: false }),
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: homogeneousEphemPool, centerNodeId, centerHostId: 'antigravity' }).label,
+    'antigravity',
+    'Pool with all enabled members resolving to antigravity (ignoring disabled codex member) must display antigravity'
+  );
+
+  const homogeneousCodexPool = mkSub({
+    id: 'sub:codex-pool',
+    name: 'CodexWorker',
+    unit: 'Worker',
+    role: 'worker',
+    routeMode: 'pool',
+    poolMembers: [
+      mkMember({ memberId: 'c1', unit: 'Worker-1', windowMode: 'bound', nodeId: codexNodeId, hostId: 'codex', windowBound: true, boundNodeId: codexNodeId, boundHostId: 'codex' }),
+      mkMember({ memberId: 'c2', unit: 'Worker-2', windowMode: 'ephemeral', nodeId: codexNodeId, hostId: 'codex' }),
+    ],
+  });
+  assert.equal(
+    ui.resolveRoleHostDisplay({ sub: homogeneousCodexPool, centerNodeId, centerHostId: 'antigravity' }).label,
+    'codex'
+  );
+
+  // 6. UI Surface alignment: TeamOffice, TeamSheet, RoleDetailSheet (including long hostId, offline label, placeholder, and 本窗 isolation)
+  const longOfflineHost = 'very-long-offline-thin-client-host-identifier-0123456789';
+  const implicitCtrl = mkSub({
+    id: 'sub:ctrl',
+    name: 'Control',
+    unit: 'Control',
+    role: 'control',
+    routeMode: 'per-role',
+    conversationId: '',
+    windowBound: true,
+    boundNodeId: centerNodeId,
+    boundHostId: 'antigravity',
+  });
+  const ephemPlanner = mkSub({
+    id: 'sub:planner',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    routeMode: 'ephemeral',
+  });
+  const activePaneSub = mkSub({
+    id: 'sub:active',
+    name: 'ActivePane',
+    unit: 'ActivePane',
+    role: 'custom',
+    routeMode: 'active-pane',
+  });
+  const offlineJudge = mkSub({
+    id: 'sub:judge',
+    name: 'Judge',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    windowBound: true,
+    boundNodeId: '',
+    boundHostId: longOfflineHost,
+    nodeId: '',
+    hostId: longOfflineHost,
+  });
+  const allSubs = [implicitCtrl, ephemPlanner, mixedPoolSub, homogeneousCodexPool, activePaneSub, offlineJudge];
+  const onlineRuntimes = [{ nodeId: codexNodeId, hostId: 'codex', online: true, status: 'online' }];
+  const agents = ui.resolveRepoAgentStates({
+    repo: 'acme/alpha',
+    scopeKey: SCOPE_ALPHA,
+    subscriptions: [implicitCtrl, ephemPlanner, mixedPoolSub, activePaneSub, offlineJudge],
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+  });
+
+  const office = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    {
+      agents,
+      blocked: new Set(),
+      subscriptions: new Map(allSubs.map((s) => [s.id, s])),
+      channelAccountAvatars: {},
+      hostRuntimes: onlineRuntimes,
+      centerNodeId,
+      centerHostId: 'antigravity',
+      localNodeId: codexNodeId,
+      controlOnline: true,
+      isThinClient: true,
+      thisWindow: { convId: 'conv-thin', source: 'host', identifiedAt: 0 },
+      onOpenTeam: () => {},
+      onInspect: () => {},
+      onQueue: () => {},
+    }
+  );
+  t.after(() => office.unmount());
+  const deskHostOf = (deskId) => {
+    const desk = office.findAll((el) => el.props?.['data-desk'] === deskId)[0];
+    assert.ok(desk, `Expected desk ${deskId}`);
+    const badge = office.findAll((el) => el.props?.['data-target-host'] !== undefined, desk)[0];
+    const placeholder = office.findAll((el) => el.props?.['data-host-slot'] === 'placeholder', desk)[0];
+    return { desk, badge, placeholder, text: office.textOf(desk) };
+  };
+  assert.equal(deskHostOf('sub:ctrl').badge?.props?.['data-target-host'], 'antigravity');
+  assert.equal(deskHostOf('sub:ctrl').desk.props?.['data-this-window'], undefined, 'Control must NOT show 本窗 on Thin Client');
+  assert.equal(deskHostOf('sub:planner').badge?.props?.['data-target-host'], 'antigravity');
+  assert.equal(deskHostOf('sub:planner').desk.props?.['data-this-window'], undefined, 'Ephemeral Planner must NOT show 本窗');
+  assert.equal(deskHostOf('worker-a').badge?.props?.['data-target-host'], 'codex');
+  assert.equal(deskHostOf('worker-b').badge?.props?.['data-target-host'], 'antigravity');
+  assert.equal(deskHostOf('worker-c').badge, undefined, 'Unbound bound pool member must NOT mislabel as antigravity');
+  assert.ok(deskHostOf('worker-c').placeholder, 'Unbound bound pool member must keep alignment placeholder');
+  assert.equal(deskHostOf('sub:active').badge, undefined, 'active-pane must NOT mislabel as antigravity');
+  assert.ok(deskHostOf('sub:active').placeholder, 'active-pane must keep alignment placeholder');
+  office.unmount();
+
+  const teamSheet = ui.__mount(
+    (p) => ui.createElement(ui.TeamSheet, p),
+    {
+      open: true,
+      onOpenChange: () => {},
+      subscriptions: allSubs,
+      bindingWait: null,
+      thisWindow: { convId: 'conv-thin', source: 'host', identifiedAt: 0 },
+      thisWindowHasRole: false,
+      conversationTitles: {},
+      hostRuntimes: onlineRuntimes,
+      centerNodeId,
+      centerHostId: 'antigravity',
+      localNodeId: codexNodeId,
+      controlOnline: true,
+      isThinClient: true,
+      onBindThisWindow: () => {},
+      onOpenBindDialog: () => {},
+      onOpenRoleDetail: () => {},
+      onOpenCreateCustom: () => {},
+    }
+  );
+  t.after(() => teamSheet.unmount());
+  const teamItems = teamSheet.findAll((el) => el.props?.className?.includes('cursor-pointer') || (el.tag === 'div' && teamSheet.textOf(el).includes('Control') && !teamSheet.textOf(el).includes('Judge')));
+  assert.ok(teamItems.length >= 1);
+  const teamText = teamSheet.textOf();
+  assert.match(teamText, /固定窗口（远端节点）/);
+  assert.match(teamText, new RegExp(`离线: ${longOfflineHost}`));
+  assert.equal(teamText.includes('离线: 目标离线'), false, 'Offline badge must keep 离线: label without duplicating 目标离线');
+  const teamHostBadges = teamSheet.findAll((el) => el.props?.['data-target-host'] !== undefined);
+  assert.deepEqual(
+    teamHostBadges.map((b) => b.props['data-target-host']),
+    ['antigravity', 'antigravity', 'codex', longOfflineHost],
+    'TeamSheet must render badges for Control, Planner, homogeneous codex pool, and Judge (omitting mixed pool and active-pane)'
+  );
+  assert.ok(String(teamHostBadges[3].props?.className || '').includes('max-w-full'), 'Long hostId badge in TeamSheet must constrain max-w-full');
+  teamSheet.unmount();
+
+  // RoleDetailSheet: mixed pool header omits single host, member rows show codex / antigravity / none
+  const detailSheet = ui.__mount(
+    (p) => ui.createElement(ui.RoleDetailSheet, p),
+    {
+      sub: mixedPoolSub,
+      repos: ['acme/alpha'],
+      occupancies: [],
+      conversationTitles: {},
+      bindingWait: null,
+      centerNodeId,
+      centerHostId: 'antigravity',
+      localNodeId: codexNodeId,
+      controlOnline: true,
+      isThinClient: true,
+      hostRuntimes: onlineRuntimes,
+      thisWindowConvId: 'conv-thin',
+      activeTab: 'overview',
+      onTabChange: () => {},
+      onClose: () => {},
+      onOpenBindDialog: () => {},
+      onUnbind: () => {},
+      onOpenHumanChannel: () => {},
+      onSaveSub: async () => {},
+      onDeleteSub: async () => {},
+    }
+  );
+  t.after(() => detailSheet.unmount());
+  const detailMemberBadges = detailSheet.findAll((el) => el.props?.['data-target-host'] !== undefined);
+  assert.deepEqual(
+    detailMemberBadges.map((b) => b.props['data-target-host']),
+    ['codex', 'antigravity'],
+    'RoleDetailSheet mixed pool must omit parent header badge and display codex + antigravity on member rows'
+  );
+  // Offline Judge in RoleDetailSheet
+  detailSheet.update({
+    sub: offlineJudge,
+    repos: ['acme/alpha'],
+    occupancies: [],
+    conversationTitles: {},
+    bindingWait: null,
+    centerNodeId,
+    centerHostId: 'antigravity',
+    localNodeId: codexNodeId,
+    controlOnline: true,
+    isThinClient: true,
+    hostRuntimes: onlineRuntimes,
+    thisWindowConvId: 'conv-thin',
+    activeTab: 'overview',
+    onTabChange: () => {},
+    onClose: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: () => {},
+    onOpenHumanChannel: () => {},
+    onSaveSub: async () => {},
+    onDeleteSub: async () => {},
+  });
+  const judgeDetailText = detailSheet.textOf();
+  assert.match(judgeDetailText, new RegExp(`离线: ${longOfflineHost}`));
+  assert.match(judgeDetailText, /固定窗口（远端节点）/);
+  detailSheet.unmount();
+
+  // 7. useMcpSession keepPrevCachedSnapshot preserves centerHostId when offline snapshot clears it
+  let sessionRef = null;
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            controlMode: 'thin-client',
+            connectionState: 'online',
+            readonlySnapshot: false,
+            controlOnline: true,
+            centerNodeId,
+            centerHostId: 'antigravity',
+            localNodeId: codexNodeId,
+            config: { repos: [{ scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', enabled: true }], subscriptions: [implicitCtrl] },
+            tasks: [],
+            occupancies: [],
+            dispatchLogs: [],
+            lastSyncedAt: Date.now(),
+          }),
+        }],
+      };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const sessMount = ui.__mount(
+    () => {
+      sessionRef = ui.useMcpSession({ onInitialFocus: () => false, toast: () => {} });
+      return null;
+    },
+    {}
+  );
+  t.after(() => sessMount.unmount());
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    sessMount.settle();
+    if (sessionRef?.state?.centerHostId === 'antigravity') break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(sessionRef?.state?.centerHostId, 'antigravity');
+  sessionRef.applyNextState({
+    controlMode: 'thin-client',
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    controlOnline: false,
+    centerNodeId,
+    centerHostId: '',
+    config: { repos: [], subscriptions: [] },
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+    lastSyncedAt: 0,
+  });
+  sessMount.settle();
+  assert.equal(
+    sessionRef?.state?.centerHostId,
+    'antigravity',
+    'keepPrevCachedSnapshot offline fallback must preserve cached centerHostId'
+  );
+  sessMount.unmount();
+});

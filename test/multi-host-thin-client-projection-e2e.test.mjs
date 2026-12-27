@@ -5,6 +5,7 @@ import { createControlClient } from '../src/client/control-client.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { pinnedHttpsRequest, pinnedHttpsStreamRequest } from '../src/control/tls-pin.mjs';
 import { buildClientUiState } from '../src/server/client-state.mjs';
+import { applyControlBindingProjection } from '../src/server/control-binding-projection.mjs';
 import { signEnvelope } from '../src/shared/cluster/envelope.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
 import { createDefaultConfig, saveConfig } from '../src/shared/config.mjs';
@@ -646,4 +647,372 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
     false,
     'Offline Thin Client must never fall back to stale local config.json subscriptions'
   );
+});
+
+test('E2E: centerHostId="antigravity" unified host display across Center & Codex Thin Client with implicit Control, ephemeral roles, and mixed pool', async (t) => {
+  const controlDir = makeTmpDir(t, 'gtd-tc-host-ctrl-');
+  const codexDir = makeTmpDir(t, 'gtd-tc-host-codex-');
+  const ui = await bundleThinClientUiHarness(t);
+
+  const dbPath = path.join(controlDir, 'dispatch.db');
+  const configPath = path.join(controlDir, 'config.json');
+  const db = new DispatchDb(dbPath);
+  t.after(() => db.close());
+
+  const center = loadOrCreateNodeIdentity(controlDir);
+  const codex = loadOrCreateNodeIdentity(codexDir);
+  const clusterState = db.initOrGetClusterState({
+    clusterId: 'cluster-host-display-e2e',
+    centerNodeId: center.nodeId,
+  });
+  pairNode(db, clusterState.clusterId, center, codex, 'Codex-Thin-Client', 'local');
+
+  const nowMs = Date.now();
+  const baseRules = {
+    itemKinds: ['issue'],
+    allLabels: [],
+    anyLabels: [],
+    excludeLabels: [],
+    wakeAgentIds: [],
+    watchMentions: [],
+    allowSelfWakeMarkers: true,
+    respectLeases: true,
+    bestOf2Enabled: false,
+    bestOf2Slots: ['a', 'b'],
+  };
+  const cfg = createDefaultConfig();
+  cfg.dispatchEnabled = true;
+  cfg.repos = [
+    {
+      id: 'repo-alpha',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      alias: 'Alpha',
+      localPath: '/Users/secret/workspace/alpha',
+      enabled: true,
+      factoryConfigPath: '',
+      allowSelfWakeMarkers: true,
+    },
+  ];
+  cfg.subscriptions = [
+    {
+      id: 'sub:alpha:control',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Control',
+      unit: 'Control',
+      role: 'control',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: CONV_CENTER_CTRL,
+      nodeId: '',
+      hostId: '',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: baseRules,
+      poolMembers: [],
+    },
+    {
+      id: 'sub:alpha:planner',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Planner',
+      unit: 'Planner',
+      role: 'planner',
+      enabled: true,
+      routeMode: 'ephemeral',
+      conversationId: '',
+      nodeId: '',
+      hostId: '',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: baseRules,
+      poolMembers: [],
+    },
+    {
+      id: 'sub:alpha:sensor',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Sensor',
+      unit: 'Sensor',
+      role: 'sensor',
+      enabled: true,
+      routeMode: 'ephemeral',
+      conversationId: '',
+      nodeId: '',
+      hostId: '',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: baseRules,
+      poolMembers: [],
+    },
+    {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Worker',
+      unit: 'Worker',
+      role: 'worker',
+      enabled: true,
+      routeMode: 'pool',
+      conversationId: '',
+      maxConcurrent: 2,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: baseRules,
+      poolMembers: [
+        {
+          memberId: 'worker-a',
+          unit: 'Worker-A',
+          windowMode: 'bound',
+          conversationId: CONV_CODEX_WORKER_A,
+          nodeId: codex.nodeId,
+          hostId: 'codex',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+        {
+          memberId: 'worker-b',
+          unit: 'Worker-B',
+          windowMode: 'ephemeral',
+          conversationId: '',
+          nodeId: '',
+          hostId: '',
+          model: 'inherit',
+          fallbackModels: [],
+          modelFamily: '',
+          capabilities: [],
+          maxConcurrent: 1,
+          enabled: true,
+        },
+      ],
+    },
+    {
+      id: 'sub:alpha:judge',
+      scopeKey: SCOPE_ALPHA,
+      gitHost: 'github.com',
+      accountId: 'default',
+      repo: 'acme/alpha',
+      name: 'Judge',
+      unit: 'Judge',
+      role: 'judge',
+      enabled: true,
+      routeMode: 'per-role',
+      conversationId: CONV_CENTER_WORKER_B,
+      nodeId: codex.nodeId,
+      hostId: 'codex',
+      maxConcurrent: 1,
+      model: 'inherit',
+      fallbackModels: [],
+      rules: baseRules,
+      poolMembers: [],
+    },
+  ];
+  saveConfig(cfg, configPath);
+  db.upsertRepoSyncState(SCOPE_ALPHA, { last_poll_at: nowMs - 10_000, last_error: '', last_auth_login: 'center-bot' }, nowMs);
+  db.setKv('sidecar_heartbeat', { pid: process.pid, status: 'ok', lastTickAt: nowMs - 2_000, lastError: '', updatedAt: nowMs - 2_000 });
+
+  const server = await createControlServer({
+    db,
+    identity: center,
+    dataDir: controlDir,
+    configPath,
+    host: '127.0.0.1',
+    port: 0,
+    centerHostId: 'antigravity',
+  });
+  t.after(() => server.close());
+
+  const codexAdapter = {
+    ...getHostAdapter('codex'),
+    getRuntimeStatus: () => ({ id: 'codex', label: 'codex-cli', bin: 'codex', found: true, available: true }),
+  };
+  const client = createControlClient({
+    identity: codex,
+    centerNodeId: center.nodeId,
+    expectedPubKeyFp: center.pubKeyFp,
+    controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+    hostAdapter: codexAdapter,
+    scopeKey: SCOPE_ALPHA,
+  });
+  t.after(() => client.stop());
+
+  await client.start();
+  await client.heartbeat();
+  const deadline = Date.now() + 2_000;
+  let cs = await client.fetchScopeState(SCOPE_ALPHA);
+  while (Date.now() < deadline && (!(cs?.scope?.subscriptions?.length > 0) || !(cs?.hostRuntimes?.length > 0))) {
+    await new Promise((r) => setTimeout(r, 20));
+    cs = await client.fetchScopeState(SCOPE_ALPHA);
+  }
+  assert.equal(cs.centerHostId, 'antigravity');
+
+  const thinUiState = buildClientUiState({
+    clientState: cs,
+    cfg: {
+      version: 3,
+      dispatchEnabled: false,
+      repos: [],
+      subscriptions: [],
+      controlClient: { discoveryMode: 'manual', manualUrl: server.url, expectedPubKeyFp: center.pubKeyFp, registryUrl: '' },
+      controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+    },
+    hostAdapter: codexAdapter,
+    currentConversationId: CONV_CODEX_WORKER_A,
+    workspaceContext: { scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: '' },
+  });
+  assert.equal(thinUiState.centerHostId, 'antigravity');
+
+  const centerUiState = applyControlBindingProjection(
+    {
+      version: '1.0.0',
+      config: cfg,
+      currentConversationId: CONV_CENTER_CTRL,
+      workspaceContext: { scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', localPath: '' },
+      sidecar: { running: true, pid: process.pid, lastTickAt: nowMs },
+      auth: { ok: true, login: 'center-bot', error: '' },
+      syncStates: {},
+      tasks: [],
+      occupancies: [],
+      dispatchLogs: [],
+      hostInfo: { id: 'antigravity', name: 'Antigravity', capabilities: { dispatchTransport: 'cdp-pane' } },
+      localNodeId: center.nodeId,
+      centerNodeId: center.nodeId,
+      centerHostId: 'antigravity',
+      controlOnline: true,
+      hostRuntimes: cs.hostRuntimes,
+      agentStates: {
+        [SCOPE_ALPHA]: ui.resolveRepoAgentStates({
+          repo: 'acme/alpha',
+          scopeKey: SCOPE_ALPHA,
+          subscriptions: cfg.subscriptions,
+          tasks: [],
+          occupancies: [],
+          dispatchLogs: [],
+        }),
+      },
+    },
+    db,
+    { centerHostId: 'antigravity' }
+  );
+  assert.equal(centerUiState.centerHostId, 'antigravity');
+
+  const verifyRenderedApp = async (uiState, label, expectedThisWindowDeskId, expectedHostsByDesk) => {
+    ui.__mockAppControl.toolHandler = async ({ name }) => ({
+      content: [{ type: 'text', text: JSON.stringify(name === 'ui_get_state' ? uiState : { ok: true }) }],
+    });
+    const app = ui.__mount(
+      () => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))),
+      {}
+    );
+    try {
+      const waitDeadline = Date.now() + 2_000;
+      while (Date.now() < waitDeadline) {
+        app.settle();
+        if (app.textOf().includes('acme/alpha')) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(app.textOf().includes('目标离线'), false, `${label}: must NOT report 目标离线`);
+      for (const [deskId, expectedHost] of Object.entries(expectedHostsByDesk)) {
+        const desk = app.findAll((el) => el.props?.['data-desk'] === deskId)[0];
+        assert.ok(desk, `${label}: missing desk ${deskId}`);
+        const badge = app.findAll((el) => el.props?.['data-target-host'] !== undefined, desk)[0];
+        assert.equal(badge?.props?.['data-target-host'], expectedHost, `${label}: ${deskId} host badge mismatch`);
+        assert.equal(badge?.props?.['data-target-offline'], undefined, `${label}: ${deskId} must not be offline`);
+        assert.equal(
+          desk.props?.['data-this-window'],
+          deskId === expectedThisWindowDeskId ? 'true' : undefined,
+          `${label}: ${deskId} 本窗 mismatch`
+        );
+      }
+    } finally {
+      app.unmount();
+    }
+  };
+
+  const expectedHosts = {
+    'sub:alpha:control': 'antigravity',
+    'sub:alpha:planner': 'antigravity',
+    'sub:alpha:sensor': 'antigravity',
+    'worker-a': 'codex',
+    'worker-b': 'antigravity',
+    'sub:alpha:judge': 'codex',
+  };
+  await verifyRenderedApp(thinUiState, 'Codex Thin Client', 'worker-a', expectedHosts);
+  await verifyRenderedApp(centerUiState, 'Antigravity Center', 'sub:alpha:control', expectedHosts);
+
+  // Also verify TeamSheet and RoleDetailSheet on Thin Client state
+  const thinTeam = ui.__mount((p) => ui.createElement(ui.TeamSheet, p), {
+    open: true,
+    onOpenChange: () => {},
+    subscriptions: thinUiState.config.subscriptions,
+    bindingWait: null,
+    thisWindow: { convId: CONV_CODEX_WORKER_A, source: 'host', identifiedAt: 0 },
+    thisWindowHasRole: true,
+    conversationTitles: {},
+    hostRuntimes: thinUiState.hostRuntimes,
+    centerNodeId: thinUiState.centerNodeId,
+    centerHostId: thinUiState.centerHostId,
+    localNodeId: thinUiState.localNodeId,
+    controlOnline: true,
+    isThinClient: true,
+    onBindThisWindow: () => {},
+    onOpenBindDialog: () => {},
+    onOpenRoleDetail: () => {},
+    onOpenCreateCustom: () => {},
+  });
+  const thinTeamBadges = thinTeam.findAll((el) => el.props?.['data-target-host'] !== undefined);
+  assert.deepEqual(
+    thinTeamBadges.map((b) => b.props['data-target-host']),
+    ['antigravity', 'antigravity', 'antigravity', 'codex'],
+    'TeamSheet must show antigravity for Control/Planner/Sensor, omit mixed Worker parent, and show codex for Judge'
+  );
+  thinTeam.unmount();
+
+  const workerSub = thinUiState.config.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  const thinWorkerDetail = ui.__mount((p) => ui.createElement(ui.RoleDetailSheet, p), {
+    sub: workerSub,
+    repos: ['acme/alpha'],
+    occupancies: [],
+    conversationTitles: {},
+    bindingWait: null,
+    centerNodeId: thinUiState.centerNodeId,
+    centerHostId: thinUiState.centerHostId,
+    localNodeId: thinUiState.localNodeId,
+    controlOnline: true,
+    isThinClient: true,
+    hostRuntimes: thinUiState.hostRuntimes,
+    thisWindowConvId: CONV_CODEX_WORKER_A,
+    activeTab: 'overview',
+    onTabChange: () => {},
+    onClose: () => {},
+    onOpenBindDialog: () => {},
+    onUnbind: () => {},
+    onOpenHumanChannel: () => {},
+    onSaveSub: async () => {},
+    onDeleteSub: async () => {},
+  });
+  assert.deepEqual(
+    thinWorkerDetail.findAll((el) => el.props?.['data-target-host'] !== undefined).map((b) => b.props['data-target-host']),
+    ['codex', 'antigravity'],
+    'RoleDetailSheet must show codex for Worker-A and antigravity for ephemeral Worker-B'
+  );
+  thinWorkerDetail.unmount();
 });

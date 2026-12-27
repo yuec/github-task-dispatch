@@ -21,12 +21,12 @@ import {
   isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
-  isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAvatar,
   type ThisWindowInfo,
 } from '@/lib/status';
+import { resolveRoleHostDisplay } from '@/lib/binding-status';
 import { cn } from '@/lib/utils';
 import { RoleAvatar, type AvatarStatus } from '@/components/RoleAvatar';
 import { Badge } from '@/components/ui/badge';
@@ -72,6 +72,7 @@ interface TeamSheetProps {
   hostRuntimes?: HostRuntimeItem[];
   controlNodeId?: string;
   centerNodeId?: string;
+  centerHostId?: string;
   localNodeId?: string;
   controlOnline?: boolean;
   isThinClient?: boolean;
@@ -110,6 +111,7 @@ export function TeamSheet({
   hostRuntimes = [],
   controlNodeId = '',
   centerNodeId = '',
+  centerHostId = '',
   localNodeId = '',
   controlOnline,
   isThinClient = false,
@@ -167,7 +169,13 @@ export function TeamSheet({
             <ItemGroup>
               {subscriptions.map((sub) => {
                 const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx);
-                const targetOffline = isTargetHostOffline(sub, hostRuntimes, targetCtx);
+                const hostDisplay = resolveRoleHostDisplay({
+                  sub,
+                  centerNodeId: effectiveCenterNodeId,
+                  centerHostId,
+                  hostRuntimes,
+                  controlOnline,
+                });
                 const chHealth =
                   sub.role === 'control'
                     ? getControlChannelHealth(
@@ -235,12 +243,16 @@ export function TeamSheet({
                           {readiness.state === 'binding' && <Spinner className="h-2.5 w-2.5" />}
                           <span>{readiness.label}</span>
                         </Badge>
-                        {(sub.nodeId || sub.hostId) && (
+                        {hostDisplay.label && (
                           <Badge
-                            variant={targetOffline ? 'warning' : 'outline'}
-                            className="shrink-0 font-mono text-[10px]"
+                            variant={hostDisplay.offline ? 'warning' : 'outline'}
+                            data-target-host={hostDisplay.label}
+                            data-target-offline={hostDisplay.offline ? 'true' : undefined}
+                            className="max-w-full min-w-0 shrink-0 overflow-hidden font-mono text-[10px]"
                           >
-                            {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
+                            <span className="min-w-0 truncate">
+                              {hostDisplay.offline ? `离线: ${hostDisplay.label}` : hostDisplay.label}
+                            </span>
                           </Badge>
                         )}
                         {roleEff.authFailed ? (
