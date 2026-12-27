@@ -141,8 +141,8 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   const db = new DispatchDb(dbPath);
   t.after(() => db.close());
 
-  const center = ui ? (await import('../src/shared/cluster/identity.mjs')).loadOrCreateNodeIdentity(controlDir) : null;
   const { loadOrCreateNodeIdentity } = await import('../src/shared/cluster/identity.mjs');
+  const center = loadOrCreateNodeIdentity(controlDir);
   const codex = loadOrCreateNodeIdentity(codexDir);
   const clusterState = db.initOrGetClusterState({
     clusterId: 'cluster-wave2-writes-e2e',
@@ -700,6 +700,15 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   assert.ok(ctrlConvInput, 'per-role RoleSettingsForm must render conversation-id input');
   assert.equal(ctrlConvInput.props?.readOnly, true, 'Remote masked per-role conversationId must be readOnly');
   assert.match(String(ctrlConvInput.props?.placeholder || ''), /远端节点已绑定/);
+  const ctrlRouteSelect = ctrlFormMount.findAll(
+    (el) => el.tag === 'button' && el.props?.['aria-label'] === '路由模式'
+  )[0];
+  assert.ok(ctrlRouteSelect, 'per-role RoleSettingsForm must render routeMode SelectTrigger');
+  assert.equal(ctrlRouteSelect.props?.disabled, true, 'Remote masked per-role routeMode Select must be disabled');
+  const ctrlEphemeralItem = ctrlFormMount.findAll(
+    (el) => el.tag === 'button' && el.props?.['data-value'] === 'ephemeral'
+  )[0];
+  if (ctrlEphemeralItem) ctrlFormMount.clickElement(ctrlEphemeralItem);
   ctrlFormMount.changeInput(ctrlConvInput, 'tampered-conv-id');
   assert.equal(
     ctrlFormMount.findAll((el) => el.tag === 'input' && String(el.props?.id || '').endsWith('-conversation-id'))[0].props?.value,
@@ -708,6 +717,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   );
   const ctrlFormEl = ctrlFormMount.findAll((el) => el.tag === 'form')[0];
   await ctrlFormEl.props.onSubmit({ preventDefault() {} });
+  assert.equal(savedControlPayload?.routeMode, 'per-role', 'Remote masked per-role routeMode must stay per-role');
   assert.equal(savedControlPayload?.windowBound, true, 'Untouched submit must keep windowBound: true');
   // Also save Control non-protected model via real Thin Client -> Center and verify humanChannel & convId preserved
   const ctrlSaveRes = parseToolBody(
@@ -728,6 +738,38 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   assert.equal(ctrlDiskAfterSave.playbookPath, 'factory/playbooks/control.md');
   assert.equal(ctrlDiskAfterSave.promptTemplate, 'CTRL_PRIVATE_PROMPT');
   ctrlFormMount.unmount();
+
+  // 2a-bis. Non-Control per-role masked Judge in RoleSettingsForm -> routeMode Select must also be disabled (prevents switching to ephemeral)
+  let savedJudgeMaskedPayload = null;
+  const judgeMaskedSub = {
+    ...structuredClone(thinControlSub),
+    id: 'sub:alpha:judge-masked-test',
+    unit: 'Judge',
+    role: 'judge',
+    routeMode: 'per-role',
+    conversationId: '',
+    windowBound: true,
+  };
+  const judgeMaskedMount = ui.__mount((p) => ui.createElement(ui.RoleSettingsForm, p), {
+    sub: judgeMaskedSub,
+    repos: ['acme/alpha'],
+    controlNodeId: center.nodeId,
+    onSave: async (payload) => { savedJudgeMaskedPayload = payload; },
+    onDelete: async () => {},
+  });
+  t.after(() => judgeMaskedMount.unmount());
+  const judgeRouteSelect = judgeMaskedMount.findAll(
+    (el) => el.tag === 'button' && el.props?.['aria-label'] === '路由模式'
+  )[0];
+  assert.equal(judgeRouteSelect?.props?.disabled, true, 'Non-Control remote masked per-role routeMode Select must be disabled');
+  const judgeEphemeralItem = judgeMaskedMount.findAll(
+    (el) => el.tag === 'button' && el.props?.['data-value'] === 'ephemeral'
+  )[0];
+  if (judgeEphemeralItem) judgeMaskedMount.clickElement(judgeEphemeralItem);
+  assert.match(judgeMaskedMount.textOf(), /请先前往「概览」通过「更换 \/ 解除」解除绑定后再切换路由模式/);
+  await judgeMaskedMount.findAll((el) => el.tag === 'form')[0].props.onSubmit({ preventDefault() {} });
+  assert.equal(savedJudgeMaskedPayload?.routeMode, 'per-role', 'Non-Control remote masked per-role must not switch to ephemeral');
+  judgeMaskedMount.unmount();
 
   // 2b. Pool member masked Worker-B in RoleSettingsForm + non-destructive save
   let workerSavePayload = null;
@@ -1045,7 +1087,6 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
   // 4. 反向-1: RepoGeneralTab preset error passthrough + CONTROL_ROLE_PROTECTED / NODE_ID_MISMATCH / STALE_CONTROL_EPOCH / CONTROL_OFFLINE
   // =========================================================================
   const runRepoGeneralSwitchSimple = async ({ repoConfig, subs, callUiToolFn }) => {
-    const toasts = [];
     let stateUpdatedCount = 0;
     const m = ui.__mount(
       (p) => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.RepoGeneralTab, p)),
@@ -1073,7 +1114,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
     m.settle();
     const txt = m.textOf();
     m.unmount();
-    return { txt, toasts, stateUpdatedCount };
+    return { txt, stateUpdatedCount };
   };
 
   // 4a. CONTROL_WRITE_PENDING in RepoGeneralTab
@@ -1108,7 +1149,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
       ),
   });
   assert.equal(protectedPresetOut.txt.includes('已切换为极简模式'), false, 'Must NEVER show fake simple mode toast on CONTROL_ROLE_PROTECTED');
-  assert.match(protectedPresetOut.txt, /Control role is bound to another node|切换模式失败/);
+  assert.match(protectedPresetOut.txt, /Control role is bound to another node/);
   assert.equal(protectedPresetOut.stateUpdatedCount, 0);
   assert.equal(loadConfig(configPath).subscriptions.some((s) => s.id === 'sub:alpha:control'), true);
 
@@ -1182,7 +1223,7 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
       ),
   });
   assert.equal(stalePresetOut.txt.includes('已切换为极简模式'), false);
-  assert.match(stalePresetOut.txt, /STALE_CONTROL_EPOCH|epoch|切换模式失败/i);
+  assert.match(stalePresetOut.txt, /STALE_CONTROL_EPOCH|epoch/i);
 
   // 4f. CONTROL_OFFLINE -> RepoGeneralTab surfaces explicit error & zero local config/DB writes
   await server.close();
@@ -1203,9 +1244,202 @@ test('E2E Wave 2 (3/3): dual-host HTTPS+SSE write-after-read consistency, safe u
       ),
   });
   assert.equal(offlinePresetOut.txt.includes('已切换为极简模式'), false);
-  assert.match(offlinePresetOut.txt, /offline|切换模式失败/i);
+  assert.match(offlinePresetOut.txt, /offline/i);
 
   // Verify zero local dispatch.db and untouched Thin Client config.json
   assert.equal(fs.existsSync(path.join(thinCfgDir, 'dispatch.db')), false, 'Thin Client must never create dispatch.db');
   assert.equal(fs.readFileSync(thinCfgPath, 'utf8'), initialThinCfgRaw, 'Thin Client config.json must stay untouched');
+});
+
+test('role-settings-bindings syncs windowBound across structureChangedExternally and clears sticky true -> false/undefined', async (t) => {
+  const ui = await bundleThinClientUiHarness(t);
+
+  const makeMember = (memberId, unit, overrides = {}) => ({
+    memberId,
+    unit,
+    windowMode: 'ephemeral',
+    conversationId: '',
+    model: 'inherit',
+    fallbackModels: ['flash'],
+    modelFamily: '',
+    capabilities: [],
+    maxConcurrent: 1,
+    enabled: true,
+    ...overrides,
+  });
+
+  const baseSub = {
+    id: 'sub:alpha:worker-pool',
+    scopeKey: SCOPE_ALPHA,
+    repo: 'acme/alpha',
+    unit: 'Worker Pool',
+    role: 'worker',
+    enabled: true,
+    routeMode: 'pool',
+    nodeId: '',
+    hostId: '',
+    conversationId: '',
+    model: 'inherit',
+    fallbackModels: ['flash'],
+    playbookPath: '',
+    promptTemplate: '',
+    rules: {
+      itemKinds: ['issue'],
+      allLabels: ['stage:work'],
+      anyLabels: [],
+      excludeLabels: [],
+      wakeAgentIds: [],
+      assignees: [],
+      unassignedOnly: false,
+      matchAllOpen: false,
+      allowSelfWakeMarkers: false,
+      respectLeases: true,
+      bestOf2Enabled: false,
+    },
+    poolMembers: [
+      makeMember('worker-a', 'Worker-A', { windowMode: 'ephemeral', conversationId: '', windowBound: false }),
+      makeMember('worker-b', 'Worker-B', { windowMode: 'ephemeral', conversationId: '', windowBound: false }),
+    ],
+  };
+
+  // 1. structureChangedExternally (sibling worker-c added) + worker-b flipped to remote masked bound (windowBound: true)
+  const subAddedAndBound = structuredClone(baseSub);
+  subAddedAndBound.poolMembers[1].windowMode = 'bound';
+  subAddedAndBound.poolMembers[1].conversationId = '';
+  subAddedAndBound.poolMembers[1].windowBound = true;
+  subAddedAndBound.poolMembers.push(makeMember('worker-c', 'Worker-C'));
+
+  const dirty = ui.createDirtyBindings();
+  const afterStructBind = ui.applyExternalSubscriptionSync({
+    prevForm: structuredClone(baseSub),
+    sub: subAddedAndBound,
+    prevSynced: structuredClone(baseSub),
+    dirty,
+  });
+  assert.ok(afterStructBind, 'structureChangedExternally + windowBound flip must produce update');
+  assert.equal(afterStructBind.poolMembers.length, 3);
+  assert.equal(afterStructBind.poolMembers.find((m) => m.memberId === 'worker-b')?.windowBound, true);
+  assert.equal(afterStructBind.poolMembers.find((m) => m.memberId === 'worker-b')?.windowMode, 'bound');
+
+  // 2. structureChangedExternally (worker-c removed) + worker-b remote unbound with windowBound: undefined (must clear sticky true -> false)
+  const subRemovedAndUnboundUndef = structuredClone(baseSub);
+  subRemovedAndUnboundUndef.poolMembers[1].windowMode = 'ephemeral';
+  subRemovedAndUnboundUndef.poolMembers[1].conversationId = '';
+  delete subRemovedAndUnboundUndef.poolMembers[1].windowBound;
+
+  const afterStructUnbindUndef = ui.applyExternalSubscriptionSync({
+    prevForm: structuredClone(afterStructBind),
+    sub: subRemovedAndUnboundUndef,
+    prevSynced: structuredClone(subAddedAndBound),
+    dirty,
+  });
+  assert.ok(afterStructUnbindUndef, 'structureChangedExternally + windowBound true -> undefined must produce update');
+  assert.equal(afterStructUnbindUndef.poolMembers.length, 2);
+  assert.equal(
+    afterStructUnbindUndef.poolMembers.find((m) => m.memberId === 'worker-b')?.windowBound,
+    false,
+    'windowBound must clear sticky true -> false when new value is undefined during structure change'
+  );
+
+  // 3. changedMemberBindings (without structure change): windowBound true -> undefined clears sticky true -> false
+  const prevWithBoundB = structuredClone(baseSub);
+  prevWithBoundB.poolMembers[1].windowMode = 'bound';
+  prevWithBoundB.poolMembers[1].windowBound = true;
+  const nextUndefB = structuredClone(baseSub);
+  nextUndefB.poolMembers[1].windowMode = 'ephemeral';
+  delete nextUndefB.poolMembers[1].windowBound;
+  const afterMemberUndef = ui.applyExternalSubscriptionSync({
+    prevForm: structuredClone(prevWithBoundB),
+    sub: nextUndefB,
+    prevSynced: structuredClone(prevWithBoundB),
+    dirty,
+  });
+  assert.equal(afterMemberUndef?.poolMembers.find((m) => m.memberId === 'worker-b')?.windowBound, false);
+
+  // 4. Top-level per-role windowBound true -> false/undefined clears sticky true -> false in both sync & buildRoleSubmitPayload
+  const perRoleBound = { ...structuredClone(baseSub), routeMode: 'per-role', poolMembers: [], windowBound: true };
+  const perRoleUnboundUndef = { ...structuredClone(baseSub), routeMode: 'per-role', poolMembers: [] };
+  delete perRoleUnboundUndef.windowBound;
+  const syncedPerRole = ui.applyExternalSubscriptionSync({
+    prevForm: structuredClone(perRoleBound),
+    sub: perRoleUnboundUndef,
+    prevSynced: structuredClone(perRoleBound),
+    dirty,
+  });
+  assert.equal(syncedPerRole?.windowBound, false, 'Top-level windowBound true -> undefined must sync to false');
+
+  const payloadPerRole = ui.buildRoleSubmitPayload({
+    form: structuredClone(perRoleBound),
+    sub: perRoleUnboundUndef,
+    lastSyncedSub: structuredClone(perRoleBound),
+    dirty,
+    fallbackModelsDraft: 'flash',
+    allLabelsDraft: 'stage:work',
+    anyLabelsDraft: '',
+    excludeLabelsDraft: '',
+    wakeAgentIdsDraft: '',
+    assigneesDraft: '',
+    memberCapsDrafts: {},
+  });
+  assert.equal(payloadPerRole.windowBound, false, 'buildRoleSubmitPayload must clear top-level sticky true -> false');
+
+  const payloadPoolMember = ui.buildRoleSubmitPayload({
+    form: structuredClone(prevWithBoundB),
+    sub: nextUndefB,
+    lastSyncedSub: structuredClone(prevWithBoundB),
+    dirty,
+    fallbackModelsDraft: 'flash',
+    allLabelsDraft: 'stage:work',
+    anyLabelsDraft: '',
+    excludeLabelsDraft: '',
+    wakeAgentIdsDraft: '',
+    assigneesDraft: '',
+    memberCapsDrafts: {},
+  });
+  assert.equal(
+    payloadPoolMember.poolMembers.find((m) => m.memberId === 'worker-b')?.windowBound,
+    false,
+    'buildRoleSubmitPayload must clear pool member sticky true -> false'
+  );
+
+  // 5. RoleSettingsForm UI integration: external sibling addition + remote windowBound flip locks Worker-B and then unlocks on remote unbind
+  const formMount = ui.__mount((p) => ui.createElement(ui.RoleSettingsForm, p), {
+    sub: structuredClone(baseSub),
+    repos: ['acme/alpha'],
+    onSave: async () => {},
+    onDelete: async () => {},
+  });
+  t.after(() => formMount.unmount());
+  assert.equal(
+    formMount.findAll((el) => el.tag === 'input' && el.props?.['aria-label'] === 'Worker-B Conversation ID')[0]?.props?.readOnly,
+    false
+  );
+  formMount.update({
+    sub: subAddedAndBound,
+    repos: ['acme/alpha'],
+    onSave: async () => {},
+    onDelete: async () => {},
+  });
+  assert.equal(
+    formMount.findAll((el) => el.tag === 'input' && el.props?.['aria-label'] === 'Worker-B Conversation ID')[0]?.props?.readOnly,
+    true,
+    'RoleSettingsForm must lock Worker-B input when sibling structure changed + windowBound flipped true'
+  );
+  assert.equal(
+    formMount.findAll((el) => el.tag === 'button' && el.props?.['aria-label'] === 'Worker-B 窗口模式')[0]?.props?.disabled,
+    true,
+    'RoleSettingsForm must disable Worker-B windowMode Select when sibling structure changed + windowBound flipped true'
+  );
+  formMount.update({
+    sub: subRemovedAndUnboundUndef,
+    repos: ['acme/alpha'],
+    onSave: async () => {},
+    onDelete: async () => {},
+  });
+  assert.equal(
+    formMount.findAll((el) => el.tag === 'input' && el.props?.['aria-label'] === 'Worker-B Conversation ID')[0]?.props?.readOnly,
+    false,
+    'RoleSettingsForm must unlock Worker-B input when windowBound flips true -> undefined'
+  );
+  formMount.unmount();
 });

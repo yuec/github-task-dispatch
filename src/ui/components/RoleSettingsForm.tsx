@@ -109,6 +109,8 @@ export function RoleSettingsForm({
     availableHostAdapters,
   });
   const isPullOnlyHost = selectedTargetTransport === 'pull-only';
+  const isRoleRemoteBoundMasked =
+    form.routeMode === 'per-role' && Boolean(form.windowBound && !form.conversationId);
   const [fallbackModelsDraft, setFallbackModelsDraft] = React.useState(() =>
     (sub.fallbackModels || []).join(', ')
   );
@@ -454,12 +456,14 @@ export function RoleSettingsForm({
             <Label>路由模式</Label>
             <Select
               value={form.routeMode}
+              disabled={isRoleRemoteBoundMasked}
               onValueChange={(val) => {
+                if (isRoleRemoteBoundMasked) return;
                 dirtyBindingsRef.current.routeMode = true;
                 setForm({ ...form, routeMode: val as RouteMode });
               }}
             >
-              <SelectTrigger>
+              <SelectTrigger aria-label="路由模式" disabled={isRoleRemoteBoundMasked}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -476,6 +480,11 @@ export function RoleSettingsForm({
                 <SelectItem value="notify-only">notify-only (仅桌面通知)</SelectItem>
               </SelectContent>
             </Select>
+            {isRoleRemoteBoundMasked && (
+              <p className="text-[11px] text-muted-foreground">
+                当前窗口已绑定在远端节点，请先前往「概览」通过「更换 / 解除」解除绑定后再切换路由模式。
+              </p>
+            )}
             {isPullOnlyHost && (
               <p className="text-[11px] text-amber-600 dark:text-amber-400">
                 当前目标宿主 ({form.hostId || hostInfo?.name || hostInfo?.id}) 仅支持拉取模式 (pull-only)，暂不支持自动创建或注入对话窗口；已保存的旧模式将保留。
@@ -538,9 +547,7 @@ export function RoleSettingsForm({
           />
         </div>
 
-        {form.routeMode === 'per-role' && (() => {
-          const isRoleRemoteBoundMasked = Boolean(form.windowBound && !form.conversationId);
-          return (
+        {form.routeMode === 'per-role' && (
             <div className="space-y-1">
               <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
               <Input
@@ -565,8 +572,7 @@ export function RoleSettingsForm({
                 </p>
               )}
             </div>
-          );
-        })()}
+        )}
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">

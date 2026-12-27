@@ -118,7 +118,9 @@ export function applyExternalSubscriptionSync({
         changedMemberBindings.set(nextM.memberId, {
           conversationId: nextM.conversationId || '',
           windowMode: nextM.windowMode,
-          ...(nextM.windowBound !== undefined ? { windowBound: Boolean(nextM.windowBound) } : {}),
+          ...(nextM.windowBound !== undefined || prevM?.windowBound !== undefined
+            ? { windowBound: Boolean(nextM.windowBound) }
+            : {}),
         });
       }
     }
@@ -145,7 +147,11 @@ export function applyExternalSubscriptionSync({
     updated = {
       ...updated,
       conversationId: sub.conversationId || '',
-      ...(sub.windowBound !== undefined ? { windowBound: Boolean(sub.windowBound) } : {}),
+      ...(sub.windowBound !== undefined ||
+      prevSynced.windowBound !== undefined ||
+      updated.windowBound !== undefined
+        ? { windowBound: Boolean(sub.windowBound) }
+        : {}),
     };
   }
   if (modeChanged && !dirty.routeMode) {
@@ -163,10 +169,16 @@ export function applyExternalSubscriptionSync({
       const existing = prevFormById.get(sm.memberId);
       if (!existing) return structuredClone(sm);
       if (dirty.memberIds.has(sm.memberId)) return existing;
+      const prevSyncedMember = prevMembersById.get(sm.memberId);
       return {
         ...existing,
         windowMode: sm.windowMode,
         conversationId: sm.conversationId || '',
+        ...(sm.windowBound !== undefined ||
+        prevSyncedMember?.windowBound !== undefined ||
+        existing.windowBound !== undefined
+          ? { windowBound: Boolean(sm.windowBound) }
+          : {}),
       };
     });
     updated = { ...updated, poolMembers: nextPool };
@@ -180,7 +192,9 @@ export function applyExternalSubscriptionSync({
           ...m,
           windowMode: patch.windowMode,
           conversationId: patch.conversationId,
-          ...(patch.windowBound !== undefined ? { windowBound: patch.windowBound } : {}),
+          ...(patch.windowBound !== undefined || m.windowBound !== undefined
+            ? { windowBound: Boolean(patch.windowBound) }
+            : {}),
         };
       }),
     };
@@ -232,7 +246,10 @@ export function buildRoleSubmitPayload({
     ...form,
     routeMode: modeChangedExternally ? sub.routeMode : form.routeMode,
     conversationId: convChangedExternally ? sub.conversationId || '' : form.conversationId,
-    ...(convChangedExternally && sub.windowBound !== undefined
+    ...(convChangedExternally &&
+    (sub.windowBound !== undefined ||
+      lastSyncedSub.windowBound !== undefined ||
+      form.windowBound !== undefined)
       ? { windowBound: Boolean(sub.windowBound) }
       : {}),
     nodeId: nodeChangedExternally ? sub.nodeId || '' : form.nodeId || '',
@@ -263,7 +280,9 @@ export function buildRoleSubmitPayload({
           ? {
               windowMode: latestMember.windowMode,
               conversationId: latestMember.conversationId || '',
-              ...(latestMember.windowBound !== undefined
+              ...(latestMember.windowBound !== undefined ||
+              prevSyncedMember?.windowBound !== undefined ||
+              m.windowBound !== undefined
                 ? { windowBound: Boolean(latestMember.windowBound) }
                 : {}),
             }
