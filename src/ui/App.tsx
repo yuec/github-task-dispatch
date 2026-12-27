@@ -523,6 +523,7 @@ export function App() {
     thisWindow,
     localNodeId: state?.localNodeId || '',
     centerNodeId,
+    centerHostId: state?.centerHostId || '',
     controlOnline,
     isThinClient,
     conversationTitles: state?.conversationTitles || {},
@@ -998,6 +999,7 @@ export function App() {
         hostRuntimes={state.hostRuntimes || []}
         controlNodeId={centerNodeId}
         centerNodeId={centerNodeId}
+        centerHostId={state.centerHostId || ''}
         localNodeId={state.localNodeId || ''}
         controlOnline={controlOnline}
         isThinClient={isThinClient}
@@ -1030,6 +1032,7 @@ export function App() {
         hostInfo={state.hostInfo}
         controlNodeId={centerNodeId}
         centerNodeId={centerNodeId}
+        centerHostId={state.centerHostId || ''}
         localNodeId={state.localNodeId || ''}
         controlOnline={controlOnline}
         isThinClient={isThinClient}

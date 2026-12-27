@@ -19,10 +19,12 @@ import type {
   AgentRuntimeStatus,
   BindWindowTarget,
   HostRuntimeItem,
+  PoolMemberConfig,
   PoolMemberRuntimeState,
   RoleKind,
   SubscriptionConfig,
 } from '@/types';
+import { resolveRoleHostDisplay } from '@/lib/binding-status';
 import {
   buildMemberBindTarget,
   buildRoleBindTarget,
@@ -30,7 +32,6 @@ import {
   isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
-  isTargetHostOffline,
   resolveRoleBotAvatar,
   type TargetHostCheckContext,
   type ThisWindowInfo,
@@ -46,6 +47,7 @@ export interface OfficeActions {
   thisWindow?: ThisWindowInfo;
   localNodeId?: string;
   centerNodeId?: string;
+  centerHostId?: string;
   controlOnline?: boolean;
   isThinClient?: boolean;
   conversationTitles?: Record<string, string>;
@@ -381,28 +383,44 @@ function resolveDeskHostTarget(
   desk: Desk,
   subscriptions: Map<string, SubscriptionConfig>,
   hostRuntimes?: HostRuntimeItem[],
-  targetCtx?: TargetHostCheckContext
+  targetCtx?: TargetHostCheckContext & { centerHostId?: string }
 ): {
   sub: SubscriptionConfig | undefined;
-  memberCfg: SubscriptionConfig['poolMembers'] extends Array<infer T> ? T | undefined : never;
+  memberCfg: PoolMemberConfig | undefined;
   targetHostLabel: string;
   targetOffline: boolean;
 } {
   const sub = subscriptions.get(desk.agent.subscriptionId);
   const memberCfg =
     desk.member && sub ? sub.poolMembers?.find((m) => m.memberId === desk.member?.memberId) : undefined;
-  const targetHost =
-    memberCfg && (memberCfg.nodeId || memberCfg.hostId)
-      ? memberCfg
-      : sub;
-  const targetHostLabel = targetHost
-    ? String(targetHost.hostId || targetHost.nodeId || '').trim()
-    : '';
-  const targetOffline =
-    targetHost && targetHostLabel
-      ? isTargetHostOffline(targetHost, hostRuntimes, targetCtx)
-      : false;
-  return { sub, memberCfg, targetHostLabel, targetOffline };
+  if (!sub) {
+    return { sub: undefined, memberCfg: undefined, targetHostLabel: '', targetOffline: false };
+  }
+  const memberForDisplay = desk.member
+    ? {
+        ...desk.member,
+        ...memberCfg,
+        windowBound: memberCfg?.windowBound ?? desk.member.windowBound,
+        boundNodeId: memberCfg?.boundNodeId || desk.member.boundNodeId,
+        boundHostId: memberCfg?.boundHostId || desk.member.boundHostId,
+        conversationId: memberCfg?.conversationId || desk.member.conversationId,
+        windowMode: memberCfg?.windowMode ?? desk.member.windowMode,
+      }
+    : undefined;
+  const display = resolveRoleHostDisplay({
+    sub,
+    member: memberForDisplay,
+    centerNodeId: targetCtx?.centerNodeId,
+    centerHostId: targetCtx?.centerHostId,
+    hostRuntimes,
+    controlOnline: targetCtx?.controlOnline,
+  });
+  return {
+    sub,
+    memberCfg,
+    targetHostLabel: display.label,
+    targetOffline: Boolean(display.label) && display.offline,
+  };
 }
 
 function MemberDesk({
@@ -419,8 +437,9 @@ function MemberDesk({
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
-  const targetCtx: TargetHostCheckContext = {
+  const targetCtx = {
     centerNodeId: office.centerNodeId,
+    centerHostId: office.centerHostId,
     controlOnline: office.controlOnline,
   };
   const { sub, memberCfg, targetHostLabel, targetOffline } = resolveDeskHostTarget(
@@ -587,8 +606,9 @@ export function TeamOffice(props: OfficeProps) {
   const [working, setWorking] = React.useState(false);
 
   const visible = showAll ? desks : desks.slice(0, 6);
-  const targetCtx: TargetHostCheckContext = {
+  const targetCtx = {
     centerNodeId: props.centerNodeId,
+    centerHostId: props.centerHostId,
     controlOnline: props.controlOnline,
   };
   const hasAnyTargetHost = visible.some((desk) =>

@@ -22,12 +22,12 @@ import {
   isBoundToLocalWindow,
   isMemberWindowBound,
   isRoleWindowBound,
-  isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
   resolveRoleBotAccount,
   resolveRoleBotAvatar,
 } from '@/lib/status';
+import { resolveRoleHostDisplay } from '@/lib/binding-status';
 import { formatTriggerSummary, ROLE_DESC_FALLBACK } from '@/lib/utils';
 import { RoleAvatar } from '@/components/RoleAvatar';
 import { RoleSettingsForm } from '@/components/RoleSettingsForm';
@@ -80,6 +80,7 @@ interface RoleDetailSheetProps {
   hostInfo?: HostAdapterInfo;
   controlNodeId?: string;
   centerNodeId?: string;
+  centerHostId?: string;
   localNodeId?: string;
   controlOnline?: boolean;
   isThinClient?: boolean;
@@ -118,6 +119,7 @@ export function RoleDetailSheet({
   hostInfo,
   controlNodeId = '',
   centerNodeId = '',
+  centerHostId = '',
   localNodeId = '',
   controlOnline,
   isThinClient = false,
@@ -145,7 +147,15 @@ export function RoleDetailSheet({
   const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
   const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
   const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
-  const targetOffline = sub ? isTargetHostOffline(sub, hostRuntimes, targetCtx) : false;
+  const hostDisplay = sub
+    ? resolveRoleHostDisplay({
+        sub,
+        centerNodeId: effectiveCenterNodeId,
+        centerHostId,
+        hostRuntimes,
+        controlOnline,
+      })
+    : null;
   const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
   const roleEffectiveAccount = sub
     ? resolveEffectiveGithubAccount({
@@ -179,9 +189,16 @@ export function RoleDetailSheet({
                     {readiness.label}
                   </Badge>
                 )}
-                {(sub?.nodeId || sub?.hostId) && (
-                  <Badge variant={targetOffline ? 'warning' : 'outline'} className="shrink-0 font-mono text-[10px]">
-                    {targetOffline ? `离线: ${sub.hostId || sub.nodeId}` : sub.hostId || sub.nodeId}
+                {hostDisplay?.label && (
+                  <Badge
+                    variant={hostDisplay.offline ? 'warning' : 'outline'}
+                    data-target-host={hostDisplay.label}
+                    data-target-offline={hostDisplay.offline ? 'true' : undefined}
+                    className="max-w-full min-w-0 shrink-0 overflow-hidden font-mono text-[10px]"
+                  >
+                    <span className="min-w-0 truncate">
+                      {hostDisplay.offline ? `离线: ${hostDisplay.label}` : hostDisplay.label}
+                    </span>
                   </Badge>
                 )}
                 {roleEffectiveAccount && (roleEffectiveAccount.authFailed ? (
@@ -289,6 +306,14 @@ export function RoleDetailSheet({
                           defaultAuth,
                         });
                         const memberMismatches = filterMismatchesForRole(repoMismatchList, sub, m);
+                        const memberHostDisplay = resolveRoleHostDisplay({
+                          sub,
+                          member: m,
+                          centerNodeId: effectiveCenterNodeId,
+                          centerHostId,
+                          hostRuntimes,
+                          controlOnline,
+                        });
 
                         return (
                           <Item key={m.memberId} className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
@@ -334,6 +359,20 @@ export function RoleDetailSheet({
                                     ? `忙碌 (${busyOcc.map((o) => `#${o.number}`).join(',')})`
                                     : `空闲 ${busyOcc.length}/${m.maxConcurrent}`}
                                 </Badge>
+                                {memberHostDisplay.label && (
+                                  <Badge
+                                    variant={memberHostDisplay.offline ? 'warning' : 'outline'}
+                                    data-target-host={memberHostDisplay.label}
+                                    data-target-offline={memberHostDisplay.offline ? 'true' : undefined}
+                                    className="max-w-full min-w-0 shrink-0 overflow-hidden font-mono text-[10px]"
+                                  >
+                                    <span className="min-w-0 truncate">
+                                      {memberHostDisplay.offline
+                                        ? `离线: ${memberHostDisplay.label}`
+                                        : memberHostDisplay.label}
+                                    </span>
+                                  </Badge>
+                                )}
                               </ItemTitle>
                               <ItemDescription>
                                 {isBindingMember ? (

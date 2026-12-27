@@ -300,6 +300,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
               agentStates: prevSnapshot!.agentStates,
               syncSummary: prevSnapshot!.syncSummary,
               lastSyncedAt: prevSnapshot!.lastSyncedAt || 0,
+              centerHostId: next.centerHostId || prevSnapshot!.centerHostId || '',
             }
           : {}),
         currentConversationId: resolvedConvId,
