@@ -538,21 +538,35 @@ export function RoleSettingsForm({
           />
         </div>
 
-        {form.routeMode === 'per-role' && (
-          <div className="space-y-1">
-            <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
-            <Input
-              id={`${formId}-conversation-id`}
-              value={form.conversationId}
-              onChange={(e) => {
-                dirtyBindingsRef.current.conversationId = true;
-                setForm({ ...form, conversationId: e.target.value });
-              }}
-              placeholder="UUID / conversation_id"
-              className="font-mono"
-            />
-          </div>
-        )}
+        {form.routeMode === 'per-role' && (() => {
+          const isRoleRemoteBoundMasked = Boolean(form.windowBound && !form.conversationId);
+          return (
+            <div className="space-y-1">
+              <Label htmlFor={`${formId}-conversation-id`}>目标会话 UUID (Conversation ID)</Label>
+              <Input
+                id={`${formId}-conversation-id`}
+                value={form.conversationId}
+                readOnly={isRoleRemoteBoundMasked}
+                onChange={(e) => {
+                  if (isRoleRemoteBoundMasked) return;
+                  dirtyBindingsRef.current.conversationId = true;
+                  setForm({ ...form, conversationId: e.target.value });
+                }}
+                placeholder={
+                  isRoleRemoteBoundMasked
+                    ? '远端节点已绑定（已脱敏，请在「概览」点击更换或解除）'
+                    : 'UUID / conversation_id'
+                }
+                className={`font-mono${isRoleRemoteBoundMasked ? ' bg-muted/50 text-muted-foreground' : ''}`}
+              />
+              {isRoleRemoteBoundMasked && (
+                <p className="text-[11px] text-muted-foreground">
+                  当前窗口已绑定在远端节点，请前往「概览」通过「更换 / 解除」按钮变更绑定。
+                </p>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           <div className="space-y-1">
@@ -981,6 +995,7 @@ export function RoleSettingsForm({
                 : effectiveAccount.missing && effectiveAccount.accountId
                   ? `缺失账号 (${effectiveAccount.accountId})`
                   : `继承仓库 (${repoFallbackLabel})`;
+              const isMemberRemoteBoundMasked = Boolean(m.windowBound && !m.conversationId);
               return (
               <div
                 key={m.memberId}
@@ -1008,15 +1023,21 @@ export function RoleSettingsForm({
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Select
-                    value={m.windowMode || (m.conversationId ? 'bound' : 'ephemeral')}
-                    onValueChange={(val) =>
+                    value={m.windowMode || (m.conversationId || m.windowBound ? 'bound' : 'ephemeral')}
+                    disabled={isMemberRemoteBoundMasked}
+                    onValueChange={(val) => {
+                      if (isMemberRemoteBoundMasked) return;
                       updateMember(idx, {
                         windowMode: val as 'ephemeral' | 'bound',
                         ...(val === 'ephemeral' ? { conversationId: '' } : {}),
-                      })
-                    }
+                      });
+                    }}
                   >
-                    <SelectTrigger className="h-7 w-24 shrink-0">
+                    <SelectTrigger
+                      aria-label={`${m.unit} 窗口模式`}
+                      disabled={isMemberRemoteBoundMasked}
+                      className="h-7 w-24 shrink-0"
+                    >
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -1026,17 +1047,24 @@ export function RoleSettingsForm({
                   </Select>
                   <Input
                     value={m.conversationId}
-                    onChange={(e) =>
+                    readOnly={isMemberRemoteBoundMasked}
+                    aria-label={`${m.unit} Conversation ID`}
+                    onChange={(e) => {
+                      if (isMemberRemoteBoundMasked) return;
                       updateMember(idx, {
                         conversationId: e.target.value,
                         windowMode: e.target.value.trim() ? 'bound' : m.windowMode,
-                      })
-                    }
+                      });
+                    }}
                     placeholder={
-                      m.windowMode === 'ephemeral' ? '免绑定 (自动新开)' : 'Conversation ID'
+                      isMemberRemoteBoundMasked
+                        ? '远端已绑定（已脱敏，请点「更换 / 解除」）'
+                        : m.windowMode === 'ephemeral'
+                          ? '免绑定 (自动新开)'
+                          : 'Conversation ID'
                     }
-                    disabled={m.windowMode === 'ephemeral'}
-                    className="h-7 min-w-0 flex-1 basis-28 font-mono"
+                    disabled={m.windowMode === 'ephemeral' && !isMemberRemoteBoundMasked}
+                    className={`h-7 min-w-0 flex-1 basis-28 font-mono${isMemberRemoteBoundMasked ? ' bg-muted/50 text-muted-foreground' : ''}`}
                   />
                   <Input
                     value={memberCapsDrafts[m.memberId] ?? m.capabilities.join(', ')}
@@ -1071,6 +1099,11 @@ export function RoleSettingsForm({
                     <Trash2 className="h-3.5 w-3.5" />
                   </Button>
                 </div>
+                {isMemberRemoteBoundMasked && (
+                  <p className="text-[10px] text-muted-foreground">
+                    该成员窗口已绑定在远端节点，请前往「概览」通过「更换 / 解除」按钮变更绑定。
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Select
                     value={m.githubAccountId || INHERIT_GH_SELECT_VALUE}
