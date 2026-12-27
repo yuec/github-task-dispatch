@@ -515,7 +515,10 @@ export function App() {
 
   const isThinClient = state?.controlMode === 'thin-client';
   const centerNodeId = state?.centerNodeId || state?.controlNodeId || '';
-  const controlOnline = state?.controlOnline ?? (state?.connectionState !== 'control_offline' && !state?.readonlySnapshot);
+  const controlOnline =
+    state?.connectionState !== 'control_offline' &&
+    !state?.readonlySnapshot &&
+    state?.controlOnline !== false;
   const officeActions = {
     thisWindow,
     localNodeId: state?.localNodeId || '',

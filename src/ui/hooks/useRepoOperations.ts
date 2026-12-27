@@ -3,10 +3,7 @@ import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
 import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey, resolveStateScopeKey } from '@/lib/scope';
 import { resolveEffectiveGithubAccount } from '@/lib/status';
-
-const WAVE2_READONLY_HINT = 'Wave 2 将支持从 Thin Client 回写 Center';
-const isWritePending = (res: any) =>
-  res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
@@ -80,7 +77,7 @@ export function useRepoOperations({
     setGhReposError('');
     try {
       const res = await callUiTool('ui_list_github_repos');
-      if (isWritePending(res)) {
+      if (isControlWritePending(res)) {
         const configured = (stateLatestRef.current?.config?.repos || []).map((r) => ({
           nameWithOwner: r.repo,
           description: r.alias ? `${r.alias} | 已接入 Center` : '已接入 Center',
@@ -100,7 +97,7 @@ export function useRepoOperations({
       setGhReposError(msg);
       setGhReposStatus('error');
     }
-  }, [callUiTool, state?.config?.repos]);
+  }, [callUiTool]);
 
   const prevShowConnectRef = React.useRef<boolean>(false);
   React.useEffect(() => {
@@ -122,7 +119,7 @@ export function useRepoOperations({
           repo,
           ...(localPath ? { localPath } : {}),
         });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }
@@ -174,7 +171,7 @@ export function useRepoOperations({
           repo,
           ...(scopeKey ? { scopeKey } : {}),
         });
-        const writePending = isWritePending(res);
+        const writePending = isControlWritePending(res);
         if (writePending) {
           const matchedConfigured = (stateLatestRef.current?.config?.repos || []).find((r) =>
             scopeKey
@@ -194,7 +191,10 @@ export function useRepoOperations({
           } else {
             setActiveRepoRef.current(matchedConfigured.repo);
           }
-          await refreshState(previewScope ? { scopeKey: previewScope } : undefined);
+          const refreshed = await refreshState(previewScope ? { scopeKey: previewScope } : undefined);
+          if (!refreshed || refreshed.connectionState === 'control_offline' || refreshed.readonlySnapshot) {
+            return;
+          }
           setChangingRepo(false);
           toast({
             title: '已切换预览仓库',
@@ -256,7 +256,7 @@ export function useRepoOperations({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         preset: 'simple',
       });
-      if (isWritePending(res)) {
+      if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
       }
@@ -284,7 +284,7 @@ export function useRepoOperations({
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
         const res = await callUiTool('ui_save_config', { dispatchEnabled: nextVal });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           const latestState = stateLatestRef.current;
           if (res?.state) {
             applyNextState(res.state as AppState);
@@ -321,7 +321,7 @@ export function useRepoOperations({
         setDispatchToggling(false);
       }
     },
-    [state, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSyncNow = React.useCallback(async () => {
@@ -336,7 +336,7 @@ export function useRepoOperations({
             ? { repo: activeRepo }
             : {}
       );
-      if (isWritePending(res)) {
+      if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
       }
@@ -380,7 +380,7 @@ export function useRepoOperations({
           repo: repoSlug,
           ...(targetScope ? { scopeKey: targetScope } : {}),
         });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }

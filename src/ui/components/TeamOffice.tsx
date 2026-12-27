@@ -445,7 +445,7 @@ function MemberDesk({
     ? memberCfg?.conversationId ?? member.conversationId ?? ''
     : sub?.conversationId ?? agent.conversationId ?? '';
   const deskBoundNodeId = member
-    ? memberCfg?.boundNodeId ?? member.boundNodeId ?? sub?.boundNodeId ?? ''
+    ? memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || ''
     : sub?.boundNodeId ?? agent.boundNodeId ?? '';
   const isThisWindow = Boolean(
     isFixedMode &&
@@ -628,7 +628,7 @@ export function TeamOffice(props: OfficeProps) {
     return primary.member
       ? buildMemberBindTarget(primary.sub, primary.member)
       : buildRoleBindTarget(primary.sub);
-  }, [props.subscriptions, props.thisWindow?.convId]);
+  }, [props.subscriptions, props.thisWindow?.convId, props.localNodeId, props.isThinClient]);
 
   const menuHandlers: DeskMenuHandlers = {
     currentTarget,

@@ -290,7 +290,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
       const mergedNext: AppState = {
         ...next,
-        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true } : {}),
+        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true, controlOnline: false } : {}),
         ...(keepPrevCachedSnapshot
           ? {
               config: prevSnapshot!.config,
@@ -478,6 +478,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           ...prev,
           connectionState: 'control_offline',
           readonlySnapshot: true,
+          controlOnline: false,
           offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
         };
         stateRef.current = offlineFallback;
@@ -554,6 +555,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           ...prev,
           connectionState: 'control_offline',
           readonlySnapshot: true,
+          controlOnline: false,
           offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
         };
         stateRef.current = offlineFallback;

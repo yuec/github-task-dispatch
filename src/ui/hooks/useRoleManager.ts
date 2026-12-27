@@ -1,10 +1,7 @@
 import * as React from 'react';
 import type { AppState, RepoLabelInfo, SubscriptionConfig } from '@/types';
 import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
-
-const WAVE2_READONLY_HINT = 'Wave 2 将支持从 Thin Client 回写 Center';
-const isWritePending = (res: any) =>
-  res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRoleManagerParams {
   state: AppState | null;
@@ -117,7 +114,7 @@ export function useRoleManager({
             ? { syncMissingLabels: opts.syncMissingLabels }
             : {}),
         });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }
@@ -224,7 +221,7 @@ export function useRoleManager({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         syncMissingLabels: true,
       });
-      if (isWritePending(res)) {
+      if (isControlWritePending(res)) {
         toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
         return;
       }
@@ -279,7 +276,7 @@ export function useRoleManager({
       const opId = beginBusy('删除中...');
       try {
         const res = await callUiTool('ui_delete_subscription', { subscriptionId });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }
@@ -323,7 +320,7 @@ export function useRoleManager({
               ? { ...args, scopeKey: activeScopeKey }
               : args;
         const res = await callUiTool('ui_release_slot', payload);
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }
@@ -366,7 +363,7 @@ export function useRoleManager({
               }
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }
@@ -424,7 +421,7 @@ export function useRoleManager({
       setErrorMsgRef.current('');
       try {
         const res = await callUiTool('ui_channel_dismiss_inbox', { id });
-        if (isWritePending(res)) {
+        if (isControlWritePending(res)) {
           toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
           return;
         }

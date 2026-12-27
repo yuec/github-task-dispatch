@@ -14,6 +14,7 @@ import {
   type ThisWindowInfo,
 } from '@/lib/status';
 import { resolveEntryScopeKey } from '@/lib/scope';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 import { generatePaneNonce } from './useMcpSession';
 import {
   HANDSHAKE_WAIT_WINDOW_MS,
@@ -518,10 +519,10 @@ export function useWindowHandshake({
           model: target.model || undefined,
           fallbackModels: target.fallbackModels,
         });
-        if (res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING') {
+        if (isControlWritePending(res)) {
           toast({
             title: '当前为只读投影',
-            description: 'Wave 2 将支持从 Thin Client 回写 Center',
+            description: WAVE2_READONLY_HINT,
           });
           setBindTarget(null);
           setBindPaneUnavailable(false);
@@ -579,10 +580,10 @@ export function useWindowHandshake({
           nextSub.windowBound = false;
         }
         const res = await callUiTool('ui_save_subscription', { subscription: nextSub });
-        if (res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING') {
+        if (isControlWritePending(res)) {
           toast({
             title: '当前为只读投影',
-            description: 'Wave 2 将支持从 Thin Client 回写 Center',
+            description: WAVE2_READONLY_HINT,
           });
           return;
         }

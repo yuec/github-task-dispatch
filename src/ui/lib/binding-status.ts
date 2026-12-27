@@ -317,7 +317,7 @@ export function findWindowAssignments(
       for (const m of sub.poolMembers || []) {
         if (
           isBoundToLocalWindow(
-            { conversationId: m.conversationId, boundNodeId: m.boundNodeId ?? sub.boundNodeId },
+            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
             convId,
             localNodeId,
             isThinClient

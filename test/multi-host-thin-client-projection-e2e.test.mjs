@@ -348,7 +348,17 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
   });
   t.after(() => server.close());
 
-  const codexAdapter = getHostAdapter('codex');
+  const baseCodexAdapter = getHostAdapter('codex');
+  const codexAdapter = {
+    ...baseCodexAdapter,
+    getRuntimeStatus: () => ({
+      id: 'codex',
+      label: 'codex-cli',
+      bin: 'codex',
+      found: true,
+      available: true,
+    }),
+  };
   const client = createControlClient({
     identity: codex,
     centerNodeId: center.nodeId,
@@ -385,11 +395,22 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
 
   await client.start();
   await client.fetchScopeState(SCOPE_ALPHA);
-  await client.sendHeartbeat?.();
   const sseConn = await sseConnPromise;
   t.after(() => sseConn.destroy());
   sseConn.stream.on('data', (chunk) => sseFrames.push(chunk.toString('utf8')));
-  await new Promise((r) => setTimeout(r, 30));
+  await client.heartbeat();
+
+  const sseDeadline = Date.now() + 2_000;
+  while (Date.now() < sseDeadline && !sseFrames.join('').includes('event: host_runtime')) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const syncDeadline = Date.now() + 2_000;
+  let alphaReady = await client.fetchScopeState(SCOPE_ALPHA);
+  while (Date.now() < syncDeadline && !(alphaReady?.scope?.subscriptions?.length > 0)) {
+    await new Promise((r) => setTimeout(r, 20));
+    alphaReady = await client.fetchScopeState(SCOPE_ALPHA);
+  }
+  assert.ok(alphaReady?.scope?.subscriptions?.length > 0, 'Alpha scope subscriptions must settle after SSE host_runtime');
 
   const alphaPath = `/v1/state?scopeKey=${encodeURIComponent(SCOPE_ALPHA)}`;
   const stateEnv = signEnvelope({
@@ -412,6 +433,7 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
   const rawAlphaText = JSON.stringify(rawAlphaRes.body);
 
   const sseText = sseFrames.join('');
+  assert.match(sseText, /event:\s*host_runtime/, 'SSE stream must deliver real host_runtime event frame');
   for (const forbidden of [
     FAKE_BOT_TOKEN,
     'SECRET_TRAP_KEY',
@@ -511,24 +533,44 @@ test('E2E: Antigravity Control <-> Codex Thin Client full HTTP/SSE projection, s
   assert.match(alphaText, /Slack /);
   assert.match(alphaText, /待选择|批准合入|老板/);
 
+  const assertDeskOnline = (deskEl, deskLabel) => {
+    const hostBadges = appMounted.findAll(
+      (el) => el.props?.['data-target-host'] !== undefined,
+      deskEl
+    );
+    assert.ok(hostBadges.length >= 1, `${deskLabel} must render target host badge`);
+    for (const badge of hostBadges) {
+      assert.equal(badge.props?.['data-target-offline'], undefined, `${deskLabel} must NOT set data-target-offline`);
+    }
+    const offlineBadges = appMounted.findAll(
+      (el) => el.props?.['data-target-offline'] !== undefined,
+      deskEl
+    );
+    assert.equal(offlineBadges.length, 0, `${deskLabel} must have zero offline badges`);
+  };
+
   const controlDesk = appMounted.findAll((el) => el.props?.['data-desk'] === 'sub:alpha:control')[0];
   assert.ok(controlDesk, 'Control desk must render in TeamOffice');
   assert.equal(controlDesk.props?.['data-status'], 'idle');
   assert.equal(controlDesk.props?.['data-this-window'], undefined, 'Control bound on Center must NOT show 本窗 on Codex');
   assert.equal(appMounted.textOf(controlDesk).includes('待绑定'), false);
+  assertDeskOnline(controlDesk, 'Control');
 
   const judgeDesk = appMounted.findAll((el) => el.props?.['data-desk'] === 'sub:alpha:judge')[0];
   assert.ok(judgeDesk, 'Judge desk must render in TeamOffice');
   assert.equal(judgeDesk.props?.['data-status'], 'idle');
   assert.equal(judgeDesk.props?.['data-this-window'], undefined, 'Ephemeral Judge must NOT show 本窗');
+  assertDeskOnline(judgeDesk, 'Judge');
 
   const workerADesk = appMounted.findAll((el) => el.props?.['data-desk'] === 'worker-a')[0];
   assert.ok(workerADesk, 'Worker-A desk must render in TeamOffice');
   assert.equal(workerADesk.props?.['data-this-window'], 'true', 'Codex local Worker-A MUST show 本窗');
+  assertDeskOnline(workerADesk, 'Worker-A');
 
   const workerBDesk = appMounted.findAll((el) => el.props?.['data-desk'] === 'worker-b')[0];
   assert.ok(workerBDesk, 'Worker-B desk must render in TeamOffice');
   assert.equal(workerBDesk.props?.['data-this-window'], undefined, 'Center Worker-B must NOT show 本窗 on Codex');
+  assertDeskOnline(workerBDesk, 'Worker-B');
 
   const dispatchSwitch = appMounted.findAll((el) => el.props?.id === 'header-dispatch-switch')[0];
   assert.ok(dispatchSwitch, 'Header dispatch switch must render');

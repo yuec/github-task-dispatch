@@ -359,6 +359,7 @@ export { TeamOffice } from '@/components/TeamOffice';
 export { TeamSheet } from '@/components/TeamSheet';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
 export { NextStepCard } from '@/components/NextStepCard';
+export { useMcpSession } from '@/hooks/useMcpSession';
 export { useWorkspacePolling } from '@/hooks/useWorkspacePolling';
 export { useWindowHandshake } from '@/hooks/useWindowHandshake';
 export { useRepoOperations } from '@/hooks/useRepoOperations';

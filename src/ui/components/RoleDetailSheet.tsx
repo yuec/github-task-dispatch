@@ -314,7 +314,7 @@ export function RoleDetailSheet({
                                 {isBoundToLocalWindow(
                                   {
                                     conversationId: m.conversationId,
-                                    boundNodeId: m.boundNodeId ?? sub.boundNodeId,
+                                    boundNodeId: m.boundNodeId || sub.boundNodeId,
                                   },
                                   thisWindowConvId,
                                   localNodeId,

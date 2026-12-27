@@ -184,7 +184,7 @@ export function TeamSheet({
                     (sub.routeMode === 'pool'
                       ? (sub.poolMembers || []).some((m) =>
                           isBoundToLocalWindow(
-                            { conversationId: m.conversationId, boundNodeId: m.boundNodeId ?? sub.boundNodeId },
+                            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
                             convId,
                             localNodeId,
                             isThinClient

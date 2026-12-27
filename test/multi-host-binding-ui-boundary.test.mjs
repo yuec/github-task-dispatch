@@ -443,6 +443,218 @@ test('Boundary: isTargetHostOffline, isBoundToLocalWindow, TeamOffice/TeamSheet/
   assert.ok(rmToasts.every((tArg) => String(tArg?.description || '').includes('Wave 2')));
   rmMount.unmount();
 
+  // 4d. B2 regression: online -> offlineFallback across applyNextState / connectAndLoadInitialState / refreshState must set controlOnline: false and stop exempting Center
+  const onlineBoundaryState = {
+    controlMode: 'thin-client',
+    connectionState: 'online',
+    readonlySnapshot: false,
+    controlOnline: true,
+    centerNodeId,
+    localNodeId: 'node:thin1',
+    currentConversationId: 'conv-thin',
+    sessionRepo: 'acme/alpha',
+    sessionScopeKey: SCOPE_ALPHA,
+    activeScopeKey: SCOPE_ALPHA,
+    hostRuntimes: [],
+    config: {
+      version: 3,
+      dispatchEnabled: true,
+      repos: [{ scopeKey: SCOPE_ALPHA, repo: 'acme/alpha', enabled: true }],
+      subscriptions: [remoteControlSub],
+    },
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+    agentStates: fallbackAgents,
+    syncSummary: { lastPollAt: Date.now() },
+    lastSyncedAt: Date.now(),
+  };
+  let shouldFailGetState = false;
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') {
+      if (shouldFailGetState) throw new Error('CONTROL_UNREACHABLE');
+      return { content: [{ type: 'text', text: JSON.stringify(onlineBoundaryState) }] };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  let sessionHook = null;
+  const sessionMount = ui.__mount(
+    () => {
+      sessionHook = ui.useMcpSession({ onInitialFocus: () => false, toast: () => {} });
+      return null;
+    },
+    {}
+  );
+  t.after(() => sessionMount.unmount());
+  const waitSession = async (pred) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      sessionMount.settle();
+      if (pred(sessionHook?.state)) return sessionHook.state;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    sessionMount.settle();
+    return sessionHook?.state;
+  };
+  const onlineLoaded = await waitSession((s) => s?.connectionState === 'online');
+  assert.equal(onlineLoaded?.controlOnline, true);
+  assert.equal(
+    ui.isTargetHostOffline(remoteControlSub, [], { centerNodeId, controlOnline: onlineLoaded?.controlOnline }),
+    false
+  );
+
+  // refreshState catch -> offlineFallback must set controlOnline: false
+  shouldFailGetState = true;
+  await sessionHook.refreshState();
+  const afterRefreshFail = await waitSession((s) => s?.connectionState === 'control_offline');
+  assert.equal(afterRefreshFail?.controlOnline, false, 'refreshState catch must set controlOnline: false');
+  assert.equal(
+    ui.isTargetHostOffline(remoteControlSub, [], { centerNodeId, controlOnline: afterRefreshFail?.controlOnline }),
+    true,
+    'Offline Center must NOT remain exempted after refreshState catch'
+  );
+
+  // Recover to online, then connectAndLoadInitialState catch -> offlineFallback must set controlOnline: false
+  shouldFailGetState = false;
+  await sessionHook.handleRetryConnect();
+  const recovered = await waitSession((s) => s?.connectionState === 'online');
+  assert.equal(recovered?.controlOnline, true);
+  shouldFailGetState = true;
+  await sessionHook.handleRetryConnect();
+  const afterConnectFail = await waitSession((s) => s?.connectionState === 'control_offline');
+  assert.equal(afterConnectFail?.controlOnline, false, 'connectAndLoadInitialState catch must set controlOnline: false');
+  assert.equal(
+    ui.isTargetHostOffline(remoteControlSub, [], { centerNodeId, controlOnline: afterConnectFail?.controlOnline }),
+    true
+  );
+
+  // applyNextState offline snapshot with omitted controlOnline must set controlOnline: false
+  sessionHook.applyNextState(onlineBoundaryState);
+  await waitSession((s) => s?.connectionState === 'online');
+  sessionHook.applyNextState({
+    ...onlineBoundaryState,
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    controlOnline: undefined,
+  });
+  const afterApplyOffline = await waitSession((s) => s?.connectionState === 'control_offline');
+  assert.equal(afterApplyOffline?.controlOnline, false, 'applyNextState offline snapshot must set controlOnline: false');
+  sessionMount.unmount();
+
+  // App-level regression: online Control -> offline snapshot (even if controlOnline omitted) marks Control 目标离线
+  const appOnlineState = {
+    ...onlineBoundaryState,
+    auth: { ok: false, error: 'gh auth expired' },
+  };
+  shouldFailGetState = false;
+  ui.__mockAppControl.toolHandler = async ({ name }) => {
+    if (name === 'ui_get_state') {
+      return { content: [{ type: 'text', text: JSON.stringify(appOnlineState) }] };
+    }
+    if (name === 'ui_action') {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            ok: true,
+            controlMode: 'thin-client',
+            connectionState: 'control_offline',
+            readonlySnapshot: true,
+            state: {
+              ...appOnlineState,
+              connectionState: 'control_offline',
+              readonlySnapshot: true,
+              controlOnline: undefined,
+            },
+          }),
+        }],
+      };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+  };
+  const appB2 = ui.__mount(
+    () => ui.createElement(ui.ToastProvider, null, ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.App, null))),
+    {}
+  );
+  t.after(() => appB2.unmount());
+  const waitB2Text = async (pred) => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      appB2.settle();
+      if (pred(appB2.textOf())) return appB2.textOf();
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    appB2.settle();
+    return appB2.textOf();
+  };
+  await waitB2Text((txt) => txt.includes('acme/alpha'));
+  const ctrlOnlineDesk = appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl')[0];
+  assert.ok(ctrlOnlineDesk, 'Expected Control desk when online');
+  assert.equal(
+    appB2.findAll((el) => el.props?.['data-target-offline'] !== undefined, ctrlOnlineDesk).length,
+    0,
+    'Online Control desk must not have data-target-offline'
+  );
+  const recheckBtn = appB2.findAll((el) => el.tag === 'button' && appB2.textOf(el).includes('重新检查'))[0];
+  assert.ok(recheckBtn, 'Expected 重新检查 button in health alert');
+  appB2.clickElement(recheckBtn);
+  await waitB2Text((txt) => txt.includes('目标离线'));
+  const ctrlOfflineDesk = appB2.findAll((el) => el.props?.['data-desk'] === 'sub:ctrl')[0];
+  assert.ok(ctrlOfflineDesk, 'Expected Control desk when offline');
+  assert.ok(
+    appB2.findAll((el) => el.props?.['data-target-offline'] === 'true', ctrlOfflineDesk).length >= 1,
+    'Offline Center must mark Control desk data-target-offline="true"'
+  );
+  appB2.unmount();
+
+  // 4e. B3 regression: TeamOffice currentTarget useMemo must recompute when localNodeId or isThinClient changes
+  const sharedConvControl = { ...remoteControlSub, conversationId: 'conv-shared', boundNodeId: centerNodeId };
+  const unboundPlanner = {
+    ...remoteControlSub,
+    id: 'sub:planner',
+    name: 'Planner',
+    unit: 'Planner',
+    role: 'planner',
+    conversationId: '',
+    windowBound: false,
+    boundNodeId: '',
+  };
+  const b3Agents = ui.resolveRepoAgentStates({
+    repo: 'acme/alpha',
+    scopeKey: SCOPE_ALPHA,
+    subscriptions: [sharedConvControl, unboundPlanner],
+    tasks: [],
+    occupancies: [],
+    dispatchLogs: [],
+  });
+  const b3PropsBase = {
+    agents: b3Agents,
+    blocked: new Set(),
+    subscriptions: new Map([
+      [sharedConvControl.id, sharedConvControl],
+      [unboundPlanner.id, unboundPlanner],
+    ]),
+    channelAccountAvatars: {},
+    hostRuntimes: [],
+    centerNodeId,
+    thisWindow: { convId: 'conv-shared', source: 'host', identifiedAt: 0 },
+    onOpenTeam: () => {},
+    onInspect: () => {},
+    onQueue: () => {},
+    onOpenRoleDetail: () => {},
+    onOpenBindDialog: () => {},
+  };
+  const b3Mounted = ui.__mount(
+    (p) => ui.createElement(ui.TooltipProvider, null, ui.createElement(ui.TeamOffice, p)),
+    { ...b3PropsBase, localNodeId: centerNodeId, isThinClient: false }
+  );
+  t.after(() => b3Mounted.unmount());
+  assert.match(b3Mounted.textOf(), /切换本窗口为 Planner/, 'When localNodeId matches boundNodeId, currentTarget is Control');
+  b3Mounted.update({ ...b3PropsBase, localNodeId: 'node:thin1', isThinClient: true });
+  b3Mounted.settle();
+  assert.match(b3Mounted.textOf(), /绑定本窗口为 Planner/, 'When localNodeId/isThinClient changes without convId/subscriptions change, currentTarget must recompute to null');
+  b3Mounted.unmount();
+
   // 5. Verify built dist/app.html (if present) contains zero U+00B7 middle-dots
   const distHtmlPath = path.join(PROJECT_ROOT, 'dist', 'app.html');
   if (fs.existsSync(distHtmlPath)) {
