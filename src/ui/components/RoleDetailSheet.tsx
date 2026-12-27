@@ -19,6 +19,9 @@ import {
   buildRoleBindTarget,
   filterMismatchesForRole,
   getRoleReadiness,
+  isBoundToLocalWindow,
+  isMemberWindowBound,
+  isRoleWindowBound,
   isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
@@ -76,6 +79,10 @@ interface RoleDetailSheetProps {
   bindingSlow?: boolean;
   hostInfo?: HostAdapterInfo;
   controlNodeId?: string;
+  centerNodeId?: string;
+  localNodeId?: string;
+  controlOnline?: boolean;
+  isThinClient?: boolean;
   hostRuntimes?: HostRuntimeItem[];
   availableHostAdapters?: HostAdapterInfo[];
   readonly?: boolean;
@@ -110,6 +117,10 @@ export function RoleDetailSheet({
   bindingSlow = false,
   hostInfo,
   controlNodeId = '',
+  centerNodeId = '',
+  localNodeId = '',
+  controlOnline,
+  isThinClient = false,
   hostRuntimes = [],
   availableHostAdapters = [],
   readonly = false,
@@ -131,8 +142,10 @@ export function RoleDetailSheet({
   const [confirmUnbind, setConfirmUnbind] = React.useState<BindWindowTarget | null>(null);
   const [unbinding, setUnbinding] = React.useState(false);
   const isNewRole = Boolean(sub && !sub.id);
-  const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes) : null;
-  const targetOffline = sub ? isTargetHostOffline(sub, hostRuntimes) : false;
+  const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
+  const readiness = sub ? getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx) : null;
+  const targetOffline = sub ? isTargetHostOffline(sub, hostRuntimes, targetCtx) : false;
   const roleDesc = sub ? sub.description || ROLE_DESC_FALLBACK[sub.role] || '' : '';
   const roleEffectiveAccount = sub
     ? resolveEffectiveGithubAccount({
@@ -263,8 +276,8 @@ export function RoleDetailSheet({
                         const isBindingMember =
                           bindingWait?.subscriptionId === sub.id &&
                           bindingWait.memberId === m.memberId;
-                        const isEphemMember = m.windowMode === 'ephemeral' && !m.conversationId;
-                        const isBoundMember = Boolean(m.conversationId);
+                        const isBoundMember = isMemberWindowBound(m);
+                        const isEphemMember = m.windowMode === 'ephemeral' && !isBoundMember;
                         const needsBind =
                           m.enabled !== false && !isEphemMember && !isBoundMember;
                         const memberEff = resolveEffectiveGithubAccount({
@@ -298,7 +311,15 @@ export function RoleDetailSheet({
                                     @{memberEff.login}
                                   </Badge>
                                 ) : null}
-                                {thisWindowConvId && m.conversationId === thisWindowConvId && (
+                                {isBoundToLocalWindow(
+                                  {
+                                    conversationId: m.conversationId,
+                                    boundNodeId: m.boundNodeId ?? sub.boundNodeId,
+                                  },
+                                  thisWindowConvId,
+                                  localNodeId,
+                                  isThinClient
+                                ) && (
                                   <Badge variant="info" className="shrink-0">
                                     本窗口
                                   </Badge>
@@ -325,7 +346,9 @@ export function RoleDetailSheet({
                                     </span>
                                   </span>
                                 ) : isBoundMember ? (
-                                  `固定窗口: ${getWindowTitle(m.conversationId)}`
+                                  m.conversationId
+                                    ? `固定窗口: ${getWindowTitle(m.conversationId)}`
+                                    : '固定窗口（远端节点）'
                                 ) : isEphemMember ? (
                                   '自动新开窗口（免绑定）'
                                 ) : (
@@ -339,15 +362,7 @@ export function RoleDetailSheet({
                                   size="xs"
                                   variant={needsBind ? 'default' : 'outline'}
                                   disabled={readonly}
-                                  onClick={() =>
-                                    onOpenBindDialog({
-                                      subscriptionId: sub.id,
-                                      memberId: m.memberId,
-                                      label: m.unit,
-                                      currentMode: isEphemMember ? 'ephemeral' : 'bound',
-                                      currentConvId: m.conversationId,
-                                    })
-                                  }
+                                  onClick={() => onOpenBindDialog(buildMemberBindTarget(sub, m))}
                                 >
                                   {needsBind ? '绑定' : '更换'}
                                 </Button>
@@ -369,7 +384,12 @@ export function RoleDetailSheet({
                         );
                       })}
                     </ItemGroup>
-                  ) : (
+                  ) : (() => {
+                    const isBoundRole = isRoleWindowBound(sub);
+                    const isLocalRoleWindow =
+                      sub.routeMode !== 'ephemeral' &&
+                      isBoundToLocalWindow(sub, thisWindowConvId, localNodeId, isThinClient);
+                    return (
                     <ItemGroup>
                       <Item className="flex-wrap gap-2 sm:flex-nowrap sm:gap-3">
                         <ItemMedia>
@@ -384,11 +404,11 @@ export function RoleDetailSheet({
                                   ? '当前侧栏认领 (active-pane)'
                                   : sub.routeMode === 'notify-only'
                                     ? '仅桌面通知 (notify-only)'
-                                    : sub.conversationId
+                                    : isBoundRole
                                       ? '固定对话窗口'
                                       : '待绑定接收窗口'}
                             </span>
-                            {thisWindowConvId && sub.conversationId === thisWindowConvId && (
+                            {isLocalRoleWindow && (
                               <Badge variant="info" className="shrink-0">
                                 本窗口
                               </Badge>
@@ -404,8 +424,10 @@ export function RoleDetailSheet({
                                     : '等待当前对话完成绑定...'}
                                 </span>
                               </span>
-                            ) : sub.routeMode === 'per-role' && sub.conversationId ? (
-                              getWindowTitle(sub.conversationId)
+                            ) : sub.routeMode === 'per-role' && isBoundRole ? (
+                              sub.conversationId
+                                ? getWindowTitle(sub.conversationId)
+                                : '固定窗口（远端节点）'
                             ) : sub.routeMode === 'ephemeral' ? (
                               '每次来活自动创建独立对话'
                             ) : (
@@ -420,25 +442,17 @@ export function RoleDetailSheet({
                                 size="xs"
                                 disabled={readonly}
                                 variant={
-                                  sub.routeMode === 'per-role' && !sub.conversationId
+                                  sub.routeMode === 'per-role' && !isBoundRole
                                     ? 'default'
                                     : 'outline'
                                 }
-                                onClick={() =>
-                                  onOpenBindDialog({
-                                    subscriptionId: sub.id,
-                                    memberId: '',
-                                    label: sub.name,
-                                    currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
-                                    currentConvId: sub.conversationId,
-                                  })
-                                }
+                                onClick={() => onOpenBindDialog(buildRoleBindTarget(sub))}
                               >
-                                {sub.routeMode === 'per-role' && !sub.conversationId
+                                {sub.routeMode === 'per-role' && !isBoundRole
                                   ? '绑定'
                                   : '更换'}
                               </Button>
-                              {sub.routeMode === 'per-role' && Boolean(sub.conversationId) && (
+                              {sub.routeMode === 'per-role' && isBoundRole && (
                                 <Button
                                   size="xs"
                                   variant="ghost"
@@ -453,7 +467,8 @@ export function RoleDetailSheet({
                         )}
                       </Item>
                     </ItemGroup>
-                  )}
+                    );
+                  })()}
                 </div>
 
                 {/* Section 2: Trigger Summary */}

@@ -195,7 +195,7 @@ export function DeskConfirmDialogs({
             <AlertDialogDescription>
               本窗口将从「{pendingSwitch?.from.label}」切换为「{pendingSwitch?.to.label}」，「
               {pendingSwitch?.from.label}」将变为待绑定
-              {pendingSwitch?.to.currentConvId
+              {pendingSwitch?.to.currentConvId || pendingSwitch?.to.windowBound
                 ? `，「${pendingSwitch?.to.label}」原绑定的窗口将被解除`
                 : ''}
               。

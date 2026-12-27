@@ -33,6 +33,45 @@ import {
   matchesRepoScope,
   resolveActiveRepoFromScope,
 } from '@/lib/scope';
+import {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  computeSetupProgress,
+  findWindowAssignments,
+  getRoleReadiness,
+  isBoundToLocalWindow,
+  isMemberWindowBound,
+  isRoleWindowBound,
+  isTargetHostOffline,
+  type BadgeVariant,
+  type RoleReadiness,
+  type SetupNextAction,
+  type SetupProgress,
+  type TargetHostCheckContext,
+  type ThisWindowInfo,
+  type WindowAssignment,
+  type WindowBindingLike,
+} from '@/lib/binding-status';
+
+export {
+  buildMemberBindTarget,
+  buildRoleBindTarget,
+  computeSetupProgress,
+  findWindowAssignments,
+  getRoleReadiness,
+  isBoundToLocalWindow,
+  isMemberWindowBound,
+  isRoleWindowBound,
+  isTargetHostOffline,
+  type BadgeVariant,
+  type RoleReadiness,
+  type SetupNextAction,
+  type SetupProgress,
+  type TargetHostCheckContext,
+  type ThisWindowInfo,
+  type WindowAssignment,
+  type WindowBindingLike,
+};
 
 export function resolveActiveRepo(
   next: Pick<
@@ -43,8 +82,6 @@ export function resolveActiveRepo(
 ): string {
   return resolveActiveRepoFromScope(next, currentActiveRepo);
 }
-
-export type BadgeVariant = 'default' | 'secondary' | 'outline' | 'success' | 'warning' | 'info' | 'destructive';
 
 export const DISPATCH_STATUS_META: Record<string, { label: string; variant: BadgeVariant }> = {
   sent: { label: '已送达', variant: 'success' },
@@ -65,241 +102,6 @@ export const DISPATCH_STATUS_META: Record<string, { label: string; variant: Badg
 
 export function getDispatchStatusMeta(status: string): { label: string; variant: BadgeVariant } {
   return DISPATCH_STATUS_META[status] || { label: status || '未知', variant: 'secondary' };
-}
-
-export interface RoleReadiness {
-  state: 'ready' | 'needs_bind' | 'binding' | 'disabled' | 'offline' | 'other';
-  label: string;
-  variant: BadgeVariant;
-  ready: number;
-  total: number;
-}
-
-export function isTargetHostOffline(
-  sub: Pick<SubscriptionConfig, 'nodeId' | 'hostId'>,
-  hostRuntimes?: HostRuntimeItem[]
-): boolean {
-  const cleanNode = String(sub?.nodeId || '').trim();
-  const cleanHost = String(sub?.hostId || '').trim();
-  if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) return false;
-  const matched = hostRuntimes.filter(
-    (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
-  );
-  if (matched.length > 0) {
-    return !matched.some((r) => (r.online !== undefined ? Boolean(r.online) : r.status === 'online'));
-  }
-  return Boolean(cleanNode) || (Boolean(cleanHost) && hostRuntimes.length > 0);
-}
-
-export function getRoleReadiness(
-  sub: SubscriptionConfig,
-  bindingWait: BindingWaitState | null,
-  hostRuntimes?: HostRuntimeItem[]
-): RoleReadiness {
-  if (!sub.enabled) {
-    return { state: 'disabled', label: '已停用', variant: 'secondary', ready: 0, total: 0 };
-  }
-  if (isTargetHostOffline(sub, hostRuntimes)) {
-    return { state: 'offline', label: '目标离线', variant: 'warning', ready: 0, total: 1 };
-  }
-
-  if (sub.routeMode === 'per-role') {
-    const isBinding = bindingWait?.subscriptionId === sub.id && !bindingWait.memberId;
-    if (isBinding) {
-      return { state: 'binding', label: '绑定中...', variant: 'info', ready: 0, total: 1 };
-    }
-    if (sub.conversationId) {
-      return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
-    }
-    return { state: 'needs_bind', label: '待绑定', variant: 'warning', ready: 0, total: 1 };
-  }
-
-  if (sub.routeMode === 'ephemeral') {
-    return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
-  }
-
-  if (sub.routeMode === 'pool') {
-    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
-    const total = enabledMembers.length;
-    const ready = enabledMembers.filter(
-      (m) => Boolean(m.conversationId) || m.windowMode === 'ephemeral'
-    ).length;
-    const isBinding = enabledMembers.some(
-      (m) => bindingWait?.subscriptionId === sub.id && bindingWait.memberId === m.memberId
-    );
-    if (isBinding) {
-      return { state: 'binding', label: `绑定中 ${ready}/${total}`, variant: 'info', ready, total };
-    }
-    if (ready < total) {
-      return { state: 'needs_bind', label: `待绑定 ${ready}/${total}`, variant: 'warning', ready, total };
-    }
-    return {
-      state: 'ready',
-      label: total > 0 ? `已就绪 ${ready}/${total}` : '已就绪',
-      variant: 'success',
-      ready,
-      total,
-    };
-  }
-
-  if (sub.routeMode === 'active-pane') {
-    return { state: 'other', label: '侧栏认领', variant: 'secondary', ready: 1, total: 1 };
-  }
-  if (sub.routeMode === 'notify-only') {
-    return { state: 'other', label: '仅通知', variant: 'secondary', ready: 1, total: 1 };
-  }
-  return { state: 'other', label: sub.routeMode, variant: 'secondary', ready: 1, total: 1 };
-}
-
-export type SetupNextAction =
-  | {
-      kind: 'bind_role';
-      sub: SubscriptionConfig;
-      label: string;
-      remainingCount: number;
-      isBinding: boolean;
-    }
-  | {
-      kind: 'bind_member';
-      sub: SubscriptionConfig;
-      member: PoolMemberConfig;
-      label: string;
-      remainingCount: number;
-      isBinding: boolean;
-    }
-  | {
-      kind: 'enable_dispatch';
-      label: string;
-      remainingCount: number;
-      isBinding: boolean;
-    };
-
-export interface SetupProgress {
-  isComplete: boolean;
-  remainingCount: number;
-  nextAction: SetupNextAction | null;
-}
-
-export function computeSetupProgress(
-  subs: SubscriptionConfig[],
-  dispatchEnabled: boolean,
-  bindingWait: BindingWaitState | null
-): SetupProgress {
-  const pendingTargets: Array<
-    | { kind: 'bind_role'; sub: SubscriptionConfig; label: string }
-    | { kind: 'bind_member'; sub: SubscriptionConfig; member: PoolMemberConfig; label: string }
-  > = [];
-
-  for (const s of subs) {
-    if (!s.enabled) continue;
-    if (s.routeMode === 'per-role' && !s.conversationId) {
-      pendingTargets.push({ kind: 'bind_role', sub: s, label: s.name });
-    } else if (s.routeMode === 'pool') {
-      for (const m of s.poolMembers || []) {
-        if (m.enabled !== false && m.windowMode !== 'ephemeral' && !m.conversationId) {
-          pendingTargets.push({ kind: 'bind_member', sub: s, member: m, label: m.unit });
-        }
-      }
-    }
-  }
-
-  if (pendingTargets.length > 0) {
-    const first = pendingTargets[0];
-    const remainingCount = pendingTargets.length + (dispatchEnabled ? 0 : 1);
-    const isBinding = Boolean(
-      bindingWait &&
-        bindingWait.subscriptionId === first.sub.id &&
-        (bindingWait.memberId || '') === (first.kind === 'bind_member' ? first.member.memberId : '')
-    );
-    return {
-      isComplete: false,
-      remainingCount,
-      nextAction: {
-        ...first,
-        remainingCount,
-        isBinding,
-      },
-    };
-  }
-
-  if (!dispatchEnabled) {
-    return {
-      isComplete: false,
-      remainingCount: 1,
-      nextAction: {
-        kind: 'enable_dispatch',
-        label: '开启自动派发',
-        remainingCount: 1,
-        isBinding: false,
-      },
-    };
-  }
-
-  return {
-    isComplete: true,
-    remainingCount: 0,
-    nextAction: null,
-  };
-}
-
-export function buildRoleBindTarget(sub: SubscriptionConfig): BindWindowTarget {
-  return {
-    subscriptionId: sub.id,
-    memberId: '',
-    label: sub.name,
-    model: sub.model || 'inherit',
-    fallbackModels: [...(sub.fallbackModels || [])],
-    currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
-    currentConvId: sub.conversationId || '',
-  };
-}
-
-export function buildMemberBindTarget(
-  sub: SubscriptionConfig,
-  member: PoolMemberConfig
-): BindWindowTarget {
-  return {
-    subscriptionId: sub.id,
-    memberId: member.memberId,
-    label: member.unit,
-    model: member.model || sub.model || 'inherit',
-    fallbackModels: [...(member.fallbackModels || sub.fallbackModels || [])],
-    currentMode:
-      member.windowMode === 'ephemeral' && !member.conversationId ? 'ephemeral' : 'bound',
-    currentConvId: member.conversationId || '',
-  };
-}
-
-export interface ThisWindowInfo {
-  convId: string;
-  source: 'host' | 'identified' | '';
-  identifiedAt: number;
-}
-
-export interface WindowAssignment {
-  sub: SubscriptionConfig;
-  member?: PoolMemberConfig;
-  label: string;
-}
-
-export function findWindowAssignments(
-  subs: SubscriptionConfig[],
-  convId: string
-): WindowAssignment[] {
-  if (!convId) return [];
-  const results: WindowAssignment[] = [];
-  for (const sub of subs) {
-    if (sub.routeMode === 'pool') {
-      for (const m of sub.poolMembers || []) {
-        if (m.conversationId === convId) {
-          results.push({ sub, member: m, label: `${sub.name} / ${m.unit}` });
-        }
-      }
-    } else if (sub.conversationId === convId) {
-      results.push({ sub, label: sub.name });
-    }
-  }
-  return results;
 }
 
 export function getChannelRuntimeBadge(
@@ -1009,6 +811,9 @@ export function resolveRepoAgentStates({
           unit: m.unit,
           windowMode: m.windowMode || 'bound',
           conversationId: m.conversationId || '',
+          windowBound: isMemberWindowBound(m),
+          boundNodeId: String(m.boundNodeId ?? m.nodeId ?? ''),
+          boundHostId: String(m.boundHostId ?? m.hostId ?? ''),
           model: m.model || sub.model || 'inherit',
           modelFamily: m.modelFamily || '',
           capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
@@ -1029,7 +834,8 @@ export function resolveRepoAgentStates({
         });
         const memActiveTasks = memEnabled ? memOccs.map(buildActiveEntry) : [];
         const memConvId = String(m.conversationId || '').trim();
-        const memConfigured = m.windowMode === 'ephemeral' || Boolean(memConvId);
+        const memBound = isMemberWindowBound(m);
+        const memConfigured = m.windowMode === 'ephemeral' || memBound;
 
         let memStatus: PoolMemberRuntimeState['status'] = 'idle';
         if (!memEnabled) {
@@ -1045,6 +851,9 @@ export function resolveRepoAgentStates({
           unit: m.unit,
           windowMode: m.windowMode || 'bound',
           conversationId: memConvId,
+          windowBound: memBound,
+          boundNodeId: String(m.boundNodeId ?? m.nodeId ?? ''),
+          boundHostId: String(m.boundHostId ?? m.hostId ?? ''),
           model: m.model || sub.model || 'inherit',
           modelFamily: m.modelFamily || '',
           capabilities: Array.isArray(m.capabilities) ? m.capabilities : [],
@@ -1065,8 +874,7 @@ export function resolveRepoAgentStates({
       else if (readyCount === 0) status = 'unbound';
       else status = 'idle';
     } else {
-      const convId = String(sub.conversationId || '').trim();
-      const needsBind = routeMode === 'per-role' && !convId;
+      const needsBind = routeMode === 'per-role' && !isRoleWindowBound(sub);
       const isBusy = subOccs.length > 0 || claimedInboxCount > 0;
       if (isBusy) status = 'busy';
       else if (needsBind) status = 'unbound';
@@ -1142,6 +950,9 @@ export function resolveRepoAgentStates({
       enabled,
       model: sub.model || 'inherit',
       conversationId: sub.conversationId || '',
+      windowBound: sub.windowBound !== undefined ? Boolean(sub.windowBound) : routeMode === 'pool' ? memberStates.some((m) => isMemberWindowBound(m)) : isRoleWindowBound(sub),
+      boundNodeId: String(sub.boundNodeId ?? sub.nodeId ?? ''),
+      boundHostId: String(sub.boundHostId ?? sub.hostId ?? ''),
       maxConcurrent: Number(sub.maxConcurrent || 1),
       status,
       isStalled: false,

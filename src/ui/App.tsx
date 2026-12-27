@@ -513,8 +513,15 @@ export function App() {
     [activeBossTodoId, navigableBossTodos, handleBackToBossInbox, openBossTodo]
   );
 
+  const isThinClient = state?.controlMode === 'thin-client';
+  const centerNodeId = state?.centerNodeId || state?.controlNodeId || '';
+  const controlOnline = state?.controlOnline ?? (state?.connectionState !== 'control_offline' && !state?.readonlySnapshot);
   const officeActions = {
     thisWindow,
+    localNodeId: state?.localNodeId || '',
+    centerNodeId,
+    controlOnline,
+    isThinClient,
     conversationTitles: state?.conversationTitles || {},
     identifying: Boolean(handshake.identifyWait),
     onOpenTeam: () => setTeamSheetOpen(true),
@@ -986,6 +993,11 @@ export function App() {
         channelAccounts={state.config.channelAccounts || []}
         channelAccountAvatars={state.channelAccountAvatars || {}}
         hostRuntimes={state.hostRuntimes || []}
+        controlNodeId={centerNodeId}
+        centerNodeId={centerNodeId}
+        localNodeId={state.localNodeId || ''}
+        controlOnline={controlOnline}
+        isThinClient={isThinClient}
         readonly={isReadonlyOffline}
         onBindThisWindow={(to) =>
           thisWindow.convId
@@ -1013,7 +1025,11 @@ export function App() {
         bindingWait={handshake.bindingWait}
         bindingSlow={handshake.bindingSlow}
         hostInfo={state.hostInfo}
-        controlNodeId={state.controlNodeId || state.centerNodeId || ''}
+        controlNodeId={centerNodeId}
+        centerNodeId={centerNodeId}
+        localNodeId={state.localNodeId || ''}
+        controlOnline={controlOnline}
+        isThinClient={isThinClient}
         hostRuntimes={state.hostRuntimes || []}
         availableHostAdapters={state.availableHostAdapters || []}
         readonly={isReadonlyOffline}

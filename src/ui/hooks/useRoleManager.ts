@@ -2,6 +2,10 @@ import * as React from 'react';
 import type { AppState, RepoLabelInfo, SubscriptionConfig } from '@/types';
 import { parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
 
+const WAVE2_READONLY_HINT = 'Wave 2 将支持从 Thin Client 回写 Center';
+const isWritePending = (res: any) =>
+  res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING';
+
 export interface UseRoleManagerParams {
   state: AppState | null;
   activeScopeKey?: string;
@@ -113,6 +117,13 @@ export function useRoleManager({
             ? { syncMissingLabels: opts.syncMissingLabels }
             : {}),
         });
+        if (isWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '保存角色设置失败');
+        }
         const nextState = res?.state as AppState | undefined;
         if (nextState) applyNextState(nextState);
         const subScope = resolveEntryScopeKey(sub) || activeScopeKey;
@@ -213,6 +224,13 @@ export function useRoleManager({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         syncMissingLabels: true,
       });
+      if (isWritePending(res)) {
+        toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res?.error || res?.message || '同步 Factory 配置失败');
+      }
       if (res?.state) applyNextState(res.state as AppState);
       const createdLabels: string[] = Array.isArray(res?.labelSyncResult?.created)
         ? res.labelSyncResult.created
@@ -261,6 +279,13 @@ export function useRoleManager({
       const opId = beginBusy('删除中...');
       try {
         const res = await callUiTool('ui_delete_subscription', { subscriptionId });
+        if (isWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '删除角色失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         setNewRoleDraft(null);
         setDetailSubId('');
@@ -298,6 +323,13 @@ export function useRoleManager({
               ? { ...args, scopeKey: activeScopeKey }
               : args;
         const res = await callUiTool('ui_release_slot', payload);
+        if (isWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '释放槽位失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         toast('已释放槽位占用');
       } catch (err: any) {
@@ -334,6 +366,13 @@ export function useRoleManager({
               }
             : args;
         const res = await callUiTool('ui_channel_retry_inbox', payload);
+        if (isWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '重试外部渠道消息失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         const dr = res?.drainResult;
         const drainFailed = Number(dr?.failedCount || 0) > 0 || Boolean(dr?.error);
@@ -385,6 +424,13 @@ export function useRoleManager({
       setErrorMsgRef.current('');
       try {
         const res = await callUiTool('ui_channel_dismiss_inbox', { id });
+        if (isWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '忽略告警失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         toast('已忽略该告警消息');
       } catch (err: any) {

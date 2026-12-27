@@ -18,6 +18,9 @@ import {
   filterMismatchesForRole,
   getControlChannelHealth,
   getRoleReadiness,
+  isBoundToLocalWindow,
+  isMemberWindowBound,
+  isRoleWindowBound,
   isTargetHostOffline,
   listRepoIdentityMismatches,
   resolveEffectiveGithubAccount,
@@ -67,6 +70,11 @@ interface TeamSheetProps {
   channelAccounts?: ChannelAccountConfig[];
   channelAccountAvatars?: Record<string, string>;
   hostRuntimes?: HostRuntimeItem[];
+  controlNodeId?: string;
+  centerNodeId?: string;
+  localNodeId?: string;
+  controlOnline?: boolean;
+  isThinClient?: boolean;
   readonly?: boolean;
   onBindThisWindow: (to: BindWindowTarget) => Promise<void> | void;
   onOpenBindDialog: (target: BindWindowTarget) => void;
@@ -100,6 +108,11 @@ export function TeamSheet({
   channelAccounts = [],
   channelAccountAvatars = {},
   hostRuntimes = [],
+  controlNodeId = '',
+  centerNodeId = '',
+  localNodeId = '',
+  controlOnline,
+  isThinClient = false,
   readonly = false,
   onBindThisWindow,
   onOpenBindDialog,
@@ -108,6 +121,8 @@ export function TeamSheet({
   onOpenCreateCustom,
 }: TeamSheetProps) {
   const convId = thisWindow.convId;
+  const effectiveCenterNodeId = centerNodeId || controlNodeId || '';
+  const targetCtx = { centerNodeId: effectiveCenterNodeId, controlOnline };
   const repoMismatchList = listRepoIdentityMismatches(identityMismatches);
 
   const getWindowDestination = (sub: SubscriptionConfig, ready: number, total: number): string => {
@@ -126,6 +141,9 @@ export function TeamSheet({
     if (sub.conversationId) {
       const title = conversationTitles?.[sub.conversationId] || sub.conversationId.slice(0, 8);
       return `窗口: ${title}`;
+    }
+    if (isRoleWindowBound(sub)) {
+      return '固定窗口（远端节点）';
     }
     return '待绑定窗口';
   };
@@ -148,8 +166,8 @@ export function TeamSheet({
           ) : (
             <ItemGroup>
               {subscriptions.map((sub) => {
-                const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes);
-                const targetOffline = isTargetHostOffline(sub, hostRuntimes);
+                const readiness = getRoleReadiness(sub, bindingWait, hostRuntimes, targetCtx);
+                const targetOffline = isTargetHostOffline(sub, hostRuntimes, targetCtx);
                 const chHealth =
                   sub.role === 'control'
                     ? getControlChannelHealth(
@@ -160,10 +178,19 @@ export function TeamSheet({
                       )
                     : null;
                 const isThisWindow = Boolean(
-                  convId &&
+                  sub.routeMode !== 'ephemeral' &&
+                    sub.routeMode !== 'active-pane' &&
+                    sub.routeMode !== 'notify-only' &&
                     (sub.routeMode === 'pool'
-                      ? (sub.poolMembers || []).some((m) => m.conversationId === convId)
-                      : sub.conversationId === convId)
+                      ? (sub.poolMembers || []).some((m) =>
+                          isBoundToLocalWindow(
+                            { conversationId: m.conversationId, boundNodeId: m.boundNodeId ?? sub.boundNodeId },
+                            convId,
+                            localNodeId,
+                            isThinClient
+                          )
+                        )
+                      : isBoundToLocalWindow(sub, convId, localNodeId, isThinClient))
                 );
                 const destination = getWindowDestination(sub, readiness.ready, readiness.total);
                 const roleEff = resolveEffectiveGithubAccount({
@@ -288,7 +315,7 @@ export function TeamSheet({
                                   (m) =>
                                     m.enabled !== false &&
                                     m.windowMode !== 'ephemeral' &&
-                                    !m.conversationId
+                                    !isMemberWindowBound(m)
                                 )
                               : undefined;
                           const isDialogBind =

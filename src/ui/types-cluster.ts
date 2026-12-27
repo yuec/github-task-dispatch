@@ -86,3 +86,29 @@ export interface PairedPeerItem {
   pairedAt: number;
   revokedAt: number | null;
 }
+
+export interface HostAdapterCapabilities {
+  dispatchTransport: 'cli-session' | 'pull-only';
+  livenessProbe: 'api' | 'none';
+  uiSurface: 'mcp-apps-sidebar' | 'native-sidebar' | 'external-or-none';
+  lifecycleHooks: 'native-hook' | 'none';
+  sidecarHost: 'native-sidecar' | 'managed-child';
+  sidecarControl: 'native' | 'panel-managed' | 'external-managed';
+  receiptProbe: 'api' | 'none';
+  replyRelay: 'bridge-event' | 'none';
+  sessionCleanup?: 'archive-and-delete' | 'archive-only' | 'none';
+}
+
+export interface HostAdapterInfo {
+  id: string;
+  name: string;
+  capabilities: HostAdapterCapabilities;
+}
+
+export interface HostRuntimeStatus {
+  id: string;
+  label: string;
+  bin: string;
+  found: boolean;
+  source?: string;
+}
