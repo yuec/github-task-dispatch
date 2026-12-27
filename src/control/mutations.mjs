@@ -41,7 +41,7 @@ import {
   resolveCachedAuthLogin,
 } from './mutation-helpers.mjs';
 
-async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId = '', allowNonce = false }) {
+async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId = '', allowNonce = false, getLivenessSnapshot = null }) {
   const payload = ctx.json;
   if (!isPlainObject(payload)) throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', 'Bind payload must be a JSON object');
   const nodeErr = checkBodyNodeId(payload, ctx.senderNodeId);
@@ -226,6 +226,7 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
     centerNodeId,
     centerHostId,
     nowMs,
+    getLivenessSnapshot,
   });
 
   return {
@@ -254,7 +255,7 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
  * Register Center `proto: 1` envelope-authenticated handshake, role/subscription, preset,
  * and slot-release mutation routes onto the Control server route table.
  */
-export function registerControlMutationRoutes(routeTable, { conn, db = null, events, configPath = '', instanceBootId = '', centerHostId = '' }) {
+export function registerControlMutationRoutes(routeTable, { conn, db = null, events, configPath = '', instanceBootId = '', centerHostId = '', getLivenessSnapshot = null }) {
   const cleanCenterHostId = normalizeCenterHostId(centerHostId);
   routeTable.set('POST /v1/handshakes/identify', {
     authMode: 'envelope',
@@ -308,7 +309,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: true });
+        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: true, getLivenessSnapshot });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -384,7 +385,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
     handler: async (ctx) => {
       try {
         assertConfigPath(configPath);
-        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: false });
+        return await executeRoleBind({ ctx, conn, db, events, configPath, instanceBootId, centerHostId: cleanCenterHostId, allowNonce: false, getLivenessSnapshot });
       } catch (err) {
         return failRoute(err, configPath);
       }
@@ -445,6 +446,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           centerNodeId,
           centerHostId: cleanCenterHostId,
           nowMs,
+          getLivenessSnapshot,
         });
         const sanitizedSub = (scope?.subscriptions || []).find((s) => s.id === savedSub.id) || null;
         const warnings = collectTargetBindingWarnings(savedSub, {
@@ -510,6 +512,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           centerNodeId,
           centerHostId: cleanCenterHostId,
           nowMs,
+          getLivenessSnapshot,
         });
         return {
           status: 200,
@@ -586,6 +589,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           centerNodeId,
           centerHostId: cleanCenterHostId,
           nowMs,
+          getLivenessSnapshot,
         });
         return {
           status: 200,
@@ -654,6 +658,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           centerNodeId: ctx.clusterState.centerNodeId,
           centerHostId: cleanCenterHostId,
           nowMs,
+          getLivenessSnapshot,
         });
         return {
           status: 200,

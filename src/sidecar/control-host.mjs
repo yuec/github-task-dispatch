@@ -379,6 +379,8 @@ export function createControlHost({
         port: listenPort,
         configPath: effectiveConfigPath,
         centerHostId: hostAdapter?.id || '',
+        hostAdapter,
+        livenessPollIntervalMs: hostAdapter?.capabilities?.livenessProbe === 'api' ? 4000 : 0,
       });
 
       if (closed) {

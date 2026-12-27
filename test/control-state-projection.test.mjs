@@ -802,3 +802,120 @@ test('target-binding & state-projection: centerHostId backfill, remote isolation
   assert.equal(stateRes.body.centerHostId, 'antigravity');
   assert.equal(stateRes.body.scope.control.boundHostId, 'antigravity');
 });
+
+test('state-projection: filters localConversations by Center ownership & hostId and preserves redact-after-compute', async (t) => {
+  const { centerDir, db, center, client, other } = seedPairedClusterClean(t);
+  const scopeKey = 'github.com|default|acme/liveness';
+  const cfgPath = path.join(centerDir, 'config.json');
+  const nowMs = Date.now();
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      version: 3,
+      repos: [{ id: `repo:${scopeKey}`, scopeKey, repo: 'acme/liveness', enabled: true }],
+      subscriptions: [
+        {
+          id: 'sub:ctrl',
+          scopeKey,
+          repo: 'acme/liveness',
+          unit: 'Control',
+          role: 'control',
+          routeMode: 'per-role',
+          nodeId: '',
+          hostId: '',
+          conversationId: 'conv-center-ctrl',
+          enabled: true,
+        },
+        {
+          id: 'sub:judge',
+          scopeKey,
+          repo: 'acme/liveness',
+          unit: 'Judge',
+          role: 'judge',
+          routeMode: 'per-role',
+          nodeId: other.nodeId,
+          hostId: 'antigravity',
+          conversationId: 'conv-remote-judge',
+          enabled: true,
+        },
+        {
+          id: 'sub:pool',
+          scopeKey,
+          repo: 'acme/liveness',
+          unit: 'Worker',
+          role: 'worker',
+          routeMode: 'pool',
+          nodeId: '',
+          hostId: 'codex',
+          enabled: true,
+          poolMembers: [
+            { memberId: 'm-center', unit: 'Worker-A', windowMode: 'bound', nodeId: center.nodeId, hostId: 'antigravity', conversationId: 'conv-pool-center', enabled: true },
+            { memberId: 'm-inherited-codex', unit: 'Worker-B', windowMode: 'bound', nodeId: '', hostId: '', conversationId: 'conv-pool-inherited-codex', enabled: true },
+          ],
+        },
+      ],
+    }),
+    'utf8'
+  );
+
+  const rawConvs = [
+    { id: 'conv-center-ctrl', title: 'LEAK_TITLE', projectId: 'LEAK_PROJ', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs).toISOString() },
+    { id: 'conv-remote-judge', title: 'LEAK_REMOTE', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs).toISOString() },
+    { id: 'conv-pool-center', title: 'LEAK_POOL', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs).toISOString() },
+    { id: 'conv-pool-inherited-codex', title: 'LEAK_INHERITED', runState: 'RUN_STATE_RUNNING', updateTime: new Date(nowMs).toISOString() },
+  ];
+
+  // Omitted / livenessProbe: 'none' ignores localConversations
+  const noneProj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, {
+    senderNodeId: client.nodeId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    localConversations: rawConvs,
+  });
+  assert.equal(noneProj.agentStates[scopeKey].find((a) => a.subscriptionId === 'sub:ctrl').status, 'idle');
+
+  // livenessProbe: 'api' activates Center-owned roles while excluding remote & hostId-mismatched roles
+  const apiProj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs, {
+    senderNodeId: client.nodeId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    livenessProbe: 'api',
+    localConversations: rawConvs,
+  });
+  const agents = apiProj.agentStates[scopeKey];
+  const ctrl = agents.find((a) => a.subscriptionId === 'sub:ctrl');
+  assert.equal(ctrl.status, 'busy');
+  assert.equal(ctrl.isConversationActive, true);
+  assert.equal(ctrl.conversationRunState, 'RUN_STATE_RUNNING');
+  assert.equal(ctrl.conversationId, '');
+
+  const judge = agents.find((a) => a.subscriptionId === 'sub:judge');
+  assert.equal(judge.status, 'idle');
+
+  const pool = agents.find((a) => a.subscriptionId === 'sub:pool');
+  assert.equal(pool.status, 'busy');
+  assert.equal(pool.busyCount, 1);
+  assert.equal(pool.conversationRunState, '');
+  assert.equal(pool.isConversationActive, false);
+  assert.equal(pool.memberStates.find((m) => m.memberId === 'm-center').status, 'busy');
+  assert.equal(pool.memberStates.find((m) => m.memberId === 'm-center').conversationId, '');
+  assert.equal(pool.memberStates.find((m) => m.memberId === 'm-inherited-codex').status, 'idle');
+
+  const serialized = JSON.stringify(apiProj);
+  for (const forbidden of ['LEAK_TITLE', 'LEAK_PROJ', 'LEAK_REMOTE', 'LEAK_POOL', 'LEAK_INHERITED', 'conv-center-ctrl']) {
+    assert.equal(serialized.includes(forbidden), false, `projection leaked ${forbidden}`);
+  }
+
+  // Transition back to RUN_STATE_IDLE clears busy state
+  const idleProj = buildSanitizedScopeProjection(db, cfgPath, scopeKey, nowMs + 1000, {
+    senderNodeId: client.nodeId,
+    centerNodeId: center.nodeId,
+    centerHostId: 'antigravity',
+    livenessProbe: 'api',
+    localConversations: [{ id: 'conv-center-ctrl', runState: 'RUN_STATE_IDLE', updateTime: new Date(nowMs + 1000).toISOString() }],
+  });
+  const idleCtrl = idleProj.agentStates[scopeKey].find((a) => a.subscriptionId === 'sub:ctrl');
+  assert.equal(idleCtrl.status, 'idle');
+  assert.equal(idleCtrl.isConversationActive, false);
+});
