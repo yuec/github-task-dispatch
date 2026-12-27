@@ -27,6 +27,7 @@ import {
   normalizeAllowedHostEntries,
 } from './events.mjs';
 import { createScopesCheckHandler } from './scopes-check.mjs';
+import { registerControlMutationRoutes } from './mutations.mjs';
 import {
   buildSanitizedDirectoryProjection,
   buildSanitizedScopeProjection,
@@ -487,6 +488,8 @@ function buildRouteTable(conn, instanceBootId, routes, { db = null, events, conf
     authMode: 'envelope',
     handler: createScopesCheckHandler({ configPath }),
   });
+
+  registerControlMutationRoutes(routeTable, { conn, db, events, configPath, instanceBootId });
 
   const extraEntries = routes instanceof Map ? [...routes.entries()] : Object.entries(routes || {});
   for (const [rawKey, entry] of extraEntries) {

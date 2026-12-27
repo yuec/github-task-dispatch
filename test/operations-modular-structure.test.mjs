@@ -106,7 +106,7 @@ test('operations.mjs facade preserves all 51 exports and operations/*.mjs remain
 
   assertAcyclicAndClean(
     path.join(ROOT, 'src/shared/operations'),
-    ['channels.mjs', 'factory.mjs', 'repos.mjs', 'session.mjs', 'status.mjs', 'tasks.mjs'],
+    ['channels.mjs', 'factory.mjs', 'handshake-store.mjs', 'repos.mjs', 'session.mjs', 'status.mjs', 'tasks.mjs'],
     'src/shared/operations'
   );
 

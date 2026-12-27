@@ -1013,14 +1013,18 @@ export function bindConversation(
   }
 
   const targetMode = String(windowMode || '').trim();
-  const cleanConvId = targetMode === 'ephemeral' ? '' : normalizeConversationId(conversationId);
-  if (targetMode !== 'ephemeral' && !cleanConvId) {
+  if (targetMode && !['bound', 'ephemeral', 'unbind'].includes(targetMode)) {
+    throw new Error(`Invalid windowMode "${targetMode}"`);
+  }
+  const isClearingMode = targetMode === 'ephemeral' || targetMode === 'unbind';
+  const cleanConvId = isClearingMode ? '' : normalizeConversationId(conversationId);
+  if (!isClearingMode && !cleanConvId) {
     throw new Error('Invalid conversationId');
   }
 
   const cleanHostProjectId = String(hostProjectId || '').trim();
   const applyBoundHostProjectId = () => {
-    if (targetMode !== 'ephemeral' && cleanConvId && cleanHostProjectId) {
+    if (!isClearingMode && cleanConvId && cleanHostProjectId) {
       const repoEntry = next.repos.find((r) => r.scopeKey === sub.scopeKey);
       if (repoEntry) {
         repoEntry.hostProjectId = cleanHostProjectId;
@@ -1037,20 +1041,19 @@ export function bindConversation(
 
   if (memberId || sub.routeMode === 'pool') {
     const targetMemberId = String(memberId || '').trim();
-    const member = targetMemberId
-      ? sub.poolMembers.find(
-          (m) =>
-            m.memberId === targetMemberId ||
-            m.unit.toLowerCase() === targetMemberId.toLowerCase()
-        )
-      : sub.poolMembers.find((m) => !m.conversationId) || sub.poolMembers[0];
+    if (!targetMemberId) {
+      const err = new Error(`memberId is required when binding pool subscription ${sub.id}`);
+      err.code = 'MEMBER_ID_REQUIRED';
+      throw err;
+    }
+    const member = sub.poolMembers.find(
+      (m) =>
+        m.memberId === targetMemberId ||
+        m.unit.toLowerCase() === targetMemberId.toLowerCase()
+    );
 
     if (!member) {
-      throw new Error(
-        targetMemberId
-          ? `Pool member not found: ${targetMemberId}`
-          : `No pool member available in subscription ${sub.id}`
-      );
+      throw new Error(`Pool member not found: ${targetMemberId}`);
     }
     const nextBinding = normalizeTargetBinding({
       nodeId: nodeId !== undefined ? nodeId : member.nodeId,
@@ -1058,7 +1061,7 @@ export function bindConversation(
     });
     const effectiveScope = resolveTargetScope(sub, nextBinding);
     const displaced =
-      targetMode !== 'ephemeral' && cleanConvId
+      !isClearingMode && cleanConvId
         ? displaceConflictingBindings(next.subscriptions, {
             targetSubId: sub.id,
             targetMemberId: member.memberId,
@@ -1070,6 +1073,9 @@ export function bindConversation(
     if (hostId !== undefined) member.hostId = nextBinding.hostId;
     if (targetMode === 'ephemeral') {
       member.windowMode = 'ephemeral';
+      member.conversationId = '';
+    } else if (targetMode === 'unbind') {
+      member.windowMode = 'bound';
       member.conversationId = '';
     } else {
       member.windowMode = 'bound';
@@ -1086,7 +1092,7 @@ export function bindConversation(
     hostId: hostId !== undefined ? hostId : sub.hostId,
   });
   const displaced =
-    targetMode !== 'ephemeral' && cleanConvId
+    !isClearingMode && cleanConvId
       ? displaceConflictingBindings(next.subscriptions, {
           targetSubId: sub.id,
           conversationId: cleanConvId,
@@ -1098,6 +1104,11 @@ export function bindConversation(
   if (targetMode === 'ephemeral') {
     sub.routeMode = 'ephemeral';
     sub.conversationId = '';
+  } else if (targetMode === 'unbind') {
+    sub.conversationId = '';
+    if (sub.routeMode === 'ephemeral') {
+      sub.routeMode = 'per-role';
+    }
   } else {
     sub.conversationId = cleanConvId;
     if (sub.routeMode === 'ephemeral') {

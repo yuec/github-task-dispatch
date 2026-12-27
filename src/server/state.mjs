@@ -30,6 +30,7 @@ import { getToolchainStatus } from '../shared/paths.mjs';
 import { listHostAdapters } from '../shared/hosts/index.mjs';
 import { getDeskPreview, safeChannelText } from './channel-runtime.mjs';
 import { buildClientUiState } from './client-state.mjs';
+import { applyControlBindingProjection } from './control-binding-projection.mjs';
 import {
   detectWorkspaceContext as detectWorkspaceContextBase,
   extractCallConversationId as extractCallConversationIdBase,
@@ -658,7 +659,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
     const controlServer = { enabled: Boolean(cs.enabled), host: String(cs.host || '127.0.0.1'), port: Number(cs.port ?? 0), displayName: String(cs.displayName || '') };
     const pairedPeersCount = typeof db?.listTrustedPeers === 'function' ? db.listTrustedPeers().length : 0;
 
-    return {
+    return applyControlBindingProjection({
       version: getPluginVersion(),
       schemaVersion: readSchemaVersion(db),
       config: cfg,
@@ -709,7 +710,7 @@ export function createStateRuntime({ hostAdapter, sidecarWatch, slackOAuthManage
       discoveryDiagnostics: resolvedDiscoveryDiagnostics,
       agentStates,
       syncSummary,
-    };
+    }, db);
   }
 
   async function buildStateForCall(db, cfg, extra, overrides = {}) {
