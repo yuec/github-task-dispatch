@@ -18,6 +18,15 @@ import {
 } from './state-projection.mjs';
 
 export const isPlainObject = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+
+function pickDefinedFields(obj) {
+  if (!isPlainObject(obj)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
 export const makeHttpError = (status, code, message, extra = {}) =>
   Object.assign(new Error(message), { status, code, ...extra });
 
@@ -123,6 +132,9 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
   }
 
   assertValidOptionalNodeAndHost(conn, centerNodeId, incomingSub.nodeId, incomingSub.hostId);
+  if (incomingSub.poolMembers !== undefined && !Array.isArray(incomingSub.poolMembers)) {
+    throw makeHttpError(400, 'INVALID_SUBSCRIPTION', 'poolMembers must be an array');
+  }
   const rawPool = Array.isArray(incomingSub.poolMembers) ? incomingSub.poolMembers : [];
   for (const m of rawPool) {
     if (!isPlainObject(m)) throw makeHttpError(400, 'INVALID_SUBSCRIPTION', 'poolMembers entries must be objects');
@@ -159,75 +171,121 @@ export function prepareSubscriptionForSave(conn, currentCfg, incomingSub, sender
       throw makeHttpError(400, 'INVALID_HUMAN_CHANNEL', 'humanChannel must be an object');
     }
     const incomingHc = normalizeHumanChannelConfig(incomingSub.humanChannel);
-    if (!existing) {
-      if (incomingHc.enabled || incomingHc.provider || incomingHc.accountId || incomingHc.channelId) {
-        throw makeHttpError(403, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN', 'Human channel mutations are forbidden on this endpoint');
-      }
-    } else if (JSON.stringify(incomingHc) !== JSON.stringify(normalizeHumanChannelConfig(existing.humanChannel))) {
+    const baselineHc = normalizeHumanChannelConfig(existing ? existing.humanChannel : {});
+    if (JSON.stringify(incomingHc) !== JSON.stringify(baselineHc)) {
       throw makeHttpError(403, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN', 'Human channel mutations are forbidden on this endpoint');
     }
   }
+
+  const nextSubNodeId =
+    incomingSub.nodeId === undefined ? String(existing?.nodeId || '').trim() : String(incomingSub.nodeId || '').trim();
+  const nextSubHostId =
+    incomingSub.hostId === undefined ? String(existing?.hostId || '').trim() : String(incomingSub.hostId || '').trim();
 
   const rawSubConv =
     incomingSub.conversationId === undefined || incomingSub.conversationId === null
       ? ''
       : String(incomingSub.conversationId).trim();
+  const existingSubConv = normalizeConversationId(existing?.conversationId);
+  if (existing && existingSubConv) {
+    const prevOwner = String(existing.nodeId || centerNodeId || '').trim();
+    const nextOwner = String(nextSubNodeId || centerNodeId || '').trim();
+    const prevHost = String(existing.hostId || '').trim();
+    if (nextOwner !== prevOwner || nextSubHostId !== prevHost) {
+      throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change bound nodeId or hostId');
+    }
+  }
+
   let preservedSubConv = '';
   if (rawSubConv) {
     const normConv = normalizeConversationId(rawSubConv);
     if (!normConv) throw makeHttpError(400, 'INVALID_CONVERSATION_ID', 'Invalid subscription conversationId');
     if (existing) {
-      if (normConv !== existing.conversationId) {
+      if (normConv !== existingSubConv) {
         throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change conversationId');
       }
       preservedSubConv = normConv;
     } else {
-      const targetNode = String(incomingSub.nodeId || centerNodeId || '').trim();
+      const targetNode = String(nextSubNodeId || centerNodeId || '').trim();
       if (targetNode !== senderNodeId) {
         throw makeHttpError(403, 'UNAUTHORIZED_TARGET_NODE', 'Cannot assign conversationId to another node on creation');
       }
       preservedSubConv = normConv;
     }
   } else if (existing) {
-    preservedSubConv = existing.conversationId;
+    preservedSubConv = existingSubConv;
   }
 
   const existingMembersById = new Map((existing?.poolMembers || []).map((m) => [m.memberId, m]));
-  const preparedPool = Array.isArray(incomingSub.poolMembers)
-    ? rawPool.map((m, idx) => {
-        const memId = resolveMemberIdForIncoming(m, idx);
-        const prevMember = existingMembersById.get(memId) || null;
-        const rawMemConv = m.conversationId === undefined || m.conversationId === null ? '' : String(m.conversationId).trim();
-        let nextMemConv = '';
-        if (rawMemConv) {
-          const normMemConv = normalizeConversationId(rawMemConv);
-          if (!normMemConv) throw makeHttpError(400, 'INVALID_CONVERSATION_ID', 'Invalid pool member conversationId');
-          if (prevMember) {
-            if (normMemConv !== prevMember.conversationId) {
-              throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change pool member conversationId');
-            }
-            nextMemConv = normMemConv;
-          } else {
-            const targetMemNode = String(m.nodeId || incomingSub.nodeId || existing?.nodeId || centerNodeId || '').trim();
-            if (targetMemNode !== senderNodeId) {
-              throw makeHttpError(403, 'UNAUTHORIZED_TARGET_NODE', 'Cannot assign member conversationId to another node');
-            }
-            nextMemConv = normMemConv;
-          }
-        } else if (prevMember) {
-          nextMemConv = prevMember.conversationId;
+  let preparedPool;
+  if (Array.isArray(incomingSub.poolMembers)) {
+    preparedPool = rawPool.map((m, idx) => {
+      const memId = resolveMemberIdForIncoming(m, idx);
+      const prevMember = existingMembersById.get(memId) || null;
+      const nextMemNodeId =
+        m.nodeId === undefined ? String(prevMember?.nodeId || '').trim() : String(m.nodeId || '').trim();
+      const nextMemHostId =
+        m.hostId === undefined ? String(prevMember?.hostId || '').trim() : String(m.hostId || '').trim();
+      const prevMemConv = normalizeConversationId(prevMember?.conversationId);
+      if (prevMember && prevMemConv) {
+        const prevMemOwner = String(prevMember.nodeId || existing?.nodeId || centerNodeId || '').trim();
+        const nextMemOwner = String(nextMemNodeId || nextSubNodeId || centerNodeId || '').trim();
+        const prevMemHost = String(prevMember.hostId || existing?.hostId || '').trim();
+        const nextMemHost = String(nextMemHostId || nextSubHostId || '').trim();
+        if (nextMemOwner !== prevMemOwner || nextMemHost !== prevMemHost) {
+          throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change bound pool member nodeId or hostId');
         }
-        return { ...m, memberId: memId, conversationId: nextMemConv };
-      })
-    : undefined;
+      }
+      const rawMemConv = m.conversationId === undefined || m.conversationId === null ? '' : String(m.conversationId).trim();
+      let nextMemConv = '';
+      if (rawMemConv) {
+        const normMemConv = normalizeConversationId(rawMemConv);
+        if (!normMemConv) throw makeHttpError(400, 'INVALID_CONVERSATION_ID', 'Invalid pool member conversationId');
+        if (prevMember) {
+          if (normMemConv !== prevMemConv) {
+            throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change pool member conversationId');
+          }
+          nextMemConv = normMemConv;
+        } else {
+          const targetMemNode = String(nextMemNodeId || nextSubNodeId || centerNodeId || '').trim();
+          if (targetMemNode !== senderNodeId) {
+            throw makeHttpError(403, 'UNAUTHORIZED_TARGET_NODE', 'Cannot assign member conversationId to another node');
+          }
+          nextMemConv = normMemConv;
+        }
+      } else if (prevMember) {
+        nextMemConv = prevMemConv;
+      }
+      return {
+        ...(prevMember ? { ...prevMember, ...pickDefinedFields(m) } : pickDefinedFields(m)),
+        memberId: memId,
+        nodeId: nextMemNodeId,
+        hostId: nextMemHostId,
+        conversationId: nextMemConv,
+      };
+    });
+  } else if (existing) {
+    for (const prevMember of existing.poolMembers || []) {
+      if (!normalizeConversationId(prevMember?.conversationId)) continue;
+      const prevMemOwner = String(prevMember.nodeId || existing.nodeId || centerNodeId || '').trim();
+      const nextMemOwner = String(prevMember.nodeId || nextSubNodeId || centerNodeId || '').trim();
+      const prevMemHost = String(prevMember.hostId || existing.hostId || '').trim();
+      const nextMemHost = String(prevMember.hostId || nextSubHostId || '').trim();
+      if (nextMemOwner !== prevMemOwner || nextMemHost !== prevMemHost) {
+        throw makeHttpError(409, 'USE_ROLE_BIND_API', 'Use /v1/roles/bind to change bound pool member nodeId or hostId');
+      }
+    }
+    preparedPool = (existing.poolMembers || []).map((m) => ({ ...m }));
+  }
 
   return {
     targetScopeKey,
     incomingId,
     preparedSub: {
-      ...incomingSub,
-      ...(existing ? { id: existing.id } : {}),
+      ...(existing ? { ...existing, ...pickDefinedFields(incomingSub), id: existing.id } : pickDefinedFields(incomingSub)),
       scopeKey: targetScopeKey,
+      nodeId: nextSubNodeId,
+      hostId: nextSubHostId,
       conversationId: preservedSubConv,
       playbookPath: existing ? existing.playbookPath : '',
       promptTemplate: existing ? existing.promptTemplate : '',
@@ -247,7 +305,7 @@ export function resolveCachedAuthLogin(conn, repoEntry) {
 
 export function computeBindStatusFromConfig(cfg, subscriptionId, memberId, centerNodeId) {
   const sub = (cfg.subscriptions || []).find((s) => s.id === subscriptionId) || null;
-  if (!sub) return { windowBound: false, boundNodeId: '', boundHostId: '' };
+  if (!sub) return { windowBound: false, boundNodeId: '', boundHostId: '', resolvedMemberId: memberId };
   const subNode = String(sub.nodeId || '').trim();
   const subHost = String(sub.hostId || '').trim();
   if (memberId) {
@@ -255,12 +313,27 @@ export function computeBindStatusFromConfig(cfg, subscriptionId, memberId, cente
     const bound = Boolean(normalizeConversationId(m?.conversationId));
     const mNode = String(m?.nodeId || '').trim();
     const mHost = String(m?.hostId || '').trim();
-    return { windowBound: bound, boundNodeId: bound ? (mNode || subNode || centerNodeId) : '', boundHostId: bound ? (mHost || subHost) : '' };
+    return {
+      windowBound: bound,
+      boundNodeId: bound ? (mNode || subNode || centerNodeId) : '',
+      boundHostId: bound ? (mHost || subHost) : '',
+      resolvedMemberId: m?.memberId || memberId,
+    };
   }
   if (sub.routeMode === 'pool') {
     const bound = (sub.poolMembers || []).some((m) => Boolean(normalizeConversationId(m?.conversationId)));
-    return { windowBound: bound, boundNodeId: bound ? (subNode || centerNodeId) : '', boundHostId: bound ? subHost : '' };
+    return {
+      windowBound: bound,
+      boundNodeId: bound ? (subNode || centerNodeId) : '',
+      boundHostId: bound ? subHost : '',
+      resolvedMemberId: '',
+    };
   }
   const bound = Boolean(normalizeConversationId(sub.conversationId));
-  return { windowBound: bound, boundNodeId: bound ? (subNode || centerNodeId) : '', boundHostId: bound ? subHost : '' };
+  return {
+    windowBound: bound,
+    boundNodeId: bound ? (subNode || centerNodeId) : '',
+    boundHostId: bound ? subHost : '',
+    resolvedMemberId: '',
+  };
 }

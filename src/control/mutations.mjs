@@ -76,10 +76,6 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
   if (allowNonce && payload.nonce !== undefined && payload.nonce !== null && String(payload.nonce).trim() !== '') {
     cleanNonce = normalizeIdentifyNonce(payload.nonce);
     if (!cleanNonce) throw makeHttpError(400, 'INVALID_NONCE', 'Invalid identify nonce');
-    const existingNonce = getIdentifyNonceResult(db || conn, cleanNonce);
-    if (existingNonce && String(existingNonce.nodeId || '').trim() !== ctx.senderNodeId) {
-      throw makeHttpError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
-    }
   }
 
   if (payload.model !== undefined && payload.model !== null) {
@@ -97,7 +93,8 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
   }
 
   const centerNodeId = ctx.clusterState.centerNodeId;
-  const { bound, subScopeById } = await withConfigLock(
+  const kvTarget = createKvTarget(conn, db);
+  const { bound, subScopeById, lastBindEvent, nowMs, effectiveHostId, effectiveWindowMode } = await withConfigLock(
     () => {
       const currentCfg = loadControlConfigStrict(configPath);
       const scopeMap = new Map((currentCfg.subscriptions || []).map((s) => [s.id, resolveSubscriptionScopeKey(s)]));
@@ -129,42 +126,59 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
         }
         throw makeHttpError(400, 'INVALID_BIND_PAYLOAD', String(err?.message || err));
       }
+
+      const lockNowMs = Date.now();
+      const lockHostId = nextBound.member?.hostId || nextBound.subscription.hostId || hostId || '';
+      const lockWindowMode =
+        windowMode === 'unbind' ? 'unbind' : nextBound.member?.windowMode || nextBound.subscription.routeMode;
+
+      // Claim or verify identify nonce BEFORE persisting config/bind_events so conflicts fail with zero writes.
+      if (cleanNonce) {
+        if (windowMode === 'bound') {
+          recordIdentifyNonce(
+            kvTarget,
+            cleanNonce,
+            { conversationId, hostId: lockHostId, nodeId: ctx.senderNodeId },
+            { nowMs: lockNowMs, ownerNodeId: ctx.senderNodeId, enforceOwnership: true, omitWorkspaceFields: true }
+          );
+        } else {
+          const existingNonce = getIdentifyNonceResult(kvTarget, cleanNonce, { nowMs: lockNowMs });
+          if (existingNonce && String(existingNonce.nodeId || '').trim() !== ctx.senderNodeId) {
+            throw makeHttpError(409, 'NONCE_OWNERSHIP_CONFLICT', 'Identify nonce is already owned by another node');
+          }
+        }
+      }
+
       saveConfig(nextBound.config, configPath);
-      return { bound: nextBound, subScopeById: scopeMap };
+      const lockBindEvent = recordBindEvent(
+        kvTarget,
+        {
+          subscriptionId: nextBound.subscription.id,
+          memberId: nextBound.member?.memberId || '',
+          conversationId,
+          windowMode: lockWindowMode,
+          host: normalizeHostAdapter(lockHostId),
+          hostId: lockHostId,
+          nodeId: ctx.senderNodeId,
+        },
+        { nowMs: lockNowMs }
+      );
+      if (windowMode === 'bound' && conversationId && ctx.senderNodeId === centerNodeId) {
+        setConversationRepoBinding(kvTarget, conversationId, nextBound.subscription, { nowMs: lockNowMs });
+      }
+      return {
+        bound: nextBound,
+        subScopeById: scopeMap,
+        lastBindEvent: lockBindEvent,
+        nowMs: lockNowMs,
+        effectiveHostId: lockHostId,
+        effectiveWindowMode: lockWindowMode,
+      };
     },
     { configPath }
   );
 
-  const nowMs = Date.now();
-  const kvTarget = createKvTarget(conn, db);
   const targetScopeKey = resolveSubscriptionScopeKey(bound.subscription);
-  const effectiveHostId = bound.member?.hostId || bound.subscription.hostId || hostId || '';
-  const effectiveWindowMode = windowMode === 'unbind' ? 'unbind' : bound.member?.windowMode || bound.subscription.routeMode;
-  const lastBindEvent = recordBindEvent(
-    kvTarget,
-    {
-      subscriptionId: bound.subscription.id,
-      memberId: bound.member?.memberId || '',
-      conversationId,
-      windowMode: effectiveWindowMode,
-      host: normalizeHostAdapter(effectiveHostId),
-      hostId: effectiveHostId,
-      nodeId: ctx.senderNodeId,
-    },
-    { nowMs }
-  );
-
-  if (windowMode === 'bound' && conversationId) {
-    setConversationRepoBinding(kvTarget, conversationId, bound.subscription, { nowMs });
-    if (cleanNonce) {
-      recordIdentifyNonce(
-        kvTarget,
-        cleanNonce,
-        { conversationId, hostId: effectiveHostId, nodeId: ctx.senderNodeId },
-        { nowMs, ownerNodeId: ctx.senderNodeId, enforceOwnership: true, omitWorkspaceFields: true }
-      );
-    }
-  }
 
   emitHandshakeSignal({
     db: kvTarget,
@@ -177,20 +191,30 @@ async function executeRoleBind({ ctx, conn, db, events, configPath, instanceBoot
     nonce: cleanNonce,
   });
 
-  const affectedScopes = [targetScopeKey];
-  for (const d of bound.displaced || []) {
-    const dScope = subScopeById.get(d.subscriptionId);
-    if (dScope && !affectedScopes.includes(dScope)) affectedScopes.push(dScope);
-  }
-  for (const sk of affectedScopes) {
-    if (!sk) continue;
+  if (targetScopeKey) {
     events.publish({
       type: 'binding_updated',
       data: {
-        scopeKey: sk,
+        scopeKey: targetScopeKey,
         subscriptionId: bound.subscription.id,
         memberId: bound.member?.memberId || '',
         windowMode: effectiveWindowMode,
+        nodeId: ctx.senderNodeId,
+        hostId: effectiveHostId,
+      },
+    });
+  }
+  for (const d of bound.displaced || []) {
+    const dScope = subScopeById.get(d.subscriptionId);
+    if (!dScope) continue;
+    events.publish({
+      type: 'binding_updated',
+      data: {
+        scopeKey: dScope,
+        subscriptionId: d.subscriptionId,
+        memberId: d.memberId || '',
+        windowMode: 'unbind',
+        displaced: true,
         nodeId: ctx.senderNodeId,
         hostId: effectiveHostId,
       },
@@ -313,13 +337,15 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
           const memberId = String(ctx.query.get('memberId') || '').trim();
           if (!subscriptionId) throw makeHttpError(400, 'INVALID_SUBSCRIPTION_ID', 'subscriptionId is required');
           const cfg = loadControlConfigStrict(configPath);
-          const { windowBound, boundNodeId, boundHostId } = computeBindStatusFromConfig(
+          const { windowBound, boundNodeId, boundHostId, resolvedMemberId } = computeBindStatusFromConfig(
             cfg,
             subscriptionId,
             memberId,
             ctx.clusterState.centerNodeId
           );
-          const rawEvent = getBindEventRecord(db || conn, { subscriptionId, memberId });
+          const rawEvent =
+            getBindEventRecord(db || conn, { subscriptionId, memberId: resolvedMemberId }) ||
+            (resolvedMemberId !== memberId ? getBindEventRecord(db || conn, { subscriptionId, memberId }) : null);
           const sanitizedEvent = rawEvent
             ? {
                 ...rawEvent,
@@ -335,7 +361,7 @@ export function registerControlMutationRoutes(routeTable, { conn, db = null, eve
               action: 'bind',
               found: Boolean(sanitizedEvent),
               subscriptionId,
-              memberId,
+              memberId: resolvedMemberId || memberId,
               windowBound,
               boundNodeId,
               boundHostId,

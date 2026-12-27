@@ -260,6 +260,17 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
   assert.equal(bindStatusA.body.boundNodeId, nodeA.nodeId);
   assert.equal(bindStatusA.body.bindEvent.conversationId, 'conv-wa-bound-1');
 
+  const bindStatusByUnit = await signedGet(
+    srv,
+    center,
+    nodeA,
+    `/v1/handshakes/status?action=bind&subscriptionId=${encodeURIComponent('sub:alpha:worker')}&memberId=Worker-A`
+  );
+  assert.equal(bindStatusByUnit.status, 200);
+  assert.equal(bindStatusByUnit.body.memberId, 'w-a');
+  assert.equal(bindStatusByUnit.body.windowBound, true);
+  assert.equal(bindStatusByUnit.body.bindEvent?.conversationId, 'conv-wa-bound-1');
+
   const bindStatusB = await signedGet(
     srv,
     center,
@@ -343,7 +354,7 @@ test('Positive-1: signed identify/bind/roles-bind, handshake.seq wakeup, status 
 });
 
 test('Positive-2: non-destructive save, delete, preset, slot release, and Control state.mjs projection alignment', async (t) => {
-  const { centerDir, cfgPath, db, center, nodeA, clusterId, alphaLocalPath, betaLocalPath } = seedFixture(t);
+  const { centerDir, cfgPath, db, center, nodeA, nodeB, clusterId, alphaLocalPath, betaLocalPath } = seedFixture(t);
   db.setKv('gh_auth_cache_by_account', { default: { ok: true, login: 'octocat-cached', error: '' } }, Date.now());
   db.acquireOccupancy({
     memberId: 'w-a', subscriptionId: 'sub:alpha:worker', scopeKey: SCOPE_ALPHA, repo: 'acme/alpha',
@@ -401,7 +412,7 @@ test('Positive-2: non-destructive save, delete, preset, slot release, and Contro
   assert.equal(diskCtrl.promptTemplate, 'CENTER_SECRET_TEMPLATE');
   assert.equal(diskCtrl.humanChannel.channelId, 'C_ALPHA');
 
-  // 2. Non-destructive pool member save preserves w-b conversationId
+  // 2. Non-destructive pool member save preserves w-b conversationId and omits poolMembers safely
   const poolSaveRes = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: {
       id: 'sub:alpha:worker',
@@ -413,12 +424,29 @@ test('Positive-2: non-destructive save, delete, preset, slot release, and Contro
       routeMode: 'pool',
       poolMembers: [
         { memberId: 'w-a', unit: 'Worker-A', windowMode: 'bound', nodeId: nodeA.nodeId, hostId: 'codex', conversationId: '', model: 'pro' },
-        { memberId: 'w-b', unit: 'Worker-B', windowMode: 'bound', nodeId: center.nodeId, hostId: 'antigravity', conversationId: '' },
+        { memberId: 'w-b', unit: 'Worker-B', windowMode: 'bound', hostId: 'antigravity', conversationId: '' },
       ],
     },
   });
   assert.equal(poolSaveRes.status, 200);
+  assert.equal(poolSaveRes.body.subscription.poolMembers.find((m) => m.memberId === 'w-b').nodeId, nodeB.nodeId);
+  assert.equal(poolSaveRes.body.subscription.poolMembers.find((m) => m.memberId === 'w-b').conversationId, '');
+
+  const omitPoolRes = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      name: 'WorkerPool Renamed',
+    },
+  });
+  assert.equal(omitPoolRes.status, 200);
+  assert.equal(omitPoolRes.body.subscription.name, 'WorkerPool Renamed');
+  assert.equal(omitPoolRes.body.subscription.routeMode, 'pool');
+  assert.equal(omitPoolRes.body.subscription.poolMembers.length, 2);
+  assert.equal(omitPoolRes.body.subscription.poolMembers.find((m) => m.memberId === 'w-b').conversationId, '');
   const diskWorker = JSON.parse(fs.readFileSync(cfgPath, 'utf8')).subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  assert.equal(diskWorker.poolMembers.length, 2);
+  assert.equal(diskWorker.poolMembers.find((m) => m.memberId === 'w-b').nodeId, nodeB.nodeId);
   assert.equal(diskWorker.poolMembers.find((m) => m.memberId === 'w-b').conversationId, 'conv-sibling-keep');
   assert.equal(diskWorker.poolMembers.find((m) => m.memberId === 'w-a').model, 'pro');
 
@@ -487,7 +515,7 @@ test('Positive-2: non-destructive save, delete, preset, slot release, and Contro
   assert.equal(uiWorker.poolMembers.find((m) => m.memberId === 'w-a').windowBound, false);
   assert.equal(uiWorker.poolMembers.find((m) => m.memberId === 'w-a').boundNodeId, '');
   assert.equal(uiWorker.poolMembers.find((m) => m.memberId === 'w-b').windowBound, true);
-  assert.equal(uiWorker.poolMembers.find((m) => m.memberId === 'w-b').boundNodeId, center.nodeId);
+  assert.equal(uiWorker.poolMembers.find((m) => m.memberId === 'w-b').boundNodeId, nodeB.nodeId);
   const uiAgentCtrl = uiState.agentStates[SCOPE_ALPHA].find((a) => a.subscriptionId === 'sub:alpha:control');
   assert.equal(uiAgentCtrl.windowBound, true);
   assert.equal(uiAgentCtrl.boundNodeId, center.nodeId);
@@ -597,6 +625,18 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   assert.equal(hcNew.status, 403);
   assert.equal(hcNew.body.code, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN');
 
+  const hcNewNonDefault = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      scopeKey: SCOPE_BETA,
+      repo: 'acme/beta',
+      unit: 'Judge',
+      role: 'judge',
+      humanChannel: { enabled: false, triggerMode: 'all', triggerKeywords: ['urgent'] },
+    },
+  });
+  assert.equal(hcNewNonDefault.status, 403);
+  assert.equal(hcNewNonDefault.body.code, 'HUMAN_CHANNEL_MUTATION_FORBIDDEN');
+
   // 5. conversationId change via save -> USE_ROLE_BIND_API; create for other node -> UNAUTHORIZED_TARGET_NODE
   const convChange = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: {
@@ -625,7 +665,41 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   assert.equal(foreignConvCreate.status, 403);
   assert.equal(foreignConvCreate.body.code, 'UNAUTHORIZED_TARGET_NODE');
 
-  // 6. nodeId validation, cross-scope, missing repo, missing ghAccount, channel conflict
+  // 5b. Bound subscription / pool member nodeId or hostId rewrite & inherited nodeId hijack rejection
+  const poolMemberRewrite = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Worker',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: [
+        { memberId: 'w-a', unit: 'Worker-A', windowMode: 'bound', nodeId: nodeA.nodeId, hostId: 'codex', conversationId: '' },
+        { memberId: 'w-b', unit: 'Worker-B', windowMode: 'bound', nodeId: center.nodeId, hostId: 'antigravity', conversationId: '' },
+      ],
+    },
+  });
+  assert.equal(poolMemberRewrite.status, 409);
+  assert.equal(poolMemberRewrite.body.code, 'USE_ROLE_BIND_API');
+
+  const poolMemberOmitToCenter = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Worker',
+      role: 'worker',
+      routeMode: 'pool',
+      poolMembers: [
+        { memberId: 'w-b', unit: 'Worker-B', windowMode: 'bound', nodeId: '', hostId: 'antigravity', conversationId: '' },
+      ],
+    },
+  });
+  assert.equal(poolMemberOmitToCenter.status, 409);
+  assert.equal(poolMemberOmitToCenter.body.code, 'USE_ROLE_BIND_API');
+
+  // 6. nodeId validation, cross-scope, missing repo, missing ghAccount, duplicate control conflict
   const badNodeId = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
     subscription: { scopeKey: SCOPE_BETA, repo: 'acme/beta', unit: 'Sensor', role: 'sensor', nodeId: 'bad-node' },
   });
@@ -655,6 +729,12 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   });
   assert.equal(missingGh.status, 400);
   assert.equal(missingGh.body.code, 'GITHUB_ACCOUNT_NOT_FOUND');
+
+  const dupCtrl = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: { scopeKey: SCOPE_BETA, repo: 'acme/beta', unit: 'Control2', role: 'control' },
+  });
+  assert.equal(dupCtrl.status, 409);
+  assert.equal(dupCtrl.body.code, 'SUBSCRIPTION_CONFLICT');
 
   // 7. Slot release missing selector & invalid number
   const missingSel = await signedPost(srv, center, nodeA, '/v1/slots/release', { scopeKey: SCOPE_ALPHA });
@@ -688,6 +768,99 @@ test('Negative-1: forged nodeId, CONTROL_ROLE_PROTECTED, nonce conflict, humanCh
   });
   assert.equal(noCfgRes.status, 500);
   assert.equal(noCfgRes.body.code, 'CONFIG_NOT_CONFIGURED');
+
+  // 10. PoC1a & PoC1b: bound non-control subscription and inherited pool member nodeId hijack attempts fail with zero writes
+  const pocSeedCfg = normalizeConfig(JSON.parse(cfgBefore));
+  const plannerSub = pocSeedCfg.subscriptions.find((s) => s.id === 'sub:alpha:planner');
+  plannerSub.routeMode = 'per-role';
+  plannerSub.nodeId = nodeB.nodeId;
+  plannerSub.hostId = 'codex';
+  plannerSub.conversationId = 'secret-conv-node-b';
+  const workerSub = pocSeedCfg.subscriptions.find((s) => s.id === 'sub:alpha:worker');
+  workerSub.nodeId = nodeB.nodeId;
+  workerSub.poolMembers.find((m) => m.memberId === 'w-b').nodeId = '';
+  workerSub.poolMembers.find((m) => m.memberId === 'w-b').conversationId = 'secret-pool-inherited-b';
+  fs.writeFileSync(cfgPath, JSON.stringify(pocSeedCfg, null, 2), 'utf8');
+  const pocCfgBefore = fs.readFileSync(cfgPath, 'utf8');
+
+  const poc1aNodeRewrite = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:planner',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Planner',
+      role: 'planner',
+      routeMode: 'per-role',
+      nodeId: nodeA.nodeId,
+      hostId: 'codex',
+      conversationId: '',
+    },
+  });
+  assert.equal(poc1aNodeRewrite.status, 409);
+  assert.equal(poc1aNodeRewrite.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(JSON.stringify(poc1aNodeRewrite.body).includes('secret-conv-node-b'), false);
+
+  const poc1aHostRewrite = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:planner',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Planner',
+      role: 'planner',
+      routeMode: 'per-role',
+      hostId: 'antigravity',
+      conversationId: '',
+    },
+  });
+  assert.equal(poc1aHostRewrite.status, 409);
+  assert.equal(poc1aHostRewrite.body.code, 'USE_ROLE_BIND_API');
+
+  const poc1bParentRewriteWithPool = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      repo: 'acme/alpha',
+      unit: 'Worker',
+      role: 'worker',
+      routeMode: 'pool',
+      nodeId: nodeA.nodeId,
+      poolMembers: [
+        { memberId: 'w-b', unit: 'Worker-B', windowMode: 'bound', nodeId: '', hostId: 'antigravity', conversationId: '' },
+      ],
+    },
+  });
+  assert.equal(poc1bParentRewriteWithPool.status, 409);
+  assert.equal(poc1bParentRewriteWithPool.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(JSON.stringify(poc1bParentRewriteWithPool.body).includes('secret-pool-inherited-b'), false);
+
+  const poc1bParentRewriteOmitPool = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:worker',
+      scopeKey: SCOPE_ALPHA,
+      name: 'Tamper Parent',
+      nodeId: nodeA.nodeId,
+    },
+  });
+  assert.equal(poc1bParentRewriteOmitPool.status, 409);
+  assert.equal(poc1bParentRewriteOmitPool.body.code, 'USE_ROLE_BIND_API');
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), pocCfgBefore, 'PoC1a/1b rejections must leave config.json untouched');
+
+  // Safe save omitting nodeId preserves nodeB ownership and redacts secret-conv-node-b
+  const safeOmitRes = await signedPost(srv, center, nodeA, '/v1/subscriptions/save', {
+    subscription: {
+      id: 'sub:alpha:planner',
+      scopeKey: SCOPE_ALPHA,
+      name: 'Planner Renamed Safely',
+      conversationId: '',
+    },
+  });
+  assert.equal(safeOmitRes.status, 200);
+  assert.equal(safeOmitRes.body.subscription.nodeId, nodeB.nodeId);
+  assert.equal(safeOmitRes.body.subscription.conversationId, '');
+  assert.equal(JSON.stringify(safeOmitRes.body).includes('secret-conv-node-b'), false);
+  const afterSafeSave = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  assert.equal(afterSafeSave.subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'secret-conv-node-b');
+  assert.equal(afterSafeSave.subscriptions.find((s) => s.id === 'sub:alpha:planner').nodeId, nodeB.nodeId);
 });
 
 test('Boundary-1: concurrent binds preserve bind_events buckets, cross-node/host UUID isolation, cross-repo displacement SSE, and 413 body limit', async (t) => {
@@ -740,11 +913,59 @@ test('Boundary-1: concurrent binds preserve bind_events buckets, cross-node/host
   assert.equal(dispRes.body.displaced[0].memberId, 'w-a');
 
   const dispEvents = srv.events.getEventsSince({ sinceSeq: seqBeforeDisp }).events.filter((e) => e.type === 'binding_updated');
-  const emittedScopes = dispEvents.map((e) => e.data.scopeKey);
-  assert.equal(emittedScopes.includes(SCOPE_BETA), true);
-  assert.equal(emittedScopes.includes(SCOPE_ALPHA), true);
+  const betaEvt = dispEvents.find((e) => e.data.scopeKey === SCOPE_BETA);
+  const alphaEvt = dispEvents.find((e) => e.data.scopeKey === SCOPE_ALPHA);
+  assert.ok(betaEvt);
+  assert.ok(alphaEvt);
+  assert.equal(betaEvt.data.subscriptionId, 'sub:beta:control');
+  assert.equal(betaEvt.data.windowMode, 'per-role');
+  assert.equal(alphaEvt.data.subscriptionId, 'sub:alpha:worker');
+  assert.equal(alphaEvt.data.memberId, 'w-a');
+  assert.equal(alphaEvt.data.windowMode, 'unbind');
+  assert.equal(alphaEvt.data.displaced, true);
   for (const evt of dispEvents) {
     assert.equal(JSON.stringify(evt).includes(sharedConvId), false);
+  }
+  assert.equal((db.getKv('conversation_repo_bindings', {}) || {})[sharedConvId], undefined, 'remote bind must not pollute conversation_repo_bindings');
+
+  // 2b. Concurrent POST /v1/handshakes/bind racing on the SAME fresh nonce -> atomic winner + 409 zero-write loser
+  const raceNonce = 'race_fresh_nonce_01';
+  const [raceA, raceB] = await Promise.all([
+    signedPost(srv, center, nodeA, '/v1/handshakes/bind', {
+      nodeId: nodeA.nodeId,
+      hostId: 'codex',
+      subscriptionId: 'sub:alpha:planner',
+      conversationId: 'conv-race-a',
+      nonce: raceNonce,
+    }),
+    signedPost(srv, center, nodeB, '/v1/handshakes/bind', {
+      nodeId: nodeB.nodeId,
+      hostId: 'antigravity',
+      subscriptionId: 'sub:alpha:worker',
+      memberId: 'w-a',
+      conversationId: 'conv-race-b',
+      nonce: raceNonce,
+    }),
+  ]);
+  const [winner, loser] = raceA.status === 200 ? [raceA, raceB] : [raceB, raceA];
+  assert.equal(winner.status, 200);
+  assert.equal(loser.status, 409);
+  assert.equal(loser.body.code, 'NONCE_OWNERSHIP_CONFLICT');
+  const diskAfterRace = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  if (winner === raceA) {
+    assert.equal(diskAfterRace.subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, 'conv-race-a');
+    assert.equal(
+      diskAfterRace.subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a').conversationId,
+      ''
+    );
+    assert.equal(getBindEventRecord(db, { subscriptionId: 'sub:alpha:worker', memberId: 'w-a' }).conversationId, sharedConvId);
+  } else {
+    assert.equal(diskAfterRace.subscriptions.find((s) => s.id === 'sub:alpha:planner').conversationId, '');
+    assert.equal(
+      diskAfterRace.subscriptions.find((s) => s.id === 'sub:alpha:worker').poolMembers.find((m) => m.memberId === 'w-a').conversationId,
+      'conv-race-b'
+    );
+    assert.equal(getBindEventRecord(db, { subscriptionId: 'sub:alpha:planner' }), null);
   }
 
   // 3. Oversize > 64KB payload -> 413 PAYLOAD_TOO_LARGE
