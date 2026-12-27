@@ -1,0 +1,334 @@
+import type {
+  BindingWaitState,
+  BindWindowTarget,
+  HostRuntimeItem,
+  PoolMemberConfig,
+  SubscriptionConfig,
+} from '@/types';
+
+export type BadgeVariant =
+  | 'default'
+  | 'secondary'
+  | 'outline'
+  | 'success'
+  | 'warning'
+  | 'info'
+  | 'destructive';
+
+export interface WindowBindingLike {
+  conversationId?: string;
+  boundNodeId?: string;
+  nodeId?: string;
+  windowBound?: boolean;
+}
+
+export interface TargetHostCheckContext {
+  centerNodeId?: string;
+  controlOnline?: boolean;
+}
+
+export interface RoleReadiness {
+  state: 'ready' | 'needs_bind' | 'binding' | 'disabled' | 'offline' | 'other';
+  label: string;
+  variant: BadgeVariant;
+  ready: number;
+  total: number;
+}
+
+export type SetupNextAction =
+  | {
+      kind: 'bind_role';
+      sub: SubscriptionConfig;
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    }
+  | {
+      kind: 'bind_member';
+      sub: SubscriptionConfig;
+      member: PoolMemberConfig;
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    }
+  | {
+      kind: 'enable_dispatch';
+      label: string;
+      remainingCount: number;
+      isBinding: boolean;
+    };
+
+export interface SetupProgress {
+  isComplete: boolean;
+  remainingCount: number;
+  nextAction: SetupNextAction | null;
+}
+
+export interface ThisWindowInfo {
+  convId: string;
+  source: 'host' | 'identified' | '';
+  identifiedAt: number;
+}
+
+export interface WindowAssignment {
+  sub: SubscriptionConfig;
+  member?: PoolMemberConfig;
+  label: string;
+}
+
+/**
+ * Determine whether a role subscription has a bound window, preferring Center's authoritative `windowBound`
+ * flag when present so Thin Clients do not treat redacted remote bindings as unbound.
+ */
+export function isRoleWindowBound(
+  sub?: Pick<SubscriptionConfig, 'conversationId' | 'windowBound'> | null
+): boolean {
+  if (!sub) return false;
+  if (sub.windowBound !== undefined) return Boolean(sub.windowBound);
+  return Boolean(String(sub.conversationId || '').trim());
+}
+
+/**
+ * Determine whether a pool member has a bound window, preferring Center's authoritative `windowBound` flag.
+ */
+export function isMemberWindowBound(
+  member?: Pick<PoolMemberConfig, 'conversationId' | 'windowBound'> | null
+): boolean {
+  if (!member) return false;
+  if (member.windowBound !== undefined) return Boolean(member.windowBound);
+  return Boolean(String(member.conversationId || '').trim());
+}
+
+/**
+ * Verify whether a role/member window binding points to the current local host window.
+ */
+export function isBoundToLocalWindow(
+  binding: WindowBindingLike | null | undefined,
+  convId = '',
+  localNodeId = '',
+  isThinClient = false
+): boolean {
+  const cleanConvId = String(convId || '').trim();
+  const bindingConvId = String(binding?.conversationId || '').trim();
+  if (!cleanConvId || !bindingConvId || bindingConvId !== cleanConvId) {
+    return false;
+  }
+  const boundNode = String(binding?.boundNodeId || '').trim();
+  const localNode = String(localNodeId || '').trim();
+  if (boundNode && localNode && boundNode !== localNode) {
+    return false;
+  }
+  if (isThinClient && boundNode && !localNode) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Check whether a subscription/member target host is offline.
+ * Online Center targets (`controlOnline !== false && Boolean(cleanNode) && cleanNode === centerNodeId`)
+ * are treated as online even when `hostRuntimes` has no entry for Center itself;
+ * legacy `nodeId: ''` targets are never exempted here so offline Thin Client targets remain flagged.
+ */
+export function isTargetHostOffline(
+  sub: Pick<SubscriptionConfig, 'nodeId' | 'hostId'>,
+  hostRuntimes?: HostRuntimeItem[],
+  ctx: TargetHostCheckContext = {}
+): boolean {
+  const cleanNode = String(sub?.nodeId || '').trim();
+  const cleanHost = String(sub?.hostId || '').trim();
+  const centerNodeId = String(ctx?.centerNodeId || '').trim();
+  if ((!cleanNode && !cleanHost) || !Array.isArray(hostRuntimes)) return false;
+  if (ctx?.controlOnline !== false && Boolean(cleanNode) && cleanNode === centerNodeId) {
+    return false;
+  }
+  const matched = hostRuntimes.filter(
+    (r) => (!cleanNode || r.nodeId === cleanNode) && (!cleanHost || r.hostId === cleanHost)
+  );
+  if (matched.length > 0) {
+    return !matched.some((r) => (r.online !== undefined ? Boolean(r.online) : r.status === 'online'));
+  }
+  return Boolean(cleanNode) || (Boolean(cleanHost) && hostRuntimes.length > 0);
+}
+
+export function getRoleReadiness(
+  sub: SubscriptionConfig,
+  bindingWait: BindingWaitState | null,
+  hostRuntimes?: HostRuntimeItem[],
+  targetCtx?: TargetHostCheckContext
+): RoleReadiness {
+  if (!sub.enabled) {
+    return { state: 'disabled', label: '已停用', variant: 'secondary', ready: 0, total: 0 };
+  }
+  if (isTargetHostOffline(sub, hostRuntimes, targetCtx)) {
+    return { state: 'offline', label: '目标离线', variant: 'warning', ready: 0, total: 1 };
+  }
+
+  if (sub.routeMode === 'per-role') {
+    const isBinding = bindingWait?.subscriptionId === sub.id && !bindingWait.memberId;
+    if (isBinding) {
+      return { state: 'binding', label: '绑定中...', variant: 'info', ready: 0, total: 1 };
+    }
+    if (isRoleWindowBound(sub)) {
+      return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
+    }
+    return { state: 'needs_bind', label: '待绑定', variant: 'warning', ready: 0, total: 1 };
+  }
+
+  if (sub.routeMode === 'ephemeral') {
+    return { state: 'ready', label: '已就绪', variant: 'success', ready: 1, total: 1 };
+  }
+
+  if (sub.routeMode === 'pool') {
+    const enabledMembers = (sub.poolMembers || []).filter((m) => m.enabled !== false);
+    const total = enabledMembers.length;
+    const ready = enabledMembers.filter(
+      (m) => isMemberWindowBound(m) || m.windowMode === 'ephemeral'
+    ).length;
+    const isBinding = enabledMembers.some(
+      (m) => bindingWait?.subscriptionId === sub.id && bindingWait.memberId === m.memberId
+    );
+    if (isBinding) {
+      return { state: 'binding', label: `绑定中 ${ready}/${total}`, variant: 'info', ready, total };
+    }
+    if (ready < total) {
+      return { state: 'needs_bind', label: `待绑定 ${ready}/${total}`, variant: 'warning', ready, total };
+    }
+    return {
+      state: 'ready',
+      label: total > 0 ? `已就绪 ${ready}/${total}` : '已就绪',
+      variant: 'success',
+      ready,
+      total,
+    };
+  }
+
+  if (sub.routeMode === 'active-pane') {
+    return { state: 'other', label: '侧栏认领', variant: 'secondary', ready: 1, total: 1 };
+  }
+  if (sub.routeMode === 'notify-only') {
+    return { state: 'other', label: '仅通知', variant: 'secondary', ready: 1, total: 1 };
+  }
+  return { state: 'other', label: sub.routeMode, variant: 'secondary', ready: 1, total: 1 };
+}
+
+export function computeSetupProgress(
+  subs: SubscriptionConfig[],
+  dispatchEnabled: boolean,
+  bindingWait: BindingWaitState | null
+): SetupProgress {
+  const pendingTargets: Array<
+    | { kind: 'bind_role'; sub: SubscriptionConfig; label: string }
+    | { kind: 'bind_member'; sub: SubscriptionConfig; member: PoolMemberConfig; label: string }
+  > = [];
+
+  for (const s of subs) {
+    if (!s.enabled) continue;
+    if (s.routeMode === 'per-role' && !isRoleWindowBound(s)) {
+      pendingTargets.push({ kind: 'bind_role', sub: s, label: s.name });
+    } else if (s.routeMode === 'pool') {
+      for (const m of s.poolMembers || []) {
+        if (m.enabled !== false && m.windowMode !== 'ephemeral' && !isMemberWindowBound(m)) {
+          pendingTargets.push({ kind: 'bind_member', sub: s, member: m, label: m.unit });
+        }
+      }
+    }
+  }
+
+  if (pendingTargets.length > 0) {
+    const first = pendingTargets[0];
+    const remainingCount = pendingTargets.length + (dispatchEnabled ? 0 : 1);
+    const isBinding = Boolean(
+      bindingWait &&
+        bindingWait.subscriptionId === first.sub.id &&
+        (bindingWait.memberId || '') === (first.kind === 'bind_member' ? first.member.memberId : '')
+    );
+    return {
+      isComplete: false,
+      remainingCount,
+      nextAction: {
+        ...first,
+        remainingCount,
+        isBinding,
+      },
+    };
+  }
+
+  if (!dispatchEnabled) {
+    return {
+      isComplete: false,
+      remainingCount: 1,
+      nextAction: {
+        kind: 'enable_dispatch',
+        label: '开启自动派发',
+        remainingCount: 1,
+        isBinding: false,
+      },
+    };
+  }
+
+  return {
+    isComplete: true,
+    remainingCount: 0,
+    nextAction: null,
+  };
+}
+
+export function buildRoleBindTarget(sub: SubscriptionConfig): BindWindowTarget {
+  return {
+    subscriptionId: sub.id,
+    memberId: '',
+    label: sub.name,
+    model: sub.model || 'inherit',
+    fallbackModels: [...(sub.fallbackModels || [])],
+    currentMode: sub.routeMode === 'ephemeral' ? 'ephemeral' : 'bound',
+    currentConvId: sub.conversationId || '',
+    ...(sub.windowBound !== undefined ? { windowBound: Boolean(sub.windowBound) } : {}),
+  };
+}
+
+export function buildMemberBindTarget(
+  sub: SubscriptionConfig,
+  member: PoolMemberConfig
+): BindWindowTarget {
+  return {
+    subscriptionId: sub.id,
+    memberId: member.memberId,
+    label: member.unit,
+    model: member.model || sub.model || 'inherit',
+    fallbackModels: [...(member.fallbackModels || sub.fallbackModels || [])],
+    currentMode:
+      member.windowMode === 'ephemeral' && !isMemberWindowBound(member) ? 'ephemeral' : 'bound',
+    currentConvId: member.conversationId || '',
+    ...(member.windowBound !== undefined ? { windowBound: Boolean(member.windowBound) } : {}),
+  };
+}
+
+export function findWindowAssignments(
+  subs: SubscriptionConfig[],
+  convId: string,
+  localNodeId = '',
+  isThinClient = false
+): WindowAssignment[] {
+  if (!convId) return [];
+  const results: WindowAssignment[] = [];
+  for (const sub of subs) {
+    if (sub.routeMode === 'pool') {
+      for (const m of sub.poolMembers || []) {
+        if (
+          isBoundToLocalWindow(
+            { conversationId: m.conversationId, boundNodeId: m.boundNodeId || sub.boundNodeId },
+            convId,
+            localNodeId,
+            isThinClient
+          )
+        ) {
+          results.push({ sub, member: m, label: `${sub.name} / ${m.unit}` });
+        }
+      }
+    } else if (isBoundToLocalWindow(sub, convId, localNodeId, isThinClient)) {
+      results.push({ sub, label: sub.name });
+    }
+  }
+  return results;
+}

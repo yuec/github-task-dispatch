@@ -27,8 +27,12 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   findWindowAssignments,
+  isBoundToLocalWindow,
+  isMemberWindowBound,
+  isRoleWindowBound,
   isTargetHostOffline,
   resolveRoleBotAvatar,
+  type TargetHostCheckContext,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { formatElapsedDuration } from '@/lib/utils';
@@ -40,6 +44,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 
 export interface OfficeActions {
   thisWindow?: ThisWindowInfo;
+  localNodeId?: string;
+  centerNodeId?: string;
+  controlOnline?: boolean;
+  isThinClient?: boolean;
   conversationTitles?: Record<string, string>;
   identifying?: boolean;
   onOpenTeam?: () => void;
@@ -372,7 +380,8 @@ function PendingBubble({ agent, compact = false, shared = false, office }: {
 function resolveDeskHostTarget(
   desk: Desk,
   subscriptions: Map<string, SubscriptionConfig>,
-  hostRuntimes?: HostRuntimeItem[]
+  hostRuntimes?: HostRuntimeItem[],
+  targetCtx?: TargetHostCheckContext
 ): {
   sub: SubscriptionConfig | undefined;
   memberCfg: SubscriptionConfig['poolMembers'] extends Array<infer T> ? T | undefined : never;
@@ -391,7 +400,7 @@ function resolveDeskHostTarget(
     : '';
   const targetOffline =
     targetHost && targetHostLabel
-      ? isTargetHostOffline(targetHost, hostRuntimes)
+      ? isTargetHostOffline(targetHost, hostRuntimes, targetCtx)
       : false;
   return { sub, memberCfg, targetHostLabel, targetOffline };
 }
@@ -410,10 +419,15 @@ function MemberDesk({
   const { agent, member, name, status, portrait, tasks } = desk;
   const { label, Icon } = statusMeta[status];
   const action = deskAction(desk, office);
+  const targetCtx: TargetHostCheckContext = {
+    centerNodeId: office.centerNodeId,
+    controlOnline: office.controlOnline,
+  };
   const { sub, memberCfg, targetHostLabel, targetOffline } = resolveDeskHostTarget(
     desk,
     office.subscriptions,
-    office.hostRuntimes
+    office.hostRuntimes,
+    targetCtx
   );
   const isFixedMode = sub
     ? sub.routeMode !== 'active-pane' && sub.routeMode !== 'notify-only'
@@ -430,12 +444,19 @@ function MemberDesk({
   const deskConvId = member
     ? memberCfg?.conversationId ?? member.conversationId ?? ''
     : sub?.conversationId ?? agent.conversationId ?? '';
+  const deskBoundNodeId = member
+    ? memberCfg?.boundNodeId || member.boundNodeId || sub?.boundNodeId || ''
+    : sub?.boundNodeId ?? agent.boundNodeId ?? '';
   const isThisWindow = Boolean(
     isFixedMode &&
-      convId &&
-      deskConvId &&
-      deskConvId === convId &&
-      (sub?.routeMode !== 'pool' || Boolean(member))
+      sub?.routeMode !== 'ephemeral' &&
+      (sub?.routeMode !== 'pool' || Boolean(member)) &&
+      isBoundToLocalWindow(
+        { conversationId: deskConvId, boundNodeId: deskBoundNodeId },
+        convId,
+        office.localNodeId,
+        office.isThinClient
+      )
   );
 
   const hostNote = targetHostLabel
@@ -566,8 +587,12 @@ export function TeamOffice(props: OfficeProps) {
   const [working, setWorking] = React.useState(false);
 
   const visible = showAll ? desks : desks.slice(0, 6);
+  const targetCtx: TargetHostCheckContext = {
+    centerNodeId: props.centerNodeId,
+    controlOnline: props.controlOnline,
+  };
   const hasAnyTargetHost = visible.some((desk) =>
-    Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes).targetHostLabel)
+    Boolean(resolveDeskHostTarget(desk, props.subscriptions, props.hostRuntimes, targetCtx).targetHostLabel)
   );
   const counts = (Object.keys(statusMeta) as AgentRuntimeStatus[])
     .map(status => ({ status, count: desks.filter(d => d.status === status).length }))
@@ -579,11 +604,11 @@ export function TeamOffice(props: OfficeProps) {
       if (!sub.enabled) continue;
       if (sub.routeMode === 'pool') {
         for (const m of sub.poolMembers || []) {
-          if (m.enabled !== false && !m.conversationId && m.windowMode !== 'ephemeral') {
+          if (m.enabled !== false && !isMemberWindowBound(m) && m.windowMode !== 'ephemeral') {
             pending += 1;
           }
         }
-      } else if (sub.routeMode === 'per-role' && !sub.conversationId) {
+      } else if (sub.routeMode === 'per-role' && !isRoleWindowBound(sub)) {
         pending += 1;
       }
     }
@@ -593,12 +618,17 @@ export function TeamOffice(props: OfficeProps) {
   const currentTarget = React.useMemo(() => {
     const convId = props.thisWindow?.convId || '';
     if (!convId) return null;
-    const primary = findWindowAssignments(Array.from(props.subscriptions.values()), convId)[0];
+    const primary = findWindowAssignments(
+      Array.from(props.subscriptions.values()),
+      convId,
+      props.localNodeId,
+      props.isThinClient
+    )[0];
     if (!primary) return null;
     return primary.member
       ? buildMemberBindTarget(primary.sub, primary.member)
       : buildRoleBindTarget(primary.sub);
-  }, [props.subscriptions, props.thisWindow?.convId]);
+  }, [props.subscriptions, props.thisWindow?.convId, props.localNodeId, props.isThinClient]);
 
   const menuHandlers: DeskMenuHandlers = {
     currentTarget,

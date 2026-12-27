@@ -10,9 +10,11 @@ import {
   buildMemberBindTarget,
   buildRoleBindTarget,
   findWindowAssignments,
+  isMemberWindowBound,
   type ThisWindowInfo,
 } from '@/lib/status';
 import { resolveEntryScopeKey } from '@/lib/scope';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 import { generatePaneNonce } from './useMcpSession';
 import {
   HANDSHAKE_WAIT_WINDOW_MS,
@@ -106,6 +108,8 @@ export function useWindowHandshake({
   const onCloseActivitySheetRef = React.useRef(onCloseActivitySheet);
   onCloseActivitySheetRef.current = onCloseActivitySheet;
   const prevWindowConvIdRef = React.useRef<string>(thisWindow.convId);
+  const activeScopeKeyRef = React.useRef<string>(activeScopeKey);
+  activeScopeKeyRef.current = activeScopeKey;
 
   const applyIdentifiedWindowState = React.useCallback(
     (
@@ -150,6 +154,7 @@ export function useWindowHandshake({
 
       const next = (await callUiTool('ui_get_state', {
         identifyNonce: cleanNonce,
+        ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
       })) as AppState | null;
       if (isCancelled() || !next?.config) {
         return { matched: false, state: next };
@@ -167,6 +172,7 @@ export function useWindowHandshake({
         const fresh = (await callUiTool('ui_get_state', {
           conversationId: matchedConvId,
           identifyNonce: cleanNonce,
+          ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
         })) as AppState | null;
         if (!isCancelled() && fresh?.config) {
           finalState = fresh;
@@ -250,6 +256,7 @@ export function useWindowHandshake({
             const fresh = (await callUiTool('ui_get_state', {
               conversationId: finalId,
               identifyNonce: paneNonceRef.current,
+              ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
             })) as AppState | null;
             if (!cancelled && fresh?.config) {
               finalState = fresh;
@@ -309,7 +316,10 @@ export function useWindowHandshake({
         return false;
       },
       recheckTruthSource: async () => {
-        const fresh = (await callUiTool('ui_get_state')) as AppState | null;
+        const fresh = (await callUiTool(
+          'ui_get_state',
+          activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}
+        )) as AppState | null;
         if (cancelled) return true;
         if (fresh?.config) {
           const match = matchBindingFromState(fresh, bindingWait);
@@ -430,15 +440,23 @@ export function useWindowHandshake({
   }, [identifyWait, callUiTool, applyNextState, applyIdentifiedWindowState, probeIdentifyNonce, toast]);
 
   const thisWindowHasRole = React.useMemo(
-    () => findWindowAssignments(state?.config.subscriptions || [], thisWindow.convId).length > 0,
-    [state?.config.subscriptions, thisWindow.convId]
+    () =>
+      findWindowAssignments(
+        state?.config.subscriptions || [],
+        thisWindow.convId,
+        state?.localNodeId || '',
+        state?.controlMode === 'thin-client'
+      ).length > 0,
+    [state?.config.subscriptions, state?.localNodeId, state?.controlMode, thisWindow.convId]
   );
 
   const currentWindowOccupiedBy = React.useMemo(() => {
     if (!bindTarget || !thisWindow.convId) return '';
     const assignments = findWindowAssignments(
       state?.config.subscriptions || [],
-      thisWindow.convId
+      thisWindow.convId,
+      state?.localNodeId || '',
+      state?.controlMode === 'thin-client'
     ).filter(
       (a) =>
         !(
@@ -453,7 +471,7 @@ export function useWindowHandshake({
         return `${!sameScope ? `${a.sub.repo} ` : ''}${a.label}`;
       })
       .join('、');
-  }, [bindTarget, thisWindow.convId, state?.config.subscriptions, activeScopeKey, activeRepo]);
+  }, [bindTarget, thisWindow.convId, state?.config.subscriptions, state?.localNodeId, state?.controlMode, activeScopeKey, activeRepo]);
 
   const openBindDialog = (target: BindWindowTarget) => {
     setBindPaneUnavailable(false);
@@ -468,7 +486,7 @@ export function useWindowHandshake({
       if (sub.routeMode === 'pool') {
         const targetMember =
           (sub.poolMembers || []).find(
-            (m) => m.enabled !== false && m.windowMode !== 'ephemeral' && !m.conversationId
+            (m) => m.enabled !== false && m.windowMode !== 'ephemeral' && !isMemberWindowBound(m)
           ) || sub.poolMembers?.[0];
         if (targetMember) {
           setBindPaneUnavailable(false);
@@ -501,6 +519,18 @@ export function useWindowHandshake({
           model: target.model || undefined,
           fallbackModels: target.fallbackModels,
         });
+        if (isControlWritePending(res)) {
+          toast({
+            title: '当前为只读投影',
+            description: WAVE2_READONLY_HINT,
+          });
+          setBindTarget(null);
+          setBindPaneUnavailable(false);
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '设置窗口失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         setBindTarget(null);
         setBindPaneUnavailable(false);
@@ -543,11 +573,23 @@ export function useWindowHandshake({
           if (member) {
             member.conversationId = '';
             member.windowMode = 'bound';
+            member.windowBound = false;
           }
         } else {
           nextSub.conversationId = '';
+          nextSub.windowBound = false;
         }
         const res = await callUiTool('ui_save_subscription', { subscription: nextSub });
+        if (isControlWritePending(res)) {
+          toast({
+            title: '当前为只读投影',
+            description: WAVE2_READONLY_HINT,
+          });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '解除窗口绑定失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         toast(`已解除 ${target.label} 的窗口绑定`);
       } catch (err: any) {

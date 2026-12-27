@@ -1,8 +1,9 @@
 import * as React from 'react';
 import type { AppState } from '@/types';
 import type { GithubRepoSummary } from '@/components/ConnectRepoView';
-import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey } from '@/lib/scope';
+import { matchesRepoScope, parseScopeKeyUi, resolveEntryScopeKey, resolveStateScopeKey } from '@/lib/scope';
 import { resolveEffectiveGithubAccount } from '@/lib/status';
+import { isControlWritePending, WAVE2_READONLY_HINT } from '@/lib/utils';
 
 export interface UseRepoOperationsParams {
   state: AppState | null;
@@ -24,7 +25,7 @@ export interface UseRepoOperationsParams {
     next: AppState,
     opts?: { allowClearConversationId?: boolean; resetActiveRepo?: boolean; fromPoll?: boolean }
   ) => void;
-  refreshState: () => Promise<any>;
+  refreshState: (opts?: { scopeKey?: string }) => Promise<any>;
   toast: (opts: any) => void;
 }
 
@@ -62,6 +63,8 @@ export function useRepoOperations({
   const ghReposLoading = ghReposStatus === 'loading';
   const showConnectView = Boolean(thisWindowConvId) && (!activeRepo || changingRepo);
 
+  const stateLatestRef = React.useRef(state);
+  stateLatestRef.current = state;
   const setActiveRepoRef = React.useRef(setActiveRepo);
   setActiveRepoRef.current = setActiveRepo;
   const setErrorMsgRef = React.useRef(setErrorMsg);
@@ -74,6 +77,19 @@ export function useRepoOperations({
     setGhReposError('');
     try {
       const res = await callUiTool('ui_list_github_repos');
+      if (isControlWritePending(res)) {
+        const configured = (stateLatestRef.current?.config?.repos || []).map((r) => ({
+          nameWithOwner: r.repo,
+          description: r.alias ? `${r.alias} | 已接入 Center` : '已接入 Center',
+          updatedAt: '',
+        }));
+        setGhRepos(configured);
+        setGhReposStatus('done');
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res?.error || res?.message || '拉取 GitHub 仓库列表失败');
+      }
       setGhRepos(Array.isArray(res?.repos) ? res.repos : []);
       setGhReposStatus('done');
     } catch (err: any) {
@@ -103,23 +119,31 @@ export function useRepoOperations({
           repo,
           ...(localPath ? { localPath } : {}),
         });
+        if (isControlWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '接入仓库失败');
+        }
         const targetRepo = res?.connectResult?.repo?.repo || res?.state?.sessionRepo || repo;
         const targetScopeKey =
           res?.connectResult?.repo?.scopeKey ||
           resolveEntryScopeKey(res?.connectResult?.repo) ||
           res?.state?.sessionScopeKey ||
-          '';
-        if (res?.state) {
-          applyNextState(res.state as AppState);
-        } else {
-          await refreshState();
-        }
+          resolveStateScopeKey(stateLatestRef.current, targetRepo);
+        stateEpochRef.current += 1;
         activeRepoRef.current = targetRepo;
         if (targetScopeKey && activeScopeKeyRef) {
           activeScopeKeyRef.current = targetScopeKey;
           setActiveScopeKey?.(targetScopeKey);
         } else {
           setActiveRepoRef.current(targetRepo);
+        }
+        if (res?.state) {
+          applyNextState(res.state as AppState);
+        } else {
+          await refreshState(targetScopeKey ? { scopeKey: targetScopeKey } : undefined);
         }
         setChangingRepo(false);
         toast({ title: '仓库已接入', description: targetRepo });
@@ -147,22 +171,58 @@ export function useRepoOperations({
           repo,
           ...(scopeKey ? { scopeKey } : {}),
         });
+        const writePending = isControlWritePending(res);
+        if (writePending) {
+          const matchedConfigured = (stateLatestRef.current?.config?.repos || []).find((r) =>
+            scopeKey
+              ? resolveEntryScopeKey(r) === scopeKey
+              : String(r.repo || '').toLowerCase() === repo.toLowerCase()
+          );
+          if (!matchedConfigured) {
+            toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+            return;
+          }
+          const previewScope = resolveEntryScopeKey(matchedConfigured) || scopeKey;
+          stateEpochRef.current += 1;
+          activeRepoRef.current = matchedConfigured.repo;
+          if (previewScope && activeScopeKeyRef) {
+            activeScopeKeyRef.current = previewScope;
+            setActiveScopeKey?.(previewScope);
+          } else {
+            setActiveRepoRef.current(matchedConfigured.repo);
+          }
+          const refreshed = await refreshState(previewScope ? { scopeKey: previewScope } : undefined);
+          if (!refreshed || refreshed.connectionState === 'control_offline' || refreshed.readonlySnapshot) {
+            return;
+          }
+          setChangingRepo(false);
+          toast({
+            title: '已切换预览仓库',
+            description: `${matchedConfigured.repo}（${WAVE2_READONLY_HINT}）`,
+          });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '关联仓库失败');
+        }
         const targetRepo = res?.sessionRepo || res?.state?.sessionRepo || repo;
-        const targetScope = res?.sessionScopeKey || res?.state?.sessionScopeKey || scopeKey;
+        const targetScope =
+          res?.sessionScopeKey ||
+          res?.state?.sessionScopeKey ||
+          scopeKey ||
+          resolveStateScopeKey(stateLatestRef.current, targetRepo);
+        stateEpochRef.current += 1;
         if (targetScope && activeScopeKeyRef) {
           activeScopeKeyRef.current = targetScope;
           setActiveScopeKey?.(targetScope);
         }
+        activeRepoRef.current = targetRepo;
         if (res?.state) {
           applyNextState(res.state as AppState);
         } else {
-          await refreshState();
+          await refreshState(targetScope ? { scopeKey: targetScope } : undefined);
         }
-        activeRepoRef.current = targetRepo;
-        if (targetScope && activeScopeKeyRef) {
-          activeScopeKeyRef.current = targetScope;
-          setActiveScopeKey?.(targetScope);
-        } else {
+        if (!targetScope || !activeScopeKeyRef) {
           setActiveRepoRef.current(targetRepo);
         }
         setChangingRepo(false);
@@ -196,6 +256,13 @@ export function useRepoOperations({
         ...(activeScopeKey ? { scopeKey: activeScopeKey } : {}),
         preset: 'simple',
       });
+      if (isControlWritePending(res)) {
+        toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res?.error || res?.message || '应用极简模式失败');
+      }
       if (res?.state) applyNextState(res.state as AppState);
       toast({ title: '已启用极简双角色模式', description: '下一步为角色绑定或设置窗口。' });
     } catch (err: any) {
@@ -217,6 +284,31 @@ export function useRepoOperations({
       const opId = beginBusy(nextVal ? '开启中...' : '暂停中...');
       try {
         const res = await callUiTool('ui_save_config', { dispatchEnabled: nextVal });
+        if (isControlWritePending(res)) {
+          const latestState = stateLatestRef.current;
+          if (res?.state) {
+            applyNextState(res.state as AppState);
+          } else if (latestState) {
+            applyNextState({
+              ...latestState,
+              config: { ...latestState.config, dispatchEnabled: !nextVal },
+            });
+          }
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          const latestState = stateLatestRef.current;
+          if (res?.state) {
+            applyNextState(res.state as AppState);
+          } else if (latestState) {
+            applyNextState({
+              ...latestState,
+              config: { ...latestState.config, dispatchEnabled: !nextVal },
+            });
+          }
+          throw new Error(res?.error || res?.message || '切换自动派发状态失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         toast(nextVal ? '已开启自动派发' : '已暂停自动派发');
       } catch (err: any) {
@@ -244,6 +336,13 @@ export function useRepoOperations({
             ? { repo: activeRepo }
             : {}
       );
+      if (isControlWritePending(res)) {
+        toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res?.error || res?.message || '同步仓库任务失败');
+      }
       if (res?.state) applyNextState(res.state as AppState);
       const sr = res?.syncResult;
       const syncErr =
@@ -281,6 +380,13 @@ export function useRepoOperations({
           repo: repoSlug,
           ...(targetScope ? { scopeKey: targetScope } : {}),
         });
+        if (isControlWritePending(res)) {
+          toast({ title: '当前为只读投影', description: WAVE2_READONLY_HINT });
+          return;
+        }
+        if (res?.ok === false) {
+          throw new Error(res?.error || res?.message || '移除仓库失败');
+        }
         if (res?.state) applyNextState(res.state as AppState);
         setChangingRepo(false);
         toast({ title: '已移除仓库接入', description: repo });

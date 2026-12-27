@@ -148,12 +148,14 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
     if (!app) throw new Error('MCP App bridge not connected');
     const convId = verifiedConvIdRef.current;
     const identifyNonce = paneNonceRef.current;
+    const activeSk = activeScopeKeyRef.current;
     const res =
       name === 'ui_get_state'
         ? await app.callServerTool({
             name: 'ui_get_state',
             arguments: {
               ...args,
+              ...(args.scopeKey === undefined && activeSk ? { scopeKey: activeSk } : {}),
               ...(convId && !args.conversationId ? { conversationId: convId } : {}),
               ...(identifyNonce && !args.identifyNonce ? { identifyNonce } : {}),
             },
@@ -288,7 +290,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
 
       const mergedNext: AppState = {
         ...next,
-        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true } : {}),
+        ...(isOfflineSnapshot ? { connectionState: 'control_offline', readonlySnapshot: true, controlOnline: false } : {}),
         ...(keepPrevCachedSnapshot
           ? {
               config: prevSnapshot!.config,
@@ -424,9 +426,12 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
             : undefined;
         setHostCapabilities(caps);
       }
+      const initialScopeKey = activeScopeKeyRef.current;
+      const reqEpoch = stateEpochRef.current;
       const snapshot = await app.callServerTool({
         name: 'ui_get_state',
         arguments: {
+          ...(initialScopeKey ? { scopeKey: initialScopeKey } : {}),
           ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
           ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
         },
@@ -439,6 +444,30 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
       const parsed = parseToolResponse<AppState>(snapshot);
       if (parsed?.config) {
         applyNextStateRef.current(parsed);
+        const resolvedSk = activeScopeKeyRef.current;
+        if (
+          parsed.controlMode === 'thin-client' &&
+          parsed.connectionState !== 'control_offline' &&
+          resolvedSk &&
+          !parsed.activeScopeKey &&
+          reqEpoch + 1 === stateEpochRef.current
+        ) {
+          const followEpoch = stateEpochRef.current;
+          const scopedSnap = await app.callServerTool({
+            name: 'ui_get_state',
+            arguments: {
+              scopeKey: resolvedSk,
+              ...(verifiedConvIdRef.current ? { conversationId: verifiedConvIdRef.current } : {}),
+              ...(paneNonceRef.current ? { identifyNonce: paneNonceRef.current } : {}),
+            },
+          });
+          if (!scopedSnap?.isError && followEpoch === stateEpochRef.current) {
+            const scopedParsed = parseToolResponse<AppState>(scopedSnap);
+            if (scopedParsed?.config) {
+              applyNextStateRef.current(scopedParsed);
+            }
+          }
+        }
       } else {
         throw new Error('未获取到有效插件状态');
       }
@@ -449,6 +478,7 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
           ...prev,
           connectionState: 'control_offline',
           readonlySnapshot: true,
+          controlOnline: false,
           offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
         };
         stateRef.current = offlineFallback;
@@ -499,20 +529,33 @@ export function useMcpSession({ onInitialFocus, toast }: UseMcpSessionParams) {
     void connectAndLoadInitialState();
   }, [applyHostTheme, connectAndLoadInitialState]);
 
-  const refreshState = React.useCallback(async () => {
+  const refreshState = React.useCallback(async (opts?: { scopeKey?: string }) => {
+    const reqScopeKey =
+      opts?.scopeKey !== undefined ? String(opts.scopeKey || '').trim() : activeScopeKeyRef.current;
+    const reqEpoch = stateEpochRef.current;
     try {
-      const res = await callUiTool('ui_get_state');
+      const res = await callUiTool(
+        'ui_get_state',
+        reqScopeKey ? { scopeKey: reqScopeKey } : {}
+      );
+      if (reqEpoch !== stateEpochRef.current) {
+        return res;
+      }
       if (res?.config) {
         applyNextState(res as AppState);
       }
       return res;
     } catch (err: any) {
+      if (reqEpoch !== stateEpochRef.current) {
+        return stateRef.current;
+      }
       const prev = stateRef.current;
       if (prev) {
         const offlineFallback: AppState = {
           ...prev,
           connectionState: 'control_offline',
           readonlySnapshot: true,
+          controlOnline: false,
           offlineReason: prev.offlineReason || err?.message || 'CONTROL_UNREACHABLE',
         };
         stateRef.current = offlineFallback;

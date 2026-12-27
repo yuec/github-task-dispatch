@@ -1,10 +1,10 @@
 export type RouteMode = 'pool' | 'per-role' | 'ephemeral' | 'active-pane' | 'notify-only';
 export type RoleKind = 'control' | 'planner' | 'sensor' | 'worker' | 'judge' | 'custom';
 export type EphemeralSessionCleanupMode = 'archive' | 'keep' | 'delete';
-import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem } from './types-cluster';
+import type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus } from './types-cluster';
 import type { PendingQuickReplyThread } from '@/lib/boss-todos';
 export type { PendingQuickReplyThread };
-export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostRuntimeItem, HostTargetOption, PairedPeerItem } from './types-cluster';
+export type { ClusterDiagnosticItem, ControlClientConfig, ControlConnectionState, ControlRuntimeSummary, ControlServerConfig, HostAdapterCapabilities, HostAdapterInfo, HostRuntimeItem, HostRuntimeStatus, HostTargetOption, PairedPeerItem } from './types-cluster';
 
 export interface PoolMemberConfig {
   memberId: string;
@@ -19,6 +19,7 @@ export interface PoolMemberConfig {
   enabled: boolean;
   githubAccountId?: string;
   nodeId?: string; hostId?: string;
+  windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
 }
 
 export interface SubscriptionRulesConfig {
@@ -261,6 +262,7 @@ export interface SubscriptionConfig {
   humanChannel?: HumanChannelConfig;
   githubAccountId?: string;
   nodeId?: string; hostId?: string;
+  windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
 }
 
 export interface RepoGithubProjectConfig {
@@ -641,6 +643,7 @@ export interface BindWindowTarget {
   fallbackModels?: string[];
   currentMode: 'bound' | 'ephemeral' | 'other';
   currentConvId: string;
+  windowBound?: boolean;
 }
 
 export interface RepoLabelInfo {
@@ -753,6 +756,7 @@ export interface PoolMemberRuntimeState {
   unit: string;
   windowMode: 'ephemeral' | 'bound';
   conversationId: string;
+  windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
   model: string;
   modelFamily: string;
   capabilities: string[];
@@ -776,6 +780,7 @@ export interface AgentRoleState {
   enabled: boolean;
   model: string;
   conversationId: string;
+  windowBound?: boolean; boundNodeId?: string; boundHostId?: string;
   maxConcurrent: number;
   status: AgentRuntimeStatus;
   conversationRunState?: string;
@@ -802,32 +807,6 @@ export interface RepoSyncSummary {
   channelLastPollAt: number;
   activeAgentCount: number;
   totalAgentCount: number;
-}
-
-export interface HostAdapterCapabilities {
-  dispatchTransport: 'cli-session' | 'pull-only';
-  livenessProbe: 'api' | 'none';
-  uiSurface: 'mcp-apps-sidebar' | 'native-sidebar' | 'external-or-none';
-  lifecycleHooks: 'native-hook' | 'none';
-  sidecarHost: 'native-sidecar' | 'managed-child';
-  sidecarControl: 'native' | 'panel-managed' | 'external-managed';
-  receiptProbe: 'api' | 'none';
-  replyRelay: 'bridge-event' | 'none';
-  sessionCleanup?: 'archive-and-delete' | 'archive-only' | 'none';
-}
-
-export interface HostAdapterInfo {
-  id: string;
-  name: string;
-  capabilities: HostAdapterCapabilities;
-}
-
-export interface HostRuntimeStatus {
-  id: string;
-  label: string;
-  bin: string;
-  found: boolean;
-  source?: string;
 }
 
 export interface AppState {
@@ -892,9 +871,10 @@ export interface AppState {
   dependencySummary?: Record<string, unknown>;
   localConversations?: unknown[];
   initialFocus?: { repo?: string; scopeKey?: string; subscriptionId?: string; view?: string };
-  controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean;
+  controlMode?: string; connectionState?: ControlConnectionState; readonlySnapshot?: boolean; controlOnline?: boolean;
   controlServer?: ControlServerConfig; controlRuntime?: ControlRuntimeSummary | null; pairedPeersCount?: number;
-  lastSyncedAt?: number; offlineReason?: string; centerNodeId?: string; controlNodeId?: string; controlEpoch?: number;
+  lastSyncedAt?: number; offlineReason?: string; localNodeId?: string; centerNodeId?: string; controlNodeId?: string; controlEpoch?: number;
+  activeScopeKey?: string; scopeKey?: string; directoryHash?: string;
   hostRuntimes?: HostRuntimeItem[]; availableHostAdapters?: HostAdapterInfo[];
   networkDiagnostics?: ClusterDiagnosticItem[]; discoveryDiagnostics?: ClusterDiagnosticItem[];
 }

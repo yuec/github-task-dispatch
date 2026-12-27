@@ -33,6 +33,12 @@ export const ROLE_DESC_FALLBACK: Record<string, string> = {
   judge: '独立审查 PR 变更、测试与证据，通过推进合入，不通过打回返工。',
 };
 
+export const WAVE2_READONLY_HINT = 'Wave 2 将支持从 Thin Client 回写 Center';
+
+export function isControlWritePending(res: any): boolean {
+  return res?.code === 'CONTROL_WRITE_PENDING' || res?.errorCode === 'CONTROL_WRITE_PENDING';
+}
+
 export function parseToolResponse<T = any>(res: any): T {
   if (res?.structuredContent) return res.structuredContent as T;
   const text = res?.content?.[0]?.text;

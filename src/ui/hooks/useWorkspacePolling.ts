@@ -46,6 +46,8 @@ export function useWorkspacePolling({
   callUiTool,
   applyNextState,
 }: UseWorkspacePollingParams) {
+  const latestScopeKeyRef = React.useRef(activeScopeKey);
+  latestScopeKeyRef.current = activeScopeKeyRef?.current || activeScopeKey;
   const paneClaimInFlightRef = React.useRef(false);
   const paneClaimRetryAtRef = React.useRef(0);
   const paneFinalizeRef = React.useRef<{
@@ -214,8 +216,12 @@ export function useWorkspacePolling({
 
       pollInFlightRef.current = true;
       const pollEpoch = stateEpochRef.current;
+      const pollScopeKey = activeScopeKeyRef?.current || latestScopeKeyRef.current || '';
       try {
-        const next = (await callUiTool('ui_get_state')) as AppState | null;
+        const next = (await callUiTool(
+          'ui_get_state',
+          pollScopeKey ? { scopeKey: pollScopeKey } : {}
+        )) as AppState | null;
         if (cancelled || pollEpoch !== stateEpochRef.current) return;
         if (next?.config) {
           applyNextState(next, { fromPoll: true });
