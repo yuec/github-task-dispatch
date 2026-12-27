@@ -609,6 +609,7 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
     manualUrl: '',
     expectedPubKeyFp: '',
     registryUrl: '',
+    remoteDispatchEnabled: true,
   });
 
   const valid = mod.normalizeControlClientConfig({
@@ -616,11 +617,20 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
     manualUrl: 'https://192.168.1.20:8443',
     expectedPubKeyFp: TEST_PUB_KEY_FP,
     registryUrl: 'https://registry.example.com:8443',
+    remoteDispatchEnabled: false,
   });
   assert.equal(valid.discoveryMode, 'manual');
   assert.equal(valid.manualUrl, 'https://192.168.1.20:8443');
   assert.equal(valid.expectedPubKeyFp, TEST_PUB_KEY_FP);
   assert.equal(valid.registryUrl, 'https://registry.example.com:8443');
+  assert.equal(valid.remoteDispatchEnabled, false);
+  assert.equal(mod.normalizeControlClientConfig({}).remoteDispatchEnabled, true);
+  for (const badBool of ['true', 'false', 1, 0, null, {}]) {
+    assert.throws(
+      () => mod.normalizeControlClientConfig({ remoteDispatchEnabled: badBool }),
+      /remoteDispatchEnabled/
+    );
+  }
 
   for (const mode of ['uds', 'http', 'auto', 'mDNS']) {
     assert.throws(() => mod.normalizeControlClientConfig({ discoveryMode: mode }));
@@ -678,6 +688,10 @@ test('discovery-config: validates controlClient URLs/pubKeyFp fail-closed and pe
   });
   assert.equal(patched.controlClient.discoveryMode, 'disabled');
   assert.equal(patched.controlClient.registryUrl, 'https://registry.example.com');
+  assert.equal(patched.controlClient.remoteDispatchEnabled, true);
+  assert.throws(() =>
+    applyGlobalConfigPatch(defaults, { controlClient: { remoteDispatchEnabled: 'nope' } })
+  );
 
   const dir = makeTmpDir(t, 'gtd-disc-cfg-');
   const cfgPath = path.join(dir, 'config.json');

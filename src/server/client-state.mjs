@@ -26,13 +26,20 @@ function pickArray(...candidates) {
 
 function sanitizeLocalControlClient(raw) {
   if (!isPlainObject(raw)) {
-    return { discoveryMode: 'lan', manualUrl: '', expectedPubKeyFp: '', registryUrl: '' };
+    return {
+      discoveryMode: 'lan',
+      manualUrl: '',
+      expectedPubKeyFp: '',
+      registryUrl: '',
+      remoteDispatchEnabled: true,
+    };
   }
   return {
     discoveryMode: String(raw.discoveryMode || 'lan').trim() || 'lan',
     manualUrl: String(raw.manualUrl || '').trim(),
     expectedPubKeyFp: String(raw.expectedPubKeyFp || '').trim(),
     registryUrl: String(raw.registryUrl || '').trim(),
+    remoteDispatchEnabled: raw.remoteDispatchEnabled !== false,
   };
 }
 

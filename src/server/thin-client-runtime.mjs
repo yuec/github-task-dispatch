@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createControlClient } from '../client/control-client.mjs';
 import { DEFAULT_WRITE_TIMEOUT_MS } from '../client/control-client-mutations.mjs';
+import { createRemoteDispatchWorker } from '../client/remote-dispatch-worker.mjs';
 import {
   createEmptyChannelInboxSummary,
   createEmptyDependencySummary,
@@ -17,6 +18,7 @@ const MAX_CACHED_SCOPES = 32;
 
 let activeThinClient = null;
 let activeThinClientDiscovery = null;
+let activeThinClientRemoteWorker = null;
 let activeThinClientConfigKey = '';
 let activeThinClientStartPromise = null;
 let thinClientGeneration = 0;
@@ -70,8 +72,10 @@ export function getActiveThinClient() {
 
 export function detachActiveThinClient() {
   thinClientGeneration += 1;
+  const workerToStop = activeThinClientRemoteWorker;
   const clientToStop = activeThinClient;
   const discoveryToStop = activeThinClientDiscovery;
+  activeThinClientRemoteWorker = null;
   activeThinClient = null;
   activeThinClientDiscovery = null;
   activeThinClientConfigKey = '';
@@ -81,6 +85,9 @@ export function detachActiveThinClient() {
   scopeCompletedSeq.clear();
   scopeSnapshotInvalidationGen.clear();
   globalSnapshotInvalidationGen += 1;
+  if (workerToStop) {
+    workerToStop.stop();
+  }
   if (clientToStop) {
     clientToStop.stop();
   }
@@ -279,20 +286,43 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS,
       onStateInvalidated: ({ scopeKey: invScope }) => invalidateScopeSnapshotCache(invScope),
     });
+    const shouldStartRemoteWorker =
+      effectiveAdapter?.capabilities?.dispatchTransport === 'cli-session' &&
+      cc.remoteDispatchEnabled !== false &&
+      process.env.GTD_DISABLE_REMOTE_DISPATCH !== '1';
+    const remoteWorker = shouldStartRemoteWorker
+      ? createRemoteDispatchWorker({
+          client,
+          hostAdapter: effectiveAdapter,
+          identity,
+          env: process.env,
+        })
+      : null;
     if (myGen !== thinClientGeneration) {
+      remoteWorker?.stop();
       client.stop();
       if (discovery) await discovery.stop().catch(() => {});
       return null;
     }
 
-    await client.start();
+    remoteWorker?.start();
+    try {
+      await client.start();
+    } catch (err) {
+      remoteWorker?.stop();
+      client.stop();
+      if (discovery) await discovery.stop().catch(() => {});
+      throw err;
+    }
     if (myGen !== thinClientGeneration) {
+      remoteWorker?.stop();
       client.stop();
       if (discovery) await discovery.stop().catch(() => {});
       return null;
     }
 
     activeThinClientDiscovery = discovery;
+    activeThinClientRemoteWorker = remoteWorker;
     activeThinClient = client;
     return client.getState();
   })();
