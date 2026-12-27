@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createControlClient } from '../client/control-client.mjs';
+import { DEFAULT_WRITE_TIMEOUT_MS } from '../client/control-client-mutations.mjs';
 import {
   createEmptyChannelInboxSummary,
   createEmptyDependencySummary,
@@ -51,6 +52,16 @@ export function invalidateScopeSnapshotCache(scopeKey = '') {
     scopeSnapshotCache.clear();
     globalSnapshotInvalidationGen += 1;
   }
+}
+
+export function commitThinClientScopeSnapshot(scopeKey, snapshot) {
+  const clean = String(scopeKey || '').trim();
+  if (!clean || !snapshot || typeof snapshot !== 'object') return;
+  invalidateScopeSnapshotCache(clean);
+  const nextSeq = (scopeRequestSeq.get(clean) || 0) + 1;
+  scopeRequestSeq.set(clean, nextSeq);
+  scopeCompletedSeq.set(clean, nextSeq);
+  setBoundedScopeSnapshot(clean, snapshot, nextSeq);
 }
 
 export function getActiveThinClient() {
@@ -265,6 +276,7 @@ async function ensureActiveThinClient(cfg, hostAdapter = null) {
       hostAdapter: effectiveAdapter,
       discovery,
       requestTimeoutMs: 1500,
+      writeTimeoutMs: DEFAULT_WRITE_TIMEOUT_MS,
       onStateInvalidated: ({ scopeKey: invScope }) => invalidateScopeSnapshotCache(invScope),
     });
     if (myGen !== thinClientGeneration) {
