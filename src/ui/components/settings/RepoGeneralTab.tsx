@@ -15,7 +15,13 @@ import {
   Wrench,
 } from 'lucide-react';
 import type { AppState, RepoConfig, SubscriptionConfig } from '@/types';
-import { copyTextToClipboard, getRepoModeBadge, isFactoryConfiguredSubs } from '@/lib/utils';
+import {
+  copyTextToClipboard,
+  getRepoModeBadge,
+  isControlWritePending,
+  isFactoryConfiguredSubs,
+  WAVE2_READONLY_HINT,
+} from '@/lib/utils';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import {
   AlertDialog,
@@ -175,6 +181,13 @@ export function RepoGeneralTab({
         preset: 'simple',
         replaceExisting: true,
       });
+      if (isControlWritePending(res)) {
+        toast({ title: '当前为只读投影', description: res?.error || WAVE2_READONLY_HINT });
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res?.error || res?.message || '切换极简模式失败');
+      }
       if (res?.state) onStateUpdated(res.state);
       toast('已切换为极简模式');
     } catch (err: any) {

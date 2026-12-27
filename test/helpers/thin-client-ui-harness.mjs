@@ -358,6 +358,13 @@ export { AppErrorBoundary } from '@/components/AppErrorBoundary';
 export { TeamOffice } from '@/components/TeamOffice';
 export { TeamSheet } from '@/components/TeamSheet';
 export { RoleDetailSheet } from '@/components/RoleDetailSheet';
+export { RoleSettingsForm } from '@/components/RoleSettingsForm';
+export {
+  applyExternalSubscriptionSync,
+  buildRoleSubmitPayload,
+  createDirtyBindings,
+} from '@/components/role-settings-bindings';
+export { RepoGeneralTab } from '@/components/settings/RepoGeneralTab';
 export { NextStepCard } from '@/components/NextStepCard';
 export { useMcpSession } from '@/hooks/useMcpSession';
 export { useWorkspacePolling } from '@/hooks/useWorkspacePolling';

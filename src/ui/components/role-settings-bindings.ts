@@ -90,6 +90,7 @@ export function applyExternalSubscriptionSync({
   dirty: DirtyBindingsState;
 }): SubscriptionConfig | null {
   const convChanged = (sub.conversationId || '') !== (prevSynced.conversationId || '');
+  const windowBoundChanged = Boolean(sub.windowBound) !== Boolean(prevSynced.windowBound);
   const modeChanged = sub.routeMode !== prevSynced.routeMode;
   const nodeChanged = (sub.nodeId || '') !== (prevSynced.nodeId || '');
   const hostChanged = (sub.hostId || '') !== (prevSynced.hostId || '');
@@ -99,7 +100,7 @@ export function applyExternalSubscriptionSync({
 
   const changedMemberBindings = new Map<
     string,
-    { conversationId: string; windowMode?: 'ephemeral' | 'bound' }
+    { conversationId: string; windowMode?: 'ephemeral' | 'bound'; windowBound?: boolean }
   >();
   for (const nextM of sub.poolMembers || []) {
     const prevM = prevMembersById.get(nextM.memberId);
@@ -110,12 +111,16 @@ export function applyExternalSubscriptionSync({
     if (
       !prevM ||
       (prevM.conversationId || '') !== (nextM.conversationId || '') ||
+      Boolean(prevM.windowBound) !== Boolean(nextM.windowBound) ||
       prevMode !== nextMode
     ) {
       if (!dirty.memberIds.has(nextM.memberId)) {
         changedMemberBindings.set(nextM.memberId, {
           conversationId: nextM.conversationId || '',
           windowMode: nextM.windowMode,
+          ...(nextM.windowBound !== undefined || prevM?.windowBound !== undefined
+            ? { windowBound: Boolean(nextM.windowBound) }
+            : {}),
         });
       }
     }
@@ -127,7 +132,7 @@ export function applyExternalSubscriptionSync({
       (sub.poolMembers || []).some((m, idx) => prevSynced.poolMembers?.[idx]?.memberId !== m.memberId));
 
   if (
-    !(convChanged && !dirty.conversationId) &&
+    !((convChanged || windowBoundChanged) && !dirty.conversationId) &&
     !(modeChanged && !dirty.routeMode) &&
     !(nodeChanged && !dirty.nodeId) &&
     !(hostChanged && !dirty.hostId) &&
@@ -138,8 +143,16 @@ export function applyExternalSubscriptionSync({
   }
 
   let updated = prevForm;
-  if (convChanged && !dirty.conversationId) {
-    updated = { ...updated, conversationId: sub.conversationId || '' };
+  if ((convChanged || windowBoundChanged) && !dirty.conversationId) {
+    updated = {
+      ...updated,
+      conversationId: sub.conversationId || '',
+      ...(sub.windowBound !== undefined ||
+      prevSynced.windowBound !== undefined ||
+      updated.windowBound !== undefined
+        ? { windowBound: Boolean(sub.windowBound) }
+        : {}),
+    };
   }
   if (modeChanged && !dirty.routeMode) {
     updated = { ...updated, routeMode: sub.routeMode };
@@ -156,10 +169,16 @@ export function applyExternalSubscriptionSync({
       const existing = prevFormById.get(sm.memberId);
       if (!existing) return structuredClone(sm);
       if (dirty.memberIds.has(sm.memberId)) return existing;
+      const prevSyncedMember = prevMembersById.get(sm.memberId);
       return {
         ...existing,
         windowMode: sm.windowMode,
         conversationId: sm.conversationId || '',
+        ...(sm.windowBound !== undefined ||
+        prevSyncedMember?.windowBound !== undefined ||
+        existing.windowBound !== undefined
+          ? { windowBound: Boolean(sm.windowBound) }
+          : {}),
       };
     });
     updated = { ...updated, poolMembers: nextPool };
@@ -173,6 +192,9 @@ export function applyExternalSubscriptionSync({
           ...m,
           windowMode: patch.windowMode,
           conversationId: patch.conversationId,
+          ...(patch.windowBound !== undefined || m.windowBound !== undefined
+            ? { windowBound: Boolean(patch.windowBound) }
+            : {}),
         };
       }),
     };
@@ -211,7 +233,8 @@ export function buildRoleSubmitPayload({
   );
   const convChangedExternally =
     !dirty.conversationId &&
-    (sub.conversationId || '') !== (lastSyncedSub.conversationId || '');
+    ((sub.conversationId || '') !== (lastSyncedSub.conversationId || '') ||
+      Boolean(sub.windowBound) !== Boolean(lastSyncedSub.windowBound));
   const modeChangedExternally =
     !dirty.routeMode && sub.routeMode !== lastSyncedSub.routeMode;
   const nodeChangedExternally =
@@ -223,6 +246,12 @@ export function buildRoleSubmitPayload({
     ...form,
     routeMode: modeChangedExternally ? sub.routeMode : form.routeMode,
     conversationId: convChangedExternally ? sub.conversationId || '' : form.conversationId,
+    ...(convChangedExternally &&
+    (sub.windowBound !== undefined ||
+      lastSyncedSub.windowBound !== undefined ||
+      form.windowBound !== undefined)
+      ? { windowBound: Boolean(sub.windowBound) }
+      : {}),
     nodeId: nodeChangedExternally ? sub.nodeId || '' : form.nodeId || '',
     hostId: hostChangedExternally ? sub.hostId || '' : form.hostId || '',
     fallbackModels: splitCsv(fallbackModelsDraft),
@@ -243,6 +272,7 @@ export function buildRoleSubmitPayload({
         !dirty.memberIds.has(m.memberId) &&
         (!prevSyncedMember ||
           (prevSyncedMember.conversationId || '') !== (latestMember.conversationId || '') ||
+          Boolean(prevSyncedMember.windowBound) !== Boolean(latestMember.windowBound) ||
           prevSyncedMember.windowMode !== latestMember.windowMode);
       return {
         ...m,
@@ -250,6 +280,11 @@ export function buildRoleSubmitPayload({
           ? {
               windowMode: latestMember.windowMode,
               conversationId: latestMember.conversationId || '',
+              ...(latestMember.windowBound !== undefined ||
+              prevSyncedMember?.windowBound !== undefined ||
+              m.windowBound !== undefined
+                ? { windowBound: Boolean(latestMember.windowBound) }
+                : {}),
             }
           : {}),
         capabilities: splitCsv(memberCapsDrafts[m.memberId] ?? (m.capabilities || []).join(', ')),

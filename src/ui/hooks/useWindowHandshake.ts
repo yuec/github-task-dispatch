@@ -4,7 +4,6 @@ import type {
   AppState,
   BindWindowTarget,
   BindingWaitState,
-  SubscriptionConfig,
 } from '@/types';
 import {
   buildMemberBindTarget,
@@ -298,6 +297,7 @@ export function useWindowHandshake({
           startedAt: bindingWait.startedAt,
           nonce: paneNonceRef.current || undefined,
           waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
+          ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
         }) as Promise<HandshakeWaitResponse | null>,
       onWaitResponse: async (res) => {
         if (res?.state?.config) {
@@ -386,6 +386,7 @@ export function useWindowHandshake({
           nonce: identifyWait.nonce,
           startedAt: identifyWait.startedAt,
           waitTimeoutMs: HANDSHAKE_WAIT_WINDOW_MS,
+          ...(activeScopeKeyRef.current ? { scopeKey: activeScopeKeyRef.current } : {}),
         }) as Promise<HandshakeWaitResponse | null>,
       onWaitResponse: async (res) => {
         if (res?.matched && res?.state?.config) {
@@ -562,24 +563,15 @@ export function useWindowHandshake({
 
   const handleUnbind = React.useCallback(
     async (target: BindWindowTarget) => {
-      const sub = (state?.config.subscriptions || []).find((s) => s.id === target.subscriptionId);
-      if (!sub) return;
+      if (!target?.subscriptionId) return;
       setErrorMsgRef.current('');
       const opId = beginBusy('解除绑定...');
       try {
-        const nextSub: SubscriptionConfig = structuredClone(sub);
-        if (target.memberId) {
-          const member = nextSub.poolMembers.find((m) => m.memberId === target.memberId);
-          if (member) {
-            member.conversationId = '';
-            member.windowMode = 'bound';
-            member.windowBound = false;
-          }
-        } else {
-          nextSub.conversationId = '';
-          nextSub.windowBound = false;
-        }
-        const res = await callUiTool('ui_save_subscription', { subscription: nextSub });
+        const res = await callUiTool('ui_bind_conversation', {
+          subscriptionId: target.subscriptionId,
+          memberId: target.memberId,
+          windowMode: 'unbind',
+        });
         if (isControlWritePending(res)) {
           toast({
             title: '当前为只读投影',
@@ -600,7 +592,7 @@ export function useWindowHandshake({
         endBusy(opId);
       }
     },
-    [state?.config.subscriptions, beginBusy, endBusy, callUiTool, applyNextState, toast]
+    [beginBusy, endBusy, callUiTool, applyNextState, toast]
   );
 
   const handleSwitchThisWindowRole = React.useCallback(

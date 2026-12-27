@@ -3394,7 +3394,9 @@ test('Wave 2/2 (#271) ui_wait_handshake SSE & Poll wakeup, handshake_updated zer
   const hostAdapter = makeCustomHostAdapter('custom.wait');
   const fakeStateRuntime = { extractCallConversationId: (_extra, explicit) => String(explicit || '').trim() };
 
+  let expectedHostRuntimeCount = 0;
   for (const eventMode of ['sse', 'poll']) {
+    expectedHostRuntimeCount += 1;
     const nonce = `pane_${eventMode}_wait_01`;
     const convId = `conv_${eventMode}_matched`;
     let stateInvalidationsOnHandshake = 0;
@@ -3416,9 +3418,27 @@ test('Wave 2/2 (#271) ui_wait_handshake SSE & Poll wakeup, handshake_updated zer
       },
     });
     t.after(() => cc.stop());
+    let seenHostRuntimes = 0;
+    const initialHostRuntimeSettled = new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`${eventMode}: timed out waiting for initial host_runtime events (${seenHostRuntimes}/${expectedHostRuntimeCount})`)),
+        3000
+      );
+      timer.unref?.();
+      const unsub = cc.subscribeEvents((evt) => {
+        if (evt?.type === 'host_runtime' || evt?.type === 'host_runtime_updated') {
+          seenHostRuntimes += 1;
+        }
+        if (seenHostRuntimes >= expectedHostRuntimeCount || evt?.type === 'resync') {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
     await cc.start();
-    // Allow initial heartbeat host_runtime event on SSE/poll to settle before measuring handshake_updated behavior.
-    await new Promise((r) => setTimeout(r, 120));
+    // Wait deterministically for all queued host_runtime events + resyncAndPull on SSE/poll to settle.
+    await initialHostRuntimeSettled;
 
     const genBeforeHandshake = cc.getCacheGeneration();
     measureInvalidations = true;
@@ -3446,6 +3466,7 @@ test('Wave 2/2 (#271) ui_wait_handshake SSE & Poll wakeup, handshake_updated zer
     assert.equal(cc.getCacheGeneration(), genBeforeHandshake, `${eventMode}: handshake_updated must NOT trigger resyncAndPull`);
     assert.equal(stateInvalidationsOnHandshake, 0);
     assert.equal(totalInvalidationsInWindow, 0);
+    cc.stop();
   }
 
   // Test bind wakeup + timeout + supersede via SSE client
