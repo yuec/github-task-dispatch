@@ -15,15 +15,26 @@ import { getConfigPath } from '../paths.mjs';
 import { parseScopeKey, resolveScopeComponents } from '../scope-key.mjs';
 import { detectWorkspaceRepo, rememberRepoLocalPath } from '../workspace.mjs';
 
-const MAX_CONVERSATION_CACHE_ENTRIES = 200;
-const IDENTIFY_NONCE_TTL_MS = 30 * 60_000;
-const MAX_IDENTIFY_NONCE_ENTRIES = 50;
+import {
+  getBindEventRecord,
+  getIdentifyNonceResult,
+  normalizeHostAdapter,
+  normalizeIdentifyNonce,
+  recordBindEvent,
+  recordIdentifyNonce,
+  trimKvMapByUpdatedAt,
+} from './handshake-store.mjs';
 
-export function normalizeHostAdapter(raw) {
-  const val = String(raw || '').trim().toLowerCase();
-  if (!val || !/^[a-z0-9._-]{1,32}$/.test(val)) return '';
-  return val;
-}
+export {
+  getBindEventRecord,
+  getIdentifyNonceResult,
+  normalizeHostAdapter,
+  normalizeIdentifyNonce,
+  recordBindEvent,
+  recordIdentifyNonce,
+};
+
+const MAX_CONVERSATION_CACHE_ENTRIES = 200;
 
 function listConversationEnvCandidates() {
   const vars = new Set();
@@ -79,20 +90,6 @@ export function detectHostConversationFromEnv(env = process.env) {
     }
   }
   return { conversationId: '', host: '', envVar: '' };
-}
-
-export function normalizeIdentifyNonce(raw) {
-  const val = String(raw || '').trim();
-  if (!val || val.length < 6 || val.length > 80 || !/^[a-zA-Z0-9._:-]+$/.test(val)) return '';
-  return val;
-}
-
-function trimKvMapByUpdatedAt(entriesMap, maxEntries, tsKey = 'updatedAt') {
-  const sorted = Object.entries(entriesMap || {})
-    .filter(([, val]) => val && typeof val === 'object')
-    .sort((a, b) => Number(b[1]?.[tsKey] || 0) - Number(a[1]?.[tsKey] || 0))
-    .slice(0, maxEntries);
-  return Object.fromEntries(sorted);
 }
 
 export function recordConversationWorkspace(
@@ -230,68 +227,6 @@ export function clearConversationRepoBindingsForRepo(db, repo) {
     return removed;
   } catch {
     return 0;
-  }
-}
-
-export function recordIdentifyNonce(
-  db,
-  nonce,
-  payload = {},
-  { nowMs = Date.now() } = {}
-) {
-  const cleanNonce = normalizeIdentifyNonce(nonce);
-  const convId = normalizeConversationId(payload?.conversationId || '');
-  if (!db || !cleanNonce || !convId) return null;
-  const cleanHost = normalizeHostAdapter(payload?.host || '');
-  const entry = {
-    nonce: cleanNonce,
-    conversationId: convId,
-    repo: normalizeRepoSlug(payload?.repo || ''),
-    localPath: String(payload?.localPath || '').trim(),
-    hasFactoryConfig: Boolean(payload?.hasFactoryConfig),
-    factoryConfigPath: String(payload?.factoryConfigPath || '').trim(),
-    ...(cleanHost ? { host: cleanHost } : {}),
-    identifiedAt: nowMs,
-  };
-  try {
-    const prev = db.getKv('identify_nonces', {});
-    const map = {};
-    if (prev && typeof prev === 'object') {
-      for (const [k, v] of Object.entries(prev)) {
-        if (
-          v &&
-          typeof v === 'object' &&
-          nowMs - Number(v.identifiedAt || 0) <= IDENTIFY_NONCE_TTL_MS
-        ) {
-          map[k] = v;
-        }
-      }
-    }
-    map[cleanNonce] = entry;
-    db.setKv(
-      'identify_nonces',
-      trimKvMapByUpdatedAt(map, MAX_IDENTIFY_NONCE_ENTRIES, 'identifiedAt'),
-      nowMs
-    );
-  } catch {
-    // non-fatal
-  }
-  return entry;
-}
-
-export function getIdentifyNonceResult(db, nonce, { nowMs = Date.now() } = {}) {
-  const cleanNonce = normalizeIdentifyNonce(nonce);
-  if (!db || !cleanNonce) return null;
-  try {
-    const map = db.getKv('identify_nonces', {});
-    const entry = map && typeof map === 'object' ? map[cleanNonce] : null;
-    if (!entry || typeof entry !== 'object') return null;
-    if (nowMs - Number(entry.identifiedAt || 0) > IDENTIFY_NONCE_TTL_MS) {
-      return null;
-    }
-    return normalizeConversationId(entry.conversationId) ? entry : null;
-  } catch {
-    return null;
   }
 }
 
@@ -500,22 +435,26 @@ export async function opBindConversation(
     workspacePath = '',
     hostPaths = [],
     host = '',
+    nodeId,
+    hostId,
+    skipFsProbe = false,
     hostAdapter = null,
     env = process.env,
     configPath = '',
   }
 ) {
   const mode = windowMode || '';
+  const isClearingMode = mode === 'ephemeral' || mode === 'unbind';
   const cleanHost = normalizeHostAdapter(host);
-  const convId = mode === 'ephemeral' ? '' : normalizeConversationId(conversationId || '');
-  if (mode !== 'ephemeral' && !convId) {
+  const convId = isClearingMode ? '' : normalizeConversationId(conversationId || '');
+  if (!isClearingMode && !convId) {
     throw new Error(
       `Could not detect conversationId from host environment (${listConversationEnvCandidates().join(' / ')}); pass --conversation explicitly or use --mode ephemeral.`
     );
   }
   const explicitProjectId = String(projectId || '').trim();
   const detectedProjectId =
-    mode !== 'ephemeral' && convId
+    !isClearingMode && convId && !skipFsProbe
       ? explicitProjectId ||
         (await resolveHostProjectId({ hostAdapter, host: cleanHost, conversationId: convId, env }))
       : '';
@@ -530,61 +469,69 @@ export async function opBindConversation(
         windowMode: mode,
         model,
         fallbackModels,
+        ...(nodeId !== undefined ? { nodeId } : {}),
+        ...(hostId !== undefined ? { hostId } : {}),
       });
       saveConfig(bound.config, targetConfigPath);
       return bound;
     },
     { configPath: targetConfigPath }
   );
-  if (mode !== 'ephemeral' && convId && detectedProjectId) {
+  if (!isClearingMode && convId && detectedProjectId && !skipFsProbe) {
     await persistRepoHostProjectId(res.subscription.scopeKey || res.subscription.repo, detectedProjectId, {
       configPath: targetConfigPath,
     });
   }
   const nowMs = Date.now();
-  db.setKv(
-    'last_bind_event',
+  const effectiveWindowMode = mode || res.member?.windowMode || res.subscription.routeMode;
+  recordBindEvent(
+    db,
     {
       subscriptionId: res.subscription.id,
       memberId: res.member?.memberId || '',
       conversationId: convId,
-      windowMode: mode || res.member?.windowMode || res.subscription.routeMode,
-      ...(cleanHost ? { host: cleanHost } : {}),
-      boundAt: nowMs,
+      windowMode: effectiveWindowMode,
+      host: cleanHost,
+      hostId: hostId !== undefined ? String(hostId || '').trim() : '',
+      nodeId: nodeId !== undefined ? String(nodeId || '').trim() : '',
     },
-    nowMs
+    { nowMs }
   );
-  if (mode !== 'ephemeral' && convId) {
-    db.setKv(
-      'identified_window',
-      {
-        conversationId: convId,
-        ...(cleanHost ? { host: cleanHost } : {}),
-        identifiedAt: nowMs,
-      },
-      nowMs
-    );
+  if (!isClearingMode && convId) {
+    if (!skipFsProbe) {
+      db.setKv(
+        'identified_window',
+        {
+          conversationId: convId,
+          ...(cleanHost ? { host: cleanHost } : {}),
+          identifiedAt: nowMs,
+        },
+        nowMs
+      );
+    }
     setConversationRepoBinding(db, convId, res.subscription, { nowMs });
 
-    const candidatePaths = Array.from(
-      new Set(
-        [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
-          .map((p) => String(p || '').trim())
-          .filter(Boolean)
-      )
-    );
     let detected = null;
-    for (const p of candidatePaths) {
-      const info = await detectWorkspaceRepo(p);
-      if (info) {
-        detected = info;
-        rememberRepoLocalPath(db, info, info.localPath);
-        recordConversationWorkspace(db, convId, info, { nowMs });
-        break;
+    if (!skipFsProbe) {
+      const candidatePaths = Array.from(
+        new Set(
+          [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
+            .map((p) => String(p || '').trim())
+            .filter(Boolean)
+        )
+      );
+      for (const p of candidatePaths) {
+        const info = await detectWorkspaceRepo(p);
+        if (info) {
+          detected = info;
+          rememberRepoLocalPath(db, info, info.localPath);
+          recordConversationWorkspace(db, convId, info, { nowMs });
+          break;
+        }
       }
-    }
-    if (!detected) {
-      detected = getConversationWorkspace(db, convId);
+      if (!detected) {
+        detected = getConversationWorkspace(db, convId);
+      }
     }
     const cleanNonce = normalizeIdentifyNonce(nonce);
     if (cleanNonce) {
@@ -593,13 +540,24 @@ export async function opBindConversation(
         cleanNonce,
         {
           conversationId: convId,
-          repo: res.subscription.repo,
-          localPath: detected?.localPath || '',
-          hasFactoryConfig: Boolean(detected?.hasFactoryConfig),
-          factoryConfigPath: detected?.factoryConfigPath || '',
+          ...(skipFsProbe
+            ? {
+                ...(hostId ? { hostId: String(hostId).trim() } : {}),
+                ...(nodeId ? { nodeId: String(nodeId).trim() } : {}),
+              }
+            : {
+                repo: res.subscription.repo,
+                localPath: detected?.localPath || '',
+                hasFactoryConfig: Boolean(detected?.hasFactoryConfig),
+                factoryConfigPath: detected?.factoryConfigPath || '',
+              }),
           ...(cleanHost ? { host: cleanHost } : {}),
         },
-        { nowMs }
+        {
+          nowMs,
+          ...(nodeId ? { ownerNodeId: String(nodeId).trim() } : {}),
+          omitWorkspaceFields: skipFsProbe,
+        }
       );
     }
   }
@@ -623,7 +581,7 @@ export async function opBindConversation(
     subscriptionId: res.subscription.id,
     memberId: res.member?.memberId || null,
     unit: res.member?.unit || res.subscription.unit,
-    windowMode: mode || res.member?.windowMode || res.subscription.routeMode,
+    windowMode: effectiveWindowMode,
     conversationId: convId,
     ...(cleanHost ? { host: cleanHost } : {}),
     ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
@@ -640,6 +598,9 @@ export async function opIdentifyWindow(
     workspacePath = '',
     hostPaths = [],
     host = '',
+    nodeId = '',
+    hostId = '',
+    skipFsProbe = false,
     hostAdapter = null,
     env = process.env,
     configPath = '',
@@ -653,13 +614,15 @@ export async function opIdentifyWindow(
     );
   }
   const now = Date.now();
-  const candidatePaths = Array.from(
-    new Set(
-      [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
-        .map((p) => String(p || '').trim())
-        .filter(Boolean)
-    )
-  );
+  const candidatePaths = skipFsProbe
+    ? []
+    : Array.from(
+        new Set(
+          [workspacePath, ...(Array.isArray(hostPaths) ? hostPaths : [])]
+            .map((p) => String(p || '').trim())
+            .filter(Boolean)
+        )
+      );
   let info = null;
   for (const p of candidatePaths) {
     const detected = await detectWorkspaceRepo(p);
@@ -684,36 +647,49 @@ export async function opIdentifyWindow(
     );
   }
   const cleanNonce = normalizeIdentifyNonce(nonce);
-  db.setKv(
-    'identified_window',
-    {
-      conversationId: convId,
-      identifiedAt: now,
-      ...(cleanNonce ? { nonce: cleanNonce } : {}),
-      ...(cleanHost ? { host: cleanHost } : {}),
-    },
-    now
-  );
-  const effectiveWs = info || getConversationWorkspace(db, convId);
+  if (!skipFsProbe) {
+    db.setKv(
+      'identified_window',
+      {
+        conversationId: convId,
+        identifiedAt: now,
+        ...(cleanNonce ? { nonce: cleanNonce } : {}),
+        ...(cleanHost ? { host: cleanHost } : {}),
+      },
+      now
+    );
+  }
+  const effectiveWs = skipFsProbe ? null : info || getConversationWorkspace(db, convId);
   if (cleanNonce) {
     recordIdentifyNonce(
       db,
       cleanNonce,
       {
         conversationId: convId,
-        repo: effectiveWs?.repo || '',
-        localPath: effectiveWs?.localPath || candidatePaths[0] || '',
-        hasFactoryConfig: Boolean(effectiveWs?.hasFactoryConfig),
-        factoryConfigPath: effectiveWs?.factoryConfigPath || '',
+        ...(skipFsProbe
+          ? {
+              ...(hostId ? { hostId: String(hostId).trim() } : {}),
+              ...(nodeId ? { nodeId: String(nodeId).trim() } : {}),
+            }
+          : {
+              repo: effectiveWs?.repo || '',
+              localPath: effectiveWs?.localPath || candidatePaths[0] || '',
+              hasFactoryConfig: Boolean(effectiveWs?.hasFactoryConfig),
+              factoryConfigPath: effectiveWs?.factoryConfigPath || '',
+            }),
         ...(cleanHost ? { host: cleanHost } : {}),
       },
-      { nowMs: now }
+      {
+        nowMs: now,
+        ...(nodeId ? { ownerNodeId: String(nodeId).trim() } : {}),
+        omitWorkspaceFields: skipFsProbe,
+      }
     );
   }
   const explicitProjectId = String(projectId || '').trim();
   const targetConfigPath = configPath || getConfigPath();
   let detectedProjectId = '';
-  if (fs.existsSync(targetConfigPath)) {
+  if (!skipFsProbe && fs.existsSync(targetConfigPath)) {
     const currentCfg = loadConfig(targetConfigPath);
     const targetScopeKey = resolveConversationScopeKey(db, currentCfg, convId, {
       workspaceContext: effectiveWs,
@@ -750,7 +726,7 @@ export async function opIdentifyWindow(
     conversationId: convId,
     ...(cleanNonce ? { nonce: cleanNonce } : {}),
     ...(cleanHost ? { host: cleanHost } : {}),
-    ...(effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
+    ...(!skipFsProbe && effectiveWs?.repo ? { repo: effectiveWs.repo, localPath: effectiveWs.localPath } : {}),
     ...(detectedProjectId ? { hostProjectId: detectedProjectId } : {}),
   };
 }

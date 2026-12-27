@@ -23,6 +23,7 @@ import {
 } from '../../shared/operations.mjs';
 import { resolveConfiguredRepoScope } from '../../shared/operations/repos.mjs';
 import { resolveSubscriptionScopeKey } from '../../shared/scope-key.mjs';
+import { recordBindEvent } from '../../shared/operations/handshake-store.mjs';
 import { resolveHostProjectId } from '../../shared/operations/session.mjs';
 import { APP_ONLY_META, jsonToolResponse, resolveAuthLogin } from '../mcp-utils.mjs';
 import { createHandshakeWaitCoordinator } from './handshake-wait.mjs';
@@ -282,7 +283,7 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         subscriptionId: z.string(),
         memberId: z.string().optional(),
         conversationId: z.string().optional(),
-        windowMode: z.enum(['bound', 'ephemeral']).optional(),
+        windowMode: z.enum(['bound', 'ephemeral', 'unbind']).optional(),
         model: z.string().optional(),
         fallbackModels: z.array(z.string()).optional(),
         nodeId: z.string().optional(),
@@ -299,16 +300,16 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         allowGlobalFallback: false,
       });
       const windowMode = args?.windowMode || '';
-      const convId =
-        windowMode === 'ephemeral'
-          ? ''
-          : stateRuntime.extractCallConversationId(extra, args.conversationId) ||
-            (!args?.conversationId ? callerConvId : '');
-      if (windowMode !== 'ephemeral' && !convId) {
+      const isClearingMode = windowMode === 'ephemeral' || windowMode === 'unbind';
+      const convId = isClearingMode
+        ? ''
+        : stateRuntime.extractCallConversationId(extra, args.conversationId) ||
+          (!args?.conversationId ? callerConvId : '');
+      if (!isClearingMode && !convId) {
         throw new Error('No conversationId available to bind');
       }
       const detectedProjectId =
-        windowMode !== 'ephemeral' && convId
+        !isClearingMode && convId
           ? await resolveHostProjectId({ hostAdapter, conversationId: convId, env: process.env })
           : '';
       const { saved, res } = await withConfigLock(async () => {
@@ -327,18 +328,21 @@ export function registerRoleActions(registerUiAction, { hostAdapter, stateRuntim
         return { saved: saveConfig(bound.config), res: bound };
       });
       const boundAt = Date.now();
-      db.setKv(
-        'last_bind_event',
+      const effectiveWindowMode = windowMode || res.member?.windowMode || res.subscription.routeMode;
+      const centerNodeId = String(db?.getClusterState?.()?.centerNodeId || '').trim();
+      recordBindEvent(
+        db,
         {
           subscriptionId: res.subscription.id,
           memberId: res.member?.memberId || '',
           conversationId: convId,
-          windowMode: windowMode || res.member?.windowMode || res.subscription.routeMode,
-          boundAt,
+          windowMode: effectiveWindowMode,
+          hostId: res.member?.hostId || res.subscription.hostId || '',
+          nodeId: res.member?.nodeId || res.subscription.nodeId || centerNodeId,
         },
-        boundAt
+        { nowMs: boundAt }
       );
-      if (windowMode !== 'ephemeral' && convId) {
+      if (!isClearingMode && convId) {
         setConversationRepoBinding(db, convId, res.subscription, { nowMs: boundAt });
         if (!args?.conversationId) {
           db.setKv('identified_window', { conversationId: convId, identifiedAt: boundAt }, boundAt);
