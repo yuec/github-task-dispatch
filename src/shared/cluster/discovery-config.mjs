@@ -13,6 +13,7 @@ export function createDefaultControlClientConfig() {
     manualUrl: '',
     expectedPubKeyFp: '',
     registryUrl: '',
+    remoteDispatchEnabled: true,
   };
 }
 
@@ -101,6 +102,8 @@ export function normalizeControlClientConfig(raw, fallback = createDefaultContro
     typeof baseObj.discoveryMode === 'string' && DISCOVERY_MODES.includes(baseObj.discoveryMode)
       ? baseObj.discoveryMode
       : 'lan';
+  const baseRemoteDispatchEnabled =
+    typeof baseObj.remoteDispatchEnabled === 'boolean' ? baseObj.remoteDispatchEnabled : true;
 
   if (raw === undefined || raw === null) {
     return {
@@ -108,6 +111,7 @@ export function normalizeControlClientConfig(raw, fallback = createDefaultContro
       manualUrl: normalizeHttpsEndpointUrl(baseObj.manualUrl, 'manualUrl'),
       expectedPubKeyFp: normalizeExpectedPubKeyFp(baseObj.expectedPubKeyFp, 'expectedPubKeyFp'),
       registryUrl: normalizeHttpsEndpointUrl(baseObj.registryUrl, 'registryUrl'),
+      remoteDispatchEnabled: baseRemoteDispatchEnabled,
     };
   }
   if (typeof raw !== 'object' || Array.isArray(raw)) {
@@ -128,6 +132,14 @@ export function normalizeControlClientConfig(raw, fallback = createDefaultContro
     discoveryMode = trimmedMode;
   }
 
+  let remoteDispatchEnabled = baseRemoteDispatchEnabled;
+  if (raw.remoteDispatchEnabled !== undefined) {
+    if (typeof raw.remoteDispatchEnabled !== 'boolean') {
+      throw new Error('Invalid controlClient.remoteDispatchEnabled: expected boolean');
+    }
+    remoteDispatchEnabled = raw.remoteDispatchEnabled;
+  }
+
   const manualUrl =
     raw.manualUrl !== undefined
       ? normalizeHttpsEndpointUrl(raw.manualUrl, 'controlClient.manualUrl')
@@ -146,5 +158,6 @@ export function normalizeControlClientConfig(raw, fallback = createDefaultContro
     manualUrl,
     expectedPubKeyFp,
     registryUrl,
+    remoteDispatchEnabled,
   };
 }

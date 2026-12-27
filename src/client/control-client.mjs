@@ -489,11 +489,12 @@ export function createControlClient({
       conversationId, ...(paneId ? { paneId } : {}), ...(Array.isArray(routeModes) ? { routeModes } : {}),
     }, 'CLAIM_FAILED');
   }
-  async function ackPendingDispatch({ eventKey, deliveryId, conversationId, hostId: reqHostId, status, success, detail } = {}) {
+  async function ackPendingDispatch({ eventKey, deliveryId, conversationId, sessionId, hostId: reqHostId, status, success, detail } = {}) {
     const adapter = resolveAdapter({ hostRegistry, hostAdapter, hostId: reqHostId || hostId });
     return await postControlAction('/v1/dispatches/ack', {
-      nodeId: identity?.nodeId || '', eventKey, deliveryId, conversationId, hostId: String(reqHostId || adapter?.id || '').trim(),
-      ...(status !== undefined ? { status } : {}), success: Boolean(success), ...(detail !== undefined ? { detail } : {}),
+      nodeId: identity?.nodeId || '', eventKey, deliveryId, conversationId, ...(sessionId ? { sessionId } : {}),
+      hostId: String(reqHostId || adapter?.id || '').trim(), ...(status !== undefined ? { status } : {}),
+      success: Boolean(success), ...(detail !== undefined ? { detail } : {}),
     }, 'ACK_FAILED');
   }
   const runCliDispatchOnce = ({ scopeKey: reqScopeKey, conversationId, paneId, env = process.env, execFn = null } = {}) =>
@@ -689,13 +690,11 @@ export function createControlClient({
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       state.hostRuntimes = mergeHostRuntimeEntry(state.hostRuntimes, runtime);
       state.lastSyncedAt = Date.now();
-      state.connectionState = 'online';
-      state.readonlySnapshot = false;
-      state.offlineReason = '';
-      connecting = false;
-      reconnectAttempt = 0;
+      state.connectionState = 'online'; state.readonlySnapshot = false; state.offlineReason = '';
+      connecting = false; reconnectAttempt = 0;
       startHeartbeatLoop(target.url, myEpoch, myConnEpoch);
       void runEventLoop(target.url, myEpoch, myConnEpoch);
+      notifyEventListeners({ type: 'control_online', data: { centerNodeId: cleanCenterNodeId, controlEpoch: state.controlEpoch }, seq: lastSeq });
     } catch (err) {
       if (!isConnAlive(myEpoch, myConnEpoch)) return;
       enterOffline(err?.code || err?.message || 'CONTROL_UNREACHABLE', myEpoch, myConnEpoch);
