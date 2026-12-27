@@ -11,6 +11,7 @@ import {
   parseExplicitControlPort,
 } from '../sidecar/control-host.mjs';
 import { createSidecarRunner } from '../sidecar/daemon.mjs';
+import { publishDispatchQueued } from './events.mjs';
 
 const STANDALONE_MODE = 'standalone-control';
 
@@ -150,6 +151,12 @@ export async function startControlDaemon({
     });
 
     const bootDb = effectiveGetDbFn();
+    if (typeof bootDb?.setDispatchQueuedListener === 'function') {
+      bootDb.setDispatchQueuedListener((evt) => {
+        const centerNodeId = bootDb.getClusterState?.()?.centerNodeId || '';
+        publishDispatchQueued({ publish: (e) => controlHost.publishEvent?.(e) }, evt, centerNodeId);
+      });
+    }
     if (typeof bootDb?.setKv === 'function') {
       bootDb.setKv(
         'sidecar_heartbeat',
@@ -197,6 +204,11 @@ export async function startControlDaemon({
               stoppedReason: signal,
             });
           } finally {
+            try {
+              effectiveGetDbFn()?.setDispatchQueuedListener?.(null);
+            } catch (cleanupErr) {
+              console.error('[control-daemon] failed clearing dispatchQueuedListener on stop:', cleanupErr?.message || cleanupErr);
+            }
             effectiveCloseDbFn();
             releaseLockFn(daemonLock);
           }
@@ -220,6 +232,11 @@ export async function startControlDaemon({
       stop,
     };
   } catch (err) {
+    try {
+      effectiveGetDbFn()?.setDispatchQueuedListener?.(null);
+    } catch (cleanupErr) {
+      console.error('[control-daemon] failed clearing dispatchQueuedListener on error:', cleanupErr?.message || cleanupErr);
+    }
     await controlHost.stop().catch((stopErr) => {
       console.error('[control-daemon] cleanup controlHost failed:', stopErr?.message || stopErr);
     });

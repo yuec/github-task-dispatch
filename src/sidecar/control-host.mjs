@@ -613,6 +613,7 @@ export function createControlHost({
     stop,
     syncWithConfig,
     getStatus: () => (activeRuntime ? { ...activeRuntime } : null),
+    publishEvent: (evt) => activeServer?.events?.publish?.(evt),
   };
 }
 

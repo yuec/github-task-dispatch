@@ -33,6 +33,7 @@ import { closeSharedDb, getSharedDb } from '../shared/db.mjs';
 import { checkFactoryConfigDrift } from '../shared/github-sync.mjs';
 import { runTickOnce } from '../shared/orchestrator.mjs';
 import { getConfigPath, getDataDir } from '../shared/paths.mjs';
+import { publishDispatchQueued } from '../control/events.mjs';
 import { createControlHost, updatePollingRuntimeStatus } from './control-host.mjs';
 
 export function getSidecarLockPath(dataDirOverride = '') {
@@ -775,6 +776,12 @@ export function createSidecarRunner({
     if (running) return;
     stopping = false;
     running = true;
+    if (controlHost) {
+      getDbFn()?.setDispatchQueuedListener?.((evt) => {
+        const centerNodeId = getDbFn()?.getClusterState?.()?.centerNodeId || '';
+        publishDispatchQueued({ publish: (e) => controlHost.publishEvent?.(e) }, evt, centerNodeId);
+      });
+    }
     lastConfigMtimeMs = readMtimeMs(effectiveConfigPath);
     lastSleepWatchAt = nowFn();
     ensureSocketManager();
@@ -884,6 +891,11 @@ export function createSidecarRunner({
       }
     }
 
+    try {
+      getDbFn()?.setDispatchQueuedListener?.(null);
+    } catch (err) {
+      console.error('[sidecar] failed clearing dispatchQueuedListener on stop:', err?.message || err);
+    }
     if (closeDb) {
       try {
         closeDbFn?.();
@@ -992,6 +1004,11 @@ export function startDaemonProcess({
     });
     return { started: true, runner, daemonLock, controlHost };
   } catch (err) {
+    try {
+      getDbFn()?.setDispatchQueuedListener?.(null);
+    } catch (cleanupErr) {
+      console.error('[sidecar] failed clearing dispatchQueuedListener on error:', cleanupErr?.message || cleanupErr);
+    }
     releaseLockFn(daemonLock);
     throw err;
   }

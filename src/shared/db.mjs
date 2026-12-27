@@ -69,6 +69,7 @@ import {
   claimPendingPaneDispatch,
   listPendingPaneDispatches,
   reclaimStalePaneDispatchClaims,
+  reclaimStalePaneDispatchClaimsWithRows,
   settlePendingPaneDispatch,
 } from './db/pane-dispatch.mjs';
 import {
@@ -156,6 +157,8 @@ export {
 };
 
 export class DispatchDb {
+  #dispatchQueuedListener = null;
+
   constructor(dbPath = getDbPath(), options = {}) {
     this.dbPath = dbPath;
     this.conn = new DatabaseSync(dbPath);
@@ -226,8 +229,37 @@ export class DispatchDb {
   }
 
   // ---------- Pull-only Pane Dispatch ----------
+  setDispatchQueuedListener(fn) {
+    this.#dispatchQueuedListener = typeof fn === 'function' ? fn : null;
+  }
+
+  notifyDispatchQueued(evt) {
+    if (typeof this.#dispatchQueuedListener !== 'function') return;
+    try {
+      this.#dispatchQueuedListener(evt);
+    } catch (err) {
+      console.error('[db] dispatchQueuedListener failed:', err?.message || err);
+    }
+  }
+
   reclaimStalePaneDispatchClaims(nowMs = Date.now(), opts = {}) {
-    return reclaimStalePaneDispatchClaims(this.conn, nowMs, opts);
+    const res = reclaimStalePaneDispatchClaimsWithRows(this.conn, nowMs, opts);
+    for (const row of res.rows) {
+      if (row.status === 'pending_pane' && ['pool', 'per-role', 'ephemeral'].includes(row.route_mode)) {
+        this.notifyDispatchQueued({
+          scopeKey: row.scope_key,
+          targetNodeId: row.target_node_id || '',
+          targetHostId: row.target_host_id || '',
+          routeMode: row.route_mode,
+          eventKey: row.event_key,
+        });
+      }
+    }
+    return res.reclaimed;
+  }
+
+  reclaimStalePaneDispatchClaimsWithRows(nowMs = Date.now(), opts = {}) {
+    return reclaimStalePaneDispatchClaimsWithRows(this.conn, nowMs, opts);
   }
 
   listPendingPaneDispatches(opts = {}) {

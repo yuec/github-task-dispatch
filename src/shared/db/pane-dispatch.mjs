@@ -120,17 +120,20 @@ function reclaimStalePaneDispatchClaimsInTx(
 
   const staleRows = conn
     .prepare(
-      `SELECT id, event_key, delivery_id, subscription_id, scope_key, number, slot, retry_count, created_at
+      `SELECT id, event_key, delivery_id, subscription_id, scope_key, number, slot,
+              route_mode, target_node_id, target_host_id, target_conversation_id,
+              retry_count, created_at
        FROM dispatch_log
        WHERE ${where.join(' AND ')}`
     )
     .all(...params);
 
   let reclaimed = 0;
+  const reclaimedRows = [];
   const updStmt = conn.prepare(
     `UPDATE dispatch_log
      SET status = ?,
-         target_conversation_id = '',
+         target_conversation_id = ?,
          delivery_id = '',
          claimed_node_id = '',
          claimed_host_id = '',
@@ -148,31 +151,57 @@ function reclaimStalePaneDispatchClaimsInTx(
     const nextDetail = exceeded
       ? `pane_claim_max_retries_exceeded:${nextRetry}`
       : 'pane_claim_expired';
-    const res = updStmt.run(nextStatus, nextRetry, nextDetail, ts, Number(row.id));
+    const preserveConv =
+      !exceeded && (row.route_mode === 'per-role' || row.route_mode === 'pool');
+    const nextTargetConvId = preserveConv ? String(row.target_conversation_id || '') : '';
+    const res = updStmt.run(
+      nextStatus,
+      nextTargetConvId,
+      nextRetry,
+      nextDetail,
+      ts,
+      Number(row.id)
+    );
     if (Number(res?.changes || 0) > 0) {
       reclaimed += 1;
+      reclaimedRows.push({
+        ...row,
+        status: nextStatus,
+        target_conversation_id: nextTargetConvId,
+        delivery_id: '',
+        claimed_node_id: '',
+        claimed_host_id: '',
+        retry_count: nextRetry,
+        next_retry_at: 0,
+        detail: nextDetail,
+        updated_at: ts,
+      });
       if (exceeded) {
         releaseMatchingOccupancy(conn, row);
       }
     }
   }
-  return reclaimed;
+  return { reclaimed, rows: reclaimedRows };
 }
 
 // ---------- Pull-only Pane Dispatch ----------
-export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), opts = {}) {
+export function reclaimStalePaneDispatchClaimsWithRows(conn, nowMs = Date.now(), opts = {}) {
   const scopeKey = optionalScopeKey(opts, 'reclaimStalePaneDispatchClaims');
   const maxRetries = Math.max(1, Number(opts?.maxRetries) || 3);
   const manageTx = !conn.isTransaction;
   if (manageTx) conn.exec('BEGIN IMMEDIATE');
   try {
-    const reclaimed = reclaimStalePaneDispatchClaimsInTx(conn, nowMs, { scopeKey, maxRetries });
+    const result = reclaimStalePaneDispatchClaimsInTx(conn, nowMs, { scopeKey, maxRetries });
     if (manageTx) conn.exec('COMMIT');
-    return reclaimed;
+    return result;
   } catch (err) {
     if (manageTx) rollbackQuietly(conn, err);
     throw err;
   }
+}
+
+export function reclaimStalePaneDispatchClaims(conn, nowMs = Date.now(), opts = {}) {
+  return reclaimStalePaneDispatchClaimsWithRows(conn, nowMs, opts).reclaimed;
 }
 
 export function listPendingPaneDispatches(conn, opts = {}) {
@@ -210,17 +239,29 @@ export function claimPendingPaneDispatch(conn, opts = {}) {
     targetHostId = '',
     maxRetries = 3,
     nowMs = Date.now(),
+    allowEmptyConversationId = false,
   } = opts || {};
   const cleanConversationId = String(conversationId || '').trim();
-  const cleanPaneId = String(paneId || '').trim() || `conversation:${cleanConversationId}`;
+  const cleanPaneId =
+    String(paneId || '').trim() || (cleanConversationId ? `conversation:${cleanConversationId}` : 'worker');
   const cleanNodeId = String(targetNodeId || '').trim();
   const cleanHostId = String(targetHostId || '').trim();
   if (!(opts?.scopeKey ?? opts?.scope_key) && !opts?.repo) return null;
   const scope = requireScopeParts(opts, 'claimPendingPaneDispatch');
-  if (!cleanConversationId) return null;
+  if (!cleanConversationId && !allowEmptyConversationId) return null;
+
+  const effectiveRouteModes =
+    !cleanConversationId && allowEmptyConversationId
+      ? (Array.isArray(opts.routeModes) ? opts.routeModes : []).filter((m) =>
+          ['pool', 'per-role', 'ephemeral'].includes(String(m || '').trim())
+        )
+      : opts.routeModes;
+  if (!cleanConversationId && allowEmptyConversationId && (!Array.isArray(effectiveRouteModes) || effectiveRouteModes.length === 0)) {
+    return null;
+  }
 
   const target = buildPaneDispatchTargetWhere(
-    { ...opts, scopeKey: scope.scopeKey, repo: undefined },
+    { ...opts, routeModes: effectiveRouteModes, scopeKey: scope.scopeKey, repo: undefined },
     { defaultMatchAll: false, label: 'claimPendingPaneDispatch' }
   );
 
@@ -245,6 +286,7 @@ export function claimPendingPaneDispatch(conn, opts = {}) {
     }
 
     const deliveryId = `pane-${row.id}-${Number(nowMs)}`;
+    const nextTargetConvId = cleanConversationId || String(row.target_conversation_id || '');
     conn
       .prepare(
         `UPDATE dispatch_log
@@ -258,7 +300,7 @@ export function claimPendingPaneDispatch(conn, opts = {}) {
          WHERE id = ? AND status = 'pending_pane'`
       )
       .run(
-        cleanConversationId,
+        nextTargetConvId,
         deliveryId,
         cleanNodeId,
         cleanHostId,
@@ -270,7 +312,7 @@ export function claimPendingPaneDispatch(conn, opts = {}) {
     return {
       ...row,
       status: 'pane_claimed',
-      target_conversation_id: cleanConversationId,
+      target_conversation_id: nextTargetConvId,
       delivery_id: deliveryId,
       claimed_node_id: cleanNodeId,
       claimed_host_id: cleanHostId,
@@ -291,6 +333,9 @@ export function settlePendingPaneDispatch(
     deliveryId = '',
     requireDeliveryId = false,
     conversationId = '',
+    sessionId = '',
+    allowEmptyConversationId = false,
+    preserveTargetConversationId = undefined,
     nodeId = '',
     hostId = '',
     status = '',
@@ -302,11 +347,13 @@ export function settlePendingPaneDispatch(
 ) {
   const cleanEventKey = String(eventKey || '').trim();
   const cleanConversationId = String(conversationId || '').trim();
+  const cleanSessionId = String(sessionId || '').trim();
   const cleanDeliveryId = String(deliveryId || '').trim();
   const cleanNodeId = String(nodeId || '').trim();
   const cleanHostId = String(hostId || '').trim();
   const explicitStatus = String(status || '').trim();
-  if (!cleanEventKey || !cleanConversationId) return null;
+  if (!cleanEventKey) return null;
+  if (!cleanConversationId && !requireDeliveryId && !allowEmptyConversationId) return null;
   if (explicitStatus && !Object.hasOwn(SETTLE_DEFAULT_DETAIL, explicitStatus)) return null;
 
   conn.exec('BEGIN IMMEDIATE');
@@ -322,7 +369,20 @@ export function settlePendingPaneDispatch(
       conn.exec('COMMIT');
       return null;
     }
-    if (String(row.target_conversation_id || '').trim() !== cleanConversationId) {
+
+    const rowTargetConv = String(row.target_conversation_id || '').trim();
+    const rowRouteMode = String(row.route_mode || '').trim();
+    const canAcceptEmptyConvId =
+      (requireDeliveryId === true || allowEmptyConversationId === true) &&
+      !cleanConversationId &&
+      !rowTargetConv &&
+      (rowRouteMode === 'ephemeral' || explicitStatus === 'failed');
+    if (cleanConversationId) {
+      if (rowTargetConv !== cleanConversationId) {
+        conn.exec('COMMIT');
+        return null;
+      }
+    } else if (!canAcceptEmptyConvId) {
       conn.exec('COMMIT');
       return null;
     }
@@ -348,40 +408,63 @@ export function settlePendingPaneDispatch(
       return null;
     }
 
+    const shouldPreserveConv =
+      preserveTargetConversationId !== undefined
+        ? Boolean(preserveTargetConversationId)
+        : rowRouteMode === 'per-role' || rowRouteMode === 'pool';
+
     let nextStatus;
     let nextRetry = Number(row.retry_count || 0);
-    let nextConvId = String(row.target_conversation_id || '');
+    let nextConvId =
+      rowRouteMode === 'ephemeral' && cleanSessionId
+        ? cleanSessionId
+        : String(row.target_conversation_id || '');
     let nextDeliveryId = rowDeliveryId;
     let nextClaimedNode = rowClaimedNode;
     let nextClaimedHost = rowClaimedHost;
     let nextDetail;
     let shouldReleaseOccupancy = false;
+    const rawDetail = String(detail || '').trim();
 
     if (explicitStatus) {
       nextStatus = explicitStatus;
-      nextDetail = String(detail || '').trim() || SETTLE_DEFAULT_DETAIL[explicitStatus];
+      nextDetail = rawDetail || SETTLE_DEFAULT_DETAIL[explicitStatus];
       if (explicitStatus === 'failed') {
         nextConvId = '';
         nextDeliveryId = '';
         nextClaimedNode = '';
         nextClaimedHost = '';
         shouldReleaseOccupancy = true;
+        if (rowRouteMode === 'ephemeral' && cleanSessionId) {
+          nextDetail = !rawDetail
+            ? 'ephemeral_failed_after_session_created'
+            : rawDetail.includes(cleanSessionId)
+              ? rawDetail.split(cleanSessionId).join('[REDACTED_SESSION]')
+              : rawDetail;
+        }
       }
     } else if (success) {
       nextStatus = 'sent';
-      nextDetail = String(detail || '').trim() || SETTLE_DEFAULT_DETAIL.sent;
+      nextDetail = rawDetail || SETTLE_DEFAULT_DETAIL.sent;
     } else {
       nextRetry += 1;
       const limitRetries = Math.max(1, Number(maxRetries) || 3);
       const exceeded = nextRetry >= limitRetries;
       nextStatus = exceeded ? 'failed' : 'pending_pane';
-      nextConvId = '';
+      nextConvId = !exceeded && shouldPreserveConv ? String(row.target_conversation_id || '') : '';
       nextDeliveryId = '';
       nextClaimedNode = '';
       nextClaimedHost = '';
       nextDetail = exceeded
-        ? String(detail || '').trim() || `pane_claim_max_retries_exceeded:${nextRetry}`
-        : String(detail || '').trim() || 'Pane injection failed';
+        ? rawDetail || `pane_claim_max_retries_exceeded:${nextRetry}`
+        : rawDetail || 'Pane injection failed';
+      if (exceeded && rowRouteMode === 'ephemeral' && cleanSessionId) {
+        nextDetail = !rawDetail
+          ? 'ephemeral_failed_after_session_created'
+          : rawDetail.includes(cleanSessionId)
+            ? rawDetail.split(cleanSessionId).join('[REDACTED_SESSION]')
+            : rawDetail;
+      }
       shouldReleaseOccupancy = exceeded;
     }
 

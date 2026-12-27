@@ -550,10 +550,12 @@ export async function executeDispatchTarget(
     const pendingDetail = isActivePane
       ? hasOwner ? 'Waiting for live active pane' : 'Waiting for active pane (none online)'
       : routeDecision.degradedReason || 'Queued for pane pull';
+    const pendingTargetConvId =
+      routeMode === 'per-role' || routeMode === 'pool' ? target.conversationId || '' : '';
     db.updateDispatchStatus(
       effectiveEventKey,
       'pending_pane',
-      { detail: pendingDetail, promptPreview: prompt },
+      { detail: pendingDetail, promptPreview: prompt, targetConversationId: pendingTargetConvId },
       nowMs
     );
     db.upsertSubscriptionItem(
@@ -563,6 +565,15 @@ export async function executeDispatchTarget(
       { pending_dispatch: 1, last_dispatch_action: triggerReason, increment_unread: 1 },
       nowMs
     );
+    if (['pool', 'per-role', 'ephemeral'].includes(routeMode)) {
+      db.notifyDispatchQueued?.({
+        scopeKey: dispatchScope.scopeKey,
+        targetNodeId,
+        targetHostId,
+        routeMode,
+        eventKey: effectiveEventKey,
+      });
+    }
     if (!hasOwner && cfg?.notifyDesktop !== false) {
       try {
         await notifyRunner(
