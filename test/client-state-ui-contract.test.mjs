@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import esbuild from 'esbuild';
-import { buildClientUiState } from '../src/server/client-state.mjs';
+import { buildClientUiState, saveThinClientConfigPatch } from '../src/server/client-state.mjs';
 import { registerControlActions } from '../src/server/actions/control.mjs';
 import { createControlServer } from '../src/control/server.mjs';
 import { loadOrCreateNodeIdentity } from '../src/shared/cluster/identity.mjs';
@@ -537,11 +537,13 @@ test('real buildClientUiState output (online, control_offline, and ui_control_pa
   assert.equal(step2.ok, true);
   assert.equal(step2.state.controlMode, 'thin-client');
   assert.equal(step2.state.connectionState, 'online');
+  assert.equal(step2.state.controlOnline, true);
+  assert.deepEqual(step2.state.config.repos, [], 'before pulling Center snapshot, paired Thin Client must not fall back to local cfg.repos');
   assert.equal(step2.state.sidecar.running, true);
   assert.equal('pid' in step2.state.sidecar, false);
   assert.deepEqual(step2.state.auth, { ok: false, login: '', error: '' });
 
-  // Prepare real buildClientUiState outputs for online & control_offline with zero manual sidecar/auth patching
+  // Prepare real buildClientUiState outputs for online & control_offline driven by authoritative Center directory/scope
   const repoCfg = {
     version: 3,
     dispatchEnabled: false,
@@ -572,16 +574,43 @@ test('real buildClientUiState output (online, control_offline, and ui_control_pa
       },
     ],
   };
+  const staleLocalCfg = {
+    version: 3,
+    dispatchEnabled: true,
+    pollIntervalSec: 5,
+    repos: [{ repo: 'stale/local-only', scopeKey: 'github.com|default|stale/local-only', enabled: true }],
+    subscriptions: [{ id: 'sub:stale', repo: 'stale/local-only', unit: 'Stale', role: 'worker', enabled: true }],
+    controlClient: { discoveryMode: 'manual', manualUrl: srv.url, expectedPubKeyFp: centerIdentity.pubKeyFp },
+  };
+  const centerDirectory = {
+    directoryHash: 'hash-codex-1',
+    configuredScopeKeys: ['github.com|default|acme/codex-client'],
+    repos: repoCfg.repos,
+    dispatchEnabled: false,
+    pollIntervalSec: 60,
+    channelPollIntervalSec: 3,
+    githubAccounts: [],
+    channelAccounts: [],
+  };
+  const centerScope = {
+    scopeKey: 'github.com|default|acme/codex-client',
+    subscriptions: repoCfg.subscriptions,
+    tasks: [],
+    occupancies: [],
+  };
 
   const realOnlineState = buildClientUiState({
     clientState: {
       connectionState: 'online',
       readonlySnapshot: false,
+      localNodeId: 'node:codex-local-01',
       centerNodeId: centerIdentity.nodeId,
       controlEpoch: 2,
       lastSyncedAt: Date.now() - 5000,
+      directory: centerDirectory,
+      scope: centerScope,
     },
-    cfg: repoCfg,
+    cfg: staleLocalCfg,
     hostAdapter: codexAdapter,
     currentConversationId: 'conv-codex-online',
     workspaceContext: {
@@ -595,12 +624,15 @@ test('real buildClientUiState output (online, control_offline, and ui_control_pa
     clientState: {
       connectionState: 'control_offline',
       readonlySnapshot: true,
+      localNodeId: 'node:codex-local-01',
       centerNodeId: centerIdentity.nodeId,
       controlEpoch: 2,
       lastSyncedAt: Date.now() - 30_000,
       offlineReason: 'CONTROL_UNREACHABLE',
+      directory: centerDirectory,
+      scope: centerScope,
     },
-    cfg: repoCfg,
+    cfg: staleLocalCfg,
     hostAdapter: codexAdapter,
     currentConversationId: 'conv-codex-online',
     workspaceContext: {
@@ -609,6 +641,11 @@ test('real buildClientUiState output (online, control_offline, and ui_control_pa
       localPath: '/tmp/codex-client',
     },
   });
+  assert.equal(realOnlineState.config.repos.some((r) => r.repo === 'stale/local-only'), false);
+  assert.equal(realOfflineState.config.repos.some((r) => r.repo === 'stale/local-only'), false);
+  assert.equal(realOnlineState.localNodeId, 'node:codex-local-01');
+  assert.equal(realOnlineState.controlOnline, true);
+  assert.equal(realOfflineState.controlOnline, false);
 
   // 1. Mount <App /> wrapped in <AppErrorBoundary> receiving REAL step2.state from ui_control_pair_accept
   const boundaryErrors = [];
@@ -835,4 +872,149 @@ test('AppErrorBoundary catches render errors, redacts secrets/stacks, and recove
   assert.match(m.textOf(), /Recovered Workspace Ready/);
   assert.equal(/界面渲染异常/.test(m.textOf()), false);
   m.unmount();
+});
+
+test('buildClientUiState ignores stale local config.json in online & offline states, preserves full Wave 1 Center projection, and saveThinClientConfigPatch blocks non-cluster keys', async (t) => {
+  const staleCfg = {
+    version: 3,
+    dispatchEnabled: true,
+    pollIntervalSec: 5,
+    channelPollIntervalSec: 99,
+    repos: [{ scopeKey: 'github.com|default|stale/repo', repo: 'stale/repo', enabled: true }],
+    subscriptions: [{ id: 'sub:stale', repo: 'stale/repo', unit: 'Stale', role: 'worker', enabled: true }],
+    githubAccounts: [{ id: 'gh-stale', label: 'StaleGH', login: 'stale-user', host: 'github.com', source: 'gh' }],
+    channelAccounts: [{ id: 'ch-stale', provider: 'slack', label: 'StaleSlack' }],
+    controlClient: {
+      discoveryMode: 'manual',
+      manualUrl: 'https://127.0.0.1:49443',
+      expectedPubKeyFp: 'a'.repeat(64),
+      registryUrl: '',
+    },
+    controlServer: { enabled: false, host: '127.0.0.1', port: 0, displayName: '' },
+  };
+
+  // 1. Cold offline with stale local cfg -> empty config shell, zero stale repos/subs/accounts, controlClient/controlServer preserved.
+  const coldOffline = buildClientUiState({ cfg: staleCfg, hostAdapter: getHostAdapter('codex') });
+  assert.equal(coldOffline.connectionState, 'control_offline');
+  assert.equal(coldOffline.controlOnline, false);
+  assert.equal(coldOffline.readonlySnapshot, true);
+  assert.deepEqual(coldOffline.config.repos, []);
+  assert.deepEqual(coldOffline.config.subscriptions, []);
+  assert.equal(coldOffline.config.dispatchEnabled, false);
+  assert.equal(coldOffline.config.pollIntervalSec, 60);
+  assert.deepEqual(coldOffline.config.githubAccounts, []);
+  assert.deepEqual(coldOffline.config.channelAccounts, []);
+  assert.equal(coldOffline.config.controlClient.manualUrl, 'https://127.0.0.1:49443');
+  assert.equal(coldOffline.config.controlServer.enabled, false);
+  assert.deepEqual(coldOffline.configuredScopeKeys, []);
+  // Wave 1 non-projected fields keep safe empty defaults.
+  assert.deepEqual(coldOffline.channelAppFactory, {});
+  assert.deepEqual(coldOffline.channelUserAuth, { slack: {} });
+  assert.equal(coldOffline.channelOAuthStatus, null);
+  assert.deepEqual(coldOffline.localConversations, []);
+
+  // 2. Online with Center directory + scope -> Center authoritative projection wins over staleCfg and blind snapshot keys cannot override normalized fields.
+  const centerScopeKey = 'github.com|default|acme/center';
+  const centerProjection = {
+    connectionState: 'online',
+    readonlySnapshot: false,
+    localNodeId: 'node:thin-001',
+    centerNodeId: 'node:center-001',
+    controlEpoch: 4,
+    lastSyncedAt: 1798270000000,
+    directory: {
+      directoryHash: 'dirhash-123',
+      configuredScopeKeys: [centerScopeKey],
+      repos: [{ id: 'r1', scopeKey: centerScopeKey, repo: 'acme/center', enabled: true }],
+      dispatchEnabled: false,
+      pollIntervalSec: 45,
+      channelPollIntervalSec: 8,
+      githubAccounts: [{ id: 'gh-center', label: 'CenterGH', login: 'center-bot', host: 'github.com', source: 'gh' }],
+      channelAccounts: [{ id: 'ch-center', provider: 'slack', label: 'CenterSlack' }],
+      channelProviders: ['slack'],
+      channelAccountAvatars: { 'ch-center': 'data:image/png;base64,AAA' },
+      channelScopeGaps: { 'ch-center': { missing: ['reactions:read'] } },
+      sidecar: { running: true, status: 'ok', lastTickAt: 1798269999000, lastError: '', updatedAt: 1798269999000, stale: false },
+      auth: { ok: true, login: 'center-bot', error: '' },
+      githubAccountsAuth: { 'gh-center': { ok: true, login: 'center-bot', error: '' } },
+    },
+    scope: {
+      scopeKey: centerScopeKey,
+      subscriptions: [{ id: 'sub:center:ctrl', repo: 'acme/center', scopeKey: centerScopeKey, unit: 'Control', role: 'control', enabled: true, windowBound: true, boundNodeId: 'node:center-001', boundHostId: 'antigravity' }],
+      syncStates: { [centerScopeKey]: { scope_key: centerScopeKey, last_poll_at: 1798269998000, last_error: '' } },
+      agentStates: { [centerScopeKey]: [{ subscriptionId: 'sub:center:ctrl', unit: 'Control', windowBound: true }] },
+      syncSummary: { [centerScopeKey]: { lastPollAt: 1798269998000 } },
+      dependencySummary: { readyCount: 2, blockedCount: 1, cycleCount: 0, cycles: [], blockedTasks: [], cycleTasks: [] },
+      identityMismatches: { [centerScopeKey]: { k1: { accountId: 'gh-center', expectedLogin: 'center-bot', actualLogin: 'other' } } },
+      tasks: [{ scope_key: centerScopeKey, number: 12, title: 'Center task' }],
+      occupancies: [{ scope_key: centerScopeKey, number: 12, unit: 'Worker-A', status: 'busy' }],
+      dispatchLogs: [{ id: 1, scope_key: centerScopeKey, number: 12, status: 'sent' }],
+      channelCursors: [{ subscription_id: 'sub:center:ctrl', channel_id: 'C123', last_poll_at: 1798269997000 }],
+      channelRuntimeStatus: { 'ch-center': { accountId: 'ch-center', status: 'connected' } },
+      channelPreview: { scopeKey: centerScopeKey, text: 'hello' },
+      taskChannelThreads: [{ scope_key: centerScopeKey, number: 12, thread_id: '17000.1' }],
+      pendingQuickReplyThreads: [{ threadId: '17000.2', options: ['Yes', 'No'] }],
+      channelInboxItems: [{ id: 9, status: 'pending' }],
+      channelInboxSummary: { pendingCount: 1, waitingTargetCount: 0, failedCount: 0, blockedHopCount: 0, items: [{ id: 9, status: 'pending' }] },
+      factoryConfigDrift: { [centerScopeKey]: { hasUpdate: true, latestHash: 'abc' } },
+    },
+    snapshot: {
+      controlMode: 'standalone',
+      channelAppFactory: { slack: { leaked: true } },
+      localConversations: [{ id: 'leaked-conv' }],
+    },
+  };
+  const onlineProjected = buildClientUiState({ clientState: centerProjection, cfg: staleCfg, hostAdapter: getHostAdapter('codex') });
+  assert.equal(onlineProjected.controlMode, 'thin-client');
+  assert.equal(onlineProjected.controlOnline, true);
+  assert.equal(onlineProjected.localNodeId, 'node:thin-001');
+  assert.deepEqual(onlineProjected.configuredScopeKeys, [centerScopeKey]);
+  assert.equal(onlineProjected.config.repos[0]?.repo, 'acme/center');
+  assert.equal(onlineProjected.config.dispatchEnabled, false);
+  assert.equal(onlineProjected.config.pollIntervalSec, 45);
+  assert.equal(onlineProjected.config.channelPollIntervalSec, 8);
+  assert.equal(onlineProjected.config.subscriptions[0]?.windowBound, true);
+  assert.equal(onlineProjected.tasks[0]?.number, 12);
+  assert.equal(onlineProjected.occupancies[0]?.unit, 'Worker-A');
+  assert.equal(onlineProjected.dispatchLogs[0]?.id, 1);
+  assert.equal(onlineProjected.syncStates[centerScopeKey]?.last_poll_at, 1798269998000);
+  assert.equal(onlineProjected.agentStates[centerScopeKey]?.[0]?.windowBound, true);
+  assert.equal(onlineProjected.dependencySummary.readyCount, 2);
+  assert.equal(onlineProjected.identityMismatches[centerScopeKey]?.k1?.expectedLogin, 'center-bot');
+  assert.equal(onlineProjected.channelPreview?.text, 'hello');
+  assert.equal(onlineProjected.channelInboxSummary.pendingCount, 1);
+  assert.equal(onlineProjected.factoryConfigDrift[centerScopeKey]?.hasUpdate, true);
+  assert.equal(onlineProjected.auth.login, 'center-bot');
+  // Wave 1 non-projected fields must not leak from snapshot or local DB.
+  assert.deepEqual(onlineProjected.channelAppFactory, {});
+  assert.deepEqual(onlineProjected.localConversations, []);
+
+  // 3. saveThinClientConfigPatch strictly rejects non-{controlClient, controlServer} keys with CONTROL_WRITE_PENDING without touching disk.
+  const tmpDir = makeTmpDir(t, 'gtd-thin-patch-');
+  const prevDataDir = process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+  const prevCfgPath = process.env.GITHUB_TASK_DISPATCH_CONFIG;
+  process.env.GITHUB_TASK_DISPATCH_DATA_DIR = tmpDir;
+  process.env.GITHUB_TASK_DISPATCH_CONFIG = path.join(tmpDir, 'config.json');
+  t.after(() => {
+    if (prevDataDir === undefined) delete process.env.GITHUB_TASK_DISPATCH_DATA_DIR;
+    else process.env.GITHUB_TASK_DISPATCH_DATA_DIR = prevDataDir;
+    if (prevCfgPath === undefined) delete process.env.GITHUB_TASK_DISPATCH_CONFIG;
+    else process.env.GITHUB_TASK_DISPATCH_CONFIG = prevCfgPath;
+  });
+  fs.writeFileSync(process.env.GITHUB_TASK_DISPATCH_CONFIG, JSON.stringify(staleCfg, null, 2), 'utf8');
+
+  await assert.rejects(
+    () =>
+      saveThinClientConfigPatch({
+        parsedParams: { dispatchEnabled: false, pollIntervalSec: 10 },
+        hostAdapter: getHostAdapter('codex'),
+        resolveThinClientState: async () => centerProjection,
+        detachActiveThinClient: async () => {},
+      }),
+    (err) => err?.code === 'CONTROL_WRITE_PENDING'
+  );
+  assert.equal(fs.existsSync(path.join(tmpDir, 'dispatch.db')), false);
+  const diskCfg = JSON.parse(fs.readFileSync(process.env.GITHUB_TASK_DISPATCH_CONFIG, 'utf8'));
+  assert.equal(diskCfg.dispatchEnabled, true);
+  assert.equal(diskCfg.pollIntervalSec, 5);
 });

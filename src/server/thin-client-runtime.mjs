@@ -1,0 +1,397 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createControlClient } from '../client/control-client.mjs';
+import {
+  createEmptyChannelInboxSummary,
+  createEmptyDependencySummary,
+} from '../client/control-client-state.mjs';
+import { deriveNodeId, loadOrCreateNodeIdentity } from '../shared/cluster/identity.mjs';
+import { createLanDiscovery } from '../shared/cluster/lan-discovery.mjs';
+import { resolveActiveHostAdapter } from '../shared/hosts/index.mjs';
+import { getDataDir } from '../shared/paths.mjs';
+import { parseScopeKey, resolveScopeComponents } from '../shared/scope-key.mjs';
+import { isThinClientConfig } from './client-state.mjs';
+
+const MAX_CACHED_SCOPES = 32;
+
+let activeThinClient = null;
+let activeThinClientDiscovery = null;
+let activeThinClientConfigKey = '';
+let activeThinClientStartPromise = null;
+let thinClientGeneration = 0;
+
+const scopeSnapshotCache = new Map();
+const scopeRequestSeq = new Map();
+const scopeCompletedSeq = new Map();
+let globalSnapshotInvalidationGen = 0;
+const scopeSnapshotInvalidationGen = new Map();
+
+function captureSnapshotInvalidationToken(scopeKey) {
+  const clean = String(scopeKey || '').trim();
+  return `${globalSnapshotInvalidationGen}:${clean ? scopeSnapshotInvalidationGen.get(clean) || 0 : 0}`;
+}
+
+function setBoundedScopeSnapshot(scopeKey, snapshot, seq) {
+  if (!scopeKey) return;
+  if (scopeSnapshotCache.has(scopeKey)) scopeSnapshotCache.delete(scopeKey);
+  scopeSnapshotCache.set(scopeKey, { snapshot, seq, cachedAt: Date.now() });
+  while (scopeSnapshotCache.size > MAX_CACHED_SCOPES) {
+    const oldestKey = scopeSnapshotCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    scopeSnapshotCache.delete(oldestKey);
+  }
+}
+
+export function invalidateScopeSnapshotCache(scopeKey = '') {
+  const clean = String(scopeKey || '').trim();
+  if (clean) {
+    scopeSnapshotCache.delete(clean);
+    scopeSnapshotInvalidationGen.set(clean, (scopeSnapshotInvalidationGen.get(clean) || 0) + 1);
+  } else {
+    scopeSnapshotCache.clear();
+    globalSnapshotInvalidationGen += 1;
+  }
+}
+
+export function getActiveThinClient() {
+  return activeThinClient;
+}
+
+export function detachActiveThinClient() {
+  thinClientGeneration += 1;
+  const clientToStop = activeThinClient;
+  const discoveryToStop = activeThinClientDiscovery;
+  activeThinClient = null;
+  activeThinClientDiscovery = null;
+  activeThinClientConfigKey = '';
+  activeThinClientStartPromise = null;
+  scopeSnapshotCache.clear();
+  scopeRequestSeq.clear();
+  scopeCompletedSeq.clear();
+  scopeSnapshotInvalidationGen.clear();
+  globalSnapshotInvalidationGen += 1;
+  if (clientToStop) {
+    clientToStop.stop();
+  }
+  if (discoveryToStop) {
+    return discoveryToStop.stop().catch(() => {});
+  }
+  return Promise.resolve();
+}
+
+async function waitForLatestThinClientState() {
+  for (let i = 0; i < 4 && activeThinClientStartPromise; i += 1) {
+    const pending = activeThinClientStartPromise;
+    await pending.catch(() => null);
+    if (pending === activeThinClientStartPromise) break;
+  }
+  return activeThinClient ? activeThinClient.getState() : null;
+}
+
+export function resolveRequestedScopeKey(baseState, { scopeKey = '', repo = '' } = {}) {
+  const rawScope = String(scopeKey || '').trim();
+  if (rawScope) {
+    return parseScopeKey(rawScope)?.scopeKey || rawScope;
+  }
+  const rawRepo = String(repo || '').trim();
+  if (!rawRepo) return '';
+  const repos = Array.isArray(baseState?.directory?.repos)
+    ? baseState.directory.repos
+    : Array.isArray(baseState?.config?.repos)
+      ? baseState.config.repos
+      : [];
+  const lower = rawRepo.toLowerCase();
+  const matched = repos.find(
+    (r) =>
+      String(r?.scopeKey || '').trim() === rawRepo ||
+      String(r?.repo || '').trim().toLowerCase() === lower
+  );
+  if (matched?.scopeKey) return String(matched.scopeKey).trim();
+  const parsedAsScope = parseScopeKey(rawRepo);
+  if (parsedAsScope?.scopeKey) return parsedAsScope.scopeKey;
+  try {
+    const resolved = resolveScopeComponents({ repo: rawRepo });
+    if (resolved?.scopeKey) return resolved.scopeKey;
+  } catch {
+    // Pass unparseable repo strings through so Center fails closed with INVALID_SCOPE_KEY.
+    return rawRepo;
+  }
+  return rawRepo;
+}
+
+function buildEmptyScopedState(baseState, targetScopeKey, { offline = false, offlineReason = '' } = {}) {
+  const cleanBase = baseState && typeof baseState === 'object' ? baseState : {};
+  const existingConfig = cleanBase.config && typeof cleanBase.config === 'object' ? cleanBase.config : {};
+  return {
+    ...cleanBase,
+    ...(offline
+      ? {
+          connectionState: 'control_offline',
+          readonlySnapshot: true,
+          offlineReason: offlineReason || cleanBase.offlineReason || 'CONTROL_UNREACHABLE',
+        }
+      : {}),
+    activeScopeKey: targetScopeKey,
+    scopeKey: targetScopeKey,
+    config: { ...existingConfig, subscriptions: [] },
+    scope: null,
+    tasks: [],
+    tasksTruncated: false,
+    occupancies: [],
+    stageSummary: {},
+    syncStates: {},
+    agentStates: {},
+    syncSummary: {},
+    dependencySummary: createEmptyDependencySummary(),
+    identityMismatches: {},
+    dispatchLogs: [],
+    channelCursors: [],
+    channelRuntimeStatus: {},
+    channelPreview: null,
+    taskChannelThreads: [],
+    pendingQuickReplyThreads: [],
+    channelInboxItems: [],
+    channelInboxSummary: createEmptyChannelInboxSummary(),
+    factoryConfigDrift: {},
+  };
+}
+
+function buildOfflineCachedScopeState(baseState, targetScopeKey, errCode = '') {
+  const cached = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+  const reason = errCode || baseState?.offlineReason || 'CONTROL_UNREACHABLE';
+  if (!cached) {
+    return buildEmptyScopedState(baseState, targetScopeKey, { offline: true, offlineReason: reason });
+  }
+  return {
+    ...cached,
+    connectionState: 'control_offline',
+    readonlySnapshot: true,
+    offlineReason: reason,
+    lastSyncedAt: Math.max(Number(baseState?.lastSyncedAt || 0), Number(cached.lastSyncedAt || 0)),
+    hostRuntimes: Array.isArray(baseState?.hostRuntimes) ? baseState.hostRuntimes : cached.hostRuntimes || [],
+    networkDiagnostics: Array.isArray(baseState?.networkDiagnostics) ? baseState.networkDiagnostics : cached.networkDiagnostics || [],
+    resolvedTarget: baseState?.resolvedTarget || cached.resolvedTarget,
+  };
+}
+
+async function ensureActiveThinClient(cfg, hostAdapter = null) {
+  const cc = cfg.controlClient || {};
+  const nextKey = JSON.stringify(cc);
+  if (activeThinClientConfigKey === nextKey) {
+    if (activeThinClientStartPromise) {
+      await activeThinClientStartPromise;
+    }
+    if (activeThinClientConfigKey !== nextKey) {
+      return await waitForLatestThinClientState();
+    }
+    if (activeThinClient) {
+      return activeThinClient.getState();
+    }
+  }
+
+  const prevStopPromise = detachActiveThinClient();
+  const myGen = ++thinClientGeneration;
+  activeThinClientConfigKey = nextKey;
+
+  const startPromise = (async () => {
+    await prevStopPromise;
+    if (myGen !== thinClientGeneration) return null;
+
+    const dataDir = getDataDir();
+    const keyPath = path.join(dataDir, 'identity', 'node.key');
+    const identity = fs.existsSync(keyPath) ? loadOrCreateNodeIdentity(dataDir) : null;
+    const expectedPubKeyFp = String(cc.expectedPubKeyFp || '').trim().toLowerCase();
+    const centerNodeId = /^[0-9a-f]{64}$/.test(expectedPubKeyFp)
+      ? deriveNodeId(expectedPubKeyFp)
+      : '';
+
+    let client = null;
+    let discovery = null;
+    const discoveryMode = String(cc.discoveryMode || 'lan').trim().toLowerCase();
+    if (discoveryMode === 'lan') {
+      const envLanPort = Number(process.env.GITHUB_TASK_DISPATCH_LAN_PORT || 0);
+      const rawDiscovery = createLanDiscovery({
+        nodeId: identity?.nodeId || '',
+        pubKeyFp: identity?.pubKeyFp || '',
+        centerNodeId,
+        broadcastIntervalMs: 0,
+        ...(Number.isInteger(envLanPort) && envLanPort > 0 && envLanPort <= 65535
+          ? { port: envLanPort }
+          : {}),
+        onBeacon: (peer) => {
+          if (
+            client &&
+            myGen === thinClientGeneration &&
+            peer?.centerNodeId === centerNodeId &&
+            peer?.pubKeyFp === expectedPubKeyFp
+          ) {
+            client.nudgeDiscovery?.();
+          }
+        },
+      });
+      try {
+        await rawDiscovery.start();
+        if (myGen !== thinClientGeneration) {
+          await rawDiscovery.stop().catch(() => {});
+          return null;
+        }
+        discovery = rawDiscovery;
+      } catch (err) {
+        await rawDiscovery.stop().catch(() => {});
+        if (myGen !== thinClientGeneration) return null;
+        const startErrDiag = {
+          code: String(err?.code || 'DISCOVERY_START_FAILED'),
+          iface: 'udp4',
+          family: 'IPv4',
+          message: String(err?.message || err),
+          guidance:
+            'LAN UDP discovery failed to start; configure manualUrl or check local network permissions.',
+          tsMs: Date.now(),
+        };
+        discovery = {
+          getPeers: () => [],
+          getDiagnostics: () => [startErrDiag],
+          stop: async () => {},
+        };
+      }
+    }
+
+    const effectiveAdapter = hostAdapter || resolveActiveHostAdapter(process.env);
+    client = createControlClient({
+      identity,
+      centerNodeId,
+      expectedPubKeyFp,
+      controlClient: cc,
+      hostAdapter: effectiveAdapter,
+      discovery,
+      requestTimeoutMs: 1500,
+      onStateInvalidated: ({ scopeKey: invScope }) => invalidateScopeSnapshotCache(invScope),
+    });
+    if (myGen !== thinClientGeneration) {
+      client.stop();
+      if (discovery) await discovery.stop().catch(() => {});
+      return null;
+    }
+
+    await client.start();
+    if (myGen !== thinClientGeneration) {
+      client.stop();
+      if (discovery) await discovery.stop().catch(() => {});
+      return null;
+    }
+
+    activeThinClientDiscovery = discovery;
+    activeThinClient = client;
+    return client.getState();
+  })();
+
+  activeThinClientStartPromise = startPromise;
+  try {
+    const res = await startPromise;
+    if (myGen === thinClientGeneration && activeThinClient) {
+      return activeThinClient.getState();
+    }
+    if (myGen !== thinClientGeneration) {
+      return await waitForLatestThinClientState();
+    }
+    return res;
+  } catch (err) {
+    if (myGen === thinClientGeneration) {
+      await detachActiveThinClient();
+    }
+    throw err;
+  } finally {
+    if (activeThinClientStartPromise === startPromise) {
+      activeThinClientStartPromise = null;
+    }
+  }
+}
+
+export async function resolveThinClientState(cfg, { scopeKey = '', repo = '', hostAdapter = null } = {}) {
+  if (!isThinClientConfig(cfg)) {
+    await detachActiveThinClient();
+    return null;
+  }
+  const baseState = await ensureActiveThinClient(cfg, hostAdapter);
+  const clientAtCall = activeThinClient;
+  const myGen = thinClientGeneration;
+  if (!clientAtCall || !baseState) return baseState;
+
+  const targetScopeKey = resolveRequestedScopeKey(baseState, { scopeKey, repo });
+  if (!targetScopeKey) return baseState;
+
+  if (baseState.connectionState !== 'online') {
+    return buildOfflineCachedScopeState(baseState, targetScopeKey);
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const startInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+    const startCacheGen =
+      typeof clientAtCall.getCacheGeneration === 'function' ? clientAtCall.getCacheGeneration() : 0;
+    const mySeq = (scopeRequestSeq.get(targetScopeKey) || 0) + 1;
+    scopeRequestSeq.set(targetScopeKey, mySeq);
+
+    try {
+      const scopedState = await clientAtCall.fetchScopeState(targetScopeKey);
+      if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
+        return await waitForLatestThinClientState();
+      }
+      const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+      const currentCacheGen =
+        typeof clientAtCall.getCacheGeneration === 'function' ? clientAtCall.getCacheGeneration() : 0;
+      const wasInvalidated =
+        currentInvToken !== startInvToken ||
+        (currentCacheGen !== startCacheGen && scopedState?.scope == null);
+      const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
+      if (wasInvalidated || mySeq < prevCompleted) {
+        const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+        if (cachedSnap) return cachedSnap;
+        if (wasInvalidated && attempt === 0 && clientAtCall.getState()?.connectionState === 'online') {
+          continue;
+        }
+        const latestBase = clientAtCall.getState();
+        if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+          return latestBase;
+        }
+        return wasInvalidated ? buildEmptyScopedState(latestBase, targetScopeKey) : scopedState;
+      }
+      scopeCompletedSeq.set(targetScopeKey, mySeq);
+      setBoundedScopeSnapshot(targetScopeKey, scopedState, mySeq);
+      return scopedState;
+    } catch (err) {
+      if (myGen !== thinClientGeneration || activeThinClient !== clientAtCall) {
+        return await waitForLatestThinClientState();
+      }
+      const latestBase = clientAtCall.getState();
+      const prevCompleted = scopeCompletedSeq.get(targetScopeKey) || 0;
+      if (err?.code === 'INVALID_SCOPE_KEY') {
+        const currentInvToken = captureSnapshotInvalidationToken(targetScopeKey);
+        if (mySeq < prevCompleted) {
+          const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+          if (cachedSnap) return cachedSnap;
+          if (latestBase?.activeScopeKey === targetScopeKey && latestBase?.scope) {
+            return latestBase;
+          }
+          return buildEmptyScopedState(latestBase, targetScopeKey);
+        }
+        if (currentInvToken !== startInvToken) {
+          const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+          if (cachedSnap) return cachedSnap;
+          if (attempt === 0 && latestBase?.connectionState === 'online') {
+            continue;
+          }
+          return buildEmptyScopedState(latestBase, targetScopeKey);
+        }
+        scopeCompletedSeq.set(targetScopeKey, mySeq);
+        invalidateScopeSnapshotCache(targetScopeKey);
+        return buildEmptyScopedState(latestBase, targetScopeKey);
+      }
+      if (mySeq < prevCompleted) {
+        const cachedSnap = scopeSnapshotCache.get(targetScopeKey)?.snapshot;
+        if (cachedSnap && latestBase?.connectionState === 'online') return cachedSnap;
+      }
+      return buildOfflineCachedScopeState(latestBase, targetScopeKey, err?.code || 'CONTROL_UNREACHABLE');
+    }
+  }
+  return buildEmptyScopedState(clientAtCall.getState(), targetScopeKey);
+}
