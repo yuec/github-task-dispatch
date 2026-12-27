@@ -8,6 +8,39 @@ export const DEFAULT_EVENTS_BUFFER_SIZE = 256;
 export const DEFAULT_SSE_KEEPALIVE_MS = 20_000;
 export const DEFAULT_EVENT_POLL_TIMEOUT_MS = 20_000;
 export const MAX_EVENT_POLL_TIMEOUT_MS = 25_000;
+const DISPATCH_QUEUED_ROUTE_MODES = new Set(['pool', 'per-role', 'ephemeral']);
+
+export function isEventVisibleToPeer(evt, senderNodeId = '') {
+  if (!evt) return false;
+  const audienceNodeId = typeof evt.audienceNodeId === 'string' ? evt.audienceNodeId.trim() : '';
+  if (!audienceNodeId) {
+    return evt.type !== 'dispatch_queued';
+  }
+  const cleanSender = String(senderNodeId || '').trim();
+  return Boolean(cleanSender) && audienceNodeId === cleanSender;
+}
+
+export function publishDispatchQueued(bus, payload = {}, centerNodeId = '') {
+  if (!bus || typeof bus.publish !== 'function') return null;
+  const routeMode = String(payload?.routeMode ?? payload?.route_mode ?? '').trim();
+  if (!DISPATCH_QUEUED_ROUTE_MODES.has(routeMode)) return null;
+  const targetNodeId = String(payload?.targetNodeId ?? payload?.target_node_id ?? '').trim();
+  const targetHostId = String(payload?.targetHostId ?? payload?.target_host_id ?? '').trim();
+  const scopeKey = String(payload?.scopeKey ?? payload?.scope_key ?? '').trim();
+  const eventKey = String(payload?.eventKey ?? payload?.event_key ?? '').trim();
+  const audienceNodeId = targetNodeId || String(centerNodeId || '').trim();
+  return bus.publish({
+    type: 'dispatch_queued',
+    audienceNodeId,
+    data: {
+      scopeKey,
+      targetNodeId,
+      targetHostId,
+      routeMode,
+      eventKey,
+    },
+  });
+}
 
 /**
  * Clamp long-poll wait timeout to `[0, MAX_EVENT_POLL_TIMEOUT_MS]`, defaulting to `20_000ms`.
@@ -30,6 +63,7 @@ export function resolveEventPollTimeoutMs(rawTimeout) {
 export function createControlEventBus({
   instanceBootId = crypto.randomUUID(),
   controlEpoch = 1,
+  centerNodeId = '',
   maxBufferSize = DEFAULT_EVENTS_BUFFER_SIZE,
   onPeerRevoked = null,
 } = {}) {
@@ -37,6 +71,7 @@ export function createControlEventBus({
     ? Number(maxBufferSize)
     : DEFAULT_EVENTS_BUFFER_SIZE;
   const bootId = String(instanceBootId || crypto.randomUUID());
+  const cleanCenterNodeId = String(centerNodeId || '').trim();
   let latestSeq = 0;
   const buffer = [];
   const listeners = new Set();
@@ -45,33 +80,69 @@ export function createControlEventBus({
   function publish(eventOrType, maybeData = undefined) {
     let type = 'message';
     let data = {};
+    let audienceNodeId = '';
     if (typeof eventOrType === 'string') {
       type = eventOrType.trim() || 'message';
-      data = maybeData && typeof maybeData === 'object' ? maybeData : { value: maybeData };
+      if (maybeData && typeof maybeData === 'object' && !Array.isArray(maybeData)) {
+        audienceNodeId = typeof maybeData.audienceNodeId === 'string' ? maybeData.audienceNodeId.trim() : '';
+        if (Object.prototype.hasOwnProperty.call(maybeData, 'audienceNodeId')) {
+          const rest = { ...maybeData };
+          delete rest.audienceNodeId;
+          data = rest;
+        } else {
+          data = maybeData;
+        }
+      } else {
+        data = maybeData && typeof maybeData === 'object' ? maybeData : { value: maybeData };
+      }
     } else if (eventOrType && typeof eventOrType === 'object') {
       type = String(eventOrType.type || 'message').trim() || 'message';
+      audienceNodeId =
+        typeof eventOrType.audienceNodeId === 'string' ? eventOrType.audienceNodeId.trim() : '';
       if (Object.prototype.hasOwnProperty.call(eventOrType, 'data')) {
-        data = eventOrType.data ?? {};
+        const rawData = eventOrType.data ?? {};
+        if (rawData && typeof rawData === 'object' && !Array.isArray(rawData) && Object.prototype.hasOwnProperty.call(rawData, 'audienceNodeId')) {
+          const cleanData = { ...rawData };
+          delete cleanData.audienceNodeId;
+          data = cleanData;
+        } else {
+          data = rawData;
+        }
       } else {
         const rest = { ...eventOrType };
         delete rest.type;
+        delete rest.audienceNodeId;
         data = rest;
       }
+    }
+    if (type === 'dispatch_queued' && !audienceNodeId && cleanCenterNodeId) {
+      audienceNodeId = cleanCenterNodeId;
     }
 
     latestSeq += 1;
     const evt = { seq: latestSeq, type, tsMs: Date.now(), data };
+    if (audienceNodeId) {
+      Object.defineProperty(evt, 'audienceNodeId', {
+        value: audienceNodeId,
+        enumerable: false,
+        configurable: true,
+      });
+    }
     buffer.push(evt);
     while (buffer.length > effectiveMax) {
       buffer.shift();
     }
     for (const listener of [...listeners]) {
-      listener(evt);
+      try {
+        listener(evt);
+      } catch (err) {
+        console.error('[control-events] subscriber error:', err?.message || err);
+      }
     }
     return evt;
   }
 
-  function getEventsSince({ bootId: clientBootId, sinceSeq = 0 } = {}) {
+  function getEventsSince({ bootId: clientBootId, sinceSeq = 0, viewerNodeId = undefined } = {}) {
     if (
       clientBootId !== undefined &&
       clientBootId !== null &&
@@ -93,7 +164,10 @@ export function createControlEventBus({
         return { resync: true, reason: 'buffer_overflow', latestSeq, instanceBootId: bootId, events: [] };
       }
     }
-    const events = buffer.filter((evt) => evt.seq > seqNum);
+    let events = buffer.filter((evt) => evt.seq > seqNum);
+    if (viewerNodeId !== undefined) {
+      events = events.filter((evt) => isEventVisibleToPeer(evt, viewerNodeId));
+    }
     return { resync: false, reason: '', latestSeq, instanceBootId: bootId, events };
   }
 
@@ -169,20 +243,50 @@ function checkPeerStillActive(conn, senderNodeId, expectedControlEpoch) {
   return { ok: true, saltEpoch: Number(cs.salt_epoch) };
 }
 
-function writeSseEvent(res, evt) {
+function safeCloseBrokenSocket(res) {
+  try {
+    if (!res.writableEnded && !res.destroyed) res.end();
+  } catch (err) {
+    console.error('[control-events] SSE end error:', err?.message || err);
+  }
+  try {
+    if (res.socket && !res.socket.destroyed) res.socket.destroy();
+  } catch (err) {
+    console.error('[control-events] SSE socket destroy error:', err?.message || err);
+  }
+  try {
+    res.destroy?.();
+  } catch (err) {
+    console.error('[control-events] SSE stream destroy error:', err?.message || err);
+  }
+}
+
+function writeSseEvent(res, evt, onWriteError = null) {
   if (res.writableEnded || res.destroyed) return false;
   const payload =
     evt.data && typeof evt.data === 'object' && !Array.isArray(evt.data)
       ? { ...evt.data, seq: evt.seq, type: evt.type, tsMs: evt.tsMs }
       : { seq: evt.seq, type: evt.type, tsMs: evt.tsMs, data: evt.data };
-  res.write(`id: ${evt.seq}\nevent: ${evt.type}\ndata: ${JSON.stringify(payload)}\n\n`);
-  return true;
+  try {
+    res.write(`id: ${evt.seq}\nevent: ${evt.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+    return true;
+  } catch {
+    if (typeof onWriteError === 'function') onWriteError();
+    else safeCloseBrokenSocket(res);
+    return false;
+  }
 }
 
-function writeResyncSseEvent(res, payload) {
+function writeResyncSseEvent(res, payload, onWriteError = null) {
   if (res.writableEnded || res.destroyed) return false;
-  res.write(`event: resync\ndata: ${JSON.stringify(payload)}\n\n`);
-  return true;
+  try {
+    res.write(`event: resync\ndata: ${JSON.stringify(payload)}\n\n`);
+    return true;
+  } catch {
+    if (typeof onWriteError === 'function') onWriteError();
+    else safeCloseBrokenSocket(res);
+    return false;
+  }
 }
 
 /**
@@ -220,7 +324,7 @@ export async function handleControlEventsRequest(
   const baselineSaltEpoch = clientSaltEpoch !== null ? clientSaltEpoch : Number(clusterState.saltEpoch);
 
   const bootId = query.has('bootId') ? query.get('bootId') : undefined;
-  const initial = bus.getEventsSince({ bootId, sinceSeq });
+  const initial = bus.getEventsSince({ bootId, sinceSeq, viewerNodeId: senderNodeId });
   const expectedEpoch = Number(clusterState.controlEpoch);
 
   const buildSaltResync = (saltEpoch) => ({
@@ -318,7 +422,7 @@ export async function handleControlEventsRequest(
           resolve();
           return;
         }
-        const nextSlice = bus.getEventsSince({ bootId, sinceSeq });
+        const nextSlice = bus.getEventsSince({ bootId, sinceSeq, viewerNodeId: senderNodeId });
         sendPollBody({
           resync: nextSlice.resync,
           ...(nextSlice.reason ? { reason: nextSlice.reason } : {}),
@@ -343,7 +447,10 @@ export async function handleControlEventsRequest(
         if (cleanup()) resolve();
       };
 
-      unsub = bus.subscribe(() => finishWithAuthCheck(false));
+      unsub = bus.subscribe((evt) => {
+        if (!isEventVisibleToPeer(evt, senderNodeId)) return;
+        finishWithAuthCheck(false);
+      });
       unregister = bus.registerPeerSession(senderNodeId, onPeerClosed);
       req.on('close', onReqClose);
       res.on('close', onReqClose);
@@ -385,16 +492,25 @@ export async function handleControlEventsRequest(
     unregister?.();
     req.removeListener('close', onClose);
     res.removeListener('close', onClose);
-    if (!res.writableEnded && !res.destroyed) {
-      res.end();
+    res.removeListener('error', onStreamError);
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } catch (err) {
+      console.error('[control-events] SSE close error:', err?.message || err);
     }
-    if (destroySocket && res.socket && !res.socket.destroyed) {
-      res.socket.destroy();
+    if (destroySocket) {
+      safeCloseBrokenSocket(res);
     }
   };
 
   function onClose() {
     closeStream(false);
+  }
+
+  function onStreamError() {
+    closeStream(true);
   }
 
   const verifyOrCut = () => {
@@ -408,7 +524,7 @@ export async function handleControlEventsRequest(
       return false;
     }
     if (active.saltEpoch !== baselineSaltEpoch) {
-      writeResyncSseEvent(res, buildSaltResync(active.saltEpoch));
+      writeResyncSseEvent(res, buildSaltResync(active.saltEpoch), () => closeStream(true));
       closeStream(false);
       return false;
     }
@@ -422,13 +538,14 @@ export async function handleControlEventsRequest(
         closeStream(false);
         break;
       }
-      writeSseEvent(res, evt);
+      if (!writeSseEvent(res, evt, () => closeStream(true))) break;
     }
   }
 
   if (closed) return { handled: true };
 
   unsub = bus.subscribe((evt) => {
+    if (!isEventVisibleToPeer(evt, senderNodeId)) return;
     if (closed || res.writableEnded || res.destroyed) {
       closeStream(false);
       return;
@@ -438,11 +555,12 @@ export async function handleControlEventsRequest(
       closeStream(false);
       return;
     }
-    writeSseEvent(res, evt);
+    writeSseEvent(res, evt, () => closeStream(true));
   });
   unregister = bus.registerPeerSession(senderNodeId, () => closeStream(true));
   req.on('close', onClose);
   res.on('close', onClose);
+  res.on('error', onStreamError);
 
   const effectiveKeepalive = Number.isFinite(Number(keepaliveIntervalMs)) && Number(keepaliveIntervalMs) > 0
     ? Math.floor(Number(keepaliveIntervalMs))
@@ -457,7 +575,11 @@ export async function handleControlEventsRequest(
       closeStream(false);
       return;
     }
-    res.write(`: keepalive ${Date.now()}\n\n`);
+    try {
+      res.write(`: keepalive ${Date.now()}\n\n`);
+    } catch {
+      closeStream(true);
+    }
   }, effectiveKeepalive);
   keepaliveTimer.unref?.();
 

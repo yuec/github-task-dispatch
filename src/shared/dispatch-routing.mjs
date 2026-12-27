@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOST_ID_RE } from './cluster/target-binding.mjs';
+import { HOST_ID_RE, resolveTargetScope } from './cluster/target-binding.mjs';
+import { loadConfig, normalizeConversationId } from './config.mjs';
 import { MAX_HOST_RUNTIME_TTL_MS } from './db/host-runtimes.mjs';
 import { redactSensitiveText } from './github-projects-helpers.mjs';
 import { getDefaultHostRegistry } from './hosts/index.mjs';
@@ -54,9 +55,18 @@ export function isValidControlHostId(hostId) {
   return typeof hostId === 'string' && HOST_ID_RE.test(hostId.trim());
 }
 
-export function formatSanitizedClaimedDispatch(row, conn, configPath = '') {
+export function formatSanitizedClaimedDispatch(
+  row,
+  conn,
+  configPath = '',
+  { includeTargetConversationId = false, targetConversationId = undefined } = {}
+) {
   if (!row) return null;
   const extraPrefixes = collectControlPathPrefixes(conn, configPath);
+  const resolvedTargetConvId =
+    targetConversationId !== undefined
+      ? String(targetConversationId || '')
+      : String(row.target_conversation_id || '');
   return {
     eventKey: String(row.event_key || ''),
     deliveryId: String(row.delivery_id || ''),
@@ -72,9 +82,98 @@ export function formatSanitizedClaimedDispatch(row, conn, configPath = '') {
     targetHostId: String(row.target_host_id || ''),
     claimedNodeId: String(row.claimed_node_id || ''),
     claimedHostId: String(row.claimed_host_id || ''),
+    ...(includeTargetConversationId
+      ? {
+          targetConversationId: resolvedTargetConvId,
+          retryCount: Number(row.retry_count || 0),
+        }
+      : {}),
     prompt: sanitizeControlDispatchText(row.prompt_preview || '', { extraPrefixes }),
     createdAt: Number(row.created_at || 0),
   };
+}
+
+function scopeMatchesCaller(scope, { senderNodeId, hostId, centerNodeId = '' }) {
+  const scopeNode = String(scope?.nodeId || '').trim();
+  const scopeHost = String(scope?.hostId || '').trim();
+  if (centerNodeId && senderNodeId === centerNodeId) {
+    return (!scopeNode || scopeNode === centerNodeId) && (!scopeHost || scopeHost === hostId);
+  }
+  return scopeNode === senderNodeId && scopeHost === hostId;
+}
+
+/**
+ * Verify `per-role` / `pool` target conversation ownership against live `config.json`.
+ * When `configPath` is omitted (synthetic tests), adopts `row.target_conversation_id`.
+ */
+export function resolveVerifiedWorkerConversationId(
+  row,
+  { configPath = '', senderNodeId = '', hostId = '', centerNodeId = '', loadConfigFn = loadConfig } = {}
+) {
+  const rowRouteMode = String(row?.route_mode || '').trim();
+  const snapConvId = normalizeConversationId(row?.target_conversation_id);
+  const cleanCfgPath = String(configPath || '').trim();
+  if (!cleanCfgPath) {
+    return { ok: true, conversationId: snapConvId };
+  }
+  let cfg;
+  try {
+    cfg = loadConfigFn(cleanCfgPath);
+  } catch {
+    return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+  }
+  const sub = (Array.isArray(cfg?.subscriptions) ? cfg.subscriptions : []).find(
+    (s) => s?.id === row?.subscription_id
+  );
+  if (!sub || sub.enabled === false || String(sub.routeMode || 'per-role').trim() !== rowRouteMode) {
+    return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+  }
+
+  const caller = { senderNodeId, hostId, centerNodeId };
+  if (rowRouteMode === 'per-role') {
+    if (!scopeMatchesCaller(resolveTargetScope(sub), caller)) {
+      return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+    }
+    const liveConvId = normalizeConversationId(sub.conversationId);
+    if (!liveConvId || (snapConvId && liveConvId !== snapConvId)) {
+      return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+    }
+    return { ok: true, conversationId: liveConvId };
+  }
+
+  if (rowRouteMode === 'pool') {
+    const enabledMembers = (Array.isArray(sub.poolMembers) ? sub.poolMembers : []).filter(
+      (m) => m && m.enabled !== false
+    );
+    if (snapConvId) {
+      const matched = enabledMembers.some(
+        (m) =>
+          normalizeConversationId(m.conversationId) === snapConvId &&
+          scopeMatchesCaller(resolveTargetScope(sub, m), caller)
+      );
+      return matched
+        ? { ok: true, conversationId: snapConvId }
+        : { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+    }
+    const rowUnitLower = String(row?.unit || '').trim().toLowerCase();
+    if (!rowUnitLower) {
+      return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+    }
+    const unitMatches = enabledMembers.filter(
+      (m) =>
+        String(m.unit || '').trim().toLowerCase() === rowUnitLower &&
+        scopeMatchesCaller(resolveTargetScope(sub, m), caller)
+    );
+    if (unitMatches.length !== 1) {
+      return { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+    }
+    const memberConvId = normalizeConversationId(unitMatches[0].conversationId);
+    return memberConvId
+      ? { ok: true, conversationId: memberConvId }
+      : { ok: false, conversationId: '', reason: 'target_binding_changed_or_missing' };
+  }
+
+  return { ok: true, conversationId: '' };
 }
 
 function escapeRegExp(str) {
